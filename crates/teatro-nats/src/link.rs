@@ -289,6 +289,7 @@ mod tests {
             payload: Bytes::from_static(b"payload"),
             continuation: None,
             peer: Some(peer("origin", 3)),
+            id: None,
         };
         let mut shipment = None;
         let taken = link.transmit(peer("right", 2), frame, Duration::from_secs(5), |leaving| {

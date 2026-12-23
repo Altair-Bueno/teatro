@@ -255,6 +255,7 @@ async fn frames_links_could_not_carry_are_reported(#[future(awt)] nats: Option<S
         payload: Bytes::new(),
         continuation: None,
         peer: None,
+        id: None,
     };
     let nobody = Peer {
         incarnation: only.me.incarnation.wrapping_add(1),
@@ -432,6 +433,7 @@ async fn replies_for_an_earlier_incarnation_never_answer_a_call(
                 payload: Bytes::new(),
                 continuation: None,
                 peer: None,
+                id: None,
             };
             let taken = right
                 .client

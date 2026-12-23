@@ -318,6 +318,7 @@ async fn bumped_from_outside(border: &'static Node) -> Option<Answer> {
         payload: postcard::to_allocvec(&Bump { by: 2 }).unwrap(),
         continuation: None,
         peer: Some(b"a third silo".to_vec()),
+        id: None,
     };
     let session = SessionKey(b"outsider".to_vec());
     let shard = shard_of(&session, RouterConfig::default().session_shards);

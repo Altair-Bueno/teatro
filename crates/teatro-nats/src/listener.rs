@@ -70,8 +70,8 @@ impl core::error::Error for ListenError {
 /// them: calls waiting for the ingress are bounded by
 /// [`ClusterConfig::ingress_mailbox`](teatro_silo::ClusterConfig::ingress_mailbox),
 /// those waiting for room in a full grain by their senders'
-/// [`ClusterConfig::offers`](teatro_silo::ClusterConfig::offers), and one-way
-/// messages by their
+/// [`ClusterConfig::offers`](teatro_silo::ClusterConfig::offers), and other
+/// one-way messages by their
 /// [`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight).
 /// `ingress_mailbox` is unbounded by default, and the others count for each
 /// sending silo. No limit counts the outcomes of `call_into`

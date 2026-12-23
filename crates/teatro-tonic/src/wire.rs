@@ -154,6 +154,7 @@ pub(crate) fn frame(frame: Frame<Bytes, Peer>) -> proto::Frame {
         payload,
         continuation,
         peer,
+        ..
     } = frame;
     let (kind, correlation) = kind(header.kind);
     proto::Frame {
@@ -239,6 +240,7 @@ pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status>
         payload: frame.payload,
         continuation,
         peer: frame.peer.map(Peer::from),
+        id: None,
     })
 }
 
@@ -286,6 +288,7 @@ pub(crate) fn answer_to(
             payload,
             continuation: Some(to),
             peer: Some(me.clone()),
+            id: None,
         },
         _ => Frame {
             header,
@@ -293,6 +296,7 @@ pub(crate) fn answer_to(
             payload,
             continuation: None,
             peer: None,
+            id: None,
         },
     })
 }
@@ -385,6 +389,7 @@ mod tests {
                 wanted: Wanted::Reply,
             }),
             peer: Some(me()),
+            id: None,
         }
     }
 
@@ -518,6 +523,7 @@ mod tests {
             payload: Bytes::from_static(b"payload"),
             continuation: None,
             peer: None,
+            id: None,
         }
     }
 
@@ -665,6 +671,7 @@ mod tests {
                 payload: Bytes::new(),
                 continuation: None,
                 peer: None,
+                id: None,
             };
             assert_eq!(unframe(frame(sent.clone())).unwrap(), sent);
         }

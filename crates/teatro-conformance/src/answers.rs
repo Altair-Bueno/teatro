@@ -209,7 +209,7 @@ pub async fn grains_hear_what_became_of_calls_their_peer_did_not_take<H: Harness
     );
 }
 
-/// A silo that declines a call made with `call_into`, as its grain stayed
+/// A silo that declines a call made with `call_into`, as its grain is
 /// full, leaves it to the silo that sent it to tell the grain that waits.
 pub async fn silos_that_decline_a_call_give_no_outcome<H: Harness>(binding: H::Binding) {
     let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
@@ -236,9 +236,8 @@ pub async fn silos_that_decline_a_call_give_no_outcome<H: Harness>(binding: H::B
     assert!(client.post_local(&full, Add(1)).await.is_ok());
     let mut asked = add_one(HELD, Kind::Send);
     asked.continuation = Some(reported_to(ASKER, HELD));
-    asked.header.ttl = Some(SETTLE);
     let declined = client.receive_local(RIGHT, asked).await;
-    assert_eq!(declined, Err(Declined::Busy));
+    assert_eq!(declined, Err(Declined::Full));
     let mut told = Vec::new();
     binding.sleep(SETTLE).await;
     while let Some((received, _)) = <H::Binding as Binding>::Channels::try_recv(&mut third) {

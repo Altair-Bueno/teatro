@@ -127,6 +127,7 @@ fn frame(kind: Kind) -> Frame<Vec<u8>, u8> {
             wanted: Wanted::Reply,
         }),
         peer: Some(4),
+        id: None,
     }
 }
 
@@ -170,6 +171,7 @@ fn frames_keep_their_encoding() {
             payload: vec![],
             continuation: None,
             peer: None,
+            id: None,
         },
     );
 

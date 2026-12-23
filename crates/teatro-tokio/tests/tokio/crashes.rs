@@ -580,6 +580,7 @@ fn lose() {
         payload: Vec::new(),
         continuation: None,
         peer: None,
+        id: None,
     };
     tokio::spawn(hooked().receive(2, frame));
 }
@@ -593,6 +594,7 @@ async fn relay() {
         payload: Vec::new(),
         continuation: None,
         peer: None,
+        id: None,
     };
     let _the_hook_panics_first = hooked().receive(2, frame).await;
 }

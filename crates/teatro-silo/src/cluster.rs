@@ -26,6 +26,7 @@ pub use calls::Landed;
 pub(crate) use calls::Landing;
 pub use calls::Load;
 pub(crate) use calls::Queues;
+pub use calls::Sort;
 pub use calls::Sound;
 pub use calls::TimeOut;
 pub(crate) use calls::Waits;
@@ -657,12 +658,12 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
     Some(crate::binding::Route::<J>::host(silo))
 }
 
-/// Whether a frame of `kind` that `silo` sends takes a place among the
-/// requests on their way to its peer: one-way requests and outcomes always do,
-/// as a drain waits for their places, an [outcome](is_outcome) apart from the
-/// requests, so that none waits behind them; calls never, as a peer with no
-/// room gives them back at once, or after the turn they were offered on, which
-/// the drain waits for as well; replies never, as no silo sends one again.
+/// Whether a frame of `kind` that `silo` sends without a turn takes a place
+/// among the requests on their way to its peer: one-way messages and outcomes
+/// do, as a drain waits for their places, an [outcome](is_outcome) apart from
+/// the requests, so that none waits behind them; calls never, as whoever awaits
+/// them hears of them; replies never, as no silo sends one again. What is
+/// offered on a turn takes none, as a drain waits for the turn.
 pub(crate) fn boards<S: Silo>(silo: &S, kind: teatro::system::Kind) -> bool {
     use teatro::system::Kind;
     (matches!(kind, Kind::Send) || is_outcome(kind)) && silo.network().is_some()

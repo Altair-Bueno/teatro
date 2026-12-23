@@ -1013,6 +1013,7 @@ async fn replies_for_an_earlier_incarnation_never_answer_a_call() {
                 payload: Bytes::new(),
                 continuation: None,
                 peer: None,
+                id: None,
             };
             let taken = right
                 .request(&link, Transmit(frame))
@@ -1298,6 +1299,7 @@ async fn frames_links_could_not_carry_are_reported() {
         payload: Bytes::new(),
         continuation: None,
         peer: None,
+        id: None,
     };
     let link = GrainId::<LinkApi<Bytes, Peer>>::new(dead);
     let taken = Client::new(silo)
@@ -1708,6 +1710,7 @@ mod tls {
             payload: Bytes::copy_from_slice(&buf[..written]),
             continuation: None,
             peer: None,
+            id: None,
         }
     }
 

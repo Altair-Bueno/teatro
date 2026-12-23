@@ -170,6 +170,7 @@ fn bump_frame(key: u32) -> Frame<Bytes, Peer> {
         payload: Bytes::copy_from_slice(&buf[..written]),
         continuation: None,
         peer: None,
+        id: None,
     }
 }
 

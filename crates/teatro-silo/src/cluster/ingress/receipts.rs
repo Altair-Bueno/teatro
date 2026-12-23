@@ -30,28 +30,38 @@ use crate::host::Owed;
 use crate::host::Reply;
 use crate::host::Sink;
 
-/// The call `header` describes, made by `origin`, as this silo knows it.
+/// How this silo knows the call that `header` describes, made by `origin`, or
+/// the one-way message to which it gave `id`, whoever sent that first.
 pub(super) fn call_of<S: Silo>(
     silo: &'static S,
-    header: &Header,
+    (header, id): (&Header, Option<u64>),
     origin: &PeerOf<S>,
 ) -> Option<CallId<PeerOf<S>>> {
-    let Kind::Call(id) = header.kind else {
-        return None;
-    };
-    let own = silo.network().is_some_and(|network| network.me == *origin);
-    let origin = (!own).then(|| origin.clone());
-    Some(CallId { origin, id })
+    match header.kind {
+        Kind::Call(id) => {
+            let own = silo.network().is_some_and(|network| network.me == *origin);
+            let origin = (!own).then(|| origin.clone());
+            Some(CallId { origin, id })
+        }
+        Kind::Send => {
+            let id = id?;
+            let origin = Some(silo.network()?.me.clone());
+            Some(CallId { origin, id })
+        }
+        Kind::Outcome | Kind::NoOutcome(_) | Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved => {
+            None
+        }
+    }
 }
 
-/// The turn of the call in `frame`, made by `origin`, if it is offered.
+/// The turn of what [`call_of`] knows, if it is offered.
 pub(crate) fn turn_of<S: Silo>(
     silo: &'static S,
-    header: &Header,
+    (header, id): (&Header, Option<u64>),
     origin: &PeerOf<S>,
 ) -> Option<Turn<S>> {
     let leave = header.leave?;
-    let call = call_of(silo, header, origin)?;
+    let call = call_of(silo, (header, id), origin)?;
     let ends = silo.binding().now().saturating_add(leave);
     Some(Turn::of(silo, call, ends))
 }

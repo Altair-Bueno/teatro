@@ -908,6 +908,7 @@ pub async fn drains_do_not_wait_for_the_grains_a_look_woke<H: TimerHarness>(bind
     let (seen, mut asked) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let steer = Steer {
         interface: Fingerprint::interface::<CounterReminders>(),
+        unfollowed: false,
         plans,
         seen,
     };

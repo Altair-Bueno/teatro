@@ -40,11 +40,11 @@ pub enum Declined {
     /// response timeout. The peer learns the frame was
     /// [declined](teatro::system::Fate::Declined).
     Busy,
-    /// The mailbox of the grain that a call is for is open and has no room,
-    /// or had none for an offered call until its
+    /// The mailbox of the grain that a call or a one-way message is for is
+    /// open and has no room, or had none for an offered one until its
     /// [leave](teatro::system::Header::leave) ended:
-    /// the call was certainly not queued. The peer learns that the grain is
-    /// [full](teatro::system::Fate::Full), and keeps the call until it is its
+    /// the message was certainly not queued. The peer learns that the grain is
+    /// [full](teatro::system::Fate::Full), and keeps the message until it is its
     /// turn to be offered to the grain, or its time runs out.
     Full,
     /// The silo is fenced and claims nothing until it renewed its lease;
@@ -111,12 +111,13 @@ macro_rules! links_side {
             /// the grain it is for holds it, or the silo answers for it from
             /// now on, as before it sends it on to the silo that holds the
             /// grain, or when it reports it undelivered.
-            /// While the ingress or that grain has no room, a call is declined
-            /// at once, unless it comes with
-            /// [leave](teatro::system::Header::leave) to wait for room at the
-            /// grain, and any other frame waits until its deadline or the
-            /// response timeout, in a queue of the silo, which a drain waits
-            /// for: dropping the future does not take it back. Links call it
+            /// While that grain has no room, a call or a one-way message is
+            /// declined at once, unless it comes with
+            /// [leave](teatro::system::Header::leave) to wait for that, and an
+            /// outcome waits until its deadline or the response timeout. While
+            /// the ingress has no room, a call is declined at once, and any
+            /// other frame waits as long, in a queue of the silo, which a drain
+            /// waits for: dropping the future does not take it back. Links call it
             /// from the task that reads their transport, one per frame, and
             /// answer the peer once it returns.
             ///
@@ -127,8 +128,8 @@ macro_rules! links_side {
             /// ingress was full, for a call, or its ingress or the grain
             /// stayed full until the deadline of any other frame or the
             /// response timeout. [`Declined::Full`] when the grain had no
-            /// room for a call, at once or until its leave ended: the peer then
-            /// keeps the call for its next turn. When it gives a frame up, the
+            /// room for a call or a one-way message, at once or until its leave
+            /// ended: the peer then keeps it for its next turn. When it gives a frame up, the
             /// peer reports it refused, and tells whoever waits for the reply
             /// or the outcome of a call that it never ran, which this silo
             /// does not, so a link that lost this answer must not say so
@@ -150,6 +151,8 @@ macro_rules! links_side {
                 $($bounds)*
             {
                 let silo = self.silo;
+                let mut frame = frame;
+                frame.id = None;
                 let deadline = deadline_of_frame(silo, &frame.header);
                 let call = matches!(frame.header.kind, Kind::Call(_));
                 let (sender, receipt) = receipt_for_drop_and_decline::<S>();
@@ -170,10 +173,10 @@ macro_rules! links_side {
             /// on their way to `to` to the next one, and the silo hears
             /// what [`Fate::aftermath`](teatro::system::Fate::aftermath)
             /// says it must. It does not wait until a request to be sent
-            /// again was. A one-way request or an outcome keeps its place
+            /// again was. A one-way message or an outcome keeps its place
             /// until the silo heard all that, so that a drain of the silo
-            /// misses none, and so does a call that was offered to a full grain
-            /// with its turn, which goes to the next call for that grain.
+            /// misses none, and so does what was offered to a full grain with
+            /// its turn, which goes to the next one for that grain.
             ///
             /// A link whose peer's answer brought the outcome of the request
             /// calls [`settle_answered`](Self::settle_answered) instead.
@@ -189,13 +192,13 @@ macro_rules! links_side {
             {
                 let silo = self.silo;
                 let kind = frame.header.kind;
-                let boarded = crate::cluster::boards(silo, kind).then(|| {
+                let mut frame = frame;
+                let origin = frame.peer.as_ref().or_else(|| silo.network().map(|network| &network.me));
+                let turn = origin.and_then(|origin| crate::cluster::turn_of(silo, (&frame.header, frame.id), origin));
+                let boarded = (turn.is_none() && crate::cluster::boards(silo, kind)).then(|| {
                     let outcome = crate::cluster::is_outcome(kind);
                     crate::cluster::Berth { peer: to.clone(), outcome }
                 });
-                let mut frame = frame;
-                let origin = frame.peer.as_ref().or_else(|| silo.network().map(|network| &network.me));
-                let turn = origin.and_then(|origin| crate::cluster::turn_of(silo, &frame.header, origin));
                 let retried = match fate {
                     teatro::system::Fate::Fenced(_) | teatro::system::Fate::Unreachable | teatro::system::Fate::Gone => true,
                     teatro::system::Fate::Full => frame.header.waits.is_none(),

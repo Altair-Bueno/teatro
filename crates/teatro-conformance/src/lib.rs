@@ -5382,11 +5382,13 @@ fn tell_sender<B: Binding>(receipt: Option<KitReceipt<B>>, taken: Result<(), Dec
     }
 }
 
-/// How a test steers the calls and followed one-way requests of one interface
-/// that a silo reads: each one is told to the test on `seen`, and meets the
-/// next mishap planned on `plans`, if there is one.
+/// How a test steers the calls and one-way requests of one interface that a
+/// silo reads: each one is told to the test on `seen`, and meets the next
+/// mishap planned on `plans`, if there is one.
 struct Steer<B: Binding> {
     interface: Fingerprint,
+    /// Whether it steers one-way requests whose outcome nobody hears, too.
+    unfollowed: bool,
     plans: <B::Channels as Channels>::Receiver<Mishap>,
     seen: <B::Channels as Channels>::Sender<Kind>,
 }
@@ -5586,7 +5588,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             {
                 let steered = steer.as_mut().filter(|steer| {
                     let followed = matches!(frame.header.kind, Kind::Call(_))
-                        || (frame.header.kind == Kind::Send && frame.continuation.is_some());
+                        || (frame.header.kind == Kind::Send
+                            && (steer.unfollowed || frame.continuation.is_some()));
                     steer.interface == frame.header.interface && followed
                 });
                 let mut receipt = Some(receipt);
@@ -7679,6 +7682,7 @@ pub async fn requests_queued_as_a_drain_ends_are_handed_on_before_it_returns<H: 
     let (plan, plans) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
     let (seen, mut crossed) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let steer = Steer {
+        unfollowed: false,
         interface: Fingerprint::interface::<CounterApi>(),
         plans,
         seen,
@@ -10892,6 +10896,7 @@ async fn handing_over<H: Harness>(
     let (plan, plans) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (seen, crossed) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let steer = Steer {
+        unfollowed: false,
         interface: Fingerprint::interface::<TickCounters>(),
         plans,
         seen,
@@ -13466,6 +13471,7 @@ fn raw<I: GrainInterface>(
         payload,
         continuation: None,
         peer: None,
+        id: None,
     }
 }
 
@@ -13730,6 +13736,7 @@ fn reply_to(call: &KitFrame, shift: u64, value: u32) -> Option<KitFrame> {
         payload,
         continuation: None,
         peer: None,
+        id: None,
     })
 }
 
@@ -13942,7 +13949,7 @@ pub async fn replies_to_calls_never_made_are_dropped<H: Harness>(binding: H::Bin
 
 /// The suite's two silos, [`RIGHT`] hosting counters whose mailboxes hold
 /// `mailbox` requests, and [`LEFT`] reaching them with at most `in_flight`
-/// requests on their way at once.
+/// requests on their way at once, and as many offered to a full one.
 async fn narrow<H: Harness>(
     binding: H::Binding,
     mailbox: NonZeroUsize,
@@ -13950,6 +13957,7 @@ async fn narrow<H: Harness>(
 ) -> (Client<Kit<H::Binding>>, Client<Kit<H::Binding>>) {
     let config = ClusterConfig::builder()
         .in_flight(Capacity::Bounded(in_flight))
+        .offers(in_flight)
         .build();
     let mailbox = Capacity::Bounded(mailbox);
     let (left, right, _running) = tight_cluster::<H>(
@@ -13989,7 +13997,9 @@ pub async fn remote_senders_wait_for_slow_grains<H: Harness>(binding: H::Binding
         posts.iter().all(Result::is_ok),
         "a sender got its message back"
     );
-    let ahead = u32::try_from(IN_FLIGHT + MAILBOX + 1).unwrap_or(u32::MAX);
+    // Those given back before the queue began, and those offered since.
+    let away = IN_FLIGHT * 2;
+    let ahead = u32::try_from(away + MAILBOX + 1).unwrap_or(u32::MAX);
     assert!(
         waited >= plod * POSTS.saturating_sub(ahead + 1),
         "the senders waited {waited:?}"
@@ -14006,12 +14016,11 @@ pub async fn remote_senders_wait_for_slow_grains<H: Harness>(binding: H::Binding
 
 /// One-way messages to a grain on another silo that stays busy are not
 /// delivered once the response timeout passed, after their sender waited
-/// for room: one that found no place among the requests on their way to
-/// that silo is handed back to its sender, as one to a full mailbox on the
-/// sender's silo is, and one that silo held but could not hand to the grain
-/// is reported refused by the sender's silo. The suite's hook counts that
-/// report with a message to the busy silo, which may itself find no place,
-/// so at least one refusal is counted.
+/// for room: one that got no turn at the full grain is handed back to its
+/// sender, as one to a full mailbox on the sender's silo is, and one that
+/// the grain gave back is reported refused by the sender's silo. The suite's
+/// hook counts that report with a message to the busy silo, which may itself
+/// find no place, so at least one refusal is counted.
 pub async fn remote_grains_that_stay_busy_hand_messages_back<H: Harness>(binding: H::Binding) {
     let (left, right) = narrow::<H>(binding.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN).await;
     let counter = GrainId::<CounterApi>::new(52);
@@ -14031,6 +14040,7 @@ pub async fn remote_grains_that_stay_busy_hand_messages_back<H: Harness>(binding
         left.post_local(&counter, Add(2)).await.is_ok(),
         "a request found a place on its way"
     );
+    binding.sleep(Duration::from_millis(20)).await;
     let started = binding.now();
     let last = left.post_local(&counter, Add(4)).await;
     let waited = binding.now().saturating_sub(started);
@@ -15647,6 +15657,19 @@ macro_rules! conformance_tests {
             own_offers_a_link_refuses_keep_their_place,
             offers_refused_once_their_caller_left_free_their_turn,
             offers_taken_once_their_caller_left_keep_their_turn,
+            sends_to_a_full_grain_hold_up_no_idle_grain,
+            sends_to_a_full_grain_take_turns_with_calls,
+            senders_that_leave_the_queue_take_no_turn,
+            waiting_sends_follow_a_grain_a_fenced_silo_lost,
+            sends_waiting_for_a_full_grain_follow_it_home_from_a_drained_silo,
+            waiting_sends_wait_for_room_at_home_too,
+            drains_wait_for_sends_to_a_full_grain,
+            sends_whose_receipt_is_late_are_reported_once,
+            outcomes_for_a_full_grain_wait_there,
+            calls_into_a_grain_that_stays_full_end_refused,
+            sends_wait_one_response_timeout_in_all,
+            sends_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them,
+            sends_given_up_as_room_appears_never_arrive,
         );
         $crate::conformance_tests!(@delivery $harness;
             messages_outlast_activations_that_idle_out,

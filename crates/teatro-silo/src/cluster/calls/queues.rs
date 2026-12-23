@@ -1,7 +1,8 @@
-//! The queues of the calls to grains on other silos that had no room, and the
-//! calls that came back and wait to leave again.
+//! The queues of the calls and one-way messages to grains on other silos that
+//! had no room, and of those that came back and wait to leave again. Both are
+//! called calls here: once a one-way message left, it differs in nothing from a
+//! call that this silo sent on for another.
 
-use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::hash::Hash;
@@ -28,7 +29,6 @@ use crate::cluster::PeerOf;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mailbox;
-use crate::host::Reply;
 
 /// A grain as frames name it: the interface it is reached through, and its
 /// encoded key.
@@ -55,9 +55,11 @@ impl<B: AsRef<[u8]>> Hash for Callee<B> {
     }
 }
 
-/// What the calls grain answers a call that asked to leave, once it may.
+/// What the calls grain answers a call that asked to leave, once it may. A
+/// one-way message without a turn has a place among the requests on their way
+/// to its peer, which it has to give back.
 pub(crate) struct Departure<B> {
-    /// The call's correlation id; `None` when the silo awaits too many calls
+    /// Its [`id`](CallId::id); `None` when the silo awaits too many calls
     /// already, and this one must not leave.
     pub(crate) id: Option<u64>,
     /// The grain it is for, handed back.
@@ -73,7 +75,8 @@ pub(crate) struct Departure<B> {
     pub(crate) waited: bool,
 }
 
-/// The first answer to a call that has to wait for a turn.
+/// The first answer to a call that has to wait for a turn, or to a one-way
+/// message that has to wait for a turn or a place.
 pub(crate) struct Waits;
 
 /// Turns given back: whose, and whether the call may still wait at its grain,
@@ -174,14 +177,14 @@ enum Fate {
 /// Every queue, the calls that came back, and the turns that are out.
 ///
 /// Calls have one order, in which the grain first heard of them: of one this
-/// silo made as it asked to leave, and of one it sent on for another silo as
-/// that first came back. Each queue is sorted by it, however often a call
-/// leaves and comes back, so that a call passes none that was there before it,
-/// and calls that other silos keep sending do not pass those made here. One
-/// that this silo made brings its place back when it asks to leave again, as
-/// its link refused it, but younger ones may leave while it rests. A call that
-/// comes back although it was lost and its leave ended counts as new, and goes
-/// last.
+/// silo made, and of each one-way message it sends, as it asked to leave, and
+/// of a call it sent on for another silo as that first came back. Each queue is
+/// sorted by it, however often a call leaves and comes back, so that a call
+/// passes none that was there before it, and calls that other silos keep
+/// sending do not pass those made here. One that this silo made brings its
+/// place back when it asks to leave again, as its link refused it, but younger
+/// ones may leave while it rests. A call that comes back although it was lost
+/// and its leave ended counts as new, and goes last.
 ///
 /// The turn of a call goes to the next one of its grain as its leave ends, or
 /// sooner if the call arrived or came back. There is room for a limited number
@@ -192,12 +195,15 @@ enum Fate {
 /// in rotation. What finds `words` full waits until the ingress read it, which
 /// wakes the grain each time it does.
 pub(crate) struct Queues<S: Silo> {
+    /// This silo, to which its one-way messages belong.
+    me: PeerOf<S>,
     lines: HashMap<Callee<BufferOf<S>>, Line<S>>,
     kept: HashMap<CallId<PeerOf<S>>, Kept<S>>,
     turns: HashMap<CallId<PeerOf<S>>, Turn<S>>,
     /// The places in the order of the calls of other silos that left again
     /// without being offered, in case they come back, and when each is given
-    /// up. A call of this silo has its place among those awaited.
+    /// up. A call of this silo has its place among those awaited, and that of a
+    /// one-way message is its id.
     away: HashMap<CallId<PeerOf<S>>, (u64, Duration)>,
     /// The grains whose queues want a turn and wait for room for one, the next
     /// one first.
@@ -224,10 +230,11 @@ pub(crate) struct Queues<S: Silo> {
 }
 
 impl<S: Silo> Queues<S> {
-    /// No queue yet, each to have at most `offers` turns out. A leave ends
-    /// `margin` before its call is given up. The ingress reads `words`, and
-    /// turns given back on `freeing` arrive at `freed`.
+    /// No queue yet of the silo `me`, each to have at most `offers` turns out.
+    /// A leave ends `margin` before its call is given up. The ingress reads
+    /// `words`, and turns given back on `freeing` arrive at `freed`.
     pub(crate) fn new(
+        me: PeerOf<S>,
         offers: NonZeroUsize,
         margin: Duration,
         words: Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
@@ -239,6 +246,7 @@ impl<S: Silo> Queues<S> {
             ChannelsOf::<S>::room(freeing),
         ];
         Self {
+            me,
             lines: HashMap::new(),
             kept: HashMap::new(),
             turns: HashMap::new(),
@@ -267,6 +275,14 @@ impl<S: Silo> Queues<S> {
         let place = self.order;
         self.order = place.wrapping_add(1);
         place
+    }
+
+    /// How this silo knows the one-way message with this `place` in the order.
+    pub(super) fn one_way(&self, place: u64) -> CallId<PeerOf<S>> {
+        CallId {
+            origin: Some(self.me.clone()),
+            id: place,
+        }
     }
 
     /// The calls that were offered whose fate is still to come.
@@ -514,17 +530,25 @@ impl<S: Silo> Calls<S> {
 
     /// A call that did not leave yet, with its place in the `order`, waits for
     /// a turn of the queue of its grain, unless one is free that nobody waits
-    /// for.
-    pub(super) fn wait_in_line(&mut self, now: Duration, expect: Expect<S>, order: u64) {
+    /// for. It knows that it has to wait if it `waited` already.
+    pub(super) fn wait_in_line(
+        &mut self,
+        now: Duration,
+        expect: Expect<S>,
+        order: u64,
+        waited: bool,
+    ) {
         let queues = &self.queues;
         let line = queues.lines.get(&expect.to);
         if line.is_some_and(|line| line.waiting.is_empty() && line.out < queues.offers)
             && queues.turns.len() < queues.room
             && queues.rota.is_empty()
         {
-            return self.let_leave(now, expect, order, false);
+            return self.let_leave(now, expect, order, waited);
         }
-        let _caller_gone = ChannelsOf::<S>::try_send(&expect.grant, Ok(Reply(Box::new(Waits))));
+        if !waited && !Self::must_wait(&expect.grant) {
+            return;
+        }
         let to = expect.to.clone();
         self.queues.note(expect.until);
         self.queues.line_up(&to, order, Waiting::Caller(expect));
@@ -594,7 +618,7 @@ impl<S: Silo> Calls<S> {
             return;
         }
         let ends = self.queues.leave(now, until);
-        if let Some(id) = self.register(expect, order, Some(ends), waited) {
+        if let Some(call) = self.register(expect, order, Some(ends), waited) {
             let turn = Turn {
                 to,
                 order,
@@ -602,7 +626,7 @@ impl<S: Silo> Calls<S> {
                 until,
                 fate: Fate::Out,
             };
-            self.queues.take_turn(CallId { origin: None, id }, turn);
+            self.queues.take_turn(call, turn);
         }
     }
 
@@ -656,7 +680,11 @@ impl<S: Silo> Calls<S> {
                 fate: Fate::Out,
             };
             self.queues.take_turn(call, turn);
-        } else if call.origin.is_some() {
+        } else if call
+            .origin
+            .as_ref()
+            .is_some_and(|origin| *origin != self.queues.me)
+        {
             self.queues.away.insert(call, (order, until));
         }
         true
@@ -711,6 +739,8 @@ impl<S: Silo> Calls<S> {
             pending.waiting = true;
             until = until.min(pending.until);
             order = Some(pending.order);
+        } else if call.origin.as_ref() == Some(&self.queues.me) {
+            order = Some(call.id);
         }
         let order = order.unwrap_or_else(|| self.queues.place());
         let stage = match (full, offered) {
@@ -783,12 +813,17 @@ mod tests {
     use crate::binding::Channels as _;
     use crate::cluster::calls::Calls;
     use crate::cluster::calls::Landing;
+    use crate::cluster::calls::Sort;
     use crate::cluster::calls::tests::Probe;
     use crate::host::ChannelsOf;
     use crate::host::Inbox;
     use crate::host::ReplyReceiver;
     use crate::host::ReplySender;
 
+    /// The silo of the calls grain.
+    pub(super) const ME: u8 = 1;
+    /// The silo where all grains live that one-way messages are for.
+    pub(super) const PEER: u8 = 3;
     pub(super) const START: Duration = Duration::from_secs(1);
     pub(super) const LATER: Duration = Duration::from_secs(2);
     pub(super) const END: Duration = Duration::from_secs(10);
@@ -816,6 +851,14 @@ mod tests {
         }
     }
 
+    /// A one-way message that this silo sent.
+    pub(super) const fn sent(id: u64) -> CallId<u8> {
+        CallId {
+            origin: Some(ME),
+            id,
+        }
+    }
+
     /// A call that this silo made.
     pub(super) const fn own(id: u64) -> CallId<u8> {
         CallId { origin: None, id }
@@ -827,7 +870,7 @@ mod tests {
             let (landing, places, freed) = Landing::open(room);
             let (telling, words) = ChannelsOf::<Probe>::channel(room);
             let one = NonZeroUsize::MIN;
-            let queues = Queues::new(one, Duration::ZERO, telling, landing.turns(), freed);
+            let queues = Queues::new(ME, one, Duration::ZERO, telling, landing.turns(), freed);
             let calls = Calls::new(None, None, places, queues);
             Self {
                 calls,
@@ -910,6 +953,30 @@ mod tests {
             words
         }
 
+        /// A one-way message of this silo to grain `to`, which lives on
+        /// [`PEER`], asks at `now` to leave, with the `place` it got when it
+        /// asked before, if it did, waiting for a turn if it `queues`: where
+        /// that is granted.
+        pub(super) fn send_at(
+            &mut self,
+            to: u8,
+            queues: bool,
+            place: Option<u64>,
+            now: Duration,
+        ) -> ReplyReceiver<Probe> {
+            let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::from_const(2));
+            let expect = Expect {
+                to: grain(to),
+                queues,
+                place,
+                sort: Sort::OneWay { peer: PEER },
+                until: END,
+                grant,
+            };
+            self.calls.expect(now, expect);
+            granted
+        }
+
         /// A call to grain `to` of this silo that did not leave yet.
         fn ask(&mut self, to: u8) -> (ReplyReceiver<Probe>, ReplyReceiver<Probe>) {
             self.ask_at(to, None, START)
@@ -931,8 +998,10 @@ mod tests {
                 to: grain(to),
                 queues: true,
                 place,
-                reply,
-                decode: |_, _| None,
+                sort: Sort::Call {
+                    reply,
+                    decode: |_, _| None,
+                },
                 until: END,
                 grant,
             };

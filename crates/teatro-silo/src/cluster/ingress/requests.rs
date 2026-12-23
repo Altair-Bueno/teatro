@@ -339,6 +339,7 @@ mod tests {
             payload: Vec::new(),
             continuation: None,
             peer: None,
+            id: None,
         }
     }
 

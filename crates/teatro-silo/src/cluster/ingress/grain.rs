@@ -101,7 +101,7 @@ macro_rules! grain {
                 let Joining { me, codec, seed, config, links, directory } = joining;
                 let (landing, places, freed) = crate::cluster::Landing::open(Capacity::Unbounded);
                 let (allow, allowed) = ChannelsOf::<S>::channel(Capacity::Unbounded);
-                let queues = Queues::new(config.offers, config.refusal_margin, allow, landing.turns(), freed);
+                let queues = Queues::new(me.clone(), config.offers, config.refusal_margin, allow, landing.turns(), freed);
                 let calls = crate::$flavor::pin_all(
                     boot,
                     HostConfig::builder().mailbox(config.calls_mailbox).build(),
@@ -294,7 +294,7 @@ macro_rules! grain {
                         Kind::Reply(id) => Answer { id, reply: Ok(frame.payload) },
                         Kind::NoReply(id, error) => Answer { id, reply: Err(error) },
                         Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome(_) => {
-                            let header = frame.header;
+                            let (header, id) = (frame.header, frame.id);
                             let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                             let continuation = frame.continuation.clone();
                             let declining = receipt.awaited();
@@ -322,7 +322,7 @@ macro_rules! grain {
                                 return;
                             }
                             if matches!(attempt, Attempt::Allowed { .. }) {
-                                drop(turn_of(silo, &header, &origin));
+                                drop(turn_of(silo, (&header, id), &origin));
                             }
                             if loss == Loss::Unserved || declining.is_none() {
                                 lose(silo, header, Some(origin.clone()), loss, None);
@@ -393,8 +393,9 @@ macro_rules! grain {
                 S::Binding: $spawn,
                 $($bounds)*
             {
-                /// Keep the call that `retry` brings back, and have the calls
-                /// grain decide when it leaves again. The silo's drains wait
+                /// Keep the call or the one-way message that `retry` brings
+                /// back, which is `call` here, and have the calls grain decide
+                /// when it leaves again. The silo's drains wait
                 /// for it through `held`.
                 async fn keep(
                     &self,
@@ -432,10 +433,11 @@ macro_rules! grain {
                     }
                 }
 
-                /// Do with the calls kept as the calls grain says, and wake it
+                /// Do with what is kept as the calls grain says, and wake it
                 /// once that is done, as it may have found no room to say more.
                 /// Hands back the answer to a call of another silo that is given
-                /// up, to be sent there.
+                /// up, to be sent there. The grain that a one-way message names
+                /// for its outcome hears that there is none.
                 async fn allow(
                     &self,
                     silo: &'static S,
@@ -469,6 +471,13 @@ macro_rules! grain {
                                 lose(silo, frame.header, Some(origin.clone()), loss, None);
                             }
                             if own {
+                                return None;
+                            }
+                            if frame.header.kind == Kind::Send {
+                                if let Some(continuation) = frame.continuation {
+                                    let none = outcome_frame::<S>(continuation, Err(loss.into()), frame.header.trace);
+                                    let _ingress_full = route_for(silo, none, Sink::owing(Owed::to(held)));
+                                }
                                 return None;
                             }
                             let none = answer_frame::<S>(frame.header, call.id, Err(loss.into()));
@@ -536,7 +545,7 @@ macro_rules! grain {
                             teatro::system::IngressApiRequest::Retry(retry) => {
                                 let held = sink.into_held().unwrap_or(passage.held);
                                 let origin = retry.frame.peer.as_ref().unwrap_or(&retry.from);
-                                if let Some(call) = call_of(silo, &retry.frame.header, origin) {
+                                if let Some(call) = call_of(silo, (&retry.frame.header, retry.frame.id), origin) {
                                     let keep = self.keep(silo, &mut keeping, retry, call, held);
                                     beside(&mut responding, keep).await;
                                     continue;

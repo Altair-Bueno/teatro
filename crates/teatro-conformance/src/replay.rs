@@ -691,6 +691,7 @@ fn asking(id: u64, key: &[u8], payload: Vec<u8>) -> KitFrame {
         payload,
         continuation: None,
         peer: None,
+        id: None,
     }
 }
 

@@ -1,10 +1,13 @@
 //! Scenarios for the calls to a full grain on another silo: they wait in a
 //! queue on the caller's silo, which offers a few of them at a time, are
 //! served once the grain has room, and are refused at their deadline
-//! otherwise, without ever running then.
+//! otherwise, without ever running then. Those for one-way messages, which wait
+//! in the same queue, are in a module of their own.
 //!
 //! [`fair_tests!`](crate::fair_tests) runs the one that only some bindings
 //! can pass.
+
+mod sends;
 
 use alloc::vec::Vec;
 use core::pin::pin;
@@ -14,6 +17,7 @@ use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
+pub use sends::*;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::runtime::Fingerprint;
@@ -55,6 +59,7 @@ use super::Steer;
 use super::THIRD;
 use super::Tight;
 use super::Tuning;
+use super::add_one;
 use super::advertised;
 use super::ask;
 use super::claim_as;
@@ -111,7 +116,7 @@ struct Full<B: Binding> {
     left: Client<Kit<B>>,
     right: Client<Kit<B>>,
     running: Running<Kit<B>>,
-    /// Told of each call to a counter that [`RIGHT`] reads from [`LEFT`].
+    /// Told of each request to a counter that [`RIGHT`] reads from [`LEFT`].
     seen: Receiver<B, Kind>,
     /// Dropped to let the turn end.
     release: Sender<B, ()>,
@@ -135,6 +140,7 @@ impl<B: Binding + SpawnLocal + Clone> Full<B> {
         };
         let steer = Steer {
             interface: Fingerprint::interface::<CounterApi>(),
+            unfollowed: true,
             plans,
             seen: telling,
         };
@@ -162,10 +168,10 @@ impl<B: Binding + SpawnLocal + Clone> Full<B> {
     }
 }
 
-/// Wait until [`RIGHT`] read `calls` more calls from [`LEFT`], as `seen` tells.
-async fn read<B: Binding>(binding: &B, seen: &mut Receiver<B, Kind>, calls: usize) {
-    in_time(binding, "reading the calls", async {
-        for _ in 0..calls {
+/// Wait until [`RIGHT`] read `requests` more from [`LEFT`], as `seen` tells.
+async fn read<B: Binding>(binding: &B, seen: &mut Receiver<B, Kind>, requests: usize) {
+    in_time(binding, "reading the requests", async {
+        for _ in 0..requests {
             assert!(B::Channels::recv(seen).await.is_some());
         }
     })
@@ -182,6 +188,21 @@ async fn fill<B: Binding + SpawnLocal>(client: Client<Kit<B>>, entering: &mut Re
     assert!(client.post_local(&held, plod).await.is_ok());
     let saving = B::Channels::recv(entering).await;
     assert_eq!(saving, Some(HELD), "the turn never saved");
+    assert!(client.post_local(&held, Add(1)).await.is_ok());
+}
+
+/// As [`fill`], for a counter that moved to the silo of `client`, where a queue
+/// of messages to it still waits for its former silo: a peer brings the first
+/// request, which no queue holds up, and any later one finds the counter here.
+async fn fill_at_home<B: Binding + SpawnLocal>(
+    client: Client<Kit<B>>,
+    entering: &mut Receiver<B, u32>,
+) {
+    let first = client.receive_local(RIGHT, add_one(HELD, Kind::Send));
+    assert_eq!(first.await, Ok(()));
+    let saving = B::Channels::recv(entering).await;
+    assert_eq!(saving, Some(HELD), "the turn never saved");
+    let held = GrainId::<CounterApi>::new(HELD);
     assert!(client.post_local(&held, Add(1)).await.is_ok());
 }
 
@@ -650,14 +671,8 @@ pub async fn waiting_calls_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
             told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
             let offer = comes(&binding, &mut right).await;
             assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
-            // Whoever sends the grain a message now finds that it moved home.
-            let moved = Err(Declined::Fenced(Duration::from_millis(1)));
-            let filling = fill(left, &mut entering);
-            let moving = async {
-                told::<H::Binding>(comes(&binding, &mut right).await, moved);
-            };
-            join(filling, moving).await;
-            told::<H::Binding>(offer, moved);
+            fill_at_home(left, &mut entering).await;
+            told::<H::Binding>(offer, Err(Declined::Fenced(Duration::from_millis(1))));
             if served {
                 drop(release);
                 None

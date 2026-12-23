@@ -312,6 +312,7 @@ pub use cluster::Replies;
 pub use cluster::Seeks;
 pub use cluster::Sends;
 pub use cluster::Serves;
+pub use cluster::Sort;
 pub use cluster::Sound;
 pub use cluster::Standalone;
 pub use cluster::TimeOut;

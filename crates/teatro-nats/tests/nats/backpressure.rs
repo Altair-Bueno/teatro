@@ -8,9 +8,12 @@ use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::future::join_all;
 use rstest::rstest;
+use serde::Serialize;
+use teatro::Accepts;
 use teatro::CallError;
 use teatro::GrainId;
-use teatro::runtime::Decode as _;
+use teatro::GrainInterface;
+use teatro::Message;
 use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
@@ -246,84 +249,86 @@ async fn frames_waiting_for_room_do_not_hold_up_others(#[future(awt)] nats: Opti
 }
 
 async fn idle_grain_answers(server: &Server) {
-    let unbounded = || ClusterConfig {
-        in_flight: Capacity::Unbounded,
-        ..cluster()
-    };
-    let left = Box::pin(start(
-        server,
-        Plan {
-            cluster: Some(unbounded()),
-            ..Plan::default()
-        },
-    ))
-    .await;
+    let left = Box::pin(start(server, Plan::default())).await;
     let right = Box::pin(start(
         server,
         Plan {
             hosts: true,
             shared: Some(left.silo),
-            cluster: Some(unbounded()),
             tallies: Some(tight()),
             response_timeout: Some(BUSY),
             ..Plan::default()
         },
     ))
     .await;
-    // The server copies each frame to this and to the right silo's
-    // listener, in the order the left silo published them.
+    let sender = Peer {
+        name: "sender".into(),
+        incarnation: 1,
+    };
+    let subject = subject(&right.me, &sender);
+    let millis = u64::try_from(BUSY.as_millis()).unwrap();
+    let nap = offered::<TallyApi, Nap>(sender, &Nap { millis });
     let spy = server.connect().await;
-    let mut published = spy
-        .subscribe(format!(
-            "teatro.link.{}.{:016x}.{}.{:016x}",
-            right.me.name, right.me.incarnation, left.me.name, left.me.incarnation
-        ))
-        .await
-        .unwrap();
+    let inbox = spy.new_inbox();
+    let mut receipts = spy.subscribe(inbox.clone()).await.unwrap();
+    for _ in 0..HELD {
+        spy.publish_with_reply(subject.clone(), inbox.clone(), nap.clone())
+            .await
+            .unwrap();
+    }
+    // The server has them all before what the left silo sends next, and so
+    // the right silo reads that after them.
     spy.flush().await.unwrap();
 
-    let full = GrainId::<TallyApi>::new(1);
-    let millis = u64::try_from(BUSY.as_millis()).unwrap();
-    let posts = join_all((0..HELD).map(|_| left.client.post(&full, Nap { millis }))).await;
-    assert!(posts.iter().all(Result::is_ok));
-    let mut seen = 0;
-    while seen < HELD {
-        let message = published.next().await.unwrap();
-        let parcel: Parcel = Postcard.decode(&message.payload).unwrap();
-        let header = parcel.frame.header;
-        if header.kind == Kind::Send && header.interface == Fingerprint::interface::<TallyApi>() {
-            seen += 1;
-        }
-    }
-
-    // Published after every post, so the right silo reads it after them.
     let bump = Bump { by: 1, failures: 0 };
     assert_eq!(ask(left.client, 2, bump.clone()).await, Ok(1));
-    // The posts still wait: the tally has no room.
+    // The naps still wait: the tally has no room.
     assert_eq!(ask(left.client, 1, bump).await, Err(CallError::Refused));
+    spy.flush().await.unwrap();
+    let mut taken = 0;
+    while let Some(receipt) = receipts.next().now_or_never() {
+        assert_eq!(receipt.unwrap().payload.as_ref(), b"accepted");
+        taken += 1;
+    }
+    assert!(taken <= 3, "a turn and a mailbox of two took {taken}");
 }
 
-/// A one-way message for the gate, as `from` sends it.
-fn pass_parcel(from: Peer) -> Bytes {
+/// The subject of what `from` sends to `to`.
+fn subject(to: &Peer, from: &Peer) -> String {
+    format!(
+        "teatro.link.{}.{:016x}.{}.{:016x}",
+        to.name, to.incarnation, from.name, from.incarnation
+    )
+}
+
+/// The one-way message `msg` for grain 1 of `I`, as `from` offers it: with
+/// leave to wait for room as long as a tally may stay [`BUSY`].
+fn offered<I, M>(from: Peer, msg: &M) -> Bytes
+where
+    I: GrainInterface + Accepts<M>,
+    M: Message + Serialize,
+{
     let header = Header {
-        interface: Fingerprint::interface::<GateApi>(),
+        interface: Fingerprint::interface::<I>(),
         version: 1,
-        message: Fingerprint::message::<Pass>(),
+        message: Fingerprint::message::<M>(),
         kind: Kind::Send,
         ttl: None,
         waits: None,
-        leave: None,
+        leave: Some(BUSY),
         hops: 0,
         trace: None,
     };
+    let mut buf = [0; 128];
+    let written = Postcard.encode(msg, &mut buf).unwrap();
     let frame = Frame {
         header,
         key: encoded(1),
-        payload: Bytes::new(),
+        payload: Bytes::copy_from_slice(&buf[..written]),
         continuation: None,
         peer: None,
+        id: None,
     };
-    let mut buf = [0; 128];
     let written = Postcard.encode(&Parcel { from, frame }, &mut buf).unwrap();
     Bytes::copy_from_slice(&buf[..written])
 }
@@ -357,11 +362,8 @@ async fn stop_while_holding(server: &Server) {
         name: "sender".into(),
         incarnation: 1,
     };
-    let subject = format!(
-        "teatro.link.{}.{:016x}.{}.{:016x}",
-        right.me.name, right.me.incarnation, sender.name, sender.incarnation
-    );
-    let pass = pass_parcel(sender);
+    let subject = subject(&right.me, &sender);
+    let pass = offered::<GateApi, _>(sender, &Pass);
     let spy = server.connect().await;
     let send = |payload: Bytes, patience: Duration| {
         let request = Request::new().payload(payload).timeout(Some(patience));

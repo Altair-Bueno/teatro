@@ -289,6 +289,7 @@ where
         payload: Vec::from(body),
         continuation: None,
         peer: None,
+        id: None,
     };
     let session = session_of(&token);
     let to = GrainId::new(shard_of(&session, shards));

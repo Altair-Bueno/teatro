@@ -709,6 +709,7 @@ pub(crate) fn frame<M: Message + Serialize>(key: u32, kind: Kind, msg: &M) -> Ou
         payload: encoded(msg),
         continuation: None,
         peer: None,
+        id: None,
     }
 }
 

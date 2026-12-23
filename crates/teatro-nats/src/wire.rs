@@ -214,6 +214,7 @@ mod tests {
                     payload: Bytes::from_static(b"payload"),
                     continuation: None,
                     peer: None,
+                    id: None,
                 },
             };
             let written = encode(&Postcard, &parcel, 16, 1024).unwrap();

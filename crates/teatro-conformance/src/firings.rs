@@ -216,6 +216,7 @@ fn steered<H: Harness>(
     let (seen, firings) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let steer = Steer {
         interface: Fingerprint::interface::<CounterApi>(),
+        unfollowed: false,
         plans,
         seen,
     };

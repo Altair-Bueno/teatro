@@ -406,6 +406,7 @@ async fn replies_carry_the_trace_context_of_their_call() {
         payload: buf[..written].to_vec(),
         continuation: None,
         peer: None,
+        id: None,
     };
     assert!(Client::new(silo).receive(LEFT, call).await.is_ok());
     let answered = poll_fn(|cx| TokioChannels::poll_recv(&mut left_frames, cx));
@@ -462,6 +463,7 @@ async fn calls_with_local_messages_from_other_silos_are_refused() {
         payload: Vec::new(),
         continuation: None,
         peer: None,
+        id: None,
     };
     assert!(Client::new(silo).receive(LEFT, call).await.is_ok());
     let answered = poll_fn(|cx| TokioChannels::poll_recv(&mut left_frames, cx));

@@ -18,10 +18,10 @@ use crate::host::Teller;
 
 /// The calls a silo awaits from other silos, and the requests on their way
 /// to each peer: callers register each call before its frame leaves, and
-/// the silo's ingress files each reply here; senders of one-way requests and
+/// the silo's ingress files each reply here; senders of one-way messages and
 /// of outcomes take a place among the requests in flight to a peer before
 /// their frame leaves, and links give it back once the peer took the frame or
-/// did not.
+/// did not. A one-way message gets its id with its place.
 ///
 /// Places come back through two channels, one for those of requests and one for
 /// those of outcomes, so that neither takes room from the other. The grain
@@ -30,13 +30,16 @@ use crate::host::Teller;
 /// grain to read them.
 ///
 /// It also owns the queue of each grain on another silo that had no room for
-/// a call: whose turn it is to be offered to it, and for each call whether it
-/// is waiting, when nothing but this silo has it, or away, when it may run.
+/// a call or a one-way message: whose turn it is to be offered to it, and for
+/// each call whether it is waiting, when nothing but this silo has it, or
+/// away, when it may run.
 /// It marks a call away before each attempt, and waiting again only once that
 /// came back for certain, so that it alone can tell how a call ended. While a
-/// queue exists, a call to its grain waits for a turn before it leaves. The
-/// ingress keeps the calls that came back, and hears from this grain, over a
-/// channel of its own, when each leaves again.
+/// queue exists, a call or one-way message to its grain waits for a turn before
+/// it leaves, and what has a turn takes no place. The ingress keeps those that
+/// came back, and hears from this grain, over a channel of its own, when each
+/// leaves again. Nobody awaits a one-way message once its link took it, so
+/// from then on it is like a call this silo sent on for another.
 ///
 /// Calls and their replies go through the same mailbox, so a call is always
 /// registered before its reply arrives. A peer wrote the reply, so a task of
@@ -71,20 +74,20 @@ pub trait CallsApi<S: Silo> {
     fn sound(_: Sound<S>);
 }
 
-/// A call is about to leave: its reply, decoded with `decode`, goes to
-/// `reply`, unless it arrives after `until`. `grant` hears the call's
-/// correlation id, the next value of the silo's counter that no awaited
-/// call has, once the silo awaits the call; or that the silo
-/// awaits too many calls already: that call must not leave. While the grain
-/// `to` has a queue, `grant` hears first that the call waits, and hears its id
-/// once it has a turn, which it gives back if it does not use it. A sender that
-/// stops waiting closes `grant`. Calls take no
-/// place among the requests on their way to their peer.
+/// A call or a one-way message is about to leave, as `sort` says. `grant` hears
+/// its id once it may; or, of a call, that the silo awaits too many calls
+/// already: that call must not leave. While it has to wait, `grant` hears that
+/// first: for a turn, while the grain `to` has a queue, or, for a one-way
+/// message without a turn, for a place among the requests on their way to its
+/// peer. A sender gives back the turn or the place it does not use, and closes
+/// `grant` as it stops waiting. Calls take no place.
 ///
-/// A correlation id is unique among the calls its silo awaits, and only
-/// there: peers echo it back to the incarnation of the silo that sent the
-/// call, and links never hand a frame for an earlier incarnation to a
-/// later one.
+/// The id of a call is the next value of the silo's counter that no awaited
+/// call has. It is unique among the calls its silo awaits, and only there:
+/// peers echo it back to the incarnation of the silo that sent the call, and
+/// links never hand a frame for an earlier incarnation to a later one. The id
+/// of a one-way message is its place in the order of all, so that it is
+/// known wherever the message comes back from. It never leaves the silo.
 #[derive(Message)]
 #[message(name = "_teatro.calls.expect", reply = ())]
 pub struct Expect<S: Silo> {
@@ -93,16 +96,40 @@ pub struct Expect<S: Silo> {
     /// Whether it waits for a turn while that grain has a queue, rather than
     /// leave at once.
     pub queues: bool,
-    /// Its place in the order of all calls, if it asked to leave before.
+    /// Its place in the order of all, if it asked to leave before.
     pub place: Option<u64>,
-    /// Where the reply goes.
-    pub reply: ReplySender<S>,
-    /// Reads the reply.
-    pub decode: Decoder<S>,
-    /// When the caller stops waiting.
+    /// What leaves.
+    pub sort: Sort<S>,
+    /// When its sender stops waiting.
     pub until: Duration,
-    /// Where the call hears that it may leave: room for two answers.
+    /// Where it hears that it may leave: room for two answers.
     pub grant: ReplySender<S>,
+}
+
+/// What an [`Expect`] asks for.
+pub enum Sort<S: Silo> {
+    /// A call, whose reply is awaited until its caller stops waiting.
+    Call {
+        /// Where the reply goes.
+        reply: ReplySender<S>,
+        /// Reads the reply.
+        decode: Decoder<S>,
+    },
+    /// A one-way message, which takes a place among the requests on their way
+    /// to a peer unless it has a turn.
+    OneWay {
+        /// The peer it goes to.
+        peer: PeerOf<S>,
+    },
+}
+
+impl<S: Silo> fmt::Debug for Sort<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Call { .. } => "Call",
+            Self::OneWay { .. } => "OneWay",
+        })
+    }
 }
 
 impl<S: Silo> fmt::Debug for Expect<S> {
@@ -132,10 +159,10 @@ pub struct Forget {
     pub id: u64,
 }
 
-/// The call `call` certainly reached no mailbox, and the ingress keeps its
-/// frame: its peer gave it back or was never reached, or it found no room
-/// here. It waits until this grain lets it leave again, wherever the grain
-/// `to` lives then, or gives it up.
+/// The call or one-way message `call` certainly reached no mailbox, and the
+/// ingress keeps its frame: its peer gave it back or was never reached, or it
+/// found no room here. It waits until this grain lets it leave again, wherever
+/// the grain `to` lives then, or gives it up.
 #[derive(Message)]
 #[message(name = "_teatro.calls.given_back", reply = ())]
 pub struct GivenBack<S: Silo> {
@@ -177,34 +204,31 @@ pub struct TimeOut {
     pub at: Duration,
 }
 
-/// A request, or the outcome of one, asks for a place among those on their
-/// way to `peer`, as `load` says, which it keeps until that is given back:
-/// `grant` hears once it has it. A sender that stops waiting closes `grant`,
-/// and one that was granted a place it does not use gives it back.
+/// The outcome of a request asks for a place among those on their way to
+/// `peer`, as `load` says, which it keeps until that is given back: `grant`
+/// hears once it has it. A sender that stops waiting closes `grant`, and one
+/// that was granted a place it does not use gives it back. Outcomes count apart
+/// from requests, and wait only while as many places of outcomes are out as can
+/// come back.
 #[derive(Message)]
 #[message(name = "_teatro.calls.board", reply = ())]
 pub struct Board<S: Silo> {
-    /// The peer it goes to.
+    /// The peer it goes to, or came from.
     pub peer: PeerOf<S>,
-    /// What takes the place.
+    /// How it takes the place.
     pub load: Load,
     /// Where the place is granted.
     pub grant: ReplySender<S>,
 }
 
-/// What takes a place on the way to a peer.
+/// How an outcome takes its place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Load {
-    /// A one-way request, which waits until fewer than the silo allows are on
-    /// their way to its peer.
-    Request,
-    /// The outcome of a request, which counts apart from requests. It waits
-    /// only while as many places of outcomes are out as can come back.
+    /// A new one, to go to the peer.
     Outcome,
-    /// The outcome that the peer's answer to a request brought. It takes over
-    /// the place of that request, which then counts as an outcome's. While it
-    /// waits as any [`Outcome`](Self::Outcome) does, the request keeps its
-    /// place.
+    /// The peer's answer to a request brought the outcome. It takes over the
+    /// place of that request, which then counts as an outcome's. While it
+    /// waits, the request keeps its place.
     Brought,
 }
 

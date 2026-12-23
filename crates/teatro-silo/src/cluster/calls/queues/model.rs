@@ -8,11 +8,14 @@
 //! whose sender is gone. The ingress reads one word at a time, so that its
 //! channel may be full.
 //!
+//! One-way messages that this silo sends to the same grains fare alike. One
+//! without a turn holds the only place among the requests on their way to
+//! [`PEER`], for which the drains wait too.
+//!
 //! Left out:
 //!
 //! - calls given up at different instants: they all end at [`END`];
-//! - places among the requests on their way to a peer, for which drains wait
-//!   too;
+//! - outcomes, and the places among the requests on their way to a second peer;
 //! - a limit of the calls that are awaited at once.
 
 extern crate std;
@@ -37,13 +40,17 @@ use super::Waiting;
 use super::tests::END;
 use super::tests::Fixture;
 use super::tests::LATER;
+use super::tests::ME;
+use super::tests::PEER;
 use super::tests::START;
 use super::tests::departure;
 use super::tests::grain;
 use super::tests::own;
+use super::tests::sent;
 use super::tests::sent_on;
 use crate::binding::Capacity;
 use crate::binding::Channels;
+use crate::cluster::calls::Berth;
 use crate::cluster::calls::Forget;
 use crate::cluster::calls::Sound;
 use crate::cluster::calls::tests::Probe;
@@ -62,6 +69,7 @@ const GRAINS: [u8; 2] = [1, 2];
 struct Budget {
     room: usize,
     asks: u8,
+    sends: u8,
     quits: u8,
     comes: u8,
     backs: u8,
@@ -75,7 +83,10 @@ struct Budget {
 enum Event {
     /// This silo makes a call to this grain.
     Ask(u8),
-    /// The caller of this call of this silo stops waiting for its turn.
+    /// This silo sends a one-way message to this grain.
+    Send(u8),
+    /// The caller of this call of this silo, or the sender of this one-way
+    /// message, stops waiting for its turn.
     Quit(usize),
     /// A call that was sent on for another silo comes back for the first
     /// time, from this grain, which is full, or from a fenced silo.
@@ -94,6 +105,8 @@ enum Event {
     /// A later run of another silo made a call under the id of this one, which
     /// comes back without having been offered.
     Again(CallId<u8>),
+    /// The place of a one-way message that ended or came back is free.
+    Land,
     /// The ingress reads a word.
     Read,
     /// Time goes on to the next instant at which something is due.
@@ -102,11 +115,21 @@ enum Event {
     Sound,
 }
 
+/// What a call that left holds until word of it came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holds {
+    /// Its turn, as it was offered.
+    Turn,
+    /// A place, as a one-way message without a turn does.
+    Place,
+    Nothing,
+}
+
 /// A call that left.
 #[derive(Debug, Clone, Copy)]
 struct Gone {
     to: u8,
-    offered: bool,
+    holds: Holds,
     /// Whether its sender is its caller, rather than the ingress.
     first: bool,
     /// Whether word of it came already, which only its coming back, or its
@@ -135,16 +158,22 @@ struct Drain {
     told: <ChannelsOf<Probe> as Channels>::Receiver<usize>,
     /// The calls it waits for.
     waits: Vec<CallId<u8>>,
+    /// Whether it waits for the place on the way to [`PEER`].
+    lands: bool,
     heard: Heard,
     expected: Heard,
 }
 
-/// A call of this silo, whose caller waits for its turn or for its reply.
+/// A call of this silo, whose caller waits for its turn or for its reply, or a
+/// one-way message, whose sender waits for a turn or a place.
 struct Asked {
     to: u8,
+    one_way: bool,
+    /// Whether the ingress keeps it, and asks for a place alone.
+    kept: bool,
     /// Its place in the order, if it asked before.
     place: Option<u64>,
-    _replies: ReplyReceiver<Probe>,
+    _replies: Option<ReplyReceiver<Probe>>,
     /// Where its turn is granted, until it left or its caller went away.
     granted: Option<ReplyReceiver<Probe>>,
 }
@@ -156,8 +185,12 @@ struct World {
     /// How many calls came from other silos.
     came: u64,
     asked: Vec<Asked>,
-    /// The grain and the place of each call that rests, as its link refused it.
-    resting: Vec<(u8, u64)>,
+    /// The grain and the place of each call that rests, as its link refused it,
+    /// and whether it is a one-way message.
+    resting: Vec<(u8, u64, bool)>,
+    /// How many places are to be given back, and whether each held a one-way
+    /// message that came back.
+    landing: Vec<bool>,
     /// The calls that are elsewhere, in the order they left.
     away: Vec<(CallId<u8>, Gone)>,
     turns: HashMap<CallId<u8>, Expected>,
@@ -175,6 +208,7 @@ impl World {
     fn new(budget: Budget) -> Self {
         let mut on = Fixture::new(Capacity::from_const(budget.room));
         on.calls.queues.margin = MARGIN;
+        on.calls.in_flight = Some(1);
         Self {
             on,
             now: START,
@@ -182,6 +216,7 @@ impl World {
             came: 0,
             asked: Vec::new(),
             resting: Vec::new(),
+            landing: Vec::new(),
             away: Vec::new(),
             turns: HashMap::new(),
             grains: HashMap::new(),
@@ -198,17 +233,24 @@ impl World {
         if budget.asks > 0 {
             events.extend(GRAINS.map(Event::Ask));
         }
+        if budget.sends > 0 {
+            events.extend(GRAINS.map(Event::Send));
+        }
+        if !self.landing.is_empty() {
+            events.push(Event::Land);
+        }
         if budget.comes > 0 {
             events.extend(GRAINS.map(|to| Event::Come { to, full: true }));
             events.push(Event::Come { to: 1, full: false });
         }
         if budget.quits > 0 {
-            let waits = |(at, asked): (_, &Asked)| asked.granted.is_some().then_some(at);
+            let waits =
+                |(at, asked): (_, &Asked)| (asked.granted.is_some() && !asked.kept).then_some(at);
             let waiting = self.asked.iter().enumerate().filter_map(waits);
             events.extend(waiting.map(Event::Quit));
         }
         for (call, gone) in &self.away {
-            if gone.offered && !gone.settled {
+            if gone.holds != Holds::Nothing && !gone.settled {
                 events.push(Event::Arrive(call.clone()));
                 events.push(Event::Lose(call.clone()));
             }
@@ -221,7 +263,10 @@ impl World {
             if budget.refusals > 0 && (gone.first || gone.settled) {
                 events.push(Event::Refuse(call.clone()));
             }
-            if budget.reuses > 0 && call.origin.is_some() && self.turns.contains_key(call) {
+            if budget.reuses > 0
+                && call.origin.is_some_and(|by| by != ME)
+                && self.turns.contains_key(call)
+            {
                 events.push(Event::Again(call.clone()));
             }
         }
@@ -250,6 +295,14 @@ impl World {
                 budget.asks -= 1;
                 self.ask(*to, None);
             }
+            Event::Send(to) => {
+                budget.sends -= 1;
+                self.send(*to, None, false);
+            }
+            Event::Land => {
+                let returned = self.landing.remove(0);
+                self.land(returned);
+            }
             Event::Quit(at) => {
                 budget.quits -= 1;
                 self.asked[*at].granted = None;
@@ -259,25 +312,31 @@ impl World {
                 self.came += 1;
                 self.take_back(sent_on(self.came), *to, *full, false);
             }
-            Event::Arrive(call) => self.settle(call, false),
-            Event::Lose(call) => self.settle(call, true),
+            Event::Arrive(call) => self.end(call, false),
+            Event::Lose(call) => self.end(call, true),
             Event::Back { call, full } => {
                 budget.backs -= 1;
                 let at = self.away.iter().position(|(other, _)| other == call);
                 let (_, gone) = self.away.remove(at.unwrap());
-                if gone.offered {
+                if gone.holds == Holds::Turn {
                     self.turns.remove(call);
                     self.calm(call);
                 }
-                self.take_back(call.clone(), gone.to, *full, gone.offered);
+                self.take_back(call.clone(), gone.to, *full, gone.holds == Holds::Turn);
+                self.landing
+                    .extend((gone.holds == Holds::Place).then_some(true));
             }
             Event::Refuse(call) => {
                 budget.refusals -= 1;
                 self.refuse(call);
             }
             Event::Resume(at) => {
-                let (to, place) = self.resting.remove(*at);
-                self.ask(to, Some(place));
+                let (to, place, one_way) = self.resting.remove(*at);
+                if one_way {
+                    self.send(to, Some(place), false);
+                } else {
+                    self.ask(to, Some(place));
+                }
             }
             Event::Again(call) => {
                 budget.reuses -= 1;
@@ -302,6 +361,7 @@ impl World {
                 self.drains.push(Drain {
                     told: count,
                     waits: self.turns.iter().filter_map(waits).collect(),
+                    lands: self.placed() > 0,
                     heard: Heard::Nothing,
                     expected: Heard::Nothing,
                 });
@@ -316,22 +376,78 @@ impl World {
         self.on.calls.plan_ahead();
         self.asked.push(Asked {
             to,
+            one_way: false,
+            kept: false,
             place,
-            _replies: replies,
+            _replies: Some(replies),
             granted: Some(granted),
         });
+    }
+
+    fn send(&mut self, to: u8, place: Option<u64>, kept: bool) {
+        self.on.calls.catch_up(self.now);
+        let granted = self.on.send_at(to, !kept, place, self.now);
+        self.on.calls.plan_ahead();
+        self.asked.push(Asked {
+            to,
+            one_way: true,
+            kept,
+            place,
+            _replies: None,
+            granted: Some(granted),
+        });
+    }
+
+    /// How many one-way messages hold a place, or are to give it back.
+    fn placed(&self) -> usize {
+        let away = self
+            .away
+            .iter()
+            .filter(|(_, gone)| gone.holds == Holds::Place);
+        away.count() + self.landing.len()
+    }
+
+    /// `call` arrived, or is `lost`.
+    fn end(&mut self, call: &CallId<u8>, lost: bool) {
+        let placed =
+            |(other, gone): &(CallId<u8>, Gone)| other == call && gone.holds == Holds::Place;
+        if let Some(at) = self.away.iter().position(placed) {
+            self.away.remove(at);
+            self.places.remove(call);
+            self.landing.push(false);
+        } else {
+            self.settle(call, lost);
+        }
+    }
+
+    /// A place comes back, and the grain takes it in.
+    fn land(&mut self, returned: bool) {
+        let berth = Berth {
+            peer: PEER,
+            outcome: false,
+        };
+        assert!(self.on.landing.give_back(berth, returned));
+        self.on.calls.absorb_places(self.now);
+        self.on.calls.catch_up(self.now);
+        self.on.calls.plan_ahead();
     }
 
     fn refuse(&mut self, call: &CallId<u8>) {
         let at = self.away.iter().position(|(other, _)| other == call);
         let (_, gone) = self.away.remove(at.unwrap());
-        if gone.offered {
+        if gone.holds == Holds::Turn {
             self.settle(call, false);
         }
+        self.landing
+            .extend((gone.holds == Holds::Place).then_some(false));
         let place = self.places.remove(call);
         if !gone.settled {
-            self.on.calls.forget(self.now, Forget { id: call.id });
-            self.resting.extend(place.map(|place| (gone.to, place)));
+            let one_way = call.origin.is_some();
+            if !one_way {
+                self.on.calls.forget(self.now, Forget { id: call.id });
+            }
+            self.resting
+                .extend(place.map(|place| (gone.to, place, one_way)));
         }
     }
 
@@ -382,6 +498,11 @@ impl World {
     /// Time goes on to `now`, and with it what the model holds of each turn.
     fn go_to(&mut self, now: Duration) {
         self.now = now;
+        if now >= END {
+            for asked in self.asked.iter_mut().filter(|asked| asked.one_way) {
+                asked.granted = None;
+            }
+        }
         let (drains, places) = (&mut self.drains, &mut self.places);
         self.turns.retain(|call, turn| {
             if turn.fate == Fate::Lost {
@@ -410,17 +531,24 @@ impl World {
     fn read(&mut self) {
         if let Some(Allow::Leave { call, offered, .. }) = self.on.read(self.now) {
             let to = self.grains.get(&call).copied().unwrap_or(0);
+            if !offered && call.origin == Some(ME) {
+                return self.send(to, Some(call.id), true);
+            }
             self.leaves(call, to, (offered, false));
         }
     }
 
     fn leaves(&mut self, call: CallId<u8>, to: u8, (offered, first): (bool, bool)) {
-        let settled = false;
+        let holds = match (offered, call.origin) {
+            (true, _) => Holds::Turn,
+            (false, Some(ME)) => Holds::Place,
+            (false, _) => Holds::Nothing,
+        };
         let gone = Gone {
             to,
-            offered,
+            holds,
             first,
-            settled,
+            settled: false,
         };
         self.away.push((call, gone));
     }
@@ -434,16 +562,20 @@ impl World {
             };
             if let Some(departure) = departure(granted) {
                 let place = asked.place.unwrap_or(departure.place);
-                left.push((departure.id, asked.to, place, departure.turn.is_some()));
+                let call = if asked.one_way { sent } else { own };
+                let how = (departure.turn.is_some(), !asked.kept);
+                left.push((departure.id.map(call), asked.to, place, how));
                 asked.granted = None;
             }
         }
-        for (id, to, place, offered) in left {
-            if let Some(id) = id {
-                self.places.insert(own(id), place);
-                self.leaves(own(id), to, (offered, true));
+        for (call, to, place, how) in left {
+            if let Some(call) = call {
+                self.grains.insert(call.clone(), to);
+                self.places.insert(call.clone(), place);
+                self.leaves(call, to, how);
             }
         }
+        let placed = self.placed() > 0;
         for (call, turn) in &self.on.calls.queues.turns {
             self.turns.entry(call.clone()).or_insert(Expected {
                 fate: Fate::Out,
@@ -453,7 +585,8 @@ impl World {
         }
         let mut cx = Context::from_waker(Waker::noop());
         for drain in &mut self.drains {
-            if drain.expected == Heard::Nothing && drain.waits.is_empty() {
+            drain.lands &= placed;
+            if drain.expected == Heard::Nothing && drain.waits.is_empty() && !drain.lands {
                 drain.expected = Heard::Answered;
             }
             if drain.heard == Heard::Nothing {
@@ -509,6 +642,19 @@ impl World {
         }
         if !queues.stuck && queues.next.is_some() && queues.next != queues.asked {
             return Some("nobody wakes the grain for what comes next");
+        }
+        let lane = calls.lanes.get(&PEER);
+        let held = lane.map_or(0, |lane| lane.requests);
+        if held != self.placed() || calls.requests.out != held {
+            return Some("another number of places is out");
+        }
+        if let Some(lane) = lane {
+            if held == 0 {
+                return Some("a one-way message waits for a place that is free");
+            }
+            if !lane.waiting.iter().is_sorted_by_key(|(order, _)| *order) {
+                return Some("one-way messages wait for a place out of their order");
+            }
         }
         let heard = |drain: &Drain| drain.heard == drain.expected;
         if !self.drains.iter().all(heard) {
@@ -567,6 +713,15 @@ impl World {
                 turn.to.key, turn.order, turn.ends, turn.fate
             )
         }));
+        parts.extend(calls.lanes.values().map(|lane| {
+            let waiting = lane.waiting.iter().map(|(order, expect)| {
+                let there = ChannelsOf::<Probe>::room(&expect.grant).is_some();
+                format!("{order} {:?} {there}", expect.to.key)
+            });
+            let waiting: Vec<_> = waiting.collect();
+            format!("lane {} {waiting:?}", lane.requests)
+        }));
+        parts.push(format!("landing {:?}", self.landing));
         parts.extend(queues.away.iter().map(|it| format!("away {it:?}")));
         parts.extend(
             calls
@@ -583,17 +738,25 @@ impl World {
             "{:?} {:?} {}",
             queues.next, queues.asked, queues.stuck
         ));
-        parts.extend(
-            self.asked
-                .iter()
-                .map(|it| format!("{} {:?} {}", it.to, it.place, it.granted.is_some())),
-        );
+        parts.extend(self.asked.iter().map(|it| {
+            format!(
+                "{} {} {} {:?} {}",
+                it.to,
+                it.one_way,
+                it.kept,
+                it.place,
+                it.granted.is_some()
+            )
+        }));
         parts.push(format!("{:?}", self.resting));
         for drain in &mut self.drains {
             drain
                 .waits
                 .sort_unstable_by_key(|call| (call.origin, call.id));
-            parts.push(format!("drain {:?} {:?}", drain.waits, drain.heard));
+            parts.push(format!(
+                "drain {:?} {} {:?}",
+                drain.waits, drain.lands, drain.heard
+            ));
         }
         parts.push(format!(
             "{words:?} {:?} {:?} {}",
@@ -607,12 +770,24 @@ impl World {
     fn finish(mut self) -> Option<&'static str> {
         self.go_to(END);
         self.look();
-        while self.unread() {
-            self.read();
+        loop {
+            self.away.retain(|(_, gone)| {
+                self.landing
+                    .extend((gone.holds == Holds::Place).then_some(false));
+                gone.holds != Holds::Place
+            });
+            if let Some(returned) = self.landing.pop() {
+                self.land(returned);
+            } else if self.unread() {
+                self.read();
+            } else {
+                break;
+            }
             self.look();
         }
         let queues = &self.on.calls.queues;
         let left = queues.lines.len() + queues.kept.len() + queues.turns.len();
+        let left = left + self.on.calls.lanes.len();
         let left = left + queues.away.len() + queues.rota.len() + queues.ended.len();
         self.wrong
             .or_else(|| (left > 0).then_some("something is left in the queues"))
@@ -691,6 +866,10 @@ impl Explorer {
 #[case::callers_gone(Budget { room: 1, asks: 2, quits: 2, comes: 1, ticks: 2, sounds: 1, ..Budget::default() })]
 #[case::links_refuse(Budget { room: 2, asks: 2, comes: 1, refusals: 2, ticks: 1, ..Budget::default() })]
 #[case::links_refuse_late(Budget { room: 1, asks: 1, comes: 2, refusals: 1, ticks: 2, sounds: 1, ..Budget::default() })]
+#[case::sends_and_calls(Budget { room: 4, asks: 1, sends: 2, backs: 1, ticks: 2, ..Budget::default() })]
+#[case::sends_drained(Budget { room: 4, sends: 2, backs: 1, ticks: 2, sounds: 1, ..Budget::default() })]
+#[case::sends_refused(Budget { room: 2, sends: 2, comes: 1, refusals: 2, ticks: 1, ..Budget::default() })]
+#[case::senders_gone(Budget { room: 1, sends: 2, quits: 1, comes: 1, backs: 1, ticks: 1, sounds: 1, ..Budget::default() })]
 #[case::ids_used_again(Budget { room: 2, comes: 2, backs: 1, reuses: 1, ticks: 2, sounds: 1, ..Budget::default() })]
 fn every_order_keeps_the_turns_and_the_drains_right(#[case] budget: Budget) {
     let mut explorer = Explorer {

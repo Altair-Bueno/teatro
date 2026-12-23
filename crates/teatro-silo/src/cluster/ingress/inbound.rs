@@ -33,13 +33,13 @@ macro_rules! inbound {
             use crate::host::{Continue, Hold, Owed, Sink};
             use crate::spawner::{spawn_detached, try_spawn_with};
 
-            /// Deliver the call in `frame`, for a grain of `I`, which the
+            /// Deliver the call or the one-way message in `frame`, for a grain of `I`, which the
             /// ingress kept since it came back from `peer`, and which the calls
             /// grain lets leave again: wherever its grain lives now, asking the
             /// directory afresh, and waiting for room until `until` at most
-            /// when that is this silo. A call that did not reach its grain for
+            /// when that is this silo. One that did not reach its grain for
             /// certain goes back to the ingress, which tells the calls grain
-            /// before the call may leave again.
+            /// before it may leave again.
             fn allowed<I, S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
@@ -58,7 +58,7 @@ macro_rules! inbound {
                 Box::pin(async move {
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
-                    let mut turn = turn_of(silo, &header, &origin);
+                    let mut turn = turn_of(silo, (&header, frame.id), &origin);
                     let times = Times::of(silo, &header, &origin, true);
                     let until = match attempt {
                         Attempt::Allowed { until, .. } => Some(until),
@@ -241,10 +241,10 @@ macro_rules! inbound {
             /// from is not sent back there: this silo distrusts that
             /// location and asks again where the grain lives. A frame whose
             /// grain lives on a third silo is sent on, and the peer hears
-            /// before it leaves that this silo answers for it. A call from a
-            /// peer whose grain has no room is declined as
+            /// before it leaves that this silo answers for it. A call or a one-way
+            /// message from a peer whose grain has no room is declined as
             /// [full](crate::Declined::Full), at once or, if it is offered, once
-            /// its leave ended, and any other frame as
+            /// its leave ended, and an outcome as
             /// [`Busy`](crate::Declined::Busy) once its deadline passed, both
             /// unanswered: that peer tells whoever waits for the outcome what
             /// became of it. A call this silo handed itself waits for room
@@ -285,8 +285,8 @@ macro_rules! inbound {
                     let name = <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(header.message);
                     let until = delivery::until(silo, times.leaves_by());
                     let (waits, call) = (attempt.again() || receipt.awaited().is_none(), matches!(header.kind, Kind::Call(_)));
-                    let declines = !waits && call;
-                    let hasty = declines && times.leave.is_none() && silo.network().is_none_or(|network| network.me != peer);
+                    let foreign = silo.network().is_none_or(|network| network.me != peer);
+                    let declines = !waits && (call || (foreign && header.kind == Kind::Send));
                     let (mut fresh, mut drained) = (header.hops > 0 || attempt.again(), attempt.drained());
                     let mut value = (request, sink);
                     loop {
@@ -301,7 +301,7 @@ macro_rules! inbound {
                             fresh,
                             matches!(header.kind, Kind::Send | Kind::Call(_)),
                             !fresh && crate::cluster::ingress::requests::may_send_on(silo, &origin),
-                            if hasty { crate::delivery::Patience::Hasty } else { crate::delivery::Patience::Refuse },
+                            if declines && foreign && times.leave.is_none() { crate::delivery::Patience::Hasty } else { crate::delivery::Patience::Refuse },
                             &mut drained,
                             move |key, (request, sink)| {
                                 let envelope: Envelope<I, S, crate::host::Mail<I, S>> = Envelope::new(key, request, sink, deadline);

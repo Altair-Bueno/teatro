@@ -71,6 +71,7 @@ fn frame_of(key: &[u8], len: usize) -> Wire {
         payload: buf,
         continuation: None,
         peer: None,
+        id: None,
     }
 }
 

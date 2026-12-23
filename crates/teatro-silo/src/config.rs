@@ -440,7 +440,7 @@ pub struct ClusterConfig {
     /// silo that is fenced or cannot be reached, or to a full grain; or half of
     /// the time left as it takes the call in, if that is less. One that comes
     /// back to it, as the next silo is fenced, has to have more than the whole
-    /// margin left. A call [offered](Self::offers) to a full grain comes back
+    /// margin left. What is [offered](Self::offers) to a full grain comes back
     /// as long before its time runs out, or after half of the time left if that
     /// is sooner.
     ///
@@ -452,17 +452,21 @@ pub struct ClusterConfig {
     /// ran.
     #[builder(default = Duration::from_millis(100))]
     pub refusal_margin: Duration,
-    /// How many calls to one full grain on another silo the silo offers at
-    /// once. A call the grain had no room for waits on this silo, in a queue
-    /// with later calls to that grain, and those offered wait at the grain's
-    /// silo, in line with its local senders. A call whose fate nobody knows
-    /// counts until the time it had to wait there is over.
+    /// How many calls and one-way messages to one full grain on another silo
+    /// the silo offers at once. One the grain had no room for waits on this
+    /// silo, in a queue with later ones to that grain, and those offered wait
+    /// at the grain's silo, in line with its local senders. One whose fate
+    /// nobody knows counts until the time it had to wait there is over. One
+    /// that is given up while it waits never ran: its sender hears so, or
+    /// [`Silo::undelivered`](crate::Silo::undelivered) if that heard already
+    /// that a one-way message left.
     ///
     /// Higher, each silo that sends to a full grain keeps more tasks and
-    /// decoded messages on the grain's silo, and more of its callers may hear
-    /// [`CallError::NoReply`](teatro::CallError::NoReply) when that crashes.
-    /// Lower, its callers get a smaller share of the grain, as local senders
-    /// each stand in line, and fewer calls per round trip. The offers to all
+    /// decoded messages on the grain's silo, and when that crashes more of its
+    /// callers may hear [`CallError::NoReply`](teatro::CallError::NoReply) and
+    /// more one-way messages may be lost. Lower, its senders get a smaller
+    /// share of the grain, as local senders each stand in line, and fewer
+    /// messages per round trip. The offers to all
     /// grains together are also bounded by what an unbounded channel of the
     /// binding holds, such as `N` values on embassy.
     #[builder(default = NonZeroUsize::MIN.saturating_add(7))]
@@ -481,16 +485,18 @@ pub struct ClusterConfig {
     /// limit would only refuse calls that could still be served.
     #[builder(default = Capacity::Unbounded)]
     pub pending_calls: Capacity,
-    /// How many requests may be on their way to one peer at once, until
-    /// the peer took each into its grain's mailbox or refused it. A sender
-    /// beyond it waits for one of them to land, until its message's
-    /// deadline or the response timeout. Requests to all peers together
+    /// How many one-way messages may be on their way to one peer at once,
+    /// until the peer took each into its grain's mailbox or refused it. A
+    /// sender beyond it waits for one of them to land, until its message's
+    /// deadline or the response timeout. One that a full grain gave back
+    /// frees its place, and takes a turn instead of one as it is
+    /// [offered](Self::offers) again. Those to all peers together
     /// are also bounded by what an unbounded channel of the binding holds,
     /// such as `N` values on embassy, so that every place can come back.
     ///
     /// The outcome of a [`CallInto`](teatro::CallInto) takes a place too, but
-    /// does not count here, so that no answer waits behind requests, nor a
-    /// request behind answers. Outcomes to all peers together are bounded by
+    /// does not count here, so that no answer waits behind messages, nor a
+    /// message behind answers. Outcomes to all peers together are bounded by
     /// an unbounded channel of their own, and one waits only while as many as
     /// that holds are on their way. On embassy, where a channel allocates all
     /// its room at once, this second one takes `N` times the size of a peer's
@@ -505,8 +511,8 @@ pub struct ClusterConfig {
     #[builder(default = Capacity::from_const(64))]
     pub in_flight: Capacity,
     /// Mailbox of the grain that files replies from other silos, keeps count
-    /// of the requests on their way to each peer, and has the calls to full
-    /// grains there take turns. While it is full, a call whose time ran out
+    /// of the messages on their way to each peer, and has those to full grains
+    /// there take turns. While it is full, a call whose time ran out
     /// hears [`CallError::NoReply`](teatro::CallError::NoReply) even if it
     /// never left.
     #[builder(default = Capacity::Unbounded)]
@@ -573,9 +579,9 @@ pub struct HostConfig {
     #[builder(required, default = None)]
     pub idle: Option<Duration>,
     /// Mailbox of each activation or pinned grain. While it is full, senders
-    /// wait for room; those on other silos do so there, but for one-way
-    /// messages and the calls [offered](ClusterConfig::offers), which wait
-    /// here. While the silo drains,
+    /// wait for room; those on other silos do so there, but for outcomes
+    /// of a [`CallInto`](teatro::CallInto) and what is
+    /// [offered](ClusterConfig::offers), which wait here. While the silo drains,
     /// it also bounds how many messages to a virtual grain are taken in
     /// while its activation retires, the others' senders waiting for room
     /// as for a full mailbox, and how many senders wait for the directory

@@ -1234,6 +1234,7 @@ fn asking<M: Message + Serialize>(kind: Kind, msg: &M) -> OutsideFrame {
         payload: encoded(msg),
         continuation: None,
         peer: None,
+        id: None,
     }
 }
 

@@ -112,6 +112,7 @@ fn linked<M: teatro::Message + serde::Serialize>(
         payload: frame.payload.into(),
         continuation: None,
         peer: None,
+        id: None,
     }
 }
 

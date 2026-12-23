@@ -381,6 +381,7 @@ fn unserved() -> Frame<Bytes, Peer> {
         payload: Bytes::new(),
         continuation: None,
         peer: None,
+        id: None,
     }
 }
 

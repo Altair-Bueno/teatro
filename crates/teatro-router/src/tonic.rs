@@ -333,6 +333,7 @@ fn outside(frame: Frame<Bytes, Peer>, waits: Waits) -> OutsideFrame {
             wanted: continuation.wanted,
         }),
         peer: None,
+        id: None,
     }
 }
 
@@ -357,6 +358,7 @@ fn verdict(
             payload: payload.into(),
             continuation: None,
             peer: None,
+            id: None,
         }))
     };
     match (waits, answer) {

@@ -67,14 +67,14 @@ pub struct Header {
     /// counted from the frame's arrival, so neither the time in the link's
     /// mailbox nor the transit time is part of it.
     pub waits: Option<Duration>,
-    /// On a [`Kind::Call`] that is offered to a grain which had no room
-    /// before: how long the receiving silo may let it wait for room, in line
-    /// with the grain's local senders, before it gives it back as
-    /// [`Full`](Fate::Full). `None` leaves the call no time to wait: a full
-    /// grain gives it back at once. It ends before [`ttl`](Self::ttl) and
+    /// On a [`Kind::Call`] or [`Kind::Send`] that is offered to a grain which
+    /// had no room before: how long the receiving silo may let it wait for
+    /// room, in line with the grain's local senders, before it gives it back
+    /// as [`Full`](Fate::Full). `None` leaves the request no time to wait: a
+    /// full grain gives it back at once. It ends before [`ttl`](Self::ttl) and
     /// [`waits`](Self::waits), so that the sender hears of it in time, and is
-    /// counted like them from the frame's arrival. A silo that sends the call
-    /// on leaves it out.
+    /// counted like them from the frame's arrival. A silo that sends the
+    /// request on leaves it out.
     pub leave: Option<Duration>,
     /// How many silos forwarded the frame because the grain it names had
     /// moved on; silos stop forwarding past their own limit.
@@ -192,6 +192,13 @@ pub struct Frame<B, P> {
     /// where its reply goes; for a [`Kind::Moved`] notice, the silo holding
     /// the grain.
     pub peer: Option<P>,
+    /// On a [`Kind::Send`] on its way, how the silo that sends it knows it, as
+    /// `Some(id)` of a [`CallId`]. It means nothing to any other silo, so no
+    /// link writes it to the wire: a silo ignores the one of a frame it
+    /// receives from a peer. A link settles the frame it was given, with the
+    /// `id` it had.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub id: Option<u64>,
 }
 
 impl<B, P> Frame<B, P> {
@@ -213,6 +220,7 @@ impl<B, P> Frame<B, P> {
             payload: empty,
             continuation: None,
             peer: Some(holder),
+            id: None,
         }
     }
 
@@ -236,6 +244,7 @@ impl<B, P> Frame<B, P> {
             payload: empty,
             continuation: None,
             peer: None,
+            id: None,
         }
     }
 
@@ -273,6 +282,7 @@ impl<B, P> Frame<B, P> {
             payload,
             continuation: Some(continuation),
             peer: None,
+            id: None,
         }
     }
 
@@ -313,11 +323,12 @@ pub enum Fate {
     Declined,
     /// The peer holds the grain, whose mailbox is open but had no room for
     /// the frame, at once or before the [leave](Header::leave) of an offered
-    /// one ended: it was certainly not queued. Peers say so of calls only.
-    /// Like for [`Declined`](Self::Declined), the peer answers nobody. The
-    /// call waits on this silo until it is its turn to be offered to the
-    /// grain, wherever that lives then, and whoever waits for it hears that it
-    /// was refused once its time ran out.
+    /// one ended: it was certainly not queued. Peers say so of calls and
+    /// one-way messages, not of outcomes, which wait there for room. Like for
+    /// [`Declined`](Self::Declined), the peer answers nobody. The request
+    /// waits on this silo until it is its turn to be offered to the grain,
+    /// wherever that lives then, and is given up as
+    /// [refused](Loss::Refused) once its time ran out.
     Full,
     /// The peer cannot be reached right now: the frame certainly never
     /// arrived, and is sent again.
@@ -353,7 +364,7 @@ pub struct Aftermath<B, P> {
     pub lost: Option<Undeliverable<P>>,
     /// A request that certainly never reached its peer, or that a fenced
     /// peer refused, to deliver again wherever its grain lives once this
-    /// long passed, until its time runs out; or a call whose grain is full,
+    /// long passed, until its time runs out; or one whose grain is full,
     /// with [`Loss::Refused`], to deliver again once it is its turn. It names
     /// the peer, the frame, as the silo [retries](Retry) it, how long to wait,
     /// and what to report of a frame whose time ran out first.
@@ -370,11 +381,11 @@ impl Fate {
     /// fence](Loss::Fenced), or as [unreachable](Loss::Unreachable). A peer
     /// that no longer holds the grain is forgotten, and so is one that may
     /// never have received a request, so that the next one asks the
-    /// directory. A call whose grain is full there is retried as well, once it
-    /// is its turn among those that wait for that grain, and given up as
-    /// [refused](Loss::Refused) once its time ran out. Any other request `to`
-    /// declined is given up as refused at once, and one that may have arrived
-    /// as [lost](Loss::Lost).
+    /// directory. A call or one-way message whose grain is full there is
+    /// retried as well, once it is its turn among those that wait for that
+    /// grain, and given up as [refused](Loss::Refused) once its time ran out.
+    /// Any other request `to` declined is given up as refused at once, and one
+    /// that may have arrived as [lost](Loss::Lost).
     ///
     /// Whoever waits for the reply or the outcome of a request given up
     /// [learns so](Aftermath::unanswered), and from its [loss](Loss) whether
@@ -405,7 +416,7 @@ impl Fate {
             Self::Unreachable | Self::Gone if for_grain => {
                 (Some(Duration::ZERO), Loss::Unreachable)
             }
-            Self::Full if matches!(header.kind, Kind::Call(_)) => {
+            Self::Full if matches!(header.kind, Kind::Send | Kind::Call(_)) => {
                 (Some(Duration::ZERO), Loss::Refused)
             }
             Self::Declined | Self::Full | Self::Fenced(_) => (None, Loss::Refused),
@@ -458,8 +469,9 @@ impl Fate {
 ///
 /// A link tells its silo how every frame it took fared, once the peer
 /// answered or never will, through the silo's client (`settle` in
-/// `teatro-silo`): the silo bounds how many requests are on their way to a
-/// peer at once, and a request keeps its place until then. A peer answers
+/// `teatro-silo`), handing back that frame as it was given it: the silo bounds
+/// how many requests are on their way to a peer at once, and a request keeps
+/// its place until then. A peer answers
 /// a frame once the mailbox of the grain it is for took it, so a busy grain
 /// slows its senders on other silos down as it does those on its own.
 ///
@@ -623,8 +635,8 @@ pub struct Undeliverable<P> {
 /// while the directory still names a silo that refuses it, until the frame's
 /// time runs out.
 ///
-/// The ingress keeps a call meanwhile, and one whose grain is full, until the
-/// silo's calls grain [says](Allow) that it is its turn.
+/// The ingress keeps a call or a one-way message meanwhile, and one whose grain
+/// is full, until the silo's calls grain [says](Allow) that it is its turn.
 #[derive(Debug)]
 pub struct Retry<B, P> {
     /// The peer that refused the frame.
@@ -634,7 +646,7 @@ pub struct Retry<B, P> {
     /// How long until the peer's claims lapse; zero when it is not fenced.
     pub wait: Duration,
     /// Why the frame is given up when its time runs out before `wait`
-    /// passed. [`Loss::Refused`] for a call whose grain is full.
+    /// passed. [`Loss::Refused`] for one whose grain is full.
     pub loss: Loss,
     /// Whether a drain is known to leave the grain without a host, which the
     /// silo then waits for while the directory names none.
@@ -662,8 +674,9 @@ impl<B: 'static, P: 'static> Message for Respond<B, P> {
     type Reply = ();
 }
 
-/// What the grain that awaits a silo's calls tells the ingress of the calls
-/// that the ingress keeps, as they came back and wait to leave again.
+/// What the grain that awaits a silo's calls tells the ingress of the calls and
+/// one-way messages that the ingress keeps, as they came back and wait to
+/// leave again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Allow<P> {
     /// It is the turn of this call: the ingress delivers it wherever its grain
@@ -684,20 +697,25 @@ pub enum Allow<P> {
         /// The call.
         call: CallId<P>,
         /// Whether its time ran out, so that whoever made it hears that it
-        /// was refused, rather than nobody waiting for it any more.
+        /// was refused, rather than nobody waiting for it any more. One-way
+        /// messages are reported then.
         expired: bool,
     },
     /// The grain wants to hear when this instant of the silo's clock comes.
     Wake(Duration),
 }
 
-/// A call as the silo that sent it knows it: one of its own, or one that it
-/// sent on for another silo.
+/// A call or one-way message as the silo that sent it knows it: a call of its
+/// own, a call it sent on for another silo, or a one-way message, whoever sent
+/// that first. As it answers for each one-way message it sends, that counts
+/// like a call sent on, with this silo as its origin.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CallId<P> {
-    /// The silo that made the call; `None` for the silo itself.
+    /// The silo that made the call, `None` for the silo itself; or the silo
+    /// itself for a one-way message.
     pub origin: Option<P>,
-    /// The call's correlation id on the silo that made it.
+    /// The call's correlation id on the silo that made it, or the
+    /// [`id`](Frame::id) of the one-way message.
     pub id: u64,
 }
 
@@ -765,6 +783,7 @@ mod tests {
             payload: b"payload",
             continuation: None,
             peer,
+            id: None,
         }
     }
 
@@ -794,17 +813,20 @@ mod tests {
     }
 
     #[test]
-    fn calls_whose_grain_is_full_are_retried() {
-        let call = frame(Kind::Call(7), None, Some(ORIGIN));
-        let Aftermath {
-            forget,
-            unanswered,
-            lost,
-            retry,
-        } = aftermath(Fate::Full, call.clone());
-        let retried = Some((PEER, call, Duration::ZERO, Loss::Refused));
-        assert_eq!(retry, retried);
-        assert_eq!((forget, unanswered, lost), (None, None, None));
+    fn requests_whose_grain_is_full_are_retried() {
+        for (kind, id) in [(Kind::Call(7), None), (Kind::Send, Some(3))] {
+            let mut sent = frame(kind, None, Some(ORIGIN));
+            sent.id = id;
+            let Aftermath {
+                forget,
+                unanswered,
+                lost,
+                retry,
+            } = aftermath(Fate::Full, sent.clone());
+            let retried = Some((PEER, sent, Duration::ZERO, Loss::Refused));
+            assert_eq!(retry, retried, "{kind:?}");
+            assert_eq!((forget, unanswered, lost), (None, None, None), "{kind:?}");
+        }
     }
 
     /// An attempt is answered at once, whatever became of its frame, and never
@@ -882,8 +904,8 @@ mod tests {
     }
 
     #[test]
-    fn one_way_requests_a_full_grain_gave_back_are_not_sent_again() {
-        for kind in [Kind::Send, Kind::Outcome] {
+    fn outcomes_a_full_grain_gave_back_are_not_sent_again() {
+        for kind in [Kind::Outcome, Kind::NoOutcome(CallError::Refused)] {
             let sent = frame(kind, None, Some(ORIGIN));
             let full = aftermath(Fate::Full, sent.clone());
             assert_eq!((&full.retry, &full.forget), (&None, &None), "{kind:?}");

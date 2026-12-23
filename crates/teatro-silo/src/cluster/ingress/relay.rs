@@ -149,13 +149,14 @@ macro_rules! relay {
                     payload,
                     continuation: None,
                     peer: None,
+                    id: None,
                 }
             }
 
             /// Hand `frame` to the link to `peer`, saying what is left of its
             /// `times`, and wait until it took or refused it, for as long as
-            /// they say. A call that is offered comes with its `turn`, which
-            /// is left there when the call did not leave.
+            /// they say. What is offered comes with its `turn`, which is left
+            /// there when it did not leave.
             async fn transmit<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
@@ -199,8 +200,7 @@ macro_rules! relay {
 
             /// Send on to `holder` a request whose grain moved there, unless
             /// it was forwarded too often already, and tell the silo that
-            /// sent it first where the grain lives. A call that was offered
-            /// here is sent on without leave to wait. Fails with why it did
+            /// sent it first where the grain lives. What was offered here is sent on without leave to wait. Fails with why it did
             /// not go when `holder`, known to hold the grain `at`, did not
             /// take it.
             pub(in crate::cluster::ingress) async fn forward<I, S>(
@@ -281,7 +281,7 @@ macro_rules! relay {
 
             /// [`relay`](fn@relay), whatever becomes of the frame: once given up, the
             /// silo hears of it, and whoever waits for its outcome,
-            /// which drains wait for through `held`. A call that the ingress
+            /// which drains wait for through `held`. What the ingress
             /// kept, and that did not leave, goes back to it while it has time
             /// left. Returns whether it was sent on.
             async fn relay_on<S>(
@@ -301,7 +301,7 @@ macro_rules! relay {
                 let relayed = if let Attempt::Allowed { .. } = attempt {
                     let mut drained = attempt.drained();
                     let times = Times::of(silo, &header, &origin, true);
-                    let mut turn = turn_of(silo, &header, &origin);
+                    let mut turn = turn_of(silo, (&header, frame.id), &origin);
                     match relay_once(silo, from.clone(), frame.clone(), Some(&mut drained), &mut turn).await {
                         Ok(()) => Ok(()),
                         Err((loss, false)) => Err(loss),
@@ -411,7 +411,7 @@ macro_rules! relay {
             /// is given for a frame this silo retries, and tells whether a
             /// drain is known to leave the grain without a host. Fails with
             /// why it did not leave, and whether it may be tried again later:
-            /// then the `turn` of a call that is offered is still there.
+            /// then the `turn` of what is offered is still there.
             async fn relay_once<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
@@ -469,11 +469,11 @@ macro_rules! relay {
                 }
             }
 
-            /// Have the ingress keep the call that `retry` holds again, as it
+            /// Have the ingress keep what `retry` holds again, as it
             /// did not leave, with what is left of its `times`. It still says
             /// whether it was offered. The silo's drains wait for it through
             /// `held` all the while. Its `turn` comes back as the calls grain
-            /// hears of the call, which keeps its place in the order that way.
+            /// hears of it, which keeps its place in the order that way.
             pub(in crate::cluster::ingress) async fn keep_again<S>(
                 silo: &'static S,
                 mut retry: Retry<BufferOf<S>, PeerOf<S>>,

@@ -584,7 +584,9 @@ pub async fn frames_whose_task_ends_unheard_may_have_been_taken<H: Harness>(bind
     let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
     assert_eq!(saving, Some(HELD), "the turn never saved");
     assert!(client.post_local(&held, Add(1)).await.is_ok());
-    let receiving = client.receive_local(THIRD, add_one(HELD, Kind::Send));
+    let mut waiting = add_one(HELD, Kind::Send);
+    waiting.header.leave = Some(RESPONSE_TIMEOUT);
+    let receiving = client.receive_local(THIRD, waiting);
     // The ingress starts the task of the frame before that of a later one.
     let ending = async {
         let later = client.receive_local(THIRD, add_one(102, Kind::Send)).await;
@@ -972,6 +974,7 @@ async fn missed_by_a_subscriber<H: Harness>(binding: H::Binding, mishaps: &[Mish
     let (seen, _seen) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let steer = Steer {
         interface: Fingerprint::interface::<CounterApi>(),
+        unfollowed: false,
         plans,
         seen,
     };
@@ -1177,6 +1180,7 @@ async fn offered_again_before_the_turn<H: Harness>(binding: H::Binding, ticks: T
     let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let steer = Steer {
         interface: Fingerprint::interface::<TickCounters>(),
+        unfollowed: false,
         plans,
         seen,
     };

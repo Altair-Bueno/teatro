@@ -30,6 +30,7 @@ pub use self::messages::Forget;
 pub use self::messages::GivenBack;
 pub use self::messages::Landed;
 pub use self::messages::Load;
+pub use self::messages::Sort;
 pub use self::messages::Sound;
 pub use self::messages::TimeOut;
 pub(crate) use self::places::Berth;
@@ -67,14 +68,14 @@ struct Sounding<S: Silo> {
     told: Teller<S>,
 }
 
-/// The requests on their way to one peer, and the senders waiting for a
-/// place among them.
+/// The requests on their way to one peer, and the one-way messages waiting for
+/// a place among them, each with its place in the order of all.
 struct Lane<S: Silo> {
     /// How many places requests hold, which the silo bounds.
     requests: usize,
     /// How many places outcomes hold.
     outcomes: usize,
-    waiting: VecDeque<ReplySender<S>>,
+    waiting: VecDeque<(u64, Expect<S>)>,
 }
 
 struct Pending<S: Silo> {
@@ -122,19 +123,9 @@ impl<S: Silo> Lane<S> {
         self.requests + self.outcomes
     }
 
-    /// Give a place to the next request waiting, unless requests hold `most`
-    /// already; whether one took it.
-    fn seat(&mut self, most: Option<usize>) -> bool {
-        if most.is_some_and(|most| self.requests >= most) {
-            return false;
-        }
-        while let Some(grant) = self.waiting.pop_front() {
-            if Calls::<S>::granted(&grant) {
-                self.requests += 1;
-                return true;
-            }
-        }
-        false
+    /// Whether requests hold as many places as they may, which is `most`.
+    fn is_full(&self, most: Option<usize>) -> bool {
+        most.is_some_and(|most| self.requests >= most)
     }
 
     fn is_empty(&self) -> bool {
@@ -184,33 +175,48 @@ impl<S: Silo> Calls<S> {
         }
     }
 
-    /// Give a place to `grant`, unless its sender stopped waiting.
+    /// Give a place to the outcome behind `grant`, unless it stopped waiting.
     fn granted(grant: &ReplySender<S>) -> bool {
         ChannelsOf::<S>::try_send(grant, Ok(Reply(Box::new(())))).is_ok()
     }
 
-    /// Give `grant` a place among the requests on their way to `peer`, or
-    /// queue it for one.
-    fn board(&mut self, Board { peer, load, grant }: Board<S>) {
-        if load != Load::Request {
-            self.waiting.push_back((peer, load == Load::Brought, grant));
-            self.seat_outcomes();
-            return;
-        }
-        let lane = self.lanes.entry(peer).or_insert_with(Lane::new);
-        if self.requests.all_out() || self.in_flight.is_some_and(|most| lane.requests >= most) {
-            lane.waiting.push_back(grant);
-        } else if Self::granted(&grant) {
-            lane.requests += 1;
+    /// Give an outcome a place, or queue it for one.
+    fn board(&mut self, now: Duration, Board { peer, load, grant }: Board<S>) {
+        self.waiting.push_back((peer, load == Load::Brought, grant));
+        self.seat_outcomes(now);
+    }
+
+    /// Give a one-way message without a turn a place among the requests on
+    /// their way to `peer`, or have it wait for one, with its place in the
+    /// `order` of all.
+    fn embark(&mut self, expect: Expect<S>, peer: &PeerOf<S>, order: u64) {
+        let (all_out, most) = (self.requests.all_out(), self.in_flight);
+        let lane = self.lanes.entry(peer.clone()).or_insert_with(Lane::new);
+        if all_out || lane.is_full(most) {
+            if Self::must_wait(&expect.grant) {
+                let at = lane.waiting.partition_point(|(other, _)| *other < order);
+                lane.waiting.insert(at, (order, expect));
+            }
+        } else if self.register(expect, order, None, false).is_some() {
             self.requests.out += 1;
+            if let Some(lane) = self.lanes.get_mut(peer) {
+                lane.requests += 1;
+            }
+        } else if self.lanes.get(peer).is_some_and(Lane::is_empty) {
+            self.lanes.remove(peer);
         }
+    }
+
+    /// Tell a sender that it has to wait; whether it is still there.
+    fn must_wait(grant: &ReplySender<S>) -> bool {
+        ChannelsOf::<S>::try_send(grant, Ok(Reply(Box::new(Waits)))).is_ok()
     }
 
     /// Give the outcomes waiting a place, while not all of theirs are out. One
     /// that was brought takes over the place of its request in the same step,
     /// so that a drain sees one of the two all the while, and lets the next
     /// request leave.
-    fn seat_outcomes(&mut self) {
+    fn seat_outcomes(&mut self, now: Duration) {
         while !self.outcomes.all_out()
             && let Some((peer, brought, grant)) = self.waiting.pop_front()
         {
@@ -224,7 +230,7 @@ impl<S: Silo> Calls<S> {
             } else if let Some(lane) = self.lanes.get_mut(&peer) {
                 lane.requests -= 1;
                 lane.outcomes += 1;
-                self.seat_request(&peer);
+                self.seat_request(now, &peer);
             }
         }
     }
@@ -232,11 +238,16 @@ impl<S: Silo> Calls<S> {
     /// A request to `peer` no longer holds its place: give it to the next
     /// request waiting for `peer`, or for another when it was held up only
     /// because every place was out.
-    fn seat_request(&mut self, peer: &PeerOf<S>) {
+    fn seat_request(&mut self, now: Duration, peer: &PeerOf<S>) {
         let (full, most) = (self.requests.all_out(), self.in_flight);
-        let next = self.lanes.get_mut(peer);
-        let seated = next.is_some_and(|lane| lane.seat(most))
-            || (full && self.lanes.values_mut().any(|lane| lane.seat(most)));
+        let mut seated = self.seat(now, peer);
+        while full && !seated {
+            let waits = |(_, lane): &(_, &Lane<S>)| !lane.waiting.is_empty() && !lane.is_full(most);
+            let Some((other, _)) = self.lanes.iter().find(waits) else {
+                break;
+            };
+            seated = self.seat(now, &other.clone());
+        }
         if !seated {
             self.requests.out = self.requests.out.saturating_sub(1);
         }
@@ -245,19 +256,40 @@ impl<S: Silo> Calls<S> {
         }
     }
 
+    /// Give a place to the next request waiting for `peer`, unless requests
+    /// hold as many as they may; whether one took it. One whose grain has a
+    /// queue by now waits there instead, at its place in the order.
+    fn seat(&mut self, now: Duration, peer: &PeerOf<S>) -> bool {
+        let most = self.in_flight;
+        while let Some(lane) = self.lanes.get_mut(peer).filter(|lane| !lane.is_full(most))
+            && let Some((order, expect)) = lane.waiting.pop_front()
+        {
+            if expect.queues && self.queues.has(&expect.to) {
+                self.wait_in_line(now, expect, order, true);
+            } else if self.register(expect, order, None, false).is_some() {
+                if let Some(lane) = self.lanes.get_mut(peer) {
+                    lane.requests += 1;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     /// Give every place given back since the last turn to the next request
     /// waiting for it, and go on with the queues.
     fn absorb(&mut self, silo: &'static S) {
-        self.absorb_places();
-        self.catch_up(silo.binding().now());
+        let now = silo.binding().now();
+        self.absorb_places(now);
+        self.catch_up(now);
     }
 
-    fn absorb_places(&mut self) {
+    fn absorb_places(&mut self, now: Duration) {
         while let Some((berth, returned)) = ChannelsOf::<S>::try_recv(&mut self.requests.landings)
             .or_else(|| ChannelsOf::<S>::try_recv(&mut self.outcomes.landings))
         {
             self.returned = self.returned.wrapping_add(usize::from(returned));
-            self.land(&berth);
+            self.land(now, &berth);
         }
     }
 
@@ -312,7 +344,7 @@ impl<S: Silo> Calls<S> {
 
     /// A place among those to `peer` came back: give it to the next of its kind
     /// that waits for one.
-    fn land(&mut self, Berth { peer, outcome }: &Berth<PeerOf<S>>) {
+    fn land(&mut self, now: Duration, Berth { peer, outcome }: &Berth<PeerOf<S>>) {
         let Some(lane) = self.lanes.get_mut(peer) else {
             return;
         };
@@ -327,9 +359,9 @@ impl<S: Silo> Calls<S> {
         *held -= 1;
         if *outcome {
             self.outcomes.out = self.outcomes.out.saturating_sub(1);
-            self.seat_outcomes();
+            self.seat_outcomes(now);
         } else {
-            self.seat_request(peer);
+            self.seat_request(now, peer);
         }
         if self.lanes.get(peer).is_some_and(Lane::is_empty) {
             self.lanes.remove(peer);
@@ -373,22 +405,30 @@ impl<S: Silo> Calls<S> {
         self.expire(now);
         let order = expect.place.unwrap_or_else(|| self.queues.place());
         if expect.queues && self.queues.has(&expect.to) {
-            self.wait_in_line(now, expect, order);
-        } else {
-            self.register(expect, order, None, false);
+            self.wait_in_line(now, expect, order, false);
+            return;
+        }
+        match &expect.sort {
+            Sort::Call { .. } => {
+                self.register(expect, order, None, false);
+            }
+            Sort::OneWay { peer } => {
+                let peer = peer.clone();
+                self.embark(expect, &peer, order);
+            }
         }
     }
 
-    /// Await the call, unless the silo awaits too many already, and tell its
-    /// sender that it may leave, on a turn of its grain's queue until `turn`
-    /// if it has one, and whether it `waited` for that: the call's id, unless
-    /// it does not leave. It keeps its place in the `order` of all calls.
+    /// Await the reply of what is about to leave, if it is a call, unless the
+    /// silo awaits too many already, and tell its sender that it may leave, on
+    /// a turn of its grain's queue until `turn` if it has one, and whether it
+    /// `waited` for that: how this silo knows it, unless it does not leave. It
+    /// keeps its place in the `order` of all.
     fn register(
         &mut self,
         Expect {
             to,
-            reply,
-            decode,
+            sort,
             until,
             grant,
             ..
@@ -396,29 +436,36 @@ impl<S: Silo> Calls<S> {
         order: u64,
         turn: Option<Duration>,
         waited: bool,
-    ) -> Option<u64> {
-        let id = self.await_reply(Pending {
-            reply,
-            decode,
-            until,
-            order,
-            waiting: false,
-        });
+    ) -> Option<CallId<PeerOf<S>>> {
+        let call = match sort {
+            Sort::Call { reply, decode } => {
+                let pending = Pending {
+                    reply,
+                    decode,
+                    until,
+                    order,
+                    waiting: false,
+                };
+                let id = self.await_reply(pending);
+                id.map(|id| CallId { origin: None, id })
+            }
+            Sort::OneWay { .. } => Some(self.queues.one_way(order)),
+        };
         let departure = Departure {
-            id,
+            id: call.as_ref().map(|call| call.id),
             to,
             place: order,
-            turn: turn.filter(|_| id.is_some()),
+            turn: turn.filter(|_| call.is_some()),
             waited,
         };
         let granted = ChannelsOf::<S>::try_send(&grant, Ok(Reply(Box::new(departure))));
-        if granted.is_err()
-            && let Some(id) = id
-        {
-            self.pending.remove(&id);
+        if granted.is_err() {
+            if let Some(CallId { origin: None, id }) = call {
+                self.pending.remove(&id);
+            }
             return None;
         }
-        id
+        call
     }
 
     fn await_reply(&mut self, pending: Pending<S>) -> Option<u64> {
@@ -545,7 +592,7 @@ macro_rules! handlers {
                 cx: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                 self.absorb(cx.silo());
-                self.board(msg);
+                self.board(cx.silo().binding().now(), msg);
                 self.plan_ahead();
                 ready(Ok(()))
             }
@@ -661,7 +708,9 @@ pub(crate) mod tests {
     use super::Lane;
     use super::Load;
     use super::Queues;
+    use super::Sort;
     use super::Sound;
+    use super::Waits;
     use crate::binding::Binding as _;
     use crate::binding::Capacity;
     use crate::binding::Channels as _;
@@ -722,32 +771,57 @@ pub(crate) mod tests {
         let (landing, places, freed) = Landing::open(room);
         let (words, _ingress) = ChannelsOf::<Probe>::channel(room);
         let freeing = landing.turns();
-        let queues = Queues::new(NonZeroUsize::MIN, Duration::ZERO, words, freeing, freed);
+        let queues = Queues::new(0, NonZeroUsize::MIN, Duration::ZERO, words, freeing, freed);
         Calls::new(capacity, Some(1), places, queues)
     }
 
-    /// Ask for a place on the way to `peer`, and hand back where it is
-    /// granted.
+    /// Ask for the place of an outcome on the way to `peer`, and hand back
+    /// where it is granted.
     fn board(calls: &mut Calls<Probe>, peer: u8, load: Load) -> ReplyReceiver<Probe> {
         let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::ONE);
-        calls.board(Board { peer, load, grant });
+        calls.board(Duration::ZERO, Board { peer, load, grant });
         granted
     }
 
+    /// Ask for the place of a one-way message to a grain on `peer`, and hand
+    /// back where it is granted.
+    fn request(calls: &mut Calls<Probe>, peer: u8) -> ReplyReceiver<Probe> {
+        let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::from_const(2));
+        let expect = Expect {
+            to: grain(peer),
+            queues: true,
+            place: None,
+            sort: Sort::OneWay { peer },
+            until: Duration::MAX,
+            grant,
+        };
+        calls.expect(Duration::ZERO, expect);
+        granted
+    }
+
+    fn grain(key: u8) -> Callee<Vec<u8>> {
+        Callee {
+            interface: Fingerprint::from(1),
+            key: Vec::from([key]),
+        }
+    }
+
     fn granted(place: &mut ReplyReceiver<Probe>) -> bool {
-        ChannelsOf::<Probe>::try_recv(place).is_some()
+        core::iter::from_fn(|| ChannelsOf::<Probe>::try_recv(place))
+            .flatten()
+            .any(|reply| !reply.0.is::<Waits>())
     }
 
     /// Give back the place of a request to `peer`.
     fn land(calls: &mut Calls<Probe>, peer: u8) {
         let outcome = false;
-        calls.land(&Berth { peer, outcome });
+        calls.land(Duration::ZERO, &Berth { peer, outcome });
     }
 
     /// Give back the place of an outcome on its way to `peer`.
     fn land_outcome(calls: &mut Calls<Probe>, peer: u8) {
         let outcome = true;
-        calls.land(&Berth { peer, outcome });
+        calls.land(Duration::ZERO, &Berth { peer, outcome });
     }
 
     /// How many places are out, to all peers together.
@@ -761,8 +835,8 @@ pub(crate) mod tests {
         for _ in 0..2 {
             assert!(granted(&mut board(&mut calls, 1, Load::Outcome)));
         }
-        assert!(granted(&mut board(&mut calls, 1, Load::Request)));
-        let mut waiting = board(&mut calls, 1, Load::Request);
+        assert!(granted(&mut request(&mut calls, 1)));
+        let mut waiting = request(&mut calls, 1);
         land_outcome(&mut calls, 1);
         assert!(!granted(&mut waiting), "a request is still out");
         land(&mut calls, 1);
@@ -776,8 +850,8 @@ pub(crate) mod tests {
     #[test]
     fn an_outcome_that_was_brought_lets_the_next_request_leave() {
         let mut calls = places(8);
-        assert!(granted(&mut board(&mut calls, 1, Load::Request)));
-        let mut waiting = board(&mut calls, 1, Load::Request);
+        assert!(granted(&mut request(&mut calls, 1)));
+        let mut waiting = request(&mut calls, 1);
         assert!(granted(&mut board(&mut calls, 1, Load::Brought)));
         assert!(granted(&mut waiting));
         assert_eq!(flying(&calls), 2, "the outcome holds a place");
@@ -790,9 +864,9 @@ pub(crate) mod tests {
     fn requests_that_hold_every_place_hold_up_no_outcome() {
         let mut calls = places(2);
         for peer in [1, 2] {
-            assert!(granted(&mut board(&mut calls, peer, Load::Request)));
+            assert!(granted(&mut request(&mut calls, peer)));
         }
-        let mut request = board(&mut calls, 3, Load::Request);
+        let mut request = request(&mut calls, 3);
         assert!(!granted(&mut request), "every place of a request is out");
         assert!(granted(&mut board(&mut calls, 1, Load::Outcome)));
         land_outcome(&mut calls, 1);
@@ -813,7 +887,7 @@ pub(crate) mod tests {
         }
         let mut outcome = board(&mut calls, 3, Load::Outcome);
         assert!(!granted(&mut outcome), "every place of an outcome is out");
-        assert!(granted(&mut board(&mut calls, 1, Load::Request)));
+        assert!(granted(&mut request(&mut calls, 1)));
         land(&mut calls, 1);
         assert!(!granted(&mut outcome), "it took the place of a request");
         land_outcome(&mut calls, 1);
@@ -827,10 +901,9 @@ pub(crate) mod tests {
     #[test]
     fn a_single_place_of_each_kind_serves_all_peers() {
         let mut calls = places(1);
-        for load in [Load::Request, Load::Outcome] {
-            assert!(granted(&mut board(&mut calls, 1, load)));
-        }
-        let mut request = board(&mut calls, 2, Load::Request);
+        assert!(granted(&mut request(&mut calls, 1)));
+        assert!(granted(&mut board(&mut calls, 1, Load::Outcome)));
+        let mut request = request(&mut calls, 2);
         let mut outcome = board(&mut calls, 2, Load::Outcome);
         land(&mut calls, 1);
         assert_eq!(
@@ -846,10 +919,10 @@ pub(crate) mod tests {
     #[test]
     fn an_outcome_that_was_brought_waits_for_a_place_on_that_of_its_request() {
         let mut calls = places(1);
-        assert!(granted(&mut board(&mut calls, 1, Load::Request)));
+        assert!(granted(&mut request(&mut calls, 1)));
         assert!(granted(&mut board(&mut calls, 2, Load::Outcome)));
         let mut brought = board(&mut calls, 1, Load::Brought);
-        let mut request = board(&mut calls, 3, Load::Request);
+        let mut request = request(&mut calls, 3);
         let (told, mut tells) = ChannelsOf::<Probe>::channel(Capacity::ONE);
         calls.sound(Sound { told });
         assert_eq!(
@@ -868,15 +941,14 @@ pub(crate) mod tests {
     #[test]
     fn a_request_whose_outcome_stopped_waiting_gives_its_own_place_back() {
         let mut calls = places(1);
-        assert!(granted(&mut board(&mut calls, 1, Load::Request)));
+        assert!(granted(&mut request(&mut calls, 1)));
         assert!(granted(&mut board(&mut calls, 2, Load::Outcome)));
         drop(board(&mut calls, 1, Load::Brought));
         land(&mut calls, 1);
         land_outcome(&mut calls, 2);
         assert_eq!((flying(&calls), calls.lanes.len()), (0, 0));
-        for load in [Load::Request, Load::Outcome] {
-            assert!(granted(&mut board(&mut calls, 1, load)));
-        }
+        assert!(granted(&mut request(&mut calls, 1)));
+        assert!(granted(&mut board(&mut calls, 1, Load::Outcome)));
     }
 
     /// Register a call, and hand back its correlation id, if the grain
@@ -884,16 +956,14 @@ pub(crate) mod tests {
     fn expect(calls: &mut Calls<Probe>, silo: &'static Probe) -> Option<u64> {
         let (reply, _replies) = ChannelsOf::<Probe>::channel(Capacity::ONE);
         let (grant, mut granted) = ChannelsOf::<Probe>::channel(Capacity::ONE);
-        let to = Callee {
-            interface: Fingerprint::from(1),
-            key: Vec::new(),
-        };
         let expect = Expect {
-            to,
+            to: grain(0),
             queues: true,
             place: None,
-            reply,
-            decode: |_, _| None,
+            sort: Sort::Call {
+                reply,
+                decode: |_, _| None,
+            },
             until: Duration::MAX,
             grant,
         };
