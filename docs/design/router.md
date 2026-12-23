@@ -1,6 +1,6 @@
 # The router for untrusted peers
 
-How peers outside a domain reach its grains. The built part is the core, the `AuthenticateApi` and `AuthorizeApi` plugs, `TokenAuthenticator`, `CertificateAuthenticator`, `GrantsFromSubject`, `RulePolicy`, the HTTP front-end, the gRPC border binding, and what an edge needs to be a domain of its own (`Beyond`, `RouteTable`, `Alone`, `LocalBorder`), all in `crates/teatro-router`; its crate rustdoc and `RouterConfig` hold the facts. Trusted links bind a frame's sender to the transport: `Senders` in `crates/teatro-tonic`, and the subjects of `crates/teatro-nats` (`wire.rs`).
+How peers outside a domain reach its grains. The built part is the core, the `AuthenticateApi` and `AuthorizeApi` plugs, `TokenAuthenticator`, `CertificateAuthenticator` with its `AttributeTable`, `GrantsFromSubject`, `RulePolicy`, cutting a peer off while the border runs (`reauthenticate`), the HTTP front-end, the gRPC border binding, and what an edge needs to be a domain of its own (`Beyond`, `RouteTable`, `Alone`, `LocalBorder`), all in `crates/teatro-router`; its crate rustdoc and `RouterConfig` hold the facts. Trusted links bind a frame's sender to the transport: `Senders` in `crates/teatro-tonic`, and the subjects of `crates/teatro-nats` (`wire.rs`).
 
 ## Trust and threat model
 
@@ -28,18 +28,12 @@ Untrusted peers are a compromised edge gateway, a tenant's silo or another opera
 - **NATS does not stamp the publisher**, so the sender is in the subject, and only per-user publish and subscribe permissions make that binding real ([NATS authorization](https://docs.nats.io/running-a-nats-service/configuration/securing_nats/authorization)).
 - **Identity is not `Peer`.** A `Peer` changes with each start; the identity of a subject must not.
 - **Sessions are sharded pinned grains**, not one grain per connection, which would be a fourth kind.
-- **Attestation and registry lookups are never per message**, and authentication is per session and refresh.
+- **Attestation and registry lookups are never per message**, and authentication is per session, per refresh and per `RouterConfig::reauthenticate_every`.
 - **The router never carries grain state, and no ledger belongs in it.** History belongs in a journal grain.
-
-## Left to build
-
-Test first, with hostile scenarios failing before each fix. Names not in the code are proposed.
-
-1. **Lane 6: revocation and attribute changes**: `SubjectChanged` and `Revoked` on a router topic, and `reauthorize_every` as the guarantee, since the topic is best effort. Done when a revoked identity is cut off mid-session (pending calls answer `NoReply`) and a lowered attribute takes effect within the bound.
 
 ## Steps that wait
 
-Each is an item of [backlog.md](../backlog.md), which names the need that starts it.
+Each is an item of [backlog.md](../backlog.md), which names the need that starts it. Test first, with hostile scenarios failing before each step. Names not in the code are proposed.
 
 - **Lane 7: federation, router to router** (item 93): the router advertises imported interfaces in its own directory. This needs the border silo to serve calls for interfaces it only reaches remotely, which the ingress refuses; any such hook must be open to every grain. It also has to carry the hops and the time to live across: a border sends each message anew, so one between two domains that route a grain to each other goes round for ever today. Hub calls come back this way. A rented worker pool is imported so that rented silos reach nothing but answers. Done when an unexported interface answers `NoReply` and a forged `peer` is stripped.
 - **Lane 8b: the other bindings** (item 94): `SvidAuthenticator` with federated trust bundles ([SPIFFE](https://spiffe.io/)), a NATS border binding, and Noise or embedded TLS on embassy with the static key as transport-verified. Where the transport does not stop replays, a binding reports `Credentials::replay_protected` only if it keeps a sliding window of counters per session, each checked once authenticated, as in [WireGuard](https://www.wireguard.com/protocol/). Datagrams need one, and so does NATS: TLS to a relay does not stop the relay itself from replaying, so there the counter must be authenticated end to end, or the binding reports `false`. Without clocks, the epoch is the receiver's handshake nonce, and devices keep a flash counter, reserving blocks per write. Done when a certificate from an unfederated trust domain, another user's subject, a replayed Noise datagram and a frame the NATS server replays are refused, and datagrams reordered inside the window are accepted.
