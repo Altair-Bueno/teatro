@@ -31,7 +31,7 @@ use teatro::system::SetReminder;
     key = u32,
     placement = Anywhere,
     derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize),
-    mailbox(derive(Debug)),
+    mailbox(derive(Debug, Clone)),
 )]
 pub(crate) trait TallyApi {
     /// Count by `by`, after failing as often as `failures` says in total.
@@ -65,7 +65,7 @@ pub(crate) trait TallyApi {
 #[teatro::interface(
     private,
     derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize),
-    mailbox(derive(Debug))
+    mailbox(derive(Debug, Clone))
 )]
 pub(crate) trait TallyReminders {
     /// Count by `by`, after failing as often as `failures` says in total.

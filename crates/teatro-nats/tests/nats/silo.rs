@@ -48,6 +48,8 @@ use teatro_nats::Upkeep;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Client;
+use teatro_silo::ClockApi;
+use teatro_silo::ClockConfig;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
@@ -58,8 +60,11 @@ use teatro_silo::Joining;
 use teatro_silo::Network;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
+use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::TimerHosts;
+use teatro_silo::TimersConfig;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
@@ -120,6 +125,8 @@ pub(crate) struct Node {
     store: Host<StoreApi<Tally>, Self>,
     registry: Host<RegistryApi, Self>,
     reminders: Host<ReminderApi<TallyApi, Bytes>, Self>,
+    clock: Host<ClockApi<Shared>, Self>,
+    timers: TimerHosts<TallyApi, Self>,
     links: Host<LinkApi<Bytes, Peer>, Self>,
     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
     feed: Host<TopicApi<Silos<Peer>>, Self>,
@@ -158,6 +165,8 @@ teatro_silo::routes!(Node {
     StoreApi<Tally> => store,
     RegistryApi => registry,
     ReminderApi<TallyApi, Bytes> => reminders,
+    ClockApi<Shared> => clock,
+    TimerApi<TallyApi, _> => timers,
     LinkApi<Bytes, Peer> => links,
     DirectoryApi<Bytes, Peer> => directory,
     TopicApi<Silos<Peer>> => feed,
@@ -191,6 +200,8 @@ pub(crate) struct Plan {
     pub(crate) response_timeout: Option<Duration>,
     /// Hosts the gate, shut until sent on, with a mailbox of one message.
     pub(crate) gate: Option<oneshot::Receiver<()>>,
+    /// Hosts the timers of tallies, with their tables in the store in NATS.
+    pub(crate) timers: Option<TimersConfig>,
 }
 
 /// What the silos of a cluster share besides NATS links and reminders.
@@ -367,25 +378,26 @@ pub(crate) fn nats_directory(replicas: usize) -> DirectoryConfig {
         .build()
 }
 
-/// The host of the tallies' store: kept in NATS, or in the memory of
+async fn open_store(nats: &async_nats::Client, replicas: usize) -> NatsStore<Postcard> {
+    NatsStore::open(
+        &async_nats::jetstream::new(nats.clone()),
+        &Tokio::current().unwrap(),
+        Postcard,
+        &StoreConfig::builder().replicas(replicas).build(),
+    )
+    .await
+    .unwrap()
+}
+
+/// The host of the tallies' store: `kept` in NATS, or in the memory of
 /// `shared`.
-async fn store(
+fn store(
     boot: &mut Boot<Node>,
-    nats: &async_nats::Client,
-    replicas: Option<usize>,
+    kept: Option<&NatsStore<Postcard>>,
     shared: Option<&'static Node>,
 ) -> Host<StoreApi<Tally>, Node> {
-    if let Some(replicas) = replicas {
-        let jetstream = async_nats::jetstream::new(nats.clone());
-        let store = NatsStore::open(
-            &jetstream,
-            &Tokio::current().unwrap(),
-            Postcard,
-            &StoreConfig::builder().replicas(replicas).build(),
-        )
-        .await
-        .unwrap();
-        return shared::pin_all(boot, HostConfig::default(), store.grain::<Tally>());
+    if let Some(kept) = kept {
+        return shared::pin_all(boot, HostConfig::default(), kept.grain::<Tally>());
     }
     shared
         .and_then(|other| other.store.share())
@@ -489,6 +501,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         tallies: tally_host,
         response_timeout,
         gate: shut,
+        timers,
     } = plan;
     let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::seed().unwrap())
         .await
@@ -504,7 +517,14 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     .unwrap();
     let mut boot = Boot::new();
     let config = HostConfig::default;
-    let store = store(&mut boot, &nats, shares.replicas(), shared).await;
+    let kept = match shares.replicas() {
+        Some(replicas) => Some(open_store(&nats, replicas).await),
+        None => None,
+    };
+    let store = store(&mut boot, kept.as_ref(), shared);
+    let timers = timers.map_or_else(TimerHosts::nothing, |timers| {
+        shared::host_timers(&mut boot, timers, kept.as_ref().unwrap())
+    });
     let registry = shared
         .and_then(|other| other.registry.share())
         .unwrap_or_else(|| shared::pin_all(&mut boot, config(), Registry::default()));
@@ -546,6 +566,8 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         store,
         registry,
         reminders,
+        clock: shared::clock(&mut boot, ClockConfig::default()),
+        timers,
         links: link_host,
         directory: directory_host,
         feed,
