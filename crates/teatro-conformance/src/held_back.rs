@@ -40,6 +40,7 @@ use super::LOST;
 use super::LOST_TO_DRAIN;
 use super::Listen;
 use super::NEVER_RECEIVED;
+use super::Outage;
 use super::REFUSED;
 use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
@@ -69,6 +70,7 @@ use super::drains::DockApi;
 use super::drains::Logged;
 use super::eventually;
 use super::from_right;
+use super::raw;
 use super::reply;
 use super::reported_to;
 use super::steered_cluster;
@@ -166,30 +168,42 @@ pub async fn messages_sent_on_are_reported_by_the_last_answer<H: Harness>(bindin
     }
 }
 
-/// So is the outcome of a call that another silo made for a grain, whether or
-/// not the silo that owes it knows the interface of that grain.
-pub async fn outcomes_peers_decline_are_reported_by_the_last_answer<H: Harness>(
-    binding: H::Binding,
-) {
-    let unknown = Continuation {
+/// Where an outcome goes for a grain whose interface the silos do not know.
+fn unknown_continuation() -> Continuation<alloc::vec::Vec<u8>> {
+    Continuation {
         interface: Fingerprint::interface::<DockApi>(),
         version: 1,
         key: counter_key(752),
         message: Fingerprint::message::<Logged>(),
         wanted: Wanted::Reply,
         context: alloc::vec::Vec::new(),
-    };
+    }
+}
+
+/// Have [`THIRD`] hold the grain that `continuation` names.
+async fn claim_continuation<B: Binding + SpawnLocal>(
+    client: Client<Kit<B>>,
+    continuation: &Continuation<alloc::vec::Vec<u8>>,
+) {
+    let claim = teatro::system::Claim::new(
+        continuation.interface,
+        continuation.key.clone(),
+        teatro::system::ClaimNumber(1),
+    );
+    assert_eq!(directory_as(client, THIRD, claim).await, Ok(Ok(())));
+}
+
+/// So is the outcome of a call that another silo made for a grain, whether or
+/// not the silo that owes it knows the interface of that grain.
+pub async fn outcomes_peers_decline_are_reported_by_the_last_answer<H: Harness>(
+    binding: H::Binding,
+) {
+    let unknown = unknown_continuation();
     for continuation in [reported_to(752, 753), unknown] {
         for declines in DECLINES {
             let (left, _right, mut third) = declined::<H>(&binding, Role::Host);
             let client = Client::new(left);
-            let claim = teatro::system::Claim::new(
-                continuation.interface,
-                continuation.key.clone(),
-                teatro::system::ClaimNumber(1),
-            );
-            let claimed = directory_as(client, THIRD, claim).await;
-            assert_eq!(claimed, Ok(Ok(())));
+            claim_continuation(client, &continuation).await;
             let mut asked = add_one(753, FrameKind::Send);
             asked.continuation = Some(continuation.clone());
             from_right(left, asked).await;
@@ -263,9 +277,73 @@ pub async fn items_for_unknown_types_wait_out_a_fence_of_their_silo<H: Harness>(
     }
 }
 
+/// The last answer goes on naming the loss while the directory is silent, for
+/// an outcome that the silo owes a grain whose interface it may know or not. A
+/// host that had no room, or never got the message, is no drain, although one
+/// came before it.
+pub async fn losses_keep_their_name_while_the_directory_is_silent<H: Harness>(binding: H::Binding) {
+    let unknown = unknown_continuation();
+    let ends: [(&[Declined], _); 5] = [
+        (&[FENCED_PEER], [1, 0]),
+        (&[DRAINING_PEER], [0, 1]),
+        (&[DRAINING_PEER, FENCED_PEER], [1, 0]),
+        (&[DRAINING_PEER, Declined::Busy], [0, 0]),
+        (&[DRAINING_PEER, Declined::Full], [0, 0]),
+    ];
+    for continuation in [reported_to(752, 753), unknown] {
+        for (declines, expected) in ends {
+            let (left, _right, mut third) = declined::<H>(&binding, Role::Host);
+            let client = Client::new(left);
+            claim_continuation(client, &continuation).await;
+            let mut asked = add_one(753, FrameKind::Send);
+            asked.continuation = Some(continuation.clone());
+            from_right(left, asked).await;
+            for (at, why) in declines.iter().enumerate() {
+                let arrived = <H::Binding as Binding>::Channels::recv(&mut third).await;
+                let Some((_, receipt)) = arrived else {
+                    unreachable!("the silo outlives the scenario");
+                };
+                if at + 1 == declines.len() {
+                    assert_eq!(directory(client, Outage(true)).await, Ok(()));
+                }
+                let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Err(*why));
+            }
+            binding.sleep(RESPONSE_TIMEOUT * 3).await;
+            let heard = eventually(&binding, || async { tallies(client).await == expected });
+            assert!(
+                heard.await,
+                "{:?} after {declines:?}",
+                tallies(client).await
+            );
+        }
+    }
+}
+
+/// A frame for a grain whose last host drains, that a peer sends to a silo
+/// that does not know its interface, is reported for the drain.
+pub async fn frames_first_sent_on_during_a_drain_are_reported_for_it<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, _right, _third) = declined::<H>(&binding, Role::Host);
+    let client = Client::new(left);
+    let drains = Advertise {
+        interface: Fingerprint::interface::<DockApi>(),
+        version: 1,
+        eligible: Eligible::AnyKey,
+        hosting: Hosting::Draining,
+    };
+    assert_eq!(directory_as(client, THIRD, drains).await, Ok(()));
+    let logged = Fingerprint::message::<Logged>();
+    let frame = raw::<DockApi>(754, logged, FrameKind::Send, alloc::vec::Vec::new());
+    from_right(left, frame).await;
+    reported(&binding, client, LOST_TO_DRAIN).await;
+    assert_eq!(count(client, UNSERVED).await, Ok(0), "unserved");
+}
+
 /// An item for a type unknown to the publishing silo, whose last host drains,
-/// waits within its only attempt for the next host, and leaves for it. Without
-/// one it is reported for the drain, and so is an item for a known type.
+/// waits within its only attempt for the next host, also once the drained one
+/// is gone, and leaves for it. Without one it is reported for the drain, and so
+/// is an item for a known type.
 pub async fn items_for_unknown_types_wait_out_a_drain_of_their_last_host<H: Harness>(
     binding: H::Binding,
 ) {
@@ -301,10 +379,17 @@ pub async fn items_for_unknown_types_wait_out_a_drain_of_their_last_host<H: Harn
             reported(&binding, client, LOST_TO_DRAIN).await;
             continue;
         }
-        let waits = eventually(&binding, || async {
-            matches!(directory(client, Sought(counter_key(21))).await, Ok(sought) if sought >= 3)
-        });
+        let sought = async || {
+            let sought = directory(client, Sought(counter_key(21))).await;
+            sought.unwrap_or_default()
+        };
+        let waits = eventually(&binding, || async { sought().await >= 3 });
         assert!(waits.await, "the item was given up during the drain");
+        let withdrawn = directory_as(client, RIGHT, advertise(Hosting::Withdrawn)).await;
+        assert_eq!(withdrawn, Ok(()));
+        let during = sought().await;
+        let waits = eventually(&binding, || async { sought().await >= during + 2 });
+        assert!(waits.await, "the item was given up after the drain");
         let hosts = directory_as(client, THIRD, advertise(Hosting::Open)).await;
         assert_eq!(hosts, Ok(()));
         let arrived = pin!(<H::Binding as Binding>::Channels::recv(&mut third));
