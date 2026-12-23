@@ -94,9 +94,12 @@ duplicate::duplicate! {
         use crate::channel::machine::Ticket;
         use crate::channel::messages::ChannelApi;
         use crate::channel::messages::Heard;
-        use crate::channel::messages::Order;
+        use crate::channel::machine::Order;
+        use crate::channel::machine::Stored;
         use crate::channel::messages::Todo;
         use crate::channel::messages::Turn;
+        use crate::channel::kept;
+        use crate::channel::settle;
         use crate::cluster::Awaits;
         use crate::cluster::Sends;
         use crate::config::ReplayConfig;
@@ -146,13 +149,11 @@ duplicate::duplicate! {
         pub(super) struct Work<S: Silo> {
             silo: &'static S,
             routed: Vec<Routed<S>>,
-            /// The requests the log did not get yet, oldest first.
-            unsent: VecDeque<Order>,
-            /// The one of them on its way into the log's mailbox. As there is
-            /// one at a time, the log hears them in the order the grain asked
-            /// for them, and none enters its mailbox after the grain was told
-            /// that it had no answer.
-            placing: Option<Placing>,
+            /// The requests the log did not get yet, oldest first. Only the
+            /// first is on its way into the log's mailbox, so the log hears
+            /// them in the order the grain asked for them, and none enters its
+            /// mailbox after the grain was told that it had no answer.
+            unsent: VecDeque<Placing>,
             /// What waits for an answer.
             working: FuturesUnordered<Working>,
         }
@@ -166,18 +167,7 @@ duplicate::duplicate! {
                     silo,
                     routed,
                     unsent: VecDeque::new(),
-                    placing: None,
                     working: FuturesUnordered::new(),
-                }
-            }
-
-            pub(super) fn take(&mut self, order: Order) {
-                match order {
-                    Order::Attempt(ticket, attempt) => {
-                        let working = self.attempt(ticket, attempt);
-                        self.working.push(working);
-                    }
-                    order => self.unsent.push_back(order),
                 }
             }
 
@@ -205,9 +195,9 @@ duplicate::duplicate! {
                 })
             }
 
-            fn place(&self, order: Order) -> Placing {
+            pub(super) fn take(&mut self, order: Order) {
                 let silo = self.silo;
-                match order {
+                let placing = match order {
                     Order::Identify(number) => {
                         ask(silo, Identify, move |it| Heard::Identified(number, it))
                     }
@@ -215,7 +205,10 @@ duplicate::duplicate! {
                         ask(silo, lines, move |it| Heard::Listed(number, it))
                     }
                     Order::Append(number, messages) => {
-                        ask(silo, Append { messages }, move |it| Heard::Appended(number, it))
+                        ask(silo, Append { messages }, move |it| {
+                            let first = |first: Option<u64>| first.map_or(Stored::Nothing, Stored::From);
+                            Heard::Appended(number, it.map_or(Stored::Unknown, first))
+                        })
                     }
                     Order::Read(ticket, read) => ask(silo, read, move |it| Heard::Read(ticket, it)),
                     Order::Forget(ticket, positions) => {
@@ -229,27 +222,21 @@ duplicate::duplicate! {
                     }
                     Order::Attempt(ticket, attempt) => {
                         let working = self.attempt(ticket, attempt);
-                        Box::pin(ready(Ok(working)))
+                        return self.working.push(working);
                     }
-                }
+                };
+                self.unsent.push_back(placing);
             }
 
             /// Go on with everything, and add what came of it to `heard`.
             pub(super) fn poll(&mut self, cx: &mut Context<'_>, heard: &mut Vec<Heard>) {
-                loop {
-                    if self.placing.is_none() {
-                        let next = self.unsent.pop_front();
-                        self.placing = next.map(|order| self.place(order));
-                    }
-                    let Some(placing) = self.placing.as_mut() else {
-                        break;
-                    };
+                while let Some(placing) = self.unsent.front_mut() {
                     match placing.as_mut().poll(cx) {
                         Poll::Ready(Ok(working)) => self.working.push(working),
                         Poll::Ready(Err(unasked)) => heard.push(unasked),
                         Poll::Pending => break,
                     }
-                    self.placing = None;
+                    self.unsent.pop_front();
                 }
                 while let Poll::Ready(Some(answer)) = self.working.poll_next_unpin(cx) {
                     heard.push(answer);
@@ -359,7 +346,15 @@ duplicate::duplicate! {
         {
             let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
             let channel = mailbox.clone();
-            boot.channel(mailbox.clone(), move |silo, routed| {
+            boot.on_settled({
+                let channel = mailbox.clone();
+                move |silo, until| settle(silo, channel.clone(), until)
+            });
+            boot.on_drained({
+                let channel = mailbox.clone();
+                move |silo, _| kept(silo, channel.clone())
+            });
+            boot.channel(move |silo, routed| {
                 let network = silo.network().ok_or(Refused)?;
                 let mut config = config;
                 let added = Attempt::<Vec<u8>>::added(config.entries.get());
@@ -406,8 +401,9 @@ mod tests {
     use crate::binding::Capacity;
     use crate::binding::Channels as _;
     use crate::binding::Silo;
+    use crate::channel::machine::Order;
+    use crate::channel::machine::Stored;
     use crate::channel::messages::Heard;
-    use crate::channel::messages::Order;
     use crate::cluster::Standalone;
     use crate::config::SiloConfig;
     use crate::host::Envelope;
@@ -489,7 +485,10 @@ mod tests {
         work.poll(&mut cx, &mut heard);
         assert!(heard.is_empty(), "it waits for room: {heard:?}");
         work.poll(&mut cx, &mut heard);
-        assert!(matches!(heard[..], [Heard::Appended(1, None)]), "{heard:?}");
+        assert!(
+            matches!(heard[..], [Heard::Appended(1, Stored::Unknown)]),
+            "{heard:?}"
+        );
 
         work.take(Order::Identify(2));
         work.poll(&mut cx, &mut heard);

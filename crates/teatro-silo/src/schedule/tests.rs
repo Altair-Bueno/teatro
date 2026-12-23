@@ -19,11 +19,11 @@ use teatro::system::Unrunnable;
 use super::Full;
 use super::Logged;
 use super::Ran;
-use super::Rules;
 use super::Schedule;
 use super::Step;
 use super::Work;
 use crate::binding::Capacity;
+use crate::config::ReplayConfig;
 use crate::seed::Domain;
 use crate::seed::Draws;
 use crate::seed::Seed;
@@ -39,15 +39,16 @@ const fn at(seconds: u64) -> Duration {
     Duration::from_secs(seconds)
 }
 
-const fn rules() -> Rules {
-    Rules {
-        attempt: NonZeroUsize::new(3).unwrap(),
+fn rules() -> ReplayConfig {
+    ReplayConfig {
+        entries: NonZeroUsize::new(3).unwrap(),
         under_way: Capacity::Unbounded,
         line: Capacity::Unbounded,
-        channel: Capacity::Unbounded,
-        pause: PAUSE,
-        longest: LONGEST,
-        jitter: false,
+        room: Capacity::Unbounded,
+        retry_every: PAUSE,
+        retry_max: LONGEST,
+        retry_jitter: false,
+        ..ReplayConfig::default()
     }
 }
 
@@ -209,7 +210,7 @@ fn what_a_failed_attempt_carried_goes_one_at_a_time_until_all_of_it_is_over() {
     schedule.failed(&A, number, at(10));
     pauses_until(&mut schedule, at(11));
     for position in [1, 2, 3] {
-        assert_eq!(schedule.lines[&A].size(rules().attempt).get(), 1);
+        assert_eq!(schedule.lines[&A].size(rules().entries).get(), 1);
         succeed(&mut schedule, at(11), A, &[position]);
     }
     succeed(&mut schedule, at(11), A, &[4, 5]);
@@ -276,8 +277,8 @@ fn an_attempt_that_settled_a_part_is_followed_by_the_shortest_pause() {
 
 #[test]
 fn jitter_spreads_lines_that_failed_together() {
-    let jitter = Rules {
-        jitter: true,
+    let jitter = ReplayConfig {
+        retry_jitter: true,
         ..rules()
     };
     let mut schedule = Schedule::new(jitter, draws(7), None);
@@ -306,7 +307,7 @@ fn a_line_found_at_the_start_goes_one_at_a_time_for_as_many_as_an_attempt_carrie
     schedule.found(&A, NonZeroUsize::new(6).unwrap(), at(0));
     assert_eq!(schedule.entries(), 6);
     for position in [3, 7, 8] {
-        assert_eq!(schedule.lines[&A].size(rules().attempt).get(), 1);
+        assert_eq!(schedule.lines[&A].size(rules().entries).get(), 1);
         succeed(&mut schedule, at(0), A, &[position]);
     }
     assert_eq!(schedule.entries(), 3);
@@ -349,7 +350,7 @@ fn a_held_entry_is_tried_at_the_longest_pause_and_told_once() {
     schedule.failed(&A, number, LONGEST * 2);
     pauses_until(&mut schedule, LONGEST * 3);
 
-    assert_eq!(schedule.deleted(&A, 1, at(17)), Some(Ran::Perhaps));
+    assert!(schedule.deleted(&A, 1, at(17)));
     forget(&mut schedule, at(17), A, 1);
     let number = begin(&mut schedule, at(17), A, &[2]);
     let news = schedule.answered(&A, number, &holding(2), at(17)).held;
@@ -419,7 +420,7 @@ fn an_expired_entry_is_told_once_and_those_around_it_go_on() {
     assert_eq!(sorted.carried, [1, 3]);
     assert_eq!(sorted.expired, [(2, Ran::Never)]);
     assert_eq!(schedule.entries(), 2);
-    assert_eq!(schedule.deleted(&A, 2, at(0)), None, "it was told");
+    assert!(!schedule.deleted(&A, 2, at(0)), "it was told");
     schedule.answered(&A, number, &settled(3), at(0));
     forget(&mut schedule, at(0), A, 3);
     assert!(schedule.is_empty());
@@ -442,45 +443,6 @@ fn an_entry_expired_at_its_grain_first_waits_for_the_pauses() {
     assert_eq!(sorted.expired, [(2, Ran::Never)]);
     forget(&mut schedule, at(3), A, 2);
     assert!(schedule.is_empty());
-}
-
-/// What is told of the entry at 2 once an attempt carried it with the one at 1
-/// and `end` ended that.
-#[track_caller]
-fn fate(end: impl FnOnce(&mut Schedule<Line>, u64)) -> Option<Ran> {
-    let mut schedule = schedule();
-    store(&mut schedule, A, &[1, 2]);
-    let number = begin(&mut schedule, at(0), A, &[1, 2]);
-    end(&mut schedule, number);
-    schedule.deleted(&A, 2, at(0))
-}
-
-#[test]
-fn whoever_deletes_an_entry_hears_whether_it_may_have_run() {
-    let mut schedule = after(4);
-    schedule.found(&B, NonZeroUsize::MIN, at(0));
-    store(&mut schedule, A, &[5]);
-    assert_eq!(schedule.deleted(&A, 5, at(0)), Some(Ran::Never));
-    assert_eq!(schedule.deleted(&B, 4, at(0)), Some(Ran::Perhaps));
-    assert_eq!(schedule.deleted(&B, 4, at(0)), None);
-
-    assert_eq!(fate(|_, _| {}), Some(Ran::Perhaps), "it is under way");
-    let unanswered = |schedule: &mut Schedule<Line>, number| schedule.failed(&A, number, at(0));
-    assert_eq!(fate(unanswered), Some(Ran::Perhaps));
-    let answered = |progress: Progress| {
-        fate(move |schedule, number| {
-            schedule.answered(&A, number, &progress, at(0));
-        })
-    };
-    assert_eq!(answered(Progress::default()), Some(Ran::Never));
-    assert_eq!(answered(holding(1)), Some(Ran::Never));
-    let unsaved = |position| Progress {
-        unsaved: Some(position),
-        ..Progress::default()
-    };
-    assert_eq!(answered(unsaved(1)), Some(Ran::Never));
-    assert_eq!(answered(unsaved(2)), Some(Ran::Perhaps));
-    assert_eq!(answered(settled(2)), None);
 }
 
 #[test]
@@ -550,9 +512,9 @@ fn a_read_that_failed_is_repeated_after_a_pause_and_keeps_entries_together() {
 #[test]
 fn a_line_takes_as_many_entries_as_it_has_room_for() {
     let mut schedule = Schedule::new(
-        Rules {
+        ReplayConfig {
             line: Capacity::from_const(2),
-            channel: Capacity::from_const(3),
+            room: Capacity::from_const(3),
             ..rules()
         },
         draws(7),
@@ -583,9 +545,9 @@ fn a_line_takes_as_many_entries_as_it_has_room_for() {
 #[test]
 fn an_append_that_stored_nothing_gives_its_room_back_while_its_line_is_held() {
     let mut schedule = Schedule::new(
-        Rules {
+        ReplayConfig {
             line: Capacity::from_const(2),
-            channel: Capacity::from_const(2),
+            room: Capacity::from_const(2),
             ..rules()
         },
         draws(7),
@@ -664,7 +626,7 @@ fn an_append_in_doubt_is_not_deleted_while_entries_found_are_left() {
     schedule.found(&A, NonZeroUsize::MIN, at(0));
     schedule.reserve(&A).unwrap();
     // The log stored it at 4, and its answer was lost.
-    assert_eq!(schedule.deleted(&A, 4, at(0)), None);
+    assert!(!schedule.deleted(&A, 4, at(0)));
     schedule.stored(&A, 4, at(0));
     assert_eq!((schedule.entries(), schedule.asked), (2, 0));
     succeed(&mut schedule, at(0), A, &[3]);
@@ -725,12 +687,12 @@ fn a_failed_attempt_is_followed_by_a_pause_also_when_an_append_ended_meanwhile()
 fn an_entry_found_and_deleted_unread_is_told_once() {
     let mut schedule = after(9);
     schedule.found(&A, NonZeroUsize::new(3).unwrap(), at(0));
-    assert_eq!(schedule.deleted(&A, 7, at(0)), Some(Ran::Perhaps));
+    assert!(schedule.deleted(&A, 7, at(0)));
     let step = schedule.next(at(0)).unwrap();
     assert_eq!(step.work, Work::Forget(7..=7));
     schedule.forgotten(&A, step.number, at(0));
-    assert_eq!(schedule.deleted(&A, 7, at(0)), None);
-    assert_eq!(schedule.deleted(&A, 9, at(0)), Some(Ran::Perhaps));
+    assert!(!schedule.deleted(&A, 7, at(0)));
+    assert!(schedule.deleted(&A, 9, at(0)));
 }
 
 #[test]
@@ -748,15 +710,15 @@ fn an_entry_that_expired_among_those_found_is_not_deleted_again() {
     let step = schedule.next(at(0)).unwrap();
     assert_eq!(step.work, Work::Forget(7..=7));
     schedule.forgotten(&A, step.number, at(0));
-    assert_eq!(schedule.deleted(&A, 7, at(0)), None, "it was told");
-    assert_eq!(schedule.deleted(&A, 6, at(0)), None, "no read returned it");
+    assert!(!schedule.deleted(&A, 7, at(0)), "it was told");
+    assert!(!schedule.deleted(&A, 6, at(0)), "no read returned it");
 }
 
 #[test]
 fn a_position_not_given_out_yet_is_not_deleted() {
     let mut schedule = after(3);
     schedule.found(&A, NonZeroUsize::MIN, at(0));
-    assert_eq!(schedule.deleted(&A, 4, at(0)), None);
+    assert!(!schedule.deleted(&A, 4, at(0)));
     store(&mut schedule, A, &[4]);
     assert_eq!(schedule.entries(), 2);
     succeed(&mut schedule, at(0), A, &[3]);
@@ -769,7 +731,7 @@ fn deleting_an_entry_stored_since_the_start_keeps_those_found() {
     let mut schedule = after(4);
     schedule.found(&A, NonZeroUsize::new(2).unwrap(), at(0));
     store(&mut schedule, A, &[9]);
-    assert_eq!(schedule.deleted(&A, 9, at(0)), Some(Ran::Never));
+    assert!(schedule.deleted(&A, 9, at(0)));
     assert_eq!(schedule.entries(), 2);
     let step = schedule.next(at(0)).unwrap();
     assert_eq!(step.work, Work::Forget(9..=9));
@@ -782,11 +744,11 @@ fn deleting_an_entry_stored_since_the_start_keeps_those_found() {
 #[test]
 fn deleting_an_entry_nobody_has_changes_nothing() {
     let mut schedule = schedule();
-    assert_eq!(schedule.deleted(&A, 4, at(0)), None);
+    assert!(!schedule.deleted(&A, 4, at(0)));
     assert!(schedule.is_empty());
     store(&mut schedule, A, &[1, 3]);
-    assert_eq!(schedule.deleted(&A, 2, at(0)), None);
-    assert_eq!(schedule.deleted(&A, u64::MAX, at(0)), None);
+    assert!(!schedule.deleted(&A, 2, at(0)));
+    assert!(!schedule.deleted(&A, u64::MAX, at(0)));
     begin(&mut schedule, at(0), A, &[1, 3]);
 }
 
@@ -802,7 +764,7 @@ fn a_log_that_returns_nothing_of_what_it_stored_is_asked_after_a_pause() {
 /// A schedule that has two attempts under way at most.
 fn narrow() -> Schedule<Line> {
     Schedule::new(
-        Rules {
+        ReplayConfig {
             under_way: Capacity::from_const(2),
             ..rules()
         },
@@ -953,11 +915,11 @@ struct World {
 impl World {
     /// A world whose log is empty, unless it holds what was `found`.
     fn new(seed: u128, found: bool) -> Self {
-        let rules = Rules {
+        let rules = ReplayConfig {
             under_way: Capacity::from_const(UNDER_WAY),
             line: Capacity::from_const(ROOM),
-            channel: Capacity::from_const(CHANNEL),
-            jitter: true,
+            room: Capacity::from_const(CHANNEL),
+            retry_jitter: true,
             ..rules()
         };
         let mut world = Self {
@@ -1153,7 +1115,7 @@ impl World {
         let known = &self.known[line];
         assert!(self.now >= known.rest, "the line has a pause");
         let failed = self.left(line).first().is_some_and(|&at| at < known.alone);
-        let attempt = rules().attempt.get();
+        let attempt = rules().entries.get();
         let seen = known.seen.iter();
         let over = seen.filter(|&&position| self.is_done(line, position));
         if failed || known.trial && over.count() < attempt {
@@ -1369,10 +1331,11 @@ impl World {
             }
         };
         let left = self.left(line);
-        let ran = self.schedule.deleted(&line, position, self.now);
-        assert_eq!(ran.is_some(), left.contains(&position), "{position}");
-        if let Some(ran) = ran {
-            self.tell(position, ran);
+        let deleted = self.schedule.deleted(&line, position, self.now);
+        assert_eq!(deleted, left.contains(&position), "{position}");
+        if deleted {
+            // The channel tells so too, as an attempt may still run it.
+            self.tell(position, Ran::Perhaps);
             if left.first() == Some(&position) {
                 self.known[line].rest = Duration::ZERO;
             }

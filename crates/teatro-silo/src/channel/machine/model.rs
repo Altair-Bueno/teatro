@@ -12,8 +12,8 @@ use alloc::vec::Vec;
 use core::mem;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
+use core::panic::AssertUnwindSafe;
 use core::time::Duration;
-use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 
 use hashbrown::HashMap;
@@ -36,7 +36,9 @@ use teatro::system::Waiting;
 
 use super::Deletion;
 use super::Machine;
+use super::Order;
 use super::Step;
+use super::Stored;
 use super::Ticket;
 use crate::binding::Capacity;
 use crate::config::ReplayConfig;
@@ -74,8 +76,8 @@ impl Choices {
     fn pick(&mut self, of: usize) -> usize {
         match self {
             Self::Random(draws) => {
-                let drawn = draws.draw() % u64::try_from(of).unwrap();
-                usize::try_from(drawn).unwrap()
+                let nth = draws.draw() % u64::try_from(of).unwrap();
+                usize::try_from(nth).unwrap()
             }
             Self::Script { taken, at } => {
                 if *at == taken.len() {
@@ -119,6 +121,15 @@ struct Budget {
     opened: bool,
 }
 
+/// How far any attempt with a message got.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Tried {
+    #[default]
+    Never,
+    Sent,
+    Ran,
+}
+
 /// A message, as whoever checks the channel knows it.
 #[derive(Debug, Default)]
 struct Sent {
@@ -128,8 +139,8 @@ struct Sent {
     until: Duration,
     /// Its grain cannot decode it.
     stuck: bool,
-    /// It has a time to live.
-    timed: bool,
+    /// The end of its time to live.
+    expires: Option<Duration>,
     answer: Option<Result<(), Loss>>,
     /// The loss that the silo heard of.
     lost: Option<Loss>,
@@ -141,10 +152,8 @@ struct Sent {
     expired: bool,
     /// The log that was asked to store it.
     asked: Option<ChannelId>,
-    /// An attempt had it.
-    attempted: bool,
-    /// Whether a turn ran it, and for which logs that was saved.
-    ran: bool,
+    tried: Tried,
+    /// For which logs a turn that ran it was saved.
     saved: Vec<ChannelId>,
     /// When the channel heard that it settled.
     known: Option<Era>,
@@ -397,7 +406,8 @@ impl World {
             // An earlier life may have deleted it, and those behind it settled.
             let settled = self.settled[sent.grain].get(&self.log.channel);
             let passed = sent.at.map(|(_, at)| at) <= settled.copied();
-            !passed && !(sent.expired && self.is_told(sent))
+            let refused = sent.expired && self.is_told(sent);
+            !passed && !refused
         } else {
             !sent.is_over()
         }
@@ -428,9 +438,9 @@ impl World {
 
     fn step(&mut self, step: Step<usize, usize>) {
         let request = match step {
-            Step::Identify(number) => Request::Identify(number),
-            Step::List(number, lines) => Request::List(number, lines),
-            Step::Append(number, messages) => {
+            Step::Do(Order::Identify(number)) => Request::Identify(number),
+            Step::Do(Order::List(number, lines)) => Request::List(number, lines),
+            Step::Do(Order::Append(number, messages)) => {
                 let mut asked = self.pending.iter();
                 let twice = asked.any(|p| !p.told && matches!(p.request, Request::Append(..)));
                 assert!(!twice, "one append at a time");
@@ -440,18 +450,24 @@ impl World {
                 }
                 Request::Append(number, messages)
             }
-            Step::Read(ticket, read) => Request::Read(ticket, read),
-            Step::Forget(ticket, positions) => Request::Forget(ticket, positions),
-            Step::Attempt(ticket, attempt) => {
+            Step::Do(Order::Read(ticket, read)) => Request::Read(ticket, read),
+            Step::Do(Order::Forget(ticket, positions)) => Request::Forget(ticket, positions),
+            Step::Do(Order::Attempt(ticket, attempt)) => {
                 assert!(!attempt.entries.is_empty(), "an attempt runs something");
                 for entry in &attempt.entries {
                     let sent = &mut self.sent[usize::from(entry.payload[0])];
-                    assert_eq!(entry.ttl.is_some(), sent.timed, "its grain is to know");
-                    sent.attempted = true;
+                    assert_eq!(
+                        entry.ttl.is_some(),
+                        sent.expires.is_some(),
+                        "its grain is to know"
+                    );
+                    if sent.tried == Tried::Never {
+                        sent.tried = Tried::Sent;
+                    }
                 }
                 Request::Attempt(ticket, attempt)
             }
-            Step::Find(deletion) => Request::Find(Some(deletion)),
+            Step::Do(Order::Find(deletion)) => Request::Find(Some(deletion)),
             Step::Answer(number, answer) => {
                 let sent = &mut self.sent[number];
                 assert_eq!((sent.answer, sent.life), (None, self.life));
@@ -476,11 +492,7 @@ impl World {
                 }
                 return;
             }
-            Step::Lost {
-                line: _,
-                message,
-                loss,
-            } => return self.lose(message, loss),
+            Step::Lost { message, loss, .. } => return self.lose(message, loss),
             Step::Settled(id) => {
                 let watch = self.watches.get_mut(&id).expect("it is watched");
                 watch.heard += 1;
@@ -566,23 +578,23 @@ impl World {
         let era = self.era();
         let sent = &mut self.sent[number];
         assert_ne!(sent.told, Some(era), "{number} is told twice");
-        match loss {
-            Loss::Held { .. } => {
-                assert!(sent.stuck, "{number} can run");
-                assert_ne!(sent.held.replace(era), Some(era), "told twice");
-            }
-            _ => {
-                let refused = loss == Loss::Refused;
-                assert!(!refused || !sent.ran, "{number} ran: {sent:?}");
-                sent.lost = Some(loss);
-                sent.told = Some(era);
-                sent.expired = expired;
-            }
+        if let Loss::Held { .. } = loss {
+            assert!(sent.stuck, "{number} can run");
+            assert_ne!(sent.held.replace(era), Some(era), "told twice");
+        } else {
+            let refused = loss == Loss::Refused;
+            assert!(
+                !refused || sent.tried != Tried::Ran,
+                "{number} ran: {sent:?}"
+            );
+            sent.lost = Some(loss);
+            sent.told = Some(era);
+            sent.expired = expired;
         }
         let mut deletes = self.deletes.iter();
         let deleting = deletes.any(|it| it.era == era && it.number == Some(number));
         // Of what it stored and never attempted, the channel knows all.
-        let certain = sent.life == self.life && sent.asked == era.1 && !sent.attempted;
+        let certain = sent.life == self.life && sent.asked == era.1 && sent.tried == Tried::Never;
         assert!(
             deleting || !certain || loss != Loss::Lost,
             "{number} never ran"
@@ -606,7 +618,7 @@ impl World {
                     assert!(kept, "{number} is lost unseen: {sent:?}");
                 }
                 Some(Err(Loss::Refused)) => {
-                    let runs = sent.ran || stored.contains(&number);
+                    let runs = sent.tried == Tried::Ran || stored.contains(&number);
                     assert!(!runs, "{number} was refused, and runs: {sent:?}");
                 }
                 Some(Err(_)) => {}
@@ -651,19 +663,20 @@ impl World {
         let timed = self.maybe(|left| &mut left.timed);
         let stuck = self.maybe(|left| &mut left.stuck);
         let until = self.now + if hasty { SECOND } else { 100 * SECOND };
+        let expires = timed.then(|| self.wall() + SECOND);
         self.sent.push(Sent {
             grain,
             life: self.life,
             until,
             stuck,
-            timed,
+            expires,
             ..Sent::default()
         });
         let message = Unsettled {
             line: line(grain),
             message: fingerprint(number),
             payload: vec![u8::try_from(number).unwrap()],
-            expires: timed.then(|| self.wall() + SECOND),
+            expires,
         };
         self.machine.send(message, until, number);
     }
@@ -839,7 +852,7 @@ impl World {
     fn pass_time(&mut self) {
         let entries = self.log.entries.values().filter_map(|entry| entry.expires);
         let expires = entries
-            .map(|expires| expires - EPOCH)
+            .map(|expires| expires.saturating_sub(EPOCH))
             .filter(|&at| at > self.now);
         let next = expires.chain(self.machine.wake_at()).min();
         self.now = next.unwrap_or(self.now + SECOND);
@@ -920,8 +933,8 @@ impl World {
             let stored = self.log.entries.get(&entry.position);
             let expires = stored.and_then(|entry| entry.expires);
             // A slow link may hide how old the entry is.
-            let expired = expires.is_some_and(|expires| expires <= self.wall());
-            if expired && !self.maybe(|left| &mut left.late) {
+            let over = expires.is_some_and(|expires| expires <= self.wall());
+            if over && !self.maybe(|left| &mut left.late) {
                 break;
             }
             if self.sent[number].stuck && !self.mended {
@@ -947,7 +960,7 @@ impl World {
             // An attempt from before may still be on its way.
             let gone = sent.deleted.is_some_and(|before| asked > before);
             assert!(!gone, "{number} runs once its delete was answered");
-            sent.ran = true;
+            sent.tried = Tried::Ran;
             last = Some(entry.position);
             ran.push((entry.position, number));
         }
@@ -984,25 +997,31 @@ impl World {
         let machine = &mut self.machine;
         match &mut pending.request {
             Request::Identify(number) => {
-                let identity = reply.map(|reply| match reply {
-                    Reply::Identity(identity) => identity,
-                    other => panic!("{other:?}"),
+                let identity = reply.map(|reply| {
+                    let Reply::Identity(identity) = reply else {
+                        panic!("{reply:?}")
+                    };
+                    identity
                 });
                 machine.identified(*number, identity, now);
             }
             Request::List(number, _) => {
-                let page = reply.map(|reply| match reply {
-                    Reply::Page(page) => page,
-                    other => panic!("{other:?}"),
+                let page = reply.map(|reply| {
+                    let Reply::Page(page) = reply else {
+                        panic!("{reply:?}")
+                    };
+                    page
                 });
                 machine.listed(*number, page, now);
             }
             Request::Append(number, _) => {
-                let first = reply.map(|reply| match reply {
-                    Reply::First(first) => first,
-                    other => panic!("{other:?}"),
+                let stored = reply.map_or(Stored::Unknown, |reply| {
+                    let Reply::First(first) = reply else {
+                        panic!("{reply:?}")
+                    };
+                    first.map_or(Stored::Nothing, Stored::From)
                 });
-                machine.appended(*number, first, now);
+                machine.appended(*number, stored, now);
             }
             Request::Read(ticket, _) => {
                 let ticket = ticket.clone();
@@ -1012,9 +1031,11 @@ impl World {
             Request::Attempt(ticket, attempt) => {
                 let entries = attempt.entries.iter();
                 let messages: Vec<_> = entries.map(|e| (e.position, e.message)).collect();
-                let progress = reply.map(|reply| match reply {
-                    Reply::Progress(progress) => progress,
-                    other => panic!("{other:?}"),
+                let progress = reply.map(|reply| {
+                    let Reply::Progress(progress) = reply else {
+                        panic!("{reply:?}")
+                    };
+                    progress
                 });
                 machine.attempted(ticket, &messages, progress.as_ref(), now);
             }
@@ -1171,9 +1192,11 @@ fn logged((position, entry): (u64, &Unsettled)) -> Logged {
 }
 
 fn read(reply: Reply) -> Vec<Logged> {
-    match reply {
-        Reply::Logged(logged) => logged,
-        other => panic!("{other:?}"),
+    {
+        let Reply::Logged(logged) = reply else {
+            panic!("{reply:?}")
+        };
+        logged
     }
 }
 
@@ -1283,14 +1306,14 @@ fn steps(machine: &mut Machine<usize, ()>) -> Vec<Step<usize, ()>> {
 fn open(machine: &mut Machine<usize, ()>, number: u8) -> Vec<Step<usize, ()>> {
     let now = Duration::ZERO;
     let asked = steps(machine);
-    let Some(Step::Identify(question)) = asked.last() else {
+    let Some(Step::Do(Order::Identify(question))) = asked.last() else {
         panic!("{asked:?}");
     };
     let channel = ChannelId::from_bytes([number; 16]);
     let newest = None;
     machine.identified(*question, Some(Identity { channel, newest }), now);
     let listing = steps(machine);
-    let Some(Step::List(question, _)) = listing.last() else {
+    let Some(Step::Do(Order::List(question, _))) = listing.last() else {
         panic!("{listing:?}");
     };
     let (lines, next) = (Vec::new(), None);
@@ -1308,7 +1331,7 @@ fn send(machine: &mut Machine<usize, ()>, number: usize) -> (u64, Vec<Unsettled>
     };
     machine.send(message, SECOND, number);
     match steps(machine).pop() {
-        Some(Step::Append(batch, messages)) => (batch, messages),
+        Some(Step::Do(Order::Append(batch, messages))) => (batch, messages),
         other => panic!("{other:?}"),
     }
 }
@@ -1321,16 +1344,18 @@ fn an_answer_about_the_log_before_is_dropped() {
     let mut machine = Machine::new(ReplayConfig::default(), Seed::from_bytes([0; 16]));
     open(&mut machine, 1);
     let (batch, _) = send(&mut machine, 0);
-    machine.appended(batch, Some(Some(0)), now);
+    machine.appended(batch, Stored::From(0), now);
     machine.delete(line(0), 0, SECOND, ());
     let mut asked = steps(&mut machine);
-    let find = asked.iter().position(|step| matches!(step, Step::Find(_)));
-    let Step::Find(deletion) = asked.remove(find.unwrap()) else {
+    let find = asked
+        .iter()
+        .position(|step| matches!(step, Step::Do(Order::Find(_))));
+    let Step::Do(Order::Find(deletion)) = asked.remove(find.unwrap()) else {
         unreachable!()
     };
     // The log is replaced while it is asked to store the next one.
     let (batch, _) = send(&mut machine, 1);
-    machine.appended(batch, None, now);
+    machine.appended(batch, Stored::Unknown, now);
     let asked = open(&mut machine, 2);
     assert!(
         asked.contains(&Step::Deleted((), Err(Loss::Lost))),
@@ -1341,7 +1366,7 @@ fn an_answer_about_the_log_before_is_dropped() {
         "{asked:?}"
     );
     let (batch, messages) = send(&mut machine, 2);
-    machine.appended(batch, Some(Some(0)), now);
+    machine.appended(batch, Stored::From(0), now);
 
     let entry = [logged((0, &messages[0]))];
     let before = |ticket: &Ticket| Ticket {
@@ -1349,7 +1374,7 @@ fn an_answer_about_the_log_before_is_dropped() {
         ..ticket.clone()
     };
     let asked = steps(&mut machine);
-    let Some(Step::Read(ticket, _)) = asked.last() else {
+    let Some(Step::Do(Order::Read(ticket, _))) = asked.last() else {
         panic!("{asked:?}");
     };
     machine.found(deletion, Some(&entry), now);
@@ -1358,7 +1383,7 @@ fn an_answer_about_the_log_before_is_dropped() {
     assert_eq!(steps(&mut machine), []);
     machine.read(ticket.clone(), Some(entry.to_vec()), None, now);
     let asked = steps(&mut machine);
-    let [Step::Attempt(ticket, _)] = &asked[..] else {
+    let [Step::Do(Order::Attempt(ticket, _))] = &asked[..] else {
         panic!("{asked:?}");
     };
     let progress = Progress {
@@ -1371,7 +1396,7 @@ fn an_answer_about_the_log_before_is_dropped() {
     assert_eq!(steps(&mut machine), []);
     machine.attempted(ticket, &ran, Some(&progress), now);
     let asked = steps(&mut machine);
-    let [Step::Forget(ticket, _)] = &asked[..] else {
+    let [Step::Do(Order::Forget(ticket, _))] = &asked[..] else {
         panic!("{asked:?}");
     };
     machine.forgotten(&before(ticket), true, now);
@@ -1392,24 +1417,24 @@ fn a_drain_hears_of_nothing_that_came_after_it() {
     for (number, position) in [(0, 0), (1, 1)] {
         let (batch, messages) = send(&mut machine, number);
         entries.push(logged((position, &messages[0])));
-        machine.appended(batch, Some(Some(position)), now);
+        machine.appended(batch, Stored::From(position), now);
         if number == 0 {
             machine.watch(7);
             read = steps(&mut machine).pop();
         }
     }
-    let Some(Step::Read(ticket, _)) = read else {
+    let Some(Step::Do(Order::Read(ticket, _))) = read else {
         panic!("{read:?}");
     };
     machine.read(ticket, Some(entries.clone()), None, now);
     let attempt = steps(&mut machine).pop();
-    let Some(Step::Attempt(ticket, attempt)) = attempt else {
+    let Some(Step::Do(Order::Attempt(ticket, attempt))) = attempt else {
         panic!("{attempt:?}");
     };
     assert_eq!(attempt.entries.len(), 2);
     machine.delete(line(0), 0, SECOND, ());
     let find = steps(&mut machine).pop();
-    let Some(Step::Find(deletion)) = find else {
+    let Some(Step::Do(Order::Find(deletion))) = find else {
         panic!("{find:?}");
     };
     machine.found(deletion, Some(&entries), now);
@@ -1423,7 +1448,7 @@ fn a_drain_hears_of_nothing_that_came_after_it() {
     assert!(!asked.contains(&Step::Settled(7)), "{asked:?}");
     assert!(!asked.contains(&Step::Over(7)), "{asked:?}");
     assert_eq!(machine.kept(), 1);
-    let Some(Step::Forget(ticket, _)) = asked.pop() else {
+    let Some(Step::Do(Order::Forget(ticket, _))) = asked.pop() else {
         panic!("{asked:?}");
     };
     machine.forgotten(&ticket, true, now);

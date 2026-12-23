@@ -2,6 +2,7 @@
 //!
 //! See [`Machine`].
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::collections::VecDeque;
@@ -31,31 +32,14 @@ use crate::config::ReplayConfig;
 use crate::pace::Pace;
 use crate::schedule;
 use crate::schedule::Ran;
-use crate::schedule::Rules;
 use crate::schedule::Schedule;
 use crate::schedule::Work;
 use crate::seed::Domain;
 use crate::seed::Seed;
 
-impl From<&ReplayConfig> for Rules {
-    fn from(config: &ReplayConfig) -> Self {
-        Self {
-            attempt: config.entries,
-            under_way: config.under_way,
-            line: config.line,
-            channel: config.room,
-            pause: config.retry_every,
-            longest: config.retry_max,
-            jitter: config.retry_jitter,
-        }
-    }
-}
-
-/// What the channel is to do, and which method hears how that went. `S` is
-/// where the sender of a message waits for its answer, and `D` where whoever
-/// deletes an entry does.
+/// What the log or a grain is to do, and which method hears how that went.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Step<S, D> {
+pub(crate) enum Order {
     /// Ask the log which it is, then tell [`Machine::identified`].
     Identify(u64),
     /// Ask the log for a page of its lines, then tell [`Machine::listed`].
@@ -71,6 +55,24 @@ pub(crate) enum Step<S, D> {
     Attempt(Ticket, Attempt<Vec<u8>>),
     /// Read the entry at this position, then tell [`Machine::found`].
     Find(Deletion),
+}
+
+/// What the log did with a batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stored {
+    /// It stored the messages one after the other, from this position on.
+    From(u64),
+    Nothing,
+    /// It did not answer in time.
+    Unknown,
+}
+
+/// What the channel is to do. `S` is where the sender of a message waits for
+/// its answer, and `D` where whoever deletes an entry does.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Step<S, D> {
+    /// Have the log or a grain do this.
+    Do(Order),
     /// Tell a sender what became of its message.
     Answer(S, Result<(), Loss>),
     /// Tell whoever asked whether the entry was deleted: the log forgot it, or
@@ -152,7 +154,7 @@ enum State {
     Listing {
         /// Where the last page ended.
         after: Option<Line>,
-        found: Schedule<Line>,
+        found: Box<Schedule<Line>>,
     },
     Serving,
     /// Nobody knows whether the log stored the batch: it asks again which log
@@ -315,7 +317,7 @@ impl<S, D> Machine<S, D> {
             position,
             log,
         };
-        self.steps.push_back(Step::Find(deletion));
+        self.steps.push_back(Step::Do(Order::Find(deletion)));
     }
 
     /// Tell of each answer that settles any of the entries stored by now, or in
@@ -428,7 +430,7 @@ impl<S, D> Machine<S, D> {
         let State::Listing { found, .. } = mem::replace(&mut self.state, State::Serving) else {
             return;
         };
-        self.schedule = found;
+        self.schedule = *found;
         self.reserve_again();
         for mut watch in mem::take(&mut self.watches) {
             watch.1 = self.new_watch();
@@ -437,23 +439,25 @@ impl<S, D> Machine<S, D> {
         self.end_watches();
     }
 
-    /// The log answered whether it stored batch `number`, with the position of
-    /// its first message if so.
-    pub(crate) fn appended(&mut self, number: u64, first: Option<Option<u64>>, now: Duration) {
+    /// What the log answered of batch `number`, if it did.
+    pub(crate) fn appended(&mut self, number: u64, stored: Stored, now: Duration) {
         let asked = self.batch.as_ref().map(|batch| batch.number);
         if asked != Some(number) || !matches!(self.state, State::Serving) {
             return;
         }
-        if let Some(first) = first {
-            return self.decide(first, now);
+        match stored {
+            Stored::From(first) => self.decide(Some(first), now),
+            Stored::Nothing => self.decide(None, now),
+            Stored::Unknown => {
+                self.state = State::InDoubt;
+                self.question = Question::Due(now);
+            }
         }
-        self.state = State::InDoubt;
-        self.question = Question::Due(now);
     }
 
-    /// The log answered a [`Step::Read`]. An entry is over once the wall clock,
-    /// at `wall` since the Unix epoch, passed the end of its time to live.
-    /// While nobody can tell the time, the first entry with one waits.
+    /// The log answered a [`Order::Read`]. An entry is over once the wall
+    /// clock, at `wall` since the Unix epoch, passed the end of its time to
+    /// live. While nobody can tell the time, the first entry with one waits.
     pub(crate) fn read(
         &mut self,
         ticket: Ticket,
@@ -508,11 +512,12 @@ impl<S, D> Machine<S, D> {
                 limit,
                 entries,
             };
-            self.steps.push_back(Step::Attempt(ticket, attempt));
+            self.steps
+                .push_back(Step::Do(Order::Attempt(ticket, attempt)));
         }
     }
 
-    /// The log dropped the entries of a [`Step::Forget`], or may not have.
+    /// The log dropped the entries of a [`Order::Forget`], or may not have.
     pub(crate) fn forgotten(&mut self, ticket: &Ticket, done: bool, now: Duration) {
         if ticket.log != self.log {
             return;
@@ -570,7 +575,8 @@ impl<S, D> Machine<S, D> {
         self.changed(line);
     }
 
-    /// The log answered a [`Step::Find`] with what it has from the position on.
+    /// The log answered a [`Order::Find`] with what it has from the position
+    /// on.
     pub(crate) fn found(&mut self, deletion: Deletion, logged: Option<&[Logged]>, now: Duration) {
         let Deletion {
             line,
@@ -581,14 +587,12 @@ impl<S, D> Machine<S, D> {
             return;
         }
         let entry = logged.map(|logged| logged.first().filter(|entry| entry.position == position));
-        let ran = entry.flatten().and_then(|entry| {
-            let ran = self.schedule.deleted(&line, position, now)?;
-            Some((entry.message, ran))
-        });
+        let known = entry.flatten();
+        let deleted = known.filter(|_| self.schedule.deleted(&line, position, now));
         let Some(at) = self.deleting.iter().position(|it| it.is(&line, position)) else {
             return;
         };
-        if let Some((message, _)) = ran {
+        if let Some(&Logged { message, .. }) = deleted {
             self.deleting[at].found = true;
             // A crash may come before the log forgets it, and then it still
             // runs.
@@ -640,7 +644,7 @@ impl<S, D> Machine<S, D> {
         self.log += 1;
         self.state = State::Listing {
             after: None,
-            found: schedule(&self.config, self.seed, self.log, identity.newest),
+            found: Box::new(schedule(&self.config, self.seed, self.log, identity.newest)),
         };
         self.question = Question::Due(now);
     }
@@ -693,9 +697,9 @@ impl<S, D> Machine<S, D> {
             State::Listing { after, .. } => {
                 let after = after.clone();
                 let limit = self.config.page;
-                Step::List(number, Lines { after, limit })
+                Step::Do(Order::List(number, Lines { after, limit }))
             }
-            State::Opening | State::Serving | State::InDoubt => Step::Identify(number),
+            State::Opening | State::Serving | State::InDoubt => Step::Do(Order::Identify(number)),
         })
     }
 
@@ -720,7 +724,7 @@ impl<S, D> Machine<S, D> {
             lines,
             senders,
         });
-        Some(Step::Append(number, messages))
+        Some(Step::Do(Order::Append(number, messages)))
     }
 
     /// The log stored the batch from position `first` on, or did not.
@@ -773,7 +777,7 @@ impl<S, D> Machine<S, D> {
                 for deleting in deleting {
                     deleting.forget = Some(ticket.number);
                 }
-                Step::Forget(ticket, positions)
+                Step::Do(Order::Forget(ticket, positions))
             }
             Work::Read { from, entries } => {
                 let line = ticket.line.clone();
@@ -784,7 +788,7 @@ impl<S, D> Machine<S, D> {
                     entries,
                     bytes,
                 };
-                Step::Read(ticket, read)
+                Step::Do(Order::Read(ticket, read))
             }
         })
     }
@@ -846,7 +850,7 @@ impl<S, D> Machine<S, D> {
 /// The schedule of the `log`th log, whose pauses differ from those of others.
 fn schedule(config: &ReplayConfig, seed: Seed, log: u64, newest: Option<u64>) -> Schedule<Line> {
     let seeds = seed.child(log).draws(Domain::Pace);
-    Schedule::new(config.into(), seeds, newest)
+    Schedule::new(*config, seeds, newest)
 }
 
 #[cfg(test)]

@@ -21,12 +21,12 @@ use teatro::system::Line;
 use teatro::system::Loss;
 
 use super::machine::Machine;
+use super::machine::Order;
 use super::machine::Step;
 use super::messages::ChannelApi;
 use super::messages::Delete;
 use super::messages::Heard;
 use super::messages::Keep;
-use super::messages::Order;
 use super::messages::Todo;
 use super::messages::Turn;
 use super::messages::Watch;
@@ -113,25 +113,16 @@ impl<S: Silo> Channel<S> {
         self.forget_watches();
         let now = silo.binding().now();
         while let Some(step) = self.machine.next(now) {
-            let order = match step {
-                Step::Identify(number) => Order::Identify(number),
-                Step::List(number, lines) => Order::List(number, lines),
-                Step::Append(number, messages) => Order::Append(number, messages),
-                Step::Read(ticket, read) => Order::Read(ticket, read),
-                Step::Forget(ticket, positions) => Order::Forget(ticket, positions),
-                Step::Find(deletion) => Order::Find(deletion),
-                Step::Attempt(ticket, attempt) => Order::Attempt(ticket, attempt),
+            match step {
+                Step::Do(order) => self.orders.push(order),
                 Step::Answer(sender, stored) => {
                     answer::<S>(&sender, stored);
-                    continue;
                 }
                 Step::Deleted(asker, deleted) => {
                     answer::<S>(&asker, deleted);
-                    continue;
                 }
                 Step::Replaced(log) => {
                     replaced(log);
-                    continue;
                 }
                 Step::Lost {
                     line,
@@ -139,20 +130,16 @@ impl<S: Silo> Channel<S> {
                     loss,
                 } => {
                     self.report(silo, &line, message, loss);
-                    continue;
                 }
                 Step::Settled(id) => {
                     if let Some((_, told)) = self.watches.iter().find(|(it, _)| *it == id) {
                         answer::<S>(told, self.machine.kept());
                     }
-                    continue;
                 }
                 Step::Over(id) => {
                     self.watches.retain(|(it, _)| *it != id);
-                    continue;
                 }
-            };
-            self.orders.push(order);
+            }
         }
     }
 
@@ -161,17 +148,23 @@ impl<S: Silo> Channel<S> {
     fn advance_and_poke(&mut self, silo: &'static S) {
         self.advance(silo);
         if !self.orders.is_empty() || self.machine.wake_at() != self.wake_at {
-            let _poked_already =
-                ChannelsOf::<S>::try_send(&self.poke, Ok(Reply(Box::new(())))).is_err();
+            answer::<S>(&self.poke, ());
         }
     }
 
+    /// The name and version of `interface`, if it is routed through the
+    /// channel.
+    fn named(&self, interface: Fingerprint) -> Option<(&'static str, u16)> {
+        let mut routed = self.names.iter();
+        let found = routed.find(|(fingerprint, ..)| *fingerprint == interface);
+        found.map(|&(_, name, version)| (name, version))
+    }
+
     fn report(&self, silo: &'static S, line: &Line, message: Fingerprint, loss: Loss) {
-        let mut names = self.names.iter();
-        let named = names.find(|(interface, ..)| *interface == line.interface);
-        let version = named.map_or(0, |(.., version)| *version);
+        let named = self.named(line.interface);
+        let version = named.map_or(0, |(_, version)| version);
         let key: &dyn fmt::Debug = &line.key;
-        let grain = named.map(|(_, name, _)| (*name, key));
+        let grain = named.map(|(name, _)| (name, key));
         crate::delivery::report(silo, (line.interface, version, message), loss, grain);
     }
 
@@ -180,13 +173,9 @@ impl<S: Silo> Channel<S> {
     fn unanswered(&self, line: &Line, entries: &[(u64, Fingerprint)]) {
         #[cfg(feature = "tracing")]
         {
-            let named = self
-                .names
-                .iter()
-                .find(|(interface, ..)| *interface == line.interface);
             tracing::warn!(
                 target: crate::trace::GRAIN,
-                interface = named.map(|(_, name, _)| *name),
+                interface = self.named(line.interface).map(|(name, _)| name),
                 key = ?line.key,
                 position = entries.first().map(|(position, _)| position),
                 "an attempt of a persistent channel had no answer, and is made again"
@@ -248,8 +237,7 @@ duplicate::duplicate! {
             Keep { message, until, answer }: Keep<S>,
             cx: &mut Cx<S, ChannelApi<S>>,
         ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            let mut names = self.names.iter();
-            if names.any(|(interface, ..)| *interface == message.line.interface) {
+            if self.named(message.line.interface).is_some() {
                 self.machine.send(message, until, answer);
             } else {
                 // No host of the interface said how an attempt would reach its

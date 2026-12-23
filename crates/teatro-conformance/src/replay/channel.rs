@@ -35,7 +35,6 @@ use teatro::system::Lines;
 use teatro::system::LogApi;
 use teatro::system::Logged;
 use teatro::system::Read;
-use teatro::system::Receive;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::Unsettled;
@@ -44,7 +43,7 @@ use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::ChannelApi;
-use teatro_silo::Channels;
+use teatro_silo::Channels as _;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
@@ -105,7 +104,6 @@ use crate::LEFT;
 use crate::RIGHT;
 use crate::UNSAVABLE;
 use crate::Version;
-use crate::fenced_config;
 
 /// The binding of a silo that ends with everything it runs when the test drops
 /// what keeps it alive, as a process that crashes does.
@@ -352,7 +350,7 @@ const BRIEF: Duration = Duration::from_millis(300);
 const SMALL: usize = 256;
 
 /// How a silo of a scenario is set up.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Terms {
     me: KitPeer,
     /// Whether the silo is one of the cluster of all of these, and otherwise a
@@ -494,25 +492,12 @@ async fn live<B: Binding>(
 /// miss.
 fn read<B: Binding + SpawnLocal>(
     silo: &'static Office<B>,
-    mut frames: KitInbox<B>,
+    frames: KitInbox<B>,
     mut deaf: Receiver<B, ()>,
 ) {
-    let reading: LocalTask = Box::pin(async move {
-        while let Some((Receive { from, frame }, receipt)) = B::Channels::recv(&mut frames).await {
-            if matches!(frame.header.kind, Kind::Reply(_))
-                && B::Channels::try_recv(&mut deaf).is_some()
-            {
-                let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
-                continue;
-            }
-            let taking: LocalTask = Box::pin(async move {
-                let taken = Client::new(silo).receive_local(from, frame).await;
-                let _sender_gone = B::Channels::try_send(&receipt, taken);
-            });
-            let _executor_gone = silo.binding().offer_local(taking).await;
-        }
+    super::read::<B, _>(silo, frames, move |frame| {
+        matches!(frame.header.kind, Kind::Reply(_)) && B::Channels::try_recv(&mut deaf).is_some()
     });
-    assert!(silo.binding().spawn_local(reading).is_ok());
 }
 
 impl<B: Binding + SpawnLocal + Clone> Books<B> {
@@ -542,7 +527,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             entries: BTreeMap::new(),
             orders: stores,
         };
-        let claims = KitClaims::new(claiming().renew_every);
+        let claims = KitClaims::new(super::claiming().renew_every);
         let keeper: &'static Office<B> = Box::leak(Box::new(Office {
             binding: binding_of,
             config: SiloConfig::default(),
@@ -587,7 +572,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
         let (binding, tasks) = mortal(&self.reading.binding, terms.wall);
         let config = ClusterConfig {
             frame_limit: terms.frame_limit,
-            ..claiming()
+            ..super::claiming()
         };
         let shared = self.keeper.claims.share().filter(|_| terms.joins);
         let claims = shared.unwrap_or_else(|| {
@@ -608,7 +593,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
         });
         let mut outbox = Host::nothing();
         for _ in 0..terms.channels {
-            outbox = local::channel(&mut boot, terms.replay.clone());
+            outbox = local::channel(&mut boot, terms.replay);
         }
         let (Some(vault), Some(log)) = (self.keeper.vault.share(), self.keeper.log.share()) else {
             unreachable!("pinned grains can be shared");
@@ -692,7 +677,11 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             match event {
                 Event::Ran(n) => told.0.push(n),
                 Event::Lost(loss) => told.1.push(loss),
-                _ => {}
+                Event::Loaded
+                | Event::Saved(_)
+                | Event::Cleared
+                | Event::Refused
+                | Event::Waiting => {}
             }
         }
         told
@@ -712,14 +701,6 @@ fn no_slates<B: Binding>() -> Stored<Slate, Office<B>> {
     Stored {
         grains: Host::nothing(),
         store: Host::nothing(),
-    }
-}
-
-/// How the silos hold their claims.
-fn claiming() -> ClusterConfig {
-    ClusterConfig {
-        renew_every: Duration::from_millis(50),
-        ..fenced_config(Duration::from_millis(1))
     }
 }
 
@@ -1191,7 +1172,7 @@ pub async fn a_silent_log_holds_up_no_drain<H: Harness>(binding: H::Binding) {
 }
 
 /// A silo whose channel could not keep its promise does not start, and says
-/// why.
+/// why. One set up as it should be then does, over the same log.
 pub async fn channels_that_cannot_work_start_no_silo<H: Harness>(binding: H::Binding) {
     let mut books = Books::open(binding);
     let mut refusal = |terms| books.try_start::<H>(terms).err();
@@ -1211,4 +1192,9 @@ pub async fn channels_that_cannot_work_start_no_silo<H: Harness>(binding: H::Bin
         ..Terms::of(LEFT)
     });
     assert_eq!(twice, Some(NotStarted::SecondChannel));
+
+    let life = books.start::<H>(Terms::of(LEFT));
+    life.enter([1]).await;
+    books.holds(0).await;
+    assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1])));
 }

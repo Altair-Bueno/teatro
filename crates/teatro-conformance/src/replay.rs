@@ -840,10 +840,7 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
         let mut first: Option<&'static Archive<B>> = None;
         let sites = peers.map(|me| {
             let mut boot = Boot::new();
-            let config = ClusterConfig {
-                renew_every: Duration::from_millis(50),
-                ..fenced_config(Duration::from_millis(1))
-            };
+            let config = claiming();
             let shared =
                 first.and_then(|first| Some((first.claims.share()?, first.vault.share()?)));
             let (claims, vault) = shared.unwrap_or_else(|| {
@@ -898,7 +895,7 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
                 unreachable!("asserted above");
             };
             if let Some(frames) = frames.next() {
-                read(silo, frames);
+                read::<B, _>(silo, frames, |_| false);
             }
             Site {
                 silo,
@@ -1063,11 +1060,31 @@ async fn in_time_for<B: Binding, T>(binding: &B, what: &str, future: impl Future
     }
 }
 
+/// How the silos hold their claims.
+fn claiming() -> ClusterConfig {
+    ClusterConfig {
+        renew_every: Duration::from_millis(50),
+        ..fenced_config(Duration::from_millis(1))
+    }
+}
+
 /// Hand every frame arriving on `frames` to `silo`, each in a task of its own
-/// that tells its sender whether the silo took it.
-fn read<B: Binding + SpawnLocal>(silo: &'static Archive<B>, mut frames: KitInbox<B>) {
+/// that tells its sender whether the silo took it. The silo misses those that
+/// `misses` names, whose sender is told that it took them.
+fn read<B, S>(
+    silo: &'static S,
+    mut frames: KitInbox<B>,
+    mut misses: impl FnMut(&KitFrame) -> bool + 'static,
+) where
+    B: Binding,
+    S: Silo<Binding: SpawnLocal, Cluster = KitCluster>,
+{
     let reading: LocalTask = Box::pin(async move {
         while let Some((Receive { from, frame }, receipt)) = B::Channels::recv(&mut frames).await {
+            if misses(&frame) {
+                let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
+                continue;
+            }
             let taking: LocalTask = Box::pin(async move {
                 let taken = Client::new(silo).receive_local(from, frame).await;
                 let _sender_gone = B::Channels::try_send(&receipt, taken);

@@ -13,44 +13,14 @@ use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
 use core::time::Duration;
 
-use bon::Builder;
 use hashbrown::HashMap;
 use teatro::system::Held;
 use teatro::system::Progress;
 
 use crate::binding::Capacity;
+use crate::config::ReplayConfig;
 use crate::pace::Pace;
 use crate::seed::Draws;
-
-/// What a [`Schedule`] goes by.
-#[derive(Debug, Clone, Copy, Builder)]
-pub(crate) struct Rules {
-    /// How many entries an attempt carries at most.
-    pub(crate) attempt: NonZeroUsize,
-    /// How many lines may have an attempt under way at once, each of which
-    /// holds its messages in memory and has the log read. As many more may be
-    /// forgetting. A line whose grain does not answer takes one of these places
-    /// until the channel gives the attempt up, and then waits behind those that
-    /// were due before.
-    ///
-    /// The default is that of
-    /// [`ClusterConfig::in_flight`](crate::ClusterConfig::in_flight): more
-    /// would only wait for their way to another silo.
-    #[builder(default = Capacity::from_const(64))]
-    pub(crate) under_way: Capacity,
-    /// How many entries one line holds.
-    pub(crate) line: Capacity,
-    /// How many entries all lines hold together.
-    pub(crate) channel: Capacity,
-    /// The pause after the first failure of a line; it doubles with each
-    /// further one.
-    pub(crate) pause: Duration,
-    /// The longest pause, jitter aside.
-    pub(crate) longest: Duration,
-    /// Whether pauses are stretched at random, up to twice as long, so that
-    /// lines that failed together are not tried again together.
-    pub(crate) jitter: bool,
-}
 
 /// What the channel is to do next for a line. It tells how that went under the
 /// same number.
@@ -125,8 +95,8 @@ pub(crate) struct Full;
 ///
 /// A line does one thing at a time: it forgets in the log what is over, or it
 /// has one attempt, which begins with a read. Lines wait for each other only
-/// while as many are under way as [`Rules::under_way`] says, and then go in the
-/// order they became due in.
+/// while as many are under way as [`ReplayConfig::under_way`] says, and then go
+/// in the order they became due in.
 ///
 /// Each `now` is the time on one monotonic clock, such as that of
 /// [`Binding::now`](crate::Binding::now). Only [`Logged::expired`] goes by
@@ -177,7 +147,7 @@ pub(crate) struct Full;
 ///   begin anew, so such an answer could settle an entry that never ran.
 #[derive(Debug)]
 pub(crate) struct Schedule<L> {
-    rules: Rules,
+    config: ReplayConfig,
     seeds: Draws,
     lines: HashMap<L, Line>,
     attempts: Queue<L>,
@@ -351,22 +321,16 @@ impl Line {
     }
 
     /// The entry at `position` is over, unlike those before it. Tells whether
-    /// it ran, or `None` when the line has no such entry.
-    fn remove(&mut self, position: u64, fresh: u64) -> Option<Ran> {
+    /// the line has such an entry.
+    fn remove(&mut self, position: u64, fresh: u64) -> bool {
         let Ok(at) = self.known.binary_search(&position) else {
             // It may be one that no read returned yet.
             let unread = (self.from.max(self.ran)..fresh).contains(&position);
             if self.unread == 0 || !unread || !self.deleted.insert(position) {
-                return None;
+                return false;
             }
             self.gone.insert(position);
-            return Some(Ran::Perhaps);
-        };
-        let carried = matches!(self.doing, Doing::Attempting { last, .. } if position <= last);
-        let ran = if carried || position < self.ran {
-            Ran::Perhaps
-        } else {
-            Ran::Never
+            return true;
         };
         if self.is_oldest(position, fresh) {
             self.pass(position.saturating_add(1), fresh);
@@ -375,7 +339,7 @@ impl Line {
             self.held.remove(&position);
             self.gone.insert(position);
         }
-        Some(ran)
+        true
     }
 
     /// Take in what the log returned from `from` on.
@@ -401,8 +365,13 @@ impl Line {
                 self.ran = self.ran.max(position.saturating_add(1));
             }
             if expired {
-                let ran = self.remove(position, fresh);
-                sorted.expired.extend(ran.map(|ran| (position, ran)));
+                let ran = if position < self.ran {
+                    Ran::Perhaps
+                } else {
+                    Ran::Never
+                };
+                self.remove(position, fresh);
+                sorted.expired.push((position, ran));
             } else {
                 sorted.carried.push(position);
             }
@@ -455,9 +424,9 @@ impl Line {
     }
 
     /// The pause after another failure.
-    fn wait(&mut self, rules: &Rules, seeds: &mut Draws) -> Duration {
+    fn wait(&mut self, config: &ReplayConfig, seeds: &mut Draws) -> Duration {
         self.pace
-            .get_or_insert_with(|| Box::new(pace(rules.pause, rules, seeds)))
+            .get_or_insert_with(|| Box::new(pace(config.retry_every, config, seeds)))
             .wait()
     }
 
@@ -475,7 +444,7 @@ impl Line {
     }
 
     /// The attempt whose last entry is at `last` ended.
-    fn end(&mut self, last: u64, now: Duration, (rules, seeds): (&Rules, &mut Draws)) {
+    fn end(&mut self, last: u64, now: Duration, (config, seeds): (&ReplayConfig, &mut Draws)) {
         let first = self.known.front().copied();
         let Some(oldest) = first.filter(|&first| first <= last) else {
             return self.go_on();
@@ -483,17 +452,22 @@ impl Line {
         self.alone = self.alone.max(last.saturating_add(1));
         let pause = if self.held.contains(&oldest) {
             self.pace = None;
-            pace(rules.longest, rules, seeds).wait()
+            pace(config.retry_max, config, seeds).wait()
         } else {
-            self.wait(rules, seeds)
+            self.wait(config, seeds)
         };
         self.pause = now.saturating_add(pause);
     }
 }
 
 /// Pauses that grow from `shortest` up to the longest.
-fn pace(shortest: Duration, rules: &Rules, seeds: &mut Draws) -> Pace {
-    Pace::new(shortest, rules.longest, rules.jitter, seeds.draw())
+fn pace(shortest: Duration, config: &ReplayConfig, seeds: &mut Draws) -> Pace {
+    Pace::new(
+        shortest,
+        config.retry_max,
+        config.retry_jitter,
+        seeds.draw(),
+    )
 }
 
 impl<L: Clone + Eq + Hash> Schedule<L> {
@@ -501,9 +475,9 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
     /// log that gave out positions up to `newest` before this, if any: see
     /// [`Identity::newest`](teatro::system::Identity::newest). Nothing may have
     /// been appended since the log was asked for it.
-    pub(crate) fn new(rules: Rules, seeds: Draws, newest: Option<u64>) -> Self {
+    pub(crate) fn new(config: ReplayConfig, seeds: Draws, newest: Option<u64>) -> Self {
         Self {
-            rules,
+            config,
             seeds,
             lines: HashMap::new(),
             attempts: Queue::new(),
@@ -524,7 +498,7 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
         if self.lines.contains_key(line) {
             return;
         }
-        let trial = self.rules.attempt.get();
+        let trial = self.config.entries.get();
         self.change(line, now, |line, _, _| {
             line.trial = trial;
             line.unread = entries.get();
@@ -544,7 +518,7 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
             .lines
             .get(line)
             .map_or(0, |line| line.entries() + line.asked);
-        if full(self.rules.line, taken) || full(self.rules.channel, self.entries + self.asked) {
+        if full(self.config.line, taken) || full(self.config.room, self.entries + self.asked) {
             return Err(Full);
         }
         self.lines.entry_ref(line).or_insert_with(Line::new).asked += 1;
@@ -575,7 +549,7 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
     /// that waited longest first. To be asked until it has none, after every
     /// event and at [`wake_at`](Self::wake_at).
     pub(crate) fn next(&mut self, now: Duration) -> Option<Step<L>> {
-        let room = self.rules.under_way;
+        let room = self.config.under_way;
         let begun = self.forgets.begin(room, now);
         let key = begun.or_else(|| self.attempts.begin(room, now))?;
         let line = self.lines.get_mut(&key)?;
@@ -588,7 +562,7 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
             line.doing = Doing::Reading(number);
             Work::Read {
                 from: line.from,
-                entries: line.size(self.rules.attempt),
+                entries: line.size(self.config.entries),
             }
         };
         Some(Step {
@@ -601,7 +575,7 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
     /// When the next pause ends, if a line waits for one that could then begin
     /// its step.
     pub(crate) fn wake_at(&self) -> Option<Duration> {
-        let room = self.rules.under_way;
+        let room = self.config.under_way;
         let queues = [self.forgets.wake_at(room), self.attempts.wake_at(room)];
         queues.into_iter().flatten().min()
     }
@@ -634,7 +608,7 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
         now: Duration,
     ) -> Sorted {
         let fresh = self.fresh;
-        self.change_known(line, now, |line, rules, seeds| {
+        self.change_known(line, now, |line, config, seeds| {
             if line.doing != Doing::Reading(number) {
                 return Sorted::default();
             }
@@ -647,7 +621,7 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
             if missing {
                 // The log should have returned what it stored: do not ask again
                 // at once.
-                line.log_pause = now.saturating_add(line.wait(rules, seeds));
+                line.log_pause = now.saturating_add(line.wait(config, seeds));
             }
             sorted
         })
@@ -664,13 +638,13 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
         now: Duration,
     ) -> News {
         let fresh = self.fresh;
-        self.change_known(line, now, |line, rules, seeds| {
+        self.change_known(line, now, |line, config, seeds| {
             let news = line.settle(progress, fresh);
             if news.settled {
                 line.go_on();
             }
             if let Some(Doing::Attempting { last, .. }) = line.finish(number) {
-                line.end(last, now, (rules, seeds));
+                line.end(last, now, (config, seeds));
             }
             news
         })
@@ -678,13 +652,13 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
 
     /// Step `number` failed or got no answer in time.
     pub(crate) fn failed(&mut self, line: &L, number: u64, now: Duration) {
-        self.change_known(line, now, |line, rules, seeds| match line.finish(number) {
+        self.change_known(line, now, |line, config, seeds| match line.finish(number) {
             Some(Doing::Attempting { last, .. }) => {
                 line.ran = line.ran.max(last.saturating_add(1));
-                line.end(last, now, (rules, seeds));
+                line.end(last, now, (config, seeds));
             }
             Some(Doing::Forgetting(..) | Doing::Reading(_)) => {
-                line.log_pause = now.saturating_add(line.wait(rules, seeds));
+                line.log_pause = now.saturating_add(line.wait(config, seeds));
             }
             Some(Doing::Nothing | Doing::Waiting(..)) | None => {}
         });
@@ -692,18 +666,18 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
 
     /// The operator deleted the entry of `line` at `position`. An attempt under
     /// way may still run it. The log is told to forget it once the line does
-    /// nothing else. Tells whether it ran, or `None` when nothing was deleted:
-    /// the entry is over already, or [`stored`](Self::stored) did not tell of
-    /// it yet, or there never was one.
-    pub(crate) fn deleted(&mut self, line: &L, position: u64, now: Duration) -> Option<Ran> {
+    /// nothing else. `false` when nothing was deleted: the entry is over
+    /// already, or [`stored`](Self::stored) did not tell of it yet, or there
+    /// never was one.
+    pub(crate) fn deleted(&mut self, line: &L, position: u64, now: Duration) -> bool {
         let fresh = self.fresh;
         self.change_known(line, now, |line, _, _| {
             let oldest = line.is_oldest(position, fresh);
-            let ran = line.remove(position, fresh);
+            let deleted = line.remove(position, fresh);
             if oldest {
                 line.go_on();
             }
-            ran
+            deleted
         })
     }
 
@@ -746,7 +720,7 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
         &mut self,
         line: &L,
         now: Duration,
-        change: impl FnOnce(&mut Line, &Rules, &mut Draws) -> T,
+        change: impl FnOnce(&mut Line, &ReplayConfig, &mut Draws) -> T,
     ) -> T {
         if self.lines.contains_key(line) {
             self.change(line, now, change)
@@ -762,13 +736,13 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
         &mut self,
         key: &L,
         now: Duration,
-        change: impl FnOnce(&mut Line, &Rules, &mut Draws) -> T,
+        change: impl FnOnce(&mut Line, &ReplayConfig, &mut Draws) -> T,
     ) -> T {
         let line = self.lines.entry_ref(key).or_insert_with(Line::new);
         self.entries -= line.entries();
         self.asked -= line.asked;
         let before = line.doing.step();
-        let changed = change(line, &self.rules, &mut self.seeds);
+        let changed = change(line, &self.config, &mut self.seeds);
         self.entries += line.entries();
         self.asked += line.asked;
 

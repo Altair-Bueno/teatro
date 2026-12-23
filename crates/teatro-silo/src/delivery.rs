@@ -548,7 +548,7 @@ macro_rules! delivery {
             };
             use crate::channel::{ChannelApi, Delete, Keep};
             use crate::context::{Awaiting, deadline_of, downcast};
-            use crate::host::{ChannelsOf, Envelope, Implemented, Mail, Mailbox, ReplyReceiver, Resolved, Sink, Target, recv_within};
+            use crate::host::{ChannelsOf, Envelope, Implemented, Mail, Mailbox, ReplyReceiver, ReplySender, Resolved, Sink, Target, recv_within};
             use super::{Asking, Handed, Leaving, Lent, Patience, Place, Turn, Whereabouts, wait_out};
 
             type SenderOf<S, T> = <ChannelsOf<S> as crate::binding::Channels>::Sender<T>;
@@ -2115,13 +2115,31 @@ macro_rules! delivery {
                     return Err((msg, Loss::Refused));
                 };
                 let until = until(silo, deadline);
-                let (answer, stored) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let keep = Keep { message, until, answer };
-                let asked = offer(silo, channel, until, keep, |keep| Envelope::internal((), keep.into()));
-                if asked.await.is_err() {
+                let asked = ask(silo, channel, until, |answer| Keep { message, until, answer });
+                let Some(stored) = asked.await else {
                     return Err((msg, Loss::Refused));
-                }
+                };
                 told::<S, _>(stored).await.map_err(|loss| (msg, loss))
+            }
+
+            /// Queue for `channel` what `msg` makes of where to answer it, once
+            /// there is room or until `until`: where the answers come, or
+            /// `None` when it was not queued.
+            pub(crate) async fn ask<S, T>(
+                silo: &'static S,
+                channel: Mailbox<ChannelApi<S>, S>,
+                until: Duration,
+                msg: impl FnOnce(ReplySender<S>) -> T,
+            ) -> Option<ReplyReceiver<S>>
+            where
+                S: Silo,
+                T: Into<<ChannelApi<S> as GrainInterface>::Request>,
+                $($offer)*
+                $($persistent)*
+            {
+                let (answer, answers) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let asked = offer(silo, channel, until, msg(answer), |msg| Envelope::internal((), msg.into()));
+                asked.await.is_ok().then_some(answers)
             }
 
             /// What the persistent channel answers to who waits at `answer`,
@@ -2157,12 +2175,10 @@ macro_rules! delivery {
                 let line = Line { interface: Fingerprint::interface::<J>(), key: key.as_ref().to_vec() };
                 drop(key);
                 let until = until(silo, None);
-                let (answer, deleted) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let delete = Delete { line, position, until, answer };
-                let asked = offer(silo, channel, until, delete, |it| Envelope::internal((), it.into()));
-                if asked.await.is_err() {
+                let asked = ask(silo, channel, until, |answer| Delete { line, position, until, answer });
+                let Some(deleted) = asked.await else {
                     return Err(CallError::Refused);
-                }
+                };
                 told::<S, _>(deleted).await.map_err(CallError::from)
             }
 
@@ -2600,7 +2616,7 @@ delivery!(
     [
         S: Sync,
         ChannelsOf<S>: crate::binding::SendChannels,
-        crate::host::ReplySender<S>: Send,
+        ReplySender<S>: Send,
         ReplyReceiver<S>: Send,
     ],
     [
@@ -2628,13 +2644,13 @@ delivery!(
         Mailbox<J, S, Mail<J, S>>: Send,
         Mailbox<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
-        crate::host::ReplySender<S>: Send,
+        ReplySender<S>: Send,
     ],
     [
         S: Sync,
         ChannelsOf<S>: crate::binding::SendChannels,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
-        crate::host::ReplySender<S>: Send,
+        ReplySender<S>: Send,
         ReplyReceiver<S>: Send,
         Mailbox<crate::cluster::CallsApi<S>, S>: Send,
         Envelope<crate::cluster::CallsApi<S>, S>: Send,

@@ -348,7 +348,11 @@ macro_rules! attempts {
                 let asked = silo.binding().now();
                 let attempted = decode::<J, S, _>(silo, &attempt);
                 let holder = match offer::<J, S>(silo, key.clone(), attempted, None, Patience::Wait).await {
-                    Offered::Queued(answer) => return answered::<S>(answer).await,
+                    Offered::Queued(answer) => {
+                        // The grain has its own copy of the messages.
+                        drop(attempt);
+                        return answered::<S>(answer).await;
+                    }
                     Offered::Answered(progress) => return Some(progress),
                     Offered::Unknown => return None,
                     Offered::Elsewhere(holder) => holder,

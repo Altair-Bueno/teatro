@@ -36,7 +36,6 @@ use crate::binding::Capacity;
 use crate::binding::Channels;
 use crate::binding::Route;
 use crate::binding::Silo;
-use crate::channel::ChannelApi;
 use crate::channel::Routed;
 use crate::channel::Routing;
 use crate::cluster::Berth;
@@ -1004,8 +1003,8 @@ struct Waits<S: Silo> {
     activators: Vec<Asker<S>>,
     /// What the other pinned grains have queued.
     pinned: Vec<Asker<S>>,
-    /// The persistent channel, which goes on with what it stored.
-    channels: Vec<Mailbox<ChannelApi<S>, S>>,
+    /// What pinned grains go on with that is in no mailbox.
+    settled: Vec<RetireHook<S>>,
     /// The one-way requests and outcomes on their way to other silos.
     landed: Vec<RetireHook<S>>,
     /// Where the silo's ingress hears that it takes something from peers no
@@ -1014,6 +1013,8 @@ struct Waits<S: Silo> {
     /// The end of the silo's lease, as it then holds nothing the cluster
     /// must know about.
     left: Vec<RetireHook<S>>,
+    /// What is still to be told once all that is over.
+    drained: Vec<RetireHook<S>>,
 }
 
 /// What a silo's ingress takes from peers no more, for the pinned, pooled
@@ -1050,6 +1051,7 @@ impl<S: Silo> fmt::Debug for Boot<S> {
             .field("fences", &self.hooks.fences.len())
             .field("served", &self.hooks.served.len())
             .field("networked", &self.join.is_some())
+            .field("routing", &self.routing.len())
             .field("channels", &self.channels.len())
             .finish()
     }
@@ -1074,10 +1076,11 @@ impl<S: Silo> Boot<S> {
                 replied: Vec::new(),
                 activators: Vec::new(),
                 pinned: Vec::new(),
-                channels: Vec::new(),
+                settled: Vec::new(),
                 landed: Vec::new(),
                 shutters: Vec::new(),
                 left: Vec::new(),
+                drained: Vec::new(),
             },
             hooks: Hooks {
                 reached: Vec::new(),
@@ -1128,14 +1131,12 @@ impl<S: Silo> Boot<S> {
         self.routing.push(routing);
     }
 
-    /// Start the persistent channel behind `mailbox` with `start`, once the
-    /// silo joined its cluster.
+    /// Start the persistent channel with `start`, once the silo joined its
+    /// cluster.
     pub(crate) fn channel(
         &mut self,
-        mailbox: Mailbox<ChannelApi<S>, S>,
         start: impl FnOnce(&'static S, Vec<Routed<S>>) -> Result<(), Refused> + 'static,
     ) {
-        self.waits.channels.push(mailbox);
         self.channels.push(Box::new(start));
     }
 
@@ -1151,12 +1152,10 @@ impl<S: Silo> Boot<S> {
             }
         }
         match self.channels.len() {
-            0 => {}
-            1 if silo.network().is_none() => return Err(NotStarted::NoNetwork),
-            1 => {}
-            _ => return Err(NotStarted::SecondChannel),
+            1 if silo.network().is_none() => Err(NotStarted::NoNetwork),
+            0 | 1 => Ok(routed),
+            _ => Err(NotStarted::SecondChannel),
         }
-        Ok(routed)
     }
 
     pub(crate) fn defer(
@@ -1228,6 +1227,32 @@ impl<S: Silo> Boot<S> {
         self.waits
             .landed
             .push(Box::new(move |silo, until| Box::pin(landed(silo, until))));
+    }
+
+    /// [`on_landed`](Self::on_landed), before that and once the mailboxes of
+    /// pinned grains are empty, to wait for what such a grain goes on with.
+    pub(crate) fn on_settled<F>(
+        &mut self,
+        settled: impl Fn(&'static S, Option<Duration>) -> F + 'static,
+    ) where
+        F: Future<Output = Drained> + 'static,
+    {
+        self.waits
+            .settled
+            .push(Box::new(move |silo, until| Box::pin(settled(silo, until))));
+    }
+
+    /// [`on_landed`](Self::on_landed), at the very end of the drain, to tell
+    /// what is left.
+    pub(crate) fn on_drained<F>(
+        &mut self,
+        drained: impl Fn(&'static S, Option<Duration>) -> F + 'static,
+    ) where
+        F: Future<Output = Drained> + 'static,
+    {
+        self.waits
+            .drained
+            .push(Box::new(move |silo, until| Box::pin(drained(silo, until))));
     }
 
     /// Where the silo's ingress hears that it takes no more of what `what`
@@ -1716,7 +1741,8 @@ impl<S: Silo> Running<S> {
         let activators = self.waits.activators.clone();
         let pinned = self.waits.pinned.clone();
         let shutters = self.waits.shutters.clone();
-        let channels = self.waits.channels.clone();
+        let pinned_settled = call(&self.waits.settled, silo, until);
+        let drained = call(&self.waits.drained, silo, until);
         let landed = call(&self.waits.landed, silo, until);
         let left = call(&self.waits.left, silo, until);
         async move {
@@ -1763,9 +1789,7 @@ impl<S: Silo> Running<S> {
                 for (asked, ask) in waits {
                     settled = settled.and(crate::backlog::settle(silo, asked, ask, until).await);
                 }
-                for channel in &channels {
-                    crate::channel::settle(silo, channel, until).await;
-                }
+                settled = settled.and(pinned_settled.await);
                 if until.is_some() || !settled.cut_short {
                     settled = settled.and(landed.await);
                 }
@@ -1780,10 +1804,8 @@ impl<S: Silo> Running<S> {
             let activators = activators.into_iter().zip(firsts.into_iter().map(Some));
             let looks = activators.chain(pinned.into_iter().map(|asked| (asked, None)));
             let looks = looks.map(|(asked, first)| crate::backlog::look(silo, asked, first, began));
-            let keeping = channels.iter().map(|it| crate::channel::kept(silo, it));
-            let (looks, kept) = join(join_all(looks), join_all(keeping)).await;
-            let mut report = looks.into_iter().fold(report, Drained::and);
-            report.kept = kept.into_iter().sum();
+            let (looks, drained) = join(join_all(looks), drained).await;
+            let report = looks.into_iter().fold(report.and(drained), Drained::and);
             #[cfg(feature = "tracing")]
             if report.is_clean() {
                 tracing::info!(target: crate::trace::CLUSTER, "silo drained");
