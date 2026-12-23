@@ -327,6 +327,40 @@ pub async fn silos_take_no_one_way_messages_after_a_drain_cut_short<H: Harness>(
     }
 }
 
+/// Nor does it after a drain whose future was dropped once the silo had begun
+/// to decline them, and the next drain ends clean.
+pub async fn silos_take_no_one_way_messages_after_a_dropped_drain<H: Harness>(binding: H::Binding) {
+    for hosting in KEPT {
+        let (mut yard, [one, none]) = departing::<H>(binding.clone()).await;
+        let two = yard.start(TWO, &[THERE], None).await;
+        yard.finds(&two, THERE, Some(TWO)).await;
+        for site in [&none, &two] {
+            learn(&mut yard, site, hosting, HERE).await;
+        }
+        let release = occupy(&mut yard, &one, hosting, MOVED).await;
+        let _later = succeed(&mut yard).await;
+        let declined = Box::pin(async {
+            for item in 1.. {
+                assert_eq!(none.post(hosting, HERE, item).await, Ok(()));
+                let (at, key, turn) = yard.turn().await;
+                assert_eq!((key, turn), (HERE, Ran::Stow(item)), "{hosting:?}");
+                if at == LATER {
+                    break;
+                }
+            }
+        });
+        let drain = Box::pin(one.running.drain(DrainConfig::default()));
+        let ended = matches!(select(drain, declined).await, Either::Left(_));
+        assert!(!ended, "{hosting:?}: the drain did not wait for a turn");
+        assert_eq!(two.post(hosting, HERE, 0).await, Ok(()));
+        assert_eq!(yard.turn().await, (LATER, HERE, Ran::Stow(0)));
+        drop(release);
+        let drained = one.running.drain(DrainConfig::default()).await;
+        assert_eq!(drained, Drained::default(), "{hosting:?}");
+        assert!(yard.is_quiet(), "{hosting:?}");
+    }
+}
+
 /// A one-way message for a grain that lives on a third silo is sent on by a
 /// silo that drained, as before.
 pub async fn silos_that_drained_send_on_what_lives_elsewhere<H: Harness>(binding: H::Binding) {

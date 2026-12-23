@@ -15641,6 +15641,7 @@ macro_rules! conformance_tests {
             drains_end_clean_under_a_stream_of_one_way_messages,
             outcomes_reach_a_silo_until_its_drain_ends,
             silos_take_no_one_way_messages_after_a_drain_cut_short,
+            silos_take_no_one_way_messages_after_a_dropped_drain,
             silos_that_drained_send_on_what_lives_elsewhere,
         );
         $crate::conformance_tests!(@open $harness;
