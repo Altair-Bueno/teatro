@@ -32,7 +32,13 @@ tikv-jemallocator = { workspace = true }
 dhat = { workspace = true }
 hdrhistogram = { workspace = true }
 teatro-fixtures = { workspace = true }
+teatro-nats = { workspace = true }
+teatro-silo = { workspace = true, features = ["serde"] }
 teatro-tonic = { workspace = true }
+teatro-turso = { workspace = true }
+async-nats = { workspace = true, features = ["jetstream"] }
+rustix = { workspace = true, features = ["std", "time"] }
+turso = { workspace = true }
 bytes = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["alloc"] }
 postcard = { workspace = true, features = ["alloc"] }
@@ -72,6 +78,11 @@ bench = false
 
 [[bench]]
 name = "latency"
+harness = false
+bench = false
+
+[[bench]]
+name = "scans"
 harness = false
 bench = false
 

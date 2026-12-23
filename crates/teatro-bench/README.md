@@ -15,6 +15,7 @@ crate: it measures.
 | `mise run bench-profile <bench> <filter> [seconds]`      | Run benchmarks under the `samply` sampling profiler                                   |
 | `mise run bench-alloc [filter]`                          | Count allocations and bytes per message with `dhat` and print a table                 |
 | `mise run bench-latency [filter]`                        | Print latency percentiles of request-reply under contention                           |
+| `mise run bench-scans`                                   | Print the time and processor time of a silo's look through the stored timers          |
 
 `filter` is a regular expression over benchmark names, as criterion takes it.
 `TEATRO_BENCH_PROFILE=quick` selects the quick profile for any command,
@@ -214,12 +215,12 @@ channels.
 
 ## Harnesses that are not criterion benchmarks
 
-Criterion measures time only and reports means and medians. Two targets with
+Criterion measures time only and reports means and medians. Three targets with
 `harness = false` print what it cannot. They are excluded from a plain
 `cargo bench -p teatro-bench` (their manifest entries say `bench = false`), so
 `bench`, `bench-save` and `bench-compare` do not run them; run them by name.
-Both read `BenchConfig`, so `TEATRO_BENCH_PROFILE=quick` shortens them, and
-both take one optional argument, a substring of a scenario name, to print
+All read `BenchConfig`, so `TEATRO_BENCH_PROFILE=quick` shortens them. The
+first two take one optional argument, a substring of a scenario name, to print
 only those rows.
 
 ### `mise run bench-alloc`: allocations per message
@@ -273,6 +274,17 @@ the requests that would have followed it and is recorded once: the high
 percentiles of a closed loop understate what an open-loop load would see. The
 run uses jemalloc.
 
+### `mise run bench-scans`: looks for the timers of crashed silos
+
+`benches/scans.rs` fills the store of the reminder grains with `scanned`
+tables of one timer each, none of them due, and reads them all `scan_looks`
+times for each page size of `scan_pages`, as a silo's `Lookout` does. The
+table gives the pages, the elapsed time, and the processor time of the
+silo's thread and of all threads of the process, for the look with the median
+processor time. The processor time is what to compare on a busy machine. The
+tables are in SQLite, and in NATS where its server can be started; what that
+server spends is not counted.
+
 ## Not measured, and why
 
 - Delivery across silos with real etcd or NATS directories: needs servers
@@ -283,5 +295,4 @@ run uses jemalloc.
 - New groups on alternative channel adapters: those are covered by `delivery`
   and `fanout` in `silo.rs` only.
 - Stateless one-way messages: stateless grains are read-only.
-- The cost of tracing, turso or other stores: their crates are not
-  dependencies of this one.
+- The cost of tracing, and of turso and other stores outside `bench-scans`.

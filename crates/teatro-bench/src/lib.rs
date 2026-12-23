@@ -135,6 +135,17 @@ pub struct BenchConfig {
     /// How many significant decimal digits the latency histograms keep.
     #[builder(default = 3)]
     pub latency_precision: u8,
+    /// How many tables of reminder grains the scan harness reads, one
+    /// scenario each, in growing order.
+    #[builder(default = vec![10_000, 100_000])]
+    pub scanned: Vec<u32>,
+    /// How many of them a page holds, one scenario each.
+    #[builder(default = [64, 256, 1024].map(|page| NonZeroUsize::new(page).unwrap()).to_vec())]
+    pub scan_pages: Vec<NonZeroUsize>,
+    /// How many times each scenario of the scan harness reads all tables; it
+    /// reports the look in the middle.
+    #[builder(default = 5)]
+    pub scan_looks: usize,
 }
 
 impl Default for BenchConfig {
@@ -164,6 +175,8 @@ impl BenchConfig {
             .allocation_warmup(100)
             .latency_requests(5000)
             .latency_warmup(500)
+            .scanned(vec![1000])
+            .scan_looks(1)
             .build()
     }
 

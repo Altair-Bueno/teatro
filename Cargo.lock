@@ -3994,6 +3994,7 @@ name = "teatro-bench"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-nats",
  "bon",
  "bytes",
  "criterion",
@@ -4004,15 +4005,19 @@ dependencies = [
  "hdrhistogram",
  "loole",
  "postcard",
+ "rustix 1.1.6",
  "serde",
  "teatro",
  "teatro-conformance",
  "teatro-fixtures",
+ "teatro-nats",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
+ "teatro-turso",
  "tikv-jemallocator",
  "tokio",
+ "turso",
 ]
 
 [[package]]
