@@ -1,6 +1,6 @@
 # Replay after a crash
 
-A silo whose user plugs in a persistent channel runs, once it starts again, every one-way message it accepted and did not confirm. **A silo can run and settle what a channel would hand it, but there is no channel yet.** What was decided and rejected is under "Replay" in [decisions.md](../decisions.md).
+A silo whose user plugs in a persistent channel runs, once it starts again, every one-way message it accepted and did not confirm. **A silo can have what a channel would hand it run and settled, wherever the grain lives, but there is no channel yet.** What was decided and rejected is under "Replay" in [decisions.md](../decisions.md).
 
 The case it is for: large amounts of data that need no answer, in a homogeneous cluster whose silos all stop because the database of their grains failed. The operator mends it and starts the silos again, and they run what was pending. Where another silo takes grains over after a crash, nobody plugs a channel in, and nothing changes.
 
@@ -20,13 +20,14 @@ A refused save thus needs no restart: that grain's entries wait until the store 
 
 ## Settling
 
-A silo runs the attempts for grains that live on it: see `Client::attempt_local` in teatro-silo, `Attempt` and `Progress` in teatro-system, `Virtual::settled` and `Settled` in teatro-core, and the scenarios in `replay.rs` of teatro-conformance. What a channel has to know besides:
+`Client::attempt` hands an attempt to the silo where its grain lives, which runs it: see `Client::attempt_local` in teatro-silo, `Attempt` and `Progress` in teatro-system, `Virtual::settled` and `Settled` in teatro-core, and the scenarios in `replay.rs` of teatro-conformance. What a channel has to know besides:
 
-- `Client::attempt_local` waits for its answer without a limit, so the channel sets its own, and tries again when it passed. It hears nothing when the attempt never began, and does not learn why.
+- It waits for the answer of a grain on its own silo without a limit, so the channel sets its own, and tries again when it passed. For that of a grain elsewhere it waits for a response timeout. It hears nothing when the attempt never began, and does not learn why.
+- An attempt for a grain that moved goes unanswered, and the next one asks the directory where the grain lives. So the first pause should be short.
 - An answer that settles less than the attempt carried does not say whether the limit, a fence or a drain, a refused save, or an entry whose time ran out ended it. It says so only of an entry that can never run. It does tell how far entries ran without being settled, and none behind that ran in this attempt.
-- A drain ends an attempt between two entries. The attempts still queued then run nothing, and are answered with what was settled before. One that comes later waits for that activation to end, and then goes unanswered.
-- When no entry of an attempt can be decoded, the silo answers without asking the grain, as a mailbox holds only decoded requests. So an entry that was settled, and that the grain's silo can no longer decode when it comes again, is held instead of settled. It still takes effect once, and settles once the silo can decode it again.
-- A late answer still settles what it names. It must reach the channel directly, as the calls grain drops late replies.
+- A drain ends an attempt between two entries. The attempts still queued then run nothing, and are answered with what was settled before. One made on that silo later waits for the activation to end and then follows the grain to its next silo, and one from another silo goes unanswered at once.
+- When no entry of an attempt can be decoded, the grain's silo answers without asking the grain, as a mailbox holds only decoded requests. So an entry that was settled, and that this silo can no longer decode when it comes again, is held instead of settled. It still takes effect once, and settles once the silo can decode it again.
+- An answer that comes too late from another silo is dropped. The next attempt runs none of what is settled, and its answer names it.
 
 **An entry whose time to live ran out does not run.** The channel hands out none, and an attempt ends before one that ran out on the way, so that what an answer settles never passes it: that answer may be lost, or come after the entry was forgotten. The channel finds it expired when it reads it next, by its own clock, tells of the loss and forgets it. If its clock is behind the one of the grain's silo, it hands the entry over again after the usual pause. Time in the channel counts, the time its silo was down included, so a channel needs a wall clock, or refuses messages with a time to live. `Silo::undelivered` hears `Loss::Refused` if the entry certainly never ran, and `Loss::Lost` if an attempt with it got no answer, or ran it without a save, or may have been under way as the silo died.
 
@@ -44,7 +45,7 @@ Senders do not wait for room in the grain's mailbox, only for the channel to sto
 
 A message beyond either comes back to its sender, and never runs. It also comes back if the channel does not answer in time, and may then still run, as with a link that does not answer.
 
-An attempt that meets a full grain waits for room there as [backpressure.md](backpressure.md) says for calls. There is at most one per grain and channel.
+An attempt that meets a full grain waits for room on that grain's silo, for a response timeout at most, and takes no place in the queue that [backpressure.md](backpressure.md) describes for calls. There is at most one per grain and channel.
 
 ## Panics
 
@@ -59,7 +60,7 @@ A silo that never starts again keeps its entries. Where that matters, the channe
 ## What it costs
 
 - With a channel: an encoding per message, a durable write to store it, which messages that wait together can share, a save per attempt at least, and one write to forget what it settled.
-- Without one: a route's method that returns `None`, known at compile time; a check per envelope, as another silo may have a channel; and nothing on the wire, where attempts and their answers are new variants of `Kind`.
+- Without one: a route's method that returns `None`, known at compile time; a check per envelope, as another silo may have a channel; and nothing on the wire, where an attempt is a call with a reserved message.
 
 What the rustdoc must say:
 
@@ -78,7 +79,7 @@ Left to who builds one; the plan only has to leave room for it. A consumer commi
 
 Names not in the code are proposed.
 
-1. **The channel**, in teatro-system and teatro-silo: attempts for grains on other silos, with the variants of `Kind` for an attempt and its answer, and `inbound` and `decoded` in `cluster/ingress.rs`; the way in, in `send` of `delivery.rs`; the way out, on `Client`, whose answer comes back to the channel as a message; the route and its line in `routes!`; the step of the drain; and the order per grain with its pauses, as a plain type that every channel can use. The scenarios run on a channel in memory that outlives its silo.
+1. **The channel**, in teatro-system and teatro-silo: the way in, in `send` of `delivery.rs`; the way out, on `Client`, whose answer comes back to the channel as a message; the route and its line in `routes!`; the step of the drain; and the order per grain with its pauses, as a plain type that every channel can use. The scenarios run on a channel in memory that outlives its silo.
 2. **teatro-turso**: measure messages per second against sending without a channel, which takes a channel over `MessageLog`.
 
 ## Done when
