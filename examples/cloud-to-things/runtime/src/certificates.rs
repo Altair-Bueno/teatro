@@ -68,11 +68,22 @@ fn counted(duration: Duration) -> time::Duration {
     time::Duration::try_from(duration).unwrap_or(time::Duration::MAX)
 }
 
+/// What became of a certificate that was to be provided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provided {
+    /// A new one is in the files.
+    Written,
+    /// The files are as they were.
+    Kept,
+}
+
 /// The authority that certifies the cloud and its edges.
 pub struct Authority {
     issuer: Issuer<'static, KeyPair>,
     certificate: String,
     key: String,
+    /// Whether it was made now, so that it signed nothing kept from before.
+    made: bool,
 }
 
 impl core::fmt::Debug for Authority {
@@ -105,6 +116,7 @@ impl Authority {
             certificate,
             key: key.serialize_pem(),
             issuer: Issuer::new(authority_params(), key),
+            made: true,
         })
     }
 
@@ -113,7 +125,8 @@ impl Authority {
     ///
     /// # Errors
     ///
-    /// When the files cannot be read or written, or hold no key.
+    /// When the files cannot be read or written, hold no key, or are a
+    /// certificate without its key: a new authority would take its place.
     pub fn open(directory: &Path) -> io::Result<Self> {
         let [certificate, key] = files(directory, AUTHORITY);
         if key.try_exists()? {
@@ -123,11 +136,51 @@ impl Authority {
                 certificate: fs::read_to_string(certificate)?,
                 issuer: Issuer::new(authority_params(), pair),
                 key,
+                made: false,
             });
+        }
+        if certificate.try_exists()? {
+            return Err(io::Error::other(format!(
+                "{} is there without its key: bring {} back, or remove both for a new authority",
+                certificate.display(),
+                key.display()
+            )));
         }
         let new = Self::new().map_err(io::Error::other)?;
         write(directory, AUTHORITY, &new.certificate, &new.key)?;
         Ok(new)
+    }
+
+    /// Have `directory` hold a certificate called `name` of `identity`, for
+    /// `host`: the one it has, unless it is to be renewed or the authority
+    /// that signed it is gone, and a new one otherwise.
+    ///
+    /// # Errors
+    ///
+    /// When no certificate can be made, or the files not be written.
+    pub fn provide(
+        &self,
+        directory: &Path,
+        name: &str,
+        (identity, host): (&str, &str),
+        validity: &Validity,
+        renew: bool,
+    ) -> io::Result<Provided> {
+        let [certificate, key] = files(directory, name);
+        if !renew && !self.made && certificate.try_exists()? && key.try_exists()? {
+            return Ok(Provided::Kept);
+        }
+        self.certify(identity, host, validity)
+            .map_err(io::Error::other)?
+            .write(directory, name)?;
+        Ok(Provided::Written)
+    }
+
+    /// Whether [`open`](Self::open) or [`new`](Self::new) made it, rather
+    /// than finding it.
+    #[must_use]
+    pub const fn is_new(&self) -> bool {
+        self.made
     }
 
     /// Certify `identity`, whose server is reached at `host`, a DNS name or
@@ -248,4 +301,86 @@ fn write(directory: &Path, name: &str, certificate: &str, key: &str) -> io::Resu
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(key_file)?.write_all(key.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used, reason = "tests fail loudly")]
+
+    use super::*;
+
+    fn provide(authority: &Authority, directory: &Path, name: &str, renew: bool) -> Provided {
+        let who = (CLOUD_IDENTITY, "127.0.0.1");
+        authority
+            .provide(directory, name, who, &Validity::default(), renew)
+            .unwrap()
+    }
+
+    fn read(directory: &Path, file: &str) -> String {
+        fs::read_to_string(directory.join(file)).unwrap()
+    }
+
+    #[test]
+    fn a_certificate_stays_until_it_is_renewed_or_its_authority_is_gone() {
+        let kept = tempfile::tempdir().unwrap();
+        let directory = kept.path();
+        let authority = Authority::open(directory).unwrap();
+        assert_eq!(
+            provide(&authority, directory, "cloud", false),
+            Provided::Written
+        );
+        let first = [read(directory, "cloud.pem"), read(directory, "cloud.key")];
+
+        let authority = Authority::open(directory).unwrap();
+        assert_eq!(
+            provide(&authority, directory, "cloud", false),
+            Provided::Kept
+        );
+        assert_eq!(
+            first,
+            [read(directory, "cloud.pem"), read(directory, "cloud.key")]
+        );
+        assert_eq!(
+            provide(&authority, directory, "cloud", true),
+            Provided::Written
+        );
+        assert_ne!(first[0], read(directory, "cloud.pem"));
+
+        fs::remove_file(directory.join("ca.pem")).unwrap();
+        fs::remove_file(directory.join("ca.key")).unwrap();
+        let other = Authority::open(directory).unwrap();
+        assert_eq!(
+            provide(&other, directory, "cloud", false),
+            Provided::Written
+        );
+    }
+
+    #[test]
+    fn an_authority_without_its_key_is_not_replaced() {
+        let kept = tempfile::tempdir().unwrap();
+        let directory = kept.path();
+        Authority::open(directory).unwrap();
+        let certificate = read(directory, "ca.pem");
+        fs::remove_file(directory.join("ca.key")).unwrap();
+        assert!(Authority::open(directory).is_err());
+        assert_eq!(certificate, read(directory, "ca.pem"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keys_are_for_their_owner_only_after_every_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let kept = tempfile::tempdir().unwrap();
+        let directory = kept.path();
+        for renew in [false, false, true] {
+            let authority = Authority::open(directory).unwrap();
+            provide(&authority, directory, "cloud", renew);
+            provide(&authority, directory, "edge-1", true);
+            for name in ["ca.key", "cloud.key", "edge-1.key"] {
+                let held = fs::metadata(directory.join(name)).unwrap();
+                assert_eq!(held.permissions().mode() & 0o777, 0o600, "{name}");
+            }
+        }
+    }
 }

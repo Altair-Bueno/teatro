@@ -9,14 +9,19 @@
 
 use core::error::Error;
 use core::time::Duration;
+use std::io::Write as _;
+use std::io::stdout;
+use std::path::Path;
 use std::path::PathBuf;
 
 use clap::Parser;
 use cloud_to_things_runtime::access::Access;
 use cloud_to_things_runtime::certificates::Authority;
 use cloud_to_things_runtime::certificates::CLOUD_IDENTITY;
+use cloud_to_things_runtime::certificates::Provided;
 use cloud_to_things_runtime::certificates::Validity;
 use cloud_to_things_runtime::certificates::edge_identity;
+use cloud_to_things_runtime::edges::check_name;
 use etcd_client::Client;
 use etcd_client::ConnectOptions;
 use teatro_etcd::Credentials;
@@ -24,17 +29,21 @@ use teatro_etcd::EtcdConfig;
 
 /// Make certificates, and the etcd user of a cluster when its passwords are
 /// given. Run it again to add an edge or change a password: the authority
-/// stays.
+/// and the certificates it was not told of stay.
 #[derive(Debug, Parser)]
 struct Provision {
     /// Where the certificates go, with their keys.
     #[arg(long, env = "HVAC_CERTIFICATES", default_value = ".data/certificates")]
     certificates: PathBuf,
-    /// The host edges reach the cloud silos at, a DNS name or an IP address.
+    /// The host edges reach the cloud silos at, a DNS name or an IP address,
+    /// for a certificate of the cloud made now.
     #[arg(long, default_value = "127.0.0.1")]
     cloud_host: String,
+    /// Make the cloud a new certificate in place of the one it has.
+    #[arg(long)]
+    renew_cloud: bool,
     /// An edge to certify, as `NAME=HOST`: the host the cloud reaches it at.
-    /// Repeat it for more.
+    /// One that has a certificate gets a new one. Repeat it for more.
     #[arg(long = "edge", value_parser = edge)]
     edges: Vec<(String, String)>,
     /// How many days the certificates made now are good for.
@@ -63,10 +72,21 @@ struct Provision {
 }
 
 fn edge(written: &str) -> Result<(String, String), String> {
-    written
+    let (name, host) = written
         .split_once('=')
-        .map(|(name, host)| (name.to_owned(), host.to_owned()))
-        .ok_or_else(|| "an edge is written NAME=HOST".to_owned())
+        .ok_or_else(|| "an edge is written NAME=HOST".to_owned())?;
+    check_name(name)?;
+    Ok((name.to_owned(), host.to_owned()))
+}
+
+/// Say what became of the certificate called `name`.
+fn tell(directory: &Path, name: &str, provided: Provided) -> std::io::Result<()> {
+    let files = directory.join(name);
+    let files = files.display();
+    match provided {
+        Provided::Written => writeln!(stdout(), "wrote {files}.pem and {files}.key"),
+        Provided::Kept => writeln!(stdout(), "kept {files}.pem and {files}.key"),
+    }
 }
 
 fn credentials(user: &str, password: &str) -> Credentials {
@@ -78,16 +98,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let provision = Provision::parse();
     let directory = &provision.certificates;
     let authority = Authority::open(directory)?;
+    let made = if authority.is_new() {
+        Provided::Written
+    } else {
+        Provided::Kept
+    };
+    tell(directory, "ca", made)?;
     let validity = Validity::builder()
         .lifetime(Duration::from_hours(provision.days.saturating_mul(24)))
         .build();
-    authority
-        .certify(CLOUD_IDENTITY, &provision.cloud_host, &validity)?
-        .write(directory, "cloud")?;
+    let cloud = authority.provide(
+        directory,
+        "cloud",
+        (CLOUD_IDENTITY, &provision.cloud_host),
+        &validity,
+        provision.renew_cloud,
+    )?;
+    tell(directory, "cloud", cloud)?;
     for (name, host) in &provision.edges {
-        authority
-            .certify(&edge_identity(name), host, &validity)?
-            .write(directory, name)?;
+        let identity = edge_identity(name);
+        let edge = authority.provide(directory, name, (&identity, host), &validity, true)?;
+        tell(directory, name, edge)?;
     }
     let (Some(root), Some(user), Some(password)) = (
         &provision.root_password,

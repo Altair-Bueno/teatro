@@ -802,6 +802,7 @@ dependencies = [
  "teatro-etcd",
  "teatro-silo",
  "teatro-tonic",
+ "tempfile",
  "time",
  "tokio",
  "tonic",
