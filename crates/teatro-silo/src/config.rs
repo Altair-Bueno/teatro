@@ -145,7 +145,10 @@ pub enum Pacing {
 /// or whose turn failed, is delivered again; and a firing whose outcome the
 /// reminder grain did not hear of within [`ack_wait`](Self::ack_wait) counts
 /// as lost, and is delivered again although it may still arrive: firings are
-/// at least once.
+/// at least once. A firing whose link broke, so that nobody can tell whether
+/// it arrived, does not wait that long: it counts as failed at once and is
+/// delivered again after [`retry_every`](Self::retry_every), so that a second
+/// turn may run beside the first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, bon::Builder)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FiringConfig {
