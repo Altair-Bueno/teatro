@@ -28,15 +28,15 @@ An entry is settled when the grain's state was saved with the entry's position i
 - An attempt ends early, with a save and an answer, when a fence or a drain ends the activation, or when it has run for longer than a setting allows, which should be well below the response timeout. One still queued by then is not handed on to the grain's next silo, but answered as it is: its channel tries again.
 - A late answer still settles what it names. It must reach the channel directly, as the calls grain drops late replies.
 
-**An entry whose time to live ran out does not run.** The channel hands out none, and the answer to an attempt names those that ran out on the way, so that none is forgotten unseen. Time in the channel counts, the time its silo was down included, so a channel needs a wall clock, or refuses messages with a time to live. The undelivered hooks hear `Loss::Refused` if the entry certainly never ran, and `Loss::Lost` if an attempt with it got no clear answer or may have been under way as the silo died.
+**An entry whose time to live ran out does not run.** The channel hands out none, and the answer to an attempt names those that ran out on the way, so that none is forgotten unseen. Time in the channel counts, the time its silo was down included, so a channel needs a wall clock, or refuses messages with a time to live. `Silo::undelivered` hears `Loss::Refused` if the entry certainly never ran, and `Loss::Lost` if an attempt with it got no clear answer or may have been under way as the silo died.
 
 ## Entries that cannot run
 
-Some entries fail however often they are tried: the grain's silo cannot decode them, one alone is too large for a frame to that silo, their grain has no `Settled`, or it turns out to be pinned or stateless, so that nothing is saved. Such an entry does not run, and the answer says why. It is **held**, with those behind it for the same grain: tried again at the longest pause, since the grain's silo may be upgraded meanwhile. The hooks hear of it once in the life of the silo with the channel, as a new `Loss::Held`. The operator deploys a version that can run it, or deletes it, for which the crate offers a call.
+Some entries fail however often they are tried: the grain's silo cannot decode them, one alone is too large for a frame to that silo, their grain has no `Settled`, or it turns out to be pinned or stateless, so that nothing is saved. Such an entry does not run, and the answer says why. It is **held**, with those behind it for the same grain: tried again at the longest pause, since the grain's silo may be upgraded meanwhile. The silo hears of it once in the life of the silo with the channel, as a new `Loss::Held`. The operator deploys a version that can run it, or deletes it, for which the crate offers a call.
 
 A silo that routes an interface through a channel and hosts a grain without `Settled` for it does not start.
 
-An attempt that fails is not a loss, as the entries are still there, so the hooks hear nothing of it. A save that is refused does not tell whether the store is down or this entry is at fault, so its entry is not held but tried again, and an error names it in the trace each time.
+An attempt that fails is not a loss, as the entries are still there, so the silo hears nothing of it. A save that is refused does not tell whether the store is down or this entry is at fault, so its entry is not held but tried again, and an error names it in the trace each time.
 
 ## Room
 
@@ -94,8 +94,8 @@ Each holds as a conformance scenario on tokio and embassy, unless another place 
 - an entry whose save is always refused does not keep those before it from settling, and a batch too large for a link arrives in parts;
 - a handler that fails runs once, and the grain's next entry follows;
 - a call is served while entries of its grain are held, and is not replayed;
-- an entry whose time ran out does not run, also when it ran out in the middle of an attempt, and the hooks hear the right loss;
-- an entry that cannot be decoded holds up only its own grain, the hooks hear of it once, and the grain goes on once its silo can decode it, or the entry was deleted;
+- an entry whose time ran out does not run, also when it ran out in the middle of an attempt, and the silo hears the right loss;
+- an entry that cannot be decoded holds up only its own grain, the silo hears of it once, and the grain goes on once its silo can decode it, or the entry was deleted;
 - entries fenced or drained out of a mailbox run once elsewhere;
 - a drained silo's entries run on another silo before it leaves, and what is left is counted and runs at its next start;
 - a grain whose line is full refuses more, the refused message never runs, and other grains still take theirs;

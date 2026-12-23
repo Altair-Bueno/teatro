@@ -4,7 +4,7 @@
 
 Look for what the tools cannot see:
 
-- **Lost messages.** Every path that drops, refuses or gives up on a message must tell someone: the caller, the sender, or the undelivered hooks with the right `Loss`. Typical places: a full spawner or mailbox, a dropped future, a closed channel, a drain past its window.
+- **Lost messages.** Every path that drops, refuses or gives up on a message must tell someone: the caller, the sender, or `Silo::undelivered` with the right `Loss`. Typical places: a full spawner or mailbox, a dropped future, a closed channel, a drain past its window.
 - **Work a drain cannot see.** A message is not only in a mailbox or a turn: it may wait for room, sleep before a retry, sit in a queue the ingress has not read, or travel inside a task. For each such place, ask whether a drain waits for it, and whether `Drained` could report clean although it was lost. A refusal or a decline is not a delivery.
 - **Messages run twice.** A message may be sent again only if it certainly did not run. An unconfirmed frame is not a refused one, and a turn that starts late may outlast whoever asked for it and has already asked again.
 - **Two activations.** No turn may run after a silo's claims lapsed, and none before the previous activation saved and released.

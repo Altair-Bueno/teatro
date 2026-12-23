@@ -114,7 +114,7 @@ These hold on tokio and on embassy, each as a conformance scenario unless anothe
 - no more than `W` offers wait at the grain's silo over a link that loses receipts, also when the queue ran empty meanwhile and began anew, and the queue goes on afterwards;
 - a deadline shorter than the margin still lets a call be served when room appears in time;
 - an outcome to a full grain waits there and arrives;
-- a `call_into` given up in the queue gives its continuation an outcome, and the hooks hear of it;
+- a `call_into` given up in the queue gives its continuation an outcome, and the silo hears of it;
 - messages to idle grains pass while the silo they are sent to holds others that it sends on;
 - a message that meets a mailbox closing as its activation ends reaches the next one, and is not told "full";
 - a caller that gave up is not served;
