@@ -1616,6 +1616,7 @@ impl<P, C: Decode<P>> Publisher<P, C> {
 mod tests {
     use core::time::Duration;
 
+    use etcd_client::GetOptions;
     use etcd_client::KeyValue;
     use etcd_client::LeaseStatus;
     use etcd_client::PutOptions;
@@ -1624,6 +1625,8 @@ mod tests {
     use teatro::runtime::Fingerprint;
     use teatro::runtime::Postcard;
     use teatro::system::Advertise;
+    use teatro::system::Claim;
+    use teatro::system::ClaimNumber;
     use teatro::system::Eligible;
     use teatro::system::Presence;
     use teatro::system::Term;
@@ -1635,7 +1638,6 @@ mod tests {
     use super::Bid;
     use super::EtcdDirectory;
     use super::Keys;
-    use super::eligibility;
     use super::presence;
     use super::record;
     use super::split_presence;
@@ -1765,29 +1767,6 @@ mod tests {
         assert_eq!(ttl_seconds(Duration::MAX), i64::MAX);
     }
 
-    #[test]
-    fn keys_are_laid_out_under_prefix_and_cluster() {
-        let keys = Keys::new("/teatro/", "/prod/");
-        let interface = Fingerprint::from(0xab);
-        assert_eq!(keys.silos(), "/teatro/prod/silos/");
-        assert_eq!(keys.leader(), "/teatro/prod/presence/leader");
-        assert_eq!(keys.cursor(), "/teatro/prod/presence/cursor");
-        assert_eq!(
-            keys.adverts(interface),
-            "/teatro/prod/advertise/00000000000000ab/"
-        );
-        assert_eq!(
-            keys.claim(interface, b"\x01/"),
-            "/teatro/prod/claims/00000000000000ab/012f"
-        );
-    }
-
-    #[test]
-    fn eligibility_names_any_key_or_the_key_in_hex() {
-        assert_eq!(eligibility(&Eligible::<&[u8]>::AnyKey), "any");
-        assert_eq!(eligibility(&Eligible::Key(b"\xff\x00")), "key-ff00");
-    }
-
     /// A connect whose earlier attempt wrote the silo's presence key under
     /// the lease it was granted, but timed out before etcd answered, takes
     /// that key as its own on its next attempt: it keeps that lease,
@@ -1835,5 +1814,158 @@ mod tests {
         let found = admin.get(key, None).await.unwrap();
         let versions: Vec<i64> = found.kvs().iter().map(KeyValue::version).collect();
         assert_eq!(versions, [1], "the presence key was written again");
+    }
+
+    /// Connect the silo `me`, known by `name`, to the cluster `prod`.
+    async fn joined(me: u8, name: Option<&str>, server: &Etcd) -> Directory {
+        let config = EtcdConfig::builder()
+            .endpoints(vec![server.endpoint().to_owned()])
+            .prefix("/teatro/")
+            .cluster("/prod/")
+            .build();
+        let cluster = ClusterConfig {
+            name: name.map(str::to_owned),
+            ..ClusterConfig::default()
+        };
+        Box::pin(Directory::connect(
+            &me,
+            &Tokio::current().unwrap(),
+            Postcard,
+            teatro_tokio::seed().unwrap(),
+            &cluster,
+            &config,
+        ))
+        .await
+        .unwrap()
+    }
+
+    /// What etcd holds under `part` of the cluster: each key, its value in
+    /// hex, and whether it goes with the lease of `directory`. That lease's
+    /// id, which etcd picks, reads `<lease>`.
+    ///
+    /// A snapshot that changed means that silos of the old and the new
+    /// version keep something else in etcd, so they may not find or
+    /// understand each other's records while both run.
+    async fn records(server: &Etcd, directory: &Directory, part: &str) -> String {
+        let id = directory.lease.id;
+        let lease = hex::encode(id.to_be_bytes());
+        let options = GetOptions::new().with_prefix();
+        let mut admin = server.client().await.unwrap();
+        let found = admin
+            .get(format!("/teatro/prod/{part}"), Some(options))
+            .await
+            .unwrap();
+        let lines: Vec<String> = found
+            .kvs()
+            .iter()
+            .map(|kv| {
+                let key = kv.key_str().unwrap();
+                let value = hex::encode(kv.value()).replace(&lease, "<lease>");
+                let held = match kv.lease() {
+                    0 => "no lease",
+                    of if of == id => "<lease>",
+                    _ => "another lease",
+                };
+                format!("{key} = {value} under {held}\n")
+            })
+            .collect();
+        lines.concat()
+    }
+
+    /// `records` of a presence key, with the number drawn for writing it,
+    /// which follows the lease id, read as `<number>`.
+    fn without_number(records: &str) -> String {
+        let (key, value) = records.split_once("<lease>").unwrap();
+        let (_number, rest) = value.split_at(16);
+        format!("{key}<lease><number>{rest}")
+    }
+
+    /// Claims keep one activation per grain. A silo of a version that names
+    /// the key otherwise does not see this claim, so both could activate the
+    /// grain at once; one that reads the value otherwise sends the grain's
+    /// messages to a wrong address. Claims go with their silo's lease, so
+    /// this matters only while both versions run.
+    #[rstest]
+    #[tokio::test]
+    async fn claims_keep_their_key_and_value(#[future(awt)] etcd: Option<Etcd>) {
+        let Some(server) = etcd else { return };
+        let directory = joined(1, None, &server).await;
+        let claim = Claim::new(Fingerprint::from(0xab), b"\x01/".to_vec(), ClaimNumber(7));
+        assert_eq!(directory.claim(claim).await, Ok(Ok(())));
+
+        insta::assert_snapshot!(records(&server, &directory, "claims/").await);
+    }
+
+    /// Advertisements say which silos host an interface. A silo of a version
+    /// that lays them out otherwise does not find these hosts, or reads a
+    /// wrong version or address for them, until the advertising silo is
+    /// replaced too.
+    #[rstest]
+    #[tokio::test]
+    async fn advertisements_keep_their_keys_and_values(#[future(awt)] etcd: Option<Etcd>) {
+        let Some(server) = etcd else { return };
+        let directory = joined(1, None, &server).await;
+        for eligible in [Eligible::AnyKey, Eligible::Key(b"\xff\x00".to_vec())] {
+            let advert = Advertise {
+                interface: Fingerprint::from(0xab),
+                version: 0x0102,
+                eligible,
+                lease: Duration::from_secs(30),
+            };
+            assert_eq!(directory.advertise(advert).await, Ok(()));
+        }
+
+        insta::assert_snapshot!(records(&server, &directory, "advertise/").await);
+    }
+
+    /// The presence key is how silos learn who joined and left, and how a
+    /// restarted silo finds its earlier run. A version with another key
+    /// neither hears of these silos nor revokes the earlier run's lease, so
+    /// that run's claims stand until the lease ends; one with another value
+    /// reads a wrong lease or address.
+    #[rstest]
+    #[case::unnamed("silo_presence_unnamed", None)]
+    #[case::named("silo_presence_named", Some("north"))]
+    #[tokio::test]
+    async fn silos_keep_their_presence_key_and_value(
+        #[case] case: &str,
+        #[case] name: Option<&str>,
+        #[future(awt)] etcd: Option<Etcd>,
+    ) {
+        let Some(server) = etcd else { return };
+        let directory = joined(1, name, &server).await;
+        let written = records(&server, &directory, "silos/").await;
+
+        insta::assert_snapshot!(case, without_number(&written));
+    }
+
+    /// Whoever holds this key publishes who joins and leaves. Silos of a
+    /// version with another key would elect a publisher of their own beside
+    /// this one, and every silo would hear each event twice.
+    #[rstest]
+    #[tokio::test]
+    async fn the_presence_leader_keeps_its_key_and_value(#[future(awt)] etcd: Option<Etcd>) {
+        let Some(server) = etcd else { return };
+        let directory = joined(1, None, &server).await;
+        let leading = directory.publisher();
+        assert!(matches!(leading.bid().await, Ok(Bid::Leading { .. })));
+
+        insta::assert_snapshot!(records(&server, &directory, "presence/leader").await);
+    }
+
+    /// The cursor outlives every silo, and tells the next publisher where to
+    /// resume. A version that finds none under its key only announces the
+    /// silos registered then, so one that left while nobody led is never
+    /// told as left.
+    #[rstest]
+    #[tokio::test]
+    async fn the_presence_cursor_keeps_its_key_and_value(#[future(awt)] etcd: Option<Etcd>) {
+        let Some(server) = etcd else { return };
+        let directory = joined(1, None, &server).await;
+        let mut leading = directory.publisher();
+        assert!(matches!(leading.bid().await, Ok(Bid::Leading { .. })));
+        leading.published(0x0102_0304_0506_0708).await;
+
+        insta::assert_snapshot!(records(&server, &directory, "presence/cursor").await);
     }
 }

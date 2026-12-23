@@ -25,6 +25,7 @@ tonic = { workspace = true }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+insta = { workspace = true }
 rstest = { workspace = true }
 teatro-fixtures = { workspace = true }
 teatro = { workspace = true, features = ["macros", "serde", "postcard", "testing"] }

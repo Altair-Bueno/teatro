@@ -1,0 +1,5 @@
+---
+source: crates/teatro-etcd/src/directory.rs
+expression: "records(&server, &directory, \"claims/\").await"
+---
+/teatro/prod/claims/00000000000000ab/012f = <lease>010000000000000007 under <lease>

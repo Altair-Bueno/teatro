@@ -1,0 +1,5 @@
+---
+source: crates/teatro-etcd/src/directory.rs
+expression: "records(&server, &directory, \"presence/cursor\").await"
+---
+/teatro/prod/presence/cursor = 0102030405060708 under no lease

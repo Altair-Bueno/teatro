@@ -1,0 +1,5 @@
+---
+source: crates/teatro-etcd/src/directory.rs
+expression: without_number(&written)
+---
+/teatro/prod/silos/01 = <lease><number>01 under <lease>
