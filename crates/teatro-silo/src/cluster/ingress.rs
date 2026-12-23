@@ -174,14 +174,6 @@ impl Attempt {
         matches!(self, Self::Again { .. } | Self::Allowed { .. })
     }
 
-    /// Whether a drain is known to leave the frame's grain without a host.
-    const fn drained(self) -> bool {
-        match self {
-            Self::First | Self::Shut => false,
-            Self::Again { drained, .. } | Self::Allowed { drained, .. } => drained,
-        }
-    }
-
     /// What is known of why no silo took the frame yet.
     const fn held_back(self) -> HeldBack {
         match self {

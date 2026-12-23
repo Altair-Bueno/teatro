@@ -109,7 +109,7 @@ macro_rules! inbound {
                         }
                         // Not as refused, which would say that its grain is full.
                         delivery::Refusal::Fenced(lapse_in, _, (_, sink)) => {
-                            (sink, lapse_in, kept.loss(Loss::held_back(lapse_in)))
+                            (sink, lapse_in, kept.loss(Loss::Unreachable))
                         }
                         delivery::Refusal::Full((_, sink)) => {
                             // Its leave ended: it is offered no more.

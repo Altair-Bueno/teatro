@@ -50,7 +50,7 @@ impl HeldBack {
     pub(crate) const fn known(drained: bool, loss: Loss) -> Self {
         let last = if matches!(loss, Loss::Fenced) {
             Some(Duration::from_nanos(1))
-        } else if drained {
+        } else if matches!(loss, Loss::Drained) {
             Some(Duration::ZERO)
         } else {
             None
@@ -94,7 +94,8 @@ impl HeldBack {
         self.last = None;
     }
 
-    const fn drain(&mut self) {
+    /// No silo may take the message because of a drain.
+    pub(crate) const fn drain(&mut self) {
         self.drained = true;
         self.last = Some(Duration::ZERO);
     }
@@ -125,14 +126,14 @@ impl HeldBack {
                 self.last = Some(lapse_in);
                 Ok(lapse_in)
             }
-            Unrouted::Draining => {
+            Unrouted::Here(Declined::Busy | Declined::Full) => Err(Loss::Refused),
+            Unrouted::Here(Declined::Unknown) => Err(Loss::Lost),
+            Unrouted::Nowhere if !self.drained => Err(Loss::Unserved),
+            Unrouted::Draining | Unrouted::Nowhere => {
                 self.drain();
                 Ok(Duration::ZERO)
             }
-            Unrouted::Here(Declined::Busy | Declined::Full) => Err(Loss::Refused),
-            Unrouted::Here(Declined::Unknown) => Err(Loss::Lost),
-            Unrouted::Nowhere if self.drained => Err(Loss::Drained),
-            Unrouted::Nowhere => Err(Loss::Unserved),
+            Unrouted::Silent if self.drained => Ok(Duration::ZERO),
             Unrouted::Silent => Err(self.loss(Loss::Unreachable)),
             Unrouted::Unasked => Err(self.loss(Loss::Refused)),
         }
@@ -235,7 +236,8 @@ mod tests {
             (HeldBack::known(false, Loss::Fenced), Loss::Fenced),
             (HeldBack::known(true, Loss::Fenced), Loss::Fenced),
             (HeldBack::known(true, Loss::Drained), Loss::Drained),
-            (HeldBack::known(true, Loss::Unreachable), Loss::Drained),
+            (HeldBack::known(true, Loss::Unreachable), Loss::Refused),
+            (HeldBack::known(true, Loss::Refused), Loss::Refused),
         ];
         for (begin, known) in begins {
             for order in orders(&answers, 5) {
@@ -277,15 +279,47 @@ mod tests {
             };
             waited += rest(wait, FLOOR, left.saturating_sub(waited)).unwrap_or_default();
             if waited == left {
-                return (heard + 1, waited, Some(held.loss(Loss::Refused)));
+                return (heard + 1, waited, Some(held.loss(Loss::Unreachable)));
             }
         }
         (answers.len(), waited, None)
     }
 
+    /// Whether a drain is known once `answers` came.
+    fn drain_known(answers: &[Option<Unrouted>]) -> bool {
+        answers
+            .iter()
+            .any(|answer| matches!(answer, Some(HERE_DRAINING | Unrouted::Draining)))
+    }
+
+    /// How long a message waits after the last of `answers`; `None` when it is
+    /// given up at once.
+    fn waits(answers: &[Option<Unrouted>]) -> Option<Duration> {
+        match answers.last()? {
+            None => Some(Duration::ZERO),
+            Some(HERE_FENCED) => Some(LAPSE),
+            Some(HERE_DRAINING | Unrouted::Draining) => Some(FLOOR),
+            Some(Unrouted::Nowhere | Unrouted::Silent) if drain_known(answers) => Some(FLOOR),
+            Some(_) => None,
+        }
+    }
+
+    /// The fence or the drain that names the loss after `answers`, if one does.
+    fn names(answers: &[Option<Unrouted>]) -> Option<Loss> {
+        let (last, before) = answers.split_last()?;
+        match last {
+            Some(HERE_FENCED) => Some(Loss::Fenced),
+            Some(HERE_DRAINING | Unrouted::Draining) => Some(Loss::Drained),
+            Some(Unrouted::Nowhere) if drain_known(before) => Some(Loss::Drained),
+            Some(Unrouted::Silent | Unrouted::Unasked) => names(before),
+            _ => None,
+        }
+    }
+
     /// Every order of answers to such a message: it waits only for a fence or a
     /// drain, never past its time, is sent no more once it may have run,
-    /// and is given up as the table of losses says.
+    /// and is given up as the table of losses says. Once a drain is known, it
+    /// waits as well while no silo hosts the grain or the directory is silent.
     #[test]
     fn unrouted_messages_wait_only_for_a_fence_or_a_drain() {
         let choices = [
@@ -300,46 +334,26 @@ mod tests {
             Some(Unrouted::Here(Declined::Full)),
             Some(Unrouted::Here(Declined::Unknown)),
         ];
-        let waits = |answer: &Option<Unrouted>| match answer {
-            None => Some(Duration::ZERO),
-            Some(HERE_FENCED) => Some(LAPSE),
-            Some(HERE_DRAINING | Unrouted::Draining) => Some(FLOOR),
-            Some(_) => None,
-        };
-        let kept = |answer: &Option<Unrouted>| match answer {
-            Some(HERE_FENCED) => Some(Loss::Fenced),
-            Some(HERE_DRAINING | Unrouted::Draining) => Some(Loss::Drained),
-            _ => None,
-        };
         for order in orders(&choices, 5) {
             for left in [1, 2, 4, 100].map(Duration::from_secs) {
                 let (heard, waited, loss) = unrouted(&order, left);
-                let (before, last) = order[..heard].split_at(heard.saturating_sub(1));
-                let before_last: Duration = before.iter().filter_map(waits).sum();
+                let (mut asked, mut before_last) = (Duration::ZERO, Duration::ZERO);
+                for answered in 1..=heard {
+                    before_last = asked;
+                    let wait = waits(&order[..answered]);
+                    assert!(wait.is_some() || answered == heard, "{order:?}");
+                    asked += wait.unwrap_or_default();
+                }
                 assert!(before_last < left, "{order:?}: tried after its time");
-                assert!(
-                    before.iter().all(|answer| waits(answer).is_some()),
-                    "{order:?}"
-                );
-                let asked: Duration = order[..heard].iter().filter_map(waits).sum();
                 assert_eq!(waited, asked.min(left), "{order:?}");
-                let drained = before
-                    .iter()
-                    .any(|answer| kept(answer) == Some(Loss::Drained));
-                let expected = match last.first().copied().flatten() {
-                    Some(Unrouted::Nowhere) if drained => Some(Loss::Drained),
-                    Some(Unrouted::Nowhere) => Some(Loss::Unserved),
-                    Some(Unrouted::Silent) => {
-                        Some(before.last().and_then(kept).unwrap_or(Loss::Unreachable))
-                    }
-                    Some(Unrouted::Unasked) => {
-                        Some(before.last().and_then(kept).unwrap_or(Loss::Refused))
-                    }
-                    Some(Unrouted::Here(Declined::Unknown)) => Some(Loss::Lost),
-                    Some(Unrouted::Here(Declined::Busy | Declined::Full)) => Some(Loss::Refused),
-                    None => None,
-                    waiting => kept(&waiting).filter(|_| asked >= left),
-                };
+                let answers = &order[..heard];
+                let given_up = waits(answers).is_none() || asked >= left;
+                let expected = answers.last().filter(|_| given_up).map(|last| match last {
+                    Some(Unrouted::Nowhere) if !drain_known(answers) => Loss::Unserved,
+                    Some(Unrouted::Here(Declined::Unknown)) => Loss::Lost,
+                    Some(Unrouted::Silent) => names(answers).unwrap_or(Loss::Unreachable),
+                    _ => names(answers).unwrap_or(Loss::Refused),
+                });
                 assert_eq!(loss, expected, "{order:?}");
                 assert!(loss.is_some() || heard == order.len(), "{order:?}");
             }

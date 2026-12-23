@@ -100,6 +100,7 @@ macro_rules! relay {
             use crate::cluster::Loss;
             use crate::delivery::$flavor as delivery;
             use crate::delivery::{Handed, Times, Turn, confirmed_by};
+            use crate::held_back::HeldBack;
             use crate::host::{Hold, Owed, Sink};
             use crate::spawner::spawn_detached;
 
@@ -299,13 +300,14 @@ macro_rules! relay {
                 let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                 let continuation = frame.continuation.clone().filter(|_| header.kind == Kind::Send);
                 let relayed = if let Attempt::Allowed { .. } = attempt {
-                    let mut drained = attempt.drained();
+                    let mut kept = attempt.held_back();
                     let times = Times::of(silo, &header, &origin, true);
                     let mut turn = turn_of(silo, (&header, frame.id), &origin);
-                    match relay_once(silo, from.clone(), frame.clone(), Some(&mut drained), &mut turn).await {
+                    match relay_once(silo, from.clone(), frame.clone(), Some(&mut kept), &mut turn).await {
                         Ok(()) => Ok(()),
                         Err((loss, false)) => Err(loss),
                         Err((loss, true)) => {
+                            let drained = kept.drained();
                             let retry = Retry { from, frame, wait: Duration::ZERO, loss, drained };
                             keep_again(silo, retry, times, held, turn).await;
                             return true;
@@ -390,10 +392,10 @@ macro_rules! relay {
                 let times = Times::of(silo, &frame.header, &origin, true);
                 rest(silo, attempt, times.leaves_by()).await?;
                 let until = delivery::until(silo, times.leaves_by());
-                let mut drained = attempt.drained();
+                let mut kept = attempt.held_back();
                 loop {
                     times.stamp(silo.binding().now(), &mut frame.header);
-                    let relayed = relay_once(silo, from.clone(), frame.clone(), Some(&mut drained), &mut None).await;
+                    let relayed = relay_once(silo, from.clone(), frame.clone(), Some(&mut kept), &mut None).await;
                     match relayed {
                         Ok(()) => return Ok(()),
                         Err((loss, false)) => return Err(loss),
@@ -407,16 +409,17 @@ macro_rules! relay {
             }
 
             /// Ask the directory once for the grain of `frame`, and send the
-            /// frame on to the silo it names, as [`relay_to`] does. `drained`
-            /// is given for a frame this silo retries, and tells whether a
-            /// drain is known to leave the grain without a host. Fails with
+            /// frame on to the silo it names, as [`relay_to`] does. `kept`
+            /// is given for a frame this silo retries, and takes note of
+            /// what keeps it back, which names its loss while the directory
+            /// does not answer. Fails with
             /// why it did not leave, and whether it may be tried again later:
             /// then the `turn` of what is offered is still there.
             async fn relay_once<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
-                drained: Option<&mut bool>,
+                kept: Option<&mut HeldBack>,
                 turn: &mut Option<Turn<S>>,
             ) -> Result<(), (Loss, bool)>
             where
@@ -431,14 +434,14 @@ macro_rules! relay {
                 else {
                     return Ok(());
                 };
-                if drained.is_none() && header.hops >= limit {
+                if kept.is_none() && header.hops >= limit {
                     return Err((Loss::Forwarded, false));
                 }
-                let times = Times::of(silo, &header, &origin, drained.is_some());
+                let times = Times::of(silo, &header, &origin, kept.is_some());
                 frame.peer = Some(origin);
                 let locate = Locate::new(header.interface, header.version, frame.key.clone());
                 let asked = ask_directory_by(silo, locate, times.gives_up).await;
-                let Some(drained) = drained else {
+                let Some(kept) = kept else {
                     let holder = match asked {
                         Some(Located::At(holder)) if holder != me => holder,
                         Some(Located::Draining) => return Err((Loss::Drained, false)),
@@ -458,15 +461,18 @@ macro_rules! relay {
                 let holder = match asked {
                     Some(Located::At(holder)) if holder != me => holder,
                     other => {
-                        *drained |= other == Some(Located::Draining);
                         let loss = match other {
-                            None => Loss::Unreachable,
-                            Some(_) if *drained => Loss::Drained,
-                            Some(_) => Loss::Unserved,
+                            None => kept.loss(Loss::Unreachable),
+                            Some(Located::At(_) | Located::Nowhere) if !kept.drained() => Loss::Unserved,
+                            Some(_) => {
+                                kept.drain();
+                                Loss::Drained
+                            }
                         };
-                        return Err((loss, *drained));
+                        return Err((loss, kept.drained()));
                     }
                 };
+                kept.clear();
                 match transmit(silo, holder, frame, times, turn).await {
                     Handed::Taken => Ok(()),
                     Handed::Unconfirmed => Err((Loss::Lost, false)),

@@ -2396,6 +2396,8 @@ macro_rules! delivery {
             /// no silo for the grain because of a drain, the message waits
             /// here, without a turn, and the directory is asked again, until
             /// its time runs out: what kept it back last names its loss then.
+            /// Once a drain is known, it waits as well while the directory
+            /// knows no silo for the grain any more, or does not answer.
             /// One that may have run is not sent again.
             pub(crate) async fn call_unrouted<S, M>(
                 silo: &'static S,
@@ -2447,7 +2449,7 @@ macro_rules! delivery {
                             };
                             let wait = kept.wait_for(why)?;
                             if !wait_out(silo, wait, leaves_by).await {
-                                return Err(kept.loss(Loss::Refused));
+                                return Err(kept.loss(Loss::Unreachable));
                             }
                             let sender;
                             (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
