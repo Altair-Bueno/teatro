@@ -94,9 +94,10 @@
 //!   delivered while the process runs. Turns that outlast the window are fenced
 //!   and their silo keeps their claims until its lease lapses, so no other silo
 //!   runs those grains meanwhile.
-//! - [`unfinished`](Drained::unfinished): one-way messages, and what pinned and
-//!   stateless grains accepted, not finished. No hook hears of them, and they
-//!   are lost if the process stops first.
+//! - [`unfinished`](Drained::unfinished): the one-way messages, calls whose
+//!   outcome becomes a message included, that pinned and stateless grains
+//!   accepted and did not finish. No hook hears of them, and they are lost if
+//!   the process stops first.
 //! - [`unsaved`](Drained::unsaved): activations that lost deferred turns,
 //!   although their callers saw them succeed. No hook hears of these either.
 //!
@@ -107,8 +108,11 @@
 //! may be lost without the drain knowing. Where no other silo can stand in,
 //! senders see more than a pause: a standalone silo hands messages back, and
 //! senders to grains that cannot leave their silo wait until their deadline.
-//! And a message that a link took and could not deliver, with nobody having
-//! told of a drain, may fail before its deadline once the drained silo left.
+//! Where no other silo hosts the grain, a one-way message taken in for a
+//! retiring activation is given up after a response timeout at most: the
+//! undelivered hooks hear of it, but the drain may still return clean. And a
+//! message that a link took and could not deliver, with nobody having told of
+//! a drain, may fail before its deadline once the drained silo left.
 //!
 //! A [fence](Fencer::fence) does as much as it can: queued messages go to the
 //! grain's next activation, but one may fail at its deadline or the response
@@ -116,12 +120,14 @@
 //! though it may be stored. What a fenced silo still holds is lost if it stops
 //! for good. A silo that does not learn of its fence in time, as when its
 //! process stalled, goes on serving. A store that checks the entity tag then
-//! keeps what callers heard succeed: it refuses the late save once the next
-//! activation saved. A late save before that is taken, and the next
-//! activation reads what it had loaded until its own save conflicts, which
-//! fails that turn and reloads the grain. A conflicting save loses the turns
-//! either activation deferred. [`ClusterConfig::fence_margin`] must outlast
-//! slow turns, reads included.
+//! keeps what callers heard succeed, but for one clear told below: it
+//! refuses the late save once the next activation saved. A late save before
+//! that is taken, and the next activation reads what it had loaded until its
+//! own save conflicts, which fails that turn and reloads the grain. A
+//! conflicting save loses the turns either activation deferred. A clear of a
+//! grain that the next activation found never stored succeeds without asking
+//! the store, so a late save that landed meanwhile stays.
+//! [`ClusterConfig::fence_margin`] must outlast slow turns, reads included.
 //!
 //! A crash, which a panic in any grain is too, hands nothing over: what the
 //! silo had queued and the turns it deferred are lost. A message runs at most
@@ -130,9 +136,9 @@
 //! Whoever sent a message can learn that it was not delivered, by the error of
 //! its call or from the [undelivered](Boot::on_undelivered) hooks, except for
 //! what a crash took and what is said above. Some losses are still only
-//! traced: those of a silo without a network, and a
-//! [`CallInto`](teatro::CallInto) outcome that its grain's mailbox did not
-//! take in time.
+//! traced: those of a silo without a network, a one-way message that expired
+//! in a queue, and a [`CallInto`](teatro::CallInto) outcome that its grain's
+//! mailbox did not take in time.
 //!
 //! A virtual grain has one activation at a time in the cluster, while turns
 //! end before their silo's claims lapse. One that runs longer, having
