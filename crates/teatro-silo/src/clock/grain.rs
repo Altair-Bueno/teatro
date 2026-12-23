@@ -16,6 +16,7 @@ use teatro::LocalDispatch;
 use teatro::NoReply;
 use teatro::Pinned;
 
+use super::Asking;
 use super::ClockApi;
 use super::ClockConfig;
 use super::ClockFlavor;
@@ -28,14 +29,17 @@ use super::WakeAt;
 use crate::binding::Capacity;
 use crate::binding::Channels;
 
-/// The grains a clock hands over as it is flushed.
-type Wakes<T> = Vec<Box<<T as ClockFlavor>::Wake>>;
+/// The grains a clock hands over as it is flushed, and the entry of each.
+type Wakes<T> = Vec<(Asking, Box<<T as ClockFlavor>::Wake>)>;
 
 /// One grain the clock wakes.
 struct Entry<T: ClockFlavor> {
     /// Its deadline; `None` once it was told and has not asked again.
     at: Option<Duration>,
     wake: Box<T::Wake>,
+    /// Tells the entry apart from every other the clock held, also of the
+    /// same grain.
+    asking: Asking,
     /// Whether the grain was given up with its state as its silo drains.
     lost: bool,
 }
@@ -78,6 +82,9 @@ struct Entry<T: ClockFlavor> {
 /// silo's activators, and asks the clock of that silo for its deadline. From
 /// then on a grain that asks this clock for a deadline, as one still retiring
 /// may, is told at once in the same way, unless it is being told already.
+/// An [`Ended`] says which entry it is for, as several tasks may tell one grain
+/// after a second drain, or after the grain forgot its entry and asked again:
+/// one that comes late changes nothing about an entry made since.
 /// Drains wait until no grain is being told, as [`Settle`](super::Settle) says, a later drain
 /// also for those an earlier one left.
 ///
@@ -111,6 +118,9 @@ pub struct Clock<T: ClockFlavor, C: Channels> {
     /// holds an entry, without a deadline, for each grain being told, and
     /// for each it [lost](Entry::lost) until a drain heard of it.
     pub(super) flushed: bool,
+    /// The entry inserted last, of any grain. It never goes back, so that a
+    /// late [`Ended`] never names an entry made after it.
+    last: Asking,
     /// How many of the entries are of lost grains.
     lost: usize,
     /// The drains waiting until no grain is being told.
@@ -150,6 +160,7 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
             poked: false,
             told: None,
             flushed: false,
+            last: Asking(0),
             lost: 0,
             settling: Vec::new(),
         }
@@ -214,9 +225,11 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
         {
             return Err(ClockFull);
         }
+        self.last = Asking(self.last.0 + 1);
         let entry = Entry {
             at,
             wake,
+            asking: self.last,
             lost: false,
         };
         let slot = if let Some(slot) = self.free.pop()
@@ -397,7 +410,7 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
             .filter(|entry| !entry.lost)
             .map(|entry| {
                 entry.at = None;
-                entry.wake.another()
+                (entry.asking, entry.wake.another())
             })
             .collect();
         self.timeline.clear();
@@ -413,7 +426,7 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
     pub(super) fn wake_flushed(
         &mut self,
         WakeAt { at, wake }: WakeAt<T>,
-        tell: impl FnOnce(Box<T::Wake>) -> bool,
+        tell: impl FnOnce(Asking, Box<T::Wake>) -> bool,
     ) -> Result<(), ClockFull> {
         let hash = Self::hash(&self.hasher, &wake);
         match (self.find(hash, &wake), at) {
@@ -424,7 +437,7 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
             (Some(_), Some(_)) | (None, None) => {}
             (None, Some(_)) => {
                 let slot = self.insert(hash, None, wake.another())?;
-                if !tell(wake) {
+                if !tell(self.last, wake) {
                     self.forget(hash, slot);
                     self.settle();
                     return Err(ClockFull);
@@ -436,10 +449,17 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
 
     /// Take [`Ended`]: let the entry go, or keep it as lost when the grain was
     /// given up with its state, so that it counts once however often it asks
-    /// again. A grain that forgot its entry meanwhile does not count.
-    pub(super) fn ended(&mut self, Ended { wake, told }: &Ended<T>) {
+    /// again. A grain that forgot its entry meanwhile does not count, and one
+    /// that asked anew since is still being told for its new entry, which
+    /// stays.
+    pub(super) fn ended(&mut self, Ended { wake, asking, told }: &Ended<T>) {
         let hash = Self::hash(&self.hasher, wake);
-        if let Some(slot) = self.find(hash, wake) {
+        let found = self.find(hash, wake);
+        if let Some(slot) = found
+            && self
+                .entry(slot)
+                .is_some_and(|entry| entry.asking == *asking)
+        {
             if *told != (Told::Nowhere { kept: false }) {
                 self.forget(hash, slot);
             } else if let Some(Some(entry)) = self.slots.get_mut(slot)
@@ -474,17 +494,21 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
 #[cfg(test)]
 mod tests {
     use alloc::boxed::Box;
+    use alloc::vec::Vec;
     use core::any::Any;
     use core::future::ready;
     use core::hash::Hasher;
     use core::time::Duration;
 
+    use super::Asking;
     use super::Clock;
     use super::ClockConfig;
     use super::ClockFull;
+    use super::Ended;
     use super::Steer;
     use super::Told;
     use super::WakeAt;
+    use crate::binding::Capacity;
     use crate::binding::Channels;
     use crate::binding::LocalTask;
     use crate::clock::Local;
@@ -615,5 +639,228 @@ mod tests {
         asks(&mut clock, 3, 7);
         asks(&mut clock, 4, 6);
         assert!(clock.sleeping());
+    }
+
+    /// What may happen to the one grain of a flushed clock.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Event {
+        /// Another drain begins.
+        Flush,
+        /// The grain asks for a deadline, and the spawner has room for the
+        /// task telling it, or not.
+        Asks { room: bool },
+        /// The grain asks for none any more.
+        Forgets,
+        /// The clock hears of the end of a task that tells the grain for this
+        /// entry.
+        Ended(Asking, Told),
+        /// A drain waits for the clock's count, or gave up doing so, which the
+        /// clock learns only as it tells it.
+        Settle { listens: bool },
+    }
+
+    /// What a flushed clock should hold for a grain.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Held {
+        Nothing,
+        Telling(Asking),
+        Lost(Asking),
+    }
+
+    /// A flushed clock of one grain, what is still on its way to it, and what
+    /// it should do.
+    struct Model {
+        /// What happened, for the message of a failure.
+        order: Vec<Event>,
+        clock: Clock<Local, Wires>,
+        held: Held,
+        /// The entry each task telling the grain was started for, until the
+        /// clock heard of its end.
+        tasks: Vec<Asking>,
+        /// The entries the grain had.
+        askings: Vec<Asking>,
+        /// Whether each drain that waits for a count still listens.
+        waiting: Vec<bool>,
+        tells: <Wires as Channels>::Sender<usize>,
+        told: <Wires as Channels>::Receiver<usize>,
+    }
+
+    impl Model {
+        /// The grain asked for a deadline, and the first drain began.
+        fn flushed() -> Self {
+            let mut clock = clock();
+            let mut sleeper = None;
+            let asked = ask(&mut clock, 1, Some(seconds(5)), Some(&mut sleeper));
+            assert_eq!(asked, Ok(()));
+            let (tells, told) = Wires::channel(Capacity::Unbounded);
+            let tasks: Vec<_> = clock.flush().0.iter().map(|&(asking, _)| asking).collect();
+            assert_eq!(tasks.len(), 1);
+            Self {
+                order: Vec::new(),
+                clock,
+                held: Held::Telling(tasks[0]),
+                askings: tasks.clone(),
+                tasks,
+                waiting: Vec::new(),
+                tells,
+                told,
+            }
+        }
+
+        /// What may happen next.
+        fn next(&self) -> Vec<Event> {
+            let mut events = Vec::from([
+                Event::Flush,
+                Event::Asks { room: true },
+                Event::Asks { room: false },
+                Event::Forgets,
+                Event::Settle { listens: true },
+                Event::Settle { listens: false },
+            ]);
+            // Tasks telling the grain for the same entry are alike.
+            for &asking in &self.askings {
+                if self.tasks.contains(&asking) {
+                    events.extend(
+                        [
+                            Told::Answered,
+                            Told::Nowhere { kept: true },
+                            Told::Nowhere { kept: false },
+                        ]
+                        .map(|told| Event::Ended(asking, told)),
+                    );
+                }
+            }
+            events
+        }
+
+        fn wake(&mut self, at: Option<Duration>, room: bool) -> Result<(), ClockFull> {
+            let wake: Box<dyn Wake<Local>> = Box::new(Numbered(1));
+            let Self { clock, tasks, .. } = self;
+            clock.wake_flushed(WakeAt { at, wake }, |asking, _| {
+                tasks.extend(room.then_some(asking));
+                room
+            })
+        }
+
+        fn take(&mut self, event: Event) {
+            self.order.push(event);
+            match event {
+                Event::Flush => {
+                    let (due, _) = self.clock.flush();
+                    let due: Vec<_> = due.into_iter().map(|(asking, _)| asking).collect();
+                    let expected: &[_] = match &self.held {
+                        Held::Telling(asking) => core::slice::from_ref(asking),
+                        Held::Nothing | Held::Lost(_) => &[],
+                    };
+                    assert_eq!(due, expected, "a drain, after {:?}", self.order);
+                    self.tasks.extend(due);
+                }
+                Event::Asks { room } => {
+                    let before = self.tasks.len();
+                    let asked = self.wake(Some(seconds(5)), room);
+                    let absent = self.held == Held::Nothing;
+                    let refused = absent && !room;
+                    let expected = if refused { Err(ClockFull) } else { Ok(()) };
+                    assert_eq!(asked, expected, "after {:?}", self.order);
+                    let started = self.tasks.get(before).copied();
+                    let expected = absent && room;
+                    assert_eq!(started.is_some(), expected, "after {:?}", self.order);
+                    if let Some(started) = started {
+                        assert!(!self.askings.contains(&started), "an entry is known");
+                        self.askings.push(started);
+                        self.held = Held::Telling(started);
+                    }
+                }
+                Event::Forgets => {
+                    assert_eq!(self.wake(None, true), Ok(()));
+                    self.held = Held::Nothing;
+                }
+                Event::Ended(asking, told) => {
+                    let task = self.tasks.iter().position(|&task| task == asking);
+                    assert!(task.is_some(), "no such task was out");
+                    task.map(|task| self.tasks.remove(task));
+                    let wake: Box<dyn Wake<Local>> = Box::new(Numbered(1));
+                    self.clock.ended(&Ended { wake, asking, told });
+                    let given_up = told == Told::Nowhere { kept: false };
+                    self.held = match self.held {
+                        Held::Telling(held) if held == asking && given_up => Held::Lost(held),
+                        Held::Telling(held) if held == asking => Held::Nothing,
+                        Held::Lost(held) if held == asking && !given_up => Held::Nothing,
+                        held @ (Held::Nothing | Held::Telling(_) | Held::Lost(_)) => held,
+                    };
+                }
+                Event::Settle { listens } => {
+                    let tells = self.tells.clone();
+                    self.waiting.push(listens);
+                    self.clock.settling.push(Box::new(move |lost| {
+                        assert!(Wires::try_send(&tells, lost).is_ok());
+                        listens
+                    }));
+                    self.clock.settle();
+                }
+            }
+        }
+
+        /// Hold the clock against what it should have done.
+        fn check(&mut self) {
+            let order = &self.order;
+            let told: Vec<_> = core::iter::from_fn(|| Wires::try_recv(&mut self.told)).collect();
+            if let Held::Telling(asking) = self.held {
+                let out = self.tasks.contains(&asking);
+                assert!(out, "no task tells the grain after {order:?}");
+                assert!(
+                    told.is_empty(),
+                    "a drain left a grain being told after {order:?}"
+                );
+            } else {
+                let lost = usize::from(matches!(self.held, Held::Lost(_)));
+                let expected: Vec<_> = self.waiting.iter().map(|_| lost).collect();
+                assert_eq!(told, expected, "the drains' counts after {order:?}");
+                if self.waiting.drain(..).any(|listens| listens) {
+                    self.held = Held::Nothing;
+                }
+            }
+            let entries = self.clock.slots.iter().flatten().map(|entry| {
+                if entry.lost {
+                    Held::Lost(entry.asking)
+                } else {
+                    Held::Telling(entry.asking)
+                }
+            });
+            let entries: Vec<_> = entries.collect();
+            let expected: &[_] = match &self.held {
+                Held::Nothing => &[],
+                held @ (Held::Telling(_) | Held::Lost(_)) => core::slice::from_ref(held),
+            };
+            assert_eq!(entries, expected, "the clock's entries after {order:?}");
+            assert_eq!(self.clock.index.len(), expected.len(), "after {order:?}");
+            let lost = usize::from(matches!(self.held, Held::Lost(_)));
+            assert_eq!(self.clock.lost, lost, "after {order:?}");
+        }
+    }
+
+    /// Every order of what happens to a grain of a flushed clock, for as many
+    /// steps as it takes to have a second drain, a late [`Ended`] after the
+    /// grain asked anew, and a drain that then asks for the count.
+    ///
+    /// A clock cannot be copied, so each order runs from its beginning.
+    #[test]
+    fn grains_asked_for_anew_are_told_until_their_own_task_ended() {
+        const STEPS: usize = 6;
+        let mut orders = Vec::from([Vec::new()]);
+        while let Some(order) = orders.pop() {
+            let mut model = Model::flushed();
+            for &event in &order {
+                model.take(event);
+                model.check();
+            }
+            if order.len() < STEPS {
+                orders.extend(model.next().into_iter().map(|event| {
+                    let mut longer = order.clone();
+                    longer.push(event);
+                    longer
+                }));
+            }
+        }
     }
 }

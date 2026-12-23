@@ -162,12 +162,23 @@ impl<T: ClockFlavor> Message for Flush<T> {
     type Reply = ();
 }
 
+/// Which entry of a [`Clock`](super::Clock) a task tells a grain for: a grain
+/// that asks for a deadline after the clock let go of its entry gets another
+/// one, with an `Asking` that the clock gave to no entry before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Asking(pub(super) u64);
+
 /// Telling the grain of `wake`, as its silo drains, that it is due came to an
-/// end, as `told`, which is not [`Told::Missed`]: the clock lets go of it.
+/// end, as `told`, which is not [`Told::Missed`]: the clock lets go of it, or
+/// keeps it as lost, unless the entry it holds for the grain is of another
+/// `asking`, or it holds none. A task may send it late, when another one told
+/// the grain too and the grain asked anew since.
 /// What the task telling it sends.
 pub struct Ended<T: ClockFlavor> {
     /// The grain.
     pub wake: Box<T::Wake>,
+    /// The entry the grain was told for.
+    pub asking: Asking,
     /// How that went.
     pub told: Told,
 }
@@ -175,6 +186,7 @@ pub struct Ended<T: ClockFlavor> {
 impl<T: ClockFlavor> fmt::Debug for Ended<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ended")
+            .field("asking", &self.asking)
             .field("told", &self.told)
             .finish_non_exhaustive()
     }

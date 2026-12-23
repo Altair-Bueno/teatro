@@ -28,6 +28,7 @@ use core::hash::Hasher;
 use core::time::Duration;
 
 use futures_util::future::join;
+use futures_util::future::join_all;
 use lookouts::KitScanner;
 use teatro::Accepts;
 use teatro::Activated;
@@ -73,8 +74,9 @@ use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::Due;
-use teatro_silo::Ended;
 use teatro_silo::FiringConfig;
+use teatro_silo::Flush;
+use teatro_silo::Flushed;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
@@ -119,6 +121,7 @@ pub use clocks::clocks_still_to_hear_of_a_grain_hold_up_no_drain;
 pub use clocks::clocks_whose_mailbox_stayed_full_wake_their_grains;
 pub use clocks::drains_a_full_clock_did_not_answer_wait_for_its_grains;
 pub use clocks::drains_a_full_clock_did_not_hear_of_tell_its_grains;
+pub use clocks::drains_wait_for_a_grain_that_asked_anew_before_a_late_answer;
 pub use clocks::drains_without_a_clock_return;
 pub use clocks::grains_a_full_clock_did_not_hear_of_are_told_again;
 pub use clocks::grains_told_by_a_drain_leave_a_full_clock;
@@ -1943,6 +1946,21 @@ where
     }
 }
 
+/// Flush the clock of `silo` as another drain does, and take the tasks telling
+/// its grains.
+async fn handed_over<B: Binding + SpawnLocal>(silo: &'static Tower<B>) -> Vec<LocalTask> {
+    let (hands, mut handed) = B::Channels::channel(Capacity::ONE);
+    let flush = Flush::<Local> {
+        hand_over: Box::new(move |Flushed { due, .. }| {
+            assert!(B::Channels::try_send(&hands, due).is_ok());
+        }),
+    };
+    assert_eq!(ask_clock(silo, flush).await, Ok(()));
+    let due = B::Channels::recv(&mut handed).await;
+    assert!(due.is_some(), "the clock handed nothing over");
+    due.unwrap_or_default()
+}
+
 /// Answer the next telling of the grain behind `asked` with `told`.
 async fn answer<B: Binding>(
     asked: &mut <B::Channels as Channels>::Receiver<Answer<B>>,
@@ -2021,21 +2039,16 @@ pub async fn drains_count_grains_given_up_once_and_only_while_they_want_a_deadli
     for (forgets, unwoken) in [(false, 1), (true, 0)] {
         let (silo, running) = drainable(binding.clone());
         let mut first = scripted(silo, 1).await;
-        let mut other = scripted(silo, 2).await;
         let answering = async {
             let telling = <H::Binding as Binding>::Channels::recv(&mut first).await;
             assert!(telling.is_some(), "the drain told the first grain nothing");
-            let ended = Ended::<Local> {
-                wake: namesake::<H::Binding>(1),
-                told: nowhere,
-            };
-            assert_eq!(ask_clock(silo, ended).await, Ok(()));
+            let early = handed_over(silo).await;
+            let late = handed_over(silo).await;
+            let mut other = scripted(silo, 2).await;
+            // Each ends once the clock was sent how it went.
+            join(join_all(early), answer::<H::Binding>(&mut first, nowhere)).await;
             let _asked = scripted(silo, 1).await;
-            let again = Ended::<Local> {
-                wake: namesake::<H::Binding>(1),
-                told: nowhere,
-            };
-            assert_eq!(ask_clock(silo, again).await, Ok(()));
+            join(join_all(late), answer::<H::Binding>(&mut first, nowhere)).await;
             if forgets {
                 let forget = WakeAt::<Local> {
                     at: None,
@@ -2043,6 +2056,10 @@ pub async fn drains_count_grains_given_up_once_and_only_while_they_want_a_deadli
                 };
                 assert_eq!(ask_clock(silo, forget).await, Ok(Ok(())));
             }
+            let sent = telling.map(|telling| {
+                <H::Binding as Binding>::Channels::try_send(&telling, nowhere).is_ok()
+            });
+            assert_eq!(sent, Some(true), "the drain stopped telling the grain");
             answer::<H::Binding>(&mut other, Told::Answered).await;
         };
         let (drained, ()) = join(running.drain(DrainConfig::default()), answering).await;
@@ -2414,6 +2431,7 @@ macro_rules! timer_tests {
             drains_a_full_clock_did_not_hear_of_tell_its_grains,
             grains_told_by_a_drain_leave_a_full_clock,
             drains_a_full_clock_did_not_answer_wait_for_its_grains,
+            drains_wait_for_a_grain_that_asked_anew_before_a_late_answer,
             drains_without_a_clock_return,
             periodic_firings_write_nothing_to_the_store,
             reminder_grains_save_their_table_as_they_idle_out,

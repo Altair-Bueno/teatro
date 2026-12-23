@@ -16,6 +16,7 @@ use core::pin::Pin;
 use core::time::Duration;
 
 pub use self::grain::Clock;
+pub use self::messages::Asking;
 pub use self::messages::ClockApi;
 pub use self::messages::ClockFull;
 pub use self::messages::Ended;

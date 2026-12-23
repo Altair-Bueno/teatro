@@ -265,6 +265,7 @@ pub use binding::SendTask;
 pub use binding::Silo;
 pub use binding::Spawn;
 pub use binding::SpawnLocal;
+pub use clock::Asking;
 pub use clock::Clock;
 pub use clock::ClockApi;
 pub use clock::ClockConfig;

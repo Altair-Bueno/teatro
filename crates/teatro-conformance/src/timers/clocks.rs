@@ -563,6 +563,84 @@ pub async fn drains_a_full_clock_did_not_answer_wait_for_its_grains<H: TimerHarn
     drains_with_a_full_clock(binding, Unheard::Settle).await;
 }
 
+/// Two drains tell the same grain, and the clock has no room, for longer than
+/// the response timeout, to hear that the first of them did, so that it hears
+/// so only once the second told the grain too and the grain asked for a
+/// deadline anew: the drains still wait until the grain was told of that one.
+pub async fn drains_wait_for_a_grain_that_asked_anew_before_a_late_answer<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    // Long enough for the grain to ask anew before the clock hears again.
+    let retry = RESPONSE_TIMEOUT * 4;
+    let (silo, running, keep) = held_tower(binding, retry, &unscanned(), MemoryStores);
+    let far = silo.binding.now() + RESPONSE_TIMEOUT * 1_000;
+    let (wake, mut ringing) = rung::<H::Binding>(1, far);
+    assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
+    // Has the drains wait while the first grain is in no entry.
+    let (wake, mut others) = rung::<H::Binding>(2, far);
+    assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
+
+    let drains = pin!(join(
+        running.drain(DrainConfig::default()),
+        running.drain(DrainConfig::default()),
+    ));
+    let asking = async {
+        let first = rings(silo, &mut ringing).await;
+        let second = rings(silo, &mut ringing).await;
+        let other = [
+            rings(silo, &mut others).await,
+            rings(silo, &mut others).await,
+        ];
+
+        let (hold, until) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+        assert!(<H::Binding as Binding>::Channels::try_send(&keep, until).is_ok());
+        let clock = GrainId::<ClockApi<Local>>::new(());
+        let client = Client::new(silo);
+        while client.post_local(&clock, Slots).await.is_ok() {}
+        drop(first);
+        silo.binding.sleep(BUSY_RESPONSE * 2).await;
+        drop(hold);
+
+        drop(second);
+        let let_go = async {
+            while ask_clock(silo, Slots).await != Ok(1) {
+                silo.binding.sleep(PERIOD).await;
+            }
+        };
+        let let_go = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, let_go).await;
+        assert!(let_go.is_some(), "the clock kept the grain that was told");
+        let (wake, mut ringing) = rung::<H::Binding>(1, far);
+        assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
+        let anew = rings(silo, &mut ringing).await;
+
+        // The clock hears of the first telling.
+        silo.binding.sleep(retry).await;
+        drop(other);
+        silo.binding.sleep(RESPONSE_TIMEOUT).await;
+        anew
+    };
+    let waiting = match select(drains, pin!(asking)).await {
+        Either::Left(_) => None,
+        Either::Right((anew, drains)) => Some((anew, drains)),
+    };
+    assert!(
+        waiting.is_some(),
+        "the drains returned while the grain was told anew"
+    );
+    let Some((anew, drains)) = waiting else {
+        unreachable!("asserted above");
+    };
+    drop(anew);
+    let drained = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drains).await;
+    let clean = (Drained::default(), Drained::default());
+    assert_eq!(drained, Some(clean), "the clock held them up");
+    assert_eq!(
+        ask_clock(silo, Slots).await,
+        Ok(0),
+        "the clock kept a grain"
+    );
+}
+
 /// A drain without a window returns when the silo's clock is gone, cut short
 /// as nobody tells whether the clock left a grain behind.
 pub async fn drains_without_a_clock_return<H: TimerHarness>(binding: H::Binding) {

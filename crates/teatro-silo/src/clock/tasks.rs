@@ -19,6 +19,7 @@ use teatro::LocalHandle;
 use teatro::NoReply;
 use teatro::system::SpawnApi;
 
+use super::Asking;
 use super::Clock;
 use super::ClockApi;
 use super::ClockConfig;
@@ -146,7 +147,7 @@ duplicate::duplicate! {
         use futures_util::future::{Either, join_all, select};
         use futures_util::stream::StreamExt as _;
 
-        use super::{Clock, ClockApi, ClockConfig, ClockFlavor, Ended, Flush, Flushed, Missed, Settle, Steer, Tick, sleep_until, tell_until, telling_while, ticked};
+        use super::{Asking, Clock, ClockApi, ClockConfig, ClockFlavor, Ended, Flush, Flushed, Missed, Settle, Steer, Tick, sleep_until, tell_until, telling_while, ticked};
         use teatro::system::SpawnApi;
 
         use crate::binding::{Binding as _, Capacity, Channels, Route, Silo, task};
@@ -296,9 +297,11 @@ duplicate::duplicate! {
             post_until(silo, Missed::<kind> { wake }, retry).await;
         }
 
-        /// Tell the grain of `wake` until that [`Ended`], and tell the clock.
+        /// Tell the grain of `wake`, for its entry `asking`, until that
+        /// [`Ended`], and tell the clock.
         pub(crate) fn telling<S>(
             silo: &'static S,
+            asking: Asking,
             wake: Box<<kind as ClockFlavor>::Wake>,
             retry: core::time::Duration,
         ) -> task
@@ -308,7 +311,7 @@ duplicate::duplicate! {
         {
             Box::pin(fatal("a wake-up of the clock", async move {
                 let told = tell_until::<S, kind>(silo, &*wake, retry).await;
-                post_until(silo, Ended::<kind> { wake, told }, retry).await;
+                post_until(silo, Ended::<kind> { wake, asking, told }, retry).await;
             }))
         }
 
@@ -404,7 +407,7 @@ duplicate::duplicate! {
             let (wakes, ended) = self.flush();
             let due = wakes
                 .into_iter()
-                .map(|wake| flavor::telling::<S>(silo, wake, retry))
+                .map(|(asking, wake)| flavor::telling::<S>(silo, asking, wake, retry))
                 .collect();
             let sleeper = ended.map(|ended| -> task {
                 Box::pin(until_ended::<crate::host::ChannelsOf<S>>(ended))
@@ -477,8 +480,9 @@ duplicate::duplicate! {
             let silo = cx.silo();
             let retry = self.retry;
             if self.flushed {
-                let woken = self.wake_flushed(wake, |wake| {
-                    crate::spawner::spawn_detached(silo, flavor::telling::<S>(silo, wake, retry))
+                let woken = self.wake_flushed(wake, |asking, wake| {
+                    let telling = flavor::telling::<S>(silo, asking, wake, retry);
+                    crate::spawner::spawn_detached(silo, telling)
                 });
                 return ready(Ok(woken));
             }
