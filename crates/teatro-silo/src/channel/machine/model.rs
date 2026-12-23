@@ -51,11 +51,6 @@ const ROOM: usize = 4;
 const EPOCH: Duration = Duration::from_secs(1_000_000);
 const SECOND: Duration = Duration::from_secs(1);
 
-/// Whether a message deleted before it ran may do so after a crash although its
-/// loss was told as `Refused`: the crash can come before the log forgot it.
-/// This breaks a promise, so it is to be `false` once that is decided.
-const DELETED_MAY_RUN: bool = true;
-
 fn line(grain: usize) -> Line {
     Line {
         interface: Fingerprint::from(8_u64),
@@ -110,40 +105,88 @@ struct Budget {
     failures: usize,
     deletes: usize,
     crashes: usize,
-    /// Logs replaced by an empty one, while they are asked to store something:
-    /// the channel asks which log it has at no other time.
+    /// Logs replaced by an empty one or by a copy, while they are asked to
+    /// store something: the channel asks which log it has at no other time.
     replaced: usize,
     watches: usize,
+    /// Those who wait for entries to settle and go away.
+    unwatched: usize,
+    /// Entries read while nobody can tell the time.
+    clockless: usize,
     /// How often time goes by.
     times: usize,
+    /// Whether the log was opened before the first event.
+    opened: bool,
 }
 
 /// A message, as whoever checks the channel knows it.
 #[derive(Debug, Default)]
 struct Sent {
+    grain: usize,
     /// Which life of the silo it was sent in, and until when its sender waits.
     life: usize,
     until: Duration,
     /// Its grain cannot decode it.
     stuck: bool,
+    /// It has a time to live.
+    timed: bool,
     answer: Option<Result<(), Loss>>,
     /// The loss that the silo heard of.
     lost: Option<Loss>,
-    /// The life in which it last did: a crash may come before the log forgets.
-    told: usize,
-    /// The last life in which the silo heard that it is held.
-    held: Option<usize>,
-    /// Whether a turn ran it, and whether that was saved.
+    /// When it last did: a crash may come before the log forgets.
+    told: Option<Era>,
+    /// When the silo last heard that it is held.
+    held: Option<Era>,
+    /// It was refused because its time was over.
+    expired: bool,
+    /// The log that was asked to store it.
+    asked: Option<ChannelId>,
+    /// An attempt had it.
+    attempted: bool,
+    /// Whether a turn ran it, and for which logs that was saved.
     ran: bool,
-    saved: bool,
-    /// Its log was replaced.
+    saved: Vec<ChannelId>,
+    /// When the channel heard that it settled.
+    known: Option<Era>,
+    /// Its log was replaced by one without it.
     gone: bool,
+    /// Where it is stored: the log, and the position.
+    at: Option<(ChannelId, u64)>,
+    /// How many requests there were when somebody heard that it is deleted.
+    deleted: Option<usize>,
 }
 
 impl Sent {
+    /// Whether nothing needs to become of it any more.
     const fn is_over(&self) -> bool {
-        self.saved || self.lost.is_some() || self.gone
+        !self.saved.is_empty() || self.lost.is_some() || self.gone
     }
+}
+
+/// A life of the silo, and the log that the channel knew in it. It tells of
+/// each thing once in each.
+type Era = (usize, Option<ChannelId>);
+
+/// Somebody wants an entry deleted.
+#[derive(Debug)]
+struct Delete {
+    era: Era,
+    position: u64,
+    /// The message there, if any.
+    number: Option<usize>,
+    until: Duration,
+    /// Nothing can be done about it, as the channel did not see the entry.
+    unseen: bool,
+    answer: Option<Result<bool, Loss>>,
+}
+
+/// Somebody waits for entries to settle.
+#[derive(Debug)]
+struct Watching {
+    of: Vec<usize>,
+    /// How often it heard of one, and how often it has to at least.
+    heard: usize,
+    due: usize,
 }
 
 #[derive(Debug)]
@@ -195,7 +238,7 @@ enum Request {
     Read(Ticket, Read),
     Forget(Ticket, RangeInclusive<u64>),
     Attempt(Ticket, Attempt<Vec<u8>>),
-    Find(Option<Deletion<(u8, u64)>>),
+    Find(Option<Deletion>),
 }
 
 #[derive(Debug, Clone)]
@@ -211,6 +254,10 @@ enum Reply {
 /// A request that may still have an effect, or whose answer is still to come.
 #[derive(Debug)]
 struct Pending {
+    /// How many there were with it.
+    number: usize,
+    /// Which life of the silo asked: no other hears the answer.
+    life: usize,
     request: Request,
     /// Whether it can still have an effect.
     open: bool,
@@ -237,6 +284,7 @@ enum Event {
     Crash,
     Replace,
     Watch,
+    Unwatch(u64),
 }
 
 struct World {
@@ -248,18 +296,20 @@ struct World {
     life: usize,
     logs: u8,
     log: Log,
-    machine: Machine<usize, (u8, u64)>,
+    machine: Machine<usize, usize>,
     sent: Vec<Sent>,
     /// The last position that each grain settled, for each log.
     settled: [HashMap<ChannelId, u64>; 2],
     pending: Vec<Pending>,
-    /// The messages each watch waits for, and how often it heard of one.
-    watches: BTreeMap<u64, (Vec<usize>, usize)>,
+    watches: BTreeMap<u64, Watching>,
+    /// The log that the operator knows the channel has.
+    known: Option<ChannelId>,
     watched: u64,
     /// What the log was asked to store last.
     storing: Vec<usize>,
-    /// The positions that somebody wants deleted, with their log.
-    deleting: BTreeSet<(u8, u64)>,
+    deletes: Vec<Delete>,
+    /// How many requests there were.
+    asked: usize,
     /// The grains can decode everything now.
     mended: bool,
 }
@@ -312,13 +362,45 @@ impl World {
             settled: [HashMap::new(), HashMap::new()],
             pending: Vec::new(),
             watches: BTreeMap::new(),
+            known: None,
             watched: 0,
             storing: Vec::new(),
-            deleting: BTreeSet::new(),
+            deletes: Vec::new(),
+            asked: 0,
             mended: false,
         };
         world.settle();
+        if left.opened {
+            world.left = Budget::default();
+            while !world.machine.is_open() {
+                world.go_on(1);
+            }
+            world.left = left;
+        }
         world
+    }
+
+    const fn era(&self) -> Era {
+        (self.life, self.machine.channel)
+    }
+
+    /// Whether the silo heard of the loss of this message, as far as the
+    /// channel remembers.
+    fn is_told(&self, sent: &Sent) -> bool {
+        sent.told == Some(self.era())
+    }
+
+    /// Whether this message, which is stored, may still run as far as the
+    /// channel can know. While it does not know the log, nobody can say.
+    fn is_left(&self, sent: &Sent) -> bool {
+        if self.machine.channel == Some(self.log.channel) {
+            // An earlier life may have deleted it, and those behind it settled.
+            let settled = self.settled[sent.grain].get(&self.log.channel);
+            let passed = sent.at.map(|(_, at)| at) <= settled.copied();
+            !passed && !(sent.expired && self.is_told(sent))
+        } else {
+            !sent.is_over()
+        }
     }
 
     /// Whether to spend one of what is left of something.
@@ -337,10 +419,14 @@ impl World {
         while let Some(step) = self.machine.next(self.now) {
             self.step(step);
         }
+        if self.known.is_some() {
+            assert_eq!(self.known, self.machine.channel, "nobody knows of the log");
+        }
+        self.known = self.machine.channel;
         self.check();
     }
 
-    fn step(&mut self, step: Step<usize, (u8, u64)>) {
+    fn step(&mut self, step: Step<usize, usize>) {
         let request = match step {
             Step::Identify(number) => Request::Identify(number),
             Step::List(number, lines) => Request::List(number, lines),
@@ -349,12 +435,20 @@ impl World {
                 let twice = asked.any(|p| !p.told && matches!(p.request, Request::Append(..)));
                 assert!(!twice, "one append at a time");
                 self.storing = messages.iter().map(self::number).collect();
+                for &number in &self.storing {
+                    self.sent[number].asked = self.machine.channel;
+                }
                 Request::Append(number, messages)
             }
             Step::Read(ticket, read) => Request::Read(ticket, read),
             Step::Forget(ticket, positions) => Request::Forget(ticket, positions),
             Step::Attempt(ticket, attempt) => {
                 assert!(!attempt.entries.is_empty(), "an attempt runs something");
+                for entry in &attempt.entries {
+                    let sent = &mut self.sent[usize::from(entry.payload[0])];
+                    assert_eq!(entry.ttl.is_some(), sent.timed, "its grain is to know");
+                    sent.attempted = true;
+                }
                 Request::Attempt(ticket, attempt)
             }
             Step::Find(deletion) => Request::Find(Some(deletion)),
@@ -362,12 +456,23 @@ impl World {
                 let sent = &mut self.sent[number];
                 assert_eq!((sent.answer, sent.life), (None, self.life));
                 sent.answer = Some(answer);
+                if answer == Err(Loss::Lost) {
+                    let late = self.now >= sent.until;
+                    let replaced = sent.asked != self.machine.channel;
+                    let perhaps = sent.asked.is_some() && (late || replaced);
+                    assert!(perhaps, "{number} was certainly refused");
+                }
                 return;
             }
-            Step::Deleted((log, position), deleted) => {
-                if deleted == Some(true) && log == self.logs {
-                    let sent = &self.sent[number(&self.log.entries[&position])];
-                    assert!(sent.lost.is_some(), "a deleted entry is told: {sent:?}");
+            Step::Deleted(at, deleted) => return self.deleted(at, deleted),
+            Step::Replaced(channel) => {
+                assert_eq!(self.machine.channel, Some(channel));
+                assert!(self.known.is_some_and(|known| known != channel));
+                self.known = Some(channel);
+                for watch in self.watches.values_mut() {
+                    watch.of.extend(self.log.entries.values().map(number));
+                    watch.of.sort_unstable();
+                    watch.of.dedup();
                 }
                 return;
             }
@@ -377,28 +482,71 @@ impl World {
                 loss,
             } => return self.lose(message, loss),
             Step::Settled(id) => {
-                let (of, heard) = self.watches.get_mut(&id).expect("it is watched");
-                *heard += 1;
-                let saved = of.iter().filter(|&&number| self.sent[number].saved);
-                assert!(*heard <= saved.count(), "only what settles is told");
+                let watch = self.watches.get_mut(&id).expect("it is watched");
+                watch.heard += 1;
+                let saved = watch.of.iter().map(|&number| self.sent[number].saved.len());
+                assert!(watch.heard <= saved.sum(), "only what settles is told");
                 return;
             }
             Step::Over(id) => {
-                let (of, _) = self.watches.remove(&id).expect("it is watched");
+                let watch = self.watches.remove(&id).expect("it is watched");
+                assert!(watch.heard >= watch.due, "it did not hear of all");
                 for entry in self.log.entries.values() {
                     let number = number(entry);
-                    let left = of.contains(&number) && !self.sent[number].is_over();
+                    let left = watch.of.contains(&number) && self.is_left(&self.sent[number]);
                     assert!(!left, "{number} is left");
                 }
                 return;
             }
         };
+        self.asked += 1;
         self.pending.push(Pending {
+            number: self.asked,
+            life: self.life,
             request,
             open: true,
             reply: None,
             told: false,
         });
+    }
+
+    /// Whoever asked hears whether an entry was deleted.
+    fn deleted(&mut self, at: usize, deleted: Result<bool, Loss>) {
+        let era = self.era();
+        let delete = &mut self.deletes[at];
+        assert_eq!(delete.era.0, self.life);
+        assert_eq!(delete.answer.replace(deleted), None, "it is told twice");
+        let Delete {
+            number,
+            until,
+            unseen,
+            ..
+        } = *delete;
+        let replaced = delete.era != era;
+        let mut stored = self.log.entries.values().map(self::number);
+        let stored = stored.any(|stored| Some(stored) == number);
+        match deleted {
+            Ok(true) => {
+                assert!(!stored, "{number:?} is left");
+                let sent = &mut self.sent[number.expect("there was an entry")];
+                assert_eq!((sent.lost, sent.told), (Some(Loss::Lost), Some(era)));
+                sent.deleted.get_or_insert(self.asked);
+            }
+            Ok(false) => {
+                let left = number.is_some_and(|number| self.is_left(&self.sent[number]));
+                assert!(!stored || !left, "{number:?} is there");
+            }
+            Err(Loss::Refused) => {
+                assert!(unseen, "it could be done");
+                let told = number.map(|number| &self.sent[number]);
+                let told = told.is_some_and(|sent| self.is_told(sent) && !sent.expired);
+                assert!(!stored || !told, "something was done");
+            }
+            Err(loss) => {
+                assert_eq!(loss, Loss::Lost);
+                assert!(replaced || self.now >= until, "it can still be known");
+            }
+        }
     }
 
     /// The silo hears of the loss of a message.
@@ -408,25 +556,41 @@ impl World {
         let number = number.expect("it was sent");
         let mut entries = self.log.entries.iter();
         let entry = entries.find(|(_, entry)| self::number(entry) == number);
-        let (&position, entry) = entry.expect("it is stored");
+        let Some((_, entry)) = entry else {
+            // The log it was read from is replaced, and nobody heard.
+            assert!(self.sent[number].gone, "it is stored");
+            return;
+        };
         let expired = entry.expires;
         let expired = expired.is_some_and(|expires| expires <= self.wall());
+        let era = self.era();
         let sent = &mut self.sent[number];
-        let told = sent.lost.is_some() && sent.told == self.life;
-        assert!(!told, "{number} is told twice");
+        assert_ne!(sent.told, Some(era), "{number} is told twice");
         match loss {
             Loss::Held { .. } => {
                 assert!(sent.stuck, "{number} can run");
-                assert_ne!(sent.held.replace(self.life), Some(self.life), "told twice");
+                assert_ne!(sent.held.replace(era), Some(era), "told twice");
             }
             _ => {
                 let refused = loss == Loss::Refused;
                 assert!(!refused || !sent.ran, "{number} ran: {sent:?}");
                 sent.lost = Some(loss);
-                sent.told = self.life;
+                sent.told = Some(era);
+                sent.expired = expired;
             }
         }
-        let deleting = self.deleting.contains(&(self.logs, position));
+        let mut deletes = self.deletes.iter();
+        let deleting = deletes.any(|it| it.era == era && it.number == Some(number));
+        // Of what it stored and never attempted, the channel knows all.
+        let certain = sent.life == self.life && sent.asked == era.1 && !sent.attempted;
+        assert!(
+            deleting || !certain || loss != Loss::Lost,
+            "{number} never ran"
+        );
+        assert!(
+            expired || !deleting || loss != Loss::Refused,
+            "{number} may still run"
+        );
         assert!(
             expired || deleting || matches!(loss, Loss::Held { .. }),
             "{number} is fine"
@@ -453,16 +617,32 @@ impl World {
             }
         }
         if self.machine.is_open() {
-            let left = stored
-                .iter()
-                .filter(|&&number| !self.sent[number].is_over());
-            assert!(self.machine.kept() >= left.count(), "too few are kept");
+            let left = stored.iter().map(|&number| &self.sent[number]);
+            let left = left.filter(|sent| self.is_left(sent)).count();
+            assert!(self.machine.kept() >= left, "too few are kept");
             let waiting = self.machine.waiting.len();
-            let room = self.machine.kept() + waiting <= ROOM;
+            let batch = self.machine.batch.as_ref();
+            let batch = batch.map_or(0, |batch| batch.lines.len());
+            let room = self.machine.schedule.entries() + batch + waiting <= ROOM;
             assert!(waiting == 0 || room, "more wait than there is room for");
+        }
+        for delete in &self.deletes {
+            let waits = delete.era.0 < self.life || self.now < delete.until;
+            assert!(delete.answer.is_some() || waits, "a delete has no answer");
+        }
+        for watch in self.watches.values() {
+            assert!(watch.heard >= watch.due, "a watch did not hear of all");
         }
         let wake_at = self.machine.wake_at();
         assert!(wake_at.is_none_or(|at| at > self.now), "it does not rest");
+        let senders = self.sent.iter().filter(|it| it.answer.is_none());
+        let senders = senders.filter(|it| it.life == self.life);
+        let deletes = self.deletes.iter().filter(|it| it.answer.is_none());
+        let deletes = deletes.filter(|it| it.era.0 == self.life);
+        let ends = senders.map(|it| it.until).chain(deletes.map(|it| it.until));
+        if let Some(end) = ends.min() {
+            assert!(wake_at.is_some_and(|at| at <= end), "it sleeps too long");
+        }
     }
 
     fn send(&mut self, grain: usize) {
@@ -472,9 +652,11 @@ impl World {
         let stuck = self.maybe(|left| &mut left.stuck);
         let until = self.now + if hasty { SECOND } else { 100 * SECOND };
         self.sent.push(Sent {
+            grain,
             life: self.life,
             until,
             stuck,
+            timed,
             ..Sent::default()
         });
         let message = Unsettled {
@@ -493,7 +675,8 @@ impl World {
             if pending.open {
                 events.push(Event::Do(at));
             }
-            if pending.reply.is_some() && (!pending.told || self.left.late > 0) {
+            let hears = pending.life == self.life && pending.reply.is_some();
+            if hears && (!pending.told || self.left.late > 0) {
                 events.push(Event::Tell(at));
             }
             if !pending.told && self.left.losses > 0 {
@@ -504,6 +687,9 @@ impl World {
             }
         }
         let left = &self.left;
+        if left.unwatched > 0 {
+            events.extend(self.watches.keys().map(|&id| Event::Unwatch(id)));
+        }
         if left.sends > 0 {
             events.extend([Event::Send(0), Event::Send(1)]);
         }
@@ -555,32 +741,39 @@ impl World {
                 self.left.deletes -= 1;
                 let positions = usize::try_from(self.log.next).unwrap() + 1;
                 let position = u64::try_from(self.choices.pick(positions)).unwrap();
-                let entry = self.log.entries.get(&position);
-                let line = entry.map_or_else(|| line(0), |entry| entry.line.clone());
-                let position = (self.logs, position);
-                self.deleting.insert(position);
-                self.machine.delete(line, position.1, position);
+                let at = Some((self.log.channel, position));
+                let number = self.sent.iter().position(|sent| sent.at == at);
+                let line = line(number.map_or(0, |number| self.sent[number].grain));
+                let hasty = self.maybe(|left| &mut left.hasty);
+                let until = self.now + if hasty { SECOND } else { 100 * SECOND };
+                let known = self.machine.is_open() && self.machine.newest >= Some(position);
+                self.deletes.push(Delete {
+                    era: self.era(),
+                    position,
+                    number,
+                    until,
+                    unseen: !known,
+                    answer: None,
+                });
+                let asker = self.deletes.len() - 1;
+                self.machine.delete(line, position, until, asker);
             }
             Event::Crash => {
                 self.left.crashes -= 1;
                 self.life += 1;
                 self.machine = machine(self.life);
                 self.watches.clear();
+                self.known = None;
                 // A grain on another silo may have an attempt still.
                 let elsewhere = |p: &Pending| matches!(p.request, Request::Attempt(..));
                 self.pending.retain(|p| p.open && elsewhere(p));
                 for pending in &mut self.pending {
                     pending.told = true;
                 }
-                self.left.late = 0;
             }
             Event::Replace => {
                 self.left.replaced -= 1;
-                for entry in self.log.entries.values() {
-                    self.sent[number(entry)].gone = true;
-                }
-                self.logs += 1;
-                self.log = Log::new(self.logs);
+                self.replace();
                 for pending in &mut self.pending {
                     if !matches!(pending.request, Request::Attempt(..)) {
                         pending.open = false;
@@ -592,21 +785,54 @@ impl World {
                 self.left.watches -= 1;
                 self.watch();
             }
+            Event::Unwatch(id) => {
+                self.left.unwatched -= 1;
+                self.watches.remove(&id);
+                self.machine.unwatch(id);
+            }
+        }
+    }
+
+    /// The log is another now: an empty one, or a copy, with or without what it
+    /// was asked to store last.
+    fn replace(&mut self) {
+        self.logs += 1;
+        let before = mem::replace(&mut self.log, Log::new(self.logs));
+        let copied = self.choices.pick(3);
+        if copied > 0 {
+            self.log.next = before.next;
+        }
+        for (position, entry) in before.entries {
+            let number = number(&entry);
+            let sent = &mut self.sent[number];
+            if copied == 0 || (copied == 1 && self.storing.contains(&number)) {
+                sent.gone = true;
+                continue;
+            }
+            sent.at = Some((self.log.channel, position));
+            sent.deleted = None;
+            self.log.entries.insert(position, entry);
         }
     }
 
     fn watch(&mut self) {
         let entries = self.log.entries.values().map(number);
-        // Whether the grain saved one already, the channel may not know.
-        let told = |sent: &Sent| sent.lost.is_some() && sent.told == self.life;
-        let mut of: Vec<_> = entries
-            .filter(|&number| !told(&self.sent[number]))
-            .collect();
+        let mut of: Vec<_> = entries.collect();
+        if self.machine.channel != Some(self.log.channel) {
+            // It still counts on what the log before had.
+            let gone = self.sent.iter().enumerate();
+            of.extend(gone.filter(|(_, sent)| sent.gone).map(|(number, _)| number));
+        }
         if self.machine.batch.is_some() {
             of.extend(&self.storing);
         }
         self.watched += 1;
-        self.watches.insert(self.watched, (of, 0));
+        let watch = Watching {
+            of,
+            heard: 0,
+            due: 0,
+        };
+        self.watches.insert(self.watched, watch);
         self.machine.watch(self.watched);
     }
 
@@ -643,6 +869,7 @@ impl World {
                 let messages = messages.clone();
                 let first = (!self.maybe(|left| &mut left.failures)).then_some(self.log.next);
                 for message in messages.into_iter().filter(|_| first.is_some()) {
+                    self.sent[number(&message)].at = Some((self.log.channel, self.log.next));
                     self.log.entries.insert(self.log.next, message);
                     self.log.next += 1;
                 }
@@ -670,14 +897,14 @@ impl World {
             Request::Attempt(ticket, attempt) => {
                 let grain = usize::from(ticket.line.key[0]);
                 let attempt = attempt.clone();
-                Reply::Progress(self.run(grain, &attempt))
+                Reply::Progress(self.run(self.pending[at].number, grain, &attempt))
             }
         };
         self.pending[at].reply = Some(reply);
     }
 
     /// The grain runs an attempt as an activation does.
-    fn run(&mut self, grain: usize, attempt: &Attempt<Vec<u8>>) -> Progress {
+    fn run(&mut self, asked: usize, grain: usize, attempt: &Attempt<Vec<u8>>) -> Progress {
         let mut progress = Progress {
             settled: self.settled[grain].get(&attempt.channel).copied(),
             ..Progress::default()
@@ -713,25 +940,33 @@ impl World {
                 }
             }
             let sent = &mut self.sent[number];
-            assert!(!sent.saved, "{number} takes effect twice");
+            let twice = sent.saved.contains(&attempt.channel);
+            assert!(!twice, "{number} takes effect twice");
             assert_ne!(sent.answer, Some(Err(Loss::Refused)), "{number} runs");
-            let deleted = self.deleting.contains(&(self.logs, entry.position));
-            let again = DELETED_MAY_RUN && deleted && self.life > 0;
-            let refused = sent.lost == Some(Loss::Refused);
-            assert!(!refused || again, "{number} runs after all");
+            assert_ne!(sent.lost, Some(Loss::Refused), "{number} runs after all");
+            // An attempt from before may still be on its way.
+            let gone = sent.deleted.is_some_and(|before| asked > before);
+            assert!(!gone, "{number} runs once its delete was answered");
             sent.ran = true;
             last = Some(entry.position);
             ran.push((entry.position, number));
         }
         // The store may refuse a save, after it took one of a part.
-        if !ran.is_empty() && self.maybe(|left| &mut left.failures) {
+        let failed = !ran.is_empty() && self.maybe(|left| &mut left.failures);
+        // It may also have taken all of it and said so too late.
+        let unheard = failed && self.maybe(|left| &mut left.losses);
+        if failed {
             progress.unsaved = last;
+        }
+        if failed && !unheard {
             ran.truncate(self.choices.pick(ran.len()));
         }
         for &(position, number) in &ran {
-            self.sent[number].saved = true;
+            self.sent[number].saved.push(attempt.channel);
             self.settled[grain].insert(attempt.channel, position);
-            progress.settled = Some(position);
+            if !unheard {
+                progress.settled = Some(position);
+            }
         }
         progress
     }
@@ -739,7 +974,10 @@ impl World {
     /// The channel hears the answer to a request, or that there is none.
     fn tell(&mut self, at: usize) {
         let now = self.now;
-        let wall = Some(EPOCH + now);
+        let read_now = matches!(self.pending[at].request, Request::Read(..));
+        let clockless = read_now && self.maybe(|left| &mut left.clockless);
+        let wall = (!clockless).then_some(EPOCH + now);
+        self.hear(at);
         let pending = &mut self.pending[at];
         pending.told = true;
         let reply = pending.reply.clone();
@@ -789,11 +1027,57 @@ impl World {
         }
     }
 
+    /// Note what the channel learns from the answer that it is about to hear.
+    fn hear(&mut self, at: usize) {
+        let era = self.era();
+        let pending = &self.pending[at];
+        if let Request::Find(Some(deletion)) = &pending.request
+            && pending.reply.is_none()
+        {
+            let deletes = self.deletes.iter_mut();
+            for delete in deletes.filter(|it| it.era == era && it.position == deletion.position) {
+                delete.unseen = true;
+            }
+        }
+        let Request::Attempt(ticket, attempt) = &pending.request else {
+            return;
+        };
+        let Some(Reply::Progress(Progress {
+            settled: Some(settled),
+            ..
+        })) = pending.reply
+        else {
+            return;
+        };
+        if Some(attempt.channel) != self.machine.channel {
+            return;
+        }
+        let mut news = Vec::new();
+        for (number, sent) in self.sent.iter_mut().enumerate() {
+            let at = sent.at.filter(|&(log, _)| log == attempt.channel);
+            let of = sent.grain == usize::from(ticket.line.key[0]);
+            let Some((_, position)) = at.filter(|&(_, at)| of && at <= settled) else {
+                continue;
+            };
+            let new = sent.known.replace(era) != Some(era) && sent.told != Some(era);
+            // Of what it did not attempt, it cannot tell that it was there.
+            if new && attempt.entries.iter().any(|it| it.position == position) {
+                news.push(number);
+            }
+        }
+        for watch in self.watches.values_mut() {
+            watch.due += usize::from(watch.of.iter().any(|of| news.contains(of)));
+        }
+    }
+
     /// Forget the requests that nothing can come of any more.
     fn tidy(&mut self) {
         let late = self.left.late > 0;
         self.pending.retain(|p| {
-            let repeats = late && p.reply.is_some() && !matches!(p.request, Request::Find(_));
+            let repeats = late
+                && p.life == self.life
+                && p.reply.is_some()
+                && !matches!(p.request, Request::Find(_));
             p.open || !p.told || repeats
         });
     }
@@ -808,7 +1092,7 @@ impl World {
         while matches!(self.choices, Choices::Random(_))
             && matches!(
                 event,
-                Event::Delete | Event::Crash | Event::Replace | Event::Watch
+                Event::Delete | Event::Crash | Event::Replace | Event::Watch | Event::Unwatch(_)
             )
             && self.choices.pick(8) > 0
         {
@@ -833,7 +1117,7 @@ impl World {
                 if lines.insert(&entry.line.key) {
                     let sent = &self.sent[number(entry)];
                     assert!(sent.stuck, "{position} does not run");
-                    assert_eq!(sent.held, Some(self.life), "nobody knows of {position}");
+                    assert_eq!(sent.held, Some(self.era()), "nobody knows of {position}");
                 }
             }
         }
@@ -863,6 +1147,9 @@ impl World {
         assert_eq!(self.machine.kept(), 0);
         assert!(self.machine.schedule.is_empty());
         assert_eq!(self.watches.len(), 0, "a watch does not end");
+        let mut deletes = self.deletes.iter();
+        let told = deletes.all(|it| it.answer.is_some() || it.era.0 < self.life);
+        assert!(told, "a delete has no answer");
         // All the room is back.
         let before = self.sent.len();
         for at in 0..ROOM {
@@ -900,12 +1187,21 @@ fn read(reply: Reply) -> Vec<Logged> {
 #[case::senders_in_a_hurry(14, Budget { sends: 1, hasty: 1, times: 1, losses: 1, ..Budget::default() })]
 #[case::expiry(14, Budget { sends: 1, timed: 1, times: 1, losses: 1, ..Budget::default() })]
 #[case::deletes(14, Budget { sends: 1, deletes: 1, losses: 1, ..Budget::default() })]
+#[case::deletes_of_one(12, Budget { sends: 1, deletes: 2, opened: true, ..Budget::default() })]
+#[case::a_delete_and_answers_lost(14, Budget { sends: 1, deletes: 1, losses: 2, opened: true, ..Budget::default() })]
+#[case::a_delete_in_a_hurry(14, Budget { sends: 1, hasty: 1, deletes: 1, times: 1, opened: true, ..Budget::default() })]
+#[case::a_drain_and_a_delete(12, Budget { sends: 1, deletes: 1, watches: 1, opened: true, ..Budget::default() })]
+#[case::late_answers_after_a_crash(16, Budget { sends: 1, crashes: 1, losses: 1, late: 1, ..Budget::default() })]
+#[case::saved_unheard(14, Budget { sends: 1, failures: 1, losses: 1, opened: true, ..Budget::default() })]
+#[case::no_clock(14, Budget { sends: 1, timed: 1, clockless: 1, times: 1, opened: true, ..Budget::default() })]
 #[case::held(14, Budget { sends: 1, stuck: 1, deletes: 1, crashes: 1, ..Budget::default() })]
 #[case::expiry_and_a_crash(14, Budget { sends: 1, timed: 1, times: 1, crashes: 1, ..Budget::default() })]
 #[case::a_delete_and_a_crash(14, Budget { sends: 1, deletes: 1, crashes: 1, ..Budget::default() })]
 #[case::two_of_a_grain_and_a_crash(14, Budget { sends: 2, crashes: 1, ..Budget::default() })]
-#[case::log_replaced(14, Budget { sends: 1, replaced: 1, losses: 1, ..Budget::default() })]
-#[case::drains(14, Budget { sends: 1, watches: 1, losses: 1, ..Budget::default() })]
+#[case::log_replaced(14, Budget { sends: 2, replaced: 1, losses: 1, opened: true, ..Budget::default() })]
+#[case::log_replaced_and_a_delete(12, Budget { sends: 1, deletes: 1, replaced: 1, losses: 1, opened: true, ..Budget::default() })]
+#[case::drains(12, Budget { sends: 2, watches: 1, opened: true, ..Budget::default() })]
+#[case::drains_dropped(12, Budget { sends: 1, watches: 2, unwatched: 1, opened: true, ..Budget::default() })]
 fn every_order_of_a_few_events_keeps_what_was_promised(
     #[case] events: usize,
     #[case] budget: Budget,
@@ -958,9 +1254,12 @@ fn random_orders_of_many_events_keep_what_was_promised() {
         crashes: 2,
         replaced: 1,
         watches: 3,
+        unwatched: 1,
+        clockless: 2,
         times: 12,
+        opened: false,
     };
-    for seed in 0..3_000_u128 {
+    for seed in 0..10_000_u128 {
         let run = catch_unwind(|| {
             let draws = Seed::from_bytes(seed.to_le_bytes()).draws(Domain::Pace);
             let mut world = World::new(Choices::Random(draws), budget);
@@ -981,7 +1280,7 @@ fn steps(machine: &mut Machine<usize, ()>) -> Vec<Step<usize, ()>> {
 }
 
 /// The channel opens the log `number`, which is empty.
-fn open(machine: &mut Machine<usize, ()>, number: u8) {
+fn open(machine: &mut Machine<usize, ()>, number: u8) -> Vec<Step<usize, ()>> {
     let now = Duration::ZERO;
     let asked = steps(machine);
     let Some(Step::Identify(question)) = asked.last() else {
@@ -990,12 +1289,13 @@ fn open(machine: &mut Machine<usize, ()>, number: u8) {
     let channel = ChannelId::from_bytes([number; 16]);
     let newest = None;
     machine.identified(*question, Some(Identity { channel, newest }), now);
-    let asked = steps(machine);
-    let Some(Step::List(question, _)) = asked.last() else {
-        panic!("{asked:?}");
+    let listing = steps(machine);
+    let Some(Step::List(question, _)) = listing.last() else {
+        panic!("{listing:?}");
     };
     let (lines, next) = (Vec::new(), None);
     machine.listed(*question, Some(LinePage { lines, next }), now);
+    listing
 }
 
 /// Sends a message, up to the request to store it.
@@ -1022,7 +1322,7 @@ fn an_answer_about_the_log_before_is_dropped() {
     open(&mut machine, 1);
     let (batch, _) = send(&mut machine, 0);
     machine.appended(batch, Some(Some(0)), now);
-    machine.delete(line(0), 0, ());
+    machine.delete(line(0), 0, SECOND, ());
     let mut asked = steps(&mut machine);
     let find = asked.iter().position(|step| matches!(step, Step::Find(_)));
     let Step::Find(deletion) = asked.remove(find.unwrap()) else {
@@ -1031,7 +1331,15 @@ fn an_answer_about_the_log_before_is_dropped() {
     // The log is replaced while it is asked to store the next one.
     let (batch, _) = send(&mut machine, 1);
     machine.appended(batch, None, now);
-    open(&mut machine, 2);
+    let asked = open(&mut machine, 2);
+    assert!(
+        asked.contains(&Step::Deleted((), Err(Loss::Lost))),
+        "{asked:?}"
+    );
+    assert!(
+        asked.contains(&Step::Answer(1, Err(Loss::Lost))),
+        "{asked:?}"
+    );
     let (batch, messages) = send(&mut machine, 2);
     machine.appended(batch, Some(Some(0)), now);
 
@@ -1045,7 +1353,7 @@ fn an_answer_about_the_log_before_is_dropped() {
         panic!("{asked:?}");
     };
     machine.found(deletion, Some(&entry), now);
-    assert_eq!(steps(&mut machine), [Step::Deleted((), None)]);
+    assert_eq!(steps(&mut machine), []);
     machine.read(before(ticket), Some(entry.to_vec()), None, now);
     assert_eq!(steps(&mut machine), []);
     machine.read(ticket.clone(), Some(entry.to_vec()), None, now);
@@ -1070,4 +1378,55 @@ fn an_answer_about_the_log_before_is_dropped() {
     assert!(!machine.schedule.is_empty());
     machine.forgotten(ticket, true, now);
     assert!(machine.schedule.is_empty());
+}
+
+/// A drain also waits until the log forgot what was deleted, and meanwhile
+/// newer messages for the same grain settle, which are not its own.
+#[test]
+fn a_drain_hears_of_nothing_that_came_after_it() {
+    let now = Duration::ZERO;
+    let mut machine = Machine::new(ReplayConfig::default(), Seed::from_bytes([0; 16]));
+    open(&mut machine, 1);
+    let mut entries = Vec::new();
+    let mut read = None;
+    for (number, position) in [(0, 0), (1, 1)] {
+        let (batch, messages) = send(&mut machine, number);
+        entries.push(logged((position, &messages[0])));
+        machine.appended(batch, Some(Some(position)), now);
+        if number == 0 {
+            machine.watch(7);
+            read = steps(&mut machine).pop();
+        }
+    }
+    let Some(Step::Read(ticket, _)) = read else {
+        panic!("{read:?}");
+    };
+    machine.read(ticket, Some(entries.clone()), None, now);
+    let attempt = steps(&mut machine).pop();
+    let Some(Step::Attempt(ticket, attempt)) = attempt else {
+        panic!("{attempt:?}");
+    };
+    assert_eq!(attempt.entries.len(), 2);
+    machine.delete(line(0), 0, SECOND, ());
+    let find = steps(&mut machine).pop();
+    let Some(Step::Find(deletion)) = find else {
+        panic!("{find:?}");
+    };
+    machine.found(deletion, Some(&entries), now);
+    let progress = Progress {
+        settled: Some(1),
+        ..Progress::default()
+    };
+    let ran = [(0, fingerprint(0)), (1, fingerprint(1))];
+    machine.attempted(&ticket, &ran, Some(&progress), now);
+    let mut asked = steps(&mut machine);
+    assert!(!asked.contains(&Step::Settled(7)), "{asked:?}");
+    assert!(!asked.contains(&Step::Over(7)), "{asked:?}");
+    assert_eq!(machine.kept(), 1);
+    let Some(Step::Forget(ticket, _)) = asked.pop() else {
+        panic!("{asked:?}");
+    };
+    machine.forgotten(&ticket, true, now);
+    let asked = steps(&mut machine);
+    assert_eq!(asked, [Step::Deleted((), Ok(true)), Step::Over(7)]);
 }

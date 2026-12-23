@@ -5,6 +5,7 @@
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use alloc::collections::VecDeque;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::mem;
 use core::num::NonZeroUsize;
@@ -69,12 +70,16 @@ pub(crate) enum Step<S, D> {
     /// [`Machine::attempted`].
     Attempt(Ticket, Attempt<Vec<u8>>),
     /// Read the entry at this position, then tell [`Machine::found`].
-    Find(Deletion<D>),
+    Find(Deletion),
     /// Tell a sender what became of its message.
     Answer(S, Result<(), Loss>),
-    /// Tell whoever asked whether the entry was deleted, or, without an
-    /// answer, that nobody knows, and nothing was.
-    Deleted(D, Option<bool>),
+    /// Tell whoever asked whether the entry was deleted: the log forgot it, or
+    /// had none to delete. With [`Loss::Refused`] nothing was done, and with
+    /// [`Loss::Lost`] nobody knows yet, or ever.
+    Deleted(D, Result<bool, Loss>),
+    /// Tell the operator that the channel has another log now, this one: what
+    /// the one before still had may be gone, and only the log knew of it.
+    Replaced(ChannelId),
     /// Tell the silo of a message that was stored, and is lost or held.
     Lost {
         line: Line,
@@ -99,11 +104,29 @@ pub(crate) struct Ticket {
 
 /// An entry to delete.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Deletion<D> {
+pub(crate) struct Deletion {
     pub(crate) line: Line,
     pub(crate) position: u64,
-    asker: D,
     log: u64,
+}
+
+/// An entry on its way out, and who waits for that.
+#[derive(Debug)]
+struct Deleting<D> {
+    line: Line,
+    position: u64,
+    /// Whether it was found, and is only to be forgotten.
+    found: bool,
+    /// The last step that has the log forget it.
+    forget: Option<u64>,
+    /// Who still waits, and until when.
+    askers: Vec<(Duration, D)>,
+}
+
+impl<D> Deleting<D> {
+    fn is(&self, line: &Line, position: u64) -> bool {
+        self.position == position && self.line == *line
+    }
 }
 
 /// How far the channel is with its log. A question to it is
@@ -198,8 +221,8 @@ pub(crate) struct Machine<S, D> {
     batch: Option<Batch<S>>,
     /// When the time of each sender that waits is over.
     ends: BTreeSet<(Duration, u64)>,
-    /// What to delete once the lines were read.
-    deletions: Vec<(Line, u64, D)>,
+    /// The entries somebody wants deleted, until the log forgot them.
+    deleting: Vec<Deleting<D>>,
     watches: BTreeMap<u64, Watch>,
     steps: VecDeque<Step<S, D>>,
     /// The number of the next question, message or batch.
@@ -228,7 +251,7 @@ impl<S, D> Machine<S, D> {
             waiting: BTreeMap::new(),
             batch: None,
             ends: BTreeSet::new(),
-            deletions: Vec::new(),
+            deleting: Vec::new(),
             watches: BTreeMap::new(),
             steps: VecDeque::new(),
             next: 0,
@@ -252,24 +275,40 @@ impl<S, D> Machine<S, D> {
         self.waiting.insert(number, waiting);
     }
 
-    /// Delete the entry of `line` at `position`, which `asker` hears of.
-    pub(crate) fn delete(&mut self, line: Line, position: u64, asker: D) {
-        if self.is_open() {
-            let log = self.log;
-            self.steps.push_back(Step::Find(Deletion {
-                line,
-                position,
-                asker,
-                log,
-            }));
-        } else {
-            self.deletions.push((line, position, asker));
+    /// Delete the entry of `line` at `position`. The `asker` hears of it once
+    /// the log forgot it, or at `until`, though it is deleted after that all
+    /// the same. All who ask meanwhile hear the same. Nothing is done while the
+    /// lines of the log are not all read, nor for a position that it is not
+    /// known to have given out: an entry may be there that nobody finds yet.
+    pub(crate) fn delete(&mut self, line: Line, position: u64, until: Duration, asker: D) {
+        if !self.is_open() || self.newest.is_none_or(|newest| position > newest) {
+            let refused = Err(Loss::Refused);
+            return self.steps.push_back(Step::Deleted(asker, refused));
         }
+        let mut deleting = self.deleting.iter_mut();
+        if let Some(deleting) = deleting.find(|it| it.is(&line, position)) {
+            return deleting.askers.push((until, asker));
+        }
+        self.deleting.push(Deleting {
+            line: line.clone(),
+            position,
+            found: false,
+            forget: None,
+            askers: vec![(until, asker)],
+        });
+        let log = self.log;
+        let deletion = Deletion {
+            line,
+            position,
+            log,
+        };
+        self.steps.push_back(Step::Find(deletion));
     }
 
     /// Tell of each entry that settles among those stored by now, or in doubt,
     /// as [`Step::Settled`] with `id`, until [`Step::Over`]. While the log's
-    /// lines are not all read, that is all of them.
+    /// lines are not all read, that is all of them, and so it is of another log
+    /// that takes its place.
     pub(crate) fn watch(&mut self, id: u64) {
         let watch = self.new_watch();
         self.watches.insert(id, watch);
@@ -282,15 +321,17 @@ impl<S, D> Machine<S, D> {
     }
 
     /// How many entries are left that the grains are not known to have settled,
-    /// with those that may or may not have been stored. What the log did not
-    /// tell of yet is not counted.
+    /// with those that may or may not have been stored, and with those that
+    /// were deleted and that the log did not forget yet, as they run after a
+    /// crash. What the log did not tell of yet is not counted.
     pub(crate) fn kept(&self) -> usize {
         let schedule = match &self.state {
             State::Listing { found, .. } => found,
             State::Opening | State::Serving | State::InDoubt => &self.schedule,
         };
         let batch = self.batch.as_ref().map_or(0, |batch| batch.lines.len());
-        schedule.entries().saturating_add(batch)
+        let deleted = self.deleting.iter().filter(|it| it.found).count();
+        schedule.entries() + batch + deleted
     }
 
     /// The next thing to do at `now`. To be asked until it is `None`, after
@@ -311,7 +352,10 @@ impl<S, D> Machine<S, D> {
         };
         let schedule = self.schedule.wake_at().filter(|_| self.is_open());
         let sender = self.ends.first().map(|&(until, _)| until);
-        [question, schedule, sender].into_iter().flatten().min()
+        let askers = self.deleting.iter().flat_map(|it| &it.askers);
+        let asker = askers.map(|&(until, _)| until).min();
+        let due = [question, schedule, sender, asker];
+        due.into_iter().flatten().min()
     }
 
     /// The log answered question `number`, which log it is.
@@ -322,12 +366,19 @@ impl<S, D> Machine<S, D> {
         match self.state {
             State::Opening => self.list(identity, now),
             State::InDoubt if self.channel != Some(identity.channel) => {
-                // Whether it is the same log under a new name, nobody can tell.
-                self.decide(None, now);
+                self.steps.push_back(Step::Replaced(identity.channel));
+                // It may be a copy that has the batch, under any positions.
+                if let Some(batch) = self.batch.take() {
+                    for (number, (until, sender)) in batch.senders {
+                        self.ends.remove(&(until, number));
+                        let lost = Step::Answer(sender, Err(Loss::Lost));
+                        self.steps.push_back(lost);
+                    }
+                }
                 self.schedule = schedule(&self.config, self.seed, self.log, None);
                 self.reserve_again();
-                for (id, _) in mem::take(&mut self.watches) {
-                    self.steps.push_back(Step::Over(id));
+                for deleting in mem::take(&mut self.deleting) {
+                    self.tell_deleted(deleting, Err(Loss::Lost));
                 }
                 self.list(identity, now);
             }
@@ -366,9 +417,6 @@ impl<S, D> Machine<S, D> {
         };
         self.schedule = found;
         self.reserve_again();
-        for (line, position, asker) in mem::take(&mut self.deletions) {
-            self.delete(line, position, asker);
-        }
         for mut watch in mem::take(&mut self.watches) {
             watch.1 = self.new_watch();
             self.watches.extend([watch]);
@@ -437,7 +485,7 @@ impl<S, D> Machine<S, D> {
                 });
             }
         }
-        self.changed(line, false);
+        self.changed(line);
         if let Some(channel) = self.channel
             && !entries.is_empty()
         {
@@ -458,6 +506,12 @@ impl<S, D> Machine<S, D> {
         }
         if done {
             self.schedule.forgotten(&ticket.line, ticket.number, now);
+            let forgot = |it: &mut Deleting<D>| it.forget == Some(ticket.number);
+            let over: Vec<_> = self.deleting.extract_if(.., forgot).collect();
+            for deleting in over {
+                self.tell_deleted(deleting, Ok(true));
+            }
+            self.changed(&ticket.line);
         } else {
             self.schedule.failed(&ticket.line, ticket.number, now);
         }
@@ -478,6 +532,15 @@ impl<S, D> Machine<S, D> {
         let Some(progress) = progress else {
             return self.schedule.failed(line, *number, now);
         };
+        // The oldest is among those that settle.
+        let watches = self
+            .watches
+            .iter()
+            .filter(|(_, watch)| {
+                watch.lines.contains(line) && self.schedule.has(line, watch.through)
+            })
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
         let news = self.schedule.answered(line, *number, progress, now);
         if let Some(held) = news.held
             && let Some(&(position, message)) = messages.iter().find(|(at, _)| *at == held.position)
@@ -488,36 +551,47 @@ impl<S, D> Machine<S, D> {
                 loss: Loss::Held { position },
             });
         }
-        self.changed(line, news.settled);
+        if news.settled {
+            self.steps.extend(watches.into_iter().map(Step::Settled));
+        }
+        self.changed(line);
     }
 
     /// The log answered a [`Step::Find`] with what it has from the position on.
-    pub(crate) fn found(
-        &mut self,
-        deletion: Deletion<D>,
-        logged: Option<&[Logged]>,
-        now: Duration,
-    ) {
+    pub(crate) fn found(&mut self, deletion: Deletion, logged: Option<&[Logged]>, now: Duration) {
         let Deletion {
             line,
             position,
-            asker,
             log,
         } = deletion;
-        let logged = logged.filter(|_| log == self.log);
-        let deleted = logged.map(|logged| {
-            let entry = logged.first().filter(|entry| entry.position == position);
-            let ran = entry.and_then(|entry| {
-                let ran = self.schedule.deleted(&line, position, now)?;
-                Some((entry.message, ran))
-            });
-            if let Some((message, ran)) = ran {
-                self.lose(&line, message, ran);
-                self.changed(&line, false);
-            }
-            ran.is_some()
+        if log != self.log {
+            return;
+        }
+        let entry = logged.map(|logged| logged.first().filter(|entry| entry.position == position));
+        let ran = entry.flatten().and_then(|entry| {
+            let ran = self.schedule.deleted(&line, position, now)?;
+            Some((entry.message, ran))
         });
-        self.steps.push_back(Step::Deleted(asker, deleted));
+        let Some(at) = self.deleting.iter().position(|it| it.is(&line, position)) else {
+            return;
+        };
+        if let Some((message, _)) = ran {
+            self.deleting[at].found = true;
+            // A crash may come before the log forgets it, and then it still
+            // runs.
+            self.lose(&line, message, Ran::Perhaps);
+            self.changed(&line);
+        } else {
+            let deleting = self.deleting.remove(at);
+            let none = entry.map(|_| false).ok_or(Loss::Refused);
+            self.tell_deleted(deleting, none);
+        }
+    }
+
+    fn tell_deleted(&mut self, deleting: Deleting<D>, deleted: Result<bool, Loss>) {
+        let askers = deleting.askers.into_iter();
+        let told = askers.map(|(_, asker)| Step::Deleted(asker, deleted));
+        self.steps.extend(told);
     }
 
     /// Whether the lines of the log were read.
@@ -570,8 +644,13 @@ impl<S, D> Machine<S, D> {
         }
     }
 
-    /// Answer the senders whose time is over.
+    /// Answer the senders whose time is over, and who waits for a deletion.
     fn give_up_waiting(&mut self, now: Duration) {
+        for deleting in &mut self.deleting {
+            let over = deleting.askers.extract_if(.., |(until, _)| *until <= now);
+            let told = over.map(|(_, asker)| Step::Deleted(asker, Err(Loss::Lost)));
+            self.steps.extend(told);
+        }
         while let Some(&(until, number)) = self.ends.first()
             && until <= now
         {
@@ -674,7 +753,15 @@ impl<S, D> Machine<S, D> {
             log: self.log,
         };
         Some(match step.work {
-            Work::Forget(positions) => Step::Forget(ticket, positions),
+            Work::Forget(positions) => {
+                let deleting = self.deleting.iter_mut().filter(|it| {
+                    it.found && it.line == ticket.line && positions.contains(&it.position)
+                });
+                for deleting in deleting {
+                    deleting.forget = Some(ticket.number);
+                }
+                Step::Forget(ticket, positions)
+            }
             Work::Read { from, entries } => {
                 let line = ticket.line.clone();
                 let bytes = self.config.bytes;
@@ -703,17 +790,17 @@ impl<S, D> Machine<S, D> {
         });
     }
 
-    /// Entries of `line` may be over, by settling if one `settled`.
-    fn changed(&mut self, line: &Line, settled: bool) {
-        for (&id, watch) in &mut self.watches {
+    /// Entries of `line` may be over.
+    fn changed(&mut self, line: &Line) {
+        let deleted = self.deleting.iter();
+        let deleted = deleted.filter(|it| it.found && it.line == *line);
+        let deleted = deleted.map(|it| it.position).min();
+        for watch in self.watches.values_mut() {
             if !watch.lines.contains(line) {
                 continue;
             }
-            if settled {
-                // The oldest is among those that settled.
-                self.steps.push_back(Step::Settled(id));
-            }
-            if !self.schedule.has(line, watch.through) {
+            let deleted = deleted.is_some_and(|position| position <= watch.through);
+            if !deleted && !self.schedule.has(line, watch.through) {
                 watch.lines.remove(line);
             }
         }
@@ -722,7 +809,9 @@ impl<S, D> Machine<S, D> {
 
     /// A watch for all that is stored by now, or in doubt.
     fn new_watch(&self) -> Watch {
-        let lines = self.schedule.lines().filter(|_| self.is_open());
+        let deleted = self.deleting.iter().filter(|it| it.found);
+        let lines = self.schedule.lines().chain(deleted.map(|it| &it.line));
+        let lines = lines.filter(|_| self.is_open());
         Watch {
             lines: lines.cloned().collect(),
             through: self.newest.unwrap_or_default(),

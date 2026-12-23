@@ -593,6 +593,12 @@ pub enum Loss {
     /// for this reason has the silo that sent it report it. So is a message
     /// whose deadline passed before its turn began, and a write to a
     /// stateless grain.
+    ///
+    /// A persistent channel gives up a message whose time to live is over with
+    /// this if it certainly never ran. It says so before its log forgets the
+    /// message, so that a crash in between hides no loss. The silo then
+    /// hears of it again after its next start, but if the wall clock was set
+    /// back meanwhile, the message may still run.
     Refused,
     /// It was forwarded as often as the silo allows, chasing a grain that
     /// kept moving.
