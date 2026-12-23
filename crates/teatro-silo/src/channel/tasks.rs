@@ -332,6 +332,20 @@ duplicate::duplicate! {
         /// attempt. Restoring the database of the grains from a backup loses
         /// what they settled since.
         ///
+        /// A message with a time to live needs
+        /// [`Binding::since_epoch`](crate::Binding::since_epoch), and is
+        /// refused without it. Its time goes on in the log, also while the
+        /// silo is down, and once it is over the message does not run. That
+        /// holds only while the wall clock does not go back, from one start of
+        /// the silo to the next either.
+        ///
+        /// Only this silo hands out what its log holds: if it never starts
+        /// again, those messages wait for good. A message that its grain can
+        /// never run is [held](crate::Loss::Held), and one that always panics
+        /// takes down each silo that runs it, until a version that can run it
+        /// is deployed or it is
+        /// [deleted](crate::Client::delete_entry).
+        ///
         /// These do not go through the channel: messages that are `#[local]`,
         /// interfaces placed [`SiloOnly`](teatro::SiloOnly), topic items,
         /// firings of timers, and what [`Client::deliver`](crate::Client::deliver),
