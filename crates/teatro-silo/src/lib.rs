@@ -200,6 +200,7 @@ mod activator;
 mod attempt;
 mod backlog;
 mod binding;
+mod channel;
 mod clock;
 mod cluster;
 mod config;

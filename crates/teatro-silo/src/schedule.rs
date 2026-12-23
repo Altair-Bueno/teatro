@@ -707,6 +707,21 @@ impl<L: Clone + Eq + Hash> Schedule<L> {
         })
     }
 
+    /// The lines that have entries.
+    pub(crate) fn lines(&self) -> impl Iterator<Item = &L> {
+        let lines = self.lines.iter().filter(|(_, line)| line.entries() > 0);
+        lines.map(|(line, _)| line)
+    }
+
+    /// Whether `line` may have an entry left at `through`, which is no lower
+    /// than what the log had given out at the start, or before it.
+    pub(crate) fn has(&self, line: &L, through: u64) -> bool {
+        self.lines.get(line).is_some_and(|line| {
+            let first = line.known.front();
+            line.unread > 0 || first.is_some_and(|&first| first <= through)
+        })
+    }
+
     /// How many entries are left, without those whose append did not end.
     pub(crate) const fn entries(&self) -> usize {
         self.entries
