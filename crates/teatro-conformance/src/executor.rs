@@ -649,6 +649,10 @@ impl<B: Binding> Binding for Shutting<B> {
     fn sleep(&self, duration: Duration) -> B::Sleep {
         self.inner.sleep(duration)
     }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        self.inner.since_epoch()
+    }
 }
 
 impl<B: Binding + SpawnLocal> SpawnLocal for Shutting<B> {

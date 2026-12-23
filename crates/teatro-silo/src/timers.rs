@@ -1604,8 +1604,8 @@ macro_rules! flavor {
                     let silo = cx.silo();
                     let key = cx.id().key().clone();
                     let Some(now) = table_now::<S, I, Q>(silo) else {
-                        cx.persist(Persistence::Skip);
                         if self.table.entries.is_empty() {
+                            cx.persist(Persistence::Skip);
                             return Ok(());
                         }
                         // Unanswered, so that the clock that sent it keeps it.

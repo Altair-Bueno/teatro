@@ -2032,6 +2032,40 @@ pub async fn timers_kept_longer_than_the_silo_need_the_time_since_the_epoch<H: T
     silo.reaches(BELL, 1).await;
 }
 
+/// A silo that does not know the time since the epoch fires nothing of the
+/// overdue table it is told is due, and keeps it for one that does.
+pub async fn tables_are_kept_by_silos_without_the_time_since_the_epoch<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    // Long enough that the table is read before the saver's own clock fires.
+    let due = SETTLED * 10;
+    let dated = || {
+        let timers = TimersConfig::default();
+        Tower::start_with(binding.clone(), None, &timers, ClockConfig::default())
+    };
+    let undated = Elsewhere {
+        inner: binding.clone(),
+        ahead: Duration::ZERO,
+        dated: false,
+    };
+    let saver = dated();
+    let at = saver.binding.now() + due;
+    saver.once(BELL, "once", due, 1).await;
+    let table = saver.table(BELL).await;
+    let timers = TimersConfig::default();
+    let silo = Tower::start_with(undated, None, &timers, ClockConfig::default());
+    silo.restore(BELL, table).await;
+    silo.sleep_until(at + SETTLED).await;
+    silo.due(BELL).await;
+    // Answered once the reminder grain took the `Due` sent before it.
+    silo.timer(BELL, "other", Stop).await;
+    assert_eq!(silo.silent(BELL).await, 0, "fired at an unknown time");
+    let reader = dated();
+    reader.restore(BELL, silo.table(BELL).await).await;
+    reader.once(BELL, "far", due * 100, 1000).await;
+    reader.reaches(BELL, 1).await;
+}
+
 /// A silo with a network keeps no timer in a store that outlives it unless
 /// its codec encodes the message, although the timer's grain lives here.
 pub async fn timers_kept_longer_than_the_silo_must_be_encodable<H: TimerHarness>(
@@ -2103,6 +2137,7 @@ macro_rules! timer_tests {
             silos_without_a_network_tell_of_the_timers_that_end_with_them,
             tables_read_on_another_clock_keep_their_deadlines,
             timers_kept_longer_than_the_silo_need_the_time_since_the_epoch,
+            tables_are_kept_by_silos_without_the_time_since_the_epoch,
             timers_kept_longer_than_the_silo_must_be_encodable,
         );
         $crate::timer_tests!(@open $harness;);
