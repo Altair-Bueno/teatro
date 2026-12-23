@@ -176,7 +176,8 @@ pub struct Landed;
 
 /// A drain asks what is still on its way: once every peer that requests are
 /// on their way to now had none for a moment, `told` hears how many requests
-/// ever came back to the silo's ingress, to be sent again or reported lost.
+/// ever came back to the silo, to be sent again through its ingress or to be
+/// told as lost.
 /// When that is no more than before, and the ingress has handed on what it
 /// had in between, nothing the drain asked about is on its way any more.
 #[derive(Message)]
@@ -201,8 +202,7 @@ pub(crate) struct Berth<P> {
     pub(crate) outcome: bool,
 }
 
-/// A place given back, with whether what held it came back to the silo's
-/// ingress.
+/// A place given back, with whether what held it came back to the silo.
 type Returned<S> = (Berth<PeerOf<S>>, bool);
 
 /// Where places come back to the calls grain.
@@ -294,7 +294,7 @@ pub struct Calls<S: Silo> {
     in_flight: Option<usize>,
     requests: Places<S>,
     outcomes: Places<S>,
-    /// How many requests came back to the silo's ingress so far.
+    /// How many requests came back to the silo so far.
     returned: usize,
     soundings: Vec<Sounding<S>>,
 }

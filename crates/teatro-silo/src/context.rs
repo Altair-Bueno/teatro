@@ -480,7 +480,7 @@ where
         trace: crate::cluster::sender(silo),
     };
     let origin = silo.network().map(|network| network.me.clone());
-    crate::cluster::lose(silo, header, origin, loss);
+    crate::cluster::lose(silo, header, origin, loss, None);
 }
 
 /// A task delivering the outcome of a call to `to` on this silo, on the
@@ -1596,7 +1596,7 @@ macro_rules! links_side {
                         $flavor::unanswered(silo, origin, frame).await;
                     }
                     if let Some(lost) = lost {
-                        crate::cluster::lose(silo, lost.header, lost.origin, lost.loss);
+                        crate::cluster::lose(silo, lost.header, lost.origin, lost.loss, None);
                     }
                 }
             }
@@ -1680,7 +1680,7 @@ impl<S: Silo> Client<S> {
             origin,
             loss,
         } = undeliverable;
-        crate::cluster::lose(self.silo, *header, origin.clone(), *loss);
+        crate::cluster::lose(self.silo, *header, origin.clone(), *loss, None);
     }
 }
 

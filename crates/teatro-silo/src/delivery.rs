@@ -31,14 +31,15 @@ pub(crate) struct Place<S: crate::binding::Silo> {
     /// Whether the grant only turns the place, which a request holds until
     /// then, into one of an outcome.
     turns: bool,
-    /// Whether what held it comes back to the silo's ingress as well.
+    /// Whether what held it comes back to the silo as well.
     returned: bool,
 }
 
 impl<S: crate::binding::Silo> Place<S> {
     /// The place `berth` of a frame that a link carried, as the link settles
     /// it. While it is held, the silo's drains wait for the frame: it goes
-    /// back only once the ingress has what `returned` of it.
+    /// back only once the ingress has what is sent again, and the silo
+    /// was told of what is lost, as `returned` says of the frame.
     pub(crate) const fn settling(
         silo: &'static S,
         berth: crate::cluster::Berth<crate::cluster::PeerOf<S>>,
@@ -82,8 +83,8 @@ impl<S: crate::binding::Silo> Drop for Place<S> {
 /// Give back, without waiting, the place `berth`: it goes to the calls grain's
 /// channel for places of its kind, which has room for every one out, and the
 /// grain is woken to read it unless its mailbox is full, which already holds
-/// its next turn. `returned` tells whether what held it came back to the silo's
-/// ingress, to be sent again or reported lost.
+/// its next turn. `returned` tells whether what held it came back to the silo,
+/// to be sent again through its ingress or to be told as lost.
 pub(crate) fn give_back<S: crate::binding::Silo>(
     silo: &'static S,
     berth: crate::cluster::Berth<crate::cluster::PeerOf<S>>,
@@ -161,8 +162,25 @@ pub(crate) fn took(outcome: &Result<crate::host::Reply, CallError>) -> bool {
     })
 }
 
+/// Refuse `envelope`, for which no turn may begin, as its deadline passed or
+/// its grain takes no such request: the silo hears of a one-way message.
+pub(crate) fn refuse<J, S, R>(silo: &'static S, envelope: crate::host::Envelope<J, S, R>)
+where
+    J: teatro::GrainInterface,
+    S: crate::binding::Silo,
+{
+    if envelope.sink.ignored() {
+        let interface = teatro::runtime::Fingerprint::interface::<J>();
+        let to = (interface, J::VERSION, interface);
+        let loss = crate::cluster::Loss::Refused;
+        report(silo, to, loss, Some((J::NAME, &envelope.key)));
+    }
+    envelope.sink.fail(CallError::Refused);
+}
+
 /// Tell the silo that it gave up a one-way message to the grain of
-/// interface, version and message `to`, for `loss`.
+/// interface, version and message `to`, for `loss`; `grain` is its name and
+/// key, when known, for the trace.
 pub(crate) fn report<S: crate::binding::Silo>(
     silo: &'static S,
     (interface, version, message): (
@@ -171,6 +189,7 @@ pub(crate) fn report<S: crate::binding::Silo>(
         teatro::runtime::Fingerprint,
     ),
     loss: crate::cluster::Loss,
+    grain: Option<(&'static str, &dyn core::fmt::Debug)>,
 ) {
     let header = teatro::system::Header {
         interface,
@@ -182,7 +201,7 @@ pub(crate) fn report<S: crate::binding::Silo>(
         trace: crate::cluster::sender(silo),
     };
     let origin = silo.network().map(|network| network.me.clone());
-    crate::cluster::lose(silo, header, origin, loss);
+    crate::cluster::lose(silo, header, origin, loss, grain);
 }
 
 macro_rules! delivery {
@@ -1027,7 +1046,7 @@ macro_rules! delivery {
                 let interface = Fingerprint::interface::<J>();
                 let to = (interface, J::VERSION, message.unwrap_or(interface));
                 if envelope.sink.ignored() {
-                    super::report(silo, to, loss);
+                    super::report(silo, to, loss, Some((J::NAME, &envelope.key)));
                 } else {
                     #[cfg(feature = "tracing")]
                     crate::trace::undelivered::<J>(&envelope.key, None);

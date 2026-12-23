@@ -280,6 +280,7 @@ macro_rules! flavor {
             use crate::config::{Deferral, HostConfig, Locating, PoolConfig};
             use crate::context::{Awaiting, Cx, Responder};
             use crate::crash::{fatal, fatal_call};
+            use crate::delivery::refuse;
             use crate::delivery::$flavor as delivery;
             use crate::host::{
                 Activate, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Reply,
@@ -625,7 +626,7 @@ macro_rules! flavor {
                         Batch::Arrived(Some((ticket, envelope))) => {
                             let envelope: Turn<G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
-                                envelope.sink.fail(CallError::Refused);
+                                refuse(silo, envelope);
                                 source.finish(ticket);
                             } else if G::access(&envelope.request) == Access::Write {
                                 running.finish(source).await;
@@ -1190,7 +1191,7 @@ macro_rules! flavor {
                     };
                     served |= !starting;
                     if envelope.expired(silo) {
-                        envelope.sink.fail(CallError::Refused);
+                        refuse(silo, envelope);
                         continue;
                     }
                     if G::access(&envelope.request) == Access::Read {
@@ -1509,7 +1510,7 @@ macro_rules! flavor {
                 let _held_while_the_turn_runs = envelope.sink.unwatched().then_some(ending);
                 let envelope: Turn<G, S> = envelope.into_mailbox();
                 if envelope.expired(silo) || G::access(&envelope.request) == Access::Write {
-                    envelope.sink.fail(CallError::Refused);
+                    refuse(silo, envelope);
                     return;
                 }
                 let grain = fatal_call(Of::<G>::NAME, G::default);
@@ -1587,7 +1588,7 @@ macro_rules! flavor {
                         },
                     };
                     if envelope.expired(silo) {
-                        envelope.sink.fail(CallError::Refused);
+                        refuse(silo, envelope);
                         backlog.finish(ticket);
                         continue;
                     }
@@ -1838,7 +1839,7 @@ macro_rules! flavor {
                         Either::Right(Some((ticket, envelope))) => {
                             let envelope: Turn<G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
-                                envelope.sink.fail(CallError::Refused);
+                                refuse(silo, envelope);
                                 backlog.finish(ticket);
                                 continue;
                             }

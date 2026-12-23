@@ -7321,6 +7321,95 @@ pub async fn silos_hear_of_outcomes_a_full_grain_did_not_take<H: Harness>(bindin
     assert_outcome_dropped(&told::<H::Binding>(&binding, &mut hearing).await);
 }
 
+/// A silo tells of a one-way message that expired behind a long turn.
+pub async fn lone_silos_hear_of_messages_that_expired<B: Binding + SpawnLocal>(binding: B) {
+    let (silo, mut hearing) = lone_hearing(binding);
+    let client = Client::new(silo);
+    let counter = GrainId::<CounterApi>::new(3);
+    let busy = Busy {
+        duration: RESPONSE_TIMEOUT,
+    };
+    assert!(client.post_local(&counter, busy).await.is_ok());
+    assert!(client.post_local(&counter, Expiring).await.is_ok());
+    let lost = told(silo.binding(), &mut hearing).await;
+    assert_eq!(
+        lost.header.interface,
+        Fingerprint::interface::<CounterApi>()
+    );
+    assert_eq!(lost.header.kind, Kind::Send);
+    assert_eq!(lost.loss, Loss::Refused);
+    assert_eq!(count(client, 3).await, Ok(0));
+}
+
+/// A silo tells of a one-way write to a stateless grain, which takes none,
+/// and not of one whose caller hears it was refused.
+pub async fn lone_silos_hear_of_writes_to_stateless_grains<B: Binding + SpawnLocal>(binding: B) {
+    let (silo, mut hearing) = lone_hearing(binding);
+    let client = Client::new(silo);
+    let called = ask::<B, WorkerApi, _>(client, 1, Mutate).await;
+    assert_eq!(called, Err(CallError::Refused));
+    assert!(<B::Channels as Channels>::try_recv(&mut hearing).is_none());
+    let worker = GrainId::<WorkerApi>::new(1);
+    assert!(client.post_local(&worker, Mutate).await.is_ok());
+    let lost = told(silo.binding(), &mut hearing).await;
+    assert_eq!(lost.header.interface, Fingerprint::interface::<WorkerApi>());
+    assert_eq!(lost.header.kind, Kind::Send);
+    assert_eq!(lost.loss, Loss::Refused);
+}
+
+impl Outcome<Add> for Reported {
+    /// An item to publish, which [`KitCodec`] cannot write when it is
+    /// [`UNWRITABLE`].
+    type Context = Publish<Ticks>;
+}
+
+impl From<(Publish<Ticks>, Result<u32, CallError>)> for Reported {
+    fn from((item, count): (Publish<Ticks>, Result<u32, CallError>)) -> Self {
+        Self {
+            from: item.0,
+            count,
+        }
+    }
+}
+
+/// A silo tells of the outcome of a call that it cannot encode for the silo
+/// of the grain waiting for it.
+pub async fn silos_hear_of_outcomes_they_cannot_encode<H: Harness>(binding: H::Binding) {
+    let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let ((left, right, _running), _wires) = wired_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        None,
+        ClusterConfig::default(),
+        Tuning::LOOSE,
+        (None, (None, None), None, None, None),
+        (None, Some(Ear::Told(ear)), |_| {}),
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let (asker, adder) = (8, 9);
+    assert_eq!(count(left, asker).await, Ok(0));
+    assert_eq!(count(right, adder).await, Ok(0));
+    let mut from = right;
+    let called = LocalCallInto::<CounterApi, Add, CounterApi, Reported>::call_into(
+        &mut from,
+        &GrainId::new(adder),
+        Add(1),
+        &GrainId::new(asker),
+        Publish(UNWRITABLE),
+    )
+    .await;
+    assert!(called.is_ok(), "the call was refused");
+    let lost = told::<H::Binding>(&binding, &mut hearing).await;
+    assert_eq!(
+        lost.header.interface,
+        Fingerprint::interface::<CounterApi>()
+    );
+    assert_eq!(lost.header.message, Fingerprint::message::<Reported>());
+    assert_eq!(lost.header.kind, Kind::Outcome);
+    assert_eq!(lost.loss, Loss::Undecodable);
+}
+
 /// A drain waits for the requests its silo received but did not look at
 /// yet: here a call from another silo, and a message sent again after a
 /// fenced silo refused it, are queued for the silo's ingress at the very
@@ -14915,6 +15004,8 @@ macro_rules! conformance_tests {
             one_way_messages_arrive,
             outcomes_arrive_as_messages,
             lone_silos_hear_of_items_they_give_up,
+            lone_silos_hear_of_messages_that_expired,
+            lone_silos_hear_of_writes_to_stateless_grains,
             lone_silos_hear_of_outcomes_a_full_grain_did_not_take,
             subscribers_hear_what_is_published,
             items_published_at_once_keep_to_their_stream,
@@ -14985,6 +15076,7 @@ macro_rules! conformance_tests {
             losses_reported_to_a_full_ingress_are_heard_before_a_drain_returns,
             outcomes_meeting_a_full_ingress_are_not_lost,
             silos_hear_of_outcomes_a_full_grain_did_not_take,
+            silos_hear_of_outcomes_they_cannot_encode,
             replies_on_their_way_as_a_drain_begins_leave_before_it_returns,
             writes_behind_a_failed_save_are_answered_before_the_drain_returns,
             replies_of_activations_fenced_before_a_drain_leave_before_it_returns,

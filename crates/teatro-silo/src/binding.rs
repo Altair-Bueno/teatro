@@ -271,6 +271,13 @@ pub trait Silo: Sized + 'static {
     /// block: hand any work to a grain or a task. A panic in it ends the
     /// process, as [a grain's does](crate::Boot::start).
     ///
+    /// A whole queue may be given up in one go, one call after the other with
+    /// no other task running in between, as when a grain cannot be loaded. A
+    /// hook that hands its work on through a bounded channel then needs room
+    /// for the whole burst, or has to count what it could not pass on: what a
+    /// full channel refuses it is heard of no more. On embassy, the unbounded
+    /// channels are bounded too.
+    ///
     /// By default, it does nothing.
     fn undelivered(&'static self, lost: &Undeliverable<PeerOf<Self>>) {
         let _ = lost;

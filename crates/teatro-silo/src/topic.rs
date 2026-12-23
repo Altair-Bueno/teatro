@@ -667,7 +667,7 @@ macro_rules! flavor {
                         Some(forward) => {
                             let forwarding = forward(silo, stream.clone(), item.clone());
                             if $flavor::spawn(silo, silo.config().spawn_timeout, forwarding).await.is_err() {
-                                report(silo, publishing(subscribers), Loss::Refused);
+                                report(silo, publishing(subscribers), Loss::Refused, None);
                             }
                         }
                         None => unknown.push(subscribers),
@@ -678,7 +678,7 @@ macro_rules! flavor {
                 }
                 let Some((key, payload)) = encoded(silo, &stream, &Publish(item)) else {
                     for subscribers in unknown {
-                        report(silo, publishing(subscribers), Loss::Undecodable);
+                        report(silo, publishing(subscribers), Loss::Undecodable, None);
                     }
                     return Ok(());
                 };
@@ -691,7 +691,7 @@ macro_rules! flavor {
                     );
                     let handing: $task = Box::pin(handing);
                     if $flavor::spawn(silo, silo.config().spawn_timeout, handing).await.is_err() {
-                        report(silo, publishing(subscribers), Loss::Refused);
+                        report(silo, publishing(subscribers), Loss::Refused, None);
                     }
                 }
                 Ok(())
@@ -994,7 +994,7 @@ macro_rules! flavor {
                 });
                 let sleep = |wait| silo.binding().sleep(wait);
                 if let Err(loss) = retry(silo.config(), seed, sleep, offer).await {
-                    report(silo, to, loss);
+                    report(silo, to, loss, None);
                 }
             }
 

@@ -152,11 +152,19 @@ pub(crate) fn undelivered<I: GrainInterface>(key: &I::Key, request: Option<&'sta
     tracing::warn!(target: MESSAGE, grain = I::NAME, ?key, request, "message undelivered");
 }
 
-/// The message that `header` describes, sent first by `origin`, was dropped.
-pub(crate) fn lost(header: &Header, origin: Option<&impl fmt::Debug>, loss: Loss) {
+/// The message that `header` describes, sent first by `origin`, was dropped,
+/// on its way `to` the grain of this name and key, when known.
+pub(crate) fn lost(
+    header: &Header,
+    origin: Option<&impl fmt::Debug>,
+    loss: Loss,
+    to: Option<(&'static str, &dyn fmt::Debug)>,
+) {
     tracing::warn!(
         target: CLUSTER,
         grain = %format_args!("{:#018x}", header.interface.get()),
+        to = to.map(|(name, _)| name),
+        key = to.map(|(_, key)| tracing::field::debug(key)),
         request = %format_args!("{:#018x}", header.message.get()),
         trace = header.trace.map(display),
         kind = ?header.kind,

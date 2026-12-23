@@ -119,6 +119,7 @@ pub(crate) fn lose<S: Silo>(
     header: Header,
     origin: Option<PeerOf<S>>,
     loss: Loss,
+    to: Option<(&'static str, &dyn fmt::Debug)>,
 ) {
     let given_up = Undeliverable {
         header,
@@ -126,7 +127,9 @@ pub(crate) fn lose<S: Silo>(
         loss,
     };
     #[cfg(feature = "tracing")]
-    crate::trace::lost(&given_up.header, given_up.origin.as_ref(), loss);
+    crate::trace::lost(&given_up.header, given_up.origin.as_ref(), loss, to);
+    #[cfg(not(feature = "tracing"))]
+    let _untraced = to;
     fatal_call("an undelivered hook", || silo.undelivered(&given_up));
 }
 
@@ -141,7 +144,7 @@ fn give_up<S: Silo>(
     sink: Sink<S>,
     receipt: Sink<S>,
 ) {
-    lose(silo, header, Some(origin.clone()), loss);
+    lose(silo, header, Some(origin.clone()), loss, None);
     gave_up(receipt);
     sink.fail(loss.into());
 }
@@ -813,7 +816,7 @@ macro_rules! flavor {
                 S: Silo,
                 $($bounds)*
             {
-                lose(silo, header, Some(origin.clone()), loss);
+                lose(silo, header, Some(origin.clone()), loss, None);
                 let error = CallError::from(loss);
                 if let Some(continuation) = continuation {
                     let none = outcome_frame::<S>(continuation, Err(error), header.trace);
@@ -1582,8 +1585,8 @@ macro_rules! flavor {
             }
 
             /// Wait until every one-way request or outcome that links carry was
-            /// taken by its peer, and what came back of it, to be sent again or
-            /// reported lost, was handed on by the silo's ingress: by `until`, or,
+            /// taken by its peer, what came back of it was told as lost or, to be
+            /// sent again, handed on by the silo's ingress: by `until`, or,
             /// without it, within the response timeout. Whether all that
             /// happened, which it did not when the calls grain gave no answer. A
             /// request that comes back takes to the air again, so it asks until
@@ -2102,7 +2105,7 @@ macro_rules! flavor {
                             if let Some(sender) = declining.filter(|_| started.is_some()) {
                                 return decline(Sink::<S>::awaiting(sender), crate::Declined::Busy);
                             }
-                            lose(silo, header, Some(origin.clone()), loss);
+                            lose(silo, header, Some(origin.clone()), loss, None);
                             let error = CallError::from(loss);
                             if let Some(receipt) = receipt {
                                 took(receipt);

@@ -487,7 +487,9 @@ pub enum Loss {
     /// mailbox stayed full until the frame's deadline or the response
     /// timeout; or it waited behind a turn that the store refused to save,
     /// and no next activation took it by then. A peer declining a one-way frame
-    /// for this reason has the silo that sent it report it.
+    /// for this reason has the silo that sent it report it. So is a message
+    /// whose deadline passed before its turn began, and a write to a
+    /// stateless grain.
     Refused,
     /// It was forwarded as often as the silo allows, chasing a grain that
     /// kept moving.

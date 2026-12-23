@@ -342,6 +342,19 @@ fn failed_turns_are_told() {
 }
 
 #[test]
+fn what_a_silo_gives_up_names_its_grain() {
+    let trace = Trace::of(kit::lone_silos_hear_of_messages_that_expired::<TokioLocal>);
+    let named = trace.events.iter().any(|(_, fields)| {
+        fields
+            .get("message")
+            .is_some_and(|told| told.contains("frame lost"))
+            && fields.get("to").is_some_and(|to| to == "kit.counter")
+            && fields.get("key").is_some_and(|key| key == "3")
+    });
+    assert!(named, "{:?}", trace.events);
+}
+
+#[test]
 fn what_gets_lost_is_told() {
     let unreadable = Trace::of(kit::unreadable_grains_are_never_activated);
     assert!(unreadable.told(Level::ERROR, "grain could not be loaded"));
