@@ -75,6 +75,7 @@ use teatro_silo::Route;
 use teatro_silo::Seed;
 use teatro_silo::SendChannels;
 use teatro_silo::Sends;
+use teatro_silo::fatal;
 use teatro_silo::pace::Pace;
 use teatro_silo::pick_advertiser;
 use tokio::sync::mpsc;
@@ -1226,51 +1227,54 @@ impl LeaseWatch {
     /// fences as soon as etcd drops its presence key instead of at its next
     /// renewal. Runs until dropped, or until the silo ended its lease itself;
     /// spawn it once the silo started. The future moves between threads when
-    /// `lost` does.
+    /// `lost` does. A panic in it, or in `lost`, ends the process.
     pub async fn run(self, lost: impl Fn() + 'static) {
-        let (id, me) = (self.lease.id, self.lease.me.clone());
-        let mine = move |kv: &KeyValue| {
-            split_presence(kv.value()).is_some_and(|(lease, _, peer)| lease == id && peer == me)
-        };
-        let key = self.lease.presence.clone();
-        let mut held = true;
-        let mut pace = self.pace;
-        let mut leaving = self.leaving;
-        let mut track = move |present: bool| {
-            if held && !present {
-                if leaving.try_recv().is_ok() {
-                    return false;
+        let watching = async move {
+            let (id, me) = (self.lease.id, self.lease.me.clone());
+            let mine = move |kv: &KeyValue| {
+                split_presence(kv.value()).is_some_and(|(lease, _, peer)| lease == id && peer == me)
+            };
+            let key = self.lease.presence.clone();
+            let mut held = true;
+            let mut pace = self.pace;
+            let mut leaving = self.leaving;
+            let mut track = move |present: bool| {
+                if held && !present {
+                    if leaving.try_recv().is_ok() {
+                        return false;
+                    }
+                    lost();
                 }
-                lost();
-            }
-            held = present;
-            true
-        };
-        loop {
-            if let Ok(found) = self.lease.members.get(key.clone(), None).await {
-                if !track(found.kvs().first().is_some_and(&mine)) {
-                    return;
-                }
-                let from = found.header().map_or(0, ResponseHeader::revision) + 1;
-                let options = WatchOptions::new().with_start_revision(from);
-                if let Ok(mut stream) = self.lease.members.watch(key.clone(), options).await {
-                    pace.reset();
-                    while let Ok(Some(response)) = stream.message().await {
-                        if response.canceled() {
-                            break;
-                        }
-                        for event in response.events() {
-                            let present = event.event_type() == EventType::Put
-                                && event.kv().is_some_and(&mine);
-                            if !track(present) {
-                                return;
+                held = present;
+                true
+            };
+            loop {
+                if let Ok(found) = self.lease.members.get(key.clone(), None).await {
+                    if !track(found.kvs().first().is_some_and(&mine)) {
+                        return;
+                    }
+                    let from = found.header().map_or(0, ResponseHeader::revision) + 1;
+                    let options = WatchOptions::new().with_start_revision(from);
+                    if let Ok(mut stream) = self.lease.members.watch(key.clone(), options).await {
+                        pace.reset();
+                        while let Ok(Some(response)) = stream.message().await {
+                            if response.canceled() {
+                                break;
+                            }
+                            for event in response.events() {
+                                let present = event.event_type() == EventType::Put
+                                    && event.kv().is_some_and(&mine);
+                                if !track(present) {
+                                    return;
+                                }
                             }
                         }
                     }
                 }
+                self.lease.timer.sleep(pace.wait()).await;
             }
-            self.lease.timer.sleep(pace.wait()).await;
-        }
+        };
+        fatal("the etcd lease watch", watching).await;
     }
 }
 
@@ -1561,7 +1565,8 @@ impl<P, C: Decode<P>> Publisher<P, C> {
 
     /// Publish every silo joining or leaving on the silo's [`Silos`]
     /// topic while this silo leads, standing by while another does. Spawn
-    /// it next to the silo once it started; it runs until dropped.
+    /// it next to the silo once it started; it runs until dropped. A panic
+    /// in it, such as of the codec, ends the process.
     pub async fn publish<S>(mut self, client: SiloClient<S>)
     where
         P: Clone + Send + 'static,
@@ -1585,22 +1590,25 @@ impl<P, C: Decode<P>> Publisher<P, C> {
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         let feed = GrainId::<TopicApi<Silos<P>>>::new(());
-        loop {
-            let (presence, revision) = self.next().await;
-            let taken = match client.request(&feed, Publish(presence.clone())).await {
-                Ok(awaiting) => awaiting.reply().await.is_ok(),
-                Err(_undelivered) => false,
-            };
-            if taken {
-                self.pace.reset();
-                self.published(revision).await;
-            } else {
-                if let Role::Leading { pending, .. } = &mut self.role {
-                    pending.push_front((presence, revision));
+        let publishing = async move {
+            loop {
+                let (presence, revision) = self.next().await;
+                let taken = match client.request(&feed, Publish(presence.clone())).await {
+                    Ok(awaiting) => awaiting.reply().await.is_ok(),
+                    Err(_undelivered) => false,
+                };
+                if taken {
+                    self.pace.reset();
+                    self.published(revision).await;
+                } else {
+                    if let Role::Leading { pending, .. } = &mut self.role {
+                        pending.push_front((presence, revision));
+                    }
+                    self.lease.timer.sleep(self.pace.wait()).await;
                 }
-                self.lease.timer.sleep(self.pace.wait()).await;
             }
-        }
+        };
+        fatal("the etcd presence publisher", publishing).await;
     }
 }
 

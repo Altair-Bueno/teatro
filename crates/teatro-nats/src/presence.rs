@@ -36,6 +36,7 @@ use teatro_silo::Resolver;
 use teatro_silo::Route;
 use teatro_silo::SendChannels;
 use teatro_silo::Sends;
+use teatro_silo::fatal;
 use teatro_silo::pace::Pace;
 
 use crate::ledger::Ledger;
@@ -273,7 +274,8 @@ impl<P, C> Publisher<P, C> {
 impl<P: Clone, C: Decode<P>> Publisher<P, C> {
     /// Publish every silo joining or leaving on the silo's [`Silos`] topic
     /// while it is this silo's turn, standing by while it is another's. Spawn
-    /// it next to the silo once it started; it runs until dropped.
+    /// it next to the silo once it started; it runs until dropped. A panic
+    /// in it, such as of the codec, ends the process.
     pub async fn publish<S>(self, client: Client<S>)
     where
         P: Clone + Send + 'static,
@@ -297,17 +299,17 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         let feed = GrainId::<TopicApi<Silos<P>>>::new(());
-        self.run(|presence| async {
+        let publishing = self.run(|presence| async {
             match client.request(&feed, Publish(presence)).await {
                 Ok(awaiting) => awaiting.reply().await.is_ok(),
                 Err(_undelivered) => false,
             }
-        })
-        .await;
+        });
+        fatal("the NATS presence publisher", publishing).await;
     }
 
     /// [`publish`](Self::publish), for a silo keeping its grains on the
-    /// current thread.
+    /// current thread. A panic in it, such as of the codec, ends the process.
     pub async fn publish_local<S>(self, client: Client<S>)
     where
         P: Clone + 'static,
@@ -316,13 +318,13 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
             + Awaits<S, TopicApi<Silos<P>>, Publish<Silos<P>>>,
     {
         let feed = GrainId::<TopicApi<Silos<P>>>::new(());
-        self.run(|presence| async {
+        let publishing = self.run(|presence| async {
             match client.request_local(&feed, Publish(presence)).await {
                 Ok(awaiting) => awaiting.reply().await.is_ok(),
                 Err(_undelivered) => false,
             }
-        })
-        .await;
+        });
+        fatal("the NATS presence publisher", publishing).await;
     }
 
     async fn run<F: Future<Output = bool>>(&self, tell: impl Fn(Presence<P>) -> F) {

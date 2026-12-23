@@ -6,6 +6,7 @@
 )]
 
 mod cluster;
+mod crashes;
 mod directory;
 mod gate;
 mod hang;
