@@ -27,6 +27,7 @@ use crate::binding::Capacity;
 use crate::binding::Channels;
 use crate::binding::Route;
 use crate::binding::Silo;
+use crate::cluster::Berth;
 use crate::cluster::BufferOf;
 use crate::cluster::OnUndelivered;
 use crate::cluster::PeerOf;
@@ -138,7 +139,7 @@ enum Outcome<S: Silo> {
     Ignore,
     Await(ReplySender<S>, Option<crate::cluster::Decoder<S>>),
     Owe(Owed<S>),
-    Board(ReplySender<S>, &'static S, PeerOf<S>),
+    Board(ReplySender<S>, &'static S, Berth<PeerOf<S>>),
     Continue(&'static S, Continue<S>),
 }
 
@@ -155,9 +156,9 @@ impl<S: Silo> Outcome<S> {
                     reply.settle();
                 }
             }
-            Self::Board(sender, silo, peer) => {
+            Self::Board(sender, silo, berth) => {
                 if !crate::delivery::took(&outcome) {
-                    crate::delivery::give_back(silo, peer, false);
+                    crate::delivery::give_back(silo, berth, false);
                 }
                 let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
             }
@@ -225,12 +226,15 @@ impl<S: Silo> Sink<S> {
         }
     }
 
-    /// A caller awaits whether a link takes a request that holds a place
-    /// among those on their way to `peer`: unless the link took it, the
-    /// place comes back.
-    pub(crate) const fn boarded(sender: ReplySender<S>, silo: &'static S, peer: PeerOf<S>) -> Self {
+    /// A caller awaits whether a link takes the frame that holds the place
+    /// `berth`: unless the link took it, the place comes back.
+    pub(crate) const fn boarded(
+        sender: ReplySender<S>,
+        silo: &'static S,
+        berth: Berth<PeerOf<S>>,
+    ) -> Self {
         Self {
-            outcome: Some(Outcome::Board(sender, silo, peer)),
+            outcome: Some(Outcome::Board(sender, silo, berth)),
             wire: None,
         }
     }

@@ -1439,7 +1439,7 @@ pub(crate) async fn taken<S: Silo>(
 
 macro_rules! links_side {
     (
-        $receive:ident, $undelivered:ident, $settle:ident, $flavor:ident,
+        $receive:ident, $undelivered:ident, $settle:ident, $settle_answered:ident, $flavor:ident,
         [$($send:tt)*], [$($bounds:tt)*], [$($settles:tt)*]
     ) => {
         impl<S: Silo> Client<S> {
@@ -1524,11 +1524,8 @@ macro_rules! links_side {
             /// until the silo heard all that, so that a drain of the silo
             /// misses none.
             ///
-            /// When the peer's answer to a one-way request brings the outcome
-            /// for the grain that made it, the link first hands that to
-            /// [`receive`](Self::receive). If the silo declines it, the link
-            /// settles the outcome instead of the request, not both: the two
-            /// have one place.
+            /// A link whose peer's answer brought the outcome of the request
+            /// calls [`settle_answered`](Self::settle_answered) instead.
             pub fn $settle(
                 &self,
                 to: PeerOf<S>,
@@ -1541,7 +1538,11 @@ macro_rules! links_side {
                 $($settles)*
             {
                 let silo = self.silo;
-                let boarded = crate::cluster::boards(silo, frame.header.kind).then(|| to.clone());
+                let kind = frame.header.kind;
+                let boarded = crate::cluster::boards(silo, kind).then(|| {
+                    let outcome = crate::cluster::is_outcome(kind);
+                    crate::cluster::Berth { peer: to.clone(), outcome }
+                });
                 let mut frame = frame;
                 let retried = matches!(
                     fate,
@@ -1559,7 +1560,7 @@ macro_rules! links_side {
                         .as_ref()
                         .is_some_and(|aftermath| aftermath.retry.is_some() || aftermath.lost.is_some());
                     let _given_back_last =
-                        boarded.map(|peer| crate::delivery::Place::settling(silo, peer, returned));
+                        boarded.map(|berth| crate::delivery::Place::settling(silo, berth, returned));
                     let Some(teatro::system::Aftermath { forget, unanswered, lost, retry }) = aftermath else {
                         return;
                     };
@@ -1580,6 +1581,40 @@ macro_rules! links_side {
                     }
                 }
             }
+
+            /// [`settle`](Self::settle) a one-way request that the peer `to`
+            /// took, and whose answer brought `outcome`, the frame for the
+            /// grain that made the request, and hand that to the silo. The
+            /// request gives its place to the next one at once, while the
+            /// outcome may wait for room in its grain's mailbox: the turn that
+            /// makes that room may be waiting to send another request. A drain
+            /// of the silo waits for the one and then for the other. An
+            /// outcome that the silo cannot take now, as while it is fenced, is
+            /// sent to the grain again, or reported lost.
+            pub fn $settle_answered(
+                &self,
+                to: PeerOf<S>,
+                outcome: Frame<BufferOf<S>, PeerOf<S>>,
+            ) -> impl Future<Output = ()> $($send)* + use<S>
+            where
+                $($bounds)*
+                $($settles)*
+            {
+                let client = Client::new(self.silo);
+                async move {
+                    let place = $flavor::turn(client.silo, to.clone()).await;
+                    let received = client.$receive(to.clone(), outcome.clone()).await;
+                    let fate = match received {
+                        Ok(()) => return drop(place),
+                        Err(Declined::Fenced(lapse_in)) => teatro::system::Fate::Fenced(lapse_in),
+                        Err(Declined::Busy) => teatro::system::Fate::Declined,
+                        Err(Declined::Unknown) => teatro::system::Fate::Unknown,
+                    };
+                    let _given_back_as_it_settles = place.hand();
+                    // No time passed since the outcome got here.
+                    client.$settle(to, outcome, fate, Duration::ZERO).await;
+                }
+            }
         }
     };
 }
@@ -1588,6 +1623,7 @@ links_side!(
     receive_local,
     undelivered_local,
     settle_local,
+    settle_answered_local,
     local,
     [],
     [],
@@ -1598,6 +1634,7 @@ links_side!(
     receive,
     undelivered,
     settle,
+    settle_answered,
     shared,
     [+ Send],
     [

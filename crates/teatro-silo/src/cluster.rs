@@ -13,12 +13,14 @@ use core::fmt;
 use core::hash::Hash;
 
 pub use calls::Answer;
+pub(crate) use calls::Berth;
 pub use calls::Board;
 pub use calls::Calls;
 pub use calls::CallsApi;
 pub use calls::Expect;
 pub use calls::Forget;
 pub use calls::Landed;
+pub use calls::Load;
 pub use calls::Sound;
 pub use ingress::Ingress;
 pub(crate) use ingress::Served;
@@ -646,9 +648,9 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
 
 /// Whether a frame of `kind` that `silo` sends takes a place among the
 /// requests on their way to its peer: one-way requests and outcomes always do,
-/// as a drain waits for their places, an [outcome](is_outcome) without waiting
-/// for one; calls never, as a peer with no room refuses them at once; replies
-/// never, as no silo sends one again.
+/// as a drain waits for their places, an [outcome](is_outcome) apart from the
+/// requests, so that none waits behind them; calls never, as a peer with no
+/// room refuses them at once; replies never, as no silo sends one again.
 pub(crate) fn boards<S: Silo>(silo: &S, kind: teatro::system::Kind) -> bool {
     use teatro::system::Kind;
     (matches!(kind, Kind::Send) || is_outcome(kind)) && silo.network().is_some()

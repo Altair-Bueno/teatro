@@ -337,17 +337,18 @@ pub struct ClusterConfig {
     /// are also bounded by what an unbounded channel of the binding holds,
     /// such as `N` values on embassy, so that every place can come back.
     ///
-    /// The outcome of a [`CallInto`](teatro::CallInto) takes a place too, at
-    /// once, even beyond this count, so that no answer waits behind requests;
-    /// no further request leaves until the count is below this again. It waits
-    /// only while all the binding has room for are on their way, of which
-    /// requests leave one free, unless there is only one.
+    /// The outcome of a [`CallInto`](teatro::CallInto) takes a place too, but
+    /// does not count here, so that no answer waits behind requests, nor a
+    /// request behind answers. It waits only while all the binding has room
+    /// for are on their way, of which requests leave one free, unless there is
+    /// only one.
     ///
-    /// Every one-way message or outcome to another silo takes one exchange with
-    /// the grain that counts them, also when this is [`Capacity::Unbounded`],
-    /// since a [drain](crate::Running::drain) waits until none is on its way. A link
-    /// must therefore [settle](crate::Client::settle) every frame it took:
-    /// each drain waits for one it never settles, and is cut short.
+    /// Every one-way message or outcome to another silo takes one exchange
+    /// with the grain that counts them, also when this is
+    /// [`Capacity::Unbounded`], since a [drain](crate::Running::drain) waits
+    /// until none is on its way. A link must therefore
+    /// [settle](crate::Client::settle) every frame it took: each drain waits
+    /// for one it never settles, and is cut short.
     #[builder(default = Capacity::from_const(64))]
     pub in_flight: Capacity,
     /// Mailbox of the grain that files replies from other silos and keeps

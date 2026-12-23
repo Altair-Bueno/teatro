@@ -128,6 +128,8 @@ trait TallyApi {
     #[query]
     fn read() -> (u32, u32);
     fn survey(other: u32);
+    /// [`Survey`] `other` so many times in one turn.
+    fn canvass(other: u32, times: u32);
     #[accepts]
     #[outcome(Read)]
     fn reported(_: Reported);
@@ -253,6 +255,19 @@ impl Handle<Survey, TallyCx> for Tally {
         CallInto::<TallyApi, Read, TallyApi, Reported>::call_into(cx, &to, Read, &me, other)
             .await
             .map_err(|_| NoReply)
+    }
+}
+
+impl Handle<Canvass, TallyCx> for Tally {
+    async fn handle(
+        &mut self,
+        Canvass { other, times }: Canvass,
+        cx: &mut TallyCx,
+    ) -> Result<(), NoReply> {
+        for _time in 0..times {
+            Handle::handle(self, Survey { other }, cx).await?;
+        }
+        Ok(())
     }
 }
 

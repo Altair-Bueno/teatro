@@ -31,7 +31,6 @@ use teatro_silo::CallsApi;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
-use teatro_silo::Declined;
 use teatro_silo::Envelope;
 use teatro_silo::Mailbox;
 use teatro_silo::ReplyReceiver;
@@ -440,9 +439,9 @@ fn never_connected(status: &Status) -> bool {
 
 duplicate! {
 [
-    handle_trait spawn_trait spawn_method settle_method receive_method undelivered_method maybe_send shared_bounds;
-    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [receive_local] [undelivered_local] [] [];
-    [Handle] [Spawn] [spawn] [settle] [receive] [undelivered] [+ Send] [
+    handle_trait spawn_trait spawn_method settle_method answered_method receive_method undelivered_method maybe_send shared_bounds;
+    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [settle_answered_local] [receive_local] [undelivered_local] [] [];
+    [Handle] [Spawn] [spawn] [settle] [settle_answered] [receive] [undelivered] [+ Send] [
         S: Sync,
         S::Binding: Sync,
         <S::Binding as Binding>::Channels: SendChannels,
@@ -475,25 +474,12 @@ where
                 let settled = departure.deliver(silo.binding(), silo.config().response_timeout).await;
                 let Settled { fate, frame, elapsed, reply } = settled;
                 let silo = Client::new(silo);
-                let brought = |kind| matches!(kind, Kind::Outcome | Kind::NoOutcome(_));
-                if let Some(outcome) = reply.as_ref().filter(|reply| brought(reply.header.kind)) {
-                    // For a grain of this silo, which is sent it again as a
-                    // peer would: no time passed since it got here. It is
-                    // then settled instead of the frame that asked for it,
-                    // as the two have one place between them, which is held
-                    // until the silo has the outcome.
-                    let received = silo.receive_method(to.clone(), outcome.clone()).await;
-                    let (settled, fate, elapsed) = match received {
-                        Ok(()) => (frame, fate, elapsed),
-                        Err(Declined::Fenced(lapse_in)) => {
-                            (outcome.clone(), Fate::Fenced(lapse_in), Duration::ZERO)
-                        }
-                        Err(Declined::Busy) => (outcome.clone(), Fate::Declined, Duration::ZERO),
-                        Err(Declined::Unknown) => (outcome.clone(), Fate::Unknown, Duration::ZERO),
-                    };
-                    silo.settle_method(to, settled, fate, elapsed).await;
-                    return;
-                }
+                let reply = match reply {
+                    Some(outcome) if matches!(outcome.header.kind, Kind::Outcome | Kind::NoOutcome(_)) => {
+                        return silo.answered_method(to, outcome).await;
+                    }
+                    reply => reply,
+                };
                 silo.settle_method(to.clone(), frame, fate, elapsed).await;
                 let Some(reply) = reply else {
                     return;

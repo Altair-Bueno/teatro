@@ -214,6 +214,7 @@ pub use cluster::Ingresses;
 pub use cluster::Joining;
 pub use cluster::Landed;
 pub use cluster::Links;
+pub use cluster::Load;
 pub use cluster::Loss;
 pub use cluster::Network;
 pub use cluster::OnUndelivered;

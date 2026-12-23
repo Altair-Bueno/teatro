@@ -49,6 +49,7 @@ use super::Boot;
 use super::Bump;
 use super::Bytes;
 use super::CallError;
+use super::Canvass;
 use super::Claim;
 use super::Client;
 use super::ClusterConfig;
@@ -276,14 +277,17 @@ fn start(
     settings: &TonicConfig,
     cluster: ClusterConfig,
 ) -> (&'static Node, UnboundedReceiver<Undeliverable<Peer>>) {
-    let (silo, losses, _running) = start_running(hosts, settings, cluster);
+    let host = HostConfig::default();
+    let (silo, losses, _running) = start_running(hosts, settings, host, cluster);
     (silo, losses)
 }
 
-/// [`start`], with the handle of the running silo.
+/// [`start`], its tallies hosted as `host` says, with the handle of the
+/// running silo.
 fn start_running(
     hosts: bool,
     settings: &TonicConfig,
+    host: HostConfig,
     cluster: ClusterConfig,
 ) -> (
     &'static Node,
@@ -295,7 +299,6 @@ fn start_running(
         incarnation: 1,
     };
     let (lost, losses) = unbounded_channel();
-    let host = HostConfig::default();
     let (silo, boot): (_, Boot<Node>) =
         build_with(me, hosts, None, settings, Some(lost), host, cluster);
     let running = boot.start(silo).unwrap();
@@ -898,7 +901,8 @@ async fn an_outcome_that_arrives_while_its_silo_is_fenced_reaches_the_grain_once
         .fence_margin(Duration::ZERO)
         .fenced_retry(Duration::from_millis(20))
         .build();
-    let (silo, mut losses, running) = start_running(true, &settings, cluster);
+    let (silo, mut losses, running) =
+        start_running(true, &settings, HostConfig::default(), cluster);
     let silo = Client::new(silo);
     claimed_by(silo, &border.me, 22).await;
 
@@ -936,7 +940,7 @@ async fn an_outcome_sent_again_gives_back_no_place_of_another_message() {
         .fence_margin(Duration::ZERO)
         .fenced_retry(Duration::from_millis(20))
         .build();
-    let (silo, _losses, running) = start_running(true, &settings, cluster);
+    let (silo, _losses, running) = start_running(true, &settings, HostConfig::default(), cluster);
     let silo = Client::new(silo);
     claimed_by(silo, &border.me, 22).await;
 
@@ -956,6 +960,62 @@ async fn an_outcome_sent_again_gives_back_no_place_of_another_message() {
     let drained = running.drain(window).await;
     assert!(drained.cut_short, "the border still holds a message");
     held.answer(Ok(None));
+    let drained = running.drain(DrainConfig::default()).await;
+    assert_eq!(drained, Drained::default());
+}
+
+/// Outcomes that wait for room at their grain keep no request to the border
+/// they came from waiting: the turn that fills the mailbox goes on sending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outcomes_that_wait_for_their_grain_hold_up_no_request_of_its_turn() {
+    const TIMES: u32 = 5;
+    let mut border = Border::start(OutsideConfig::default());
+    let settings = border.peer("outside.test");
+    let one = teatro_silo::Capacity::ONE;
+    let cluster = ClusterConfig::builder().in_flight(one).build();
+    let host = HostConfig::builder().mailbox(one).build();
+    let (silo, mut losses, _running) = start_running(true, &settings, host, cluster);
+    let silo = Client::new(silo);
+    claimed_by(silo, &border.me, 22).await;
+
+    let canvass = Canvass {
+        other: 22,
+        times: TIMES,
+    };
+    let turn = tokio::spawn(ask(silo, 21, canvass));
+    for _time in 0..TIMES {
+        let asked = border.next().await;
+        let outcome = surveyed(&asked);
+        asked.answer(Ok(Some(outcome)));
+    }
+    assert_eq!(turn.await.unwrap(), Ok(()));
+    assert!(
+        eventually(|| async { ask(silo, 21, Reports).await == Ok(TIMES) }).await,
+        "{:?} arrived, lost: {:?}",
+        ask(silo, 21, Reports).await,
+        losses.try_recv()
+    );
+    assert!(losses.try_recv().is_err());
+}
+
+/// The request of a `call_into` that a border has yet to answer holds up a
+/// drain of the silo that asked, which is cut short when no answer comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drains_wait_for_the_outcomes_a_border_owes() {
+    let mut border = Border::start(OutsideConfig::default());
+    let settings = border.peer("outside.test");
+    let host = HostConfig::default();
+    let (silo, _losses, running) = start_running(true, &settings, host, ClusterConfig::default());
+    let silo = Client::new(silo);
+    claimed_by(silo, &border.me, 22).await;
+    assert_eq!(ask(silo, 21, Survey { other: 22 }).await, Ok(()));
+    let asked = border.next().await;
+    let window = DrainConfig::builder()
+        .window(Some(Duration::from_millis(500)))
+        .build();
+    let drained = running.drain(window).await;
+    assert!(drained.cut_short, "the border has yet to answer");
+    asked.answer(Ok(None));
     let drained = running.drain(DrainConfig::default()).await;
     assert_eq!(drained, Drained::default());
 }
