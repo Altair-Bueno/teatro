@@ -354,7 +354,7 @@ mod tests {
                 kind,
                 ttl: Some(Duration::new(30, 5)),
                 waits: Some(Duration::new(2, 7)),
-                hops: 1,
+                hops: 4,
                 trace: Some(TraceContext {
                     trace: NonZeroU128::MIN
                         .saturating_add(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f0f),

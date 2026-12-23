@@ -629,6 +629,8 @@ mod tests {
     use super::Gate;
     use super::declined;
     use super::open;
+    #[cfg(feature = "tls")]
+    use crate::NotTaken;
     use crate::proto::Delivery;
 
     /// What a peer reads of a refusal: its code, and its metadata.
@@ -665,6 +667,25 @@ mod tests {
             .iter()
             .map(|(label, status)| format!("{label}: {}\n", read(status)))
             .collect();
+
+        insta::assert_snapshot!(refusals.concat());
+    }
+
+    /// What a border answers a silo outside its cluster, which tells from the
+    /// code and metadata what became of its frame. A silo of another version
+    /// takes a changed one for another fate: a refusal or a drain it no
+    /// longer reads leaves its caller not knowing whether the call ran, with
+    /// nothing sent to another border, and a frame that may have arrived,
+    /// read as one of those, is reported as never run or sent twice.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn border_refusals_keep_their_code_and_metadata() {
+        let refusals = [
+            ("refused", NotTaken::Refused("not yours")),
+            ("draining", NotTaken::Draining),
+            ("unknown", NotTaken::Unknown),
+        ]
+        .map(|(label, why)| format!("{label}: {}\n", read(&Status::from(why))));
 
         insta::assert_snapshot!(refusals.concat());
     }
