@@ -1731,7 +1731,7 @@ macro_rules! flavor {
                         let kept = Awaiting::<S, Result<(), NotArmed>>::new(silo, receiver).reply().await;
                         return kept?.map_err(|NotArmed| NoReply);
                     }
-                    Err(Refusal::Refused(_) | Refusal::Ended(_) | Refusal::Fenced(..)) => return Err(NoReply),
+                    Err(Refusal::Refused(_) | Refusal::Full(_) | Refusal::Ended(_) | Refusal::Fenced(..)) => return Err(NoReply),
                     Err(Refusal::Remote(_, key, (arm, _sink))) => (key, arm),
                 };
                 let encoded = encoded::<S, I, Q>(silo, arm).ok_or(NoReply)?;

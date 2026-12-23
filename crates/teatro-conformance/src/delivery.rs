@@ -30,11 +30,20 @@ const IDLE: Duration = Duration::from_millis(1);
 
 type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
 
+type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
+
 /// `B` with an executor that runs what a silo starts with, and hands back
 /// every task its spawner offers, saying so on `refused`.
-struct Refusing<B: Binding> {
+pub(super) struct Refusing<B: Binding> {
     inner: B,
     refused: Sender<B, ()>,
+}
+
+impl<B: Binding> Refusing<B> {
+    pub(super) fn new(inner: B) -> (Self, Receiver<B, ()>) {
+        let (refused, refusals) = B::Channels::channel(Capacity::Unbounded);
+        (Self { inner, refused }, refusals)
+    }
 }
 
 impl<B: Binding + Clone> Clone for Refusing<B> {
@@ -125,12 +134,7 @@ pub async fn messages_missing_idle_activations_end_at_the_deadline<H: Harness>(
 /// the grain may idle out.
 pub async fn grains_that_never_start_refuse_after_every_attempt<H: Harness>(binding: H::Binding) {
     for idle in [None, Some(RESPONSE_TIMEOUT * 100)] {
-        let (refused, mut refusals) =
-            <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
-        let refusing = Refusing {
-            inner: binding.clone(),
-            refused,
-        };
+        let (refusing, mut refusals) = Refusing::new(binding.clone());
         let silo = Kit::start(refusing, idle);
         let client = Client::new(silo);
         let counter = GrainId::<CounterApi>::new(1);

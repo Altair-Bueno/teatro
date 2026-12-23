@@ -996,9 +996,11 @@ macro_rules! flavor {
             /// A frame whose grain this silo remembers on the silo it came
             /// from is not sent back there: this silo distrusts that
             /// location and asks again where the grain lives. A call from a
-            /// peer whose grain has no room is declined at once, and any
-            /// other frame once its deadline passed, unanswered: that peer
-            /// tells whoever waits for the outcome that it was refused. An outcome
+            /// peer whose grain has no room is declined as
+            /// [full](crate::Declined::Full) at once, and any other frame as
+            /// [`Busy`](crate::Declined::Busy) once its deadline passed, both
+            /// unanswered: that peer tells whoever waits for the outcome that
+            /// it was refused. An outcome
             /// for a grain retiring from this silo as it drains, which
             /// cannot cross again as a request, waits for the activation to
             /// end and is sent on as it came. The silo's drains wait for
@@ -1099,11 +1101,15 @@ macro_rules! flavor {
                                 }
                                 (at, (request, sink))
                             }
-                            delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Ended((_, sink)) if receipt.awaited().is_some() && (hasty || !call) => {
+                            delivery::Refusal::Full((_, sink)) if hasty => {
+                                sink.release();
+                                return decline(receipt, crate::Declined::Full);
+                            }
+                            delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Full((_, sink)) | delivery::Refusal::Ended((_, sink)) if receipt.awaited().is_some() && (hasty || !call) => {
                                 sink.release();
                                 return decline(receipt, crate::Declined::Busy);
                             }
-                            delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Ended((_, sink)) => {
+                            delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Full((_, sink)) | delivery::Refusal::Ended((_, sink)) => {
                                 return give_up(silo, (header, &origin), Loss::Refused, sink, receipt);
                             }
                         };
@@ -2056,11 +2062,13 @@ macro_rules! flavor {
             {
                 /// File, deliver or refuse one frame from `from`, or one this
                 /// silo retries, as `attempt` says, and tell `receipt` whether
-                /// the silo took it. The answer to a call it cannot take leaves
-                /// from a task of the silo's spawner, or, while the spawner has
-                /// no room, from the ingress itself, waiting for room at the
-                /// link; one to a call of this silo is filed at once. Of any other
-                /// frame it cannot take, its sender tells. The silo's drains wait for the frame through `held`.
+                /// the silo took it. A request it cannot take from a peer is
+                /// declined, so that its sender tells whoever waits. The answer
+                /// to a call it retried and has no room for leaves from a task
+                /// of the silo's spawner, or, while the spawner has no room,
+                /// from the ingress itself, waiting for room at the link; one
+                /// to a call of this silo is filed at once. The silo's drains
+                /// wait for the frame through `held`.
                 async fn receive(
                     &self,
                     silo: &'static S,
@@ -2078,7 +2086,7 @@ macro_rules! flavor {
                             let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                             let continuation = frame.continuation.clone();
                             let draining = self.reached.get(&header.interface).map(|reached| reached.draining);
-                            let declining = receipt.awaited().filter(|_| !matches!(header.kind, Kind::Call(_)));
+                            let declining = receipt.awaited();
                             let (started, receipt) =
                                 match (self.inbound.get(&header.interface), header.kind) {
                                     (Some(inbound), _) => (Some(inbound(silo, from, frame, receipt, attempt, held.clone())), None),
@@ -2102,10 +2110,12 @@ macro_rules! flavor {
                             if started == Some(true) {
                                 return;
                             }
-                            if let Some(sender) = declining.filter(|_| started.is_some()) {
+                            if loss == Loss::Unserved || declining.is_none() {
+                                lose(silo, header, Some(origin.clone()), loss, None);
+                            }
+                            if let Some(sender) = declining {
                                 return decline(Sink::<S>::awaiting(sender), crate::Declined::Busy);
                             }
-                            lose(silo, header, Some(origin.clone()), loss, None);
                             let error = CallError::from(loss);
                             if let Some(receipt) = receipt {
                                 took(receipt);

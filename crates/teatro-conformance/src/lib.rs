@@ -251,6 +251,7 @@ pub mod delivery;
 pub mod directory;
 pub mod drains;
 pub mod executor;
+pub mod full;
 pub mod panics;
 pub mod refusals;
 pub mod timeouts;
@@ -14937,9 +14938,8 @@ pub async fn replies_to_other_silos_while_the_spawner_is_full_are_answered<H: Ha
 }
 
 /// A reply that found its silo's spawner full, and waits for room at a full
-/// link, holds up none of the frames its silo takes in: the refusal of a call
-/// that waits behind it at the same link leaves as soon as the link has room,
-/// as the reply does.
+/// link, holds up none of the frames its silo takes in: a call it cannot take
+/// is declined meanwhile, and the reply leaves as soon as the link has room.
 pub async fn replies_waiting_at_a_full_link_hold_up_no_refusal<H: Harness>(binding: H::Binding) {
     let (spawns, (holds, mut held, unhold)) = spawn_gate::<H::Binding>();
     let (offer, mut handed) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
@@ -14963,10 +14963,6 @@ pub async fn replies_waiting_at_a_full_link_hold_up_no_refusal<H: Harness>(bindi
         assert_eq!(count(client, counter).await, Ok(0));
     }
     hold_the_spawner(left, &holds, &mut held).await;
-    let refused = |id| {
-        let get = Fingerprint::message::<Get>();
-        from_right(left, raw::<NobodyApi>(1, get, Kind::Call(id), Vec::new()))
-    };
     // The ingress reads the queue of its peers and the silo's own in turn, so
     // the second frame it takes in finds everything queued before both done.
     let settled = || async {
@@ -14974,17 +14970,25 @@ pub async fn replies_waiting_at_a_full_link_hold_up_no_refusal<H: Harness>(bindi
             from_right(left, add_one(key, Kind::Reply(u64::MAX))).await;
         }
     };
-    // The link holds the first refusal, and the second fills its mailbox.
-    refused(1).await;
+    // The link holds the first reply, the second fills its mailbox, and the
+    // third waits for room there.
+    from_right(left, add_one(key, Kind::Call(1))).await;
     let first = <H::Binding as Binding>::Channels::recv(&mut handed).await;
     assert!(first.is_some(), "the link was handed no frame");
-    refused(2).await;
-    settled().await;
-    // The reply waits for room at the link, and the refusal behind it.
-    from_right(left, add_one(key, Kind::Call(3))).await;
-    assert_eq!(count(client, key).await, Ok(1), "the call never ran");
-    settled().await;
-    refused(4).await;
+    for id in [2, 3] {
+        from_right(left, add_one(key, Kind::Call(id))).await;
+        assert_eq!(count(client, key).await, Ok(u32::try_from(id).unwrap_or(0)));
+        settled().await;
+    }
+    let get = Fingerprint::message::<Get>();
+    let unserved = raw::<NobodyApi>(1, get, Kind::Call(4), Vec::new());
+    let declined = pin!(client.receive_local(RIGHT, unserved));
+    let too_long = pin!(binding.sleep(RESPONSE_TIMEOUT / 2));
+    let declined = select(declined, too_long).await;
+    assert!(
+        matches!(declined, Either::Left((Err(Declined::Busy), _))),
+        "a waiting reply held up the call behind it"
+    );
     let mut answers = Vec::new();
     let answered = async {
         let mut next = first;
@@ -14996,7 +15000,7 @@ pub async fn replies_waiting_at_a_full_link_hold_up_no_refusal<H: Harness>(bindi
             };
             let _link_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
             answers.push(frame.header.kind);
-            if answers.len() == 4 {
+            if answers.len() == 3 {
                 return;
             }
             next = <H::Binding as Binding>::Channels::recv(&mut handed).await;
@@ -15004,17 +15008,15 @@ pub async fn replies_waiting_at_a_full_link_hold_up_no_refusal<H: Harness>(bindi
     };
     let _gave_up = select(pin!(answered), pin!(binding.sleep(RESPONSE_TIMEOUT * 4))).await;
     drop(unhold);
-    let refusal = |id| Kind::NoReply(id, CallError::Refused);
-    assert_eq!(
-        answers,
-        [refusal(1), refusal(2), Kind::Reply(3), refusal(4)]
-    );
+    assert_eq!(answers, [1, 2, 3].map(Kind::Reply));
 }
 
 /// A call from another silo to an interface this silo does not serve is
-/// refused at once, even while the silo's spawner has no
+/// declined at once, even while the silo's spawner has no
 /// room.
-pub async fn calls_refused_while_the_spawner_is_full_are_answered<H: Harness>(binding: H::Binding) {
+pub async fn calls_nobody_here_serves_are_declined_while_the_spawner_is_full<H: Harness>(
+    binding: H::Binding,
+) {
     let tuning = Tuning {
         tight: Tight {
             spawner: Capacity::ONE,
@@ -15030,24 +15032,14 @@ pub async fn calls_refused_while_the_spawner_is_full_are_answered<H: Harness>(bi
         entered: spawn_entered,
         release: spawn_released,
     };
-    let (left, mut to_right, _) =
+    let (left, _right, _third) =
         watched_with::<H>(binding.clone(), tuning, (None, None, Some(spawns), None));
     hold_the_spawner(left, &holds, &mut held).await;
     let get = Fingerprint::message::<Get>();
-    from_right(left, raw::<NobodyApi>(1, get, Kind::Call(9), Vec::new())).await;
-    let mut answers = Vec::new();
-    let answered = eventually(&binding, || {
-        while let Some((Receive { from, frame }, _)) =
-            <<H::Binding as Binding>::Channels as Channels>::try_recv(&mut to_right)
-        {
-            answers.push((from, frame.header.kind));
-        }
-        ready(!answers.is_empty())
-    })
-    .await;
+    let call = raw::<NobodyApi>(1, get, Kind::Call(9), Vec::new());
+    let declined = Client::new(left).receive_local(RIGHT, call).await;
+    assert_eq!(declined, Err(Declined::Busy));
     drop(unhold);
-    assert!(answered, "the call was never answered");
-    assert_eq!(answers, [(LEFT, Kind::NoReply(9, CallError::Refused))]);
 }
 
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
@@ -15341,7 +15333,7 @@ macro_rules! conformance_tests {
             outcomes_answered_while_the_spawner_is_full_are_not_lost,
             replies_to_other_silos_while_the_spawner_is_full_are_answered,
             replies_waiting_at_a_full_link_hold_up_no_refusal,
-            calls_refused_while_the_spawner_is_full_are_answered,
+            calls_nobody_here_serves_are_declined_while_the_spawner_is_full,
         );
         $crate::conformance_tests!(@executor $harness;
             tasks_the_executor_has_no_room_for_run_later,
@@ -15379,6 +15371,14 @@ macro_rules! conformance_tests {
             drains_wait_for_the_outcome_of_a_call_a_peer_declines,
             leftovers_their_link_never_confirmed_are_lost,
             expired_calls_are_refused_by_every_kind_of_grain,
+        );
+        $crate::conformance_tests!(@full $harness;
+            calls_to_a_full_grain_are_told_so,
+            calls_a_silo_cannot_take_are_told_so,
+            calls_to_a_grain_that_never_starts_are_told_so,
+            calls_that_meet_a_closed_mailbox_reach_the_next_activation,
+            calls_queued_as_their_caller_stops_waiting_still_run,
+            messages_a_silo_could_not_send_on_are_refused_once,
         );
         $crate::conformance_tests!(@delivery $harness;
             messages_outlast_activations_that_idle_out,
@@ -15486,6 +15486,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::answers::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@full $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::full::$scenario::<$harness>,
                 );
             }
         )*

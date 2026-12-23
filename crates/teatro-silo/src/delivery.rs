@@ -113,7 +113,7 @@ pub(crate) enum Patience {
     /// Hand the value back at once, with how long until the claims lapse.
     Refuse,
     /// [`Refuse`](Self::Refuse), and hand the value back at once as well
-    /// when the grain's mailbox is full, rather than wait for room.
+    /// when the grain's mailbox is open and full, rather than wait for room.
     Hasty,
 }
 
@@ -496,8 +496,13 @@ macro_rules! delivery {
 
             /// Why a value did not reach a grain of `J` on this silo.
             pub(crate) enum Refusal<J: GrainInterface, S: Silo, T> {
-                /// It can go nowhere, or found no room in time.
+                /// It can go nowhere, or its grain's activator did not answer
+                /// in time.
                 Refused(T),
+                /// The mailbox of its grain is open and had no room for it, at
+                /// once or in time, as the delivery's [`Patience`] says: it was
+                /// not queued.
+                Full(T),
                 /// Every activation it was offered to ended first, as often
                 /// as [`resolve_attempts`](crate::SiloConfig::resolve_attempts)
                 /// allows: a later one may still take it.
@@ -516,7 +521,7 @@ macro_rules! delivery {
                 /// The value handed back.
                 pub(crate) fn into_value(self) -> T {
                     match self {
-                        Self::Refused(value) | Self::Ended(value) | Self::Remote(_, _, value) | Self::Fenced(_, _, value) => {
+                        Self::Refused(value) | Self::Full(value) | Self::Ended(value) | Self::Remote(_, _, value) | Self::Fenced(_, _, value) => {
                             value
                         }
                     }
@@ -536,7 +541,9 @@ macro_rules! delivery {
             /// `patience` says until then, or hands `value` back at once, as
             /// [`Refusal::Fenced`] either way;
             /// a [hasty](Patience::Hasty) delivery waits for no room
-            /// either. Once told that no silo hosts the grain because of a
+            /// either, and hands `value` back as [`Refusal::Full`], but like
+            /// any other it asks again for the grain's next activation when
+            /// the mailbox it was told of closed meanwhile. Once told that no silo hosts the grain because of a
             /// drain, it notes so in `drained`, and from then on, or when
             /// `drained` says so already, a grain no silo hosts is waited
             /// for in the same way, even after the drain. Unless `fresh`,
@@ -569,6 +576,7 @@ macro_rules! delivery {
                 $($deliver)*
             {
                 let until = until(silo, deadline);
+                let hasty = patience == Patience::Hasty;
                 let (target, idle) = {
                     let Some(host) = host(silo) else {
                         return Err(Refusal::Refused(value));
@@ -584,19 +592,19 @@ macro_rules! delivery {
                     return Err(Refusal::Refused(value));
                 };
                 let activator = match target {
-                    Either::Left(mailbox) if patience == Patience::Hasty => {
-                        let Some(permit) = ChannelsOf::<S>::try_reserve(&mailbox) else {
-                            return Err(Refusal::Refused(value));
-                        };
-                        ChannelsOf::<S>::send(permit, wrap(key, value));
-                        return Ok(());
-                    }
                     Either::Left(mailbox) => {
-                        return offer(silo, mailbox, until, (key, value), |(key, value)| {
-                            wrap(key, value)
-                        })
-                        .await
-                        .map_err(|(_, value)| Refusal::Refused(value));
+                        if let Some(permit) = ChannelsOf::<S>::try_reserve(&mailbox) {
+                            ChannelsOf::<S>::send(permit, wrap(key, value));
+                            return Ok(());
+                        }
+                        if !hasty && let Some(permit) = reserve(silo, &mailbox, Some(until)).await {
+                            ChannelsOf::<S>::send(permit, wrap(key, value));
+                            return Ok(());
+                        }
+                        return Err(match ChannelsOf::<S>::room(&mailbox) {
+                            Some(_) => Refusal::Full(value),
+                            None => Refusal::Refused(value),
+                        });
                     }
                     Either::Right(activator) => activator,
                 };
@@ -641,14 +649,14 @@ macro_rules! delivery {
                         ChannelsOf::<S>::send(permit, wrap(key, value));
                         return Ok(());
                     }
-                    if patience == Patience::Hasty {
-                        return Err(Refusal::Refused(value));
-                    }
-                    if let Some(permit) = reserve(silo, &mailbox, Some(until)).await {
+                    if !hasty && let Some(permit) = reserve(silo, &mailbox, Some(until)).await {
                         ChannelsOf::<S>::send(permit, wrap(key, value));
                         return Ok(());
                     }
                     let now = silo.binding().now();
+                    if (hasty || now >= until) && ChannelsOf::<S>::room(&mailbox).is_some() {
+                        return Err(Refusal::Full(value));
+                    }
                     if now >= until {
                         return Err(Refusal::Refused(value));
                     }
@@ -784,7 +792,7 @@ macro_rules! delivery {
                 .await;
                 let (sent, sink) = match delivered {
                     Ok(()) => return true,
-                    Err(Refusal::Refused((_, sink)) | Refusal::Ended((_, sink)) | Refusal::Fenced(_, _, (_, sink))) => (false, sink),
+                    Err(Refusal::Refused((_, sink)) | Refusal::Full((_, sink)) | Refusal::Ended((_, sink)) | Refusal::Fenced(_, _, (_, sink))) => (false, sink),
                     Err(Refusal::Remote(_, at, (request, sink))) => {
                         let frame = crossing::<J, S>(silo, &at, &request, &sink);
                         (frame.is_some_and(|frame| crate::cluster::route(silo, frame)), sink)
@@ -1535,7 +1543,7 @@ macro_rules! delivery {
                     .await;
                     let (peer, at, (msg, sink)) = match delivered {
                         Ok(()) => return Ok(()),
-                        Err(Refusal::Refused(refused) | Refusal::Ended(refused)) => {
+                        Err(Refusal::Refused(refused) | Refusal::Full(refused) | Refusal::Ended(refused)) => {
                             value = refused;
                             break Loss::Refused;
                         }
@@ -1783,7 +1791,7 @@ macro_rules! delivery {
                     .await;
                     let (peer, at, (mail, sink)) = match delivered {
                         Ok(()) => return Ok(Awaiting::called(silo, receiver, ends)),
-                        Err(Refusal::Refused(_) | Refusal::Ended(_) | Refusal::Fenced(..)) => return Err(CallError::Refused),
+                        Err(Refusal::Refused(_) | Refusal::Full(_) | Refusal::Ended(_) | Refusal::Fenced(..)) => return Err(CallError::Refused),
                         Err(Refusal::Remote(peer, at, value)) => (peer, at, value),
                     };
                     let encoded = silo

@@ -534,7 +534,11 @@ where
         let (to, context, outcome) = match sent.await {
             Ok(()) => return underway.left(),
             Err(local::Refusal::Remote(_, to, (context, outcome))) => (to, context, outcome),
-            Err(local::Refusal::Refused((_, outcome)) | local::Refusal::Ended((_, outcome))) => {
+            Err(
+                local::Refusal::Refused((_, outcome))
+                | local::Refusal::Full((_, outcome))
+                | local::Refusal::Ended((_, outcome)),
+            ) => {
                 return lose_outcome::<S, M, K, R>(silo, nature, &outcome, Loss::Refused);
             }
             Err(local::Refusal::Fenced(_, _, (_, outcome))) => {
@@ -601,7 +605,11 @@ where
         let (to, context, outcome) = match sent.await {
             Ok(()) => return underway.left(),
             Err(shared::Refusal::Remote(_, to, (context, outcome))) => (to, context, outcome),
-            Err(shared::Refusal::Refused((_, outcome)) | shared::Refusal::Ended((_, outcome))) => {
+            Err(
+                shared::Refusal::Refused((_, outcome))
+                | shared::Refusal::Full((_, outcome))
+                | shared::Refusal::Ended((_, outcome)),
+            ) => {
                 return lose_outcome::<S, M, K, R>(silo, nature, &outcome, Loss::Refused);
             }
             Err(shared::Refusal::Fenced(_, _, (_, outcome))) => {
@@ -1499,8 +1507,8 @@ pub(crate) async fn taken<S: Silo>(
                     .downcast::<Declined>()
                     .map_or(Ok(()), |declined| Err(*declined));
             }
-            Some(Err(_)) | None if call => return Ok(()),
             Some(Err(_)) => {}
+            None if call => return Ok(()),
             None => return Err(Declined::Unknown),
         }
     }

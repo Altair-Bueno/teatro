@@ -520,8 +520,8 @@ pub async fn calls_handed_back_have_no_outcome<H: Harness>(binding: H::Binding) 
     assert_eq!(heard, Ok(None), "the call came back and failed too");
 }
 
-/// A call from another silo that finds no room for the task that would
-/// deliver it is answered as refused.
+/// A call or one-way message from another silo that finds no room for the
+/// task that would deliver it is declined, and its sender tells whoever waits.
 pub async fn calls_without_room_for_their_task_are_refused<H: Harness>(binding: H::Binding) {
     let (gone, mut going) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::ONE);
     let narrow = Narrow::until(binding, async move {
@@ -543,22 +543,16 @@ pub async fn calls_without_room_for_their_task_are_refused<H: Harness>(binding: 
         ..Tuning::LOOSE
     };
     let gates = (None, None, Some(spawns), None);
-    let (left, mut to_right, _) = watched_with::<Narrowed<H>>(narrow.clone(), tuning, gates);
+    let (left, _right, _third) = watched_with::<Narrowed<H>>(narrow.clone(), tuning, gates);
     hold_the_spawner(left, &holds, &mut held).await;
     drop(gone);
     let refuses = || async { narrow.spawn_local(Box::pin(ready(()))).is_err() };
     assert!(eventually(&narrow, refuses).await, "the executor runs on");
-    let call = add_one(101, Kind::Call(9));
-    assert_eq!(Client::new(left).receive_local(RIGHT, call).await, Ok(()));
-    let answered = <H::Binding as Binding>::Channels::recv(&mut to_right).await;
-    assert_eq!(
-        answered.map(|(answer, _)| answer.frame.header.kind),
-        Some(Kind::NoReply(9, CallError::Refused))
-    );
-    // Any other frame is declined, and its sender tells whoever waits.
-    let send = add_one(101, Kind::Send);
-    let received = Client::new(left).receive_local(RIGHT, send).await;
-    assert_eq!(received, Err(Declined::Busy));
+    for kind in [Kind::Call(9), Kind::Send] {
+        let frame = add_one(101, kind);
+        let received = Client::new(left).receive_local(RIGHT, frame).await;
+        assert_eq!(received, Err(Declined::Busy), "{kind:?}");
+    }
 }
 
 /// A frame whose task ends with the executor, while it hands the frame on to
