@@ -28,6 +28,7 @@ use core::hash::Hasher;
 use core::time::Duration;
 
 use futures_util::future::join;
+use lookouts::KitScanner;
 use teatro::Accepts;
 use teatro::Activated;
 use teatro::Anywhere;
@@ -52,6 +53,7 @@ use teatro::system::Load;
 use teatro::system::LocalSetTimer;
 use teatro::system::Save;
 use teatro::system::Saved;
+use teatro::system::ScanApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -82,6 +84,8 @@ use teatro_silo::Missed;
 use teatro_silo::Reminders;
 use teatro_silo::RemindersApi;
 use teatro_silo::Running;
+use teatro_silo::ScanConfig;
+use teatro_silo::Scans;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Sleeping;
@@ -107,6 +111,23 @@ use super::RESPONSE_TIMEOUT;
 use super::Role;
 use super::Tap;
 use super::ended_within;
+
+pub mod lookouts;
+pub use lookouts::draining_silos_stop_looking;
+pub use lookouts::draining_silos_whose_clock_is_full_stop_looking;
+pub use lookouts::drains_do_not_wait_for_the_grains_a_look_woke;
+pub use lookouts::grains_that_do_not_answer_hold_up_no_look;
+pub use lookouts::later_looks_find_what_is_due_by_then;
+pub use lookouts::looks_refused_by_a_full_spawner_hold_up_no_drain;
+pub use lookouts::pages_the_store_fails_are_asked_for_again;
+pub use lookouts::periodic_timers_of_a_crashed_silo_catch_up_once;
+pub use lookouts::silos_looking_through_one_store_fire_a_timer_once;
+pub use lookouts::silos_that_cannot_host_the_grains_do_not_look;
+pub use lookouts::silos_that_do_not_look_cost_nothing;
+pub use lookouts::silos_whose_clock_is_full_as_they_start_go_on_looking;
+pub use lookouts::silos_whose_spawner_is_full_at_their_first_look_look_again;
+pub use lookouts::timers_a_full_clock_refused_are_found_again;
+pub use lookouts::timers_of_a_crashed_silo_fire_untouched;
 
 /// Runs the timer scenarios on a binding, which must tell the
 /// [time since the epoch](Binding::since_epoch): most scenarios keep their
@@ -458,6 +479,14 @@ impl<B: Binding> Stores<BellReminders> for LossyStores<B> {
     }
 }
 
+impl<B: Binding> Scans<BellReminders> for LossyStores<B> {
+    type Scanner = KitScanner<BellReminders>;
+
+    fn scanner(&self) -> KitScanner<BellReminders> {
+        KitScanner::default()
+    }
+}
+
 /// What lets one save held by a [`GatedStore`] through, or one [`Toll`] end.
 pub type Release<B> = <<B as Binding>::Channels as Channels>::Sender<()>;
 
@@ -542,6 +571,14 @@ impl<B: Binding> Stores<BellReminders> for GatedStores<B> {
     }
 }
 
+impl<B: Binding> Scans<BellReminders> for GatedStores<B> {
+    type Scanner = KitScanner<BellReminders>;
+
+    fn scanner(&self) -> KitScanner<BellReminders> {
+        KitScanner::default()
+    }
+}
+
 /// The silo the timer scenarios run.
 pub struct Tower<B: Binding> {
     binding: B,
@@ -553,6 +590,23 @@ pub struct Tower<B: Binding> {
     timers: TimerHosts<BellApi, Self>,
     /// Where the test hears of the silo, when it asked.
     ears: Option<Ears<B>>,
+}
+
+/// Settings of the hosts of a [`Tower`].
+#[derive(Clone, Copy)]
+struct Hosts {
+    spawner: HostConfig,
+    bells: HostConfig,
+}
+
+impl Hosts {
+    /// Bells hosted as `bells` says, and a spawner that is never full.
+    fn of(bells: HostConfig) -> Self {
+        Self {
+            spawner: HostConfig::default(),
+            bells,
+        }
+    }
 }
 
 /// Where a scenario hears of its [`Tower`].
@@ -640,7 +694,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         Self::assembled(
             binding,
             HostConfig::builder().idle(idle).build(),
-            &TimersConfig::default(),
+            &unscanned(),
             ClockConfig::default(),
             SiloConfig::default(),
             MemoryStores,
@@ -700,17 +754,18 @@ impl<B: Binding + SpawnLocal> Tower<B> {
 
     /// A tower whose reminder grains keep their tables in what `stores`
     /// hands out.
-    fn start_storing<P, G>(binding: B, timers: &TimersConfig, stores: P) -> &'static Self
+    fn start_storing<P, G, C>(binding: B, timers: &TimersConfig, stores: P) -> &'static Self
     where
-        P: Stores<BellReminders, Grain = G>,
+        P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
         G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
+        C: local::PinAll<Self, Interface = ScanApi<BellReminders>>,
     {
         let bells = HostConfig::default();
         let clock = ClockConfig::default();
         Self::assembled(binding, bells, timers, clock, SiloConfig::default(), stores)
     }
 
-    fn assembled<P, G>(
+    fn assembled<P, G, C>(
         binding: B,
         bells: HostConfig,
         timers: &TimersConfig,
@@ -719,14 +774,15 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         stores: P,
     ) -> &'static Self
     where
-        P: Stores<BellReminders, Grain = G>,
+        P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
         G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
+        C: local::PinAll<Self, Interface = ScanApi<BellReminders>>,
     {
         Self::draining(binding, bells, timers, clock, config, stores).0
     }
 
     /// [`assembled`](Self::assembled), with the handle that drains the tower.
-    fn draining<P, G>(
+    fn draining<P, G, C>(
         binding: B,
         bells: HostConfig,
         timers: &TimersConfig,
@@ -735,16 +791,18 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         stores: P,
     ) -> (&'static Self, Running<Self>)
     where
-        P: Stores<BellReminders, Grain = G>,
+        P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
         G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
+        C: local::PinAll<Self, Interface = ScanApi<BellReminders>>,
     {
-        Self::hearing(binding, bells, timers, clock, config, stores, None)
+        let hosts = Hosts::of(bells);
+        Self::hearing(binding, hosts, timers, clock, config, stores, None)
     }
 
     /// [`draining`](Self::draining), telling `ears` of the silo, when given.
-    fn hearing<P, G>(
+    fn hearing<P, G, C>(
         binding: B,
-        bells: HostConfig,
+        hosts: Hosts,
         timers: &TimersConfig,
         clock: ClockConfig,
         config: SiloConfig,
@@ -752,16 +810,17 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         ears: Option<Ears<B>>,
     ) -> (&'static Self, Running<Self>)
     where
-        P: Stores<BellReminders, Grain = G>,
+        P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
         G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
+        C: local::PinAll<Self, Interface = ScanApi<BellReminders>>,
     {
         let mut boot = Boot::new();
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
             config,
             ears,
-            spawner: local::spawner(&mut boot, HostConfig::default()),
-            bells: local::host_virtual::<Bell, _>(&mut boot, bells),
+            spawner: local::spawner(&mut boot, hosts.spawner),
+            bells: local::host_virtual::<Bell, _>(&mut boot, hosts.bells),
             store: local::pin_all(
                 &mut boot,
                 HostConfig::default(),
@@ -1099,9 +1158,8 @@ pub async fn grains_set_their_own_timers<H: TimerHarness>(binding: H::Binding) {
 /// still fires, once, waking it.
 pub async fn armed_grains_idle_out_and_still_fire<H: TimerHarness>(binding: H::Binding) {
     let idle = Duration::from_millis(20);
-    let timers = TimersConfig::builder()
-        .reminders(HostConfig::builder().idle(Some(idle)).build())
-        .build();
+    let mut timers = unscanned();
+    timers.reminders.idle = Some(idle);
     let silo = Tower::start_with(binding, None, &timers, ClockConfig::default());
     silo.once(BELL, "late", idle * 10, 1).await;
     silo.reaches(BELL, 1).await;
@@ -1114,12 +1172,7 @@ pub async fn armed_grains_idle_out_and_still_fire<H: TimerHarness>(binding: H::B
 /// behind for a grain without timers.
 pub async fn stale_dues_fire_nothing<H: TimerHarness>(binding: H::Binding) {
     const IDLE: u32 = 7;
-    let silo = Tower::start_with(
-        binding,
-        None,
-        &TimersConfig::default(),
-        ClockConfig::default(),
-    );
+    let silo = Tower::start_with(binding, None, &unscanned(), ClockConfig::default());
     silo.due(IDLE).await;
     silo.settle().await;
     assert!(!silo.stored(IDLE).await, "a Due stored a reminder grain");
@@ -1194,7 +1247,7 @@ pub async fn full_clocks_refuse_timers_and_keep_nothing<H: TimerHarness>(binding
     let clock = ClockConfig::builder()
         .entries(Capacity::from_const(2))
         .build();
-    let silo = Tower::start_with(binding, None, &TimersConfig::default(), clock);
+    let silo = Tower::start_with(binding, None, &unscanned(), clock);
     silo.once(1, "far", SETTLED * 100, 1).await;
     silo.once(2, "far", SETTLED * 100, 1).await;
     let near = |n| Start::new(PERIOD, None, Bell::mail(Strike { n }));
@@ -1231,12 +1284,7 @@ pub async fn a_target_arming_during_its_firing_does_not_wait<H: TimerHarness>(bi
 /// A periodic firing changes no timer the reminder grain keeps, and writes
 /// nothing to its store while the grain stays active.
 pub async fn periodic_firings_write_nothing_to_the_store<H: TimerHarness>(binding: H::Binding) {
-    let silo = Tower::start_with(
-        binding,
-        None,
-        &TimersConfig::default(),
-        ClockConfig::default(),
-    );
+    let silo = Tower::start_with(binding, None, &unscanned(), ClockConfig::default());
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.reaches(BELL, 2).await;
     let saved = silo.tag(BELL).await;
@@ -1249,13 +1297,20 @@ pub async fn periodic_firings_write_nothing_to_the_store<H: TimerHarness>(bindin
     );
 }
 
+/// The default timers of a silo that never looks through its store, so that
+/// its clock wakes only the reminder grains of the scenario.
+fn unscanned() -> TimersConfig {
+    let scan = ScanConfig::builder().every(None).build();
+    TimersConfig::builder().scan(scan).build()
+}
+
 /// Period of the timers whose reminder grains idle out between firings.
 const SLOW: Duration = Duration::from_millis(400);
 
 /// The default timers, their reminder grains idling out well within
 /// [`SLOW`].
 fn idling_timers() -> TimersConfig {
-    let mut timers = TimersConfig::default();
+    let mut timers = unscanned();
     timers.reminders.idle = Some(PERIOD * 3);
     timers
 }
@@ -1323,7 +1378,7 @@ pub async fn grains_arming_while_firings_fill_their_mailbox_do_not_wait<H: Timer
     let silo = Tower::start_full(
         binding,
         Capacity::from_const(1),
-        &TimersConfig::default(),
+        &unscanned(),
         ClockConfig::default(),
         SiloConfig::builder().response_timeout(response).build(),
     );
@@ -1368,7 +1423,7 @@ fn busy_config() -> SiloConfig {
 pub async fn firings_a_busy_grain_had_no_room_for_are_retried<H: TimerHarness>(
     binding: H::Binding,
 ) {
-    let silo = busy_tower(binding, &TimersConfig::default());
+    let silo = busy_tower(binding, &unscanned());
     let busy = silo.binding.now() + BUSY_RESPONSE * 2;
     silo.busy(BELL, BUSY_RESPONSE * 2).await;
     silo.once(BELL, "once", PERIOD, 1).await;
@@ -1382,7 +1437,7 @@ pub async fn firings_a_busy_grain_had_no_room_for_are_retried<H: TimerHarness>(
 /// once, without waiting for that grain, and the firing is not delivered
 /// again.
 pub async fn stops_win_over_firings_on_their_way<H: TimerHarness>(binding: H::Binding) {
-    let silo = busy_tower(binding, &TimersConfig::default());
+    let silo = busy_tower(binding, &unscanned());
     silo.busy(BELL, BUSY_RESPONSE * 2).await;
     silo.once(BELL, "once", PERIOD, 1).await;
     silo.binding.sleep(PERIOD * 3).await;
@@ -1405,7 +1460,7 @@ pub async fn stops_win_over_firings_on_their_way<H: TimerHarness>(binding: H::Bi
 /// firings up for it: once the grain is free again, it catches up with one
 /// firing, then keeps its pace.
 pub async fn periodic_timers_of_a_busy_grain_catch_up_once<H: TimerHarness>(binding: H::Binding) {
-    let silo = busy_tower(binding, &TimersConfig::default());
+    let silo = busy_tower(binding, &unscanned());
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.reaches(BELL, 2).await;
     let before = silo.total(BELL).await;
@@ -1431,7 +1486,10 @@ fn firing_timers(attempts: Capacity, ack_wait: Duration) -> TimersConfig {
         .attempts(attempts)
         .ack_wait(ack_wait)
         .build();
-    TimersConfig::builder().firings(firings).build()
+    TimersConfig {
+        firings,
+        ..unscanned()
+    }
 }
 
 /// A one-shot timer whose grain had no room for its firing as many times as
@@ -1443,7 +1501,7 @@ pub async fn one_shots_whose_attempts_run_out_are_given_up<H: TimerHarness>(bind
     let bells = HostConfig::builder().mailbox(Capacity::ONE).build();
     let (silo, _running) = Tower::hearing(
         binding,
-        bells,
+        Hosts::of(bells),
         &timers,
         ClockConfig::default(),
         busy_config(),
@@ -1636,7 +1694,7 @@ pub async fn timers_started_again_while_a_firing_is_on_its_way_keep_their_schedu
 >(
     binding: H::Binding,
 ) {
-    let silo = busy_tower(binding, &TimersConfig::default());
+    let silo = busy_tower(binding, &unscanned());
     let plod = BUSY_RESPONSE / 2;
     silo.plod(BELL, plod).await;
     silo.once(BELL, "once", PERIOD, 1).await;
@@ -1692,7 +1750,7 @@ pub async fn periodic_firings_a_busy_grain_had_no_room_for_do_not_wait_a_period<
 pub async fn starts_do_not_wait_for_saves_of_other_grains<H: TimerHarness>(binding: H::Binding) {
     let (held, mut saves) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let stores = GatedStores::<H::Binding> { held };
-    let silo = Tower::start_storing(binding, &TimersConfig::default(), stores);
+    let silo = Tower::start_storing(binding, &unscanned(), stores);
     let far = || Start::new(SETTLED * 100, None, Bell::mail(Strike { n: 1 }));
     let timer = GrainId::<TimerApi<BellApi, BellMail>>::new((GrainId::new(HELD), "far"));
     let Ok(waiting) = Client::new(silo).request_local(&timer, far()).await else {
@@ -1724,7 +1782,7 @@ pub async fn starts_do_not_wait_for_saves_of_other_grains<H: TimerHarness>(bindi
 pub async fn starts_defer_their_save_to_a_store_that_ends_with_the_silo<H: TimerHarness>(
     binding: H::Binding,
 ) {
-    let (silo, refuse) = Tower::start_lossy(binding, &TimersConfig::default(), false);
+    let (silo, refuse) = Tower::start_lossy(binding, &unscanned(), false);
     assert!(<<H::Binding as Binding>::Channels as Channels>::try_send(&refuse, true).is_ok());
     silo.once(BELL, "far", SETTLED * 100, 1).await;
     silo.once(BELL, "farther", SETTLED * 200, 1).await;
@@ -1739,7 +1797,7 @@ pub async fn starts_defer_their_save_to_a_store_that_ends_with_the_silo<H: Timer
 pub async fn starts_are_saved_first_in_a_store_that_outlives_the_silo<H: TimerHarness>(
     binding: H::Binding,
 ) {
-    let (silo, refuse) = Tower::start_lossy(binding, &TimersConfig::default(), true);
+    let (silo, refuse) = Tower::start_lossy(binding, &unscanned(), true);
     let far = || Start::new(SETTLED * 100, None, Bell::mail(Strike { n: 1 }));
     assert!(<<H::Binding as Binding>::Channels as Channels>::try_send(&refuse, true).is_ok());
     assert_eq!(
@@ -1775,7 +1833,7 @@ fn drainable<B: Binding + SpawnLocal>(binding: B) -> (&'static Tower<B>, Running
     Tower::draining(
         binding,
         HostConfig::default(),
-        &TimersConfig::default(),
+        &unscanned(),
         ClockConfig::default(),
         SiloConfig::builder()
             .response_timeout(RESPONSE_TIMEOUT)
@@ -2023,11 +2081,12 @@ pub async fn later_drains_report_the_timers_an_earlier_one_left<H: TimerHarness>
 
 /// Drain a silo without a network whose bell has a timer armed, its table in
 /// what `stores` hands out, and tell how that went.
-async fn drained_while_armed<B, P, G>(binding: B, stores: P) -> Option<Drained>
+async fn drained_while_armed<B, P, G, C>(binding: B, stores: P) -> Option<Drained>
 where
     B: Binding + SpawnLocal,
-    P: Stores<BellReminders, Grain = G>,
+    P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
     G: local::PinAll<Tower<B>, Interface = StoreApi<BellReminders>>,
+    C: local::PinAll<Tower<B>, Interface = ScanApi<BellReminders>>,
 {
     let config = SiloConfig::builder()
         .response_timeout(RESPONSE_TIMEOUT)
@@ -2035,7 +2094,7 @@ where
     let (silo, running) = Tower::draining(
         binding,
         HostConfig::default(),
-        &TimersConfig::default(),
+        &unscanned(),
         ClockConfig::default(),
         config,
         stores,
@@ -2087,8 +2146,8 @@ async fn drains_cleanly_with_a_firing_under_way<H: TimerHarness>(
         .build();
     let (silo, running) = Tower::hearing(
         binding,
-        HostConfig::default(),
-        &TimersConfig::default(),
+        Hosts::of(HostConfig::default()),
+        &unscanned(),
         ClockConfig::default(),
         config,
         GatedStores::<H::Binding> { held },
@@ -2134,6 +2193,8 @@ pub async fn silos_without_a_network_drain_cleanly_as_a_periodic_timer_fires<H: 
 pub struct Elsewhere<B> {
     inner: B,
     ahead: Duration,
+    /// How much later it is than on the binding it wraps.
+    later: Duration,
     dated: bool,
 }
 
@@ -2144,6 +2205,7 @@ impl<B> Elsewhere<B> {
         Self {
             inner,
             ahead,
+            later: Duration::ZERO,
             dated: true,
         }
     }
@@ -2162,7 +2224,8 @@ impl<B: Binding> Binding for Elsewhere<B> {
     }
 
     fn since_epoch(&self) -> Option<Duration> {
-        self.inner.since_epoch().filter(|_| self.dated)
+        let inner = self.inner.since_epoch().filter(|_| self.dated)?;
+        inner.checked_add(self.later)
     }
 }
 
@@ -2185,14 +2248,9 @@ pub async fn tables_read_on_another_clock_keep_their_deadlines<H: TimerHarness>(
     let far = SETTLED * 36_000;
     for (saver, reader) in [(Duration::ZERO, far), (far, Duration::ZERO)] {
         let tower = |ahead| {
-            let inner = binding.clone();
-            let binding = Elsewhere {
-                inner,
-                ahead,
-                dated: true,
-            };
+            let binding = Elsewhere::new(binding.clone(), ahead);
             let clock = ClockConfig::default();
-            Tower::start_with(binding, None, &TimersConfig::default(), clock)
+            Tower::start_with(binding, None, &unscanned(), clock)
         };
         let (saver, reader) = (tower(saver), tower(reader));
         let at = reader.binding.now() + SETTLED * 3;
@@ -2221,9 +2279,10 @@ pub async fn timers_kept_longer_than_the_silo_need_the_time_since_the_epoch<H: T
     let undated = Elsewhere {
         inner: binding,
         ahead: Duration::ZERO,
+        later: Duration::ZERO,
         dated: false,
     };
-    let timers = TimersConfig::default();
+    let timers = unscanned();
     let silo = Tower::start_with(undated.clone(), None, &timers, ClockConfig::default());
     let near = Start::new(PERIOD, None, Bell::mail(Strike { n: 1 }));
     assert_eq!(
@@ -2247,19 +2306,20 @@ pub async fn tables_are_kept_by_silos_without_the_time_since_the_epoch<H: TimerH
     // Long enough that the table is read before the saver's own clock fires.
     let due = SETTLED * 10;
     let dated = || {
-        let timers = TimersConfig::default();
+        let timers = unscanned();
         Tower::start_with(binding.clone(), None, &timers, ClockConfig::default())
     };
     let undated = Elsewhere {
         inner: binding.clone(),
         ahead: Duration::ZERO,
+        later: Duration::ZERO,
         dated: false,
     };
     let saver = dated();
     let at = saver.binding.now() + due;
     saver.once(BELL, "once", due, 1).await;
     let table = saver.table(BELL).await;
-    let timers = TimersConfig::default();
+    let timers = unscanned();
     let silo = Tower::start_with(undated, None, &timers, ClockConfig::default());
     silo.restore(BELL, table).await;
     silo.sleep_until(at + SETTLED).await;
@@ -2349,6 +2409,21 @@ macro_rules! timer_tests {
             timers_kept_longer_than_the_silo_need_the_time_since_the_epoch,
             tables_are_kept_by_silos_without_the_time_since_the_epoch,
             timers_kept_longer_than_the_silo_must_be_encodable,
+            timers_of_a_crashed_silo_fire_untouched,
+            periodic_timers_of_a_crashed_silo_catch_up_once,
+            pages_the_store_fails_are_asked_for_again,
+            later_looks_find_what_is_due_by_then,
+            timers_a_full_clock_refused_are_found_again,
+            silos_that_do_not_look_cost_nothing,
+            silos_whose_clock_is_full_as_they_start_go_on_looking,
+            silos_whose_spawner_is_full_at_their_first_look_look_again,
+            looks_refused_by_a_full_spawner_hold_up_no_drain,
+            draining_silos_stop_looking,
+            draining_silos_whose_clock_is_full_stop_looking,
+            drains_do_not_wait_for_the_grains_a_look_woke,
+            grains_that_do_not_answer_hold_up_no_look,
+            silos_looking_through_one_store_fire_a_timer_once,
+            silos_that_cannot_host_the_grains_do_not_look,
         );
         $crate::timer_tests!(@open $harness;);
     };

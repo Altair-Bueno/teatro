@@ -41,6 +41,7 @@ use teatro::runtime::DecodeMail;
 use teatro::runtime::EncodeMail;
 use teatro::runtime::Fingerprint;
 use teatro::system::ReminderName;
+use teatro::system::ScanApi;
 use teatro::system::Start;
 use teatro::system::TimerApi;
 
@@ -55,6 +56,7 @@ use crate::config::TimersConfig;
 use crate::delivery::Whereabouts;
 use crate::host::Host;
 use crate::host::Implemented;
+use crate::lookout::LookoutApi;
 use crate::stored::Stored;
 
 /// The reminder grain of one grain of interface `I`, delivering requests
@@ -283,12 +285,12 @@ mod instant {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
     #[cfg_attr(feature = "serde", serde(transparent))]
-    pub(super) struct TableTime(Duration);
+    pub(crate) struct TableTime(Duration);
 
     impl TableTime {
         /// Now, for a table whose store `outlives_silo` or not; `None` when
         /// it does and `binding` does not know the time since the epoch.
-        pub(super) fn now(binding: &impl Binding, outlives_silo: bool) -> Option<Self> {
+        pub(crate) fn now(binding: &impl Binding, outlives_silo: bool) -> Option<Self> {
             if outlives_silo {
                 binding.since_epoch().map(Self)
             } else {
@@ -300,7 +302,7 @@ mod instant {
             self.0.checked_add(wait).map(Self)
         }
 
-        pub(super) fn saturating_after(self, wait: Duration) -> Self {
+        pub(crate) fn saturating_after(self, wait: Duration) -> Self {
             Self(self.0.saturating_add(wait))
         }
 
@@ -315,17 +317,17 @@ mod instant {
 
         /// The instant `since_start` after the start of a test's clock.
         #[cfg(test)]
-        pub(super) const fn at(since_start: Duration) -> Self {
+        pub(crate) const fn at(since_start: Duration) -> Self {
             Self(since_start)
         }
     }
 }
 
-use instant::TableTime;
+pub(crate) use instant::TableTime;
 
 /// The [`TableTime`] of the reminder grains of `I` on `silo`: every turn
 /// takes its `now` from here.
-fn table_now<S, I, Q>(silo: &S) -> Option<TableTime>
+pub(crate) fn table_now<S, I, Q>(silo: &S) -> Option<TableTime>
 where
     S: Route<RemindersApi<I, Q>>,
     I: GrainInterface,
@@ -338,7 +340,7 @@ where
 
 /// Note that the binding of this silo does not tell the time the deadlines
 /// in the tables of the reminder grains of `I` are kept on.
-fn undated<I: GrainInterface>() {
+pub(crate) fn undated<I: GrainInterface>() {
     #[cfg(feature = "tracing")]
     tracing::error!(
         target: crate::trace::GRAIN,
@@ -719,18 +721,19 @@ enum Told {
 /// for it until its timers are spent, no silo can host it any more, or the
 /// drain's window passes. A `Due` left unanswered for another reason, as by a
 /// silo that does not know the time since the Unix epoch, holds up that drain
-/// in the same way. Nothing wakes a reminder grain whose silo crashed,
-/// or stays cut off from the directory, until something touches it.
+/// in the same way.
 ///
-/// Nor does anything wake one that no silo could host for a whole response
+/// No clock wakes a reminder grain whose silo crashed, or stays cut off from
+/// the directory, nor one that no silo could host for a whole response
 /// timeout while its silo drained, as when the last silo that hosts its grain
 /// drains, whichever others reach the grain, or a silo has no network. With a
-/// store that ends with the silo its timers are lost, and the drain counts the
+/// store that ends with the silo its timers are lost, and a drain counts the
 /// grain as [`unwoken`](crate::Drained::unwoken). With one that outlives it they stay
-/// in the store, and the drain is clean, but a silo that starts later does not
-/// look for them: they fire again, those that fell due meanwhile late, only
-/// once a start or a stop of any timer of the same grain activates its
-/// reminder grain.
+/// in the store, and the drain is clean. The [`Lookout`](crate::Lookout) of
+/// any silo that hosts the grain and reads that store finds them there, as
+/// it starts and at each later look, and they fire, those that fell due
+/// meanwhile late: a periodic timer once for all the periods it missed. See
+/// [`Lookout`](crate::Lookout#how-late-a-timer-fires) for how late.
 ///
 /// Which clock the deadlines are on follows the store, as
 /// [`Host::store_outlives_silo`] tells. In a store that outlives the silo
@@ -950,6 +953,14 @@ fn next_due(pacing: Pacing, due: TableTime, now: TableTime, period: Duration) ->
 /// never happened.
 fn number_after(last: u64, now: TableTime) -> u64 {
     last.wrapping_add(1).max(now.nanos())
+}
+
+impl<I: GrainInterface, Q> Reminders<I, Q> {
+    /// Whether the table has a timer that is to be looked at by `by`.
+    pub(crate) fn wakes_by(&self, by: TableTime) -> bool {
+        let mut wakes = self.table.entries.values().filter_map(Entry::wake);
+        wakes.any(|wake| wake <= by)
+    }
 }
 
 impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
@@ -1323,6 +1334,11 @@ pub struct TimerHosts<I: GrainInterface, S: Silo, Q: 'static = crate::host::Mail
     pub front: Host<TimerApi<I, Q>, S>,
     /// The hosts of [`RemindersApi`] and of its store.
     pub reminders: Stored<Reminders<I, Q>, S, <RemindersApi<I, Q> as GrainInterface>::Request>,
+    /// The host of the grain that finds the reminder grains in their store.
+    pub scanner: Host<ScanApi<Reminders<I, Q>>, S>,
+    /// The host of the [`Lookout`](crate::Lookout), which wakes those whose
+    /// timers are due.
+    pub lookout: Host<LookoutApi<I, Q>, S>,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> TimerHosts<I, S, Q> {
@@ -1335,6 +1351,8 @@ impl<I: GrainInterface, S: Silo, Q: 'static> TimerHosts<I, S, Q> {
                 grains: Host::nothing(),
                 store: Host::nothing(),
             },
+            scanner: Host::nothing(),
+            lookout: Host::nothing(),
         }
     }
 }
@@ -1344,6 +1362,8 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for TimerHosts<I, S, Q> 
         f.debug_struct("TimerHosts")
             .field("front", &self.front)
             .field("reminders", &self.reminders)
+            .field("scanner", &self.scanner)
+            .field("lookout", &self.lookout)
             .finish()
     }
 }
@@ -1361,7 +1381,9 @@ macro_rules! flavor {
         [$($send:tt)*],
         [$($wake:tt)*],
         [$($reminders:tt)*],
-        [$($front:tt)*]
+        [$($front:tt)*],
+        $spawn:ident,
+        [$($lookout:tt)*]
     ) => {
         impl<S, J> crate::clock::Wake<$kind> for Waking<S, J>
         where
@@ -1486,7 +1508,7 @@ macro_rules! flavor {
             use core::time::Duration;
 
             use teatro::{Activation as _, GrainInterface, NoReply, Persist as _, Persistence};
-            use teatro::system::{ReminderName, SpawnApi, Start, Stop, StoreApi, TimerApi};
+            use teatro::system::{ReminderName, ScanApi, SpawnApi, Start, Stop, StoreApi, TimerApi};
             use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
 
             use super::{
@@ -1501,8 +1523,9 @@ macro_rules! flavor {
             use crate::config::{FiringConfig, Pacing, TimersConfig};
             use crate::context::{Awaiting, Cx};
             use crate::delivery::$flavor::Refusal;
-            use crate::host::{Boot, ChannelsOf, Implemented, Sink};
-            use crate::stored::{StoredConfig, Stores};
+            use crate::host::{Boot, ChannelsOf, Host, Implemented, Sink};
+            use crate::lookout::{Lookout, LookoutApi};
+            use crate::stored::{Scans, StoredConfig};
 
             type Api<I, Q> = RemindersApi<I, Q>;
 
@@ -1885,7 +1908,7 @@ macro_rules! flavor {
             ///
             /// A start is saved before it is answered if `stores` hands out
             /// a store that outlives the silo, and otherwise deferred like
-            /// a firing: see [`Stores::outlives_silo`] and [`Reminders`].
+            /// a firing: see [its source](crate::Stores::outlives_silo) and [`Reminders`].
             ///
             /// A store that outlives the silo also asks for a binding that
             /// tells the time since the Unix epoch, and keeps the requests
@@ -1914,16 +1937,35 @@ macro_rules! flavor {
             ) -> TimerHosts<I, S, Q>
             where
                 I: GrainInterface,
-                S: Silo + Route<Api<I, Q>, Mail = <Api<I, Q> as GrainInterface>::Request>,
-                Q: 'static,
+                S: Silo
+                    + Route<Api<I, Q>, Mail = <Api<I, Q> as GrainInterface>::Request>
+                    + Route<LookoutApi<I, Q>>,
+                S::Binding: crate::binding::$spawn,
+                $($lookout)*
+                Q: Clone + 'static,
                 Timers<I, Q>: PinAll<S, Interface = TimerApi<I, Q>>,
                 Reminders<I, Q>: HostVirtual<S, Interface = Api<I, Q>, Mail = crate::host::Mail<Api<I, Q>, S>>,
-                P: Stores<Reminders<I, Q>, Grain: PinAll<S, Interface = StoreApi<Reminders<I, Q>>>>,
+                Lookout<I, Q>: PinAll<S, Interface = LookoutApi<I, Q>>,
+                P: Scans<
+                    Reminders<I, Q>,
+                    Grain: PinAll<S, Interface = StoreApi<Reminders<I, Q>>>,
+                    Scanner: PinAll<S, Interface = ScanApi<Reminders<I, Q>>>,
+                >,
             {
                 let front = Timers::<I, Q>::new(config).hosted(boot, config.front);
                 let stored = StoredConfig { grains: config.reminders, store: config.store };
+                let lookout = Lookout::new(config.scan).filter(|_| stores.outlives_silo());
+                let (scanner, lookout) = lookout.map_or_else(
+                    || (Host::nothing(), Host::nothing()),
+                    |lookout| {
+                        let scanner = stores.scanner().hosted(boot, config.store);
+                        let lookout = lookout.hosted(boot, config.scan.host);
+                        crate::lookout::$flavor::begin::<S, I, Q>(boot, config.scan);
+                        (scanner, lookout)
+                    },
+                );
                 let reminders = host_stored::<Reminders<I, Q>, S, P>(boot, stored, stores);
-                TimerHosts { front, reminders }
+                TimerHosts { front, reminders, scanner, lookout }
             }
         }
     };
@@ -1941,6 +1983,8 @@ flavor!(
     [],
     [],
     [],
+    [],
+    SpawnLocal,
     []
 );
 
@@ -2032,7 +2076,9 @@ flavor!(
         crate::host::Envelope<crate::CallsApi<S>, S>: Send,
         crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
         crate::host::Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-    ]
+    ],
+    Spawn,
+    [S: crate::flavor::SharedRoute<LookoutApi<I, Q>>,]
 );
 
 #[cfg(test)]

@@ -20,6 +20,7 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Pinned;
 use teatro::runtime::Also;
+use teatro::system::ScanApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -34,6 +35,7 @@ use teatro_silo::ClockFlavor;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
+use teatro_silo::LookoutApi;
 use teatro_silo::MemoryStores;
 use teatro_silo::Pacing;
 use teatro_silo::Reminders;
@@ -228,6 +230,8 @@ macro_rules! route {
 
 route!(RemindersApi<TickApi> => timers.reminders.grains);
 route!(StoreApi<Reminders<TickApi>> => timers.reminders.store);
+route!(ScanApi<Reminders<TickApi>> => timers.scanner);
+route!(LookoutApi<TickApi> => timers.lookout);
 route!(ClockApi<K> => clock);
 
 fn local_clocks(binding: TokioLocal, timers: bool) -> (&'static Clocks<TokioLocal, Local>, Seen) {

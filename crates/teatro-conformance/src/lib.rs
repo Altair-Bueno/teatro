@@ -188,6 +188,8 @@ use teatro_silo::Resolution;
 use teatro_silo::Resolver;
 use teatro_silo::Route;
 use teatro_silo::Running;
+use teatro_silo::ScanConfig;
+use teatro_silo::Scans;
 use teatro_silo::SendChannels;
 use teatro_silo::Sends;
 use teatro_silo::Silo;
@@ -267,6 +269,7 @@ pub mod timers;
 pub mod topics;
 
 use refusals::in_time;
+use timers::lookouts::KitScanner;
 
 /// Suite message `kit.counter.add`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
@@ -783,6 +786,14 @@ impl<G: Virtual> Stores<G> for LastingStores {
 
     fn grain(&self) -> MemoryStore<G> {
         MemoryStores.grain()
+    }
+}
+
+impl<G: Virtual> Scans<G> for LastingStores {
+    type Scanner = KitScanner<G>;
+
+    fn scanner(&self) -> KitScanner<G> {
+        KitScanner::default()
     }
 }
 
@@ -1496,8 +1507,14 @@ const REMINDER_IDLE: Duration = Duration::from_millis(100);
 /// The timers of the suite's cluster: their reminder grains retire after
 /// [`REMINDER_IDLE`], and each one's mailbox holds `mailbox` messages; a
 /// firing not delivered is delivered again five timer periods later, up to
-/// `attempts` times, and one nothing is heard of after `ack_wait`.
-fn kit_timers(mailbox: Capacity, attempts: Capacity, ack_wait: Duration) -> TimersConfig {
+/// `attempts` times, and one nothing is heard of after `ack_wait`. The silo
+/// looks for timers no clock wakes every `scan`, when given.
+fn kit_timers(
+    mailbox: Capacity,
+    attempts: Capacity,
+    ack_wait: Duration,
+    scan: Option<Duration>,
+) -> TimersConfig {
     let reminders = HostConfig::builder()
         .idle(Some(REMINDER_IDLE))
         .mailbox(mailbox)
@@ -1510,6 +1527,7 @@ fn kit_timers(mailbox: Capacity, attempts: Capacity, ack_wait: Duration) -> Time
     TimersConfig::builder()
         .reminders(reminders)
         .firings(firings)
+        .scan(ScanConfig::builder().every(scan).build())
         .build()
 }
 
@@ -5247,6 +5265,8 @@ struct Tuning {
     firing_attempts: Capacity,
     /// How long a reminder grain waits to hear what became of a firing.
     ack_wait: Duration,
+    /// How often each silo looks through the reminder grains' store.
+    scan: Option<Duration>,
     /// The silo of an [older version](Version::Older), if any.
     older: Option<KitPeer>,
     /// How many grains each silo's clock wakes.
@@ -5277,6 +5297,7 @@ impl Tuning {
         reminders: Capacity::Unbounded,
         firing_attempts: Capacity::Unbounded,
         ack_wait: Duration::from_secs(90),
+        scan: None,
         older: None,
         short_location_ttl: None,
     };
@@ -5488,7 +5509,12 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         tuning: Tuning,
         shared: Option<&'static Self>,
     ) -> TimerHosts<CounterApi, Self> {
-        let config = kit_timers(tuning.reminders, tuning.firing_attempts, tuning.ack_wait);
+        let config = kit_timers(
+            tuning.reminders,
+            tuning.firing_attempts,
+            tuning.ack_wait,
+            tuning.scan,
+        );
         if tuning.per_silo_stores {
             return local::host_timers(boot, config, MemoryStores);
         }
@@ -5856,15 +5882,22 @@ fn lone_silo<H: Harness>(
     per_silo_stores: bool,
     config: ClusterConfig,
 ) -> Lone<H::Binding> {
-    gated_lone_silo::<H>(binding, per_silo_stores, config, (None, None, None, None))
+    let tuning = Tuning {
+        per_silo_stores,
+        ..Tuning::LOOSE
+    };
+    gated_lone_silo::<H>(binding, tuning, config, (None, None, None, None), None)
 }
 
-/// [`lone_silo`], [`RIGHT`] held up and heard as `gates` says.
+/// [`lone_silo`], its silos tuned as `tuning` says, and [`RIGHT`] held up and
+/// heard as `gates` says, reading the frames sent to it as `steer` does, when
+/// given.
 fn gated_lone_silo<H: Harness>(
     binding: H::Binding,
-    per_silo_stores: bool,
+    tuning: Tuning,
     config: ClusterConfig,
     gates: MemberGates<H::Binding>,
+    steer: Option<Steer<H::Binding>>,
 ) -> Lone<H::Binding> {
     let (to_left, frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
@@ -5879,10 +5912,7 @@ fn gated_lone_silo<H: Harness>(
         wires: &wires,
         seed: H::seed(),
         config,
-        tuning: Tuning {
-            per_silo_stores,
-            ..Tuning::LOOSE
-        },
+        tuning,
         hold: None,
     };
     let host = Role::Host;
@@ -5894,7 +5924,7 @@ fn gated_lone_silo<H: Harness>(
     let Ok(running) = started else {
         unreachable!("asserted above");
     };
-    Kit::read(right, right_frames, None);
+    Kit::read(right, right_frames, steer);
     let late = Late { silo, boot, frames };
     (Client::new(right), running, late)
 }
@@ -10154,9 +10184,9 @@ pub async fn timers_whose_hand_over_waits_past_the_window_still_fire<H: Harness>
 const DRAINED: Duration = Duration::from_secs(10);
 
 /// The last silo of a cluster drains without a window although a timer is
-/// armed, and cleanly, as the timer's table outlives the silo: the timer
-/// sleeps in its store until something touches its reminder grain, and then
-/// fires once.
+/// armed, and cleanly, as the timer's table outlives the silo. As the silos
+/// here do not look through their store, the timer sleeps there until
+/// something touches its reminder grain, and then fires once.
 pub async fn last_silos_drain_while_timers_are_armed<H: Harness>(binding: H::Binding) {
     let (right, running, late) = lone_silo::<H>(binding.clone(), false, ClusterConfig::default());
     let due = TIMER_PERIOD * 30;
@@ -10192,7 +10222,8 @@ pub async fn last_silos_drain_cleanly_as_a_timer_fires<H: Harness>(binding: H::B
     };
     let gates = (Some(saves), None, None, Some(Ear::Told(ear)));
     let config = ClusterConfig::default();
-    let (right, running, _late) = gated_lone_silo::<H>(binding.clone(), false, config, gates);
+    let (right, running, _late) =
+        gated_lone_silo::<H>(binding.clone(), Tuning::LOOSE, config, gates, None);
     time(right, HELD, "once", adding(TIMER_PERIOD, None, 1)).await;
     let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
     assert_eq!(saving, Some(HELD), "the timer did not fire");
@@ -10779,14 +10810,19 @@ pub async fn timers_due_while_their_silo_stays_fenced_past_the_response_timeout_
 }
 
 /// A timer whose reminder grain's silo is cut off from the directory for
-/// good, as a silo that crashed is, is to fire on another silo once that
-/// silo's claims lapsed. Nothing wakes its reminder grain there until
-/// something touches it: the cut-off silo's clock cannot reach it.
+/// good, as a silo that crashed is, fires on another silo that already runs,
+/// once that silo's claims lapsed: its looks before then find the timer, and
+/// lose nothing by not reaching it. The cut-off silo's clock cannot reach it.
 pub async fn timers_of_a_silo_cut_off_for_good_fire_elsewhere<H: Harness>(binding: H::Binding) {
     let config = short_lease();
     let due = config.lease * 4;
+    let tuning = Tuning {
+        scan: Some(config.lease / 2),
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Host, Role::Host);
     let (left, right, _running) =
-        draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
+        tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
     time(right, 210, "once", adding(due, None, 1)).await;
@@ -15423,6 +15459,7 @@ macro_rules! conformance_tests {
             timers_of_a_drain_cut_short_still_fire_once,
             timers_whose_hand_over_waits_past_the_window_still_fire,
             last_silos_drain_while_timers_are_armed,
+            timers_of_a_silo_cut_off_for_good_fire_elsewhere,
             last_silos_drain_cleanly_as_a_timer_fires,
             last_silos_tell_of_the_timers_that_end_with_them,
             silos_joining_as_the_last_one_drains_take_its_timers,
@@ -15698,8 +15735,6 @@ macro_rules! conformance_tests {
             drains_wait_for_what_no_silo_hosts_yet,
         );
         $crate::conformance_tests!(@open $harness;
-            timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
-                "open: nothing wakes a reminder grain whose silo was cut off or crashed until something touches it (reminder lane 5)",
             calls_are_answered_only_to_their_sender =>
                 "open: a call's answer goes to the silo its Frame::peer names (router lane 2 strips it at the border)",
             replies_come_only_from_the_peer_called =>

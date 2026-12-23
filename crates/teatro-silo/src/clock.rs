@@ -361,6 +361,8 @@ pub struct ClockConfig {
     /// it is being told it is due; one more is refused with [`ClockFull`], as
     /// is any whose deadline finds no sleeper running and no room in the
     /// silo's spawner to start one.
+    /// The [`Lookout`](crate::Lookout) of each type of timer whose store
+    /// outlives the silo keeps one too, from when the silo starts.
     #[builder(default = Capacity::Unbounded)]
     pub entries: Capacity,
     /// How long after a grain did not answer that it was told it is due the

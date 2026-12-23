@@ -52,9 +52,8 @@ use teatro_core::runtime::Pick;
 /// until the grain does. A store that outlives the silo keeps them with
 /// deadlines in time since the Unix epoch, so a silo that knows that time
 /// reads them as they were set, and one with a network keeps only messages
-/// its codec encodes. Nothing wakes them yet after their silo crashed or
-/// restarted: use [`ReminderApi`](crate::ReminderApi) for deliveries that must
-/// survive that.
+/// its codec encodes. After their silo crashed or restarted, a silo that
+/// looks through that store finds them, and they fire late rather than never.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.timer",

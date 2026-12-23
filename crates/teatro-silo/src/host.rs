@@ -1248,8 +1248,8 @@ pub struct Drained {
     /// them up at once. It counts grains, not timers.
     ///
     /// Not counted are those whose table outlives the silo, as nothing is
-    /// lost: nobody wakes them until something touches their
-    /// [reminder grain](crate::Reminders). Nor are those that another silo
+    /// lost: they fire once a silo that hosts them
+    /// [finds](crate::Lookout) them there. Nor are those that another silo
     /// took over without the table, which stayed in this silo's store,
     /// although their timers are lost: a clean drain does not say that such
     /// timers live on.

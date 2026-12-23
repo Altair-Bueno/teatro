@@ -103,8 +103,8 @@
 //!   although their callers saw them succeed. Nor is it told of these.
 //! - [`unwoken`](Drained::unwoken): grains with [timers](Reminders) that no
 //!   silo could take, as when the last one drains, whose timers are lost with a
-//!   store that ends with this silo; a store that outlives it keeps them,
-//!   unfired until something touches their reminder grain, and leaves the drain
+//!   store that ends with this silo; a store that outlives it keeps them until
+//!   a silo that hosts them [looks through it](Lookout), and leaves the drain
 //!   clean.
 //!
 //! No drain covers a message that the silo itself sends to a pinned or
@@ -215,6 +215,7 @@ mod driver;
 mod flavor;
 mod growing;
 mod host;
+mod lookout;
 #[doc(hidden)]
 pub mod pace;
 mod placement;
@@ -224,6 +225,7 @@ pub mod reexport {
     pub use teatro::GrainInterface;
     pub use teatro::Interfaces;
     pub use teatro::runtime::Also;
+    pub use teatro::system::ScanApi;
     pub use teatro::system::StoreApi;
     pub use teatro::system::StreamApi;
     pub use teatro::system::TimerApi;
@@ -328,6 +330,7 @@ pub use config::FiringConfig;
 pub use config::HostConfig;
 pub use config::Pacing;
 pub use config::PoolConfig;
+pub use config::ScanConfig;
 pub use config::SiloConfig;
 pub use config::TimersConfig;
 pub use context::Awaiting;
@@ -374,6 +377,12 @@ pub use host::Stop;
 pub use host::Stopper;
 pub use host::Teller;
 pub use host::Viewer;
+pub use lookout::Look;
+pub use lookout::Lookout;
+pub use lookout::LookoutApi;
+pub use lookout::Paged;
+pub use lookout::Rest;
+pub use lookout::Woken;
 pub use placement::Placed;
 pub use seed::Domain;
 pub use seed::Draws;

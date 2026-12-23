@@ -610,6 +610,8 @@ macro_rules! routes {
             $crate::reexport::TimerApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . front,
             $crate::RemindersApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . reminders . grains,
             $crate::reexport::StoreApi<$crate::Reminders<$target, <$silo as $crate::Route<$target>>::Mail>> => $field $(. $part)* . reminders . store,
+            $crate::reexport::ScanApi<$crate::Reminders<$target, <$silo as $crate::Route<$target>>::Mail>> => $field $(. $part)* . scanner,
+            $crate::LookoutApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . lookout,
             $($($rest)*)?
         );
     };
@@ -619,6 +621,8 @@ macro_rules! routes {
             $crate::reexport::TimerApi<$target $(, $mail)?> => $field $(. $part)* . front,
             $crate::RemindersApi<$target $(, $mail)?> => $field $(. $part)* . reminders . grains,
             $crate::reexport::StoreApi<$crate::Reminders<$target $(, $mail)?>> => $field $(. $part)* . reminders . store,
+            $crate::reexport::ScanApi<$crate::Reminders<$target $(, $mail)?>> => $field $(. $part)* . scanner,
+            $crate::LookoutApi<$target $(, $mail)?> => $field $(. $part)* . lookout,
             $($($rest)*)?
         );
     };

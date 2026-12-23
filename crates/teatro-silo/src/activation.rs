@@ -1535,7 +1535,7 @@ macro_rules! flavor {
                 }
             }
 
-            fn spawn_at_boot<S>(boot: &mut Boot<S>, start: impl FnOnce(&'static S) -> $task + 'static)
+            pub(crate) fn spawn_at_boot<S>(boot: &mut Boot<S>, start: impl FnOnce(&'static S) -> $task + 'static)
             where
                 S: Silo,
                 S::Binding: $spawn,

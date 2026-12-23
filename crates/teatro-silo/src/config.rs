@@ -154,7 +154,7 @@ pub enum Pacing {
 /// network, and the turn of a firing ends only once that grain retired, its
 /// outcome reaches nobody. With a store that outlives the silo, the timer is
 /// still in its table then, and a one-shot whose turn ran is delivered again
-/// once something activates its reminder grain. When that outcome does not
+/// once a silo [finds](crate::Lookout) its reminder grain. When that outcome does not
 /// travel as a frame, as usually when the timer's grain ran on the silo of its
 /// reminder grain, neither the drain nor
 /// [`Silo::undelivered`](crate::Silo::undelivered) tells of it, as no message
@@ -210,14 +210,20 @@ pub struct FiringConfig {
     pub attempts: Capacity,
 }
 
+/// How long to wait after `failures` in a row: `first`, then twice as long
+/// each time, up to `longest`, or `first` if that is longer.
+fn doubling(first: Duration, longest: Duration, failures: u32) -> Duration {
+    let doubled = failures.saturating_sub(1);
+    first
+        .saturating_mul(2_u32.saturating_pow(doubled))
+        .min(longest.max(first))
+}
+
 impl FiringConfig {
     /// How long a firing that was not delivered waits to be delivered
     /// again, after `failures` in a row were lost or failed their turn.
     pub(crate) fn retry_after(&self, failures: u32) -> Duration {
-        let doubled = failures.saturating_sub(1);
-        self.retry_every
-            .saturating_mul(2_u32.saturating_pow(doubled))
-            .min(self.retry_max.max(self.retry_every))
+        doubling(self.retry_every, self.retry_max, failures)
     }
 }
 
@@ -273,6 +279,70 @@ pub struct TimersConfig {
     /// Settings of the host of the reminder grains' store.
     #[builder(default = HostConfig::builder().build())]
     pub store: HostConfig,
+    /// How the silo finds, in a store that outlives silos, the timers whose
+    /// silo crashed.
+    #[builder(default = ScanConfig::builder().build())]
+    pub scan: ScanConfig,
+}
+
+/// How a silo looks through the store of its reminder grains for timers that
+/// no clock wakes any more, as their silo crashed: the settings of the
+/// [`Lookout`](crate::Lookout). A silo whose store [ends with
+/// it](crate::Stores::outlives_silo) looks for nothing.
+///
+/// Each look reads every table of the store, so its cost grows with the
+/// timers of the whole cluster where all silos share one, and each silo looks
+/// for itself. On a large shared store, raise [`every`](Self::every), or
+/// switch the looking off on all silos but a few that are always there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+pub struct ScanConfig {
+    /// How often the silo looks through the store, besides once as it starts.
+    /// `None`, or zero, never looks, not even then. The timers of a silo that
+    /// crashed may fire this much later than its
+    /// [claims lapse](crate::Lookout#how-late-a-timer-fires).
+    #[builder(required, default = Some(Duration::from_secs(300)))]
+    pub every: Option<Duration>,
+    /// How many tables the store reads at a time. The silo wakes at most this
+    /// many reminder grains at once, besides those of earlier pages that are
+    /// late to answer, see [`patience`](Self::patience).
+    #[builder(default = NonZeroUsize::MIN.saturating_add(255))]
+    pub page: NonZeroUsize,
+    /// How long a look waits for the reminder grains of a page to answer that
+    /// they were woken before it reads the next page. One that takes longer,
+    /// as when its silo hangs, is still waited for, up to the
+    /// [response timeout](SiloConfig::response_timeout), beside the pages
+    /// that follow. A look waits for no more pages at once than this fits
+    /// into the response timeout, and one more. With zero it waits for none of
+    /// them, and nothing then limits how many pages of grains are waited for at
+    /// once.
+    #[builder(default = Duration::from_secs(1))]
+    pub patience: Duration,
+    /// How long after the store failed to read a page it is asked again. Each
+    /// further time in a row the wait doubles, up to
+    /// [`retry_max`](Self::retry_max).
+    #[builder(default = Duration::from_secs(1))]
+    pub retry_every: Duration,
+    /// The longest a page the store failed waits to be asked for again. Less
+    /// than [`retry_every`](Self::retry_every) counts as that long.
+    #[builder(default = Duration::from_secs(60))]
+    pub retry_max: Duration,
+    /// Settings of the host of the [`Lookout`](crate::Lookout).
+    #[builder(default = HostConfig::builder().build())]
+    pub host: HostConfig,
+}
+
+impl ScanConfig {
+    /// How long a page waits to be asked for again, after `failures` in a
+    /// row.
+    pub(crate) fn retry_after(&self, failures: u32) -> Duration {
+        doubling(self.retry_every, self.retry_max, failures)
+    }
+}
+
+impl Default for ScanConfig {
+    fn default() -> Self {
+        Self::builder().build()
+    }
 }
 
 impl Default for TimersConfig {

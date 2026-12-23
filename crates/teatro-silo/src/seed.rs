@@ -39,6 +39,8 @@ pub enum Domain {
     Locate,
     /// The jitter of waits between attempts.
     Pace,
+    /// When a silo looks through a store for timers that are due.
+    Scan,
 }
 
 impl Domain {
@@ -48,6 +50,7 @@ impl Domain {
             Self::Session => 3,
             Self::Locate => 5,
             Self::Pace => 6,
+            Self::Scan => 7,
         }
     }
 }

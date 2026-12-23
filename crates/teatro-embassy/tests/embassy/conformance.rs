@@ -19,7 +19,7 @@ use teatro_fixtures::tell;
 use crate::clock;
 
 /// Channel and task queue capacity above the suite's largest burst.
-const SUITE_CAPACITY: usize = 64;
+const SUITE_CAPACITY: usize = 96;
 
 struct Harness;
 

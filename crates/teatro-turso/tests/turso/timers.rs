@@ -82,7 +82,7 @@ trait GongApi {
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Dispatch, Interfaces)]
 #[interfaces]
 struct Gong {
-    struck: [Option<Duration>; 3],
+    struck: [Option<Duration>; 2],
 }
 
 impl Grain for Gong {
@@ -275,8 +275,8 @@ fn file() -> Scratch {
 }
 
 /// Timers kept in a file fire on a silo of another process, whose monotonic
-/// clock has another origin, no earlier than they are due, once something
-/// touches their reminder grain.
+/// clock has another origin, no earlier than they are due, although the first
+/// one ended without a drain and nothing touches their reminder grain.
 #[rstest]
 fn timers_in_a_file_keep_their_deadlines_in_another_process(file: Scratch) {
     let started = process(&file, EPOCH, DUE * 3, async |silo| {
@@ -287,7 +287,6 @@ fn timers_in_a_file_keep_their_deadlines_in_another_process(file: Scratch) {
     });
     let later = (EPOCH + DUE).saturating_sub(BEFORE_DUE);
     process(&file, later, Duration::ZERO, async |silo| {
-        silo.start("touch", DUE * 10, None, 2).await;
         let rang = Patience::builder()
             .within(Duration::from_secs(30))
             .every(Duration::from_millis(20))
@@ -302,6 +301,5 @@ fn timers_in_a_file_keep_their_deadlines_in_another_process(file: Scratch) {
             let struck = silo.struck(n).await.unwrap();
             assert!(struck >= started + DUE, "timer {n} fired early: {struck:?}");
         }
-        assert_eq!(silo.struck(2).await, None);
     });
 }
