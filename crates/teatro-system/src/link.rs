@@ -166,6 +166,16 @@ pub enum Wanted {
     Acknowledgement,
 }
 
+/// How a silo knows a one-way message that it sends to another silo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OneWayId {
+    /// The `id` of its [`CallId`].
+    pub id: u64,
+    /// When the silo gives it up if the silo of its grain has no room for it,
+    /// or if it has no [`ttl`](Header::ttl), on the silo's own clock.
+    pub until: Duration,
+}
+
 /// One message, reply or outcome crossing a link. `B` is the link's owned
 /// byte buffer: a `Vec<u8>`, a fixed-capacity buffer, shared bytes. `P` is
 /// the address of a peer silo.
@@ -192,13 +202,13 @@ pub struct Frame<B, P> {
     /// where its reply goes; for a [`Kind::Moved`] notice, the silo holding
     /// the grain.
     pub peer: Option<P>,
-    /// On a [`Kind::Send`] on its way, how the silo that sends it knows it, as
-    /// `Some(id)` of a [`CallId`]. It means nothing to any other silo, so no
+    /// On a [`Kind::Send`] on its way, how the silo that sends it knows it. It
+    /// means nothing to any other silo, so no
     /// link writes it to the wire: a silo ignores the one of a frame it
     /// receives from a peer. A link settles the frame it was given, with the
     /// `id` it had.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub id: Option<u64>,
+    pub id: Option<OneWayId>,
 }
 
 impl<B, P> Frame<B, P> {
@@ -753,6 +763,7 @@ mod tests {
     use super::Header;
     use super::Kind;
     use super::Loss;
+    use super::OneWayId;
     use super::Receive;
     use super::Undeliverable;
     use super::Wanted;
@@ -814,7 +825,11 @@ mod tests {
 
     #[test]
     fn requests_whose_grain_is_full_are_retried() {
-        for (kind, id) in [(Kind::Call(7), None), (Kind::Send, Some(3))] {
+        let one_way = OneWayId {
+            id: 3,
+            until: Duration::from_secs(9),
+        };
+        for (kind, id) in [(Kind::Call(7), None), (Kind::Send, Some(one_way))] {
             let mut sent = frame(kind, None, Some(ORIGIN));
             sent.id = id;
             let Aftermath {

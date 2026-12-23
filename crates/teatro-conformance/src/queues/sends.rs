@@ -21,6 +21,7 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
+use teatro_silo::Loss;
 use teatro_silo::SpawnLocal;
 
 use super::AGAIN;
@@ -42,6 +43,7 @@ use super::told;
 use super::wired;
 use crate::Add;
 use crate::CounterApi;
+use crate::Ear;
 use crate::Get;
 use crate::HELD;
 use crate::Harness;
@@ -369,6 +371,106 @@ pub async fn sends_whose_receipt_is_late_are_reported_once<H: Harness>(binding: 
         assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
         let drained = in_time(&binding, "the drain", running.drain(DrainConfig::default())).await;
         assert!(!drained.cut_short, "{drained:?}");
+    }
+}
+
+/// A one-way message that waited in line, was offered, and comes back as its
+/// leave ends is given up one response timeout after it was sent: coming back
+/// gives it no more time.
+pub async fn offered_sends_that_come_back_keep_their_end<H: Harness>(binding: H::Binding) {
+    let key = 171;
+    let (left, mut right, _third) = wired::<H>(&binding, Role::Host, offering(1), key).await;
+    assert!(sends(left, key, 1).await);
+    told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+    let first = comes(&binding, &mut right).await;
+    let started = binding.now();
+    let arrives = async {
+        binding.sleep(RESPONSE_TIMEOUT / 2).await;
+        told::<H::Binding>(first, Ok(()));
+        comes(&binding, &mut right).await
+    };
+    let (sent, offer) = join(sends(left, key, 2), arrives).await;
+    assert!(sent, "the message came back");
+    assert_eq!(offered::<H::Binding>(&offer), 2_u32.to_le_bytes());
+    let leave = offer.0.header.leave.unwrap_or_default();
+    binding.sleep(leave).await;
+    told::<H::Binding>(offer, Err(Declined::Full));
+    let reported = eventually(&binding, || async { count(left, REFUSED).await == Ok(1) });
+    assert!(reported.await, "nobody heard that it was refused");
+    let waited = binding.now().saturating_sub(started);
+    assert!(
+        waited < RESPONSE_TIMEOUT * 5 / 4,
+        "it was given up after {waited:?}"
+    );
+    assert!(stays_quiet(&binding, &mut right).await, "it left again");
+    assert_eq!(count(left, REFUSED).await, Ok(1));
+    assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
+}
+
+/// A one-way message that waited for a place, left, and comes back from a full
+/// grain waits for its turn no longer than one response timeout after it was
+/// sent.
+pub async fn sends_that_waited_for_a_place_keep_their_end<H: Harness>(binding: H::Binding) {
+    let key = 173;
+    let mut config = offering(1);
+    config.in_flight = Capacity::ONE;
+    let (left, mut right, _third) = wired::<H>(&binding, Role::Host, config, key).await;
+    assert!(sends(left, key, 1).await);
+    let first = comes(&binding, &mut right).await;
+    let arrives = async {
+        binding.sleep(RESPONSE_TIMEOUT / 2).await;
+        told::<H::Binding>(first, Ok(()));
+        comes(&binding, &mut right).await
+    };
+    let (sent, came) = join(sends(left, key, 2), arrives).await;
+    assert!(sent, "the message came back");
+    told::<H::Binding>(came, Err(Declined::Full));
+    let offer = comes(&binding, &mut right).await;
+    assert_eq!(offered::<H::Binding>(&offer), 2_u32.to_le_bytes());
+    let leave = offer.0.header.leave.unwrap_or_default();
+    assert!(leave < RESPONSE_TIMEOUT / 2, "it may wait for {leave:?}");
+    told::<H::Binding>(offer, Ok(()));
+    assert!(stays_quiet(&binding, &mut right).await, "it came twice");
+}
+
+/// A drain that begins once the time of an offered one-way message is over
+/// waits for it as long as its link has not said how it fared. One that did
+/// not arrive is reported once.
+pub async fn drains_wait_for_sends_their_links_still_have<H: Harness>(binding: H::Binding) {
+    let fates = [
+        (Ok(()), None),
+        (Err(Declined::Full), Some(Loss::Refused)),
+        (Err(Declined::Unknown), Some(Loss::Lost)),
+    ];
+    for (fate, loss) in fates {
+        let key = 172;
+        let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+        let gates = (None, None, None, Some(Ear::Told(ear)));
+        let ((left, mut right, _third), running) = watched_draining::<H>(
+            binding.clone(),
+            Role::Host,
+            offering(1),
+            Tuning::LOOSE,
+            gates,
+        );
+        let left = Client::new(left);
+        claim_as(left, RIGHT, key).await;
+        assert!(sends(left, key, 1).await);
+        told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+        let offer = comes(&binding, &mut right).await;
+        binding.sleep(RESPONSE_TIMEOUT + AGAIN).await;
+        let mut draining = Box::pin(running.drain(DrainConfig::default()));
+        let waits = pin!(binding.sleep(SETTLE));
+        let waits = matches!(select(&mut draining, waits).await, Either::Right(_));
+        assert!(waits, "the drain did not wait for the link: {fate:?}");
+        told::<H::Binding>(offer, fate);
+        let drained = in_time(&binding, "the drain", draining).await;
+        assert!(!drained.cut_short, "{fate:?}: {drained:?}");
+        assert!(stays_quiet(&binding, &mut right).await, "it left again");
+        let lost = <H::Binding as Binding>::Channels::try_recv(&mut hearing);
+        assert_eq!(lost.map(|lost| lost.loss), loss, "{fate:?}");
+        let again = <H::Binding as Binding>::Channels::try_recv(&mut hearing);
+        assert!(again.is_none(), "{fate:?}: heard of {again:?} too");
     }
 }
 

@@ -58,9 +58,10 @@ impl<S: Silo> Landing<S> {
     /// channel has room for one word of each turn there is. A call can have
     /// two, that it is lost and later how it fared, so where channels are
     /// bounded a word can find it full, even the only one of another call. A
-    /// word that is dropped costs no turn, as the next call has it once the
-    /// leave of this one ended, but drains wait for the call until it is given
-    /// up, and then do not end clean.
+    /// word that is dropped costs no turn, as the next message has it once the
+    /// leave of this one ended, but drains wait for it and do not end clean:
+    /// for a call until it is given up, and for a one-way message as long as
+    /// the silo runs.
     pub(crate) fn free(&self, call: CallId<PeerOf<S>>, lost: bool) -> bool {
         ChannelsOf::<S>::try_send(&self.turns, (call, lost)).is_ok()
     }

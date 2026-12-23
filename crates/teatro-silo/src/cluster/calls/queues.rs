@@ -151,11 +151,12 @@ struct Turn<S: Silo> {
 }
 
 impl<S: Silo> Turn<S> {
-    /// When something becomes of it without any word of the call.
-    const fn next(&self) -> Duration {
+    /// When something becomes of it without any word of the call, if it
+    /// `settles` even so.
+    fn next(&self, settles: bool) -> Option<Duration> {
         match self.fate {
-            Fate::Out | Fate::Lost => self.ends,
-            Fate::Late => self.until,
+            Fate::Out | Fate::Lost => Some(self.ends),
+            Fate::Late => settles.then_some(self.until),
         }
     }
 }
@@ -166,7 +167,9 @@ enum Fate {
     /// It may wait at its grain: its turn is out, and drains wait for it.
     Out,
     /// Its leave ended, so that the next call has its turn, but word of how it
-    /// fared is still to come: drains wait for that until the call is given up.
+    /// fared is still to come: drains wait for that until the call is given up,
+    /// and for a one-way message of this silo until its link settles it,
+    /// however late that is.
     Late,
     /// Nobody will know how it fared, or its caller went away before its link
     /// answered: its turn stays out until its leave ended, unless word of it
@@ -283,6 +286,17 @@ impl<S: Silo> Queues<S> {
             origin: Some(self.me.clone()),
             id: place,
         }
+    }
+
+    /// Whether `call` is a one-way message of this silo.
+    fn is_one_way(&self, call: &CallId<PeerOf<S>>) -> bool {
+        call.origin.as_ref() == Some(&self.me)
+    }
+
+    /// When something becomes of the `turn` of `call` without any word of it.
+    /// Only its link tells how a one-way message fared.
+    fn next_of(&self, call: &CallId<PeerOf<S>>, turn: &Turn<S>) -> Option<Duration> {
+        turn.next(!self.is_one_way(call))
     }
 
     /// The calls that were offered whose fate is still to come.
@@ -446,7 +460,7 @@ impl<S: Silo> Calls<S> {
         let queues = &self.queues;
         let mut over = Vec::new();
         for (call, turn) in &queues.turns {
-            if turn.next() <= now {
+            if queues.next_of(call, turn).is_some_and(|next| next <= now) {
                 over.push((turn.order, call.clone()));
             }
         }
@@ -482,13 +496,15 @@ impl<S: Silo> Calls<S> {
 
     /// The leave of `call` ended by `now`, or, if it was late, its time: the
     /// next call may have its turn. Drains wait for one that is late until its
-    /// time ran out, and then hear nothing, so that they do not end clean.
+    /// time ran out, and then hear nothing, so that they do not end clean. For
+    /// a one-way message of this silo they wait until its link settles it.
     fn end_leave(&mut self, now: Duration, call: &CallId<PeerOf<S>>) {
+        let one_way = self.queues.is_one_way(call);
         let Some(turn) = self.queues.turns.get_mut(call) else {
             return;
         };
         let to = turn.to.clone();
-        if turn.fate == Fate::Out && turn.until > now {
+        if turn.fate == Fate::Out && (one_way || turn.until > now) {
             turn.fate = Fate::Late;
             self.queues.come_in(&to);
         } else {
@@ -504,7 +520,8 @@ impl<S: Silo> Calls<S> {
     /// Find the earliest instant at which something ends or may leave.
     fn look_ahead(&mut self) {
         let queues = &self.queues;
-        let turns = queues.turns.values().map(Turn::next);
+        let turns = queues.turns.iter();
+        let turns = turns.filter_map(|(call, turn)| queues.next_of(call, turn));
         let kept = queues.kept.values().map(|kept| match kept.stage {
             Stage::Rests(until) => kept.until.min(until),
             Stage::InLine | Stage::Spent => kept.until,
@@ -680,11 +697,7 @@ impl<S: Silo> Calls<S> {
                 fate: Fate::Out,
             };
             self.queues.take_turn(call, turn);
-        } else if call
-            .origin
-            .as_ref()
-            .is_some_and(|origin| *origin != self.queues.me)
-        {
+        } else if call.origin.is_some() && !self.queues.is_one_way(&call) {
             self.queues.away.insert(call, (order, until));
         }
         true
@@ -724,6 +737,9 @@ impl<S: Silo> Calls<S> {
         // that made it, under an id its earlier run used.
         let another = !offered && turn.is_some();
         let known = turn.map(|turn| turn.order);
+        let one_way = self.queues.is_one_way(&call);
+        // One whose silo is fenced may outlast its turn, until it expires.
+        let ends = turn.filter(|_| one_way && full).map(|turn| turn.until);
         let away = self.queues.away.remove(&call).map(|(order, _)| order);
         let mut order = known.or(away);
         if offered {
@@ -739,8 +755,13 @@ impl<S: Silo> Calls<S> {
             pending.waiting = true;
             until = until.min(pending.until);
             order = Some(pending.order);
-        } else if call.origin.as_ref() == Some(&self.queues.me) {
+        } else if one_way {
             order = Some(call.id);
+            until = ends.map_or(until, |ends| until.min(ends));
+        }
+        if until <= now {
+            self.refuse(&call);
+            return self.queues.end(call, true);
         }
         let order = order.unwrap_or_else(|| self.queues.place());
         let stage = match (full, offered) {
@@ -826,6 +847,8 @@ mod tests {
     pub(super) const PEER: u8 = 3;
     pub(super) const START: Duration = Duration::from_secs(1);
     pub(super) const LATER: Duration = Duration::from_secs(2);
+    /// When some one-way messages are given up, before all others.
+    pub(super) const SOON: Duration = Duration::from_secs(6);
     pub(super) const END: Duration = Duration::from_secs(10);
 
     /// A calls grain that offers one call to each full grain at a time, and
@@ -954,15 +977,15 @@ mod tests {
         }
 
         /// A one-way message of this silo to grain `to`, which lives on
-        /// [`PEER`], asks at `now` to leave, with the `place` it got when it
-        /// asked before, if it did, waiting for a turn if it `queues`: where
-        /// that is granted.
+        /// [`PEER`], asks at `now` to leave by `until`, with the `place` it got
+        /// when it asked before, if it did, waiting for a turn if it `queues`:
+        /// where that is granted.
         pub(super) fn send_at(
             &mut self,
             to: u8,
             queues: bool,
             place: Option<u64>,
-            now: Duration,
+            (now, until): (Duration, Duration),
         ) -> ReplyReceiver<Probe> {
             let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::from_const(2));
             let expect = Expect {
@@ -970,26 +993,38 @@ mod tests {
                 queues,
                 place,
                 sort: Sort::OneWay { peer: PEER },
-                until: END,
+                until,
                 grant,
             };
             self.calls.expect(now, expect);
             granted
         }
 
-        /// A call to grain `to` of this silo that did not leave yet.
-        fn ask(&mut self, to: u8) -> (ReplyReceiver<Probe>, ReplyReceiver<Probe>) {
-            self.ask_at(to, None, START)
+        /// A one-way message to grain 1 that is given up at [`SOON`], and was
+        /// offered.
+        fn offered_one_way(&mut self) -> (CallId<u8>, ReplyReceiver<Probe>) {
+            self.full(sent_on(1), 1);
+            let mut granted = self.send_at(1, true, None, (START, SOON));
+            self.arrived(sent_on(1), START);
+            assert_eq!(self.read_all(START).len(), 1);
+            let departure = departure(&mut granted).unwrap();
+            assert_eq!(departure.turn, Some(SOON), "it has no turn");
+            (sent(departure.id.unwrap()), granted)
         }
 
-        /// One that is made at `now`, with the `place` it got when it asked
-        /// before, if it did: where its reply goes, and where its turn
-        /// is granted.
+        /// A call to grain `to` of this silo that did not leave yet.
+        fn ask(&mut self, to: u8) -> (ReplyReceiver<Probe>, ReplyReceiver<Probe>) {
+            self.ask_at(to, None, (START, END))
+        }
+
+        /// One that is made at `now` and given up at `until`, with the `place`
+        /// it got when it asked before, if it did: where its reply goes, and
+        /// where its turn is granted.
         pub(super) fn ask_at(
             &mut self,
             to: u8,
             place: Option<u64>,
-            now: Duration,
+            (now, until): (Duration, Duration),
         ) -> (ReplyReceiver<Probe>, ReplyReceiver<Probe>) {
             let (reply, replies): (ReplySender<Probe>, _) =
                 ChannelsOf::<Probe>::channel(Capacity::ONE);
@@ -1002,7 +1037,7 @@ mod tests {
                     reply,
                     decode: |_, _| None,
                 },
-                until: END,
+                until,
                 grant,
             };
             self.calls.expect(now, expect);
@@ -1108,7 +1143,7 @@ mod tests {
         let first = departure(&mut refused).unwrap();
         on.arrived(own(first.id.unwrap()), START);
         let second = departure(&mut younger).unwrap();
-        let (_again, mut again) = on.ask_at(1, Some(first.place), START);
+        let (_again, mut again) = on.ask_at(1, Some(first.place), (START, END));
         on.arrived(own(second.id.unwrap()), START);
         assert!(!leaves(&mut last), "it lost its place");
         assert!(leaves(&mut again));
@@ -1155,6 +1190,48 @@ mod tests {
         on.arrived(sent_on(1), ends);
         assert!(!waits(&on, sent_on(1)), "a drain waits for it still");
         assert_eq!(on.calls.queues.lines.get(&grain(1)).unwrap().out, 1);
+    }
+
+    /// A one-way message that came back full ends when it was to end, although
+    /// the ingress names a later instant, and leaves no more.
+    #[test]
+    fn an_offered_one_way_message_that_comes_back_keeps_its_end() {
+        let mut on = Fixture::new(Capacity::Unbounded);
+        let (offer, _turn) = on.offered_one_way();
+        let back = GivenBack {
+            call: offer.clone(),
+            to: grain(1),
+            until: END,
+            rests: START,
+            full: true,
+            offered: true,
+        };
+        on.calls.take_back(START, back);
+        assert_eq!(on.read_all(START), []);
+        on.calls.catch_up(SOON);
+        let given_up = Allow::End {
+            call: offer,
+            expired: true,
+        };
+        assert_eq!(on.read_all(SOON), [given_up]);
+    }
+
+    /// Drains know of a one-way message that was offered until its link settles
+    /// it, however long after its end, but its grain and the ingress do not
+    /// wait for that.
+    #[test]
+    fn a_silent_one_way_message_stays_known_to_drains() {
+        let mut on = Fixture::new(Capacity::Unbounded);
+        let (offer, _turn) = on.offered_one_way();
+        for now in [SOON, END] {
+            on.calls.catch_up(now);
+            on.calls.plan_ahead();
+            assert_eq!(on.calls.queues.offered().collect::<Vec<_>>(), [&offer]);
+            assert_eq!(on.calls.queues.lines.len(), 0, "the grain has a queue");
+            assert_eq!(on.calls.queues.next, None, "the ingress wakes the grain");
+        }
+        on.arrived(offer, END);
+        assert_eq!(on.calls.queues.turns.len(), 0);
     }
 
     /// The ingress hears of every call given up, even while its channel has

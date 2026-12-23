@@ -11,6 +11,7 @@ use teatro::system::Continuation;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
+use teatro::system::OneWayId;
 use teatro::system::Receive;
 use teatro::system::Respond;
 use teatro::system::TraceContext;
@@ -31,10 +32,10 @@ use crate::host::Reply;
 use crate::host::Sink;
 
 /// How this silo knows the call that `header` describes, made by `origin`, or
-/// the one-way message to which it gave `id`, whoever sent that first.
+/// the one-way message that it `sent`, whoever sent that first.
 pub(super) fn call_of<S: Silo>(
     silo: &'static S,
-    (header, id): (&Header, Option<u64>),
+    (header, sent): (&Header, Option<OneWayId>),
     origin: &PeerOf<S>,
 ) -> Option<CallId<PeerOf<S>>> {
     match header.kind {
@@ -44,7 +45,7 @@ pub(super) fn call_of<S: Silo>(
             Some(CallId { origin, id })
         }
         Kind::Send => {
-            let id = id?;
+            let id = sent?.id;
             let origin = Some(silo.network()?.me.clone());
             Some(CallId { origin, id })
         }
@@ -57,11 +58,11 @@ pub(super) fn call_of<S: Silo>(
 /// The turn of what [`call_of`] knows, if it is offered.
 pub(crate) fn turn_of<S: Silo>(
     silo: &'static S,
-    (header, id): (&Header, Option<u64>),
+    (header, sent): (&Header, Option<OneWayId>),
     origin: &PeerOf<S>,
 ) -> Option<Turn<S>> {
     let leave = header.leave?;
-    let call = call_of(silo, (header, id), origin)?;
+    let call = call_of(silo, (header, sent), origin)?;
     let ends = silo.binding().now().saturating_add(leave);
     Some(Turn::of(silo, call, ends))
 }

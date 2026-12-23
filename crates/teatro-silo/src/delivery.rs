@@ -511,7 +511,7 @@ macro_rules! delivery {
             use futures_util::TryFutureExt as _;
             use futures_util::future::{Either, select};
             use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
-            use teatro::system::{ATTEMPT, Frame, Header, Kind, Located, Progress, Receive, Refused, Retry, Transmit};
+            use teatro::system::{ATTEMPT, Frame, Header, Kind, Located, OneWayId, Progress, Receive, Refused, Retry, Transmit};
             use teatro::{CallError, GrainInterface, Message, Receives, Undelivered};
 
             use crate::activator::{Evict, Resolve};
@@ -1499,7 +1499,8 @@ macro_rules! delivery {
             /// response timeout from now. The link may still take the frame
             /// after that. What is offered comes with its `turn`, which is
             /// left there when it did not leave: whoever has it then settles
-            /// it. A one-way message without an id gets one.
+            /// it. A one-way message without an id gets one, and keeps the
+            /// instant at which it is given up while it waits for its grain.
             pub(crate) async fn hand<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
@@ -1524,11 +1525,17 @@ macro_rules! delivery {
                 } else {
                     let to = Callee { interface: frame.header.interface, key: frame.key };
                     let sort = Sort::OneWay { peer: peer.clone() };
-                    let Some(leaving) = expect(silo, to, sort, Some(until), (false, frame.id)).await else {
+                    let order = frame.id.map(|sent| sent.id);
+                    let gives_up = match (frame.id, frame.header.ttl) {
+                        (None, _) => self::until(silo, Some(until)),
+                        (Some(sent), None) => sent.until,
+                        (Some(_), Some(ttl)) => self::until(silo, Some(stamped.saturating_add(ttl))),
+                    };
+                    let Some(leaving) = expect(silo, to, sort, Some(until), (false, order)).await else {
                         return Handed::Busy;
                     };
                     frame.key = leaving.to.key;
-                    frame.id = Some(leaving.id);
+                    frame.id = Some(OneWayId { id: leaving.id, until: gives_up });
                     leaving.place
                 };
                 depart(silo, peer, frame, stamped, until, ends, (place, turn)).await
@@ -1771,7 +1778,7 @@ macro_rules! delivery {
                     payload,
                     continuation,
                     peer: None,
-                    id: one_way.then_some(id),
+                    id: one_way.then(|| OneWayId { id, until: terms.leaves_by() }),
                 };
                 let leaves_by = terms.leaves_by();
                 let until = turn.as_ref().map_or(leaves_by, |turn| turn.ends.min(leaves_by));

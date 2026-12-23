@@ -411,11 +411,22 @@ macro_rules! grain {
                     let times = Times::of(silo, &frame.header, &origin, true);
                     let floor = silo.network().map_or(Duration::ZERO, |network| network.fenced_retry);
                     let to = Callee { interface: frame.header.interface, key: frame.key.clone() };
+                    let rests = silo.binding().now().saturating_add(wait.max(floor));
+                    let until = times.leaves_by();
+                    // A one-way message whose grain's silo takes nothing now
+                    // may rest until it expires, and then waits as long as one
+                    // that is sent.
+                    let until = if frame.header.kind == Kind::Send && loss != Loss::Refused {
+                        let patient = rests.saturating_add(silo.config().response_timeout);
+                        until.map_or(patient, |until| until.min(patient))
+                    } else {
+                        delivery::until(silo, until)
+                    };
                     let back = GivenBack {
                         call: call.clone(),
                         to,
-                        until: delivery::until(silo, times.leaves_by()),
-                        rests: silo.binding().now().saturating_add(wait.max(floor)),
+                        until,
+                        rests,
                         full: loss == Loss::Refused,
                         offered,
                     };

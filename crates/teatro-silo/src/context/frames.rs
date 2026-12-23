@@ -205,7 +205,16 @@ macro_rules! links_side {
                     teatro::system::Fate::Arrived | teatro::system::Fate::Declined | teatro::system::Fate::Unknown => false,
                 };
                 if retried && crate::cluster::for_grain(frame.header.kind) {
-                    frame.header.ttl = frame.header.ttl.or(Some(silo.config().response_timeout));
+                    let timeout = silo.config().response_timeout;
+                    let left = frame.id.map_or(timeout, |sent| {
+                        sent.until.saturating_sub(silo.binding().now()).saturating_add(elapsed)
+                    });
+                    let ttl = frame.header.ttl;
+                    frame.header.ttl = if frame.id.is_some() && fate == teatro::system::Fate::Full {
+                        ttl.into_iter().chain([left]).min()
+                    } else {
+                        ttl.or(Some(left))
+                    };
                 }
                 let aftermath = silo.network().map(|network| {
                     let empty = BufferOf::<S>::from(alloc::vec::Vec::new());
