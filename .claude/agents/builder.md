@@ -13,7 +13,7 @@ Read CLAUDE.md and HACKING.md; the rules there are binding. Start from the tip o
 **Building**
 
 - Write the test first and see it fail for the right reason. A test must not depend on timing, nor on the order in which messages from another silo arrive.
-- Use plain `cargo`, without job or thread counts: mr-boxington shares the cache and the cores between worktrees. If the output does not end with an `mbx[cache]` line, use `mise x -- cargo` instead.
+- Use plain `cargo`, without job or thread counts: mr-boxington shares the cache and the cores between worktrees. If the output does not end with an `mbx[cache]` line, use `mise x -- cargo` instead. Format with `mise run fmt`, never `cargo +nightly fmt`, which installs another toolchain.
 - While working, check and test only the crate you change (`cargo check -p <crate> --tests`). Develop conformance scenarios on teatro-tokio with one binary, `--test live_<subject>` (`cluster`, `queues` or `recovery`), and run the other binaries and teatro-embassy once at the end. Add scenarios to an existing group of `conformance_tests!`: a new group runs only in the binaries that name it, and nothing warns when none does. Run new tests ten times, once they are final.
 - Run anything longer than a minute with `run_in_background: true`, as one script that prints one summary, and **end your turn**: a notification wakes you. A hook refuses commands that sleep or poll. Do not wait with `tail -f file | rg -m1 done` either: it never ends once the file stops growing. Before you `kill` an id, see with `ps` that the process is one you started.
 - Read the part of a file you need, found with `rg` or `ast-grep`, not the whole file. Keep logs in `target/`, and show only failures. Edit with the editor tool, not with scripts.
