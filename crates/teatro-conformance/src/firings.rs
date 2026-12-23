@@ -23,6 +23,7 @@ use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::SpawnLocal;
 
+use super::Add;
 use super::Advertises;
 use super::BUS;
 use super::Busy;
@@ -35,6 +36,7 @@ use super::CounterTimers;
 use super::DRAINED;
 use super::GaugeApi;
 use super::Get;
+use super::HELD;
 use super::Harness;
 use super::Kit;
 use super::LEFT;
@@ -45,6 +47,7 @@ use super::REFUSED;
 use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
 use super::Role;
+use super::SaveGate;
 use super::Steer;
 use super::Swell;
 use super::TIMER_PERIOD;
@@ -136,23 +139,42 @@ pub async fn firings_whose_turn_outlasts_the_response_timeout_run_once<H: Harnes
 }
 
 /// What a firing carries to another silo is what is left of its message's time
-/// to live: the grain there, busy until that passed, does not handle it, and
-/// the timer is given up, which is told once, as nothing of it ran.
+/// to live: the grain there, kept in a turn until that passed, does not handle
+/// it, and the timer is given up, which is told once, as nothing of it ran.
 pub async fn firings_that_expire_on_another_silo_are_not_handled<H: Harness>(binding: H::Binding) {
-    let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
-    assert_eq!(count(right, 267).await, Ok(0));
-    let ttl = TIMER_PERIOD * 2;
-    let duration = RESPONSE_TIMEOUT * 2;
-    let counter = GrainId::<CounterApi>::new(267);
-    assert!(right.post_local(&counter, Busy { duration }).await.is_ok());
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let saves = SaveGate {
+        entered,
+        release: released,
+    };
+    // The held save must outlast the time to live.
+    let tuning = Tuning {
+        response_timeout: RESPONSE_TIMEOUT * 20,
+        ack_wait: Duration::from_secs(90),
+        ..Tuning::LOOSE
+    };
+    let ((left, right), _plan, mut firings) = steered::<H>(binding.clone(), tuning, Some(saves));
+    assert_eq!(count(right, HELD).await, Ok(0));
+    let counter = GrainId::<CounterApi>::new(HELD);
+    assert!(right.post_local(&counter, Add(1)).await.is_ok());
+    let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+    assert_eq!(saving, Some(HELD), "the turn never saved");
+
+    // Long enough for a slow machine to send the firing.
+    let ttl = RESPONSE_TIMEOUT * 4;
     let start = adding(TIMER_PERIOD, None, 1).with_ttl(Some(ttl));
-    time(left, 267, "once", start).await;
-    assert_eq!(reminders_held(left, 267).await, Some(LEFT));
-    binding.sleep(duration).await;
-    ends(&binding, left, 267).await;
+    time(left, HELD, "once", start).await;
+    let expired = binding.now() + TIMER_PERIOD * 2 + ttl;
+    assert_eq!(reminders_held(left, HELD).await, Some(LEFT));
+    let seen = <H::Binding as Binding>::Channels::recv(&mut firings).await;
+    assert_eq!(seen, Some(Kind::Send), "the firing never reached the silo");
+    binding.sleep(expired.saturating_sub(binding.now())).await;
+    drop(release);
+
+    ends(&binding, left, HELD).await;
     assert!(eventually(&binding, || async { count(left, REFUSED).await == Ok(1) }).await);
-    assert_eq!(count(right, 267).await, Ok(0), "handled after it expired");
+    assert_eq!(count(right, HELD).await, Ok(1), "handled after it expired");
     binding.sleep(RETRY * 4).await;
     let given_up = (
         count(left, REFUSED).await,
@@ -183,9 +205,13 @@ type Steered<B> = (
     <<B as Binding>::Channels as Channels>::Receiver<Kind>,
 );
 
-/// Two silos hosting counters, whose reminder grains wait `ack_wait` to hear
-/// of a firing.
-fn steered<H: Harness>(binding: H::Binding, ack_wait: Duration) -> Steered<H::Binding> {
+/// Two silos hosting counters, set up by `tuning`, whose saves wait at `saves`,
+/// when given.
+fn steered<H: Harness>(
+    binding: H::Binding,
+    tuning: Tuning,
+    saves: Option<SaveGate<H::Binding>>,
+) -> Steered<H::Binding> {
     let (plan, plans) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (seen, firings) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let steer = Steer {
@@ -193,17 +219,13 @@ fn steered<H: Harness>(binding: H::Binding, ack_wait: Duration) -> Steered<H::Bi
         plans,
         seen,
     };
-    let tuning = Tuning {
-        ack_wait,
-        ..Tuning::LOOSE
-    };
     let (left, right, _running) = steered_cluster::<H>(
         binding,
         HOSTS,
         None,
         ClusterConfig::default(),
         tuning,
-        (None, (None, None), Some(steer), None, None),
+        (saves, (None, None), Some(steer), None, None),
     );
     ((Client::new(left), Client::new(right)), plan, firings)
 }
@@ -214,7 +236,11 @@ fn steered<H: Harness>(binding: H::Binding, ack_wait: Duration) -> Steered<H::Bi
 pub async fn firings_that_may_still_run_are_not_repeated_before_the_ack_wait<H: Harness>(
     binding: H::Binding,
 ) {
-    let (clients, plan, mut firings) = steered::<H>(binding.clone(), Duration::from_secs(90));
+    let tuning = Tuning {
+        ack_wait: Duration::from_secs(90),
+        ..Tuning::LOOSE
+    };
+    let (clients, plan, mut firings) = steered::<H>(binding.clone(), tuning, None);
     assert!(<H::Binding as Binding>::Channels::try_send(&plan, Mishap::Mute).is_ok());
     let duration = RETRY * 4;
     time_apart(clients, 262, once(Counter::mail(Plod { duration }))).await;
@@ -232,7 +258,11 @@ pub async fn firings_nobody_hears_of_are_repeated_after_the_ack_wait<H: Harness>
     binding: H::Binding,
 ) {
     let ack_wait = RETRY * 5;
-    let (clients, plan, mut firings) = steered::<H>(binding.clone(), ack_wait);
+    let tuning = Tuning {
+        ack_wait,
+        ..Tuning::LOOSE
+    };
+    let (clients, plan, mut firings) = steered::<H>(binding.clone(), tuning, None);
     assert!(<H::Binding as Binding>::Channels::try_send(&plan, Mishap::Lose).is_ok());
     let sent = binding.now() + TIMER_PERIOD;
     time_apart(clients, 263, adding(TIMER_PERIOD, None, 1)).await;
