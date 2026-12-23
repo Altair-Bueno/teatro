@@ -21,7 +21,7 @@ Read CLAUDE.md and HACKING.md; the rules there are binding. Start from the tip o
 - Commit in small steps in the style of `git log`, ending each message with the attribution line you were given. Commit before every long run too, as `wip:` if need be, and squash those before the review: a usage limit may stop you at any time.
 - When the brief turns out to be wrong, say so with the evidence instead of building around it.
 
-**Before you hand over**, once and in this order:
+**Before you hand over**, once and in this order. If your change adds more than about 300 lines outside tests and documents, first commit it and run the `simplify` skill on it, as HACKING.md says under "Simplifying"; not again after a review.
 
 1. Rebase onto `sweep`, only now and not each time it moves. Read the whole diff of the documents afterwards: nothing twice, no replaced decision back.
 2. Run clippy with `--all-targets --all-features` and the tests of the crates you changed, and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features -p <crate>` where rustdoc changed. After changing a public signature or bound, also `cargo check --all-targets` the crates that call it, teatro-router above all. Leave the whole suite, the embedded build and the failover tests to `mise run verify`, unless your change is about them. For a change on the path of messages, compare `mise run bench-alloc` with `sweep`.

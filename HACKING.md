@@ -83,6 +83,13 @@ Work runs without anyone waiting for the owner. Each role hands on only its resu
 3. After two rounds with real faults left, the lead stops and the coordinator decides: another design, a smaller item, or none.
 4. On `LAND`, `mise run land` checks that the reviewed commit is the one landing and puts it on `sweep`. Faults of wording alone are no `FIX`: the reviewer gives the text, and what changes only documents and comments as it asked lands without another look.
 
+**Simplifying.** Reviews look for faults, not for code that could be simpler, so the `simplify` skill does that:
+
+- on a change that adds more than about 300 lines outside tests and documents, the builder runs it on its own branch, once and before the checks that precede the first review, so that the reviewer reads the simplified code. It never runs between review rounds;
+- once the other open items have landed and before a rename across the code, one lead has it run over what landed since the last such pass, crate by crate, with nothing else running on those files. What it finds lands like any other change, tests and review included.
+
+It changes no behaviour and overrules nothing in [docs/decisions.md](docs/decisions.md): a proposal that would is dropped.
+
 **Verifying.** Nobody runs a check that `verify` runs anyway, except on what they touch: failing late costs less than checking twice. The coordinator starts `mise run verify` whenever `sweep` is ahead of `master` and none is running. When it fails, `master` stays, and the lead whose change broke it mends it in a new branch or reverts it; until then only that mend matters for `sweep`.
 
 A kind of fault that reviews find twice becomes a line in REVIEW.md, or better, a lint. A question that had to be settled from the vision, and that other work will meet too, is recorded in [docs/decisions.md](docs/decisions.md); if it changes what a review must look for, it also goes into REVIEW.md.
