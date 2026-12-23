@@ -117,7 +117,11 @@ use super::ended_within;
 pub mod clocks;
 pub use clocks::clocks_still_to_hear_of_a_grain_hold_up_no_drain;
 pub use clocks::clocks_whose_mailbox_stayed_full_wake_their_grains;
+pub use clocks::drains_a_full_clock_did_not_answer_wait_for_its_grains;
+pub use clocks::drains_a_full_clock_did_not_hear_of_tell_its_grains;
+pub use clocks::drains_without_a_clock_return;
 pub use clocks::grains_a_full_clock_did_not_hear_of_are_told_again;
+pub use clocks::grains_told_by_a_drain_leave_a_full_clock;
 pub use clocks::lookouts_a_full_clock_did_not_hear_of_go_on_looking;
 pub use clocks::sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain;
 pub mod lookouts;
@@ -2407,6 +2411,10 @@ macro_rules! timer_tests {
             grains_a_full_clock_did_not_hear_of_are_told_again,
             lookouts_a_full_clock_did_not_hear_of_go_on_looking,
             clocks_still_to_hear_of_a_grain_hold_up_no_drain,
+            drains_a_full_clock_did_not_hear_of_tell_its_grains,
+            grains_told_by_a_drain_leave_a_full_clock,
+            drains_a_full_clock_did_not_answer_wait_for_its_grains,
+            drains_without_a_clock_return,
             periodic_firings_write_nothing_to_the_store,
             reminder_grains_save_their_table_as_they_idle_out,
             a_lost_deferred_save_repeats_the_last_firing_once,

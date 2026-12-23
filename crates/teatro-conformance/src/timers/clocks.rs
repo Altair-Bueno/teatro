@@ -5,11 +5,13 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
-use core::future::ready;
 use core::hash::Hasher;
+use core::pin::pin;
 use core::time::Duration;
 
+use futures_util::future::Either;
 use futures_util::future::join;
+use futures_util::future::select;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::NoReply;
@@ -29,6 +31,7 @@ use teatro_silo::ClockConfig;
 use teatro_silo::ClockFlavor;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
 use teatro_silo::LocalTask;
@@ -133,21 +136,33 @@ where
 }
 
 /// Wakes the grain `0`, which exists only in the scenario: each time the
-/// clock tells it that it is due, the scenario gets what ends the telling.
+/// clock, or a drain, tells it that it is due, the scenario gets what ends the
+/// telling.
 struct Rung<B: Binding>(u32, Sender<B, Sender<B, ()>>);
+
+impl<B: Binding> Rung<B> {
+    /// Ring, and wait until the scenario ends the telling.
+    fn ring(&self) -> impl Future<Output = ()> + use<B> {
+        let rings = self.1.clone();
+        async move {
+            let (answer, mut answered) = B::Channels::channel(Capacity::ONE);
+            let _heard = B::Channels::try_send(&rings, answer).is_ok();
+            B::Channels::recv(&mut answered).await;
+        }
+    }
+}
 
 impl<B: Binding> Wake<Local> for Rung<B> {
     fn due(&self, _: Duration) -> LocalTask {
-        let rings = self.1.clone();
-        Box::pin(async move {
-            let (answer, mut answered) = B::Channels::channel(Capacity::ONE);
-            let _scenario_over = B::Channels::try_send(&rings, answer);
-            B::Channels::recv(&mut answered).await;
-        })
+        Box::pin(self.ring())
     }
 
     fn tell(&self) -> <Local as ClockFlavor>::Telling {
-        Box::pin(ready(Told::Answered))
+        let ring = self.ring();
+        Box::pin(async move {
+            ring.await;
+            Told::Answered
+        })
     }
 
     fn another(&self) -> Box<dyn Wake<Local>> {
@@ -224,6 +239,25 @@ where
         holds,
         until: None,
     };
+    let clock = local::pin_all(&mut boot, config.host, clock);
+    let (silo, running) = tower(binding, boot, clock, timers, stores);
+    (silo, running, keep)
+}
+
+/// A tower started with `boot`, whose grains ask `clock` for their deadlines.
+fn tower<B, P, G, C>(
+    binding: B,
+    mut boot: Boot<Tower<B>>,
+    clock: Host<ClockApi<Local>, Tower<B>>,
+    timers: &TimersConfig,
+    stores: P,
+) -> (&'static Tower<B>, Running<Tower<B>>)
+where
+    B: Binding + SpawnLocal,
+    P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
+    G: local::PinAll<Tower<B>, Interface = StoreApi<BellReminders>>,
+    C: local::PinAll<Tower<B>, Interface = ScanApi<BellReminders>>,
+{
     let silo: &'static Tower<B> = Box::leak(Box::new(Tower {
         binding,
         config: busy_config(),
@@ -235,7 +269,7 @@ where
             HostConfig::default(),
             KitStore::<Bell>::default(),
         ),
-        clock: local::pin_all(&mut boot, config.host, clock),
+        clock,
         timers: local::host_timers(&mut boot, *timers, stores),
     }));
     let started = boot.start(silo);
@@ -243,7 +277,7 @@ where
     let Ok(running) = started else {
         unreachable!("asserted above");
     };
-    (silo, running, keep)
+    (silo, running)
 }
 
 /// Fill the mailbox of a clock that asks again after `retry` until its
@@ -372,6 +406,7 @@ pub async fn sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain<
     assert!(told.is_some(), "nothing went on telling the grain");
 
     drop(stuck.hold);
+    drop(stuck.ringing);
     let drain = stuck.running.drain(DrainConfig::default());
     let drained = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain).await;
     assert_eq!(drained, Some(Drained::default()), "the sleeper held it up");
@@ -430,4 +465,122 @@ pub async fn clocks_still_to_hear_of_a_grain_hold_up_no_drain<H: TimerHarness>(
         ..Drained::default()
     };
     assert_eq!(drained, Some(forgotten), "the clock's task held it up");
+}
+
+/// Which message of a drain finds no room in the mailbox of the clock.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unheard {
+    /// The one that has the clock hand over its grains.
+    Flush,
+    /// The one that a grain was told.
+    Ended,
+    /// The one that asks the clock whether every grain was told.
+    Settle,
+}
+
+/// Drain a silo whose clock wakes one grain, once with a window and once
+/// without, its mailbox full from before `unheard` for longer than the response
+/// timeout: the drain returns once the grain was told, and not before, and
+/// leaves nothing in the clock.
+async fn drains_with_a_full_clock<B: Binding + SpawnLocal + Clone>(binding: B, unheard: Unheard) {
+    for window in [None, Some(RESPONSE_TIMEOUT * 20)] {
+        let (silo, running, keep) = held_tower(binding.clone(), PERIOD, &unscanned(), MemoryStores);
+        let far = silo.binding.now() + RESPONSE_TIMEOUT * 1_000;
+        let (wake, mut ringing) = rung::<B>(1, far);
+        assert_eq!(ask_clock(silo, wake).await, Ok(Ok(())));
+        drop(asleep(silo).await);
+        let (hold, until) = B::Channels::channel(Capacity::Unbounded);
+        assert!(B::Channels::try_send(&keep, until).is_ok());
+        let clock = GrainId::<ClockApi<Local>>::new(());
+        let client = Client::new(silo);
+        if unheard == Unheard::Flush {
+            assert!(client.post_local(&clock, Slots).await.is_ok());
+            assert!(client.post_local(&clock, Slots).await.is_ok());
+        }
+
+        let drain = pin!(running.drain(DrainConfig { window }));
+        let telling = async {
+            let mut told = None;
+            if unheard != Unheard::Flush {
+                // It has room once the clock took what the drain sent it, which
+                // waits for its turn.
+                assert!(client.post_local(&clock, Slots).await.is_ok());
+                assert!(B::Channels::try_send(&hold, ()).is_ok());
+                told = Some(rings(silo, &mut ringing).await);
+            }
+            if unheard == Unheard::Ended {
+                told = None;
+            }
+            silo.binding.sleep(BUSY_RESPONSE * 4).await;
+            drop(hold);
+            if unheard == Unheard::Flush {
+                told = Some(rings(silo, &mut ringing).await);
+            }
+            drop(told);
+        };
+        let waiting = match select(drain, pin!(telling)).await {
+            Either::Left(_) => None,
+            Either::Right(((), drain)) => Some(drain),
+        };
+        assert!(
+            waiting.is_some(),
+            "the drain left the clock's grains behind"
+        );
+        let Some(drain) = waiting else {
+            unreachable!("asserted above");
+        };
+        let drained = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain).await;
+        assert_eq!(drained, Some(Drained::default()), "the clock held it up");
+        assert_eq!(
+            ask_clock(silo, Slots).await,
+            Ok(0),
+            "the clock kept a grain"
+        );
+    }
+}
+
+/// A drain that finds the clock without room, for longer than the response
+/// timeout, as it asks for the clock's grains still tells them.
+pub async fn drains_a_full_clock_did_not_hear_of_tell_its_grains<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    drains_with_a_full_clock(binding, Unheard::Flush).await;
+}
+
+/// A clock that had no room, for longer than the response timeout, to hear
+/// that a grain was told as its silo drains lets go of that grain later, and
+/// the drain returns.
+pub async fn grains_told_by_a_drain_leave_a_full_clock<H: TimerHarness>(binding: H::Binding) {
+    drains_with_a_full_clock(binding, Unheard::Ended).await;
+}
+
+/// A drain that finds the clock without room, for longer than the response
+/// timeout, as it asks whether every grain was told waits for them all the
+/// same.
+pub async fn drains_a_full_clock_did_not_answer_wait_for_its_grains<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    drains_with_a_full_clock(binding, Unheard::Settle).await;
+}
+
+/// A drain without a window returns when the silo's clock is gone, cut short
+/// as nobody tells whether the clock left a grain behind.
+pub async fn drains_without_a_clock_return<H: TimerHarness>(binding: H::Binding) {
+    let mut boot = Boot::new();
+    // Has the drains ask the clock the silo routes to.
+    drop(local::clock::<Tower<H::Binding>>(
+        &mut boot,
+        ClockConfig::default(),
+    ));
+    let mut never_started = Boot::new();
+    let clock = local::clock(&mut never_started, ClockConfig::default());
+    drop(never_started);
+    let (silo, running) = tower(binding, boot, clock, &unscanned(), MemoryStores);
+    let drain = running.drain(DrainConfig::default());
+    let drained = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain).await;
+    let uncounted = Drained {
+        cut_short: true,
+        ..Drained::default()
+    };
+    assert_eq!(drained, Some(uncounted), "it waited for no clock");
 }

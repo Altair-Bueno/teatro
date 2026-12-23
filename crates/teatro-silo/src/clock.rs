@@ -377,7 +377,9 @@ pub struct ClockConfig {
     /// due, and a task telling a grain before it says again that the grain did
     /// not answer, when the clock's mailbox had no room for that during a
     /// whole response timeout. A grain is then told that it is due up to that
-    /// much later still, unless the clock wakes the sleeper before.
+    /// much later still, unless the clock wakes the sleeper before. A drain
+    /// waits as long before it sends the clock again what had no room, so it
+    /// ends up to that much later each time one had none.
     #[builder(default = Duration::from_secs(1))]
     pub retry: Duration,
     /// Settings of the clock's host.
@@ -426,13 +428,16 @@ struct Entry<T: ClockFlavor> {
 ///
 /// A clock whose mailbox is bounded and stays full wakes its grains late: for
 /// as long as the clock is there, its sleeper asks again after the same
-/// `retry`, and so does a task whose [`Missed`] had no room. A wake-up is lost
-/// with the silo of its clock.
+/// `retry`, and so does a task whose [`Missed`] had no room. A drain sends
+/// [`Flush`] and [`Settle`] again in the same way, until its window passed, so
+/// one without a window waits for as long as the clock takes no message. A
+/// wake-up is lost with the silo of its clock.
 ///
 /// When its silo drains, the clock is sent [`Flush`]: it ends its sleeper and
 /// hands back a task telling every grain it holds an entry for that it is
 /// due, again after each `retry` until the grain answered or was given up,
-/// when the task sends [`Ended`] and the clock lets the entry go, or keeps
+/// when the task sends [`Ended`], again after each `retry` while the clock has
+/// no room for it, and the clock lets the entry go, or keeps
 /// that of a grain lost with its state until a drain heard of it. Each grain
 /// told so is then activated where it lives next, through the draining
 /// silo's activators, and asks the clock of that silo for its deadline. From
@@ -918,7 +923,7 @@ duplicate::duplicate! {
         ];
     ]
     pub(crate) mod flavor {
-        use teatro::GrainId;
+        use teatro::{GrainId, GrainInterface, Message, Receives};
 
         use futures_util::stream::FuturesUnordered;
 
@@ -937,7 +942,8 @@ duplicate::duplicate! {
         use crate::spawner::spawn_detached;
         use super::kind;
         use crate::context::Client;
-        use crate::host::{Boot, Drained, Host, Reply};
+        use crate::cluster::Sends;
+        use crate::host::{Boot, Drained, Host, Reply, Target};
 
         /// Start the [`sleeper`] of the silo's clock; `false` when the
         /// spawner did not take it. It is the clock's own loop, so that a
@@ -1015,7 +1021,11 @@ duplicate::duplicate! {
         /// again after the clock's retry, unless no silo can host it: see
         /// [`Clock`](crate::Clock). The drain returns once each grain
         /// answered or was given up and the clock's sleeper ended, when the
-        /// clock holds no entry, or at its window. The grains are told by a
+        /// clock holds no entry, or at its window. While the clock's bounded
+        /// mailbox has no room, the drain asks it again after each retry, and
+        /// waits for no clock that is gone, but is then
+        /// [cut short](Drained::cut_short), as nothing tells whether the clock
+        /// left a grain behind. The grains are told by a
         /// task of their own, which a drain cut short by its window leaves
         /// running, telling them again for as long as the drained silo runs:
         /// a later drain waits for them, and one still unanswered when the
@@ -1028,15 +1038,41 @@ duplicate::duplicate! {
             Clock<kind, crate::host::ChannelsOf<S>>: pin_all_path<S, Interface = ClockApi<kind>>,
             post_bounds
         {
-            boot.on_drain(flush::<S>);
-            boot.on_moved(settled::<S>);
+            let retry = config.retry;
+            boot.on_drain(move |silo| flush::<S>(silo, retry));
+            boot.on_moved(move |silo, until| settled::<S>(silo, until, retry));
             Clock::<kind, crate::host::ChannelsOf<S>>::new(&config).hosted(boot, config.host)
         }
 
+        /// Post `msg` to the silo's clock, again after each `retry` until the
+        /// clock had room for it, which takes it once, or is gone, which drops
+        /// it.
+        async fn post_until<S, M>(silo: &'static S, mut msg: M, retry: core::time::Duration)
+        where
+            S: route_trait<ClockApi<kind>>,
+            ClockApi<kind>: Receives<M> + GrainInterface<Key = (), Placement: Sends<S, ClockApi<kind>, M>>,
+            M: Message maybe_send,
+        {
+            let clock = GrainId::<ClockApi<kind>>::new(());
+            while let Err(refused) = Client::new(silo).post_fn(&clock, msg).await {
+                if gone(silo) {
+                    return;
+                }
+                msg = refused.into_message();
+                silo.binding().sleep(retry).await;
+            }
+        }
+
+        /// Whether the silo's clock takes no message any more.
+        fn gone<S: Route<ClockApi<kind>>>(silo: &'static S) -> bool {
+            match Route::<ClockApi<kind>>::host(silo).target(silo, &()) {
+                Target::Grain(mailbox) => crate::host::ChannelsOf::<S>::room(mailbox).is_none(),
+                Target::Refused | Target::Activator(_) => true,
+            }
+        }
+
         /// Tell the silo's clock that the grain of `wake` did not answer, again
-        /// after each `retry` until the clock had room for it. It does not end
-        /// when the clock is gone: only a task the [`sleeper`] holds may wait
-        /// for it, as the sleeper drops those when it ends with the clock.
+        /// after each `retry` until the clock had room for it or is gone.
         pub(crate) async fn missed<S>(
             silo: &'static S,
             wake: Box<<kind as ClockFlavor>::Wake>,
@@ -1044,12 +1080,7 @@ duplicate::duplicate! {
         ) where
             S: route_trait<ClockApi<kind>>,
         {
-            let clock = GrainId::<ClockApi<kind>>::new(());
-            let mut missed = Missed::<kind> { wake };
-            while let Err(refused) = Client::new(silo).post_fn(&clock, missed).await {
-                missed = refused.into_message();
-                silo.binding().sleep(retry).await;
-            }
+            post_until(silo, Missed::<kind> { wake }, retry).await;
         }
 
         /// Tell the grain of `wake` until that [`Ended`], and tell the clock.
@@ -1064,15 +1095,18 @@ duplicate::duplicate! {
         {
             Box::pin(fatal("a wake-up of the clock", async move {
                 let told = tell_until::<S, kind>(silo, &*wake, retry).await;
-                let clock = GrainId::<ClockApi<kind>>::new(());
-                let ended = Ended::<kind> { wake, told };
-                let _clock_gone = Client::new(silo).post_fn(&clock, ended).await;
+                post_until(silo, Ended::<kind> { wake, told }, retry).await;
             }))
         }
 
         /// Wait until the silo's flushed clock holds no grain, or until
-        /// `until`, and tell how many it gave up with their state.
-        async fn settled<S>(silo: &'static S, until: Option<core::time::Duration>) -> Drained
+        /// `until`, and tell how many it gave up with their state. A clock
+        /// without room is asked again after each `retry`.
+        async fn settled<S>(
+            silo: &'static S,
+            until: Option<core::time::Duration>,
+            retry: core::time::Duration,
+        ) -> Drained
         where
             S: Route<ClockApi<kind>>,
             post_bounds
@@ -1083,16 +1117,15 @@ duplicate::duplicate! {
                 told: Box::new(move |lost| C::<S>::try_send(&tells, Ok(Reply(Box::new(lost)))).is_ok()),
             };
             let settling = async {
-                let clock = GrainId::<ClockApi<kind>>::new(());
-                let _clock_gone = Client::new(silo).post_fn(&clock, settle).await;
+                post_until(silo, settle, retry).await;
                 C::<S>::recv(&mut heard).await
             };
             let told = match until {
-                None => Some(settling.await),
+                None => settling.await,
                 Some(until) => {
                     let lapsed = silo.binding().sleep(until.saturating_sub(silo.binding().now()));
                     match select(core::pin::pin!(settling), core::pin::pin!(lapsed)).await {
-                        Either::Left((told, _)) => Some(told),
+                        Either::Left((told, _)) => told,
                         Either::Right(_) => None,
                     }
                 }
@@ -1101,25 +1134,28 @@ duplicate::duplicate! {
             // as the window passed is read, and later ones are refused.
             let told = told.or_else(|| {
                 C::<S>::close(&mut heard);
-                C::<S>::try_recv(&mut heard).map(Some)
+                C::<S>::try_recv(&mut heard)
             });
-            let Some(told) = told else {
-                return Drained { cut_short: true, ..Drained::default() };
-            };
             let lost = told.and_then(Result::ok);
             let lost = lost.and_then(|lost| crate::context::downcast::<usize>(lost).ok());
-            Drained { unwoken: lost.unwrap_or_default(), ..Drained::default() }
+            // Without a count, by the window or as the clock is gone, grains
+            // may be left behind.
+            Drained {
+                unwoken: lost.unwrap_or_default(),
+                cut_short: lost.is_none(),
+                ..Drained::default()
+            }
         }
 
         /// Flush the silo's clock, have every grain it woke told, each as
-        /// soon as it can be, and wait until its sleeper ended.
-        async fn flush<S>(silo: &'static S)
+        /// soon as it can be, and wait until its sleeper ended. A clock
+        /// without room is asked again after each `retry`.
+        async fn flush<S>(silo: &'static S, retry: core::time::Duration)
         where
             S: Route<ClockApi<kind>> + Route<SpawnApi<task>>,
             post_bounds
         {
             type C<S> = crate::host::ChannelsOf<S>;
-            let clock = GrainId::<ClockApi<kind>>::new(());
             let (handed, mut taken) = C::<S>::channel::<Vec<task>>(Capacity::ONE);
             let flush = Flush::<kind> {
                 hand_over: Box::new(move |Flushed { due, sleeper }| {
@@ -1133,9 +1169,7 @@ duplicate::duplicate! {
                     let _drain_given_up = C::<S>::try_send(&handed, awaited);
                 }),
             };
-            if Client::new(silo).post_fn(&clock, flush).await.is_err() {
-                return;
-            }
+            post_until(silo, flush, retry).await;
             if let Some(awaited) = C::<S>::recv(&mut taken).await {
                 join_all(awaited).await;
             }
