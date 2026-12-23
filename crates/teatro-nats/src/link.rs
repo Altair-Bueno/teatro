@@ -18,20 +18,14 @@ use teatro::Pinned;
 use teatro::runtime::Encode;
 use teatro::system::Fate;
 use teatro::system::Frame;
-use teatro::system::IngressApi;
 use teatro::system::LinkApi;
 use teatro::system::Refused;
 use teatro::system::Transmit;
 use teatro_silo::Binding;
-use teatro_silo::CallsApi;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
-use teatro_silo::Envelope;
-use teatro_silo::Mailbox;
-use teatro_silo::ReplyReceiver;
-use teatro_silo::ReplySender;
-use teatro_silo::SendChannels;
+use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
@@ -196,18 +190,8 @@ duplicate! {
     [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [] [];
     [Handle] [Spawn] [spawn] [settle] [+ Send] [
         D: Send + Sync,
-        <S::Binding as Binding>::Channels: SendChannels,
-        S: Sync,
+        S: SharedSilo,
         S::Binding: Sync,
-        <S::Binding as Binding>::Sleep: Send,
-        Envelope<IngressApi<Bytes, Peer>, S>: Send,
-        Mailbox<IngressApi<Bytes, Peer>, S>: Send,
-        ReplySender<S>: Send,
-        ReplyReceiver<S>: Send,
-        Mailbox<CallsApi<S>, S>: Send,
-        Envelope<CallsApi<S>, S>: Send,
-        Mailbox<LinkApi<Bytes, Peer>, S>: Send,
-        Envelope<LinkApi<Bytes, Peer>, S>: Send,
     ];
 ]
 impl<S, D> handle_trait<Transmit<Bytes, Peer>, Cx<S, LinkApi<Bytes, Peer>>> for NatsLink<D>

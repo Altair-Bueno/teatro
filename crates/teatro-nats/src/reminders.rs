@@ -33,29 +33,16 @@ use teatro::runtime::DecodeMail;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Pick;
-use teatro::system::LinkApi;
 use teatro::system::Register;
 use teatro::system::ReminderApi;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::Unregister;
-use teatro_silo::ActivatorApi;
-use teatro_silo::Binding;
 use teatro_silo::BufferOf;
-use teatro_silo::CallsApi;
 use teatro_silo::Client;
-use teatro_silo::Cluster;
 use teatro_silo::CodecOf;
-use teatro_silo::Envelope;
-use teatro_silo::Mail;
-use teatro_silo::Mailbox;
-use teatro_silo::PeerOf;
-use teatro_silo::ReplyReceiver;
-use teatro_silo::ReplySender;
-use teatro_silo::Resolution;
-use teatro_silo::Resolver;
 use teatro_silo::Route;
-use teatro_silo::SendChannels;
+use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -110,22 +97,7 @@ impl<I: GrainInterface, S: Silo> Known<I, S, SendDelivery> {
         I: GrainInterface<Key: Hash + Send>,
         M: Message,
         CodecOf<S>: Encode<I::Key>,
-        S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Sync,
-        Mail<I, S>: Send,
-        <S::Binding as Binding>::Channels: SendChannels,
-        <S::Binding as Binding>::Sleep: Send,
-        Envelope<I, S, Mail<I, S>>: Send,
-        Envelope<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
-        Mailbox<I, S, Mail<I, S>>: Send,
-        Mailbox<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
-        Resolution<I, S, Mail<I, S>>: Send,
-        Resolver<I, S, Mail<I, S>>: Send,
-        ReplySender<S>: Send,
-        ReplyReceiver<S>: Send,
-        Mailbox<CallsApi<S>, S>: Send,
-        Envelope<CallsApi<S>, S>: Send,
-        Mailbox<LinkApi<<S::Cluster as Cluster>::Buffer, PeerOf<S>>, S>: Send,
-        Envelope<LinkApi<<S::Cluster as Cluster>::Buffer, PeerOf<S>>, S>: Send,
+        S: SharedRoute<I, Implements: DecodeMail<CodecOf<S>>>,
     {
         self.messages
             .insert(Fingerprint::message::<M>(), |silo, key, payload| {
