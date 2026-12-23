@@ -24,6 +24,8 @@ clap = { workspace = true, features = ["derive", "std"] }
 etcd-client = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tonic = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 cloud-to-things-edge = { path = "../edge" }

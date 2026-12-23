@@ -747,6 +747,8 @@ dependencies = [
  "teatro-tonic",
  "teatro-turso",
  "tokio",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]
