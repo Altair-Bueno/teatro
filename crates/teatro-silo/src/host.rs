@@ -1195,8 +1195,11 @@ impl<S: Silo> Running<S> {
     /// beside them. It fences the silo instead, as
     /// [`Fencer::fence_within`] does, and stops renewing the lease, which
     /// lapses with their claims as told below, also when the process stops.
-    /// Until then their grains are served nowhere else and their senders
-    /// wait, while a grain whose activation ended is free at once. A write
+    /// Until then their grains are served nowhere else and their senders on
+    /// other silos wait, while a grain whose activation ended is free at
+    /// once. Senders on this silo wait until the activation ended, or until
+    /// their deadline: they cannot reach a grain that moved to another silo
+    /// after the lapse while its old turn still runs here. A write
     /// turn that ends after the claims lapsed gets no reply. The silo claims
     /// nothing any more, and draining it again waits for those activations
     /// but does not end the lease.

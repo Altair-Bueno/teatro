@@ -459,8 +459,9 @@ pub struct DrainConfig {
     /// grain: the messages taken in for it, and the senders waiting for
     /// the directory to say where it lives. Their calls are refused, the
     /// silo's [undelivered](crate::Boot::on_undelivered) hooks hear of the
-    /// one-way messages, and later senders to a grain still retiring are
-    /// handed back undelivered. The drain then returns, reporting that it
+    /// one-way messages, and later senders to a grain still retiring from a
+    /// silo in a cluster wait, as [`Running::drain`](crate::Running::drain)
+    /// tells. The drain then returns, reporting that it
     /// was cut short, while the activations still running, the requests still
     /// waiting to be sent again, and the replies still on their way to other
     /// silos, are left to the executor; it
