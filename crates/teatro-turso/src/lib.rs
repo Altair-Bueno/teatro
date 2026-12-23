@@ -185,6 +185,11 @@ impl DatabaseConfig {
 /// [`Database`] grain a silo hosts. Its only key is `()`: a silo has one
 /// database grain, because one connection is what keeps its writes from
 /// contending for SQLite's write lock.
+///
+/// A [`ScanRows`] has to run on the one connection that writes the rows, so
+/// it is part of this capability. A grain standing in for [`Database`] whose
+/// rows cannot be scanned says so by failing that turn, never by answering a
+/// part of them.
 #[teatro::interface(
     name = "_teatro.turso.database",
     version = 1,

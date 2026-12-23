@@ -902,3 +902,32 @@ async fn a_silo_is_asked_which_grains_its_bucket_holds(#[future(awt)] nats: Opti
     let page = sent.reply().await.unwrap();
     assert_eq!((page.ids, page.next), (vec![GrainId::new(2)], None));
 }
+
+/// A bucket keeping a longer history than the store makes shows a grain
+/// once for every value it keeps of it.
+#[rstest]
+#[tokio::test]
+async fn a_bucket_with_history_finds_grains_by_their_old_values_too(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    jetstream::new(server.connect().await)
+        .create_key_value(kv::Config {
+            bucket: "teatro-grains".to_owned(),
+            history: 5,
+            limit_markers: Some(Duration::from_secs(60)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let store = counters(&server).await;
+    let tag = save(&store, 1, 1, None).await.unwrap();
+    save(&store, 1, 2, Some(tag)).await.unwrap();
+    for (value, found) in [(1, vec![1]), (2, vec![1])] {
+        let scan = Scan::new(NonZeroUsize::MAX, move |Counter(n)| *n == value);
+        let page = page(&store, scan).await.unwrap();
+        let ids: Vec<u32> = page.ids.iter().map(|id| *id.key()).collect();
+        assert_eq!(ids, found, "{value}");
+    }
+    assert_eq!(scanned(&store, 10).await.0, [1, 1]);
+}

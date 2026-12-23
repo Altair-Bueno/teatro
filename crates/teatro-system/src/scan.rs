@@ -75,10 +75,13 @@ pub struct ScanPage<I: GrainInterface> {
 /// The predicate sees each grain as it was last saved. What an activation
 /// has not saved yet is not in the store.
 ///
-/// A scan is no snapshot. It finds every grain that was stored before its
-/// first page and that nobody saves or clears until its last one, and finds
-/// no grain twice. A grain that is saved or cleared while it runs may be
-/// missing from all its pages, or be found as it was before.
+/// A scan is no snapshot. A grain that was stored before its first page,
+/// whose last saved value matches and that nobody saves or clears until its
+/// last one, is always found. The scan may find more than that: a grain more
+/// than once, also within one page, and by an older value or one cleared
+/// since, which a store may still show. A grain that is saved or cleared
+/// while it runs may also be missing from all its pages. So a caller may ask
+/// a grain too often, never too seldom.
 ///
 /// A stored grain the store cannot read is left out, and the store traces
 /// it as an error. If the store cannot tell whether a page holds everything

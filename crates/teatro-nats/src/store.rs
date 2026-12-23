@@ -14,7 +14,9 @@ use async_nats::jetstream::consumer::pull;
 use async_nats::jetstream::context::CreateKeyValueError;
 use async_nats::jetstream::kv;
 use async_nats::jetstream::kv::UpdateErrorKind;
+use async_nats::jetstream::message::StreamMessage;
 use async_nats::jetstream::stream::LastRawMessageErrorKind;
+use async_nats::jetstream::stream::RawMessageErrorKind;
 use bytes::Bytes;
 use derive_where::derive_where;
 use duplicate::duplicate;
@@ -379,16 +381,19 @@ type KeyOf<G> = <<G as Grain>::Interface as GrainInterface>::Key;
 /// `G` that the store grain of [`NatsStore::grain`] saved, in pages.
 ///
 /// A page reads the entries of the bucket in the order they were written,
-/// through a consumer of its own, which it removes again. A turn dropped
+/// through a consumer of its own, which it removes again. What the consumer's
+/// replica does not have yet, it asks the bucket's leader for, entry by
+/// entry, so that no confirmed save is passed over. A turn dropped
 /// half way leaves one behind for
 /// [`StoreConfig::scan_inactive_threshold`]. Markers of cleared grains count
 /// towards the limit of a page. An entry the codec cannot read is left out
 /// and traced as an error.
 ///
 /// A scan ends with the last entry written before its first page, so a grain
-/// saved while it runs is not found twice, and is left out if it was not
-/// read yet. A page fails its turn when `JetStream` fails it, or after
-/// [`StoreConfig::scan_timeout`].
+/// saved while it runs is left out if it was not read yet. A grain may be
+/// found more than once, as [`Scan`] says: a replica that lags, or a bucket
+/// made with a longer history, shows older values too. A page fails its turn
+/// when `JetStream` fails it, or after [`StoreConfig::scan_timeout`].
 #[derive(LocalDispatch, Dispatch)]
 #[dispatch(reads)]
 pub struct ScanGrain<G, D> {
@@ -436,57 +441,6 @@ async fn within<T>(
     }
 }
 
-/// Read the next entries of `consumer`, at most `limit` and none after the
-/// sequence `end`.
-async fn read_page(
-    consumer: &Consumer<pull::Config>,
-    end: u64,
-    limit: NonZeroUsize,
-) -> Result<Page, StoreError> {
-    let mut held = Vec::new();
-    let pending = consumer.cached_info().num_pending;
-    if pending == 0 {
-        return Ok((held, None));
-    }
-    let most = usize::try_from(pending).map_or(limit.get(), |pending| pending.min(limit.get()));
-    let fetch = consumer.fetch().max_messages(most).messages().await;
-    let mut messages = fetch.map_err(failed)?;
-    let mut delivered = 0;
-    let mut last = None;
-    while let Some(message) = messages.next().await {
-        let message = message.map_err(failed)?;
-        let info = message.info().map_err(failed)?;
-        let (sequence, left) = (info.stream_sequence, info.pending);
-        delivered += 1;
-        if info.consumer_sequence != delivered {
-            return Err(failed("an entry of a page of a scan was lost"));
-        }
-        if sequence > end {
-            return Ok((held, None));
-        }
-        let marker = message
-            .headers
-            .as_ref()
-            .and_then(|found| found.get(OPERATION));
-        if marker.is_none() {
-            held.push((message.subject.to_string(), message.payload.clone()));
-        }
-        if left == 0 || sequence == end {
-            return Ok((held, None));
-        }
-        last = Some(sequence);
-    }
-    // Entries are pending, so a page without any would only repeat itself.
-    let last = last.ok_or_else(|| failed("a page of a scan stalled"))?;
-    Ok((
-        held,
-        Some(Position {
-            next: last + 1,
-            end,
-        }),
-    ))
-}
-
 /// What a bucket holds under an entry.
 enum Held {
     /// It was never written, or cleared and its marker expired.
@@ -530,6 +484,86 @@ impl<D> Shared<D> {
         }
     }
 
+    /// Read at most `limit` entries under `subjects` from `from` on, out of
+    /// `consumer` and then from the leader. A consumer lives on one replica,
+    /// which may lag, so only the leader ends a scan.
+    async fn read_page(
+        &self,
+        consumer: &Consumer<pull::Config>,
+        subjects: &str,
+        Position { mut next, end }: Position,
+        limit: NonZeroUsize,
+    ) -> Result<Page, StoreError> {
+        let mut held = Vec::new();
+        let mut room = limit.get();
+        let pending = consumer.cached_info().num_pending;
+        if pending > 0 {
+            let most = usize::try_from(pending).map_or(room, |pending| pending.min(room));
+            let fetch = consumer.fetch().max_messages(most).messages().await;
+            let mut messages = fetch.map_err(failed)?;
+            let mut delivered = 0;
+            while let Some(message) = messages.next().await {
+                let message = message.map_err(failed)?;
+                let info = message.info().map_err(failed)?;
+                let sequence = info.stream_sequence;
+                delivered += 1;
+                if info.consumer_sequence != delivered {
+                    return Err(failed("an entry of a page of a scan was lost"));
+                }
+                if sequence > end {
+                    break;
+                }
+                // A replica that lags may start its consumer too early.
+                if sequence < next {
+                    continue;
+                }
+                let marker = message
+                    .headers
+                    .as_ref()
+                    .and_then(|found| found.get(OPERATION));
+                if marker.is_none() {
+                    held.push((message.subject.to_string(), message.payload.clone()));
+                }
+                next = sequence + 1;
+                room -= 1;
+            }
+        }
+        while next <= end && room > 0 {
+            let found = self.first_from(subjects, next).await?;
+            let Some(found) = found.filter(|found| found.sequence <= end) else {
+                return Ok((held, None));
+            };
+            if found.headers.get(OPERATION).is_none() {
+                held.push((found.subject.to_string(), found.payload));
+            }
+            next = found.sequence + 1;
+            room -= 1;
+        }
+        Ok((held, (next <= end).then_some(Position { next, end })))
+    }
+
+    /// The first entry under `subjects` from the sequence `from` on, as the
+    /// bucket's leader has it.
+    async fn first_from(
+        &self,
+        subjects: &str,
+        from: u64,
+    ) -> Result<Option<StreamMessage>, StoreError> {
+        let stream = &self.bucket.stream;
+        match stream
+            .get_first_raw_message_by_subject(subjects, from)
+            .await
+        {
+            Ok(found) => Ok(Some(found)),
+            Err(error) => match error.kind() {
+                RawMessageErrorKind::NoMessageFound => Ok(None),
+                RawMessageErrorKind::InvalidSubject
+                | RawMessageErrorKind::JetStream(_)
+                | RawMessageErrorKind::Other => Err(failed(error)),
+            },
+        }
+    }
+
     /// Read at most `limit` entries under `subjects`, from `from` or else
     /// from the first one.
     async fn page(
@@ -557,18 +591,22 @@ impl<D> Shared<D> {
                     start_sequence: from.next,
                 },
                 ack_policy: AckPolicy::None,
-                filter_subject: subjects,
+                filter_subject: subjects.clone(),
                 inactive_threshold: self.scan_inactive_threshold,
                 memory_storage: true,
                 ..Default::default()
             };
             let consumer = self.bucket.stream.create_consumer(consumer).await;
-            Ok(Some((consumer.map_err(failed)?, from.end)))
+            Ok(Some((consumer.map_err(failed)?, from)))
         };
-        let Some((consumer, end)) = within(start, &mut timeout).await? else {
+        let Some((consumer, from)) = within(start, &mut timeout).await? else {
             return Ok((Vec::new(), None));
         };
-        let page = within(read_page(&consumer, end, limit), &mut timeout).await;
+        let page = within(
+            self.read_page(&consumer, &subjects, from, limit),
+            &mut timeout,
+        )
+        .await;
         let name = &consumer.cached_info().name;
         if let Err(error) = self.bucket.stream.delete_consumer(name).await {
             trace::grain("removing the consumer of a scan", error);
@@ -813,6 +851,7 @@ mod tests {
     use core::time::Duration;
 
     use async_nats::jetstream;
+    use futures_util::StreamExt as _;
     use rstest::rstest;
     use teatro::runtime::Postcard;
     use teatro::system::Conflict;
@@ -821,9 +860,15 @@ mod tests {
     use teatro_fixtures::nats;
     use teatro_tokio::Tokio;
 
+    use super::AckPolicy;
+    use super::Consumer;
+    use super::DeliverPolicy;
     use super::Held;
     use super::NatsStore;
+    use super::NonZeroUsize;
+    use super::Position;
     use super::Shared;
+    use super::pull;
     use super::whole_seconds;
     use crate::StoreConfig;
 
@@ -880,5 +925,102 @@ mod tests {
         assert_eq!(ours.unwrap(), Err(Conflict));
         let found = shared.read("grain").await.unwrap();
         assert!(matches!(found, Held::Value(value, at) if value == "theirs" && at == theirs));
+    }
+
+    /// The subjects of the entries of [`entries`].
+    fn subjects(shared: &Shared<Postcard>) -> String {
+        format!("{}type.*", shared.bucket.prefix)
+    }
+
+    async fn entries(shared: &Shared<Postcard>, names: &[&str]) {
+        for name in names {
+            let entry = format!("type.{name}");
+            let saved = shared.save(&entry, "grain".into(), None).await;
+            saved.unwrap().unwrap();
+        }
+    }
+
+    /// A consumer of the entries from the first one on.
+    async fn consumer(shared: &Shared<Postcard>) -> Consumer<pull::Config> {
+        let config = pull::Config {
+            deliver_policy: DeliverPolicy::ByStartSequence { start_sequence: 1 },
+            ack_policy: AckPolicy::None,
+            filter_subject: subjects(shared),
+            ..Default::default()
+        };
+        shared.bucket.stream.create_consumer(config).await.unwrap()
+    }
+
+    /// The names of the entries of a page, and where the next one starts.
+    async fn page(
+        shared: &Shared<Postcard>,
+        consumer: &Consumer<pull::Config>,
+        from: Position,
+        limit: usize,
+    ) -> (Vec<String>, Option<u64>) {
+        let limit = NonZeroUsize::new(limit).unwrap();
+        let subjects = subjects(shared);
+        let page = shared.read_page(consumer, &subjects, from, limit);
+        let (held, next) = page.await.unwrap();
+        let prefix = format!("{}type.", shared.bucket.prefix);
+        let names = held
+            .iter()
+            .map(|(subject, _)| subject.strip_prefix(&prefix).unwrap().to_owned());
+        (names.collect(), next.map(|next| next.next))
+    }
+
+    /// A consumer lives on one replica, which may not have what the leader
+    /// confirmed: here it was told of nothing.
+    #[rstest]
+    #[case::the_rest(10, &["a", "b", "c"], None)]
+    #[case::up_to_the_limit(2, &["a", "b"], Some(3))]
+    #[tokio::test]
+    async fn a_consumer_behind_the_leader_does_not_end_a_scan(
+        #[future(awt)] nats: Option<Nats>,
+        #[case] limit: usize,
+        #[case] held: &[&str],
+        #[case] next: Option<u64>,
+    ) {
+        let Some(server) = nats else { return };
+        let shared = shared(&server).await;
+        let behind = consumer(&shared).await;
+        entries(&shared, &["a", "b", "c"]).await;
+        assert_eq!(behind.cached_info().num_pending, 0);
+        let from = Position { next: 1, end: 3 };
+        let (names, after) = page(&shared, &behind, from, limit).await;
+        assert_eq!(
+            (names, after),
+            (held.iter().map(|n| (*n).to_owned()).collect(), next)
+        );
+    }
+
+    /// A consumer of a replica that lags may start before what was asked.
+    #[rstest]
+    #[tokio::test]
+    async fn entries_before_the_cursor_are_not_read_again(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let shared = shared(&server).await;
+        entries(&shared, &["a", "b", "c"]).await;
+        let early = consumer(&shared).await;
+        let from = Position { next: 3, end: 3 };
+        let found = page(&shared, &early, from, 10).await;
+        assert_eq!(found, (vec!["c".to_owned()], None));
+    }
+
+    /// The consumer delivered an entry that never arrived at the page.
+    #[rstest]
+    #[tokio::test]
+    async fn a_lost_delivery_fails_the_page(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let shared = shared(&server).await;
+        entries(&shared, &["a", "b"]).await;
+        let consumer = consumer(&shared).await;
+        let mut first = consumer.fetch().max_messages(1).messages().await.unwrap();
+        first.next().await.unwrap().unwrap();
+        let from = Position { next: 1, end: 2 };
+        let limit = NonZeroUsize::MIN;
+        let subjects = subjects(&shared);
+        let page = shared.read_page(&consumer, &subjects, from, limit);
+        assert!(page.await.is_err());
     }
 }
