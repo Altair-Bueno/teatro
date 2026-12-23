@@ -113,9 +113,9 @@
 //! a one-way message was given up: when two drains ran at once; when a store
 //! refused a save during the drain and no silo took what that activation had
 //! queued; or when an activation started just before the drain could not load
-//! its grain, or its `Activated` turn was refused. The undelivered hooks hear
-//! of these one-way messages. Where channels are bounded, as on embassy, a
-//! drain may not know either of a burst of peers' one-way messages or of the
+//! its grain, or its `Activated` turn was refused. [`Silo::undelivered`]
+//! hears of these one-way messages. Where channels are bounded, as on embassy,
+//! a drain may not know either of a burst of peers' one-way messages or of the
 //! silo's own outcomes that was lost, nor, once it was sent more reports of
 //! retiring grains than a channel holds before it read them, of messages
 //! given up although another silo hosts the grain, or of deferred turns
