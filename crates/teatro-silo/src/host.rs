@@ -1025,13 +1025,14 @@ impl<S: Silo> Boot<S> {
     /// - A [`name`](crate::ClusterConfig::name), with which the grains are free
     ///   as soon as the silo is back.
     /// - An eye on what is delivered again, as a message that always panics
-    ///   ends each silo that runs it, and no setting stops such a message
-    ///   reliably today; stopping or replacing its timer does. The reminders of
-    ///   teatro-turso and teatro-nats look at their `delivery_attempts` only
-    ///   once a delivery returned, which one that ends the delivering silo
-    ///   never does. [`attempts`](crate::FiringConfig::attempts) limits
-    ///   one-shot timers only, and its count is saved later, so it is lost when
-    ///   the firing ends the silo that keeps the timer as well.
+    ///   ends each silo that runs it. No setting stops one that a periodic
+    ///   timer or a reminder delivers; stopping or replacing that does. The
+    ///   reminders of teatro-turso and teatro-nats look at their
+    ///   `delivery_attempts` only once a delivery returned, which one that ends
+    ///   the delivering silo never does.
+    ///   [`attempts`](crate::FiringConfig::attempts) limits one-shot timers
+    ///   only, and counts such a firing if the store of their reminder grains
+    ///   outlives the silo.
     ///
     /// A panic that the grain catches itself, or a future dropped halfway
     /// through a turn, is no such panic. Neither is one in a task beside the

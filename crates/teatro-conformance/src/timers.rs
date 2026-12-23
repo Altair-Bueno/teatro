@@ -2324,6 +2324,7 @@ macro_rules! timer_tests {
             firings_a_busy_grain_had_no_room_for_are_retried,
             stops_win_over_firings_on_their_way,
             one_shots_whose_attempts_run_out_are_given_up,
+            limits_on_attempts_count_across_silos_that_end_as_they_fire,
             firings_heard_of_late_may_arrive_more_than_once,
             one_shots_whose_turn_keeps_failing_wait_longer_each_time,
             one_shots_nobody_hears_of_wait_longer_each_time,

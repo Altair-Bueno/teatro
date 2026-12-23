@@ -199,8 +199,10 @@ pub struct FiringConfig {
     /// lost for [`Loss::Refused`](teatro::system::Loss::Refused). Finding the grain's
     /// mailbox full counts as one. A firing whose outcome did not come in
     /// time counts as not delivered, and may still arrive, even once given
-    /// up. [`Capacity::Unbounded`] delivers it until it is delivered, or
-    /// the timer is stopped or replaced.
+    /// up. In a store that outlives the silo, each is counted there before it
+    /// leaves, at the price of a save, so that a firing that ends its silo is
+    /// one as well. [`Capacity::Unbounded`] delivers it until it is delivered,
+    /// or the timer is stopped or replaced.
     #[builder(default = Capacity::Unbounded)]
     pub attempts: Capacity,
 }
@@ -245,7 +247,8 @@ pub struct TimersConfig {
     /// their timers next to them, as `prefer_local` does by default.
     ///
     /// A reminder grain saves its whole table before it answers a turn that
-    /// starts, stops or ends a timer; only a start defers its save, as a
+    /// starts, stops or ends a timer, or counts a firing against its
+    /// [limit](FiringConfig::attempts); of these, only a start defers its save, as a
     /// firing does, when the store does not outlive the silo, as
     /// [`Stores::outlives_silo`](crate::Stores::outlives_silo) says. A later
     /// save the store refuses or does not answer then loses the timers

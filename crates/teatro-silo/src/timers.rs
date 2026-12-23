@@ -378,6 +378,11 @@ struct Entry<Q> {
     /// the activation that sent it, so that a copy never holds a periodic
     /// timer back.
     flight: Option<Flight>,
+    /// When this activation counted the firing on its way, if it did not send
+    /// it yet: the turn that counts a firing saves the count, and the next one
+    /// sends it. A copy forgets it, so that whoever loads the count takes the
+    /// firing as one that may have been sent.
+    counted: Option<TableTime>,
     /// How many times the timer was fired since a firing of it was last
     /// delivered.
     attempts: usize,
@@ -390,8 +395,12 @@ struct Entry<Q> {
 impl<Q> Entry<Q> {
     /// When the reminder grain is to look at this timer again: when it is
     /// due, or when its last firing is to be delivered again, if sooner. A
-    /// one-shot whose firing is on its way waits for that alone.
+    /// one-shot whose firing is on its way waits for that alone, or to send
+    /// it, once counted.
     fn wake(&self) -> Option<TableTime> {
+        if self.counted.is_some() {
+            return self.counted;
+        }
         let until = self.flight.map(|flight| flight.until);
         let due = self
             .due
@@ -441,14 +450,16 @@ impl<Q> Entry<Q> {
         self.flight.filter(|_| self.period.is_none())
     }
 
+    /// How often the timer may fire; `None` for as often as it takes, as any
+    /// periodic one.
+    fn limit(&self) -> Option<usize> {
+        let limit = self.firings.attempts.limit();
+        limit.filter(|_| self.period.is_none())
+    }
+
     /// Whether the timer fired as often as it may.
     fn spent(&self) -> bool {
-        self.period.is_none()
-            && self
-                .firings
-                .attempts
-                .limit()
-                .is_some_and(|limit| self.attempts >= limit)
+        self.limit().is_some_and(|limit| self.attempts >= limit)
     }
 }
 
@@ -559,8 +570,9 @@ enum Told {
 /// `I`, as a table from each timer's name to when it is next due, how it
 /// repeats and the request it delivers. It is an ordinary stored virtual
 /// grain, saved by the store its host was given before it answers a turn
-/// that starts, stops or ends a timer. A firing only moves its timer to the
-/// next deadline, or notes the one-shot's firing on its way, and defers its
+/// that starts, stops or ends a timer, or counts a firing against its
+/// [limit](FiringConfig::attempts). Any other firing only moves its timer to
+/// the next deadline, or notes the one-shot's firing on its way, and defers its
 /// save as the host allows, so that the table is saved once as the grain
 /// retires, drains or is fenced, or within the host's `defer_for`. With a
 /// durable store, a crash before that save loses it, and after the reload the
@@ -606,7 +618,12 @@ enum Told {
 ///   decode it. A firing whose outcome did not come within `ack_wait`, or of
 ///   which nobody could tell whether it ran, counts as lost once that time
 ///   passed, and may still run, so a firing may arrive more than once: firings
-///   are at least once.
+///   are at least once. A limit counts across silos: in a store that outlives
+///   the silo, a firing of a timer with one is counted and saved before it
+///   leaves, in a turn of its own, so that not even a firing that ends the silo
+///   goes uncounted. Whoever loads such a count takes the firing as one that
+///   may still run, also when it never left because the silo ended or drained
+///   right then.
 /// - A firing holds no place in line for a full mailbox, as it could not be
 ///   taken back from there, and a stop must win over it. A grain on the
 ///   reminder grain's silo whose mailbox is full whenever the reminder grain
@@ -718,6 +735,7 @@ impl<I: GrainInterface, Q: Clone> Clone for Reminders<I, Q> {
             .map(|(name, entry)| {
                 let entry = Entry {
                     flight: entry.lasting_flight(),
+                    counted: None,
                     ..entry.clone()
                 };
                 (*name, entry)
@@ -837,6 +855,7 @@ mod encoding {
                         again: timer.again,
                         armed: timer.armed,
                         flight: timer.flight,
+                        counted: None,
                         attempts: timer.attempts,
                         failures: timer.failures,
                     };
@@ -914,11 +933,23 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     /// fires or still has a firing on its way, so firings never pile up; a
     /// firing whose outcome did not come within its `ack_wait` counts as
     /// lost.
-    fn fire(&mut self, now: TableTime, clock: Duration) -> Fire<Q> {
+    ///
+    /// In a table that `outlives_silo`, a firing of a timer with a limit is
+    /// only counted, to be saved with this turn: the next call sends it. Its
+    /// count so outlasts the silo even when the firing ends that.
+    fn fire(&mut self, now: TableTime, clock: Duration, outlives_silo: bool) -> Fire<Q> {
         let mut firings = Vec::new();
         let mut change = Change::Nothing;
         let mut numbered = self.numbered;
         let given_up = self.table.extract(|name, entry| {
+            let counted = entry.counted.take().is_some();
+            if counted && let Some(flight) = &mut entry.flight {
+                flight.until = now.saturating_after(entry.firings.ack_wait);
+                let number = flight.firing;
+                change = change.max(Change::Deferrable);
+                firings.push(Sending::of(name, entry, number, clock));
+                return false;
+            }
             if let Some(overdue) = entry.flight.take_if(|flight| flight.until <= now) {
                 entry.failed(overdue.until);
                 change = change.max(Change::Deferrable);
@@ -941,18 +972,14 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
                 firing: numbered,
                 until: now.saturating_after(entry.firings.ack_wait),
             });
-            change = change.max(Change::Deferrable);
-            firings.push(Sending {
-                firing: Firing {
-                    name,
-                    armed: entry.armed,
-                    number: numbered,
-                },
-                request: entry.request.clone(),
-                until: clock.saturating_add(entry.firings.retry_every),
-                fresh: entry.attempts > 0,
-            });
             entry.attempts = entry.attempts.saturating_add(1);
+            if outlives_silo && entry.limit().is_some() {
+                entry.counted = Some(now);
+                change = Change::Timers;
+                return false;
+            }
+            change = change.max(Change::Deferrable);
+            firings.push(Sending::of(name, entry, numbered, clock));
             false
         });
         self.numbered = numbered;
@@ -1053,6 +1080,23 @@ struct Sending<Q> {
     fresh: bool,
 }
 
+impl<Q: Clone> Sending<Q> {
+    /// The firing `number` of the timer `name`, which `entry` counted
+    /// already, leaving at `clock`.
+    fn of(name: ReminderName, entry: &Entry<Q>, number: u64, clock: Duration) -> Self {
+        Self {
+            firing: Firing {
+                name,
+                armed: entry.armed,
+                number,
+            },
+            request: entry.request.clone(),
+            until: clock.saturating_add(entry.firings.retry_every),
+            fresh: entry.attempts > 1,
+        }
+    }
+}
+
 /// What a turn changed in a reminder grain's table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Change {
@@ -1062,7 +1106,8 @@ enum Change {
     /// that fired, or a timer started when the store does not outlive the
     /// silo.
     Deferrable,
-    /// Which timers exist, or what they deliver and when.
+    /// Which timers exist, what they deliver and when, or how often one with
+    /// a limit fired.
     Timers,
 }
 
@@ -1444,6 +1489,7 @@ macro_rules! flavor {
                     again: None,
                     armed: reminders.number(now),
                     flight: None,
+                    counted: None,
                     attempts: 0,
                     failures: 0,
                 };
@@ -1606,8 +1652,9 @@ macro_rules! flavor {
                         undated::<I>();
                         return Err(NoReply);
                     };
+                    let outlives_silo = Route::<Api<I, Q>>::host(silo).store_outlives_silo();
                     let super::Fire { firings, given_up, change } =
-                        self.fire(now, silo.binding().now());
+                        self.fire(now, silo.binding().now(), outlives_silo);
                     for request in &given_up {
                         give_up::<S, I, Q>(silo, &key, request);
                     }
@@ -1988,6 +2035,7 @@ mod tests {
                 again: None,
                 armed,
                 flight: None,
+                counted: None,
                 attempts: 0,
                 failures: 0,
             }
@@ -2076,6 +2124,7 @@ mod tests {
             again: None,
             armed: name,
             flight: None,
+            counted: None,
             attempts: 1,
             failures: 0,
         }
@@ -2113,7 +2162,8 @@ mod tests {
                     "a stop"
                 }
                 5 | 6 => {
-                    let fire = reminders.fire(now, Duration::ZERO);
+                    let outlives_silo = dice.below(2) > 0;
+                    let fire = reminders.fire(now, Duration::ZERO, outlives_silo);
                     given_up += fire.given_up.len();
                     check(&mut reminders, step, "a firing");
                     for sending in fire.firings {
@@ -2178,13 +2228,13 @@ mod tests {
             (Err(CallError::NoReply), 110),
         ] {
             let mut reminders = due_at_once();
-            let [sent] = &reminders.fire(at(0), Duration::ZERO).firings[..] else {
+            let [sent] = &reminders.fire(at(0), Duration::ZERO, true).firings[..] else {
                 unreachable!("the timer is due");
             };
             let firing = sent.firing;
             reminders.fired(Fired { firing, outcome }, Some(at(1)));
             let mut now = at(1);
-            while reminders.fire(now, Duration::ZERO).firings.is_empty() {
+            while reminders.fire(now, Duration::ZERO, true).firings.is_empty() {
                 now = reminders.table.earliest().unwrap();
             }
             assert_eq!(now, at(again), "{outcome:?}");
@@ -2195,7 +2245,7 @@ mod tests {
     fn a_firing_that_may_still_run_ends_its_one_shot_once_handled() {
         let at = |ms| TableTime::at(Duration::from_millis(ms));
         let mut reminders = due_at_once();
-        let [sent] = &reminders.fire(at(0), Duration::ZERO).firings[..] else {
+        let [sent] = &reminders.fire(at(0), Duration::ZERO, true).firings[..] else {
             unreachable!("the timer is due");
         };
         let firing = sent.firing;
@@ -2228,7 +2278,7 @@ mod tests {
         let mut now = TableTime::at(Duration::ZERO);
         let mut waits = alloc::vec![];
         for step in ["failed", "unsent", "silent", "unsent", "failed", "silent"] {
-            let [sending] = &reminders.fire(now, Duration::ZERO).firings[..] else {
+            let [sending] = &reminders.fire(now, Duration::ZERO, true).firings[..] else {
                 unreachable!("the timer is due");
             };
             let firing = sending.firing;
@@ -2241,7 +2291,7 @@ mod tests {
                 _ => {
                     now = now.saturating_after(ms(100));
                     assert!(
-                        reminders.fire(now, Duration::ZERO).firings.is_empty(),
+                        reminders.fire(now, Duration::ZERO, true).firings.is_empty(),
                         "fired at once"
                     );
                     let late = Fired { firing, outcome };
