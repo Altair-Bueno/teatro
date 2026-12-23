@@ -463,6 +463,13 @@ pub(crate) fn warn_on_stderr() {
     let _already_installed = tracing_subscriber::registry().with(stderr).try_init();
 }
 
+/// Resolves once told to hang up, and never if whoever would tell is gone.
+async fn hung_up(gone: oneshot::Receiver<()>) {
+    if gone.await.is_err() {
+        core::future::pending::<()>().await;
+    }
+}
+
 /// [`start`], reaching NATS through `nats`.
 pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     #[cfg(feature = "tracing")]
@@ -547,11 +554,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let running = boot.start(silo).unwrap();
     let publishing = chores.and_then(|chores| work(silo, chores, publishes));
     let (hang_up, gone) = oneshot::channel();
-    let serving = tokio::spawn(listener.serve(silo, async {
-        if gone.await.is_err() {
-            core::future::pending::<()>().await;
-        }
-    }));
+    let serving = tokio::spawn(listener.serve(silo, hung_up(gone)));
     let client = Client::new(silo);
     await_adverts(client, &me, in_memory && hosts, in_memory && gated).await;
     Started {
