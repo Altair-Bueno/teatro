@@ -1346,14 +1346,14 @@ macro_rules! flavor {
                 $($network)*
             {
                 let Joining { me, codec, seed, config, links, directory } = joining;
-                let (landing, landings) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+                let (landing, places) = crate::cluster::Landing::open(Capacity::Unbounded);
                 let calls = crate::$flavor::pin_all(
                     boot,
                     HostConfig::builder().mailbox(config.calls_mailbox).build(),
                     Calls::<S>::new(
                         config.pending_calls.limit(),
                         config.in_flight.limit(),
-                        (&landing, landings),
+                        places,
                     ),
                 );
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.ingress_mailbox);

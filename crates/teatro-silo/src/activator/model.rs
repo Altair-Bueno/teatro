@@ -119,7 +119,7 @@ type Wires = ChannelsOf<Node>;
 
 fn node() -> &'static Node {
     let (alarm, _) = Wires::channel(Capacity::ONE);
-    let (landing, _) = Wires::channel(Capacity::ONE);
+    let (landing, _) = crate::cluster::Landing::open(Capacity::ONE);
     let (aside, _) = Wires::channel(Capacity::ONE);
     let (overflow, _) = Wires::channel(Capacity::ONE);
     Box::leak(Box::new(Node {

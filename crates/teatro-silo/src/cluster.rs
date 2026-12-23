@@ -20,6 +20,7 @@ pub use calls::CallsApi;
 pub use calls::Expect;
 pub use calls::Forget;
 pub use calls::Landed;
+pub(crate) use calls::Landing;
 pub use calls::Load;
 pub use calls::Sound;
 pub use ingress::Ingress;
@@ -589,7 +590,7 @@ pub struct Network<S: Silo> {
     pub(crate) links: Links<S>,
     pub(crate) directory: Directory<S>,
     pub(crate) calls: Host<CallsApi<S>, S>,
-    pub(crate) landing: calls::Landing<S>,
+    pub(crate) landing: Landing<S>,
     pub(crate) ingress: Ingresses<S>,
     /// Where the silo queues what it hands to its ingress itself, which must
     /// not meet a queue that peers may fill. The ingress reads its mailbox,

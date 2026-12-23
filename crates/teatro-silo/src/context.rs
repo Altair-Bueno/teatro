@@ -1585,8 +1585,8 @@ macro_rules! links_side {
             /// [`settle`](Self::settle) a one-way request that the peer `to`
             /// took, and whose answer brought `outcome`, the frame for the
             /// grain that made the request, and hand that to the silo. The
-            /// request gives its place to the next one at once, while the
-            /// outcome may wait for room in its grain's mailbox: the turn that
+            /// request gives its place to the next one as soon as the outcome has
+            /// one among outcomes, while the outcome may wait for room in its grain's mailbox: the turn that
             /// makes that room may be waiting to send another request. A drain
             /// of the silo waits for the one and then for the other. An
             /// outcome that the silo cannot take now, as while it is fenced, is

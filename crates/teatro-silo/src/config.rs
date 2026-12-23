@@ -339,9 +339,11 @@ pub struct ClusterConfig {
     ///
     /// The outcome of a [`CallInto`](teatro::CallInto) takes a place too, but
     /// does not count here, so that no answer waits behind requests, nor a
-    /// request behind answers. It waits only while all the binding has room
-    /// for are on their way, of which requests leave one free, unless there is
-    /// only one.
+    /// request behind answers. Outcomes to all peers together are bounded by
+    /// an unbounded channel of their own, and one waits only while as many as
+    /// that holds are on their way. On embassy, where a channel allocates all
+    /// its room at once, this second one takes `N` times the size of a peer's
+    /// address, two flags and a waker.
     ///
     /// Every one-way message or outcome to another silo takes one exchange
     /// with the grain that counts them, also when this is

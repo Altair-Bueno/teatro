@@ -80,20 +80,19 @@ impl<S: crate::binding::Silo> Drop for Place<S> {
 }
 
 /// Give back, without waiting, the place `berth`: it goes to the calls grain's
-/// own channel for places, which has room for every place out, and the grain is
-/// woken to read it unless its mailbox is full, which already holds its next
-/// turn. `returned` tells whether what held it came back to the silo's ingress,
-/// to be sent again or reported lost.
+/// channel for places of its kind, which has room for every one out, and the
+/// grain is woken to read it unless its mailbox is full, which already holds
+/// its next turn. `returned` tells whether what held it came back to the silo's
+/// ingress, to be sent again or reported lost.
 pub(crate) fn give_back<S: crate::binding::Silo>(
     silo: &'static S,
     berth: crate::cluster::Berth<crate::cluster::PeerOf<S>>,
     returned: bool,
 ) {
-    use crate::binding::Channels as _;
     let Some(network) = silo.network() else {
         return;
     };
-    if crate::host::ChannelsOf::<S>::try_send(&network.landing, (berth, returned)).is_err() {
+    if !network.landing.give_back(berth, returned) {
         return;
     }
     let _calls_busy = network
@@ -1061,8 +1060,9 @@ macro_rules! delivery {
             /// Turn the place of a request to `peer` into one of the outcome
             /// that its answer brought, so that the next request may leave
             /// while the silo takes the outcome in, and hand it back. A drain
-            /// sees one of the two all the while. It waits for the calls grain
-            /// alone, which grants this at once, and for that without limit.
+            /// sees one of the two all the while. It waits without limit, for
+            /// the calls grain alone, unless as many outcomes are on their way
+            /// as the binding has room for: then for one of them to land.
             pub(crate) async fn turn<S>(silo: &'static S, peer: PeerOf<S>) -> Place<S>
             where
                 S: Silo,
