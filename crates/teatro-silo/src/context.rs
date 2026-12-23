@@ -75,6 +75,8 @@ use crate::cluster::Sends;
 use crate::cluster::encode;
 use crate::delivery::local;
 use crate::delivery::shared;
+use crate::flavor::SharedRoute;
+use crate::flavor::SharedSilo;
 use crate::host::ChannelsOf;
 use crate::host::Continue;
 use crate::host::Envelope;
@@ -836,22 +838,8 @@ macro_rules! messaging {
             $($param: GrainInterface,)*
             J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M>, Key: Hash>,
             M: Message + Send,
-            S: Route<J> + Sync,
-            ChannelsOf<S>: SendChannels,
+            S: SharedRoute<J>,
             J::Key: Send,
-            Envelope<J, S, Mail<J, S>>: Send,
-            Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-            Mailbox<J, S, Mail<J, S>>: Send,
-            Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-            <S::Binding as Binding>::Sleep: Send,
-            ReplySender<S>: Send,
-            ReplyReceiver<S>: Send,
-            Mailbox<CallsApi<S>, S>: Send,
-            Envelope<CallsApi<S>, S>: Send,
-            Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-            Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         {
             fn send(
                 &mut self,
@@ -890,23 +878,8 @@ macro_rules! messaging {
             $($param: GrainInterface,)*
             J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>, Key: Hash>,
             M: Message<Reply: Send> + Send,
-            ReplyReceiver<S>: Send,
-            S: Route<J> + Sync,
-            ChannelsOf<S>: SendChannels,
+            S: SharedRoute<J>,
             J::Key: Send,
-            Envelope<J, S, Mail<J, S>>: Send,
-            Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-            Mailbox<J, S, Mail<J, S>>: Send,
-            Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-            <S::Binding as Binding>::Sleep: Send,
-            ReplySender<S>: Send,
-            ReplyReceiver<S>: Send,
-            Mailbox<CallsApi<S>, S>: Send,
-            Envelope<CallsApi<S>, S>: Send,
-            Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-            Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         {
             type Pending = SendPending<M::Reply>;
 
@@ -953,35 +926,15 @@ macro_rules! messaging {
 
         impl<S, $($param,)* J, M, K, R> CallInto<J, M, K, R> for $ty<S, $($param),*>
         where
-            S: Route<K> + Route<SpawnApi<SendTask>>,
+            S: SharedRoute<K> + Route<SpawnApi<SendTask>>,
             $($param: GrainInterface,)*
             J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M> + Replies<S, J, M>, Key: Hash>,
             K: Receives<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
             M: Message<Reply: Send> + Send,
             R: Outcome<M, Context: Send> + Send,
             CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
-            Envelope<K, S, Mail<K, S>>: Send,
-            Envelope<ActivatorApi<K, S, Mail<K, S>>, S>: Send,
-            Mailbox<K, S, Mail<K, S>>: Send,
-            Mailbox<ActivatorApi<K, S, Mail<K, S>>, S>: Send,
-            Resolution<K, S, Mail<K, S>>: Send,
-            Resolver<K, S, Mail<K, S>>: Send,
-            S: Route<J> + Sync,
-            ChannelsOf<S>: SendChannels,
+            S: SharedRoute<J>,
             J::Key: Send,
-            Envelope<J, S, Mail<J, S>>: Send,
-            Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-            Mailbox<J, S, Mail<J, S>>: Send,
-            Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-            <S::Binding as Binding>::Sleep: Send,
-            ReplySender<S>: Send,
-            ReplyReceiver<S>: Send,
-            Mailbox<CallsApi<S>, S>: Send,
-            Envelope<CallsApi<S>, S>: Send,
-            Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-            Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         {
             fn call_into(
                 &mut self,
@@ -1031,22 +984,8 @@ where
     I: GrainInterface,
     C: Capability<Key: Hash> + Accepts<M>,
     M: Message<Reply: Send> + Send,
-    S: Route<C> + Sync,
-    ChannelsOf<S>: SendChannels,
+    S: SharedRoute<C>,
     C::Key: Send,
-    Envelope<C, S, Mail<C, S>>: Send,
-    Envelope<ActivatorApi<C, S, Mail<C, S>>, S>: Send,
-    Mailbox<C, S, Mail<C, S>>: Send,
-    Mailbox<ActivatorApi<C, S, Mail<C, S>>, S>: Send,
-    Resolution<C, S, Mail<C, S>>: Send,
-    Resolver<C, S, Mail<C, S>>: Send,
-    <S::Binding as Binding>::Sleep: Send,
-    ReplySender<S>: Send,
-    ReplyReceiver<S>: Send,
-    Mailbox<CallsApi<S>, S>: Send,
-    Envelope<CallsApi<S>, S>: Send,
-    Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-    Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
 {
     fn call_local(
         &mut self,
@@ -1086,22 +1025,8 @@ where
     C: Capability<Key = I::Key> + Accepts<M>,
     C::Key: Hash,
     M: Message<Reply: Send> + Send,
-    S: Route<C> + Sync,
-    ChannelsOf<S>: SendChannels,
+    S: SharedRoute<C>,
     C::Key: Send,
-    Envelope<C, S, Mail<C, S>>: Send,
-    Envelope<ActivatorApi<C, S, Mail<C, S>>, S>: Send,
-    Mailbox<C, S, Mail<C, S>>: Send,
-    Mailbox<ActivatorApi<C, S, Mail<C, S>>, S>: Send,
-    Resolution<C, S, Mail<C, S>>: Send,
-    Resolver<C, S, Mail<C, S>>: Send,
-    <S::Binding as Binding>::Sleep: Send,
-    ReplySender<S>: Send,
-    ReplyReceiver<S>: Send,
-    Mailbox<CallsApi<S>, S>: Send,
-    Envelope<CallsApi<S>, S>: Send,
-    Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-    Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
 {
     fn call_colocated(
         &mut self,
@@ -1282,22 +1207,8 @@ impl<S: Silo> Client<S> {
     where
         J: Receives<M>,
         M: Message + Send,
-        S: Route<J> + Sync,
+        S: SharedRoute<J>,
         J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M>>,
-        ChannelsOf<S>: SendChannels,
-        Envelope<J, S, Mail<J, S>>: Send,
-        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Mailbox<J, S, Mail<J, S>>: Send,
-        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-        <S::Binding as Binding>::Sleep: Send,
-        ReplySender<S>: Send,
-        ReplyReceiver<S>: Send,
-        Mailbox<CallsApi<S>, S>: Send,
-        Envelope<CallsApi<S>, S>: Send,
-        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         shared::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }
@@ -1315,16 +1226,8 @@ impl<S: Silo> Client<S> {
     ) -> impl Future<Output = Result<(), J::Request>> + Send + use<S, J>
     where
         J::Request: Send,
-        S: Route<J> + Sync,
+        S: SharedRoute<J>,
         J: GrainInterface<Key: Hash + Send>,
-        ChannelsOf<S>: SendChannels,
-        Envelope<J, S, Mail<J, S>>: Send,
-        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Mailbox<J, S, Mail<J, S>>: Send,
-        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-        <S::Binding as Binding>::Sleep: Send,
     {
         shared::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
     }
@@ -1343,18 +1246,8 @@ impl<S: Silo> Client<S> {
     where
         J: Receives<M>,
         M: Message<Reply: Send> + Send,
-        S: Route<J> + Sync,
+        S: SharedRoute<J>,
         J: GrainInterface<Key: Hash + Send, Placement: Awaits<S, J, M>>,
-        ChannelsOf<S>: SendChannels,
-        Envelope<J, S, Mail<J, S>>: Send,
-        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Mailbox<J, S, Mail<J, S>>: Send,
-        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-        <S::Binding as Binding>::Sleep: Send,
-        ReplySender<S>: Send,
-        ReplyReceiver<S>: Send,
     {
         let (silo, key) = (self.silo, to.key().clone());
         async move {
@@ -1378,17 +1271,8 @@ impl<S: Silo> Client<S> {
     where
         J: Receives<M>,
         M: Message + Send,
-        S: Route<J> + Sync,
+        S: SharedRoute<J>,
         J: GrainInterface<Key: Hash + Send>,
-        ChannelsOf<S>: SendChannels,
-        Envelope<J, S, Mail<J, S>>: Send,
-        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Mailbox<J, S, Mail<J, S>>: Send,
-        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-        <S::Binding as Binding>::Sleep: Send,
-        ReplySender<S>: Send,
     {
         let (silo, key) = (self.silo, to.key().clone());
         async move {
@@ -1409,17 +1293,8 @@ impl<S: Silo> Client<S> {
         request: Mail<J, S>,
     ) -> impl Future<Output = Result<(), Mail<J, S>>> + Send + use<S, J>
     where
-        Mail<J, S>: Send,
-        S: Route<J> + Sync,
+        S: SharedRoute<J>,
         J: GrainInterface<Key: Hash + Send>,
-        ChannelsOf<S>: SendChannels,
-        Envelope<J, S, Mail<J, S>>: Send,
-        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Mailbox<J, S, Mail<J, S>>: Send,
-        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-        <S::Binding as Binding>::Sleep: Send,
     {
         shared::deliver_mail::<J, S>(self.silo, to.key().clone(), request, None)
     }
@@ -1497,25 +1372,10 @@ impl<S: Silo> Client<S> {
         payload: BufferOf<S>,
     ) -> impl Future<Output = Result<(), CallError>> + Send + use<S, J, M>
     where
-        S: Route<J, Implements: DecodeMail<CodecOf<S>>> + Sync,
+        S: SharedRoute<J, Implements: DecodeMail<CodecOf<S>>>,
         J: GrainInterface<Key: Hash + Send>,
         M: Message,
         CodecOf<S>: Encode<J::Key>,
-        Mail<J, S>: Send,
-        ReplyReceiver<S>: Send,
-        ChannelsOf<S>: SendChannels,
-        Envelope<J, S, Mail<J, S>>: Send,
-        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Mailbox<J, S, Mail<J, S>>: Send,
-        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-        <S::Binding as Binding>::Sleep: Send,
-        ReplySender<S>: Send,
-        Mailbox<CallsApi<S>, S>: Send,
-        Envelope<CallsApi<S>, S>: Send,
-        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         let called = shared::call_encoded::<S, J, M>(self.silo, to.key().clone(), payload);
         async move { called.await?.answered().await }
@@ -1678,7 +1538,6 @@ macro_rules! links_side {
                 elapsed: Duration,
             ) -> impl Future<Output = ()> $($send)* + use<S>
             where
-                $($bounds)*
                 $($settles)*
             {
                 let silo = self.silo;
@@ -1755,7 +1614,6 @@ macro_rules! links_side {
             ) -> impl Future<Output = ()> $($send)* + use<S>
             where
                 $($bounds)*
-                $($settles)*
             {
                 let client = Client::new(self.silo);
                 async move {
@@ -1793,6 +1651,7 @@ links_side!(
     settle_answered,
     shared,
     [+ Send],
+    [S: SharedSilo,],
     [
         S: Sync,
         ChannelsOf<S>: SendChannels,
@@ -1801,8 +1660,6 @@ links_side!(
         Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         ReplySender<S>: Send,
         ReplyReceiver<S>: Send,
-    ],
-    [
         Mailbox<CallsApi<S>, S>: Send,
         Envelope<CallsApi<S>, S>: Send,
         Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
