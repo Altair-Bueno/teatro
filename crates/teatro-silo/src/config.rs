@@ -679,6 +679,73 @@ impl Default for DrainConfig {
     }
 }
 
+/// Settings of a persistent channel, which keeps the one-way messages to the
+/// grains of its interfaces in a log until they took effect.
+///
+/// What a channel keeps for one grain is a *line*, and what a line holds are
+/// *entries*. The channel hands a grain the oldest of them together, as an
+/// *attempt*, one attempt at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
+pub struct ReplayConfig {
+    /// How many entries an attempt carries at most. The grain saves once for
+    /// all of them if its turns
+    /// [defer](teatro::Persistence::Defer), and else once for each.
+    #[builder(default = NonZeroUsize::MIN.saturating_add(31))]
+    pub entries: NonZeroUsize,
+    /// How many bytes of messages an attempt carries at most, and never more
+    /// than fit in a frame of [`ClusterConfig::frame_limit`] together with
+    /// what the attempt adds. A larger message goes alone.
+    #[builder(default = teatro::system::DEFAULT_FRAME_LIMIT)]
+    pub bytes: usize,
+    /// How long an attempt may run: no further entry begins after that, and
+    /// what is left comes with the next attempt. An attempt that did not end
+    /// within this and a [response timeout](SiloConfig::response_timeout)
+    /// counts as failed.
+    #[builder(default = Duration::from_secs(10))]
+    pub limit: Duration,
+    /// How many lines may have an attempt under way at once, each of which
+    /// holds its messages in memory. A grain that does not answer takes one of
+    /// these places until its attempt counts as failed.
+    #[builder(default = Capacity::from_const(64))]
+    pub under_way: Capacity,
+    /// How many entries one line holds. A message beyond them is refused, so
+    /// that a grain that is stuck leaves room for the others.
+    #[builder(default = Capacity::from_const(1024))]
+    pub line: Capacity,
+    /// How many entries the channel holds for all grains together. A message
+    /// beyond them is refused.
+    #[builder(default = Capacity::from_const(65_536))]
+    pub room: Capacity,
+    /// How long a line waits after its first failed attempt, and the channel
+    /// after its log first gave no answer. Each further failure in a row
+    /// doubles the wait, up to [`retry_max`](Self::retry_max). An attempt also
+    /// fails when its grain just moved to another silo, so a long wait delays
+    /// the messages of every grain that moves.
+    #[builder(default = Duration::from_millis(100))]
+    pub retry_every: Duration,
+    /// The longest such wait, which is also how often an entry that its grain
+    /// cannot run is tried again.
+    #[builder(default = Duration::from_secs(30))]
+    pub retry_max: Duration,
+    /// Whether these waits are stretched by a random share of themselves, so
+    /// that lines that failed together are not tried again together.
+    #[builder(default = true)]
+    pub retry_jitter: bool,
+    /// How many lines the channel asks its log for at once as it starts.
+    #[builder(default = NonZeroUsize::MIN.saturating_add(255))]
+    pub page: NonZeroUsize,
+    /// Mailbox of the channel. A sender waits for room in it as long as for
+    /// room in the mailbox of a grain.
+    #[builder(default = Capacity::Unbounded)]
+    pub mailbox: Capacity,
+}
+
+impl Default for ReplayConfig {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
 /// When the deferred turns of a virtual activation are saved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Deferral {

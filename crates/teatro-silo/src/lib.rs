@@ -327,6 +327,7 @@ pub use config::FiringConfig;
 pub use config::HostConfig;
 pub use config::Pacing;
 pub use config::PoolConfig;
+pub use config::ReplayConfig;
 pub use config::ScanConfig;
 pub use config::SiloConfig;
 pub use config::TimersConfig;

@@ -606,11 +606,22 @@ pub enum Loss {
     /// over before the frame's deadline, or before the response timeout
     /// for a frame without one.
     Fenced,
+    /// A persistent channel keeps it, as the entry at `position`, but its grain
+    /// can never run it where it lives now, and those behind it for the same
+    /// grain wait with it. It is not given up: the channel tries it again, so
+    /// it runs once a silo that can run it has the grain, unless it is deleted
+    /// before. The silo with the channel hears of it once, until it starts
+    /// again.
+    Held {
+        /// Where the channel keeps it, which deleting it asks for.
+        position: u64,
+    },
 }
 
 /// Whether a request lost for this reason may have run. The engine sends a
 /// request again only when the attempt before it certainly never ran, so
-/// one given up for any reason but [`Loss::Lost`] never ran at all.
+/// one given up for any reason but [`Loss::Lost`] never ran at all. One that
+/// is [held](Loss::Held) is not given up, and may still run.
 impl From<Loss> for CallError {
     fn from(loss: Loss) -> Self {
         match loss {
@@ -620,7 +631,7 @@ impl From<Loss> for CallError {
             | Loss::Forwarded
             | Loss::Unreachable
             | Loss::Fenced => Self::Refused,
-            Loss::Lost => Self::NoReply,
+            Loss::Lost | Loss::Held { .. } => Self::NoReply,
         }
     }
 }
