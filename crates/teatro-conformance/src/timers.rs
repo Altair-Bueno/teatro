@@ -19,12 +19,15 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::any::Any;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
+use core::hash::Hasher;
 use core::time::Duration;
 
+use futures_util::future::join;
 use teatro::Accepts;
 use teatro::Activated;
 use teatro::Anywhere;
@@ -60,7 +63,10 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
+use teatro_silo::ClockFlavor;
 use teatro_silo::Cx;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
 use teatro_silo::Due;
 use teatro_silo::FiringConfig;
 use teatro_silo::Host;
@@ -71,6 +77,7 @@ use teatro_silo::MemoryStore;
 use teatro_silo::MemoryStores;
 use teatro_silo::Reminders;
 use teatro_silo::RemindersApi;
+use teatro_silo::Running;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Slots;
@@ -79,11 +86,16 @@ use teatro_silo::Standalone;
 use teatro_silo::Stores;
 use teatro_silo::TimerHosts;
 use teatro_silo::TimersConfig;
+use teatro_silo::Told;
+use teatro_silo::Wake;
+use teatro_silo::WakeAt;
 use teatro_silo::local;
 
 use super::Harness;
 use super::KitStore;
 use super::LastingStores;
+use super::RESPONSE_TIMEOUT;
+use super::ended_within;
 
 /// Runs the timer scenarios on a binding.
 pub trait TimerHarness: Harness {
@@ -643,6 +655,22 @@ impl<B: Binding + SpawnLocal> Tower<B> {
         P: Stores<BellReminders, Grain = G>,
         G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
     {
+        Self::draining(binding, bells, timers, clock, config, stores).0
+    }
+
+    /// [`assembled`](Self::assembled), with the handle that drains the tower.
+    fn draining<P, G>(
+        binding: B,
+        bells: HostConfig,
+        timers: &TimersConfig,
+        clock: ClockConfig,
+        config: SiloConfig,
+        stores: P,
+    ) -> (&'static Self, Running<Self>)
+    where
+        P: Stores<BellReminders, Grain = G>,
+        G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
+    {
         let mut boot = Boot::new();
         let silo: &'static Self = Box::leak(Box::new(Self {
             binding,
@@ -657,11 +685,12 @@ impl<B: Binding + SpawnLocal> Tower<B> {
             clock: local::clock(&mut boot, clock),
             timers: local::host_timers(&mut boot, *timers, stores),
         }));
-        assert!(
-            boot.start(silo).is_ok(),
-            "the binding refused a suite grain"
-        );
-        silo
+        let started = boot.start(silo);
+        assert!(started.is_ok(), "the binding refused a suite grain");
+        let Ok(running) = started else {
+            unreachable!("asserted above");
+        };
+        (silo, running)
     }
 }
 
@@ -1558,6 +1587,183 @@ pub async fn deferred_starts_are_saved_as_their_reminder_grain_idles_out<H: Time
     silo.reaches(BELL, struck + 2).await;
 }
 
+/// A tower that stores no timers of its own, and the handle that drains it.
+fn drainable<B: Binding + SpawnLocal>(binding: B) -> (&'static Tower<B>, Running<Tower<B>>) {
+    Tower::draining(
+        binding,
+        HostConfig::default(),
+        &TimersConfig::default(),
+        ClockConfig::default(),
+        SiloConfig::default(),
+        MemoryStores,
+    )
+}
+
+/// Where a scenario answers how telling a [`Scripted`] grain went.
+type Answer<B> = <<B as Binding>::Channels as Channels>::Sender<Told>;
+
+/// Wakes the grain `0`, which exists only in the scenario: each time the
+/// clock tells it as its silo drains, the scenario says how that went.
+struct Scripted<B: Binding>(u32, <B::Channels as Channels>::Sender<Answer<B>>);
+
+impl<B: Binding> Wake<Local> for Scripted<B> {
+    fn due(&self) -> LocalTask {
+        Box::pin(ready(()))
+    }
+
+    fn tell(&self) -> <Local as ClockFlavor>::Telling {
+        let (answer, mut answered) = B::Channels::channel(Capacity::ONE);
+        let asked = B::Channels::try_send(&self.1, answer).is_ok();
+        Box::pin(async move {
+            assert!(asked, "the scenario no longer answers");
+            let told = B::Channels::recv(&mut answered).await;
+            told.unwrap_or(Told::Answered)
+        })
+    }
+
+    fn hash_into(&self, state: &mut dyn Hasher) {
+        state.write_u32(self.0);
+    }
+
+    fn same(&self, other: &dyn Any) -> bool {
+        other
+            .downcast_ref::<Self>()
+            .is_some_and(|other| other.0 == self.0)
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Ask the clock of `silo` to wake the [`Scripted`] grain `grain` far in the
+/// future, and hand back where it asks how telling the grain went.
+async fn scripted<B: Binding + SpawnLocal>(
+    silo: &'static Tower<B>,
+    grain: u32,
+) -> <B::Channels as Channels>::Receiver<Answer<B>> {
+    let (asks, asked) = B::Channels::channel(Capacity::ONE);
+    let wake = WakeAt::<Local> {
+        at: Some(silo.binding.now() + RESPONSE_TIMEOUT * 100),
+        wake: Box::new(Scripted::<B>(grain, asks)),
+    };
+    let clock = GrainId::<ClockApi<Local>>::new(());
+    let taken = match Client::new(silo).request_local(&clock, wake).await {
+        Ok(awaiting) => awaiting.reply().await,
+        Err(_) => Err(CallError::Refused),
+    };
+    assert_eq!(taken, Ok(Ok(())), "the clock took no deadline");
+    asked
+}
+
+/// Answer the next telling of the grain behind `asked` with `told`.
+async fn answer<B: Binding>(
+    asked: &mut <B::Channels as Channels>::Receiver<Answer<B>>,
+    told: Told,
+) {
+    let answer = B::Channels::recv(asked).await;
+    assert!(answer.is_some(), "the clock told the grain no more");
+    let sent = answer.is_some_and(|answer| B::Channels::try_send(&answer, told).is_ok());
+    assert!(sent, "the clock stopped waiting for the grain");
+}
+
+/// A draining clock gives a grain up only after a round that found no silo
+/// for it and that no round in doubt came right before.
+pub async fn draining_clocks_give_up_only_grains_that_certainly_have_no_silo<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let nowhere = Told::Nowhere { kept: false };
+    let (silo, running) = drainable(binding);
+    let mut asked = scripted(silo, 1).await;
+    let answering = async {
+        for told in [Told::Missed, nowhere, Told::Missed, nowhere, nowhere] {
+            answer::<H::Binding>(&mut asked, told).await;
+        }
+    };
+    let (drained, ()) = join(running.drain(DrainConfig::default()), answering).await;
+    let expected = Drained {
+        unwoken: 1,
+        ..Drained::default()
+    };
+    assert_eq!(drained, expected);
+    let again = <H::Binding as Binding>::Channels::recv(&mut asked).await;
+    assert!(again.is_none(), "the clock told a grain it gave up");
+}
+
+/// A grain that asks a clock for a deadline once its silo drains is told as
+/// well, and the drain waits for that: it is cut short when the grain is given
+/// up with its state, and clean when the grain answered.
+pub async fn drains_hear_of_grains_that_ask_a_draining_clock<H: TimerHarness>(binding: H::Binding) {
+    for (told, cut_short) in [
+        (Told::Answered, false),
+        (Told::Nowhere { kept: true }, false),
+        (Told::Nowhere { kept: false }, true),
+    ] {
+        let (silo, running) = drainable(binding.clone());
+        let mut first = scripted(silo, 1).await;
+        let answering = async {
+            let flushed = <H::Binding as Binding>::Channels::recv(&mut first).await;
+            let mut late = scripted(silo, 2).await;
+            let sent = flushed.map(|flushed| {
+                <H::Binding as Binding>::Channels::try_send(&flushed, Told::Answered).is_ok()
+            });
+            assert_eq!(sent, Some(true), "the drain told the first grain nothing");
+            answer::<H::Binding>(&mut late, told).await;
+        };
+        let (drained, ()) = join(running.drain(DrainConfig::default()), answering).await;
+        let expected = Drained {
+            cut_short,
+            ..Drained::default()
+        };
+        assert_eq!(drained, expected, "{told:?}");
+    }
+}
+
+/// Drain a silo without a network whose bell has a timer armed, its table in
+/// what `stores` hands out, and tell how that went.
+async fn drained_while_armed<B, P, G>(binding: B, stores: P) -> Option<Drained>
+where
+    B: Binding + SpawnLocal,
+    P: Stores<BellReminders, Grain = G>,
+    G: local::PinAll<Tower<B>, Interface = StoreApi<BellReminders>>,
+{
+    let config = SiloConfig::builder()
+        .response_timeout(RESPONSE_TIMEOUT)
+        .build();
+    let (silo, running) = Tower::draining(
+        binding,
+        HostConfig::default(),
+        &TimersConfig::default(),
+        ClockConfig::default(),
+        config,
+        stores,
+    );
+    silo.once(BELL, "late", RESPONSE_TIMEOUT * 100, 1).await;
+    let drain = running.drain(DrainConfig::default());
+    ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain).await
+}
+
+/// A silo without a network drains although a timer is armed: its table
+/// outlives the silo, so nothing is lost.
+pub async fn silos_without_a_network_drain_while_timers_are_armed<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let drained = drained_while_armed(binding, LastingStores).await;
+    assert_eq!(drained, Some(Drained::default()));
+}
+
+/// A silo without a network whose timers end with it says so as it drains.
+pub async fn silos_without_a_network_tell_of_the_timers_that_end_with_them<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let drained = drained_while_armed(binding, MemoryStores).await;
+    let expected = Drained {
+        unwoken: 1,
+        ..Drained::default()
+    };
+    assert_eq!(drained, Some(expected));
+}
+
 /// Expands one `#[test]` per timer scenario for a [`TimerHarness`], and
 /// one ignored `#[test]` per open scenario, which fails today, with the
 /// reason it is open.
@@ -1598,6 +1804,10 @@ macro_rules! timer_tests {
             starts_defer_their_save_to_a_store_that_ends_with_the_silo,
             starts_are_saved_first_in_a_store_that_outlives_the_silo,
             deferred_starts_are_saved_as_their_reminder_grain_idles_out,
+            draining_clocks_give_up_only_grains_that_certainly_have_no_silo,
+            drains_hear_of_grains_that_ask_a_draining_clock,
+            silos_without_a_network_drain_while_timers_are_armed,
+            silos_without_a_network_tell_of_the_timers_that_end_with_them,
         );
         $crate::timer_tests!(@open $harness;);
     };

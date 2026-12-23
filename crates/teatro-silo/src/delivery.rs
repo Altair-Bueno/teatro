@@ -405,6 +405,28 @@ macro_rules! delivery {
                 recv_within(silo, &mut resolution, wait).await
             }
 
+            /// Whether this silo, which drains, knows for certain that no
+            /// silo can host the grain `key` now: the directory just said
+            /// so, or there is no other silo, as without a network. `false`
+            /// whenever that is in doubt, as while the silo is fenced or the
+            /// directory does not answer.
+            pub(crate) async fn nowhere<J, S>(silo: &'static S, key: J::Key) -> bool
+            where
+                J: GrainInterface<Key: Hash>,
+                S: Route<J>,
+                $($routed)*
+            {
+                if silo.network().is_none() {
+                    return true;
+                }
+                let Some(activator) = Route::<J>::host(silo).activator().cloned() else {
+                    return false;
+                };
+                let until = until(silo, None);
+                let resolved = resolve::<J, S, Mail<J, S>>(silo, activator, key, until, (true, false)).await;
+                matches!(resolved, Some(Resolved::Nowhere))
+            }
+
             /// Why a value did not reach a grain of `J` on this silo.
             pub(crate) enum Refusal<J: GrainInterface, S: Silo, T> {
                 /// It can go nowhere, or found no room in time.
@@ -516,7 +538,7 @@ macro_rules! delivery {
                 let mut attempts = silo.config().resolve_attempts.get();
                 loop {
                     let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), until, (fresh, crosses)).await;
-                    *drained |= matches!(resolved, Some(Resolved::Draining));
+                    *drained |= matches!(resolved, Some(Resolved::Draining | Resolved::Nowhere));
                     let (mailbox, prepared) = match resolved {
                         None if !*drained => {
                             return Err(match fenced {
@@ -524,7 +546,7 @@ macro_rules! delivery {
                                 None => Refusal::Refused(value),
                             });
                         }
-                        None | Some(Resolved::Draining) => {
+                        None | Some(Resolved::Draining | Resolved::Nowhere) => {
                             if patience != Patience::Wait {
                                 return Err(Refusal::Fenced(Duration::ZERO, key, value));
                             }

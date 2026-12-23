@@ -79,6 +79,7 @@ use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Spawn;
 use teatro_silo::Standalone;
+use teatro_silo::Told;
 use teatro_silo::Wake;
 use teatro_silo::WakeAt;
 use teatro_silo::shared;
@@ -591,7 +592,7 @@ impl Wake<Shared> for Bomb {
         Box::pin(async { panic!("{PANIC}") })
     }
 
-    fn tell(&self) -> core::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+    fn tell(&self) -> core::pin::Pin<Box<dyn Future<Output = Told> + Send>> {
         Box::pin(async { panic!("{PANIC}") })
     }
 

@@ -1,6 +1,8 @@
 //! The clock of a silo: one pinned grain that wakes the grains asking it
 //! when their deadline comes, and the only thing on the silo that sleeps
 //! for them.
+//!
+//! A draining clock hands its grains over: see [`Clock`].
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -43,7 +45,7 @@ use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::config::HostConfig;
 use crate::context::Cx;
-use crate::spawner::spawn_detached;
+use crate::spawner::try_spawn_carrying;
 
 /// What a [`Clock`] holds for one grain it wakes: how to tell that grain it
 /// is due, and what tells it apart from every other grain the clock wakes,
@@ -59,9 +61,10 @@ pub trait Wake<K: ClockFlavor>: Any {
     /// grain, so that the clock tells it again.
     fn due(&self) -> K::Task;
 
-    /// The task telling the grain it is due, and waiting until the grain
-    /// answered: `true` once it did, `false` when it did not, as for
-    /// [`due`](Self::due), sending nothing more.
+    /// The task telling the grain, as its silo drains, that it is due, and
+    /// waiting until the grain answered, or, once it did not, as for
+    /// [`due`](Self::due), until it is known whether any silo can host it.
+    /// It sends the clock nothing.
     fn tell(&self) -> K::Telling;
 
     /// Feed what tells the grain apart into `state`.
@@ -74,13 +77,31 @@ pub trait Wake<K: ClockFlavor>: Any {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// How telling a grain that it is due went, while its clock's silo drains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Told {
+    /// The grain answered.
+    Answered,
+    /// It did not, but some silo may still take it, or whether one may is in
+    /// doubt.
+    Missed,
+    /// It did not for a whole response timeout, after which the directory
+    /// named no silo that could host it; or the silo has no network, and so
+    /// no other to host the grain.
+    Nowhere {
+        /// Whether the grain's state
+        /// [outlives this silo](crate::Stores::outlives_silo).
+        kept: bool,
+    },
+}
+
 /// How a [`Clock`] runs: the task its sleeper runs to tell a grain it is
 /// due, and the [`Wake`] it keeps for that grain.
 pub trait ClockFlavor: Sized + 'static {
     /// The task telling a grain it is due.
     type Task: Future<Output = ()> + Unpin + 'static;
-    /// The task telling a grain it is due, and whether it answered.
-    type Telling: Future<Output = bool> + Unpin + 'static;
+    /// The task telling a grain it is due, and how that went.
+    type Telling: Future<Output = Told> + Unpin + 'static;
     /// The [`Wake`] of a grain, boxed in a [`WakeAt`].
     type Wake: ?Sized + Wake<Self>;
     /// What takes what a clock hands over, boxed in a [`Flush`].
@@ -99,14 +120,14 @@ pub enum Shared {}
 
 impl ClockFlavor for Local {
     type Task = LocalTask;
-    type Telling = Pin<Box<dyn Future<Output = bool>>>;
+    type Telling = Pin<Box<dyn Future<Output = Told>>>;
     type Wake = dyn Wake<Self>;
     type HandOver = dyn FnOnce(Flushed<Self>);
 }
 
 impl ClockFlavor for Shared {
     type Task = SendTask;
-    type Telling = Pin<Box<dyn Future<Output = bool> + Send>>;
+    type Telling = Pin<Box<dyn Future<Output = Told> + Send>>;
     type Wake = dyn Wake<Self> + Send + Sync;
     type HandOver = dyn FnOnce(Flushed<Self>) + Send;
 }
@@ -255,8 +276,10 @@ impl<T: ClockFlavor> Message for Flush<T> {
 /// What a [`Clock`] hands over when flushed.
 pub struct Flushed<T: ClockFlavor> {
     /// A task telling each grain the clock woke, due or not, that it is
-    /// due, so that it learns its deadline again where it lives next.
-    pub due: Vec<T::Task>,
+    /// due, so that it learns its deadline again where it lives next, until
+    /// the grain [answered](Told::Answered) or can live
+    /// [nowhere](Told::Nowhere).
+    pub due: Vec<T::Telling>,
     /// A task that ends once the clock's sleeper ended, if it had one.
     pub sleeper: Option<T::Task>,
 }
@@ -331,14 +354,25 @@ struct Entry<T: ClockFlavor> {
 ///
 /// When its silo drains, the clock is sent [`Flush`]: it hands back a task
 /// telling every grain it holds an entry for that it is due, again after
-/// each `retry` until the grain answered, keeps none, and ends its sleeper.
+/// each `retry` until the grain answered or was given up, keeps none, and
+/// ends its sleeper.
 /// Each grain told so is then activated where it lives next, through the
 /// draining silo's activators, and asks the clock of that silo for its
 /// deadline. From then on the clock tells any grain asking it for a
 /// deadline at once, without keeping it, so that a grain still retiring on
-/// the drained silo is woken on the next one too; one of those that did
-/// not answer is told again after `retry`, by a task of the drained silo,
-/// for as long as that silo runs.
+/// the drained silo is woken on the next one too, by a task that tells it
+/// again after `retry` in the same way, and that drains wait for.
+///
+/// It goes on telling a grain for as long as some silo may take it: one that
+/// has no room for it, or whose clock has none, one that is fenced, or one
+/// that a directory which does not answer might name. It gives a grain up only
+/// when the grain did not answer for a whole response timeout and the
+/// directory then names no silo that could host it, as [`Told::Nowhere`]
+/// says, so that a silo coming up within that time takes the grain. When
+/// the telling before had left that in doubt, the grain gets one such time
+/// more. Without a network no other silo exists, and the grain is given up at
+/// once. What is lost with it depends on where its state is: see
+/// [`Drained::unwoken`](crate::Drained::unwoken).
 ///
 /// Hosted with [`local::clock`](crate::local::clock) or
 /// [`shared::clock`](crate::shared::clock).
@@ -607,6 +641,27 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
     }
 }
 
+/// Tell the grain of `wake`, as its silo drains, that it is due, again after
+/// each `retry`, until it answered or no silo can host it: the outcome is
+/// never [`Told::Missed`]. After a round that left that in doubt, the grain
+/// gets another whole one before it is given up, so that a silo coming back
+/// with the directory has that long to take it.
+async fn tell_until<S: Silo, T: ClockFlavor>(
+    silo: &'static S,
+    wake: Box<T::Wake>,
+    retry: Duration,
+) -> Told {
+    let mut doubted = false;
+    loop {
+        match wake.tell().await {
+            Told::Nowhere { .. } if doubted => doubted = false,
+            Told::Missed => doubted = true,
+            told @ (Told::Answered | Told::Nowhere { .. }) => return told,
+        }
+        silo.binding().sleep(retry).await;
+    }
+}
+
 /// Wait until `ended` closes, as the sleeper holding its sender ends.
 async fn until_ended<C: Channels>(mut ended: C::Receiver<()>) {
     while C::recv(&mut ended).await.is_some() {}
@@ -724,7 +779,7 @@ duplicate::duplicate! {
         use futures_util::future::join_all;
         use futures_util::stream::StreamExt as _;
 
-        use super::{Clock, ClockApi, ClockConfig, Flush, Flushed, Steer, Tick, sleep_until, telling_while, ticked};
+        use super::{Clock, ClockApi, ClockConfig, Flush, Flushed, Steer, Tick, Told, sleep_until, telling_while, ticked};
         use teatro::system::SpawnApi;
 
         use crate::binding::{Capacity, Channels, Route, Silo, task};
@@ -733,7 +788,7 @@ duplicate::duplicate! {
         use crate::spawner::spawn_detached;
         use super::kind;
         use crate::context::Client;
-        use crate::host::{Boot, Host};
+        use crate::host::{Boot, Drained, Host, Reply};
 
         /// Start the [`sleeper`] of the silo's clock; `false` when the
         /// spawner did not take it. It is the clock's own loop, so that a
@@ -798,8 +853,9 @@ duplicate::duplicate! {
         /// deadline. A grain that did not answer, because its message was
         /// given up on its way, waiting for a grain still retiring or for
         /// the directory, or because no clock keeps its deadline, is told
-        /// again after the clock's retry. The drain returns once each grain
-        /// answered and the clock's sleeper ended, or at its window; the
+        /// again after the clock's retry, unless no silo can host it: see
+        /// [`Clock`](crate::Clock). The drain returns once each grain
+        /// answered or was given up and the clock's sleeper ended, or at its window; the
         /// clock then holds no entry. The grains are told by a task of
         /// their own, which a drain cut short by its window leaves running,
         /// telling them again for as long as the drained silo runs: one
@@ -814,13 +870,14 @@ duplicate::duplicate! {
             Clock<kind, crate::host::ChannelsOf<S>>: pin_all_path<S, Interface = ClockApi<kind>>,
             post_bounds
         {
-            boot.on_drain(flush::<S>);
+            boot.on_drain_telling(flush::<S>);
             Clock::<kind, crate::host::ChannelsOf<S>>::new(&config).hosted(boot, config.host)
         }
 
         /// Flush the silo's clock, and tell every grain it woke, each as
-        /// soon as it can be told, until its sleeper ended.
-        async fn flush<S>(silo: &'static S)
+        /// soon as it can be told, until its sleeper ended; and count those
+        /// that no silo could host and whose state ends with this one.
+        async fn flush<S>(silo: &'static S) -> Drained
         where
             S: Route<ClockApi<kind>> + Route<SpawnApi<task>>,
             post_bounds
@@ -828,31 +885,35 @@ duplicate::duplicate! {
             type C<S> = crate::host::ChannelsOf<S>;
             let clock = GrainId::<ClockApi<kind>>::new(());
             let (handed, mut taken) = C::<S>::channel::<Vec<task>>(Capacity::ONE);
+            let (told, mut all_told) = C::<S>::channel::<Result<Reply, teatro::CallError>>(Capacity::ONE);
             let flush = Flush::<kind> {
                 hand_over: Box::new(move |Flushed { due, sleeper }| {
-                    let (told, mut all_told) = C::<S>::channel::<()>(Capacity::ONE);
-                    let telling = due.into_iter().collect::<FuturesUnordered<_>>().collect::<()>();
+                    let telling = due.into_iter().collect::<FuturesUnordered<_>>();
+                    let telling = telling.fold(0_usize, |lost, told| {
+                        let ended = told == Told::Nowhere { kept: false };
+                        core::future::ready(lost + usize::from(ended))
+                    });
                     let telling: task = Box::pin(async move {
-                        telling.await;
-                        drop(told);
+                        let lost = Reply(Box::new(telling.await));
+                        let _drain_gone = C::<S>::try_send(&told, Ok(lost));
                     });
                     let mut awaited: Vec<task> = Vec::new();
                     if let Err(telling) = crate::spawner::try_spawn_detached(silo, telling) {
                         awaited.push(telling);
                     }
-                    awaited.push(Box::pin(async move {
-                        while C::<S>::recv(&mut all_told).await.is_some() {}
-                    }));
                     awaited.extend(sleeper);
                     let _drain_given_up = C::<S>::try_send(&handed, awaited);
                 }),
             };
             if Client::new(silo).post_fn(&clock, flush).await.is_err() {
-                return;
+                return Drained::default();
             }
             if let Some(awaited) = C::<S>::recv(&mut taken).await {
                 join_all(awaited).await;
             }
+            let lost = C::<S>::recv(&mut all_told).await.and_then(Result::ok);
+            let lost = lost.and_then(|lost| crate::context::downcast::<usize>(lost).ok());
+            Drained { unwoken: lost.unwrap_or_default(), ..Drained::default() }
         }
     }
 
@@ -871,12 +932,8 @@ duplicate::duplicate! {
             let (wakes, ended) = self.flush();
             let due = wakes
                 .into_iter()
-                .map(|wake| -> task {
-                    Box::pin(crate::crash::fatal(async move {
-                        while !wake.tell().await {
-                            silo.binding().sleep(retry).await;
-                        }
-                    }))
+                .map(|wake| -> <kind as ClockFlavor>::Telling {
+                    Box::pin(crate::crash::fatal(tell_until::<S, kind>(silo, wake, retry)))
                 })
                 .collect();
             let sleeper = ended.map(|ended| -> task {
@@ -898,16 +955,6 @@ duplicate::duplicate! {
             cx: &mut Cx<S, ClockApi<kind>>,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
             let silo = cx.silo();
-            if self.flushed {
-                let retry = self.retry;
-                let due = wake.due();
-                let again: task = Box::pin(crate::crash::fatal(async move {
-                    silo.binding().sleep(retry).await;
-                    due.await;
-                }));
-                let _given_up_with_the_spawner = spawn_detached(silo, again);
-                return ready(Ok(()));
-            }
             if self.missed(silo.binding().now(), &*wake) {
                 self.poke(|steered, alive| flavor::start_sleeper(silo, steered, alive));
             }
@@ -927,12 +974,19 @@ duplicate::duplicate! {
         ) -> impl Future<Output = Result<Result<(), ClockFull>, NoReply>> maybe_send {
             let silo = cx.silo();
             if self.flushed {
-                if wake.at.is_some()
-                    && !spawn_detached(silo, Box::pin(crate::crash::fatal(wake.wake.due())))
-                {
-                    return ready(Ok(Err(ClockFull)));
+                if wake.at.is_none() {
+                    return ready(Ok(Ok(())));
                 }
-                return ready(Ok(Ok(())));
+                let retry = self.retry;
+                let spawned = try_spawn_carrying(silo, wake.wake, |wake, underway| -> task {
+                    Box::pin(crate::crash::fatal(async move {
+                        let told = tell_until::<S, kind>(silo, wake, retry).await;
+                        if told != (Told::Nowhere { kept: false }) {
+                            underway.left();
+                        }
+                    }))
+                });
+                return ready(Ok(spawned.map_err(|_wake| ClockFull)));
             }
             let woken = self.wake_at(wake);
             if woken == Ok(true) {

@@ -796,6 +796,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Draining);
     }
 
+    /// [`ask_again`](Self::ask_again), the directory having answered that no
+    /// silo may host the grain.
+    fn nowhere(reply: &Resolver<I, S, Q>) {
+        let _caller_gone = ChannelsOf::<S>::try_send(reply, Resolved::Nowhere);
+    }
+
     /// The number of the next question to the directory.
     const fn number(&mut self) -> u64 {
         self.questions += 1;
@@ -1063,7 +1069,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             return Plan::Done;
         };
         if self.draining && !elsewhere {
-            return self.settle_draining(silo, key, parked, (previous, claim));
+            let nowhere = matches!(settlement, Settlement::Nowhere | Settlement::Draining);
+            return self.settle_draining(silo, key, parked, (previous, claim), nowhere);
         }
         if let Some(lapse) = self.lapse
             && !elsewhere
@@ -1127,7 +1134,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// Act on the directory's answer about `key`, other than that another silo
     /// holds it, while this silo drains: let go of what this silo may have
     /// claimed and ask again where the grain lives, or tell the senders
-    /// `parked` to ask again while no other silo may host it. They are told so
+    /// `parked` to ask again while no other silo may host it, which only an
+    /// answer that named none, `nowhere`, says for certain. They are told so
     /// too while `previous` is still ending, which keeps the claim until then:
     /// they wait for that when they ask again.
     fn settle_draining(
@@ -1136,6 +1144,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         key: I::Key,
         parked: Vec<Resolver<I, S, Q>>,
         (previous, claim): Held<I, S, Q>,
+        nowhere: bool,
     ) -> Plan<I, S, Q> {
         if let Some(claim) = claim
             && previous.is_none()
@@ -1147,6 +1156,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         for reply in &parked {
             match self.lapse {
                 Some(lapse) => Self::refuse(silo, reply, lapse),
+                None if nowhere && previous.is_none() => Self::nowhere(reply),
                 None => Self::ask_again(reply),
             }
         }

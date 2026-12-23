@@ -523,6 +523,9 @@ pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>
     /// the silo's fenced retry, and keeps asking until its message's
     /// deadline, even when no silo drains any more.
     Draining,
+    /// [`Draining`](Self::Draining), from a silo that drains and that the
+    /// directory just told that no silo may host the grain now.
+    Nowhere,
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
@@ -532,6 +535,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
             Self::Remote(peer) => f.debug_tuple("Remote").field(peer).finish(),
             Self::Fenced(lapse_in) => f.debug_tuple("Fenced").field(lapse_in).finish(),
             Self::Draining => f.write_str("Draining"),
+            Self::Nowhere => f.write_str("Nowhere"),
         }
     }
 }
@@ -725,7 +729,7 @@ type Join<S> = Box<dyn FnOnce(&'static S, Hooks<S>) -> Result<(), Refused>>;
 type Start<S> = Box<dyn FnOnce(&'static S) -> Result<(), Refused>>;
 
 /// Drains the activations of one interface.
-type DrainHook<S> = Box<dyn Fn(&'static S) -> Pin<Box<dyn Future<Output = ()>>>>;
+type DrainHook<S> = Box<dyn Fn(&'static S) -> Pin<Box<dyn Future<Output = Drained>>>>;
 
 /// Retires the activations of one interface, for a drain that may take
 /// until the instant given, and tells how that went.
@@ -868,6 +872,21 @@ impl<S: Silo> Boot<S> {
     pub fn on_drain<F>(&mut self, drain: impl Fn(&'static S) -> F + 'static)
     where
         F: Future<Output = ()> + 'static,
+    {
+        self.on_drain_telling(move |silo| {
+            let draining = drain(silo);
+            async move {
+                draining.await;
+                Drained::default()
+            }
+        });
+    }
+
+    /// [`on_drain`](Self::on_drain), whose futures tell how that went,
+    /// which counts unless the drain is cut short before they all did.
+    pub(crate) fn on_drain_telling<F>(&mut self, drain: impl Fn(&'static S) -> F + 'static)
+    where
+        F: Future<Output = Drained> + 'static,
     {
         self.drains
             .push(Box::new(move |silo| Box::pin(drain(silo))));
@@ -1074,14 +1093,27 @@ pub struct Drained {
     /// may not. The messages of a grain this silo [shares](Host::share) count,
     /// whichever silo they came from.
     pub unfinished: usize,
+    /// How many grains with [timers](crate::Reminders) the drain gave up,
+    /// losing every timer of each: no silo could host the grain that keeps
+    /// them for a whole response timeout, and their table is in a store that
+    /// [ends with this silo](crate::Stores::outlives_silo). It counts grains,
+    /// not timers.
+    ///
+    /// Not counted, as nothing is lost, are those whose table outlives the
+    /// silo: nobody wakes them until something touches their
+    /// [reminder grain](crate::Reminders). Nor are those that another silo
+    /// took over without the table, which stayed in this silo's store: a
+    /// clean drain does not say that such timers live on.
+    pub unwoken: usize,
 }
 
 impl Drained {
-    /// Whether the drain did all it had to, lost no deferred turn, and left
-    /// no one-way message it saw [unfinished](Self::unfinished).
+    /// Whether the drain did all it had to, lost no deferred turn, left no
+    /// one-way message it saw [unfinished](Self::unfinished), and gave up no
+    /// timers that [end with the silo](Self::unwoken).
     #[must_use]
     pub const fn is_clean(&self) -> bool {
-        !self.cut_short && self.unsaved == 0 && self.unfinished == 0
+        !self.cut_short && self.unsaved == 0 && self.unfinished == 0 && self.unwoken == 0
     }
 
     /// What two parts of one drain tell together.
@@ -1090,6 +1122,7 @@ impl Drained {
             cut_short: self.cut_short || other.cut_short,
             unsaved: self.unsaved.saturating_add(other.unsaved),
             unfinished: self.unfinished.saturating_add(other.unfinished),
+            unwoken: self.unwoken.saturating_add(other.unwoken),
         }
     }
 }
@@ -1164,6 +1197,14 @@ impl<S: Silo> Running<S> {
     /// short otherwise: so ends a drain that a turn of a pinned or stateless
     /// grain itself awaits. When the requests before took the whole response
     /// timeout, it does not wait for any of this.
+    ///
+    /// Meanwhile the silo's [clock](crate::Clock) hands the grains with timers
+    /// over to the silos that host them next, which the drain waits for: for
+    /// as long as some silo may take such a grain, and otherwise for one
+    /// response timeout, and one more after the directory did not answer or a
+    /// silo refused the grain. So the last silo of a cluster drains too, and
+    /// one without a network waits for none of it. Timers that end with the
+    /// silo then are reported as [`unwoken`](Drained::unwoken).
     ///
     /// Last, it waits until the peers took the one-way messages and the
     /// outcomes that the silo's links carry to them, and until what came back
@@ -1241,15 +1282,19 @@ impl<S: Silo> Running<S> {
             tracing::info!(target: crate::trace::CLUSTER, "silo draining");
             let hooks = async move {
                 let draining = pin!(join_all(draining));
+                let whole =
+                    |parts: Vec<_>| parts.into_iter().fold(Drained::default(), Drained::and);
                 let Some(until) = until else {
-                    draining.await;
-                    return Drained::default();
+                    return whole(draining.await);
                 };
                 let left = until.saturating_sub(silo.binding().now());
                 let lapsed = pin!(silo.binding().sleep(left));
-                Drained {
-                    cut_short: matches!(select(draining, lapsed).await, Either::Right(_)),
-                    ..Drained::default()
+                match select(draining, lapsed).await {
+                    Either::Left((parts, _)) => whole(parts),
+                    Either::Right(_) => Drained {
+                        cut_short: true,
+                        ..Drained::default()
+                    },
                 }
             };
             let (retired, hooked) = join(join_all(retiring), hooks).await;

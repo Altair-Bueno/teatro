@@ -195,6 +195,7 @@ pub use clock::Shared;
 pub use clock::Sleeping;
 pub use clock::Slots;
 pub use clock::Tick;
+pub use clock::Told;
 pub use clock::Wake;
 pub use clock::WakeAt;
 pub use cluster::Answer;

@@ -43,6 +43,7 @@ use teatro::system::ReminderName;
 use teatro::system::Start;
 use teatro::system::TimerApi;
 
+use crate::binding::Binding as _;
 use crate::binding::Route;
 use crate::binding::Silo;
 use crate::clock::ClockApi;
@@ -589,9 +590,19 @@ enum Told {
 /// that sent it, such as that of the silo it was handed over from, tells it
 /// again after its retry, and keeps its timers firing, each late by at most
 /// that retry, for as long as that silo runs; a drain of that silo waits
-/// for it until its timers are spent or the drain's window passes. Nothing
-/// wakes a reminder grain whose silo crashed, or stays cut off from the
-/// directory, until something touches it.
+/// for it until its timers are spent, no silo can host it any more, or the
+/// drain's window passes. Nothing wakes a reminder grain whose silo crashed,
+/// or stays cut off from the directory, until something touches it.
+///
+/// Nor does anything wake one that no silo could host for a whole response
+/// timeout while its silo drained, as when the last silo of a cluster drains
+/// or a silo has no network. With a store that ends with the silo its timers
+/// are lost, and the drain counts the grain as
+/// [`unwoken`](crate::Drained::unwoken). With one that outlives it they stay
+/// in the store, and the drain is clean, but a silo that starts later does not
+/// look for them: they fire again, those that fell due meanwhile late, only
+/// once a start or a stop of any timer of the same grain activates its
+/// reminder grain.
 ///
 /// A copy of the grain, such as a store keeps, forgets what the activation
 /// told the clock, and the firings of periodic timers on their way.
@@ -1033,11 +1044,22 @@ macro_rules! flavor {
                 let silo = self.silo;
                 let key = self.key.clone();
                 Box::pin(async move {
-                    let grain = GrainId::<J>::new(key);
-                    match crate::context::Client::new(silo).$request::<J, Due>(&grain, Due).await {
+                    let began = silo.binding().now();
+                    let grain = GrainId::<J>::new(key.clone());
+                    let answered = match crate::context::Client::new(silo).$request::<J, Due>(&grain, Due).await {
                         Ok(awaiting) => awaiting.reply().await.is_ok(),
                         Err(_) => false,
+                    };
+                    if answered {
+                        return crate::clock::Told::Answered;
                     }
+                    let waited = silo.binding().now().saturating_sub(began);
+                    let whole = silo.network().is_none() || waited >= silo.config().response_timeout;
+                    if whole && crate::delivery::$flavor::nowhere::<J, S>(silo, key).await {
+                        let kept = Route::<J>::host(silo).store_outlives_silo();
+                        return crate::clock::Told::Nowhere { kept };
+                    }
+                    crate::clock::Told::Missed
                 })
             }
 

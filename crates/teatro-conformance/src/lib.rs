@@ -2635,6 +2635,7 @@ pub async fn drains_report_failed_final_saves<H: Harness>(binding: H::Binding) {
             cut_short: false,
             unsaved: 1,
             unfinished: 0,
+            unwoken: 0,
         },
         "the lost turns went unreported"
     );
@@ -5579,6 +5580,70 @@ fn linked_cluster<H: Harness>(
     ((l, r, running), wires)
 }
 
+/// The silo [`LEFT`] of a cluster it did not join yet.
+struct Late<B: Binding> {
+    silo: &'static Kit<B>,
+    boot: Boot<Kit<B>>,
+    frames: KitInbox<B>,
+}
+
+impl<B: Binding + SpawnLocal + Clone> Late<B> {
+    /// Have it join.
+    fn join(self) -> Client<Kit<B>> {
+        assert!(
+            self.boot.start(self.silo).is_ok(),
+            "the binding refused a suite grain"
+        );
+        Kit::read(self.silo, self.frames, None);
+        Client::new(self.silo)
+    }
+}
+
+/// What [`lone_silo`] gives.
+type Lone<B> = (Client<Kit<B>>, Running<Kit<B>>, Late<B>);
+
+/// A cluster whose only silo is [`RIGHT`], the handle that drains it, and the
+/// silo that may join it later, sharing the stores of [`RIGHT`] unless
+/// `per_silo_stores`.
+fn lone_silo<H: Harness>(
+    binding: H::Binding,
+    per_silo_stores: bool,
+    config: ClusterConfig,
+) -> Lone<H::Binding> {
+    let (to_left, frames) =
+        <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
+    let (to_right, right_frames) =
+        <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
+    let wires = Wires {
+        left: to_left,
+        right: to_right,
+        third: None,
+    };
+    let joint = Joint {
+        wires: &wires,
+        seed: H::seed(),
+        config,
+        tuning: Tuning {
+            per_silo_stores,
+            ..Tuning::LOOSE
+        },
+        hold: None,
+    };
+    let gates = || (None, None, None);
+    let host = Role::Host;
+    let (right, right_boot) =
+        Kit::member(binding.clone(), RIGHT, host, None, None, &joint, gates());
+    let (silo, boot) = Kit::member(binding, LEFT, host, None, Some(right), &joint, gates());
+    let started = right_boot.start(right);
+    assert!(started.is_ok(), "the binding refused a suite grain");
+    let Ok(running) = started else {
+        unreachable!("asserted above");
+    };
+    Kit::read(right, right_frames, None);
+    let late = Late { silo, boot, frames };
+    (Client::new(right), running, late)
+}
+
 /// The counter whose messages take the places to [`RIGHT`], which hosts it.
 const TO_RIGHT: u32 = 301;
 
@@ -5728,6 +5793,18 @@ async fn eventually<B: Binding, F: Future<Output = bool>>(
         binding.sleep(Duration::from_millis(5)).await;
     }
     false
+}
+
+/// What `work` gives, or `None` when it does not end within `most`.
+async fn ended_within<B: Binding, F: Future>(
+    binding: &B,
+    most: Duration,
+    work: F,
+) -> Option<F::Output> {
+    match select(pin!(work), pin!(binding.sleep(most))).await {
+        Either::Left((output, _)) => Some(output),
+        Either::Right(_) => None,
+    }
 }
 
 /// Wait until the directory knows a silo that may host counters.
@@ -6597,6 +6674,7 @@ pub async fn drains_give_up_replies_their_link_never_answers_for<H: Harness>(bin
             cut_short: true,
             unsaved: 0,
             unfinished: 0,
+            unwoken: 0,
         }
     );
     assert!(
@@ -6620,6 +6698,7 @@ pub async fn drains_past_their_window_leave_unanswered_replies<H: Harness>(bindi
             cut_short: true,
             unsaved: 0,
             unfinished: 0,
+            unwoken: 0,
         }
     );
     assert!(took >= window, "the drain ended after {took:?}");
@@ -6640,6 +6719,7 @@ pub async fn drains_report_replies_their_link_refused<H: Harness>(binding: H::Bi
             cut_short: true,
             unsaved: 0,
             unfinished: 0,
+            unwoken: 0,
         }
     );
     assert!(
@@ -7148,6 +7228,7 @@ pub async fn writes_behind_a_failed_save_are_answered_before_the_drain_returns<H
                 cut_short: false,
                 unsaved: 1,
                 unfinished: 0,
+                unwoken: 0,
             }
         );
         assert_eq!(added, Ok(1));
@@ -8472,6 +8553,7 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
             cut_short: true,
             unsaved: 0,
             unfinished: 0,
+            unwoken: 0,
         }
     );
     assert!(drained < WINDOW * 2, "the drain returned after {drained:?}");
@@ -9562,6 +9644,112 @@ pub async fn timers_whose_hand_over_waits_past_the_window_still_fire<H: Harness>
         eventually(&binding, || async { count(left, 231).await == Ok(1) }).await,
         "the timer whose hand-over was given up never fired: {:?}",
         count(left, 231).await
+    );
+}
+
+/// Longer than any drain of the scenarios below may take.
+const DRAINED: Duration = Duration::from_secs(10);
+
+/// The last silo of a cluster drains without a window although a timer is
+/// armed, and cleanly, as the timer's table outlives the silo: the timer
+/// sleeps in its store until something touches its reminder grain, and then
+/// fires once.
+pub async fn last_silos_drain_while_timers_are_armed<H: Harness>(binding: H::Binding) {
+    let (right, running, late) = lone_silo::<H>(binding.clone(), false, ClusterConfig::default());
+    let due = TIMER_PERIOD * 30;
+    time(right, 206, "once", adding(due, None, 1)).await;
+    assert_eq!(reminders_held(right, 206).await, Some(RIGHT));
+    let drain = running.drain(DrainConfig::default());
+    let drained = ended_within(&binding, DRAINED, drain).await;
+    assert_eq!(drained, Some(Drained::default()));
+    clock_handed_over(right).await;
+    let left = late.join();
+    advertised(&binding, left).await;
+    binding.sleep(due * 2).await;
+    assert_eq!(count(left, 206).await, Ok(0), "something woke the timer");
+    time(left, 206, "other", adding(DRAINED * 100, None, 10)).await;
+    assert!(
+        eventually(&binding, || async { count(left, 206).await == Ok(1) }).await,
+        "the timer did not fire once its reminder grain was touched"
+    );
+    binding.sleep(due).await;
+    assert_eq!(count(left, 206).await, Ok(1), "the timer fired twice");
+}
+
+/// The last silo of a cluster whose timers' tables end with it drains
+/// without a window, and tells how many grains had timers.
+pub async fn last_silos_tell_of_the_timers_that_end_with_them<H: Harness>(binding: H::Binding) {
+    let (right, running, _late) = lone_silo::<H>(binding.clone(), true, ClusterConfig::default());
+    for (key, name) in [(207, "one"), (207, "two"), (208, "one")] {
+        time(right, key, name, adding(DRAINED * 100, None, 1)).await;
+    }
+    let drain = running.drain(DrainConfig::default());
+    let drained = ended_within(&binding, DRAINED, drain).await;
+    let expected = Drained {
+        unwoken: 2,
+        ..Drained::default()
+    };
+    assert_eq!(drained, Some(expected));
+    clock_handed_over(right).await;
+}
+
+/// A silo that joins while the last one drains, once that one gave up its
+/// reminder grain, takes the timer over, which fires once.
+pub async fn silos_joining_as_the_last_one_drains_take_its_timers<H: Harness>(binding: H::Binding) {
+    let (right, running, late) = lone_silo::<H>(binding.clone(), false, ClusterConfig::default());
+    let due = RESPONSE_TIMEOUT * 2;
+    time(right, 209, "once", adding(due, None, 1)).await;
+    assert_eq!(reminders_held(right, 209).await, Some(RIGHT));
+    let armed = binding.now();
+    let joining = async {
+        let released = eventually(&binding, || async {
+            reminders_held(right, 209).await.is_none()
+        });
+        assert!(released.await, "the reminder grain did not retire");
+        late.join()
+    };
+    let drain = running.drain(DrainConfig::default());
+    let (drained, left) = join(ended_within(&binding, DRAINED, drain), joining).await;
+    assert_eq!(drained, Some(Drained::default()));
+    assert_eq!(reminders_held(right, 209).await, Some(LEFT));
+    binding
+        .sleep((armed + due).saturating_sub(binding.now()))
+        .await;
+    assert!(
+        eventually(&binding, || async { count(left, 209).await == Ok(1) }).await,
+        "the timer never fired"
+    );
+    binding.sleep(due).await;
+    assert_eq!(count(left, 209).await, Ok(1), "the timer fired twice");
+}
+
+/// A directory that does not answer says nothing of who may host a grain:
+/// the drain goes on telling the reminder grain for longer than a round, and
+/// the silo that joins once the directory answers again takes the timer.
+pub async fn drains_keep_timers_while_the_directory_is_silent<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .renew_every(RESPONSE_TIMEOUT / 5)
+        .build();
+    let (right, running, late) = lone_silo::<H>(binding.clone(), false, config);
+    time(right, 210, "late", adding(DRAINED * 100, None, 1)).await;
+    let released = eventually(&binding, || async {
+        reminders_held(right, 210).await.is_none()
+    });
+    assert!(released.await, "the reminder grain did not idle out");
+    assert_eq!(directory(right, Outage(true)).await, Ok(()));
+    let mut drain = Box::pin(running.drain(DrainConfig::default()));
+    let drained = ended_within(&binding, RESPONSE_TIMEOUT * 4, drain.as_mut()).await;
+    assert_eq!(drained, None, "the drain ended on a directory's silence");
+    assert_eq!(directory(right, Outage(false)).await, Ok(()));
+    let left = late.join();
+    let drained = ended_within(&binding, DRAINED, drain).await;
+    assert_eq!(drained.map(|drained| drained.unwoken), Some(0));
+    assert!(
+        eventually(&binding, || async {
+            reminders_held(right, 210).await == Some(LEFT) && clock_slots(left).await == Ok(1)
+        })
+        .await,
+        "the timer did not move once the directory answered"
     );
 }
 
@@ -14364,6 +14552,10 @@ macro_rules! conformance_tests {
             timers_of_a_drained_silo_with_its_own_store_are_lost,
             timers_of_a_drain_cut_short_still_fire_once,
             timers_whose_hand_over_waits_past_the_window_still_fire,
+            last_silos_drain_while_timers_are_armed,
+            last_silos_tell_of_the_timers_that_end_with_them,
+            silos_joining_as_the_last_one_drains_take_its_timers,
+            drains_keep_timers_while_the_directory_is_silent,
             timers_of_many_grains_move_through_a_narrow_directory,
             stops_from_another_silo_win_while_the_timer_s_grain_is_busy,
             stops_win_while_the_timer_s_grain_is_busy_elsewhere,
