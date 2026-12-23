@@ -15687,6 +15687,13 @@ macro_rules! conformance_tests {
             unsaved_entries_are_not_lost_by_a_drain,
             attempts_do_not_cross_yet,
             grains_that_settle_nothing_say_why,
+            attempts_that_waited_too_long_run_nothing,
+            attempts_from_elsewhere_run_and_are_answered,
+            unreadable_attempts_are_answered_and_not_reported,
+            attempts_are_not_sent_on,
+            attempts_from_elsewhere_wait_for_room,
+            drains_answer_attempts_from_elsewhere,
+            fenced_silos_answer_attempts_at_once,
         );
         $crate::conformance_tests!(@topics $harness;
             delisted_types_cost_items_nothing,

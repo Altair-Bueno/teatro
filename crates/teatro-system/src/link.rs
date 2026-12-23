@@ -382,7 +382,8 @@ impl Fate {
     /// certainly did not run. The peer that declined it answers nothing. The
     /// outcome of one that may have arrived may still come after that. The
     /// loss of a one-way message, one with a [`Continuation`] included, is
-    /// [reported](Aftermath::lost) as well. `empty` is an empty buffer.
+    /// [reported](Aftermath::lost) as well. An [attempt](Header::is_attempt)
+    /// is never retried, but given up at once. `empty` is an empty buffer.
     #[must_use]
     pub fn aftermath<B: Clone, P: Clone + PartialEq>(
         self,
@@ -419,6 +420,7 @@ impl Fate {
         let origin = frame.peer.clone().unwrap_or_else(|| me.clone());
         let continuation = frame.continuation.clone();
         if let Some(wait) = retried
+            && !header.is_attempt()
             && let Some(frame) = frame.aged(elapsed)
         {
             let frame = Frame {
@@ -803,6 +805,38 @@ mod tests {
         let retried = Some((PEER, call, Duration::ZERO, Loss::Refused));
         assert_eq!(retry, retried);
         assert_eq!((forget, unanswered, lost), (None, None, None));
+    }
+
+    /// An attempt is answered at once, whatever became of its frame, and never
+    /// sent again. A peer that may be gone is forgotten all the same.
+    #[test]
+    fn attempts_are_never_retried() {
+        let lapse = Duration::from_secs(5);
+        for (fate, error, forgets) in [
+            (Fate::Fenced(lapse), CallError::Refused, false),
+            (Fate::Unreachable, CallError::Refused, false),
+            (Fate::Gone, CallError::Refused, true),
+            (Fate::Full, CallError::Refused, false),
+            (Fate::Declined, CallError::Refused, false),
+            (Fate::Unknown, CallError::NoReply, true),
+        ] {
+            let mut sent = frame(Kind::Call(7), None, None);
+            sent.header.message = crate::ATTEMPT;
+            let answer = Frame::no_reply(sent.header, 7, error, EMPTY);
+            let Aftermath {
+                forget,
+                unanswered,
+                lost,
+                retry,
+            } = aftermath(fate, sent);
+            assert_eq!(unanswered, Some((ME, answer)), "{fate:?}");
+            assert_eq!((lost, retry), (None, None), "{fate:?}");
+            assert_eq!(
+                forget.map(|(peer, _)| peer),
+                forgets.then_some(PEER),
+                "{fate:?}"
+            );
+        }
     }
 
     #[test]

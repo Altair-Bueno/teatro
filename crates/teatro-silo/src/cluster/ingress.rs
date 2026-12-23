@@ -244,7 +244,8 @@ pub(crate) fn decline<S: Silo>(receipt: Sink<S>, why: crate::Declined) {
 }
 
 /// Trace that the message `header` describes, sent first by `origin`, was
-/// given up for `loss`, and [tell](Silo::undelivered) the silo.
+/// given up for `loss`, and [tell](Silo::undelivered) the silo, unless it was
+/// an [attempt](Header::is_attempt), which is made again.
 pub(crate) fn lose<S: Silo>(
     silo: &'static S,
     header: Header,
@@ -261,6 +262,9 @@ pub(crate) fn lose<S: Silo>(
     crate::trace::lost(&given_up.header, given_up.origin.as_ref(), loss, to);
     #[cfg(not(feature = "tracing"))]
     let _: Option<(&'static str, &dyn fmt::Debug)> = to;
+    if given_up.header.is_attempt() {
+        return;
+    }
     fatal_call("an undelivered hook", || silo.undelivered(&given_up));
 }
 
@@ -865,6 +869,7 @@ macro_rules! flavor {
                 Advert, Adverts, Attempt, Ingress, Keeping, Kept, Passage, PhantomData, Requests, Served, Serves, answers_for, call_of, decline, gave_up, give_up, held, lose, outcome_frame, respond, route_for,
                 took, turn_of,
             };
+            use crate::attempt::Offered;
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
             use crate::cluster::{
                 Answer, BufferOf, Callee, Calls, CodecOf, Encoded, GivenBack, Joining, Loss, Network,
@@ -1779,6 +1784,65 @@ macro_rules! flavor {
                 })
             }
 
+            /// Hand the attempt in `frame`, which `peer` sent, to its grain of
+            /// `I`, and answer how far the grain got. The peer hears at once that
+            /// the frame arrived, so that a grain without room holds up none of
+            /// its others. One whose grain lives elsewhere is not sent on: `peer`
+            /// hears where the grain is, and that no answer will come. The silo's
+            /// drains wait for all of this through `passage`, but not for a fence
+            /// to lapse or for a silo that hosts the grain.
+            fn attempted<I, S>(
+                silo: &'static S,
+                peer: PeerOf<S>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                receipt: Sink<S>,
+                passage: Passage<S>,
+            ) -> $task
+            where
+                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
+                CodecOf<S>: Decode<I::Key>,
+                $($bounds)*
+                $($inbound)*
+            {
+                Box::pin(async move {
+                    let header = frame.header;
+                    let origin = frame.peer.clone().unwrap_or(peer);
+                    let sink = sink_of::<S>(silo, &frame, &origin, passage.held);
+                    let receipt = answers_for(receipt);
+                    let decoded = silo.network().and_then(|network| {
+                        let key = network.codec.decode(frame.key.as_ref()).ok()?;
+                        let attempt = teatro::system::Attempt::from_bytes(frame.payload.as_ref())?;
+                        Some((key, crate::attempt::decode::<I, S, _>(silo, &attempt)))
+                    });
+                    let Some((key, decoded)) = decoded else {
+                        return give_up(silo, (header, &origin), Loss::Undecodable, sink, receipt);
+                    };
+                    let asker = Some(origin.clone());
+                    let patience = crate::delivery::Patience::Refuse;
+                    let offered = crate::attempt::$flavor::offer::<I, S>(silo, key, decoded, asker, patience).await;
+                    let progress = match offered {
+                        Offered::Queued(answer) => crate::attempt::answered::<S>(answer).await,
+                        Offered::Answered(progress) => Some(progress),
+                        Offered::Elsewhere(holder) => {
+                            let empty = BufferOf::<S>::from(Vec::new());
+                            let notice = Frame::moved(header, frame.key, empty, holder);
+                            let _spawner_full = spawn_detached(silo, send_frame(silo, origin, notice, Sink::nobody()));
+                            None
+                        }
+                        Offered::Unknown => None,
+                    };
+                    took(receipt);
+                    match progress {
+                        Some(progress) => {
+                            let progress = BufferOf::<S>::from(progress.to_bytes());
+                            sink.complete(Ok(crate::host::Reply(Box::new(Encoded(progress)))));
+                        }
+                        None => sink.fail(CallError::NoReply),
+                    }
+                })
+            }
+
             /// Start the task delivering a request, outcome or topic item
             /// for a grain of `I` that arrived from `peer`.
             fn received<I, S>(
@@ -1797,6 +1861,9 @@ macro_rules! flavor {
                 $($bounds)*
                 $($inbound)*
             {
+                if frame.header.is_attempt() && matches!(frame.header.kind, Kind::Call(_)) {
+                    return start(silo, attempted::<I, S>(silo, peer, frame, receipt, passage));
+                }
                 let deliver = match attempt {
                     Attempt::First => inbound::<I, S>,
                     Attempt::Shut => shut_out::<I, S>,

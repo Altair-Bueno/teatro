@@ -1077,7 +1077,10 @@ macro_rules! flavor {
                         continue;
                     }
                     let now = silo.binding().now();
-                    let spent = began.is_some_and(|began| now.saturating_sub(began) >= attempt.limit);
+                    let spent = match began {
+                        Some(began) => now.saturating_sub(began) >= attempt.limit,
+                        None => now >= attempt.deadline,
+                    };
                     if spent || fence.heard() || asked() {
                         break;
                     }

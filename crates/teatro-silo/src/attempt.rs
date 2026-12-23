@@ -23,11 +23,13 @@ use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
+use crate::cluster::PeerOf;
 use crate::context::Client;
 use crate::flavor::SharedRoute;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
+use crate::host::ReplyReceiver;
 use crate::host::Sink;
 use crate::host::Target;
 
@@ -54,6 +56,8 @@ pub(crate) struct Decoded<R> {
 pub(crate) struct Attempted<R> {
     pub(crate) channel: ChannelId,
     pub(crate) limit: Duration,
+    /// When it is too late to begin, by the clock of this silo.
+    pub(crate) deadline: Duration,
     /// The position of the first entry.
     pub(crate) first: u64,
     pub(crate) entries: Vec<Decoded<R>>,
@@ -87,10 +91,36 @@ impl<R> Attempted<R> {
         Attempted {
             channel: self.channel,
             limit: self.limit,
+            deadline: self.deadline,
             first: self.first,
             entries: entries.collect(),
         }
     }
+}
+
+/// What became of an [`Attempt`] offered to this silo.
+pub(crate) enum Offered<S: Silo> {
+    /// The mailbox of its grain holds it, and its [answer](answered) comes
+    /// from there.
+    Queued(ReplyReceiver<S>),
+    /// It is answered without a turn of its grain.
+    Answered(Progress),
+    /// Its grain lives on another silo, and nothing of it ran.
+    Elsewhere(PeerOf<S>),
+    /// Nobody can tell where its grain lives, or its mailbox did not take it:
+    /// nothing of it ran.
+    Unknown,
+}
+
+/// How far the grain got with an attempt in its mailbox, or `None` when its
+/// activation ended first.
+pub(crate) async fn answered<S: Silo>(mut answer: ReplyReceiver<S>) -> Option<Progress> {
+    let answer = ChannelsOf::<S>::recv(&mut answer).await?.ok()?;
+    answer
+        .0
+        .downcast::<Progress>()
+        .ok()
+        .map(|progress| *progress)
 }
 
 /// What a grain answers that can never run the entry at `position`, for
@@ -103,19 +133,17 @@ pub(crate) const fn held(position: u64, why: Unrunnable) -> Progress {
     }
 }
 
-/// Decode `attempt`, whose first entry is at `first`, into what grains of `J`
-/// take on this silo.
-fn decode<J, S>(
-    silo: &'static S,
-    first: u64,
-    attempt: Attempt<BufferOf<S>>,
-) -> Attempted<Mail<J, S>>
+/// Decode `attempt` into what grains of `J` take on this silo. It may begin
+/// for its limit and a response timeout from now: whoever keeps the messages
+/// hands them over again by then.
+pub(crate) fn decode<J, S, B>(silo: &'static S, attempt: &Attempt<B>) -> Attempted<Mail<J, S>>
 where
+    B: AsRef<[u8]>,
     J: GrainInterface,
     S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
 {
     let now = silo.binding().now();
-    let entries = attempt.entries.into_iter().map(|entry| {
+    let entries = attempt.entries.iter().map(|entry| {
         let decoded = silo.network().and_then(|network| {
             S::Implements::decode_mail(&network.codec, entry.message, entry.payload.as_ref()).ok()
         });
@@ -129,39 +157,131 @@ where
     Attempted {
         channel: attempt.channel,
         limit: attempt.limit,
-        first,
+        deadline: now
+            .saturating_add(attempt.limit)
+            .saturating_add(silo.config().response_timeout),
+        first: attempt.entries.first().map_or(0, |entry| entry.position),
         entries: entries.collect(),
     }
 }
 
 macro_rules! attempts {
     (
-        $flavor:ident, $attempt:ident, [$($send:tt)*], [$($bounds:tt)*],
+        $flavor:ident, $attempt:ident, [$($send:tt)*], [$($offer:tt)*], [$($bounds:tt)*],
         $(#[$doc:meta])*
     ) => {
-        mod $flavor {
+        pub(crate) mod $flavor {
             use super::*;
             use crate::cluster::routed;
             use crate::delivery::Patience;
             use crate::delivery::$flavor as delivery;
+            use crate::delivery::$flavor::Refusal;
             use crate::host::Resolved;
 
-            /// Whether the grain `key` lives on this silo, or would once it
-            /// got a message.
-            async fn lives_here<J, S>(silo: &'static S, key: J::Key) -> bool
+            /// What is answered for the grain `key`, as [`offer`] says, to an
+            /// attempt none of whose entries this silo can decode, the first
+            /// being at `first` and expiring at `deadline`: only the silo where
+            /// the grain lives, or would once it got a message, can tell that
+            /// it can never run them.
+            async fn undecodable<J, S>(
+                silo: &'static S,
+                key: J::Key,
+                asker: Option<PeerOf<S>>,
+                (first, deadline): (u64, Option<Duration>),
+            ) -> Offered<S>
             where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
-                $($bounds)*
+                $($offer)*
             {
                 let activator = match Route::<J>::host(silo).target(silo, &key) {
-                    Target::Refused => return false,
-                    Target::Grain(_) => return true,
-                    Target::Activator(activator) => activator.clone(),
+                    Target::Refused => return Offered::Unknown,
+                    Target::Grain(_) => None,
+                    Target::Activator(activator) => Some(activator.clone()),
                 };
-                let until = delivery::until(silo, None);
-                let resolved = delivery::resolve(silo, activator, key, until, (false, false, false));
-                matches!(resolved.await, Some(Resolved::Local(..)))
+                if let Some(activator) = activator {
+                    let mut fresh = false;
+                    loop {
+                        let until = delivery::until(silo, None);
+                        let asked = (fresh, false, false);
+                        match delivery::resolve(silo, activator.clone(), key.clone(), until, asked).await {
+                            Some(Resolved::Local(..)) => break,
+                            Some(Resolved::Remote(holder)) if !fresh && asker.as_ref() == Some(&holder) => {
+                                fresh = true;
+                            }
+                            Some(Resolved::Remote(holder)) => return Offered::Elsewhere(holder),
+                            Some(Resolved::Draining | Resolved::Nowhere | Resolved::Fenced(_)) | None => {
+                                return Offered::Unknown;
+                            }
+                        }
+                    }
+                }
+                let expired = deadline.is_some_and(|deadline| silo.binding().now() >= deadline);
+                Offered::Answered(if expired {
+                    Progress::default()
+                } else {
+                    held(first, Unrunnable::Undecodable)
+                })
+            }
+
+            /// Queue `attempted` for the grain `key` if it lives on this silo,
+            /// waiting for room in its mailbox for a response timeout at most,
+            /// and while the silo is fenced or drains as `patience` says. When
+            /// the silo remembers the grain on that of `asker`, which sent the
+            /// attempt here, it asks again where the grain lives.
+            pub(crate) async fn offer<J, S>(
+                silo: &'static S,
+                key: J::Key,
+                mut attempted: Attempted<Mail<J, S>>,
+                asker: Option<PeerOf<S>>,
+                patience: Patience,
+            ) -> Offered<S>
+            where
+                J: GrainInterface<Key: Hash>,
+                S: Route<J>,
+                $($offer)*
+            {
+                let Some(first) = attempted.entries.first() else {
+                    return Offered::Answered(Progress::default());
+                };
+                let first = (first.position, first.deadline);
+                let Some(request) = attempted.carry() else {
+                    drop(attempted);
+                    return undecodable::<J, S>(silo, key, asker, first).await;
+                };
+                let (sender, answer) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let mut key = key;
+                let mut value = (request, Box::new(attempted), Sink::awaiting(sender));
+                let mut fresh = false;
+                loop {
+                    let delivered = delivery::deliver_to::<J, S, _, _>(
+                        silo,
+                        routed::<J, S>,
+                        key,
+                        value,
+                        None,
+                        fresh,
+                        false,
+                        false,
+                        patience,
+                        &mut false,
+                        |key, (request, attempted, sink)| {
+                            Envelope::new(key, request, sink, None).attempting(attempted).caused(None)
+                        },
+                    )
+                    .await;
+                    match delivered {
+                        Ok(()) => return Offered::Queued(answer),
+                        Err(Refusal::Remote(holder, at, back)) if !fresh && asker.as_ref() == Some(&holder) => {
+                            (key, value) = (at, back);
+                            fresh = true;
+                        }
+                        Err(Refusal::Remote(holder, ..)) => return Offered::Elsewhere(holder),
+                        Err(
+                            Refusal::Refused(_) | Refusal::Full(_) | Refusal::Ended(_) | Refusal::Fenced(..),
+                        ) => return Offered::Unknown,
+                    }
+                }
             }
 
             /// See [`Client::attempt_local`].
@@ -175,35 +295,12 @@ macro_rules! attempts {
                 S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
                 $($bounds)*
             {
-                let Some(first) = attempt.entries.first().map(|entry| entry.position) else {
-                    return Some(Progress::default());
-                };
-                let mut attempted = decode::<J, S>(silo, first, attempt);
-                let Some(request) = attempted.carry() else {
-                    drop(attempted);
-                    let here = lives_here::<J, S>(silo, key).await;
-                    return here.then(|| held(first, Unrunnable::Undecodable));
-                };
-                let (sender, mut answer) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let delivered = delivery::deliver_to::<J, S, _, _>(
-                    silo,
-                    routed::<J, S>,
-                    key,
-                    (request, Box::new(attempted), Sink::awaiting(sender)),
-                    None,
-                    false,
-                    false,
-                    false,
-                    Patience::Wait,
-                    &mut false,
-                    |key, (request, attempted, sink)| {
-                        Envelope::new(key, request, sink, None).attempting(attempted).caused(None)
-                    },
-                )
-                .await;
-                delivered.ok()?;
-                let answer = ChannelsOf::<S>::recv(&mut answer).await?.ok()?;
-                answer.0.downcast::<Progress>().ok().map(|progress| *progress)
+                let attempted = decode::<J, S, _>(silo, &attempt);
+                match offer::<J, S>(silo, key, attempted, None, Patience::Wait).await {
+                    Offered::Queued(answer) => answered::<S>(answer).await,
+                    Offered::Answered(progress) => Some(progress),
+                    Offered::Elsewhere(_) | Offered::Unknown => None,
+                }
             }
         }
 
@@ -226,7 +323,7 @@ macro_rules! attempts {
 }
 
 attempts!(
-    local, attempt_local, [], [],
+    local, attempt_local, [], [], [],
     /// Have the grain `to` run the messages of `attempt`, which a persistent
     /// channel keeps, and resolve to how far they are settled, as a future
     /// that stays on the current thread.
@@ -250,11 +347,11 @@ attempts!(
     /// [`limit`](Attempt::limit), as the silo is fenced, as a drain asks the
     /// activation to retire, at an entry that can never run or whose time to
     /// live ran out, or as the store refuses a save, which ends the activation.
-    /// An attempt that is still queued as a fence or a drain comes runs
-    /// nothing. What the answer does not tell as settled is to be tried again.
-    /// It may have been saved all the same, when the store answered late or its
-    /// answer was lost: a further attempt finds out, and runs only what is not
-    /// settled.
+    /// An attempt that is still queued as a fence or a drain comes, or for its
+    /// limit and a response timeout, runs nothing. What the answer does not
+    /// tell as settled is to be tried again. It may have been saved all the
+    /// same, when the store answered late or its answer was lost: a further
+    /// attempt finds out, and runs only what is not settled.
     ///
     /// Resolves to `None` when nobody can tell: the grain lives on another
     /// silo, which attempts do not reach yet, or could not be reached or
@@ -271,6 +368,14 @@ attempts!(
 
 attempts!(
     shared, attempt, [+ Send],
+    [
+        ChannelsOf<S>: crate::binding::SendChannels,
+        J::Key: Send,
+        Envelope<J, S, Mail<J, S>>: Send,
+        Envelope<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        crate::host::Resolution<J, S, Mail<J, S>>: Send,
+        crate::host::Resolver<J, S, Mail<J, S>>: Send,
+    ],
     [
         S: SharedRoute<J>,
         J::Key: Send,
