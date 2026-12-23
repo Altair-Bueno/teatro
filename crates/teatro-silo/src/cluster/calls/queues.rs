@@ -165,8 +165,9 @@ enum Fate {
     /// Its leave ended, so that the next call has its turn, but word of how it
     /// fared is still to come: drains wait for that until the call is given up.
     Late,
-    /// Nobody will know how it fared: its turn stays out until its leave
-    /// ended, but no drain waits for it.
+    /// Nobody will know how it fared, or its caller went away before its link
+    /// answered: its turn stays out until its leave ended, unless word of it
+    /// still comes, but no drain waits for it.
     Lost,
 }
 
