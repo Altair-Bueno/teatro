@@ -1,8 +1,26 @@
+mod encoding;
+
 use alloc::vec::Vec;
 use core::time::Duration;
 
 use teatro_core::ChannelId;
+use teatro_core::Message;
 use teatro_core::runtime::Fingerprint;
+
+/// The [`message`](crate::Header::message) of a [call](crate::Kind::Call) that
+/// carries an [`Attempt`] in [its own encoding](Attempt::to_bytes) to the silo
+/// of its grain, and of the reply, which carries a
+/// [`Progress`](Progress::to_bytes). Such a call is never sent again, nor on
+/// to another silo: whoever keeps the entries attempts them again.
+pub const ATTEMPT: Fingerprint = Fingerprint::message::<Attempted>();
+
+/// The name of [`ATTEMPT`]. No grain accepts it.
+struct Attempted;
+
+impl Message for Attempted {
+    const NAME: &'static str = "_teatro.attempt";
+    type Reply = Progress;
+}
 
 /// One-way messages of a persistent channel that a grain runs together, one
 /// after the other, and that are then [settled](Progress) together. Each takes

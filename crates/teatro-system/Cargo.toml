@@ -17,5 +17,8 @@ teatro-macros = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 xxhash-rust = { workspace = true, features = ["const_xxh64"] }
 
+[dev-dependencies]
+insta = { workspace = true }
+
 [lints]
 workspace = true

@@ -4211,6 +4211,7 @@ name = "teatro-system"
 version = "0.1.0"
 dependencies = [
  "derive-where",
+ "insta",
  "serde",
  "teatro-core",
  "teatro-macros",

@@ -34,6 +34,7 @@ mod store;
 mod timer;
 mod topic;
 
+pub use attempt::ATTEMPT;
 pub use attempt::Attempt;
 pub use attempt::Entry;
 pub use attempt::Held;

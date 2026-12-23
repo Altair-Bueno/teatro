@@ -86,6 +86,16 @@ pub struct Header {
     pub trace: Option<TraceContext>,
 }
 
+impl Header {
+    /// Whether the frame carries an [`Attempt`](crate::Attempt), or answers
+    /// one: nobody hears of such a frame that is lost, as whoever keeps the
+    /// entries attempts them again.
+    #[must_use]
+    pub fn is_attempt(&self) -> bool {
+        self.message == crate::ATTEMPT
+    }
+}
+
 /// A span of a distributed trace, as W3C Trace Context identifies it.
 ///
 /// It displays as the `traceparent` of that standard.
