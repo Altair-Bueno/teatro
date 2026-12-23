@@ -8,6 +8,11 @@ authors.workspace = true
 publish = false
 description = "Tokio binding and timer grains for teatro silos."
 
+# Its grains, beside the binaries that split the conformance suite.
+[[test]]
+name = "grains"
+path = "tests/tokio/main.rs"
+
 [dependencies]
 teatro = { workspace = true, features = ["macros"] }
 teatro-silo = { workspace = true }

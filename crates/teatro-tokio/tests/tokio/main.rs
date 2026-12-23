@@ -1,11 +1,10 @@
-//! The integration tests of teatro-tokio, in one binary.
+//! The integration tests of teatro-tokio's grains. The conformance suite
+//! has binaries of its own.
 
 extern crate alloc;
 
 mod bundles;
 mod cluster;
-mod conformance;
-mod conformance_paused;
 mod crashes;
 mod directory;
 mod epoch;

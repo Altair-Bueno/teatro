@@ -31,7 +31,7 @@ use teatro_embassy::EmbassySender;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
 
-use crate::clock;
+use crate::pool;
 
 type Small = EmbassyChannels<3>;
 
@@ -99,7 +99,7 @@ fn senders_on_a_full_channel_run_only_once_there_is_room() {
     for value in 0..3 {
         assert_eq!(Small::try_send(&sender, value), Ok(()));
     }
-    clock::run_beside(pending(), async move {
+    pool::run_beside(pending(), async move {
         let (ran, polled) = mpsc::channel();
         let sender = &sender;
         let mut sending: FuturesUnordered<_> = (0..4)

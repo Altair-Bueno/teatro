@@ -21,6 +21,7 @@ use teatro_silo::Silo as _;
 use teatro_silo::SpawnLocal as _;
 
 use crate::clock;
+use crate::pool;
 
 #[test]
 fn senders_wait_for_an_unbounded_activator_mailbox_holding_n_requests() {
@@ -28,7 +29,7 @@ fn senders_wait_for_an_unbounded_activator_mailbox_holding_n_requests() {
     let silo = Kit::start(binding, None);
     let client = Client::new(silo);
     let grain = GrainId::<CounterApi>::new(1);
-    clock::run(tasks, async move {
+    pool::run(tasks, async move {
         let posts = join_all((0..10).map(|_| client.post_local(&grain, Add(1)))).await;
         assert!(posts.iter().all(Result::is_ok), "a sender lost its message");
         silo.binding().sleep(Duration::from_millis(50)).await;
@@ -50,7 +51,7 @@ fn a_full_task_queue_hands_the_task_back() {
 fn activations_a_full_task_queue_has_no_room_for_start_later() {
     let (binding, tasks) = Embassy::<64, 16>::new();
     let client = Client::new(Kit::start(binding, None));
-    clock::run(tasks, async move {
+    pool::run(tasks, async move {
         let asked = (100..160).map(|key| async move {
             let grain = GrainId::<CounterApi>::new(key);
             let asked = client.request_local(&grain, Add(1)).await;
@@ -78,7 +79,7 @@ impl<const N: usize> Harness for Narrow<N> {
     {
         let (binding, tasks) = Embassy::new();
         let binding = binding.with_since_epoch(clock::SINCE_EPOCH);
-        clock::run(tasks, test(binding));
+        pool::run(tasks, test(binding));
     }
 }
 

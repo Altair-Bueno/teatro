@@ -25,6 +25,7 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
 
 use crate::clock;
+use crate::pool;
 
 /// The driving task takes in four sleeps at a time.
 type Small = Embassy<4, 4>;
@@ -46,7 +47,7 @@ where
         let _ended = polled.send(());
         driving.as_mut().poll(cx).map(|never| match never {})
     });
-    clock::run_beside(counted, test(binding));
+    pool::run_beside(counted, test(binding));
     polls.try_iter().count()
 }
 
@@ -190,7 +191,7 @@ fn a_sleep_that_asked_before_the_driving_task_runs_ends() {
         assert_eq!(EmbassyChannels::recv(&mut started).await, Some(()));
         drive(tasks).await;
     };
-    clock::run_beside(driving, async move {
+    pool::run_beside(driving, async move {
         let sleep = pin!(binding.sleep(SHORT));
         let Either::Right(((), sleep)) = select(sleep, ready(())).await else {
             panic!("the sleep ended at once");

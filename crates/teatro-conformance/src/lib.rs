@@ -15255,9 +15255,22 @@ pub async fn calls_nobody_here_serves_are_declined_while_the_spawner_is_full<H: 
 }
 
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
+///
+/// `($harness:ty)` expands every group. A test binary too big to compile with
+/// all of them names one instead, `($harness:ty, local)`, `cluster`, `room`,
+/// `queues` or `recovery`, and other binaries take the rest. A new list goes
+/// inside one of these groups: a new group would have to be named by every
+/// such binary.
 #[macro_export]
 macro_rules! conformance_tests {
     ($harness:ty) => {
+        $crate::conformance_tests!($harness, local);
+        $crate::conformance_tests!($harness, cluster);
+        $crate::conformance_tests!($harness, room);
+        $crate::conformance_tests!($harness, queues);
+        $crate::conformance_tests!($harness, recovery);
+    };
+    ($harness:ty, local) => {
         $crate::conformance_tests!(@tests $harness;
             virtual_grains_start_from_default_and_keep_writes,
             retired_grains_reload_their_saved_state,
@@ -15318,6 +15331,8 @@ macro_rules! conformance_tests {
             many_activations_start_at_once,
             abandoned_activations_end_under_load,
         );
+    };
+    ($harness:ty, cluster) => {
         $crate::conformance_tests!(@cluster $harness;
             calls_reach_grains_on_other_silos,
             one_way_messages_reach_other_silos,
@@ -15550,6 +15565,8 @@ macro_rules! conformance_tests {
             replies_waiting_at_a_full_link_hold_up_no_refusal,
             calls_nobody_here_serves_are_declined_while_the_spawner_is_full,
         );
+    };
+    ($harness:ty, room) => {
         $crate::conformance_tests!(@executor $harness;
             tasks_the_executor_has_no_room_for_run_later,
             grains_the_executor_has_no_room_for_are_activated_later,
@@ -15578,6 +15595,8 @@ macro_rules! conformance_tests {
             hosted_subscribers_the_fanout_does_not_know_hear_items,
             items_a_fence_holds_back_are_reported_fenced,
         );
+    };
+    ($harness:ty, queues) => {
         $crate::conformance_tests!(@answers $harness;
             calls_given_up_tell_their_first_sender_whether_they_ran,
             outcomes_of_calls_given_up_come_once,
@@ -15670,6 +15689,8 @@ macro_rules! conformance_tests {
             requests_behind_a_refused_save_outlast_activations_that_never_start,
             bursts_for_grains_that_cannot_be_loaded_are_all_reported,
         );
+    };
+    ($harness:ty, recovery) => {
         $crate::conformance_tests!(@replay $harness;
             entries_run_in_order_and_share_saves,
             entries_stay_settled_after_a_reset,

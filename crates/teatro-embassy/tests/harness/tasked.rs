@@ -1,12 +1,17 @@
-//! The conformance suite on a real embassy executor: each scenario runs as
-//! an embassy task next to the task driving the silo, on the std platform
-//! executor, which stops once the scenario task reports on its channel.
+//! The harness of the conformance suite on a real embassy executor: each
+//! scenario runs as an embassy task next to the task driving the silo, on the
+//! std platform executor, which stops once the scenario task reports on its
+//! channel.
 //!
 //! Time comes from the test [`clock`]. With its `scheduler-priority` feature
 //! the executor polls until no task is woken before it asks whether to stop,
 //! so that is where the clock advances. It then blocks until something is
 //! woken, which the [`ticker`] task is by every advance.
 
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
+)]
 #![expect(clippy::unwrap_used, reason = "the harness sets up each test")]
 
 use alloc::boxed::Box;
@@ -46,7 +51,7 @@ async fn ticker() -> ! {
     }
 }
 
-struct Harness;
+pub(crate) struct Harness;
 
 impl teatro_conformance::Harness for Harness {
     type Binding = Embassy<SUITE_CAPACITY, SUITE_CAPACITY>;
@@ -85,7 +90,3 @@ impl teatro_conformance::Harness for Harness {
 impl teatro_conformance::timers::TimerHarness for Harness {
     const EXACT_CLOCK: bool = true;
 }
-
-teatro_conformance::conformance_tests!(Harness);
-
-teatro_conformance::timer_tests!(Harness);

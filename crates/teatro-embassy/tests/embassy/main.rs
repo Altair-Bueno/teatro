@@ -1,17 +1,14 @@
-//! The integration tests of teatro-embassy, in one binary.
-
-#![expect(
-    clippy::redundant_pub_crate,
-    reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
-)]
+//! The integration tests of teatro-embassy's binding. The conformance suite
+//! has binaries of its own.
 
 extern crate alloc;
 
 mod capacity;
 mod channels;
+#[path = "../harness/clock.rs"]
 mod clock;
-mod conformance;
-mod conformance_executor;
+#[path = "../harness/pool.rs"]
+mod pool;
 mod primitives;
 mod sleeps;
 mod waiting;
