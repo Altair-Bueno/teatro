@@ -15687,6 +15687,7 @@ macro_rules! conformance_tests {
             grains_that_call_each_other_while_full_go_on_after_their_deadline,
             calls_waiting_for_a_full_grain_follow_it_home_from_a_drained_silo,
             calls_to_a_full_grain_take_turns_in_order,
+            attempts_to_a_full_grain_elsewhere_take_no_turn,
             calls_that_time_out_hear_whether_they_were_away,
             offered_calls_a_fence_holds_back_are_refused_and_never_sent,
             waiting_calls_follow_a_grain_a_fenced_silo_lost,

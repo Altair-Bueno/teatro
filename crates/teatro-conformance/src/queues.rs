@@ -19,8 +19,12 @@ use futures_util::future::join_all;
 use futures_util::future::select;
 pub use sends::*;
 use teatro::CallError;
+use teatro::ChannelId;
 use teatro::GrainId;
 use teatro::runtime::Fingerprint;
+use teatro::system::ATTEMPT;
+use teatro::system::Attempt;
+use teatro::system::Entry;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
@@ -562,6 +566,57 @@ pub async fn calls_to_a_full_grain_take_turns_in_order<H: Harness>(binding: H::B
     };
     let (answers, ()) = join(join_all(calls), playing).await;
     assert_eq!(answers, [Ok(1), Ok(2), Ok(3)]);
+}
+
+/// An attempt takes no turn: while the only one of a full grain is out, it
+/// leaves at once, ahead of the call that waits in the queue of the grain, to
+/// wait for room on the silo of the grain.
+pub async fn attempts_to_a_full_grain_elsewhere_take_no_turn<H: Harness>(binding: H::Binding) {
+    let key = 150;
+    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let counter = GrainId::<CounterApi>::new(key);
+    let asked = all_ask(left, key, 2);
+    let playing = async {
+        for _ in 0..2 {
+            told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+        }
+        // The turn stays out until the link hears what became of this offer.
+        let offer = comes(&binding, &mut right).await;
+        assert!(offer.0.header.leave.is_some(), "it has no leave");
+        let entry = Entry {
+            position: 1,
+            message: Fingerprint::message::<Add>(),
+            payload: 1_u32.to_le_bytes().to_vec(),
+            ttl: None,
+        };
+        let attempt = Attempt {
+            channel: ChannelId::from_bytes([7; 16]),
+            limit: Duration::MAX,
+            entries: alloc::vec![entry],
+        };
+        let mut attempting = pin!(left.attempt_local(&counter, attempt));
+        let came = {
+            let next = pin!(comes(&binding, &mut right));
+            let Either::Right((came, _)) = select(attempting.as_mut(), next).await else {
+                unreachable!("the attempt waited for a turn");
+            };
+            came
+        };
+        let frame = told::<H::Binding>(came, Ok(()));
+        assert_eq!(
+            frame.header.message, ATTEMPT,
+            "a call left before the attempt"
+        );
+        // The other call waited all along: it leaves once the turn is back.
+        let frame = told::<H::Binding>(offer, Ok(()));
+        answered(left, RIGHT, &frame, 1).await;
+        let frame = told::<H::Binding>(comes(&binding, &mut right).await, Ok(()));
+        assert!(frame.header.leave.is_some(), "it left without a turn");
+        answered(left, RIGHT, &frame, 2).await;
+    };
+    let (mut asked, ()) = join(asked, playing).await;
+    asked.sort_unstable_by_key(|asked| asked.unwrap_or_default());
+    assert_eq!(asked, [Ok(1), Ok(2)]);
 }
 
 /// Of two calls whose time runs out, the one that waits is told that it was
