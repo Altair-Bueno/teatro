@@ -1028,6 +1028,7 @@ macro_rules! flavor {
                 unsaved.settle(late);
                 if !late {
                     progress.settled = ran;
+                    progress.unsaved = None;
                 }
                 Some(kept)
             }
@@ -1080,9 +1081,10 @@ macro_rules! flavor {
                     if spent || fence.heard() || asked() {
                         break;
                     }
+                    // What is settled must not pass an entry that did not run:
+                    // the channel would forget it unseen if this answer is lost.
                     if entry.deadline.is_some_and(|deadline| now >= deadline) {
-                        progress.expired.push(position);
-                        continue;
+                        break;
                     }
                     let Some(request) = request else {
                         progress.held = Some(Held { position, why: Unrunnable::Undecodable });
@@ -1092,6 +1094,7 @@ macro_rules! flavor {
                     let envelope = Envelope::new(id.key().clone(), request, Sink::ignore(), entry.deadline)
                         .caused(entry.message);
                     let at = (attempt.channel, position);
+                    progress.unsaved = Some(position);
                     let asked = turn!(silo, envelope, entry_turn(silo, &mut kept.0, at, envelope)).await;
                     ran = Some(position);
                     waiting = true;

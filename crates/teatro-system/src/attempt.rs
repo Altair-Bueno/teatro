@@ -30,20 +30,24 @@ pub struct Entry<B> {
     pub message: Fingerprint,
     /// The message, encoded with the cluster's codec.
     pub payload: B,
-    /// How long it may still wait for its turn to begin, unless for ever.
+    /// How long it may still wait for its turn to begin, unless for ever. The
+    /// attempt ends before an entry that waited longer. Whoever keeps the
+    /// messages finds that out by its own clock, and hands it over no more.
     pub ttl: Option<Duration>,
 }
 
 /// How far a grain got with an [`Attempt`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Progress {
     /// The highest position of the channel that the grain settled, in this
-    /// attempt or before it: up to it, every entry either ran and never runs
-    /// again, or [expired](Self::expired).
+    /// attempt or before it: every entry handed to it up to there ran, and
+    /// never runs again.
     pub settled: Option<u64>,
-    /// The entries that never ran in this attempt and never will, as their
-    /// time to live ran out.
-    pub expired: Vec<u64>,
+    /// The highest position of an entry that ran in this attempt and is not
+    /// settled, as its save was refused or came too late. No entry behind it
+    /// ran in this attempt, and without one, none behind
+    /// [`settled`](Self::settled) did.
+    pub unsaved: Option<u64>,
     /// The entry that kept those from it on from running, if one did.
     pub held: Option<Held>,
 }

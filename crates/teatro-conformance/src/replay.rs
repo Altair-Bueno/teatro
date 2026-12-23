@@ -604,6 +604,14 @@ fn unknown(n: u32) -> Entry<Vec<u8>> {
     }
 }
 
+/// The entry at position `n`, whose time to live ran out.
+fn expired(n: u32) -> Entry<Vec<u8>> {
+    Entry {
+        ttl: Some(Duration::ZERO),
+        ..enter(n, How::Save)
+    }
+}
+
 /// The attempt to run `entries` of [`LOG`].
 fn attempt(entries: impl IntoIterator<Item = Entry<Vec<u8>>>) -> Attempt<Vec<u8>> {
     Attempt {
@@ -621,12 +629,22 @@ fn settled(position: u32) -> Progress {
     }
 }
 
+/// What a grain answers that settled everything up to `settled`, and ran the
+/// entry `position` without a save that counts.
+fn unsaved(settled: Option<u32>, position: u32) -> Progress {
+    Progress {
+        settled: settled.map(u64::from),
+        unsaved: Some(position.into()),
+        held: None,
+    }
+}
+
 /// What a grain answers that settled everything up to `settled`, and can never
 /// run the entry `position`.
 fn held(settled: Option<u32>, position: u32, why: Unrunnable) -> Progress {
     Progress {
         settled: settled.map(u64::from),
-        expired: Vec::new(),
+        unsaved: None,
         held: Some(Held {
             position: position.into(),
             why,
@@ -1134,7 +1152,7 @@ pub async fn entries_behind_a_refused_save_run_again<H: Harness>(binding: H::Bin
         ])
     };
     reading.order([Order::Take, Order::Refuse]);
-    assert_eq!(site.attempt(entries()).await, Some(settled(1)));
+    assert_eq!(site.attempt(entries()).await, Some(unsaved(Some(1), 3)));
     reading
         .expect([
             Event::Loaded,
@@ -1146,7 +1164,7 @@ pub async fn entries_behind_a_refused_save_run_again<H: Harness>(binding: H::Bin
         ])
         .await;
     reading.order([Order::Take, Order::Refuse]);
-    assert_eq!(site.attempt(entries()).await, Some(settled(3)));
+    assert_eq!(site.attempt(entries()).await, Some(unsaved(Some(3), 4)));
     reading
         .expect([
             Event::Loaded,
@@ -1187,35 +1205,51 @@ pub async fn entries_that_fail_are_settled<H: Harness>(binding: H::Binding) {
     assert!(reading.is_quiet());
 }
 
-/// An entry whose time ran out does not run. The answer names it, and nobody
-/// else hears of it, while those around it run.
-pub async fn expired_entries_are_named_and_never_run<H: Harness>(binding: H::Binding) {
+/// An entry whose time ran out does not run, and ends its attempt after those
+/// before it settled: what the answer tells as settled does not pass it. Once
+/// it is handed over no more, those behind it run.
+pub async fn expired_entries_end_their_attempt<H: Harness>(binding: H::Binding) {
     let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    let expired = |n| Entry {
-        ttl: Some(Duration::ZERO),
-        ..enter(n, How::Save)
-    };
     let entries = [enter(1, How::Defer), expired(2), enter(3, How::Defer)];
-    let progress = Progress {
-        settled: Some(3),
-        expired: alloc::vec![2],
-        held: None,
+    assert_eq!(site.attempt(attempt(entries)).await, Some(settled(1)));
+    assert_eq!(site.attempt(attempt([expired(2)])).await, Some(settled(1)));
+    reading
+        .expect([Event::Loaded, Event::Ran(1), Event::Saved(alloc::vec![1])])
+        .await;
+    assert!(reading.is_quiet());
+    let entries = attempt([enter(3, How::Defer)]);
+    assert_eq!(site.attempt(entries).await, Some(settled(3)));
+    reading
+        .expect([Event::Ran(3), Event::Saved(alloc::vec![1, 3])])
+        .await;
+}
+
+/// An entry that expired in an attempt its channel gave up is passed over by
+/// no answer, so the channel that hears only the one to a later attempt still
+/// finds it.
+pub async fn attempts_given_up_pass_no_expired_entry<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    site.post(KEY, 9, How::Pause).await;
+    let relief = reading.pausing().await;
+    let entries = [enter(1, How::Defer), expired(2), enter(3, How::Defer)];
+    let later = async {
+        let relieving = async { drop(relief) };
+        join(site.attempt(attempt([enter(1, How::Defer)])), relieving)
+            .await
+            .0
     };
-    assert_eq!(site.attempt(attempt(entries)).await, Some(progress));
+    let (given_up, later) = join(site.attempt(attempt(entries)), later).await;
+    assert_eq!(given_up, Some(settled(1)));
+    assert_eq!(later, Some(settled(1)));
     reading
         .expect([
             Event::Loaded,
+            Event::Ran(9),
+            Event::Saved(alloc::vec![9]),
             Event::Ran(1),
-            Event::Ran(3),
-            Event::Saved(alloc::vec![1, 3]),
+            Event::Saved(alloc::vec![9, 1]),
         ])
         .await;
-    let progress = Progress {
-        settled: Some(3),
-        expired: alloc::vec![4],
-        held: None,
-    };
-    assert_eq!(site.attempt(attempt([expired(4)])).await, Some(progress));
     assert!(reading.is_quiet());
 }
 
@@ -1284,7 +1318,7 @@ pub async fn entries_saved_late_are_not_claimed_as_settled<H: Harness>(binding: 
         drop(relief);
     };
     let (progress, ()) = join(site.attempt(entries()), fencing).await;
-    assert_eq!(progress, Some(Progress::default()));
+    assert_eq!(progress, Some(unsaved(None, 1)));
     reading.expect([Event::Saved(alloc::vec![1])]).await;
     assert_eq!(site.attempt(entries()).await, Some(settled(2)));
     reading
@@ -1480,7 +1514,7 @@ pub async fn unsaved_entries_are_not_lost_by_a_drain<H: Harness>(binding: H::Bin
     };
     let entries = attempt([enter(1, How::Defer), enter(2, How::Pause)]);
     let (progress, drained) = join(site.attempt(entries), draining).await;
-    assert_eq!(progress, Some(Progress::default()));
+    assert_eq!(progress, Some(unsaved(None, 2)));
     assert_eq!(drained, Drained::default());
     reading
         .expect([Event::Loaded, Event::Ran(1), Event::Ran(2), Event::Refused])

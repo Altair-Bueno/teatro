@@ -98,7 +98,7 @@ impl<R> Attempted<R> {
 pub(crate) const fn held(position: u64, why: Unrunnable) -> Progress {
     Progress {
         settled: None,
-        expired: Vec::new(),
+        unsaved: None,
         held: Some(Held { position, why }),
     }
 }
@@ -248,12 +248,13 @@ attempts!(
     ///
     /// The attempt ends before its last entry once it ran for its
     /// [`limit`](Attempt::limit), as the silo is fenced, as a drain asks the
-    /// activation to retire, at an entry that can never run, or as the store
-    /// refuses a save, which ends the activation. An attempt that is still
-    /// queued as a fence or a drain comes runs nothing. What the answer does
-    /// not tell as settled is to be tried again. It may have been saved all the
-    /// same, when the store answered late or its answer was lost: a further
-    /// attempt finds out, and runs only what is not settled.
+    /// activation to retire, at an entry that can never run or whose time to
+    /// live ran out, or as the store refuses a save, which ends the activation.
+    /// An attempt that is still queued as a fence or a drain comes runs
+    /// nothing. What the answer does not tell as settled is to be tried again.
+    /// It may have been saved all the same, when the store answered late or its
+    /// answer was lost: a further attempt finds out, and runs only what is not
+    /// settled.
     ///
     /// Resolves to `None` when nobody can tell: the grain lives on another
     /// silo, which attempts do not reach yet, or could not be reached or
