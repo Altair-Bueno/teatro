@@ -53,6 +53,7 @@ use crate::Kit;
 use crate::LEFT;
 use crate::Lapse;
 use crate::LastReport;
+use crate::Lasting;
 use crate::NEVER_RECEIVED;
 use crate::REFUSED;
 use crate::RESPONSE_TIMEOUT;
@@ -409,28 +410,68 @@ pub async fn offered_sends_that_come_back_keep_their_end<H: Harness>(binding: H:
 
 /// A one-way message that waited for a place, left, and comes back from a full
 /// grain waits for its turn no longer than one response timeout after it was
-/// sent.
+/// sent, also when it may arrive for a minute.
 pub async fn sends_that_waited_for_a_place_keep_their_end<H: Harness>(binding: H::Binding) {
-    let key = 173;
     let mut config = offering(1);
     config.in_flight = Capacity::ONE;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Host, config, key).await;
-    assert!(sends(left, key, 1).await);
-    let first = comes(&binding, &mut right).await;
-    let arrives = async {
-        binding.sleep(RESPONSE_TIMEOUT / 2).await;
-        told::<H::Binding>(first, Ok(()));
-        comes(&binding, &mut right).await
-    };
-    let (sent, came) = join(sends(left, key, 2), arrives).await;
-    assert!(sent, "the message came back");
-    told::<H::Binding>(came, Err(Declined::Full));
+    for lasts in [false, true] {
+        let key = 173;
+        let (left, mut right, _third) = wired::<H>(&binding, Role::Host, config.clone(), key).await;
+        assert!(sends(left, key, 1).await);
+        let first = comes(&binding, &mut right).await;
+        let arrives = async {
+            binding.sleep(RESPONSE_TIMEOUT / 2).await;
+            told::<H::Binding>(first, Ok(()));
+            comes(&binding, &mut right).await
+        };
+        let sending = async {
+            if lasts {
+                let counter = GrainId::<CounterApi>::new(key);
+                left.post_local(&counter, Lasting { n: 2 }).await.is_ok()
+            } else {
+                sends(left, key, 2).await
+            }
+        };
+        let (sent, came) = join(sending, arrives).await;
+        assert!(sent, "the message came back");
+        told::<H::Binding>(came, Err(Declined::Full));
+        let offer = comes(&binding, &mut right).await;
+        assert_eq!(offered::<H::Binding>(&offer), 2_u32.to_le_bytes());
+        let leave = offer.0.header.leave.unwrap_or_default();
+        assert!(leave < RESPONSE_TIMEOUT / 2, "it may wait for {leave:?}");
+        told::<H::Binding>(offer, Ok(()));
+        assert!(stays_quiet(&binding, &mut right).await, "it came twice");
+    }
+}
+
+/// A one-way message that may arrive for a minute keeps that time although it
+/// waited for a full grain: when the silo of the grain is fenced, it rests
+/// until the claims lapsed, also for longer than a response timeout, and then
+/// arrives.
+pub async fn sends_with_time_left_outlast_a_fence_after_a_full_grain<H: Harness>(
+    binding: H::Binding,
+) {
+    let key = 174;
+    let (left, mut right, _third) = wired::<H>(&binding, Role::Host, offering(1), key).await;
+    let counter = GrainId::<CounterApi>::new(key);
+    assert!(left.post_local(&counter, Lasting { n: 1 }).await.is_ok());
+    told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
     let offer = comes(&binding, &mut right).await;
-    assert_eq!(offered::<H::Binding>(&offer), 2_u32.to_le_bytes());
-    let leave = offer.0.header.leave.unwrap_or_default();
-    assert!(leave < RESPONSE_TIMEOUT / 2, "it may wait for {leave:?}");
-    told::<H::Binding>(offer, Ok(()));
+    assert_eq!(offered::<H::Binding>(&offer), 1_u32.to_le_bytes());
+    let lapse = RESPONSE_TIMEOUT * 3 / 2;
+    told::<H::Binding>(offer, Err(Declined::Fenced(lapse)));
+    let came = comes(&binding, &mut right).await;
+    assert_eq!(came.0.payload, 1_u32.to_le_bytes());
+    let left_of_it = came.0.header.ttl.unwrap_or_default();
+    assert!(
+        left_of_it > RESPONSE_TIMEOUT * 2,
+        "it has {left_of_it:?} left"
+    );
+    told::<H::Binding>(came, Ok(()));
     assert!(stays_quiet(&binding, &mut right).await, "it came twice");
+    for lost in [REFUSED, NEVER_RECEIVED] {
+        assert_eq!(count(left, lost).await, Ok(0));
+    }
 }
 
 /// A drain that begins once the time of an offered one-way message is over

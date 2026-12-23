@@ -415,12 +415,14 @@ macro_rules! grain {
                     let until = times.leaves_by();
                     // A one-way message whose grain's silo takes nothing now
                     // may rest until it expires, and then waits as long as one
-                    // that is sent.
+                    // that is sent. One that found no room waits for that no
+                    // longer than when it was sent, however long it may live.
                     let until = if frame.header.kind == Kind::Send && loss != Loss::Refused {
                         let patient = rests.saturating_add(silo.config().response_timeout);
                         until.map_or(patient, |until| until.min(patient))
                     } else {
-                        delivery::until(silo, until)
+                        let until = delivery::until(silo, until);
+                        frame.id.map_or(until, |sent| sent.until.min(until))
                     };
                     let back = GivenBack {
                         call: call.clone(),

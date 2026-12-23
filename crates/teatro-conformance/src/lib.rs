@@ -345,6 +345,10 @@ pub trait CounterApi {
     /// Suite message `kit.counter.expiring`.
     #[message(ttl = Duration::from_millis(50))]
     fn expiring();
+    /// Suite message `kit.counter.lasting`: count `n` more, whenever that
+    /// arrives within a minute.
+    #[message(ttl = Duration::from_secs(60))]
+    fn lasting(n: u32);
     /// Suite message `kit.counter.activations`.
     #[query]
     fn activations() -> u32;
@@ -518,6 +522,17 @@ impl<C> LocalHandle<Tap, C> for Counter {
 impl<C> LocalHandle<Expiring, C> for Counter {
     fn handle(&mut self, Expiring: Expiring, _: &mut C) -> impl Future<Output = Result<(), ()>> {
         self.count += 1;
+        ready(Ok(()))
+    }
+}
+
+impl<C> LocalHandle<Lasting, C> for Counter {
+    fn handle(
+        &mut self,
+        Lasting { n }: Lasting,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), ()>> {
+        self.count += n;
         ready(Ok(()))
     }
 }
@@ -3354,7 +3369,7 @@ macro_rules! kit_wire {
 kit_wire!(
     units: Get, Fail, Erase, Expiring, Activations, LastReport, Total, Mutate, Measure, Peek, Lend, Kept, Due;
     numbers: Add { 0 }, Stash { n }, Note { n }, Poke { other }, Survey { other }, Listen { stream },
-        Unlisten { stream }, Swell { n };
+        Unlisten { stream }, Swell { n }, Lasting { n };
     durations: Slow { duration }, Busy { duration }, Plod { duration }, Arm { due },
 );
 
@@ -15667,6 +15682,7 @@ macro_rules! conformance_tests {
             sends_whose_receipt_is_late_are_reported_once,
             offered_sends_that_come_back_keep_their_end,
             sends_that_waited_for_a_place_keep_their_end,
+            sends_with_time_left_outlast_a_fence_after_a_full_grain,
             drains_wait_for_sends_their_links_still_have,
             outcomes_for_a_full_grain_wait_there,
             calls_into_a_grain_that_stays_full_end_refused,

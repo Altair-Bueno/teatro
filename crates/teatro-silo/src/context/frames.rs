@@ -209,12 +209,7 @@ macro_rules! links_side {
                     let left = frame.id.map_or(timeout, |sent| {
                         sent.until.saturating_sub(silo.binding().now()).saturating_add(elapsed)
                     });
-                    let ttl = frame.header.ttl;
-                    frame.header.ttl = if frame.id.is_some() && fate == teatro::system::Fate::Full {
-                        ttl.into_iter().chain([left]).min()
-                    } else {
-                        ttl.or(Some(left))
-                    };
+                    frame.header.ttl = frame.header.ttl.or(Some(left));
                 }
                 let aftermath = silo.network().map(|network| {
                     let empty = BufferOf::<S>::from(alloc::vec::Vec::new());
