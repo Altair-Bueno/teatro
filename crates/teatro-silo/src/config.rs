@@ -154,9 +154,11 @@ pub enum Pacing {
 /// network, and the turn of a firing ends only once that grain retired, its
 /// outcome reaches nobody. With a store that outlives the silo, the timer is
 /// still in its table then, and a one-shot whose turn ran is delivered again
-/// once something activates its reminder grain. Neither the drain nor
+/// once something activates its reminder grain. When the timer's grain ran on
+/// the silo of its reminder grain, neither the drain nor
 /// [`Silo::undelivered`](crate::Silo::undelivered) tells of that outcome, as no
-/// message is lost with it.
+/// message is lost with it. An outcome that travels as a frame, as that of a
+/// firing sent from another silo, is told like any other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, bon::Builder)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FiringConfig {
