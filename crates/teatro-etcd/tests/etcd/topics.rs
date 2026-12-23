@@ -265,7 +265,8 @@ async fn revoke(endpoint: &str, cluster: &str, silo: KitPeer) {
         .kvs()
         .iter()
         .find_map(|kv| {
-            let (id, peer) = kv.value().split_first_chunk::<8>()?;
+            let (id, rest) = kv.value().split_first_chunk::<8>()?;
+            let (_number, peer) = rest.split_first_chunk::<8>()?;
             (postcard::from_bytes::<KitPeer>(peer).ok()? == silo).then(|| i64::from_be_bytes(*id))
         })
         .unwrap();

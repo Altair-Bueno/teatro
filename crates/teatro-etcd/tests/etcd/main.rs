@@ -9,6 +9,7 @@ mod cluster;
 mod directory;
 mod gate;
 mod hang;
+mod lapses;
 mod members;
 mod security;
 mod tonic;

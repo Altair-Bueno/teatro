@@ -225,7 +225,7 @@ async fn sender(peer: &Peer, cluster: ClusterConfig) -> Site {
     };
     let registry = GrainId::<RegistryApi>::new(peer.clone());
     let advertised = site.caller.0.request(&registry, hosts).await.unwrap();
-    assert_eq!(advertised.reply().await, Ok(Ok(())));
+    assert_eq!(advertised.reply().await, Ok(()));
     site
 }
 

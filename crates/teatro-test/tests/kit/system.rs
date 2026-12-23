@@ -21,7 +21,6 @@ use teatro::system::Enlist;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
-use teatro::system::Lapsed;
 use teatro::system::Presence;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
@@ -30,6 +29,8 @@ use teatro::system::StreamApi;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
 use teatro::system::SubscribersApi;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::TraceContext;
@@ -190,7 +191,8 @@ fn what_silos_and_reminders_store_or_publish_keeps_its_encoding() {
                 revision: 300,
             },
         )
-        .sample("lease lapsed", &Lapsed)
+        .sample("lease term", &Term(300))
+        .sample("silo superseded", &Superseded)
         .sample("reminder once", &Schedule::Once(Duration::new(60, 7)))
         .sample("reminder every", &Schedule::Every(Duration::new(60, 7)))
         .sample("reminder name", &ReminderName::new("water the plants"));

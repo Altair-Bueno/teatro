@@ -552,8 +552,8 @@ macro_rules! flavor {
 
             use teatro::runtime::{Decode, DecodeMail, DecodeRequest, Encode, EncodeMail, Fingerprint};
             use teatro::system::{
-                Advertise, Continuation, Frame, Header, Kind, Lapsed,
-                Leave, Locate, Receive, Renew, SpawnApi, Transmit,
+                Advertise, Continuation, Frame, Header, Kind,
+                Leave, Locate, Receive, Renew, SpawnApi, Superseded, Term, Transmit,
             };
             use teatro::GrainInterface;
 
@@ -1461,14 +1461,17 @@ macro_rules! flavor {
                 crate::context::Awaiting::<S, M::Reply>::new(silo, receiver).reply().await.ok()
             }
 
-            /// Renew the silo's lease for `lease`, and report how the
-            /// directory answered.
-            async fn renew<S>(silo: &'static S, lease: Duration) -> Renewal
+            /// How the directory answered a renewal, if it did.
+            type Renewed = Option<Result<Term, Superseded>>;
+
+            /// Renew the silo's lease for `lease`, and hand back which
+            /// lease the directory answered that the silo holds, if it did.
+            async fn renew<S>(silo: &'static S, lease: Duration) -> Renewed
             where
                 S: Silo,
                 $($bounds)*
             {
-                Renewal::from(ask_directory(silo, Renew { lease }).await)
+                ask_directory(silo, Renew { lease }).await
             }
 
             /// Advertise one served interface for `lease`, for every key the
@@ -1490,7 +1493,7 @@ macro_rules! flavor {
                 let asked = eligible
                     .into_iter()
                     .map(|eligible| ask_directory(silo, Advertise { interface, version, eligible, lease }));
-                join_all(asked).await.into_iter().all(|answer| answer == Some(Ok(())))
+                join_all(asked).await.into_iter().all(|answer| answer.is_some())
             }
 
             /// [`advertise`], telling which of the silo's advertisements it
@@ -1605,22 +1608,29 @@ macro_rules! flavor {
                 ChannelsOf::<S>::recv(&mut tells).await
             }
 
-            /// How the directory answered a renewal of the lease.
+            /// What the answer to a renewal means for the silo's lease.
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             enum Renewal {
-                /// The lease was renewed.
+                /// The lease the silo knew was renewed.
                 Confirmed,
                 /// The renewal went unanswered.
                 Unconfirmed,
-                /// The silo's lease had lapsed.
+                /// The silo holds another lease than the one it knew,
+                /// which lapsed.
                 Lapsed,
+                /// The silo holds no lease, and gets none while a later run
+                /// of its name lives.
+                Superseded,
             }
 
-            impl From<Option<Result<(), Lapsed>>> for Renewal {
-                fn from(answer: Option<Result<(), Lapsed>>) -> Self {
+            impl Renewal {
+                /// What `answer` means for a silo that knew the lease
+                /// `known`, which becomes the one answered, if one was.
+                fn of(answer: Renewed, known: &mut Term) -> Self {
                     match answer {
-                        Some(Ok(())) => Self::Confirmed,
-                        Some(Err(Lapsed)) => Self::Lapsed,
+                        Some(Ok(held)) if core::mem::replace(known, held) == held => Self::Confirmed,
+                        Some(Ok(_)) => Self::Lapsed,
+                        Some(Err(Superseded)) => Self::Superseded,
                         None => Self::Unconfirmed,
                     }
                 }
@@ -1639,9 +1649,9 @@ macro_rules! flavor {
 
             /// What a [`Membership`] hears while it runs.
             enum News<S: Silo> {
-                /// The directory answered the renewal of the lease, or did
+                /// The directory answered which lease the silo holds, or did
                 /// not.
-                Renewed(Renewal),
+                Renewed(Renewed),
                 /// The directory confirmed one of the advertisements, or
                 /// did not.
                 Advertised(usize, bool),
@@ -1684,8 +1694,11 @@ macro_rules! flavor {
             /// Tell every activator what the answer to a renewal means for
             /// the silo's lease, and hand back whether the silo is still
             /// fenced. `fenced` tells whether it was as the renewal was
-            /// asked, and `alarms` of fences since, which it cannot lift. Going by the order they came in, not by the clock,
-            /// keeps a fence and a renewal within one tick apart.
+            /// asked, and `alarms` of fences since, which it cannot lift.
+            /// Going by the order they came in, not by the clock, keeps a
+            /// fence and a renewal within one tick apart. Told again that it
+            /// was superseded, the silo stays as it is: of several fences, the
+            /// earliest lapse counts.
             fn judge<S: Silo>(
                 silo: &'static S,
                 fences: &[crate::host::Fence<S>],
@@ -1708,6 +1721,12 @@ macro_rules! flavor {
                         tracing::info!(target: crate::trace::CLUSTER, "silo fence lifted: its lease was renewed");
                         fence(silo, fences, Standing::Renewed);
                         false
+                    }
+                    Renewal::Superseded => {
+                        #[cfg(feature = "tracing")]
+                        tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: a later run took its name");
+                        fence(silo, fences, Standing::Fenced(silo.binding().now()));
+                        true
                     }
                     Renewal::Confirmed => since,
                     Renewal::Unconfirmed => {
@@ -1815,12 +1834,19 @@ macro_rules! flavor {
                 /// lease, another silo may claim this silo's grains once the
                 /// directory lets its claims lapse, so it fences its
                 /// activations, which stop serving before then. When the
-                /// directory reports the lease lapsed, the claims are gone
-                /// already: the silo fences its activations at once, and
-                /// claims afresh under the lease the directory granted it.
+                /// directory names another lease than the one the silo knew,
+                /// that one lapsed, and the claims are gone already: the silo
+                /// fences its activations at once, and claims afresh under
+                /// the lease the directory granted it.
                 /// Renewing again lifts a fence, wherever it came from, once
                 /// a renewal asked after it was confirmed: a renewal due as
                 /// the lease ends is asked after that fence, and lifts it.
+                ///
+                /// When the directory says that a later run of the silo's
+                /// name superseded it, the claims are gone as well, but there
+                /// is no lease to claim under: the silo fences at once and
+                /// goes on renewing. A lease granted once the later run is
+                /// gone is another one, and lifts the fence as after a lapse.
                 ///
                 /// As each renewal ends, the silo advertises, all at once
                 /// and beside the renewals that follow: an advertisement
@@ -1860,6 +1886,7 @@ macro_rules! flavor {
                     let mut confirmed = silo.binding().now();
                     let mut asked = confirmed;
                     let mut fenced = false;
+                    let mut term = Term::OPENING;
                     let mut draining = None::<crate::host::Done<S>>;
                     let mut advertising = FuturesUnordered::new();
                     let mut renewing = pin!(renew(silo, self.lease).fuse());
@@ -1872,8 +1899,8 @@ macro_rules! flavor {
                             if let Poll::Ready(Some(done)) = ChannelsOf::<S>::poll_recv(left, cx) {
                                 return Poll::Ready(News::<S>::Moved(Phase::Drained(done)));
                             }
-                            if let Poll::Ready(renewal) = renewing.as_mut().poll(cx) {
-                                return Poll::Ready(News::Renewed(renewal));
+                            if let Poll::Ready(answer) = renewing.as_mut().poll(cx) {
+                                return Poll::Ready(News::Renewed(answer));
                             }
                             if let Poll::Ready(Some((at, confirmed))) = advertising.poll_next_unpin(cx) {
                                 return Poll::Ready(News::Advertised(at, confirmed));
@@ -1894,12 +1921,13 @@ macro_rules! flavor {
                         .await;
                         let mut ask = Vec::new();
                         match news {
-                            News::Renewed(renewal) => {
+                            News::Renewed(answer) => {
+                                let renewal = Renewal::of(answer, &mut term);
                                 fenced = judge(silo, fences, renewal, fenced, alarms);
                                 if renewal == Renewal::Lapsed {
                                     adverts.lapse();
                                 }
-                                if renewal != Renewal::Unconfirmed {
+                                if matches!(renewal, Renewal::Confirmed | Renewal::Lapsed) {
                                     confirmed = asked;
                                     deadline.set(silo.binding().sleep(self.unconfirmed(silo, confirmed)).fuse());
                                 }

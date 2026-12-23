@@ -25,11 +25,12 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro_router::Alone;
 use teatro_router::Beyond;
 use teatro_router::FindRoute;
@@ -85,15 +86,15 @@ impl Pinned for Domain {}
 duplicate! {
 [
     handle_trait maybe_send message reply answer;
-    [LocalHandle] [] [Renew] [Result<(), Lapsed>] [Err(Lapsed)];
+    [LocalHandle] [] [Renew] [Result<Term, Superseded>] [Err(Superseded)];
     [LocalHandle] [] [Leave] [()] [()];
-    [LocalHandle] [] [Advertise<Vec<u8>>] [Result<(), Lapsed>] [Ok(())];
+    [LocalHandle] [] [Advertise<Vec<u8>>] [()] [()];
     [LocalHandle] [] [Release<Vec<u8>>] [()] [()];
     [LocalHandle] [] [Claim<Vec<u8>, Peer>] [Result<(), Claimed<Peer>>] [Err(Claimed(HOLDER))];
     [LocalHandle] [] [Locate<Vec<u8>, Peer>] [Option<Peer>] [Some(HOLDER)];
-    [Handle] [+ Send] [Renew] [Result<(), Lapsed>] [Err(Lapsed)];
+    [Handle] [+ Send] [Renew] [Result<Term, Superseded>] [Err(Superseded)];
     [Handle] [+ Send] [Leave] [()] [()];
-    [Handle] [+ Send] [Advertise<Vec<u8>>] [Result<(), Lapsed>] [Ok(())];
+    [Handle] [+ Send] [Advertise<Vec<u8>>] [()] [()];
     [Handle] [+ Send] [Release<Vec<u8>>] [()] [()];
     [Handle] [+ Send] [Claim<Vec<u8>, Peer>] [Result<(), Claimed<Peer>>] [Err(Claimed(HOLDER))];
     [Handle] [+ Send] [Locate<Vec<u8>, Peer>] [Option<Peer>] [Some(HOLDER)];
@@ -320,14 +321,14 @@ macro_rules! scenarios {
                     assert_eq!(claimed, Err(Claimed(HOLDER)));
                     let (interface, lease) =
                         (Fingerprint::interface::<DeviceApi>(), Duration::from_secs(1));
-                    assert_eq!(ask(silo, Renew { lease }).await, Ok(Err(Lapsed)));
+                    assert_eq!(ask(silo, Renew { lease }).await, Ok(Err(Superseded)));
                     let advertise = Advertise {
                         interface,
                         version: 1,
                         eligible: Eligible::AnyKey,
                         lease,
                     };
-                    assert_eq!(ask(silo, advertise).await, Ok(Ok(())));
+                    assert_eq!(ask(silo, advertise).await, Ok(()));
                     let release = Release {
                         interface,
                         key: vec![7],
@@ -381,7 +382,7 @@ macro_rules! scenarios {
                 let silo = start(|boot| $flavour::pin_all(boot, HostConfig::default(), Alone::new()));
                 let scenario = async {
                     let lease = Duration::from_secs(1);
-                    assert_eq!(ask(silo, Renew { lease }).await, Ok(Ok(())));
+                    assert_eq!(ask(silo, Renew { lease }).await, Ok(Ok(Term::OPENING)));
                     assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(None));
                     assert_eq!(ask(silo, claim::<DeviceApi>(7)).await.unwrap(), Ok(()));
                     assert_eq!(ask(silo, Leave).await, Ok(()));

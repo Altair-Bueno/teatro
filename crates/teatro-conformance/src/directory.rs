@@ -36,7 +36,8 @@ use teatro::runtime::Fingerprint;
 use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::Eligible;
-use teatro::system::Lapsed;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro_silo::Binding;
 
 /// What renewals and advertisements of the scenarios last: long enough
@@ -101,7 +102,7 @@ pub trait DirectoryMember {
     fn renew(
         &mut self,
         lease: Duration,
-    ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>>;
+    ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>>;
 
     /// Ask [`Leave`](teatro::system::Leave).
     fn leave(&mut self) -> impl Future<Output = Result<(), NoReply>>;
@@ -114,7 +115,7 @@ pub trait DirectoryMember {
         version: u16,
         eligible: Eligible<Vec<u8>>,
         lease: Duration,
-    ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>>;
+    ) -> impl Future<Output = Result<(), NoReply>>;
 
     /// Ask [`Claim`](teatro::system::Claim) for grain `key` of `interface`,
     /// as the silo's claim `number`.
@@ -256,9 +257,9 @@ pub async fn lookups_prefer_holders_then_current_versions<H: DirectoryHarness>(m
     let any = Eligible::AnyKey;
     assert_eq!(
         left.advertise(tallies(), 2, any.clone(), LEASE).await,
-        Ok(Ok(()))
+        Ok(())
     );
-    assert_eq!(right.advertise(tallies(), 1, any, LEASE).await, Ok(Ok(())));
+    assert_eq!(right.advertise(tallies(), 1, any, LEASE).await, Ok(()));
     for _ in 0..16 {
         assert_eq!(
             right.locate(tallies(), 2, b"k").await,
@@ -287,7 +288,7 @@ pub async fn advertisements_honour_keys_and_withdrawals<H: DirectoryHarness>(mut
     let only = Eligible::Key(b"mine".to_vec());
     assert_eq!(
         left.advertise(tallies(), 1, only.clone(), LEASE).await,
-        Ok(Ok(()))
+        Ok(())
     );
     assert_eq!(
         left.locate(tallies(), 1, b"mine").await,
@@ -297,13 +298,13 @@ pub async fn advertisements_honour_keys_and_withdrawals<H: DirectoryHarness>(mut
     assert_eq!(left.locate(meters(), 1, b"mine").await, Ok(None));
     assert_eq!(
         left.advertise(tallies(), 1, only, Duration::ZERO).await,
-        Ok(Ok(()))
+        Ok(())
     );
     assert_eq!(left.locate(tallies(), 1, b"mine").await, Ok(None));
 }
 
 /// Once a silo's lease ended behind its back, its claims fail until a
-/// renewal reports [`Lapsed`]; what it claimed before is gone, so another
+/// renewal answers another [`Term`]; what it claimed before is gone, so another
 /// silo may take it.
 pub async fn claims_fail_until_a_lapsed_lease_is_reported<H: DirectoryHarness>(mut cluster: H) {
     let mut left = cluster.open(1).await;
@@ -311,10 +312,9 @@ pub async fn claims_fail_until_a_lapsed_lease_is_reported<H: DirectoryHarness>(m
     assert_eq!(left.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
     cluster.lapse().await;
     assert_eq!(left.claim(tallies(), b"j", FIRST).await, Err(NoReply));
-    assert_eq!(left.renew(LEASE).await, Ok(Err(Lapsed)));
-    assert_eq!(left.renew(LEASE).await, Ok(Ok(())));
+    relapsed(&mut left, Term::OPENING).await;
     assert_eq!(left.claim(tallies(), b"j", FIRST).await, Ok(Ok(())));
-    assert_eq!(right.renew(LEASE).await, Ok(Err(Lapsed)));
+    relapsed(&mut right, Term::OPENING).await;
     assert_eq!(right.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
     assert_eq!(
         left.claim(tallies(), b"k", FIRST).await,
@@ -323,7 +323,7 @@ pub async fn claims_fail_until_a_lapsed_lease_is_reported<H: DirectoryHarness>(m
 }
 
 /// Once a silo's lease lapsed, its advertisements get no reply, and start
-/// no new lease: only a renewal reports [`Lapsed`] and grants another.
+/// no new lease: only a renewal grants another.
 pub async fn advertisements_are_not_taken_under_a_lapsed_lease<H: DirectoryHarness>(
     mut cluster: H,
 ) {
@@ -331,26 +331,56 @@ pub async fn advertisements_are_not_taken_under_a_lapsed_lease<H: DirectoryHarne
     let any = Eligible::AnyKey;
     assert_eq!(
         left.advertise(tallies(), 1, any.clone(), LEASE).await,
-        Ok(Ok(()))
+        Ok(())
     );
     cluster.lapse().await;
     assert_eq!(
         left.advertise(tallies(), 1, any.clone(), LEASE).await,
         Err(NoReply)
     );
-    assert_eq!(left.renew(LEASE).await, Ok(Err(Lapsed)));
-    assert_eq!(left.advertise(tallies(), 1, any, LEASE).await, Ok(Ok(())));
+    relapsed(&mut left, Term::OPENING).await;
+    assert_eq!(left.advertise(tallies(), 1, any, LEASE).await, Ok(()));
 }
 
 /// What a silo claimed before its lease lapsed belongs to nobody, itself
-/// included: it cannot claim it again until a renewal reports [`Lapsed`].
+/// included: it cannot claim it again until a renewal answers another
+/// [`Term`].
 pub async fn lapsed_silos_cannot_reclaim_what_they_held<H: DirectoryHarness>(mut cluster: H) {
     let mut left = cluster.open(1).await;
     assert_eq!(left.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
     cluster.lapse().await;
     assert_eq!(left.claim(tallies(), b"k", FIRST).await, Err(NoReply));
-    assert_eq!(left.renew(LEASE).await, Ok(Err(Lapsed)));
+    relapsed(&mut left, Term::OPENING).await;
     assert_eq!(left.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
+}
+
+/// Every renewal after a lapse names the lease granted since, not only the
+/// first one, whose answer the silo may have missed; and each lapse brings a
+/// term of its own, one before any renewal included.
+pub async fn each_lapse_brings_a_term_that_renewals_repeat<H: DirectoryHarness>(mut cluster: H) {
+    let mut left = cluster.open(1).await;
+    let mut right = cluster.open(2).await;
+    assert_eq!(left.renew(LEASE).await, Ok(Ok(Term::OPENING)));
+    cluster.lapse().await;
+    let first = relapsed(&mut left, Term::OPENING).await;
+    relapsed(&mut right, Term::OPENING).await;
+    assert_eq!(left.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
+    assert_eq!(left.renew(LEASE).await, Ok(Ok(first)));
+    cluster.lapse().await;
+    let second = relapsed(&mut left, first).await;
+    assert_ne!(second, Term::OPENING, "the opening lease came back");
+    assert_eq!(left.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
+}
+
+/// Renew `silo`, whose lease of term `before` lapsed, twice: both answers
+/// name the same other lease, handed back.
+async fn relapsed(silo: &mut impl DirectoryMember, before: Term) -> Term {
+    let renewed = silo.renew(LEASE).await;
+    assert_ne!(renewed, Err(NoReply), "the silo got no other lease");
+    assert_ne!(renewed, Ok(Err(Superseded)), "no other silo has its name");
+    assert_ne!(renewed, Ok(Ok(before)), "the lapse went untold");
+    assert_eq!(silo.renew(LEASE).await, renewed);
+    renewed.ok().and_then(Result::ok).unwrap_or(before)
 }
 
 async fn assert_leases<H: DirectoryHarness>(cluster: &mut H, expected: usize) {
@@ -372,11 +402,11 @@ pub async fn ended_leases_leave_nothing_behind<H: DirectoryHarness>(mut cluster:
     assert_leases(&mut cluster, 0).await;
 }
 
-/// Renewals of a lease that holds succeed, and say nothing lapsed.
+/// Renewals of the lease a silo opened the directory with say it is that one.
 pub async fn renewals_of_a_held_lease_succeed<H: DirectoryHarness>(mut cluster: H) {
     let mut left = cluster.open(1).await;
     for _ in 0..3 {
-        assert_eq!(left.renew(LEASE).await, Ok(Ok(())));
+        assert_eq!(left.renew(LEASE).await, Ok(Ok(Term::OPENING)));
     }
 }
 
@@ -387,7 +417,7 @@ pub async fn ended_leases_free_their_grains<H: DirectoryHarness>(mut cluster: H)
     let mut right = cluster.open(2).await;
     assert_eq!(
         left.advertise(tallies(), 1, Eligible::AnyKey, LEASE).await,
-        Ok(Ok(()))
+        Ok(())
     );
     assert_eq!(left.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
     assert_eq!(left.leave().await, Ok(()));
@@ -431,7 +461,7 @@ pub async fn left_silos_only_release_and_look_up<H: DirectoryHarness>(mut cluste
         let advertised = member
             .advertise(tallies(), 1, Eligible::AnyKey, LEASE)
             .await;
-        assert_eq!(advertised, Ok(Ok(())));
+        assert_eq!(advertised, Ok(()));
     }
     assert_eq!(left.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
     assert_eq!(left.leave().await, Ok(()));
@@ -449,18 +479,18 @@ pub async fn left_silos_only_release_and_look_up<H: DirectoryHarness>(mut cluste
 /// A silo whose lease lapsed behind its back may still release and look
 /// grains up, but its withdrawals, advertisements and claims get no reply,
 /// withdrawals included: its advertisements went with the lease. Its first
-/// renewal reports [`Lapsed`], and grants another lease.
+/// renewal grants another lease.
 pub async fn lapsed_silos_only_release_and_look_up<H: DirectoryHarness>(mut cluster: H) {
     let mut lapsed = cluster.open(1).await;
     let mut other = cluster.open(2).await;
     let any = Eligible::AnyKey;
     assert_eq!(
         lapsed.advertise(tallies(), 1, any.clone(), LEASE).await,
-        Ok(Ok(()))
+        Ok(())
     );
     assert_eq!(lapsed.claim(tallies(), b"j", FIRST).await, Ok(Ok(())));
     cluster.lapse().await;
-    assert_eq!(other.renew(LEASE).await, Ok(Err(Lapsed)));
+    relapsed(&mut other, Term::OPENING).await;
     assert_eq!(other.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
     let withdrawn = lapsed
         .advertise(tallies(), 1, any.clone(), Duration::ZERO)
@@ -477,8 +507,7 @@ pub async fn lapsed_silos_only_release_and_look_up<H: DirectoryHarness>(mut clus
         lapsed.advertise(tallies(), 1, any, LEASE).await,
         Err(NoReply)
     );
-    assert_eq!(lapsed.renew(LEASE).await, Ok(Err(Lapsed)));
-    assert_eq!(lapsed.renew(LEASE).await, Ok(Ok(())));
+    relapsed(&mut lapsed, Term::OPENING).await;
 }
 
 /// Ending a lease that already ended, as a drained silo does after an
@@ -500,7 +529,7 @@ pub async fn restarted_silos_supersede_their_earlier_incarnation<H: DirectoryHar
         earlier
             .advertise(tallies(), 1, Eligible::AnyKey, LEASE)
             .await,
-        Ok(Ok(()))
+        Ok(())
     );
     assert_eq!(earlier.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
     let later = cluster.open(1).await;
@@ -528,7 +557,7 @@ pub async fn claims_outlive_the_last_renewal<H: DirectoryHarness>(mut cluster: H
     let clock = cluster.binding();
     clock.sleep(renew_every).await;
     let asked = clock.now();
-    assert_eq!(left.renew(lease).await, Ok(Ok(())));
+    assert_eq!(left.renew(lease).await, Ok(Ok(Term::OPENING)));
     let lapse = asked + lease + renew_every;
     while clock.now() < lapse {
         let taken = right.claim(tallies(), b"k", FIRST).await;
@@ -553,7 +582,7 @@ pub async fn silos_with_an_identity_already_present_are_refused<H: DirectoryHarn
         cluster.reopen(1).await.is_none(),
         "a second silo joined with the identity of the first"
     );
-    assert_eq!(first.renew(LEASE).await, Ok(Ok(())));
+    assert_eq!(first.renew(LEASE).await, Ok(Ok(Term::OPENING)));
     let mut other = cluster.open(2).await;
     assert_eq!(
         other.claim(tallies(), b"k", FIRST).await,
@@ -580,6 +609,7 @@ macro_rules! directory_scenarios {
             claims_fail_until_a_lapsed_lease_is_reported,
             advertisements_are_not_taken_under_a_lapsed_lease,
             lapsed_silos_cannot_reclaim_what_they_held,
+            each_lapse_brings_a_term_that_renewals_repeat,
             ended_leases_leave_nothing_behind,
             renewals_of_a_held_lease_succeed,
             ended_leases_free_their_grains,

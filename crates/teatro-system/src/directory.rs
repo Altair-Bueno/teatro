@@ -71,9 +71,32 @@ pub enum Eligible<B> {
 /// whether it advertises anything or not, and fences its activations once
 /// it could not for a whole lease. A silo ends its lease with [`Leave`].
 ///
-/// The directory answers [`Lapsed`] when it finds that the lease ended
-/// since the last renewal, and grants another one, so the silo fences its
-/// activations at once.
+/// The directory answers the [`Term`] of the lease the silo now holds. When
+/// it finds that the lease ended, it grants another one and answers its
+/// term. A term other than the last one the silo heard, which is
+/// [`Term::OPENING`] before the first answer, tells the silo that its claims
+/// are void: it fences its activations at once.
+///
+/// It answers [`Superseded`] while a later run of the silo's name holds its
+/// place. The silo then fences its activations at once and stays fenced, and
+/// goes on renewing until it is answered a term.
+///
+/// For authors of directories:
+///
+/// - Answer the same term for as long as the same lease holds, and another one
+///   after each lapse, however often a renewal is repeated and whatever became
+///   of the answers before. A silo that missed one then learns of the lapse
+///   from the next.
+/// - Take the term from the lease itself, or from what changes along with it. A
+///   renewal that is granted a lease and fails after that leaves nobody to
+///   remember that it did.
+/// - Answer only once the lease can hold claims and the cluster knows the silo
+///   again. Until then give no reply.
+/// - To a silo that a later run of its name superseded, answer [`Superseded`]
+///   for as long as that one holds a lease, and leave that one's place, claims
+///   and advertisements alone. No reply would leave the silo serving until its
+///   own lease ran out, though its claims are gone. Once the later run's lease
+///   ended, the silo may be granted one again, with another term.
 ///
 /// A directory keeps what the silo claimed for at least the silo's renewal
 /// period past `lease`, counted from when it renewed the lease: a silo
@@ -89,8 +112,31 @@ pub struct Renew {
 
 impl Message for Renew {
     const NAME: &'static str = "_teatro.directory.renew";
-    type Reply = Result<(), Lapsed>;
+    type Reply = Result<Term, Superseded>;
 }
+
+/// Which of a silo's leases a [`Renew`] renewed. What the silo claimed
+/// under any other lease is void, and other silos may already hold it.
+///
+/// Terms are only compared for equality. The lease that a directory was
+/// opened with has the term [`OPENING`](Self::OPENING). The others are the
+/// directory's to choose, but it never uses one for two leases while it is
+/// open. A silo that starts again opens a directory of its own, whose terms
+/// have nothing to do with those before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Term(pub u64);
+
+impl Term {
+    /// The lease the directory was opened with.
+    pub const OPENING: Self = Self(0);
+}
+
+/// A later run of this silo's name holds its place: this silo has no lease,
+/// and everything it claimed is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Superseded;
 
 /// End this silo's lease for good, as a silo that finished draining does:
 /// what it claimed and advertised is free at once, instead of when the
@@ -113,9 +159,8 @@ impl Message for Leave {
 /// a zero lease withdraws the advertisement.
 ///
 /// A silo whose lease lapsed gets no reply to an advertisement, nor to a
-/// withdrawal, whichever directory it asks: only its next [`Renew`] answers
-/// [`Lapsed`], so the silo fences its activations at once, and grants it
-/// another lease.
+/// withdrawal, whichever directory it asks: only a [`Renew`] grants it
+/// another lease, and so only its answer tells of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advertise<B> {
     /// Interface the silo registered.
@@ -134,15 +179,8 @@ pub struct Advertise<B> {
 
 impl<B: 'static> Message for Advertise<B> {
     const NAME: &'static str = "_teatro.directory.advertise";
-    type Reply = Result<(), Lapsed>;
+    type Reply = ();
 }
-
-/// The silo's lease ended before it was renewed: everything the silo
-/// claimed is gone, and other silos may already hold its grains. The
-/// directory granted the silo another lease.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Lapsed;
 
 /// The activation is held by another silo, which callers should use instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -168,7 +206,7 @@ pub struct ClaimNumber(pub u64);
 /// holder.
 ///
 /// Once the silo's lease ended, claims fail with
-/// [`NoReply`](teatro_core::NoReply) until a [`Renew`] answered [`Lapsed`]:
+/// [`NoReply`](teatro_core::NoReply) until a [`Renew`] was granted another:
 /// a claim made meanwhile would hang from a lease that no longer holds
 /// it, so another silo could take the grain while this one believes it
 /// holds it.

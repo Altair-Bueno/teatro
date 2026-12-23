@@ -30,6 +30,8 @@ pub(crate) enum Gate {
     /// It passes to etcd what comes on those it passes on, but none of what
     /// etcd answers. It passes new ones on.
     Mute,
+    /// It cuts those it passes on, and passes new ones to this etcd instead.
+    To(SocketAddr),
 }
 
 /// What became of a connection a [`gate`] holds without answering.
@@ -66,7 +68,7 @@ async fn mute(mut client: TcpStream, mut etcd: TcpStream, held: mpsc::UnboundedS
 /// Stands before the etcd at `etcd`, open at first, and does as `told`
 /// until nobody can tell it any more. Returns where it listens.
 pub(crate) async fn gate(
-    etcd: SocketAddr,
+    mut etcd: SocketAddr,
     mut told: mpsc::UnboundedReceiver<Gate>,
     held: mpsc::UnboundedSender<Held>,
 ) -> SocketAddr {
@@ -86,6 +88,10 @@ pub(crate) async fn gate(
                     match now {
                         Gate::Open => {}
                         Gate::Silent => passed.shutdown().await,
+                        Gate::To(other) => {
+                            etcd = other;
+                            passed.shutdown().await;
+                        }
                         Gate::Hung | Gate::Mute => for hang in hangs.drain(..) {
                             let _ended_already = hang.send(now);
                         },

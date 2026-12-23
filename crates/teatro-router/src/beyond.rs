@@ -23,11 +23,12 @@ use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro_silo::Binding as _;
 use teatro_silo::Client;
 use teatro_silo::Cx;
@@ -337,19 +338,19 @@ impl<B: 'static, P: 'static> Pinned for Alone<B, P> {}
 
 duplicate! {
 [
-    handle_trait maybe_send message;
-    [LocalHandle] [] [Renew];
-    [LocalHandle] [] [Advertise<B>];
-    [Handle] [+ Send] [Renew];
-    [Handle] [+ Send] [Advertise<B>];
+    handle_trait maybe_send message reply agreed;
+    [LocalHandle] [] [Renew] [Result<Term, Superseded>] [Ok(Term::OPENING)];
+    [LocalHandle] [] [Advertise<B>] [()] [()];
+    [Handle] [+ Send] [Renew] [Result<Term, Superseded>] [Ok(Term::OPENING)];
+    [Handle] [+ Send] [Advertise<B>] [()] [()];
 ]
 impl<B: 'static, P: 'static, C> handle_trait<message, C> for Alone<B, P> {
     fn handle(
         &mut self,
         _: message,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> maybe_send {
-        ready(self.here(Ok(())))
+    ) -> impl Future<Output = Result<reply, NoReply>> maybe_send {
+        ready(self.here(agreed))
     }
 }
 }

@@ -4,6 +4,7 @@
 
 use core::time::Duration;
 
+use etcd_client::LeaseGrantOptions;
 use etcd_client::LeaseStatus;
 use rstest::rstest;
 use teatro::GrainInterface;
@@ -17,11 +18,12 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro::testing::Shared;
 use teatro::testing::Stage;
 use teatro_conformance::directory::DirectoryHarness;
@@ -197,7 +199,7 @@ impl DirectoryMember for Member {
         self.me
     }
 
-    async fn renew(&mut self, lease: Duration) -> Result<Result<(), Lapsed>, NoReply> {
+    async fn renew(&mut self, lease: Duration) -> Result<Result<Term, Superseded>, NoReply> {
         self.ask(Renew { lease }).await
     }
 
@@ -211,7 +213,7 @@ impl DirectoryMember for Member {
         version: u16,
         eligible: Eligible<Vec<u8>>,
         lease: Duration,
-    ) -> Result<Result<(), Lapsed>, NoReply> {
+    ) -> Result<(), NoReply> {
         self.ask(Advertise {
             interface,
             version,
@@ -282,7 +284,7 @@ async fn lookups_spread_among_advertisers(#[future(awt)] etcd: Option<Etcd>) {
     let tallies = Fingerprint::from(7);
     for member in [&mut left, &mut right] {
         let advertised = member.advertise(tallies, 1, Eligible::AnyKey, LEASE).await;
-        assert_eq!(advertised, Ok(Ok(())));
+        assert_eq!(advertised, Ok(()));
     }
     let mut seen = Vec::new();
     for _ in 0..64 {
@@ -304,7 +306,58 @@ async fn advertisements_under_a_lapsed_lease_get_no_reply(#[future(awt)] etcd: O
     cluster.lapse().await;
     let advertised = left.advertise(tallies, 1, Eligible::AnyKey, LEASE).await;
     assert_eq!(advertised, Err(NoReply));
-    assert_eq!(left.renew(LEASE).await, Ok(Err(Lapsed)));
+    let renewed = left.renew(LEASE).await;
+    assert!(
+        matches!(renewed, Ok(Ok(term)) if term != Term::OPENING),
+        "{renewed:?}"
+    );
+}
+
+/// The presence key of the silo named `silo-1`: its value and the revision
+/// that created it.
+async fn presence(admin: &mut etcd_client::Client) -> (Vec<u8>, i64) {
+    let key = format!("/teatro/default/silos/{}", hex::encode("silo-1"));
+    let found = admin.get(key, None).await.unwrap();
+    let kv = found.kvs().first().unwrap();
+    (kv.value().to_vec(), kv.create_revision())
+}
+
+/// A run of a silo that a later one of the same name superseded is told so
+/// by every renewal, even when a grant of its lease arrives late, and takes
+/// nothing from the later one. It may come back once that left.
+#[rstest]
+#[tokio::test]
+async fn superseded_silos_stay_out_while_the_later_run_lives(#[future(awt)] etcd: Option<Etcd>) {
+    let Some(server) = etcd else { return };
+    let mut cluster = Cluster::new(server);
+    let mut admin = cluster.server.client().await.unwrap();
+    let mut earlier = cluster.open(1).await;
+    let (lease, _) = presence(&mut admin).await;
+    let lease = i64::from_be_bytes(*lease.first_chunk().unwrap());
+    let mut later = cluster.open(1).await;
+    let mut other = cluster.open(2).await;
+    let (tallies, first) = (Fingerprint::from(7), ClaimNumber(1));
+    assert_eq!(later.claim(tallies, b"k", first).await, Ok(Ok(())));
+    let written = presence(&mut admin).await;
+    for late_grant in [false, true] {
+        if late_grant {
+            let options = LeaseGrantOptions::new().with_id(lease);
+            admin.lease_grant(60, Some(options)).await.unwrap();
+        }
+        assert_eq!(earlier.renew(LEASE).await, Ok(Err(Superseded)));
+        assert_eq!(earlier.claim(tallies, b"j", first).await, Err(NoReply));
+        assert_eq!(presence(&mut admin).await, written);
+        assert_eq!(later.renew(LEASE).await, Ok(Ok(Term::OPENING)));
+        let claimed = other.claim(tallies, b"k", first).await;
+        assert_eq!(claimed, Ok(Err(Claimed(later.peer()))));
+    }
+    assert_eq!(later.leave().await, Ok(()));
+    let back = earlier.renew(LEASE).await;
+    assert!(
+        matches!(back, Ok(Ok(term)) if term != Term::OPENING),
+        "{back:?}"
+    );
+    assert_eq!(earlier.claim(tallies, b"k", first).await, Ok(Ok(())));
 }
 
 /// A silo holds one lease, whose positive id etcd picked, and none other

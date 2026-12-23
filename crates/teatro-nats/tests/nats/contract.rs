@@ -17,11 +17,12 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro::testing::Shared;
 use teatro::testing::Stage;
 use teatro_conformance::directory::DirectoryHarness;
@@ -232,7 +233,7 @@ impl DirectoryMember for Member {
         self.me.clone()
     }
 
-    async fn renew(&mut self, lease: Duration) -> Result<Result<(), Lapsed>, NoReply> {
+    async fn renew(&mut self, lease: Duration) -> Result<Result<Term, Superseded>, NoReply> {
         self.ask(Renew { lease }).await
     }
 
@@ -246,7 +247,7 @@ impl DirectoryMember for Member {
         version: u16,
         eligible: Eligible<Vec<u8>>,
         lease: Duration,
-    ) -> Result<Result<(), Lapsed>, NoReply> {
+    ) -> Result<(), NoReply> {
         let eligible = match eligible {
             Eligible::AnyKey => Eligible::AnyKey,
             Eligible::Key(key) => Eligible::Key(Bytes::from(key)),
@@ -322,7 +323,7 @@ async fn lookups_spread_among_advertisers(#[future(awt)] nats: Option<Server>) {
     let tallies = Fingerprint::from(7);
     for member in [&mut left, &mut right] {
         let advertised = member.advertise(tallies, 1, Eligible::AnyKey, LEASE).await;
-        assert_eq!(advertised, Ok(Ok(())));
+        assert_eq!(advertised, Ok(()));
     }
     let mut seen = Vec::new();
     for _ in 0..64 {
@@ -381,7 +382,11 @@ async fn sessions_are_drawn_from_the_seed_and_again_after_a_lapse(
     let first = subject(drawn.draw());
     assert_eq!(cluster.sessions().await, core::slice::from_ref(&first));
     cluster.lapse().await;
-    assert_eq!(member.renew(LEASE).await, Ok(Err(Lapsed)));
+    let renewed = member.renew(LEASE).await;
+    assert!(
+        matches!(renewed, Ok(Ok(term)) if term != Term::OPENING),
+        "{renewed:?}"
+    );
     let second = subject(drawn.draw());
     assert_ne!(first, second);
     assert_eq!(cluster.sessions().await, [second]);

@@ -599,5 +599,5 @@ pub(crate) async fn forget(client: Client<Node>, silo: Peer, key: u32) {
         lease: Duration::ZERO,
     };
     let withdrawn = client.request(&registry, withdraw).await.unwrap();
-    withdrawn.reply().await.unwrap().unwrap();
+    withdrawn.reply().await.unwrap();
 }

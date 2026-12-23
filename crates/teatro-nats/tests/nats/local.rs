@@ -22,7 +22,6 @@ use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
@@ -32,6 +31,8 @@ use teatro::system::Schedule;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro::system::TopicApi;
 use teatro_nats::Known;
 use teatro_nats::LinkConfig;
@@ -104,8 +105,8 @@ impl<C> LocalHandle<Renew, C> for Everywhere {
         &mut self,
         _: Renew,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> {
-        ready(Ok(Ok(())))
+    ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> {
+        ready(Ok(Ok(Term::OPENING)))
     }
 }
 
@@ -120,8 +121,8 @@ impl<C> LocalHandle<Advertise<Bytes>, C> for Everywhere {
         &mut self,
         _: Advertise<Bytes>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> {
-        ready(Ok(Ok(())))
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        ready(Ok(()))
     }
 }
 

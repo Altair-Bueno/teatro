@@ -49,7 +49,6 @@ use teatro::system::Eligible;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
@@ -62,6 +61,8 @@ use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
 use teatro::system::Subscriptions;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::Transmit;
@@ -424,8 +425,8 @@ where
         &mut self,
         _: Renew,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> + Send {
-        ready(Ok(Ok(())))
+    ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> + Send {
+        ready(Ok(Ok(Term::OPENING)))
     }
 }
 
@@ -449,7 +450,7 @@ where
         &mut self,
         advert: Advertise<Bytes>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
         let asking = cx.id().key().clone();
         self.advertised
             .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
@@ -457,7 +458,7 @@ where
             self.advertised
                 .push((advert.interface, advert.eligible, asking, advert.version));
         }
-        ready(Ok(Ok(())))
+        ready(Ok(()))
     }
 }
 

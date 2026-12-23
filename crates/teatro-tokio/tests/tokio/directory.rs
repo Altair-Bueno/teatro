@@ -24,7 +24,6 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Presence;
@@ -33,6 +32,8 @@ use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro::system::TopicApi;
 use teatro_conformance::Join;
 use teatro_conformance::KitClaims;
@@ -351,7 +352,7 @@ impl DirectoryMember for Member {
         self.me
     }
 
-    async fn renew(&mut self, lease: Duration) -> Result<Result<(), Lapsed>, NoReply> {
+    async fn renew(&mut self, lease: Duration) -> Result<Result<Term, Superseded>, NoReply> {
         self.ask(Renew { lease }).await
     }
 
@@ -365,7 +366,7 @@ impl DirectoryMember for Member {
         version: u16,
         eligible: Eligible<Vec<u8>>,
         lease: Duration,
-    ) -> Result<Result<(), Lapsed>, NoReply> {
+    ) -> Result<(), NoReply> {
         self.ask(Advertise {
             interface,
             version,
@@ -435,9 +436,13 @@ async fn presence_follows_leases() {
     let joined = feed.joined(left.peer(), 0).await;
     cluster.lapse().await;
     let lapsed = feed.left(left.peer(), joined).await;
-    assert_eq!(left.renew(LEASE).await, Ok(Err(Lapsed)));
+    let renewed = left.renew(LEASE).await;
+    assert!(
+        matches!(renewed, Ok(Ok(term)) if term != Term::OPENING),
+        "{renewed:?}"
+    );
     let joined = feed.joined(left.peer(), lapsed).await;
-    assert_eq!(left.renew(Duration::from_millis(50)).await, Ok(Ok(())));
+    assert_eq!(left.renew(Duration::from_millis(50)).await, renewed);
     let expired = feed.left(left.peer(), joined).await;
     let revisions: Vec<u64> = feed
         .changes(left.peer())
@@ -466,8 +471,11 @@ async fn lapsed_addresses_are_not_joined_again() {
         cluster.reopen(1).await.is_none(),
         "the address joined twice"
     );
-    assert_eq!(first.renew(LEASE).await, Ok(Err(Lapsed)));
-    assert_eq!(first.renew(LEASE).await, Ok(Ok(())));
+    let renewed = first.renew(LEASE).await;
+    assert!(
+        matches!(renewed, Ok(Ok(term)) if term != Term::OPENING),
+        "{renewed:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -477,7 +485,7 @@ async fn leases_lapse_with_time() {
     let mut right = cluster.open(2).await;
     let interface = Fingerprint::interface::<KitClaimsApi>();
     let lease = Duration::from_millis(50);
-    assert_eq!(left.renew(lease).await, Ok(Ok(())));
+    assert_eq!(left.renew(lease).await, Ok(Ok(Term::OPENING)));
     assert_eq!(
         left.claim(interface, b"k", ClaimNumber(1)).await,
         Ok(Ok(()))
@@ -492,6 +500,10 @@ async fn leases_lapse_with_time() {
         left.claim(interface, b"j", ClaimNumber(1)).await,
         Err(NoReply)
     );
-    assert_eq!(left.renew(lease).await, Ok(Err(Lapsed)));
+    let renewed = left.renew(lease).await;
+    assert!(
+        matches!(renewed, Ok(Ok(term)) if term != Term::OPENING),
+        "{renewed:?}"
+    );
     assert_eq!(cluster.leases().await, Some(2));
 }

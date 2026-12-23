@@ -24,11 +24,12 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro::testing::Shared;
 use teatro::testing::Stage;
 use teatro_fixtures::Patience;
@@ -111,7 +112,7 @@ impl Member {
         version: u16,
         eligible: Eligible<Bytes>,
         lease: Duration,
-    ) -> Result<Result<(), Lapsed>, NoReply> {
+    ) -> Result<(), NoReply> {
         self.ask(Advertise {
             interface: interface(),
             version,
@@ -122,7 +123,7 @@ impl Member {
     }
 
     /// Renew, past the time renewals are shared.
-    async fn renew(&mut self) -> Result<Result<(), Lapsed>, NoReply> {
+    async fn renew(&mut self) -> Result<Result<Term, Superseded>, NoReply> {
         tokio::time::sleep(Duration::from_millis(60)).await;
         self.ask(Renew { lease: LEASE }).await
     }
@@ -223,7 +224,9 @@ fn session() -> Duration {
 
 /// A renewal as [`Member::renew`] makes it: when it was sent, what it
 /// answered, and when.
-async fn renewal(member: &mut Member) -> (Instant, Result<Result<(), Lapsed>, NoReply>, Instant) {
+async fn renewal(
+    member: &mut Member,
+) -> (Instant, Result<Result<Term, Superseded>, NoReply>, Instant) {
     tokio::time::sleep(Duration::from_millis(60)).await;
     let sent = Instant::now();
     let renewed = member.ask(Renew { lease: LEASE }).await;
@@ -256,6 +259,7 @@ async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Opti
     claimed(&mut left, key).await;
     let mut since = Instant::now();
     let mut renewed = None::<Instant>;
+    let mut term = Term::OPENING;
     let mut refused_late = false;
     while !refused_late {
         assert!(
@@ -264,8 +268,9 @@ async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Opti
         );
         let (sent, renewed_now, answered) = renewal(&mut left).await;
         match renewed_now {
-            Ok(Ok(())) => renewed = Some(sent),
-            Ok(Err(Lapsed)) => {
+            Ok(Ok(held)) if held == term => renewed = Some(sent),
+            Ok(Ok(held)) => {
+                term = held;
                 assert!(
                     renewed.is_none_or(|renewed| answered >= renewed + session),
                     "the session lapsed {:?} after it was renewed",
@@ -276,6 +281,7 @@ async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Opti
                 (since, renewed) = (Instant::now(), None);
                 continue;
             }
+            Ok(Err(Superseded)) => panic!("nobody took its name"),
             Err(NoReply) => {}
         }
         let _either_way = renewal(&mut right).await;
@@ -322,7 +328,8 @@ async fn claims_outlive_their_silo_by_its_session_only(#[future(awt)] nats: Opti
         let (sent, renewed_now, _) = renewal(&mut right).await;
         let advertised = right.advertise(1, Eligible::AnyKey, LEASE).await;
         let (here, other) = (left.locate(1, &[key]).await, left.locate(1, b"other").await);
-        if (renewed_now, advertised) == (Ok(Ok(())), Ok(Ok(())))
+        if renewed_now.is_ok()
+            && advertised.is_ok()
             && let (Ok(here), Ok(other)) = (here, other)
             && Instant::now() < sent + session
         {
@@ -358,7 +365,11 @@ async fn claims_of_an_earlier_session_are_taken_over_by_writing(
     let ledger = ledger(&server).await;
     let before = ledger.get_last_raw_message_by_subject(claim).await.unwrap();
     end_sessions(&server).await;
-    assert_eq!(left.renew().await, Ok(Err(Lapsed)));
+    let renewed = left.renew().await;
+    assert!(
+        matches!(renewed, Ok(Ok(term)) if term != Term::OPENING),
+        "{renewed:?}"
+    );
     assert_eq!(left.claim(b"k").await, Ok(Ok(())));
     let after = ledger.get_last_raw_message_by_subject(claim).await.unwrap();
     assert!(after.sequence > before.sequence);
@@ -398,7 +409,7 @@ async fn ended_records_are_marked_with_purges(#[future(awt)] nats: Option<Server
     assert_eq!(left.release(b"k").await, Ok(()));
     for lease in [LEASE, Duration::ZERO] {
         let advertised = left.advertise(1, Eligible::AnyKey, lease).await;
-        assert_eq!(advertised, Ok(Ok(())));
+        assert_eq!(advertised, Ok(()));
     }
     assert_eq!(left.ask(Leave).await, Ok(()));
     let ledger = ledger(&server).await;
@@ -504,7 +515,7 @@ async fn releases_overtaken_by_a_claim_leave_it_alone(#[future(awt)] nats: Optio
 async fn sessions_nats_lost_lapse(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let (mut left, _right) = pair(&server).await;
-    assert_eq!(left.renew().await, Ok(Ok(())));
+    assert_eq!(left.renew().await, Ok(Ok(Term::OPENING)));
     let ledger = ledger(&server).await;
     let mut sessions = ledger
         .create_consumer(jetstream::consumer::pull::OrderedConfig {
@@ -526,7 +537,11 @@ async fn sessions_nats_lost_lapse(#[future(awt)] nats: Option<Server>) {
         }
     }
     assert_eq!(left.claim(b"k").await, Err(NoReply));
-    assert_eq!(left.renew().await, Ok(Err(Lapsed)));
+    let renewed = left.renew().await;
+    assert!(
+        matches!(renewed, Ok(Ok(term)) if term != Term::OPENING),
+        "{renewed:?}"
+    );
 }
 
 /// Rather than looking among some of them only.
@@ -541,7 +556,7 @@ async fn lookups_fail_among_more_silos_than_nats_hands_out(#[future(awt)] nats: 
     let Some(server) = nats else { return };
     let mut left = join(server.connect().await, LEFT, &lasting()).await;
     let any = Eligible::AnyKey;
-    assert_eq!(left.advertise(1, any, LEASE).await, Ok(Ok(())));
+    assert_eq!(left.advertise(1, any, LEASE).await, Ok(()));
     let jetstream = jetstream::new(server.connect().await);
     for (silos, found) in [(1_023, Ok(Some(LEFT))), (1_100, Err(NoReply))] {
         for silo in 0..silos {

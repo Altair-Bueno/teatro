@@ -264,7 +264,7 @@ async fn outsider(
     };
     let registry = GrainId::<RegistryApi>::new(to.clone());
     let advertised = Client::new(silo).request(&registry, hosts).await.unwrap();
-    assert_eq!(advertised.reply().await, Ok(Ok(())));
+    assert_eq!(advertised.reply().await, Ok(()));
     (silo, losses)
 }
 

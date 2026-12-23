@@ -13,9 +13,9 @@ use teatro::NoReply;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Eligible;
-use teatro::system::Lapsed;
 use teatro::system::Presence;
 use teatro::system::Renew;
+use teatro::system::Term;
 use teatro::testing::Shared;
 use teatro::testing::Stage;
 use teatro_etcd::Credentials;
@@ -94,7 +94,7 @@ async fn a_member_that_refuses_connections_fails_no_request(
     }
     let mut stage = Stage::with(directory, ());
     for key in 0..100_u8 {
-        assert_eq!(advertise(&mut stage, key).await, Ok(Ok(())));
+        assert_eq!(advertise(&mut stage, key).await, Ok(()));
     }
 }
 
@@ -233,14 +233,14 @@ async fn a_silo_renews_though_all_its_connections_hang(#[future(awt)] etcd: Opti
     let (directory, mut ways) = gated_twice(&server, defaults).await;
     let mut stage = Stage::with(directory, ());
     for key in 0..3 {
-        assert_eq!(advertise(&mut stage, key).await, Ok(Ok(())));
+        assert_eq!(advertise(&mut stage, key).await, Ok(()));
     }
     ways.hang().await;
     let lease = Duration::from_secs(30);
     let renewed = Box::pin(stage.on(Renew { lease }).run_async::<Shared>()).await;
-    assert_eq!(renewed.result, Ok(Ok(())));
+    assert_eq!(renewed.result, Ok(Ok(Term::OPENING)));
     for key in 0..3 {
-        assert_eq!(advertise(&mut stage, key).await, Ok(Ok(())));
+        assert_eq!(advertise(&mut stage, key).await, Ok(()));
     }
 }
 
@@ -265,7 +265,7 @@ async fn a_watch_opens_though_all_connections_hang(#[future(awt)] etcd: Option<E
 
 const INTERFACE: u64 = 7;
 
-async fn advertise(stage: &mut Stage<Etcd>, key: u8) -> Result<Result<(), Lapsed>, NoReply> {
+async fn advertise(stage: &mut Stage<Etcd>, key: u8) -> Result<(), NoReply> {
     let advert = Advertise {
         interface: Fingerprint::from(INTERFACE),
         eligible: Eligible::Key(vec![key]),

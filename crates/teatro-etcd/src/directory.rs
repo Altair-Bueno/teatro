@@ -25,6 +25,7 @@ use etcd_client::TxnOp;
 use etcd_client::TxnOpResponse;
 use etcd_client::WatchOptions;
 use etcd_client::WatchStream;
+use futures_util::future::join;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
@@ -43,7 +44,6 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
@@ -52,6 +52,8 @@ use teatro::system::Publish;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Silos;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro::system::TopicApi;
 use teatro_silo::ActivatorApi;
 use teatro_silo::Awaits;
@@ -178,8 +180,8 @@ fn ttl_seconds(ttl: Duration) -> i64 {
     i64::try_from(whole.max(1)).unwrap_or(i64::MAX)
 }
 
-/// The value of a silo's presence key: its lease id, then its encoded
-/// address.
+/// What names a run of a silo in its claims and as the leader: its lease id,
+/// then its encoded address.
 fn record(id: i64, me: &[u8]) -> Vec<u8> {
     let mut record = id.to_be_bytes().to_vec();
     record.extend_from_slice(me);
@@ -189,6 +191,45 @@ fn record(id: i64, me: &[u8]) -> Vec<u8> {
 fn split_record(record: &[u8]) -> Option<(i64, &[u8])> {
     let (id, peer) = record.split_first_chunk::<8>()?;
     Some((i64::from_be_bytes(*id), peer))
+}
+
+/// The value of a silo's presence key: its lease id, the number drawn for
+/// writing the key, then the silo's encoded address.
+fn presence(id: i64, number: u64, me: &[u8]) -> Vec<u8> {
+    let mut presence = id.to_be_bytes().to_vec();
+    presence.extend_from_slice(&number.to_be_bytes());
+    presence.extend_from_slice(me);
+    presence
+}
+
+fn split_presence(presence: &[u8]) -> Option<(i64, u64, &[u8])> {
+    let (id, rest) = split_record(presence)?;
+    let (number, peer) = rest.split_first_chunk::<8>()?;
+    Some((id, u64::from_be_bytes(*number), peer))
+}
+
+/// A silo's presence key as one write created it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    lease: i64,
+    /// Drawn for that write, and never 0. etcd counts its revisions from the
+    /// start again when it lost its data, so `created` alone may be that of
+    /// an earlier key.
+    number: u64,
+    /// The revision that created the key. A write repeated by `take` that
+    /// arrives after the key went creates another with the same number.
+    created: i64,
+}
+
+impl Held {
+    fn of(kv: &KeyValue) -> Option<Self> {
+        let (lease, number, _) = split_presence(kv.value())?;
+        Some(Self {
+            lease,
+            number,
+            created: kv.create_revision(),
+        })
+    }
 }
 
 /// The value of a claim: the [`record`] of its silo's run, then its number.
@@ -256,8 +297,8 @@ fn nanos(time: Duration) -> u64 {
 
 /// What a try at taking the silo's presence found.
 enum Taken {
-    /// The presence key is under this lease, granted to this connect.
-    Mine(i64),
+    /// The presence key is under a lease granted to this connect.
+    Mine(Held),
     /// The presence key is under a lease of another silo.
     Held,
     /// The presence key went away between the write and the read: try
@@ -288,7 +329,7 @@ impl Lease {
     /// holds no key, and expires. The key is written only while there is
     /// none, and a repeat finds the one written before; with its lease gone,
     /// etcd refuses it.
-    async fn take(&self, granted: &mut Vec<i64>) -> Result<Taken, Error> {
+    async fn take(&self, granted: &mut Vec<i64>, number: u64) -> Result<Taken, Error> {
         let fresh = self
             .members
             .ask(Repeat::Unanswered, |mut client| async move {
@@ -297,7 +338,18 @@ impl Lease {
             .await?
             .id();
         granted.push(fresh);
-        let put = PutOptions::new().with_lease(fresh);
+        let held = self.appear(Repeat::Unanswered, fresh, number).await?;
+        Ok(match held {
+            Some(held) if granted.contains(&held.lease) => Taken::Mine(held),
+            Some(_) => Taken::Held,
+            None => Taken::Gone,
+        })
+    }
+
+    /// Write the presence key under the lease `id`, with `number`, unless the
+    /// key exists. Returns the key as it is then, if it can be read.
+    async fn appear(&self, repeat: Repeat, id: i64, number: u64) -> Result<Option<Held>, Error> {
+        let put = PutOptions::new().with_lease(id);
         let txn = Txn::new()
             .when([Compare::create_revision(
                 self.presence.clone(),
@@ -306,27 +358,30 @@ impl Lease {
             )])
             .and_then([TxnOp::put(
                 self.presence.clone(),
-                record(fresh, &self.me),
+                presence(id, number, &self.me),
                 Some(put),
             )])
             .or_else([TxnOp::get(self.presence.clone(), None)]);
-        let response = self.members.txn(Repeat::Unanswered, txn).await?;
+        let response = self.members.txn(repeat, txn).await?;
         if response.succeeded() {
-            return Ok(Taken::Mine(fresh));
+            return Ok(Some(Held {
+                lease: id,
+                number,
+                created: response.header().map_or(0, ResponseHeader::revision),
+            }));
         }
-        let holder = match response.op_responses().first() {
-            Some(TxnOpResponse::Get(found)) => found
-                .kvs()
-                .first()
-                .and_then(|kv| split_record(kv.value()))
-                .map(|(id, _)| id),
+        Ok(match response.op_responses().first() {
+            Some(TxnOpResponse::Get(found)) => found.kvs().first().and_then(Held::of),
             _ => None,
-        };
-        Ok(match holder {
-            Some(id) if granted.contains(&id) => Taken::Mine(id),
-            Some(_) => Taken::Held,
-            None => Taken::Gone,
         })
+    }
+
+    /// The presence key, if it exists and can be read, and etcd's revision.
+    /// A member cut off from the others does not answer it.
+    async fn held(&self) -> Result<(Option<Held>, i64), Error> {
+        let found = self.members.get(self.presence.clone(), None).await?;
+        let revision = found.header().map_or(0, ResponseHeader::revision);
+        Ok((found.kvs().first().and_then(Held::of), revision))
     }
 
     /// Revoke every lease in `granted` but the one the silo keeps, as far
@@ -338,15 +393,14 @@ impl Lease {
         }
     }
 
-    /// Grant the lease again after it ended, and write the presence key
-    /// under it. A lease that another task granted first is taken as
-    /// granted.
+    /// Grant the lease again after it ended. A lease that another task
+    /// granted first is taken as granted, and one that was not granted takes
+    /// no presence key.
     ///
-    /// Neither request is repeated once sent. The lease has the same id each
-    /// time, so a grant that arrives after the lease ended again would bring
-    /// it back without its claims, and the next renewal would not tell the
-    /// silo that it lost them. The put replaces whatever the key holds.
-    async fn grant(&self) -> Result<(), Error> {
+    /// It is not repeated once sent. The lease has the same id each time, so
+    /// a grant that arrives after the lease ended again brings it back, and
+    /// the silo could claim under it before a renewal told of the lapse.
+    async fn grant(&self) {
         let options = LeaseGrantOptions::new().with_id(self.id);
         let _granted_or_held = self
             .members
@@ -355,8 +409,6 @@ impl Lease {
                 async move { client.lease_grant(self.ttl, Some(options)).await }
             })
             .await;
-        let key = self.presence.clone();
-        self.put(key, record(self.id, &self.me)).await
     }
 
     /// Write `key` under the lease, replacing what it holds. It is not
@@ -458,10 +510,24 @@ enum Phase {
 /// etcd fences its activations before another silo may claim them.
 ///
 /// A lease that ended while etcd stayed reachable, revoked by an operator
-/// or lost with etcd's data, is granted again by the next renewal, which
-/// answers [`Lapsed`] so the silo fences at once. Until then claims fail,
-/// as etcd refuses keys under a lease it does not know, and advertisements
-/// and withdrawals get no reply: only a renewal starts the new lease.
+/// or lost with etcd's data, is granted again by the next renewal. Until
+/// then claims fail, as etcd refuses keys under a lease it does not know, and
+/// advertisements and withdrawals get no reply: only a renewal starts the new
+/// lease. The presence key went with the lease, and the renewal writes
+/// another one with a number of its own, from which every renewal takes the
+/// [`Term`] it answers, so the silo fences with the first answer that reaches
+/// it. This holds too when a renewal was granted the lease but failed to write
+/// the key: the next one finds the key missing.
+///
+/// An etcd restored from a backup is no lapse: the lease, the presence key and
+/// with it the term come back as they were, and the silo does not notice that
+/// claims made since the backup are gone.
+///
+/// While another silo holds the presence key under a lease of its own, as the
+/// next run of a silo with the same name does, renewals answer [`Superseded`]
+/// and end the lease of this one. So a former run that goes on fences with its
+/// next renewal, and stays fenced for as long as the later one keeps its
+/// lease. Once that ended, the former one may come back, as after any lapse.
 ///
 /// Peers of type `P` are written with the codec `C`; keys of type `B`
 /// are the cluster's encoded grain keys.
@@ -470,6 +536,8 @@ enum Phase {
 pub struct EtcdDirectory<B, P, C> {
     phase: Phase,
     lease: Lease,
+    /// The presence key as connecting wrote it.
+    opening: Held,
     keys: Keys,
     codec: C,
     silo: String,
@@ -585,12 +653,15 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             timer,
         };
         Box::pin(lease.supersede()).await?;
+        let number = seed
+            .mix(Domain::Session, &[nanos(lease.timer.now())])
+            .max(1);
         let mut failed = Error::Timeout;
         let mut taken = None;
         for _ in 0..config.connect_attempts.max(1) {
-            match Box::pin(lease.take(&mut granted)).await {
-                Ok(Taken::Mine(id)) => {
-                    taken = Some(id);
+            match Box::pin(lease.take(&mut granted, number)).await {
+                Ok(Taken::Mine(held)) => {
+                    taken = Some(held);
                     break;
                 }
                 Ok(Taken::Held) => {
@@ -601,10 +672,13 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
                 Err(error) => failed = error,
             }
         }
-        Box::pin(lease.release(&granted, taken)).await;
-        lease.id = taken.ok_or(failed)?;
+        let kept = taken.map(|held| held.lease);
+        Box::pin(lease.release(&granted, kept)).await;
+        let opening = taken.ok_or(failed)?;
+        lease.id = opening.lease;
         Ok(Self {
             lease,
+            opening,
             keys,
             codec,
             silo,
@@ -726,7 +800,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     /// key, though its value is not used, because a member cut off from the
     /// others answers a transaction that only compares from what it holds,
     /// however old. With a read in it, etcd answers once most members agree.
-    async fn advertise(&self, advert: Advertise<B>) -> Result<Result<(), Lapsed>, NoReply>
+    async fn advertise(&self, advert: Advertise<B>) -> Result<(), NoReply>
     where
         B: AsRef<[u8]>,
     {
@@ -752,7 +826,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
                 .await
                 .map_err(|_unreachable| NoReply)?;
             return if response.succeeded() {
-                Ok(Ok(()))
+                Ok(())
             } else {
                 Err(NoReply)
             };
@@ -772,13 +846,12 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .await
             .map_err(|_unreachable| NoReply)?;
         if found.succeeded() {
-            return Ok(Ok(()));
+            return Ok(());
         }
         self.lease
             .put(key, value)
             .await
-            .map_err(|_unreachable_or_lapsed| NoReply)?;
-        Ok(Ok(()))
+            .map_err(|_unreachable_or_lapsed| NoReply)
     }
 
     /// Revoke the silo's lease for good, telling its lease watches it is
@@ -799,14 +872,47 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         }
     }
 
-    /// Keep the silo's lease alive, or grant it again if it ended, which
-    /// the silo learns as [`Lapsed`].
-    async fn renew(&self) -> Result<Result<(), Lapsed>, Error> {
-        if self.lease.alive().await? {
-            return Ok(Ok(()));
-        }
-        self.lease.grant().await?;
-        Ok(Err(Lapsed))
+    /// Keep the silo's lease alive, or grant it again if it ended, and name
+    /// it by the presence key under it, writing that key if it is missing.
+    ///
+    /// The write is not repeated once sent, so that one number never creates
+    /// two keys. One that arrives late finds the key there, or creates it,
+    /// and either way the next renewal answers what it reads.
+    ///
+    /// With the key under another lease, or not readable as one of this
+    /// silo's, it is that of a later run. The silo then gives up the lease it
+    /// may still have, under which it could claim.
+    async fn renew(&self) -> Result<Result<Term, Superseded>, Error> {
+        let (alive, found) = join(self.lease.alive(), self.lease.held()).await;
+        let (alive, (found, revision)) = (alive?, found?);
+        let held = match found {
+            Some(held) if alive || held.lease != self.lease.id => Some(held),
+            Some(_) | None => {
+                if !alive {
+                    self.lease.grant().await;
+                }
+                let inputs = [
+                    nanos(self.lease.timer.now()),
+                    u64::try_from(revision).unwrap_or(0),
+                ];
+                let number = self.seed.mix(Domain::Session, &inputs).max(1);
+                self.lease
+                    .appear(Repeat::Unsent, self.lease.id, number)
+                    .await?
+            }
+        };
+        let Some(held) = held.filter(|held| held.lease == self.lease.id) else {
+            if alive || found.is_none() {
+                // Late, it ends a lease granted since, as any lapse does.
+                let _revoked_or_gone = self.lease.revoke(Repeat::Unsent, self.lease.id).await;
+            }
+            return Ok(Err(Superseded));
+        };
+        Ok(Ok(if held == self.opening {
+            Term::OPENING
+        } else {
+            Term(held.number)
+        }))
     }
 
     async fn claim(&self, claim: Claim<B, P>) -> Result<Result<(), Claimed<P>>, NoReply>
@@ -921,7 +1027,8 @@ impl Lease {
     /// id again.
     async fn supersede(&self) -> Result<(), Error> {
         let found = self.members.get(self.presence.clone(), None).await?;
-        let Some((id, peer)) = found.kvs().first().and_then(|kv| split_record(kv.value())) else {
+        let found = found.kvs().first();
+        let Some((id, _, peer)) = found.and_then(|kv| split_presence(kv.value())) else {
             return Ok(());
         };
         if peer != self.me.as_slice() {
@@ -960,24 +1067,24 @@ impl<B: 'static, P: 'static, C: 'static> Pinned for EtcdDirectory<B, P, C> {}
 duplicate! {
     [
         query_trait maybe_send message reply body;
-        [LocalQuery] [] [Renew] [Result<(), Lapsed>] [
+        [LocalQuery] [] [Renew] [Result<Term, Superseded>] [
             let Renew { lease: _ } = msg;
             let renewal = self.joined().map(|()| self.renew());
             async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
         ];
-        [LocalQuery] [] [Advertise<B>] [Result<(), Lapsed>] [
+        [LocalQuery] [] [Advertise<B>] [()] [
             let advertised = self.joined().map(|()| self.advertise(msg));
             async move { advertised?.await }
         ];
         [LocalQuery] [] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
         [LocalQuery] [] [Release<B>] [()] [self.release(msg)];
         [LocalQuery] [] [Locate<B, P>] [Option<P>] [self.locate(msg)];
-        [Query] [+ Send] [Renew] [Result<(), Lapsed>] [
+        [Query] [+ Send] [Renew] [Result<Term, Superseded>] [
             let Renew { lease: _ } = msg;
             let renewal = self.joined().map(|()| self.renew());
             async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
         ];
-        [Query] [+ Send] [Advertise<B>] [Result<(), Lapsed>] [
+        [Query] [+ Send] [Advertise<B>] [()] [
             let advertised = self.joined().map(|()| self.advertise(msg));
             async move { advertised?.await }
         ];
@@ -1063,7 +1170,7 @@ fn presence_of<P>(event: &Event, codec: &impl Decode<P>) -> Option<Presence<P>> 
 
 /// The silo a presence key names.
 fn peer_of<P>(kv: &KeyValue, codec: &impl Decode<P>) -> Option<P> {
-    split_record(kv.value()).and_then(|(_, peer)| codec.decode(peer).ok())
+    split_presence(kv.value()).and_then(|(_, _, peer)| codec.decode(peer).ok())
 }
 
 fn revision_of(revision: i64) -> u64 {
@@ -1113,7 +1220,10 @@ impl LeaseWatch {
     /// spawn it once the silo started. The future moves between threads when
     /// `lost` does.
     pub async fn run(self, lost: impl Fn() + 'static) {
-        let mine = record(self.lease.id, &self.lease.me);
+        let (id, me) = (self.lease.id, self.lease.me.clone());
+        let mine = move |kv: &KeyValue| {
+            split_presence(kv.value()).is_some_and(|(lease, _, peer)| lease == id && peer == me)
+        };
         let key = self.lease.presence.clone();
         let mut held = true;
         let mut pace = self.pace;
@@ -1130,7 +1240,7 @@ impl LeaseWatch {
         };
         loop {
             if let Ok(found) = self.lease.members.get(key.clone(), None).await {
-                if !track(found.kvs().first().is_some_and(|kv| kv.value() == mine)) {
+                if !track(found.kvs().first().is_some_and(&mine)) {
                     return;
                 }
                 let from = found.header().map_or(0, ResponseHeader::revision) + 1;
@@ -1143,7 +1253,7 @@ impl LeaseWatch {
                         }
                         for event in response.events() {
                             let present = event.event_type() == EventType::Put
-                                && event.kv().is_some_and(|kv| kv.value() == mine);
+                                && event.kv().is_some_and(&mine);
                             if !track(present) {
                                 return;
                             }
@@ -1499,8 +1609,8 @@ mod tests {
     use teatro::runtime::Postcard;
     use teatro::system::Advertise;
     use teatro::system::Eligible;
-    use teatro::system::Lapsed;
     use teatro::system::Presence;
+    use teatro::system::Term;
     use teatro_fixtures::Etcd;
     use teatro_fixtures::etcd;
     use teatro_silo::ClusterConfig;
@@ -1510,7 +1620,9 @@ mod tests {
     use super::EtcdDirectory;
     use super::Keys;
     use super::eligibility;
+    use super::presence;
     use super::record;
+    use super::split_presence;
     use super::split_record;
     use super::ttl_seconds;
     use crate::EtcdConfig;
@@ -1569,7 +1681,7 @@ mod tests {
 
         let stood_by = tokio::time::timeout(Duration::from_millis(500), leading.next()).await;
         assert!(stood_by.is_err(), "published {stood_by:?} without leading");
-        assert_eq!(first.renew().await.unwrap(), Err(Lapsed));
+        assert_ne!(first.renew().await.unwrap(), Ok(Term::OPENING));
         second.leave().await.unwrap();
 
         let mut heard = Vec::new();
@@ -1602,8 +1714,8 @@ mod tests {
         };
         let publisher = directory.publisher();
         assert!(matches!(publisher.bid().await, Ok(Bid::Leading { .. })));
-        assert_eq!(directory.advertise(advert()).await, Ok(Ok(())));
-        assert_eq!(directory.advertise(advert()).await, Ok(Ok(())));
+        assert_eq!(directory.advertise(advert()).await, Ok(()));
+        assert_eq!(directory.advertise(advert()).await, Ok(()));
         assert!(matches!(publisher.leading().await, Ok(true)));
 
         let mut admin = server.client().await.unwrap();
@@ -1622,8 +1734,11 @@ mod tests {
     fn records_read_back_what_was_recorded() {
         for peer in [&b""[..], b"\0silo"] {
             assert_eq!(split_record(&record(-7, peer)), Some((-7, peer)));
+            let written = presence(-7, 9, peer);
+            assert_eq!(split_presence(&written), Some((-7, 9, peer)));
         }
         assert_eq!(split_record(b"1234567"), None);
+        assert_eq!(split_presence(b"123456781234567"), None);
     }
 
     #[test]
@@ -1670,10 +1785,10 @@ mod tests {
         let Some(server) = etcd else { return };
         let mut admin = server.client().await.unwrap();
         let earlier = admin.lease_grant(60, None).await.unwrap().id();
-        let presence = format!("{}01", Keys::new("teatro", "default").silos());
+        let key = format!("{}01", Keys::new("teatro", "default").silos());
         let put = PutOptions::new().with_lease(earlier);
         admin
-            .put(presence.clone(), record(earlier, &[1]), Some(put))
+            .put(key.clone(), presence(earlier, 5, &[1]), Some(put))
             .await
             .unwrap();
         let config = EtcdConfig::builder()
@@ -1691,6 +1806,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(directory.lease.id, earlier);
+        assert_eq!(directory.renew().await.unwrap(), Ok(Term::OPENING));
         let held: Vec<i64> = admin
             .leases()
             .await
@@ -1700,7 +1816,7 @@ mod tests {
             .map(LeaseStatus::id)
             .collect();
         assert_eq!(held, [earlier], "the lease granted again was kept");
-        let found = admin.get(presence, None).await.unwrap();
+        let found = admin.get(key, None).await.unwrap();
         let versions: Vec<i64> = found.kvs().iter().map(KeyValue::version).collect();
         assert_eq!(versions, [1], "the presence key was written again");
     }

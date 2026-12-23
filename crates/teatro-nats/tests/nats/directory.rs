@@ -16,11 +16,12 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro_nats::Peer;
 
 /// The directory both silos share, keyed by the silo asking.
@@ -93,8 +94,8 @@ where
         &mut self,
         _: Renew,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> + Send {
-        ready(Ok(Ok(())))
+    ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> + Send {
+        ready(Ok(Ok(Term::OPENING)))
     }
 }
 
@@ -118,7 +119,7 @@ where
         &mut self,
         advert: Advertise<Bytes>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Lapsed>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
         let asking = cx.id().key().clone();
         self.advertised
             .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
@@ -126,7 +127,7 @@ where
             self.advertised
                 .push((advert.interface, advert.eligible, asking, advert.version));
         }
-        ready(Ok(Ok(())))
+        ready(Ok(()))
     }
 }
 

@@ -29,12 +29,13 @@ use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::SpawnApi;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro::system::Undeliverable;
 use teatro_silo::Boot;
 use teatro_silo::Client;
@@ -106,8 +107,8 @@ impl<C> LocalHandle<Renew, C> for Always {
         &mut self,
         _: Renew,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Lapsed>, Infallible>> {
-        ready(Ok(Ok(())))
+    ) -> impl Future<Output = Result<Result<Term, Superseded>, Infallible>> {
+        ready(Ok(Ok(Term::OPENING)))
     }
 }
 
@@ -122,8 +123,8 @@ impl<C> LocalHandle<Advertise<Bytes>, C> for Always {
         &mut self,
         _: Advertise<Bytes>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Lapsed>, Infallible>> {
-        ready(Ok(Ok(())))
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        ready(Ok(()))
     }
 }
 

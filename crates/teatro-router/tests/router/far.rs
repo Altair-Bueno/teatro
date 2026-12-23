@@ -40,13 +40,14 @@ use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Frame;
-use teatro::system::Lapsed;
 use teatro::system::Leave;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::SpawnApi;
+use teatro::system::Superseded;
+use teatro::system::Term;
 use teatro::system::Transmit;
 use teatro::system::Undeliverable;
 use teatro_silo::Boot;
@@ -160,9 +161,9 @@ macro_rules! agree {
 }
 
 agree!(
-    Renew => Result<(), Lapsed> = Ok(()),
+    Renew => Result<Term, Superseded> = Ok(Term::OPENING),
     Leave => () = (),
-    Advertise<Bytes> => Result<(), Lapsed> = Ok(()),
+    Advertise<Bytes> => () = (),
     Claim<Bytes, Peer> => Result<(), Claimed<Peer>> = Ok(()),
     Release<Bytes> => () = (),
 );
