@@ -2012,7 +2012,7 @@ macro_rules! delivery {
                     continuation: None,
                     peer: None,
                 };
-                let (sender, receipt) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let (sender, receipt) = crate::context::receipt_for_drop_and_decline::<S>();
                 let until = until(silo, deadline);
                 let received = Receive { from: me, frame };
                 let timeout = silo.binding().sleep(ends.saturating_sub(now));

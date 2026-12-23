@@ -6,6 +6,7 @@
 use alloc::boxed::Box;
 use core::fmt;
 use core::future::Future;
+use core::future::pending;
 use core::future::ready;
 use core::marker::PhantomData;
 use core::pin::pin;
@@ -35,8 +36,8 @@ use super::FENCE_MARGIN;
 use super::Get;
 use super::HELD;
 use super::Harness;
-use super::Held;
 use super::Holding;
+use super::Held;
 use super::KEPT;
 use super::KeeperApi;
 use super::Kept;
@@ -48,16 +49,20 @@ use super::LEFT;
 use super::Lapse;
 use super::LastReport;
 use super::Leases;
+use super::Listen;
 use super::NEVER_RECEIVED;
 use super::NobodyApi;
 use super::Plod;
+use super::REFUSED;
 use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
 use super::Reported;
 use super::Role;
 use super::SETTLE;
 use super::SaveGate;
+use super::SpawnGate;
 use super::THIRD;
+use super::TickLayout;
 use super::Tight;
 use super::Tuning;
 use super::add_one;
@@ -76,6 +81,9 @@ use super::meet_call;
 use super::once;
 use super::raw;
 use super::reply;
+use super::spawned_at_once;
+use super::steered_cluster;
+use super::tick;
 use super::tuned_cluster;
 use super::watched;
 use super::watched_in;
@@ -695,4 +703,164 @@ pub async fn calls_nobody_takes_over_are_refused_while_their_caller_waits<H: Har
     assert_eq!(told, Some(Kind::NoReply(7, CallError::Refused)));
     assert!(waited < waits, "the caller heard after {waited:?}");
     let _alive = taken.right;
+}
+
+/// How many attempts to hand an item over the executor of a [`Crowding`]
+/// refuses.
+const CROWDED_ATTEMPTS: usize = 2;
+
+/// `B`, whose executor is crowded while `room` has room: once the test took
+/// words from its other end, it refuses that many tasks given at once, and
+/// whoever waits for it to take one meanwhile waits for good, though the task
+/// runs.
+struct Crowding<B: Binding> {
+    inner: B,
+    room: Sender<B, ()>,
+}
+
+impl<B: Binding> Crowding<B> {
+    /// `inner`, taking every task, and what has it refuse some.
+    fn new(inner: B) -> (Self, Receiver<B, ()>) {
+        let (room, words) = B::Channels::channel(Capacity::from_const(CROWDED_ATTEMPTS));
+        for _word in 0..CROWDED_ATTEMPTS {
+            let _room = B::Channels::try_send(&room, ());
+        }
+        (Self { inner, room }, words)
+    }
+}
+
+impl<B: Binding + Clone> Clone for Crowding<B> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            room: self.room.clone(),
+        }
+    }
+}
+
+impl<B: Binding> fmt::Debug for Crowding<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Crowding")
+    }
+}
+
+impl<B: Binding> Binding for Crowding<B> {
+    type Channels = B::Channels;
+    type Sleep = B::Sleep;
+
+    fn now(&self) -> Duration {
+        self.inner.now()
+    }
+
+    fn sleep(&self, duration: Duration) -> B::Sleep {
+        self.inner.sleep(duration)
+    }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        self.inner.since_epoch()
+    }
+}
+
+impl<B: Binding + SpawnLocal> SpawnLocal for Crowding<B> {
+    fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
+        if B::Channels::try_send(&self.room, ()).is_ok() {
+            Err(task)
+        } else {
+            self.inner.spawn_local(task)
+        }
+    }
+
+    async fn offer_local(&self, task: LocalTask) -> Result<(), LocalTask> {
+        let crowded = B::Channels::room(&self.room).is_some_and(|room| room > 0);
+        let offered = self.inner.offer_local(task).await;
+        if crowded {
+            pending::<()>().await;
+        }
+        offered
+    }
+}
+
+/// `H`, running each scenario on a [`Crowding`] binding that takes every task.
+#[derive_where(Debug)]
+struct Crowded<H>(PhantomData<fn() -> H>);
+
+impl<H: Harness> Harness for Crowded<H> {
+    type Binding = Crowding<H::Binding>;
+
+    fn seed() -> teatro_silo::Seed {
+        H::seed()
+    }
+
+    fn run<F, T>(test: F)
+    where
+        F: FnOnce(Self::Binding) -> T,
+        T: Future<Output = ()> + 'static,
+    {
+        H::run(|binding| test(Crowding::new(binding).0));
+    }
+}
+
+/// An item for subscribers of a type that the publishing silo hosts and its
+/// fanout does not know, offered while neither the executor nor the spawner
+/// takes a task, is reported refused, as it reached no grain.
+pub async fn items_no_task_can_hand_to_unknown_subscribers_are_reported_refused<H: Harness>(
+    binding: H::Binding,
+) {
+    let (binding, mut words) = Crowding::new(binding);
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let tuning = Tuning {
+        tight: Tight {
+            spawner: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        ticks: TickLayout::SubscribersUnknown,
+        delivery_attempts: Capacity::from_const(CROWDED_ATTEMPTS),
+        ..Tuning::LOOSE
+    };
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered,
+        release: released,
+    };
+    let (_left, right, _running) = steered_cluster::<Crowded<H>>(
+        binding.clone(),
+        (Role::Remote, Role::Host),
+        None,
+        ClusterConfig::default(),
+        tuning,
+        (None, (None, None), None, None, Some(spawns)),
+    );
+    let client = Client::new(right);
+    let listening = ask::<_, CounterApi, _>(client, 61, Listen { stream: 21 }).await;
+    assert_eq!(listening, Ok(true));
+    for tally in [REFUSED, NEVER_RECEIVED] {
+        assert_eq!(count(client, tally).await, Ok(0));
+    }
+
+    // The spawner holds the task that hands the item over.
+    let _held = <H::Binding as Binding>::Channels::try_send(&holds, ());
+    tick(client, 21, 3).await;
+    assert_eq!(
+        <H::Binding as Binding>::Channels::recv(&mut held).await,
+        Some(())
+    );
+    // The spawner never gets past starting the held task, so what fills its
+    // mailbox now stays there.
+    let idle: LocalTask = Box::pin(async {});
+    assert!(spawned_at_once(right, idle), "the spawner had no room");
+    for _attempt in 0..CROWDED_ATTEMPTS {
+        let word = <H::Binding as Binding>::Channels::try_recv(&mut words);
+        assert_eq!(word, Some(()));
+    }
+    let _let_go = <H::Binding as Binding>::Channels::try_send(&release, ());
+
+    let reported = eventually(&binding, || async {
+        count(client, REFUSED).await == Ok(1) || count(client, NEVER_RECEIVED).await == Ok(1)
+    });
+    assert!(reported.await, "the item was not given up in time");
+    assert_eq!(count(client, NEVER_RECEIVED).await, Ok(0));
+    assert_eq!(count(client, REFUSED).await, Ok(1));
+    assert_eq!(count(client, 61).await, Ok(0));
 }

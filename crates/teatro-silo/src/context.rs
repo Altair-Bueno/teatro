@@ -1490,6 +1490,12 @@ fn deadline_of_frame<S: Silo>(silo: &S, header: &Header) -> Option<Duration> {
         .map(|ttl| silo.binding().now().saturating_add(ttl))
 }
 
+/// Where the silo tells whether it took a frame: room for both the word of a
+/// task that drops its receipt, and of the ingress, which then says why.
+pub(crate) fn receipt_for_drop_and_decline<S: Silo>() -> (ReplySender<S>, ReplyReceiver<S>) {
+    ChannelsOf::<S>::channel(Capacity::from_const(2))
+}
+
 /// Whether the sender of a frame waiting on `receipt`, a `call` or not,
 /// learnt that the silo took it. When the task delivering the frame ended
 /// without telling, and nobody else says why, it may have reached its grain:
@@ -1562,9 +1568,7 @@ macro_rules! links_side {
                 let silo = self.silo;
                 let deadline = deadline_of_frame(silo, &frame.header);
                 let call = matches!(frame.header.kind, Kind::Call(_));
-                // One for the task that drops its receipt, and one for the
-                // ingress, which then says why.
-                let (sender, receipt) = ChannelsOf::<S>::channel(Capacity::from_const(2));
+                let (sender, receipt) = receipt_for_drop_and_decline::<S>();
                 let until = $flavor::until(silo, deadline);
                 let queued = $flavor::admit(silo, from, frame, sender, until);
                 async move {
