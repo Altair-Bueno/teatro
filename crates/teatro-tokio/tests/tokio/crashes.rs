@@ -64,12 +64,14 @@ use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::DrainConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
 use teatro_silo::PoolConfig;
 use teatro_silo::Route;
+use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Sends;
 use teatro_silo::Shared;
@@ -435,6 +437,11 @@ teatro_silo::routes!(Node {
 
 /// Start a silo on the runtime of the current context.
 fn node(tasks: Option<mpsc::UnboundedSender<AbortHandle>>) -> Client<Node> {
+    Client::new(started(tasks).0)
+}
+
+/// [`node`], with what drains it.
+fn started(tasks: Option<mpsc::UnboundedSender<AbortHandle>>) -> (&'static Node, Running<Node>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let members = || PoolConfig::builder().members(NonZeroUsize::MIN).build();
@@ -456,8 +463,7 @@ fn node(tasks: Option<mpsc::UnboundedSender<AbortHandle>>) -> Client<Node> {
         dud_pool: shared::pool::<DudMember, _>(&mut boot, members(), [KEY]),
         clock: shared::clock(&mut boot, ClockConfig::default()),
     }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    Client::new(silo)
+    (silo, boot.start(silo).unwrap())
 }
 
 async fn ask<I, M>(client: Client<Node>, msg: M) -> Result<M::Reply, CallError>
@@ -586,7 +592,7 @@ impl Wake<Shared> for Bomb {
     }
 
     fn tell(&self) -> core::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
-        Box::pin(ready(true))
+        Box::pin(async { panic!("{PANIC}") })
     }
 
     fn hash_into(&self, state: &mut dyn Hasher) {
@@ -615,8 +621,27 @@ async fn wake() {
     assert!(asked.is_ok(), "the clock took no message");
 }
 
+/// Drain a silo whose clock keeps a [`Bomb`], which a task of the drain
+/// tells.
+async fn drain() {
+    let wake = WakeAt::<Shared> {
+        at: Some(Duration::from_secs(3600)),
+        wake: Box::new(Bomb),
+    };
+    let (silo, running) = started(None);
+    let asked = Client::new(silo)
+        .request_local(&GrainId::<ClockApi<Shared>>::new(()), wake)
+        .await;
+    let Ok(kept) = asked else {
+        panic!("the clock took no message")
+    };
+    assert_eq!(kept.reply().await, Ok(Ok(())));
+    let report = running.drain(DrainConfig::default()).await;
+    tell(format_args!("drained, clean: {}", report.is_clean()));
+}
+
 /// Every way here to make a grain panic, by the name the child is given.
-const PARTS: [&str; 11] = [
+const PARTS: [&str; 12] = [
     "virtual write",
     "pinned write",
     "pinned read",
@@ -628,6 +653,7 @@ const PARTS: [&str; 11] = [
     "undelivered hook",
     "undelivered hook in a task",
     "clock sleeper",
+    "clock drain",
 ];
 
 /// Have the grain of `part` panic, in the child process.
@@ -665,9 +691,13 @@ async fn play(part: &str) {
             wake().await;
             Ok(0)
         }
+        "clock drain" => {
+            drain().await;
+            Ok(0)
+        }
         unknown => panic!("no part {unknown}"),
     };
-    if part != "clock sleeper" {
+    if !part.starts_with("clock ") {
         tell(format_args!("answered {answer:?}"));
     }
     // The clock is paused: by its end, whatever could run has run.

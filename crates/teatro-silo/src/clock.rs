@@ -872,11 +872,11 @@ duplicate::duplicate! {
             let due = wakes
                 .into_iter()
                 .map(|wake| -> task {
-                    Box::pin(async move {
+                    Box::pin(crate::crash::fatal(async move {
                         while !wake.tell().await {
                             silo.binding().sleep(retry).await;
                         }
-                    })
+                    }))
                 })
                 .collect();
             let sleeper = ended.map(|ended| -> task {
@@ -901,10 +901,10 @@ duplicate::duplicate! {
             if self.flushed {
                 let retry = self.retry;
                 let due = wake.due();
-                let again: task = Box::pin(async move {
+                let again: task = Box::pin(crate::crash::fatal(async move {
                     silo.binding().sleep(retry).await;
                     due.await;
-                });
+                }));
                 let _given_up_with_the_spawner = spawn_detached(silo, again);
                 return ready(Ok(()));
             }
@@ -927,7 +927,9 @@ duplicate::duplicate! {
         ) -> impl Future<Output = Result<Result<(), ClockFull>, NoReply>> maybe_send {
             let silo = cx.silo();
             if self.flushed {
-                if wake.at.is_some() && !spawn_detached(silo, wake.wake.due()) {
+                if wake.at.is_some()
+                    && !spawn_detached(silo, Box::pin(crate::crash::fatal(wake.wake.due())))
+                {
                     return ready(Ok(Err(ClockFull)));
                 }
                 return ready(Ok(Ok(())));

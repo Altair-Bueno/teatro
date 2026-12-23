@@ -947,7 +947,8 @@ impl<S: Silo> Boot<S> {
     /// # When a grain panics
     ///
     /// **A panic in any grain ends the process**, on every binding, whether it
-    /// comes in a turn or outside of one, such as from the grain's `Default`.
+    /// comes in a turn or outside of one, such as from the grain's `Default`
+    /// or from a wake-up the silo's clock hands on while the silo drains.
     /// Other silos in the process, and everything else in it, end with it. The
     /// panic hook runs first, then the process aborts: what the panicking turn
     /// itself held is dropped on the way, and nothing outside of it. Where
