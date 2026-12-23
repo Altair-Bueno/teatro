@@ -88,6 +88,7 @@ use super::count;
 use super::drain_fully;
 use super::draining_cluster;
 use super::eventually;
+use super::hold_the_spawner;
 use super::steered_cluster;
 use super::tick;
 use super::time;
@@ -887,6 +888,51 @@ pub async fn drains_send_again_the_outcomes_peers_decline<H: Harness>(binding: H
         let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
     }
     assert_eq!(drain.await, Drained::default());
+}
+
+/// An outcome that found the silo's spawner full, and so left without a task,
+/// holds a drain up as any other does, until its peer took it.
+pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(binding: H::Binding) {
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (unhold, release) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered,
+        release,
+    };
+    let tuning = Tuning {
+        tight: Tight {
+            spawner: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        ..Tuning::LOOSE
+    };
+    let config = ClusterConfig::default();
+    let gates = (None, None, Some(spawns));
+    let ((left, mut right, _third), running) =
+        watched_draining::<H>(binding, Role::Host, config, tuning, gates);
+    let client = Client::new(left);
+    claim_as(client, RIGHT, AWAY).await;
+    assert_eq!(ask::<_, CounterApi, _>(client, NEAR, Add(3)).await, Ok(3));
+    // The silo learns where the counter lives while its spawner is free.
+    let learnt = afloat(client, &mut right).await;
+    let Some(learnt) = learnt else {
+        unreachable!("no frame left");
+    };
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&learnt, Ok(()));
+    hold_the_spawner(left, &holds, &mut held).await;
+    survey(client).await;
+    let receipt = next_of::<H::Binding>(&mut right, FrameKind::Outcome).await;
+    let_go::<H::Binding>(&unhold);
+    let Some(receipt) = receipt else {
+        unreachable!("no outcome left");
+    };
+    let window = DrainConfig::builder().window(Some(RETIRING)).build();
+    let drained = running.drain(window).await;
+    assert_eq!(drained, cut_short(0), "a link still carries the outcome");
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+    drain_fully(&running).await;
 }
 
 /// An outcome leaves although as many requests are on their way to its peer
