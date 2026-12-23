@@ -72,6 +72,9 @@ pub trait CallsApi<S: Silo> {
     #[accepts]
     #[local]
     fn sound(_: Sound<S>);
+    #[accepts]
+    #[local]
+    fn abandoned(_: Abandoned<S>);
 }
 
 /// A call or a one-way message is about to leave, as `sort` says. `grant` hears
@@ -248,6 +251,24 @@ impl<S: Silo> fmt::Debug for Board<S> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Message)]
 #[message(name = "_teatro.calls.landed", reply = ())]
 pub struct Landed;
+
+/// Whoever sent `call`, which was offered to a full grain, went away before its
+/// link answered: no drain waits for it any more, and it is let go if it comes
+/// back. Its turn is still the link's to give back.
+#[derive(Message)]
+#[message(name = "_teatro.calls.abandoned", reply = ())]
+pub struct Abandoned<S: Silo> {
+    /// The call.
+    pub call: CallId<PeerOf<S>>,
+}
+
+impl<S: Silo> fmt::Debug for Abandoned<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Abandoned")
+            .field("call", &self.call)
+            .finish()
+    }
+}
 
 /// A drain asks what is still on its way: once every peer that requests are
 /// on their way to now had none for a moment, and every call that is offered to

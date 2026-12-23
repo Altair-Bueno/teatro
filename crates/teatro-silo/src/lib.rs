@@ -284,6 +284,7 @@ pub use clock::Tick;
 pub use clock::Told;
 pub use clock::Wake;
 pub use clock::WakeAt;
+pub use cluster::Abandoned;
 pub use cluster::Answer;
 pub use cluster::Awaits;
 pub use cluster::Board;

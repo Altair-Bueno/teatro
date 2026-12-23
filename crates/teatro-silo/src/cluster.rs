@@ -12,6 +12,7 @@ use core::convert::Infallible;
 use core::fmt;
 use core::hash::Hash;
 
+pub use calls::Abandoned;
 pub use calls::Answer;
 pub(crate) use calls::Berth;
 pub use calls::Board;

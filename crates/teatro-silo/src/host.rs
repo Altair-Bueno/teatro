@@ -197,11 +197,14 @@ impl<S: Silo> Outcome<S> {
             }
             Self::Offer(sender, turn) => {
                 let refused = crate::delivery::refused(&outcome);
+                let taken = crate::delivery::took(&outcome);
                 let heard = ChannelsOf::<S>::try_send(&sender, outcome).is_ok();
-                // The turn of a call whose link took it, or never said, is not
-                // this one's to give back.
-                if heard || !refused {
+                // A link that took the call gives its turn back, and whoever
+                // hears that it was refused has the turn again.
+                if taken || (refused && heard) {
                     turn.hand();
+                } else if !refused {
+                    turn.lose();
                 }
             }
             Self::Continue(silo, next) => next.proceed(silo, outcome, owed),

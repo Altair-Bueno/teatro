@@ -53,15 +53,13 @@ impl<S: Silo> Landing<S> {
         &self.turns
     }
 
-    /// Give back the turn of `call`, or tell that nobody knows how the call
-    /// fared if it is `lost`; whether the calls grain is there to hear it. The
-    /// channel has room for one word of each turn there is. A call can have
-    /// two, that it is lost and later how it fared, so where channels are
-    /// bounded a word can find it full, even the only one of another call. A
-    /// word that is dropped costs no turn, as the next message has it once the
-    /// leave of this one ended, but drains wait for it and do not end clean:
-    /// for a call until it is given up, and for a one-way message as long as
-    /// the silo runs.
+    /// Give back the turn of `call`, or tell that nobody will know how the call
+    /// fared if it is `lost`; whether the calls grain is there to hear it. This
+    /// is the one word that settles the turn, and the channel has room for it:
+    /// the grain counts a turn as out until it read that word, and has no more
+    /// of them out than the channel holds. That a caller went away before the
+    /// link answered settles nothing, and goes another way
+    /// ([`Abandoned`](super::Abandoned)).
     pub(crate) fn free(&self, call: CallId<PeerOf<S>>, lost: bool) -> bool {
         ChannelsOf::<S>::try_send(&self.turns, (call, lost)).is_ok()
     }

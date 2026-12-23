@@ -22,6 +22,7 @@ use teatro::Pinned;
 use teatro::system::CallId;
 use teatro::system::SpawnApi;
 
+pub use self::messages::Abandoned;
 pub use self::messages::Answer;
 pub use self::messages::Board;
 pub use self::messages::CallsApi;
@@ -624,6 +625,22 @@ macro_rules! handlers {
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
                 self.absorb(cx.silo());
                 self.sound(msg);
+                self.plan_ahead();
+                ready(Ok(()))
+            }
+        }
+
+        impl<S: Silo> $handle<Abandoned<S>, Cx<S, CallsApi<S>>> for Calls<S>
+        where
+            $($bounds)*
+        {
+            fn handle(
+                &mut self,
+                Abandoned { call }: Abandoned<S>,
+                cx: &mut Cx<S, CallsApi<S>>,
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.absorb(cx.silo());
+                self.abandon(&call);
                 self.plan_ahead();
                 ready(Ok(()))
             }

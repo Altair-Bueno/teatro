@@ -49,11 +49,26 @@ impl<S: crate::binding::Silo> Turn<S> {
         self.call = None;
     }
 
-    /// Nobody knows how the call fared: the turn stays out until its leave
-    /// ended.
+    /// Nobody will know how the call fared: the turn stays out until its leave
+    /// ended. This settles it, as giving it back does.
     pub(crate) fn lose(mut self) {
         if let Some(call) = self.call.take() {
             free(self.silo, call, true);
+        }
+    }
+
+    /// Whoever sent the call goes away before its link answered, which settles
+    /// the turn later. Tells the calls grain without waiting, unless its
+    /// mailbox is full: then drains wait until the link settles the turn, or
+    /// for a call until that is given up.
+    fn abandon(mut self) {
+        if let Some(call) = self.call.take()
+            && let Some(network) = self.silo.network()
+        {
+            let gone = crate::cluster::Abandoned { call };
+            let _calls_busy = network.calls.try_deliver(self.silo, (), gone, |key, msg| {
+                crate::host::Envelope::internal(key, msg.into())
+            });
         }
     }
 
@@ -79,25 +94,34 @@ impl<S: crate::binding::Silo> Drop for Turn<S> {
 }
 
 /// A frame that a link has, and what its sender knows of the turn of the call
-/// in it, if it has one. Dropped before the link answered, it says that nobody
-/// knows how the call fared; the link gives the turn back all the same if it
-/// refuses the call later.
+/// in it, if it has one. Dropped before the link answered, it says that its
+/// sender went away; the turn is settled as the link answers, or later by the
+/// link if it takes the call.
 struct Lent<S: crate::binding::Silo> {
     answer: crate::host::ReplyReceiver<S>,
     turn: Option<Turn<S>>,
 }
 
+impl<S: crate::binding::Silo> Lent<S> {
+    /// Stop listening: what the link answered by now, if it did. Any later
+    /// answer settles the turn by itself.
+    fn close(&mut self) -> Option<Result<crate::host::Reply, CallError>> {
+        use crate::binding::Channels as _;
+        crate::host::ChannelsOf::<S>::close(&mut self.answer);
+        crate::host::ChannelsOf::<S>::try_recv(&mut self.answer)
+    }
+}
+
 impl<S: crate::binding::Silo> Drop for Lent<S> {
     fn drop(&mut self) {
-        use crate::binding::Channels as _;
         let Some(turn) = self.turn.take() else {
             return;
         };
-        crate::host::ChannelsOf::<S>::close(&mut self.answer);
-        match crate::host::ChannelsOf::<S>::try_recv(&mut self.answer) {
+        match self.close() {
             Some(answer) if refused(&answer) => drop(turn),
-            Some(answer) if took(&answer) => turn.hand(),
-            Some(_) | None => turn.lose(),
+            // The link settles it, or its answer did.
+            Some(_) => turn.hand(),
+            None => turn.abandon(),
         }
     }
 }
@@ -169,7 +193,8 @@ impl<S: crate::binding::Silo> Drop for Asking<S> {
 }
 
 /// Give back, without waiting, the turn of `call`, as [`give_back`] does with
-/// a place, or tell that nobody knows how the call fared if it is `lost`.
+/// a place, or tell that nobody will know how the call fared if it is `lost`.
+/// Whoever has the turn does so once, and the channel has room for that.
 fn free<S: crate::binding::Silo>(silo: &'static S, call: CallOf<S>, lost: bool) {
     if silo
         .network()
@@ -511,13 +536,13 @@ macro_rules! delivery {
             use futures_util::TryFutureExt as _;
             use futures_util::future::{Either, select};
             use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
-            use teatro::system::{ATTEMPT, Frame, Header, Kind, Located, OneWayId, Progress, Receive, Refused, Retry, Transmit};
+            use teatro::system::{ATTEMPT, Frame, Header, Kind, Located, OneWayId, Progress, Receive, Retry, Transmit};
             use teatro::{CallError, GrainInterface, Message, Receives, Undelivered};
 
             use crate::activator::{Evict, Resolve};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
             use crate::cluster::{
-                Awaits, Berth, Board, BufferOf, Callee, CodecOf, Decoder, Expect, Forget, Load, Loss, PeerOf, Reach,
+                Abandoned, Awaits, Berth, Board, BufferOf, Callee, CodecOf, Decoder, Expect, Forget, Load, Loss, PeerOf, Reach,
                 Sends, Sort, Waits, boards, calls, encode, encode_mail, is_outcome, links, routed,
             };
             use crate::context::{Awaiting, deadline_of};
@@ -1438,18 +1463,20 @@ macro_rules! delivery {
 
             /// Turn the place of a request to `peer` into one of the outcome
             /// that its answer brought, so that the next request may leave
-            /// while the silo takes the outcome in, and hand it back. A drain
+            /// while the silo takes the outcome in, and hand it back; or, for
+            /// a request that was `offered` on a turn, and so has no place,
+            /// take a new one. A drain
             /// sees one of the two all the while. It waits without limit, for
             /// the calls grain alone, unless as many outcomes are on their way
             /// as the binding has room for: then for one of them to land.
-            pub(crate) async fn turn<S>(silo: &'static S, peer: PeerOf<S>) -> Place<S>
+            pub(crate) async fn turn<S>(silo: &'static S, peer: PeerOf<S>, offered: bool) -> Place<S>
             where
                 S: Silo,
                 $($remote)*
             {
                 let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let berth = Some(Berth { peer: peer.clone(), outcome: false });
-                let mut place = Place { silo, berth, grant: Some(granted), turns: true, returned: false };
+                let berth = Some(Berth { peer: peer.clone(), outcome: offered });
+                let mut place = Place { silo, berth, grant: Some(granted), turns: !offered, returned: false };
                 let mailbox = calls::<S>(silo).and_then(|host| match host.target(silo, &()) {
                     Target::Grain(mailbox) => Some(mailbox.clone()),
                     Target::Refused | Target::Activator(_) => None,
@@ -1457,7 +1484,7 @@ macro_rules! delivery {
                 let Some(mailbox) = mailbox else {
                     return place;
                 };
-                let load = Load::Brought;
+                let load = if offered { Load::Outcome } else { Load::Brought };
                 let _calls_gone = offer_for(silo, mailbox, None, Board::<S> { peer, load, grant }, |msg| {
                     Envelope::internal((), msg.into())
                 })
@@ -1588,19 +1615,29 @@ macro_rules! delivery {
                 let lent = lent.map(|(call, ends)| Turn::of(silo, call, ends));
                 let mut lent = Lent { answer, turn: lent };
                 let answer = recv_within(silo, &mut lent.answer, wait).await;
-                let answer = answer.and_then(Result::ok);
-                let taken = answer.as_ref().and_then(|reply| reply.0.downcast_ref::<Result<(), Refused>>());
-                // The link gives back the turn of a call it took.
-                let (handed, settle): (_, fn(Turn<S>)) = match taken {
-                    Some(Ok(())) => (Handed::Taken, Turn::hand),
-                    Some(Err(Refused)) => {
+                let handed = match answer.or_else(|| lent.close()) {
+                    Some(answer) if $crate::delivery::refused(&answer) => {
                         *turn = lent.turn.take();
                         return Handed::Refused;
                     }
-                    None => (Handed::Unconfirmed, Turn::lose),
+                    Some(answer) if $crate::delivery::took(&answer) => Handed::Taken,
+                    Some(_) => Handed::Unconfirmed,
+                    None => {
+                        // The calls grain hears it before the sender does, so
+                        // that what is reported as lost is not sent again.
+                        if let Some(call) = lent.turn.as_ref().and_then(|turn| turn.call.clone()) {
+                            let gone = Abandoned::<S> { call };
+                            let _calls_gone = to_pinned(silo, calls::<S>, (), gone, None, |key, msg| {
+                                Envelope::internal(key, msg.into())
+                            })
+                            .await;
+                        }
+                        Handed::Unconfirmed
+                    }
                 };
+                // The link settles the turn, or its answer did.
                 if let Some(turn) = lent.turn.take() {
-                    settle(turn);
+                    turn.hand();
                 }
                 handed
             }

@@ -193,8 +193,7 @@ macro_rules! links_side {
                 let silo = self.silo;
                 let kind = frame.header.kind;
                 let mut frame = frame;
-                let origin = frame.peer.as_ref().or_else(|| silo.network().map(|network| &network.me));
-                let turn = origin.and_then(|origin| crate::cluster::turn_of(silo, (&frame.header, frame.id), origin));
+                let turn = turn_of_frame(silo, &frame);
                 let boarded = (turn.is_none() && crate::cluster::boards(silo, kind)).then(|| {
                     let outcome = crate::cluster::is_outcome(kind);
                     crate::cluster::Berth { peer: to.clone(), outcome }
@@ -251,11 +250,12 @@ macro_rules! links_side {
                 }
             }
 
-            /// [`settle`](Self::settle) a one-way request that the peer `to`
+            /// [`settle`](Self::settle) the one-way `request` that the peer `to`
             /// took, and whose answer brought `outcome`, the frame for the
             /// grain that made the request, and hand that to the silo. The
-            /// request gives its place to the next one as soon as the outcome
-            /// has one among outcomes, while the outcome may wait for room in
+            /// request gives its place, or its turn if it was offered to a full
+            /// grain, to the next one as soon as the outcome
+            /// has a place among outcomes, while the outcome may wait for room in
             /// its grain's mailbox: the turn that makes that room may be
             /// waiting to send another request. A drain of the silo waits for
             /// the one and then for the other. An
@@ -264,14 +264,17 @@ macro_rules! links_side {
             pub fn $settle_answered(
                 &self,
                 to: PeerOf<S>,
+                request: Frame<BufferOf<S>, PeerOf<S>>,
                 outcome: Frame<BufferOf<S>, PeerOf<S>>,
             ) -> impl Future<Output = ()> $($send)* + use<S>
             where
                 $($bounds)*
             {
                 let client = Client::new(self.silo);
+                let turn = turn_of_frame(client.silo, &request);
                 async move {
-                    let place = $flavor::turn(client.silo, to.clone()).await;
+                    let place = $flavor::turn(client.silo, to.clone(), turn.is_some()).await;
+                    drop(turn);
                     let received = client.$receive(to.clone(), outcome.clone()).await;
                     let fate = match received {
                         Ok(()) => return drop(place),
@@ -320,6 +323,17 @@ links_side!(
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ]
 );
+
+/// The turn of what is in `frame`, which a link has, if it was offered to a
+/// full grain.
+fn turn_of_frame<S: Silo>(
+    silo: &'static S,
+    frame: &Frame<BufferOf<S>, PeerOf<S>>,
+) -> Option<crate::delivery::Turn<S>> {
+    let me = || silo.network().map(|network| &network.me);
+    let origin = frame.peer.as_ref().or_else(me)?;
+    crate::cluster::turn_of(silo, (&frame.header, frame.id), origin)
+}
 
 impl<S: Silo> Client<S> {
     /// Tell the silo of a frame a link took but could not carry, as

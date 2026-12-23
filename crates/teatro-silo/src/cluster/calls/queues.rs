@@ -79,9 +79,9 @@ pub(crate) struct Departure<B> {
 /// message that has to wait for a turn or a place.
 pub(crate) struct Waits;
 
-/// Turns given back: whose, and whether the call may still wait at its grain,
-/// as nobody knows how it fared. Such a turn stays out until its leave ended,
-/// unless that ended before.
+/// The one word that settles a turn: whose it is, and whether the call may
+/// still wait at its grain, as nobody will know how it fared. Such a turn stays
+/// out until its leave ended, unless that ended before.
 pub(crate) type Freed<S> = (CallId<PeerOf<S>>, bool);
 
 /// The queue of one grain.
@@ -137,8 +137,9 @@ enum Stage {
     Spent,
 }
 
-/// The turn of a call that was offered, and of which no word came back that
-/// settles it.
+/// The turn of a call that was offered. It takes room until the word that
+/// settles it was read, however long ago the call was given up, so that this
+/// word finds room.
 struct Turn<S: Silo> {
     to: Callee<BufferOf<S>>,
     /// The call's place in the order of all calls.
@@ -155,8 +156,9 @@ impl<S: Silo> Turn<S> {
     /// `settles` even so.
     fn next(&self, settles: bool) -> Option<Duration> {
         match self.fate {
-            Fate::Out | Fate::Lost => Some(self.ends),
+            Fate::Out | Fate::Abandoned | Fate::Lost => Some(self.ends),
             Fate::Late => settles.then_some(self.until),
+            Fate::Over => None,
         }
     }
 }
@@ -171,9 +173,16 @@ enum Fate {
     /// and for a one-way message of this silo until its link settles it,
     /// however late that is.
     Late,
-    /// Nobody will know how it fared, or its caller went away before its link
-    /// answered: its turn stays out until its leave ended, unless word of it
-    /// still comes, but no drain waits for it.
+    /// Its caller went away before its link answered: its turn stays out until
+    /// its leave ended, unless its link settles it before, but no drain waits
+    /// for it.
+    Abandoned,
+    /// Its leave ended, and it was given up or its caller went away, but its
+    /// link did not settle it. Nothing waits for it, and only the room its turn
+    /// takes is still to come back.
+    Over,
+    /// Its link settled it, but nobody will know how it fared: its turn stays
+    /// out until its leave ended, and no drain waits for it.
     Lost,
 }
 
@@ -186,14 +195,15 @@ enum Fate {
 /// passes none that was there before it, and calls that other silos keep
 /// sending do not pass those made here. One that this silo made brings its
 /// place back when it asks to leave again, as its link refused it, but younger
-/// ones may leave while it rests. A call that comes back although it was lost
-/// and its leave ended counts as new, and goes last.
+/// ones may leave while it rests. One that comes back although its caller went
+/// away is let go.
 ///
 /// The turn of a call goes to the next one of its grain as its leave ends, or
 /// sooner if the call arrived or came back. There is room for a limited number
-/// of turns, those of late calls included: as many as each of the two channels
-/// they pass through holds, which are `words`, on which the ingress hears whose
-/// turn it is, and `freed`, on which turns come back. While there is no more
+/// of turns, those that no link settled yet included: as many as each of the
+/// two channels they pass through holds, which are `words`, on which the
+/// ingress hears whose turn it is, and `freed`, on which turns come back. So
+/// `freed` has room for the one word that settles each. While there is no more
 /// room, the grains whose queues want a turn stand in `rota`, and get one each,
 /// in rotation. What finds `words` full waits until the ingress read it, which
 /// wakes the grain each time it does.
@@ -301,7 +311,9 @@ impl<S: Silo> Queues<S> {
 
     /// The calls that were offered whose fate is still to come.
     pub(super) fn offered(&self) -> impl Iterator<Item = &CallId<PeerOf<S>>> {
-        let offered = |(call, turn): (_, &Turn<S>)| (turn.fate != Fate::Lost).then_some(call);
+        let offered = |(call, turn): (_, &Turn<S>)| {
+            matches!(turn.fate, Fate::Out | Fate::Late).then_some(call)
+        };
         self.turns.iter().filter_map(offered)
     }
 
@@ -382,8 +394,8 @@ impl<S: Silo> Queues<S> {
     fn give_back(&mut self, call: &CallId<PeerOf<S>>) -> Option<Callee<BufferOf<S>>> {
         let Turn { to, fate, .. } = self.turns.remove(call)?;
         match fate {
-            Fate::Out | Fate::Lost => self.come_in(&to),
-            Fate::Late => {}
+            Fate::Out | Fate::Abandoned | Fate::Lost => self.come_in(&to),
+            Fate::Late | Fate::Over => {}
         }
         Some(to)
     }
@@ -495,24 +507,30 @@ impl<S: Silo> Calls<S> {
     }
 
     /// The leave of `call` ended by `now`, or, if it was late, its time: the
-    /// next call may have its turn. Drains wait for one that is late until its
-    /// time ran out, and then hear nothing, so that they do not end clean. For
-    /// a one-way message of this silo they wait until its link settles it.
+    /// next call may have its turn, if there is room. Drains wait for one that
+    /// is late until its time ran out, and then hear nothing, so that they do
+    /// not end clean. For a one-way message of this silo they wait until its
+    /// link settles it.
     fn end_leave(&mut self, now: Duration, call: &CallId<PeerOf<S>>) {
         let one_way = self.queues.is_one_way(call);
         let Some(turn) = self.queues.turns.get_mut(call) else {
             return;
         };
         let to = turn.to.clone();
-        if turn.fate == Fate::Out && (one_way || turn.until > now) {
-            turn.fate = Fate::Late;
-            self.queues.come_in(&to);
-        } else {
-            let silent = turn.fate != Fate::Lost;
-            self.queues.give_back(call);
-            if silent {
-                self.forsake(call);
-            }
+        let was = turn.fate;
+        turn.fate = match was {
+            Fate::Out if one_way || turn.until > now => Fate::Late,
+            Fate::Out | Fate::Abandoned | Fate::Late | Fate::Over => Fate::Over,
+            Fate::Lost => Fate::Lost,
+        };
+        let forsaken = turn.fate == Fate::Over && matches!(was, Fate::Out | Fate::Late);
+        match was {
+            Fate::Out | Fate::Abandoned => self.queues.come_in(&to),
+            Fate::Late | Fate::Over => {}
+            Fate::Lost => drop(self.queues.give_back(call)),
+        }
+        if forsaken {
+            self.forsake(call);
         }
         self.queues.list(to);
     }
@@ -731,13 +749,18 @@ impl<S: Silo> Calls<S> {
             offered,
         } = back;
         self.returned = self.returned.wrapping_add(1);
+        let one_way = self.queues.is_one_way(&call);
         let turn = self.queues.turns.get(&call);
-        let lost = turn.is_some_and(|turn| turn.fate == Fate::Lost);
+        // Whoever made it went away, and may have told that it was lost.
+        let lost = turn.is_some_and(|turn| match turn.fate {
+            Fate::Out | Fate::Late => false,
+            Fate::Abandoned | Fate::Lost => true,
+            Fate::Over => one_way || turn.until > now,
+        });
         // Without a turn of its own, it is a call of a later run of the silo
         // that made it, under an id its earlier run used.
         let another = !offered && turn.is_some();
         let known = turn.map(|turn| turn.order);
-        let one_way = self.queues.is_one_way(&call);
         // One whose silo is fenced may outlast its turn, until it expires.
         let ends = turn.filter(|_| one_way && full).map(|turn| turn.until);
         let away = self.queues.away.remove(&call).map(|(order, _)| order);
@@ -787,12 +810,28 @@ impl<S: Silo> Calls<S> {
         self.catch_up(now);
     }
 
-    /// The turn of `call` came back, or nobody knows how the call fared if it
-    /// is `lost`: then its turn stays out until its leave ended, but no drain
-    /// waits for it.
+    /// The caller of `call`, which was offered, went away before its link
+    /// answered: no drain waits for it, but its turn stays out until its leave
+    /// ended, and takes room until its link settles it.
+    pub(super) fn abandon(&mut self, call: &CallId<PeerOf<S>>) {
+        let Some(turn) = self.queues.turns.get_mut(call) else {
+            return;
+        };
+        turn.fate = match turn.fate {
+            Fate::Out => Fate::Abandoned,
+            Fate::Late => Fate::Over,
+            settled @ (Fate::Abandoned | Fate::Over | Fate::Lost) => settled,
+        };
+        self.calm_turn(call);
+    }
+
+    /// The turn of `call` came back, or nobody will know how the call fared if
+    /// it is `lost`: then its turn stays out until its leave ended, but no
+    /// drain waits for it. Nothing else settles the turn after this.
     fn settle_turn(&mut self, now: Duration, call: &CallId<PeerOf<S>>, lost: bool) {
         let turn = self.queues.turns.get_mut(call);
-        if let Some(turn) = turn.filter(|turn| lost && turn.fate != Fate::Late) {
+        let out = |turn: &&mut Turn<S>| matches!(turn.fate, Fate::Out | Fate::Abandoned);
+        if let Some(turn) = turn.filter(|turn| lost && out(turn)) {
             turn.fate = Fate::Lost;
         } else if let Some(to) = self.queues.give_back(call) {
             self.serve(now, to);
@@ -914,11 +953,16 @@ mod tests {
         }
 
         fn back(&mut self, call: CallId<u8>, to: u8, full: bool) {
+            self.back_by(call, to, full, END);
+        }
+
+        /// One that is given up at `until`.
+        fn back_by(&mut self, call: CallId<u8>, to: u8, full: bool, until: Duration) {
             self.calls.catch_up(START);
             let back = GivenBack {
                 call,
                 to: grain(to),
-                until: END,
+                until,
                 rests: LATER,
                 full,
                 offered: false,
@@ -1308,5 +1352,34 @@ mod tests {
         assert_eq!(on.calls.queues.offered().count(), 0, "a drain waits for it");
         on.calls.catch_up(ends);
         assert!(leaves(&mut next));
+    }
+
+    /// The channel of turns given back has room for a word of every turn,
+    /// although nobody reads it and a call was given up whose link still has
+    /// it: a word that found no room would cost that turn for good.
+    #[test]
+    fn the_word_of_every_turn_finds_room() {
+        let mut on = Fixture::new(Capacity::from_const(2));
+        on.back_by(sent_on(1), 1, true, SOON);
+        on.full(sent_on(2), 2);
+        assert_eq!(on.read_all(START).len(), 2);
+        let mut waiting = [1, 2].map(|to| on.send_at(to, true, None, (START, END)));
+        on.calls.catch_up(SOON);
+        on.arrived(sent_on(2), SOON);
+        let granted = waiting.iter_mut().filter_map(departure);
+        let ids = granted.filter_map(|departure| departure.id);
+        let mut away: Vec<_> = ids.map(sent).collect();
+        let mut left = away.len();
+        away.push(sent_on(1));
+        while !away.is_empty() {
+            for call in away.drain(..) {
+                assert!(on.landing.free(call, false), "no room for a word");
+            }
+            on.calls.catch_up(SOON);
+            let granted = waiting.iter_mut().filter_map(departure);
+            away.extend(granted.filter_map(|departure| departure.id).map(sent));
+            left += away.len();
+        }
+        assert_eq!((left, on.calls.queues.turns.len()), (2, 0));
     }
 }

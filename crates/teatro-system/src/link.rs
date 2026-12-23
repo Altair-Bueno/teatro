@@ -483,11 +483,14 @@ impl Fate {
 /// how many requests are on their way to a peer at once, and a request keeps
 /// its place until then. A peer answers
 /// a frame once the mailbox of the grain it is for took it, so a busy grain
-/// slows its senders on other silos down as it does those on its own.
+/// slows its senders on other silos down as it does those on its own. A link
+/// that answers [`Transmit`] with a [`Refused`], or fails its turn, did not
+/// take the frame, and does not settle it.
 ///
 /// Where the answer to a one-way request may bring the outcome for the grain
 /// that made it, the link hands the silo that outcome through `settle_answered`
-/// of the same client, and does not settle the request as well. It must not
+/// of the same client, with the request as it was given it, and does not settle
+/// the request as well. It must not
 /// wait for the silo to take the outcome before the request's place is free:
 /// the grain's mailbox may be full until a turn that waits for that place ends.
 ///

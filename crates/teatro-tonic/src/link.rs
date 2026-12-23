@@ -462,7 +462,7 @@ where
                 let silo = Client::new(silo);
                 let reply = match reply {
                     Some(outcome) if matches!(outcome.header.kind, Kind::Outcome | Kind::NoOutcome(_)) => {
-                        return silo.answered_method(to, outcome).await;
+                        return silo.answered_method(to, frame, outcome).await;
                     }
                     reply => reply,
                 };
