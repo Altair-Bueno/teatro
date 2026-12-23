@@ -1511,6 +1511,12 @@ macro_rules! links_side {
             /// again was. A one-way request or an outcome keeps its place
             /// until the silo heard all that, so that a drain of the silo
             /// misses none.
+            ///
+            /// When the peer's answer to a one-way request brings the outcome
+            /// for the grain that made it, the link first hands that to
+            /// [`receive`](Self::receive). If the silo declines it, the link
+            /// settles the outcome instead of the request, not both: the two
+            /// have one place.
             pub fn $settle(
                 &self,
                 to: PeerOf<S>,

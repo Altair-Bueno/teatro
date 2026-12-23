@@ -19,6 +19,8 @@ use prost::Message as _;
 use rcgen::CertificateParams;
 use rcgen::KeyPair;
 use teatro::system::ClaimNumber;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
 use teatro_tonic::ClientCertificates;
 use teatro_tonic::NotTaken;
 use teatro_tonic::Outside;
@@ -920,6 +922,42 @@ async fn an_outcome_that_arrives_while_its_silo_is_fenced_reaches_the_grain_once
     assert!(eventually(|| async { ask(silo, 21, Reports).await.is_ok_and(|n| n >= 2) }).await);
     assert_eq!(ask(silo, 21, Reports).await, Ok(2));
     assert!(losses.try_recv().is_err());
+}
+
+/// An outcome that came in the answer to a message, and that its silo could not
+/// take at first, gives back the place of that message alone: a drain still
+/// waits for another message on its way to the same border.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outcome_sent_again_gives_back_no_place_of_another_message() {
+    let mut border = Border::start(OutsideConfig::default());
+    let settings = border.peer("outside.test");
+    let cluster = ClusterConfig::builder()
+        .renew_every(Duration::from_secs(2))
+        .fence_margin(Duration::ZERO)
+        .fenced_retry(Duration::from_millis(20))
+        .build();
+    let (silo, _losses, running) = start_running(true, &settings, cluster);
+    let silo = Client::new(silo);
+    claimed_by(silo, &border.me, 22).await;
+
+    let other = GrainId::<TallyApi>::new(22);
+    assert!(silo.post(&other, Bump { by: 1 }).await.is_ok());
+    let held = border.next().await;
+    assert_eq!(ask(silo, 21, Survey { other: 22 }).await, Ok(()));
+    let asked = border.next().await;
+    running.fencer().fence();
+    let outcome = surveyed(&asked);
+    asked.answer(Ok(Some(outcome)));
+    assert!(eventually(|| async { ask(silo, 21, Reports).await == Ok(1) }).await);
+
+    let window = DrainConfig::builder()
+        .window(Some(Duration::from_millis(500)))
+        .build();
+    let drained = running.drain(window).await;
+    assert!(drained.cut_short, "the border still holds a message");
+    held.answer(Ok(None));
+    let drained = running.drain(DrainConfig::default()).await;
+    assert_eq!(drained, Drained::default());
 }
 
 /// The time to live of a message with an outcome bounds its wait inside the

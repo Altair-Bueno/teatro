@@ -475,23 +475,31 @@ where
                 let settled = departure.deliver(silo.binding(), silo.config().response_timeout).await;
                 let Settled { fate, frame, elapsed, reply } = settled;
                 let silo = Client::new(silo);
+                let brought = |kind| matches!(kind, Kind::Outcome | Kind::NoOutcome(_));
+                if let Some(outcome) = reply.as_ref().filter(|reply| brought(reply.header.kind)) {
+                    // For a grain of this silo, which is sent it again as a
+                    // peer would: no time passed since it got here. It is
+                    // then settled instead of the frame that asked for it,
+                    // as the two have one place between them, which is held
+                    // until the silo has the outcome.
+                    let received = silo.receive_method(to.clone(), outcome.clone()).await;
+                    let (settled, fate, elapsed) = match received {
+                        Ok(()) => (frame, fate, elapsed),
+                        Err(Declined::Fenced(lapse_in)) => {
+                            (outcome.clone(), Fate::Fenced(lapse_in), Duration::ZERO)
+                        }
+                        Err(Declined::Busy) => (outcome.clone(), Fate::Declined, Duration::ZERO),
+                        Err(Declined::Unknown) => (outcome.clone(), Fate::Unknown, Duration::ZERO),
+                    };
+                    silo.settle_method(to, settled, fate, elapsed).await;
+                    return;
+                }
                 silo.settle_method(to.clone(), frame, fate, elapsed).await;
                 let Some(reply) = reply else {
                     return;
                 };
                 let header = reply.header;
-                if matches!(header.kind, Kind::Outcome | Kind::NoOutcome(_)) {
-                    // For a grain of this silo, which is sent it again as a
-                    // peer would: no time passed since it got here.
-                    if let Err(declined) = silo.receive_method(to.clone(), reply.clone()).await {
-                        let fate = match declined {
-                            Declined::Fenced(lapse_in) => Fate::Fenced(lapse_in),
-                            Declined::Busy => Fate::Declined,
-                            Declined::Unknown => Fate::Unknown,
-                        };
-                        silo.settle_method(to, reply, fate, Duration::ZERO).await;
-                    }
-                } else if silo.receive_method(to.clone(), reply).await.is_err() {
+                if silo.receive_method(to.clone(), reply).await.is_err() {
                     let undeliverable = Undeliverable { header, origin: to, loss: Loss::Refused };
                     let _ingress_gone = silo.undelivered_method(undeliverable).await;
                 }
