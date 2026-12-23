@@ -108,14 +108,17 @@ pub(crate) fn decline<S: Silo>(receipt: Sink<S>, why: crate::Declined) {
 }
 
 /// Trace that the message `header` describes, sent first by `origin`, was
-/// given up for `loss`, and [tell](Silo::undelivered) the silo, unless it was
-/// an [attempt](Header::is_attempt), which is made again, or the outcome of a
-/// timer's firing, which its grain does without.
+/// given up for `loss`, and [tell](Silo::undelivered) the silo. It hears
+/// nothing of an [attempt](Header::is_attempt), which is made again, nor of the
+/// outcome of a timer's firing, which its grain does without. Nor does it hear
+/// of a firing, a one-way message that `need` says is expendable: its reminder
+/// grain sends it again, or tells of the timer it gives up. One that could not
+/// be decoded is told of, as nobody else says so.
 pub(crate) fn lose<S: Silo>(
     silo: &'static S,
     header: Header,
     origin: Option<PeerOf<S>>,
-    loss: Loss,
+    (need, loss): (Need, Loss),
     to: Option<(&'static str, &dyn fmt::Debug)>,
 ) {
     let given_up = Undeliverable {
@@ -124,12 +127,13 @@ pub(crate) fn lose<S: Silo>(
         loss,
         position: None,
     };
-    undelivered(silo, &given_up, to);
+    undelivered(silo, need, &given_up, to);
 }
 
 /// [`lose`], with all that is known of the message.
 pub(crate) fn undelivered<S: Silo>(
     silo: &'static S,
+    need: Need,
     given_up: &Undeliverable<PeerOf<S>>,
     to: Option<(&'static str, &dyn fmt::Debug)>,
 ) {
@@ -137,35 +141,38 @@ pub(crate) fn undelivered<S: Silo>(
     crate::trace::lost(given_up, to);
     #[cfg(not(feature = "tracing"))]
     let _: Option<(&'static str, &dyn fmt::Debug)> = to;
-    if given_up.header.is_attempt() || crate::timers::is_fired(&given_up.header) {
+    let header = &given_up.header;
+    let firing = header.kind == Kind::Send && need == Need::Expendable;
+    if header.is_attempt()
+        || crate::timers::is_fired(header)
+        || (firing && given_up.loss != Loss::Undecodable)
+    {
         return;
     }
     fatal_call("an undelivered hook", || silo.undelivered(given_up));
 }
 
 /// Give up as `loss` on the frame described by `header`, sent first by
-/// `origin`: the silo hears of it, whoever waits on `sink` for its outcome
-/// learns whether it may have run, and its sender, on `receipt`, that the
-/// silo is done with it.
+/// `origin`, which is [needed](need_of) or not: the silo hears of it as
+/// [`lose`] says, whoever waits on `sink` for its outcome learns whether it
+/// may have run, and its sender, on `receipt`, that the silo is done with it.
 pub(super) fn give_up<S: Silo>(
     silo: &'static S,
     (header, origin): (Header, &PeerOf<S>),
-    loss: Loss,
+    (need, loss): (Need, Loss),
     sink: Sink<S>,
     receipt: Sink<S>,
 ) {
-    lose(silo, header, Some(origin.clone()), loss, None);
+    lose(silo, header, Some(origin.clone()), (need, loss), None);
     gave_up(receipt);
     sink.fail(loss.into());
 }
 
-/// Whether a frame described by `header`, with `continuation`, is needed: not
-/// a firing, nor the outcome of one, nor a call of the clock, which are sent
-/// again or done without.
-pub(super) fn need_of<S: Silo>(
-    header: &Header,
-    continuation: Option<&Continuation<BufferOf<S>>>,
-) -> Need {
+/// Whether `frame` is needed: not a firing, nor the outcome of one, nor a call
+/// of the clock, which are sent again or done without.
+pub(crate) fn need_of<S: Silo>(frame: &Frame<BufferOf<S>, PeerOf<S>>) -> Need {
+    let header = &frame.header;
+    let continuation = frame.continuation.as_ref();
     let expendable = match header.kind {
         Kind::Send | Kind::Outcome | Kind::NoOutcome(_) => {
             continuation.is_some_and(|to| to.wanted == Wanted::Acknowledgement)

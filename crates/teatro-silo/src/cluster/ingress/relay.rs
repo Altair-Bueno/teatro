@@ -247,6 +247,7 @@ macro_rules! relay {
                 let receipt = answers_for(receipt);
                 let header = frame.header;
                 let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
+                let need = need_of::<S>(&frame);
                 let continuation = frame.continuation.clone().filter(|_| header.kind == Kind::Send);
                 let relayed = if let Attempt::Allowed { .. } = attempt {
                     let mut kept = attempt.held_back();
@@ -267,31 +268,30 @@ macro_rules! relay {
                 };
                 match relayed {
                     Ok(()) => took(receipt),
-                    Err(loss) => abandon(silo, header, origin, continuation, loss, (receipt, held)).await,
+                    Err(loss) => abandon(silo, header, origin, continuation, (need, loss), (receipt, held)).await,
                 }
             }
 
             /// Give up as `loss` on the frame described by `header`, sent
-            /// first by `origin`: the silo hears of it, its sender, on
-            /// `receipt`, that the silo is done with it, and whoever
-            /// made a call, or the grain `continuation` names, that no reply
-            /// comes and whether the call may have run, which drains wait
-            /// for through `held`.
+            /// first by `origin`, which is [needed](need_of) or not: the silo
+            /// hears of it as [`lose`] says, its sender, on `receipt`, that the
+            /// silo is done with it, and whoever made a call, or the grain
+            /// `continuation` names, that no reply comes and whether the call may
+            /// have run, which drains wait for through `held`.
             pub(in crate::cluster::ingress) async fn abandon<S>(
                 silo: &'static S,
                 header: Header,
                 origin: PeerOf<S>,
                 continuation: Option<Continuation<BufferOf<S>>>,
-                loss: Loss,
+                (need, loss): (Need, Loss),
                 (receipt, held): (Sink<S>, Hold<S>),
             ) where
                 S: Silo,
                 $($bounds)*
             {
-                lose(silo, header, Some(origin.clone()), loss, None);
+                lose(silo, header, Some(origin.clone()), (need, loss), None);
                 gave_up(receipt);
                 let error = CallError::from(loss);
-                let need = need_of::<S>(&header, continuation.as_ref());
                 if let Some(continuation) = continuation {
                     let none = outcome_frame::<S>(continuation, Err(error), header.trace);
                     let _ingress_has_it = delivery::reroute(silo, none, Sink::owing(Owed::to(held.clone(), need))).await;
@@ -323,8 +323,9 @@ macro_rules! relay {
             /// directory names no other silo for the grain, or does not
             /// answer, it waits as long only once a drain is known to be
             /// the reason: as the attempt says, or as the directory told that
-            /// a silo which may have hosted the grain drains. One that is not
-            /// [needed](need_of) is given up at the directory's answer.
+            /// a silo which may have hosted the grain drains. While this silo
+            /// drains itself, one that is not [needed](need_of) is given up at
+            /// the directory's answer.
             /// A retried frame waits first, as its attempt says.
             async fn relay_to<S>(
                 silo: &'static S,
@@ -417,7 +418,8 @@ macro_rules! relay {
                     Some(Located::At(holder)) if holder != me => holder,
                     other => {
                         let nowhere = matches!(other, Some(Located::Draining | Located::Nowhere));
-                        let need = need_of::<S>(&header, frame.continuation.as_ref());
+                        let need = need_of::<S>(&frame);
+                        let done_without = nowhere && need == Need::Expendable && silo.network().is_some_and(|network| network.drains());
                         let loss = match other {
                             None => kept.loss(Loss::Unreachable),
                             Some(Located::At(_) | Located::Nowhere) if !kept.drained() => Loss::Unserved,
@@ -426,7 +428,7 @@ macro_rules! relay {
                                 Loss::Drained
                             }
                         };
-                        return Err((loss, kept.drained() && !(nowhere && need == Need::Expendable)));
+                        return Err((loss, kept.drained() && !done_without));
                     }
                 };
                 kept.clear();
@@ -453,7 +455,7 @@ macro_rules! relay {
                 $($bounds)*
             {
                 let leave = retry.frame.header.leave;
-                let need = need_of::<S>(&retry.frame.header, None);
+                let need = need_of::<S>(&retry.frame);
                 times.stamp(silo.binding().now(), &mut retry.frame.header);
                 retry.frame.header.leave = leave;
                 let kept = delivery::aside(silo, None, retry, |retry| {

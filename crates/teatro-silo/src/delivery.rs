@@ -521,7 +521,7 @@ pub(crate) fn report<S: crate::binding::Silo>(
     loss: crate::cluster::Loss,
     grain: Option<(&'static str, &dyn core::fmt::Debug)>,
 ) {
-    crate::cluster::undelivered(silo, &given_up(silo, to, loss), grain);
+    crate::cluster::undelivered(silo, Need::Needed, &given_up(silo, to, loss), grain);
 }
 
 /// What the silo hears of a one-way message `to` a grain that it gave up for

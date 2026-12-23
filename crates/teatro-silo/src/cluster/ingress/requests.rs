@@ -26,6 +26,7 @@ use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Done;
 use crate::host::Envelope;
+use crate::host::Finished;
 use crate::host::Hold;
 use crate::host::Inbox;
 use crate::host::Released;
@@ -161,6 +162,9 @@ pub(super) struct Requests<S: Silo> {
     outcomes: Door<S>,
     /// Where each drain asks to be told of the replies lost from then on.
     began: Stop<S>,
+    /// The other end of what tells the silo's tasks that it
+    /// [drains](crate::cluster::Network::drains), until a drain began.
+    serves: Option<Finished<S>>,
     /// Where each drain that retired its activations asks to be let go once
     /// every request taken in by then left.
     retired: Stop<S>,
@@ -191,7 +195,7 @@ fn is_peer<S: Silo>(silo: &'static S, from: &PeerOf<S>) -> bool {
 impl<S: Silo> Requests<S> {
     pub(super) fn new(
         inboxes: [Incoming<S>; 4],
-        began: Stop<S>,
+        (began, serves): (Stop<S>, Finished<S>),
         retired: Stop<S>,
         [one_way, outcomes]: [Stop<S>; 2],
         limit: Capacity,
@@ -203,6 +207,7 @@ impl<S: Silo> Requests<S> {
             one_way: Door::new(one_way, limit),
             outcomes: Door::new(outcomes, limit),
             began,
+            serves: Some(serves),
             retired,
             told: Vec::new(),
         }
@@ -362,6 +367,7 @@ impl<S: Silo> Requests<S> {
             Poll::Ready(drain) => drain,
             Poll::Pending => ChannelsOf::<S>::try_recv(&mut self.began),
         } {
+            self.serves = None;
             self.told
                 .retain(|drain| ChannelsOf::<S>::room(drain).is_some());
             self.told.push(drain);
@@ -457,6 +463,7 @@ mod tests {
         let (overflow, overflowed) = Wires::channel(Capacity::ONE);
         let (allow, allowed) = Wires::channel(Capacity::ONE);
         let (begin, starts) = Wires::channel(Capacity::ONE);
+        let (_serving, serves) = Wires::channel(Capacity::ONE);
         let (retire, retired) = Wires::channel(Capacity::ONE);
         let (one_way, outcomes) = (Wires::channel(Capacity::ONE), Wires::channel(Capacity::ONE));
         let ends = Ends {
@@ -470,7 +477,7 @@ mod tests {
         let inboxes = [inbox, own, overflowed, allowed];
         (
             ends,
-            Requests::new(inboxes, starts, retired, shutting, limit),
+            Requests::new(inboxes, (starts, serves), retired, shutting, limit),
         )
     }
 

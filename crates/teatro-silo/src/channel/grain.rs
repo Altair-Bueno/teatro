@@ -38,6 +38,7 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::config::ReplayConfig;
 use crate::context::Cx;
+use crate::delivery::Need;
 use crate::host::ChannelsOf;
 use crate::host::Reply;
 use crate::host::ReplySender;
@@ -187,7 +188,7 @@ impl<S: Silo> Channel<S> {
             position: Some(position),
             ..crate::delivery::given_up(silo, to, loss)
         };
-        crate::cluster::undelivered(silo, &given_up, grain);
+        crate::cluster::undelivered(silo, Need::Needed, &given_up, grain);
     }
 
     /// Tell the operator that nobody knows how an attempt of `entries` fared,

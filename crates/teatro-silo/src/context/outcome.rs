@@ -337,7 +337,7 @@ fn lose_outcome<S, M, K, R>(
         trace: crate::cluster::sender(silo),
     };
     let origin = silo.network().map(|network| network.me.clone());
-    crate::cluster::lose(silo, header, origin, loss, None);
+    crate::cluster::lose(silo, header, origin, (Need::Needed, loss), None);
 }
 
 /// A task delivering the outcome of a call to `to` on this silo, on the

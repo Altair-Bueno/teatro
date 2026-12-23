@@ -117,6 +117,7 @@ macro_rules! grain {
                 let (alarm, alarms) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let (outlasted, outlasting) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let (begin, began) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+                let (serving, serves) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let (retire, retired) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let shutting = crate::cluster::ingress::requests::shutting(boot);
                 boot.on_fence(alarmed::<S>);
@@ -140,7 +141,7 @@ macro_rules! grain {
                         reached: reached.into_iter().collect(),
                         tasks: PhantomData,
                     };
-                    let ingress: $task = Box::pin(fatal("the ingress", grain.run(silo, Requests::new([inbox, own, overflowed, allowed], began, retired, shutting, limit))));
+                    let ingress: $task = Box::pin(fatal("the ingress", grain.run(silo, Requests::new([inbox, own, overflowed, allowed], (began, serves), retired, shutting, limit))));
                     silo.binding().$method(ingress).map_err(|_task| Refused)?;
                     let renewing: $task = Box::pin(fatal("the lease renewal", membership.run(silo, fences, (alarms, outlasting), withdrawn, (left, windows))));
                     silo.binding().$method(renewing).map_err(|_task| Refused)
@@ -184,6 +185,7 @@ macro_rules! grain {
                     refusal_margin: config.refusal_margin,
                     alarm,
                     outlasted,
+                    serving,
                     links,
                     directory,
                     calls,
@@ -295,6 +297,7 @@ macro_rules! grain {
                         Kind::NoReply(id, error) => Answer { id, reply: Err(error) },
                         Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome(_) => {
                             let (header, id) = (frame.header, frame.id);
+                            let need = need_of::<S>(&frame);
                             let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                             let continuation = frame.continuation.clone();
                             let declining = receipt.awaited();
@@ -325,14 +328,13 @@ macro_rules! grain {
                                 drop(turn_of(silo, (&header, id), &origin));
                             }
                             if loss == Loss::Unserved || declining.is_none() {
-                                lose(silo, header, Some(origin.clone()), loss, None);
+                                lose(silo, header, Some(origin.clone()), (need, loss), None);
                             }
                             if let Some(sender) = declining {
                                 decline(Sink::<S>::awaiting(sender), crate::Declined::Busy);
                                 return None;
                             }
                             let error = CallError::from(loss);
-                            let need = need_of::<S>(&header, continuation.as_ref());
                             if let Some(receipt) = receipt {
                                 took(receipt);
                             }
@@ -480,24 +482,23 @@ macro_rules! grain {
                             if !expired {
                                 return None;
                             }
+                            let need = need_of::<S>(&frame);
                             let origin = frame.peer.unwrap_or(from);
                             // Whoever made a call here heard that its grain had
                             // no room, and nobody else has to.
                             if !own || loss != Loss::Refused {
-                                lose(silo, frame.header, Some(origin.clone()), loss, None);
+                                lose(silo, frame.header, Some(origin.clone()), (need, loss), None);
                             }
                             if own {
                                 return None;
                             }
                             if frame.header.kind == Kind::Send {
                                 if let Some(continuation) = frame.continuation {
-                                    let need = need_of::<S>(&frame.header, Some(&continuation));
                                     let none = outcome_frame::<S>(continuation, Err(loss.into()), frame.header.trace);
                                     let _ingress_full = route_for(silo, none, Sink::owing(Owed::to(held, need)));
                                 }
                                 return None;
                             }
-                            let need = need_of::<S>(&frame.header, None);
                             let none = answer_frame::<S>(frame.header, call.id, Err(loss.into()));
                             return Some(send_frame(silo, origin, none, Sink::owing(Owed::to(held, need))));
                         }

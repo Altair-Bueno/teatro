@@ -216,6 +216,7 @@ macro_rules! links_side {
                     });
                     frame.header.ttl = frame.header.ttl.or(Some(left));
                 }
+                let need = crate::cluster::need_of::<S>(&frame);
                 let aftermath = silo.network().map(|network| {
                     let empty = BufferOf::<S>::from(alloc::vec::Vec::new());
                     fate.aftermath(network.me.clone(), to, frame, empty, elapsed)
@@ -248,7 +249,7 @@ macro_rules! links_side {
                         $flavor::unanswered(silo, origin, frame).await;
                     }
                     if let Some(lost) = lost {
-                        crate::cluster::undelivered(silo, &lost, None);
+                        crate::cluster::undelivered(silo, need, &lost, None);
                     }
                     if let Some(turn) = turn.filter(|_| fate == teatro::system::Fate::Unknown) {
                         turn.lose();
@@ -345,6 +346,7 @@ impl<S: Silo> Client<S> {
     /// Tell the silo of a frame a link took but could not carry, as
     /// [`Silo::undelivered`] hears of it.
     pub fn undelivered(&self, undeliverable: &Undeliverable<PeerOf<S>>) {
-        crate::cluster::undelivered(self.silo, undeliverable, None);
+        let need = crate::delivery::Need::Needed;
+        crate::cluster::undelivered(self.silo, need, undeliverable, None);
     }
 }

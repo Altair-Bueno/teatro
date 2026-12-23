@@ -57,6 +57,7 @@ use crate::Lapse;
 use crate::LastReport;
 use crate::Lasting;
 use crate::NEVER_RECEIVED;
+use crate::Plod;
 use crate::REFUSED;
 use crate::RESPONSE_TIMEOUT;
 use crate::RIGHT;
@@ -65,15 +66,26 @@ use crate::Role;
 use crate::SETTLE;
 use crate::SaveGate;
 use crate::THIRD;
+use crate::TIMER_PERIOD;
 use crate::Tuning;
 use crate::add_one;
+use crate::adding;
 use crate::ask;
 use crate::claim_as;
 use crate::count;
+use crate::counter_key;
 use crate::directory;
+use crate::disarm;
+use crate::drains::lets_go;
 use crate::eventually;
+use crate::hosted;
 use crate::once;
 use crate::refusals::in_time;
+use crate::reminders_gone;
+use crate::reminders_held;
+use crate::reminders_stored;
+use crate::time;
+use crate::tuned_cluster;
 use crate::watched_as;
 use crate::watched_draining;
 use crate::watched_holding;
@@ -338,6 +350,43 @@ pub async fn drains_wait_for_sends_to_a_full_grain<H: Harness>(binding: H::Bindi
         let drained = in_time(&binding, "the drain", draining).await;
         assert!(drained.is_clean(), "{drained:?}");
     }
+}
+
+/// A firing that waits in line behind a one-way message to a full grain as the
+/// drain begins is no loss, once that message arrived and the silo of the
+/// grain, the last that hosted it, drains too: nor does the drain wait for a
+/// host.
+pub async fn drains_give_up_firings_that_wait_for_a_full_grain<H: Harness>(binding: H::Binding) {
+    let gates = (None, None, None, None, None);
+    let ((left, mut right, _third), running) = watched_draining::<H>(
+        binding.clone(),
+        Role::Host,
+        offering(1),
+        Tuning::LOOSE,
+        gates,
+    );
+    let left = Client::new(left);
+    claim_as(left, RIGHT, HELD).await;
+    assert!(sends(left, HELD, 1).await);
+    told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+    let offer = comes(&binding, &mut right).await;
+    time(left, HELD, "once", adding(TIMER_PERIOD, None, 2)).await;
+    let (firing, receipt) = comes(&binding, &mut right).await;
+    assert!(firing.continuation.is_some(), "it is no firing");
+    disarm(&binding, left, HELD, "once").await;
+    told::<H::Binding>((firing, receipt), Err(Declined::Full));
+    let interface = Fingerprint::interface::<CounterApi>();
+    let leaving = async {
+        let withdrawn = eventually(&binding, || async { !hosted(left, interface, 0).await });
+        assert!(withdrawn.await, "the draining silo still hosts counters");
+        lets_go(left, interface, counter_key(HELD)).await;
+        told::<H::Binding>(offer, Ok(()));
+        binding.now()
+    };
+    let (drained, started) = join(running.drain(DrainConfig::default()), leaving).await;
+    let took = binding.now().saturating_sub(started);
+    assert!(drained.is_clean(), "{drained:?}");
+    assert!(took < RESPONSE_TIMEOUT / 2, "the drain waited {took:?}");
 }
 
 /// A drain waits for a one-way message that was offered to a full grain
@@ -713,4 +762,50 @@ pub async fn sends_given_up_as_room_appears_never_arrive<H: Harness>(binding: H:
              {before:?} before the end"
         );
     }
+}
+
+/// A one-shot timer whose grain on another silo has no room for any of its
+/// firings is reported once over both silos, as the timer is given up, and
+/// not as each firing is. A one-way message in the same place is reported too.
+pub async fn firings_a_full_grain_elsewhere_refuses_are_reported_once<H: Harness>(
+    binding: H::Binding,
+) {
+    let tuning = Tuning {
+        firing_attempts: Capacity::from_const(2),
+        ..TIGHT
+    };
+    let roles = (Role::Host, Role::Host);
+    let (left, right, _running) = tuned_cluster::<H>(
+        binding.clone(),
+        roles,
+        None,
+        offering(1),
+        tuning,
+        None,
+        None,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    let held = GrainId::<CounterApi>::new(HELD);
+    let duration = RESPONSE_TIMEOUT * 10;
+    for duration in [duration, Duration::ZERO] {
+        assert!(right.post_local(&held, Plod { duration }).await.is_ok());
+    }
+    let reports = async || {
+        let refused = count(left, REFUSED).await.unwrap_or_default();
+        let lost = count(left, NEVER_RECEIVED).await.unwrap_or_default();
+        (refused, lost)
+    };
+    time(left, HELD, "once", adding(TIMER_PERIOD, None, 1)).await;
+    assert_eq!(reminders_held(left, HELD).await, Some(LEFT));
+    let until = binding.now() + RESPONSE_TIMEOUT * 6;
+    while binding.now() < until && reminders_stored(left, HELD).await {
+        binding.sleep(TIMER_PERIOD).await;
+    }
+    reminders_gone(&binding, left, HELD).await;
+    binding.sleep(SETTLE).await;
+    assert_eq!(reports().await, (1, 0), "as the timer was given up");
+    assert!(sends(left, HELD, 1).await);
+    binding.sleep(RESPONSE_TIMEOUT).await;
+    let told = eventually(&binding, async || reports().await == (2, 0)).await;
+    assert!(told, "the one-way message: {:?}", reports().await);
 }

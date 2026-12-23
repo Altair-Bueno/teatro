@@ -65,10 +65,10 @@ macro_rules! inbound {
                         Attempt::First { .. } | Attempt::Shut { .. } | Attempt::Again { .. } => times.waits_until(),
                     };
                     let mut kept = attempt.held_back();
-                    let need = need_of::<S>(&header, None);
+                    let need = need_of::<S>(&frame);
                     let sink = sink_of::<S>(silo, &frame, &origin, passage.held.clone());
                     let Some((key, request)) = decoded::<I, S>(silo, &frame) else {
-                        return give_up(silo, (header, &origin), Loss::Undecodable, sink, receipt);
+                        return give_up(silo, (header, &origin), (need, Loss::Undecodable), sink, receipt);
                     };
                     #[cfg(feature = "tracing")]
                     let cause = {
@@ -102,7 +102,7 @@ macro_rules! inbound {
                             match transmit_to::<I, S>(silo, (holder, at), frame.clone(), times, &mut turn).await {
                                 Handed::Taken => return sink.release(),
                                 Handed::Unconfirmed => {
-                                    return give_up(silo, (header, &origin), Loss::Lost, sink, receipt);
+                                    return give_up(silo, (header, &origin), (need, Loss::Lost), sink, receipt);
                                 }
                                 Handed::Busy | Handed::Refused => {}
                             }
@@ -118,7 +118,7 @@ macro_rules! inbound {
                             (sink, Duration::ZERO, Loss::Refused)
                         }
                         delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Ended((_, sink)) => {
-                            return give_up(silo, (header, &origin), kept.loss(Loss::Refused), sink, receipt);
+                            return give_up(silo, (header, &origin), (need, kept.loss(Loss::Refused)), sink, receipt);
                         }
                     };
                     sink.release();
@@ -262,9 +262,10 @@ macro_rules! inbound {
             /// end and is sent on as it came. A frame for a stateless grain that
             /// comes straight from its sender goes to another silo that hosts it
             /// as soon as this one drains. A call held for another silo is
-            /// given up in time for its caller to hear of it. One that waits here
-            /// and is not [needed](need_of) is given up once the directory
-            /// answered that no silo can host its grain. The silo's drains wait for
+            /// given up in time for its caller to hear of it. While this
+            /// silo drains, one that waits here and is not [needed](need_of)
+            /// is given up once the directory answered that no silo can host
+            /// its grain. The silo's drains wait for
             /// all of this, and for the reply it leads to, through `passage`.
             fn inbound<I, S>(
                 silo: &'static S,
@@ -284,18 +285,19 @@ macro_rules! inbound {
                 Box::pin(async move {
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
+                    let need = need_of::<S>(&frame);
                     let times = attempt.times(silo, &header, &origin);
                     let sink = sink_of::<S>(silo, &frame, &origin, passage.held.clone());
                     let mut entering = passage.entering;
                     let Some((mut key, request)) = decoded::<I, S>(silo, &frame) else {
-                        return give_up(silo, (header, &origin), Loss::Undecodable, sink, receipt);
+                        return give_up(silo, (header, &origin), (need, Loss::Undecodable), sink, receipt);
                     };
                     #[cfg(feature = "tracing")]
                     let name = <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(header.message);
                     let until = delivery::until(silo, times.leaves_by());
                     let (waits, call) = (attempt.again() || receipt.awaited().is_none(), matches!(header.kind, Kind::Call(_)));
-                    let need = if waits { need_of::<S>(&header, frame.continuation.as_ref()) } else { Need::Needed };
-                    let foreign = silo.network().is_none_or(|network| network.me != peer);
+                    // The sender of one that does not wait here keeps it.
+                    let (pressing, foreign) = (if waits { need } else { Need::Needed }, silo.network().is_none_or(|network| network.me != peer));
                     let declines = !waits && (call || (foreign && header.kind == Kind::Send));
                     let (mut fresh, mut kept) = (header.hops > 0 || attempt.again(), attempt.held_back());
                     let mut value = (request, sink);
@@ -311,7 +313,7 @@ macro_rules! inbound {
                             fresh,
                             matches!(header.kind, Kind::Send | Kind::Call(_)),
                             !fresh && crate::cluster::ingress::requests::may_send_on(silo, &origin),
-                            (if declines && foreign && times.leave.is_none() { crate::delivery::Patience::Hasty } else { crate::delivery::Patience::Refuse }, need),
+                            (if declines && foreign && times.leave.is_none() { crate::delivery::Patience::Hasty } else { crate::delivery::Patience::Refuse }, pressing),
                             &mut kept,
                             move |key, (request, sink)| {
                                 let envelope: Envelope<I, S, crate::host::Mail<I, S>> = Envelope::new(key, request, sink, times.deadline);
@@ -333,12 +335,12 @@ macro_rules! inbound {
                                         return took(receipt);
                                     }
                                     Handed::Unconfirmed => {
-                                        return give_up(silo, (header, &origin), Loss::Lost, sink, receipt);
+                                        return give_up(silo, (header, &origin), (need, Loss::Lost), sink, receipt);
                                     }
                                     Handed::Busy | Handed::Refused => {}
                                 }
                                 if !crate::delivery::wait_out(silo, Duration::ZERO, until).await {
-                                    return give_up(silo, (header, &origin), Loss::Unreachable, sink, receipt);
+                                    return give_up(silo, (header, &origin), (need, Loss::Unreachable), sink, receipt);
                                 }
                                 (at, (request, sink))
                             }
@@ -346,12 +348,12 @@ macro_rules! inbound {
                             delivery::Refusal::Remote(holder, _, (_, sink))
                                 if header.kind == Kind::Send && header.hops > 0 && holder == peer =>
                             {
-                                return give_up(silo, (header, &origin), Loss::Lost, sink, receipt);
+                                return give_up(silo, (header, &origin), (need, Loss::Lost), sink, receipt);
                             }
                             delivery::Refusal::Remote(holder, at, (_, sink)) => {
                                 let receipt = answers_for(receipt);
                                 if let Err(loss) = forward::<I, S>(silo, origin.clone(), (holder, at), frame, times).await {
-                                    return give_up(silo, (header, &origin), loss, sink, receipt);
+                                    return give_up(silo, (header, &origin), (need, loss), sink, receipt);
                                 }
                                 sink.release();
                                 return took(receipt);
@@ -362,7 +364,7 @@ macro_rules! inbound {
                             }
                             delivery::Refusal::Fenced(lapse_in, at, (request, sink)) => {
                                 if !crate::delivery::wait_out(silo, lapse_in, until).await {
-                                    return give_up(silo, (header, &origin), kept.loss(Loss::Refused), sink, receipt);
+                                    return give_up(silo, (header, &origin), (need, kept.loss(Loss::Refused)), sink, receipt);
                                 }
                                 (at, (request, sink))
                             }
@@ -375,7 +377,7 @@ macro_rules! inbound {
                                 return decline(receipt, crate::Declined::Busy);
                             }
                             delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Full((_, sink)) | delivery::Refusal::Ended((_, sink)) => {
-                                return give_up(silo, (header, &origin), kept.loss(Loss::Refused), sink, receipt);
+                                return give_up(silo, (header, &origin), (need, kept.loss(Loss::Refused)), sink, receipt);
                             }
                         };
                         fresh = true;
@@ -398,7 +400,7 @@ macro_rules! inbound {
                 $($bounds)*
             {
                 let header = frame.header;
-                if need_of::<S>(&header, frame.continuation.as_ref()) == Need::Expendable
+                if need_of::<S>(frame) == Need::Expendable
                     && matches!(header.kind, Kind::Outcome | Kind::NoOutcome(_))
                 {
                     return Sink::nobody();
@@ -533,8 +535,9 @@ macro_rules! inbound {
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
                     let times = attempt.times(silo, &header, &origin);
                     if let Err(loss) = rest(silo, attempt, times.leaves_by()).await {
+                        let need = need_of::<S>(&frame);
                         let continuation = frame.continuation.filter(|_| header.kind == Kind::Send);
-                        return abandon(silo, header, origin, continuation, loss, (receipt, passage.held)).await;
+                        return abandon(silo, header, origin, continuation, (need, loss), (receipt, passage.held)).await;
                     }
                     times.stamp(silo.binding().now(), &mut frame.header);
                     inbound::<I, S>(silo, peer, frame, receipt, attempt, passage).await;
@@ -566,6 +569,7 @@ macro_rules! inbound {
                 Box::pin(async move {
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or(peer);
+                    let need = need_of::<S>(&frame);
                     let sink = sink_of::<S>(silo, &frame, &origin, passage.held);
                     let receipt = answers_for(receipt);
                     let decoded = silo.network().and_then(|network| {
@@ -574,7 +578,7 @@ macro_rules! inbound {
                         Some((key, crate::attempt::decode::<I, S, _>(silo, &attempt)))
                     });
                     let Some((key, decoded)) = decoded else {
-                        return give_up(silo, (header, &origin), Loss::Undecodable, sink, receipt);
+                        return give_up(silo, (header, &origin), (need, Loss::Undecodable), sink, receipt);
                     };
                     let asker = Some(origin.clone());
                     let patience = crate::delivery::Patience::Refuse;

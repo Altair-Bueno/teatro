@@ -164,6 +164,7 @@ use teatro_silo::Due;
 use teatro_silo::Envelope;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
+use teatro_silo::Fired;
 use teatro_silo::Firing;
 use teatro_silo::FiringConfig;
 use teatro_silo::Host;
@@ -9836,6 +9837,18 @@ async fn clock_slots<B: Binding>(client: Client<Kit<B>>) -> Result<usize, CallEr
     }
 }
 
+/// Stop the timer `name` of counter `key`, whose firing is on its way, so that
+/// a drain waits for no host of its reminder grain. Nothing else may be armed
+/// on the silo of `client`.
+async fn disarm<B>(binding: &B, client: Client<Kit<B>>, key: u32, name: &'static str)
+where
+    B: Binding + SpawnLocal,
+{
+    time(client, key, name, Stop).await;
+    let idle = eventually(binding, || async { clock_slots(client).await == Ok(0) });
+    assert!(idle.await, "the clock kept an entry");
+}
+
 /// Check that nothing is left of the reminder grain of counter `key` on the
 /// silo of `client`: no claim, no stored table, and no clock entry.
 async fn reminders_gone<B: Binding>(binding: &B, client: Client<Kit<B>>, key: u32) {
@@ -13673,16 +13686,25 @@ pub async fn hosted_grains_answer_other_silos<H: Harness>(binding: H::Binding) {
     );
 }
 
-/// One-way frames a silo cannot decode, or of an interface it does not
-/// serve to other silos, are dropped and reported, and nothing answers
-/// them.
+/// One-way frames a silo cannot decode, a timer's firing among them, or of an
+/// interface it does not serve to other silos, are dropped and reported, and
+/// nothing answers them.
 pub async fn undecodable_one_way_frames_are_dropped<H: Harness>(binding: H::Binding) {
     let (left, mut to_right) = lone::<H>(binding.clone());
     let client = Client::new(left);
     let add = Fingerprint::message::<Add>();
     from_right(left, raw::<CounterApi>(32, add, Kind::Send, Vec::new())).await;
     let total = Fingerprint::message::<Total>();
-    from_right(left, raw::<CounterApi>(32, total, Kind::Send, Vec::new())).await;
+    let mut firing = raw::<CounterApi>(32, total, Kind::Send, Vec::new());
+    firing.continuation = Some(Continuation {
+        interface: Fingerprint::interface::<CounterReminders>(),
+        version: 1,
+        key: counter_key(32),
+        message: Fingerprint::message::<Fired>(),
+        wanted: Wanted::Acknowledgement,
+        context: Vec::new(),
+    });
+    from_right(left, firing).await;
     let get = Fingerprint::message::<Get>();
     from_right(left, raw::<NobodyApi>(32, get, Kind::Send, Vec::new())).await;
     let counted = || async {
@@ -15811,6 +15833,7 @@ macro_rules! conformance_tests {
             sends_waiting_for_a_full_grain_follow_it_home_from_a_drained_silo,
             waiting_sends_wait_for_room_at_home_too,
             drains_wait_for_sends_to_a_full_grain,
+            drains_give_up_firings_that_wait_for_a_full_grain,
             sends_whose_receipt_is_late_are_reported_once,
             offered_sends_that_come_back_keep_their_end,
             sends_that_waited_for_a_place_keep_their_end,
@@ -15831,6 +15854,7 @@ macro_rules! conformance_tests {
             offers_past_the_limit_of_an_ingress_arrive_once,
             drains_lose_nothing_past_the_limit_of_an_ingress,
             messages_past_the_limit_of_an_ingress_leave_with_its_drain,
+            firings_a_full_grain_elsewhere_refuses_are_reported_once,
         );
         $crate::conformance_tests!(@delivery $harness;
             messages_outlast_activations_that_idle_out,
@@ -15985,6 +16009,10 @@ macro_rules! conformance_tests {
             drains_wait_for_messages_taken_in_as_a_firing_is,
             calls_into_for_a_retiring_grain_run_on_its_next_silo,
             outcomes_wait_out_a_drain_on_silos_that_do_not_know_their_grain,
+            acknowledgements_wait_out_the_drain_of_another_silo,
+            drains_give_up_firings_their_last_host_fenced,
+            drains_give_up_firings_their_last_host_had_no_room_for,
+            drains_give_up_dues_their_last_host_declined,
             drains_give_up_acknowledgement_frames_no_silo_takes,
             drains_hand_acknowledgements_to_the_silo_of_their_grain,
             fenced_drains_wait_for_the_lookups_they_asked,

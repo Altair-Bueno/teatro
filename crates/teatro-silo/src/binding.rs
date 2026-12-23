@@ -269,9 +269,17 @@ pub trait Silo: Sized + 'static {
     /// [`Client::undelivered`](crate::Client::undelivered); and every
     /// message the silo itself gives up, such as a topic item offered as
     /// often as [`delivery_attempts`](crate::SiloConfig::delivery_attempts)
-    /// allows, or a timer's firing. Every silo calls it, one without a
-    /// network too. It hears nothing of a lost [acknowledgement] of a firing,
-    /// which is no loss: the timer fires again.
+    /// allows, or a timer that its reminder grain gives up. Every silo calls
+    /// it, one without a network too.
+    ///
+    /// It hears nothing of a single firing of a timer that was lost, nor of a
+    /// lost [acknowledgement] of one. A one-shot timer fires again until it is
+    /// given up, which is told once, by the silo of its reminder grain; a
+    /// periodic one goes on with its next firing, so nobody tells of the lost
+    /// one. Two losses of a firing are told all the same: a frame of one that
+    /// could not be decoded, as nothing else says why the timer does not get
+    /// through, and one that a link reports through `Client::undelivered`,
+    /// which cannot tell it from another message.
     ///
     /// [acknowledgement]: teatro::system::Wanted::Acknowledgement
     ///

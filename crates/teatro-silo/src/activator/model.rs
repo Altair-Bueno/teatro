@@ -129,6 +129,7 @@ pub(crate) fn node() -> &'static Node {
 pub(crate) fn node_at(now: Duration) -> &'static Node {
     let (alarm, _) = Wires::channel(Capacity::ONE);
     let (landing, _, _) = crate::cluster::Landing::open(Capacity::ONE);
+    let (serving, _) = Wires::channel(Capacity::ONE);
     let (outlasted, _) = Wires::channel(Capacity::ONE);
     let (aside, _) = Wires::channel(Capacity::ONE);
     let (overflow, _) = Wires::channel(Capacity::ONE);
@@ -146,6 +147,7 @@ pub(crate) fn node_at(now: Duration) -> &'static Node {
             refusal_margin: Duration::ZERO,
             alarm,
             outlasted,
+            serving,
             links: Host::nothing(),
             directory: Host::nothing(),
             calls: Host::nothing(),

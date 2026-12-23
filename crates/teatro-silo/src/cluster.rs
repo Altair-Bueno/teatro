@@ -41,6 +41,7 @@ pub(crate) use ingress::Served;
 pub use ingress::Serves;
 pub(crate) use ingress::local;
 pub(crate) use ingress::lose;
+pub(crate) use ingress::need_of;
 pub(crate) use ingress::outcome_frame;
 pub(crate) use ingress::route;
 pub(crate) use ingress::sender;
@@ -67,9 +68,11 @@ use teatro::system::LinkApi;
 pub use teatro::system::Loss;
 pub use teatro::system::Undeliverable;
 
+use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::config::ClusterConfig;
 use crate::growing::encode_growing;
+use crate::host::ChannelsOf;
 use crate::host::Host;
 use crate::host::Reply;
 
@@ -603,6 +606,9 @@ pub struct Network<S: Silo> {
     /// Where the silo's membership hears that activations still ran as the
     /// window of a drain passed, so that it does not free their claims.
     pub(crate) outlasted: crate::host::Done<S>,
+    /// Whose other end the ingress drops once a drain of the silo began: how
+    /// its tasks tell that the silo [drains](Self::drains).
+    pub(crate) serving: crate::host::Done<S>,
     pub(crate) links: Links<S>,
     pub(crate) directory: Directory<S>,
     pub(crate) calls: Host<CallsApi<S>, S>,
@@ -634,6 +640,11 @@ impl<S: Silo> Network<S> {
             first: silo.config().encode_buffer_len,
             limit: self.frame_limit,
         }
+    }
+
+    /// Whether a drain of the silo began, as far as its ingress heard.
+    pub(crate) fn drains(&self) -> bool {
+        ChannelsOf::<S>::room(&self.serving).is_none()
     }
 
     /// The address of this silo among its peers.
