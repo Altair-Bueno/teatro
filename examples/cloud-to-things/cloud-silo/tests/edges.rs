@@ -60,7 +60,10 @@ use teatro_fixtures::Etcd;
 use teatro_fixtures::Patience;
 use teatro_fixtures::etcd;
 use teatro_router::Alone;
+use teatro_router::AttributesApi;
 use teatro_router::Beyond;
+use teatro_router::FindAttributes;
+use teatro_router::Identity;
 use teatro_router::RouteTable;
 use teatro_router::Routes;
 use teatro_router::RoutesApi;
@@ -267,6 +270,16 @@ impl World {
         let certified = certify(&self.authority, &edge_identity(&format!("edge-{number}")));
         let socket = listen(&certified, port);
         edge(&self.binding, number, socket, &self.border).await
+    }
+
+    /// Whether the cloud's border would authenticate the certificate of the
+    /// edge `name`, whatever it may then do.
+    async fn lets_in(&self, name: &str) -> bool {
+        let identity = Identity(edge_identity(name).into_bytes());
+        let find = FindAttributes { identity };
+        let client = self.cloud.client();
+        let found = ask::<AttributesApi, _, _>(client, (), find).await;
+        found.unwrap().is_some()
     }
 
     /// The power of `device`, asked from the cloud.
@@ -665,6 +678,10 @@ async fn an_edge_added_or_moved_while_the_cloud_runs_is_reached(#[future(awt)] e
         // Removed, it is let in no more and nothing is routed to it.
         assert!(world.cloud.remove_edge("edge-4").await.is_err());
         while three.losses.try_recv().is_ok() {}
+        assert!(world.lets_in("edge-3").await);
+        assert!(world.cloud.remove_edge("edge-3").await.is_ok());
+        // Revoked, not merely without rights, and saying so again is no error.
+        assert!(!world.lets_in("edge-3").await);
         assert!(world.cloud.remove_edge("edge-3").await.is_ok());
         publish(&three, 3, reading(1 << 41, 40)).await;
         let _refused = refused(&mut three).await;
@@ -674,6 +691,7 @@ async fn an_edge_added_or_moved_while_the_cloud_runs_is_reached(#[future(awt)] e
 
         // Back, and then with another device in place of the first.
         assert!(world.cloud.set_edge(spec(3, three.port)).await.is_ok());
+        assert!(world.lets_in("edge-3").await);
         assert!(world.reaches(3).await);
         assert!(world.heard_from(&three, 3, 39).await);
         let other = EdgeSpec::new(
