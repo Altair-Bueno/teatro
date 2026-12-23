@@ -301,7 +301,8 @@ fn answers(ids: Range<u32>) -> Vec<Learnt> {
 }
 
 /// Drain `host` while its grain runs turn 0 for `caller`, which meanwhile
-/// posts messages 1 to 4 and makes calls 5 to 8: every one runs, wherever.
+/// posts messages 1 to 4 and makes calls 5 to 8: every call runs, and every
+/// message is taken.
 async fn drain_under_load(host: &Site, turns: &mut Turns, caller: Caller, hosting: Hosting) {
     let held = tokio::spawn(caller.call(hosting, KEY, 0));
     let first = turns.next().await;
@@ -318,8 +319,6 @@ async fn drain_under_load(host: &Site, turns: &mut Turns, caller: Caller, hostin
     assert!(!drained.cut_short, "{drained:?}");
     assert_eq!(held.await.unwrap(), Learnt::Told(Ok(0)));
     assert_eq!(sent, (4, answers(5..9)));
-    turns.pass(9).await;
-    assert_eq!(turns.numbers(), (0..9).collect::<Vec<_>>());
 }
 
 /// Requests for the stateless grains of a silo that drains, then stops its
@@ -332,6 +331,8 @@ async fn callers_of_workers_move_on_from_a_silo_that_stopped() {
     let mut next = hosts(hired).join(&pair.host);
     let caller = pair.other.caller;
     drain_under_load(&pair.host, &mut pair.turns, caller, hired).await;
+    pair.turns.pass(9).await;
+    assert_eq!(pair.turns.numbers(), (0..9).collect::<Vec<_>>());
     pair.host.server.stop().await;
     let load = async {
         tokio::join!(
@@ -350,27 +351,46 @@ async fn callers_of_workers_move_on_from_a_silo_that_stopped() {
 /// Requests for stateless grains go to another silo hosting them once the
 /// one they went to drained, which may stop at any time from then on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "callers trust a remembered location for `location_ttl`, and a drained silo keeps taking requests for stateless grains"]
 async fn callers_of_workers_move_on_from_a_drained_silo() {
     let hired = Hosting::Hired;
     let mut pair = Pair::start(hosts(hired), hired).await;
     let next = hosts(hired).join(&pair.host);
     let caller = pair.other.caller;
     drain_under_load(&pair.host, &mut pair.turns, caller, hired).await;
+    pair.turns.pass(9).await;
+    assert_eq!(pair.turns.numbers(), (0..9).collect::<Vec<_>>());
     let learnt = pair.turns.passing(caller.call(hired, KEY, 9)).await;
     assert_eq!(learnt, Learnt::Told(Ok(9)));
     assert_eq!(pair.turns.began.last(), Some(&(9, next.me)));
 }
 
-/// Requests for a pinned grain whose silo drains all run while the silo
-/// does, and those sent once its server stopped are given up to their
-/// senders.
+/// Calls to a pinned grain whose silo drains all run while the silo does.
+/// So do one-way messages, unless they reach the silo at the end of its
+/// drain: those wait for another silo that pins the grain, and are reported
+/// lost once their time ran out. What is sent once its server stopped is
+/// given up to its senders.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn senders_to_a_pinned_grain_hear_of_all_a_drain_costs() {
     let kept = Hosting::Kept;
     let mut pair = Pair::start(hosts(kept), kept).await;
     let caller = pair.other.caller;
     drain_under_load(&pair.host, &mut pair.turns, caller, kept).await;
+    let mut refused = 0;
+    while pair.turns.began.len() + refused < 9 {
+        tokio::select! {
+            turn = pair.turns.next() => {
+                turn.pass();
+            }
+            lost = pair.other.losses.next() => {
+                assert_eq!(lost.header.kind, Kind::Send);
+                assert!(matches!(lost.loss, Loss::Fenced | Loss::Unserved), "{lost:?}");
+                refused += 1;
+            }
+        }
+    }
+    let mut numbers = pair.turns.numbers();
+    numbers.retain(|id| !(1..5).contains(id));
+    assert_eq!(numbers, [0, 5, 6, 7, 8]);
     pair.host.server.stop().await;
     if caller.post(kept, KEY, 9).await {
         let lost = loop {
