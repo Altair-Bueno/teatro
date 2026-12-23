@@ -361,7 +361,7 @@ impl<D> Shared<D> {
     /// Until when the writes made now are sent again while the servers
     /// refuse them as another one is undecided.
     fn deadline(&self) -> Duration {
-        self.timer.now() + self.resend_for
+        self.timer.now().saturating_add(self.resend_for)
     }
 
     /// Write `value` if the last revision of `entry` is still `expected`,

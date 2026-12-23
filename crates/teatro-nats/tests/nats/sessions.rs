@@ -99,6 +99,16 @@ impl Member {
         name: Option<&str>,
         seed: Seed,
     ) -> Result<Self, DirectoryError> {
+        Self::try_open_resending(nats, me, name, seed, RESEND_FOR).await
+    }
+
+    async fn try_open_resending(
+        nats: async_nats::Client,
+        me: Peer,
+        name: Option<&str>,
+        seed: Seed,
+        resend_for: Duration,
+    ) -> Result<Self, DirectoryError> {
         let mut jetstream = jetstream::new(nats);
         jetstream.set_timeout(Duration::from_secs(60));
         let cluster = ClusterConfig::builder()
@@ -112,7 +122,7 @@ impl Member {
             .start_allowance(ALLOWANCE)
             .request_timeout(REQUEST)
             .resend_every(PAUSE)
-            .resend_for(RESEND_FOR)
+            .resend_for(resend_for)
             .marker_ttl(Duration::from_secs(600))
             .build();
         let clock = Stepped::new();
@@ -876,4 +886,36 @@ async fn claims_are_granted_when_another_marked_the_dead_session(
     })
     .await;
     assert_eq!(claimed, Ok(Ok(())));
+}
+
+/// A first write that was stored and is sent again finds itself there, and
+/// its session is still the silo's to end.
+#[rstest]
+#[tokio::test]
+async fn sessions_whose_stored_start_was_refused_are_ended(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let (address, meddler) = meddling(&server).await;
+    let mut left = Member::join(connect(address).await, LEFT).await;
+    let ledger = Ledger::of(&server).await;
+    left.clock.step(OVER);
+    let mut pauses = left.clock.pauses();
+    meddler.refuse(UNDECIDED, Fate::Unanswered, begins);
+    let renewed = pauses.through(1, Box::pin(left.renew())).await;
+    assert_eq!(renewed, Err(NoReply));
+    let renewed = left.renew().await;
+    assert!(restarted(renewed), "{renewed:?}");
+    assert_eq!(ledger.counted().await, (1, 2));
+}
+
+/// However long writes may be sent again.
+#[rstest]
+#[tokio::test]
+async fn directories_that_resend_forever_write(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let seed = teatro_tokio::seed().unwrap();
+    let nats = server.connect().await;
+    let opened = Member::try_open_resending(nats, LEFT, None, seed, Duration::MAX);
+    let mut left = opened.await.unwrap();
+    left.clock.step(COALESCE);
+    assert_eq!(left.claim("k").await, Ok(Ok(())));
 }

@@ -599,3 +599,17 @@ async fn the_writes_of_a_save_share_their_while(#[future(awt)] nats: Option<Serv
         "{outcome:?}"
     );
 }
+
+/// However long writes may be sent again.
+#[rstest]
+#[tokio::test]
+async fn stores_that_resend_forever_save(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let jetstream = jetstream::new(server.connect().await);
+    let settings = StoreConfig::builder().resend_for(Duration::MAX).build();
+    let clock = Stepped::new();
+    let store = NatsStore::open(&jetstream, &clock, Postcard, &settings).await;
+    let store = store.unwrap();
+    clock.step(PAUSE);
+    assert!(save(&store, 1, 1, None).await.is_ok());
+}

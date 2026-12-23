@@ -195,7 +195,11 @@ pub struct DirectoryConfig {
     #[builder(default = Duration::from_millis(20))]
     pub resend_every: Duration,
     /// How long a write is sent again as
-    /// [`resend_every`](Self::resend_every) says, before it fails.
+    /// [`resend_every`](Self::resend_every) says, before it fails. A renewal
+    /// of the session is a turn that writes, so it holds up the claims,
+    /// releases and lookups behind it for as long. Keep this well below
+    /// [`ttl_margin`](Self::ttl_margin): a renewal first sent just before the
+    /// session is too old for one may otherwise land as it expires.
     #[builder(default = Duration::from_secs(1))]
     pub resend_for: Duration,
     /// How long the traces of ended sessions and released claims stay in the

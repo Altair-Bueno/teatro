@@ -543,8 +543,9 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         let written = self
             .ledger
             .write(&subject, 0, self.record.clone(), Some(ttl));
+        // It may be this very write that is there, sent again after being
+        // stored, so the session stays owed: ending it spares another's.
         let Ok(sequence) = written.await? else {
-            self.session.owe(None);
             return Err("the session exists already".into());
         };
         self.session.owe(Some(Owed::Stored(id)));

@@ -293,7 +293,7 @@ impl Ledger {
                 sent.await?.await
             }
         };
-        let deadline = self.timer.now() + self.resend_for;
+        let deadline = self.timer.now().saturating_add(self.resend_for);
         match decided(&self.timer, deadline, self.resend_every, send).await {
             Ok(stored) => Ok(Ok(stored.sequence)),
             Err(error) if error.kind() == PublishErrorKind::WrongLastSequence => Ok(Err(Outdated)),
