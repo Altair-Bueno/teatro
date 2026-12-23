@@ -46,11 +46,15 @@ use teatro_core::runtime::Pick;
 /// can hold the target grain. While none can, each firing fails to leave and
 /// is tried again.
 ///
-/// Timers live where the silo's store for reminder grains keeps them: use
-/// [`ReminderApi`](crate::ReminderApi) for deliveries that must survive
-/// restarts. With a store of each silo's own, such as a memory store, the
-/// timers a silo keeps end when it drains, is fenced, crashes or stops;
-/// nothing starts them again until the grain does.
+/// Timers live where the silo's store for reminder grains keeps them. With a
+/// store of each silo's own, such as a memory store, the timers a silo keeps
+/// end when it drains, is fenced, crashes or stops; nothing starts them again
+/// until the grain does. A store that outlives the silo keeps them with
+/// deadlines in time since the Unix epoch, so a silo that knows that time
+/// reads them as they were set, and one with a network keeps only messages
+/// its codec encodes. Nothing wakes them yet after their silo crashed or
+/// restarted: use [`ReminderApi`](crate::ReminderApi) for deliveries that must
+/// survive that.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.timer",

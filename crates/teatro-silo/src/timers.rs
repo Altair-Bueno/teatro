@@ -86,7 +86,9 @@ pub trait RemindersApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Re
 
 /// The reminder grain did not keep the timer: the silo's clock wakes as
 /// many grains as it may, or the request came encoded and this silo cannot
-/// decode it. The grain keeps the timers it had.
+/// decode it. Also, in a store that outlives the silo, a start on a silo
+/// whose binding does not know the time since the Unix epoch, or of a
+/// request its codec cannot encode. The grain keeps the timers it had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NotArmed;
@@ -279,12 +281,90 @@ impl<Q: Clone> Request<Q> {
     }
 }
 
+mod instant {
+    use core::time::Duration;
+
+    use crate::binding::Binding;
+
+    /// An instant on the clock a reminder grain's table is kept on: the time
+    /// since the Unix epoch when its store outlives the silo, and the
+    /// binding's monotonic clock otherwise. The silo's clock sleeps on the
+    /// monotonic one, so the two are not to be mixed.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+    #[cfg_attr(feature = "serde", serde(transparent))]
+    pub(super) struct TableTime(Duration);
+
+    impl TableTime {
+        /// Now, for a table whose store `outlives_silo` or not; `None` when
+        /// it does and `binding` does not know the time since the epoch.
+        pub(super) fn now(binding: &impl Binding, outlives_silo: bool) -> Option<Self> {
+            if outlives_silo {
+                binding.since_epoch().map(Self)
+            } else {
+                Some(Self(binding.now()))
+            }
+        }
+
+        pub(super) fn after(self, wait: Duration) -> Option<Self> {
+            self.0.checked_add(wait).map(Self)
+        }
+
+        pub(super) fn saturating_after(self, wait: Duration) -> Self {
+            Self(self.0.saturating_add(wait))
+        }
+
+        /// How long after `earlier` this is; zero when it is not after it.
+        pub(super) fn since(self, earlier: Self) -> Duration {
+            self.0.saturating_sub(earlier.0)
+        }
+
+        pub(super) fn nanos(self) -> u64 {
+            u64::try_from(self.0.as_nanos()).unwrap_or(u64::MAX)
+        }
+
+        /// The instant `since_start` after the start of a test's clock.
+        #[cfg(test)]
+        pub(super) const fn at(since_start: Duration) -> Self {
+            Self(since_start)
+        }
+    }
+}
+
+use instant::TableTime;
+
+/// The [`TableTime`] of the reminder grains of `I` on `silo`: every turn
+/// takes its `now` from here.
+fn table_now<S, I, Q>(silo: &S) -> Option<TableTime>
+where
+    S: Route<RemindersApi<I, Q>>,
+    I: GrainInterface,
+    Q: 'static,
+    RemindersApi<I, Q>: GrainInterface,
+{
+    let outlives_silo = Route::<RemindersApi<I, Q>>::host(silo).store_outlives_silo();
+    TableTime::now(silo.binding(), outlives_silo)
+}
+
+/// Note that the binding of this silo does not tell the time the deadlines
+/// in the tables of the reminder grains of `I` are kept on.
+fn undated<I: GrainInterface>() {
+    #[cfg(feature = "tracing")]
+    tracing::error!(
+        target: crate::trace::GRAIN,
+        grain = I::NAME,
+        "the binding does not know the time since the epoch, which timers in a store that \
+         outlives the silo need"
+    );
+}
+
 /// A firing on its way to the grain: its number, and until when the
 /// reminder grain waits to hear whether it was delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 struct Flight {
     firing: u64,
-    until: Duration,
+    until: TableTime,
 }
 
 /// One timer of a reminder grain's table.
@@ -293,14 +373,14 @@ struct Entry<Q> {
     /// When it is next due; `None` when that is too far away to represent,
     /// and it never fires. A one-shot whose firing was not delivered is due
     /// again when it is to be delivered again.
-    due: Option<Duration>,
+    due: Option<TableTime>,
     period: Option<Duration>,
     pacing: Pacing,
     firings: FiringConfig,
     request: Request<Q>,
     /// When a periodic timer's firing that could not leave is delivered
     /// again, unless the next one is due first.
-    again: Option<Duration>,
+    again: Option<TableTime>,
     /// The number the reminder grain gave the start that set this timer:
     /// firings of any other start belong to a timer this one replaced.
     armed: u64,
@@ -323,7 +403,7 @@ impl<Q> Entry<Q> {
     /// When the reminder grain is to look at this timer again: when it is
     /// due, or when its last firing is to be delivered again, if sooner. A
     /// one-shot whose firing is on its way waits for that alone.
-    fn wake(&self) -> Option<Duration> {
+    fn wake(&self) -> Option<TableTime> {
         let until = self.flight.map(|flight| flight.until);
         let due = self
             .due
@@ -333,7 +413,7 @@ impl<Q> Entry<Q> {
 
     /// Whether the timer is to fire at `now`: a periodic timer that is due
     /// moves on to its next deadline.
-    fn ripe(&mut self, now: Duration) -> bool {
+    fn ripe(&mut self, now: TableTime) -> bool {
         let again = self.again.take_if(|again| *again <= now).is_some();
         let Some(due) = self.due.filter(|due| *due <= now) else {
             return again;
@@ -348,8 +428,8 @@ impl<Q> Entry<Q> {
     /// Have the timer's firing delivered again after its `retry_every`, as
     /// it could not leave at `now`: a periodic timer's only until its next
     /// one is due.
-    fn unsent(&mut self, now: Duration) {
-        let again = now.checked_add(self.firings.retry_after(0));
+    fn unsent(&mut self, now: TableTime) {
+        let again = now.after(self.firings.retry_after(0));
         if self.period.is_some() {
             self.again = again;
         } else {
@@ -360,10 +440,10 @@ impl<Q> Entry<Q> {
     /// Note that the timer's firing was lost, or its turn failed, which was
     /// known at `at`: a one-shot's is delivered again, after a longer wait
     /// each time, and a periodic timer's is not.
-    fn failed(&mut self, at: Duration) {
+    fn failed(&mut self, at: TableTime) {
         if self.period.is_none() {
             self.failures = self.failures.saturating_add(1);
-            self.due = at.checked_add(self.firings.retry_after(self.failures));
+            self.due = at.after(self.firings.retry_after(self.failures));
         }
     }
 
@@ -386,7 +466,7 @@ enum Earliest {
     Unknown,
     /// The timer with the earliest [`wake`](Entry::wake), and that wake;
     /// `None` when none has one.
-    Known(Option<(ReminderName, Duration)>),
+    Known(Option<(ReminderName, TableTime)>),
 }
 
 /// The timers of a reminder grain by name, and which of them it is to look
@@ -455,7 +535,7 @@ impl<Q> Table<Q> {
     /// one in the table's order is kept: the timers of one
     /// [`fire`](Reminders::fire) do, and end in that order, so that only the
     /// end of the last one has the table scanned again.
-    fn earliest(&mut self) -> Option<Duration> {
+    fn earliest(&mut self) -> Option<TableTime> {
         let earliest = match self.earliest {
             Earliest::Known(earliest) => earliest,
             Earliest::Unknown => self
@@ -478,7 +558,7 @@ enum Told {
     /// The clock holds no entry for the grain.
     Nothing,
     /// The clock wakes the grain at this deadline.
-    At(Duration),
+    At(TableTime),
 }
 
 /// The grain behind [`RemindersApi`]: the timers of one grain of interface
@@ -508,7 +588,7 @@ enum Told {
 /// only that: the clock wakes it with [`Due`], which activates it again if
 /// it retired meanwhile, and it then fires each timer that is due. Periodic
 /// deliveries are spaced as each timer's [`Pacing`] says. Requests are
-/// cloned for each delivery, or decoded again when they came encoded.
+/// cloned for each delivery, or decoded again when they are kept encoded.
 ///
 /// A firing is an event in its grain's mailbox, not a call the reminder
 /// grain makes: the turn that fires sends it one way, into the mailbox of
@@ -575,10 +655,7 @@ enum Told {
 /// clock it then tells its deadline: with a store all silos share, its timers
 /// keep firing there on schedule, a firing that fell due during the move late
 /// by at most the move, and with a store of each silo's own they are lost
-/// with the table. Deadlines are kept on the binding's monotonic clock, so
-/// the schedule holds across silos that share that clock's origin, such as
-/// silos of one process; on another process they fall due early or late
-/// by the difference of the origins. A silo that is fenced keeps its clock: its
+/// with the table. A silo that is fenced keeps its clock: its
 /// `Due`s wait out the fence, up to the silo's response timeout, and reach the
 /// grain where it lives next. A `Due` is a call, and one the grain did not
 /// answer, given up on its way or answered too late, is sent again after the
@@ -603,6 +680,22 @@ enum Told {
 /// look for them: they fire again, those that fell due meanwhile late, only
 /// once a start or a stop of any timer of the same grain activates its
 /// reminder grain.
+///
+/// Which clock the deadlines are on follows the store, as
+/// [`Host::store_outlives_silo`] tells. In a store that outlives the silo
+/// they are time since the Unix epoch, as
+/// [`Binding::since_epoch`](crate::Binding::since_epoch) tells it, so another
+/// silo or process reads them as the same instants, as far as their wall
+/// clocks agreed when their bindings were built. A silo whose binding does
+/// not know that time refuses every start with [`NotArmed`] and traces an
+/// error; it still takes stops, and fires nothing of a table it holds,
+/// leaving a [`Due`] unanswered. Such a store holds bytes, so a silo with a
+/// network keeps each request encoded with its codec, and refuses one it
+/// cannot encode, such as a message never decoded from a frame. A silo
+/// without a network keeps the request as it is, which a store that encodes
+/// its grains, such as that of `teatro-turso`, refuses to save: such a silo
+/// cannot keep timers there. A store that ends with the silo keeps the
+/// deadlines on the binding's monotonic clock, which needs no wall clock.
 ///
 /// A copy of the grain, such as a store keeps, forgets what the activation
 /// told the clock, and the firings of periodic timers on their way.
@@ -662,13 +755,13 @@ impl<I: GrainInterface, Q: 'static> Grain for Reminders<I, Q> {
 
 impl<I: GrainInterface, Q: 'static> Virtual for Reminders<I, Q> {}
 
-fn next_due(pacing: Pacing, due: Duration, now: Duration, period: Duration) -> Option<Duration> {
+fn next_due(pacing: Pacing, due: TableTime, now: TableTime, period: Duration) -> Option<TableTime> {
     match pacing {
-        Pacing::FixedDelay => now.checked_add(period),
+        Pacing::FixedDelay => now.after(period),
         Pacing::FixedRate => due
-            .checked_add(period)
+            .after(period)
             .filter(|at| *at > now)
-            .or_else(|| now.checked_add(period)),
+            .or_else(|| now.after(period)),
     }
 }
 
@@ -676,9 +769,8 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     /// The number for a start at `now`: no earlier start of a timer of this
     /// grain had it, not even one that the grain, cleared once its table was
     /// empty, no longer knows of.
-    fn number(&mut self, now: Duration) -> u64 {
-        let started = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
-        self.numbered = self.numbered.wrapping_add(1).max(started);
+    fn number(&mut self, now: TableTime) -> u64 {
+        self.numbered = self.numbered.wrapping_add(1).max(now.nanos());
         self.numbered
     }
 
@@ -704,7 +796,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     /// fires or still has a firing on its way, so firings never pile up; a
     /// firing whose outcome did not come within its `ack_wait` counts as
     /// lost.
-    fn fire(&mut self, now: Duration) -> Fire<Q> {
+    fn fire(&mut self, now: TableTime, clock: Duration) -> Fire<Q> {
         let mut firings = Vec::new();
         let mut change = Change::Nothing;
         let mut numbered = self.numbered;
@@ -729,7 +821,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
             numbered = numbered.wrapping_add(1);
             entry.flight = Some(Flight {
                 firing: numbered,
-                until: now.saturating_add(entry.firings.ack_wait),
+                until: now.saturating_after(entry.firings.ack_wait),
             });
             change = change.max(Change::Deferrable);
             firings.push(Sending {
@@ -739,7 +831,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
                     number: numbered,
                 },
                 request: entry.request.clone(),
-                until: now.saturating_add(entry.firings.retry_every),
+                until: clock.saturating_add(entry.firings.retry_every),
                 fresh: entry.attempts > 0,
             });
             entry.attempts = entry.attempts.saturating_add(1);
@@ -754,7 +846,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     }
 
     /// Take the firing `firing`, which could not leave at `now`.
-    fn unsent(&mut self, firing: Firing, now: Duration) {
+    fn unsent(&mut self, firing: Firing, now: TableTime) {
         self.table.change(firing.name, |entry| {
             let current = entry
                 .flight
@@ -768,8 +860,9 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
     /// Take the outcome of the firing `firing` of the timer `name` at
     /// `now`: a one-shot delivered is removed, one not delivered is due
     /// again later, and a periodic timer only waits no more. What changed in
-    /// the table.
-    fn fired(&mut self, Fired { firing, delivered }: Fired, now: Duration) -> Change {
+    /// the table. Without the time, a one-shot not delivered keeps its firing
+    /// on its way, to be counted as lost once the time is known.
+    fn fired(&mut self, Fired { firing, delivered }: Fired, now: Option<TableTime>) -> Change {
         let Some(entry) = self
             .table
             .entries
@@ -782,6 +875,9 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
             self.table.remove(firing.name);
             return Change::Timers;
         }
+        if !delivered && entry.period.is_none() && now.is_none() {
+            return Change::Nothing;
+        }
         let changed = self.table.change(firing.name, |entry| {
             let current = entry
                 .flight
@@ -790,7 +886,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
             if delivered {
                 entry.attempts = 0;
             }
-            if current && !delivered && entry.period.is_none() {
+            if let Some(now) = now.filter(|_| current && !delivered && entry.period.is_none()) {
                 entry.failed(now);
                 return Change::Deferrable;
             }
@@ -825,7 +921,8 @@ struct Fire<Q> {
 struct Sending<Q> {
     firing: Firing,
     request: Request<Q>,
-    /// Until when the turn may wait to learn where the grain lives.
+    /// Until when, on the binding's monotonic clock, the turn may wait to
+    /// learn where the grain lives.
     until: Duration,
     /// Whether to ask afresh where the grain lives, as the timer's last
     /// firing was not delivered.
@@ -1113,11 +1210,18 @@ macro_rules! flavor {
                 Waking<S, RemindersApi<I, Q>>: crate::clock::Wake<$kind>,
                 $($reminders)*
             {
+                use crate::binding::Binding as _;
+
                 let Some(wanted) = self.untold() else {
                     return Ok(());
                 };
+                // The silo's clock sleeps on the monotonic one. The table's
+                // time is read first, so that the clock is never early.
                 let at = match wanted {
-                    Told::At(at) => Some(at),
+                    Told::At(at) => {
+                        let now = table_now::<S, I, Q>(silo).ok_or(NotArmed)?;
+                        Some(silo.binding().now().saturating_add(at.since(now)))
+                    }
                     Told::Nothing | Told::Unknown => None,
                 };
                 let wake: Box<<$kind as crate::clock::ClockFlavor>::Wake> =
@@ -1145,19 +1249,20 @@ macro_rules! flavor {
             use core::hash::Hash;
             use core::time::Duration;
 
-            use teatro::{Activation as _, GrainInterface, NoReply, Persist as _};
+            use teatro::{Activation as _, GrainInterface, NoReply, Persist as _, Persistence};
             use teatro::system::{ReminderName, SpawnApi, Start, Stop, StoreApi, TimerApi};
             use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
 
             use super::{
                 Arm, ArmEncoded, Change, Delivery, Disarm, Due, Entry, Fired, Firing, Handled, NotArmed,
                 Reminders, RemindersApi, Request, Sending, TimerHosts, Timers, Waking, encoded,
+                table_now, undated,
             };
             use crate::activation::$flavor::{HostVirtual, PinAll, host_stored};
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo};
             use crate::clock::ClockApi;
-            use crate::cluster::CodecOf;
-            use crate::config::{FiringConfig, TimersConfig};
+            use crate::cluster::{CodecOf, encode_mail};
+            use crate::config::{FiringConfig, Pacing, TimersConfig};
             use crate::context::{Awaiting, Cx};
             use crate::delivery::$flavor::Refusal;
             use crate::host::{Boot, ChannelsOf, Implemented, Sink};
@@ -1166,55 +1271,71 @@ macro_rules! flavor {
             type Api<I, Q> = RemindersApi<I, Q>;
 
 
-                /// Put the timer `name`, telling the clock; on refusal,
-                /// keep the table as it was.
+            /// Put the timer `name` that delivers `request`, telling the
+            /// clock; on refusal, keep the table as it was. In a store that
+            /// outlives the silo the request of a silo with a network is kept
+            /// encoded, as that store holds bytes.
             async fn keep<S, I, Q>(
                 reminders: &mut Reminders<I, Q>,
-                    cx: &mut Cx<S, Api<I, Q>>,
-                    name: ReminderName,
-                    entry: Entry<Q>,
-                ) -> Result<(), NotArmed>
-                where
-                    S: Route<ClockApi<$kind>> + Route<Api<I, Q>> + Route<I>,
-                    I: GrainInterface<Key: Hash>,
-                    Q: Clone + 'static,
-                    Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
-                    $($reminders)*
-                {
-                    let armed = reminders.number(cx.silo().binding().now());
-                    let entry = Entry { armed, ..entry };
-                    let before = reminders.table.insert(name, entry);
-                    let key = cx.id().key().clone();
-                    let told = reminders.$flavor(cx.silo(), &key).await;
-                    if told.is_err() {
-                        reminders.restore(name, before);
-                    }
-                    let change = match told {
-                        Err(NotArmed) => Change::Nothing,
-                        Ok(()) if Route::<Api<I, Q>>::host(cx.silo()).store_outlives_silo() => Change::Timers,
-                        Ok(()) => Change::Deferrable,
-                    };
-                    cx.persist(reminders.persistence(change));
-                    told
-                }
-
-            fn entry<Q>(
-                now: Duration,
-                (due, period, pacing, firings): (Duration, Option<Duration>, crate::config::Pacing, FiringConfig),
+                cx: &mut Cx<S, Api<I, Q>>,
+                name: ReminderName,
+                (due, period, pacing, firings): (Duration, Option<Duration>, Pacing, FiringConfig),
                 request: Request<Q>,
-            ) -> Entry<Q> {
-                Entry {
-                    due: now.checked_add(due),
+            ) -> Result<(), NotArmed>
+            where
+                S: Route<ClockApi<$kind>>
+                    + Route<Api<I, Q>>
+                    + Route<I, Implements: EncodeMail<CodecOf<S>>>,
+                I: GrainInterface<Key: Hash>,
+                Q: Clone + 'static,
+                Implemented<I, S>: From<Q>,
+                Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
+                $($reminders)*
+            {
+                let silo = cx.silo();
+                let outlives_silo = Route::<Api<I, Q>>::host(silo).store_outlives_silo();
+                let Some(now) = table_now::<S, I, Q>(silo) else {
+                    undated::<I>();
+                    cx.persist(Persistence::Skip);
+                    return Err(NotArmed);
+                };
+                let request = match request {
+                    Request::Typed(request) if outlives_silo && silo.network().is_some() => {
+                        let mail = Implemented::<I, S>::from(request);
+                        let encoded = encode_mail::<S, <S as Route<I>>::Implements>(silo, &mail);
+                        let Some((message, payload)) = encoded else {
+                            cx.persist(Persistence::Skip);
+                            return Err(NotArmed);
+                        };
+                        Request::Encoded(message, payload.as_ref().to_vec())
+                    }
+                    request => request,
+                };
+                let entry = Entry {
+                    due: now.after(due),
                     period,
                     pacing,
                     firings,
                     request,
                     again: None,
-                    armed: 0,
+                    armed: reminders.number(now),
                     flight: None,
                     attempts: 0,
                     failures: 0,
+                };
+                let before = reminders.table.insert(name, entry);
+                let key = cx.id().key().clone();
+                let told = reminders.$flavor(silo, &key).await;
+                if told.is_err() {
+                    reminders.restore(name, before);
                 }
+                let change = match told {
+                    Err(NotArmed) => Change::Nothing,
+                    Ok(()) if outlives_silo => Change::Timers,
+                    Ok(()) => Change::Deferrable,
+                };
+                cx.persist(reminders.persistence(change));
+                told
             }
 
             /// Send a firing to the grain `key`, its outcome coming back to
@@ -1271,9 +1392,12 @@ macro_rules! flavor {
 
             impl<S, I, Q> teatro::$handle<Arm<Q>, Cx<S, Api<I, Q>>> for Reminders<I, Q>
             where
-                S: Route<ClockApi<$kind>> + Route<Api<I, Q>> + Route<I>,
+                S: Route<ClockApi<$kind>>
+                    + Route<Api<I, Q>>
+                    + Route<I, Implements: EncodeMail<CodecOf<S>>>,
                 I: GrainInterface<Key: Hash>,
                 Q: Clone + 'static,
+                Implemented<I, S>: From<Q>,
                 Waking<S, Api<I, Q>>: crate::clock::Wake<$kind>,
                 $($reminders)*
             {
@@ -1282,15 +1406,16 @@ macro_rules! flavor {
                     Arm { name, due, period, pacing, firings, request }: Arm<Q>,
                     cx: &mut Cx<S, Api<I, Q>>,
                 ) -> Result<Result<(), NotArmed>, NoReply> {
-                    let now = cx.silo().binding().now();
-                    let entry = entry(now, (due, period, pacing, firings), Request::Typed(request));
-                    Ok(keep(self, cx, name, entry).await)
+                    let timing = (due, period, pacing, firings);
+                    Ok(keep(self, cx, name, timing, Request::Typed(request)).await)
                 }
             }
 
             impl<S, I, Q> teatro::$handle<ArmEncoded, Cx<S, Api<I, Q>>> for Reminders<I, Q>
             where
-                S: Route<ClockApi<$kind>> + Route<Api<I, Q>> + Route<I, Implements: DecodeMail<CodecOf<S>>>,
+                S: Route<ClockApi<$kind>>
+                    + Route<Api<I, Q>>
+                    + Route<I, Implements: EncodeMail<CodecOf<S>> + DecodeMail<CodecOf<S>>>,
                 I: GrainInterface<Key: Hash>,
                 Q: Clone + 'static,
                 Implemented<I, S>: From<Q>,
@@ -1305,12 +1430,10 @@ macro_rules! flavor {
                     let ArmEncoded { name, due, period, pacing, firings, message, payload } = armed;
                     let request = Request::Encoded(Fingerprint::from(message), payload);
                     if request.of::<S, I>(cx.silo()).is_none() {
-                        cx.persist(teatro::Persistence::Skip);
+                        cx.persist(Persistence::Skip);
                         return Ok(Err(NotArmed));
                     }
-                    let now = cx.silo().binding().now();
-                    let entry = entry(now, (due, period, pacing, firings), request);
-                    Ok(keep(self, cx, name, entry).await)
+                    Ok(keep(self, cx, name, (due, period, pacing, firings), request).await)
                 }
             }
 
@@ -1351,15 +1474,24 @@ macro_rules! flavor {
                 async fn handle(&mut self, Due: Due, cx: &mut Cx<S, Api<I, Q>>) -> Result<(), NoReply> {
                     let silo = cx.silo();
                     let key = cx.id().key().clone();
-                    let now = silo.binding().now();
-                    let super::Fire { firings, given_up, change } = self.fire(now);
+                    let Some(now) = table_now::<S, I, Q>(silo) else {
+                        cx.persist(Persistence::Skip);
+                        if self.table.entries.is_empty() {
+                            return Ok(());
+                        }
+                        // Unanswered, so that the clock that sent it keeps it.
+                        undated::<I>();
+                        return Err(NoReply);
+                    };
+                    let super::Fire { firings, given_up, change } =
+                        self.fire(now, silo.binding().now());
                     for request in &given_up {
                         give_up::<S, I, Q>(silo, &key, request);
                     }
                     for sending in firings {
                         let firing = sending.firing;
                         if !send::<S, I, Q>(silo, &key, sending).await {
-                            self.unsent(firing, silo.binding().now());
+                            self.unsent(firing, table_now::<S, I, Q>(silo).unwrap_or(now));
                         }
                     }
                     self.told = super::Told::Unknown;
@@ -1381,7 +1513,7 @@ macro_rules! flavor {
                 $($reminders)*
             {
                 async fn handle(&mut self, fired: Fired, cx: &mut Cx<S, Api<I, Q>>) -> Result<(), NoReply> {
-                    let change = self.fired(fired, cx.silo().binding().now());
+                    let change = self.fired(fired, table_now::<S, I, Q>(cx.silo()));
                     let key = cx.id().key().clone();
                     let _kept_for_its_deadline = self.$flavor(cx.silo(), &key).await;
                     cx.persist(self.persistence(change));
@@ -1507,6 +1639,11 @@ macro_rules! flavor {
             /// A start is saved before it is answered if `stores` hands out
             /// a store that outlives the silo, and otherwise deferred like
             /// a firing: see [`Stores::outlives_silo`] and [`Reminders`].
+            ///
+            /// A store that outlives the silo also asks for a binding that
+            /// tells the time since the Unix epoch, and keeps the requests
+            /// encoded: a silo without a network cannot keep timers in a
+            /// store that encodes them. See [`Reminders`].
             ///
             /// A firing defers its save as `config.reminders` allows, so a
             /// reminder grain saves once as it retires rather than at every
@@ -1664,6 +1801,7 @@ mod tests {
     use super::Firing;
     use super::Reminders;
     use super::Request;
+    use super::TableTime;
     use crate::binding::Capacity;
     use crate::config::FiringConfig;
     use crate::config::Pacing;
@@ -1702,7 +1840,7 @@ mod tests {
             ReminderName::new(&alloc::format!("timer-{}", self.below(12)))
         }
 
-        fn entry(&mut self, armed: u64, now: Duration) -> Entry<()> {
+        fn entry(&mut self, armed: u64, now: TableTime) -> Entry<()> {
             let firings = FiringConfig::builder()
                 .retry_every(self.millis(20))
                 .ack_wait(self.millis(40))
@@ -1713,7 +1851,7 @@ mod tests {
                 })
                 .build();
             Entry {
-                due: (self.below(8) > 0).then(|| now + self.millis(60)),
+                due: (self.below(8) > 0).then(|| now.saturating_after(self.millis(60))),
                 period: (self.below(2) > 0).then(|| self.millis(30)),
                 pacing: Pacing::FixedRate,
                 firings,
@@ -1746,9 +1884,9 @@ mod tests {
         let mut reminders = Timed::default();
         let mut sent: alloc::vec::Vec<Firing> = alloc::vec![];
         let mut given_up = 0;
-        let mut now = Duration::ZERO;
+        let mut now = TableTime::at(Duration::ZERO);
         for step in 0..20_000 {
-            now += Duration::from_millis(dice.below(8));
+            now = now.saturating_after(Duration::from_millis(dice.below(8)));
             let done = match dice.below(10) {
                 0..=2 => {
                     let armed = reminders.number(now);
@@ -1769,7 +1907,7 @@ mod tests {
                     "a stop"
                 }
                 5 | 6 => {
-                    let fire = reminders.fire(now);
+                    let fire = reminders.fire(now, Duration::ZERO);
                     given_up += fire.given_up.len();
                     check(&mut reminders, step, "a firing");
                     for sending in fire.firings {
@@ -1785,7 +1923,7 @@ mod tests {
                     let firing =
                         sent.swap_remove(usize::try_from(dice.below(8)).unwrap() % sent.len());
                     let delivered = dice.below(2) > 0;
-                    reminders.fired(Fired { firing, delivered }, now);
+                    reminders.fired(Fired { firing, delivered }, Some(now));
                     "an outcome"
                 }
                 _ => {
@@ -1808,39 +1946,42 @@ mod tests {
         let mut reminders = Timed::default();
         let name = dice.name();
         let entry = Entry {
-            due: Some(Duration::ZERO),
+            due: Some(TableTime::at(Duration::ZERO)),
             period: None,
             firings: FiringConfig::builder()
                 .retry_every(ms(10))
                 .retry_max(ms(50))
                 .ack_wait(ms(100))
                 .build(),
-            ..dice.entry(0, Duration::ZERO)
+            ..dice.entry(0, TableTime::at(Duration::ZERO))
         };
         reminders.table.insert(name, entry);
-        let mut now = Duration::ZERO;
+        let mut now = TableTime::at(Duration::ZERO);
         let mut waits = alloc::vec![];
         for step in ["failed", "unsent", "silent", "unsent", "failed", "silent"] {
-            let [sending] = &reminders.fire(now).firings[..] else {
+            let [sending] = &reminders.fire(now, Duration::ZERO).firings[..] else {
                 unreachable!("the timer is due");
             };
             let firing = sending.firing;
             let delivered = false;
             match step {
                 "failed" => {
-                    reminders.fired(Fired { firing, delivered }, now);
+                    reminders.fired(Fired { firing, delivered }, Some(now));
                 }
                 "unsent" => reminders.unsent(firing, now),
                 _ => {
-                    now += ms(100);
-                    assert!(reminders.fire(now).firings.is_empty(), "fired at once");
+                    now = now.saturating_after(ms(100));
+                    assert!(
+                        reminders.fire(now, Duration::ZERO).firings.is_empty(),
+                        "fired at once"
+                    );
                     let late = Fired { firing, delivered };
-                    reminders.fired(late, now);
+                    reminders.fired(late, Some(now));
                 }
             }
             reminders = reminders.clone();
             let due = reminders.table.earliest().unwrap();
-            waits.push(due.saturating_sub(now));
+            waits.push(due.since(now));
             now = due;
         }
         assert_eq!(waits, [10, 10, 20, 10, 40, 50].map(ms));

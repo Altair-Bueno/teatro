@@ -94,13 +94,20 @@ use teatro_silo::Wake;
 use teatro_silo::WakeAt;
 use teatro_silo::local;
 
+use super::Add;
+use super::Counter;
+use super::CounterTimers;
 use super::Harness;
 use super::KitStore;
 use super::LastingStores;
 use super::RESPONSE_TIMEOUT;
+use super::Role;
+use super::Tap;
 use super::ended_within;
 
-/// Runs the timer scenarios on a binding.
+/// Runs the timer scenarios on a binding, which must tell the
+/// [time since the epoch](Binding::since_epoch): most scenarios keep their
+/// timers in a store that counts as outliving the silo.
 pub trait TimerHarness: Harness {
     /// Whether the binding's clock moves only while every task waits, so
     /// that a timer fires exactly at its deadline, as a paused clock does.
@@ -732,13 +739,41 @@ impl<B: Binding> Tower<B> {
     /// The tag of the table the store holds for the reminder grain of
     /// `bell`, which every save changes.
     async fn tag(&'static self, bell: u32) -> Option<ETag> {
+        self.load(bell).await.map(|(_, tag)| tag)
+    }
+
+    /// The table the store holds for the reminder grain of `bell`.
+    async fn table(&'static self, bell: u32) -> BellReminders {
+        let loaded = self.load(bell).await;
+        assert!(loaded.is_some(), "the store holds no table");
+        loaded.map_or_else(Default::default, |(table, _)| table)
+    }
+
+    /// Store `table` for the reminder grain of `bell`, which never ran here.
+    async fn restore(&'static self, bell: u32, table: BellReminders) {
+        let store = GrainId::<StoreApi<BellReminders>>::new(GrainId::new(bell));
+        let save = Save {
+            grain: table,
+            expected: None,
+        };
+        let saved = match Client::new(self).request_local(&store, save).await {
+            Ok(awaiting) => awaiting.reply().await,
+            Err(_) => Err(CallError::Refused),
+        };
+        assert!(
+            saved.is_ok_and(|saved| saved.outcome.is_ok()),
+            "the store took no table"
+        );
+    }
+
+    async fn load(&'static self, bell: u32) -> Option<(BellReminders, ETag)> {
         let table = GrainId::<StoreApi<BellReminders>>::new(GrainId::new(bell));
         let loaded = match Client::new(self).request_local(&table, Load::new()).await {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(CallError::Refused),
         };
         assert!(loaded.is_ok(), "the reminder grains' store did not answer");
-        loaded.ok().flatten().map(|(_, tag)| tag)
+        loaded.ok().flatten()
     }
 
     /// Wait until `at` on the binding's clock.
@@ -1886,6 +1921,127 @@ pub async fn silos_without_a_network_tell_of_the_timers_that_end_with_them<H: Ti
     assert_eq!(drained, Some(expected));
 }
 
+/// The binding of a silo in another process: its monotonic clock runs `ahead`
+/// of the one it wraps, and it tells the time since the epoch if `dated`.
+#[derive(Debug, Clone)]
+pub struct Elsewhere<B> {
+    inner: B,
+    ahead: Duration,
+    dated: bool,
+}
+
+impl<B: Binding> Binding for Elsewhere<B> {
+    type Channels = B::Channels;
+    type Sleep = B::Sleep;
+
+    fn now(&self) -> Duration {
+        self.inner.now() + self.ahead
+    }
+
+    fn sleep(&self, duration: Duration) -> B::Sleep {
+        self.inner.sleep(duration)
+    }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        self.inner.since_epoch().filter(|_| self.dated)
+    }
+}
+
+impl<B: SpawnLocal> SpawnLocal for Elsewhere<B> {
+    fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
+        self.inner.spawn_local(task)
+    }
+
+    fn offer_local(&self, task: LocalTask) -> impl Future<Output = Result<(), LocalTask>> {
+        self.inner.offer_local(task)
+    }
+}
+
+/// A table saved by one silo and read by another whose monotonic clock has
+/// another origin, as after a restart, fires at the deadline it was started
+/// with, once something touches its reminder grain.
+pub async fn tables_read_on_another_clock_keep_their_deadlines<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let far = SETTLED * 36_000;
+    for (saver, reader) in [(Duration::ZERO, far), (far, Duration::ZERO)] {
+        let tower = |ahead| {
+            let inner = binding.clone();
+            let binding = Elsewhere {
+                inner,
+                ahead,
+                dated: true,
+            };
+            let clock = ClockConfig::default();
+            Tower::start_with(binding, None, &TimersConfig::default(), clock)
+        };
+        let (saver, reader) = (tower(saver), tower(reader));
+        let at = reader.binding.now() + SETTLED * 3;
+        saver.once(BELL, "once", SETTLED * 3, 1).await;
+        reader.restore(BELL, saver.table(BELL).await).await;
+        reader.once(BELL, "far", far, 1000).await;
+        reader.reaches(BELL, 1).await;
+        let struck = reader.ask(BELL, StruckAt).await;
+        if H::EXACT_CLOCK {
+            assert_eq!(struck, Ok(Some(at)), "the timer fired off its deadline");
+        } else {
+            assert!(
+                struck.is_ok_and(|struck| struck >= Some(at)),
+                "the timer fired early"
+            );
+        }
+    }
+}
+
+/// On a binding that does not know the time since the epoch, a store that
+/// outlives the silo keeps no timer, and one that ends with it keeps them as
+/// on any other.
+pub async fn timers_kept_longer_than_the_silo_need_the_time_since_the_epoch<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let undated = Elsewhere {
+        inner: binding,
+        ahead: Duration::ZERO,
+        dated: false,
+    };
+    let timers = TimersConfig::default();
+    let silo = Tower::start_with(undated.clone(), None, &timers, ClockConfig::default());
+    let near = Start::new(PERIOD, None, Bell::mail(Strike { n: 1 }));
+    assert_eq!(
+        silo.try_timer(BELL, "near", near).await,
+        Err(CallError::NoReply),
+        "a timer was kept at an unknown time"
+    );
+    assert!(!silo.stored(BELL).await, "the refused timer was stored");
+    assert_eq!(silo.silent(BELL).await, 0, "the refused timer fired");
+    silo.timer(BELL, "near", Stop).await;
+    let silo = Tower::start(undated, None);
+    silo.once(BELL, "near", PERIOD, 1).await;
+    silo.reaches(BELL, 1).await;
+}
+
+/// A silo with a network keeps no timer in a store that outlives it unless
+/// its codec encodes the message, although the timer's grain lives here.
+pub async fn timers_kept_longer_than_the_silo_must_be_encodable<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let (silo, _) = super::cluster::<H>(binding, Role::Host, Role::Host, None);
+    let timer = GrainId::<CounterTimers>::new((GrainId::new(BELL), "tap"));
+    let start = |mail| async {
+        let start = Start::new(SETTLED * 100, None, mail);
+        match Client::new(silo).request_local(&timer, start).await {
+            Ok(awaiting) => awaiting.reply().await,
+            Err(_) => Err(CallError::Refused),
+        }
+    };
+    assert_eq!(start(Counter::mail(Add(1))).await, Ok(()));
+    assert_eq!(
+        start(Counter::mail(Tap)).await,
+        Err(CallError::NoReply),
+        "a timer was kept that its store cannot encode"
+    );
+}
+
 /// Expands one `#[test]` per timer scenario for a [`TimerHarness`], and
 /// one ignored `#[test]` per open scenario, which fails today, with the
 /// reason it is open.
@@ -1933,6 +2089,9 @@ macro_rules! timer_tests {
             draining_clocks_start_no_sleeper_for_a_late_miss,
             silos_without_a_network_drain_while_timers_are_armed,
             silos_without_a_network_tell_of_the_timers_that_end_with_them,
+            tables_read_on_another_clock_keep_their_deadlines,
+            timers_kept_longer_than_the_silo_need_the_time_since_the_epoch,
+            timers_kept_longer_than_the_silo_must_be_encodable,
         );
         $crate::timer_tests!(@open $harness;);
     };
