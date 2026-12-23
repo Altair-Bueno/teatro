@@ -37,6 +37,10 @@ pub trait Capabilities {
 pub trait Remote {}
 
 /// Virtual grains placed on any silo able to host them.
+///
+/// Pinned grains of such an interface live on the silo that pins their key,
+/// and are reached from any silo of the cluster, one that pins other keys of
+/// the interface included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Anywhere;
 
