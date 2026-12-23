@@ -52,7 +52,9 @@
 //!   returned, the peer's sessions admit nothing before the plug accepted their
 //!   credentials again, with the rights the peer has now.
 //!   [`RouterConfig::reauthenticate_every`] does the same in time when nobody
-//!   calls it.
+//!   calls it. None of this reaches a `LocalBorder`: it has no sessions, and
+//!   the peers it lets in are fixed as it is pinned, so cutting one off there
+//!   takes a restart of the silo.
 //! - **Draining.** A drain of the border silo waits for the answers to what the
 //!   sessions took before they heard of it. From then on they refuse new
 //!   messages: see [`pin_sessions`].

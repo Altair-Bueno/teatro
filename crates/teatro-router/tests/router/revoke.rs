@@ -33,6 +33,7 @@ use crate::border::steered;
 use crate::border::tasks;
 use crate::border::until_tasks;
 use crate::plugs::Asked;
+use crate::plugs::PerKey;
 use crate::plugs::Permitting;
 use crate::plugs::Steered;
 use crate::plugs::alice;
@@ -100,11 +101,16 @@ impl Peers {
     /// Where the answer to the next question goes, which must be about
     /// `token`.
     async fn asked(&mut self, token: &str) -> oneshot::Sender<Result<Subject, Refused>> {
-        // The paused clock would otherwise wait for ever.
-        let soon = tokio::time::timeout(Duration::from_hours(1), self.questions.recv());
-        let (about, answer) = soon.await.unwrap().unwrap();
+        let (about, answer) = self.question().await;
         assert_eq!(about, token.as_bytes());
         answer
+    }
+
+    /// The next question.
+    async fn question(&mut self) -> Asked {
+        // The paused clock would otherwise wait for ever.
+        let soon = tokio::time::timeout(Duration::from_hours(1), self.questions.recv());
+        soon.await.unwrap().unwrap()
     }
 
     /// Check that the plug was not asked again.
@@ -459,7 +465,13 @@ async fn a_refresh_is_busy_beside_a_session_authenticating_again() {
 fn deciding() -> (Peers, mpsc::UnboundedReceiver<oneshot::Sender<Decision>>) {
     let (asked, questions) = mpsc::unbounded_channel();
     let (decide, decisions) = mpsc::unbounded_channel();
-    let border = start(router(), |boot| {
+    // Longer than a session goes by one answer, so that a decision can still
+    // be open then.
+    let config = RouterConfig {
+        plug_timeout: EVERY * 2,
+        ..router()
+    };
+    let border = start(config, |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), Steered(asked)),
             shared::pin_all(boot, HostConfig::default(), Permitting(decide)),
@@ -527,6 +539,123 @@ async fn a_retired_session_does_not_come_back() {
         peers.not_asked();
         assert_eq!(peers.border.seen(), [], "{by:?}");
     }
+}
+
+/// What an authoriser is asked next.
+async fn next_decision(
+    decisions: &mut mpsc::UnboundedReceiver<oneshot::Sender<Decision>>,
+) -> oneshot::Sender<Decision> {
+    // The paused clock would otherwise wait for ever.
+    let soon = tokio::time::timeout(Duration::from_hours(1), decisions.recv());
+    soon.await.unwrap().unwrap()
+}
+
+/// A frame from before the refresh still waits for its decision as the session
+/// goes stale. The refresh moved the peer to device 8, or its first
+/// credentials are good no more.
+#[tokio::test(start_paused = true)]
+async fn a_session_goes_on_with_what_its_refresh_brought() {
+    let own = || Decision::Permit {
+        keys: KeyRule::EqualsAttribute(b"device".to_vec()),
+        cache: Cache::Session,
+    };
+    let moved = || subject("alice", 8, Vec::new(), None);
+    let cases = [
+        (Ok(alice()), moved(), refused(Refusal::Denied)),
+        (Err(Refused), alice(), replied(&1_u32)),
+    ];
+    for by in BOTH {
+        for (old, fresh, expected) in cases.clone() {
+            let (mut peers, mut decisions) = deciding();
+            peers.open("a", alice()).await;
+            let held = peers.post("a", add()).await;
+            let _dropped = next_decision(&mut decisions).await;
+            let refresh = peers.refresh("a", "fresh", true).await;
+            peers.answer("fresh", Ok(fresh.clone())).await;
+            assert_eq!(recv(refresh).await, Some(Answer::Taken));
+            let _dropped = next_decision(&mut decisions).await;
+            peers.go_stale(by).await;
+            if by == By::Time {
+                let _next = peers.border.post("a", Some("fresh"), get()).await;
+            }
+            let (about, answer) = peers.question().await;
+            let known = if about == b"fresh" { Ok(fresh) } else { old };
+            assert!(answer.send(known).is_ok());
+            tokio::spawn(async move {
+                assert!(next_decision(&mut decisions).await.send(own()).is_ok());
+            });
+            assert_eq!(recv(held).await, Some(expected), "{by:?}");
+        }
+    }
+}
+
+/// The newest frame that brought credentials has those the peer goes by now,
+/// also while the session is being opened.
+#[tokio::test(start_paused = true)]
+async fn the_newest_credentials_are_asked_about() {
+    for opened in [false, true] {
+        let mut peers = Peers::start(router());
+        if opened {
+            peers.open("a", alice()).await;
+            peers.go_stale(By::Word).await;
+        }
+        let first = peers.post("a", get()).await;
+        let _outdated = peers.asked("a").await;
+        let newer = peers.border.post("a", Some("newer"), get()).await;
+        let bare = peers.border.post("a", None, get()).await;
+        peers.tell(Reauthenticate::Everyone).await;
+        peers.answer("newer", Ok(alice())).await;
+        for held in [first, newer, bare] {
+            assert_eq!(recv(held).await, Some(replied(&0_u32)), "{opened}");
+        }
+    }
+}
+
+/// Once nothing waits, the shard has no credentials to go on with.
+#[tokio::test(start_paused = true)]
+async fn credentials_are_forgotten_once_nothing_waits() {
+    let (mut peers, mut decisions) = deciding();
+    peers.open("a", alice()).await;
+    let decided = peers.post("a", add()).await;
+    let decision = next_decision(&mut decisions).await;
+    assert!(decision.send(permit()).is_ok());
+    assert_eq!(recv(decided).await, Some(replied(&1_u32)));
+    let refresh = peers.refresh("a", "fresh", true).await;
+    peers.answer("fresh", Ok(alice())).await;
+    assert_eq!(recv(refresh).await, Some(Answer::Taken));
+
+    let bare = peers.border.post("a", None, add()).await;
+    let _outdated = next_decision(&mut decisions).await;
+    peers.go_stale(By::Word).await;
+    assert_eq!(recv(bare).await, Some(refused(Refusal::Closed)));
+    peers.not_asked();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_decided_alone_authenticates_again() {
+    let (asked, questions) = mpsc::unbounded_channel();
+    let (decide, mut decisions) = mpsc::unbounded_channel();
+    let config = RouterConfig {
+        per_message_decisions: true,
+        ..router()
+    };
+    let border = start(config, |boot| {
+        (
+            shared::pin_all(boot, HostConfig::default(), Steered(asked)),
+            shared::pin_all(boot, HostConfig::default(), PerKey(decide)),
+        )
+    });
+    let mut peers = Peers { border, questions };
+    let held = peers.post("a", get()).await;
+    peers.answer("a", Ok(alice())).await;
+    let outdated = next_decision(&mut decisions).await;
+    peers.go_stale(By::Word).await;
+    let _nobody_waits = outdated.send(permit());
+    peers.answer("a", Ok(alice())).await;
+    let anew = next_decision(&mut decisions).await;
+    assert!(anew.send(Decision::Deny).is_ok());
+    assert_eq!(recv(held).await, Some(refused(Refusal::Denied)));
+    assert_eq!(peers.border.seen(), []);
 }
 
 /// Its credentials are the ones that were replaced.
