@@ -245,6 +245,7 @@ async fn frames_links_could_not_carry_are_reported(#[future(awt)] nats: Option<S
         kind: Kind::Reply(7),
         ttl: None,
         waits: None,
+        leave: None,
         hops: 0,
         trace: None,
     };
@@ -423,6 +424,7 @@ async fn replies_for_an_earlier_incarnation_never_answer_a_call(
                     kind: Kind::Reply(id),
                     ttl: None,
                     waits: None,
+                    leave: None,
                     hops: 0,
                     trace: None,
                 },

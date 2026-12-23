@@ -13354,6 +13354,7 @@ fn raw<I: GrainInterface>(
             kind,
             ttl: None,
             waits: None,
+            leave: None,
             hops: 0,
             trace: None,
         },
@@ -13617,6 +13618,7 @@ fn reply_to(call: &KitFrame, shift: u64, value: u32) -> Option<KitFrame> {
             kind,
             ttl: None,
             waits: None,
+            leave: None,
             hops: 0,
             ..call.header
         },

@@ -206,6 +206,7 @@ mod tests {
                         kind: Kind::Call(4),
                         ttl: Some(Duration::from_secs(5)),
                         waits,
+                        leave: waits.map(|waits| waits / 2),
                         hops: 0,
                         trace: None,
                     },

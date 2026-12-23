@@ -48,6 +48,7 @@ fn header() -> Header {
         kind: Kind::Call(9),
         ttl: Some(Duration::from_secs(30)),
         waits: None,
+        leave: None,
         hops: 0,
         trace: None,
     }

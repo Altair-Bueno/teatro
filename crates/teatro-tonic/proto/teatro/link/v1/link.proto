@@ -53,6 +53,10 @@ message Frame {
   // Of KIND_CALL: how long its caller still waits for the reply. A call
   // already queued runs even after that, unless its ttl_nanos passed too.
   optional uint64 waits_nanos = 14;
+  // Of KIND_CALL: how long it may wait for room at a full grain before the
+  // silo gives it back as full. Without it, a full grain gives it back at
+  // once.
+  optional uint64 leave_nanos = 15;
 }
 
 message TraceContext {

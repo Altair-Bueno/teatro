@@ -281,6 +281,7 @@ where
             kind,
             ttl: None,
             waits: None,
+            leave: None,
             hops: 0,
             trace: None,
         },

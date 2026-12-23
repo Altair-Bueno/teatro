@@ -349,6 +349,7 @@ fn verdict(
                 kind,
                 ttl: None,
                 waits: None,
+                leave: None,
                 hops: 0,
                 ..header
             },
@@ -423,6 +424,7 @@ mod tests {
             kind: Kind::Send,
             ttl: None,
             waits: None,
+            leave: None,
             hops: 0,
             trace: None,
         };

@@ -68,6 +68,15 @@ pub struct Header {
     /// counted from the frame's arrival, so neither the time in the link's
     /// mailbox nor the transit time is part of it.
     pub waits: Option<Duration>,
+    /// On a [`Kind::Call`] that is offered to a grain which had no room
+    /// before: how long the receiving silo may let it wait for room, in line
+    /// with the grain's local senders, before it gives it back as
+    /// [`Full`](Fate::Full). `None` leaves the call no time to wait: a full
+    /// grain gives it back at once. It ends before [`ttl`](Self::ttl) and
+    /// [`waits`](Self::waits), so that the sender hears of it in time, and is
+    /// counted like them from the frame's arrival. A silo that sends the call
+    /// on leaves it out.
+    pub leave: Option<Duration>,
     /// How many silos forwarded the frame because the grain it names had
     /// moved on; silos stop forwarding past their own limit.
     pub hops: u8,
@@ -187,6 +196,7 @@ impl<B, P> Frame<B, P> {
                 kind: Kind::Moved,
                 ttl: None,
                 waits: None,
+                leave: None,
                 hops: 0,
                 ..header
             },
@@ -209,6 +219,7 @@ impl<B, P> Frame<B, P> {
                 kind: Kind::NoReply(id, error),
                 ttl: None,
                 waits: None,
+                leave: None,
                 hops: 0,
                 ..header
             },
@@ -245,6 +256,7 @@ impl<B, P> Frame<B, P> {
                 kind,
                 ttl: None,
                 waits: None,
+                leave: None,
                 hops: 0,
                 trace,
             },
@@ -668,6 +680,7 @@ mod tests {
             kind,
             ttl,
             waits: None,
+            leave: None,
             hops: 0,
             trace: None,
         }

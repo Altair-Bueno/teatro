@@ -310,6 +310,7 @@ async fn bumped_from_outside(border: &'static Node) -> Option<Answer> {
             kind: Kind::Call(OUTSIDE_ID),
             ttl: None,
             waits: None,
+            leave: None,
             hops: 0,
             trace: None,
         },

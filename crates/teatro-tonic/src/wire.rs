@@ -164,6 +164,7 @@ pub(crate) fn frame(frame: Frame<Bytes, Peer>) -> proto::Frame {
         correlation,
         ttl_nanos: header.ttl.map(nanos),
         waits_nanos: header.waits.map(nanos),
+        leave_nanos: header.leave.map(nanos),
         hops: u32::from(header.hops),
         key,
         payload,
@@ -229,6 +230,7 @@ pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status>
             kind: unkind(frame.kind, frame.correlation, frame.refused)?,
             ttl: frame.ttl_nanos.map(Duration::from_nanos),
             waits: frame.waits_nanos.map(Duration::from_nanos),
+            leave: frame.leave_nanos.map(Duration::from_nanos),
             hops: u8::try_from(frame.hops)
                 .map_err(|_| Status::invalid_argument("hops out of range"))?,
             trace: frame.trace.as_ref().and_then(traced),
@@ -268,6 +270,7 @@ pub(crate) fn answer_to(
         kind: answered,
         ttl: None,
         waits: None,
+        leave: None,
         hops: 0,
         ..header
     };
@@ -362,6 +365,7 @@ mod tests {
                 kind,
                 ttl: Some(Duration::new(30, 5)),
                 waits: Some(Duration::new(2, 7)),
+                leave: Some(Duration::new(1, 9)),
                 hops: 4,
                 trace: Some(TraceContext {
                     trace: NonZeroU128::MIN
@@ -391,6 +395,7 @@ mod tests {
             header: Header {
                 ttl: None,
                 waits: None,
+                leave: None,
                 trace: None,
                 ..full.header
             },
@@ -505,6 +510,7 @@ mod tests {
                 kind,
                 ttl,
                 waits: None,
+                leave: None,
                 hops: 4,
                 trace: None,
             },
@@ -543,6 +549,13 @@ mod tests {
             sent.header.waits = waits;
             assert_eq!(across_the_wire(sent.clone()), sent);
         }
+    }
+
+    #[test]
+    fn frames_keep_their_leave() {
+        let mut sent = sent(Kind::Call(5), None);
+        sent.header.leave = Some(Duration::from_nanos(1));
+        assert_eq!(across_the_wire(sent.clone()), sent);
     }
 
     #[test]
@@ -644,6 +657,7 @@ mod tests {
                     kind: Kind::Send,
                     ttl: None,
                     waits: None,
+                    leave: None,
                     hops: 0,
                     trace,
                 },

@@ -562,6 +562,7 @@ fn unhosted() -> Header {
         kind: Kind::Send,
         ttl: None,
         waits: None,
+        leave: None,
         hops: 0,
         trace: None,
     }

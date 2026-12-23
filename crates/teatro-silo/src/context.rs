@@ -544,6 +544,7 @@ fn lose_outcome<S, M, K, R>(
         kind,
         ttl: None,
         waits: None,
+        leave: None,
         hops: 0,
         trace: crate::cluster::sender(silo),
     };

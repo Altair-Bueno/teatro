@@ -162,6 +162,7 @@ fn bump_frame(key: u32) -> Frame<Bytes, Peer> {
             kind: Kind::Send,
             ttl: None,
             waits: None,
+            leave: None,
             hops: 0,
             trace: None,
         },

@@ -1225,6 +1225,7 @@ fn asking<M: Message + Serialize>(kind: Kind, msg: &M) -> OutsideFrame {
             kind,
             ttl: None,
             waits: None,
+            leave: None,
             hops: 0,
             trace: None,
         },

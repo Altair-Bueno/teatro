@@ -277,6 +277,7 @@ mod tests {
                 kind: Kind::Call(9),
                 ttl: Some(Duration::new(30, 5)),
                 waits: Some(Duration::new(2, 7)),
+                leave: Some(Duration::new(1, 9)),
                 hops: 4,
                 trace: Some(TraceContext {
                     trace: NonZeroU128::MIN.saturating_add(0x0102_0304),

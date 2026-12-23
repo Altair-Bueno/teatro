@@ -701,6 +701,7 @@ pub(crate) fn frame<M: Message + Serialize>(key: u32, kind: Kind, msg: &M) -> Ou
             kind,
             ttl: None,
             waits: None,
+            leave: None,
             hops: 0,
             trace: None,
         },

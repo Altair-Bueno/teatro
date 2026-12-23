@@ -312,6 +312,7 @@ fn pass_parcel(from: Peer) -> Bytes {
         kind: Kind::Send,
         ttl: None,
         waits: None,
+        leave: None,
         hops: 0,
         trace: None,
     };

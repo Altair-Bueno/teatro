@@ -371,6 +371,7 @@ fn unserved() -> Frame<Bytes, Peer> {
         kind: Kind::Call(0),
         ttl: None,
         waits: None,
+        leave: None,
         hops: 0,
         trace: None,
     };
