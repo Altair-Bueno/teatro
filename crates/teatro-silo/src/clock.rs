@@ -374,9 +374,10 @@ pub struct ClockConfig {
     /// timeout: at most once per `retry` while that lasts.
     ///
     /// Also how long the clock's sleeper waits before it asks again what is
-    /// due when the clock's mailbox had no room for that during a whole
-    /// response timeout. A grain is then told that it is due up to that much
-    /// later still, unless the clock wakes the sleeper before.
+    /// due, and a task telling a grain before it says again that the grain did
+    /// not answer, when the clock's mailbox had no room for that during a
+    /// whole response timeout. A grain is then told that it is due up to that
+    /// much later still, unless the clock wakes the sleeper before.
     #[builder(default = Duration::from_secs(1))]
     pub retry: Duration,
     /// Settings of the clock's host.
@@ -423,12 +424,10 @@ struct Entry<T: ClockFlavor> {
 /// needed: once per `retry` for as long as it takes the message but its
 /// answer does not come back.
 ///
-/// A clock whose mailbox is bounded and stays full wakes its grains late: its
-/// sleeper asks again, after the same `retry`, for as long as the clock is
-/// there. A wake-up is lost with the silo of its clock, or when the grain did
-/// not answer and the clock's mailbox then has no room for [`Missed`] during a
-/// whole [response timeout](crate::SiloConfig::response_timeout): the grain is
-/// told again only once it asks for a deadline, or as the silo drains.
+/// A clock whose mailbox is bounded and stays full wakes its grains late: for
+/// as long as the clock is there, its sleeper asks again after the same
+/// `retry`, and so does a task whose [`Missed`] had no room. A wake-up is lost
+/// with the silo of its clock.
 ///
 /// When its silo drains, the clock is sent [`Flush`]: it ends its sleeper and
 /// hands back a task telling every grain it holds an entry for that it is
@@ -1035,9 +1034,9 @@ duplicate::duplicate! {
         }
 
         /// Tell the silo's clock that the grain of `wake` did not answer, again
-        /// after each `retry` until the clock had room for it. It goes on
-        /// after the clock is gone, so only a task of the [`sleeper`] waits
-        /// for it, which ends with the clock.
+        /// after each `retry` until the clock had room for it. It does not end
+        /// when the clock is gone: only a task the [`sleeper`] holds may wait
+        /// for it, as the sleeper drops those when it ends with the clock.
         pub(crate) async fn missed<S>(
             silo: &'static S,
             wake: Box<<kind as ClockFlavor>::Wake>,
