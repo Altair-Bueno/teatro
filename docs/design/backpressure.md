@@ -97,10 +97,6 @@ A sender must also be able to wait for room for less than the response timeout, 
 - A channel holds `N` values, so at most `N` offers of a silo are out in total. Several full grains can then slow each other's queues, but not idle grains, as offers come back through a channel of their own.
 - Its channels wake every sender that waits for room, and the first to run takes it. So there is no line there, for local senders either: an offer may lose to them until its leave ends, and its call is then `Refused`. That offers get a turn among local senders is promised only on bindings whose channels serve those who wait in order.
 
-## Order
-
-Build this once `Kind::NoReply` carries a `CallError` (item 61).
-
 ## Done when
 
 These hold on tokio and on embassy, each as a conformance scenario unless another place is named:
