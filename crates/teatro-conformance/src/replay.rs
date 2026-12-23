@@ -452,6 +452,18 @@ type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
 /// Lets a [paused](How::Pause) turn go.
 type Relief<B> = Sender<B, ()>;
 
+/// Tell the test `value` over `test`. A test that has gone hears nothing, but a
+/// full channel fails it, as it would lose what it was to hear.
+fn tell_test<B: Binding, T: 'static>(test: &Sender<B, T>, value: T) {
+    if B::Channels::try_send(test, value).is_err() {
+        assert_ne!(
+            B::Channels::room(test),
+            Some(0),
+            "the channel to the test is full, so an event of the fixture is lost"
+        );
+    }
+}
+
 /// The ledgers' store, which every silo of a scenario shares: it tells the test
 /// what it is asked, and refuses the saves the test tells it to.
 #[derive(teatro::LocalDispatch)]
@@ -472,7 +484,7 @@ impl<B: Binding> Pinned for Vault<B> {}
 
 impl<B: Binding> Vault<B> {
     fn tell(&self, key: u32, event: Event) {
-        let _test_gone = B::Channels::try_send(&self.events, (key, event));
+        tell_test::<B, _>(&self.events, (key, event));
     }
 }
 
@@ -566,12 +578,12 @@ impl<B: Binding> fmt::Debug for Archive<B> {
 
 impl<B: Binding> Witness for Archive<B> {
     fn tell(&self, key: u32, event: Event) {
-        let _test_gone = B::Channels::try_send(&self.events, (key, event));
+        tell_test::<B, _>(&self.events, (key, event));
     }
 
     async fn pause(&self) {
         let (release, mut released) = B::Channels::channel(Capacity::ONE);
-        let _test_gone = B::Channels::try_send(&self.paused, release);
+        tell_test::<B, _>(&self.paused, release);
         let _released_or_gone: Option<()> = B::Channels::recv(&mut released).await;
     }
 }

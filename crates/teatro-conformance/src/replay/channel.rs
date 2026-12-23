@@ -94,6 +94,7 @@ use super::attempt;
 use super::enter;
 use super::in_time_for;
 use super::settled;
+use super::tell_test;
 use crate::Harness;
 use crate::KitClaims;
 use crate::KitClaimsApi;
@@ -300,12 +301,12 @@ impl<B: Binding> fmt::Debug for Office<B> {
 
 impl<B: Binding> Witness for Office<B> {
     fn tell(&self, key: u32, event: Event) {
-        let _test_gone = B::Channels::try_send(&self.events, (key, event));
+        tell_test::<B, _>(&self.events, (key, event));
     }
 
     async fn pause(&self) {
         let (release, mut released) = B::Channels::channel(Capacity::ONE);
-        let _test_gone = B::Channels::try_send(&self.paused, release);
+        tell_test::<B, _>(&self.paused, release);
         let _released_or_gone: Option<()> = B::Channels::recv(&mut released).await;
     }
 }
