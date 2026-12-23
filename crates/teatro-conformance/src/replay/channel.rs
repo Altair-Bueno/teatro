@@ -70,6 +70,8 @@ use teatro_silo::local;
 
 use super::Enter;
 use super::Event;
+use super::FLEETING;
+use super::Fleeting;
 use super::Glance;
 use super::How;
 use super::KEY;
@@ -101,6 +103,7 @@ use crate::KitPeer;
 use crate::KitStore;
 use crate::LEFT;
 use crate::RIGHT;
+use crate::UNSAVABLE;
 use crate::Version;
 use crate::fenced_config;
 
@@ -341,8 +344,12 @@ const JOURNAL: ChannelId = ChannelId::from_bytes([9; 16]);
 const NEXT: KitPeer = 5;
 const LAST: KitPeer = 6;
 
-/// The response timeout of a silo whose drain runs into it.
+/// The time that a scenario waits out: a response timeout or the limit of an
+/// attempt.
 const BRIEF: Duration = Duration::from_millis(300);
+
+/// The frame limit of a link that carries few messages at once.
+const SMALL: usize = 256;
 
 /// How a silo of a scenario is set up.
 #[derive(Debug, Clone)]
@@ -382,6 +389,14 @@ impl Terms {
             version: Version::Current,
             wall: Some(Duration::from_secs(1_000_000)),
         }
+    }
+
+    /// These terms, with a silo that waits for [`BRIEF`] at most, for an answer
+    /// and for an attempt.
+    fn hasty(mut self) -> Self {
+        self.patience = BRIEF;
+        self.replay.limit = BRIEF;
+        self
     }
 
     /// The silo `me` of a cluster of several.
@@ -619,7 +634,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             events: self.events.clone(),
             paused: self.paused.clone(),
         }));
-        let (deaf, misses) = B::Channels::channel(Capacity::Unbounded);
+        let (deaf, misses) = B::Channels::channel(Capacity::ONE);
         let life = begin(&self.reading.binding, silo, boot, tasks, deaf)?;
         let mine = self.inboxes.iter().position(|(peer, _)| *peer == me);
         if let Some(mine) = mine {
@@ -815,6 +830,257 @@ pub async fn a_held_message_waits_until_it_is_deleted<H: Harness>(binding: H::Bi
     assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1, 3])));
     let (_, lost) = books.told();
     assert_eq!(lost, [Loss::Lost], "it is told once that it is held");
+}
+
+/// What a silo holds that an older version could not decode runs once a silo
+/// that knows it starts on the same log.
+pub async fn a_newer_silo_runs_what_an_older_one_held<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let older = books.start::<H>(Terms {
+        version: Version::Older,
+        ..Terms::of(LEFT)
+    });
+    assert_eq!(older.send(KEY, Glance(1)).await, Ok(()));
+    older.enter([2]).await;
+    assert!(matches!(books.loss().await, Loss::Held { position: 1 }));
+    older.crash().await;
+    assert_eq!(books.told(), (Vec::new(), Vec::new()));
+
+    let _newer = books.start::<H>(Terms::of(NEXT));
+    books.holds(0).await;
+    assert_eq!(books.told(), (Vec::from([1, 2]), Vec::new()));
+}
+
+/// Turns that deferred their save run again when the silo crashed before it.
+pub async fn a_next_life_repeats_deferred_turns<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::of(LEFT));
+    books.reading.order([Order::Wait]);
+    for n in 1..=3 {
+        assert_eq!(life.send(KEY, Enter(n, How::Defer)).await, Ok(()));
+    }
+    while books.reading.next(KEY).await != Event::Waiting {}
+    life.crash().await;
+    books.reading.order([Order::Refuse]);
+    assert_eq!(books.entries().await, 3);
+    books.told();
+
+    let life = books.start::<H>(Terms::of(NEXT));
+    books.holds(0).await;
+    assert_eq!(books.told(), (Vec::from([1, 2, 3]), Vec::new()));
+    assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1, 2, 3])));
+}
+
+/// A message whose grain saved it does not run again when the answer that says
+/// so is lost on its way from another silo.
+pub async fn a_lost_answer_repeats_no_message<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::joining(LEFT).hasty());
+    let other = books.start::<H>(Terms {
+        channels: 0,
+        ..Terms::joining(RIGHT)
+    });
+    assert_eq!(other.numbers(KEY).await, Ok(Vec::new()));
+    let miss = || <H::Binding as Binding>::Channels::try_send(&life.deaf, ());
+    assert!(miss().is_ok());
+    life.enter([1]).await;
+    books.holds(0).await;
+    assert!(miss().is_ok(), "no answer was lost");
+    assert_eq!(books.told(), (Vec::from([1]), Vec::new()));
+    assert_eq!(other.numbers(KEY).await, Ok(Vec::from([1])));
+}
+
+/// A turn that takes longer than an attempt may runs once.
+pub async fn a_slow_turn_runs_once<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding.clone());
+    let life = books.start::<H>(Terms::of(LEFT).hasty());
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let relief = books.reading.pausing().await;
+    life.enter([2]).await;
+    binding.sleep(BRIEF * 4).await;
+    drop(relief);
+    books.holds(0).await;
+    assert_eq!(books.told(), (Vec::from([1, 2]), Vec::new()));
+    assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1, 2])));
+}
+
+/// A message that its grain can never save stays in the log, and holds up no
+/// other grain.
+pub async fn a_message_that_is_never_saved_holds_up_its_grain_alone<H: Harness>(
+    binding: H::Binding,
+) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::of(LEFT));
+    assert_eq!(life.send(UNSAVABLE, Enter(1, How::Save)).await, Ok(()));
+    life.enter(2..=9).await;
+    books.holds(1).await;
+    assert_eq!(life.numbers(KEY).await, Ok((2..=9).collect()));
+    assert_eq!(books.told().1, []);
+}
+
+/// Messages that are too many for one frame reach a grain on another silo in
+/// several.
+pub async fn stored_messages_cross_small_frames<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let small = |me| Terms {
+        frame_limit: SMALL,
+        ..Terms::joining(me)
+    };
+    let life = books.start::<H>(small(LEFT));
+    let other = books.start::<H>(Terms {
+        channels: 0,
+        ..small(RIGHT)
+    });
+    assert_eq!(other.numbers(KEY).await, Ok(Vec::new()));
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let relief = books.reading.pausing().await;
+    life.enter(2..=30).await;
+    drop(relief);
+    books.holds(0).await;
+    assert_eq!(books.told(), ((1..=30).collect(), Vec::new()));
+}
+
+/// A sender hears whether its message is stored also when the log fails: the
+/// channel asks it what it holds.
+pub async fn a_failing_log_tells_what_it_stored<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::of(LEFT));
+    books.store([Storing::Fail, Storing::Unheard]);
+    let refused = life.send(KEY, Enter(1, How::Save)).await;
+    assert_eq!(refused, Err(CallError::Refused));
+    life.enter([2, 3]).await;
+    books.holds(0).await;
+    assert_eq!(books.told(), (Vec::from([2, 3]), Vec::new()));
+}
+
+/// A message whose time was over before a silo started again does not run, and
+/// the silo tells of it.
+pub async fn a_next_life_runs_no_expired_message<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::of(LEFT));
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let _relief = books.reading.pausing().await;
+    assert_eq!(life.send(KEY, Fleeting(2)).await, Ok(()));
+    life.enter([3]).await;
+    let wall = life.silo.binding.since_epoch();
+    life.crash().await;
+
+    let life = books.start::<H>(Terms {
+        wall: wall.map(|wall| wall + FLEETING * 2),
+        ..Terms::of(NEXT)
+    });
+    drop(books.reading.pausing().await);
+    books.holds(0).await;
+    assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1, 3])));
+    assert_eq!(books.told().1, [Loss::Lost]);
+}
+
+/// A message whose time ends while its grain is busy with one before it does
+/// not run, and the silo tells of it.
+pub async fn a_message_that_expires_behind_another_does_not_run<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding.clone());
+    let life = books.start::<H>(Terms::of(LEFT));
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let first = books.reading.pausing().await;
+    assert_eq!(life.send(KEY, Enter(2, How::Pause)).await, Ok(()));
+    assert_eq!(life.send(KEY, Fleeting(3)).await, Ok(()));
+    life.enter([4]).await;
+    drop(first);
+    let second = books.reading.pausing().await;
+    binding.sleep(FLEETING * 2).await;
+    drop(second);
+    books.holds(0).await;
+    assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1, 2, 4])));
+    let (ran, lost) = books.told();
+    assert_eq!((ran, lost.len()), (Vec::from([1, 2, 4]), 1), "{lost:?}");
+}
+
+/// A silo that cannot tell the time stores no message that has to run by a
+/// certain one.
+pub async fn a_silo_without_a_wall_clock_stores_nothing_that_expires<H: Harness>(
+    binding: H::Binding,
+) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms {
+        wall: None,
+        ..Terms::of(LEFT)
+    });
+    let refused = life.send(KEY, Fleeting(1)).await;
+    assert_eq!(refused, Err(CallError::Refused));
+    life.enter([2]).await;
+    books.holds(0).await;
+    assert_eq!(books.told(), (Vec::from([2]), Vec::new()));
+}
+
+/// The messages that wait for a grain on a silo that drains run once each, on
+/// the silo that the grain moves to.
+pub async fn messages_out_of_a_drained_mailbox_run_once<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::joining(LEFT));
+    let other = books.start::<H>(Terms {
+        channels: 0,
+        ..Terms::joining(RIGHT)
+    });
+    assert_eq!(other.numbers(KEY).await, Ok(Vec::new()));
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let relief = books.reading.pausing().await;
+    life.enter(2..=5).await;
+    let drain = other.running.drain(DrainConfig::default());
+    let (drained, ()) = join(drain, async { drop(relief) }).await;
+    assert_eq!(drained, Drained::default());
+    books.holds(0).await;
+    assert_eq!(books.told(), ((1..=5).collect(), Vec::new()));
+    assert_eq!(life.numbers(KEY).await, Ok((1..=5).collect()));
+}
+
+/// The messages that wait for a grain on a silo that is fenced take effect once
+/// each, on the silo that the grain moves to.
+pub async fn messages_out_of_a_fenced_mailbox_take_effect_once<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding.clone());
+    let life = books.start::<H>(Terms::joining(LEFT).hasty());
+    let other = books.start::<H>(Terms {
+        channels: 0,
+        ..Terms::joining(RIGHT)
+    });
+    assert_eq!(other.numbers(KEY).await, Ok(Vec::new()));
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let relief = books.reading.pausing().await;
+    life.enter(2..=5).await;
+    other.running.fencer().fence();
+    drop(relief);
+    let settling = async {
+        while books.entries().await > 0 {
+            let paused = &mut books.reading.paused;
+            while <H::Binding as Binding>::Channels::try_recv(paused).is_some() {}
+            binding.sleep(Duration::from_millis(5)).await;
+        }
+    };
+    in_time_for(&binding, "the log", settling).await;
+    assert_eq!(life.numbers(KEY).await, Ok((1..=5).collect()));
+}
+
+/// A line of messages that is full refuses the next one, and holds up no other
+/// grain.
+pub async fn a_full_line_refuses_the_next_message<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding.clone());
+    let mut terms = Terms::of(LEFT);
+    terms.replay.line = Capacity::ONE;
+    let life = books.start::<H>(terms);
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let relief = books.reading.pausing().await;
+    let refused = life.send(KEY, Enter(2, How::Save)).await;
+    assert_eq!(refused, Err(CallError::Refused));
+    assert_eq!(life.send(OTHER, Enter(3, How::Save)).await, Ok(()));
+    books.holds(1).await;
+    drop(relief);
+    let again = async {
+        while life.send(KEY, Enter(4, How::Save)).await.is_err() {
+            binding.sleep(Duration::from_millis(5)).await;
+        }
+    };
+    in_time_for(&binding, "room in the line", again).await;
+    books.holds(0).await;
+    assert_eq!(books.told(), (Vec::from([1, 3, 4]), Vec::new()));
 }
 
 /// A drain in which nothing went wrong, with `kept` messages left in the log.
