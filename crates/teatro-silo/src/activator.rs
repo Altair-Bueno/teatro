@@ -227,7 +227,8 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Drain<I, S, Q> {
 /// The window of the silo's drain passed: hand the drain, to give them up,
 /// the messages taken in for activations still retiring, drop every sender
 /// still waiting for the directory, and from then on drop every sender to
-/// a grain whose activation still retires. The activator drops `done`
+/// a grain whose activation still retires, until the silo is fenced for that
+/// activation: they are told to wait then. The activator drops `done`
 /// once it did.
 #[derive(Message)]
 #[message(name = "_teatro.activator.overdue", reply = ())]
@@ -498,7 +499,7 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     questions: u64,
     draining: bool,
     /// Whether the window of the drain passed: senders to grains still
-    /// retiring are dropped.
+    /// retiring are dropped, until the silo is fenced, and wait from then on.
     overdue: bool,
     /// Held while draining, until every activation ended and its claim's
     /// release reached the directory, and no sender waits for the
@@ -1183,12 +1184,19 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     }
 
     /// Hand every activation a clone of `done` to hold until it ends, tell
-    /// `report` what the drain must still do, and start no more.
+    /// `report` what the drain must still do, and start no more. That goes for
+    /// a fenced one too while the directory is asked about its grain, as a
+    /// later drain takes the place of `done` here.
     fn drain(&mut self, Drain { done, report }: Drain<I, S, Q>) {
         self.draining = true;
         self.overdue = false;
         for slot in self.slots.values() {
-            if let Slot::Active(active) = slot {
+            if let Slot::Active(active)
+            | Slot::Pending {
+                previous: Some(active),
+                ..
+            } = slot
+            {
                 let _ended = ChannelsOf::<S>::try_send(&active.stopper, done.clone());
             }
         }

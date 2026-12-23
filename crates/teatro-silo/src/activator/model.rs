@@ -228,7 +228,10 @@ struct Activation {
     fenced: bool,
     /// Whether the claims of the silo lapsed since it was prepared.
     lapsed: bool,
-    _held: (Done<Node>, Stop<Node>, Option<Finished<Node>>),
+    stop: Stop<Node>,
+    /// The drains it holds until it ends, by the order they began in.
+    drains: Vec<(usize, Done<Node>)>,
+    _held: (Done<Node>, Option<Finished<Node>>),
 }
 
 /// A sender still waiting to hear where its message goes.
@@ -251,6 +254,10 @@ struct World {
     ended: Vec<u64>,
     senders: Vec<Sender>,
     reports: Option<DrainReports<ModelApi, Node, u32>>,
+    /// Where each drain hears that it may end, in the order they began in.
+    drains: Vec<Finished<Node>>,
+    /// How often a drain could end while an activation still ran.
+    early: usize,
     /// Messages taken in for the grain while it retired, and those of them
     /// handed to the drain or given up.
     taken_in: usize,
@@ -295,6 +302,8 @@ impl World {
             ended: Vec::new(),
             senders: Vec::new(),
             reports: None,
+            drains: Vec::new(),
+            early: 0,
             taken_in: 0,
             accounted: 0,
             dropped: 0,
@@ -351,7 +360,9 @@ impl World {
                     fence: lineage.fence,
                     fenced: false,
                     lapsed: meanwhile.contains(&Lease::Lapse),
-                    _held: (lineage.done, lineage.stop, lineage.after),
+                    stop: lineage.stop,
+                    drains: Vec::new(),
+                    _held: (lineage.done, lineage.after),
                 });
                 self.activator
                     .started(self.silo, GRAIN, active, &replies, fenced);
@@ -509,7 +520,8 @@ impl World {
             Event::Lapse => self.lease(Lease::Lapse),
             Event::Drain => {
                 self.left.drains -= 1;
-                let (done, _) = Wires::channel(Capacity::ONE);
+                let (done, finished) = Wires::channel(Capacity::ONE);
+                self.drains.push(finished);
                 let (report, reports) = Wires::channel(Capacity::Unbounded);
                 self.reports = Some(reports);
                 let plan = self.activator.decide(self.silo, Drain { done, report });
@@ -533,8 +545,14 @@ impl World {
         for activation in &mut self.running {
             let fence = activation.fence.as_mut();
             activation.fenced |= fence.is_some_and(|fence| Wires::try_recv(fence).is_some());
+            while let Some(done) = Wires::try_recv(&mut activation.stop) {
+                activation.drains.push((self.drains.len(), done));
+            }
         }
         let cx = &mut Context::from_waker(Waker::noop());
+        let ended = |drain| matches!(Wires::poll_recv(drain, cx), Poll::Ready(None));
+        let early = self.drains.iter_mut().any(ended) && !self.running.is_empty();
+        self.early += usize::from(early);
         self.senders.retain_mut(|sender| {
             let answer = match Wires::poll_recv(&mut sender.answer, cx) {
                 Poll::Pending => return true,
@@ -667,6 +685,9 @@ impl World {
         if self.dropped > 0 {
             return Some("a sender of a draining silo was dropped");
         }
+        if self.early > 0 {
+            return Some("a drain ended while an activation ran");
+        }
         if self.misled > 0 {
             return Some("a silo that is not fenced refused a sender as fenced");
         }
@@ -786,7 +807,8 @@ impl World {
                 .map(|it| {
                     let after = it.after.map(age);
                     let flags = [it.inbox.is_some(), it.fenced, it.lapsed];
-                    (age(it.generation), after, flags)
+                    let drains = it.drains.iter().map(|(drain, _)| *drain).collect();
+                    (age(it.generation), after, flags, drains)
                 })
                 .collect(),
             ended: self.ended.iter().copied().map(age).collect(),
@@ -835,7 +857,7 @@ struct State {
     held: Option<usize>,
     requests: Vec<(u8, usize, Option<Asked>)>,
     answers: Vec<(Asked, u8)>,
-    running: Vec<(usize, Option<usize>, [bool; 3])>,
+    running: Vec<Ran>,
     ended: Vec<usize>,
     holder: Option<(u8, usize)>,
     flags: [bool; 6],
@@ -847,6 +869,10 @@ struct State {
     owed: (usize, usize, usize, usize),
     left: Budget,
 }
+
+/// The age of an activation and of the one it follows, three flags, and which
+/// drains it holds.
+type Ran = (usize, Option<usize>, [bool; 3], Vec<usize>);
 
 /// Whether a question is a claim, and its place among those left.
 type Asked = (bool, usize);
@@ -951,6 +977,7 @@ impl Explorer {
 #[case::fenced_while_starting(Budget { asks: 3, closes: 1, claims: 1, refusals: 1, meanwhiles: 1, ..Budget::default() })]
 #[case::draining(Budget { asks: 4, timeouts: 1, losses: 1, drains: 1, claims: 1, ..Budget::default() })]
 #[case::fenced_and_draining(Budget { asks: 3, timeouts: 1, fences: 1, drains: 1, claims: 1, ..Budget::default() })]
+#[case::drained_twice(Budget { asks: 3, fences: 1, drains: 2, ..Budget::default() })]
 fn every_order_keeps_one_claim_for_one_activation(
     #[case] budget: Budget,
     #[values(true, false)] prefer_local: bool,
