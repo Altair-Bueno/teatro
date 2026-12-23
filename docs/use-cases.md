@@ -127,7 +127,7 @@ These numbers decide what may be checked per message.
 - An operator runs cloud silos.
 - Each building has a gateway silo (Linux, TPM) and a dozen embassy controllers on a field bus.
 - A building owner lets the operator control the units, but a compromised gateway must not command other buildings or forge their readings.
-- This is `examples/cloud-to-things` with the holes of backlog item 3 closed.
+- `examples/cloud-to-things` has this shape, with each gateway a domain of its own known by its certificate, and without attestation or a bus.
 
 ```
  [cloud silos, operator] ──mTLS──► [gateway silo, site A] ──bus──► [MCU silos]
@@ -148,7 +148,7 @@ These numbers decide what may be checked per message.
   - `Verifier`, virtual or stateless in the cloud;
   - `Attester`, pinned on each gateway (TPM);
   - `Policy`, a stateless worker on every silo, fed by a topic of revocations.
-- Directory claims for `DeviceApi` keyed by site: a claim must be bound to the claimant's identity (backlog item 3: "a claim key carries no owner").
+- Directory claims for `DeviceApi` keyed by site: a claim must be bound to the claimant's identity, as a claim key carries no owner. A gateway behind the router claims nothing.
 
 **Missing today (V).**
 
@@ -173,7 +173,7 @@ These numbers decide what may be checked per message.
 - The router admits interface _versions_ by policy, rather than trusting the header's `version`.
 - The golden fingerprints of 04b48cd become the verifier's reference values.
 
-**Verdict.** Asymmetric crypto plus TPM/DICE. No ledger is needed; a transparency log is needed only for the releases. Optionally use backlog item 3's recommended per-site cluster with the router as its narrow gateway.
+**Verdict.** Asymmetric crypto plus TPM/DICE. No ledger is needed; a transparency log is needed only for the releases. Each site can be a domain of its own behind the router, as the example's edges are.
 
 ### UC2. Energy flexibility across companies: a shared ledger that is justified
 
@@ -302,7 +302,7 @@ These numbers decide what may be checked per message.
 
 **Attestation and checks.**
 
-1. **Directory.** Only a silo whose identity is in the grain's allowed set (D or S) may claim it. Claims must be bound to identity (backlog item 3), and fencing must still hold across operators (see "What is promised" in the crate docs of teatro-silo).
+1. **Directory.** Only a silo whose identity is in the grain's allowed set (D or S) may claim it. Claims must be bound to identity, and fencing must still hold across operators (see "What is promised" in the crate docs of teatro-silo).
 2. **Store.** Either S can read D's store, which is a cross-domain store credential, or the state is handed over sealed: encrypted to S's attested key and signed by D. This is the Alder/TALOS problem: prevent rollback and cloning with a monotonic version in the signed state.
 3. **Receiving silo.** It checks the signature, the version and the code identity (the interface fingerprint and version, already in frames) before `Activated`.
 4. **Pinned and `SiloOnly` resources** (keys, bus handles) never move; a grain that needs them is placed `NextTo` and does not migrate.
@@ -442,7 +442,7 @@ Together they need 12 of the 14 requirements (all but 12 and 14) with only TPM-c
 
 **Prototype first, with no engine change.**
 
-1. **mTLS on teatro-tonic.** `ServerTlsConfig` and `ClientTlsConfig` sit behind its `tls` feature (V: server.rs:83, link.rs:74), and etcd has TLS too. Run the example with per-silo certificates and the provisioned etcd users. This stops strangers connecting. It does not close requirement 4, nor map certificates to directory peers.
+1. **mTLS on teatro-tonic.** `ServerTlsConfig` and `ClientTlsConfig` sit behind its `tls` feature (V: server.rs:83, link.rs:74), and etcd has TLS too. The example does this between its domains; give the links inside its cluster TLS too. This stops strangers connecting. It does not close requirement 4, nor map certificates to directory peers.
 2. **A `Signer` and `Verifier` pair as ordinary grains** (pinned and stateless), signing UC3-style reports on tokio and embassy. This tests "keys live where the grain is placed" with no frame change.
 3. **A conformance scenario, test-first:** a hostile `KitLink` peer sends a call with a third party in `peer`, a `Moved` naming itself as holder, and an unsolicited `Outcome`. By my reading, all three are honoured today (V for the code paths; nothing was run).
 
@@ -456,7 +456,7 @@ Together they need 12 of the 14 requirements (all but 12 and 14) with only TPM-c
 
 **Candid objections.**
 
-1. **The router may duplicate backlog item 3's own recommendation.** A cluster per site behind a narrow authenticated gateway (MQTT, gRPC with mTLS) covers UC1 and UC7 with existing protocols. A router for untrusted peers pays off only if remote grains must still feel local _across_ that boundary: calls, replies, migration, topics. UC4 and UC5 need that; UC1 alone does not. Decide this first.
+1. **The router may duplicate existing protocols.** A cluster per site behind a narrow authenticated gateway (MQTT, gRPC with mTLS) covers UC1 and UC7 with existing protocols. A router for untrusted peers pays off only if remote grains must still feel local _across_ that boundary: calls, replies, migration, topics. UC4 and UC5 need that; UC1 alone does not. Decide this first.
 2. **"Verifiable with blockchain" is the wrong default.** One of seven cases (UC2) justifies a shared ledger, and even there a regulator-run log may suffice. The value lies in identity, admission and fencing, which are unglamorous and missing today.
 3. **Grains as signers suit keys, not the hot path.** A `Signer` grain per frame adds a grain hop to tens of µs of crypto. Session crypto belongs in the link; `Signer` grains belong to provenance (results, audit, claims).
 
@@ -474,7 +474,7 @@ Together they need 12 of the 14 requirements (all but 12 and 14) with only TPM-c
 ## 6. Open questions for the owner
 
 1. **Target.** Which of the use cases is real for you: building or industrial fleets (UC1), cross-company data (UC2, UC3), or compute bursting (UC4)? The router's default policy differs: deny-by-default between operators versus trust inside one operator.
-2. **Router versus gateway.** Must remote grains feel local _across_ trust domains (calls, replies, migration), or is a narrow gateway between per-domain clusters acceptable (backlog item 3's recommendation)?
+2. **Router versus gateway.** Must remote grains feel local _across_ trust domains (calls, replies, migration), or is a narrow gateway between per-domain clusters acceptable?
 3. **Ledger operator.** If UC2-like cases matter, who would run the ledger nodes, and would a regulator- or consortium-run transparency log be acceptable instead?
 4. **Hardware assumptions.** May gateways be assumed to have a TPM 2.0? Do target MCUs have a secure element or DICE support? Are confidential VMs (SEV-SNP or TDX) available where UC4 runs?
 5. **Clocks.** May any embedded silo be assumed to have trusted time (GNSS, a network time service with authentication), or must everything be counter-based?
