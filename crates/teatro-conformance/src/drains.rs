@@ -325,6 +325,8 @@ teatro_silo::routes!(impl<B: Binding> Quay<B> {
 /// The key the scenarios moor at, and that of another pinned grain.
 const HERE: u32 = 1;
 const THERE: u32 = 2;
+/// A key no pinned grain has.
+const NOWHERE: u32 = 3;
 
 /// Which grain of a [`Quay`] a scenario sends to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -618,10 +620,13 @@ const TIMERS: u32 = 20;
 
 /// A silo that hosts everything the suite does, and was used but is asked
 /// nothing as it drains, drains cleanly, although its lease is renewed and
-/// its timers fire all the while.
+/// its timers fire all the while. The outcome of a firing asks again where its
+/// grain lives several times within its response timeout, or it would be given
+/// up as the grain moves.
 pub async fn idle_silos_drain_cleanly<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder()
         .renew_every(Duration::from_millis(5))
+        .fenced_retry(Duration::from_millis(5))
         .build();
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
@@ -933,6 +938,34 @@ pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(bi
     assert_eq!(drained, cut_short(0), "a link still carries the outcome");
     let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
     drain_fully(&running).await;
+}
+
+/// A drain is cut short when a task gave up the outcome it carried while the
+/// drain waited for it, here as no grain has the key it was for. One given up
+/// before a drain began is not that drain's to report.
+pub async fn drains_are_cut_short_by_outcomes_given_up_on_their_way<H: Harness>(
+    binding: H::Binding,
+) {
+    let mut port = Port::open(binding.clone());
+    let (moor, release) = port.ship(7, None);
+    let (here, nowhere) = (GrainId::new(HERE), GrainId::<DockApi>::new(NOWHERE));
+    let mut client = port.client;
+    let called = LocalCallInto::<DockApi, Moor, DockApi, Logged>::call_into(
+        &mut client,
+        &here,
+        moor,
+        &nowhere,
+        (),
+    );
+    assert!(called.await.is_ok(), "the grain took no call");
+    assert_eq!(port.next().await, Some(7));
+    let drain = port.running.drain(DrainConfig::default());
+    let_go::<H::Binding>(&release);
+    assert_eq!(drain.await, cut_short(0), "the outcome went nowhere");
+    // The clock moves on, so that the next drain begins later.
+    binding.sleep(Duration::from_millis(5)).await;
+    let drained = port.running.drain(DrainConfig::default()).await;
+    assert_eq!(drained, Drained::default(), "an earlier loss is told again");
 }
 
 /// An outcome leaves although as many requests are on their way to its peer

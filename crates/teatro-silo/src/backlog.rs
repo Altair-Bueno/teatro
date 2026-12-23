@@ -27,6 +27,8 @@ use crate::host::Drained;
 use crate::host::Envelope;
 use crate::host::Inbox;
 use crate::host::Reply;
+use crate::host::Sight;
+use crate::spawner::GaveUp;
 
 /// A drain waiting for what a grain had when it heard of it.
 struct Waiting<S: Silo> {
@@ -98,26 +100,38 @@ impl<S: Silo, T: 'static> Started<S, T> {
         self.endings.len()
     }
 
-    fn start(&mut self, ending: Ending<S, T>, tally: &mut Tally<S>, cx: &mut Context<'_>) {
+    fn start(
+        &mut self,
+        ending: Ending<S, T>,
+        tally: &mut Tally<S>,
+        cx: &mut Context<'_>,
+        last: impl FnMut(T),
+    ) {
         self.endings.push((tally.heard, ending));
         if self.len() > self.most {
-            self.sweep(tally, cx);
+            self.sweep(tally, cx, last);
             self.most = self.len().saturating_mul(2).max(1);
         }
     }
 
-    /// Let go of those that ended, and be woken as another does. Each tells
-    /// so as it ends, which is read without waiting: an executor may have a
-    /// task that polls many channels come back later, although they are
-    /// closed.
-    fn sweep(&mut self, tally: &mut Tally<S>, cx: &mut Context<'_>) {
+    /// Let go of those that ended, handing what each told to `last`, and be
+    /// woken as another does. Each tells so as it ends, which is read without
+    /// waiting: an executor may have a task that polls many channels come back
+    /// later, although they are closed.
+    fn sweep(&mut self, tally: &mut Tally<S>, cx: &mut Context<'_>, mut last: impl FnMut(T)) {
         self.endings.retain_mut(|(heard, ending)| {
-            let ended = ChannelsOf::<S>::try_recv(ending).is_some()
-                || ChannelsOf::<S>::poll_recv(ending, cx).is_ready();
-            if ended {
-                tally.finish(*heard);
+            let told = match ChannelsOf::<S>::try_recv(ending) {
+                Some(told) => Some(told),
+                None => match ChannelsOf::<S>::poll_recv(ending, cx) {
+                    Poll::Ready(told) => told,
+                    Poll::Pending => return true,
+                },
+            };
+            if let Some(told) = told {
+                last(told);
             }
-            !ended
+            tally.finish(*heard);
+            false
         });
     }
 }
@@ -160,6 +174,17 @@ pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
     /// The tasks a spawner started, or its mailbox held as a drain was heard,
     /// that carry the outcomes of calls.
     tasks: Started<S, Result<Reply, CallError>>,
+    /// When one of those last gave up its outcome.
+    gave_up: Option<Duration>,
+}
+
+/// Keeps in `latest` when a task last gave up the outcome it carried, by what
+/// the tasks tell as they end.
+fn given_up(latest: &mut Option<Duration>) -> impl FnMut(Result<Reply, CallError>) {
+    |told| {
+        let gave_up = told.ok().and_then(|told| told.0.downcast::<GaveUp>().ok());
+        *latest = (*latest).max(gave_up.map(|gave_up| gave_up.0));
+    }
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
@@ -175,6 +200,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
             started: Started::new(),
             carried: Tally::new(),
             tasks: Started::new(),
+            gave_up: None,
         }
     }
 
@@ -219,8 +245,14 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
     /// until it ended.
     fn carry(&mut self, envelope: &mut Envelope<I, S, R>, cx: &mut Context<'_>) {
         if let Some(ending) = envelope.outlasted.take() {
-            self.tasks.start(ending, &mut self.carried, cx);
+            let note = given_up(&mut self.gave_up);
+            self.tasks.start(ending, &mut self.carried, cx, note);
         }
+    }
+
+    fn sweep_tasks(&mut self, cx: &mut Context<'_>) {
+        let note = given_up(&mut self.gave_up);
+        self.tasks.sweep(&mut self.carried, cx, note);
     }
 
     /// Hear the drains, also while a turn runs: one that waits is told of
@@ -229,36 +261,39 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
         while let Some(asks) = &mut self.asks {
             match ChannelsOf::<S>::poll_recv(asks, cx) {
                 Poll::Ready(Some(Ask::Wait(told))) => {
-                    self.started.sweep(&mut self.served, cx);
+                    self.started.sweep(&mut self.served, cx, drop);
                     self.queue(cx);
                     let left = self.running + self.queued.len() + self.started.len();
                     self.served.count(left, told);
                 }
                 Poll::Ready(Some(Ask::Carried(told))) => {
-                    self.tasks.sweep(&mut self.carried, cx);
+                    self.sweep_tasks(cx);
                     self.queue(cx);
                     self.carried.count(self.tasks.len(), told);
                 }
                 Poll::Ready(Some(Ask::Look(told))) => {
-                    self.started.sweep(&mut self.served, cx);
-                    self.tasks.sweep(&mut self.carried, cx);
+                    self.started.sweep(&mut self.served, cx, drop);
+                    self.sweep_tasks(cx);
                     self.queue(cx);
                     let started = self.started.len() + self.tasks.len();
-                    let left = self.unwatched + self.unwatched_queued() + started;
-                    let _drain_gone = ChannelsOf::<S>::try_send(&told, left);
+                    let sight = Sight {
+                        unfinished: self.unwatched + self.unwatched_queued() + started,
+                        gave_up: self.gave_up,
+                    };
+                    let _drain_gone = ChannelsOf::<S>::try_send(&told, sight);
                 }
                 Poll::Ready(Some(Ask::Started(ending))) => {
-                    self.started.start(ending, &mut self.served, cx);
+                    self.started.start(ending, &mut self.served, cx, drop);
                 }
                 Poll::Ready(None) => self.asks = None,
                 Poll::Pending => break,
             }
         }
         if !self.served.waiting.is_empty() {
-            self.started.sweep(&mut self.served, cx);
+            self.started.sweep(&mut self.served, cx, drop);
         }
         if !self.carried.waiting.is_empty() {
-            self.tasks.sweep(&mut self.carried, cx);
+            self.sweep_tasks(cx);
         }
     }
 
@@ -315,15 +350,20 @@ pub(crate) async fn settle<S: Silo>(
 
 /// How many one-way messages the pinned grain or pool that `ask` reaches runs,
 /// or its mailbox holds, now, and how many outcomes its tasks carry. The
-/// report is cut short when the grain does not say within the response
-/// timeout.
-pub(crate) async fn look<S: Silo>(silo: &'static S, ask: Asker<S>) -> Drained {
+/// report is cut short when one of those tasks gave its outcome up since the
+/// drain `began`, and when the grain does not say within the response timeout.
+pub(crate) async fn look<S: Silo>(silo: &'static S, ask: Asker<S>, began: Duration) -> Drained {
     let (told, mut tells) = ChannelsOf::<S>::channel(Capacity::ONE);
     let mut unfinished = 0;
-    let cut_short = ChannelsOf::<S>::try_send(&ask, Ask::Look(told)).is_ok()
-        && !outlast::<S, _>(silo, &mut tells, None, |left| unfinished = left).await;
+    let mut lost = false;
+    let silent = ChannelsOf::<S>::try_send(&ask, Ask::Look(told)).is_ok()
+        && !outlast::<S, _>(silo, &mut tells, None, |sight: Sight| {
+            unfinished = sight.unfinished;
+            lost = sight.gave_up.is_some_and(|gave_up| gave_up >= began);
+        })
+        .await;
     Drained {
-        cut_short,
+        cut_short: silent || lost,
         unfinished,
         ..Drained::default()
     }

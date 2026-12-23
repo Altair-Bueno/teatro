@@ -590,7 +590,7 @@ macro_rules! flavor {
             {
                 Box::pin(async move {
                     if silo.network().is_some_and(|network| network.me == peer) {
-                        delivery::reroute(silo, frame, receipt).await;
+                        let _ingress_has_it = delivery::reroute(silo, frame, receipt).await;
                         return;
                     }
                     let _refused_or_sent = delivery::to_pinned(
@@ -785,7 +785,7 @@ macro_rules! flavor {
                 let error = CallError::from(loss);
                 if let Some(continuation) = continuation {
                     let none = outcome_frame::<S>(continuation, Err(error), header.trace);
-                    delivery::reroute(silo, none, Sink::owing(Owed::to(held.clone()))).await;
+                    let _ingress_has_it = delivery::reroute(silo, none, Sink::owing(Owed::to(held.clone()))).await;
                 }
                 if let Kind::Call(id) = header.kind {
                     let none = answer_frame::<S>(header, id, Err(error));

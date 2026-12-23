@@ -315,19 +315,20 @@ macro_rules! delivery {
             /// Hand `frame` to the silo's own ingress, as if this silo had
             /// received it, telling `receipt` whether the silo handed it on:
             /// its grain's mailbox holds it, or the link of the silo holding
-            /// the grain took it.
-            pub(crate) async fn reroute<S>(silo: &'static S, frame: Frame<BufferOf<S>, PeerOf<S>>, receipt: Sink<S>)
+            /// the grain took it. Whether the ingress has it.
+            pub(crate) async fn reroute<S>(silo: &'static S, frame: Frame<BufferOf<S>, PeerOf<S>>, receipt: Sink<S>) -> bool
             where
                 S: Silo,
                 $($aside)*
             {
                 let Some(from) = silo.network().map(|network| network.me.clone()) else {
-                    return;
+                    return false;
                 };
-                let _ingress_gone = aside(silo, None, Receive { from, frame }, |msg| {
+                let queued = aside(silo, None, Receive { from, frame }, |msg| {
                     Envelope::new((), msg.into(), receipt, None)
                 })
                 .await;
+                queued.is_ok()
             }
 
             /// Queue `frame`, which a link read from `from`, for the silo's
@@ -1906,7 +1907,7 @@ macro_rules! delivery {
                 $($ingress)*
             {
                 if silo.network().is_some_and(|network| network.me == origin) {
-                    reroute(silo, frame, Sink::ignore()).await;
+                    let _ingress_has_it = reroute(silo, frame, Sink::ignore()).await;
                 } else {
                     let _link_full = to_pinned(silo, links::<S>, origin, frame, None, |key, frame| {
                         Envelope::internal(key, Transmit(frame).into())

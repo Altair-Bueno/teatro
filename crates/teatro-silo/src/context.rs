@@ -479,13 +479,18 @@ where
     let sent =
         local::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
     let sending = async move {
-        let _held_until_it_left = underway;
-        let Err(local::Refusal::Remote(_, to, (context, outcome))) = sent.await else {
-            return;
+        let (to, context, outcome) = match sent.await {
+            Ok(()) => return underway.left(),
+            Err(local::Refusal::Remote(_, to, (context, outcome))) => (to, context, outcome),
+            Err(
+                local::Refusal::Refused(_) | local::Refusal::Ended(_) | local::Refusal::Fenced(..),
+            ) => return,
         };
         let frame = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
-        if let Some(frame) = frame {
-            local::reroute(silo, frame, Sink::ignore()).await;
+        if let Some(frame) = frame
+            && local::reroute(silo, frame, Sink::ignore()).await
+        {
+            underway.left();
         }
     };
     #[cfg(feature = "tracing")]
@@ -534,13 +539,20 @@ where
     let sent =
         shared::forward_to::<K, S, _>(silo, to, (context, outcome), None, outcome_of::<S, M, K, R>);
     let sending = async move {
-        let _held_until_it_left = underway;
-        let Err(shared::Refusal::Remote(_, to, (context, outcome))) = sent.await else {
-            return;
+        let (to, context, outcome) = match sent.await {
+            Ok(()) => return underway.left(),
+            Err(shared::Refusal::Remote(_, to, (context, outcome))) => (to, context, outcome),
+            Err(
+                shared::Refusal::Refused(_)
+                | shared::Refusal::Ended(_)
+                | shared::Refusal::Fenced(..),
+            ) => return,
         };
         let frame = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
-        if let Some(frame) = frame {
-            shared::reroute(silo, frame, Sink::ignore()).await;
+        if let Some(frame) = frame
+            && shared::reroute(silo, frame, Sink::ignore()).await
+        {
+            underway.left();
         }
     };
     #[cfg(feature = "tracing")]

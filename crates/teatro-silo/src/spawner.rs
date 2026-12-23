@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use core::future::Future;
 use core::marker::PhantomData;
+use core::time::Duration;
 
 use derive_where::derive_where;
 use teatro::Dispatch;
@@ -12,6 +13,7 @@ use teatro::Pinned;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 
+use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::LocalTask;
@@ -82,22 +84,41 @@ where
 }
 
 /// Held by a task that carries the outcome of a call to its grain, and tells
-/// the other end as it is dropped, wherever that is: the task ended, or never
-/// ran.
-pub(crate) struct Underway<S: Silo>(Hold<S>);
+/// the other end as it is dropped, wherever that is: the outcome
+/// [left](Self::left), or was given up, as when the task never ran.
+pub(crate) struct Underway<S: Silo> {
+    silo: &'static S,
+    held: Hold<S>,
+    left: bool,
+}
+
+/// What [`Underway`] tells of an outcome that was given up, and when.
+pub(crate) struct GaveUp(pub(crate) Duration);
 
 impl<S: Silo> Underway<S> {
     /// What a task holds, and where the grain that starts it reads that it
     /// ended.
-    pub(crate) fn new() -> (Self, Released<S>) {
+    pub(crate) fn new(silo: &'static S) -> (Self, Released<S>) {
         let (held, ended) = ChannelsOf::<S>::channel(Capacity::ONE);
-        (Self(held), ended)
+        let left = false;
+        (Self { silo, held, left }, ended)
+    }
+
+    /// The outcome is in its grain's mailbox, or with the silo's ingress,
+    /// which answers for it from now on.
+    pub(crate) fn left(mut self) {
+        self.left = true;
     }
 }
 
 impl<S: Silo> Drop for Underway<S> {
     fn drop(&mut self) {
-        let _spawner_gone = ChannelsOf::<S>::try_send(&self.0, Ok(Reply(Box::new(()))));
+        let told = if self.left {
+            Reply(Box::new(()))
+        } else {
+            Reply(Box::new(GaveUp(self.silo.binding().now())))
+        };
+        let _spawner_gone = ChannelsOf::<S>::try_send(&self.held, Ok(told));
     }
 }
 
@@ -115,7 +136,7 @@ where
     F: Future<Output = ()> + 'static,
 {
     Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), value, |key, value| {
-        let (underway, ended) = Underway::new();
+        let (underway, ended) = Underway::new(silo);
         Envelope::internal(key, Run(build(value, underway)).into()).outlasted_by(ended)
     })
 }

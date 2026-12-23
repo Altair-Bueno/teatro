@@ -14516,6 +14516,7 @@ macro_rules! conformance_tests {
             drains_return_although_an_activator_was_busy_as_a_grain_retired,
             drains_send_again_the_outcomes_peers_decline,
             drains_wait_for_outcomes_the_spawner_had_no_room_for,
+            drains_are_cut_short_by_outcomes_given_up_on_their_way,
             outcomes_wait_behind_no_request_in_flight,
             drains_wait_for_outcomes_of_the_last_turns_of_pinned_grains,
         );

@@ -564,9 +564,8 @@ pub enum Ask<S: Silo> {
     /// or its mailbox asks it to start, to carry the outcome of a call, and
     /// drop it once they all did.
     Carried(Done<S>),
-    /// The drain is about to return: tell this end how many one-way messages
-    /// the grain runs and its mailbox holds.
-    Look(Teller<S>),
+    /// The drain is about to return: tell this end what the grain has left.
+    Look(Viewer<S>),
     /// What an activator tells itself, not a drain: it started a stateless
     /// activation, which counts among what the activator runs until this
     /// ends.
@@ -587,8 +586,22 @@ impl<S: Silo> fmt::Debug for Ask<S> {
     }
 }
 
-/// Where a pinned grain tells a drain how many one-way messages it has not
-/// finished.
+/// What a drain that is about to return finds at a pinned grain or a pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sight {
+    /// How many one-way messages the grain runs and its mailbox holds, and
+    /// how many outcomes of calls its tasks carry.
+    pub unfinished: usize,
+    /// When a task last gave up the outcome it carried, by the clock of the
+    /// binding, if any did.
+    pub gave_up: Option<Duration>,
+}
+
+/// Where a pinned grain tells a drain what it has left.
+pub type Viewer<S> = <ChannelsOf<S> as Channels>::Sender<Sight>;
+
+/// Where the grain that counts what is on its way to peers tells a drain how
+/// many requests came back.
 pub type Teller<S> = <ChannelsOf<S> as Channels>::Sender<usize>;
 
 /// Where a drain asks a pinned grain or a pool.
@@ -981,6 +994,8 @@ pub struct Drained {
     /// or, without one, when none of it finished for a response timeout, and
     /// when one-way messages, or outcomes of a
     /// [`CallInto`](teatro::CallInto), were still on their way to other silos.
+    /// Also when the silo gave up, since the drain began, such an outcome
+    /// that a task of it carried, as no grain here took it in time.
     pub cut_short: bool,
     /// How many activations ended during the drain without saving the
     /// turns they deferred, because the store refused or did not answer
@@ -1142,9 +1157,8 @@ impl<S: Silo> Running<S> {
     /// the program's main task.
     pub fn drain(&self, config: DrainConfig) -> impl Future<Output = Drained> + use<S> {
         let silo = self.silo;
-        let until = config
-            .window
-            .map(|window| silo.binding().now().saturating_add(window));
+        let began = silo.binding().now();
+        let until = config.window.map(|window| began.saturating_add(window));
         let retiring: Vec<_> = self
             .retiring
             .iter()
@@ -1196,7 +1210,7 @@ impl<S: Silo> Running<S> {
             }
             let report = report.and(left.await);
             let looks = activators.into_iter().chain(pinned);
-            let looks = looks.map(|asked| crate::backlog::look(silo, asked));
+            let looks = looks.map(|asked| crate::backlog::look(silo, asked, began));
             let report = join_all(looks).await.into_iter().fold(report, Drained::and);
             #[cfg(feature = "tracing")]
             if report.is_clean() {
