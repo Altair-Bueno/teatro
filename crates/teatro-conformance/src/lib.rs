@@ -7256,6 +7256,71 @@ pub async fn lone_silos_hear_of_items_they_give_up<B: Binding + SpawnLocal>(bind
     assert_eq!(lost.loss, Loss::Refused);
 }
 
+/// Have `client`'s counter `other` call counter [`HELD`] for its outcome,
+/// while [`HELD`] is too busy to take it.
+async fn call_for_a_busy_counter<B: Binding + SpawnLocal>(client: Client<Kit<B>>) {
+    let other = 7;
+    assert_eq!(count(client, other).await, Ok(0));
+    fill_up(client).await;
+    let mut from = client;
+    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+        &mut from,
+        &GrainId::new(other),
+        Get,
+        &GrainId::new(HELD),
+        other,
+    )
+    .await;
+    assert!(called.is_ok(), "the call was refused");
+}
+
+/// Assert that `lost` is the outcome a [`call_for_a_busy_counter`] made.
+fn assert_outcome_dropped(lost: &Undeliverable<KitPeer>) {
+    assert_eq!(
+        lost.header.interface,
+        Fingerprint::interface::<CounterApi>()
+    );
+    assert_eq!(lost.header.message, Fingerprint::message::<Reported>());
+    assert_eq!(lost.header.kind, Kind::Outcome);
+    assert_eq!(lost.loss, Loss::Refused);
+}
+
+/// A silo without a network tells of the outcome of a call that the grain
+/// waiting for it did not take in time.
+pub async fn lone_silos_hear_of_outcomes_a_full_grain_did_not_take<B: Binding + SpawnLocal>(
+    binding: B,
+) {
+    let (silo, mut hearing) = lone_hearing(binding);
+    call_for_a_busy_counter(Client::new(silo)).await;
+    assert_outcome_dropped(&told(silo.binding(), &mut hearing).await);
+}
+
+/// A silo in a cluster tells of the outcome of a call on it that the grain
+/// waiting for it, on it too, did not take in time.
+pub async fn silos_hear_of_outcomes_a_full_grain_did_not_take<H: Harness>(binding: H::Binding) {
+    let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let tuning = Tuning {
+        tight: Tight {
+            mailbox: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        ..Tuning::LOOSE
+    };
+    let ((_left, right, _running), _wires) = wired_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        None,
+        ClusterConfig::default(),
+        tuning,
+        (None, (None, None), None, None, None),
+        (None, Some(Ear::Told(ear)), |_| {}),
+    );
+    let client = Client::new(right);
+    advertised(&binding, client).await;
+    call_for_a_busy_counter(client).await;
+    assert_outcome_dropped(&told::<H::Binding>(&binding, &mut hearing).await);
+}
+
 /// A drain waits for the requests its silo received but did not look at
 /// yet: here a call from another silo, and a message sent again after a
 /// fenced silo refused it, are queued for the silo's ingress at the very
@@ -14850,6 +14915,7 @@ macro_rules! conformance_tests {
             one_way_messages_arrive,
             outcomes_arrive_as_messages,
             lone_silos_hear_of_items_they_give_up,
+            lone_silos_hear_of_outcomes_a_full_grain_did_not_take,
             subscribers_hear_what_is_published,
             items_published_at_once_keep_to_their_stream,
             subscribing_twice_delivers_once,
@@ -14918,6 +14984,7 @@ macro_rules! conformance_tests {
             one_way_frames_beyond_a_full_ingress_leave_before_a_drain_returns,
             losses_reported_to_a_full_ingress_are_heard_before_a_drain_returns,
             outcomes_meeting_a_full_ingress_are_not_lost,
+            silos_hear_of_outcomes_a_full_grain_did_not_take,
             replies_on_their_way_as_a_drain_begins_leave_before_it_returns,
             writes_behind_a_failed_save_are_answered_before_the_drain_returns,
             replies_of_activations_fenced_before_a_drain_leave_before_it_returns,
@@ -15097,6 +15164,7 @@ macro_rules! conformance_tests {
             items_the_executor_has_no_room_for_are_delivered_later,
             outcomes_the_executor_has_no_room_for_arrive_later,
             outcomes_reach_pinned_grains_without_a_task,
+            lone_silos_hear_of_outcomes_nothing_takes,
             calls_handed_back_have_no_outcome,
             calls_without_room_for_their_task_are_refused,
             frames_whose_task_ends_unheard_may_have_been_taken,

@@ -40,8 +40,11 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Respond;
 use teatro::system::Continuation;
 use teatro::system::Frame;
+use teatro::system::Header;
 use teatro::system::IngressApi;
+use teatro::system::Kind;
 use teatro::system::LinkApi;
+use teatro::system::Loss;
 use teatro::system::Receive;
 use teatro::system::SpawnApi;
 use teatro::system::Undeliverable;
@@ -425,7 +428,7 @@ where
 /// mailbox when it is pinned here and has room, or else encoded with `reply`
 /// to this silo's ingress, which delivers it here or sends it on as it does
 /// any frame. When neither takes it, as for a grain that is not pinned on a
-/// silo without a network, it is given up like any message this silo loses.
+/// silo without a network, the silo [hears](Silo::undelivered) of it.
 ///
 /// All of it happens before this returns, and so before the turn that led to
 /// the outcome finishes: the silo's drains wait for that turn, and then for
@@ -451,9 +454,33 @@ fn without_task<S, M, K, R>(
     if frame.is_some_and(|frame| crate::cluster::route(silo, frame)) {
         return;
     }
-    let lost = outcome_of::<S, M, K, R>(to, (context, outcome)).into_mailbox();
-    let message = Some(Fingerprint::message::<R>());
-    local::give_up::<K, S>(silo, lost, message, crate::cluster::Loss::Refused);
+    lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Refused);
+}
+
+/// Tell the silo that it gave up, for `loss`, the `outcome` of a call, on its
+/// way as message `R` to a grain of `K`.
+fn lose_outcome<S, M, K, R>(silo: &'static S, outcome: &Result<M::Reply, CallError>, loss: Loss)
+where
+    S: Silo,
+    M: Message,
+    K: GrainInterface,
+    R: Outcome<M>,
+{
+    let kind = match outcome {
+        Ok(_) => Kind::Outcome,
+        Err(error) => Kind::NoOutcome(*error),
+    };
+    let header = Header {
+        interface: Fingerprint::interface::<K>(),
+        version: K::VERSION,
+        message: Fingerprint::message::<R>(),
+        kind,
+        ttl: None,
+        hops: 0,
+        trace: crate::cluster::sender(silo),
+    };
+    let origin = silo.network().map(|network| network.me.clone());
+    crate::cluster::lose(silo, header, origin, loss);
 }
 
 /// A task delivering the outcome of a call to `to` on this silo, on the
@@ -482,15 +509,21 @@ where
         let (to, context, outcome) = match sent.await {
             Ok(()) => return underway.left(),
             Err(local::Refusal::Remote(_, to, (context, outcome))) => (to, context, outcome),
-            Err(
-                local::Refusal::Refused(_) | local::Refusal::Ended(_) | local::Refusal::Fenced(..),
-            ) => return,
+            Err(local::Refusal::Refused((_, outcome)) | local::Refusal::Ended((_, outcome))) => {
+                return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Refused);
+            }
+            Err(local::Refusal::Fenced(_, _, (_, outcome))) => {
+                return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Fenced);
+            }
         };
-        let frame = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
-        if let Some(frame) = frame
-            && local::reroute(silo, frame, Sink::ignore()).await
-        {
+        let Some(frame) = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply)
+        else {
+            return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Undecodable);
+        };
+        if local::reroute(silo, frame, Sink::ignore()).await {
             underway.left();
+        } else {
+            lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Refused);
         }
     };
     #[cfg(feature = "tracing")]
@@ -542,17 +575,21 @@ where
         let (to, context, outcome) = match sent.await {
             Ok(()) => return underway.left(),
             Err(shared::Refusal::Remote(_, to, (context, outcome))) => (to, context, outcome),
-            Err(
-                shared::Refusal::Refused(_)
-                | shared::Refusal::Ended(_)
-                | shared::Refusal::Fenced(..),
-            ) => return,
+            Err(shared::Refusal::Refused((_, outcome)) | shared::Refusal::Ended((_, outcome))) => {
+                return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Refused);
+            }
+            Err(shared::Refusal::Fenced(_, _, (_, outcome))) => {
+                return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Fenced);
+            }
         };
-        let frame = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
-        if let Some(frame) = frame
-            && shared::reroute(silo, frame, Sink::ignore()).await
-        {
+        let Some(frame) = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply)
+        else {
+            return lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Undecodable);
+        };
+        if shared::reroute(silo, frame, Sink::ignore()).await {
             underway.left();
+        } else {
+            lose_outcome::<S, M, K, R>(silo, &outcome, Loss::Refused);
         }
     };
     #[cfg(feature = "tracing")]
@@ -1407,7 +1444,7 @@ pub enum Declined {
 
 /// The instant a frame with `header` received now on `silo` stops being
 /// worth delivering.
-fn deadline_of_frame<S: Silo>(silo: &S, header: &teatro::system::Header) -> Option<Duration> {
+fn deadline_of_frame<S: Silo>(silo: &S, header: &Header) -> Option<Duration> {
     header
         .ttl
         .map(|ttl| silo.binding().now().saturating_add(ttl))
@@ -1481,7 +1518,7 @@ macro_rules! links_side {
             {
                 let silo = self.silo;
                 let deadline = deadline_of_frame(silo, &frame.header);
-                let call = matches!(frame.header.kind, teatro::system::Kind::Call(_));
+                let call = matches!(frame.header.kind, Kind::Call(_));
                 // One for the task that drops its receipt, and one for the
                 // ingress, which then says why.
                 let (sender, receipt) = ChannelsOf::<S>::channel(Capacity::from_const(2));

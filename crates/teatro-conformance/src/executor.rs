@@ -3,6 +3,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::future::pending;
@@ -49,10 +50,12 @@ use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalDriver;
 use teatro_silo::LocalTask;
+use teatro_silo::Loss;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Standalone;
+use teatro_silo::Undeliverable;
 use teatro_silo::local;
 
 use super::Add;
@@ -388,6 +391,8 @@ struct Spawnless<B: Binding> {
     config: SiloConfig,
     spawner: Host<SpawnApi<LocalTask>, Self>,
     namesakes: Host<NamesakeApi, Self>,
+    /// Where the test hears of the messages the silo gave up, when it asked.
+    told: Option<<B::Channels as Channels>::Sender<Undeliverable<Infallible>>>,
 }
 
 impl<B: Binding> fmt::Debug for Spawnless<B> {
@@ -407,6 +412,12 @@ impl<B: Binding> Silo for Spawnless<B> {
     fn config(&self) -> &SiloConfig {
         &self.config
     }
+
+    fn undelivered(&'static self, lost: &Undeliverable<Infallible>) {
+        if let Some(told) = &self.told {
+            let _test_gone = B::Channels::try_send(told, lost.clone());
+        }
+    }
 }
 
 teatro_silo::routes!(impl<B: Binding> Spawnless<B> {
@@ -415,11 +426,15 @@ teatro_silo::routes!(impl<B: Binding> Spawnless<B> {
 });
 
 /// A [`Spawnless`] silo with two namesakes, `1` and `2`, started.
-fn spawnless<B: Binding + SpawnLocal>(binding: B) -> &'static Spawnless<B> {
+fn spawnless<B: Binding + SpawnLocal>(
+    binding: B,
+    told: Option<<B::Channels as Channels>::Sender<Undeliverable<Infallible>>>,
+) -> &'static Spawnless<B> {
     let mut boot = Boot::new();
     let silo: &'static Spawnless<B> = Box::leak(Box::new(Spawnless {
         binding,
         config: SiloConfig::default(),
+        told,
         spawner: Host::nothing(),
         namesakes: local::pin(
             &mut boot,
@@ -434,7 +449,7 @@ fn spawnless<B: Binding + SpawnLocal>(binding: B) -> &'static Spawnless<B> {
 /// The outcome of a call reaches a pinned grain of the same silo although no
 /// task can carry it there, on a silo without a network too.
 pub async fn outcomes_reach_pinned_grains_without_a_task<H: Harness>(binding: H::Binding) {
-    let silo = spawnless(binding.clone());
+    let silo = spawnless(binding.clone(), None);
     let (named, asker) = (GrainId::new(1), GrainId::new(2));
     let called = LocalCallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
         &mut Client::new(silo),
@@ -455,9 +470,37 @@ pub async fn outcomes_reach_pinned_grains_without_a_task<H: Harness>(binding: H:
     assert!(arrived, "the outcome never reached the grain");
 }
 
+/// A silo without a network tells of an outcome that nothing took, with no
+/// task to carry it: no grain of the silo serves its key.
+pub async fn lone_silos_hear_of_outcomes_nothing_takes<H: Harness>(binding: H::Binding) {
+    let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let silo = spawnless(binding, Some(ear));
+    let (named, asker) = (GrainId::new(1), GrainId::new(3));
+    let called = LocalCallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
+        &mut Client::new(silo),
+        &named,
+        Name,
+        &asker,
+        (),
+    )
+    .await;
+    assert!(called.is_ok(), "the call was handed back");
+    // The namesake's next turn comes after the one the call queued, whose
+    // outcome is dropped as that turn ends.
+    let next = Client::new(silo).request_local(&named, LastNamed).await;
+    let Ok(next) = next else {
+        unreachable!("the namesake takes requests");
+    };
+    assert_eq!(next.reply().await, Ok(None));
+    let lost = <H::Binding as Binding>::Channels::try_recv(&mut hearing);
+    let lost = lost.map(|lost| (lost.header.interface, lost.header.kind, lost.loss));
+    let namesake = Fingerprint::interface::<NamesakeApi>();
+    assert_eq!(lost, Some((namesake, Kind::Outcome, Loss::Refused)));
+}
+
 /// A call that comes back to its sender has no outcome besides.
 pub async fn calls_handed_back_have_no_outcome<H: Harness>(binding: H::Binding) {
-    let client = Client::new(spawnless(binding));
+    let client = Client::new(spawnless(binding, None));
     let (nobody, asker) = (GrainId::new(3), GrainId::new(2));
     let mut from = client;
     let called = LocalCallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
