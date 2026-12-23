@@ -35,7 +35,6 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 - **96. Provenance.** The signed origin of relayed or stored frames: lane 10 of [design/router.md](design/router.md). **Waits:** frames that reach a domain through a relay or a store it does not trust.
 - **97. Migration across a boundary.** Lane 11 of [design/router.md](design/router.md). **Waits:** a grain that has to move between domains.
 - **114. A refused peer cannot tell why a border refused it.** "Not allowed" and "busy" both reach the caller as `CallError::Refused`, which says only that the message never ran. Telling them apart takes a new name in `CallError`, `Loss` and `Fate`. **Waits:** a caller that acts differently on the two.
-- **121. A small frame can overflow the stack of whoever decodes it.** Postcard has no limit on depth, so a message type that contains itself, such as a list of `Option<Box<Self>>`, recurses once per byte. On a stack of 2 MiB, which is what tokio's workers have, an unoptimised build failed on 20,000 bytes, and a frame may hold 65,536. An overflow aborts the process, in a task as in a turn, and no guard can catch it. Only types that recurse are open to it. Recommended: say so where codecs and the router's `Exports` are documented, and let a codec bound the depth, if one can without a format of our own.
 
 ## Clusters and directories
 

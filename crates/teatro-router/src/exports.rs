@@ -352,6 +352,15 @@ where
 /// session shard. So one that panics on what a peer sent costs that message
 /// alone: its peer gets no reply, and its session goes on.
 ///
+/// An overflow of the stack is not held back like that. A type that contains
+/// itself recurses as deep as the bytes say under a codec without a limit on
+/// depth, such as [`Postcard`](teatro::runtime::Postcard), and that aborts
+/// the process: one frame from a peer outside the domain ends the border.
+/// Such a type must bound its own depth while it is deserialized, or be
+/// exported with a codec that has a limit, such as one over `serde_json`,
+/// which stops at 128 levels by default. Each export has a codec of its own,
+/// so this can be chosen for that message alone.
+///
 /// # teatro's own interfaces
 ///
 /// An interface whose name starts with `_teatro.` or `teatro.router.` is

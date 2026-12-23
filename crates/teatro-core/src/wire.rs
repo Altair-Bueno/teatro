@@ -58,6 +58,9 @@ pub trait Encode<T: ?Sized>: Codec {
 }
 
 /// Decodes values of type `T` from a byte slice.
+///
+/// A type that contains itself can overflow the stack while it is decoded,
+/// which aborts the process, unless it or the codec bounds its depth.
 pub trait Decode<T>: Codec {
     /// Read a `T` from `bytes`.
     ///
