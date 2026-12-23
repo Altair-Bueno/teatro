@@ -85,7 +85,7 @@ const OTHER: u8 = 2;
 /// there to have waited too long.
 const NOW: Duration = Duration::from_secs(3_600);
 
-struct Wire;
+pub(crate) struct Wire;
 
 impl Cluster for Wire {
     type Codec = Standalone;
@@ -93,7 +93,8 @@ impl Cluster for Wire {
     type Peer = u8;
 }
 
-struct Node {
+/// A silo of the model.
+pub(crate) struct Node {
     binding: Still,
     config: SiloConfig,
     network: Network<Self>,

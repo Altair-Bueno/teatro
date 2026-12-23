@@ -70,7 +70,7 @@ use crate::host::StandingReceiver;
 use crate::host::Stopper;
 
 #[cfg(test)]
-mod model;
+pub(crate) mod model;
 
 /// The activator of interface `I` on silo `S`: the pinned grain that owns
 /// the silo's activations of `I`, starting them on demand and telling

@@ -30,7 +30,6 @@ use teatro::system::IngressApiRequest;
 use teatro::system::Kind;
 use teatro::system::Receive;
 use teatro::system::Respond;
-use teatro::system::Retry;
 use teatro::system::TraceContext;
 
 use super::BufferOf;
@@ -65,9 +64,19 @@ use crate::host::Stop;
 /// Starts the task that delivers one incoming frame to its grain, telling
 /// the receipt given whether the silo took it; `false` when neither the binding
 /// nor the silo's spawner had room for the task. The task and the reply it
-/// leads to hold up the silo's drains through the [`Hold`] given.
+/// leads to hold up the silo's drains through the [`Passage`] given.
 pub(crate) type Inbound<S> =
-    fn(&'static S, PeerOf<S>, Frame<BufferOf<S>, PeerOf<S>>, Sink<S>, Attempt, Hold<S>) -> bool;
+    fn(&'static S, PeerOf<S>, Frame<BufferOf<S>, PeerOf<S>>, Sink<S>, Attempt, Passage<S>) -> bool;
+
+/// What a request holds up on its way through the silo.
+pub(crate) struct Passage<S: Silo> {
+    /// The silo's drains, until it was handed on and its reply left.
+    held: Hold<S>,
+    /// Those that have the silo take no more requests of its kind from peers,
+    /// when a peer sent it: until the mailbox of its grain holds it, from where
+    /// its grain answers for it, or it turned out to go elsewhere.
+    entering: Option<Hold<S>>,
+}
 
 /// Which attempt at delivering a frame this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,13 +400,13 @@ impl<S: Silo, F: 'static> Pinned for Ingress<S, F> {}
 
 /// What the silo's ingress takes in, and what holds up its drains until it
 /// left.
-type Held<S> = (Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, Hold<S>);
+type Held<S> = (Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, Passage<S>);
 
 /// Where links, or the silo itself, queue what its ingress takes in.
 type Incoming<S> = Inbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
 
-/// The requests of one kind on their way through the silo's ingress, and the
-/// drains that wait for them.
+/// Requests on their way through the silo's ingress, and the drains that wait
+/// for them.
 struct Underway<S: Silo> {
     /// Held by every request taken from the inboxes since the last drain that
     /// waits for them was heard.
@@ -407,34 +416,16 @@ struct Underway<S: Silo> {
     /// The same for the requests before those, while any is held.
     leaving: Vec<Released<S>>,
     waiting: Vec<Done<S>>,
-    /// Where each drain that has the silo take them from peers no more asks
-    /// to be let go once those taken by then left.
-    shutting: Option<Stop<S>>,
-    /// Whether one did: it stays so when that drain ended, or its future was
-    /// dropped.
-    shut: bool,
 }
 
 impl<S: Silo> Underway<S> {
-    fn new(shutting: Option<Stop<S>>) -> Self {
+    fn new() -> Self {
         let (held, left) = ChannelsOf::<S>::channel(Capacity::ONE);
         Self {
             held,
             left,
             leaving: Vec::new(),
             waiting: Vec::new(),
-            shutting,
-            shut: false,
-        }
-    }
-
-    /// Hear the drains that have the silo take no more of them from peers.
-    fn hear(&mut self, cx: &mut Context<'_>) {
-        while let Some(shutting) = &mut self.shutting
-            && let Poll::Ready(Some(drain)) = ChannelsOf::<S>::poll_recv(shutting, cx)
-        {
-            self.shut = true;
-            self.wait(drain);
         }
     }
 
@@ -469,6 +460,37 @@ impl<S: Silo> Underway<S> {
     }
 }
 
+/// The requests of one kind from peers that no mailbox of a grain holds yet,
+/// until a drain has the silo take no more of them.
+struct Door<S: Silo> {
+    entering: Underway<S>,
+    /// Where each such drain asks to be let go once those taken by then are in
+    /// the mailboxes of their grains.
+    shutting: Stop<S>,
+    /// Whether one did: it stays so when that drain ended, or its future was
+    /// dropped.
+    shut: bool,
+}
+
+impl<S: Silo> Door<S> {
+    fn new(shutting: Stop<S>) -> Self {
+        Self {
+            entering: Underway::new(),
+            shutting,
+            shut: false,
+        }
+    }
+
+    /// Hear the drains, and let those go that wait for no request any more.
+    fn hear(&mut self, cx: &mut Context<'_>) {
+        while let Poll::Ready(Some(drain)) = ChannelsOf::<S>::poll_recv(&mut self.shutting, cx) {
+            self.shut = true;
+            self.entering.wait(drain);
+        }
+        let _nothing_is_told_of_these = self.entering.sweep(cx);
+    }
+}
+
 /// The requests on their way through the silo's ingress: those of other
 /// silos, and the silo's own that a peer refused, or that it hands on as if
 /// it had received them. Each is held from when the ingress takes it in until
@@ -482,28 +504,16 @@ struct Requests<S: Silo> {
     /// What the inboxes held as a drain that retired its activations was
     /// heard, which that drain waits for, and which goes first.
     queued: VecDeque<Held<S>>,
-    /// The one-way requests among them.
-    one_way: Underway<S>,
-    /// The outcomes among them.
-    outcomes: Underway<S>,
-    /// The calls, and what the silo sends for others.
-    rest: Underway<S>,
+    underway: Underway<S>,
+    /// Where one-way requests come in, and where outcomes do.
+    one_way: Door<S>,
+    outcomes: Door<S>,
     /// Where each drain asks to be told of the replies lost from then on.
     began: Stop<S>,
     /// Where each drain that retired its activations asks to be let go once
     /// every request taken in by then left.
     retired: Stop<S>,
     told: Vec<Done<S>>,
-}
-
-/// What of a frame of `kind` a drain has the silo take from peers no more, if
-/// it ever does.
-const fn shut_with(kind: Kind) -> Option<Shut> {
-    match kind {
-        Kind::Send => Some(Shut::Requests),
-        Kind::Outcome | Kind::NoOutcome(_) => Some(Shut::Outcomes),
-        Kind::Call(_) | Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved => None,
-    }
 }
 
 /// Where the silo's ingress hears of each drain that has it take no more
@@ -532,9 +542,9 @@ impl<S: Silo> Requests<S> {
         Self {
             inboxes,
             queued: VecDeque::new(),
-            one_way: Underway::new(Some(one_way)),
-            outcomes: Underway::new(Some(outcomes)),
-            rest: Underway::new(None),
+            underway: Underway::new(),
+            one_way: Door::new(one_way),
+            outcomes: Door::new(outcomes),
             began,
             retired,
             told: Vec::new(),
@@ -568,29 +578,33 @@ impl<S: Silo> Requests<S> {
         }
     }
 
-    /// What `envelope` holds until it left.
-    fn hold(&self, envelope: &Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>) -> Hold<S> {
-        let kind = match &envelope.request {
-            IngressApiRequest::Receive(Receive { frame, .. })
-            | IngressApiRequest::Retry(Retry { frame, .. }) => shut_with(frame.header.kind),
-            IngressApiRequest::Respond(_) => None,
+    /// What `envelope` holds up.
+    fn hold(&self, envelope: &Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>) -> Passage<S> {
+        let entering = match &envelope.request {
+            IngressApiRequest::Receive(Receive { frame, .. }) => self.door(frame.header.kind),
+            IngressApiRequest::Retry(_) | IngressApiRequest::Respond(_) => None,
             IngressApiRequest::__Phantom(_, never) => match *never {},
         };
-        self.underway(kind).held.clone()
+        Passage {
+            held: self.underway.held.clone(),
+            entering: entering.map(|door| door.entering.held.clone()),
+        }
     }
 
-    const fn underway(&self, kind: Option<Shut>) -> &Underway<S> {
+    /// Where frames of `kind` come in, if a drain ever has the silo take them
+    /// from peers no more.
+    const fn door(&self, kind: Kind) -> Option<&Door<S>> {
         match kind {
-            Some(Shut::Requests) => &self.one_way,
-            Some(Shut::Outcomes) => &self.outcomes,
-            None => &self.rest,
+            Kind::Send => Some(&self.one_way),
+            Kind::Outcome | Kind::NoOutcome(_) => Some(&self.outcomes),
+            Kind::Call(_) | Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved => None,
         }
     }
 
     /// Whether the silo takes a frame of `kind` that a peer sent for a grain
     /// that keeps running through its drains no more.
-    const fn shuts_out(&self, kind: Kind) -> bool {
-        self.underway(shut_with(kind)).shut
+    fn shuts_out(&self, kind: Kind) -> bool {
+        self.door(kind).is_some_and(|door| door.shut)
     }
 
     /// Hear the drains, tell them of the replies lost, and let those go
@@ -609,16 +623,11 @@ impl<S: Silo> Requests<S> {
                     self.queued.push_back((envelope, held));
                 }
             }
-            self.one_way.wait(drain.clone());
-            self.outcomes.wait(drain.clone());
-            self.rest.wait(drain);
+            self.underway.wait(drain);
         }
-        let mut lost = false;
-        for underway in [&mut self.one_way, &mut self.outcomes, &mut self.rest] {
-            underway.hear(cx);
-            lost |= underway.sweep(cx);
-        }
-        if lost {
+        self.one_way.hear(cx);
+        self.outcomes.hear(cx);
+        if self.underway.sweep(cx) {
             for drain in &self.told {
                 let _told_already_or_gone = ChannelsOf::<S>::try_send(drain, ());
             }
@@ -759,7 +768,7 @@ macro_rules! flavor {
             use teatro::{CallError, Anywhere, NextTo, SameAs, Worker};
 
             use super::{
-                Advert, Adverts, Attempt, Ingress, PhantomData, Requests, Served, Serves, answers_for, decline, gave_up, give_up, held, lose, outcome_frame, respond, route_for,
+                Advert, Adverts, Attempt, Ingress, Passage, PhantomData, Requests, Served, Serves, answers_for, decline, gave_up, give_up, held, lose, outcome_frame, respond, route_for,
                 took,
             };
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
@@ -1012,7 +1021,9 @@ macro_rules! flavor {
             }
 
             /// Send `frame` on to the silo the directory names for its
-            /// grain. A frame this silo retries counts no forward, may go
+            /// grain, unless silos forwarded it too often already. That counts
+            /// the silos it passed: a frame this silo retries counted when it
+            /// was first sent on. It may go
             /// back to the silo that refused it, and waits until its
             /// deadline while that silo does not take it. When the
             /// directory names no other silo for the grain, or does not
@@ -1215,14 +1226,14 @@ macro_rules! flavor {
             /// comes straight from its sender goes to another silo that hosts it
             /// as soon as this one drains. A call held for another silo is
             /// given up in time for its caller to hear of it. The silo's drains wait for
-            /// all of this, and for the reply it leads to, through `held`.
+            /// all of this, and for the reply it leads to, through `passage`.
             fn inbound<I, S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 receipt: Sink<S>,
                 attempt: Attempt,
-                held: Hold<S>,
+                passage: Passage<S>,
             ) -> $task
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
@@ -1236,7 +1247,8 @@ macro_rules! flavor {
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
                     let times = Times::of(silo, &header, &origin, attempt.again());
                     let deadline = times.deadline;
-                    let sink = sink_of::<S>(silo, &frame, &origin, held.clone());
+                    let sink = sink_of::<S>(silo, &frame, &origin, passage.held);
+                    let mut entering = passage.entering;
                     let Some((mut key, request)) = decoded::<I, S>(silo, &frame) else {
                         return give_up(silo, (header, &origin), Loss::Undecodable, sink, receipt);
                     };
@@ -1272,6 +1284,7 @@ macro_rules! flavor {
                         let Err(refusal) = delivered else {
                             return took(receipt);
                         };
+                        drop(matches!(refusal, delivery::Refusal::Remote(..)).then(|| entering.take()));
                         (key, value) = match refusal {
                             delivery::Refusal::Remote(holder, at, (request, sink)) if attempt.again() => {
                                 match transmit_to::<I, S>(silo, (holder, at.clone()), frame.clone(), times).await {
@@ -1443,7 +1456,7 @@ macro_rules! flavor {
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 receipt: Sink<S>,
                 attempt: Attempt,
-                held: Hold<S>,
+                passage: Passage<S>,
             ) -> $task
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
@@ -1461,7 +1474,7 @@ macro_rules! flavor {
                     if kept {
                         return decline(receipt, crate::Declined::Fenced(Duration::ZERO));
                     }
-                    inbound::<I, S>(silo, peer, frame, receipt, attempt, held).await;
+                    inbound::<I, S>(silo, peer, frame, receipt, attempt, passage).await;
                 })
             }
 
@@ -1474,7 +1487,7 @@ macro_rules! flavor {
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
                 receipt: Sink<S>,
                 attempt: Attempt,
-                held: Hold<S>,
+                passage: Passage<S>,
             ) -> $task
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
@@ -1489,11 +1502,11 @@ macro_rules! flavor {
                     let times = Times::of(silo, &header, &origin, attempt.again());
                     if let Err(loss) = rest(silo, attempt, times.leaves_by()).await {
                         let continuation = frame.continuation.filter(|_| header.kind == Kind::Send);
-                        abandon(silo, header, origin, continuation, loss, held).await;
+                        abandon(silo, header, origin, continuation, loss, passage.held).await;
                         return gave_up(receipt);
                     }
                     times.stamp(silo.binding().now(), &mut frame.header);
-                    inbound::<I, S>(silo, peer, frame, receipt, attempt, held).await;
+                    inbound::<I, S>(silo, peer, frame, receipt, attempt, passage).await;
                 })
             }
 
@@ -1505,7 +1518,7 @@ macro_rules! flavor {
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 receipt: Sink<S>,
                 attempt: Attempt,
-                held: Hold<S>,
+                passage: Passage<S>,
             ) -> bool
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
@@ -1520,7 +1533,7 @@ macro_rules! flavor {
                     Attempt::Shut => shut_out::<I, S>,
                     Attempt::Again { .. } => again::<I, S>,
                 };
-                start(silo, deliver(silo, peer, frame, receipt, attempt, held))
+                start(silo, deliver(silo, peer, frame, receipt, attempt, passage))
             }
 
             /// Serve the grains of `I` this silo hosts to other silos, once
@@ -2349,7 +2362,7 @@ macro_rules! flavor {
                 /// of the silo's spawner, or, while the spawner has no room,
                 /// from the ingress itself, waiting for room at the link; one
                 /// to a call of this silo is filed at once. The silo's drains
-                /// wait for the frame through `held`.
+                /// wait for the frame through `passage`.
                 async fn receive(
                     &self,
                     silo: &'static S,
@@ -2357,8 +2370,9 @@ macro_rules! flavor {
                     frame: Frame<BufferOf<S>, PeerOf<S>>,
                     receipt: Sink<S>,
                     attempt: Attempt,
-                    held: Hold<S>,
+                    passage: Passage<S>,
                 ) {
+                    let held = passage.held.clone();
                     let answer = match frame.header.kind {
                         Kind::Reply(id) => Answer { id, reply: Ok(frame.payload) },
                         Kind::NoReply(id, error) => Answer { id, reply: Err(error) },
@@ -2370,7 +2384,7 @@ macro_rules! flavor {
                             let declining = receipt.awaited();
                             let (started, receipt) =
                                 match (self.inbound.get(&header.interface), header.kind) {
-                                    (Some(inbound), _) => (Some(inbound(silo, from, frame, receipt, attempt, held.clone())), None),
+                                    (Some(inbound), _) => (Some(inbound(silo, from, frame, receipt, attempt, passage)), None),
                                     (None, Kind::Send | Kind::Outcome | Kind::NoOutcome(_)) => {
                                         let relaying: $task = Box::pin(relay(silo, from, frame, receipt, (attempt, draining), held.clone()));
                                         (Some(start(silo, relaying)), None)
@@ -2484,7 +2498,7 @@ macro_rules! flavor {
                 /// of it.
                 async fn run(self, silo: &'static S, mut requests: Requests<S>) {
                     let mut responding = FuturesUnordered::<$task>::new();
-                    while let Some((envelope, held)) =
+                    while let Some((envelope, mut passage)) =
                         beside(&mut responding, poll_fn(|cx| requests.poll_next(cx))).await
                     {
                         let expired = envelope.expired(silo);
@@ -2496,14 +2510,17 @@ macro_rules! flavor {
                         match request {
                             teatro::system::IngressApiRequest::Receive(Receive { from, frame }) => {
                                 let foreign = silo.network().is_some_and(|network| network.me != from);
+                                if !foreign {
+                                    passage.entering = None;
+                                }
                                 let shut = foreign && sink.awaited().is_some() && requests.shuts_out(frame.header.kind);
                                 let attempt = if shut { Attempt::Shut } else { Attempt::First };
-                                let receiving = self.receive(silo, from, frame, sink, attempt, held);
+                                let receiving = self.receive(silo, from, frame, sink, attempt, passage);
                                 beside(&mut responding, receiving).await;
                             }
                             teatro::system::IngressApiRequest::Retry(teatro::system::Retry { from, frame, wait, loss }) => {
                                 let attempt = Attempt::Again { wait, loss };
-                                let receiving = self.receive(silo, from, frame, sink, attempt, held);
+                                let receiving = self.receive(silo, from, frame, sink, attempt, passage);
                                 beside(&mut responding, receiving).await;
                             }
                             teatro::system::IngressApiRequest::Respond(Respond { to, frame }) => {
@@ -2576,3 +2593,97 @@ flavor!(
         crate::host::ReplyReceiver<S>: Send,
     ]
 );
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec::Vec;
+    use core::task::Context;
+    use core::task::Poll;
+    use core::task::Waker;
+
+    use rstest::rstest;
+    use teatro::runtime::Fingerprint;
+    use teatro::system::Frame;
+    use teatro::system::Header;
+    use teatro::system::Kind;
+    use teatro::system::Receive;
+
+    use super::Requests;
+    use crate::activator::model::Node;
+    use crate::binding::Capacity;
+    use crate::binding::Channels as _;
+    use crate::host::ChannelsOf;
+    use crate::host::Envelope;
+    use crate::host::Sink;
+
+    type Wires = ChannelsOf<Node>;
+
+    fn frame(kind: Kind) -> Frame<Vec<u8>, u8> {
+        Frame {
+            header: Header {
+                interface: Fingerprint::interface::<teatro::system::IngressApi<Vec<u8>, u8>>(),
+                version: 1,
+                message: Fingerprint::message::<teatro::system::Renew>(),
+                kind,
+                ttl: None,
+                waits: None,
+                hops: 0,
+                trace: None,
+            },
+            key: Vec::new(),
+            payload: Vec::new(),
+            continuation: None,
+            peer: None,
+        }
+    }
+
+    /// A drain that has the silo take no more one-way messages, or outcomes,
+    /// from peers waits for one taken before until its grain's mailbox holds
+    /// it, and not until its reply left, for which it waits elsewhere. What
+    /// comes later holds it up no more than a frame of another kind does.
+    #[rstest]
+    #[case(Kind::Send, 0, Kind::Outcome)]
+    #[case(Kind::Outcome, 1, Kind::Send)]
+    fn drains_wait_at_the_door_until_mailboxes_hold_what_came(
+        #[case] kind: Kind,
+        #[case] door: usize,
+        #[case] other: Kind,
+    ) {
+        let cx = &mut Context::from_waker(Waker::noop());
+        let (link, inbox) = Wires::channel(Capacity::Unbounded);
+        let (_aside, own) = Wires::channel(Capacity::ONE);
+        let (_overflow, overflowed) = Wires::channel(Capacity::ONE);
+        let (_begin, began) = Wires::channel(Capacity::ONE);
+        let (_retire, retired) = Wires::channel(Capacity::ONE);
+        let (one_way, outcomes) = (Wires::channel(Capacity::ONE), Wires::channel(Capacity::ONE));
+        let shutters = [one_way.0, outcomes.0];
+        let shutting = [one_way.1, outcomes.1];
+        let mut requests =
+            Requests::<Node>::new([inbox, own, overflowed], began, retired, shutting);
+        let take = |cx: &mut Context<'_>, requests: &mut Requests<Node>, kind| {
+            let receive = Receive {
+                from: 2,
+                frame: frame(kind),
+            };
+            let queued = Envelope::new((), receive.into(), Sink::nobody(), None);
+            assert!(Wires::try_send(&link, queued).is_ok());
+            let Poll::Ready(Some((_, passage))) = requests.poll_next(cx) else {
+                panic!("the ingress takes nothing");
+            };
+            passage
+        };
+        let mut before = take(cx, &mut requests, kind);
+        let _another = take(cx, &mut requests, other);
+        let (drain, mut waiting) = Wires::channel(Capacity::ONE);
+        assert!(Wires::try_send(&shutters[door], drain).is_ok());
+        assert!(!requests.shuts_out(kind));
+        let _after = take(cx, &mut requests, kind);
+        assert!(requests.shuts_out(kind));
+        assert!(!requests.shuts_out(other));
+        assert!(Wires::poll_recv(&mut waiting, cx).is_pending());
+        before.entering = None;
+        assert!(requests.poll_next(cx).is_pending());
+        assert!(Wires::poll_recv(&mut waiting, cx).is_ready());
+        drop(before.held);
+    }
+}

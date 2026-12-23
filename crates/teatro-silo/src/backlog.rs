@@ -351,8 +351,8 @@ pub(crate) async fn settle<S: Silo>(
 }
 
 /// Have the silo's ingress, which `shutters` reach, take no more of what `what`
-/// says from peers, and wait until what it took before was handed on, or its
-/// outcome left; whether that happened as for [`settle`].
+/// says from peers, and wait until the mailboxes of their grains hold what it
+/// took before; whether that happened as for [`settle`].
 pub(crate) async fn shut<S: Silo>(
     silo: &'static S,
     shutters: &[(Shut, Stopper<S>)],
