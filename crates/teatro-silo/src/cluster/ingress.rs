@@ -105,6 +105,7 @@ pub(crate) use receipts::outcome_frame;
 pub(crate) use receipts::route;
 pub(crate) use receipts::sender;
 pub(crate) use receipts::turn_of;
+pub(crate) use receipts::undelivered;
 pub use serve::Seeks;
 pub(crate) use serve::Served;
 pub use serve::Serves;

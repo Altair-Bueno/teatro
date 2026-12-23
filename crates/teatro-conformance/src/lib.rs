@@ -5678,7 +5678,7 @@ fn lost<B: Binding + SpawnLocal>(silo: &'static Kit<B>, undeliverable: &Undelive
         Loss::Unserved => UNSERVED,
         Loss::Lost => NEVER_RECEIVED,
         Loss::Refused => REFUSED,
-        Loss::Unreachable | Loss::Held { .. } => return,
+        Loss::Unreachable | Loss::Held => return,
         Loss::Fenced => {
             let tallied: LocalTask = Box::pin(async move {
                 let _uncounted = Client::new(silo)

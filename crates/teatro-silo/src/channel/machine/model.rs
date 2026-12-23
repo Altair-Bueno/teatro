@@ -492,7 +492,12 @@ impl World {
                 }
                 return;
             }
-            Step::Lost { message, loss, .. } => return self.lose(message, loss),
+            Step::Lost {
+                position,
+                message,
+                loss,
+                ..
+            } => return self.lose(position, message, loss),
             Step::Settled(id) => {
                 let watch = self.watches.get_mut(&id).expect("it is watched");
                 watch.heard += 1;
@@ -562,23 +567,24 @@ impl World {
     }
 
     /// The silo hears of the loss of a message.
-    fn lose(&mut self, message: Fingerprint, loss: Loss) {
+    fn lose(&mut self, position: u64, message: Fingerprint, loss: Loss) {
         let mut numbers = 0..self.sent.len();
         let number = numbers.find(|&number| fingerprint(number) == message);
         let number = number.expect("it was sent");
         let mut entries = self.log.entries.iter();
         let entry = entries.find(|(_, entry)| self::number(entry) == number);
-        let Some((_, entry)) = entry else {
+        let Some((&at, entry)) = entry else {
             // The log it was read from is replaced, and nobody heard.
             assert!(self.sent[number].gone, "it is stored");
             return;
         };
+        assert_eq!(position, at, "{number} is elsewhere");
         let expired = entry.expires;
         let expired = expired.is_some_and(|expires| expires <= self.wall());
         let era = self.era();
         let sent = &mut self.sent[number];
         assert_ne!(sent.told, Some(era), "{number} is told twice");
-        if let Loss::Held { .. } = loss {
+        if loss == Loss::Held {
             assert!(sent.stuck, "{number} can run");
             assert_ne!(sent.held.replace(era), Some(era), "told twice");
         } else {
@@ -604,7 +610,7 @@ impl World {
             "{number} may still run"
         );
         assert!(
-            expired || deleting || matches!(loss, Loss::Held { .. }),
+            expired || deleting || loss == Loss::Held,
             "{number} is fine"
         );
     }

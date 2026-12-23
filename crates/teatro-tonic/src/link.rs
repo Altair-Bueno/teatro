@@ -472,7 +472,7 @@ where
                 };
                 let header = reply.header;
                 if silo.receive_method(to.clone(), reply).await.is_err() {
-                    let undeliverable = Undeliverable { header, origin: Some(to), loss: Loss::Refused };
+                    let undeliverable = Undeliverable { header, origin: Some(to), loss: Loss::Refused, position: None };
                     silo.undelivered(&undeliverable);
                 }
             });

@@ -464,6 +464,7 @@ impl Fate {
             header,
             origin: Some(origin),
             loss,
+            position: None,
         });
         aftermath
     }
@@ -612,16 +613,13 @@ pub enum Loss {
     /// over before the frame's deadline, or before the response timeout
     /// for a frame without one.
     Fenced,
-    /// A persistent channel keeps it, as the entry at `position`, but its grain
-    /// can never run it where it lives now, and those behind it for the same
-    /// grain wait with it. It is not given up: the channel tries it again, so
-    /// it runs once a silo that can run it has the grain, unless it is deleted
-    /// before. The silo with the channel hears of it once, until it starts
-    /// again.
-    Held {
-        /// Where the channel keeps it, which deleting it asks for.
-        position: u64,
-    },
+    /// A persistent channel keeps it, at the [position](Undeliverable::position)
+    /// that deleting it asks for, but its grain can never run it where it lives
+    /// now, and those behind it for the same grain wait with it. It is not
+    /// given up: the channel tries it again, so it runs once a silo that can
+    /// run it has the grain, unless it is deleted before. The silo with the
+    /// channel hears of it once, until it starts again.
+    Held,
 }
 
 /// Whether a request lost for this reason may have run. The engine sends a
@@ -637,7 +635,7 @@ impl From<Loss> for CallError {
             | Loss::Forwarded
             | Loss::Unreachable
             | Loss::Fenced => Self::Refused,
-            Loss::Lost | Loss::Held { .. } => Self::NoReply,
+            Loss::Lost | Loss::Held => Self::NoReply,
         }
     }
 }
@@ -656,6 +654,9 @@ pub struct Undeliverable<P> {
     pub origin: Option<P>,
     /// Why it was dropped.
     pub loss: Loss,
+    /// Where a persistent channel stored it; `None` when none did, or when
+    /// another part of the silo gave it up.
+    pub position: Option<u64>,
 }
 
 /// A request this silo sent that a fenced peer refused, or that never
@@ -966,6 +967,7 @@ mod tests {
                 header: header(Kind::Send, Some(Duration::from_secs(1))),
                 origin: Some(ORIGIN),
                 loss: Loss::Unreachable,
+                position: None,
             })
         );
     }
@@ -988,6 +990,7 @@ mod tests {
                 header: header(Kind::Send, None),
                 origin: Some(ORIGIN),
                 loss: Loss::Refused,
+                position: None,
             })
         );
     }

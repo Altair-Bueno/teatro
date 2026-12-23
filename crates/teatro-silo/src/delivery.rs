@@ -482,19 +482,32 @@ where
     envelope.sink.fail(CallError::Refused);
 }
 
+/// The interface of a grain, its version, and a message to it.
+type To = (
+    teatro::runtime::Fingerprint,
+    u16,
+    teatro::runtime::Fingerprint,
+);
+
 /// Tell the silo that it gave up a one-way message to the grain of
 /// interface, version and message `to`, for `loss`; `grain` is its name and
 /// key, when known, for the trace.
 pub(crate) fn report<S: crate::binding::Silo>(
     silo: &'static S,
-    (interface, version, message): (
-        teatro::runtime::Fingerprint,
-        u16,
-        teatro::runtime::Fingerprint,
-    ),
+    to: To,
     loss: crate::cluster::Loss,
     grain: Option<(&'static str, &dyn core::fmt::Debug)>,
 ) {
+    crate::cluster::undelivered(silo, &given_up(silo, to, loss), grain);
+}
+
+/// What the silo hears of a one-way message `to` a grain that it gave up for
+/// `loss`.
+pub(crate) fn given_up<S: crate::binding::Silo>(
+    silo: &S,
+    (interface, version, message): To,
+    loss: crate::cluster::Loss,
+) -> crate::cluster::Undeliverable<crate::cluster::PeerOf<S>> {
     let header = teatro::system::Header {
         interface,
         version,
@@ -506,8 +519,12 @@ pub(crate) fn report<S: crate::binding::Silo>(
         hops: 0,
         trace: crate::cluster::sender(silo),
     };
-    let origin = silo.network().map(|network| network.me.clone());
-    crate::cluster::lose(silo, header, origin, loss, grain);
+    crate::cluster::Undeliverable {
+        header,
+        origin: silo.network().map(|network| network.me.clone()),
+        loss,
+        position: None,
+    }
 }
 
 macro_rules! delivery {

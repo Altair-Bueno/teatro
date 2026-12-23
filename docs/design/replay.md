@@ -33,7 +33,7 @@ A refused save thus needs no restart: that grain's entries wait until the store 
 
 ## Entries that cannot run
 
-Some entries fail however often they are tried: the grain's silo cannot decode them, one alone is too large for a frame to that silo, their grain has no `Settled`, or it turns out to be pinned or stateless, so that nothing is saved. Such an entry does not run, and the answer says why. It is **held**, with those behind it for the same grain: tried again at the longest pause, since the grain's silo may be upgraded meanwhile. The silo hears of it once in the life of the silo with the channel, as `Loss::Held`. The operator deploys a version that can run it, or deletes it with `Client::delete_entry`.
+Some entries fail however often they are tried: the grain's silo cannot decode them, one alone is too large for a frame to that silo, their grain has no `Settled`, or it turns out to be pinned or stateless, so that nothing is saved. Such an entry does not run, and the answer says why. It is **held**, with those behind it for the same grain: tried again at the longest pause, since the grain's silo may be upgraded meanwhile. The silo hears of it once in the life of the silo with the channel, as `Loss::Held`, with its position. The operator deploys a version that can run it, or deletes it with `Client::delete_entry`.
 
 A silo that routes an interface through a channel and hosts a grain without `Settled` for it does not start.
 

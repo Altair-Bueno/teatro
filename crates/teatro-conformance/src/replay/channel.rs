@@ -321,7 +321,7 @@ impl<B: Binding> Silo for Office<B> {
     }
 
     fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
-        self.tell(KEY, Event::Lost(lost.loss));
+        self.tell(KEY, Event::Lost(lost.loss, lost.position));
     }
 }
 
@@ -461,6 +461,9 @@ impl<B: Binding> Life<B> {
             .await
     }
 }
+
+/// Why a silo gave up a message, and the position a channel told of.
+type Given = (Loss, Option<u64>);
 
 /// What the silos of a scenario share, and what the test hears of them.
 struct Books<B: Binding> {
@@ -671,12 +674,12 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
 
     /// The numbers the ledgers ran and the losses the silos told of, since the
     /// test last heard of them.
-    fn told(&mut self) -> (Vec<u32>, Vec<Loss>) {
+    fn told(&mut self) -> (Vec<u32>, Vec<Given>) {
         let mut told = (Vec::new(), Vec::new());
         while let Some((_, event)) = B::Channels::try_recv(&mut self.reading.events) {
             match event {
                 Event::Ran(n) => told.0.push(n),
-                Event::Lost(loss) => told.1.push(loss),
+                Event::Lost(loss, position) => told.1.push((loss, position)),
                 Event::Loaded
                 | Event::Saved(_)
                 | Event::Cleared
@@ -688,10 +691,10 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
     }
 
     /// Wait for the next loss a silo tells of.
-    async fn loss(&mut self) -> Loss {
+    async fn loss(&mut self) -> Given {
         loop {
-            if let Event::Lost(loss) = self.reading.next(KEY).await {
-                return loss;
+            if let Event::Lost(loss, position) = self.reading.next(KEY).await {
+                return (loss, position);
             }
         }
     }
@@ -795,10 +798,8 @@ pub async fn a_held_message_waits_until_it_is_deleted<H: Harness>(binding: H::Bi
     life.enter([1]).await;
     assert_eq!(life.send(KEY, Glance(2)).await, Ok(()));
     life.enter([3]).await;
-    let Loss::Held { position } = books.loss().await else {
-        unreachable!("the message is held");
-    };
-    assert_eq!(position, 2);
+    let position = 2;
+    assert_eq!(books.loss().await, (Loss::Held, Some(position)));
     assert_eq!(life.send(OTHER, Enter(4, How::Save)).await, Ok(()));
     books.holds(2).await;
     assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1])));
@@ -810,7 +811,11 @@ pub async fn a_held_message_waits_until_it_is_deleted<H: Harness>(binding: H::Bi
     assert_eq!(life.delete(KEY, position).await, Ok(false));
     assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1, 3])));
     let (_, lost) = books.told();
-    assert_eq!(lost, [Loss::Lost], "it is told once that it is held");
+    assert_eq!(
+        lost,
+        [(Loss::Lost, Some(position))],
+        "it is told once that it is held"
+    );
 }
 
 /// What a silo holds that an older version could not decode runs once a silo
@@ -823,7 +828,7 @@ pub async fn a_newer_silo_runs_what_an_older_one_held<H: Harness>(binding: H::Bi
     });
     assert_eq!(older.send(KEY, Glance(1)).await, Ok(()));
     older.enter([2]).await;
-    assert!(matches!(books.loss().await, Loss::Held { position: 1 }));
+    assert_eq!(books.loss().await, (Loss::Held, Some(1)));
     older.crash().await;
     assert_eq!(books.told(), (Vec::new(), Vec::new()));
 
@@ -953,7 +958,7 @@ pub async fn a_next_life_runs_no_expired_message<H: Harness>(binding: H::Binding
     drop(books.reading.pausing().await);
     books.holds(0).await;
     assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1, 3])));
-    assert_eq!(books.told().1, [Loss::Lost]);
+    assert_eq!(books.told().1, [(Loss::Lost, Some(2))]);
 }
 
 /// A message whose time ends while its grain is busy with one before it does
@@ -1147,7 +1152,7 @@ pub async fn a_held_message_cuts_no_drain_short<H: Harness>(binding: H::Binding)
     });
     assert_eq!(life.send(KEY, Glance(1)).await, Ok(()));
     life.enter([2]).await;
-    assert!(matches!(books.loss().await, Loss::Held { .. }));
+    assert_eq!(books.loss().await, (Loss::Held, Some(1)));
     let window = DrainConfig::builder().window(Some(PATIENCE / 5)).build();
     let drains = join(life.running.drain(window), life.running.drain(window));
     assert_eq!(drains.await, (keeping(2), keeping(2)));

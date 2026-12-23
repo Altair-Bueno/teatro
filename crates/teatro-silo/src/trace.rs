@@ -7,8 +7,8 @@ use core::fmt;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::system::Header;
-use teatro::system::Loss;
 use teatro::system::TraceContext;
+use teatro::system::Undeliverable;
 use tracing::Span;
 use tracing::field::Empty;
 
@@ -152,14 +152,18 @@ pub(crate) fn undelivered<I: GrainInterface>(key: &I::Key, request: Option<&'sta
     tracing::warn!(target: MESSAGE, grain = I::NAME, ?key, request, "message undelivered");
 }
 
-/// The message that `header` describes, sent first by `origin`, was dropped,
-/// on its way `to` the grain of this name and key, when known.
+/// The message that `given_up` describes was dropped, on its way `to` the grain
+/// of this name and key, when known.
 pub(crate) fn lost(
-    header: &Header,
-    origin: Option<&impl fmt::Debug>,
-    loss: Loss,
+    given_up: &Undeliverable<impl fmt::Debug>,
     to: Option<(&'static str, &dyn fmt::Debug)>,
 ) {
+    let Undeliverable {
+        header,
+        origin,
+        loss,
+        position,
+    } = given_up;
     tracing::warn!(
         target: CLUSTER,
         grain = %format_args!("{:#018x}", header.interface.get()),
@@ -169,8 +173,9 @@ pub(crate) fn lost(
         trace = header.trace.map(display),
         kind = ?header.kind,
         hops = header.hops,
-        from = origin.map(tracing::field::debug),
+        from = origin.as_ref().map(tracing::field::debug),
         loss = ?loss,
+        position,
         "frame lost"
     );
 }

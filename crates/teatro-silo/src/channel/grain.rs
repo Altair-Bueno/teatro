@@ -19,6 +19,7 @@ use teatro::Pinned;
 use teatro::runtime::Fingerprint;
 use teatro::system::Line;
 use teatro::system::Loss;
+use teatro::system::Undeliverable;
 
 use super::machine::Machine;
 use super::machine::Order;
@@ -126,10 +127,11 @@ impl<S: Silo> Channel<S> {
                 }
                 Step::Lost {
                     line,
+                    position,
                     message,
                     loss,
                 } => {
-                    self.report(silo, &line, message, loss);
+                    self.report(silo, &line, position, message, loss);
                 }
                 Step::Settled(id) => {
                     if let Some((_, told)) = self.watches.iter().find(|(it, _)| *it == id) {
@@ -160,12 +162,24 @@ impl<S: Silo> Channel<S> {
         found.map(|&(_, name, version)| (name, version))
     }
 
-    fn report(&self, silo: &'static S, line: &Line, message: Fingerprint, loss: Loss) {
+    fn report(
+        &self,
+        silo: &'static S,
+        line: &Line,
+        position: u64,
+        message: Fingerprint,
+        loss: Loss,
+    ) {
         let named = self.named(line.interface);
         let version = named.map_or(0, |(_, version)| version);
         let key: &dyn fmt::Debug = &line.key;
         let grain = named.map(|(name, _)| (name, key));
-        crate::delivery::report(silo, (line.interface, version, message), loss, grain);
+        let to = (line.interface, version, message);
+        let given_up = Undeliverable {
+            position: Some(position),
+            ..crate::delivery::given_up(silo, to, loss)
+        };
+        crate::cluster::undelivered(silo, &given_up, grain);
     }
 
     /// Tell the operator that nobody knows how an attempt of `entries` fared,

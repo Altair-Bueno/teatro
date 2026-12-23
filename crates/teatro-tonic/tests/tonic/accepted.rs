@@ -391,6 +391,7 @@ fn loss(origin: &Peer) -> Undeliverable<Peer> {
         header: unserved().header,
         origin: Some(origin.clone()),
         loss: Loss::Unserved,
+        position: None,
     }
 }
 

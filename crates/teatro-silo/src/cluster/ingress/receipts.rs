@@ -117,15 +117,25 @@ pub(crate) fn lose<S: Silo>(
         header,
         origin,
         loss,
+        position: None,
     };
+    undelivered(silo, &given_up, to);
+}
+
+/// [`lose`], with all that is known of the message.
+pub(crate) fn undelivered<S: Silo>(
+    silo: &'static S,
+    given_up: &Undeliverable<PeerOf<S>>,
+    to: Option<(&'static str, &dyn fmt::Debug)>,
+) {
     #[cfg(feature = "tracing")]
-    crate::trace::lost(&given_up.header, given_up.origin.as_ref(), loss, to);
+    crate::trace::lost(given_up, to);
     #[cfg(not(feature = "tracing"))]
     let _: Option<(&'static str, &dyn fmt::Debug)> = to;
     if given_up.header.is_attempt() {
         return;
     }
-    fatal_call("an undelivered hook", || silo.undelivered(&given_up));
+    fatal_call("an undelivered hook", || silo.undelivered(given_up));
 }
 
 /// Give up as `loss` on the frame described by `header`, sent first by

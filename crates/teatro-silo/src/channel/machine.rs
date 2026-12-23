@@ -85,6 +85,8 @@ pub(crate) enum Step<S, D> {
     /// Tell the silo of a message that was stored, and is lost or held.
     Lost {
         line: Line,
+        /// Where the log keeps it, or did.
+        position: u64,
         message: Fingerprint,
         loss: Loss,
     },
@@ -492,7 +494,7 @@ impl<S, D> Machine<S, D> {
             let over = sorted.expired.iter();
             let mut over = over.filter(|(position, _)| *position == entry.position);
             if let Some(&(_, ran)) = over.next() {
-                self.lose(line, entry.message, ran);
+                self.lose(line, entry.position, entry.message, ran);
             } else if sorted.carried.binary_search(&entry.position).is_ok() {
                 entries.push(Entry {
                     position: entry.position,
@@ -565,8 +567,9 @@ impl<S, D> Machine<S, D> {
         {
             self.steps.push_back(Step::Lost {
                 line: line.clone(),
+                position,
                 message,
-                loss: Loss::Held { position },
+                loss: Loss::Held,
             });
         }
         if news.settled {
@@ -596,7 +599,7 @@ impl<S, D> Machine<S, D> {
             self.deleting[at].found = true;
             // A crash may come before the log forgets it, and then it still
             // runs.
-            self.lose(&line, message, Ran::Perhaps);
+            self.lose(&line, position, message, Ran::Perhaps);
             self.changed(&line);
         } else {
             let deleting = self.deleting.remove(at);
@@ -794,7 +797,7 @@ impl<S, D> Machine<S, D> {
     }
 
     /// A stored message was given up.
-    fn lose(&mut self, line: &Line, message: Fingerprint, ran: Ran) {
+    fn lose(&mut self, line: &Line, position: u64, message: Fingerprint, ran: Ran) {
         let loss = match ran {
             Ran::Never => Loss::Refused,
             Ran::Perhaps => Loss::Lost,
@@ -802,6 +805,7 @@ impl<S, D> Machine<S, D> {
         let line = line.clone();
         self.steps.push_back(Step::Lost {
             line,
+            position,
             message,
             loss,
         });

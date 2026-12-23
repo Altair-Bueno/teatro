@@ -433,8 +433,8 @@ pub enum Event {
     Refused,
     /// The store waits for the test before it answers a save.
     Waiting,
-    /// The silo gave up a message.
-    Lost(Loss),
+    /// The silo gave up a message, which a channel kept at this position.
+    Lost(Loss, Option<u64>),
 }
 
 /// What the store does with the next save. Without an order, it takes it.
@@ -593,7 +593,7 @@ impl<B: Binding> Silo for Archive<B> {
     }
 
     fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
-        self.tell(KEY, Event::Lost(lost.loss));
+        self.tell(KEY, Event::Lost(lost.loss, lost.position));
     }
 }
 
@@ -959,7 +959,7 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
             .filter(|(at, _)| *at == KEY)
             .filter_map(|(_, event)| match event {
                 Event::Ran(n) => Some(n),
-                Event::Lost(loss) => unreachable!("a message was lost: {loss:?}"),
+                Event::Lost(loss, _) => unreachable!("a message was lost: {loss:?}"),
                 Event::Loaded
                 | Event::Saved(_)
                 | Event::Cleared
