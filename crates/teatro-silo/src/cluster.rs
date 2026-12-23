@@ -15,14 +15,20 @@ use core::hash::Hash;
 pub use calls::Answer;
 pub(crate) use calls::Berth;
 pub use calls::Board;
+pub use calls::Callee;
 pub use calls::Calls;
 pub use calls::CallsApi;
+pub(crate) use calls::Departure;
 pub use calls::Expect;
 pub use calls::Forget;
+pub use calls::GivenBack;
 pub use calls::Landed;
 pub(crate) use calls::Landing;
 pub use calls::Load;
+pub(crate) use calls::Queues;
 pub use calls::Sound;
+pub use calls::TimeOut;
+pub(crate) use calls::Waits;
 pub use ingress::Ingress;
 pub use ingress::Seeks;
 pub(crate) use ingress::Served;
@@ -33,6 +39,7 @@ pub(crate) use ingress::outcome_frame;
 pub(crate) use ingress::route;
 pub(crate) use ingress::sender;
 pub(crate) use ingress::shared;
+pub(crate) use ingress::turn_of;
 pub use lookup::pick_advertiser;
 use teatro::Anywhere;
 use teatro::GrainInterface;
@@ -592,12 +599,13 @@ pub struct Network<S: Silo> {
     pub(crate) links: Links<S>,
     pub(crate) directory: Directory<S>,
     pub(crate) calls: Host<CallsApi<S>, S>,
+    /// Where places and the turns of queues come back.
     pub(crate) landing: Landing<S>,
     pub(crate) ingress: Ingresses<S>,
     /// Where the silo queues what it hands to its ingress itself, which must
     /// not meet a queue that peers may fill. The ingress reads its mailbox,
-    /// this and `overflow` in turn, and a drain waits for what any of them
-    /// holds.
+    /// this, `overflow`, and what the calls grain [allows](teatro::system::Allow)
+    /// in turn, and a drain waits for what any of them holds.
     pub(crate) aside: crate::host::Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
     /// Where the frames of peers that found the ingress's mailbox full go,
     /// all but calls, while their senders wait to hear of them.
@@ -653,7 +661,8 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
 /// requests on their way to its peer: one-way requests and outcomes always do,
 /// as a drain waits for their places, an [outcome](is_outcome) apart from the
 /// requests, so that none waits behind them; calls never, as a peer with no
-/// room refuses them at once; replies never, as no silo sends one again.
+/// room gives them back at once, or after the turn they were offered on, which
+/// the drain waits for as well; replies never, as no silo sends one again.
 pub(crate) fn boards<S: Silo>(silo: &S, kind: teatro::system::Kind) -> bool {
     use teatro::system::Kind;
     (matches!(kind, Kind::Send) || is_outcome(kind)) && silo.network().is_some()

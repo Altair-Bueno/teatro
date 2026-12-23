@@ -42,3 +42,5 @@ teatro_conformance::conformance_tests!(Harness);
 teatro_conformance::timer_tests!(Harness);
 
 teatro_conformance::panic_tests!(Harness);
+
+teatro_conformance::fair_tests!(Harness);

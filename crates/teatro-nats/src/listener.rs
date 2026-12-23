@@ -75,10 +75,12 @@ impl core::error::Error for ListenError {
 /// [took it](teatro_silo::Client::receive). The listener sets no limit on
 /// them: calls waiting for the ingress are bounded by
 /// [`ClusterConfig::ingress_mailbox`](teatro_silo::ClusterConfig::ingress_mailbox),
-/// and one-way messages by their senders'
+/// those waiting for room in a full grain by their senders'
+/// [`ClusterConfig::offers`](teatro_silo::ClusterConfig::offers), and one-way
+/// messages by their
 /// [`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight).
-/// `ingress_mailbox` is unbounded by default, and `in_flight` counts for
-/// each sending silo. Neither limit counts the outcomes of `call_into`
+/// `ingress_mailbox` is unbounded by default, and the others count for each
+/// sending silo. No limit counts the outcomes of `call_into`
 /// waiting for room, which take no `in_flight` place, nor the calls the
 /// ingress took whose grain is still activating. Each such wait ends at the
 /// frame's deadline or the response timeout.

@@ -159,9 +159,9 @@ async fn local_senders_wait_for_slow_grains(#[future(awt)] nats: Option<Server>)
     );
 }
 
-/// A call to a tally on another silo that has no room for it is reported
-/// refused at once, and never handled; one whose turn outlasts the response
-/// timeout got no reply.
+/// A call to a tally on another silo that has no room for it until the
+/// response timeout passed is refused then, and never handled; one whose turn
+/// outlasts that timeout got no reply.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_a_full_grain_refused_are_told_apart_from_no_reply(
@@ -179,7 +179,7 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply(
     ))
     .await;
     let bump = |by| Bump { by, failures: 0 };
-    let nap = u64::try_from(RESPONSE_TIMEOUT.as_millis()).unwrap() + 500;
+    let nap = u64::try_from(RESPONSE_TIMEOUT.as_millis()).unwrap() + 2_000;
     let napping = tokio::spawn(ask(left.client, 1, Nap { millis: nap }));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let to = GrainId::<TallyApi>::new(1);
@@ -189,7 +189,7 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply(
     let asked = Instant::now();
     assert_eq!(ask(left.client, 1, bump(10)).await, Err(CallError::Refused));
     assert!(
-        asked.elapsed() < RESPONSE_TIMEOUT / 2,
+        asked.elapsed() > RESPONSE_TIMEOUT / 2,
         "{:?}",
         asked.elapsed()
     );

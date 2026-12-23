@@ -56,6 +56,8 @@ pub use directory::Silos;
 pub use directory::Superseded;
 pub use directory::Term;
 pub use link::Aftermath;
+pub use link::Allow;
+pub use link::CallId;
 pub use link::Continuation;
 pub use link::Fate;
 pub use link::Frame;

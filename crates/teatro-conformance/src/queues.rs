@@ -1,0 +1,927 @@
+//! Scenarios for the calls to a full grain on another silo: they wait in a
+//! queue on the caller's silo, which offers a few of them at a time, are
+//! served once the grain has room, and are refused at their deadline
+//! otherwise, without ever running then.
+//!
+//! [`fair_tests!`](crate::fair_tests) runs the one that only some bindings
+//! can pass.
+
+use alloc::vec::Vec;
+use core::pin::pin;
+use core::time::Duration;
+
+use futures_util::future::Either;
+use futures_util::future::join;
+use futures_util::future::join_all;
+use futures_util::future::select;
+use teatro::CallError;
+use teatro::GrainId;
+use teatro::runtime::Fingerprint;
+use teatro_silo::Binding;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Declined;
+use teatro_silo::DrainConfig;
+use teatro_silo::Running;
+use teatro_silo::SpawnLocal;
+
+use super::Add;
+use super::Busy;
+use super::CounterApi;
+use super::HELD;
+use super::Harness;
+use super::Kind;
+use super::Kit;
+use super::KitFrame;
+use super::KitInbox;
+use super::KitPeer;
+use super::KitReceipt;
+use super::LEFT;
+use super::Lapse;
+use super::LastReport;
+use super::Plod;
+use super::RESPONSE_TIMEOUT;
+use super::RIGHT;
+use super::Ring;
+use super::Role;
+use super::SETTLE;
+use super::SaveGate;
+use super::Stash;
+use super::Steer;
+use super::THIRD;
+use super::Tight;
+use super::Tuning;
+use super::advertised;
+use super::ask;
+use super::claim_as;
+use super::claims_as;
+use super::count;
+use super::directory;
+use super::eventually;
+use super::once;
+use super::refusals::in_time;
+use super::reply;
+use super::reply_to;
+use super::steered_cluster;
+use super::watched_as;
+use super::wired_cluster;
+
+/// How long a silo waits before it looks for a grain again.
+const AGAIN: Duration = Duration::from_millis(10);
+
+/// How long before a call is given up its leave to wait at a full grain ends.
+const MARGIN: Duration = Duration::from_millis(100);
+
+type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
+
+type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
+
+/// A counter that has nothing to do.
+const IDLE: u32 = 140;
+
+/// How silos that offer `offers` calls at a time to a full grain join.
+fn offering(offers: usize) -> ClusterConfig {
+    let mut config = ClusterConfig::builder()
+        .fenced_retry(AGAIN)
+        .refusal_margin(MARGIN)
+        .build();
+    if let Some(offers) = core::num::NonZeroUsize::new(offers) {
+        config.offers = offers;
+    }
+    config
+}
+
+/// Counters whose mailboxes hold one request.
+const TIGHT: Tuning = Tuning {
+    tight: Tight {
+        mailbox: Capacity::ONE,
+        ..Tight::LOOSE
+    },
+    ..Tuning::LOOSE
+};
+
+/// The suite's two silos, counter [`HELD`] on [`RIGHT`] being full: its turn
+/// ends once a test lets it, and a request fills its mailbox behind it. Both
+/// add one to its count. Counter [`IDLE`] is active there too.
+struct Full<B: Binding> {
+    left: Client<Kit<B>>,
+    right: Client<Kit<B>>,
+    running: Running<Kit<B>>,
+    /// Told of each call to a counter that [`RIGHT`] reads from [`LEFT`].
+    seen: Receiver<B, Kind>,
+    /// Dropped to let the turn end.
+    release: Sender<B, ()>,
+    entering: Receiver<B, u32>,
+    _plans: Sender<B, super::Mishap>,
+}
+
+impl<B: Binding + SpawnLocal + Clone> Full<B> {
+    async fn new<H: Harness<Binding = B>>(
+        binding: &B,
+        left_role: Role,
+        config: ClusterConfig,
+    ) -> Self {
+        let (entered, entering) = B::Channels::channel(Capacity::Unbounded);
+        let (release, released) = B::Channels::channel(Capacity::ONE);
+        let (telling, seen) = B::Channels::channel(Capacity::Unbounded);
+        let (planning, plans) = B::Channels::channel(Capacity::Unbounded);
+        let saves = SaveGate {
+            entered,
+            release: released,
+        };
+        let steer = Steer {
+            interface: Fingerprint::interface::<CounterApi>(),
+            plans,
+            seen: telling,
+        };
+        let (left, right, running) = steered_cluster::<H>(
+            binding.clone(),
+            (left_role, Role::Host),
+            None,
+            config,
+            TIGHT,
+            (Some(saves), (None, None), Some(steer), None, None),
+        );
+        let mut full = Self {
+            left: Client::new(left),
+            right: Client::new(right),
+            running,
+            seen,
+            release,
+            entering,
+            _plans: planning,
+        };
+        advertised(binding, full.left).await;
+        assert_eq!(count(full.right, IDLE).await, Ok(0));
+        fill(full.right, &mut full.entering).await;
+        full
+    }
+}
+
+/// Wait until [`RIGHT`] read `calls` more calls from [`LEFT`], as `seen` tells.
+async fn read<B: Binding>(binding: &B, seen: &mut Receiver<B, Kind>, calls: usize) {
+    in_time(binding, "reading the calls", async {
+        for _ in 0..calls {
+            assert!(B::Channels::recv(seen).await.is_some());
+        }
+    })
+    .await;
+}
+
+/// Keep counter [`HELD`] of `client` busy with a turn that ends once its save
+/// is let through, and fill its mailbox behind it.
+async fn fill<B: Binding + SpawnLocal>(client: Client<Kit<B>>, entering: &mut Receiver<B, u32>) {
+    let held = GrainId::<CounterApi>::new(HELD);
+    let plod = Plod {
+        duration: Duration::ZERO,
+    };
+    assert!(client.post_local(&held, plod).await.is_ok());
+    let saving = B::Channels::recv(entering).await;
+    assert_eq!(saving, Some(HELD), "the turn never saved");
+    assert!(client.post_local(&held, Add(1)).await.is_ok());
+}
+
+/// `calls` calls at once from `client` to counter `key`, each adding one.
+async fn all_ask<B: Binding + SpawnLocal>(
+    client: Client<Kit<B>>,
+    key: u32,
+    calls: usize,
+) -> Vec<Result<u32, CallError>> {
+    join_all((0..calls).map(|_| ask::<_, CounterApi, _>(client, key, Add(1)))).await
+}
+
+/// Calls to a full grain on another silo wait and are served once it has
+/// room, however many there are, each once.
+pub async fn calls_to_a_full_grain_elsewhere_are_served_once_it_has_room<H: Harness>(
+    binding: H::Binding,
+) {
+    const CALLS: u32 = 7;
+    let mut full = Full::new::<H>(&binding, Role::Remote, offering(2)).await;
+    let (left, right) = (full.left, full.right);
+    let asked = all_ask(left, HELD, 7);
+    let releasing = async {
+        // Each call came once, and two came again.
+        read(&binding, &mut full.seen, 9).await;
+        drop(full.release);
+        full.seen
+    };
+    let (mut asked, _seen) = join(asked, releasing).await;
+    asked.sort_unstable_by_key(|asked| asked.unwrap_or_default());
+    let served: Vec<_> = (3..CALLS + 3).map(Ok).collect();
+    assert_eq!(asked, served);
+    assert_eq!(count(right, HELD).await, Ok(CALLS + 2));
+}
+
+/// A call to a full grain elsewhere is served even though its caller waits for
+/// less than the margin that offers keep.
+pub async fn calls_shorter_than_the_margin_are_served_once_there_is_room<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig {
+        refusal_margin: RESPONSE_TIMEOUT * 2,
+        ..offering(1)
+    };
+    let mut full = Full::new::<H>(&binding, Role::Remote, config).await;
+    let asked = all_ask(full.left, HELD, 1);
+    let releasing = async {
+        read(&binding, &mut full.seen, 2).await;
+        drop(full.release);
+        full.seen
+    };
+    let (asked, _seen) = join(asked, releasing).await;
+    assert_eq!(asked, [Ok(3)]);
+}
+
+/// Calls to a grain elsewhere that stays full are refused once their time ran
+/// out, not before, and never run, whether they were offered or not.
+pub async fn calls_to_a_grain_elsewhere_that_stays_full_are_refused_at_the_end<H: Harness>(
+    binding: H::Binding,
+) {
+    let full = Full::new::<H>(&binding, Role::Remote, offering(1)).await;
+    let started = binding.now();
+    let asked = all_ask(full.left, HELD, 3).await;
+    let waited = binding.now().saturating_sub(started);
+    assert_eq!(asked, [Err(CallError::Refused); 3]);
+    assert!(
+        waited >= RESPONSE_TIMEOUT,
+        "the calls were refused after {waited:?}"
+    );
+    drop(full.release);
+    let right = full.right;
+    let served = eventually(&binding, || async { count(right, HELD).await == Ok(2) });
+    assert!(served.await, "the grain never went on");
+    binding.sleep(RESPONSE_TIMEOUT).await;
+    assert_eq!(count(right, HELD).await, Ok(2), "a refused call ran");
+}
+
+/// Whenever room appears as the time of waiting calls runs out, none of them
+/// is refused and then runs, and each that is served ran once.
+pub async fn calls_refused_as_room_appears_never_run<H: Harness>(binding: H::Binding) {
+    for before in [
+        MARGIN * 3 / 2,
+        MARGIN,
+        MARGIN / 2,
+        MARGIN / 10,
+        Duration::ZERO,
+    ] {
+        let full = Full::new::<H>(&binding, Role::Remote, offering(2)).await;
+        let (right, release) = (full.right, full.release);
+        let asked = all_ask(full.left, HELD, 6);
+        let releasing = async {
+            binding.sleep(RESPONSE_TIMEOUT.saturating_sub(before)).await;
+            drop(release);
+        };
+        let (asked, ()) = join(asked, releasing).await;
+        binding.sleep(RESPONSE_TIMEOUT).await;
+        let ran = count(right, HELD).await.unwrap_or_default();
+        let heard = |heard: fn(&Result<u32, CallError>) -> bool| {
+            u32::try_from(asked.iter().filter(|asked| heard(asked)).count()).unwrap_or(u32::MAX)
+        };
+        let served = heard(Result::is_ok);
+        let unknown = heard(|asked| *asked == Err(CallError::NoReply));
+        assert!(
+            (served + 2..=served + unknown + 2).contains(&ran),
+            "{ran} ran, released {before:?} before the end: {asked:?}"
+        );
+    }
+}
+
+/// Calls and one-way messages to an idle grain pass while calls to a full one
+/// on the same silo wait.
+pub async fn full_grains_hold_up_no_idle_grain_of_their_silo<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig {
+        in_flight: Capacity::ONE,
+        ..offering(1)
+    };
+    let mut full = Full::new::<H>(&binding, Role::Remote, config).await;
+    let (left, right) = (full.left, full.right);
+    let (release, seen) = (full.release, &mut full.seen);
+    let asked = pin!(all_ask(left, HELD, 4));
+    let passing = pin!(async {
+        read(&binding, seen, 5).await;
+        // Nothing is saved, as the store waits for the turn of the full one.
+        let stash = Stash { n: 1 };
+        assert_eq!(ask::<_, CounterApi, _>(left, IDLE, stash).await, Ok(1));
+        let idle = GrainId::<CounterApi>::new(IDLE);
+        for _ in 0..2 {
+            assert!(left.post_local(&idle, stash).await.is_ok());
+        }
+        let passed = eventually(&binding, || async { count(right, IDLE).await == Ok(3) });
+        assert!(passed.await, "the messages to the idle grain never arrived");
+    });
+    let Either::Right(((), asked)) = select(asked, passing).await else {
+        unreachable!("the calls to the full grain ended first");
+    };
+    drop(release);
+    let asked = asked.await;
+    assert!(asked.iter().all(Result::is_ok), "{asked:?}");
+}
+
+/// Two full grains on two silos that call each other, and a grain that calls
+/// itself through one on another silo, wait until their calls run out of time,
+/// and go on after that.
+pub async fn grains_that_call_each_other_while_full_go_on_after_their_deadline<H: Harness>(
+    binding: H::Binding,
+) {
+    let (left, right, _running) = super::tuned_cluster::<H>(
+        binding.clone(),
+        (Role::Host, Role::Host),
+        None,
+        offering(1),
+        TIGHT,
+        None,
+        None,
+    );
+    let (left, right) = (Client::new(left), Client::new(right));
+    for (near, far, back) in [(131, 132, false), (133, 134, true)] {
+        assert_eq!(count(left, near).await, Ok(0));
+        assert_eq!(count(right, far).await, Ok(0));
+        advertised(&binding, left).await;
+        assert_eq!(count(left, far).await, Ok(0));
+        assert_eq!(count(right, near).await, Ok(0));
+        let started = binding.now();
+        // Each mailbox is full from before the grain calls until it is done:
+        // its own ring waits there first, and then a message behind it.
+        let post = async |client: Client<Kit<H::Binding>>, key, ring| {
+            let grain = GrainId::<CounterApi>::new(key);
+            let duration = SETTLE;
+            assert!(client.post_local(&grain, Busy { duration }).await.is_ok());
+            assert!(client.post_local(&grain, ring).await.is_ok());
+            assert!(client.post_local(&grain, Add(1)).await.is_ok());
+        };
+        let rings = async {
+            if !back {
+                post(right, far, Ring { other: near, back }).await;
+            }
+        };
+        join(post(left, near, Ring { other: far, back }), rings).await;
+        let ended = async |client, key| {
+            in_time(&binding, "the turn", async {
+                loop {
+                    if let Ok(Some(report)) = ask::<_, CounterApi, _>(client, key, LastReport).await
+                    {
+                        return report;
+                    }
+                }
+            })
+            .await
+        };
+        let reports = join(ended(left, near), ended(right, far)).await;
+        let waited = binding.now().saturating_sub(started);
+        assert!(waited >= RESPONSE_TIMEOUT / 2, "{reports:?} at {waited:?}");
+        assert!(waited < RESPONSE_TIMEOUT * 3, "{reports:?} at {waited:?}");
+        assert!(
+            [reports.0, reports.1].iter().any(Result::is_err),
+            "{reports:?}"
+        );
+        assert_eq!(count(left, near).await, Ok(1));
+    }
+}
+
+/// Calls waiting for a full grain are each served once although the silo of
+/// that grain drains, by the grain's next activation at home.
+pub async fn calls_waiting_for_a_full_grain_follow_it_home_from_a_drained_silo<H: Harness>(
+    binding: H::Binding,
+) {
+    const CALLS: u32 = 5;
+    let mut full = Full::new::<H>(&binding, Role::Host, offering(2)).await;
+    let left = full.left;
+    let asked = all_ask(left, HELD, 5);
+    let draining = async {
+        read(&binding, &mut full.seen, 7).await;
+        let drained = full.running.drain(DrainConfig::default());
+        let releasing = async { drop(full.release) };
+        in_time(&binding, "the drain", join(drained, releasing))
+            .await
+            .0
+    };
+    let (mut asked, drained) = join(asked, draining).await;
+    assert!(drained.is_clean(), "{drained:?}");
+    asked.sort_unstable_by_key(|asked| asked.unwrap_or_default());
+    let served: Vec<_> = (3..CALLS + 3).map(Ok).collect();
+    assert_eq!(asked, served);
+    assert_eq!(count(left, HELD).await, Ok(CALLS + 2));
+}
+
+/// Local callers of a grain that always wait for room keep no call from
+/// another silo waiting for good: it gets its turn in line with them. Only on
+/// bindings whose channels serve those who wait in order.
+pub async fn offered_calls_get_their_turn_among_local_callers<H: Harness>(binding: H::Binding) {
+    const LOCALS: usize = 8;
+    let full = Full::new::<H>(&binding, Role::Remote, offering(1)).await;
+    let (left, right) = (full.left, full.right);
+    let mut locals: Vec<_> = (0..LOCALS)
+        .map(|_| {
+            alloc::boxed::Box::pin(async move {
+                loop {
+                    let asked = ask::<_, CounterApi, _>(right, HELD, Add(1)).await;
+                    assert!(asked.is_ok(), "a local caller heard {asked:?}");
+                }
+            })
+        })
+        .collect();
+    for local in &mut locals {
+        assert!(once(local).await.is_pending());
+    }
+    drop(full.release);
+    let asked = pin!(all_ask(left, HELD, 3));
+    let served = select(asked, join_all(locals)).await;
+    let Either::Left((asked, _)) = served else {
+        unreachable!("local callers never stop");
+    };
+    assert!(asked.iter().all(Result::is_ok), "{asked:?}");
+}
+
+/// A frame that came down a wire, and where its sender's link hears whether
+/// the peer took it.
+type Came<B> = (KitFrame, KitReceipt<B>);
+
+/// The next frame down `wire`.
+async fn comes<B: Binding>(binding: &B, wire: &mut KitInbox<B>) -> Came<B> {
+    let came = in_time(binding, "a frame", B::Channels::recv(wire)).await;
+    let Some((received, receipt)) = came else {
+        unreachable!("the silo outlives the scenario");
+    };
+    (received.frame, receipt)
+}
+
+/// Tell the link of the sender of `came` how its frame fared, and hand back
+/// the frame.
+fn told<B: Binding>((frame, receipt): Came<B>, taken: Result<(), Declined>) -> KitFrame {
+    assert!(B::Channels::try_send(&receipt, taken).is_ok());
+    frame
+}
+
+/// Whether no frame comes down `wire` for a while.
+async fn stays_quiet<B: Binding>(binding: &B, wire: &mut KitInbox<B>) -> bool {
+    binding.sleep(SETTLE).await;
+    B::Channels::try_recv(wire).is_none()
+}
+
+/// Answer the call in `frame` with `value`, as `peer` would.
+async fn answered<B: Binding>(client: Client<Kit<B>>, peer: KitPeer, frame: &KitFrame, value: u32) {
+    let Some(reply) = reply_to(frame, 0, value) else {
+        unreachable!("the frame is no call");
+    };
+    assert_eq!(client.receive_local(peer, reply).await, Ok(()));
+}
+
+/// [`LEFT`] and the wires to [`RIGHT`], which holds counter `key`, and to
+/// [`THIRD`], which the test plays.
+async fn wired<H: Harness>(
+    binding: &H::Binding,
+    role: Role,
+    config: ClusterConfig,
+    key: u32,
+) -> (
+    Client<Kit<H::Binding>>,
+    KitInbox<H::Binding>,
+    KitInbox<H::Binding>,
+) {
+    let gates = (None, None, None, None);
+    let (left, right, third) = watched_as::<H>(binding.clone(), role, config, Tuning::LOOSE, gates);
+    let left = Client::new(left);
+    claim_as(left, RIGHT, key).await;
+    (left, right, third)
+}
+
+/// A call that a full grain gave back is offered with leave to wait, which
+/// ends early enough for its receipt. Later calls wait before they leave until
+/// one offered before them arrived, and leave in the order they were made.
+pub async fn calls_to_a_full_grain_take_turns_in_order<H: Harness>(binding: H::Binding) {
+    let key = 141;
+    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let counter = GrainId::<CounterApi>::new(key);
+    let grain = &counter;
+    let calling = |n| async move {
+        let asked = left.request_local(grain, Add(n)).await.ok();
+        reply(asked).await
+    };
+    let mut calls = [1, 2, 3].map(|n| alloc::boxed::Box::pin(calling(n)));
+    let [first, ..] = &mut calls;
+    let playing = async {
+        let first_try = told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+        assert_eq!(first_try.header.leave, None, "it had leave at first");
+        comes(&binding, &mut right).await
+    };
+    let Either::Right((offer, _)) = select(first, pin!(playing)).await else {
+        unreachable!("the first call was not offered");
+    };
+    // Now the queue exists, and the others wait.
+    let playing = async {
+        assert!(
+            stays_quiet(&binding, &mut right).await,
+            "a call left without a turn"
+        );
+        let mut offer = offer;
+        for n in 1..=3_u32 {
+            let frame = told::<H::Binding>(offer, Ok(()));
+            assert_eq!(
+                frame.payload,
+                n.to_le_bytes(),
+                "the calls left out of order"
+            );
+            let Some((leave, waits)) = frame.header.leave.zip(frame.header.waits) else {
+                unreachable!("the offer does not say how long it may wait: {frame:?}");
+            };
+            assert!(
+                leave <= waits.saturating_sub(MARGIN) && !leave.is_zero(),
+                "{leave:?} of {waits:?}"
+            );
+            answered(left, RIGHT, &frame, n).await;
+            if n == 3 {
+                return;
+            }
+            offer = comes(&binding, &mut right).await;
+        }
+    };
+    let (answers, ()) = join(join_all(calls), playing).await;
+    assert_eq!(answers, [Ok(1), Ok(2), Ok(3)]);
+}
+
+/// Of two calls whose time runs out, the one that waits is told that it was
+/// refused, and the one offered that there is no reply. Neither is sent again
+/// after that, although the grain's silo gives the offered one back.
+pub async fn calls_that_time_out_hear_whether_they_were_away<H: Harness>(binding: H::Binding) {
+    let key = 142;
+    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let asked = all_ask(left, key, 2);
+    let offering = async {
+        let first = [
+            comes(&binding, &mut right).await,
+            comes(&binding, &mut right).await,
+        ];
+        for came in first {
+            told::<H::Binding>(came, Err(Declined::Full));
+        }
+        let offer = comes(&binding, &mut right).await;
+        assert!(offer.0.header.leave.is_some(), "it has no leave");
+        // The other one gets the turn of this once its leave ended.
+        told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+        (offer, right)
+    };
+    let (mut asked, (offer, mut right)) = join(asked, offering).await;
+    asked.sort_unstable_by_key(|asked| *asked == Err(CallError::NoReply));
+    assert_eq!(asked, [Err(CallError::Refused), Err(CallError::NoReply)]);
+    told::<H::Binding>(offer, Err(Declined::Full));
+    binding.sleep(RESPONSE_TIMEOUT).await;
+    assert!(
+        stays_quiet(&binding, &mut right).await,
+        "a call was sent after its caller heard how it ended"
+    );
+}
+
+/// A call that a fenced silo gave back while it was offered, whose time runs
+/// out before the fence is over, was refused, and is not sent once it is.
+pub async fn offered_calls_a_fence_holds_back_are_refused_and_never_sent<H: Harness>(
+    binding: H::Binding,
+) {
+    let key = 143;
+    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let asked = all_ask(left, key, 1);
+    let playing = async {
+        told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+        let fenced = Err(Declined::Fenced(RESPONSE_TIMEOUT * 2));
+        told::<H::Binding>(comes(&binding, &mut right).await, fenced);
+        right
+    };
+    let (asked, mut right) = join(asked, playing).await;
+    assert_eq!(asked, [Err(CallError::Refused)]);
+    binding.sleep(RESPONSE_TIMEOUT * 3).await;
+    assert!(
+        stays_quiet(&binding, &mut right).await,
+        "the refused call was sent after the fence"
+    );
+}
+
+/// Calls waiting for a full grain follow it to the silo that took it over from
+/// a fenced one, again a few at a time.
+pub async fn waiting_calls_follow_a_grain_a_fenced_silo_lost<H: Harness>(binding: H::Binding) {
+    let key = 144;
+    let (left, mut right, mut third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let asked = all_ask(left, key, 3);
+    let playing = async {
+        for _ in 0..3 {
+            told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+        }
+        let offer = comes(&binding, &mut right).await;
+        assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
+        claim_as(left, THIRD, key).await;
+        told::<H::Binding>(offer, Err(Declined::Fenced(Duration::from_millis(1))));
+        for value in 1..=3 {
+            let offer = comes(&binding, &mut third).await;
+            assert!(offer.0.header.leave.is_some(), "it left without a turn");
+            assert!(
+                stays_quiet(&binding, &mut third).await,
+                "two calls were offered at once"
+            );
+            let frame = told::<H::Binding>(offer, Ok(()));
+            answered(left, THIRD, &frame, value).await;
+        }
+        assert!(stays_quiet(&binding, &mut right).await, "a call went back");
+    };
+    let (mut asked, ()) = join(asked, playing).await;
+    asked.sort_unstable_by_key(|asked| asked.unwrap_or_default());
+    assert_eq!(asked, [Ok(1), Ok(2), Ok(3)]);
+}
+
+/// A call waiting for a full grain that moved to its caller's silo is served
+/// there once it has room, and refused without running when it stays full.
+pub async fn waiting_calls_wait_for_room_at_home_too<H: Harness>(binding: H::Binding) {
+    for served in [true, false] {
+        let (entered, mut entering) =
+            <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+        let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+        let saves = SaveGate {
+            entered,
+            release: released,
+        };
+        let gates = (Some(saves), None, None, None);
+        let (left, mut right, _third) =
+            watched_as::<H>(binding.clone(), Role::Host, offering(1), TIGHT, gates);
+        let left = Client::new(left);
+        claim_as(left, RIGHT, HELD).await;
+        let asked = all_ask(left, HELD, 1);
+        let playing = async {
+            told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+            let offer = comes(&binding, &mut right).await;
+            assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
+            // Whoever sends the grain a message now finds that it moved home.
+            let moved = Err(Declined::Fenced(Duration::from_millis(1)));
+            let filling = fill(left, &mut entering);
+            let moving = async {
+                told::<H::Binding>(comes(&binding, &mut right).await, moved);
+            };
+            join(filling, moving).await;
+            told::<H::Binding>(offer, moved);
+            if served {
+                drop(release);
+                None
+            } else {
+                Some(release)
+            }
+        };
+        let (asked, release) = join(asked, playing).await;
+        drop(release);
+        binding.sleep(RESPONSE_TIMEOUT / 2).await;
+        if served {
+            assert_eq!(asked, [Ok(3)]);
+        } else {
+            assert_eq!(asked, [Err(CallError::Refused)]);
+            assert_eq!(count(left, HELD).await, Ok(2), "the refused call ran");
+        }
+    }
+}
+
+/// Calls that a silo which crashed held for its full grain end without a
+/// reply, and those that waited behind them as refused, none after its
+/// deadline.
+pub async fn calls_waiting_for_a_grain_whose_silo_crashed_end_in_time<H: Harness>(
+    binding: H::Binding,
+) {
+    let key = 145;
+    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(2), key).await;
+    let started = binding.now();
+    let asked = all_ask(left, key, 5);
+    let crashing = async {
+        for _ in 0..5 {
+            told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+        }
+        let offers = [
+            comes(&binding, &mut right).await,
+            comes(&binding, &mut right).await,
+        ];
+        drop((offers, right));
+    };
+    let (asked, ()) = join(asked, crashing).await;
+    let waited = binding.now().saturating_sub(started);
+    let heard = |error| asked.iter().filter(|asked| **asked == Err(error)).count();
+    assert_eq!(
+        (heard(CallError::NoReply), heard(CallError::Refused)),
+        (2, 3),
+        "{asked:?}"
+    );
+    assert!(waited < RESPONSE_TIMEOUT * 3 / 2, "they waited {waited:?}");
+}
+
+/// No more calls than allowed are offered to a full grain over a link that
+/// loses receipts until the leaves of those lost ended, also when nothing
+/// waited for the grain in between. The queue goes on after that.
+pub async fn offers_whose_receipts_are_lost_keep_their_turns<H: Harness>(binding: H::Binding) {
+    let key = 146;
+    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(2), key).await;
+    let asked = all_ask(left, key, 2);
+    let losing = async {
+        let mut ends = Duration::ZERO;
+        for _ in 0..2 {
+            told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+        }
+        for _ in 0..2 {
+            let (frame, _lost) = comes(&binding, &mut right).await;
+            let leave = frame.header.leave.unwrap_or_default();
+            ends = binding.now().saturating_add(leave);
+        }
+        (right, ends)
+    };
+    let (asked, (mut right, ends)) = join(asked, losing).await;
+    assert_eq!(asked, [Err(CallError::NoReply); 2]);
+    // Nothing waits any more, and the turns are still out.
+    assert!(binding.now() < ends, "the leaves ended already");
+    let asked = all_ask(left, key, 3);
+    let served = async {
+        for value in 1..=3 {
+            let offer = comes(&binding, &mut right).await;
+            // A link takes a moment, so the leaves counted from there on end
+            // later than those of the turns.
+            let early = ends.saturating_sub(binding.now());
+            assert!(early <= AGAIN, "a call was offered {early:?} early");
+            let frame = told::<H::Binding>(offer, Ok(()));
+            assert!(frame.header.leave.is_some() || value > 1, "it has no leave");
+            answered(left, RIGHT, &frame, value).await;
+        }
+    };
+    let (mut asked, ()) = join(asked, served).await;
+    asked.sort_unstable_by_key(|asked| asked.unwrap_or_default());
+    assert_eq!(asked, [Ok(1), Ok(2), Ok(3)]);
+}
+
+/// A caller that stopped waiting gets no turn, whether its call came back
+/// before or never left: the next one that waits has it.
+pub async fn calls_nobody_waits_for_get_no_turn<H: Harness>(binding: H::Binding) {
+    let key = 147;
+    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let counter = GrainId::<CounterApi>::new(key);
+    let mut asked = Vec::new();
+    for n in 1..=2 {
+        let requested = left.request_local(&counter, Add(n));
+        let (awaiting, came) = join(requested, comes(&binding, &mut right)).await;
+        asked.push((awaiting.ok(), came));
+    }
+    let mut awaiting = Vec::new();
+    for (asked, came) in asked {
+        told::<H::Binding>(came, Err(Declined::Full));
+        awaiting.push(asked);
+    }
+    let offer = comes(&binding, &mut right).await;
+    let mut never_left = alloc::boxed::Box::pin(left.request_local(&counter, Add(3)));
+    let last = left.request_local(&counter, Add(4));
+    let last = async move { reply(last.await.ok()).await };
+    let mut last = alloc::boxed::Box::pin(last);
+    for _ in 0..2 {
+        assert!(once(&mut never_left).await.is_pending());
+        assert!(once(&mut last).await.is_pending());
+        binding.sleep(SETTLE).await;
+    }
+    drop((never_left, awaiting));
+    let frame = told::<H::Binding>(offer, Ok(()));
+    assert_eq!(frame.payload, 1_u32.to_le_bytes());
+    let served = async {
+        let frame = told::<H::Binding>(comes(&binding, &mut right).await, Ok(()));
+        assert_eq!(frame.payload, 4_u32.to_le_bytes(), "nobody waits for it");
+        answered(left, RIGHT, &frame, 4).await;
+    };
+    assert_eq!(join(last, served).await.0, Ok(4));
+    assert!(stays_quiet(&binding, &mut right).await, "a call left late");
+}
+
+/// [`LEFT`], which believes counter `key` to live on [`RIGHT`], and [`RIGHT`],
+/// which sends its calls on to [`THIRD`].
+struct SentOn<B: Binding> {
+    left: Client<Kit<B>>,
+    running: Running<Kit<B>>,
+    third: KitInbox<B>,
+}
+
+impl<B: Binding + SpawnLocal + Clone> SentOn<B> {
+    async fn new<H: Harness<Binding = B>>(binding: &B, key: u32) -> Self {
+        let (to_third, third) = B::Channels::channel(Capacity::Unbounded);
+        let ((left, right, running), _wires) = wired_cluster::<H>(
+            binding.clone(),
+            (Role::Remote, Role::Host),
+            Some(AGAIN),
+            offering(1),
+            Tuning::LOOSE,
+            (None, (None, None), None, None, None),
+            (Some(to_third), None, |_| {}),
+        );
+        let (left, right) = (Client::new(left), Client::new(right));
+        advertised(binding, left).await;
+        assert_eq!(count(left, key).await, Ok(0));
+        let moved = eventually(binding, || async {
+            claims_as(right, THIRD, key).await == Ok(Ok(()))
+        });
+        assert!(moved.await, "the counter never retired");
+        Self {
+            left,
+            running,
+            third,
+        }
+    }
+}
+
+/// A call that a second silo sent on to a full grain waits on that silo. It is
+/// served once the grain has room, and refused while its caller still waits
+/// when it has none.
+pub async fn calls_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them<H: Harness>(
+    binding: H::Binding,
+) {
+    let key = 148;
+    let mut on = SentOn::new::<H>(&binding, key).await;
+    let left = on.left;
+    let asked = all_ask(left, key, 1);
+    let serving = async {
+        told::<H::Binding>(comes(&binding, &mut on.third).await, Err(Declined::Full));
+        let offer = comes(&binding, &mut on.third).await;
+        let frame = told::<H::Binding>(offer, Ok(()));
+        assert!(frame.header.leave.is_some(), "it has no leave");
+        assert_eq!(frame.peer, Some(LEFT));
+        answered(left, THIRD, &frame, 7).await;
+    };
+    assert_eq!(join(asked, serving).await.0, [Ok(7)]);
+
+    // The caller's silo knows by now where that grain lives.
+    let key = 150;
+    let mut on = SentOn::new::<H>(&binding, key).await;
+    let left = on.left;
+    let started = binding.now();
+    let asked = pin!(all_ask(left, key, 2));
+    let refusing = async {
+        loop {
+            let came = comes(&binding, &mut on.third).await;
+            told::<H::Binding>(came, Err(Declined::Full));
+        }
+    };
+    let Either::Left((asked, _)) = select(asked, pin!(refusing)).await;
+    let waited = binding.now().saturating_sub(started);
+    assert_eq!(asked, [Err(CallError::Refused); 2]);
+    assert!(
+        waited >= RESPONSE_TIMEOUT / 2 && waited < RESPONSE_TIMEOUT.saturating_sub(MARGIN / 2),
+        "the calls were refused after {waited:?}"
+    );
+}
+
+/// A silo that drains waits for the calls of another silo that it keeps for a
+/// full grain, whether they wait or are offered, and says that it was cut
+/// short when its window passed first. Their caller is answered all the same.
+pub async fn drains_wait_for_calls_kept_for_a_full_grain<H: Harness>(binding: H::Binding) {
+    for window in [None, Some(SETTLE)] {
+        let key = 149;
+        let mut on = SentOn::new::<H>(&binding, key).await;
+        let left = on.left;
+        let asked = all_ask(left, key, 2);
+        let playing = async {
+            for _ in 0..2 {
+                told::<H::Binding>(comes(&binding, &mut on.third).await, Err(Declined::Full));
+            }
+            let offer = comes(&binding, &mut on.third).await;
+            let mut draining = alloc::boxed::Box::pin(on.running.drain(DrainConfig { window }));
+            if window.is_some() {
+                let drained = in_time(&binding, "the drain", draining).await;
+                assert!(drained.cut_short, "{drained:?}");
+                let frame = told::<H::Binding>(offer, Ok(()));
+                answered(left, THIRD, &frame, 1).await;
+                let offer = comes(&binding, &mut on.third).await;
+                let frame = told::<H::Binding>(offer, Ok(()));
+                answered(left, THIRD, &frame, 2).await;
+                return;
+            }
+            let waits = pin!(binding.sleep(SETTLE));
+            let waits = matches!(select(&mut draining, waits).await, Either::Right(_));
+            assert!(waits, "the drain did not wait for the call that waits");
+            let frame = told::<H::Binding>(offer, Ok(()));
+            answered(left, THIRD, &frame, 1).await;
+            let coming = pin!(comes(&binding, &mut on.third));
+            let Either::Right((offer, _)) = select(&mut draining, coming).await else {
+                unreachable!("the drain did not wait for the call it let go");
+            };
+            // The ingress keeps no call now: only the offer is left.
+            let waits = pin!(binding.sleep(SETTLE));
+            let waits = matches!(select(&mut draining, waits).await, Either::Right(_));
+            assert!(waits, "the drain did not wait for the call that is offered");
+            let frame = told::<H::Binding>(offer, Ok(()));
+            answered(left, THIRD, &frame, 2).await;
+            let drained = in_time(&binding, "the drain", draining).await;
+            assert!(drained.is_clean(), "{drained:?}");
+        };
+        let (mut asked, ()) = join(asked, playing).await;
+        asked.sort_unstable_by_key(|asked| asked.unwrap_or_default());
+        assert_eq!(asked, [Ok(1), Ok(2)], "the window is {window:?}");
+    }
+}
+
+/// Expands the scenario of a full grain whose local callers never stop, for a
+/// [`Harness`] whose channels serve those who wait for room in order, as
+/// tokio's do. Embassy's promise no order, so it holds there only by chance.
+#[macro_export]
+macro_rules! fair_tests {
+    ($harness:ty) => {
+        #[test]
+        fn offered_calls_get_their_turn_among_local_callers() {
+            <$harness as $crate::Harness>::run(
+                $crate::queues::offered_calls_get_their_turn_among_local_callers::<$harness>,
+            );
+        }
+    };
+}

@@ -291,6 +291,18 @@ impl<S: Silo> Sink<S> {
         self.wire.is_some()
     }
 
+    /// What holds up the silo's drains for a request the ingress gets back, as
+    /// made by [`owing`](Self::owing): it goes on holding them.
+    pub(crate) fn into_held(mut self) -> Option<Hold<S>> {
+        match self.outcome.take() {
+            Some(Outcome::Owe(mut owed)) => owed.0.take(),
+            Some(
+                Outcome::Ignore | Outcome::Await(..) | Outcome::Board(..) | Outcome::Continue(..),
+            )
+            | None => None,
+        }
+    }
+
     /// Whether the outcome tells if a reply left, as made by
     /// [`owing`](Self::owing).
     pub(crate) const fn owes(&self) -> bool {

@@ -4,9 +4,12 @@ use core::future::Future;
 use core::hash::Hash;
 use core::marker::PhantomData;
 use core::pin::Pin;
+use core::pin::pin;
 use core::time::Duration;
 
 use derive_where::derive_where;
+use futures_util::future::Either;
+use futures_util::future::select;
 use teatro::Accepts;
 use teatro::Activation;
 use teatro::CallError;
@@ -85,7 +88,6 @@ use crate::host::ReplySender;
 use crate::host::Resolution;
 use crate::host::Resolver;
 use crate::host::Sink;
-use crate::host::recv_within;
 use crate::spawner::Underway;
 use crate::spawner::try_spawn_carrying;
 
@@ -740,10 +742,11 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
     /// # Errors
     ///
     /// [`CallError::Refused`] when the call was given up and never ran, as
-    /// when the silo holding the grain had no room for it, or it expired
-    /// before its turn. [`CallError::NoReply`] when the turn
-    /// failed, the reply was lost, the response timeout passed first, or
-    /// nobody knows whether the call ran.
+    /// when a grain on another silo had no room for it until the response
+    /// timeout passed, or it expired before its turn. [`CallError::NoReply`]
+    /// when the turn failed, the reply was lost, the response timeout passed
+    /// while the call was on its way to its grain or there, or nobody knows
+    /// whether the call ran.
     pub async fn reply(self) -> Result<T, CallError> {
         let reply = self.outcome().await?;
         downcast::<T>(reply).map_err(|NoReply| CallError::NoReply)
@@ -756,9 +759,16 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
 
     async fn outcome(mut self) -> Result<Reply, CallError> {
         let wait = self.until.saturating_sub(self.silo.binding().now());
-        let reply = recv_within(self.silo, &mut self.receiver, wait)
-            .await
-            .unwrap_or(Err(CallError::NoReply));
+        let lapsed = pin!(self.silo.binding().sleep(wait));
+        let reply = select(ChannelsOf::<S>::recv(&mut self.receiver), lapsed).await;
+        let reply = match reply {
+            Either::Left((reply, _)) => reply,
+            Either::Right(_) if timed_out(self.silo, self.until).await => {
+                ChannelsOf::<S>::try_recv(&mut self.receiver)
+            }
+            Either::Right(_) => None,
+        };
+        let reply = reply.unwrap_or(Err(CallError::NoReply));
         #[cfg(feature = "tracing")]
         self.call.record(
             "outcome",
@@ -770,6 +780,22 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
         );
         reply
     }
+}
+
+/// Whether the calls to other silos given up by `until`, when their caller
+/// stops waiting, heard how they ended: the calls grain knows whether each may
+/// have run. Without a network, or when that grain has no room to be asked, as
+/// on a binding that bounds its mailbox, nobody can tell.
+async fn timed_out<S: Silo>(silo: &'static S, until: Duration) -> bool {
+    let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
+    let asked = silo.network().is_some_and(|network| {
+        let msg = crate::cluster::TimeOut { at: until };
+        let asking = network.calls.try_deliver(silo, (), msg, |key, msg| {
+            Envelope::new(key, msg.into(), Sink::awaiting(answer), None)
+        });
+        asking.is_ok()
+    });
+    asked && ChannelsOf::<S>::recv(&mut answered).await.is_some()
 }
 
 async fn ask<S: Silo, T: 'static, M>(
@@ -1508,9 +1534,12 @@ pub enum Declined {
     /// response timeout. The peer learns the frame was
     /// [declined](teatro::system::Fate::Declined).
     Busy,
-    /// The mailbox of the grain that a call is for is open and has no room:
+    /// The mailbox of the grain that a call is for is open and has no room,
+    /// or had none for an offered call until its
+    /// [leave](teatro::system::Header::leave) ended:
     /// the call was certainly not queued. The peer learns that the grain is
-    /// [full](teatro::system::Fate::Full).
+    /// [full](teatro::system::Fate::Full), and keeps the call until it is its
+    /// turn to be offered to the grain, or its time runs out.
     Full,
     /// The silo is fenced and claims nothing until it renewed its lease;
     /// its claims lapse this long from now, when another silo may take the
@@ -1577,7 +1606,9 @@ macro_rules! links_side {
             /// now on, as before it sends it on to the silo that holds the
             /// grain, or when it reports it undelivered.
             /// While the ingress or that grain has no room, a call is declined
-            /// at once, and any other frame waits until its deadline or the
+            /// at once, unless it comes with
+            /// [leave](teatro::system::Header::leave) to wait for room at the
+            /// grain, and any other frame waits until its deadline or the
             /// response timeout, in a queue of the silo, which a drain waits
             /// for: dropping the future does not take it back. Links call it
             /// from the task that reads their transport, one per frame, and
@@ -1590,10 +1621,12 @@ macro_rules! links_side {
             /// ingress was full, for a call, or its ingress or the grain
             /// stayed full until the deadline of any other frame or the
             /// response timeout. [`Declined::Full`] when the grain had no
-            /// room for a call. The peer then reports the frame refused, and
-            /// tells whoever waits for the reply or the outcome of a call
-            /// that it never ran, which this silo does not, so a link that
-            /// lost this answer must not say so itself.
+            /// room for a call, at once or until its leave ended: the peer then
+            /// keeps the call for its next turn. When it gives a frame up, the
+            /// peer reports it refused, and tells whoever waits for the reply
+            /// or the outcome of a call that it never ran, which this silo
+            /// does not, so a link that lost this answer must not say so
+            /// itself.
             /// [`Declined::Unknown`] when nobody can tell whether the silo
             /// took a frame that is no call.
             /// [`Declined::Fenced`] when the silo is fenced and
@@ -1633,7 +1666,8 @@ macro_rules! links_side {
             /// says it must. It does not wait until a request to be sent
             /// again was. A one-way request or an outcome keeps its place
             /// until the silo heard all that, so that a drain of the silo
-            /// misses none.
+            /// misses none, and so does a call that was offered to a full grain
+            /// with its turn, which goes to the next call for that grain.
             ///
             /// A link whose peer's answer brought the outcome of the request
             /// calls [`settle_answered`](Self::settle_answered) instead.
@@ -1655,10 +1689,13 @@ macro_rules! links_side {
                     crate::cluster::Berth { peer: to.clone(), outcome }
                 });
                 let mut frame = frame;
-                let retried = matches!(
-                    fate,
-                    teatro::system::Fate::Fenced(_) | teatro::system::Fate::Unreachable | teatro::system::Fate::Gone
-                );
+                let origin = frame.peer.as_ref().or_else(|| silo.network().map(|network| &network.me));
+                let turn = origin.and_then(|origin| crate::cluster::turn_of(silo, &frame.header, origin));
+                let retried = match fate {
+                    teatro::system::Fate::Fenced(_) | teatro::system::Fate::Unreachable | teatro::system::Fate::Gone => true,
+                    teatro::system::Fate::Full => frame.header.waits.is_none(),
+                    teatro::system::Fate::Arrived | teatro::system::Fate::Declined | teatro::system::Fate::Unknown => false,
+                };
                 if retried && crate::cluster::for_grain(frame.header.kind) {
                     frame.header.ttl = frame.header.ttl.or(Some(silo.config().response_timeout));
                 }
@@ -1672,11 +1709,17 @@ macro_rules! links_side {
                         .is_some_and(|aftermath| aftermath.retry.is_some() || aftermath.lost.is_some());
                     let _given_back_last =
                         boarded.map(|berth| crate::delivery::Place::settling(silo, berth, returned));
+                    let mut turn = turn;
                     let Some(teatro::system::Aftermath { forget, unanswered, lost, retry }) = aftermath else {
                         return;
                     };
                     if let Some((from, frame, wait, loss)) = retry {
                         $flavor::retry(silo, from, frame, wait, loss).await;
+                        // The turn comes back as the calls grain hears of the
+                        // call.
+                        if let Some(turn) = turn.take() {
+                            turn.hand();
+                        }
                     }
                     if let Some((from, frame)) = forget {
                         let _ingress_gone = $flavor::aside(silo, None, Receive { from, frame }, |msg| {
@@ -1690,16 +1733,20 @@ macro_rules! links_side {
                     if let Some(lost) = lost {
                         crate::cluster::lose(silo, lost.header, lost.origin, lost.loss, None);
                     }
+                    if let Some(turn) = turn.filter(|_| fate == teatro::system::Fate::Unknown) {
+                        turn.lose();
+                    }
                 }
             }
 
             /// [`settle`](Self::settle) a one-way request that the peer `to`
             /// took, and whose answer brought `outcome`, the frame for the
             /// grain that made the request, and hand that to the silo. The
-            /// request gives its place to the next one as soon as the outcome has
-            /// one among outcomes, while the outcome may wait for room in its grain's mailbox: the turn that
-            /// makes that room may be waiting to send another request. A drain
-            /// of the silo waits for the one and then for the other. An
+            /// request gives its place to the next one as soon as the outcome
+            /// has one among outcomes, while the outcome may wait for room in
+            /// its grain's mailbox: the turn that makes that room may be
+            /// waiting to send another request. A drain of the silo waits for
+            /// the one and then for the other. An
             /// outcome that the silo cannot take now, as while it is fenced, is
             /// sent to the grain again, or reported lost.
             pub fn $settle_answered(

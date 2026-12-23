@@ -259,6 +259,7 @@ pub mod executor;
 pub mod firings;
 pub mod full;
 pub mod panics;
+pub mod queues;
 pub mod refusals;
 pub mod replay;
 pub mod timeouts;
@@ -346,6 +347,10 @@ pub trait CounterApi {
     fn poke(other: u32);
     /// Suite message `kit.counter.survey`.
     fn survey(other: u32);
+    /// Suite message `kit.counter.ring`: ask counter `other` for its count,
+    /// or, when `back`, to do the same with this one, awaiting the answer in
+    /// the turn. What came of it is the counter's last report.
+    fn ring(other: u32, back: bool);
     /// Outcome of a [`Survey`]: the count of the surveyed counter.
     #[outcome(Get)]
     fn reported(from: u32, count: Result<u32, CallError>);
@@ -534,6 +539,31 @@ impl<B: Binding + SpawnLocal> LocalHandle<Survey, Cx<Kit<B>, CounterApi>> for Co
         LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(cx, &to, Get, &me, other)
             .await
             .map_err(|_| ())
+    }
+}
+
+impl<B: Binding + SpawnLocal> LocalHandle<Ring, Cx<Kit<B>, CounterApi>> for Counter {
+    async fn handle(
+        &mut self,
+        Ring { other, back }: Ring,
+        cx: &mut Cx<Kit<B>, CounterApi>,
+    ) -> Result<(), ()> {
+        let me = *cx.id().key();
+        let to = GrainId::<CounterApi>::new(other);
+        let refused = Err(CallError::Refused);
+        self.report = Some(if back {
+            let (other, back) = (me, false);
+            match LocalCaller::call(cx, &to, Ring { other, back }).await {
+                Ok(ringing) => ringing.await.map(|()| 0),
+                Err(_) => refused,
+            }
+        } else {
+            match LocalCaller::call(cx, &to, Get).await {
+                Ok(asking) => asking.await,
+                Err(_) => refused,
+            }
+        });
+        Ok(())
     }
 }
 
@@ -3296,6 +3326,19 @@ kit_wire!(
         Unlisten { stream }, Swell { n };
     durations: Slow { duration }, Busy { duration }, Plod { duration }, Arm { due },
 );
+
+impl KitWire for Ring {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        write_pair(self.other, u32::from(self.back), out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        read_pair(bytes).map(|(other, back)| Self {
+            other,
+            back: back != 0,
+        })
+    }
+}
 
 impl KitWire for Enlist {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
@@ -14479,11 +14522,10 @@ pub async fn senders_beyond_every_place_wait_and_are_served_once<H: Harness>(bin
     }
 }
 
-/// More calls at once than a grain on another silo has room for are each
-/// answered before the response timeout, with their reply or, when the
-/// grain had no room, as refused, and each answered with its reply was
-/// handled once, and no other: a call refused is never handled.
-pub async fn calls_beyond_the_room_of_a_grain_elsewhere_are_answered_promptly_once<H: Harness>(
+/// More calls at once than a grain on another silo has room for wait for it on
+/// their own silo, and each is handled once and answered long before the
+/// response timeout.
+pub async fn calls_beyond_the_room_of_a_grain_elsewhere_are_all_served_once<H: Harness>(
     binding: H::Binding,
 ) {
     const CALLS: u32 = 16;
@@ -14495,21 +14537,14 @@ pub async fn calls_beyond_the_room_of_a_grain_elsewhere_are_answered_promptly_on
         waited < RESPONSE_TIMEOUT / 2,
         "the callers waited {waited:?}"
     );
-    assert!(
-        calls
-            .iter()
-            .all(|call| matches!(call, Ok(_) | Err(CallError::Refused))),
-        "{calls:?}"
-    );
-    let mut counts: Vec<u32> = calls.into_iter().flatten().collect();
-    counts.sort_unstable();
-    let answered = u32::try_from(counts.len()).unwrap_or(u32::MAX);
-    assert_eq!(counts, (1..=answered).collect::<Vec<_>>());
+    let mut counts = calls;
+    counts.sort_unstable_by_key(|count| count.unwrap_or_default());
+    assert_eq!(counts, (1..=CALLS).map(Ok).collect::<Vec<_>>());
     binding.sleep(RESPONSE_TIMEOUT).await;
     assert_eq!(
         count(right, 69).await,
-        Ok(answered),
-        "a call refused was handled"
+        Ok(CALLS),
+        "a call was handled twice"
     );
 }
 
@@ -14544,16 +14579,21 @@ async fn called_while_busy<H: Harness>(
     (called, waited, total)
 }
 
-/// A call to a grain on another silo whose mailbox is full is reported
-/// refused at once, not at the response timeout.
-pub async fn calls_to_a_full_grain_elsewhere_are_refused_at_once<H: Harness>(binding: H::Binding) {
+/// A call to a grain on another silo whose mailbox stays full is reported
+/// refused at the response timeout, as one to a grain here is handed back.
+pub async fn calls_to_a_full_grain_elsewhere_are_refused_at_the_response_timeout<H: Harness>(
+    binding: H::Binding,
+) {
     let (called, waited, _) = called_while_busy::<H>(binding, 70).await;
     assert_eq!(
         called,
         Err(CallError::Refused),
         "the call to the full grain"
     );
-    assert!(waited < RESPONSE_TIMEOUT / 4, "the refusal took {waited:?}");
+    assert!(
+        (RESPONSE_TIMEOUT..RESPONSE_TIMEOUT * 3 / 2).contains(&waited),
+        "the refusal took {waited:?}"
+    );
 }
 
 /// A call refused by a grain on another silo whose mailbox was full is
@@ -15429,8 +15469,8 @@ macro_rules! conformance_tests {
             one_way_frames_unconfirmed_on_the_way_to_the_holder_are_lost_by_hosts,
             calls_their_link_never_confirmed_ask_the_directory_again,
             senders_beyond_every_place_wait_and_are_served_once,
-            calls_beyond_the_room_of_a_grain_elsewhere_are_answered_promptly_once,
-            calls_to_a_full_grain_elsewhere_are_refused_at_once,
+            calls_beyond_the_room_of_a_grain_elsewhere_are_all_served_once,
+            calls_to_a_full_grain_elsewhere_are_refused_at_the_response_timeout,
             calls_refused_by_a_full_grain_elsewhere_are_never_handled,
             calls_lost_on_their_way_get_no_reply,
             calls_refused_once_sent_again_are_refused,
@@ -15498,7 +15538,27 @@ macro_rules! conformance_tests {
             calls_handed_over_tell_how_long_their_caller_waits,
             calls_nobody_takes_over_are_refused_while_their_caller_waits,
             calls_that_waited_for_a_link_say_what_is_left_of_their_wait,
+            calls_that_waited_for_a_link_say_what_is_left_of_their_time_to_live,
             items_no_task_can_hand_to_unknown_subscribers_are_reported_refused,
+        );
+        $crate::conformance_tests!(@queues $harness;
+            calls_to_a_full_grain_elsewhere_are_served_once_it_has_room,
+            calls_shorter_than_the_margin_are_served_once_there_is_room,
+            calls_to_a_grain_elsewhere_that_stays_full_are_refused_at_the_end,
+            calls_refused_as_room_appears_never_run,
+            full_grains_hold_up_no_idle_grain_of_their_silo,
+            grains_that_call_each_other_while_full_go_on_after_their_deadline,
+            calls_waiting_for_a_full_grain_follow_it_home_from_a_drained_silo,
+            calls_to_a_full_grain_take_turns_in_order,
+            calls_that_time_out_hear_whether_they_were_away,
+            offered_calls_a_fence_holds_back_are_refused_and_never_sent,
+            waiting_calls_follow_a_grain_a_fenced_silo_lost,
+            waiting_calls_wait_for_room_at_home_too,
+            calls_waiting_for_a_grain_whose_silo_crashed_end_in_time,
+            offers_whose_receipts_are_lost_keep_their_turns,
+            calls_nobody_waits_for_get_no_turn,
+            calls_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them,
+            drains_wait_for_calls_kept_for_a_full_grain,
         );
         $crate::conformance_tests!(@delivery $harness;
             messages_outlast_activations_that_idle_out,
@@ -15686,6 +15746,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::full::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@queues $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::queues::$scenario::<$harness>,
                 );
             }
         )*

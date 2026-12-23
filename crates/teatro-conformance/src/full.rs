@@ -867,6 +867,66 @@ pub async fn items_no_task_can_hand_to_unknown_subscribers_are_reported_refused<
     assert_eq!(count(client, 61).await, Ok(0));
 }
 
+/// A call with a time to live that a silo sent on, and that waited for room at
+/// a full link, tells the silo it reaches what is left of both of its times
+/// from when the link took it.
+pub async fn calls_that_waited_for_a_link_say_what_is_left_of_their_time_to_live<H: Harness>(
+    binding: H::Binding,
+) {
+    let (offer, mut handed) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let tuning = Tuning {
+        links: Capacity::ONE,
+        ..Tuning::LOOSE
+    };
+    let ((left, mut to_right, _third), _running) = watched_holding::<H>(
+        binding.clone(),
+        Role::Host,
+        ClusterConfig::default(),
+        tuning,
+        (None, None, None, None),
+        Some(Holding::InTurn(offer, true)),
+    );
+    let client = Client::new(left);
+    let keys = [124, 125, 126];
+    for (key, id) in keys.into_iter().zip(7..) {
+        claim_as(client, RIGHT, key).await;
+        let mut call = add_one(key, Kind::Call(id));
+        call.header.ttl = Some(RESPONSE_TIMEOUT * 2);
+        call.header.waits = Some(RESPONSE_TIMEOUT * 2);
+        assert_eq!(client.receive_local(THIRD, call).await, Ok(()));
+    }
+    let held_back = RESPONSE_TIMEOUT / 4;
+    // The link holds one call and its mailbox another, so that the third
+    // waits for room.
+    binding.sleep(held_back).await;
+    let let_go = async {
+        while let Some(decide) = <H::Binding as Binding>::Channels::recv(&mut handed).await {
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, true);
+        }
+    };
+    let taken = async {
+        let mut last = None;
+        for _ in keys {
+            let (received, receipt) =
+                <H::Binding as Binding>::Channels::recv(&mut to_right).await?;
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+            let header = received.frame.header;
+            assert!(matches!(header.kind, Kind::Call(_)));
+            last = header.ttl.zip(header.waits);
+        }
+        last
+    };
+    let Either::Right((Some((ttl, waits)), _)) = select(pin!(let_go), pin!(taken)).await else {
+        unreachable!("the last call does not say both of its times");
+    };
+    let most = (RESPONSE_TIMEOUT * 2).saturating_sub(held_back);
+    assert!(ttl <= most, "the call that waited says it lives {ttl:?}");
+    assert!(
+        waits <= most,
+        "the call that waited says it waits {waits:?}"
+    );
+}
+
 /// A call that waited for room at a full link tells the silo it reaches how
 /// long its caller waits from when the link took it.
 pub async fn calls_that_waited_for_a_link_say_what_is_left_of_their_wait<H: Harness>(

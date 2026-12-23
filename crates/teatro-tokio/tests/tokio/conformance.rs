@@ -41,6 +41,8 @@ teatro_conformance::timer_tests!(Harness);
 
 teatro_conformance::panic_tests!(Harness);
 
+teatro_conformance::fair_tests!(Harness);
+
 /// How long the process may take that a panic is to end, on a busy machine.
 const WITHIN: Duration = Duration::from_secs(60);
 

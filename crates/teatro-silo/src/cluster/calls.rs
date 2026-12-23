@@ -1,3 +1,5 @@
+mod queues;
+
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -17,8 +19,14 @@ use teatro::LocalHandle;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::SiloOnly;
+use teatro::system::CallId;
 use teatro::system::SpawnApi;
 
+pub use self::queues::Callee;
+pub(crate) use self::queues::Departure;
+pub(crate) use self::queues::Freed;
+pub(crate) use self::queues::Queues;
+pub(crate) use self::queues::Waits;
 use super::BufferOf;
 use super::Decoder;
 use super::PeerOf;
@@ -51,6 +59,15 @@ use crate::spawner::try_spawn_detached;
 /// grain hands out, so that no full mailbox drops one; a [`Landed`] wakes the
 /// grain to read them.
 ///
+/// It also owns the queue of each grain on another silo that had no room for
+/// a call: whose turn it is to be offered to it, and for each call whether it
+/// is waiting, when nothing but this silo has it, or away, when it may run.
+/// It marks a call away before each attempt, and waiting again only once that
+/// came back for certain, so that it alone can tell how a call ended. While a
+/// queue exists, a call to its grain waits for a turn before it leaves. The
+/// ingress keeps the calls that came back, and hears from this grain, over a
+/// channel of its own, when each leaves again.
+///
 /// Calls and their replies go through the same mailbox, so a call is always
 /// registered before its reply arrives. A peer wrote the reply, so a task of
 /// its own decodes it: a codec that panics there costs one caller its reply,
@@ -69,6 +86,12 @@ pub trait CallsApi<S: Silo> {
     fn forget(_: Forget);
     #[accepts]
     #[local]
+    fn given_back(_: GivenBack<S>);
+    #[accepts]
+    #[local]
+    fn time_out(_: TimeOut);
+    #[accepts]
+    #[local]
     fn board(_: Board<S>);
     #[accepts]
     #[local]
@@ -79,10 +102,13 @@ pub trait CallsApi<S: Silo> {
 }
 
 /// A call is about to leave: its reply, decoded with `decode`, goes to
-/// `reply`, unless it arrives after `until`. Answered with the call's
+/// `reply`, unless it arrives after `until`. `grant` hears the call's
 /// correlation id, the next value of the silo's counter that no awaited
-/// call has, once the silo awaits the call; with `None` when the silo
-/// awaits too many calls already: that call must not leave. Calls take no
+/// call has, once the silo awaits the call; or that the silo
+/// awaits too many calls already: that call must not leave. While the grain
+/// `to` has a queue, `grant` hears first that the call waits, and hears its id
+/// once it has a turn, which it gives back if it does not use it. A sender that
+/// stops waiting closes `grant`. Calls take no
 /// place among the requests on their way to their peer.
 ///
 /// A correlation id is unique among the calls its silo awaits, and only
@@ -90,14 +116,21 @@ pub trait CallsApi<S: Silo> {
 /// call, and links never hand a frame for an earlier incarnation to a
 /// later one.
 #[derive(Message)]
-#[message(name = "_teatro.calls.expect", reply = Option<u64>)]
+#[message(name = "_teatro.calls.expect", reply = ())]
 pub struct Expect<S: Silo> {
+    /// The grain it is for.
+    pub to: Callee<BufferOf<S>>,
+    /// Whether it waits for a turn while that grain has a queue, rather than
+    /// leave at once.
+    pub queues: bool,
     /// Where the reply goes.
     pub reply: ReplySender<S>,
     /// Reads the reply.
     pub decode: Decoder<S>,
     /// When the caller stops waiting.
     pub until: Duration,
+    /// Where the call hears that it may leave: room for two answers.
+    pub grant: ReplySender<S>,
 }
 
 impl<S: Silo> fmt::Debug for Expect<S> {
@@ -125,6 +158,51 @@ pub struct Answer<B> {
 pub struct Forget {
     /// Correlation id of the call.
     pub id: u64,
+}
+
+/// The call `call` certainly reached no mailbox, and the ingress keeps its
+/// frame: its peer gave it back or was never reached, or it found no room
+/// here. It waits until this grain lets it leave again, wherever the grain
+/// `to` lives then, or gives it up.
+#[derive(Message)]
+#[message(name = "_teatro.calls.given_back", reply = ())]
+pub struct GivenBack<S: Silo> {
+    /// The call.
+    pub call: CallId<PeerOf<S>>,
+    /// The grain it is for.
+    pub to: Callee<BufferOf<S>>,
+    /// When it is given up.
+    pub until: Duration,
+    /// When it may leave again at the earliest.
+    pub rests: Duration,
+    /// Whether its grain had no room: then it waits in the queue of that
+    /// grain, which begins with it if there is none.
+    pub full: bool,
+    /// Whether it was offered with leave to wait, which it is not again
+    /// once that leave ended.
+    pub offered: bool,
+}
+
+impl<S: Silo> fmt::Debug for GivenBack<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GivenBack")
+            .field("call", &self.call)
+            .field("until", &self.until)
+            .field("full", &self.full)
+            .field("offered", &self.offered)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A caller stops waiting at `at`, the end of its call's response timeout.
+/// Before this is answered, every call given up by then heard how it ended: as
+/// refused while it was waiting, and with nothing while it was away. The silo
+/// awaits none of them any more, and sends none again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Message)]
+#[message(name = "_teatro.calls.time_out", reply = ())]
+pub struct TimeOut {
+    /// When it stops waiting, on the silo's clock.
+    pub at: Duration,
 }
 
 /// A request, or the outcome of one, asks for a place among those on their
@@ -169,13 +247,15 @@ impl<S: Silo> fmt::Debug for Board<S> {
 
 /// Places came back: requests that took them arrived at their peer, or
 /// never will. Wakes the grain, which reads every place given back before
-/// each turn, and gives each to the next request waiting for its peer.
+/// each turn, and gives each to the next request waiting for its peer; or
+/// turns of its queues did, or it is time to go on with them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Message)]
 #[message(name = "_teatro.calls.landed", reply = ())]
 pub struct Landed;
 
 /// A drain asks what is still on its way: once every peer that requests are
-/// on their way to now had none for a moment, `told` hears how many requests
+/// on their way to now had none for a moment, and every call that is offered to
+/// a full grain now came back or arrived, `told` hears how many requests
 /// ever came back to the silo, to be sent again through its ingress or to be
 /// told as lost.
 /// When that is no more than before, and the ingress has handed on what it
@@ -209,15 +289,39 @@ type Returned<S> = (Berth<PeerOf<S>>, bool);
 pub(crate) struct Landing<S: Silo> {
     requests: <ChannelsOf<S> as Channels>::Sender<Returned<S>>,
     outcomes: <ChannelsOf<S> as Channels>::Sender<Returned<S>>,
+    turns: <ChannelsOf<S> as Channels>::Sender<Freed<S>>,
 }
 
+/// Where the calls grain reads the turns given back.
+pub(crate) type Turns<S> = <ChannelsOf<S> as Channels>::Receiver<Freed<S>>;
+
 impl<S: Silo> Landing<S> {
-    /// A channel of `capacity` for the places of requests and another for those
-    /// of outcomes, and what the calls grain needs of each, in that order.
-    pub(crate) fn open(capacity: Capacity) -> (Self, [Places<S>; 2]) {
+    /// A channel of `capacity` for the places of requests, another for those
+    /// of outcomes, and one for turns, and what the calls grain needs of each,
+    /// in that order.
+    pub(crate) fn open(capacity: Capacity) -> (Self, [Places<S>; 2], Turns<S>) {
         let (requests, for_requests) = Places::open(capacity);
         let (outcomes, for_outcomes) = Places::open(capacity);
-        (Self { requests, outcomes }, [for_requests, for_outcomes])
+        let (turns, freed) = ChannelsOf::<S>::channel(capacity);
+        let landing = Self {
+            requests,
+            outcomes,
+            turns,
+        };
+        (landing, [for_requests, for_outcomes], freed)
+    }
+
+    /// Where turns are given back.
+    pub(crate) const fn turns(&self) -> &<ChannelsOf<S> as Channels>::Sender<Freed<S>> {
+        &self.turns
+    }
+
+    /// Give back the turn of `call`, or tell that nobody knows how the call
+    /// fared if it is `lost`; whether the calls grain is there to hear it. A
+    /// channel that is full of the turns of calls whose leave ended long ago
+    /// only delays it: the turn comes back once its leave ended.
+    pub(crate) fn free(&self, call: CallId<PeerOf<S>>, lost: bool) -> bool {
+        ChannelsOf::<S>::try_send(&self.turns, (call, lost)).is_ok()
     }
 
     /// Give back the place `berth`; whether the calls grain is there to take
@@ -258,9 +362,11 @@ impl<S: Silo> Places<S> {
     }
 }
 
-/// A drain waiting for the requests on their way to `peers`.
+/// A drain waiting for the requests on their way to `peers`, and for the
+/// calls `offered` to full grains.
 struct Sounding<S: Silo> {
     peers: Vec<PeerOf<S>>,
+    offered: Vec<CallId<PeerOf<S>>>,
     told: Teller<S>,
 }
 
@@ -278,6 +384,9 @@ struct Pending<S: Silo> {
     reply: ReplySender<S>,
     decode: Decoder<S>,
     until: Duration,
+    /// Whether nothing but this silo has the call, as it came back and did not
+    /// leave again.
+    waiting: bool,
 }
 
 /// The grain behind [`CallsApi`].
@@ -297,6 +406,7 @@ pub struct Calls<S: Silo> {
     /// How many requests came back to the silo so far.
     returned: usize,
     soundings: Vec<Sounding<S>>,
+    queues: Queues<S>,
 }
 
 impl<S: Silo> Lane<S> {
@@ -358,6 +468,7 @@ impl<S: Silo> Calls<S> {
         capacity: Option<usize>,
         in_flight: Option<usize>,
         [requests, outcomes]: [Places<S>; 2],
+        queues: Queues<S>,
     ) -> Self {
         Self {
             pending: HashMap::new(),
@@ -370,6 +481,7 @@ impl<S: Silo> Calls<S> {
             outcomes,
             returned: 0,
             soundings: Vec::new(),
+            queues,
         }
     }
 
@@ -435,8 +547,13 @@ impl<S: Silo> Calls<S> {
     }
 
     /// Give every place given back since the last turn to the next request
-    /// waiting for it.
-    fn absorb(&mut self) {
+    /// waiting for it, and go on with the queues.
+    fn absorb(&mut self, silo: &'static S) {
+        self.absorb_places();
+        self.catch_up(silo.binding().now());
+    }
+
+    fn absorb_places(&mut self) {
         while let Some((berth, returned)) = ChannelsOf::<S>::try_recv(&mut self.requests.landings)
             .or_else(|| ChannelsOf::<S>::try_recv(&mut self.outcomes.landings))
         {
@@ -450,7 +567,12 @@ impl<S: Silo> Calls<S> {
         let flying = |(_, lane): &(&PeerOf<S>, &Lane<S>)| lane.flying() > 0;
         let peers = self.lanes.iter().filter(flying);
         let peers = peers.map(|(peer, _)| peer.clone()).collect();
-        self.soundings.push(Sounding { peers, told });
+        let offered = self.queues.offered().cloned().collect();
+        self.soundings.push(Sounding {
+            peers,
+            offered,
+            told,
+        });
         self.answer_soundings();
     }
 
@@ -462,10 +584,19 @@ impl<S: Silo> Calls<S> {
         self.answer_soundings();
     }
 
+    /// The call `call` that was offered came back, arrived or was lost: let
+    /// the drains know.
+    fn calm_turn(&mut self, call: &CallId<PeerOf<S>>) {
+        for sounding in &mut self.soundings {
+            sounding.offered.retain(|other| other != call);
+        }
+        self.answer_soundings();
+    }
+
     fn answer_soundings(&mut self) {
         let returned = self.returned;
         self.soundings.retain(|sounding| {
-            let waits = !sounding.peers.is_empty();
+            let waits = !(sounding.peers.is_empty() && sounding.offered.is_empty());
             if !waits {
                 let _drain_gone = ChannelsOf::<S>::try_send(&sounding.told, returned);
             }
@@ -515,21 +646,72 @@ impl<S: Silo> Calls<S> {
         }
     }
 
-    fn expire(&mut self, silo: &'static S) {
-        let now = silo.binding().now();
-        self.pending.retain(|_, pending| pending.until > now);
+    /// Await no more what was to end by `now`: the caller of a call that is
+    /// waiting hears that it was refused, and that of any other nothing.
+    fn expire(&mut self, now: Duration) {
+        let queues = &mut self.queues;
+        self.pending.retain(|&id, pending| {
+            if pending.until > now {
+                return true;
+            }
+            if pending.waiting {
+                let refused = Err(CallError::Refused);
+                let _caller_gone = ChannelsOf::<S>::try_send(&pending.reply, refused);
+                queues.expire(id);
+            }
+            false
+        });
     }
 
-    fn expect(
+    fn expect(&mut self, now: Duration, expect: Expect<S>) {
+        self.expire(now);
+        if expect.queues && self.queues.has(&expect.to) {
+            self.wait_in_line(now, expect);
+        } else {
+            self.register(expect, None, false);
+        }
+    }
+
+    /// Await the call, unless the silo awaits too many already, and tell its
+    /// sender that it may leave, on a turn of its grain's queue until `turn`
+    /// if it has one, and whether it `waited` for that: the call's id, unless
+    /// it does not leave.
+    fn register(
         &mut self,
-        silo: &'static S,
         Expect {
+            to,
             reply,
             decode,
             until,
+            grant,
+            ..
         }: Expect<S>,
+        turn: Option<Duration>,
+        waited: bool,
     ) -> Option<u64> {
-        self.expire(silo);
+        let id = self.await_reply(reply, decode, until);
+        let departure = Departure {
+            id,
+            to,
+            turn: turn.filter(|_| id.is_some()),
+            waited,
+        };
+        let granted = ChannelsOf::<S>::try_send(&grant, Ok(Reply(Box::new(departure))));
+        if granted.is_err()
+            && let Some(id) = id
+        {
+            self.pending.remove(&id);
+            return None;
+        }
+        id
+    }
+
+    fn await_reply(
+        &mut self,
+        reply: ReplySender<S>,
+        decode: Decoder<S>,
+        until: Duration,
+    ) -> Option<u64> {
         if self
             .capacity
             .is_some_and(|capacity| self.pending.len() >= capacity)
@@ -549,6 +731,7 @@ impl<S: Silo> Calls<S> {
                 reply,
                 decode,
                 until,
+                waiting: false,
             },
         );
         Some(id)
@@ -558,16 +741,23 @@ impl<S: Silo> Calls<S> {
     /// has no reply; an encoded reply is left for the future returned to
     /// decode and hand on. When that future panics or never runs, the way to
     /// the caller is dropped with it, which the caller hears as
-    /// [`CallError::NoReply`].
+    /// [`CallError::NoReply`]. A call answered while it was waiting never
+    /// leaves again.
     fn answer(
         &mut self,
         silo: &'static S,
         Answer { id, reply }: Answer<BufferOf<S>>,
     ) -> Option<impl Future<Output = ()> + use<S>> {
-        self.expire(silo);
+        self.expire(silo.binding().now());
         let Pending {
-            reply: to, decode, ..
+            reply: to,
+            decode,
+            waiting,
+            ..
         } = self.pending.remove(&id)?;
+        if waiting {
+            self.let_go(id);
+        }
         match reply {
             Ok(encoded) => Some(async move {
                 let outcome = silo
@@ -583,9 +773,11 @@ impl<S: Silo> Calls<S> {
         }
     }
 
-    fn forget(&mut self, silo: &'static S, Forget { id }: Forget) {
-        self.expire(silo);
-        self.pending.remove(&id);
+    fn forget(&mut self, now: Duration, Forget { id }: Forget) {
+        self.expire(now);
+        if self.pending.remove(&id).is_some_and(|call| call.waiting) {
+            self.let_go(id);
+        }
     }
 }
 
@@ -599,9 +791,11 @@ macro_rules! handlers {
                 &mut self,
                 msg: Expect<S>,
                 cx: &mut Cx<S, CallsApi<S>>,
-            ) -> impl Future<Output = Result<Option<u64>, Infallible>> $($send)* {
-                self.absorb();
-                ready(Ok(self.expect(cx.silo(), msg)))
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.absorb(cx.silo());
+                self.expect(cx.silo().binding().now(), msg);
+                self.plan_ahead();
+                ready(Ok(()))
             }
         }
 
@@ -617,13 +811,14 @@ macro_rules! handlers {
                 msg: Answer<BufferOf<S>>,
                 cx: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb();
                 let silo = cx.silo();
+                self.absorb(silo);
                 let unplaced = self.answer(silo, msg).and_then(|decoding| {
                     let decoding: $task = Box::pin(decoding);
                     let refused = silo.binding().$method(decoding).err()?;
                     try_spawn_detached(silo, refused).err()
                 });
+                self.plan_ahead();
                 async move {
                     // Nobody has room for the task, which happens only on
                     // executors with a bounded queue, such as embassy's. The
@@ -645,10 +840,11 @@ macro_rules! handlers {
             fn handle(
                 &mut self,
                 msg: Board<S>,
-                _: &mut Cx<S, CallsApi<S>>,
+                cx: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb();
+                self.absorb(cx.silo());
                 self.board(msg);
+                self.plan_ahead();
                 ready(Ok(()))
             }
         }
@@ -660,9 +856,10 @@ macro_rules! handlers {
             fn handle(
                 &mut self,
                 Landed: Landed,
-                _: &mut Cx<S, CallsApi<S>>,
+                cx: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb();
+                self.absorb(cx.silo());
+                self.plan_ahead();
                 ready(Ok(()))
             }
         }
@@ -674,10 +871,11 @@ macro_rules! handlers {
             fn handle(
                 &mut self,
                 msg: Sound<S>,
-                _: &mut Cx<S, CallsApi<S>>,
+                cx: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb();
+                self.absorb(cx.silo());
                 self.sound(msg);
+                self.plan_ahead();
                 ready(Ok(()))
             }
         }
@@ -691,8 +889,41 @@ macro_rules! handlers {
                 msg: Forget,
                 cx: &mut Cx<S, CallsApi<S>>,
             ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb();
-                self.forget(cx.silo(), msg);
+                self.absorb(cx.silo());
+                self.forget(cx.silo().binding().now(), msg);
+                self.plan_ahead();
+                ready(Ok(()))
+            }
+        }
+
+        impl<S: Silo> $handle<GivenBack<S>, Cx<S, CallsApi<S>>> for Calls<S>
+        where
+            $($bounds)*
+        {
+            fn handle(
+                &mut self,
+                msg: GivenBack<S>,
+                cx: &mut Cx<S, CallsApi<S>>,
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.absorb(cx.silo());
+                self.take_back(cx.silo().binding().now(), msg);
+                self.plan_ahead();
+                ready(Ok(()))
+            }
+        }
+
+        impl<S: Silo> $handle<TimeOut, Cx<S, CallsApi<S>>> for Calls<S>
+        where
+            $($bounds)*
+        {
+            fn handle(
+                &mut self,
+                TimeOut { at }: TimeOut,
+                cx: &mut Cx<S, CallsApi<S>>,
+            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
+                self.absorb(cx.silo());
+                self.expire(at.max(cx.silo().binding().now()));
+                self.plan_ahead();
                 ready(Ok(()))
             }
         }
@@ -710,19 +941,26 @@ handlers!(
 );
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use alloc::boxed::Box;
     use alloc::vec::Vec;
+    use core::num::NonZeroUsize;
     use core::time::Duration;
+
+    use teatro::runtime::Fingerprint;
 
     use super::Berth;
     use super::Board;
+    use super::Callee;
     use super::Calls;
+    use super::Departure;
     use super::Expect;
     use super::Landing;
     use super::Lane;
     use super::Load;
+    use super::Queues;
     use super::Sound;
+    use crate::binding::Binding as _;
     use crate::binding::Capacity;
     use crate::binding::Channels as _;
     use crate::binding::Silo;
@@ -733,7 +971,7 @@ mod tests {
     use crate::host::ReplyReceiver;
     use crate::still::Still;
 
-    struct Wire;
+    pub(crate) struct Wire;
 
     impl Cluster for Wire {
         type Codec = Standalone;
@@ -741,7 +979,7 @@ mod tests {
         type Peer = u8;
     }
 
-    struct Probe {
+    pub(crate) struct Probe {
         binding: Still,
         config: SiloConfig,
     }
@@ -766,16 +1004,24 @@ mod tests {
             binding: Still(Duration::ZERO),
             config: SiloConfig::default(),
         }));
-        let (_, places) = Landing::open(Capacity::Unbounded);
-        let calls = Calls::new(capacity, Some(1), places);
+        let calls = calls_with(capacity, Capacity::Unbounded);
         (silo, calls)
     }
 
     /// A calls grain with `room` places for requests, one of them for each
     /// peer, and as many for outcomes.
     fn places(room: usize) -> Calls<Probe> {
-        let (_, places) = Landing::open(Capacity::from_const(room));
-        Calls::new(None, Some(1), places)
+        calls_with(None, Capacity::from_const(room))
+    }
+
+    /// A calls grain that awaits at most `capacity` calls at once, its channels
+    /// having `room`, and one place for each peer.
+    fn calls_with(capacity: Option<usize>, room: Capacity) -> Calls<Probe> {
+        let (landing, places, freed) = Landing::open(room);
+        let (words, _ingress) = ChannelsOf::<Probe>::channel(room);
+        let freeing = landing.turns();
+        let queues = Queues::new(NonZeroUsize::MIN, Duration::ZERO, words, freeing, freed);
+        Calls::new(capacity, Some(1), places, queues)
     }
 
     /// Ask for a place on the way to `peer`, and hand back where it is
@@ -935,14 +1181,22 @@ mod tests {
     /// awaits it.
     fn expect(calls: &mut Calls<Probe>, silo: &'static Probe) -> Option<u64> {
         let (reply, _replies) = ChannelsOf::<Probe>::channel(Capacity::ONE);
-        calls.expect(
-            silo,
-            Expect {
-                reply,
-                decode: |_, _| None,
-                until: Duration::MAX,
-            },
-        )
+        let (grant, mut granted) = ChannelsOf::<Probe>::channel(Capacity::ONE);
+        let to = Callee {
+            interface: Fingerprint::from(1),
+            key: Vec::new(),
+        };
+        let expect = Expect {
+            to,
+            queues: true,
+            reply,
+            decode: |_, _| None,
+            until: Duration::MAX,
+            grant,
+        };
+        calls.expect(silo.binding().now(), expect);
+        let departure = ChannelsOf::<Probe>::try_recv(&mut granted)?.ok()?;
+        departure.0.downcast::<Departure<Vec<u8>>>().ok()?.id
     }
 
     #[test]

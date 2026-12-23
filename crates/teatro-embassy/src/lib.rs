@@ -100,11 +100,18 @@
 //! Queues the silo configures as unbounded by default, such as activator
 //! and spawner mailboxes, therefore make senders wait once `N` are queued,
 //! and hand their messages back if no room comes before the response
-//! timeout. Calls from other silos do not wait: those beyond the `N` that
-//! the mailbox of the silo's ingress holds are refused at once. Choose `N`
-//! above the largest burst of requests one interface
-//! usually receives before the driver runs again, so that senders rarely
-//! wait.
+//! timeout. Calls from other silos beyond the `N` that the mailbox of the
+//! silo's ingress holds are refused at once. Choose `N` above the largest
+//! burst of requests one interface usually receives before the driver runs
+//! again, so that senders rarely wait.
+//!
+//! A call to a grain on another silo that is full waits on its caller's silo,
+//! which has at most `N` of them, to all grains together, wait at those grains'
+//! silos at a time, however many
+//! [`ClusterConfig::offers`](teatro_silo::ClusterConfig::offers) allows each.
+//! Embassy wakes all that wait for room in a channel, and the first to run
+//! takes it, so there is no line: local senders that never pause can keep such
+//! a call from its turn until its time runs out.
 //!
 //! The queue of tasks to start has a capacity of its own, `T`, the second
 //! parameter of [`Embassy`]. It must hold every task handed to the binding

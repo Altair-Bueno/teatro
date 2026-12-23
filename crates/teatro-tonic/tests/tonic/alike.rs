@@ -138,7 +138,7 @@ async fn one_way_messages_wait_for_room_from_any_silo() {
 
 /// Have the grain [`KEY`] run turn 1 and queue message 2, so that it has no
 /// room, call it, and tell what the call learns while it stays full, or
-/// `None` when it waits, and what it learns in the end.
+/// `None` when it waits, and what it learns once the grain goes on.
 async fn call_a_full_grain(hosting: Hosting, from: From) -> (Option<Learnt>, Learnt) {
     let mut pair = Pair::start(tight(hosting), hosting).await;
     let own = pair.host.caller;
@@ -155,16 +155,15 @@ async fn call_a_full_grain(hosting: Hosting, from: From) -> (Option<Learnt>, Lea
     (meanwhile, learnt)
 }
 
-/// A call to a full grain waits for room on the grain's own silo, and then
-/// runs. One from another silo is refused while the grain is still full.
+/// A call to a full grain waits for room, and then runs, whichever silo made
+/// it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn full_grains_have_calls_of_their_silo_wait_and_refuse_others() {
-    let refused = Learnt::Told(Err(CallError::Refused));
+async fn full_grains_have_calls_from_any_silo_wait() {
     for hosting in [Hosting::Kept, Hosting::Pooled] {
-        let own = call_a_full_grain(hosting, From::TheGrainsSilo).await;
-        assert_eq!(own, (None, Learnt::Told(Ok(3))), "{hosting:?}");
-        let other = call_a_full_grain(hosting, From::AnotherSilo).await;
-        assert_eq!(other, (Some(refused), refused), "{hosting:?}");
+        for from in [From::TheGrainsSilo, From::AnotherSilo] {
+            let learnt = call_a_full_grain(hosting, from).await;
+            assert_eq!(learnt, (None, Learnt::Told(Ok(3))), "{hosting:?} {from:?}");
+        }
     }
 }
 
