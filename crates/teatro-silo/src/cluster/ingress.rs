@@ -165,7 +165,7 @@ pub(crate) fn lose<S: Silo>(
     #[cfg(feature = "tracing")]
     crate::trace::lost(&given_up.header, given_up.origin.as_ref(), loss, to);
     #[cfg(not(feature = "tracing"))]
-    let _untraced = to;
+    let _: Option<(&'static str, &dyn fmt::Debug)> = to;
     fatal_call("an undelivered hook", || silo.undelivered(&given_up));
 }
 
