@@ -15386,6 +15386,7 @@ macro_rules! conformance_tests {
             calls_tell_how_long_their_caller_waits,
             calls_handed_over_tell_how_long_their_caller_waits,
             calls_nobody_takes_over_are_refused_while_their_caller_waits,
+            calls_that_waited_for_a_link_say_what_is_left_of_their_wait,
             items_no_task_can_hand_to_unknown_subscribers_are_reported_refused,
         );
         $crate::conformance_tests!(@delivery $harness;

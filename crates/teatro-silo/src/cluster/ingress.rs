@@ -691,7 +691,7 @@ macro_rules! flavor {
                 times.stamp(now, &mut frame.header);
                 let until = delivery::until(silo, times.leaves_by());
                 let confirmed_by = confirmed_by(now, times.gives_up, times.ends);
-                delivery::hand(silo, peer, frame, times.deadline, until, confirmed_by).await
+                delivery::hand(silo, peer, frame, until, confirmed_by).await
             }
 
             /// [`transmit`] `frame` to `holder`, which this silo knows to

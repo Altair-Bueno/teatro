@@ -1120,7 +1120,7 @@ macro_rules! delivery {
                         };
                         let until = until(silo, deadline.into_iter().chain(gives_up).min());
                         let confirmed_by = super::confirmed_by(now, gives_up, sink.ends());
-                        match hand(silo, peer, frame, deadline, until, confirmed_by).await {
+                        match hand(silo, peer, frame, until, confirmed_by).await {
                             Handed::Taken => {
                                 sink.release();
                                 return Crossed::Sent;
@@ -1295,7 +1295,6 @@ macro_rules! delivery {
                 silo: &'static S,
                 peer: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
-                deadline: Option<Duration>,
                 until: Duration,
                 ends: Option<Duration>,
             ) -> Handed
@@ -1303,6 +1302,7 @@ macro_rules! delivery {
                 S: Silo,
                 $($remote)*
             {
+                let stamped = silo.binding().now();
                 let place = if boards(silo, frame.header.kind) {
                     let load = if is_outcome(frame.header.kind) { Load::Outcome } else { Load::Request };
                     let Some(place) = board(silo, peer.clone(), load, until).await else {
@@ -1312,15 +1312,16 @@ macro_rules! delivery {
                 } else {
                     None
                 };
-                depart(silo, peer, frame, deadline, until, ends, place).await
+                depart(silo, peer, frame, stamped, until, ends, place).await
             }
 
-            /// [`hand`], for a frame that holds `place`, if it boards.
+            /// [`hand`], for a frame that holds `place`, if it boards, whose
+            /// header says what was left of its times at `stamped`.
             async fn depart<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
-                mut frame: Frame<BufferOf<S>, PeerOf<S>>,
-                deadline: Option<Duration>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                stamped: Duration,
                 until: Duration,
                 ends: Option<Duration>,
                 place: Option<Place<S>>,
@@ -1329,9 +1330,6 @@ macro_rules! delivery {
                 S: Silo,
                 $($remote)*
             {
-                if let (Some(deadline), Some(_)) = (deadline, frame.header.ttl) {
-                    frame.header.ttl = Some(deadline.saturating_sub(silo.binding().now()));
-                }
                 let (sender, mut receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let handed = to_pinned(
                     silo,
@@ -1339,7 +1337,11 @@ macro_rules! delivery {
                     peer.clone(),
                     (frame, place),
                     Some(until),
-                    move |key, (frame, place)| {
+                    move |key, (mut frame, place)| {
+                        let waited = silo.binding().now().saturating_sub(stamped);
+                        let left = |time: Duration| time.saturating_sub(waited);
+                        frame.header.ttl = frame.header.ttl.map(left);
+                        frame.header.waits = frame.header.waits.map(left);
                         let sink = match place.and_then(Place::hand) {
                             Some(berth) => Sink::boarded(sender, silo, berth),
                             None => Sink::awaiting(sender),
@@ -1483,7 +1485,7 @@ macro_rules! delivery {
                     peer: None,
                 };
                 let until = until(silo, terms.leaves_by());
-                let handed = hand(silo, peer, frame, terms.deadline, until, terms.ends).await;
+                let handed = hand(silo, peer, frame, until, terms.ends).await;
                 if handed == Handed::Taken {
                     sink.release();
                     return Offered::Sent;

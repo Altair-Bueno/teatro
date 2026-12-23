@@ -15,6 +15,7 @@ use core::time::Duration;
 use derive_where::derive_where;
 use futures_util::future::Either;
 use futures_util::future::join;
+use futures_util::future::join_all;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
@@ -36,8 +37,8 @@ use super::FENCE_MARGIN;
 use super::Get;
 use super::HELD;
 use super::Harness;
-use super::Holding;
 use super::Held;
+use super::Holding;
 use super::KEPT;
 use super::KeeperApi;
 use super::Kept;
@@ -86,6 +87,7 @@ use super::steered_cluster;
 use super::tick;
 use super::tuned_cluster;
 use super::watched;
+use super::watched_holding;
 use super::watched_in;
 use super::watched_with;
 use super::wired_cluster;
@@ -863,4 +865,56 @@ pub async fn items_no_task_can_hand_to_unknown_subscribers_are_reported_refused<
     assert_eq!(count(client, NEVER_RECEIVED).await, Ok(0));
     assert_eq!(count(client, REFUSED).await, Ok(1));
     assert_eq!(count(client, 61).await, Ok(0));
+}
+
+/// A call that waited for room at a full link tells the silo it reaches how
+/// long its caller waits from when the link took it.
+pub async fn calls_that_waited_for_a_link_say_what_is_left_of_their_wait<H: Harness>(
+    binding: H::Binding,
+) {
+    let (offer, mut handed) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let tuning = Tuning {
+        links: Capacity::ONE,
+        ..Tuning::LOOSE
+    };
+    let ((left, mut to_right, _third), _running) = watched_holding::<H>(
+        binding.clone(),
+        Role::Host,
+        ClusterConfig::default(),
+        tuning,
+        (None, None, None, None),
+        Some(Holding::InTurn(offer, true)),
+    );
+    let client = Client::new(left);
+    let keys = [121, 122, 123];
+    for key in keys {
+        claim_as(client, RIGHT, key).await;
+    }
+    let held_back = RESPONSE_TIMEOUT / 4;
+    // The link holds one call and its mailbox another, so that the third
+    // waits for room.
+    let calls = join_all(keys.map(|key| ask::<_, CounterApi, _>(client, key, Add(1))));
+    let taken = async {
+        binding.sleep(held_back).await;
+        let mut waits = alloc::vec::Vec::new();
+        for _ in keys {
+            let decide = <H::Binding as Binding>::Channels::recv(&mut handed).await?;
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, true);
+            let (received, receipt) =
+                <H::Binding as Binding>::Channels::recv(&mut to_right).await?;
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+            waits.push(received.frame.header.waits);
+        }
+        Some(waits)
+    };
+    let Either::Right((waits, _)) = select(pin!(calls), pin!(taken)).await else {
+        unreachable!("nobody answers the calls");
+    };
+    let Some(&[_, _, Some(last)]) = waits.as_deref() else {
+        unreachable!("the link did not take three calls: {waits:?}");
+    };
+    assert!(
+        last <= RESPONSE_TIMEOUT.saturating_sub(held_back),
+        "the call that waited says {last:?}"
+    );
 }

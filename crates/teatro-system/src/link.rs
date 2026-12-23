@@ -52,17 +52,21 @@ pub struct Header {
     pub kind: Kind,
     /// Time left before the request expires, from
     /// [`Message::TTL`](teatro_core::Message::TTL), as the sender computed it
-    /// just before the frame left; `None` never expires. The receiving silo
-    /// counts it from the frame's arrival, so transit time is not part of it.
+    /// when the mailbox of its link had room for the frame; `None` never
+    /// expires. The receiving silo counts it from the frame's arrival, so
+    /// neither the time in the link's mailbox nor the transit time is part
+    /// of it.
     pub ttl: Option<Duration>,
     /// How long whoever made the call still waits for its reply, on a
-    /// [`Kind::Call`], as the sender computed it just before the frame left.
+    /// [`Kind::Call`], as the sender computed it when the mailbox of its link
+    /// had room for the frame.
     /// A call queued for its grain runs even after that, unless its
     /// [`ttl`](Self::ttl) passed too: this only tells a silo that holds the
     /// call for another one until when its caller hears what became of it.
     /// `None` when nobody waits, as for a call whose outcome goes to a
     /// [`Continuation`], or the sender did not say. Like the `ttl`, it is
-    /// counted from the frame's arrival.
+    /// counted from the frame's arrival, so neither the time in the link's
+    /// mailbox nor the transit time is part of it.
     pub waits: Option<Duration>,
     /// How many silos forwarded the frame because the grain it names had
     /// moved on; silos stop forwarding past their own limit.
