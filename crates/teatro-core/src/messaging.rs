@@ -218,10 +218,12 @@ pub trait Outcome<M: Message>:
 /// [`CallError::Refused`] when it certainly never ran.
 ///
 /// Once the silo cannot tell whether the call reached its grain, as when a
-/// connection broke, `R` arrives as [`CallError::NoReply`]. If the call ran
-/// after all, its real outcome may still follow as a second `R`, with the
-/// same context. Nothing arrives when a silo that holds the call or its
-/// outcome crashes.
+/// connection broke, `R` arrives as [`CallError::NoReply`]. What became of
+/// the call may still follow as a second `R`, with the same context: its
+/// reply if it ran after all, but also another [`CallError`]. Nothing arrives
+/// when a silo that holds the call or its outcome crashes, nor when the
+/// outcome itself is lost on its way to another silo. A grain that must not
+/// wait for ever sets a timer.
 pub trait LocalCallInto<I, M, J, R>
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
