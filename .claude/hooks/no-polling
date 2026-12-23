@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Refuses foreground commands that only wait: a cached context expires after a few idle minutes.
+input="$(cat)"
+if jq -e '
+  (.tool_input.run_in_background != true) and
+  ((.tool_input.command // "") |
+    test("\\b(for|while|until)\\b[\\s\\S]*\\bdo\\b[\\s\\S]*\\bsleep\\s+[0-9$]") or
+    test("(^|[;&|(\\n])\\s*sleep\\s+([2-9][0-9]|[0-9]{3,}|[0-9.]+[mh])"))
+' >/dev/null <<<"$input"; then
+  jq -n '{hookSpecificOutput: {hookEventName: "PreToolUse", permissionDecision: "deny",
+    permissionDecisionReason: "Do not wait by sleeping or polling. Start the long command itself with run_in_background: true, then end your turn: a notification wakes you when it ends. If the job already runs in the background, just end your turn."}}'
+fi

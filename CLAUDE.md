@@ -11,4 +11,4 @@ Read [HACKING.md](HACKING.md) before changing anything: its rules are binding. W
 - Other agents may be working in other worktrees of this repository, which share the stash list, the git hooks and the machine:
   - never use a bare `git stash`, nor a rebase with autostash;
   - stop only processes you started, by their id, never by name;
-  - run `cargo clean` in a worktree once its work is done, and keep its branch.
+  - run `mbx clean` and then `cargo clean` in a worktree once its work is done, and keep its branch: `cargo clean` alone leaves what mr-boxington keeps for it.

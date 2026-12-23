@@ -46,14 +46,14 @@ A change is ready when `lint`, `check-fmt`, `typos`, `check-docs`, `check-embedd
 - Behaviour every binding must share is a scenario in [teatro-conformance](crates/teatro-conformance/src/lib.rs) or its submodules, run by each `Harness`. Prefer one to a test in a single binding's crate.
 - A known fault gets a scenario too, even when it is not fixed yet: it goes in the `@open` list with its reason. `cargo nextest run --run-ignored only` runs those. The change that fixes the fault moves the scenario to the normal list.
 - A test that fails only under load is still a fault to explain. Run it alone and repeatedly before calling it flaky.
-- Run some crates with `--workspace -E 'package(a) | package(b)'`, not `-p a -p b`: the crates' dev features are only unified across the workspace.
+- While working, test the one crate you change with `-p <crate>`. Several at once need `--workspace -E 'package(a) | package(b)'`, not `-p a -p b`, as the crates' dev features are only unified across the workspace. That builds the test programs of every crate, about four times the work, so leave it to `mise run verify` where you can.
 - Benchmarks, and tests against real NATS or etcd servers, are only trustworthy with nothing else building.
 
 ## Branches and commits
 
 Write the test first. Who decides what is in [docs/vision.md](docs/vision.md).
 
-Conventional Commits, with `!` and a `BREAKING CHANGE` footer when an API or a behaviour breaks. The history is the changelog: put there what changed, why, and what was measured. Work reaches `master` in two steps. `mise run land` rebases a reviewed branch onto `sweep`, checks only formatting and spelling, and moves `sweep` to it. `mise run verify` then runs every check once on whatever `sweep` holds by then, and fast-forwards `master` when all pass. So `master` always passed every check, while `sweep` may be broken for a while. Nothing is pushed without the owner.
+Conventional Commits, with `!` and a `BREAKING CHANGE` footer when an API or a behaviour breaks. The history is the changelog: put there what changed, why, and what was measured. Work reaches `master` in two steps. `mise run land` rebases a reviewed branch onto `sweep` and moves `sweep` to it. It checks formatting and spelling, that the rebase brought no replaced text back into a document, and, when both sides changed code, that they compile together. `mise run verify` then runs every check once on whatever `sweep` holds by then, and fast-forwards `master` when all pass. So `master` always passed every check, while `sweep` may be broken for a while. Nothing is pushed without the owner.
 
 Each piece of parallel work has its own git worktree and branch.
 
@@ -68,14 +68,20 @@ Work runs without anyone waiting for the owner. Each role hands on only its resu
 | [Builder](.claude/agents/builder.md)                      | the code and its tests, in a worktree of its own                 | a branch and at most 20 lines to its lead |
 | [Reviewer](.claude/agents/reviewer.md), new for each item | what is wrong with the diff                                      | `LAND` or `FIX`, and its findings         |
 
-**The coordinator** starts a lead for the next item whenever the limits below allow it: faults that lose or repeat messages first, then what other items wait for, then the rest. Two leads never work on the same files. It reads reports, not diffs, and looks into the code only when a lead stops or two reports disagree. It decides what a lead hands up, as [docs/vision.md](docs/vision.md) says, and starts something else meanwhile. It commits to `master` itself only documents and agent files.
+**The coordinator** starts a lead for the next item whenever the limits below allow it: faults that lose or repeat messages first, then what other items wait for, then the rest. Two leads never work on the same files. It reads reports, not diffs, and looks into the code only when a lead stops or two reports disagree. It decides what a lead hands up, as [docs/vision.md](docs/vision.md) says, and starts something else meanwhile. It commits only documents and agent files itself, to `sweep`: it mends no code, not even a broken `sweep`.
+
+- It starts a lead with a name, such as `lead-36`, and with the decisions already taken, and gives each piece of work the files it alone may touch.
+- It asks the owner before a decision about how the system behaves when something fails, and before it uses the whole machine again after a pause, since the owner may be using it.
+- It changes a rule in the agent files, for the agents that start afterwards, instead of sending it to everyone.
+- It keeps the state of the loop in an untracked file under `.claude/notes-archive/`, brought up to date at each landing, so that a new session can take over at any time.
+- An agent that shows no activity for 15 minutes may be waiting for a permission nobody will give: it looks once.
 
 **Review.** Lints and tests find what they can first: the builder runs clippy and the tests it touches before a review starts. Then:
 
 1. The reviewer reads the diff against [REVIEW.md](REVIEW.md), without the builder's report.
 2. On `FIX`, the builder mends the findings, or the lead rejects one with a reason, and the same reviewer reads what changed.
 3. After two rounds with real faults left, the lead stops and the coordinator decides: another design, a smaller item, or none.
-4. On `LAND`, `mise run land` checks that the reviewed commit is the one landing and puts it on `sweep`.
+4. On `LAND`, `mise run land` checks that the reviewed commit is the one landing and puts it on `sweep`. Faults of wording alone are no `FIX`: the reviewer gives the text, and what changes only documents and comments as it asked lands without another look.
 
 **Verifying.** Nobody runs a check that `verify` runs anyway, except on what they touch: failing late costs less than checking twice. The coordinator starts `mise run verify` whenever `sweep` is ahead of `master` and none is running. When it fails, `master` stays, and the lead whose change broke it mends it in a new branch or reverts it; until then only that mend matters for `sweep`.
 
@@ -83,11 +89,12 @@ A kind of fault that reviews find twice becomes a line in REVIEW.md, or better, 
 
 **Limits**, set by the disk, 16 GB of memory and 10 cores:
 
-- at most three leads, and no new one with less than 40 GB of disk free, since the build of one worktree reaches 20 GB;
-- cargo runs through [mr-boxington](https://mr-boxington.jdx.dev), as `mise.toml` sets up: every worktree shares its cache, and all builds and test runs share its pool of cores, so nobody passes job or thread counts of their own. Its limits are set per machine: `mbx settings set gc.max_total_size 50GiB`, `gc.min_free_size 20GiB`, `scheduler.tests true` and `learned_incremental false`;
+- as many leads as there are open items whose files no running work touches, each ending with its item. Usage may run out, as long as it was spent on the work: no agent is started only to fill a gap;
+- no build with less than 18 GB of disk free, since one takes 4 to 6 GB. When it runs short, clean the worktrees of finished work first;
+- cargo runs through [mr-boxington](https://mr-boxington.jdx.dev), as `mise.toml` sets up: every worktree shares its cache, and all builds share its pool of cores, so nobody passes job or thread counts of their own. Its limits are set per machine: `mbx settings set gc.max_total_size 50GiB`, `gc.min_free_size 20GiB`, `scheduler.tests false` (test runs waited for cores longer than they ran), `learned_incremental false`, and `share_workspace_root true`, without which it mixes up macro crates of different worktrees (E0463);
 - the whole suite runs only in `mise run verify`, and benchmarks only with nothing else running;
-- a builder on Sonnet for mechanical items, on Opus for the engine, the directories and the router;
-- nobody polls a running agent or repeats its work.
+- every agent is started with its model named: Sonnet for builders and reviewers, Opus for changes to concurrency, leases, claims, fences, drains, replay or delivery and for their first review, and after a Sonnet builder failed twice at the same thing;
+- nobody polls a running agent or job, or repeats its work: whoever waits ends its turn and is woken. Every message wakes an agent that then reads its whole context again, so it is sent only to someone who must act.
 
 **The loop stops** when the backlog holds only items marked **Waits**, or when `master` fails a check, which `verify` should make impossible: then mending it is the only work.
 

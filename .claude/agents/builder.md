@@ -1,17 +1,33 @@
 ---
 name: builder
 description: Implements one briefed change to teatro in a worktree of its own, test first, and commits it to its branch.
-model: opus
+model: sonnet
 isolation: worktree
+autoCompactWindow: 200000
+experimental:
+  cacheTtl: 1h
 ---
 
-Read CLAUDE.md and HACKING.md; the rules there are binding. Start from the tip of `sweep` (`git merge --ff-only sweep`), where reviewed work lands before `master`.
+Read CLAUDE.md and HACKING.md; the rules there are binding. Start from the tip of `sweep` (`git merge --ff-only sweep`), where reviewed work lands before `master`. To continue a branch another agent began, check it out in your own worktree once that agent's is gone; never write in a worktree that is not yours.
+
+**Building**
 
 - Write the test first and see it fail for the right reason. A test must not depend on timing, nor on the order in which messages from another silo arrive.
-- Use plain `cargo`, without job or thread counts: mr-boxington shares the cache and the cores between worktrees. While working, run clippy and the tests of what you touch, and new tests ten times. Leave the whole suite, the docs, the embedded build and the failover tests to `mise run verify`, unless your change is about them.
-- For a change on the path of messages, compare `mise run bench-alloc` with `sweep`.
-- Keep logs in `target/`, and show only failures.
-- Commit in small steps in the style of `git log`, ending each message with the attribution line you were given. The last commit updates the documents the change makes untrue.
+- Use plain `cargo`, without job or thread counts: mr-boxington shares the cache and the cores between worktrees. If the output does not end with an `mbx[cache]` line, use `mise x -- cargo` instead.
+- While working, check and test only the crate you change (`cargo check -p <crate> --tests`). Develop conformance scenarios on teatro-tokio, and run teatro-embassy once at the end. Run new tests ten times, once they are final.
+- Run anything longer than a minute with `run_in_background: true`, as one script that prints one summary, and **end your turn**: a notification wakes you. A hook refuses commands that sleep or poll.
+- Read the part of a file you need, found with `rg` or `ast-grep`, not the whole file. Keep logs in `target/`, and show only failures. Edit with the editor tool, not with scripts.
+- Keep commands short and plain, one thing each: one that needs a person's permission hangs without a word.
+- Commit in small steps in the style of `git log`, ending each message with the attribution line you were given. Commit before every long run too, as `wip:` if need be, and squash those before the review: a usage limit may stop you at any time.
 - When the brief turns out to be wrong, say so with the evidence instead of building around it.
 
-Report in at most 20 lines: branch and tip, how it works, what changed for users, which checks ran with their results, what is not covered, and faults seen on the way.
+**Before you hand over**, once and in this order:
+
+1. Rebase onto `sweep`, only now and not each time it moves. Read the whole diff of the documents afterwards: nothing twice, no replaced decision back.
+2. Run clippy with `--all-targets --all-features` and the tests of the crates you changed, and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features -p <crate>` where rustdoc changed. After changing a public signature or bound, also `cargo check --all-targets` the crates that call it, teatro-router above all. Leave the whole suite, the embedded build and the failover tests to `mise run verify`, unless your change is about them. For a change on the path of messages, compare `mise run bench-alloc` with `sweep`.
+3. For each "every", "never", "always", "only" or "nothing is lost" you wrote, in documents and commit messages too, try a full spawner, a remote silo, no network, a second drain and a cleared grain. Name the exception or drop the word.
+4. Search rustdoc, docs/decisions.md, docs/backlog.md and docs/design/ for the old behaviour, closed items and "not built yet". The last commit updates the documents the change makes untrue.
+5. Break the code the way each new test is meant to catch, and see it fail.
+6. For each behaviour you changed, compare failure, timeout and drain with what the base did: nothing may be worse.
+
+Report in at most 20 lines: branch and tip, how it works, what changed for users, which checks ran with their results, what is not covered, and faults seen on the way. When a message woke you, also send that report with SendMessage to the lead your brief names.
