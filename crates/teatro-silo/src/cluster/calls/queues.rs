@@ -74,14 +74,31 @@ pub(crate) struct Departure<B> {
 pub(crate) struct Waits;
 
 /// Turns given back: whose, and whether the call may still wait at its grain,
-/// as nobody knows how it fared. Such a turn stays out until its leave ended.
+/// as nobody knows how it fared. Such a turn stays out until its leave ended,
+/// unless that ended before.
 pub(crate) type Freed<S> = (CallId<PeerOf<S>>, bool);
 
 /// The queue of one grain.
 struct Line<S: Silo> {
-    waiting: VecDeque<Waiting<S>>,
-    /// How many of its turns are out.
+    /// The calls that wait, each with its place in the order of all calls, by
+    /// which they are sorted.
+    waiting: VecDeque<(u64, Waiting<S>)>,
+    /// How many of its turns are out, not counting those of late calls.
     out: usize,
+    /// Whether it stands in the rota.
+    listed: bool,
+}
+
+impl<S: Silo> Line<S> {
+    /// Whether a call waits in it that may have one of its `offers` turns.
+    fn wants(&self, offers: usize) -> bool {
+        !self.waiting.is_empty() && self.out < offers
+    }
+
+    /// Whether nothing waits in it and no turn of it is out.
+    fn is_over(&self) -> bool {
+        self.waiting.is_empty() && self.out == 0
+    }
 }
 
 /// A call waiting for a turn.
@@ -97,6 +114,8 @@ struct Kept<S: Silo> {
     to: Callee<BufferOf<S>>,
     /// When it is given up.
     until: Duration,
+    /// Its place in the order of all calls.
+    order: u64,
     stage: Stage,
 }
 
@@ -112,32 +131,80 @@ enum Stage {
     Spent,
 }
 
-/// A turn that is out: a call that was offered, and did not come back.
+/// The turn of a call that was offered, and of which no word came back that
+/// settles it.
 struct Turn<S: Silo> {
     to: Callee<BufferOf<S>>,
+    /// The call's place in the order of all calls.
+    order: u64,
     /// When its leave ends.
     ends: Duration,
-    /// Whether nobody knows how the call fared.
-    lost: bool,
+    /// When the call is given up.
+    until: Duration,
+    fate: Fate,
+}
+
+impl<S: Silo> Turn<S> {
+    /// When something becomes of it without any word of the call.
+    const fn next(&self) -> Duration {
+        match self.fate {
+            Fate::Out | Fate::Lost => self.ends,
+            Fate::Late => self.until,
+        }
+    }
+}
+
+/// What is known of a call that was offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// It may wait at its grain: its turn is out, and drains wait for it.
+    Out,
+    /// Its leave ended, so that the next call has its turn, but word of how it
+    /// fared is still to come: drains wait for that until the call is given up.
+    Late,
+    /// Nobody will know how it fared: its turn stays out until its leave
+    /// ended, but no drain waits for it.
+    Lost,
 }
 
 /// Every queue, the calls that came back, and the turns that are out.
 ///
-/// No more turns are out than each of the two channels they pass through has
-/// room for: `words`, on which the ingress hears whose turn it is, and
-/// `freed`, on which turns come back. What finds `words` full waits until the
-/// ingress read it, which wakes the grain each time it does.
+/// Calls have one order, in which the grain first heard of them: of one this
+/// silo made as it asked to leave, and of one it sent on for another silo as
+/// that first came back. Each queue is sorted by it, however often a call
+/// leaves and comes back, so that a call passes none that was there before it,
+/// and calls that other silos keep sending do not pass those made here. Only a
+/// call that comes back although it was lost and its leave ended counts as one
+/// that is new.
+///
+/// The turn of a call goes to the next one of its grain as its leave ends, or
+/// sooner if the call arrived or came back. There is room for a limited number
+/// of turns, those of late calls included: as many as each of the two channels
+/// they pass through holds, which are `words`, on which the ingress hears whose
+/// turn it is, and `freed`, on which turns come back. While there is no more
+/// room, the grains whose queues want a turn stand in `rota`, and get one each,
+/// in rotation. What finds `words` full waits until the ingress read it, which
+/// wakes the grain each time it does.
 pub(crate) struct Queues<S: Silo> {
     lines: HashMap<Callee<BufferOf<S>>, Line<S>>,
     kept: HashMap<CallId<PeerOf<S>>, Kept<S>>,
     turns: HashMap<CallId<PeerOf<S>>, Turn<S>>,
+    /// The places in the order of the calls of other silos that left again
+    /// without being offered, in case they come back, and when each is given
+    /// up. A call of this silo has its place among those awaited.
+    away: HashMap<CallId<PeerOf<S>>, (u64, Duration)>,
+    /// The grains whose queues want a turn and wait for room for one, the next
+    /// one first.
+    rota: VecDeque<Callee<BufferOf<S>>>,
+    /// The place in the order of the next call heard of.
+    order: u64,
     /// How many turns of one queue may be out.
     offers: usize,
     /// How long before a call is given up its leave ends, at most.
     margin: Duration,
     words: Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
     freed: Turns<S>,
-    /// How many turns may be out, to all grains together.
+    /// How many turns there may be, of all grains together.
     room: usize,
     /// Calls given up that the ingress still has to hear of, and whether
     /// their time ran out.
@@ -146,8 +213,7 @@ pub(crate) struct Queues<S: Silo> {
     next: Option<Duration>,
     /// The instant the ingress was asked to wake the grain at.
     asked: Option<Duration>,
-    /// Whether something could not go on for want of room in a channel, or
-    /// as every turn is out.
+    /// Whether something could not go on for want of room in `words`.
     stuck: bool,
 }
 
@@ -170,6 +236,9 @@ impl<S: Silo> Queues<S> {
             lines: HashMap::new(),
             kept: HashMap::new(),
             turns: HashMap::new(),
+            away: HashMap::new(),
+            rota: VecDeque::new(),
+            order: 0,
             offers: offers.get(),
             margin,
             words,
@@ -187,9 +256,16 @@ impl<S: Silo> Queues<S> {
         self.lines.contains_key(to)
     }
 
-    /// The turns that are out of calls whose fate is still to come.
+    /// The place in the order of a call heard of now for the first time.
+    pub(super) const fn place(&mut self) -> u64 {
+        let place = self.order;
+        self.order = place.wrapping_add(1);
+        place
+    }
+
+    /// The calls that were offered whose fate is still to come.
     pub(super) fn offered(&self) -> impl Iterator<Item = &CallId<PeerOf<S>>> {
-        let offered = |(call, turn): (_, &Turn<S>)| (!turn.lost).then_some(call);
+        let offered = |(call, turn): (_, &Turn<S>)| (turn.fate != Fate::Lost).then_some(call);
         self.turns.iter().filter_map(offered)
     }
 
@@ -232,46 +308,82 @@ impl<S: Silo> Queues<S> {
         until.saturating_sub(self.margin.min(left / 2))
     }
 
-    /// Put a call at the end of the queue of `to`.
-    fn line_up(&mut self, to: &Callee<BufferOf<S>>, waiting: Waiting<S>) {
+    /// Put a call into the queue of `to`, at its place in the `order`.
+    fn line_up(&mut self, to: &Callee<BufferOf<S>>, order: u64, waiting: Waiting<S>) {
         if let Some(line) = self.lines.get_mut(to) {
-            line.waiting.push_back(waiting);
+            let at = line.waiting.partition_point(|(other, _)| *other < order);
+            line.waiting.insert(at, (order, waiting));
             return;
         }
-        let waiting = VecDeque::from([waiting]);
-        self.lines.insert(to.clone(), Line { waiting, out: 0 });
+        let line = Line {
+            waiting: VecDeque::from([(order, waiting)]),
+            out: 0,
+            listed: false,
+        };
+        self.lines.insert(to.clone(), line);
     }
 
-    /// The turn of `call` is over: whose queue it was of, if it was out.
-    fn give_back(&mut self, call: &CallId<PeerOf<S>>) -> Option<Callee<BufferOf<S>>> {
-        let to = self.turns.remove(call)?.to;
-        if let Some(line) = self.lines.get_mut(&to) {
+    /// The queue of `to` stands in the rota if it wants a turn, behind those
+    /// that do already.
+    fn list(&mut self, to: Callee<BufferOf<S>>) {
+        if let Some(line) = self.lines.get_mut(&to)
+            && !line.listed
+            && line.wants(self.offers)
+        {
+            line.listed = true;
+            self.rota.push_back(to);
+        }
+    }
+
+    /// The leave of a call to `to` whose turn was out is over.
+    fn come_in(&mut self, to: &Callee<BufferOf<S>>) {
+        if let Some(line) = self.lines.get_mut(to) {
             line.out = line.out.saturating_sub(1);
+        }
+    }
+
+    /// The turn of `call` is over: whose queue it was of, if there was one.
+    fn give_back(&mut self, call: &CallId<PeerOf<S>>) -> Option<Callee<BufferOf<S>>> {
+        let Turn { to, fate, .. } = self.turns.remove(call)?;
+        match fate {
+            Fate::Out | Fate::Lost => self.come_in(&to),
+            Fate::Late => {}
         }
         Some(to)
     }
 
-    /// The next call in the queue of `to`, while a turn is free for it.
-    fn next_in(&mut self, to: &Callee<BufferOf<S>>) -> Option<Waiting<S>> {
+    /// The next call in the queue of `to`, while one of its turns is free.
+    fn next_in(&mut self, to: &Callee<BufferOf<S>>) -> Option<(u64, Waiting<S>)> {
         let line = self.lines.get_mut(to)?;
-        if line.waiting.is_empty() || line.out >= self.offers {
-            return None;
-        }
-        if self.turns.len() >= self.room {
-            self.stuck = true;
+        if !line.wants(self.offers) {
             return None;
         }
         line.waiting.pop_front()
     }
 
-    /// `call` has a turn of the queue of `to` until `ends`.
-    fn take_turn(&mut self, call: CallId<PeerOf<S>>, to: Callee<BufferOf<S>>, ends: Duration) {
-        if let Some(line) = self.lines.get_mut(&to) {
+    /// `call` has a `turn` that is out.
+    fn take_turn(&mut self, call: CallId<PeerOf<S>>, turn: Turn<S>) {
+        if let Some(line) = self.lines.get_mut(&turn.to) {
             line.out += 1;
         }
-        let lost = false;
-        self.turns.insert(call, Turn { to, ends, lost });
-        self.note(ends);
+        self.note(turn.ends);
+        self.turns.insert(call, turn);
+    }
+
+    /// Drop the calls that wait no more at `now`, and then the queues that are
+    /// over.
+    fn prune(&mut self, now: Duration) {
+        let kept = &self.kept;
+        self.lines.retain(|_, line| {
+            line.waiting.retain(|(_, waiting)| match waiting {
+                Waiting::Caller(expect) => expect.until > now,
+                Waiting::Kept(call) => kept.contains_key(call),
+            });
+            !line.is_over()
+        });
+        let lines = &self.lines;
+        self.rota.retain(|to| lines.contains_key(to));
+        self.away.retain(|_, (_, until)| *until > now);
     }
 }
 
@@ -309,62 +421,80 @@ impl<S: Silo> Calls<S> {
     /// Give up what ended by `now`, let what may leave leave, and find out
     /// what comes next.
     fn sweep(&mut self, now: Duration) {
-        let queues = &mut self.queues;
-        let over: Vec<_> = queues
-            .turns
-            .iter()
-            .filter(|(_, turn)| turn.ends <= now)
-            .map(|(call, _)| call.clone())
-            .collect();
+        let queues = &self.queues;
+        let mut over = Vec::new();
+        for (call, turn) in &queues.turns {
+            if turn.next() <= now {
+                over.push((turn.order, call.clone()));
+            }
+        }
         let mut expired = Vec::new();
         let mut rested = Vec::new();
         for (call, kept) in &queues.kept {
             if kept.until <= now {
-                expired.push(call.clone());
+                expired.push((kept.order, call.clone()));
             } else if matches!(kept.stage, Stage::Rests(until) if until <= now) {
-                rested.push(call.clone());
+                rested.push((kept.order, call.clone()));
             }
         }
-        for call in over {
-            self.queues.give_back(&call);
-            self.calm_turn(&call);
+        for calls in [&mut over, &mut expired, &mut rested] {
+            calls.sort_unstable_by_key(|(order, _)| *order);
         }
-        for call in expired {
+        for (_, call) in over {
+            self.end_leave(now, &call);
+        }
+        for (_, call) in expired {
             self.queues.kept.remove(&call);
             self.refuse(&call);
             self.queues.end(call, true);
         }
-        for call in rested {
-            self.go_on(now, call);
+        for (_, call) in rested {
+            if !self.go_on(now, call) {
+                break;
+            }
         }
-        let queues = &mut self.queues;
-        for line in queues.lines.values_mut() {
-            line.waiting.retain(|waiting| match waiting {
-                Waiting::Caller(expect) => expect.until > now,
-                Waiting::Kept(call) => queues.kept.contains_key(call),
-            });
-        }
-        let lines: Vec<_> = queues.lines.keys().cloned().collect();
-        for to in lines {
-            self.serve(now, &to);
-        }
+        self.queues.prune(now);
+        self.share(now);
         self.look_ahead();
+    }
+
+    /// The leave of `call` ended by `now`, or, if it was late, its time: the
+    /// next call may have its turn. Drains wait for one that is late until its
+    /// time ran out, and then hear nothing, so that they do not end clean.
+    fn end_leave(&mut self, now: Duration, call: &CallId<PeerOf<S>>) {
+        let Some(turn) = self.queues.turns.get_mut(call) else {
+            return;
+        };
+        let to = turn.to.clone();
+        if turn.fate == Fate::Out && turn.until > now {
+            turn.fate = Fate::Late;
+            self.queues.come_in(&to);
+        } else {
+            let silent = turn.fate != Fate::Lost;
+            self.queues.give_back(call);
+            if silent {
+                self.forsake(call);
+            }
+        }
+        self.queues.list(to);
     }
 
     /// Find the earliest instant at which something ends or may leave.
     fn look_ahead(&mut self) {
         let queues = &self.queues;
-        let turns = queues.turns.values().map(|turn| turn.ends);
+        let turns = queues.turns.values().map(Turn::next);
         let kept = queues.kept.values().map(|kept| match kept.stage {
             Stage::Rests(until) => kept.until.min(until),
             Stage::InLine | Stage::Spent => kept.until,
         });
         let waiting = queues.lines.values().flat_map(|line| &line.waiting);
-        let callers = waiting.filter_map(|waiting| match waiting {
+        let callers = waiting.filter_map(|(_, waiting)| match waiting {
             Waiting::Caller(expect) => Some(expect.until),
             Waiting::Kept(_) => None,
         });
-        self.queues.next = turns.chain(kept).chain(callers).min();
+        // One look once the last of them ended is enough to forget them all.
+        let away = queues.away.values().map(|(_, until)| *until).max();
+        self.queues.next = turns.chain(kept).chain(callers).chain(away).min();
     }
 
     /// Tell the caller of `call`, if this silo made it, that it was refused.
@@ -376,55 +506,97 @@ impl<S: Silo> Calls<S> {
         }
     }
 
-    /// A call that did not leave yet waits for a turn of the queue of its
-    /// grain, unless one is free that nobody waits for.
-    pub(super) fn wait_in_line(&mut self, now: Duration, expect: Expect<S>) {
-        let line = self.queues.lines.get(&expect.to);
-        if line.is_some_and(|line| line.waiting.is_empty() && line.out < self.queues.offers)
-            && self.queues.turns.len() < self.queues.room
+    /// A call that did not leave yet, with its place in the `order`, waits for
+    /// a turn of the queue of its grain, unless one is free that nobody waits
+    /// for.
+    pub(super) fn wait_in_line(&mut self, now: Duration, expect: Expect<S>, order: u64) {
+        let queues = &self.queues;
+        let line = queues.lines.get(&expect.to);
+        if line.is_some_and(|line| line.waiting.is_empty() && line.out < queues.offers)
+            && queues.turns.len() < queues.room
+            && queues.rota.is_empty()
         {
-            return self.let_leave(now, expect, false);
+            return self.let_leave(now, expect, order, false);
         }
         let _caller_gone = ChannelsOf::<S>::try_send(&expect.grant, Ok(Reply(Box::new(Waits))));
         let to = expect.to.clone();
         self.queues.note(expect.until);
-        self.queues.line_up(&to, Waiting::Caller(expect));
-        self.serve(now, &to);
+        self.queues.line_up(&to, order, Waiting::Caller(expect));
+        self.serve(now, to);
     }
 
-    /// Give the free turns of the queue of `to` to the calls first in line,
-    /// and drop the queue once nothing waits in it and no turn is out.
-    fn serve(&mut self, now: Duration, to: &Callee<BufferOf<S>>) {
-        while let Some(waiting) = self.queues.next_in(to) {
+    /// The queue of `to` may want a turn, or there is room for one more: give
+    /// out what is free.
+    fn serve(&mut self, now: Duration, to: Callee<BufferOf<S>>) {
+        if self.queues.lines.get(&to).is_some_and(Line::is_over) {
+            self.queues.lines.remove(&to);
+            self.queues.rota.retain(|other| *other != to);
+        } else {
+            self.queues.list(to);
+        }
+        self.share(now);
+    }
+
+    /// Give the queues in the rota one turn each, and so on, while there is
+    /// room.
+    fn share(&mut self, now: Duration) {
+        while self.queues.turns.len() < self.queues.room
+            && let Some(to) = self.queues.rota.pop_front()
+        {
+            let heard = self.offer_next(now, &to);
+            let Some(line) = self.queues.lines.get_mut(&to) else {
+                continue;
+            };
+            line.listed = !heard;
+            if !heard {
+                self.queues.rota.push_front(to);
+                return;
+            }
+            if line.is_over() {
+                self.queues.lines.remove(&to);
+            } else {
+                self.queues.list(to);
+            }
+        }
+    }
+
+    /// Give one turn of the queue of `to` to the first call in it that is
+    /// still waited for; `false` when the ingress cannot hear of it now.
+    fn offer_next(&mut self, now: Duration, to: &Callee<BufferOf<S>>) -> bool {
+        let out = self.queues.turns.len();
+        while self.queues.turns.len() == out
+            && let Some((order, waiting)) = self.queues.next_in(to)
+        {
             match waiting {
-                Waiting::Caller(expect) => self.let_leave(now, expect, true),
+                Waiting::Caller(expect) => self.let_leave(now, expect, order, true),
                 Waiting::Kept(call) => {
                     if !self.let_leave_again(now, call.clone(), true) {
-                        if let Some(line) = self.queues.lines.get_mut(to) {
-                            line.waiting.push_front(Waiting::Kept(call));
-                        }
-                        return;
+                        self.queues.line_up(to, order, Waiting::Kept(call));
+                        return false;
                     }
                 }
             }
         }
-        let lines = &mut self.queues.lines;
-        let done = |line: &Line<S>| line.waiting.is_empty() && line.out == 0;
-        if lines.get(to).is_some_and(done) {
-            lines.remove(to);
-        }
+        true
     }
 
     /// Give a turn to a call that did not leave yet, unless its caller stopped
     /// waiting.
-    fn let_leave(&mut self, now: Duration, expect: Expect<S>, waited: bool) {
+    fn let_leave(&mut self, now: Duration, expect: Expect<S>, order: u64, waited: bool) {
         let (until, to) = (expect.until, expect.to.clone());
         if until <= now {
             return;
         }
         let ends = self.queues.leave(now, until);
-        if let Some(id) = self.register(expect, Some(ends), waited) {
-            self.queues.take_turn(CallId { origin: None, id }, to, ends);
+        if let Some(id) = self.register(expect, order, Some(ends), waited) {
+            let turn = Turn {
+                to,
+                order,
+                ends,
+                until,
+                fate: Fate::Out,
+            };
+            self.queues.take_turn(CallId { origin: None, id }, turn);
         }
     }
 
@@ -435,7 +607,8 @@ impl<S: Silo> Calls<S> {
         let Some(kept) = self.queues.kept.get(&call) else {
             return true;
         };
-        let (to, until) = (kept.to.clone(), self.queues.leave(now, kept.until));
+        let (to, order, until) = (kept.to.clone(), kept.order, kept.until);
+        let ends = self.queues.leave(now, until);
         let pending = call
             .origin
             .is_none()
@@ -453,7 +626,7 @@ impl<S: Silo> Calls<S> {
         }
         let word = Allow::Leave {
             call: call.clone(),
-            until,
+            until: ends,
             offered,
         };
         if !self.queues.tell(word) {
@@ -469,24 +642,35 @@ impl<S: Silo> Calls<S> {
         }
         self.queues.kept.remove(&call);
         if offered {
-            self.queues.take_turn(call, to, until);
+            let turn = Turn {
+                to,
+                order,
+                ends,
+                until,
+                fate: Fate::Out,
+            };
+            self.queues.take_turn(call, turn);
+        } else if call.origin.is_some() {
+            self.queues.away.insert(call, (order, until));
         }
         true
     }
 
     /// A call the ingress keeps rested as long as it had to: it leaves again,
-    /// or waits in the queue of its grain, if there is one.
-    fn go_on(&mut self, now: Duration, call: CallId<PeerOf<S>>) {
+    /// or waits in the queue of its grain, if there is one; `false` when the
+    /// ingress cannot hear of it now.
+    fn go_on(&mut self, now: Duration, call: CallId<PeerOf<S>>) -> bool {
         let Some(kept) = self.queues.kept.get_mut(&call) else {
-            return;
+            return true;
         };
-        let to = kept.to.clone();
-        if self.queues.lines.contains_key(&to) {
-            kept.stage = Stage::InLine;
-            self.queues.line_up(&to, Waiting::Kept(call));
-        } else {
-            let _tried_again_later = self.let_leave_again(now, call, false);
+        if !self.queues.lines.contains_key(&kept.to) {
+            return self.let_leave_again(now, call, false);
         }
+        kept.stage = Stage::InLine;
+        let (to, order) = (kept.to.clone(), kept.order);
+        self.queues.line_up(&to, order, Waiting::Kept(call));
+        self.queues.list(to);
+        true
     }
 
     /// The call `call` came back, and the ingress keeps it now.
@@ -501,10 +685,13 @@ impl<S: Silo> Calls<S> {
         } = back;
         self.returned = self.returned.wrapping_add(1);
         let turn = self.queues.turns.get(&call);
-        let lost = turn.is_some_and(|turn| turn.lost);
+        let lost = turn.is_some_and(|turn| turn.fate == Fate::Lost);
         // Without a turn of its own, it is a call of a later run of the silo
         // that made it, under an id its earlier run used.
         let another = !offered && turn.is_some();
+        let known = turn.map(|turn| turn.order);
+        let away = self.queues.away.remove(&call).map(|(order, _)| order);
+        let mut order = known.or(away);
         if offered {
             self.settle_turn(now, &call, false);
         }
@@ -517,7 +704,9 @@ impl<S: Silo> Calls<S> {
             };
             pending.waiting = true;
             until = until.min(pending.until);
+            order = Some(pending.order);
         }
+        let order = order.unwrap_or_else(|| self.queues.place());
         let stage = match (full, offered) {
             (true, true) => Stage::Spent,
             (true, false) => Stage::InLine,
@@ -526,6 +715,7 @@ impl<S: Silo> Calls<S> {
         let kept = Kept {
             to: to.clone(),
             until,
+            order,
             stage,
         };
         self.queues.note(match stage {
@@ -534,8 +724,8 @@ impl<S: Silo> Calls<S> {
         });
         self.queues.kept.insert(call.clone(), kept);
         if stage == Stage::InLine {
-            self.queues.line_up(&to, Waiting::Kept(call));
-            self.serve(now, &to);
+            self.queues.line_up(&to, order, Waiting::Kept(call));
+            self.serve(now, to);
         }
         self.catch_up(now);
     }
@@ -544,12 +734,11 @@ impl<S: Silo> Calls<S> {
     /// is `lost`: then its turn stays out until its leave ended, but no drain
     /// waits for it.
     fn settle_turn(&mut self, now: Duration, call: &CallId<PeerOf<S>>, lost: bool) {
-        if lost {
-            if let Some(turn) = self.queues.turns.get_mut(call) {
-                turn.lost = true;
-            }
+        let turn = self.queues.turns.get_mut(call);
+        if let Some(turn) = turn.filter(|turn| lost && turn.fate != Fate::Late) {
+            turn.fate = Fate::Lost;
         } else if let Some(to) = self.queues.give_back(call) {
-            self.serve(now, &to);
+            self.serve(now, to);
         }
         self.calm_turn(call);
     }
@@ -564,6 +753,8 @@ impl<S: Silo> Calls<S> {
     }
 }
 
+#[cfg(test)]
+mod model;
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
@@ -591,18 +782,19 @@ mod tests {
     use crate::host::ReplyReceiver;
     use crate::host::ReplySender;
 
-    const START: Duration = Duration::from_secs(1);
-    const END: Duration = Duration::from_secs(10);
+    pub(super) const START: Duration = Duration::from_secs(1);
+    pub(super) const LATER: Duration = Duration::from_secs(2);
+    pub(super) const END: Duration = Duration::from_secs(10);
 
     /// A calls grain that offers one call to each full grain at a time, and
     /// what stands for the ingress.
-    struct Fixture {
-        calls: Calls<Probe>,
-        landing: Landing<Probe>,
-        words: Inbox<IngressApi<Vec<u8>, u8>, Probe>,
+    pub(super) struct Fixture {
+        pub(super) calls: Calls<Probe>,
+        pub(super) landing: Landing<Probe>,
+        pub(super) words: Inbox<IngressApi<Vec<u8>, u8>, Probe>,
     }
 
-    fn grain(key: u8) -> Callee<Vec<u8>> {
+    pub(super) fn grain(key: u8) -> Callee<Vec<u8>> {
         Callee {
             interface: Fingerprint::from(1),
             key: Vec::from([key]),
@@ -610,16 +802,21 @@ mod tests {
     }
 
     /// A call that silo 2 made.
-    const fn sent_on(id: u64) -> CallId<u8> {
+    pub(super) const fn sent_on(id: u64) -> CallId<u8> {
         CallId {
             origin: Some(2),
             id,
         }
     }
 
+    /// A call that this silo made.
+    pub(super) const fn own(id: u64) -> CallId<u8> {
+        CallId { origin: None, id }
+    }
+
     impl Fixture {
         /// One whose channels have `room`.
-        fn new(room: Capacity) -> Self {
+        pub(super) fn new(room: Capacity) -> Self {
             let (landing, places, freed) = Landing::open(room);
             let (telling, words) = ChannelsOf::<Probe>::channel(room);
             let one = NonZeroUsize::MIN;
@@ -634,21 +831,58 @@ mod tests {
 
         /// The grain `to` had no room for `call`, which was not offered.
         fn full(&mut self, call: CallId<u8>, to: u8) {
+            self.back(call, to, true);
+        }
+
+        /// The silo of the grain `to` is fenced until [`LATER`], and gave
+        /// `call` back, which was not offered.
+        fn fenced(&mut self, call: CallId<u8>, to: u8) {
+            self.back(call, to, false);
+        }
+
+        fn back(&mut self, call: CallId<u8>, to: u8, full: bool) {
             self.calls.catch_up(START);
             let back = GivenBack {
                 call,
                 to: grain(to),
                 until: END,
-                rests: START,
-                full: true,
+                rests: LATER,
+                full,
                 offered: false,
             };
             self.calls.take_back(START, back);
             self.calls.plan_ahead();
         }
 
+        /// The call `call`, which was offered, arrived.
+        fn arrived(&mut self, call: CallId<u8>, now: Duration) {
+            assert!(self.landing.free(call, false));
+            self.calls.catch_up(now);
+            self.calls.plan_ahead();
+        }
+
+        /// The ids of the calls that leave as each that was offered arrives.
+        fn all_leave(&mut self, now: Duration) -> Vec<u64> {
+            let mut left = Vec::new();
+            loop {
+                let words = self.read_all(now);
+                if words.is_empty() {
+                    return left;
+                }
+                for word in words {
+                    let Allow::Leave { call, offered, .. } = word else {
+                        unreachable!("a call is given up: {word:?}");
+                    };
+                    left.push(call.id);
+                    if offered {
+                        self.arrived(call, now);
+                    }
+                }
+            }
+        }
+
         /// What the ingress reads next at `now`, which wakes the grain.
-        fn read(&mut self, now: Duration) -> Option<Allow<u8>> {
+        pub(super) fn read(&mut self, now: Duration) -> Option<Allow<u8>> {
             let word = ChannelsOf::<Probe>::try_recv(&mut self.words);
             self.calls.catch_up(now);
             self.calls.plan_ahead();
@@ -671,6 +905,16 @@ mod tests {
 
         /// A call to grain `to` of this silo that did not leave yet.
         fn ask(&mut self, to: u8) -> (ReplyReceiver<Probe>, ReplyReceiver<Probe>) {
+            self.ask_at(to, START)
+        }
+
+        /// One that is made at `now`: where its reply goes, and where its turn
+        /// is granted.
+        pub(super) fn ask_at(
+            &mut self,
+            to: u8,
+            now: Duration,
+        ) -> (ReplyReceiver<Probe>, ReplyReceiver<Probe>) {
             let (reply, replies): (ReplySender<Probe>, _) =
                 ChannelsOf::<Probe>::channel(Capacity::ONE);
             let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::from_const(2));
@@ -682,7 +926,7 @@ mod tests {
                 until: END,
                 grant,
             };
-            self.calls.expect(START, expect);
+            self.calls.expect(now, expect);
             (replies, granted)
         }
     }
@@ -728,6 +972,87 @@ mod tests {
             (on.calls.queues.lines.len(), on.calls.queues.turns.len()),
             (0, 0)
         );
+    }
+
+    /// A grain whose queue never ends leaves the turn that all grains share to
+    /// the others that wait for one.
+    #[test]
+    fn a_queue_that_refills_leaves_turns_to_other_grains() {
+        let mut on = Fixture::new(Capacity::ONE);
+        on.full(sent_on(1), 1);
+        on.full(sent_on(2), 1);
+        on.full(sent_on(100), 2);
+        on.full(sent_on(200), 3);
+        let mut left = Vec::new();
+        for next in 3..8 {
+            let words = on.read_all(START);
+            let [Allow::Leave { call, .. }] = words.as_slice() else {
+                unreachable!("not one call has a turn: {words:?}");
+            };
+            left.push(call.id);
+            on.full(sent_on(next), 1);
+            on.arrived(call.clone(), START);
+        }
+        assert_eq!(left, [1, 100, 200, 2, 3]);
+    }
+
+    /// Calls that come back wait behind those the grain heard of before them,
+    /// and before all others, whichever came back first.
+    #[test]
+    fn calls_that_come_back_keep_their_first_order() {
+        let mut on = Fixture::new(Capacity::Unbounded);
+        let mut asked: Vec<_> = (0..4).map(|_| on.ask(1)).collect();
+        on.full(own(3), 1);
+        let (_replies, mut last) = on.ask(1);
+        for id in [2, 0, 1] {
+            on.full(own(id), 1);
+        }
+        assert_eq!(on.all_leave(START), [3, 0, 1, 2]);
+        assert!(leaves(&mut last));
+        asked.clear();
+    }
+
+    /// Calls that a fence held back leave in their first order once it is
+    /// over, and so do those that then find their grain full.
+    #[test]
+    fn calls_a_fence_held_back_leave_in_their_first_order() {
+        let mut on = Fixture::new(Capacity::Unbounded);
+        let asked: Vec<_> = (0..8).map(|_| on.ask(1)).collect();
+        for id in 0..8 {
+            on.fenced(own(id), 1);
+        }
+        for id in 20..28 {
+            on.fenced(sent_on(id), 1);
+        }
+        assert_eq!(on.read_all(START), []);
+        on.calls.catch_up(LATER);
+        let order: Vec<_> = (0..8).chain(20..28).collect();
+        assert_eq!(on.all_leave(LATER), order);
+        for id in order.iter().rev() {
+            on.full(if *id < 20 { own(*id) } else { sent_on(*id) }, 1);
+        }
+        let mut again = on.all_leave(LATER);
+        assert_eq!(again.remove(0), 27, "the queue began with another call");
+        assert_eq!(again, order.split_last().unwrap().1);
+        drop(asked);
+    }
+
+    /// A drain waits for a call whose leave ended until its fate is known, but
+    /// the next call has its turn from then on.
+    #[test]
+    fn drains_wait_for_offers_past_the_end_of_their_leave() {
+        let mut on = Fixture::new(Capacity::Unbounded);
+        on.calls.queues.margin = Duration::from_secs(2);
+        let ends = END.saturating_sub(on.calls.queues.margin);
+        on.full(sent_on(1), 1);
+        let (_replies, mut next) = on.ask(1);
+        on.calls.catch_up(ends);
+        assert!(leaves(&mut next));
+        let waits = |on: &Fixture, call| on.calls.queues.offered().any(|offered| *offered == call);
+        assert!(waits(&on, sent_on(1)), "no drain waits for it");
+        on.arrived(sent_on(1), ends);
+        assert!(!waits(&on, sent_on(1)), "a drain waits for it still");
+        assert_eq!(on.calls.queues.lines.get(&grain(1)).unwrap().out, 1);
     }
 
     /// The ingress hears of every call given up, even while its channel has

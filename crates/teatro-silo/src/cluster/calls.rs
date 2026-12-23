@@ -260,6 +260,9 @@ pub struct Landed;
 /// told as lost.
 /// When that is no more than before, and the ingress has handed on what it
 /// had in between, nothing the drain asked about is on its way any more.
+///
+/// `told` is dropped without an answer when the time of one of those calls ran
+/// out before anybody heard how it fared, so that the drain does not end clean.
 #[derive(Message)]
 #[message(name = "_teatro.calls.sound", reply = ())]
 pub struct Sound<S: Silo> {
@@ -317,9 +320,12 @@ impl<S: Silo> Landing<S> {
     }
 
     /// Give back the turn of `call`, or tell that nobody knows how the call
-    /// fared if it is `lost`; whether the calls grain is there to hear it. A
-    /// channel that is full of the turns of calls whose leave ended long ago
-    /// only delays it: the turn comes back once its leave ended.
+    /// fared if it is `lost`; whether the calls grain is there to hear it. The
+    /// channel has room for each turn there is, so only a turn given back
+    /// twice, or once its call was given up, can find it full. A word that
+    /// is dropped costs no turn, as the next call has it once the leave of this
+    /// one ended, but drains wait for the call until it is given up, and then
+    /// do not end clean.
     pub(crate) fn free(&self, call: CallId<PeerOf<S>>, lost: bool) -> bool {
         ChannelsOf::<S>::try_send(&self.turns, (call, lost)).is_ok()
     }
@@ -384,6 +390,8 @@ struct Pending<S: Silo> {
     reply: ReplySender<S>,
     decode: Decoder<S>,
     until: Duration,
+    /// Its place in the order in which the queues serve calls.
+    order: u64,
     /// Whether nothing but this silo has the call, as it came back and did not
     /// leave again.
     waiting: bool,
@@ -593,6 +601,13 @@ impl<S: Silo> Calls<S> {
         self.answer_soundings();
     }
 
+    /// No word came of the call `call` that was offered, and none is awaited
+    /// any more: the drains that wait for it get no answer.
+    fn forsake(&mut self, call: &CallId<PeerOf<S>>) {
+        self.soundings
+            .retain(|sounding| !sounding.offered.contains(call));
+    }
+
     fn answer_soundings(&mut self) {
         let returned = self.returned;
         self.soundings.retain(|sounding| {
@@ -665,17 +680,18 @@ impl<S: Silo> Calls<S> {
 
     fn expect(&mut self, now: Duration, expect: Expect<S>) {
         self.expire(now);
+        let order = self.queues.place();
         if expect.queues && self.queues.has(&expect.to) {
-            self.wait_in_line(now, expect);
+            self.wait_in_line(now, expect, order);
         } else {
-            self.register(expect, None, false);
+            self.register(expect, order, None, false);
         }
     }
 
     /// Await the call, unless the silo awaits too many already, and tell its
     /// sender that it may leave, on a turn of its grain's queue until `turn`
     /// if it has one, and whether it `waited` for that: the call's id, unless
-    /// it does not leave.
+    /// it does not leave. It keeps its place in the `order` of all calls.
     fn register(
         &mut self,
         Expect {
@@ -686,10 +702,17 @@ impl<S: Silo> Calls<S> {
             grant,
             ..
         }: Expect<S>,
+        order: u64,
         turn: Option<Duration>,
         waited: bool,
     ) -> Option<u64> {
-        let id = self.await_reply(reply, decode, until);
+        let id = self.await_reply(Pending {
+            reply,
+            decode,
+            until,
+            order,
+            waiting: false,
+        });
         let departure = Departure {
             id,
             to,
@@ -706,12 +729,7 @@ impl<S: Silo> Calls<S> {
         id
     }
 
-    fn await_reply(
-        &mut self,
-        reply: ReplySender<S>,
-        decode: Decoder<S>,
-        until: Duration,
-    ) -> Option<u64> {
+    fn await_reply(&mut self, pending: Pending<S>) -> Option<u64> {
         if self
             .capacity
             .is_some_and(|capacity| self.pending.len() >= capacity)
@@ -725,15 +743,7 @@ impl<S: Silo> Calls<S> {
             return None;
         }
         let id = self.mint();
-        self.pending.insert(
-            id,
-            Pending {
-                reply,
-                decode,
-                until,
-                waiting: false,
-            },
-        );
+        self.pending.insert(id, pending);
         Some(id)
     }
 

@@ -795,13 +795,13 @@ struct SentOn<B: Binding> {
 }
 
 impl<B: Binding + SpawnLocal + Clone> SentOn<B> {
-    async fn new<H: Harness<Binding = B>>(binding: &B, key: u32) -> Self {
+    async fn new<H: Harness<Binding = B>>(binding: &B, key: u32, config: ClusterConfig) -> Self {
         let (to_third, third) = B::Channels::channel(Capacity::Unbounded);
         let ((left, right, running), _wires) = wired_cluster::<H>(
             binding.clone(),
             (Role::Remote, Role::Host),
             Some(AGAIN),
-            offering(1),
+            config,
             Tuning::LOOSE,
             (None, (None, None), None, None, None),
             (Some(to_third), None, |_| {}),
@@ -828,7 +828,7 @@ pub async fn calls_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them<H: Ha
     binding: H::Binding,
 ) {
     let key = 148;
-    let mut on = SentOn::new::<H>(&binding, key).await;
+    let mut on = SentOn::new::<H>(&binding, key, offering(1)).await;
     let left = on.left;
     let asked = all_ask(left, key, 1);
     let serving = async {
@@ -843,7 +843,7 @@ pub async fn calls_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them<H: Ha
 
     // The caller's silo knows by now where that grain lives.
     let key = 150;
-    let mut on = SentOn::new::<H>(&binding, key).await;
+    let mut on = SentOn::new::<H>(&binding, key, offering(1)).await;
     let left = on.left;
     let started = binding.now();
     let asked = pin!(all_ask(left, key, 2));
@@ -868,7 +868,7 @@ pub async fn calls_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them<H: Ha
 pub async fn drains_wait_for_calls_kept_for_a_full_grain<H: Harness>(binding: H::Binding) {
     for window in [None, Some(SETTLE)] {
         let key = 149;
-        let mut on = SentOn::new::<H>(&binding, key).await;
+        let mut on = SentOn::new::<H>(&binding, key, offering(1)).await;
         let left = on.left;
         let asked = all_ask(left, key, 2);
         let playing = async {
@@ -908,6 +908,43 @@ pub async fn drains_wait_for_calls_kept_for_a_full_grain<H: Harness>(binding: H:
         let (mut asked, ()) = join(asked, playing).await;
         asked.sort_unstable_by_key(|asked| asked.unwrap_or_default());
         assert_eq!(asked, [Ok(1), Ok(2)], "the window is {window:?}");
+    }
+}
+
+/// A silo that drains waits for a call of another silo that is offered to a
+/// full grain also once its leave ended, until it hears how the call fared:
+/// the call may come back only then, and its caller is answered in time. A
+/// peer that never says so cuts the drain short.
+pub async fn drains_wait_for_offers_whose_receipt_is_late<H: Harness>(binding: H::Binding) {
+    for silent in [false, true] {
+        let key = 151;
+        // Time enough for a late answer to reach the caller.
+        let mut config = offering(1);
+        config.refusal_margin = RESPONSE_TIMEOUT / 2;
+        let mut on = SentOn::new::<H>(&binding, key, config).await;
+        let asked = all_ask(on.left, key, 1);
+        let playing = async {
+            told::<H::Binding>(comes(&binding, &mut on.third).await, Err(Declined::Full));
+            let offer = comes(&binding, &mut on.third).await;
+            let leave = offer.0.header.leave.unwrap_or_default();
+            assert!(!leave.is_zero(), "it has no leave");
+            let mut draining = alloc::boxed::Box::pin(on.running.drain(DrainConfig::default()));
+            let waits = pin!(binding.sleep(leave + SETTLE));
+            let waits = matches!(select(&mut draining, waits).await, Either::Right(_));
+            assert!(waits, "the drain did not wait for the receipt");
+            let mut offer = Some(offer);
+            let late = offer.take_if(|_| !silent);
+            let late = late.map(|offer| told::<H::Binding>(offer, Err(Declined::Full)));
+            let drained = in_time(&binding, "the drain", draining).await;
+            assert_eq!(drained.cut_short, late.is_none(), "{drained:?}");
+        };
+        let (asked, ()) = join(asked, playing).await;
+        let heard = if silent {
+            CallError::NoReply
+        } else {
+            CallError::Refused
+        };
+        assert_eq!(asked, [Err(heard)], "the peer is silent: {silent}");
     }
 }
 

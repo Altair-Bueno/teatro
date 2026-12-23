@@ -15559,6 +15559,7 @@ macro_rules! conformance_tests {
             calls_nobody_waits_for_get_no_turn,
             calls_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them,
             drains_wait_for_calls_kept_for_a_full_grain,
+            drains_wait_for_offers_whose_receipt_is_late,
         );
         $crate::conformance_tests!(@delivery $harness;
             messages_outlast_activations_that_idle_out,
