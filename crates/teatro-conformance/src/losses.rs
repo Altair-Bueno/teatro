@@ -9,8 +9,10 @@ use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::join3;
 use futures_util::future::select;
+use teatro::CallError;
 use teatro::GrainId;
 use teatro::runtime::Fingerprint;
+use teatro::system::Kind;
 use teatro::system::Locate;
 use teatro::system::Located;
 use teatro_silo::Binding;
@@ -30,6 +32,7 @@ use super::Harness;
 use super::Kit;
 use super::KitPeer;
 use super::LEFT;
+use super::LOOKED_UP;
 use super::Note;
 use super::Pair;
 use super::Role;
@@ -37,6 +40,7 @@ use super::SaveGate;
 use super::Tuning;
 use super::UNREADABLE;
 use super::UNSAVABLE;
+use super::add_one;
 use super::advertised;
 use super::ask;
 use super::count;
@@ -75,6 +79,17 @@ fn dock<H: Harness>(
     left: Role,
     hold: Option<super::KitHold<H::Binding>>,
 ) -> Dock<H::Binding> {
+    searching_dock::<H>(binding, left, hold, None)
+}
+
+/// [`dock`], the silo that drains having its lookups of counter [`LOOKED_UP`]
+/// wait at `lookups`, when given.
+fn searching_dock<H: Harness>(
+    binding: &H::Binding,
+    left: Role,
+    hold: Option<super::KitHold<H::Binding>>,
+    lookups: Option<SaveGate<H::Binding>>,
+) -> Dock<H::Binding> {
     let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let saves = SaveGate {
@@ -91,7 +106,7 @@ fn dock<H: Harness>(
         None,
         fenced_config(FENCE_MARGIN),
         tuning,
-        (Some(saves), (None, hold), None, None, None),
+        (Some(saves), (None, hold), None, lookups, None),
     );
     Dock {
         left: Client::new(left),
@@ -215,7 +230,68 @@ pub async fn drains_outwait_the_window_of_an_earlier_one<H: Harness>(binding: H:
         unreachable!("the second drain left a running turn behind");
     };
     drop(dock.release);
-    let (_fenced, _second) = join(reply(held), second).await;
+    let (_fenced, second) = join(reply(held), second).await;
+    assert_eq!(second, Drained::default(), "the turn was all there was");
+}
+
+/// A peer's one-way message that waits for the directory as the window of a
+/// drain passes waits on while another drain without a window does, and runs
+/// on the silo that holds its grain: that drain ends cleanly.
+pub async fn drains_outwait_the_lookups_an_earlier_one_leaves<H: Harness>(binding: H::Binding) {
+    let (entered, mut looking) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (found, release) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
+    let lookups = SaveGate { entered, release };
+    let mut dock = searching_dock::<H>(&binding, Role::Host, None, Some(lookups));
+    let there = ask::<_, CounterApi, _>(dock.left, LOOKED_UP, Add(4)).await;
+    assert_eq!(there, Ok(4));
+    dock.note().await;
+    let mut second = pin!(dock.running.drain(DrainConfig::default()));
+    drain_until(&mut second, saving::<H::Binding>(&mut dock.entering)).await;
+    {
+        // The link breaks before the silo answers it, so that nobody but the
+        // silo knows what becomes of the message.
+        let message = add_one(LOOKED_UP, Kind::Send);
+        let received = pin!(dock.right.receive_local(LEFT, message));
+        let looked_up = pin!(<H::Binding as Binding>::Channels::recv(&mut looking));
+        drain_until(&mut second, async {
+            let Either::Right((key, _)) = select(received, looked_up).await else {
+                unreachable!("the silo took the message in before the lookup");
+            };
+            assert_eq!(key, Some(LOOKED_UP));
+        })
+        .await;
+    }
+    let window = DrainConfig {
+        window: Some(FENCE_MARGIN),
+    };
+    let first = pin!(dock.running.drain(window));
+    let Either::Left((first, second)) = select(first, second).await else {
+        unreachable!("the second drain left a message behind");
+    };
+    assert!(first.cut_short, "a lookup outlasted the window: {first:?}");
+    drop((found, dock.release));
+    assert_eq!(second.await, Drained::default());
+    assert_eq!(count(dock.left, LOOKED_UP).await, Ok(5));
+}
+
+/// A drain tells of deferred turns lost between the call that began it and the
+/// first poll of its future.
+pub async fn drains_tell_of_turns_lost_before_their_first_poll<H: Harness>(binding: H::Binding) {
+    let dock = dock::<H>(&binding, Role::Host, None);
+    drop(dock.release);
+    assert_eq!(count(dock.right, CONFLICTING).await, Ok(0));
+    let noted = ask::<_, CounterApi, _>(dock.right, CONFLICTING, Note { n: 1 }).await;
+    assert_eq!(noted, Ok(1));
+    let drain = dock.running.drain(DrainConfig::default());
+    let refused = ask::<_, CounterApi, _>(dock.right, CONFLICTING, Add(1)).await;
+    assert_eq!(refused, Err(CallError::NoReply));
+    // The next activation starts only after the last one told of its loss.
+    assert_eq!(count(dock.right, CONFLICTING).await, Ok(0));
+    let lost = Drained {
+        unsaved: 1,
+        ..Drained::default()
+    };
+    assert_eq!(drain.await, lost);
 }
 
 /// Drain the only silo that hosts counters once counter `key` was sent

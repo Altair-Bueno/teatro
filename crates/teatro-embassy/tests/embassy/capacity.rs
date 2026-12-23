@@ -93,6 +93,11 @@ fn drains_outwait_an_earlier_window_on_channels_of_three() {
 }
 
 #[test]
+fn drains_tell_of_turns_lost_before_their_first_poll_on_channels_of_three() {
+    Narrow::<3>::run(losses::drains_tell_of_turns_lost_before_their_first_poll::<Narrow<3>>);
+}
+
+#[test]
 fn drains_count_more_unsaved_grains_than_their_channel_holds() {
     Narrow::<8>::run(losses::drains_count_more_unsaved_grains_than_a_channel_holds::<Narrow<8>>);
 }

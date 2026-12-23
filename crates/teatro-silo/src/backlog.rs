@@ -184,6 +184,8 @@ pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
     /// How many activations of an activator ended without saving the turns
     /// they deferred.
     unsaved: usize,
+    /// When the last of those did.
+    turns_lost: Option<Duration>,
 }
 
 /// Keeps in `latest` when a task last gave up the outcome it carried, by what
@@ -210,6 +212,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
             tasks: Started::new(),
             gave_up: None,
             unsaved: 0,
+            turns_lost: None,
         }
     }
 
@@ -289,6 +292,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
                         unfinished: self.unwatched + self.unwatched_queued() + started,
                         gave_up: self.gave_up,
                         unsaved: self.unsaved,
+                        turns_lost: self.turns_lost,
                     };
                     let _drain_gone = ChannelsOf::<S>::try_send(&told, sight);
                 }
@@ -296,7 +300,10 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
                     self.started.start(ending, &mut self.served, cx, drop);
                 }
                 Poll::Ready(Some(Ask::GaveUp(at))) => self.gave_up = self.gave_up.max(Some(at)),
-                Poll::Ready(Some(Ask::Unsaved)) => self.unsaved += 1,
+                Poll::Ready(Some(Ask::Unsaved(at))) => {
+                    self.unsaved += 1;
+                    self.turns_lost = self.turns_lost.max(Some(at));
+                }
                 Poll::Ready(None) => self.asks = None,
                 Poll::Pending => break,
             }
@@ -426,7 +433,8 @@ impl<S: Silo> Glance<S> {
 /// The report is cut short when a message or an outcome was given up since the
 /// drain `began`, and when the grain does not say within the response timeout.
 /// It counts the activations that lost the turns they deferred since `first`,
-/// which an activator is asked as the drain begins.
+/// which an activator is asked as the drain is first polled, and one at least
+/// when the last did so since the drain `began`.
 pub(crate) async fn look<S: Silo>(
     silo: &'static S,
     asked: Asker<S>,
@@ -441,14 +449,15 @@ pub(crate) async fn look<S: Silo>(
         }
     };
     let ((last, silent), (first, unheard)) = join(last, first).await;
-    let gave_up = last.and_then(|sight| sight.gave_up);
-    let unsaved = first
+    let since = |lost: Option<Duration>| lost.is_some_and(|lost| lost >= began);
+    let more = first
         .zip(last)
         .map_or(0, |(first, last)| last.unsaved - first.unsaved);
+    let some = since(last.and_then(|sight| sight.turns_lost));
     Drained {
-        cut_short: silent || unheard || gave_up.is_some_and(|gave_up| gave_up >= began),
+        cut_short: silent || unheard || since(last.and_then(|sight| sight.gave_up)),
         unfinished: last.map_or(0, |sight| sight.unfinished),
-        unsaved,
+        unsaved: more.max(some.into()),
         ..Drained::default()
     }
 }

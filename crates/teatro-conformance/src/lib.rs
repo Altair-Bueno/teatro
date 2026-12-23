@@ -15746,6 +15746,8 @@ macro_rules! conformance_tests {
             drains_wait_for_what_an_earlier_one_hands_on,
             drains_at_once_that_lose_nothing_end_cleanly,
             drains_outwait_the_window_of_an_earlier_one,
+            drains_outwait_the_lookups_an_earlier_one_leaves,
+            drains_tell_of_turns_lost_before_their_first_poll,
             drains_tell_of_messages_behind_a_refused_save,
             drains_tell_of_messages_to_a_grain_that_does_not_load,
             drains_tell_of_messages_to_a_grain_whose_first_save_is_refused,

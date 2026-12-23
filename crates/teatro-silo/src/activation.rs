@@ -457,7 +457,8 @@ macro_rules! flavor {
                 $($handback)*
             {
                 if unsaved {
-                    tell_loss::<I, S>(silo, Ask::Unsaved).await;
+                    let lost_by = silo.binding().now();
+                    tell_loss::<I, S>(silo, Ask::Unsaved(lost_by)).await;
                 }
                 let (offer, mut offered) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let mut parked = pin!(async move {

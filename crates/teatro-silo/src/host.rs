@@ -803,8 +803,9 @@ pub enum Ask<S: Silo> {
     /// [`Look`](Self::Look), which comes after, tells them.
     GaveUp(Duration),
     /// What an activation tells its activator, not a drain, before the drains
-    /// stop waiting for it: it ends without saving the turns it deferred.
-    Unsaved,
+    /// stop waiting for it: it ends without saving the turns it deferred, lost
+    /// by this instant on the binding's clock.
+    Unsaved(Duration),
 }
 
 /// Which of what a pinned grain or a pool has a drain waits for.
@@ -818,7 +819,7 @@ impl<S: Silo> fmt::Debug for Ask<S> {
             Self::Look(_) => "Look",
             Self::Started(_) => "Started",
             Self::GaveUp(_) => "GaveUp",
-            Self::Unsaved => "Unsaved",
+            Self::Unsaved(_) => "Unsaved",
         })
     }
 }
@@ -836,8 +837,12 @@ pub struct Sight {
     pub gave_up: Option<Duration>,
     /// How many activations of an activator ended without saving the turns
     /// they deferred, since the silo started. A drain reports how many more
-    /// there are as it returns than there were as it began.
+    /// there are as it returns than there were as it first looked.
     pub unsaved: usize,
+    /// When the last of those lost them, by the clock of the binding. A drain
+    /// that began by then reports one at least, also when its first look came
+    /// after.
+    pub turns_lost: Option<Duration>,
 }
 
 /// Where a pinned grain tells a drain what it has left.
@@ -1288,17 +1293,17 @@ pub struct Running<S: Silo> {
 #[must_use = "a drain cut short gave messages up"]
 pub struct Drained {
     /// Whether the drain's [window](DrainConfig::window) passed first: it
-    /// gave up what still waited for a retiring grain, and left the
-    /// activations still running, the requests still on their way through
-    /// the silo's ingress with their replies, those waiting to be sent again
-    /// included, of which no hook hears, and the futures of
-    /// [`Boot::on_drain`] still pending, to the executor. Also set, with or
-    /// without a window, when a response timeout after the activations
-    /// ended some of those requests, from other silos or the silo's own that
-    /// wait to be sent again, had not left, or when a reply to another
-    /// silo, of any grain, was lost since the drain began: a link refused
-    /// it, or the silo's spawner or ingress had no room for it. Also set
-    /// when pinned grains, pools or stateless grains had not
+    /// gave up what still waited for a retiring grain, unless another drain
+    /// waited for that too, and left the activations still running, the
+    /// requests still on their way through the silo's ingress with their
+    /// replies, those waiting to be sent again included, of which no hook
+    /// hears, and the futures of [`Boot::on_drain`] still pending, to the
+    /// executor. Also set, with or without a window, when a response timeout
+    /// after the activations ended some of those requests, from other silos or
+    /// the silo's own that wait to be sent again, had not left, or when a reply
+    /// to another silo, of any grain, was lost since the drain began: a link
+    /// refused it, or the silo's spawner or ingress had no room for it. Also
+    /// set when pinned grains, pools or stateless grains had not
     /// [finished](Self::unfinished) what the drain waits for by the window,
     /// or, without one, when none of it finished for a response timeout, and
     /// when one-way messages, or outcomes of a
@@ -1309,7 +1314,9 @@ pub struct Drained {
     /// drain began, whatever its deadline: one taken in for a retiring grain or
     /// left in its queue that no other silo took in time, as when none hosts
     /// the grain, or whose link never told whether it did, or one queued for a
-    /// grain that could not be loaded or whose `Activated` turn failed.
+    /// grain that could not be loaded or whose `Activated` turn failed. And
+    /// when the silo's clock was gone, or said nothing by the window, before it
+    /// told how many grains it left [unwoken](Self::unwoken).
     ///
     /// Activations of virtual grains may still run then, which this does not
     /// tell apart: their silo is fenced and keeps their claims until its lease
@@ -1321,7 +1328,9 @@ pub struct Drained {
     /// turns they deferred, because the store refused or did not answer
     /// the save, or a save or clear that would have covered them, or
     /// answered it only after a fence's claims lapsed: those turns are
-    /// lost, or may be, although their callers saw them succeed.
+    /// lost, or may be, although their callers saw them succeed. Those lost as
+    /// the drain begins, before its future first runs, may be counted as one
+    /// activation, however many there were.
     pub unsaved: usize,
     /// How many one-way messages, calls whose outcome becomes a message
     /// included, pinned grains, pools and stateless grains had accepted and
@@ -1519,12 +1528,12 @@ impl<S: Silo> Running<S> {
     ///
     /// The drain takes at most `config`'s
     /// [window](DrainConfig::window), when it has one: once that passed,
-    /// it gives up what still waits for a retiring grain, stops waiting
-    /// for what ended activations still hand on, for the futures of
-    /// [`Boot::on_drain`], for the requests waiting to be sent again, for the
-    /// replies to other silos and for pinned and stateless grains, leaving them
-    /// to the executor, ends the lease, and returns
-    /// [cut short](Drained::cut_short). When activations still run by then,
+    /// it gives up what still waits for a retiring grain, unless another
+    /// drain waits for that too, stops waiting for what ended activations still
+    /// hand on, for the futures of [`Boot::on_drain`], for the requests waiting
+    /// to be sent again, for the replies to other silos and for pinned and
+    /// stateless grains, leaving them to the executor, ends the lease, and
+    /// returns [cut short](Drained::cut_short). When activations still run by then,
     /// it does not end the lease, as other silos could run their grains
     /// beside them. It fences the silo instead, as
     /// [`Fencer::fence_within`] does, and stops renewing the lease, which
@@ -1552,11 +1561,14 @@ impl<S: Silo> Running<S> {
     /// lease not ended. While the executor runs, they go on handing on what
     /// was taken in for them: the drop itself gives no message up.
     ///
-    /// Several drains may run at once. When the window of one passes, what
-    /// waits for activations still retiring is given up for all of them. What
-    /// an ended activation hands on by then goes on until the last window of
-    /// the drains that waited as it began, and past it if one of them has no
-    /// window.
+    /// Several drains may run at once, and the window of one ends only its own
+    /// wait: what waits for activations still retiring, or for the directory,
+    /// is given up then only when no other drain waits for these any more.
+    /// What was taken in for an activation that has ended by then is handed on
+    /// until the last window of the drains that waited as that began, or
+    /// without a window if one of them has none; the requests it never ran are
+    /// handed on whatever the windows. Either is given up at the latest as told
+    /// above.
     ///
     /// The future is not `Send`: await it where the silo was built, or in
     /// the program's main task.

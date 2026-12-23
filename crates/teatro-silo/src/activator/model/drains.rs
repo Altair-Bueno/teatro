@@ -9,7 +9,8 @@
 //!
 //! Left out:
 //!
-//! - channels without room, which delay a step and reorder nothing;
+//! - channels without room, which put a step off until there is some, while
+//!   others go on: whatever another may overtake is a step of its own here;
 //! - an activation whose task is gone before it takes what was parked;
 //! - a sender that got a mailbox and did not send yet;
 //! - fences, which the model above has.
@@ -75,8 +76,10 @@ enum Step {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Event {
-    /// A drain begins: it reads the clock, and looks for the first time.
+    /// A drain is called, and reads the clock.
     Begins(usize),
+    /// A drain looks for the first time.
+    Sees(usize),
     /// A drain tells the activator.
     Tells(usize),
     /// A drain's window passes.
@@ -87,6 +90,8 @@ enum Event {
     Looks(usize),
     /// A message for the grain asks where to go.
     Asks,
+    /// The directory answers the activator that another silo holds the grain.
+    Answers,
     /// The activator takes its next message.
     Turn,
     Ends(End),
@@ -110,11 +115,16 @@ enum Mail {
     Retired(Retired<ModelApi, Node, u32>),
     /// The message of this number asks where to go.
     Resolve(u32),
+    /// The directory answered this question.
+    Settled(Question),
 }
 
 /// How far a drain is.
 enum Phase {
     Idle,
+    /// It read the clock.
+    Called,
+    /// It looked for the first time.
     Begun,
     Waiting(Finished<Node>),
     /// Its window passed.
@@ -126,8 +136,10 @@ struct Draining {
     window: Option<Duration>,
     began: Duration,
     first: Option<Glance<Node>>,
-    /// How many activations had told that they lost turns.
+    /// How many activations had told that they lost turns as it was called.
     unsaved: usize,
+    /// And as it looked for the first time.
+    seen: usize,
     phase: Phase,
 }
 
@@ -161,6 +173,10 @@ struct Overlap {
     asker: Asker<Node>,
     _fences: StandingSender<Node>,
     mail: VecDeque<Mail>,
+    /// What the activator asked the directory.
+    asked: VecDeque<Question>,
+    /// The messages that wait to hear where to go.
+    senders: Vec<(u32, Answer)>,
     ran: Ran,
     drains: [Draining; 2],
     /// Messages still to ask, and drains that may still be dropped.
@@ -181,6 +197,8 @@ struct Overlap {
     passed: bool,
     wrong: Option<&'static str>,
 }
+
+type Answer = <Wires as Channels>::Receiver<Resolved<ModelApi, Node, u32>>;
 
 /// The message the activation never ran.
 const LEFTOVER: u32 = 100;
@@ -242,6 +260,7 @@ impl Overlap {
             began: Duration::ZERO,
             first: None,
             unsaved: 0,
+            seen: 0,
             phase: Phase::Idle,
         });
         Self {
@@ -252,6 +271,8 @@ impl Overlap {
             asker,
             _fences: fences,
             mail: VecDeque::new(),
+            asked: VecDeque::new(),
+            senders: Vec::new(),
             ran,
             drains,
             asks,
@@ -289,8 +310,7 @@ impl Overlap {
         let Some(mail) = self.mail.pop_front() else {
             return;
         };
-        let mut waiting = None;
-        let mut plan = match mail {
+        let plan = match mail {
             Mail::Drain(drain) => self.activator.decide(self.silo, drain),
             Mail::Overdue(overdue) => self.activator.decide(self.silo, overdue),
             Mail::Handing(handing) => self.activator.decide(self.silo, handing),
@@ -300,45 +320,67 @@ impl Overlap {
             }
             Mail::Resolve(message) => {
                 let (reply, answer) = Wires::channel(Capacity::ONE);
-                waiting = Some((message, answer));
+                self.senders.push((message, answer));
                 self.activator.decide(self.silo, resolve(reply, true))
             }
-        };
-        // The other silo holds the grain by the time anyone asks.
-        while let Plan::Locate(_, question) | Plan::Hand(_, _, question) = plan {
-            let settled = Settled {
-                key: GRAIN,
-                settlement: Settlement::Held(OTHER),
-                question,
-            };
-            plan = self.activator.decide(self.silo, settled);
-        }
-        if let Some((message, mut answer)) = waiting {
-            match Wires::try_recv(&mut answer) {
-                Some(Resolved::Local(parking, _)) => {
-                    let envelope = Envelope::new(GRAIN, message, Sink::nobody(), None);
-                    let _taken = Wires::try_send(&parking, envelope);
-                }
-                Some(_) => self.delivered.push(message),
-                // Its sender hears that the silo drains.
-                None if self.passed => self.delivered.push(message),
-                None => self.wrong = Some("a sender was dropped before any window passed"),
+            Mail::Settled(question) => {
+                let settled = Settled {
+                    key: GRAIN,
+                    settlement: Settlement::Held(OTHER),
+                    question,
+                };
+                self.activator.decide(self.silo, settled)
             }
+        };
+        if let Plan::Locate(_, question) | Plan::Hand(_, _, question) = plan {
+            self.asked.push_back(question);
         }
-        let mut gave_up = None;
+        let told = !take(&mut self.activator.turned_away).is_empty();
+        let dropped = self.answer();
+        let mut gave_up = told.then_some(self.now);
         for mut inbox in take(&mut self.activator.abandoned) {
             while let Some(envelope) = Wires::try_recv(&mut inbox) {
                 gave_up = Some(self.give_up(envelope.request));
             }
         }
-        if gave_up.is_some() && !self.passed {
-            self.wrong = Some("the activator gave a message up before any window passed");
+        if (dropped || gave_up.is_some()) && (!self.passed || self.awaited()) {
+            self.wrong = Some("the activator gave a message up while a drain waited for it");
         }
         self.tell_gave_up(gave_up);
         for (stopper, done) in take(&mut self.activator.asking) {
             let _ended = Wires::try_send(&stopper, done);
         }
         self.activator.settle_drain();
+    }
+
+    /// Have the messages that heard where to go do so, and tell whether one
+    /// was given up, as the peer's that nobody else hears of.
+    fn answer(&mut self) -> bool {
+        let cx = &mut Context::from_waker(Waker::noop());
+        let mut dropped = false;
+        for (message, mut answer) in take(&mut self.senders) {
+            match Wires::poll_recv(&mut answer, cx) {
+                Poll::Pending => self.senders.push((message, answer)),
+                Poll::Ready(Some(Resolved::Local(parking, _))) => {
+                    let envelope = Envelope::new(GRAIN, message, Sink::nobody(), None);
+                    let _taken = Wires::try_send(&parking, envelope);
+                }
+                Poll::Ready(Some(_)) => self.delivered.push(message),
+                Poll::Ready(None) => {
+                    let _untold = self.give_up(message);
+                    dropped = true;
+                }
+            }
+        }
+        dropped
+    }
+
+    /// Whether a drain whose window did not pass waits for the activator. One
+    /// that waits only for what the activation hands on does not: it hears of
+    /// what the window of another gives up here.
+    fn awaited(&self) -> bool {
+        let drains = &self.activator.drains;
+        drains.iter().any(|(done, _)| !done.is_closed())
     }
 
     fn end(&mut self, end: End) {
@@ -370,7 +412,8 @@ impl Overlap {
     fn go(&mut self, gives_up: bool) {
         match self.ran.steps.pop_front() {
             Some(Step::TellUnsaved) => {
-                let _heard = Wires::try_send(&self.asker, Ask::Unsaved);
+                let lost_by = self.turns.unwrap_or_default();
+                let _heard = Wires::try_send(&self.asker, Ask::Unsaved(lost_by));
                 self.unsaved += 1;
             }
             Some(Step::TellHanding) => {
@@ -499,13 +542,18 @@ impl Overlap {
         self.now += Duration::from_millis(1);
         match event {
             Event::Begins(at) => {
+                let drain = &mut self.drains[at];
+                drain.began = self.now;
+                drain.unsaved = self.unsaved;
+                drain.phase = Phase::Called;
+            }
+            Event::Sees(at) => {
                 let Poll::Ready(first) = once(Glance::at(self.silo, &self.asker)) else {
                     unreachable!("there is room to ask");
                 };
                 let drain = &mut self.drains[at];
                 drain.first = Some(first);
-                drain.began = self.now;
-                drain.unsaved = self.unsaved;
+                drain.seen = self.unsaved;
                 drain.phase = Phase::Begun;
             }
             Event::Tells(at) => {
@@ -533,6 +581,7 @@ impl Overlap {
                 self.asks -= 1;
                 self.mail.push_back(Mail::Resolve(self.asks));
             }
+            Event::Answers => self.mail.extend(self.asked.pop_front().map(Mail::Settled)),
             Event::Turn => self.turn(),
             Event::Ends(end) => self.end(end),
             Event::Goes { gives_up } => self.go(gives_up),
@@ -581,6 +630,10 @@ impl Overlap {
                     events.push(Event::Begins(at));
                     continue;
                 }
+                Phase::Called => {
+                    events.push(Event::Sees(at));
+                    continue;
+                }
                 Phase::Begun => {
                     events.push(Event::Tells(at));
                     continue;
@@ -602,9 +655,13 @@ impl Overlap {
                 events.push(Event::Drops(at));
             }
         }
-        let heard = |drain: &Draining| !matches!(drain.phase, Phase::Idle | Phase::Begun);
-        if self.asks > 0 && self.drains.iter().any(heard) {
+        let early =
+            |drain: &Draining| matches!(drain.phase, Phase::Idle | Phase::Called | Phase::Begun);
+        if self.asks > 0 && !self.drains.iter().all(early) {
             events.push(Event::Asks);
+        }
+        if !self.asked.is_empty() {
+            events.push(Event::Answers);
         }
         if !self.mail.is_empty() {
             events.push(Event::Turn);
@@ -644,7 +701,7 @@ impl Overlap {
         let held = self.holds();
         let waits = |drain: &mut Draining| match &mut drain.phase {
             Phase::Waiting(finished) => !ended(finished),
-            Phase::Idle | Phase::Begun | Phase::Late(_) | Phase::Over => true,
+            Phase::Idle | Phase::Called | Phase::Begun | Phase::Late(_) | Phase::Over => true,
         };
         if held && self.ran.held.is_none() && !self.drains.iter_mut().all(waits) {
             return Some("a drain may return while a message is held");
@@ -652,7 +709,8 @@ impl Overlap {
         if !quiet {
             return None;
         }
-        if held || !self.activator.slots.values().all(is_elsewhere) {
+        let settled = self.activator.slots.values().all(is_elsewhere);
+        if held || !self.senders.is_empty() || !settled {
             return Some("a message or a slot waits for nothing");
         }
         let over = |drain: &Draining| matches!(drain.phase, Phase::Over);
@@ -666,12 +724,13 @@ impl Overlap {
         let drains = self.drains.each_mut().map(|drain| {
             let phase = match &mut drain.phase {
                 Phase::Idle => 0,
-                Phase::Begun => 1,
-                Phase::Waiting(finished) => 2 + u8::from(ended(finished)),
-                Phase::Late(finished) => 4 + u8::from(ended(finished)),
-                Phase::Over => 6,
+                Phase::Called => 1,
+                Phase::Begun => 2,
+                Phase::Waiting(finished) => 3 + u8::from(ended(finished)),
+                Phase::Late(finished) => 5 + u8::from(ended(finished)),
+                Phase::Over => 7,
             };
-            let runs = matches!(phase, 1..=3).then(|| {
+            let runs = matches!(phase, 1..=4).then(|| {
                 let within = |lost: Option<Duration>| lost >= Some(drain.began);
                 let instants = [
                     self.lost,
@@ -680,7 +739,8 @@ impl Overlap {
                     self.ran.gave_up,
                     handed_at,
                 ];
-                (instants.map(within), self.unsaved - drain.unsaved)
+                let told = [drain.unsaved, drain.seen].map(|before| self.unsaved - before);
+                (instants.map(within), told)
             });
             (phase, runs)
         });
@@ -713,7 +773,19 @@ impl Overlap {
             self.parked(),
             self.cutoff,
         );
-        let left = (self.asks, self.drops, self.passed);
+        let slot = activator.slots.get(&GRAIN).map(|slot| match slot {
+            Slot::Active(_) => 0,
+            Slot::Pending { parked, .. } => 1 + parked.len(),
+            Slot::Elsewhere { .. } => usize::MAX,
+        });
+        let left = (
+            self.asks,
+            self.drops,
+            self.passed,
+            self.senders.len(),
+            self.asked.len(),
+            slot,
+        );
         format!("{drains:?}{mail:?}{kept:?}{task:?}{left:?}")
     }
 }
@@ -726,6 +798,7 @@ impl Mail {
             Self::Handing(_) => (2, None),
             Self::Retired(_) => (3, None),
             Self::Resolve(_) => (4, None),
+            Self::Settled(_) => (5, None),
         }
     }
 }

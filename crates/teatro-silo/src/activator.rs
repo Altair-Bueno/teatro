@@ -272,12 +272,14 @@ impl<S: Silo> fmt::Debug for Drain<S> {
     }
 }
 
-/// The window of one of the silo's drains passed: give up the messages taken
-/// in for activations still retiring, drop every sender still waiting for
-/// the directory, and from then on drop every sender to a grain whose
-/// activation still retires, until the silo is fenced for that activation:
-/// they are told to wait then. Another drain that still runs goes on
-/// waiting, and tells of what this gave up too.
+/// The window of one of the silo's drains passed, and that drain waits no
+/// more. While another one still waits for the activator, nothing else changes.
+/// Otherwise, give up the messages taken in for activations still retiring,
+/// drop every sender still waiting for the directory, and from then on drop
+/// every sender to a grain whose activation still retires, until a drain begins
+/// or the silo is fenced for that activation: they are told to wait then. A
+/// drain that began and did not reach the activator yet, or that waits for
+/// something else by then, tells of what this gave up too.
 #[derive(Message)]
 #[message(name = "_teatro.activator.overdue", reply = ())]
 pub struct Overdue<S: Silo> {
@@ -402,7 +404,8 @@ type Parking<I, S, Q> = (Mailbox<I, S, Q>, Inbox<I, S, Q>);
 /// reserved for. While the silo drains, senders queue their messages in
 /// `parking`, made for the first of them, as many as the grain's mailbox
 /// holds, until the activation ended, which then sends them to where the
-/// grain lives next, or until a drain's window passed, which gives them up.
+/// grain lives next, or until the window of the last drain that waits here
+/// passed, which gives them up.
 /// Senders whose messages cannot cross to another silo wait in `waiting`
 /// instead, as many as the grain's mailbox holds, until the activation
 /// ended, to be told where the grain lives next. The list of senders a
@@ -533,9 +536,9 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     /// Whether the silo began to drain, for an activator of stateless
     /// grains, which no drain retires: those of peers go to other silos.
     leaving: bool,
-    /// Whether the window of a drain passed since the last one began: senders
-    /// to grains still retiring are dropped, until the silo is fenced, and
-    /// wait from then on.
+    /// Whether the window of a drain passed while no other one waited here,
+    /// and none began since: senders to grains still retiring are dropped,
+    /// until the silo is fenced, and wait from then on.
     overdue: bool,
     /// The drains that wait and when their windows pass, held until every
     /// activation ended and its claim's release reached the directory, and
@@ -550,8 +553,12 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     /// Mailboxes kept for the messages of retiring grains that no activation
     /// sends on, given up by the end of the turn.
     abandoned: Vec<Inbox<I, S, Q>>,
+    /// Senders to drop by the end of the turn because the window of a drain
+    /// passed. They then give their message up, and may be the silo's ingress,
+    /// which tells no drain.
+    turned_away: Vec<Resolver<I, S, Q>>,
     /// A drain whose window passed, let go at the end of the turn, once the
-    /// loss of `abandoned` was told.
+    /// loss of `abandoned` and `turned_away` was told.
     letting_go: Option<Done<S>>,
     /// Where the silo's fences, and the renewals that lift them, arrive,
     /// read before every turn.
@@ -623,6 +630,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             handing: Vec::new(),
             asking: Vec::new(),
             abandoned: Vec::new(),
+            turned_away: Vec::new(),
             letting_go: None,
             fences,
             lapse: None,
@@ -856,7 +864,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 Self::refuse(silo, &reply, lapse);
                 return Plan::Done;
             }
-            Some(Slot::Active(_)) if overdue => return Plan::Done,
+            Some(Slot::Active(_)) if overdue => {
+                self.turned_away.push(reply);
+                return Plan::Done;
+            }
             Some(Slot::Active(active)) if crosses => {
                 Self::take_in(active, &reply, most, now);
                 return Plan::Done;
@@ -1489,31 +1500,36 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         }
     }
 
-    /// The window of a drain passed at `until`: give up the messages taken
-    /// in for the activations still retiring, drop every sender waiting for
-    /// such an activation or for the directory, and let the drain go once
-    /// the activations that send such messages on until then gave up the
-    /// rest. When an activation still runs, the silo's membership hears of
-    /// it before the drain does, so that it keeps the claims.
+    /// The window of a drain passed at `until`: let the drain go once the
+    /// activations that send messages of their grains on until then gave up
+    /// the rest. When an activation still runs, the silo's membership hears of
+    /// it before the drain does, so that it keeps the claims. Unless another
+    /// drain still waits here, give up the messages taken in for the
+    /// activations still retiring, and drop every sender waiting for such an
+    /// activation or for the directory.
     fn overdue(&mut self, silo: &'static S, Overdue { done, until }: Overdue<S>) {
-        self.overdue = true;
         if self.runs()
             && let Some(network) = silo.network()
         {
             let _membership_gone = ChannelsOf::<S>::try_send(&network.outlasted, ());
         }
-        for slot in self.slots.values_mut() {
-            match slot {
-                Slot::Active(active) => {
-                    let parking = active.parking.take();
-                    self.abandoned.extend(parking.map(|(_, inbox)| inbox));
-                    active.waiting.clear();
-                }
-                Slot::Pending { parked, .. } => parked.clear(),
-                Slot::Elsewhere { .. } => {}
+        self.forget_gone();
+        if self.drains.is_empty() {
+            self.overdue = true;
+            for slot in self.slots.values_mut() {
+                let waiting = match slot {
+                    Slot::Active(active) => {
+                        let parking = active.parking.take();
+                        self.abandoned.extend(parking.map(|(_, inbox)| inbox));
+                        &mut active.waiting
+                    }
+                    Slot::Pending { parked, .. } => parked,
+                    Slot::Elsewhere { .. } => continue,
+                };
+                let waits = |reply: &Resolver<I, S, Q>| ChannelsOf::<S>::room(reply).is_some();
+                self.turned_away.extend(waiting.drain(..).filter(waits));
             }
         }
-        self.forget_gone();
         let lapsing = self
             .handing
             .iter()
@@ -2019,11 +2035,17 @@ macro_rules! dispatch {
             }
         }
 
-        /// Give up every message queued in `abandoned` and tell `asker`, the
-        /// activator's own, which hears it as this turn runs. An attempt among
-        /// them goes unanswered, as whoever keeps its messages tries again.
+        /// Drop the senders `turned_away`, give up every message queued in
+        /// `abandoned`, and tell `asker`, the activator's own, which hears it
+        /// as this turn runs. An attempt among the messages goes unanswered,
+        /// as whoever keeps its messages tries again.
+        ///
+        /// Of the senders it is told before they are dropped, for a drain that
+        /// waits for the activator no more and may look at any time, and again
+        /// after, for one that begins meanwhile.
         fn give_up_abandoned<I, S, Q>(
             silo: &'static S,
+            turned_away: Vec<Resolver<I, S, Q>>,
             abandoned: Vec<crate::host::Inbox<I, S, Q>>,
             asker: Asker<S>,
         ) -> impl Future<Output = ()> $($send)* + use<I, S, Q>
@@ -2037,7 +2059,15 @@ macro_rules! dispatch {
             $($mail)*
         {
             async move {
+                let now = || crate::binding::Binding::now(silo.binding());
                 let mut gave_up = None;
+                if !turned_away.is_empty() {
+                    let (asker, at) = (asker.clone(), now());
+                    let telling = crate::delivery::$delivery::offer_for(silo, asker, None, at, Ask::GaveUp);
+                    let _activator_gone = telling.await;
+                    drop(turned_away);
+                    gave_up = Some(now());
+                }
                 for mut inbox in abandoned {
                     ChannelsOf::<S>::close(&mut inbox);
                     while let Some(envelope) = ChannelsOf::<S>::recv(&mut inbox).await {
@@ -2046,7 +2076,7 @@ macro_rules! dispatch {
                         }
                         let loss = crate::cluster::Loss::Refused;
                         crate::delivery::$delivery::give_up::<I, S>(silo, envelope, None, loss);
-                        gave_up = Some(crate::binding::Binding::now(silo.binding()));
+                        gave_up = Some(now());
                     }
                 }
                 if let Some(at) = gave_up {
@@ -2233,10 +2263,11 @@ macro_rules! dispatch {
                 },
             };
             async move {
-                if !this.abandoned.is_empty() {
+                if !this.abandoned.is_empty() || !this.turned_away.is_empty() {
+                    let turned_away = core::mem::take(&mut this.turned_away);
                     let abandoned = core::mem::take(&mut this.abandoned);
                     let asker = this.starting.clone();
-                    let giving_up = Box::pin(give_up_abandoned::<I, S, Q>(silo, abandoned, asker));
+                    let giving_up = Box::pin(give_up_abandoned::<I, S, Q>(silo, turned_away, abandoned, asker));
                     let ((), _fenced) = fencing(this, silo, giving_up).await;
                 }
                 match step {
