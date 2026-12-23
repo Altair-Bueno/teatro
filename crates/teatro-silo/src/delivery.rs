@@ -471,7 +471,7 @@ macro_rules! delivery {
             use futures_util::TryFutureExt as _;
             use futures_util::future::{Either, select};
             use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
-            use teatro::system::{CallId, Frame, Header, Kind, Located, Receive, Refused, Retry, Transmit};
+            use teatro::system::{ATTEMPT, CallId, Frame, Header, Kind, Located, Progress, Receive, Refused, Retry, Transmit};
             use teatro::{CallError, GrainInterface, Message, Receives, Undelivered};
 
             use crate::activator::{Evict, Resolve};
@@ -2215,6 +2215,43 @@ macro_rules! delivery {
                 }
             }
 
+            /// Hand `attempt`, encoded, to `peer`, which held the grain `key`
+            /// when last heard of, and await for a response timeout how far
+            /// the grain got. It is handed over once, and to no other silo:
+            /// whoever keeps the messages tries again. As nothing sends it on
+            /// from a silo that lost the grain, the activator then forgets that
+            /// `peer` holds it, so that the next attempt asks the directory.
+            pub(crate) async fn attempt_encoded<S, J>(
+                silo: &'static S,
+                peer: PeerOf<S>,
+                key: J::Key,
+                attempt: BufferOf<S>,
+            ) -> Option<Progress>
+            where
+                S: Route<J>,
+                J: GrainInterface<Key: Hash>,
+                CodecOf<S>: Encode<J::Key>,
+                $($routed)*
+                $($remote)*
+            {
+                let ends = until(silo, None);
+                let network = silo.network()?;
+                let encoded = encode(&network.codec, &key, network.frame(silo))?;
+                let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let sink = Sink::calling(sender, progressed::<S>, ends);
+                let terms = Terms { deadline: None, ends: Some(ends), decode: Some(progressed::<S>), queues: false };
+                let to = (Fingerprint::interface::<J>(), J::VERSION, ATTEMPT);
+                let sending = transmit_encoded::<S>(silo, peer.clone(), to, encoded, attempt, sink, &terms, None);
+                let progress = match alloc::boxed::Box::pin(sending).await {
+                    Offered::Sent => Awaiting::<S, Progress>::ending(silo, receiver, ends).reply().await.ok(),
+                    Offered::Look(..) | Offered::Retry(..) | Offered::Failed(..) | Offered::Unconfirmed(..) => None,
+                };
+                if progress.is_none() {
+                    evict::<J, S>(silo, key, peer, Some(ends)).await;
+                }
+                progress
+            }
+
             /// Send message `M`, encoded as `payload`, to the grain under the
             /// encoded `key` of an interface this silo does not route, known
             /// by its fingerprint and version in `to`: to the silo the
@@ -2436,6 +2473,12 @@ macro_rules! delivery {
                 M: Into<<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>> as GrainInterface>::Request>,
             {
                 Envelope::internal((), msg.into())
+            }
+
+            /// Reads the answer to an attempt, which has a layout of its own.
+            fn progressed<S: Silo>(_: &CodecOf<S>, bytes: &[u8]) -> Option<crate::host::Reply> {
+                let progress = Progress::from_bytes(bytes)?;
+                Some(crate::host::Reply(alloc::boxed::Box::new(progress)))
             }
 
             /// Reads any reply as an answer, whatever it holds.

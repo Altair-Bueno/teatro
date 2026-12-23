@@ -35,8 +35,11 @@ use teatro::Worker;
 use teatro::runtime::Fingerprint;
 use teatro::system::ATTEMPT;
 use teatro::system::Attempt;
+use teatro::system::Claim;
+use teatro::system::ClaimNumber;
 use teatro::system::Clear;
 use teatro::system::Conflict;
+use teatro::system::DEFAULT_FRAME_LIMIT;
 use teatro::system::ETag;
 use teatro::system::Entry;
 use teatro::system::Frame;
@@ -46,6 +49,7 @@ use teatro::system::Kind;
 use teatro::system::Load;
 use teatro::system::Progress;
 use teatro::system::Receive;
+use teatro::system::Release;
 use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::SpawnApi;
@@ -79,6 +83,7 @@ use teatro_silo::Undeliverable;
 use teatro_silo::local;
 
 use super::Harness;
+use super::Holder;
 use super::KitClaims;
 use super::KitClaimsApi;
 use super::KitCluster;
@@ -98,6 +103,7 @@ use super::RIGHT;
 use super::SETTLE;
 use super::THIRD;
 use super::UNREADABLE;
+use super::Version;
 use super::fenced_config;
 use super::read_pair;
 use super::write_pair;
@@ -155,6 +161,8 @@ impl KitWire for Enter {
 }
 
 impl KitWire for Glance {
+    const RECENT: bool = true;
+
     fn write(&self, out: &mut [u8]) -> Option<usize> {
         self.0.write(out)
     }
@@ -577,6 +585,9 @@ const OTHER_LOG: ChannelId = ChannelId::from_bytes([8; 16]);
 /// machine either, but the one whose grain moves away.
 const PATIENCE: Duration = Duration::from_secs(10);
 
+/// A silo of a scenario besides [`LEFT`] and [`RIGHT`].
+const FIFTH: KitPeer = 5;
+
 /// How long a grain that is to retire waits for messages.
 const IDLE: Duration = Duration::from_millis(10);
 
@@ -694,6 +705,9 @@ struct Terms {
     mailbox: Option<Capacity>,
     /// Whether each frame waits at its link until the test decides on it.
     gated: bool,
+    /// Whether the first silo is of an older version, which cannot read
+    /// [`Glance`].
+    older: bool,
 }
 
 impl Terms {
@@ -704,6 +718,7 @@ impl Terms {
         patience: PATIENCE,
         mailbox: None,
         gated: false,
+        older: false,
     };
 
     /// Ordinary turns may defer their save for long.
@@ -717,6 +732,15 @@ impl Terms {
         idle: Some(IDLE),
         ..Self::PLAIN
     };
+
+    /// The codec of a silo, which is the `first` or not.
+    fn codec(self, first: bool) -> KitCodec {
+        KitCodec(if self.older && first {
+            Version::Older
+        } else {
+            Version::Current
+        })
+    }
 }
 
 /// A silo's way to another one.
@@ -798,7 +822,7 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
             }
             let joining = Joining {
                 me,
-                codec: KitCodec::default(),
+                codec: terms.codec(first.is_none()),
                 seed: H::seed().child(u64::from(me)),
                 config,
                 links: local::pin_all(&mut boot, HostConfig::default(), link),
@@ -867,12 +891,45 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
 
     /// The next frame for [`THIRD`], which takes it.
     async fn told(&mut self) -> KitFrame {
+        self.taking(async |_| Ok(())).await
+    }
+
+    /// The next frame for [`THIRD`], which does with it as `take` says.
+    async fn taking(
+        &mut self,
+        take: impl AsyncFnOnce(&KitFrame) -> Result<(), Declined>,
+    ) -> KitFrame {
         let told = B::Channels::recv(&mut self.asker);
-        let Some((received, receipt)) = in_time_for(&self.binding, "the answer", told).await else {
+        let Some((received, receipt)) = in_time_for(&self.binding, "the frame", told).await else {
             unreachable!("the silos live as long as the process");
         };
-        let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
+        let taken = take(&received.frame).await;
+        let _sender_gone = B::Channels::try_send(&receipt, taken);
         received.frame
+    }
+
+    /// Decide whether the next frame that a [gated](Terms::gated) link holds
+    /// may leave.
+    async fn gate(&mut self, leaves: bool) {
+        let decide = self.leaving().await;
+        let _link_gone = B::Channels::try_send(&decide, leaves);
+    }
+
+    /// The numbers of the turns of [`KEY`] that began since the test last heard
+    /// of it, none of whose messages may have been lost.
+    fn ran(&mut self) -> Vec<u32> {
+        core::iter::from_fn(|| B::Channels::try_recv(&mut self.events))
+            .filter(|(at, _)| *at == KEY)
+            .filter_map(|(_, event)| match event {
+                Event::Ran(n) => Some(n),
+                Event::Lost(loss) => unreachable!("a message was lost: {loss:?}"),
+                Event::Loaded
+                | Event::Saved(_)
+                | Event::Cleared
+                | Event::Refused
+                | Event::Waiting => None,
+            })
+            .collect()
     }
 
     /// Where to decide whether the next frame that a [gated](Terms::gated) link
@@ -990,6 +1047,39 @@ impl<B: Binding + SpawnLocal> Site<B> {
         let ledger = GrainId::<LedgerApi>::new(KEY);
         let attempting = self.client.attempt_local(&ledger, attempt);
         in_time_for(self.silo.binding(), "the attempt", attempting).await
+    }
+
+    /// Ask the directory as [`THIRD`].
+    async fn directory<M>(&self, msg: M) -> M::Reply
+    where
+        M: Message<Reply: Send>,
+        KitClaimsApi: teatro::Accepts<M>,
+    {
+        let claims = GrainId::<KitClaimsApi>::new(THIRD);
+        let Ok(asked) = self.client.request_local(&claims, msg).await else {
+            unreachable!("the directory has room");
+        };
+        let Ok(reply) = asked.reply().await else {
+            unreachable!("the directory answers");
+        };
+        reply
+    }
+
+    /// Have [`THIRD`] hold the ledger [`KEY`].
+    async fn lend(&self) {
+        let ledger = Fingerprint::interface::<LedgerApi>();
+        let claim = Claim::new(ledger, KEY.to_le_bytes().to_vec(), ClaimNumber(1));
+        assert_eq!(self.directory(claim).await, Ok(()));
+    }
+
+    /// Have [`THIRD`] give up what [`lend`](Self::lend) gave it.
+    async fn reclaim(&self) {
+        let release = Release {
+            interface: Fingerprint::interface::<LedgerApi>(),
+            key: KEY.to_le_bytes().to_vec(),
+            number: ClaimNumber(1),
+        };
+        self.directory(release).await;
     }
 
     /// Hand `frame` to the silo as the link to [`THIRD`] does, and return
@@ -1566,32 +1656,38 @@ pub async fn drains_end_attempts_between_entries<H: Harness>(binding: H::Binding
 }
 
 /// An attempt that a draining silo is handed while its grain still runs there
-/// waits for that to end, and then goes unanswered, as the grain lives
-/// elsewhere from then on.
-pub async fn attempts_for_a_grain_that_moves_go_unanswered<H: Harness>(binding: H::Binding) {
-    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], Terms::PLAIN);
+/// waits for that to end, and then runs on the silo where the grain lives from
+/// then on, but for an entry that expired as it waited.
+pub async fn attempts_for_a_grain_that_a_drain_moves_run_there<H: Harness>(binding: H::Binding) {
+    let (mut reading, [left, right]) =
+        Reading::open::<H, 2>(binding.clone(), [LEFT, RIGHT], Terms::PLAIN);
     left.post(KEY, 1, How::Pause).await;
     let relief = reading.pausing().await;
     let late = async {
-        let relieving = async { drop(relief) };
-        join(
-            left.attempt(attempt([enter(2, How::Save), enter(3, How::Save)])),
-            relieving,
-        )
-        .await
-        .0
+        let expiring = Entry {
+            ttl: Some(IDLE),
+            ..enter(3, How::Save)
+        };
+        let relieving = async {
+            binding.sleep(IDLE).await;
+            drop(relief);
+        };
+        let entries = attempt([enter(2, How::Save), expiring]);
+        join(left.attempt(entries), relieving).await.0
     };
     let draining = left.running.drain(DrainConfig::default());
     let (drained, progress) = join(draining, late).await;
     assert_eq!(drained, Drained::default());
-    assert_eq!(progress, None);
-    assert_eq!(right.numbers(KEY).await, Some(alloc::vec![1]));
+    assert_eq!(progress, Some(settled(2)));
+    assert_eq!(right.numbers(KEY).await, Some(alloc::vec![1, 2]));
     reading
         .expect([
             Event::Loaded,
             Event::Ran(1),
             Event::Saved(alloc::vec![1]),
             Event::Loaded,
+            Event::Ran(2),
+            Event::Saved(alloc::vec![1, 2]),
         ])
         .await;
     assert!(reading.is_quiet());
@@ -1616,18 +1712,6 @@ pub async fn unsaved_entries_are_not_lost_by_a_drain<H: Harness>(binding: H::Bin
     reading
         .expect([Event::Loaded, Event::Ran(1), Event::Ran(2), Event::Refused])
         .await;
-    assert!(reading.is_quiet());
-}
-
-/// An attempt for a grain on another silo goes unanswered, and runs nowhere.
-pub async fn attempts_do_not_cross_yet<H: Harness>(binding: H::Binding) {
-    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], Terms::PLAIN);
-    right.post(KEY, 1, How::Save).await;
-    reading
-        .expect([Event::Loaded, Event::Ran(1), Event::Saved(alloc::vec![1])])
-        .await;
-    assert_eq!(left.attempt(attempt([enter(2, How::Save)])).await, None);
-    assert_eq!(left.attempt(attempt([unknown(2)])).await, None);
     assert!(reading.is_quiet());
 }
 
@@ -1850,4 +1934,312 @@ pub async fn fenced_silos_answer_attempts_at_once<H: Harness>(binding: H::Bindin
     assert_eq!(told, Kind::NoReply(7, CallError::NoReply));
     assert!(waited < PATIENCE, "the answer took {waited:?}");
     assert!(reading.is_quiet());
+}
+
+/// An attempt for a grain on another silo runs there, and whoever made it hears
+/// how far it got, also where the silo it was made on cannot read an entry, or
+/// any: only the one where the grain lives tells that an entry can never run.
+pub async fn attempts_for_grains_elsewhere_settle<H: Harness>(binding: H::Binding) {
+    let terms = Terms {
+        older: true,
+        ..Terms::PLAIN
+    };
+    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], terms);
+    right.post(KEY, 1, How::Save).await;
+    let cases = [
+        (
+            attempt([enter(2, How::Defer), enter(3, How::Save)]),
+            settled(3),
+        ),
+        (attempt([glance(4), enter(5, How::Save)]), settled(5)),
+        (attempt([glance(6)]), settled(6)),
+        (
+            attempt([unknown(7)]),
+            held(None, 7, Unrunnable::Undecodable),
+        ),
+        (attempt([expired(8)]), settled(6)),
+        (attempt([]), Progress::default()),
+    ];
+    for (attempt, progress) in cases {
+        assert_eq!(left.attempt(attempt).await, Some(progress));
+    }
+    assert_eq!(right.numbers(KEY).await, Some(alloc::vec![1, 2, 3, 5]));
+    assert_eq!(reading.ran(), [1, 2, 3, 4, 5, 6]);
+}
+
+/// Whoever made an attempt whose answer is lost on its way back hears nothing.
+/// A second one runs none of its entries again, and names the same position.
+pub async fn attempts_whose_answer_is_lost_settle_once<H: Harness>(binding: H::Binding) {
+    let terms = Terms {
+        patience: Duration::from_secs(1),
+        gated: true,
+        ..Terms::PLAIN
+    };
+    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], terms);
+    right.post(KEY, 1, How::Save).await;
+    let entries = attempt([enter(2, How::Defer), enter(3, How::Save)]);
+    for (answered, progress) in [(false, None), (true, Some(settled(3)))] {
+        let crossing = async {
+            reading.gate(true).await;
+            reading.gate(answered).await;
+        };
+        let (heard, ()) = join(left.attempt(entries.clone()), crossing).await;
+        assert_eq!(heard, progress);
+    }
+    assert_eq!(reading.ran(), [1, 2, 3]);
+}
+
+/// An entry whose turn takes longer than a reply may is not run again: the
+/// attempt that comes after it hears that it is settled.
+pub async fn attempts_slower_than_a_reply_run_once<H: Harness>(binding: H::Binding) {
+    let terms = Terms {
+        patience: Duration::from_secs(1),
+        ..Terms::PLAIN
+    };
+    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], terms);
+    right.post(KEY, 1, How::Save).await;
+    let entries = attempt([enter(2, How::Pause), enter(3, How::Save)]);
+    assert_eq!(left.attempt(entries.clone()).await, None);
+    drop(reading.pausing().await);
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(1),
+            Event::Saved(alloc::vec![1]),
+            Event::Ran(2),
+            Event::Ran(3),
+            Event::Saved(alloc::vec![1, 2, 3]),
+        ])
+        .await;
+    assert_eq!(left.attempt(entries).await, Some(settled(3)));
+    assert!(reading.is_quiet());
+}
+
+/// The first attempt after its grain moved from one silo to another goes
+/// unanswered, as the silo that had the grain sends it on to none. The next one
+/// reaches the grain.
+pub async fn attempts_follow_a_grain_that_moved<H: Harness>(binding: H::Binding) {
+    let (mut reading, [left, right, fifth]) =
+        Reading::open::<H, 3>(binding.clone(), [LEFT, RIGHT, FIFTH], Terms::RETIRING);
+    right.post(KEY, 1, How::Save).await;
+    let first = attempt([enter(2, How::Save)]);
+    assert_eq!(left.attempt(first).await, Some(settled(2)));
+    let retiring = async {
+        let holder = Holder {
+            interface: Fingerprint::interface::<LedgerApi>(),
+            key: KEY.to_le_bytes().to_vec(),
+        };
+        while left.directory(holder.clone()).await.is_some() {
+            binding.sleep(IDLE).await;
+        }
+    };
+    in_time_for(&binding, "the grain to retire", retiring).await;
+    fifth.post(KEY, 9, How::Pause).await;
+    let relief = reading.pausing().await;
+    let entries = attempt([enter(3, How::Save)]);
+    assert_eq!(left.attempt(entries.clone()).await, None);
+    let relieving = async { drop(relief) };
+    let (progress, ()) = join(left.attempt(entries), relieving).await;
+    assert_eq!(progress, Some(settled(3)));
+    assert_eq!(reading.ran(), [1, 2, 9, 3]);
+}
+
+/// An attempt from another silo that a drain finds in the mailbox runs nothing
+/// there, and holds the drain up no longer than the turn before it. Its entry
+/// runs once, on the silo that hosts the grain then.
+pub async fn attempts_queued_at_a_drain_elsewhere_run_once<H: Harness>(binding: H::Binding) {
+    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], Terms::PLAIN);
+    right.post(KEY, 9, How::Pause).await;
+    let relief = reading.pausing().await;
+    let entries = attempt([enter(1, How::Save)]);
+    right.asked(7, &entries).await;
+    let relieving = async { drop(relief) };
+    let draining = right.running.drain(DrainConfig::default());
+    let (drained, ()) = join(draining, relieving).await;
+    assert_eq!(drained, Drained::default());
+    let told = reading.told().await.header.kind;
+    assert!(
+        matches!(told, Kind::Reply(7) | Kind::NoReply(7, _)),
+        "{told:?}"
+    );
+    assert_eq!(reading.ran(), [9]);
+    assert_eq!(left.attempt(entries).await, Some(settled(1)));
+    assert_eq!(reading.ran(), [1]);
+}
+
+/// A silo that drained takes no attempt, and whoever made one hears so at once.
+/// The next one looks for the grain again.
+pub async fn attempts_for_a_silo_that_drained_find_the_next<H: Harness>(binding: H::Binding) {
+    let (mut reading, [left, right]) =
+        Reading::open::<H, 2>(binding.clone(), [LEFT, RIGHT], Terms::PLAIN);
+    right.post(KEY, 1, How::Save).await;
+    let first = attempt([enter(2, How::Save)]);
+    assert_eq!(left.attempt(first).await, Some(settled(2)));
+    let drained = right.running.drain(DrainConfig::default()).await;
+    assert_eq!(drained, Drained::default());
+    let entries = attempt([enter(3, How::Save)]);
+    let asked = binding.now();
+    assert_eq!(left.attempt(entries.clone()).await, None);
+    let waited = binding.now().saturating_sub(asked);
+    assert!(waited < PATIENCE, "the attempt ended after {waited:?}");
+    assert_eq!(left.attempt(entries).await, Some(settled(3)));
+    assert_eq!(reading.ran(), [1, 2, 3]);
+}
+
+/// An attempt from another silo that waited for its grain beyond its limit and
+/// a response timeout runs nothing, and is answered with what was settled
+/// before. A further one runs its entries once.
+pub async fn attempts_from_elsewhere_that_waited_too_long_run_nothing<H: Harness>(
+    binding: H::Binding,
+) {
+    let terms = Terms {
+        patience: Duration::from_secs(1),
+        ..Terms::PLAIN
+    };
+    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding.clone(), [LEFT, RIGHT], terms);
+    right.post(KEY, 9, How::Save).await;
+    let first = attempt([enter(1, How::Save)]);
+    assert_eq!(left.attempt(first).await, Some(settled(1)));
+    right.post(KEY, 10, How::Pause).await;
+    let relief = reading.pausing().await;
+    let entries = [enter(2, How::Defer), enter(3, How::Defer)];
+    let late = Attempt {
+        limit: Duration::ZERO,
+        ..attempt(entries.clone())
+    };
+    right.asked(7, &late).await;
+    assert_eq!(left.attempt(late).await, None);
+    binding.sleep(terms.patience).await;
+    drop(relief);
+    assert_eq!(reading.answer(7).await, Some(settled(1)));
+    assert_eq!(left.attempt(attempt(entries)).await, Some(settled(3)));
+    assert_eq!(reading.ran(), [9, 1, 10, 2, 3]);
+}
+
+/// An attempt for a silo that does not serve its interface ends at once, and
+/// neither silo reports a lost message.
+pub async fn attempts_nobody_serves_are_not_reported<H: Harness>(binding: H::Binding) {
+    let (mut reading, [left, right]) =
+        Reading::open::<H, 2>(binding.clone(), [LEFT, RIGHT], Terms::PLAIN);
+    left.lend().await;
+    let asked = binding.now();
+    let declining = reading.taking(async |frame| {
+        let mut frame = frame.clone();
+        frame.header.interface = Fingerprint::interface::<super::CounterApi>();
+        let taken = right.receive(frame).await;
+        assert_eq!(taken, Err(Declined::Busy));
+        taken
+    });
+    let entries = attempt([enter(1, How::Save)]);
+    let (progress, frame) = join(left.attempt(entries), declining).await;
+    let waited = binding.now().saturating_sub(asked);
+    assert_eq!(progress, None);
+    assert_eq!(frame.header.message, ATTEMPT);
+    assert!(waited < PATIENCE, "the attempt ended after {waited:?}");
+    assert!(reading.is_quiet());
+}
+
+/// A silo that remembers a grain on the one that sends it an attempt asks the
+/// directory again, as the sender knows better, and runs the attempt if the
+/// grain may live here. So it does for entries it cannot decode.
+pub async fn attempts_from_a_former_holder_run<H: Harness>(binding: H::Binding) {
+    let cases = [
+        (enter(2, How::Save), settled(2)),
+        (unknown(2), held(None, 2, Unrunnable::Undecodable)),
+    ];
+    for (entry, progress) in cases {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), Terms::PLAIN);
+        site.lend().await;
+        site.post(KEY, 1, How::Save).await;
+        assert_eq!(reading.told().await.header.kind, Kind::Send);
+        site.reclaim().await;
+        site.asked(7, &attempt([entry])).await;
+        assert_eq!(reading.answer(7).await, Some(progress));
+    }
+}
+
+/// A silo that refuses an attempt or never answers it may not have the grain
+/// any more, so the next attempt asks the directory where it lives.
+pub async fn attempts_without_an_answer_look_for_their_grain<H: Harness>(binding: H::Binding) {
+    let terms = Terms {
+        patience: Duration::from_secs(1),
+        ..Terms::PLAIN
+    };
+    for taken in [Err(Declined::Busy), Ok(())] {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        site.lend().await;
+        let entries = attempt([enter(1, How::Save)]);
+        let taking = reading.taking(async |_| taken);
+        let (progress, _) = join(site.attempt(entries.clone()), taking).await;
+        assert_eq!(progress, None);
+        site.reclaim().await;
+        assert_eq!(site.attempt(entries).await, Some(settled(1)));
+    }
+}
+
+/// An attempt that the link refuses ends at once and runs nowhere, and
+/// is not sent again. After it, and after one that nobody waits for any more as
+/// the link decides, a call to the same grain and a drain wait for nothing.
+pub async fn attempts_a_link_refuses_leave_nothing<H: Harness>(binding: H::Binding) {
+    for (dropped, leaves) in [(false, false), (true, false), (true, true)] {
+        let terms = Terms {
+            gated: true,
+            ..Terms::PLAIN
+        };
+        let (mut reading, [left, right]) =
+            Reading::open::<H, 2>(binding.clone(), [LEFT, RIGHT], terms);
+        right.post(KEY, 1, How::Save).await;
+        let asked = binding.now();
+        {
+            let attempting = pin!(left.attempt(attempt([enter(2, How::Save)])));
+            let (decide, attempting) = match select(attempting, pin!(reading.leaving())).await {
+                Either::Left(_) => unreachable!("the attempt ended before the link decided"),
+                Either::Right(held) => held,
+            };
+            let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, leaves);
+            if !dropped {
+                assert_eq!(attempting.await, None);
+            }
+        }
+        if leaves {
+            reading.gate(true).await;
+        }
+        let crossing = async {
+            reading.gate(true).await;
+            reading.gate(true).await;
+        };
+        let (numbers, ()) = join(left.numbers(KEY), crossing).await;
+        let expected = if leaves {
+            alloc::vec![1, 2]
+        } else {
+            alloc::vec![1]
+        };
+        assert_eq!(numbers, Some(expected));
+        assert_eq!(
+            left.running.drain(DrainConfig::default()).await,
+            Drained::default()
+        );
+        let waited = binding.now().saturating_sub(asked);
+        assert!(waited < PATIENCE, "all of it took {waited:?}");
+        let _none_lost = reading.ran();
+    }
+}
+
+/// An attempt that is larger than a frame may be does not leave, while one of
+/// that size runs: whoever makes attempts can tell from
+/// [`Attempt::added`] how much fits.
+pub async fn attempts_too_large_for_a_link_do_not_leave<H: Harness>(binding: H::Binding) {
+    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], Terms::PLAIN);
+    right.post(KEY, 1, How::Save).await;
+    let fits = DEFAULT_FRAME_LIMIT - Attempt::<Vec<u8>>::added(1);
+    let of = |size| {
+        attempt([Entry {
+            payload: alloc::vec![0; size],
+            ..unknown(2)
+        }])
+    };
+    let undecodable = held(None, 2, Unrunnable::Undecodable);
+    assert_eq!(left.attempt(of(fits)).await, Some(undecodable));
+    assert_eq!(left.attempt(of(fits + 1)).await, None);
+    assert_eq!(reading.ran(), [1]);
 }

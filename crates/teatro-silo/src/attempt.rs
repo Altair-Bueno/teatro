@@ -11,6 +11,7 @@ use teatro::ChannelId;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::runtime::DecodeMail;
+use teatro::runtime::Encode;
 use teatro::system::Attempt;
 use teatro::system::Held;
 use teatro::system::Progress;
@@ -293,14 +294,26 @@ macro_rules! attempts {
             where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
+                CodecOf<S>: Encode<J::Key>,
                 $($bounds)*
             {
+                let asked = silo.binding().now();
                 let attempted = decode::<J, S, _>(silo, &attempt);
-                match offer::<J, S>(silo, key, attempted, None, Patience::Wait).await {
-                    Offered::Queued(answer) => answered::<S>(answer).await,
-                    Offered::Answered(progress) => Some(progress),
-                    Offered::Elsewhere(_) | Offered::Unknown => None,
+                let holder = match offer::<J, S>(silo, key.clone(), attempted, None, Patience::Wait).await {
+                    Offered::Queued(answer) => return answered::<S>(answer).await,
+                    Offered::Answered(progress) => return Some(progress),
+                    Offered::Unknown => return None,
+                    Offered::Elsewhere(holder) => holder,
+                };
+                let mut attempt = attempt;
+                let waited = silo.binding().now().saturating_sub(asked);
+                for ttl in attempt.entries.iter_mut().filter_map(|entry| entry.ttl.as_mut()) {
+                    *ttl = ttl.saturating_sub(waited);
                 }
+                let limit = silo.network()?.frame_limit;
+                let bytes = attempt.to_bytes().filter(|bytes| bytes.len() <= limit)?;
+                drop(attempt);
+                delivery::attempt_encoded::<S, J>(silo, holder, key, bytes.into()).await
             }
         }
 
@@ -314,6 +327,7 @@ macro_rules! attempts {
             where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
+                CodecOf<S>: Encode<J::Key>,
                 $($bounds)*
             {
                 $flavor::hand::<J, S>(self.silo(), to.key().clone(), attempt)
@@ -353,17 +367,24 @@ attempts!(
     /// same, when the store answered late or its answer was lost: a further
     /// attempt finds out, and runs only what is not settled.
     ///
-    /// Resolves to `None` when nobody can tell: the grain lives on another
-    /// silo, which attempts do not reach yet, or could not be reached or
-    /// loaded, or its activation ended before the attempt began. An attempt
-    /// that waits in a mailbox is never handed on to the grain's next
-    /// activation, and neither it nor an entry that expired is told to
+    /// The grain may live on any silo. Only that one tells that it can never
+    /// run an entry, so one that this silo cannot decode may still run there.
+    ///
+    /// Resolves to `None` when nobody can tell: the grain could not be reached
+    /// or loaded, it had left the silo that the attempt was sent to, its
+    /// activation ended before the attempt began, or the answer got lost. An attempt is not sent again, nor
+    /// on to where the grain moved, nor handed from a mailbox to the grain's
+    /// next activation, and neither it nor an entry that expired is told to
     /// [`Silo::undelivered`]: whoever keeps the messages tries again.
     ///
     /// It waits for room in the grain's mailbox for a response timeout at
-    /// most, but for the answer for as long as the grain takes, so whoever
-    /// wants to try again sooner sets a limit of their own. Dropping the
-    /// future does not stop the attempt.
+    /// most. For the answer of a grain on this silo it waits for as long as the
+    /// grain takes, so whoever wants to try again sooner sets a limit of their
+    /// own; for that of a grain on another, for a response timeout. An attempt
+    /// that takes the grain longer goes on there all the same, and a further
+    /// one tells what it settled. One for another silo has to fit in a frame,
+    /// or resolves to `None`: see [`Attempt::added`]. Dropping the future does
+    /// not stop the attempt.
 );
 
 attempts!(
