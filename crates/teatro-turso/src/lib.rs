@@ -55,10 +55,8 @@
 //! reaches the store grain as [`NoReply`], and the store grain fails its own
 //! turn, leaving the stored row untouched.
 //!
-//! Durable reminders live in a table of their own, kept by the
-//! [`ReminderTable`] grain: see [`reminders`] for the
-//! [`ReminderApi`](teatro::system::ReminderApi) grain and the [`Firings`]
-//! that deliver them.
+//! A store of this crate also keeps a silo's timers, once the silo hosts its
+//! timers over it: see [`host_timers`](teatro_silo::local::host_timers).
 //!
 //! The messages of a persistent channel are kept in a database file of their
 //! own, by the [`MessageLog`] grain, which implements
@@ -70,7 +68,6 @@
 extern crate alloc;
 
 mod log;
-mod reminders;
 
 use alloc::borrow::Cow;
 use alloc::format;
@@ -87,25 +84,6 @@ use derive_where::derive_where;
 use duplicate::duplicate;
 pub use log::LogConfig;
 pub use log::MessageLog;
-pub use reminders::DropReminder;
-pub use reminders::Firing;
-pub use reminders::Firings;
-pub use reminders::Known;
-pub use reminders::LocalDelivery;
-pub use reminders::NextFiring;
-pub use reminders::ReminderConfig;
-pub use reminders::ReminderRow;
-pub use reminders::ReminderTable;
-pub use reminders::ReminderTableApi;
-pub use reminders::ReminderTableConfig;
-pub use reminders::SaveReminder;
-pub use reminders::SendDelivery;
-pub use reminders::SettleReminder;
-pub use reminders::TakeReminder;
-pub use reminders::Taken;
-pub use reminders::TursoReminders;
-pub use reminders::WallClock;
-pub use reminders::reminders;
 use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainId;
