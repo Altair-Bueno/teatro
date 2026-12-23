@@ -13,13 +13,15 @@
 //! the others; an edge silo stores its own in a `SQLite` file.
 //!
 //! Each silo runs in a process of its own, as the `cloud` and `edge`
-//! binaries do, with a [`shell`](shell::shell) to command the cluster from,
+//! binaries do, with a [shell](shell) to command the cluster from,
 //! and can [show what it does](trace) in an OpenTelemetry viewer.
 
 extern crate alloc;
 
 pub mod access;
 pub mod args;
+pub mod certificates;
+pub mod edges;
 pub mod fleet;
 pub mod shell;
 pub mod trace;
@@ -67,6 +69,20 @@ pub struct Deployment {
     /// Where each silo listens; any free port of this computer by default.
     #[builder(default = TonicConfig::builder().bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).build())]
     pub tonic: TonicConfig,
+    /// How virtual grains are activated, located and saved.
+    #[builder(default)]
+    pub grains: HostConfig,
+}
+
+/// How an edge silo runs. It joins no cluster: it is a domain of its own.
+#[derive(Debug, Clone, Default, bon::Builder)]
+pub struct EdgeDeployment {
+    /// The name of the silo, and how it waits and retries.
+    #[builder(default)]
+    pub cluster: ClusterConfig,
+    /// How long replies may take.
+    #[builder(default)]
+    pub silo: SiloConfig,
     /// How virtual grains are activated, located and saved.
     #[builder(default)]
     pub grains: HostConfig,
