@@ -1,6 +1,6 @@
 # Replay after a crash
 
-A silo whose user plugs in a persistent channel runs, once it starts again, every one-way message it accepted and did not confirm. **The channel is built, and was run over a log in memory only.** What was decided and rejected is under "Replay" in [decisions.md](../decisions.md).
+A silo whose user plugs in a persistent channel runs, once it starts again, every one-way message it accepted and did not confirm. **The channel is built, and its tests run it over a log in memory and over teatro-turso's in a file.** What was decided and rejected is under "Replay" in [decisions.md](../decisions.md).
 
 The case it is for: large amounts of data that need no answer, in a homogeneous cluster whose silos all stop because the database of their grains failed. The operator mends it and starts the silos again, and they run what was pending. Where another silo takes grains over after a crash, nobody plugs a channel in, and nothing changes.
 
@@ -66,8 +66,4 @@ A silo that never starts again keeps its entries. Where that matters, the channe
 
 ## Shared channels, such as Kafka
 
-Left to who builds one; the plan only has to leave room for it. A consumer commits one position per partition, so it commits the last one before which everything is settled, and what it reads twice after a restart is recognised by `Settled`. A stuck grain does not stop the others, but holds the commit back. Each partition is a channel with an identity of its own, and one silo at a time reads it.
-
-## Left to build
-
-**The figures**: the `replay` benchmark of teatro-bench sends the same messages with and without a channel over teatro-turso's `MessageLog`; its figures are taken in item 31 of the [backlog](../backlog.md).
+Left to who builds one. A consumer commits one position per partition, so it commits the last one before which everything is settled, and what it reads twice after a restart is recognised by `Settled`. A stuck grain does not stop the others, but holds the commit back. Each partition is a channel with an identity of its own, and one silo at a time reads it.

@@ -342,13 +342,13 @@ These numbers decide what may be checked per message.
 
 **teatro mapping.**
 
-- Journal at the ingress or in a journal grain in front of the mailbox. backlog item 30 says replay must happen where requests are already encoded.
+- Journal at the ingress or in a journal grain in front of the mailbox. A persistent channel ([design/replay.md](design/replay.md)) also keeps messages only once they are encoded.
 - A `Journal` grain, pinned per silo, with a reminder for anchoring.
 - `Persist` semantics matter: a deferred save that later fails is "lost although its caller saw it succeed" (core docs). The journal must record the outcome after the save, or record both.
 
 **Missing.**
 
-- A serializable request form (backlog item 30), and sender identity in the frame header.
+- A serializable form of local calls, as a persistent channel encodes one-way messages alone, and sender identity in the frame header.
 - Local calls never become frames, so a journal at the ingress misses them. It needs a hook on the activation path, or every audited interface must be reached only remotely.
 
 **Cost.** One hash chain step per turn (µs) and an optional signature per turn (15 µs server, ~4 ms MCU). One log anchor per minute or hour (E).
@@ -420,7 +420,7 @@ Sorted by how many of UC1–UC7 need them. "Where" says which layer owns it: R =
 | 9   | **Embedded parity**: identity, admission and `Signer` must exist on embassy with `no_std` crypto, CBOR evidence (EAT) and no clock.                                                                                                                                                                                                                                                             | 1, 7                   | 2   | L, G                              |
 | 10  | **Hub relay with replies**: an edge calls a grain on another edge through the cloud; the hub re-admits under its own policy and carries the origin's identity onward.                                                                                                                                                                                                                           | 1, 7                   | 2   | R                                 |
 | 11  | **Trust classes in placement**: an interface may live only on silos of a class; rented silos see only the reply path.                                                                                                                                                                                                                                                                           | 4, 5                   | 2   | A plus R                          |
-| 12  | **Audit hook** at the ingress _and_ the activation path (local calls never become frames), with sender identity, feeding a `Journal` grain; needs serialisable requests (backlog item 30).                                                                                                                                                                                                      | 2, 6                   | 2   | R plus activation                 |
+| 12  | **Audit hook** at the ingress _and_ the activation path (local calls never become frames), with sender identity, feeding a `Journal` grain; needs local calls in a serialisable form.                                                                                                                                                                                                           | 2, 6                   | 2   | R plus activation                 |
 | 13  | **What crosses a trust domain**: `#[local]` messages and `SiloOnly` stores never do (`Crosses` already stops `#[local]`). Grain state crosses only sealed and signed. Silos in one process count as one domain only if they share an identity.                                                                                                                                                  | 5                      | 1   | compile-time plus store           |
 | 14  | **Offline peers**: known but asleep in the directory, with store-and-forward through a persistent channel.                                                                                                                                                                                                                                                                                      | 7                      | 1   | L, D                              |
 

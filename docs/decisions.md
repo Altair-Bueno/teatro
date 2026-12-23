@@ -127,7 +127,7 @@ What becomes of a message that no turn answered. "Hears" is what the caller's `R
 
 ## Replay
 
-How a persistent channel works, and what is left to build, is in [design/replay.md](design/replay.md); what its user has to know is in the rustdoc of `local::channel` in teatro-silo.
+How a persistent channel works is in [design/replay.md](design/replay.md); what its user has to know is in the rustdoc of `local::channel` in teatro-silo.
 
 - **Whether messages are replayed after a crash is the user's choice, made with the channels** (2026-12-22, by the owner). Scenarios differ, and teatro is pluggable for that reason. Where another silo takes a grain over after a crash, messages are not replayed. In a homogeneous cluster that stops because its database failed, they must be: once the operator has mended it and starts the silos again, these run the messages that were not confirmed, as with a Kafka topic, which advances only as its consumer acknowledges messages in order. A stored grain may keep a journal of its own as well.
 - **A message of a persistent channel takes effect once** (2026-12-23, by the owner). The cluster as a whole looks as if it saw the message once. What counts is the saved position, as with the offset a Kafka consumer commits: what a crash or a refused save undid runs again from there. What a turn did outside its grain is the exception, see `local::channel`.
