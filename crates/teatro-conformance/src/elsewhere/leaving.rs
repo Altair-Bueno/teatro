@@ -16,12 +16,18 @@ const LEFT_BEHIND: &[u32] = &[HERE, MOVED];
 /// reaches grains elsewhere.
 async fn departing<H: Harness>(binding: H::Binding) -> (Yard<H::Binding>, [Site<H::Binding>; 2]) {
     let mut yard = Yard::new::<H>(binding);
+    let sites = depart(&mut yard).await;
+    (yard, sites)
+}
+
+/// Start those silos in `yard`.
+async fn depart<B: Binding + SpawnLocal + Clone>(yard: &mut Yard<B>) -> [Site<B>; 2] {
     yard.kiosks = Kiosks::Here;
     let one = yard.start(ONE, LEFT_BEHIND, None).await;
     yard.kiosks = Kiosks::Elsewhere;
     let none = yard.start(NONE, &[], None).await;
-    named(&yard, &none, Some(ONE)).await;
-    (yard, [one, none])
+    named(yard, &none, Some(ONE)).await;
+    [one, none]
 }
 
 /// Wait until the directory names `peer` for every grain of [`LEFT_BEHIND`],
@@ -115,7 +121,7 @@ pub async fn callers_of_stateless_grains_move_on_from_a_silo_that_drains<H: Harn
     assert_eq!(none.post(Hosting::Hired, HERE, 5).await, Ok(()));
     assert_eq!(yard.turn().await, (LATER, HERE, Ran::Stow(5)));
     assert_eq!(sought(&mut yard, HERE), 1);
-    assert!(yard.is_quiet());
+    assert!(yard.stays_quiet().await);
 }
 
 /// Calls of a peer for the stateless grains of a silo that drains are served
@@ -144,7 +150,7 @@ pub async fn callers_of_stateless_grains_are_served_by_the_last_silo_hosting_the
         assert_eq!(at, ONE);
     }
     assert_eq!(sought(&mut yard, HERE), 1);
-    assert!(yard.is_quiet());
+    assert!(yard.stays_quiet().await);
 }
 
 /// A one-way message of a peer that reaches a silo once its drain looked at
@@ -175,7 +181,7 @@ pub async fn one_way_messages_after_a_drain_wait_for_the_next_host<H: Harness>(
         for turn in [Ran::Stow(3), Ran::Stow(4), Ran::Stowed(Ok(4))] {
             assert!(ran.contains(&turn), "{hosting:?}: {ran:?}");
         }
-        assert!(yard.is_quiet(), "{hosting:?}");
+        assert!(yard.stays_quiet().await, "{hosting:?}");
     }
 }
 
@@ -189,12 +195,20 @@ pub async fn one_way_messages_after_a_drain_are_reported_at_their_deadline<H: Ha
         learn(&mut yard, &none, hosting, HERE).await;
         let drained = one.running.drain(DrainConfig::default()).await;
         assert_eq!(drained, Drained::default(), "{hosting:?}");
+        let sent_at = binding.now();
         let posted = on!(hosting, Api => {
             none.client.post_local(&GrainId::<Api>::new(HERE), Hurry(1)).await.is_ok()
         });
         assert!(posted, "{hosting:?}");
-        yard.loss().await;
-        assert!(yard.is_quiet(), "{hosting:?}");
+        // As the silo waits to try again, or asks where the grain lives.
+        let loss = yard.loss().await;
+        assert!(
+            matches!(loss, Loss::Fenced | Loss::Unserved),
+            "{hosting:?}: {loss:?}"
+        );
+        let waited = binding.now().saturating_sub(sent_at);
+        assert!(waited >= HURRY, "{hosting:?}: given up after {waited:?}");
+        assert!(yard.stays_quiet().await, "{hosting:?}");
     }
 }
 
@@ -248,7 +262,7 @@ pub async fn drains_end_clean_under_a_stream_of_one_way_messages<H: Harness>(bin
             heard(&binding, &mut yard.busy.1).await;
             ran += 1;
         }
-        assert!(yard.is_quiet(), "{hosting:?}");
+        assert!(yard.stays_quiet().await, "{hosting:?}");
     }
 }
 
@@ -293,7 +307,7 @@ pub async fn outcomes_reach_a_silo_until_its_drain_ends<H: Harness>(binding: H::
         assert_eq!(yard.turn().await, (TWO, THERE, Ran::Stow(8)));
         let outcome = (LATER, MOVED, Ran::Stowed(Ok(8)));
         assert_eq!(yard.turn().await, outcome, "{hosting:?}");
-        assert!(yard.is_quiet(), "{hosting:?}");
+        assert!(yard.stays_quiet().await, "{hosting:?}");
     }
 }
 
@@ -323,7 +337,7 @@ pub async fn silos_take_no_one_way_messages_after_a_drain_cut_short<H: Harness>(
         drop(release);
         let drained = one.running.drain(DrainConfig::default()).await;
         assert_eq!(drained, Drained::default(), "{hosting:?}");
-        assert!(yard.is_quiet(), "{hosting:?}");
+        assert!(yard.stays_quiet().await, "{hosting:?}");
     }
 }
 
@@ -357,7 +371,7 @@ pub async fn silos_take_no_one_way_messages_after_a_dropped_drain<H: Harness>(bi
         drop(release);
         let drained = one.running.drain(DrainConfig::default()).await;
         assert_eq!(drained, Drained::default(), "{hosting:?}");
-        assert!(yard.is_quiet(), "{hosting:?}");
+        assert!(yard.stays_quiet().await, "{hosting:?}");
     }
 }
 
@@ -387,5 +401,5 @@ pub async fn silos_that_drained_send_on_what_lives_elsewhere<H: Harness>(binding
     let asked = yard.questions();
     let sent_on = (ONE, interface, counter_key(THERE));
     assert!(asked.contains(&sent_on), "{asked:?}");
-    assert!(yard.is_quiet());
+    assert!(yard.stays_quiet().await);
 }

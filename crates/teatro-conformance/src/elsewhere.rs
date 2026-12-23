@@ -128,8 +128,10 @@ pub struct Occupy;
 
 /// Suite message `kit.elsewhere.hurry`: a [`Stow`] that soon expires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
-#[message(name = "kit.elsewhere.hurry", reply = (), ttl = Duration::from_millis(200))]
+#[message(name = "kit.elsewhere.hurry", reply = (), ttl = HURRY)]
 pub struct Hurry(pub u32);
+
+const HURRY: Duration = Duration::from_millis(200);
 
 impl Outcome<Stow> for Stowed {
     type Context = u32;
@@ -900,6 +902,13 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
     fn is_quiet(&mut self) -> bool {
         B::Channels::try_recv(&mut self.turns).is_none()
             && B::Channels::try_recv(&mut self.losses).is_none()
+    }
+
+    /// Whether it [is quiet](Self::is_quiet), no grain keeping busy either,
+    /// once a message sent again would have arrived.
+    async fn stays_quiet(&mut self) -> bool {
+        self.binding.sleep(RETRY * 5).await;
+        self.is_quiet() && B::Channels::try_recv(&mut self.busy.1).is_none()
     }
 
     fn forget_questions(&mut self) {
