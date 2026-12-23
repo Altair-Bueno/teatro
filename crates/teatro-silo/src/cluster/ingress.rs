@@ -37,7 +37,6 @@ use super::FrameSize;
 use super::Loss;
 use super::PeerOf;
 use super::Undeliverable;
-use super::encode;
 use crate::activator::ActivatorApi;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
@@ -348,13 +347,7 @@ where
     S: Route<I>,
     CodecOf<S>: Encode<I::Key>,
 {
-    let (keys, any) = Route::<I>::host(silo).pinned_keys();
-    if any {
-        return alloc::vec![Eligible::AnyKey];
-    }
-    keys.filter_map(|key| encode(codec, key, size))
-        .map(Eligible::Key)
-        .collect()
+    Route::<I>::host(silo).eligible(silo, codec, size)
 }
 
 /// The grain behind the silo's [`IngressApi`]: links hand it every frame
@@ -635,7 +628,7 @@ macro_rules! flavor {
             };
             use teatro::GrainInterface;
 
-            use teatro::{CallError, Anywhere, NextTo, Worker};
+            use teatro::{CallError, Anywhere, NextTo, SameAs, Worker};
 
             use super::{
                 Advert, Adverts, Attempt, Ingress, PhantomData, Requests, Served, Serves, answers_for, decline, gave_up, give_up, held, lose, outcome_frame, respond, route_for,
@@ -1432,6 +1425,28 @@ macro_rules! flavor {
             }
 
             impl<S, I, C> Serves<S, I, $task> for NextTo<C>
+            where
+                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
+                S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
+                S::Binding: $spawn,
+                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
+                $($bounds)*
+                $($inbound)*
+            {
+                fn activated(boot: &mut Boot<S>) {
+                    serve::<I, S>(boot, eligible::<I, S>);
+                }
+
+                fn pinned(boot: &mut Boot<S>) {
+                    serve::<I, S>(boot, held::<I, S>);
+                }
+
+                fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
+                    Some(crate::cluster::hand_over::<I, S>)
+                }
+            }
+
+            impl<S, I, J> Serves<S, I, $task> for SameAs<J>
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
                 S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,

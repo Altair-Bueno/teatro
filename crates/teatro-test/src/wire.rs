@@ -10,6 +10,7 @@ use teatro_core::GrainInterface;
 use teatro_core::Interfaces;
 use teatro_core::Message;
 use teatro_core::NextTo;
+use teatro_core::SameAs;
 use teatro_core::SiloOnly;
 use teatro_core::Worker;
 use teatro_core::runtime::Codec;
@@ -307,3 +308,4 @@ macro_rules! remote_placement {
 remote_placement!(Anywhere);
 remote_placement!(Worker);
 remote_placement!(NextTo<C>, C);
+remote_placement!(SameAs<J>, J);

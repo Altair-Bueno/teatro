@@ -13,7 +13,8 @@ use crate::Message;
 /// Where grains of an interface may run, declared by the interface so that
 /// any silo can place them knowing only the interface.
 ///
-/// Implemented by [`Anywhere`], [`NextTo`], [`Worker`] and [`SiloOnly`].
+/// Implemented by [`Anywhere`], [`NextTo`], [`SameAs`], [`Worker`] and
+/// [`SiloOnly`].
 ///
 /// Each silo evaluates it against its own [`Capabilities`] when it registers
 /// a grain, and advertises the result to the directory. Choosing among the
@@ -27,6 +28,11 @@ pub trait Placement<I: GrainInterface> {
 pub trait Capabilities {
     /// Whether the silo hosts the capability grain `id`.
     fn hosts<C: Capability>(&self, id: &GrainId<C>) -> bool;
+
+    /// Whether the grain `id` may live on the silo: it hosts the interface,
+    /// rather than only reaching grains of it on other silos, and the
+    /// placement of the interface allows `id` there.
+    fn may_host<J: GrainInterface>(&self, id: &GrainId<J>) -> bool;
 }
 
 /// Placement of interfaces reachable from any silo, which [`Messenger`] and
@@ -50,6 +56,17 @@ pub struct Anywhere;
 #[derive_where(skip_inner)]
 pub struct NextTo<C>(PhantomData<fn() -> C>);
 
+/// Virtual grains placed on any silo where the grain of `J` with the same key
+/// may live, such as one that keeps something for that grain and needs what
+/// its silo knows of `J`.
+///
+/// The two need not share a silo: the grain only stays off the silos that
+/// `J`'s cannot live on, for lack of a host or because `J`'s own placement
+/// forbids it there.
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
+pub struct SameAs<J>(PhantomData<fn() -> J>);
+
 /// Capabilities: pinned grains reachable only from their own silo, through
 /// [`LocalOnSilo`] and [`LocalForKey`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,9 +89,13 @@ impl SingleActivation for Anywhere {}
 
 impl<C> SingleActivation for NextTo<C> {}
 
+impl<J> SingleActivation for SameAs<J> {}
+
 impl Remote for Anywhere {}
 
 impl<C> Remote for NextTo<C> {}
+
+impl<J> Remote for SameAs<J> {}
 
 impl Remote for Worker {}
 
@@ -93,6 +114,12 @@ impl<I: GrainInterface> Placement<I> for Anywhere {
 impl<I: GrainInterface, C: Capability<Key = I::Key>> Placement<I> for NextTo<C> {
     fn allows<S: Capabilities + ?Sized>(silo: &S, grain: &GrainId<I>) -> bool {
         silo.hosts(&GrainId::<C>::new(grain.key().clone()))
+    }
+}
+
+impl<I: GrainInterface, J: GrainInterface<Key = I::Key>> Placement<I> for SameAs<J> {
+    fn allows<S: Capabilities + ?Sized>(silo: &S, grain: &GrainId<I>) -> bool {
+        silo.may_host(&GrainId::<J>::new(grain.key().clone()))
     }
 }
 

@@ -246,8 +246,8 @@ pub struct TimersConfig {
     /// for `idle` retires, with its table saved and the silo's clock still
     /// holding its next deadline, which activates it again; one with
     /// nothing armed leaves nothing behind once it retires. A silo that
-    /// claims the reminder grains of the grains it starts timers for keeps
-    /// their timers next to them, as `prefer_local` does by default.
+    /// claims the reminder grains of the grains it hosts and starts timers for
+    /// keeps their timers next to them, as `prefer_local` does by default.
     ///
     /// A reminder grain saves its whole table before it answers a turn that
     /// starts, stops or ends a timer, or counts a firing against its

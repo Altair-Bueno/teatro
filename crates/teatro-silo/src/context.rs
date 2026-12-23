@@ -106,6 +106,7 @@ impl<S: Silo, I: GrainInterface> fmt::Debug for Responder<S, I> {
         f.debug_struct("Responder")
             .field("replied", &self.reply.is_some())
             .field("wire", &self.wire.is_some())
+            .field("wanted", &self.wanted)
             .finish()
     }
 }
@@ -263,12 +264,16 @@ pub(crate) fn deadline_of<S: Silo, M: Message>(
     }
 }
 
+/// Encodes a reply `R` for an outcome frame; `None` when it cannot cross a
+/// link.
+type Encoder<S, R> = fn(&CodecOf<S>, &R, FrameSize) -> Option<BufferOf<S>>;
+
 /// What the grain that hears the outcome of message `M` wants to learn of it,
 /// and how that is encoded for an outcome frame.
 #[derive_where(Clone, Copy)]
 pub(crate) struct EncodeReply<S: Silo, M: Message> {
     wanted: Wanted,
-    encode: fn(&CodecOf<S>, &M::Reply, FrameSize) -> Option<BufferOf<S>>,
+    encode: Encoder<S, M::Reply>,
 }
 
 impl<S: Silo, M: Message> EncodeReply<S, M> {

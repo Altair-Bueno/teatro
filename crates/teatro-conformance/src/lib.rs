@@ -78,6 +78,7 @@ use teatro::Persist;
 use teatro::Persistence;
 use teatro::Pinned;
 use teatro::Query;
+use teatro::SameAs;
 use teatro::SiloOnly;
 use teatro::Stateless;
 use teatro::Virtual;
@@ -1351,6 +1352,37 @@ impl<C: Persist> LocalHandle<Peek, C> for Meter {
     }
 }
 
+/// A virtual grain that may only live where a [`Meter`] of its key may.
+#[teatro::interface(
+    name = "kit.gauge",
+    version = 1,
+    key = u32,
+    placement = SameAs<MeterApi>,
+    mailbox(derive(Debug)),
+)]
+pub trait GaugeApi {
+    #[accepts]
+    fn get(_: Get);
+}
+
+/// Counts how often it was read.
+#[derive(Debug, Default, Clone, teatro::LocalDispatch)]
+pub struct Gauge(u32);
+
+impl Grain for Gauge {
+    type Interface = GaugeApi;
+    type Error = NoReply;
+}
+
+impl Virtual for Gauge {}
+
+impl<C> LocalHandle<Get, C> for Gauge {
+    fn handle(&mut self, Get: Get, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        self.0 += 1;
+        ready(Ok(self.0))
+    }
+}
+
 /// An interface no grain is registered for.
 #[teatro::interface(
     name = "kit.nobody",
@@ -1383,6 +1415,8 @@ pub struct Kit<B: Binding> {
     lending: Host<LendingApi, Self>,
     keepers: Host<KeeperApi, Self>,
     meter_store: Host<StoreApi<Meter>, Self>,
+    gauges: Host<GaugeApi, Self>,
+    gauge_store: Host<StoreApi<Gauge>, Self>,
     nobody: Host<NobodyApi, Self>,
     claims: Host<KitClaimsApi, Self>,
     view: Host<DirectoryApi<Vec<u8>, KitPeer>, Self>,
@@ -1586,6 +1620,8 @@ teatro_silo::routes!(impl<B: Binding> Kit<B> {
     LendingApi => lending,
     KeeperApi => keepers,
     StoreApi<Meter> => meter_store,
+    GaugeApi => gauges,
+    StoreApi<Gauge> => gauge_store,
     NobodyApi => nobody,
     KitClaimsApi => claims,
     DirectoryApi<Vec<u8>, KitPeer> => view,
@@ -1713,6 +1749,8 @@ impl<B: Binding + SpawnLocal> Kit<B> {
                 HostConfig::default(),
                 KitStore::<Meter>::default(),
             ),
+            gauges: Host::nothing(),
+            gauge_store: Host::nothing(),
             nobody: Host::nothing(),
             claims: Host::nothing(),
             view: Host::nothing(),
@@ -5360,6 +5398,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             lending,
             keepers,
             meter_store,
+            gauges: local::host_virtual::<Gauge, _>(&mut boot, config()),
+            gauge_store: local::pin_all(&mut boot, config(), KitStore::<Gauge>::default()),
             nobody: Host::nothing(),
             claims,
             view,
@@ -5978,23 +6018,23 @@ async fn ended_within<B: Binding, F: Future>(
     }
 }
 
-/// Wait until the directory knows a silo that may host counters.
+/// Wait until the directory knows a silo that may host counters, and their
+/// reminder grains.
 async fn advertised<B: Binding + SpawnLocal>(binding: &B, client: Client<Kit<B>>) {
-    let key = alloc::vec![0; 4];
-    let found = eventually(binding, || {
-        let locate = Locate::new(Fingerprint::interface::<CounterApi>(), 1, key.clone());
-        async move {
-            let Ok(awaiting) = client
-                .request_local(&GrainId::<KitClaimsApi>::new(LEFT), locate)
-                .await
-            else {
-                return false;
-            };
-            matches!(awaiting.reply().await, Ok(Some(_)))
-        }
-    })
-    .await;
-    assert!(found, "no silo advertised counters");
+    for interface in [
+        Fingerprint::interface::<CounterApi>(),
+        Fingerprint::interface::<CounterReminders>(),
+    ] {
+        let found = eventually(binding, || hosted(client, interface, 0));
+        assert!(found.await, "no silo advertised counters");
+    }
+}
+
+/// Whether the directory knows a silo that may host the grain `key` of
+/// `interface`.
+async fn hosted<B: Binding>(client: Client<Kit<B>>, interface: Fingerprint, key: u32) -> bool {
+    let locate = Locate::new(interface, 1, counter_key(key));
+    matches!(directory(client, locate).await, Ok(Some(_)))
 }
 
 /// A call to a grain hosted only by another silo crosses to it, and the
@@ -10451,17 +10491,17 @@ pub async fn stops_win_while_the_timer_s_grain_is_busy_elsewhere<H: Harness>(bin
         ..Tuning::LOOSE
     };
     let config = ClusterConfig::builder().in_flight(Capacity::ONE).build();
-    let roles = (Role::Remote, Role::Host);
+    let roles = (Role::Host, Role::Host);
     let (left, right, _running) =
         tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
     let (left, right) = (Client::new(left), Client::new(right));
-    advertised(&binding, left).await;
     let plodding = RESPONSE_TIMEOUT / 2;
     let counter = GrainId::<CounterApi>::new(246);
     for duration in [plodding, Duration::ZERO] {
         assert!(right.post_local(&counter, Plod { duration }).await.is_ok());
     }
     time(left, 246, "kept", adding(TIMER_PERIOD, None, 1)).await;
+    assert_eq!(reminders_held(left, 246).await, Some(LEFT));
     time(left, 246, "stopped", adding(TIMER_PERIOD, None, 1000)).await;
     binding.sleep(TIMER_PERIOD * 3).await;
     let asked = binding.now();
@@ -10531,35 +10571,32 @@ pub async fn one_shots_given_up_are_reported<H: Harness>(binding: H::Binding) {
     );
 }
 
-/// Arm on [`LEFT`] a one-shot timer of counter `key` delivering [`Fail`],
-/// whose turn always fails, with two attempts, and check that the reminder
-/// grain gives it up and reports it as lost, so that each attempt was a turn
-/// that failed rather than a message taken into the counter's mailbox.
-async fn failing_firing_is_given_up<H: Harness>(
-    binding: H::Binding,
-    roles: (Role, Role),
-    key: u32,
-) {
+/// Arm on [`LEFT`] a one-shot timer of counter `key`, which lives there or
+/// `elsewhere`, on [`RIGHT`], delivering [`Fail`], whose turn always fails,
+/// with two attempts, and check that the reminder grain gives it up and reports
+/// it as lost, so that each attempt was a turn that failed rather than a
+/// message taken into the counter's mailbox.
+async fn failing_firing_is_given_up<H: Harness>(binding: H::Binding, elsewhere: bool, key: u32) {
     let tuning = Tuning {
         firing_attempts: Capacity::from_const(2),
         ..Tuning::LOOSE
     };
-    let (left, _right, _running) = tuned_cluster::<H>(
+    let (left, right, _running) = tuned_cluster::<H>(
         binding.clone(),
-        roles,
+        (Role::Host, Role::Host),
         None,
         ClusterConfig::default(),
         tuning,
         None,
         None,
     );
-    let left = Client::new(left);
-    if roles.0 == Role::Remote {
-        advertised(&binding, left).await;
-    }
+    let (left, right) = (Client::new(left), Client::new(right));
+    let counter = if elsewhere { right } else { left };
+    assert_eq!(count(counter, key).await, Ok(0));
     let lost = count(left, NEVER_RECEIVED).await.unwrap_or(0);
     let failing = Start::new(TIMER_PERIOD, None, Counter::mail(Fail));
     time(left, key, "once", failing).await;
+    assert_eq!(reminders_held(left, key).await, Some(LEFT));
     assert!(
         eventually(&binding, || async {
             count(left, NEVER_RECEIVED).await == Ok(lost + 1)
@@ -10574,7 +10611,7 @@ async fn failing_firing_is_given_up<H: Harness>(
 /// A firing whose grain on the same silo takes it but fails its turn is
 /// delivered again: a firing is acknowledged by the turn that handles it.
 pub async fn firings_whose_turn_fails_are_delivered_again<H: Harness>(binding: H::Binding) {
-    failing_firing_is_given_up::<H>(binding, (Role::Host, Role::Remote), 244).await;
+    failing_firing_is_given_up::<H>(binding, false, 244).await;
 }
 
 /// A firing whose grain on another silo takes it but fails its turn is
@@ -10582,7 +10619,7 @@ pub async fn firings_whose_turn_fails_are_delivered_again<H: Harness>(binding: H
 pub async fn firings_whose_turn_fails_elsewhere_are_delivered_again<H: Harness>(
     binding: H::Binding,
 ) {
-    failing_firing_is_given_up::<H>(binding, (Role::Remote, Role::Host), 245).await;
+    failing_firing_is_given_up::<H>(binding, true, 245).await;
 }
 
 /// A reminder grain whose silo drains is woken on a silo whose clock wakes
@@ -11297,7 +11334,10 @@ pub async fn silos_whose_lease_lapsed_are_found_again_at_once<H: Harness>(bindin
     .await;
     assert!(hanging, "the silo never advertised");
     assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
-    advertised(&binding, left).await;
+    // The only advertisement that does not hang.
+    let counters = Fingerprint::interface::<CounterApi>();
+    let found = eventually(&binding, || hosted(left, counters, 0)).await;
+    assert!(found, "no silo advertised counters again");
     assert_eq!(directory(left, Renewals(RIGHT)).await, Ok(1));
     let before = directory(left, Unanswered(RIGHT)).await.unwrap_or_default();
     let again = eventually(&binding, || async {
@@ -15500,6 +15540,10 @@ macro_rules! conformance_tests {
             firings_nobody_hears_of_are_repeated_after_the_ack_wait,
             messages_a_silo_cannot_decode_wait_for_one_that_can,
             timers_given_up_are_reported_by_silos_that_cannot_decode_them,
+            silos_that_only_reach_a_grain_never_hold_its_timers,
+            drains_end_when_only_silos_that_reach_a_grain_are_left,
+            starts_for_grains_no_silo_hosts_are_refused,
+            grains_placed_as_others_live_only_where_those_may,
         );
         $crate::conformance_tests!(@refusals $harness;
             requests_behind_a_refused_save_run_once,

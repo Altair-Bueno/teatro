@@ -6,6 +6,7 @@ use teatro::Anywhere;
 use teatro::Capability;
 use teatro::GrainInterface;
 use teatro::NextTo;
+use teatro::SameAs;
 use teatro::Worker;
 use teatro::runtime::Encode;
 use teatro::system::Eligible;
@@ -15,7 +16,6 @@ use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
 use crate::cluster::FrameSize;
-use crate::cluster::encode;
 
 /// A [`Placement`](teatro::Placement) the engine can evaluate on silo `S`
 /// for grains of interface `I`, before it activates one.
@@ -61,7 +61,7 @@ where
     CodecOf<S>: Encode<C::Key>,
 {
     fn allows(silo: &'static S, key: &I::Key) -> bool {
-        Route::<C>::host(silo).pins(key)
+        Route::<C>::host(silo).may_host(silo, key)
     }
 
     fn eligible(
@@ -69,12 +69,27 @@ where
         codec: &CodecOf<S>,
         size: FrameSize,
     ) -> Vec<Eligible<BufferOf<S>>> {
-        let (keys, any) = Route::<C>::host(silo).pinned_keys();
-        if any {
-            return vec![Eligible::AnyKey];
-        }
-        keys.filter_map(|key| encode(codec, key, size))
-            .map(Eligible::Key)
-            .collect()
+        Route::<C>::host(silo).eligible(silo, codec, size)
+    }
+}
+
+impl<S, I, J> Placed<S, I> for SameAs<J>
+where
+    S: Route<J>,
+    I: GrainInterface,
+    J: GrainInterface<Key = I::Key>,
+    J::Key: Hash,
+    CodecOf<S>: Encode<J::Key>,
+{
+    fn allows(silo: &'static S, key: &I::Key) -> bool {
+        Route::<J>::host(silo).may_host(silo, key)
+    }
+
+    fn eligible(
+        silo: &'static S,
+        codec: &CodecOf<S>,
+        size: FrameSize,
+    ) -> Vec<Eligible<BufferOf<S>>> {
+        Route::<J>::host(silo).eligible(silo, codec, size)
     }
 }

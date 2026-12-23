@@ -21,6 +21,7 @@ use teatro_silo::Drained;
 use teatro_silo::SpawnLocal;
 
 use super::Advertises;
+use super::BUS;
 use super::Busy;
 use super::Chime;
 use super::Counter;
@@ -29,6 +30,8 @@ use super::CounterMail;
 use super::CounterReminders;
 use super::CounterTimers;
 use super::DRAINED;
+use super::GaugeApi;
+use super::Get;
 use super::Harness;
 use super::Kit;
 use super::LEFT;
@@ -45,6 +48,7 @@ use super::TIMER_PERIOD;
 use super::Tuning;
 use super::adding;
 use super::advertised;
+use super::ask;
 use super::clock_handed_over;
 use super::cluster;
 use super::count;
@@ -52,6 +56,7 @@ use super::directory;
 use super::drain_fully;
 use super::ended_within;
 use super::eventually;
+use super::hosted;
 use super::reminders_held;
 use super::reminders_stored;
 use super::steered_cluster;
@@ -356,4 +361,20 @@ pub async fn starts_for_grains_no_silo_hosts_are_refused<H: Harness>(binding: H:
         Err(undelivered) => Err(undelivered.error()),
     };
     assert_eq!(started, Err(CallError::NoReply), "the timer was kept");
+}
+
+/// A grain placed as those of another interface lives only on silos where the
+/// one with its key may live, by the placement of that interface too: here
+/// next to a bus that each silo pins for one key.
+pub async fn grains_placed_as_others_live_only_where_those_may<H: Harness>(binding: H::Binding) {
+    let (left, _right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
+    let left = Client::new(left);
+    let gauges = Fingerprint::interface::<GaugeApi>();
+    assert!(eventually(&binding, || hosted(left, gauges, BUS)).await);
+    assert!(!hosted(left, gauges, BUS + 1).await, "advertised any key");
+    assert_eq!(ask::<_, GaugeApi, _>(left, BUS, Get).await, Ok(1));
+    assert_eq!(
+        ask::<_, GaugeApi, _>(left, BUS + 1, Get).await,
+        Err(CallError::Refused)
+    );
 }

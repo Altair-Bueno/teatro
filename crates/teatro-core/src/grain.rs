@@ -54,8 +54,9 @@ pub trait GrainInterface: Sized + 'static {
     /// Mailbox type: one variant per accepted message, built with `From`.
     type Request;
     /// Where grains of this interface run: [`Anywhere`](crate::Anywhere),
-    /// [`NextTo`](crate::NextTo) a capability, or [`SiloOnly`](crate::SiloOnly)
-    /// for capabilities themselves.
+    /// [`NextTo`](crate::NextTo) a capability, where another interface's may,
+    /// as [`SameAs`](crate::SameAs), or [`SiloOnly`](crate::SiloOnly) for
+    /// capabilities themselves.
     type Placement: Placement<Self>;
 }
 

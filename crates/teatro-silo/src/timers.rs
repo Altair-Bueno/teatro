@@ -23,7 +23,6 @@ use core::time::Duration;
 
 use derive_where::derive_where;
 use hashbrown::HashMap;
-use teatro::Anywhere;
 use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -35,6 +34,7 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
+use teatro::SameAs;
 use teatro::Virtual;
 use teatro::runtime::Acknowledgement;
 use teatro::runtime::DecodeMail;
@@ -61,13 +61,15 @@ use crate::stored::Stored;
 /// `Q`: it keeps every timer of that grain, which [`Timers`] hands it from
 /// whichever silo, so that a timer is one timer across the cluster.
 ///
-/// A reminder grain is keyed by its grain's key and placed wherever the
-/// directory says, first on the silo that asks for it.
+/// A reminder grain is keyed by its grain's key and placed where that grain
+/// may live too, though not always on the same silo: wherever the directory
+/// says, first on the silo that asks for it. So its silo hosts `I`, and knows
+/// the messages its timers deliver.
 #[teatro::interface(
     name = "_teatro.reminders",
     version = 1,
     key = I::Key,
-    placement = Anywhere,
+    placement = SameAs<I>,
     params = &[InterfaceId::of::<I>()],
 )]
 pub trait RemindersApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Request> {
@@ -361,7 +363,7 @@ fn undecodable<I: GrainInterface, Q>(key: &I::Key, request: &Request<Q>) {
         "this silo cannot decode what a timer delivers: it is kept for one that can"
     );
     #[cfg(not(feature = "tracing"))]
-    let _untraced = (key, request);
+    let _ = (key, request);
 }
 
 /// A firing on its way to the grain: its number, and until when the
@@ -689,6 +691,14 @@ enum Told {
 /// that needs every stop to win hands the reminder grains a store that all
 /// silos share, such as the `NatsStore` of `teatro-nats`.
 ///
+/// It lives only on silos where its grain may live too, as
+/// [`SameAs`](teatro::SameAs) places it: a silo that hosts `I`, for a key that
+/// the placement of `I` allows there. Such a silo knows the messages of the
+/// grain, and so can keep and deliver them. A silo that only reaches the
+/// grain, with [`host_remote`](crate::local::host_remote), never holds its
+/// reminder grain, but starts and stops its timers all the same; where no silo
+/// can host the grain, a start is answered with an error.
+///
 /// When its silo drains, the silo's clock tells it that it is due, until it
 /// answers, and that `Due` reaches it on the silo where it lives next, whose
 /// clock it then tells its deadline: with a store all silos share, its timers
@@ -707,14 +717,16 @@ enum Told {
 /// again after its retry, and keeps its timers firing, each late by at most
 /// that retry, for as long as that silo runs; a drain of that silo waits
 /// for it until its timers are spent, no silo can host it any more, or the
-/// drain's window passes. Nothing wakes a reminder grain whose silo crashed,
+/// drain's window passes. A `Due` left unanswered for another reason, as by a
+/// silo that does not know the time since the Unix epoch, holds up that drain
+/// in the same way. Nothing wakes a reminder grain whose silo crashed,
 /// or stays cut off from the directory, until something touches it.
 ///
 /// Nor does anything wake one that no silo could host for a whole response
-/// timeout while its silo drained, as when the last silo of a cluster drains
-/// or a silo has no network. With a store that ends with the silo its timers
-/// are lost, and the drain counts the grain as
-/// [`unwoken`](crate::Drained::unwoken). With one that outlives it they stay
+/// timeout while its silo drained, as when the last silo that hosts its grain
+/// drains, whichever others reach the grain, or a silo has no network. With a
+/// store that ends with the silo its timers are lost, and the drain counts the
+/// grain as [`unwoken`](crate::Drained::unwoken). With one that outlives it they stay
 /// in the store, and the drain is clean, but a silo that starts later does not
 /// look for them: they fire again, those that fell due meanwhile late, only
 /// once a start or a stop of any timer of the same grain activates its
@@ -1205,9 +1217,10 @@ where
 /// `I` start and stop their timers: it hands each to the [`Reminders`]
 /// grain of the target grain, wherever the directory places it, and answers
 /// once that grain did, so a grain that started a timer and then stops it,
-/// or moved to another silo since, reaches the same timer. A start the
-/// reminder grain did not keep, or whose request this silo cannot encode
-/// for another silo holding the reminder grain, is answered with no reply.
+/// or moved to another silo since, reaches the same timer. A start for a
+/// grain no silo can host, or that the reminder grain did not keep, or whose
+/// request this silo cannot encode for another silo holding the reminder grain,
+/// is answered with no reply.
 ///
 /// It takes starts and stops in read turns, side by side, so none waits
 /// until the reminder grain of another target answered. They keep no order
@@ -1847,8 +1860,8 @@ macro_rules! flavor {
             /// requests `Q`: the [`Timers`] grain grains reach them
             /// through, configured by `config`, pinned for every key, and
             /// the [`Reminders`] grains keeping them, stored virtual
-            /// grains activated on demand where the directory places
-            /// them, first on this silo, together with the store `stores`
+            /// grains activated on demand on a silo where their grain may
+            /// live too, first on this one if it hosts `I`, together with the store `stores`
             /// hands out for them, such as
             /// [`MemoryStores`](crate::MemoryStores).
             ///

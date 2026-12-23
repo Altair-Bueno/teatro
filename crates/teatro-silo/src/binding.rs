@@ -397,17 +397,12 @@ pub trait Route<I: GrainInterface>: Silo {
 /// A silo that only reaches such grains, through `host_remote`, can route the
 /// interface alone, `LampApi => lamps`, and need not know the grain's type.
 /// It needs `as Grain` where it has to decode messages of their private
-/// interfaces itself:
-///
-/// - to send one stored encoded, as
-///   [`Client::request_encoded`](crate::Client::request_encoded) does for a
-///   reminder. The send is otherwise refused, and naming the message with
-///   `Known::knowing` of a reminder store does not compile.
-/// - to keep and fire such a message of a timer, as every silo does that the
-///   reminder grain of its grain is placed on or may move to, wherever the
-///   timer was started. Where that grain is without it at the start, the start
-///   gets no reply; where it moves to such a silo later, the timer never fires
-///   and nothing is reported. Their timers are routed `TimerApi<LampApi, _>`.
+/// interfaces itself, to send one stored encoded, as
+/// [`Client::request_encoded`](crate::Client::request_encoded) does for a
+/// reminder. The send is otherwise refused, and naming the message with
+/// `Known::knowing` of a reminder store does not compile. The timers of such
+/// grains need nothing of it: only a silo that hosts a grain keeps and fires
+/// its timers, and one that only reaches it hands starts and stops on.
 ///
 /// A silo that delivers fired reminders of a store shared with others must
 /// know every message any of them registers, or it uses up their attempts.

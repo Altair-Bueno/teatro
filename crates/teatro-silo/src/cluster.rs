@@ -39,6 +39,7 @@ use teatro::GrainInterface;
 use teatro::InterfaceId;
 use teatro::Message;
 use teatro::NextTo;
+use teatro::SameAs;
 use teatro::SiloOnly;
 use teatro::Worker;
 use teatro::runtime::Codec;
@@ -548,6 +549,7 @@ macro_rules! remote_wire {
 remote_wire!(Anywhere);
 remote_wire!(Worker);
 remote_wire!(NextTo<C>, C);
+remote_wire!(SameAs<J>, J);
 
 /// A reply encoded for the wire, travelling in a [`Reply`] back to the
 /// sink that sends it to the caller's silo.

@@ -48,10 +48,11 @@
 //! reminders never hosts a grain that needs them.
 //!
 //! Callers place grains knowing only their interface, so the interface
-//! declares its [`Placement`]: [`Anywhere`], [`Worker`], or [`NextTo`] a
-//! capability, as a device grain next to its own bus driver. `LocalForKey<C,
-//! _>` is only available to grains placed `NextTo<C>`, so the two cannot drift
-//! apart.
+//! declares its [`Placement`]: [`Anywhere`], [`Worker`], [`NextTo`] a
+//! capability, as a device grain next to its own bus driver, or [`SameAs`]
+//! another interface, on the silos where that one's grains may live.
+//! `LocalForKey<C, _>` is only available to grains placed `NextTo<C>`, so the
+//! two cannot drift apart.
 //!
 //! # Send and local variants
 //!
@@ -97,6 +98,7 @@ pub use capability::NextTo;
 pub use capability::OnSilo;
 pub use capability::Placement;
 pub use capability::Remote;
+pub use capability::SameAs;
 pub use capability::SiloOnly;
 pub use capability::SingleActivation;
 pub use capability::Worker;

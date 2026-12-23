@@ -18,9 +18,11 @@ use teatro::CallError;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::runtime::Acknowledgement;
+use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Mailboxes;
 use teatro::system::Continuation;
+use teatro::system::Eligible;
 use teatro::system::Wanted;
 
 use crate::activator::ActivatorApi;
@@ -31,8 +33,11 @@ use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::Berth;
 use crate::cluster::BufferOf;
+use crate::cluster::CodecOf;
+use crate::cluster::FrameSize;
 use crate::cluster::PeerOf;
 use crate::cluster::Served;
+use crate::cluster::encode;
 use crate::config::Deferral;
 use crate::config::DrainConfig;
 use crate::spawner::Refused;
@@ -732,6 +737,15 @@ pub(crate) fn recv_within<'a, S: Silo, T: 'static>(
 
 /// Whether the silo may host the grain `key`, as its placement decides.
 pub(crate) type Allows<I, S> = fn(&'static S, &<I as GrainInterface>::Key) -> bool;
+
+/// Which grains of `I` the silo may host, as their placement decides.
+#[derive_where(Clone, Copy)]
+pub(crate) struct Places<I: GrainInterface, S: Silo> {
+    /// Whether it may host one grain.
+    pub(crate) allows: Allows<I, S>,
+    /// Which it advertises that it may.
+    pub(crate) eligible: crate::cluster::Eligibility<S>,
+}
 
 /// Builds the task of an activation of the grain `key` reading `inbox`.
 pub(crate) type Activate<I, S, F, Q> =
@@ -1472,7 +1486,7 @@ enum Hosting<I: GrainInterface, S: Silo, R: 'static> {
     Activated {
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
         fencing: StandingSender<S>,
-        allows: Allows<I, S>,
+        places: Places<I, S>,
         handover: Option<crate::cluster::Handover<I, S, R>>,
         idle: Option<Duration>,
         deferral: Deferral,
@@ -1551,7 +1565,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     pub(crate) const fn activated(
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
         fencing: StandingSender<S>,
-        allows: Allows<I, S>,
+        places: Places<I, S>,
         handover: Option<crate::cluster::Handover<I, S, R>>,
         idle: Option<Duration>,
         deferral: Deferral,
@@ -1560,7 +1574,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
             hosting: Hosting::Activated {
                 activator,
                 fencing,
-                allows,
+                places,
                 handover,
                 idle,
                 deferral,
@@ -1659,21 +1673,38 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
 }
 
 impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<I, S, R> {
-    /// The keys pinned grains serve, and whether one serves every key.
-    pub(crate) fn pinned_keys(&self) -> (impl Iterator<Item = &I::Key>, bool) {
+    /// Which grains the silo advertises it may host: those its pinned grains
+    /// serve, or those the placement allows here, and none when the silo only
+    /// reaches them. Keys are encoded by `codec` in at most `size.limit` bytes.
+    pub(crate) fn eligible(
+        &self,
+        silo: &'static S,
+        codec: &CodecOf<S>,
+        size: FrameSize,
+    ) -> Vec<Eligible<BufferOf<S>>>
+    where
+        CodecOf<S>: Encode<I::Key>,
+    {
         match &self.hosting {
-            Hosting::Pinned { keys, any, .. } => {
-                (Some(keys.keys()).into_iter().flatten(), any.is_some())
-            }
-            Hosting::Nothing | Hosting::Activated { .. } => (None.into_iter().flatten(), false),
+            Hosting::Nothing => Vec::new(),
+            Hosting::Pinned { any: Some(_), .. } => alloc::vec![Eligible::AnyKey],
+            Hosting::Pinned {
+                keys, any: None, ..
+            } => keys
+                .keys()
+                .filter_map(|key| encode(codec, key, size))
+                .map(Eligible::Key)
+                .collect(),
+            Hosting::Activated { places, .. } => (places.eligible)(silo, codec, size),
         }
     }
 
-    /// Whether a pinned grain serves `key`.
-    pub(crate) fn pins(&self, key: &I::Key) -> bool {
+    /// Whether the grain `key` may live here, rather than only be reached.
+    pub(crate) fn may_host(&self, silo: &'static S, key: &I::Key) -> bool {
         match &self.hosting {
+            Hosting::Nothing => false,
             Hosting::Pinned { keys, any, .. } => any.is_some() || keys.contains_key(key),
-            Hosting::Nothing | Hosting::Activated { .. } => false,
+            Hosting::Activated { places, .. } => (places.allows)(silo, key),
         }
     }
 
@@ -1692,9 +1723,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
                 (None, _) => Target::Refused,
             },
             Hosting::Activated {
-                activator, allows, ..
+                activator, places, ..
             } => {
-                if allows(silo, key) || silo.network().is_some() {
+                if (places.allows)(silo, key) || silo.network().is_some() {
                     Target::Activator(activator)
                 } else {
                     Target::Refused

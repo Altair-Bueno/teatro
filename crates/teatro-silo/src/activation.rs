@@ -283,7 +283,7 @@ macro_rules! flavor {
             use crate::delivery::refuse;
             use crate::delivery::$flavor as delivery;
             use crate::host::{
-                Activate, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Reply,
+                Activate, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Places, Reply,
                 Sink, Stop, Reached,
             };
             pub use crate::cluster::$flavor::network;
@@ -1253,13 +1253,16 @@ macro_rules! flavor {
                 Box::pin(fatal(Of::<G>::NAME, run_virtual::<G, S>(silo, key, inbox, lineage)))
             }
 
-            fn placed<G, S>(silo: &'static S, key: &Key<G>) -> bool
+            fn placed<G, S>() -> Places<Of<G>, S>
             where
                 G: teatro::Grain,
                 S: Silo,
                 <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
             {
-                <<Of<G> as GrainInterface>::Placement as Placed<S, Of<G>>>::allows(silo, key)
+                Places {
+                    allows: <<Of<G> as GrainInterface>::Placement as Placed<S, Of<G>>>::allows,
+                    eligible: <<Of<G> as GrainInterface>::Placement as Placed<S, Of<G>>>::eligible,
+                }
             }
 
             fn spawn_at_boot<S>(boot: &mut Boot<S>, start: impl FnOnce(&'static S) -> $task + 'static)
@@ -1277,7 +1280,7 @@ macro_rules! flavor {
             fn start_activator<I, S>(
                 boot: &mut Boot<S>,
                 activate: Activate<I, S, $task, Mail<I, S>>,
-                allows: crate::host::Allows<I, S>,
+                places: Places<I, S>,
                 mode: Mode,
                 config: &HostConfig,
             ) -> (
@@ -1295,7 +1298,7 @@ macro_rules! flavor {
                 let (started, asks) = boot.activator_asks();
                 let activator = Activator::new(
                     activate,
-                    allows,
+                    places.allows,
                     mode,
                     config.mailbox,
                     Locating::of(config),
@@ -1331,7 +1334,7 @@ macro_rules! flavor {
             fn activator_host<I, S>(
                 boot: &mut Boot<S>,
                 activate: Activate<I, S, $task, Mail<I, S>>,
-                allows: crate::host::Allows<I, S>,
+                places: Places<I, S>,
                 mode: Mode,
                 config: &HostConfig,
                 handover: Option<crate::cluster::Handover<I, S, Mail<I, S>>>,
@@ -1343,8 +1346,8 @@ macro_rules! flavor {
                 CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($interface)*
             {
-                let (mailbox, fencing) = start_activator::<I, S>(boot, activate, allows, mode, config);
-                Host::activated(mailbox, fencing, allows, handover, config.idle, Deferral::of(config))
+                let (mailbox, fencing) = start_activator::<I, S>(boot, activate, places, mode, config);
+                Host::activated(mailbox, fencing, places, handover, config.idle, Deferral::of(config))
             }
 
             /// Tell the activator of `I` that `from` found that the grain
@@ -1440,7 +1443,7 @@ macro_rules! flavor {
             {
                 <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::activated(boot);
                 let handover = <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::handover();
-                activator_host::<Of<G>, S>(boot, activate, placed::<G, S>, mode, config, handover)
+                activator_host::<Of<G>, S>(boot, activate, placed::<G, S>(), mode, config, handover)
             }
 
             /// An activation of a grain this silo never runs.
@@ -1453,9 +1456,9 @@ macro_rules! flavor {
                 Box::pin(async {})
             }
 
-            /// Whether this silo may run a grain it never runs.
-            const fn nowhere<I: GrainInterface, S: Silo>(_: &'static S, _: &I::Key) -> bool {
-                false
+            /// Where a silo that never runs grains of `I` may run them.
+            fn nowhere<I: GrainInterface, S: Silo>() -> Places<I, S> {
+                Places { allows: |_, _| false, eligible: |_, _, _| Vec::new() }
             }
 
             /// Reach grains of `I` that other silos host: the silo runs
@@ -1470,7 +1473,7 @@ macro_rules! flavor {
                 CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($interface)*
             {
-                activator_host::<I, S>(boot, never::<I, S>, nowhere::<I, S>, Mode::Remote, &config, None)
+                activator_host::<I, S>(boot, never::<I, S>, nowhere::<I, S>(), Mode::Remote, &config, None)
             }
 
             /// Start an activator that finds grains of `I` on other silos and
@@ -1486,7 +1489,7 @@ macro_rules! flavor {
                 CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($interface)*
             {
-                start_activator::<I, S>(boot, never::<I, S>, nowhere::<I, S>, Mode::Remote, config).0
+                start_activator::<I, S>(boot, never::<I, S>, nowhere::<I, S>(), Mode::Remote, config).0
             }
 
             impl<S, I> Seeks<S, I, $task> for Anywhere

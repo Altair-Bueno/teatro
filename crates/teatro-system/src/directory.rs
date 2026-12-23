@@ -62,7 +62,7 @@ pub enum Eligible<B> {
     AnyKey,
     /// One encoded key: an interface placed
     /// [`NextTo`](teatro_core::NextTo) a capability the silo hosts for that
-    /// key, or a grain of a client connected to the silo.
+    /// key, or [`SameAs`](teatro_core::SameAs) one that is, or a grain of a client connected to the silo.
     Key(B),
 }
 

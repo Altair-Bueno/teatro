@@ -174,9 +174,17 @@ fn names(count: u64) -> &'static [&'static str] {
 }
 
 fn timers(config: &BenchConfig, rows: &mut Vec<Row>) {
-    let rig = Rig::start(config, None);
-    let client = rig.client;
     let (warmup, messages) = (config.allocation_warmup, config.allocation_messages);
+    // One pinned grain per timer started on a new target, and grain 0.
+    let targets = usize::try_from(warmup + messages).unwrap() + 1;
+    let rig = Rig::start(
+        &BenchConfig {
+            grains: vec![targets],
+            ..config.clone()
+        },
+        None,
+    );
+    let client = rig.client;
     let window = rig.inside(async move {
         let mut next = 1;
         counted(warmup, messages, move |count| {
