@@ -291,6 +291,7 @@ macro_rules! flavor {
             pub use crate::topic::$flavor::topic;
             pub use crate::timers::$flavor::host_timers;
             pub use crate::clock::$flavor::clock;
+            pub use crate::channel::$flavor::channel;
             use crate::placement::Placed;
             use crate::stored::{Stored, StoredConfig, Stores};
             use crate::spawner::{Refused, Spawner, spawn_detached};
@@ -1741,7 +1742,9 @@ macro_rules! flavor {
                 S::Binding: $spawn,
                 CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($interface)*
+                $($handback)*
             {
+                boot.route(crate::attempt::$flavor::carried_away::<I, S>);
                 activator_host::<I, S>(boot, never::<I, S>, nowhere::<I, S>(), Mode::Remote, &config, None)
             }
 
@@ -1812,6 +1815,22 @@ macro_rules! flavor {
                 }
             }
 
+            /// Refuse to start a silo that sends to `G` through a persistent
+            /// channel when `G` keeps nothing of what it settled.
+            fn settles<G, S>(
+                silo: &'static S,
+            ) -> Result<Option<crate::channel::Routed<S>>, crate::host::NotStarted>
+            where
+                G: Virtual,
+                S: Route<Of<G>>,
+            {
+                let routed = Route::<Of<G>>::channel(silo).is_some();
+                if routed && fatal_call(Of::<G>::NAME, || G::default().settled().is_none()) {
+                    return Err(crate::host::NotStarted::Unsettled { interface: Of::<G>::NAME });
+                }
+                Ok(None)
+            }
+
             /// Host virtual grains of type `G`: activated on demand by an
             /// activator grain, where their placement allows, started by the
             /// silo's spawner grain, and persisted through its
@@ -1861,6 +1880,7 @@ macro_rules! flavor {
                 $($stored)*
                 $($handback)*
             {
+                boot.route(settles::<G, S>);
                 let host = activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config);
                 boot.on_retire(drain::<Of<G>, S>);
                 host
@@ -1935,6 +1955,7 @@ macro_rules! flavor {
                 $($extra)*
                 $($activated)*
             {
+                boot.route(crate::attempt::unsettled::<Of<G>, S>);
                 activated::<G, S>(
                     boot,
                     activate_stateless::<G, S>,

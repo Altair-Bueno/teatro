@@ -1,0 +1,834 @@
+//! Scenarios for a persistent channel: the one-way messages it stores run once
+//! in effect and in order, also after a refused save, a crash or a restart of
+//! their silo.
+
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::vec::Vec;
+use core::fmt;
+use core::future::Future;
+use core::future::ready;
+use core::num::NonZeroUsize;
+use core::pin::pin;
+use core::time::Duration;
+
+use derive_where::derive_where;
+use futures_util::future::select;
+use teatro::CallError;
+use teatro::ChannelId;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::LocalHandle;
+use teatro::Message;
+use teatro::Pinned;
+use teatro::system::Append;
+use teatro::system::DEFAULT_FRAME_LIMIT;
+use teatro::system::ForgetEntries;
+use teatro::system::Identify;
+use teatro::system::Identity;
+use teatro::system::Kind;
+use teatro::system::Line;
+use teatro::system::LinePage;
+use teatro::system::Lines;
+use teatro::system::LogApi;
+use teatro::system::Logged;
+use teatro::system::Read;
+use teatro::system::Receive;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro::system::Unsettled;
+use teatro::system::Waiting;
+use teatro_silo::Binding;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::ChannelApi;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::LocalDriver;
+use teatro_silo::LocalTask;
+use teatro_silo::Loss;
+use teatro_silo::MemoryStores;
+use teatro_silo::Network;
+use teatro_silo::NotStarted;
+use teatro_silo::ReplayConfig;
+use teatro_silo::Running;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::SpawnLocal;
+use teatro_silo::Stored;
+use teatro_silo::StoredConfig;
+use teatro_silo::Undeliverable;
+use teatro_silo::local;
+
+use super::Enter;
+use super::Event;
+use super::Glance;
+use super::How;
+use super::KEY;
+use super::Ledger;
+use super::LedgerApi;
+use super::List;
+use super::OTHER;
+use super::Order;
+use super::PATIENCE;
+use super::Reading;
+use super::Receiver;
+use super::Relief;
+use super::Sender;
+use super::Slate;
+use super::SlateApi;
+use super::Vault;
+use super::Witness;
+use super::in_time_for;
+use crate::Harness;
+use crate::KitClaims;
+use crate::KitClaimsApi;
+use crate::KitCluster;
+use crate::KitCodec;
+use crate::KitDirectory;
+use crate::KitFrames;
+use crate::KitInbox;
+use crate::KitLink;
+use crate::KitPeer;
+use crate::KitStore;
+use crate::LEFT;
+use crate::RIGHT;
+use crate::Version;
+use crate::fenced_config;
+
+/// The binding of a silo that ends with everything it runs when the test drops
+/// what keeps it alive, as a process that crashes does.
+pub struct Mortal<B: Binding> {
+    binding: B,
+    driver: LocalDriver<B::Channels>,
+    /// The wall clock as the binding's own clock began, if the silo has one.
+    wall: Option<Duration>,
+}
+
+impl<B: Binding> fmt::Debug for Mortal<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Mortal")
+    }
+}
+
+impl<B: Binding> Binding for Mortal<B> {
+    type Channels = B::Channels;
+    type Sleep = B::Sleep;
+
+    fn now(&self) -> Duration {
+        self.binding.now()
+    }
+
+    fn sleep(&self, duration: Duration) -> B::Sleep {
+        self.binding.sleep(duration)
+    }
+
+    fn since_epoch(&self) -> Option<Duration> {
+        self.wall.map(|began| began + self.binding.now())
+    }
+}
+
+impl<B: Binding> SpawnLocal for Mortal<B> {
+    fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
+        self.driver.spawn(task)
+    }
+
+    fn offer_local(&self, task: LocalTask) -> impl Future<Output = Result<(), LocalTask>> {
+        self.driver.offer(task)
+    }
+}
+
+/// What the log does with the next [`Append`]. Without an order, it stores
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Storing {
+    /// It fails, and stores nothing.
+    Fail,
+    /// It stores the messages, but fails before it answers.
+    Unheard,
+}
+
+/// A log in memory, which outlives the silos that use it.
+#[derive(teatro::LocalDispatch)]
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
+pub struct Journal<B: Binding> {
+    newest: Option<u64>,
+    entries: BTreeMap<u64, Unsettled>,
+    orders: Receiver<B, Storing>,
+}
+
+impl<B: Binding> Grain for Journal<B> {
+    type Interface = LogApi;
+    type Error = ();
+}
+
+impl<B: Binding> Pinned for Journal<B> {}
+
+/// Where a line comes in the pages.
+fn rank(line: &Line) -> (u64, &[u8]) {
+    (line.interface.get(), &line.key)
+}
+
+impl<B: Binding, C> LocalHandle<Identify, C> for Journal<B> {
+    fn handle(&mut self, _: Identify, _: &mut C) -> impl Future<Output = Result<Identity, ()>> {
+        ready(Ok(Identity {
+            channel: JOURNAL,
+            newest: self.newest,
+        }))
+    }
+}
+
+impl<B: Binding, C> LocalHandle<Append, C> for Journal<B> {
+    fn handle(
+        &mut self,
+        Append { messages }: Append,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<u64>, ()>> {
+        let order = B::Channels::try_recv(&mut self.orders);
+        if order == Some(Storing::Fail) {
+            return ready(Err(()));
+        }
+        let first = self.newest.map_or(1, |newest| newest + 1);
+        let stored = !messages.is_empty();
+        for (position, message) in (first..).zip(messages) {
+            self.entries.insert(position, message);
+            self.newest = Some(position);
+        }
+        ready(match order {
+            Some(Storing::Unheard) => Err(()),
+            _ => Ok(stored.then_some(first)),
+        })
+    }
+}
+
+impl<B: Binding, C> LocalHandle<Lines, C> for Journal<B> {
+    fn handle(
+        &mut self,
+        Lines { after, limit }: Lines,
+        _: &mut C,
+    ) -> impl Future<Output = Result<LinePage, ()>> {
+        let mut lines = BTreeMap::new();
+        for (&position, entry) in &self.entries {
+            let line = &entry.line;
+            if after.as_ref().is_none_or(|after| rank(line) > rank(after)) {
+                let waiting = lines.entry(rank(line)).or_insert_with(|| Waiting {
+                    line: line.clone(),
+                    entries: 0,
+                    first: position,
+                });
+                waiting.entries += 1;
+            }
+        }
+        let more = lines.len() > limit.get();
+        let lines: Vec<_> = lines.into_values().take(limit.get()).collect();
+        let next = lines.last().filter(|_| more).map(|last| last.line.clone());
+        ready(Ok(LinePage { lines, next }))
+    }
+}
+
+impl<B: Binding, C> LocalHandle<Read, C> for Journal<B> {
+    fn handle(&mut self, read: Read, _: &mut C) -> impl Future<Output = Result<Vec<Logged>, ()>> {
+        let mut bytes = read.bytes;
+        let mut logged: Vec<Logged> = Vec::new();
+        let entries = self.entries.range(read.from..);
+        for (&position, entry) in entries.filter(|(_, entry)| entry.line == read.line) {
+            let fits = bytes.checked_sub(entry.payload.len());
+            if logged.len() == read.entries.get() || (fits.is_none() && !logged.is_empty()) {
+                break;
+            }
+            bytes = fits.unwrap_or(0);
+            logged.push(Logged {
+                position,
+                message: entry.message,
+                payload: entry.payload.clone(),
+                expires: entry.expires,
+            });
+        }
+        ready(Ok(logged))
+    }
+}
+
+impl<B: Binding, C> LocalHandle<ForgetEntries, C> for Journal<B> {
+    fn handle(
+        &mut self,
+        ForgetEntries { line, positions }: ForgetEntries,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), ()>> {
+        self.entries
+            .retain(|position, entry| entry.line != line || !positions.contains(position));
+        ready(Ok(()))
+    }
+}
+
+/// A silo that sends to ledgers through a persistent channel.
+pub struct Office<B: Binding> {
+    binding: Mortal<B>,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
+    ledgers: Host<LedgerApi, Self>,
+    vault: Host<StoreApi<Ledger>, Self>,
+    slates: Stored<Slate, Self>,
+    outbox: Host<ChannelApi<Self>, Self>,
+    log: Host<LogApi, Self>,
+    claims: Host<KitClaimsApi, Self>,
+    network: Option<Network<Self>>,
+    events: Sender<B, (u32, Event)>,
+    paused: Sender<B, Relief<B>>,
+}
+
+impl<B: Binding> fmt::Debug for Office<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Office")
+    }
+}
+
+impl<B: Binding> Witness for Office<B> {
+    fn tell(&self, key: u32, event: Event) {
+        let _test_gone = B::Channels::try_send(&self.events, (key, event));
+    }
+
+    async fn pause(&self) {
+        let (release, mut released) = B::Channels::channel(Capacity::ONE);
+        let _test_gone = B::Channels::try_send(&self.paused, release);
+        let _released_or_gone: Option<()> = B::Channels::recv(&mut released).await;
+    }
+}
+
+impl<B: Binding> Silo for Office<B> {
+    type Binding = Mortal<B>;
+    type Cluster = KitCluster;
+
+    fn binding(&self) -> &Mortal<B> {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        self.network.as_ref()
+    }
+
+    fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
+        self.tell(KEY, Event::Lost(lost.loss));
+    }
+}
+
+teatro_silo::routes!(impl<B: Binding> Office<B> {
+    SpawnApi<LocalTask> => spawner,
+    through outbox: LedgerApi => ledgers,
+    StoreApi<Ledger> => vault,
+    through outbox: stored SlateApi = Slate => slates,
+    ChannelApi<Self> => outbox,
+    LogApi => log,
+    KitClaimsApi => claims,
+});
+
+/// The identity of the log.
+const JOURNAL: ChannelId = ChannelId::from_bytes([9; 16]);
+
+/// The silos of a scenario after [`LEFT`] is gone.
+const NEXT: KitPeer = 5;
+const LAST: KitPeer = 6;
+
+/// How a silo of a scenario is set up.
+#[derive(Debug, Clone)]
+struct Terms {
+    me: KitPeer,
+    /// Whether the silo is one of the cluster of all of these, and otherwise a
+    /// cluster of its own.
+    joins: bool,
+    /// How many persistent channels it hosts.
+    channels: usize,
+    networked: bool,
+    /// Whether it hosts [`Slate`], which settles nothing.
+    slates: bool,
+    replay: ReplayConfig,
+    patience: Duration,
+    frame_limit: usize,
+    version: Version,
+    /// The wall clock as the scenario began.
+    wall: Option<Duration>,
+}
+
+impl Terms {
+    /// The silo `me`, in a cluster of its own.
+    fn of(me: KitPeer) -> Self {
+        let replay = ReplayConfig::builder()
+            .retry_every(Duration::from_millis(10))
+            .retry_max(Duration::from_millis(40));
+        Self {
+            me,
+            joins: false,
+            channels: 1,
+            networked: true,
+            slates: false,
+            replay: replay.build(),
+            patience: PATIENCE,
+            frame_limit: DEFAULT_FRAME_LIMIT,
+            version: Version::Current,
+            wall: Some(Duration::from_secs(1_000_000)),
+        }
+    }
+
+    /// The silo `me` of a cluster of several.
+    fn joining(me: KitPeer) -> Self {
+        Self {
+            joins: true,
+            ..Self::of(me)
+        }
+    }
+}
+
+/// A silo of a scenario, which ends once this is dropped.
+struct Life<B: Binding> {
+    silo: &'static Office<B>,
+    client: Client<Office<B>>,
+    running: Running<Office<B>>,
+    /// Each value sent has the silo miss one reply from another silo.
+    deaf: Sender<B, ()>,
+    alive: Sender<B, ()>,
+    /// Closed once everything the silo ran is gone.
+    ended: Receiver<B, ()>,
+}
+
+impl<B: Binding> Life<B> {
+    /// End the silo without a word, as a crash of its process does.
+    async fn crash(mut self) {
+        drop(self.alive);
+        let ended = B::Channels::recv(&mut self.ended);
+        in_time_for(&self.silo.binding.binding, "the crash", ended).await;
+    }
+
+    /// Send the ledger `key` a message through the channel.
+    async fn send<M>(&self, key: u32, msg: M) -> Result<(), CallError>
+    where
+        M: Message,
+        LedgerApi: teatro::Accepts<M> + teatro::runtime::Decodes<M>,
+        KitCodec: teatro::runtime::Encode<M>,
+    {
+        let ledger = GrainId::<LedgerApi>::new(key);
+        let sent = self.client.post_local(&ledger, msg).await;
+        sent.map_err(|undelivered| undelivered.error())
+    }
+
+    /// Send the ledger [`KEY`] each of `numbers`, saving each.
+    async fn enter(&self, numbers: impl IntoIterator<Item = u32>) {
+        for n in numbers {
+            assert_eq!(self.send(KEY, Enter(n, How::Save)).await, Ok(()));
+        }
+    }
+
+    /// Delete the message for the ledger `key` at `position`.
+    async fn delete(&self, key: u32, position: u64) -> Result<bool, CallError> {
+        let ledger = GrainId::<LedgerApi>::new(key);
+        self.client.delete_entry_local(&ledger, position).await
+    }
+
+    /// What the ledger `key` noted, told by a call.
+    async fn numbers(&self, key: u32) -> Result<Vec<u32>, CallError> {
+        let ledger = GrainId::<LedgerApi>::new(key);
+        let asked = self.client.request_local(&ledger, List).await;
+        asked
+            .map_err(|undelivered| undelivered.error())?
+            .reply()
+            .await
+    }
+}
+
+/// What the silos of a scenario share, and what the test hears of them.
+struct Books<B: Binding> {
+    reading: Reading<B>,
+    keeper: &'static Office<B>,
+    /// Keeps the keeper running.
+    _kept: Life<B>,
+    storing: Sender<B, Storing>,
+    events: Sender<B, (u32, Event)>,
+    paused: Sender<B, Relief<B>>,
+    wires: Vec<super::Wire<B>>,
+    inboxes: Vec<(KitPeer, KitInbox<B>)>,
+}
+
+/// Run `tasks` until `alive` is dropped, and let go of `ended` after them.
+async fn live<B: Binding>(
+    tasks: teatro_silo::LocalTasks<B::Channels>,
+    mut alive: Receiver<B, ()>,
+    ended: Sender<B, ()>,
+) {
+    {
+        let ends = pin!(B::Channels::recv(&mut alive));
+        let _ended = select(ends, pin!(tasks.run())).await;
+    }
+    drop(ended);
+}
+
+/// Hand every frame arriving on `frames` to `silo`, but the replies it is to
+/// miss.
+fn read<B: Binding + SpawnLocal>(
+    silo: &'static Office<B>,
+    mut frames: KitInbox<B>,
+    mut deaf: Receiver<B, ()>,
+) {
+    let reading: LocalTask = Box::pin(async move {
+        while let Some((Receive { from, frame }, receipt)) = B::Channels::recv(&mut frames).await {
+            if matches!(frame.header.kind, Kind::Reply(_))
+                && B::Channels::try_recv(&mut deaf).is_some()
+            {
+                let _sender_gone = B::Channels::try_send(&receipt, Ok(()));
+                continue;
+            }
+            let taking: LocalTask = Box::pin(async move {
+                let taken = Client::new(silo).receive_local(from, frame).await;
+                let _sender_gone = B::Channels::try_send(&receipt, taken);
+            });
+            let _executor_gone = silo.binding().offer_local(taking).await;
+        }
+    });
+    assert!(silo.binding().spawn_local(reading).is_ok());
+}
+
+impl<B: Binding + SpawnLocal + Clone> Books<B> {
+    fn open(binding: B) -> Self {
+        let (events, heard) = B::Channels::channel(Capacity::Unbounded);
+        let (pausing, paused) = B::Channels::channel(Capacity::Unbounded);
+        let (orders, ordered) = B::Channels::channel(Capacity::Unbounded);
+        let (storing, stores) = B::Channels::channel(Capacity::Unbounded);
+        let (_, asker) = B::Channels::channel(Capacity::ONE);
+        let (_, leaving) = B::Channels::channel(Capacity::ONE);
+        let (wires, inboxes) = [LEFT, RIGHT, NEXT, LAST]
+            .into_iter()
+            .map(|peer| {
+                let (wire, frames): (KitFrames<B>, _) = B::Channels::channel(Capacity::Unbounded);
+                ((peer, wire), (peer, frames))
+            })
+            .unzip();
+        let mut boot = Boot::new();
+        let (binding_of, tasks) = mortal(&binding, None);
+        let vault = Vault::<B> {
+            store: KitStore::default(),
+            events: events.clone(),
+            orders: ordered,
+        };
+        let journal = Journal::<B> {
+            newest: None,
+            entries: BTreeMap::new(),
+            orders: stores,
+        };
+        let claims = KitClaims::new(claiming().renew_every);
+        let keeper: &'static Office<B> = Box::leak(Box::new(Office {
+            binding: binding_of,
+            config: SiloConfig::default(),
+            spawner: Host::nothing(),
+            ledgers: Host::nothing(),
+            vault: local::pin_all(&mut boot, HostConfig::default(), vault),
+            slates: no_slates(),
+            outbox: Host::nothing(),
+            log: local::pin_all(&mut boot, HostConfig::default(), journal),
+            claims: local::pin_all(&mut boot, HostConfig::default(), claims),
+            network: None,
+            events: events.clone(),
+            paused: pausing.clone(),
+        }));
+        let (deaf, _) = B::Channels::channel(Capacity::ONE);
+        let Ok(kept) = begin(&binding, keeper, boot, tasks, deaf) else {
+            unreachable!("the keeper starts");
+        };
+        Self {
+            reading: Reading {
+                asker,
+                leaving,
+                binding,
+                events: heard,
+                paused,
+                orders,
+            },
+            keeper,
+            _kept: kept,
+            storing,
+            events,
+            paused: pausing,
+            wires,
+            inboxes,
+        }
+    }
+
+    /// Start a silo as `terms` say.
+    fn try_start<H: Harness<Binding = B>>(&mut self, terms: Terms) -> Result<Life<B>, NotStarted> {
+        let Terms { me, .. } = terms;
+        let mut boot = Boot::new();
+        let (binding, tasks) = mortal(&self.reading.binding, terms.wall);
+        let config = ClusterConfig {
+            frame_limit: terms.frame_limit,
+            ..claiming()
+        };
+        let shared = self.keeper.claims.share().filter(|_| terms.joins);
+        let claims = shared.unwrap_or_else(|| {
+            let claims = KitClaims::new(config.renew_every);
+            local::pin_all(&mut boot, HostConfig::default(), claims)
+        });
+        let network = terms.networked.then(|| {
+            let link = KitLink::<Mortal<B>>::new(me, self.wires.clone());
+            let joining = Joining {
+                me,
+                codec: KitCodec(terms.version),
+                seed: H::seed().child(u64::from(me)),
+                config,
+                links: local::pin_all(&mut boot, HostConfig::default(), link),
+                directory: local::pin_all(&mut boot, HostConfig::default(), KitDirectory::new(me)),
+            };
+            local::network(&mut boot, joining)
+        });
+        let mut outbox = Host::nothing();
+        for _ in 0..terms.channels {
+            outbox = local::channel(&mut boot, terms.replay.clone());
+        }
+        let (Some(vault), Some(log)) = (self.keeper.vault.share(), self.keeper.log.share()) else {
+            unreachable!("pinned grains can be shared");
+        };
+        let slates = if terms.slates {
+            local::host_stored(&mut boot, StoredConfig::default(), MemoryStores)
+        } else {
+            no_slates()
+        };
+        let silo: &'static Office<B> = Box::leak(Box::new(Office {
+            binding,
+            config: SiloConfig::builder()
+                .response_timeout(terms.patience)
+                .build(),
+            spawner: local::spawner(&mut boot, HostConfig::default()),
+            ledgers: local::host_virtual::<Ledger, _>(&mut boot, HostConfig::default()),
+            vault,
+            slates,
+            outbox,
+            log,
+            claims,
+            network,
+            events: self.events.clone(),
+            paused: self.paused.clone(),
+        }));
+        let (deaf, misses) = B::Channels::channel(Capacity::Unbounded);
+        let life = begin(&self.reading.binding, silo, boot, tasks, deaf)?;
+        let mine = self.inboxes.iter().position(|(peer, _)| *peer == me);
+        if let Some(mine) = mine {
+            read(silo, self.inboxes.swap_remove(mine).1, misses);
+        }
+        Ok(life)
+    }
+
+    fn start<H: Harness<Binding = B>>(&mut self, terms: Terms) -> Life<B> {
+        match self.try_start::<H>(terms) {
+            Ok(life) => life,
+            Err(error) => unreachable!("the silo did not start: {error}"),
+        }
+    }
+
+    /// How many entries the log holds.
+    async fn entries(&self) -> usize {
+        let log = GrainId::<LogApi>::new(());
+        let lines = Lines {
+            after: None,
+            limit: NonZeroUsize::MAX,
+        };
+        let Ok(asked) = Client::new(self.keeper).request_local(&log, lines).await else {
+            unreachable!("the log has room");
+        };
+        let Ok(page) = asked.reply().await else {
+            unreachable!("the log answers");
+        };
+        page.lines.iter().map(|line| line.entries).sum()
+    }
+
+    /// Wait until the log holds `entries` entries.
+    async fn holds(&self, entries: usize) {
+        let binding = &self.reading.binding;
+        let reaching = async {
+            while self.entries().await != entries {
+                binding.sleep(Duration::from_millis(5)).await;
+            }
+        };
+        in_time_for(binding, "the log", reaching).await;
+    }
+
+    /// Have the log follow `orders` for the next messages it is to store.
+    fn store(&self, orders: impl IntoIterator<Item = Storing>) {
+        for order in orders {
+            assert!(B::Channels::try_send(&self.storing, order).is_ok());
+        }
+    }
+
+    /// The numbers the ledgers ran and the losses the silos told of, since the
+    /// test last heard of them.
+    fn told(&mut self) -> (Vec<u32>, Vec<Loss>) {
+        let mut told = (Vec::new(), Vec::new());
+        while let Some((_, event)) = B::Channels::try_recv(&mut self.reading.events) {
+            match event {
+                Event::Ran(n) => told.0.push(n),
+                Event::Lost(loss) => told.1.push(loss),
+                _ => {}
+            }
+        }
+        told
+    }
+
+    /// Wait for the next loss a silo tells of.
+    async fn loss(&mut self) -> Loss {
+        loop {
+            if let Event::Lost(loss) = self.reading.next(KEY).await {
+                return loss;
+            }
+        }
+    }
+}
+
+fn no_slates<B: Binding>() -> Stored<Slate, Office<B>> {
+    Stored {
+        grains: Host::nothing(),
+        store: Host::nothing(),
+    }
+}
+
+/// How the silos hold their claims.
+fn claiming() -> ClusterConfig {
+    ClusterConfig {
+        renew_every: Duration::from_millis(50),
+        ..fenced_config(Duration::from_millis(1))
+    }
+}
+
+/// A binding over `binding` that ends with its silo, and what it runs.
+fn mortal<B: Binding + Clone>(
+    binding: &B,
+    wall: Option<Duration>,
+) -> (Mortal<B>, teatro_silo::LocalTasks<B::Channels>) {
+    let (driver, tasks) = LocalDriver::new(Capacity::Unbounded);
+    let binding = Mortal {
+        binding: binding.clone(),
+        driver,
+        wall,
+    };
+    (binding, tasks)
+}
+
+/// Start `silo`, whose tasks run on `binding` until its life ends.
+fn begin<B: Binding + SpawnLocal>(
+    binding: &B,
+    silo: &'static Office<B>,
+    boot: Boot<Office<B>>,
+    tasks: teatro_silo::LocalTasks<B::Channels>,
+    deaf: Sender<B, ()>,
+) -> Result<Life<B>, NotStarted> {
+    let running = boot.start(silo)?;
+    let (alive, until) = B::Channels::channel(Capacity::ONE);
+    let (ending, ended) = B::Channels::channel(Capacity::ONE);
+    let living: LocalTask = Box::pin(live::<B>(tasks, until, ending));
+    assert!(binding.spawn_local(living).is_ok());
+    Ok(Life {
+        silo,
+        client: Client::new(silo),
+        running,
+        deaf,
+        alive,
+        ended,
+    })
+}
+
+/// Messages sent through a channel run in the order they were sent in, and the
+/// log then forgets them.
+pub async fn stored_messages_run_in_order<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::of(LEFT));
+    life.enter(1..=20).await;
+    books.holds(0).await;
+    assert_eq!(life.numbers(KEY).await, Ok((1..=20).collect()));
+    assert_eq!(books.told(), ((1..=20).collect(), Vec::new()));
+}
+
+/// Messages behind a refused save run again without a restart, in order, and
+/// none of them takes effect twice.
+pub async fn refused_saves_run_stored_messages_again<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::of(LEFT));
+    books.reading.order([Order::Refuse, Order::Refuse]);
+    life.enter(1..=3).await;
+    books.holds(0).await;
+    assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1, 2, 3])));
+    let (ran, lost) = books.told();
+    assert!(ran.len() > 3, "a refused save runs nothing again: {ran:?}");
+    assert_eq!(lost, []);
+}
+
+/// What a silo that crashed did not save runs in its next life, in order.
+pub async fn a_next_life_runs_what_a_crash_left<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::of(LEFT));
+    books.reading.order([Order::Wait]);
+    life.enter(1..=4).await;
+    while books.reading.next(KEY).await != Event::Waiting {}
+    life.crash().await;
+    books.reading.order([Order::Refuse]);
+    assert_eq!(books.entries().await, 4);
+
+    let life = books.start::<H>(Terms::of(NEXT));
+    life.enter([5]).await;
+    books.holds(0).await;
+    assert_eq!(life.numbers(KEY).await, Ok((1..=5).collect()));
+}
+
+/// A message that its grain cannot decode is held, which the silo hears of
+/// once. It holds up those behind it for the same grain, but neither a call nor
+/// another grain, until it is deleted.
+pub async fn a_held_message_waits_until_it_is_deleted<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms {
+        version: Version::Older,
+        ..Terms::of(LEFT)
+    });
+    life.enter([1]).await;
+    assert_eq!(life.send(KEY, Glance(2)).await, Ok(()));
+    life.enter([3]).await;
+    let Loss::Held { position } = books.loss().await else {
+        unreachable!("the message is held");
+    };
+    assert_eq!(position, 2);
+    assert_eq!(life.send(OTHER, Enter(4, How::Save)).await, Ok(()));
+    books.holds(2).await;
+    assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1])));
+    assert_eq!(life.numbers(OTHER).await, Ok(Vec::from([4])));
+
+    assert_eq!(life.delete(OTHER, position).await, Ok(false));
+    assert_eq!(life.delete(KEY, position).await, Ok(true));
+    books.holds(0).await;
+    assert_eq!(life.delete(KEY, position).await, Ok(false));
+    assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1, 3])));
+    let (_, lost) = books.told();
+    assert_eq!(lost, [Loss::Lost], "it is told once that it is held");
+}
+
+/// A silo whose channel could not keep its promise does not start, and says
+/// why.
+pub async fn channels_that_cannot_work_start_no_silo<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let mut refusal = |terms| books.try_start::<H>(terms).err();
+    let unsettled = refusal(Terms {
+        slates: true,
+        ..Terms::of(LEFT)
+    });
+    let interface = "kit.replay.slate";
+    assert_eq!(unsettled, Some(NotStarted::Unsettled { interface }));
+    let alone = refusal(Terms {
+        networked: false,
+        ..Terms::of(LEFT)
+    });
+    assert_eq!(alone, Some(NotStarted::NoNetwork));
+    let twice = refusal(Terms {
+        channels: 2,
+        ..Terms::of(LEFT)
+    });
+    assert_eq!(twice, Some(NotStarted::SecondChannel));
+}

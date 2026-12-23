@@ -109,8 +109,9 @@ pub enum StartError {
     Directory(teatro_etcd::Error),
     /// Its database did not open.
     Database(turso::Error),
-    /// Its executor refused one of its grains.
-    Refused,
+    /// Its executor refused one of its grains, or its silo is put together
+    /// wrong.
+    NotStarted(teatro_silo::NotStarted),
     /// The edges it was given contradict each other.
     Edges(String),
     /// It ended before it was ready.
@@ -125,7 +126,7 @@ impl fmt::Display for StartError {
             Self::Io(_) => "the silo's thread, runtime or socket failed",
             Self::Directory(_) => "the silo could not join the directory",
             Self::Database(_) => "the silo's database did not open",
-            Self::Refused => "the silo's executor refused a grain",
+            Self::NotStarted(_) => "the silo did not start",
             Self::Ended => "the silo ended before it was ready",
         })
     }
@@ -138,7 +139,8 @@ impl Error for StartError {
             Self::Io(error) => Some(error),
             Self::Directory(error) => Some(error),
             Self::Database(error) => Some(error),
-            Self::Refused | Self::Edges(_) | Self::Ended => None,
+            Self::NotStarted(error) => Some(error),
+            Self::Edges(_) | Self::Ended => None,
         }
     }
 }
@@ -167,9 +169,9 @@ impl From<turso::Error> for StartError {
     }
 }
 
-impl From<teatro_silo::Refused> for StartError {
-    fn from(_: teatro_silo::Refused) -> Self {
-        Self::Refused
+impl From<teatro_silo::NotStarted> for StartError {
+    fn from(error: teatro_silo::NotStarted) -> Self {
+        Self::NotStarted(error)
     }
 }
 

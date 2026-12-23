@@ -10,6 +10,7 @@ use teatro::GrainInterface;
 use teatro::Message;
 use teatro::Receives;
 use teatro::Undelivered;
+use teatro::runtime::Encode;
 use teatro::system::LinkApi;
 
 use crate::activator::ActivatorApi;
@@ -22,6 +23,7 @@ use crate::binding::Silo;
 use crate::cluster::Awaits;
 use crate::cluster::BufferOf;
 use crate::cluster::CallsApi;
+use crate::cluster::CodecOf;
 use crate::cluster::PeerOf;
 use crate::cluster::Sends;
 use crate::context::Awaiting;
@@ -80,8 +82,61 @@ impl<S: Silo> Client<S> {
         local::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }
 
+    /// Delete the message for `to` that the [persistent
+    /// channel](crate::local::channel) of its interface keeps at `position`, as
+    /// [`Loss::Held`](teatro::system::Loss::Held) names it, as a future that
+    /// stays on the current thread. The messages after it go on.
+    ///
+    /// `true` means that the log forgot the message, which no longer starts;
+    /// `false` that the channel has none for `to` there: it took effect, or was
+    /// deleted before, or is another grain's, or another silo's log keeps it.
+    /// An attempt sent before the deletion may still reach the grain and run
+    /// the message after this returned `true`.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Refused`] when this silo routes `J` through no persistent
+    /// channel, or the channel had no room for the request.
+    /// Another error when it was not known in time what the log did: the
+    /// message may be gone or not, and asking again is safe.
+    pub fn delete_entry_local<J>(
+        &self,
+        to: &GrainId<J>,
+        position: u64,
+    ) -> impl Future<Output = Result<bool, CallError>> + use<S, J>
+    where
+        S: Route<J>,
+        J: GrainInterface<Key: Hash>,
+        CodecOf<S>: Encode<J::Key>,
+    {
+        local::delete_entry::<S, J>(self.silo, to.key().clone(), position)
+    }
+
+    /// [`delete_entry_local`](Self::delete_entry_local), as a future that moves
+    /// between threads.
+    ///
+    /// # Errors
+    ///
+    /// As [`delete_entry_local`](Self::delete_entry_local).
+    pub fn delete_entry<J>(
+        &self,
+        to: &GrainId<J>,
+        position: u64,
+    ) -> impl Future<Output = Result<bool, CallError>> + Send + use<S, J>
+    where
+        S: SharedRoute<J>,
+        J: GrainInterface<Key: Hash + Send>,
+        CodecOf<S>: Encode<J::Key>,
+        BufferOf<S>: Send,
+    {
+        shared::delete_entry::<S, J>(self.silo, to.key().clone(), position)
+    }
+
     /// Queue an already built request for `to`, waiting while its mailbox
     /// is full, as a future that stays on the current thread.
+    ///
+    /// It goes past the [persistent channel](crate::local::channel) of `J`, if
+    /// it has one: nothing keeps it for after a crash or a refused save.
     ///
     /// # Errors
     ///
@@ -127,7 +182,9 @@ impl<S: Silo> Client<S> {
 
     /// [`deliver_call_local`](Self::deliver_call_local), one way: it too
     /// reaches only a grain on this silo. `msg` expires after its
-    /// [`TTL`](Message::TTL), which also bounds the wait for room.
+    /// [`TTL`](Message::TTL), which also bounds the wait for room. It goes past
+    /// the persistent channel of `J`, as [`deliver_local`](Self::deliver_local)
+    /// does.
     ///
     /// # Errors
     ///

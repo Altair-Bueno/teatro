@@ -5,13 +5,17 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::hash::Hash;
 use core::mem;
+use core::pin::pin;
 use core::time::Duration;
 
+use futures_util::future::Either;
+use futures_util::future::select;
 use teatro::ChannelId;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::runtime::DecodeMail;
 use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
 use teatro::system::Attempt;
 use teatro::system::Held;
 use teatro::system::Progress;
@@ -30,7 +34,10 @@ use crate::flavor::SharedRoute;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
+use crate::host::NotStarted;
+use crate::host::Reply;
 use crate::host::ReplyReceiver;
+use crate::host::ReplySender;
 use crate::host::Sink;
 use crate::host::Target;
 
@@ -166,18 +173,57 @@ where
     }
 }
 
+/// The route of `J` through the silo's persistent channel, if it has one,
+/// whose attempts `carry` hands over.
+fn routed_by<J, S>(
+    silo: &'static S,
+    carry: crate::channel::Carry<S>,
+) -> Option<crate::channel::Routed<S>>
+where
+    J: GrainInterface,
+    S: Route<J>,
+{
+    Route::<J>::channel(silo).map(|_| crate::channel::Routed {
+        interface: Fingerprint::interface::<J>(),
+        name: J::NAME,
+        version: J::VERSION,
+        carry,
+    })
+}
+
+/// Refuse to start a silo that sends to grains of `J` through a persistent
+/// channel, as it hosts one that keeps nothing of what it settled.
+pub(crate) fn unsettled<J, S>(
+    silo: &'static S,
+) -> Result<Option<crate::channel::Routed<S>>, NotStarted>
+where
+    J: GrainInterface,
+    S: Route<J>,
+{
+    match Route::<J>::channel(silo) {
+        Some(_) => Err(NotStarted::Unsettled { interface: J::NAME }),
+        None => Ok(None),
+    }
+}
+
 macro_rules! attempts {
     (
-        $flavor:ident, $attempt:ident, [$($send:tt)*], [$($offer:tt)*], [$($bounds:tt)*],
+        $flavor:ident, $attempt:ident, $task:ty, [$($send:tt)*], [$($offer:tt)*], [$($remote:tt)*],
+        [$($bounds:tt)*],
         $(#[$doc:meta])*
     ) => {
         pub(crate) mod $flavor {
+            use teatro::runtime::Decode;
+            use teatro::system::SpawnApi;
+
             use super::*;
+            use crate::channel::Routed;
             use crate::cluster::routed;
             use crate::delivery::Patience;
             use crate::delivery::$flavor as delivery;
             use crate::delivery::$flavor::Refusal;
             use crate::host::Resolved;
+            use crate::spawner::spawn_detached;
 
             /// What is answered for the grain `key`, as [`offer`] says, to an
             /// attempt none of whose entries this silo can decode, the first
@@ -286,16 +332,18 @@ macro_rules! attempts {
             }
 
             /// See [`Client::attempt_local`].
-            pub(super) async fn hand<J, S>(
+            pub(super) async fn hand<J, S, B>(
                 silo: &'static S,
                 key: J::Key,
-                attempt: Attempt<BufferOf<S>>,
+                attempt: Attempt<B>,
             ) -> Option<Progress>
             where
+                B: AsRef<[u8]> $($send)*,
                 J: GrainInterface<Key: Hash>,
                 S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
                 CodecOf<S>: Encode<J::Key>,
-                $($bounds)*
+                $($offer)*
+                $($remote)*
             {
                 let asked = silo.binding().now();
                 let attempted = decode::<J, S, _>(silo, &attempt);
@@ -305,7 +353,26 @@ macro_rules! attempts {
                     Offered::Unknown => return None,
                     Offered::Elsewhere(holder) => holder,
                 };
-                let mut attempt = attempt;
+                hand_on::<J, S, B>(silo, holder, key, attempt, asked).await
+            }
+
+            /// Hand `attempt`, made at `asked`, to the grain `key` on the silo
+            /// `holder`.
+            async fn hand_on<J, S, B>(
+                silo: &'static S,
+                holder: PeerOf<S>,
+                key: J::Key,
+                mut attempt: Attempt<B>,
+                asked: Duration,
+            ) -> Option<Progress>
+            where
+                B: AsRef<[u8]> $($send)*,
+                J: GrainInterface<Key: Hash>,
+                S: Route<J>,
+                CodecOf<S>: Encode<J::Key>,
+                $($offer)*
+                $($remote)*
+            {
                 let waited = silo.binding().now().saturating_sub(asked);
                 for ttl in attempt.entries.iter_mut().filter_map(|entry| entry.ttl.as_mut()) {
                     *ttl = ttl.saturating_sub(waited);
@@ -314,6 +381,109 @@ macro_rules! attempts {
                 let bytes = attempt.to_bytes().filter(|bytes| bytes.len() <= limit)?;
                 drop(attempt);
                 delivery::attempt_encoded::<S, J>(silo, holder, key, bytes.into()).await
+            }
+
+            /// [`hand`], on a silo that runs no grains of `J` and so decodes
+            /// none of their messages.
+            async fn hand_away<J, S, B>(
+                silo: &'static S,
+                key: J::Key,
+                attempt: Attempt<B>,
+            ) -> Option<Progress>
+            where
+                B: AsRef<[u8]> $($send)*,
+                J: GrainInterface<Key: Hash>,
+                S: Route<J>,
+                CodecOf<S>: Encode<J::Key>,
+                $($offer)*
+                $($remote)*
+            {
+                let asked = silo.binding().now();
+                let first = attempt.entries.first()?;
+                let first = (first.position, first.ttl.map(|ttl| asked.saturating_add(ttl)));
+                match undecodable::<J, S>(silo, key.clone(), None, first).await {
+                    Offered::Elsewhere(holder) => {
+                        hand_on::<J, S, B>(silo, holder, key, attempt, asked).await
+                    }
+                    Offered::Answered(progress) => Some(progress),
+                    Offered::Queued(_) | Offered::Unknown => None,
+                }
+            }
+
+            /// Have a task tell `answer` how the grain of `J` with the encoded
+            /// `key` got on with an attempt of the silo's persistent channel,
+            /// handed over by `handed`; `false` when the silo's spawner had no
+            /// room for the task. The task ends by the time that nobody waits
+            /// for the answer any more, `timeout` from now.
+            fn carry_with<J, S, H>(
+                silo: &'static S,
+                key: &[u8],
+                (first, timeout): (u64, Duration),
+                answer: ReplySender<S>,
+                hand: impl FnOnce(J::Key) -> H,
+            ) -> bool
+            where
+                J: GrainInterface,
+                S: Route<SpawnApi<$task>>,
+                CodecOf<S>: Decode<J::Key>,
+                H: Future<Output = Option<Progress>> $($send)* + 'static,
+                $($remote)*
+            {
+                let tell = |answer: &ReplySender<S>, progress: Progress| {
+                    let progress = Ok(Reply(Box::new(progress)));
+                    let _nobody_waits = ChannelsOf::<S>::try_send(answer, progress);
+                };
+                let key = silo.network().and_then(|network| network.codec.decode(key).ok());
+                let Some(key) = key else {
+                    tell(&answer, held(first, Unrunnable::Undecodable));
+                    return true;
+                };
+                let handed = hand(key);
+                let timeout = silo.binding().sleep(timeout);
+                let task: $task = Box::pin(async move {
+                    if let Either::Left((Some(progress), _)) = select(pin!(handed), pin!(timeout)).await {
+                        tell(&answer, progress);
+                    }
+                });
+                spawn_detached(silo, task)
+            }
+
+            /// The first position of `attempt`, and how long to wait for what
+            /// came of it.
+            fn terms<S: Silo, B>(silo: &S, attempt: &Attempt<B>) -> (u64, Duration) {
+                let first = attempt.entries.first().map_or(0, |entry| entry.position);
+                (first, attempt.limit.saturating_add(silo.config().response_timeout))
+            }
+
+            /// How the attempts for grains of `J`, some of which this silo runs,
+            /// reach them, if it sends to them through a persistent channel.
+            pub(crate) fn carried<J, S>(silo: &'static S) -> Result<Option<Routed<S>>, NotStarted>
+            where
+                J: GrainInterface<Key: Hash>,
+                S: Route<J, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
+                CodecOf<S>: Encode<J::Key> + Decode<J::Key>,
+                $($offer)*
+                $($remote)*
+            {
+                Ok(routed_by::<J, S>(silo, |silo, key, attempt, answer| {
+                    let terms = terms(silo, &attempt);
+                    carry_with::<J, S, _>(silo, &key, terms, answer, |key| hand::<J, S, _>(silo, key, attempt))
+                }))
+            }
+
+            /// [`carried`], for a silo that runs no grains of `J`.
+            pub(crate) fn carried_away<J, S>(silo: &'static S) -> Result<Option<Routed<S>>, NotStarted>
+            where
+                J: GrainInterface<Key: Hash>,
+                S: Route<J> + Route<SpawnApi<$task>>,
+                CodecOf<S>: Encode<J::Key> + Decode<J::Key>,
+                $($offer)*
+                $($remote)*
+            {
+                Ok(routed_by::<J, S>(silo, |silo, key, attempt, answer| {
+                    let terms = terms(silo, &attempt);
+                    carry_with::<J, S, _>(silo, &key, terms, answer, |key| hand_away::<J, S, _>(silo, key, attempt))
+                }))
             }
         }
 
@@ -330,14 +500,14 @@ macro_rules! attempts {
                 CodecOf<S>: Encode<J::Key>,
                 $($bounds)*
             {
-                $flavor::hand::<J, S>(self.silo(), to.key().clone(), attempt)
+                $flavor::hand::<J, S, _>(self.silo(), to.key().clone(), attempt)
             }
         }
     };
 }
 
 attempts!(
-    local, attempt_local, [], [], [],
+    local, attempt_local, crate::binding::LocalTask, [], [], [], [],
     /// Have the grain `to` run the messages of `attempt`, which a persistent
     /// channel keeps, and resolve to how far they are settled, as a future
     /// that stays on the current thread.
@@ -388,14 +558,29 @@ attempts!(
 );
 
 attempts!(
-    shared, attempt, [+ Send],
+    shared, attempt, crate::binding::SendTask, [+ Send],
     [
         ChannelsOf<S>: crate::binding::SendChannels,
         J::Key: Send,
+        Mail<J, S>: Send,
+        crate::host::Mailbox<J, S, Mail<J, S>>: Send,
+        crate::host::Mailbox<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
         Envelope<J, S, Mail<J, S>>: Send,
         Envelope<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
         crate::host::Resolution<J, S, Mail<J, S>>: Send,
         crate::host::Resolver<J, S, Mail<J, S>>: Send,
+    ],
+    [
+        S: Sync,
+        BufferOf<S>: Send,
+        PeerOf<S>: Send,
+        <S::Binding as crate::binding::Binding>::Sleep: Send,
+        ReplySender<S>: Send,
+        ReplyReceiver<S>: Send,
+        crate::host::Mailbox<crate::cluster::CallsApi<S>, S>: Send,
+        Envelope<crate::cluster::CallsApi<S>, S>: Send,
+        crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ],
     [
         S: SharedRoute<J>,

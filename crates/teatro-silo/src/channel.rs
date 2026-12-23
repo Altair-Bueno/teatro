@@ -1,3 +1,130 @@
 //! Persistent channels: one-way messages kept in a log until they took effect.
 
+mod grain;
 mod machine;
+mod messages;
+mod tasks;
+
+use alloc::vec::Vec;
+use core::fmt;
+use core::marker::PhantomData;
+use core::time::Duration;
+
+use teatro::GrainInterface;
+use teatro::Message;
+use teatro::Remote;
+use teatro::runtime::Fingerprint;
+use teatro::system::Attempt;
+use teatro::system::Line;
+use teatro::system::Unsettled;
+
+pub use self::grain::Channel;
+pub use self::messages::ChannelApi;
+pub use self::messages::Delete;
+pub use self::messages::Keep;
+pub use self::messages::Turn;
+pub(crate) use self::tasks::Carry;
+pub(crate) use self::tasks::Routed;
+pub(crate) use self::tasks::Routing;
+pub(crate) use self::tasks::local;
+pub(crate) use self::tasks::shared;
+use crate::binding::Binding as _;
+use crate::binding::Silo;
+use crate::cluster::Sends;
+use crate::host::Host;
+use crate::host::Mailbox;
+
+/// The persistent channel that a silo sends the one-way messages for grains of
+/// `I` through, as [`Route::channel`](crate::Route::channel) tells. Only an
+/// interface whose grains can live on another silo can have one, as the
+/// messages are kept encoded.
+pub struct Through<'a, I, S: Silo> {
+    channel: &'a Host<ChannelApi<S>, S>,
+    interface: PhantomData<fn(I)>,
+}
+
+impl<S: Silo> Host<ChannelApi<S>, S> {
+    /// This channel, for the one-way messages for grains of `I`.
+    ///
+    /// ```
+    /// use teatro_silo::{ChannelApi, Host, Silo, Through};
+    ///
+    /// #[teatro::interface(name = "doc.order", version = 1, key = u8, placement = teatro::Anywhere)]
+    /// trait OrderApi {}
+    ///
+    /// fn orders<S: Silo>(channel: &Host<ChannelApi<S>, S>) -> Through<'_, OrderApi, S> {
+    ///     channel.through()
+    /// }
+    /// ```
+    ///
+    /// Messages for grains that never leave their silo are not encoded, so no
+    /// channel can keep them:
+    ///
+    /// ```compile_fail,E0277
+    /// use teatro_silo::{ChannelApi, Host, Silo, Through};
+    ///
+    /// #[teatro::interface(name = "doc.order", version = 1, key = u8, placement = teatro::SiloOnly)]
+    /// trait OrderApi {}
+    ///
+    /// fn orders<S: Silo>(channel: &Host<ChannelApi<S>, S>) -> Through<'_, OrderApi, S> {
+    ///     channel.through()
+    /// }
+    /// ```
+    #[must_use]
+    pub const fn through<I>(&self) -> Through<'_, I, S>
+    where
+        I: GrainInterface<Placement: Remote>,
+    {
+        Through {
+            channel: self,
+            interface: PhantomData,
+        }
+    }
+}
+
+impl<I, S: Silo> Through<'_, I, S> {
+    /// The mailbox of the channel; `None` when the silo does not host it.
+    pub(crate) fn mailbox(&self) -> Option<Mailbox<ChannelApi<S>, S>> {
+        self.channel.pinned_everywhere().cloned()
+    }
+}
+
+impl<I, S: Silo> fmt::Debug for Through<'_, I, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Through").finish_non_exhaustive()
+    }
+}
+
+/// `msg` for the grain `key`, as a persistent channel stores it, unless it is
+/// too large for a frame or expires at `deadline` and no clock tells when that
+/// is.
+pub(crate) fn unsettled<S, J, M>(
+    silo: &'static S,
+    deadline: Option<Duration>,
+    key: &J::Key,
+    msg: &M,
+) -> Option<Unsettled>
+where
+    S: Silo,
+    J: GrainInterface<Placement: Sends<S, J, M>>,
+    M: Message,
+{
+    let network = silo.network()?;
+    let ttl = deadline.map(|deadline| deadline.saturating_sub(silo.binding().now()));
+    let expires = match ttl {
+        Some(ttl) => Some(silo.binding().since_epoch()?.saturating_add(ttl)),
+        None => None,
+    };
+    let mut size = network.frame(silo);
+    size.limit = size.limit.saturating_sub(Attempt::<Vec<u8>>::added(1));
+    let (key, payload) = <J::Placement as Sends<S, J, M>>::request(&network.codec, key, msg, size)?;
+    Some(Unsettled {
+        line: Line {
+            interface: Fingerprint::interface::<J>(),
+            key: key.as_ref().to_vec(),
+        },
+        message: Fingerprint::message::<M>(),
+        payload: payload.as_ref().to_vec(),
+        expires,
+    })
+}

@@ -121,10 +121,11 @@
 //! silo starts, and one more for each host of timers whose silo looks for
 //! those of crashed silos (see [`Lookout`](teatro_silo::Lookout)). A pinned or pooled host whose interface is not
 //! [`SiloOnly`](teatro::SiloOnly) brings one activator too, so
-//! on a silo in a cluster it counts one task more. A task the queue cannot
+//! on a silo in a cluster it counts one task more, and a [persistent
+//! channel](teatro_silo::local::channel) counts two. A task the queue cannot
 //! take then makes
 //! [`Boot::start`](teatro_silo::Boot::start) fail with
-//! [`Refused`](teatro_silo::Refused). Once the silo runs, the spawner grain
+//! [`NotStarted::Refused`](teatro_silo::NotStarted::Refused). Once the silo runs, the spawner grain
 //! waits for room when it starts more tasks in one turn of the driver than
 //! the queue holds, and the driver makes room at its next turn.
 #![no_std]

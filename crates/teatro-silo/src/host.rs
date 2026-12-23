@@ -36,6 +36,8 @@ use crate::binding::Capacity;
 use crate::binding::Channels;
 use crate::binding::Route;
 use crate::binding::Silo;
+use crate::channel::Routed;
+use crate::channel::Routing;
 use crate::cluster::Berth;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
@@ -946,6 +948,8 @@ pub struct Boot<S: Silo> {
     waits: Waits<S>,
     hooks: Hooks<S>,
     join: Option<Join<S>>,
+    routing: Vec<Routing<S>>,
+    channels: Vec<Channel<S>>,
 }
 
 /// Tells the activator of one interface that the peer given first found
@@ -971,6 +975,9 @@ pub(crate) struct Hooks<S: Silo> {
 
 /// Starts the silo's network once every host registered its hooks.
 type Join<S> = Box<dyn FnOnce(&'static S, Hooks<S>) -> Result<(), Refused>>;
+
+/// Starts a persistent channel for the interfaces routed through it.
+type Channel<S> = Box<dyn FnOnce(&'static S, Vec<Routed<S>>) -> Result<(), Refused>>;
 
 /// Starts one deferred grain.
 type Start<S> = Box<dyn FnOnce(&'static S) -> Result<(), Refused>>;
@@ -1040,6 +1047,7 @@ impl<S: Silo> fmt::Debug for Boot<S> {
             .field("fences", &self.hooks.fences.len())
             .field("served", &self.hooks.served.len())
             .field("networked", &self.join.is_some())
+            .field("channels", &self.channels.len())
             .finish()
     }
 }
@@ -1073,6 +1081,8 @@ impl<S: Silo> Boot<S> {
                 served: Vec::new(),
             },
             join: None,
+            routing: Vec::new(),
+            channels: Vec::new(),
         }
     }
 
@@ -1106,6 +1116,41 @@ impl<S: Silo> Boot<S> {
         join: impl FnOnce(&'static S, Hooks<S>) -> Result<(), Refused> + 'static,
     ) {
         self.join = Some(Box::new(join));
+    }
+
+    /// Ask `routing`, as the silo starts, how the attempts of one interface
+    /// reach their grains.
+    pub(crate) fn route(&mut self, routing: Routing<S>) {
+        self.routing.push(routing);
+    }
+
+    /// Start a persistent channel with `start`, once the silo joined its
+    /// cluster.
+    pub(crate) fn channel(
+        &mut self,
+        start: impl FnOnce(&'static S, Vec<Routed<S>>) -> Result<(), Refused> + 'static,
+    ) {
+        self.channels.push(Box::new(start));
+    }
+
+    /// The interfaces the silo sends to through its persistent channel, each
+    /// once, unless it cannot have one as it is.
+    fn routed(&self, silo: &'static S) -> Result<Vec<Routed<S>>, NotStarted> {
+        let mut routed: Vec<Routed<S>> = Vec::new();
+        for routing in &self.routing {
+            if let Some(route) = routing(silo)?
+                && routed.iter().all(|it| it.interface != route.interface)
+            {
+                routed.push(route);
+            }
+        }
+        match self.channels.len() {
+            0 => {}
+            1 if silo.network().is_none() => return Err(NotStarted::NoNetwork),
+            1 => {}
+            _ => return Err(NotStarted::SecondChannel),
+        }
+        Ok(routed)
     }
 
     pub(crate) fn defer(
@@ -1256,15 +1301,21 @@ impl<S: Silo> Boot<S> {
     ///
     /// # Errors
     ///
-    /// [`Refused`] when the binding could not take one of their tasks; the
-    /// grains started before it keep running.
-    pub fn start(self, silo: &'static S) -> Result<Running<S>, Refused> {
+    /// [`NotStarted::Refused`] when the binding could not take one of their
+    /// tasks; the grains started before it keep running. Any other
+    /// [`NotStarted`] says what a [persistent channel](crate::local::channel)
+    /// of the silo lacks, and then nothing was started.
+    pub fn start(self, silo: &'static S) -> Result<Running<S>, NotStarted> {
+        let routed = self.routed(silo)?;
         for start in self.starts {
             start(silo)?;
         }
         let fences = self.hooks.fences.clone();
         if let Some(join) = self.join {
             join(silo, self.hooks)?;
+        }
+        if let Some(channel) = self.channels.into_iter().next() {
+            channel(silo, routed)?;
         }
         #[cfg(feature = "tracing")]
         tracing::info!(
@@ -1281,6 +1332,49 @@ impl<S: Silo> Boot<S> {
         })
     }
 }
+
+/// Why a silo did not [start](Boot::start).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum NotStarted {
+    /// The binding could not take a task.
+    Refused,
+    /// The silo sends the one-way messages for `interface` through a persistent
+    /// channel, and hosts a grain of it that does not keep which of them it
+    /// settled: it is no virtual grain, or its
+    /// [`Virtual::settled`](teatro::Virtual::settled) hands out nothing.
+    Unsettled {
+        /// The name of the interface.
+        interface: &'static str,
+    },
+    /// The silo hosts a persistent channel but has no network, whose codec
+    /// encodes what the channel keeps.
+    NoNetwork,
+    /// The silo hosts a second persistent channel, though it has one log.
+    SecondChannel,
+}
+
+impl From<Refused> for NotStarted {
+    fn from(_: Refused) -> Self {
+        Self::Refused
+    }
+}
+
+impl fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused => f.write_str("the executor refused a task of the silo"),
+            Self::Unsettled { interface } => write!(
+                f,
+                "a grain of {interface} does not keep what it settled of its persistent channel"
+            ),
+            Self::NoNetwork => f.write_str("a persistent channel needs a network"),
+            Self::SecondChannel => f.write_str("a silo has one persistent channel at most"),
+        }
+    }
+}
+
+impl core::error::Error for NotStarted {}
 
 /// A started silo, which [`drain`](Self::drain) shuts down gracefully.
 pub struct Running<S: Silo> {
@@ -1989,6 +2083,14 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
             Hosting::Activated { stateless, .. } => *stateless,
         };
         keeps && self.may_host(silo, key)
+    }
+
+    /// The mailbox of the pinned grain that serves every key, if there is one.
+    pub(crate) const fn pinned_everywhere(&self) -> Option<&Mailbox<I, S, R>> {
+        match &self.hosting {
+            Hosting::Pinned { any, .. } => any.as_ref(),
+            Hosting::Nothing | Hosting::Activated { .. } => None,
+        }
     }
 
     /// Where a request for the grain `key` goes, as decided without

@@ -18,6 +18,7 @@ use crate::binding::Channels;
 use crate::binding::Route;
 use crate::binding::SendChannels;
 use crate::binding::Silo;
+use crate::channel::ChannelApi;
 use crate::cluster::BufferOf;
 use crate::cluster::CallsApi;
 use crate::cluster::PeerOf;
@@ -35,6 +36,7 @@ type Calls<S> = Envelope<CallsApi<S>, S>;
 type Links<S> = Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>;
 type Ingress<S> = Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
 type Directory<S> = Envelope<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>;
+type Persistent<S> = Envelope<ChannelApi<S>, S>;
 type Mailed<J, S> = Envelope<J, S, Mail<J, S>>;
 /// What a pinned grain reads: its interface's requests, which a route's mail
 /// need not be.
@@ -85,6 +87,7 @@ duplicate! {
                     Sender<Links<this>>: Send,
                     Sender<Ingress<this>>: Send,
                     Sender<Directory<this>>: Send,
+                    Sender<Persistent<this>>: Send,
                 >,
             >,
         >

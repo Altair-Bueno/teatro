@@ -151,8 +151,13 @@ macro_rules! serve {
             /// Serve the grains of `I` this silo hosts to other silos, once
             /// it joins a cluster: requests for them that links receive are
             /// decoded and delivered, and the silo advertises the grains of
-            /// `I` that `eligibility` names.
-            fn serve<I, S>(boot: &mut Boot<S>, eligibility: crate::cluster::Eligibility<S>)
+            /// `I` that `eligibility` names. `routing` tells how the silo's
+            /// persistent channel reaches them.
+            fn serve<I, S>(
+                boot: &mut Boot<S>,
+                eligibility: crate::cluster::Eligibility<S>,
+                routing: crate::channel::Routing<S>,
+            )
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
                 S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
@@ -167,6 +172,7 @@ macro_rules! serve {
                     inbound: received::<I, S>,
                     eligibility,
                 });
+                boot.route(routing);
             }
 
             impl<S, I> Serves<S, I, $task> for Anywhere
@@ -179,11 +185,11 @@ macro_rules! serve {
                 $($inbound)*
             {
                 fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>);
+                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::$flavor::carried::<I, S>);
                 }
 
                 fn pinned(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, held::<I, S>);
+                    serve::<I, S>(boot, held::<I, S>, crate::attempt::unsettled::<I, S>);
                 }
 
                 fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
@@ -201,11 +207,11 @@ macro_rules! serve {
                 $($inbound)*
             {
                 fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>);
+                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::$flavor::carried::<I, S>);
                 }
 
                 fn pinned(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, held::<I, S>);
+                    serve::<I, S>(boot, held::<I, S>, crate::attempt::unsettled::<I, S>);
                 }
 
                 fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
@@ -223,11 +229,11 @@ macro_rules! serve {
                 $($inbound)*
             {
                 fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>);
+                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::$flavor::carried::<I, S>);
                 }
 
                 fn pinned(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, held::<I, S>);
+                    serve::<I, S>(boot, held::<I, S>, crate::attempt::unsettled::<I, S>);
                 }
 
                 fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
@@ -245,11 +251,11 @@ macro_rules! serve {
                 $($inbound)*
             {
                 fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>);
+                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::$flavor::carried::<I, S>);
                 }
 
                 fn pinned(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, held::<I, S>);
+                    serve::<I, S>(boot, held::<I, S>, crate::attempt::unsettled::<I, S>);
                 }
 
                 fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {

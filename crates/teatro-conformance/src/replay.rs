@@ -2,6 +2,8 @@
 //! runs together as an attempt: once and in order, and settled by the save
 //! that holds what they did.
 
+pub mod channel;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
@@ -147,6 +149,25 @@ pub struct Enter(pub u32, pub How);
 #[message(name = "kit.replay.glance", reply = ())]
 pub struct Glance(pub u32);
 
+/// Suite message `kit.replay.fleeting`: note a number, unless that comes too
+/// late.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.replay.fleeting", reply = (), ttl = FLEETING)]
+pub struct Fleeting(pub u32);
+
+/// How long a [`Fleeting`] is worth running.
+const FLEETING: Duration = Duration::from_millis(500);
+
+impl KitWire for Fleeting {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.0.write(out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        u32::read(bytes).map(Self)
+    }
+}
+
 impl KitWire for Enter {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
         let how = HOWS.iter().position(|known| *known == self.1)?;
@@ -208,6 +229,8 @@ pub trait LedgerApi {
     #[accepts]
     #[query]
     fn glance(_: Glance);
+    #[accepts]
+    fn fleeting(_: Fleeting);
     /// Suite message `kit.replay.list`: every number noted.
     #[query]
     fn list() -> Vec<u32>;
@@ -278,11 +301,20 @@ impl Virtual for Ledger {
     }
 }
 
-impl<B: Binding> LocalHandle<Enter, Cx<Archive<B>, LedgerApi>> for Ledger {
+/// A silo whose ledgers tell the test of their turns.
+pub trait Witness: Silo {
+    /// Tell the test what happened to the grain `key`.
+    fn tell(&self, key: u32, event: Event);
+
+    /// Wait until the test lets the turn go.
+    fn pause(&self) -> impl Future<Output = ()>;
+}
+
+impl<S: Witness> LocalHandle<Enter, Cx<S, LedgerApi>> for Ledger {
     async fn handle(
         &mut self,
         Enter(n, how): Enter,
-        cx: &mut Cx<Archive<B>, LedgerApi>,
+        cx: &mut Cx<S, LedgerApi>,
     ) -> Result<(), NoReply> {
         cx.silo().tell(*cx.id().key(), Event::Ran(n));
         if how == How::Reset {
@@ -304,12 +336,20 @@ impl<B: Binding> LocalHandle<Enter, Cx<Archive<B>, LedgerApi>> for Ledger {
     }
 }
 
-impl<B: Binding> LocalQuery<Glance, Cx<Archive<B>, LedgerApi>> for Ledger {
-    async fn query(
-        &self,
-        Glance(n): Glance,
-        cx: &mut Cx<Archive<B>, LedgerApi>,
-    ) -> Result<(), NoReply> {
+impl<S: Witness> LocalHandle<Fleeting, Cx<S, LedgerApi>> for Ledger {
+    fn handle(
+        &mut self,
+        Fleeting(n): Fleeting,
+        cx: &mut Cx<S, LedgerApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        cx.silo().tell(*cx.id().key(), Event::Ran(n));
+        self.numbers.push(n);
+        ready(Ok(()))
+    }
+}
+
+impl<S: Witness> LocalQuery<Glance, Cx<S, LedgerApi>> for Ledger {
+    async fn query(&self, Glance(n): Glance, cx: &mut Cx<S, LedgerApi>) -> Result<(), NoReply> {
         cx.silo().tell(*cx.id().key(), Event::Ran(n));
         if n == LINGERING {
             cx.silo().pause().await;
@@ -340,11 +380,11 @@ duplicate! {
         type Error = NoReply;
     }
 
-    impl<B: Binding> LocalHandle<Enter, Cx<Archive<B>, Api>> for Keeper {
+    impl<S: Witness> LocalHandle<Enter, Cx<S, Api>> for Keeper {
         fn handle(
             &mut self,
             Enter(n, _): Enter,
-            cx: &mut Cx<Archive<B>, Api>,
+            cx: &mut Cx<S, Api>,
         ) -> impl Future<Output = Result<(), NoReply>> {
             cx.silo().tell(*cx.id().key(), Event::Ran(n));
             ready(Ok(()))
@@ -380,7 +420,7 @@ impl<B: Binding> LocalQuery<Glance, Cx<Archive<B>, ClerkApi>> for Clerk {
 
 /// What the test hears of, in the order it happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Event {
+pub enum Event {
     /// The turn of this number began.
     Ran(u32),
     /// The store handed the grain out, or that it has none.
@@ -524,12 +564,11 @@ impl<B: Binding> fmt::Debug for Archive<B> {
     }
 }
 
-impl<B: Binding> Archive<B> {
+impl<B: Binding> Witness for Archive<B> {
     fn tell(&self, key: u32, event: Event) {
         let _test_gone = B::Channels::try_send(&self.events, (key, event));
     }
 
-    /// Wait until the test lets the turn go.
     async fn pause(&self) {
         let (release, mut released) = B::Channels::channel(Capacity::ONE);
         let _test_gone = B::Channels::try_send(&self.paused, release);

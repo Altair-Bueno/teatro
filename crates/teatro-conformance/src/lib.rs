@@ -15778,6 +15778,13 @@ macro_rules! conformance_tests {
             drains_answer_attempts_from_elsewhere,
             fenced_silos_answer_attempts_at_once,
         );
+        $crate::conformance_tests!(@channel $harness;
+            stored_messages_run_in_order,
+            refused_saves_run_stored_messages_again,
+            a_next_life_runs_what_a_crash_left,
+            a_held_message_waits_until_it_is_deleted,
+            channels_that_cannot_work_start_no_silo,
+        );
         $crate::conformance_tests!(@topics $harness;
             delisted_types_cost_items_nothing,
             delisted_types_are_heard_again_once_one_subscribes,
@@ -15970,6 +15977,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::replay::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@channel $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::replay::channel::$scenario::<$harness>,
                 );
             }
         )*

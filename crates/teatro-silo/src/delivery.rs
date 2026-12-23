@@ -524,7 +524,8 @@ macro_rules! delivery {
         [$($remote:tt)*],
         [$($pinned:tt)*],
         [$($directory:tt)*],
-        [$($ingress:tt)*]
+        [$($ingress:tt)*],
+        [$($persistent:tt)*]
     ) => {
         #[doc = $doc]
         pub(crate) mod $flavor {
@@ -536,7 +537,7 @@ macro_rules! delivery {
             use futures_util::TryFutureExt as _;
             use futures_util::future::{Either, select};
             use teatro::runtime::{Encode, EncodeMail, Fingerprint};
-            use teatro::system::{ATTEMPT, Frame, Header, Kind, Located, OneWayId, Progress, Receive, Retry, Transmit};
+            use teatro::system::{ATTEMPT, Frame, Header, Kind, Line, Located, OneWayId, Progress, Receive, Retry, Transmit};
             use teatro::{CallError, GrainInterface, Message, Receives, Undelivered};
 
             use crate::activator::{Evict, Resolve};
@@ -545,8 +546,9 @@ macro_rules! delivery {
                 Abandoned, Awaits, Berth, Board, BufferOf, Callee, CodecOf, Decoder, Expect, Forget, Load, Loss, PeerOf, Reach,
                 Sends, Sort, Waits, boards, calls, encode, encode_mail, is_outcome, links, routed,
             };
-            use crate::context::{Awaiting, deadline_of};
-            use crate::host::{ChannelsOf, Envelope, Implemented, Mail, Resolved, Sink, Target, recv_within};
+            use crate::channel::{ChannelApi, Delete, Keep};
+            use crate::context::{Awaiting, deadline_of, downcast};
+            use crate::host::{ChannelsOf, Envelope, Implemented, Mail, Mailbox, ReplyReceiver, Resolved, Sink, Target, recv_within};
             use super::{Asking, Handed, Leaving, Lent, Patience, Place, Turn, Whereabouts, wait_out};
 
             type SenderOf<S, T> = <ChannelsOf<S> as crate::binding::Channels>::Sender<T>;
@@ -2090,7 +2092,82 @@ macro_rules! delivery {
                 Err((msg, sink, loss))
             }
 
-            /// Send `msg` one way to the grain `key`.
+            /// Have the persistent channel behind `channel` store `msg` for
+            /// the grain `key`, and wait until it did. It answers by the time
+            /// a request may wait for room.
+            async fn keep<S, J, M>(
+                silo: &'static S,
+                channel: Option<Mailbox<ChannelApi<S>, S>>,
+                deadline: Option<Duration>,
+                key: J::Key,
+                msg: M,
+            ) -> Result<(), (M, Loss)>
+            where
+                S: Route<J>,
+                J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
+                M: Message,
+                $($routed)*
+                $($remote)*
+                $($persistent)*
+            {
+                let deadline = deadline_of::<S, M>(silo, deadline);
+                let Some((channel, message)) = channel.zip(crate::channel::unsettled::<S, J, M>(silo, deadline, &key, &msg)) else {
+                    return Err((msg, Loss::Refused));
+                };
+                let until = until(silo, deadline);
+                let (answer, stored) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let keep = Keep { message, until, answer };
+                let asked = offer(silo, channel, until, keep, |keep| Envelope::internal((), keep.into()));
+                if asked.await.is_err() {
+                    return Err((msg, Loss::Refused));
+                }
+                told::<S, _>(stored).await.map_err(|loss| (msg, loss))
+            }
+
+            /// What the persistent channel answers to who waits at `answer`,
+            /// as its grain does by the time it was given.
+            async fn told<S: Silo, T: 'static>(mut answer: ReplyReceiver<S>) -> Result<T, Loss> {
+                let answer = ChannelsOf::<S>::recv(&mut answer).await.and_then(Result::ok);
+                let answer = answer.and_then(|answer| downcast::<Result<T, Loss>>(answer).ok());
+                answer.unwrap_or(Err(Loss::Lost))
+            }
+
+            /// Have the persistent channel of `J` delete the message it keeps
+            /// for the grain `key` at `position`, if it has it.
+            pub(crate) async fn delete_entry<S, J>(
+                silo: &'static S,
+                key: J::Key,
+                position: u64,
+            ) -> Result<bool, CallError>
+            where
+                S: Route<J>,
+                J: GrainInterface<Key: Hash>,
+                CodecOf<S>: Encode<J::Key>,
+                $($routed)*
+                $($remote)*
+                $($persistent)*
+            {
+                let channel = Route::<J>::channel(silo).and_then(|it| it.mailbox());
+                let key = silo.network().and_then(|network| {
+                    encode::<BufferOf<S>, _, _>(&network.codec, &key, network.frame(silo))
+                });
+                let (Some(channel), Some(key)) = (channel, key) else {
+                    return Err(CallError::Refused);
+                };
+                let line = Line { interface: Fingerprint::interface::<J>(), key: key.as_ref().to_vec() };
+                drop(key);
+                let until = until(silo, None);
+                let (answer, deleted) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let delete = Delete { line, position, until, answer };
+                let asked = offer(silo, channel, until, delete, |it| Envelope::internal((), it.into()));
+                if asked.await.is_err() {
+                    return Err(CallError::Refused);
+                }
+                told::<S, _>(deleted).await.map_err(CallError::from)
+            }
+
+            /// Send `msg` one way to the grain `key`, through the persistent
+            /// channel of its interface if the silo routes it through one.
             #[cfg_attr(feature = "tracing", tracing::instrument(
                 target = "teatro::message",
                 level = "debug",
@@ -2115,10 +2192,19 @@ macro_rules! delivery {
                 M: Message,
                 $($routed)*
                 $($remote)*
+                $($persistent)*
             {
-                post(silo, key, msg, Sink::ignore(), Terms::one_way(silo, deadline))
-                    .await
-                    .map_err(|(msg, _, loss)| Undelivered::new(msg, loss.into()))
+                let sent = match Route::<J>::channel(silo).map(|through| through.mailbox()) {
+                    None => {
+                        let terms = Terms::one_way(silo, deadline);
+                        post(silo, key, msg, Sink::ignore(), terms).await.map_err(|(msg, _, loss)| (msg, loss))
+                    }
+                    // Boxed, as only such a send pays for its size.
+                    Some(channel) => {
+                        alloc::boxed::Box::pin(keep(silo, channel, deadline, key, msg)).await
+                    }
+                };
+                sent.map_err(|(msg, loss)| Undelivered::new(msg, loss.into()))
             }
 
             /// Send `msg` to the grain `key`, returning its reply to await, or
@@ -2502,6 +2588,7 @@ delivery!(
     [],
     [],
     [],
+    [],
     []
 );
 
@@ -2514,7 +2601,7 @@ delivery!(
         S: Sync,
         ChannelsOf<S>: crate::binding::SendChannels,
         crate::host::ReplySender<S>: Send,
-        crate::host::ReplyReceiver<S>: Send,
+        ReplyReceiver<S>: Send,
     ],
     [
         ChannelsOf<S>: crate::binding::SendChannels,
@@ -2538,8 +2625,8 @@ delivery!(
     ],
     [
         S: Sync,
-        crate::host::Mailbox<J, S, Mail<J, S>>: Send,
-        crate::host::Mailbox<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        Mailbox<J, S, Mail<J, S>>: Send,
+        Mailbox<crate::ActivatorApi<J, S, Mail<J, S>>, S>: Send,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
         crate::host::ReplySender<S>: Send,
     ],
@@ -2548,10 +2635,10 @@ delivery!(
         ChannelsOf<S>: crate::binding::SendChannels,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
         crate::host::ReplySender<S>: Send,
-        crate::host::ReplyReceiver<S>: Send,
-        crate::host::Mailbox<crate::cluster::CallsApi<S>, S>: Send,
+        ReplyReceiver<S>: Send,
+        Mailbox<crate::cluster::CallsApi<S>, S>: Send,
         Envelope<crate::cluster::CallsApi<S>, S>: Send,
-        crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ],
     [
@@ -2559,14 +2646,18 @@ delivery!(
         ChannelsOf<S>: crate::binding::SendChannels,
         <S::Binding as crate::binding::Binding>::Sleep: Send,
         Envelope<J, S, R>: Send,
-        crate::host::Mailbox<J, S, R>: Send,
+        Mailbox<J, S, R>: Send,
     ],
     [
         Envelope<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        crate::host::Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ],
     [
         Envelope<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    ],
+    [
+        Mailbox<ChannelApi<S>, S>: Send,
+        Envelope<ChannelApi<S>, S>: Send,
     ]
 );

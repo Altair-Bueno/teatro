@@ -12,6 +12,7 @@ use teatro::runtime::Mailboxes;
 #[cfg(feature = "tracing")]
 use teatro::system::TraceContext;
 
+use crate::channel::Through;
 use crate::cluster::Cluster;
 use crate::cluster::Network;
 use crate::cluster::PeerOf;
@@ -351,6 +352,13 @@ pub trait Route<I: GrainInterface>: Silo {
 
     /// Where requests for grains of `I` go.
     fn host(&self) -> &Host<I, Self, Self::Mail>;
+
+    /// The persistent channel that one-way messages for grains of `I` go
+    /// through, by default none: see [`channel`](crate::local::channel). The
+    /// answer is the same for as long as the silo runs.
+    fn channel(&self) -> Option<Through<'_, I, Self>> {
+        None
+    }
 }
 
 /// Implements [`Route`] for a silo, one interface per field that holds its
@@ -390,6 +398,15 @@ pub trait Route<I: GrainInterface>: Silo {
 /// and fanout. A path such as `lamps.grains` routes a single host of a
 /// bundle. The names `stored` and `topic` are only read where a route would
 /// otherwise be two types side by side.
+///
+/// An interface routed `through` a field, as `through outbox: OrderApi =>
+/// orders`, has its one-way messages go through the [persistent
+/// channel](crate::local::channel) whose `Host<ChannelApi<Self>, Self>` that
+/// field holds: they are stored before the sender hears that they were taken.
+/// It comes before the other forms of one interface too, as in `through outbox:
+/// OrderApi => orders as Order` and `through outbox: stored OrderApi = Order =>
+/// orders`. The name `through` is only read where it, too, would otherwise be a
+/// type side by side with another. The channel needs no route of its own.
 ///
 /// A silo hosts a grain through a route whose mail is the grain's mailbox,
 /// so a grain deriving `Interfaces`, such as one that implements a private
@@ -629,6 +646,38 @@ macro_rules! routes {
         );
     };
     (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(. $part:ident)* as $grain:ty $(, $($rest:tt)*)?) => {
+        $crate::routes!(@route [$($generics)*] $silo; [] $interface => $field $(. $part)* as $grain);
+        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    };
+    (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+        $crate::routes!(@route [$($generics)*] $silo; [] $interface => $field $(. $part)*);
+        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    };
+    (@each [$($generics:tt)*] $silo:ty; through $channel:ident $(. $of:ident)*: $interface:ty => $field:ident $(. $part:ident)* as $grain:ty $(, $($rest:tt)*)?) => {
+        $crate::routes!(@route [$($generics)*] $silo; [$channel $(. $of)*] $interface => $field $(. $part)* as $grain);
+        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    };
+    (@each [$($generics:tt)*] $silo:ty; through $channel:ident $(. $of:ident)*: $interface:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+        $crate::routes!(@route [$($generics)*] $silo; [$channel $(. $of)*] $interface => $field $(. $part)*);
+        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    };
+    (@each [$($generics:tt)*] $silo:ty; through $channel:ident $(. $of:ident)*: stored $interface:ty = $grain:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+        $crate::routes!(
+            @each [$($generics)*] $silo;
+            through $channel $(. $of)*: $interface => $field $(. $part)* . grains,
+            $crate::reexport::StoreApi<$grain> => $field $(. $part)* . store,
+            $($($rest)*)?
+        );
+    };
+    (@each [$($generics:tt)*] $silo:ty; through $channel:ident $(. $of:ident)*: stored $interface:ty as $grain:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+        $crate::routes!(
+            @each [$($generics)*] $silo;
+            through $channel $(. $of)*: $interface => $field $(. $part)* . grains as $grain,
+            $crate::reexport::StoreApi<$grain> => $field $(. $part)* . store,
+            $($($rest)*)?
+        );
+    };
+    (@route [$($generics:tt)*] $silo:ty; [$($channel:ident $(. $of:ident)*)?] $interface:ty => $field:ident $(. $part:ident)* as $grain:ty) => {
         impl<$($generics)*> $crate::Route<$interface> for $silo {
             type Mail = <$grain as $crate::reexport::Interfaces>::Mailbox;
             type Implements = <$grain as $crate::reexport::Interfaces>::Implements;
@@ -644,11 +693,14 @@ macro_rules! routes {
             fn host(&self) -> &$crate::Host<$interface, Self, Self::Mail> {
                 &self.$field $(. $part)*
             }
+            $(
+                fn channel(&self) -> ::core::option::Option<$crate::Through<'_, $interface, Self>> {
+                    ::core::option::Option::Some(self.$channel $(. $of)*.through())
+                }
+            )?
         }
-
-        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
     };
-    (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+    (@route [$($generics:tt)*] $silo:ty; [$($channel:ident $(. $of:ident)*)?] $interface:ty => $field:ident $(. $part:ident)*) => {
         impl<$($generics)*> $crate::Route<$interface> for $silo {
             type Mail = <$interface as $crate::reexport::GrainInterface>::Request;
             type Implements = $crate::reexport::Also<$interface, ::core::convert::Infallible>;
@@ -671,9 +723,12 @@ macro_rules! routes {
             fn host(&self) -> &$crate::Host<$interface, Self, Self::Mail> {
                 &self.$field $(. $part)*
             }
+            $(
+                fn channel(&self) -> ::core::option::Option<$crate::Through<'_, $interface, Self>> {
+                    ::core::option::Option::Some(self.$channel $(. $of)*.through())
+                }
+            )?
         }
-
-        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
     };
     (@each [$($generics:tt)*] $silo:ty; stored $interface:ty = $grain:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         $crate::routes!(

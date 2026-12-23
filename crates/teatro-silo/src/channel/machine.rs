@@ -86,7 +86,8 @@ pub(crate) enum Step<S, D> {
         message: Fingerprint,
         loss: Loss,
     },
-    /// An entry that this [watch](Machine::watch) waits for settled.
+    /// An answer settled at least one entry that this [watch](Machine::watch)
+    /// waits for. It is told once for each such answer, not for each entry.
     Settled(u64),
     /// No entry that this watch waits for is left.
     Over(u64),
@@ -108,6 +109,18 @@ pub(crate) struct Deletion {
     pub(crate) line: Line,
     pub(crate) position: u64,
     log: u64,
+}
+
+impl Deletion {
+    /// What finds the entry in the log.
+    pub(crate) fn read(&self) -> Read {
+        Read {
+            line: self.line.clone(),
+            from: self.position,
+            entries: NonZeroUsize::MIN,
+            bytes: 0,
+        }
+    }
 }
 
 /// An entry on its way out, and who waits for that.
@@ -305,10 +318,10 @@ impl<S, D> Machine<S, D> {
         self.steps.push_back(Step::Find(deletion));
     }
 
-    /// Tell of each entry that settles among those stored by now, or in doubt,
-    /// as [`Step::Settled`] with `id`, until [`Step::Over`]. While the log's
-    /// lines are not all read, that is all of them, and so it is of another log
-    /// that takes its place.
+    /// Tell of each answer that settles any of the entries stored by now, or in
+    /// doubt, as [`Step::Settled`] with `id`, until [`Step::Over`]. While the
+    /// log's lines are not all read, that is all of them, and so it is of
+    /// another log that takes its place.
     pub(crate) fn watch(&mut self, id: u64) {
         let watch = self.new_watch();
         self.watches.insert(id, watch);
