@@ -30,7 +30,14 @@ pub(crate) enum Repeat {
     /// One that got no answer as well: arriving twice, and late, it changes
     /// nothing that shows.
     Unanswered,
+    /// As `Unanswered`, and one a member refused for want of a leader. This
+    /// is for opening watches, the only requests that require one.
+    Opening,
 }
+
+/// What etcd answers a request that requires a leader on a member that has
+/// none.
+const NO_LEADER: &str = "etcdserver: no leader";
 
 /// Where a try of a request goes.
 #[derive(Debug, Clone, Copy)]
@@ -60,16 +67,30 @@ impl<'a> Tries<'a> {
     }
 }
 
+/// How one kind of request reaches the members.
+#[derive(Clone)]
+struct Way {
+    /// On connections to all of them.
+    shared: Client,
+    /// How to connect to one of them anew.
+    options: ConnectOptions,
+}
+
 /// The etcd members a silo asks.
 ///
 /// tonic spreads requests over connections to all of them at random and says
 /// neither which one took a request nor which are in order, so a request
 /// that failed is tried again here.
+///
+/// Watches have connections of their own, as they ask etcd for a member with
+/// a leader: one cut off from the others then refuses to open them and ends
+/// those it has, where it would stay silent. Other requests must not ask
+/// that, as they wait out an election instead of failing.
 #[derive(Clone)]
 pub(crate) struct Members {
-    shared: Client,
+    requests: Arc<Way>,
+    watches: Arc<Way>,
     endpoints: Arc<[String]>,
-    options: ConnectOptions,
     timeout: Duration,
     timer: Timer,
 }
@@ -77,13 +98,33 @@ pub(crate) struct Members {
 impl Members {
     /// Reach the members at `endpoints`, each request taking up to
     /// `timeout`. With credentials, one of them has to authenticate the
-    /// silo first, which it may do any number of times.
+    /// silo first, once for watches and once for the rest, which it may do
+    /// any number of times.
     pub(crate) async fn connect(
         endpoints: &[String],
         options: ConnectOptions,
         timeout: Duration,
         timer: Timer,
     ) -> Result<Self, Error> {
+        let way = |repeat, options| Self::way(endpoints, options, repeat, timeout, &timer);
+        let requests = way(Repeat::Unanswered, options.clone()).await?;
+        let watches = way(Repeat::Opening, options.with_require_leader(true)).await?;
+        Ok(Self {
+            requests: Arc::new(requests),
+            watches: Arc::new(watches),
+            endpoints: endpoints.into(),
+            timeout,
+            timer,
+        })
+    }
+
+    async fn way(
+        endpoints: &[String],
+        options: ConnectOptions,
+        repeat: Repeat,
+        timeout: Duration,
+        timer: &Timer,
+    ) -> Result<Way, Error> {
         let mut tries = Tries {
             shared: 0,
             members: endpoints.iter(),
@@ -105,21 +146,11 @@ impl Members {
             }
         };
         let patience = share(timeout, endpoints.len());
-        let connected = persist(
-            &timer,
-            patience,
-            Repeat::Unanswered,
-            first,
-            tries,
-            connecting,
-        );
-        let shared = within(&timer, timeout, connected).await?;
-        Ok(Self {
+        let connected = persist(timer, patience, repeat, first, tries, connecting);
+        let shared = within(timer, timeout, connected).await?;
+        Ok(Way {
             shared,
-            endpoints: endpoints.into(),
             options: options.clone(),
-            timeout,
-            timer,
         })
     }
 
@@ -131,8 +162,20 @@ impl Members {
     /// connections of their own, whenever none has answered for a while; the
     /// first answer counts. The tries before go on meanwhile, as etcd may
     /// only be slow.
-    pub(crate) async fn ask<T, R>(
+    pub(crate) fn ask<T, R>(
         &self,
+        repeat: Repeat,
+        request: impl Fn(Client) -> R,
+    ) -> impl Future<Output = Result<T, Error>>
+    where
+        R: Future<Output = Result<T, etcd_client::Error>>,
+    {
+        self.ask_over(&self.requests, repeat, request)
+    }
+
+    async fn ask_over<T, R>(
+        &self,
+        way: &Way,
         repeat: Repeat,
         request: impl Fn(Client) -> R,
     ) -> Result<T, Error>
@@ -156,8 +199,8 @@ impl Members {
             };
             async move {
                 let client = match fresh {
-                    None => self.shared.clone(),
-                    Some(member) => Client::connect([member], Some(self.options.clone())).await?,
+                    None => way.shared.clone(),
+                    Some(member) => Client::connect([member], Some(way.options.clone())).await?,
                 };
                 request(client).await
             }
@@ -190,7 +233,8 @@ impl Members {
     }
 
     /// Opens a watch, which etcd forgets with its stream, so opening may be
-    /// repeated.
+    /// repeated. The watch ends once its member has been without a leader
+    /// for a few election timeouts.
     ///
     /// It reads `key` first: etcd does not refuse a watch asked for with an
     /// expired token but cancels it, while it refuses the read, and the
@@ -200,7 +244,7 @@ impl Members {
         key: String,
         options: WatchOptions,
     ) -> Result<WatchStream, Error> {
-        self.ask(Repeat::Unanswered, |mut client| {
+        self.ask_over(&self.watches, Repeat::Opening, |mut client| {
             let (key, options) = (key.clone(), options.clone());
             async move {
                 let read = GetOptions::new().with_count_only();
@@ -237,7 +281,13 @@ where
         let next = match timer.timeout(patience, running.next()).await {
             Some(Some(Err(error))) => {
                 let unsent = never_connected(&error);
-                if !unsent && (repeat == Repeat::Unsent || !broken(&error)) {
+                let again = unsent
+                    || match repeat {
+                        Repeat::Unsent => false,
+                        Repeat::Unanswered => broken(&error),
+                        Repeat::Opening => broken(&error) || leaderless(&error),
+                    };
+                if !again {
                     return Err(error);
                 }
                 let next = tries.next(unsent);
@@ -251,7 +301,7 @@ where
             Some(Some(Ok(answer))) => return Ok(answer),
             Some(None) | None => match repeat {
                 Repeat::Unsent => None,
-                Repeat::Unanswered => tries.next(false),
+                Repeat::Unanswered | Repeat::Opening => tries.next(false),
             },
         };
         running.extend(next.map(&attempt));
@@ -289,4 +339,9 @@ fn never_connected(error: &etcd_client::Error) -> bool {
     };
     core::iter::successors(status.source(), |&error| error.source())
         .any(|error| error.downcast_ref::<tonic::ConnectError>().is_some())
+}
+
+/// Whether the member refused the request because it has no leader.
+fn leaderless(error: &etcd_client::Error) -> bool {
+    matches!(error, etcd_client::Error::GRpcStatus(status) if status.message() == NO_LEADER)
 }

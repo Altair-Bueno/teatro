@@ -55,6 +55,11 @@ pub struct EtcdConfig {
     /// with [`Error::Timeout`](crate::Error::Timeout), and a message gets no
     /// reply. A request that has to connect first does so within this time.
     ///
+    /// Watches, and only they, require a member that has a leader, so one cut
+    /// off from most of its cluster refuses to open them and ends those it
+    /// has. Opening is then tried on another endpoint. Other requests wait
+    /// for a leader, as during an election, until this timeout.
+    ///
     /// With several endpoints, this limits all tries of a request together.
     /// One that was never sent, because connecting failed, is tried again,
     /// whatever it is, a limited number of times. One that was sent but got
@@ -100,8 +105,9 @@ pub struct EtcdConfig {
     /// shorter lease needs an etcd with a shorter
     /// `--grpc-keepalive-min-time`, and a shorter interval here.
     ///
-    /// With several endpoints, the directory keeps a connection to each, and
-    /// each request goes out on any of them. When they all hang at once, as
+    /// Watches have connections of their own, apart from those of other
+    /// requests. With several endpoints, the directory keeps both to each,
+    /// and each request goes out on any of them. When they all hang at once, as
     /// when a firewall forgets them, renewals still get through over new
     /// connections, as [`request_timeout`](Self::request_timeout) says, so
     /// they do not wait for the PINGs. What is not sent twice, such as a

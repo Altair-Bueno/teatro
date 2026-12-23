@@ -32,7 +32,6 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 ## Clusters and directories
 
-- **135. A watch on an etcd member cut off from the others stays silent.** From knowledge of etcd, not tested. Such a member still answers PINGs, so the watch stays open until it rejoins, and `LeaseWatch`, `presence()` and the publisher hear nothing. etcd's `hasleader` metadata (`with_require_leader` in etcd-client) may be the mend, but it also makes other requests fail with "no leader", and those are not sent to another member today.
 - **136. A silo that restarts under its name may be refused while a member hangs.** `Lease::supersede` (teatro-etcd `directory.rs`) drops the result of its revoke, so one lost to a member that hangs ends as `Error::Held`, which `connect` does not try again. A repeated revoke must name only the lease the first attempt found: otherwise it could end the lease of a newer silo that took the name meanwhile.
 - **41. Where remote and local still differ.** Callers of a drained silo's `Worker` grains keep sending there while they remember it, as an ignored test in teatro-tonic `tests/tonic/alike.rs` shows.
 - **44. Silos in one process.** One silo runs grains on two executors, as the test `two_executors` of teatro-tokio shows, within the limits [decisions.md](decisions.md) names. What linking several silos would take is in [design/silo-groups.md](design/silo-groups.md). **Waits:** a process that has to run several silos, which one silo with two executors can't serve.

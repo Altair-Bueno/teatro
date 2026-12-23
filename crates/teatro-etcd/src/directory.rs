@@ -1189,7 +1189,8 @@ fn revision_of(revision: i64) -> u64 {
 }
 
 impl<P, C: Decode<P>> Presences<P, C> {
-    /// The next silo to join or leave; `None` once etcd ends the watch.
+    /// The next silo to join or leave; `None` once etcd ends the watch, as
+    /// it does when the watch's member is cut off from most of the cluster.
     pub async fn next(&mut self) -> Option<Presence<P>> {
         loop {
             if let Some(presence) = self.pending.pop_front() {
@@ -1627,6 +1628,7 @@ mod tests {
     use etcd_client::LeaseStatus;
     use etcd_client::PutOptions;
     use etcd_client::WatchOptions;
+    use etcd_client::WatchStream;
     use rstest::rstest;
     use teatro::NoReply;
     use teatro::runtime::Fingerprint;
@@ -1641,16 +1643,22 @@ mod tests {
     use teatro_fixtures::etcd;
     use teatro_silo::ClusterConfig;
     use teatro_tokio::Tokio;
+    use tokio::sync::mpsc;
+    use tokio::sync::mpsc::error::TryRecvError;
 
     use super::Bid;
     use super::EtcdDirectory;
     use super::Keys;
+    use super::Role;
+    use super::connect_options;
     use super::presence;
     use super::record;
     use super::split_presence;
     use super::split_record;
     use super::ttl_seconds;
     use crate::EtcdConfig;
+    use crate::members::Members;
+    use crate::timer::Timer;
 
     type Directory = EtcdDirectory<Vec<u8>, u8, Postcard>;
 
@@ -1723,36 +1731,124 @@ mod tests {
         panic!("the second silo leaving was lost, only heard {heard:?}");
     }
 
-    /// A member cut off from most of its cluster still answers from what it
-    /// holds, which may be long out of date. It confirms neither an
-    /// advertisement nor that a silo leads.
-    #[rstest]
-    #[tokio::test]
-    async fn a_member_cut_off_from_its_cluster_confirms_nothing(#[future(awt)] etcd: Option<Etcd>) {
-        let Some(server) = etcd else { return };
-        let directory = connect(1, &server).await;
-        let advert = || Advertise {
-            interface: Fingerprint::from(7),
-            version: 1,
-            eligible: Eligible::AnyKey,
-            lease: Duration::from_secs(30),
-        };
-        let publisher = directory.publisher();
-        assert!(matches!(publisher.bid().await, Ok(Bid::Leading { .. })));
-        assert_eq!(directory.advertise(advert()).await, Ok(()));
-        assert_eq!(directory.advertise(advert()).await, Ok(()));
-        assert!(matches!(publisher.leading().await, Ok(true)));
-
+    /// Has `server` lose the majority of its cluster for good.
+    async fn cut_off(server: &Etcd) {
         let mut admin = server.client().await.unwrap();
         // The second member never starts, and two need each other.
         admin
             .member_add(["http://127.0.0.1:1"], None)
             .await
             .unwrap();
+    }
+
+    /// Reads `watch` until it ends.
+    async fn ends(watch: &mut WatchStream) {
+        while let Ok(Some(response)) = watch.message().await {
+            if response.canceled() {
+                break;
+            }
+        }
+    }
+
+    /// A member cut off from most of its cluster still answers from what it
+    /// holds, which may be long out of date. It confirms neither an
+    /// advertisement nor that a silo leads, and ends its watches rather than
+    /// stay silent, without the silo's lease counting as lost.
+    #[rstest]
+    #[tokio::test]
+    async fn a_member_cut_off_from_its_cluster_confirms_nothing(#[future(awt)] etcd: Option<Etcd>) {
+        let Some(server) = etcd else { return };
+        let mut directory = connect(1, &server).await;
+        let (lost, mut heard_lost) = mpsc::unbounded_channel();
+        let watched = tokio::spawn(directory.lease_watch().run(move || {
+            let _test_gone = lost.send(());
+        }));
+        let advert = || Advertise {
+            interface: Fingerprint::from(7),
+            version: 1,
+            eligible: Eligible::AnyKey,
+            lease: Duration::from_secs(30),
+        };
+        let mut publisher = directory.publisher();
+        let Ok(Bid::Leading { from, .. }) = publisher.bid().await else {
+            panic!("the only silo to bid leads");
+        };
+        publisher.lead(from).await;
+        assert_eq!(directory.advertise(advert()).await, Ok(()));
+        assert_eq!(directory.advertise(advert()).await, Ok(()));
+        assert!(matches!(publisher.leading().await, Ok(true)));
+
+        let mut presence = directory.presence().await.unwrap();
+        let key = directory.lease.presence.clone();
+        let options = WatchOptions::new();
+        // What the lease watch keeps open.
+        let mut own = directory.lease.members.watch(key, options).await.unwrap();
+
+        cut_off(&server).await;
         let (advertised, leading) =
             tokio::join!(directory.advertise(advert()), publisher.leading());
         assert_eq!(advertised, Err(NoReply));
         assert!(leading.is_err(), "{leading:?}");
+
+        let Role::Leading { stream, .. } = &mut publisher.role else {
+            panic!("the publisher led before the member was cut off");
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(presence.next(), ends(stream), ends(&mut own)).0
+        })
+        .await;
+        assert!(matches!(ended, Ok(None)), "a watch stays open: {ended:?}");
+        assert!(directory.presence().await.is_err());
+        assert_eq!(heard_lost.try_recv(), Err(TryRecvError::Empty));
+        watched.abort();
+    }
+
+    /// A watch is not opened on a member cut off from its cluster while
+    /// another endpoint has a leader. The two here are clusters of their
+    /// own, so the watch tells which one it was opened on.
+    #[rstest]
+    #[tokio::test]
+    async fn watches_open_on_a_member_that_has_a_leader(
+        #[future(awt)]
+        #[from(etcd)]
+        cut: Option<Etcd>,
+        #[future(awt)]
+        #[from(etcd)]
+        healthy: Option<Etcd>,
+    ) {
+        let (Some(cut), Some(healthy)) = (cut, healthy) else {
+            return;
+        };
+        let config = EtcdConfig::builder()
+            .endpoints(vec![
+                cut.endpoint().to_owned(),
+                healthy.endpoint().to_owned(),
+            ])
+            .build();
+        cut_off(&cut).await;
+        let timer = Timer::of(&Tokio::current().unwrap());
+        let options = connect_options(&config);
+        let members = Members::connect(&config.endpoints, options, config.request_timeout, timer)
+            .await
+            .unwrap();
+        // Until it noticed, the member cut off still has a leader.
+        let mut admin = cut.client().await.unwrap();
+        while admin.status().await.unwrap().leader() != 0 {}
+        let mut admin = healthy.client().await.unwrap();
+        for _ in 0..10 {
+            let options = WatchOptions::new();
+            let mut watch = members.watch("key".to_owned(), options).await.unwrap();
+            admin.put("key", "value", None).await.unwrap();
+            let heard = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let response = watch.message().await.unwrap().unwrap();
+                    if !response.events().is_empty() {
+                        break;
+                    }
+                }
+            });
+            assert!(heard.await.is_ok(), "watching the member cut off");
+        }
     }
 
     /// etcd cancels a watch it cannot serve, such as one that lagged behind

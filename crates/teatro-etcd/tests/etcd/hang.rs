@@ -11,6 +11,7 @@ use core::time::Duration;
 
 use rstest::rstest;
 use teatro::system::Presence;
+use teatro::testing::Stage;
 use teatro_etcd::EtcdConfig;
 use teatro_fixtures::Etcd as EtcdServer;
 use teatro_fixtures::EtcdSetup;
@@ -22,6 +23,7 @@ use tokio::time::timeout;
 use crate::gate::Gate;
 use crate::gate::Held;
 use crate::gate::gate;
+use crate::members::renew;
 use crate::security::Etcd;
 use crate::security::connect;
 
@@ -76,11 +78,11 @@ async fn assert_requests_recover(
     tell: &mpsc::UnboundedSender<Gate>,
     holds: &mut mpsc::UnboundedReceiver<Held>,
 ) {
-    let directory = connect(1, settings).await.unwrap();
+    let mut stage = Stage::with(connect(1, settings).await.unwrap(), ());
     tell.send(stuck).unwrap();
     let taken = timeout(PATIENCE, async {
         loop {
-            let _answered_or_not = directory.presence().await.map(drop);
+            let _answered_or_not = renew(&mut stage).await;
             if let Ok(taken) = holds.try_recv() {
                 break taken;
             }
@@ -88,10 +90,16 @@ async fn assert_requests_recover(
     });
     assert_eq!(taken.await, Ok(Held::Taken));
     tell.send(Gate::Open).unwrap();
-    answered(&directory).await;
+    let renewed = timeout(PATIENCE, async {
+        while renew(&mut stage).await.is_err() {}
+    });
+    assert!(
+        renewed.await.is_ok(),
+        "etcd answers new connections, but requests still fail"
+    );
     let dropped = timeout(PATIENCE, holds.recv()).await;
     assert_eq!(dropped, Ok(Some(Held::Dropped)));
-    directory.revoke().await.unwrap();
+    stage.grain().revoke().await.unwrap();
 }
 
 /// Requests reach etcd again although the connection they went out on
@@ -144,10 +152,17 @@ async fn watches_end_when_their_connection_hangs(#[future(awt)] etcd: Option<Etc
     assert_eq!(taken, Ok(Some(Held::Taken)));
     let heard = timeout(PATIENCE, watch.next()).await;
     assert_eq!(heard, Ok(None), "the watch outlives its connection");
-    let dropped = timeout(PATIENCE, holds.recv()).await;
-    assert_eq!(dropped, Ok(Some(Held::Dropped)));
+    // The connection of requests hangs too, and is given up only once one
+    // is made.
+    let dropped = timeout(PATIENCE, async {
+        while holds.recv().await == Some(Held::Taken) {}
+    });
+    assert!(dropped.await.is_ok(), "the watch's connection is kept");
     answered(&directory).await;
-    directory.revoke().await.unwrap();
+    let revoked = timeout(PATIENCE, async {
+        while directory.revoke().await.is_err() {}
+    });
+    assert!(revoked.await.is_ok(), "no request leaves its connection");
 }
 
 /// A watch that hears nothing for longer than a hang takes to notice still

@@ -158,10 +158,12 @@ async fn open_watches_outlive_their_token() {
 
 /// Restarts `server`, and waits until it refuses the token issued before.
 ///
-/// etcd keeps tokens in memory. It issues those again whose login it had not
-/// yet committed to its database, which takes it a fraction of a second.
+/// etcd keeps tokens in memory, and issues them again as it replays its log,
+/// from the last entry its database holds on. So something is written after
+/// the login, and given the fraction of a second it takes to be committed.
 async fn restart(server: &mut EtcdServer) {
     let mut probe = probe(server).await;
+    probe.put("since", "login", None).await.unwrap();
     sleep(Duration::from_secs(1)).await;
     server.restart().await;
     let said = timeout(PATIENCE, async {

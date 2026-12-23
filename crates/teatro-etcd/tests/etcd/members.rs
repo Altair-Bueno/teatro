@@ -49,18 +49,25 @@ async fn refusing() -> String {
     format!("http://{}", listener.local_addr().unwrap())
 }
 
+/// Renews the silo's lease, which asks etcd on the connections of requests,
+/// not on those of watches.
+pub(crate) async fn renew(stage: &mut Stage<Etcd>) -> Result<Term, NoReply> {
+    let lease = Duration::from_secs(30);
+    let renewed = Box::pin(stage.on(Renew { lease }).run_async::<Shared>()).await;
+    renewed.result.map(Result::unwrap)
+}
+
 /// Has `directory` ask etcd, over and over, until `holds` said `times` that
 /// the gate's client dropped a connection. Every request must be answered.
 async fn assert_answered_until_dropped(
-    directory: &Etcd,
+    stage: &mut Stage<Etcd>,
     holds: &mut mpsc::UnboundedReceiver<Held>,
     times: usize,
 ) {
     let met = timeout(PATIENCE, async {
         let mut dropped = 0;
         while dropped < times {
-            let answer = directory.presence().await.map(drop);
-            assert!(answer.is_ok(), "{answer:?}");
+            assert_eq!(renew(stage).await, Ok(Term::OPENING));
             while let Ok(held) = holds.try_recv() {
                 dropped += usize::from(held == Held::Dropped);
             }
@@ -140,9 +147,10 @@ async fn a_member_that_hangs_fails_no_request_that_may_be_repeated(
         server.endpoint().to_owned(),
     ]);
     let directory = connect(1, &settings).await.unwrap();
-    warm_up(&directory).await;
+    let mut stage = Stage::with(directory, ());
+    warm_up(&mut stage).await;
     tell.send(stuck).unwrap();
-    assert_answered_until_dropped(&directory, &mut holds, 1).await;
+    assert_answered_until_dropped(&mut stage, &mut holds, 1).await;
 }
 
 /// A member whose TLS handshake never ends fails a connection each time
@@ -169,7 +177,8 @@ async fn a_member_that_hangs_in_the_handshake_fails_no_request() {
     let directory = connect(1, &settings).await.unwrap();
     // The client connects anew only once a request took the error of the
     // connection it dropped before.
-    assert_answered_until_dropped(&directory, &mut holds, 4).await;
+    let mut stage = Stage::with(directory, ());
+    assert_answered_until_dropped(&mut stage, &mut holds, 4).await;
 }
 
 /// The two gates that are the only way of a silo to etcd.
@@ -196,16 +205,15 @@ impl Ways {
 }
 
 /// Gives `directory` time to connect to every member.
-async fn warm_up(directory: &Etcd) {
+async fn warm_up(stage: &mut Stage<Etcd>) {
     for _ in 0..20 {
-        let answer = directory.presence().await.map(drop);
-        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(renew(stage).await, Ok(Term::OPENING));
     }
 }
 
 /// A silo with `settings` that reaches `server` over two gates only, and
 /// had time to connect to both.
-async fn gated_twice(server: &EtcdServer, settings: EtcdConfig) -> (Etcd, Ways) {
+async fn gated_twice(server: &EtcdServer, settings: EtcdConfig) -> (Stage<Etcd>, Ways) {
     let (tell_one, one, first) = gated(server.endpoint()).await;
     let (tell_other, other, second) = gated(server.endpoint()).await;
     let settings = EtcdConfig {
@@ -213,12 +221,13 @@ async fn gated_twice(server: &EtcdServer, settings: EtcdConfig) -> (Etcd, Ways) 
         ..settings
     };
     let directory = connect(1, &settings).await.unwrap();
-    warm_up(&directory).await;
+    let mut stage = Stage::with(directory, ());
+    warm_up(&mut stage).await;
     let ways = Ways {
         tell: [tell_one, tell_other],
         holds: [one, other],
     };
-    (directory, ways)
+    (stage, ways)
 }
 
 /// All connections of a silo hang at once, as when a firewall forgets them:
@@ -230,15 +239,12 @@ async fn gated_twice(server: &EtcdServer, settings: EtcdConfig) -> (Etcd, Ways) 
 async fn a_silo_renews_though_all_its_connections_hang(#[future(awt)] etcd: Option<EtcdServer>) {
     let Some(server) = etcd else { return };
     let defaults = EtcdConfig::builder().endpoints(Vec::new()).build();
-    let (directory, mut ways) = gated_twice(&server, defaults).await;
-    let mut stage = Stage::with(directory, ());
+    let (mut stage, mut ways) = gated_twice(&server, defaults).await;
     for key in 0..3 {
         assert_eq!(advertise(&mut stage, key).await, Ok(()));
     }
     ways.hang().await;
-    let lease = Duration::from_secs(30);
-    let renewed = Box::pin(stage.on(Renew { lease }).run_async::<Shared>()).await;
-    assert_eq!(renewed.result, Ok(Ok(Term::OPENING)));
+    assert_eq!(renew(&mut stage).await, Ok(Term::OPENING));
     for key in 0..3 {
         assert_eq!(advertise(&mut stage, key).await, Ok(()));
     }
@@ -249,9 +255,9 @@ async fn a_silo_renews_though_all_its_connections_hang(#[future(awt)] etcd: Opti
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_watch_opens_though_all_connections_hang(#[future(awt)] etcd: Option<EtcdServer>) {
     let Some(server) = etcd else { return };
-    let (directory, mut ways) = gated_twice(&server, config(Vec::new())).await;
+    let (stage, mut ways) = gated_twice(&server, config(Vec::new())).await;
     ways.hang().await;
-    let mut watch = directory.presence().await.unwrap();
+    let mut watch = stage.grain().presence().await.unwrap();
     let other = connect(2, &config(vec![server.endpoint().to_owned()]))
         .await
         .unwrap();
@@ -284,8 +290,7 @@ pub(crate) async fn advertise(stage: &mut Stage<Etcd>, key: u8) -> Result<(), No
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_write_whose_answer_is_lost_is_not_repeated(#[future(awt)] etcd: Option<EtcdServer>) {
     let Some(server) = etcd else { return };
-    let (directory, ways) = gated_twice(&server, config(Vec::new())).await;
-    let mut stage = Stage::with(directory, ());
+    let (mut stage, ways) = gated_twice(&server, config(Vec::new())).await;
     let mut admin = server.client().await.unwrap();
     let all = etcd_client::GetOptions::new().with_prefix();
     let mut lost = 0;
