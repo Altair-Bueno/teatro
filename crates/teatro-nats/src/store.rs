@@ -2,9 +2,15 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::future::Future;
 use core::marker::PhantomData;
+use core::num::NonZeroUsize;
+use core::pin::pin;
 use core::time::Duration;
 
 use async_nats::jetstream::Context as JetStream;
+use async_nats::jetstream::consumer::AckPolicy;
+use async_nats::jetstream::consumer::Consumer;
+use async_nats::jetstream::consumer::DeliverPolicy;
+use async_nats::jetstream::consumer::pull;
 use async_nats::jetstream::context::CreateKeyValueError;
 use async_nats::jetstream::kv;
 use async_nats::jetstream::kv::UpdateErrorKind;
@@ -12,9 +18,13 @@ use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use bytes::Bytes;
 use derive_where::derive_where;
 use duplicate::duplicate;
+use futures_util::StreamExt as _;
+use futures_util::future::Either;
+use futures_util::future::select;
 use teatro::Activation;
 use teatro::Dispatch;
 use teatro::Grain;
+use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::LocalDispatch;
 use teatro::LocalQuery;
@@ -31,6 +41,10 @@ use teatro::system::ETag;
 use teatro::system::Load;
 use teatro::system::Save;
 use teatro::system::Saved;
+use teatro::system::Scan;
+use teatro::system::ScanApi;
+use teatro::system::ScanCursor;
+use teatro::system::ScanPage;
 use teatro::system::StoreApi;
 use teatro_silo::Binding;
 
@@ -93,6 +107,8 @@ pub enum StoreError {
     Encode,
     /// The stored value is not a valid encoding of the grain.
     Decode,
+    /// The cursor of a scan is none this store issued.
+    Cursor,
 }
 
 impl fmt::Display for StoreError {
@@ -101,6 +117,7 @@ impl fmt::Display for StoreError {
             Self::JetStream(_) => "JetStream failed the request",
             Self::Encode => "cannot encode the grain or its key",
             Self::Decode => "cannot decode the stored grain",
+            Self::Cursor => "cannot read the cursor of the scan",
         })
     }
 }
@@ -109,10 +126,45 @@ impl core::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::JetStream(error) => Some(&**error),
-            Self::Encode | Self::Decode => None,
+            Self::Encode | Self::Decode | Self::Cursor => None,
         }
     }
 }
+
+/// Where a scan reads on, as its cursor keeps it.
+#[derive(Debug, Clone, Copy)]
+struct Position {
+    /// The sequence of the first entry of the next page.
+    next: u64,
+    /// The last sequence of the stream when the scan began, where it ends.
+    /// Entries saved later have a live activation, and following them could
+    /// go on for ever.
+    end: u64,
+}
+
+impl TryFrom<&ScanCursor> for Position {
+    type Error = StoreError;
+
+    fn try_from(cursor: &ScanCursor) -> Result<Self, StoreError> {
+        let parts = cursor.as_bytes().split_first_chunk::<8>();
+        let (next, end) = parts.ok_or(StoreError::Cursor)?;
+        let end = end.try_into().map_err(|_length| StoreError::Cursor)?;
+        Ok(Self {
+            next: u64::from_be_bytes(*next),
+            end: u64::from_be_bytes(end),
+        })
+    }
+}
+
+impl From<Position> for ScanCursor {
+    fn from(Position { next, end }: Position) -> Self {
+        Self::new([next.to_be_bytes(), end.to_be_bytes()].concat())
+    }
+}
+
+/// The subjects and values of the entries of a page that hold a grain, and
+/// where the next page starts.
+type Page = (Vec<(String, Bytes)>, Option<Position>);
 
 struct Shared<D> {
     bucket: kv::Store,
@@ -123,6 +175,8 @@ struct Shared<D> {
     initial_buffer_len: usize,
     resend_every: Duration,
     resend_for: Duration,
+    scan_timeout: Duration,
+    scan_inactive_threshold: Duration,
     timer: Timer,
 }
 
@@ -251,6 +305,8 @@ impl<D> NatsStore<D> {
                 initial_buffer_len: settings.initial_buffer_len,
                 resend_every: settings.resend_every,
                 resend_for: settings.resend_for,
+                scan_timeout: settings.scan_timeout,
+                scan_inactive_threshold: settings.scan_inactive_threshold,
                 timer: Timer::new(binding),
             }),
         })
@@ -264,6 +320,24 @@ impl<D> NatsStore<D> {
             shared: Arc::clone(&self.shared),
             grain: PhantomData,
         }
+    }
+
+    /// The grain finding the grains of type `G` that the store grain of
+    /// [`grain`](Self::grain) stored, for the silo to pin next to it.
+    #[must_use]
+    pub fn scanner<G: Virtual>(&self) -> ScanGrain<G, D> {
+        ScanGrain {
+            shared: Arc::clone(&self.shared),
+            grain: PhantomData,
+        }
+    }
+}
+
+impl<G: Virtual, D> teatro_silo::Scans<G> for NatsStore<D> {
+    type Scanner = ScanGrain<G, D>;
+
+    fn scanner(&self) -> ScanGrain<G, D> {
+        Self::scanner::<G>(self)
     }
 }
 
@@ -301,6 +375,42 @@ impl<G: Virtual, D: 'static> Pinned for StoreGrain<G, D> {}
 
 type KeyOf<G> = <<G as Grain>::Interface as GrainInterface>::Key;
 
+/// The [`ScanApi<G>`] grain of a [`NatsStore`]: it finds the grains of type
+/// `G` that the store grain of [`NatsStore::grain`] saved, in pages.
+///
+/// A page reads the entries of the bucket in the order they were written,
+/// through a consumer of its own, which it removes again. A turn dropped
+/// half way leaves one behind for
+/// [`StoreConfig::scan_inactive_threshold`]. Markers of cleared grains count
+/// towards the limit of a page. An entry the codec cannot read is left out
+/// and traced as an error.
+///
+/// A scan ends with the last entry written before its first page, so a grain
+/// saved while it runs is not found twice, and is left out if it was not
+/// read yet. A page fails its turn when `JetStream` fails it, or after
+/// [`StoreConfig::scan_timeout`].
+#[derive(LocalDispatch, Dispatch)]
+#[dispatch(reads)]
+pub struct ScanGrain<G, D> {
+    shared: Arc<Shared<D>>,
+    grain: PhantomData<fn() -> G>,
+}
+
+impl<G, D> fmt::Debug for ScanGrain<G, D> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScanGrain")
+            .field("bucket", &self.shared.bucket.name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<G: Virtual, D: 'static> Grain for ScanGrain<G, D> {
+    type Interface = ScanApi<G>;
+    type Error = StoreError;
+}
+
+impl<G: Virtual, D: 'static> Pinned for ScanGrain<G, D> {}
+
 /// `ttl` as servers take it: in whole seconds, rounded up, and at least one.
 fn whole_seconds(ttl: Duration) -> Duration {
     let whole = ttl
@@ -313,6 +423,68 @@ fn failed(error: impl Into<async_nats::Error>) -> StoreError {
     let error = error.into();
     trace::grain("reading or writing grain state", &error);
     StoreError::JetStream(error)
+}
+
+/// `step` of a page of a scan, unless `timeout` ends first.
+async fn within<T>(
+    step: impl Future<Output = Result<T, StoreError>>,
+    timeout: &mut (impl Future<Output = ()> + Unpin),
+) -> Result<T, StoreError> {
+    match select(pin!(step), timeout).await {
+        Either::Left((done, _)) => done,
+        Either::Right(_) => Err(failed("the page of a scan timed out")),
+    }
+}
+
+/// Read the next entries of `consumer`, at most `limit` and none after the
+/// sequence `end`.
+async fn read_page(
+    consumer: &Consumer<pull::Config>,
+    end: u64,
+    limit: NonZeroUsize,
+) -> Result<Page, StoreError> {
+    let mut held = Vec::new();
+    let pending = consumer.cached_info().num_pending;
+    if pending == 0 {
+        return Ok((held, None));
+    }
+    let most = usize::try_from(pending).map_or(limit.get(), |pending| pending.min(limit.get()));
+    let fetch = consumer.fetch().max_messages(most).messages().await;
+    let mut messages = fetch.map_err(failed)?;
+    let mut delivered = 0;
+    let mut last = None;
+    while let Some(message) = messages.next().await {
+        let message = message.map_err(failed)?;
+        let info = message.info().map_err(failed)?;
+        let (sequence, left) = (info.stream_sequence, info.pending);
+        delivered += 1;
+        if info.consumer_sequence != delivered {
+            return Err(failed("an entry of a page of a scan was lost"));
+        }
+        if sequence > end {
+            return Ok((held, None));
+        }
+        let marker = message
+            .headers
+            .as_ref()
+            .and_then(|found| found.get(OPERATION));
+        if marker.is_none() {
+            held.push((message.subject.to_string(), message.payload.clone()));
+        }
+        if left == 0 || sequence == end {
+            return Ok((held, None));
+        }
+        last = Some(sequence);
+    }
+    // Entries are pending, so a page without any would only repeat itself.
+    let last = last.ok_or_else(|| failed("a page of a scan stalled"))?;
+    Ok((
+        held,
+        Some(Position {
+            next: last + 1,
+            end,
+        }),
+    ))
 }
 
 /// What a bucket holds under an entry.
@@ -356,6 +528,52 @@ impl<D> Shared<D> {
                 | LastRawMessageErrorKind::Other => Err(failed(error)),
             },
         }
+    }
+
+    /// Read at most `limit` entries under `subjects`, from `from` or else
+    /// from the first one.
+    async fn page(
+        &self,
+        subjects: String,
+        from: Option<Position>,
+        limit: NonZeroUsize,
+    ) -> Result<Page, StoreError> {
+        let mut timeout = pin!(self.timer.sleep(self.scan_timeout));
+        let start = async {
+            let from = if let Some(from) = from {
+                from
+            } else {
+                let info = self.bucket.stream.get_info().await.map_err(failed)?;
+                Position {
+                    next: 1,
+                    end: info.state.last_sequence,
+                }
+            };
+            if from.next > from.end {
+                return Ok(None);
+            }
+            let consumer = pull::Config {
+                deliver_policy: DeliverPolicy::ByStartSequence {
+                    start_sequence: from.next,
+                },
+                ack_policy: AckPolicy::None,
+                filter_subject: subjects,
+                inactive_threshold: self.scan_inactive_threshold,
+                memory_storage: true,
+                ..Default::default()
+            };
+            let consumer = self.bucket.stream.create_consumer(consumer).await;
+            Ok(Some((consumer.map_err(failed)?, from.end)))
+        };
+        let Some((consumer, end)) = within(start, &mut timeout).await? else {
+            return Ok((Vec::new(), None));
+        };
+        let page = within(read_page(&consumer, end, limit), &mut timeout).await;
+        let name = &consumer.cached_info().name;
+        if let Err(error) = self.bucket.stream.delete_consumer(name).await {
+            trace::grain("removing the consumer of a scan", error);
+        }
+        page
     }
 
     /// Until when the writes made now are sent again while the servers
@@ -510,6 +728,82 @@ where
     ) -> impl Future<Output = Result<<message as Message>::Reply, StoreError>> maybe_send {
         let entry = self.shared.entry::<G>(cx.id().key().key());
         self.method
+    }
+}}
+
+impl<G, D> ScanGrain<G, D>
+where
+    G: Virtual,
+    D: Decode<G> + Decode<KeyOf<G>>,
+{
+    async fn scan(&self, scan: Scan<G>) -> Result<ScanPage<G::Interface>, StoreError> {
+        let from = scan.cursor().map(Position::try_from).transpose()?;
+        let interface = Fingerprint::interface::<G::Interface>().get();
+        let entries = format!("{}{interface:016x}.", self.shared.bucket.prefix);
+        let (held, next) = self
+            .shared
+            .page(format!("{entries}*"), from, scan.limit())
+            .await?;
+        let ids = held
+            .into_iter()
+            .filter_map(|(subject, value)| {
+                let entry = subject.strip_prefix(&entries);
+                let found = entry
+                    .ok_or(StoreError::Decode)
+                    .and_then(|entry| self.found(&scan, entry, &value));
+                found
+                    .inspect_err(|_unreadable| {
+                        trace::unreadable(<G::Interface as GrainInterface>::NAME);
+                    })
+                    .ok()
+                    .flatten()
+            })
+            .collect();
+        Ok(ScanPage {
+            ids,
+            next: next.map(ScanCursor::from),
+        })
+    }
+
+    /// The id of the grain of one entry, if `scan` looks for it.
+    fn found(
+        &self,
+        scan: &Scan<G>,
+        entry: &str,
+        value: &[u8],
+    ) -> Result<Option<GrainId<G::Interface>>, StoreError> {
+        let codec = &self.shared.codec;
+        let grain: G = codec.decode(value).map_err(|_error| StoreError::Decode)?;
+        if !scan.matches(&grain) {
+            return Ok(None);
+        }
+        let key = entry
+            .strip_prefix('k')
+            .and_then(|key| hex::decode(key).ok());
+        let key = key.ok_or(StoreError::Decode)?;
+        let key = codec.decode(&key).map_err(|_error| StoreError::Decode)?;
+        Ok(Some(GrainId::new(key)))
+    }
+}
+
+duplicate! {
+[
+    query_trait maybe_send shared_bounds;
+    [LocalQuery] [] [];
+    [Query] [+ Send] [G: Send, D: Send + Sync, C: Send, KeyOf<G>: Send,];
+]
+impl<G, D, C> query_trait<Scan<G>, C> for ScanGrain<G, D>
+where
+    G: Virtual,
+    D: Decode<G> + Decode<KeyOf<G>> + 'static,
+    shared_bounds
+{
+    fn query(
+        &self,
+        msg: Scan<G>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<ScanPage<G::Interface>, StoreError>> maybe_send {
+        self.scan(msg)
     }
 }}
 

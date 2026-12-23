@@ -131,6 +131,17 @@ pub struct StoreConfig {
     /// [`resend_every`](Self::resend_every) says, before it fails.
     #[builder(default = Duration::from_secs(1))]
     pub resend_for: Duration,
+    /// How long one page of a [`Scan`](teatro::system::Scan) may take, from
+    /// the consumer that reads it to the last entry, before the turn fails.
+    /// Removing the consumer afterwards follows the timeout of the
+    /// `JetStream` context.
+    #[builder(default = Duration::from_secs(5))]
+    pub scan_timeout: Duration,
+    /// How long the servers keep the consumer of a page that nobody asks for
+    /// entries, in case its turn was dropped before removing it. Keep it
+    /// above [`scan_timeout`](Self::scan_timeout).
+    #[builder(default = Duration::from_secs(10))]
+    pub scan_inactive_threshold: Duration,
 }
 
 impl Default for StoreConfig {

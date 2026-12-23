@@ -20,7 +20,10 @@
 //! A [`NatsStore`] keeps grains in a `JetStream` key-value bucket that all
 //! silos share. It hands out one store grain per stored type, which the silo
 //! pins for all keys. It needs nats-server 2.14 or later, on every server
-//! that keeps the bucket: older ones may lose grains.
+//! that keeps the bucket: older ones may lose grains. A silo that must find
+//! stored grains without knowing their keys also pins
+//! [`NatsStore::scanner`], the [`ScanApi`](teatro::system::ScanApi) grain of
+//! one type.
 //!
 //! # Directory
 //!
@@ -85,6 +88,7 @@ pub use reminders::SendDelivery;
 pub use reminders::reminders;
 pub use store::BucketError;
 pub use store::NatsStore;
+pub use store::ScanGrain;
 pub use store::StoreError;
 pub use store::StoreGrain;
 pub use upkeep::Upkeep;

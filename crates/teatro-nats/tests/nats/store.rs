@@ -1,3 +1,4 @@
+use core::num::NonZeroUsize;
 use core::time::Duration;
 
 use async_nats::jetstream;
@@ -19,6 +20,11 @@ use teatro::system::ETag;
 use teatro::system::Load;
 use teatro::system::Save;
 use teatro::system::Saved;
+use teatro::system::Scan;
+use teatro::system::ScanApi;
+use teatro::system::ScanCursor;
+use teatro::system::ScanPage;
+use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::testing::Drive;
 use teatro::testing::Shared;
@@ -31,7 +37,14 @@ use teatro_nats::NatsStore;
 use teatro_nats::StoreConfig;
 use teatro_nats::StoreError;
 use teatro_nats::StoreGrain;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Host;
 use teatro_silo::HostConfig;
+use teatro_silo::SendTask;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::shared;
 use teatro_tokio::Tokio;
 
 use crate::clock::PAUSE;
@@ -47,6 +60,7 @@ use crate::server::connect;
 use crate::server::meddling;
 use crate::server::nats;
 use crate::server::posing;
+use crate::server::withholding;
 use crate::silo::Plan;
 use crate::silo::Shares;
 use crate::silo::ask;
@@ -612,4 +626,279 @@ async fn stores_that_resend_forever_save(#[future(awt)] nats: Option<Server>) {
     let store = store.unwrap();
     clock.step(PAUSE);
     assert!(save(&store, 1, 1, None).await.is_ok());
+}
+
+#[teatro::interface(name = "nats.store.single", version = 1, key = (), placement = Anywhere)]
+trait SingleApi {}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Single(u64);
+
+impl Grain for Single {
+    type Interface = SingleApi;
+    type Error = NoReply;
+}
+
+impl Virtual for Single {}
+
+/// One page of a scan of the grains of type `G`.
+async fn page<G>(
+    store: &NatsStore<Postcard>,
+    scan: Scan<G>,
+) -> Result<ScanPage<G::Interface>, StoreError>
+where
+    G: Virtual + Send + for<'de> Deserialize<'de>,
+    <G::Interface as GrainInterface>::Key: Send + for<'de> Deserialize<'de>,
+{
+    let mut stage = Stage::with(store.scanner::<G>(), ());
+    let turn = Box::pin(stage.on(scan).only_reads().run_async::<Shared>());
+    answered(turn).await.result
+}
+
+/// The keys every page of a scan found, sorted, each as often as it was
+/// found, and how many pages it took. `between` runs after each page.
+async fn pages(
+    store: &NatsStore<Postcard>,
+    limit: usize,
+    matches: fn(&Counter) -> bool,
+    mut between: impl AsyncFnMut(usize),
+) -> (Vec<u32>, usize) {
+    let limit = NonZeroUsize::new(limit).unwrap();
+    let mut found = Vec::new();
+    let mut cursor: Option<ScanCursor> = None;
+    let mut read = 0;
+    while read < 100 {
+        let scan = Scan::new(limit, matches).after(cursor);
+        let page = page(store, scan).await.unwrap();
+        assert!(page.ids.len() <= limit.get(), "{page:?}");
+        found.extend(page.ids.iter().map(|id| *id.key()));
+        read += 1;
+        between(read).await;
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(cursor, None, "the scan did not end: {found:?}");
+    found.sort_unstable();
+    (found, read)
+}
+
+async fn scanned(store: &NatsStore<Postcard>, limit: usize) -> (Vec<u32>, usize) {
+    pages(store, limit, |_| true, async |_| {}).await
+}
+
+/// Counters `keys`, each holding its key.
+async fn counted(store: &NatsStore<Postcard>, keys: core::ops::Range<u32>) -> Vec<ETag> {
+    let mut tags = Vec::new();
+    for key in keys {
+        tags.push(save(store, key, key.into(), None).await.unwrap());
+    }
+    tags
+}
+
+async fn consumers(server: &Server) -> usize {
+    let bucket = bucket(server).await;
+    bucket.stream.get_info().await.unwrap().state.consumer_count
+}
+
+/// A store whose scans time out only when the test steps its clock.
+async fn stopped(server: &Server) -> (NatsStore<Postcard>, Stepped) {
+    let jetstream = jetstream::new(server.connect().await);
+    let clock = Stepped::new();
+    let opened = NatsStore::open(&jetstream, &clock, Postcard, &StoreConfig::default()).await;
+    (opened.unwrap(), clock)
+}
+
+#[rstest]
+#[tokio::test]
+async fn scans_of_a_bucket_holding_no_grain_end_without_waiting(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let (store, _clock) = stopped(&server).await;
+    assert_eq!(scanned(&store, 3).await, (Vec::new(), 1));
+    let tags = counted(&store, 0..4).await;
+    for (key, tag) in (0..).zip(tags) {
+        assert_eq!(clear(&store, key, tag).await, Ok(()));
+    }
+    assert_eq!(scanned(&store, 10).await, (Vec::new(), 1), "only markers");
+    assert_eq!(consumers(&server).await, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn scans_find_each_stored_grain_of_their_type_once(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let store = counters(&server).await;
+    let tags = counted(&store, 0..20).await;
+    for key in 0..30 {
+        let msg = Save {
+            grain: Blob(vec![1]),
+            expected: None,
+        };
+        turn(&store, key, msg).await.unwrap().outcome.unwrap();
+    }
+    for (key, tag) in [(0, tags[0]), (7, tags[7]), (19, tags[19])] {
+        assert_eq!(clear(&store, key, tag).await, Ok(()));
+    }
+    let held: Vec<u32> = (1..19).filter(|key| *key != 7).collect();
+    assert_eq!(scanned(&store, 3).await, (held, 7));
+    let even = pages(&store, 3, |Counter(n)| n % 2 == 0, async |_| {}).await;
+    assert_eq!(even.0, [2, 4, 6, 8, 10, 12, 14, 16, 18]);
+    assert_eq!(consumers(&server).await, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn scans_of_a_whole_number_of_pages_end(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let store = counters(&server).await;
+    counted(&store, 0..6).await;
+    assert_eq!(scanned(&store, 3).await, ((0..6).collect(), 2));
+}
+
+#[rstest]
+#[tokio::test]
+async fn scans_find_a_grain_whose_encoded_key_is_empty(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let store = counters(&server).await;
+    let mut stage = Stage::with(store.grain::<Single>(), GrainId::new(()));
+    let msg = Save {
+        grain: Single(5),
+        expected: None,
+    };
+    let saved = stage.on(msg).only_reads().run_async::<Shared>().await;
+    saved.result.unwrap().outcome.unwrap();
+    let five = Scan::new(NonZeroUsize::MIN, |Single(n)| *n == 5);
+    let found = page(&store, five).await.unwrap();
+    assert_eq!((found.ids, found.next), (vec![GrainId::new(())], None));
+}
+
+#[rstest]
+#[tokio::test]
+async fn scans_pass_over_entries_they_cannot_read(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let store = counters(&server).await;
+    counted(&store, 0..3).await;
+    let bucket = bucket(&server).await;
+    let entry = {
+        use futures_util::StreamExt as _;
+        bucket.keys().await.unwrap().next().await.unwrap().unwrap()
+    };
+    let (interface, _key) = entry.split_once(".k").unwrap();
+    for unreadable in [entry.clone(), format!("{interface}.kffffffffffff")] {
+        bucket.put(unreadable, vec![0xff; 16].into()).await.unwrap();
+    }
+    assert_eq!(scanned(&store, 1).await.0, [1, 2]);
+}
+
+/// A grain saved again while a scan runs goes past its end: it is not found
+/// twice, and saves that go on do not keep the scan going.
+#[rstest]
+#[tokio::test]
+async fn grains_saved_between_two_pages_do_not_prolong_a_scan(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let store = counters(&server).await;
+    let mut tags = counted(&store, 0..6).await;
+    let found = pages(
+        &store,
+        2,
+        |_| true,
+        async |read| {
+            for key in [0, 5] {
+                let tag = &mut tags[key];
+                let key = u32::try_from(key).unwrap();
+                *tag = save(&store, key, 100, Some(*tag)).await.unwrap();
+            }
+            assert!(read < 10, "the scan follows the saves");
+        },
+    )
+    .await;
+    assert_eq!(found, (vec![0, 1, 2, 3, 4], 3));
+}
+
+#[rstest]
+#[tokio::test]
+async fn cursors_the_store_did_not_issue_fail_the_turn(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let store = counters(&server).await;
+    counted(&store, 0..1).await;
+    let cursor = ScanCursor::new(vec![1, 2, 3]);
+    let scan = Scan::new(NonZeroUsize::MIN, |_: &Counter| true).after(Some(cursor));
+    let answer = page(&store, scan).await;
+    assert!(matches!(answer, Err(StoreError::Cursor)), "{answer:?}");
+}
+
+/// The request for the entries of a page never reaches the server.
+#[rstest]
+#[tokio::test]
+async fn pages_that_stall_fail_the_turn(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    counted(&counters(&server).await, 0..3).await;
+    let (address, withheld) = withholding(&server, |sent| sent.contains("CONSUMER.MSG.NEXT")).await;
+    let jetstream = jetstream::new(connect(address).await);
+    let clock = Stepped::new();
+    let store = NatsStore::open(&jetstream, &clock, Postcard, &StoreConfig::default()).await;
+    let store = store.unwrap();
+    let all = || Scan::new(NonZeroUsize::MAX, |_: &Counter| true);
+    let (stalled, ()) = tokio::join!(page(&store, all()), async {
+        answered(withheld.kept).await.unwrap();
+        clock.step(StoreConfig::default().scan_timeout);
+    });
+    assert!(
+        matches!(stalled, Err(StoreError::JetStream(_))),
+        "{stalled:?}"
+    );
+    assert_eq!(consumers(&server).await, 0);
+    assert_eq!(scanned(&store, 10).await, (vec![0, 1, 2], 1));
+}
+
+struct Lone {
+    binding: Tokio,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<SendTask>, Self>,
+    scanner: Host<ScanApi<Counter>, Self>,
+}
+
+impl Silo for Lone {
+    type Binding = Tokio;
+    type Cluster = teatro_silo::Standalone;
+
+    fn binding(&self) -> &Tokio {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+}
+
+teatro_silo::routes!(Lone {
+    SpawnApi<SendTask> => spawner,
+    ScanApi<Counter> => scanner,
+});
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silo_is_asked_which_grains_its_bucket_holds(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let store = counters(&server).await;
+    counted(&store, 0..3).await;
+    let mut boot = Boot::new();
+    let silo: &'static Lone = Box::leak(Box::new(Lone {
+        binding: binding(),
+        config: SiloConfig::default(),
+        spawner: shared::spawner(&mut boot, HostConfig::default()),
+        scanner: shared::pin_all(&mut boot, HostConfig::default(), store.scanner()),
+    }));
+    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
+    let scan = Scan::new(NonZeroUsize::MAX, |Counter(n)| *n > 1);
+    let scanner = GrainId::<ScanApi<Counter>>::new(());
+    let sent = Client::new(silo).request_local(&scanner, scan).await;
+    let Ok(sent) = sent else {
+        panic!("not delivered");
+    };
+    let page = sent.reply().await.unwrap();
+    assert_eq!((page.ids, page.next), (vec![GrainId::new(2)], None));
 }
