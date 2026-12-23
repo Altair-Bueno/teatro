@@ -68,6 +68,9 @@ struct Statements {
     append: String,
     identify: String,
     renew: String,
+    /// Writes a page that holds nothing the log ever held, over whatever a
+    /// commit that failed left behind.
+    overwrite: String,
     /// The first line of the interfaces from one on.
     from_interface: String,
     /// The first line of one interface after a key.
@@ -100,7 +103,8 @@ impl Statements {
             format!(
                 "CREATE TABLE IF NOT EXISTS {identity} (\
                  id INTEGER PRIMARY KEY CHECK (id = 0), \
-                 channel BLOB NOT NULL)"
+                 channel BLOB NOT NULL, \
+                 overwritten BLOB)"
             ),
             format!(
                 "INSERT INTO {identity} (id, channel) VALUES (0, randomblob(16)) \
@@ -115,6 +119,7 @@ impl Statements {
             append: format!(
                 "INSERT INTO {table} (interface, key, message, payload, expires) VALUES "
             ),
+            overwrite: format!("UPDATE {identity} SET overwritten = randomblob(16) WHERE id = 0"),
             // `AUTOINCREMENT` keeps the highest position of a table there,
             // under its name as SQL reads it, which ignores case.
             identify: format!(
@@ -170,6 +175,19 @@ impl Statements {
 /// Each [`Append`] and each [`ForgetEntries`] is one commit, and so one sync,
 /// however many messages it carries: send together what waits together.
 ///
+/// # Commits that fail
+///
+/// A commit whose sync fails is undone here, but what it wrote stays in the
+/// write-ahead log of the database, where opening the file again would find
+/// it and make it true after all. So the next [`Identify`] or [`Append`]
+/// first commits a page of its own over it, and fails if that fails; the
+/// first one of a grain does so too. Recovery stops at the first frame whose
+/// checksum does not follow from the one before, which none of an older
+/// commit does after that page, as it holds random bytes.
+///
+/// turso's MVCC keeps another log, so [`new`](Self::new) refuses a database
+/// that uses it.
+///
 /// # Size of a request
 ///
 /// An [`Append`] is one statement, so that it stores all of its messages or
@@ -188,6 +206,9 @@ pub struct MessageLog {
     statements: Statements,
     /// The name of the table of the entries, unquoted.
     table: String,
+    /// Whether a commit may have left frames that opening the file again
+    /// would still recover.
+    doubt: bool,
 }
 
 impl fmt::Debug for MessageLog {
@@ -224,18 +245,25 @@ impl MessageLog {
     ///
     /// # Errors
     ///
-    /// Fails if the database refuses a connection or the tables cannot be
-    /// created.
+    /// Fails if the database refuses a connection, does not journal through a
+    /// write-ahead log, or cannot create the tables.
     ///
-    /// The database must do its I/O before the call that asks for it returns,
-    /// as turso's default one does. With one that completes it later, an
-    /// [`Append`] whose turn is dropped during its commit can be found stored
-    /// after the file is opened again, though [`Identify`] did not count it.
+    /// The log is only tested with a database that does its I/O before the
+    /// call that asks for it returns, as turso's default one does, and not with
+    /// one such as `with_io("io_uring")`, which lets a turn be dropped half way
+    /// through its commit.
     pub async fn new(database: &turso::Database, config: &LogConfig) -> Result<Self, turso::Error> {
         let table = quote_identifier(config.table());
         let index = quote_identifier(&format!("{}_line", config.table()));
         let identity = quote_identifier(&format!("{}_identity", config.table()));
         let connection = database.connect()?;
+        let mut mode = connection.query("PRAGMA journal_mode", ()).await?;
+        while let Some(row) = mode.next().await? {
+            if !matches!(row.get_value(0)?, Value::Text(mode) if mode == "wal") {
+                let refused = "a message log needs the write-ahead log";
+                return Err(turso::Error::Misuse(refused.into()));
+            }
+        }
         for create in Statements::schema(&table, &index, &identity) {
             connection.execute(create, ()).await?;
         }
@@ -243,6 +271,7 @@ impl MessageLog {
             connection,
             statements: Statements::new(&table, &identity),
             table: config.table().into(),
+            doubt: true,
         })
     }
 
@@ -255,10 +284,26 @@ impl MessageLog {
     /// # Errors
     ///
     /// Fails if the database cannot store it, and then the log may have
-    /// either identity.
+    /// either identity once opened again: call it until it succeeds.
     pub async fn renew_identity(&mut self) -> Result<ChannelId, DatabaseError> {
+        self.doubt = true;
         let found = self.query_one(|s| &s.renew, ()).await?;
+        // Its page holds random bytes as well.
+        self.doubt = false;
         channel_of(found.as_ref())
+    }
+
+    /// Commit over whatever a failed commit left, if one may have. Until that
+    /// succeeds, what such a commit stored is unknown.
+    async fn settle(&mut self) -> Result<(), DatabaseError> {
+        if self.doubt {
+            let overwrite = self.connection.prepare_cached(&self.statements.overwrite);
+            if overwrite.await?.execute(()).await? != 1 {
+                return Err(DatabaseError::Malformed);
+            }
+            self.doubt = false;
+        }
+        Ok(())
     }
 
     async fn query_one(
@@ -291,6 +336,7 @@ impl MessageLog {
         )
     )]
     async fn identify(&mut self, Identify: Identify) -> Result<Identity, DatabaseError> {
+        self.settle().await?;
         let table = (self.table.clone(),);
         let found = self.query_one(|s| &s.identify, table).await?;
         let channel = channel_of(found.as_ref())?;
@@ -320,6 +366,7 @@ impl MessageLog {
         if count == 0 {
             return Ok(None);
         }
+        self.settle().await?;
         let mut sql = self.statements.append.clone();
         let mut params = Vec::with_capacity(count.saturating_mul(5));
         for (at, message) in messages.into_iter().enumerate() {
@@ -334,7 +381,10 @@ impl MessageLog {
                 message.expires.map_or(Value::Null, instant_value),
             ]);
         }
+        // Also when the turn is dropped, which leaves this set.
+        self.doubt = true;
         self.connection.execute(sql, params).await?;
+        self.doubt = false;
         // The rows of one statement take positions one after the other.
         u64::try_from(self.connection.last_insert_rowid())
             .ok()

@@ -7,6 +7,7 @@
     reason = "test fixtures fail loudly"
 )]
 
+use alloc::sync::Arc;
 use core::future::Future as _;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;
@@ -16,6 +17,9 @@ use core::task::Poll;
 use core::task::Waker;
 use core::time::Duration;
 
+use async_channel::Receiver;
+use async_channel::Sender;
+use rstest::rstest;
 use teatro::ChannelId;
 use teatro::GrainId;
 use teatro::GrainInterface;
@@ -52,6 +56,18 @@ use teatro_silo::shared;
 use teatro_tokio::Tokio;
 use teatro_turso::LogConfig;
 use teatro_turso::MessageLog;
+use turso::core::Buffer;
+use turso::core::Clock;
+use turso::core::Completion;
+use turso::core::CompletionError;
+use turso::core::File;
+use turso::core::IO;
+use turso::core::MonotonicInstant;
+use turso::core::OpenFlags;
+use turso::core::PlatformIO;
+use turso::core::Result;
+use turso::core::WallClockInstant;
+use turso::core::io::FileSyncType;
 
 type Request = <LogApi as GrainInterface>::Request;
 
@@ -367,10 +383,13 @@ async fn the_newest_position_outlives_its_entry_the_file_and_the_identity() {
 #[tokio::test]
 async fn an_append_is_over_at_the_first_poll_of_its_turn() {
     let files = files();
-    let mut log = open(&path(&files, "log.db")).await;
+    let file = path(&files, "log.db");
+    let mut log = open(&file).await;
+    let size = || std::fs::metadata(&file).unwrap().len();
+    let small = size();
     let lamp = line(b"lamp");
     let mut at = 0;
-    for count in [1, 20_000, 1] {
+    for count in [1, 40_000, 1] {
         let messages = (0..count).map(|_| message(&lamp, &[0; 100])).collect();
         let polled =
             pin!(ask(&mut log, Append { messages })).poll(&mut Context::from_waker(Waker::noop()));
@@ -381,6 +400,188 @@ async fn an_append_is_over_at_the_first_poll_of_its_turn() {
         at += count;
         assert_eq!(newest(&mut log).await, Some(at));
     }
+    assert!(size() > small, "no checkpoint");
+}
+
+/// The platform's disk, except that each sync asks whether it fails.
+struct Faulty {
+    inner: PlatformIO,
+    answers: Receiver<bool>,
+}
+
+/// Say what happens to the syncs to come, in order: `true` fails one. Once
+/// all answers are used, syncs succeed.
+type Answers = Sender<bool>;
+
+impl Faulty {
+    #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
+    fn new() -> (Arc<Self>, Answers) {
+        let (says, answers) = async_channel::unbounded();
+        let inner = PlatformIO::new().expect("platform IO");
+        (Arc::new(Self { inner, answers }), says)
+    }
+}
+
+impl Clock for Faulty {
+    fn current_time_monotonic(&self) -> MonotonicInstant {
+        self.inner.current_time_monotonic()
+    }
+
+    fn current_time_wall_clock(&self) -> WallClockInstant {
+        self.inner.current_time_wall_clock()
+    }
+}
+
+impl IO for Faulty {
+    fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
+        let inner = self.inner.open_file(path, flags, direct)?;
+        Ok(Arc::new(FaultyFile {
+            inner,
+            answers: self.answers.clone(),
+        }))
+    }
+
+    fn remove_file(&self, path: &str) -> Result<()> {
+        self.inner.remove_file(path)
+    }
+}
+
+struct FaultyFile {
+    inner: Arc<dyn File>,
+    answers: Receiver<bool>,
+}
+
+impl File for FaultyFile {
+    fn lock_file(&self, exclusive: bool) -> Result<()> {
+        self.inner.lock_file(exclusive)
+    }
+
+    fn unlock_file(&self) -> Result<()> {
+        self.inner.unlock_file()
+    }
+
+    fn pread(&self, pos: u64, c: Completion) -> Result<Completion> {
+        self.inner.pread(pos, c)
+    }
+
+    fn pwrite(&self, pos: u64, buffer: Arc<Buffer>, c: Completion) -> Result<Completion> {
+        self.inner.pwrite(pos, buffer, c)
+    }
+
+    fn pwritev(&self, pos: u64, buffers: Vec<Arc<Buffer>>, c: Completion) -> Result<Completion> {
+        self.inner.pwritev(pos, buffers, c)
+    }
+
+    fn sync(&self, c: Completion, sync_type: FileSyncType) -> Result<Completion> {
+        if self.answers.try_recv() == Ok(true) {
+            let failed = std::io::ErrorKind::Other;
+            return Err(CompletionError::IOError(failed, "sync").into());
+        }
+        self.inner.sync(c, sync_type)
+    }
+
+    fn size(&self) -> Result<u64> {
+        self.inner.size()
+    }
+
+    fn truncate(&self, len: u64, c: Completion) -> Result<Completion> {
+        self.inner.truncate(len, c)
+    }
+}
+
+/// A log in a file on a disk that fails the syncs it is told to.
+async fn open_faulty(file: &str) -> (MessageLog, Answers) {
+    let (io, answers) = Faulty::new();
+    let database = turso::Builder::new_local(file)
+        .with_io_impl(io)
+        .build()
+        .await;
+    let log = MessageLog::new(&database.unwrap(), &LogConfig::default()).await;
+    (log.unwrap(), answers)
+}
+
+/// What a process would find that opened the file after this one died now.
+async fn found_after_a_death(files: &Scratch, file: &str) -> (Option<u64>, usize) {
+    let copy = path(files, "copy.db");
+    for suffix in ["", "-wal"] {
+        std::fs::copy(format!("{file}{suffix}"), format!("{copy}{suffix}")).unwrap();
+    }
+    let mut log = open(&copy).await;
+    let lines = page(&mut log, None, 10).await.lines;
+    let entries = lines.iter().map(|line| line.entries).sum();
+    (newest(&mut log).await, entries)
+}
+
+fn batch(line: &Line, count: usize) -> Vec<Unsettled> {
+    (0..count).map(|_| message(line, &[7; 100])).collect()
+}
+
+/// The sync of a commit fails once its frames are written. With enough
+/// appended before, the log of the database starts over, so that the header of
+/// its new round is synced first.
+#[rstest]
+#[tokio::test]
+async fn a_batch_that_a_later_turn_did_not_count_is_never_stored(
+    #[values(1, 2_000)] count: usize,
+    #[values(1, 40_000)] before: usize,
+    #[values(&[true], &[false, true])] syncs: &[bool],
+) {
+    let files = files();
+    let file = path(&files, "log.db");
+    let (mut log, answers) = open_faulty(&file).await;
+    let lamp = line(b"lamp");
+    append(&mut log, batch(&lamp, before)).await;
+    let at = newest(&mut log).await;
+    for &fails in syncs {
+        answers.try_send(fails).unwrap();
+    }
+    let messages = batch(&lamp, count);
+    let appended = ask(&mut log, Append { messages }).await;
+    let at = match appended {
+        // There was no second sync to fail.
+        Ok(_) => return assert_eq!(syncs.len(), 2),
+        Err(NoReply) => at,
+    };
+    assert_eq!(newest(&mut log).await, at);
+    assert_eq!(found_after_a_death(&files, &file).await, (at, before));
+}
+
+#[tokio::test]
+async fn a_log_that_cannot_write_again_after_a_failure_says_nothing() {
+    let files = files();
+    let file = path(&files, "log.db");
+    let (mut log, answers) = open_faulty(&file).await;
+    let lamp = line(b"lamp");
+    let first = append(&mut log, batch(&lamp, 1)).await;
+    answers.try_send(true).unwrap();
+    let messages = batch(&lamp, 500);
+    assert_eq!(ask(&mut log, Append { messages }).await, Err(NoReply));
+
+    answers.try_send(true).unwrap();
+    assert_eq!(ask(&mut log, Identify).await, Err(NoReply));
+    answers.try_send(true).unwrap();
+    let messages = batch(&lamp, 1);
+    assert_eq!(ask(&mut log, Append { messages }).await, Err(NoReply));
+
+    assert_eq!(newest(&mut log).await, first);
+    assert_eq!(found_after_a_death(&files, &file).await, (first, 1));
+    let second = append(&mut log, batch(&lamp, 1)).await;
+    assert_eq!(found_after_a_death(&files, &file).await, (second, 2));
+}
+
+/// turso's MVCC keeps another log, of which this crate knows nothing.
+#[tokio::test]
+async fn a_database_with_another_journal_is_refused() {
+    let files = files();
+    let database = turso::Builder::new_local(&path(&files, "log.db"))
+        .build()
+        .await
+        .unwrap();
+    let raw = database.connect().unwrap();
+    let mut rows = raw.query("PRAGMA journal_mode = 'mvcc'", ()).await.unwrap();
+    while rows.next().await.unwrap().is_some() {}
+    let refused = MessageLog::new(&database, &LogConfig::default()).await;
+    assert!(refused.is_err(), "{refused:?}");
 }
 
 #[tokio::test]

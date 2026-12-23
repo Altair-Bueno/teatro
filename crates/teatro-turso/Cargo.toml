@@ -30,6 +30,7 @@ teatro-fixtures = { workspace = true }
 duplicate = { workspace = true }
 insta = { workspace = true }
 rstest = { workspace = true }
+async-channel = { workspace = true }
 pollster = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive", "std"] }
