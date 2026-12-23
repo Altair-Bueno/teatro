@@ -1,0 +1,19 @@
+---
+source: crates/teatro-nats/src/directory.rs
+expression: "format!(\"advertised\\n{advertised}one withdrawn\\n{withdrawn}\")"
+---
+advertised
+teatro.directory.advert.00000000000000ab.<session>.any
+  Nats-Expected-Last-Subject-Sequence: 0
+  0102<session>01
+teatro.directory.advert.00000000000000ab.<session>.kff00
+  Nats-Expected-Last-Subject-Sequence: 0
+  0102<session>01
+one withdrawn
+teatro.directory.advert.00000000000000ab.<session>.any
+  Nats-Expected-Last-Subject-Sequence: 0
+  0102<session>01
+teatro.directory.advert.00000000000000ab.<session>.kff00
+  KV-Operation: PURGE
+  Nats-TTL: 60
+  (empty)

@@ -57,6 +57,8 @@ extern crate alloc;
 mod config;
 mod directory;
 mod firings;
+#[cfg(test)]
+mod golden;
 mod ledger;
 mod link;
 mod listener;

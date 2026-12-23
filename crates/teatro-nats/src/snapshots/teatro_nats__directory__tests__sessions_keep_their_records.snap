@@ -1,0 +1,14 @@
+---
+source: crates/teatro-nats/src/directory.rs
+expression: "format!(\"running\\n{runs}left\\n{ended}\")"
+---
+running
+teatro.directory.session.<session>
+  Nats-Expected-Last-Subject-Sequence: 0
+  Nats-TTL: 71
+  01<inbox>
+left
+teatro.directory.session.<session>
+  KV-Operation: PURGE
+  Nats-TTL: 60
+  (empty)

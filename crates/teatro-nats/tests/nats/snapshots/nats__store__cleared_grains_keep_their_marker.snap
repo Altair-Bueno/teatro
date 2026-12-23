@@ -1,0 +1,10 @@
+---
+source: crates/teatro-nats/tests/nats/store.rs
+expression: entries(&server).await
+---
+$KV.teatro-grains.96315317e885e5a1.k01
+  KV-Operation: PURGE
+  Nats-Expected-Last-Subject-Sequence: <revision>
+  Nats-Rollup: sub
+  Nats-TTL: 60
+  (empty)

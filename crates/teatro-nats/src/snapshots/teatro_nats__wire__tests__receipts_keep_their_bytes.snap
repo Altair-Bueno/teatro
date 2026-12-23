@@ -1,0 +1,11 @@
+---
+source: crates/teatro-nats/src/wire.rs
+expression: lines.concat()
+---
+Accepted: accepted
+Busy: busy
+Full: full
+Fenced(2.000000007s): fenced:2000000007
+Unknown: unknown
+Unreadable: unreadable
+Refused: refused

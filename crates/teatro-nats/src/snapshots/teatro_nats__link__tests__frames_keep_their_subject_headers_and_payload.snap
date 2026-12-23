@@ -1,0 +1,7 @@
+---
+source: crates/teatro-nats/src/link.rs
+expression: "format!(\"{}\\nheaders: {:?}\\n{}\", sent.subject, sent.headers,\nhex::encode(&sent.payload))"
+---
+teatro.link.right.0000000000000002.left.0000000000000001
+headers: None
+046c65667401ef9bafcdf8acd191010290e4d0b287d3aeeefe010109011e0501020701018586880895a6c8880101036b6579077061796c6f61640001066f726967696e03

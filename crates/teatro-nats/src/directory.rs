@@ -964,3 +964,175 @@ duplicate! {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use async_nats::jetstream;
+    use bytes::Bytes;
+    use rstest::rstest;
+    use teatro::runtime::Fingerprint;
+    use teatro::runtime::Postcard;
+    use teatro::system::Advertise;
+    use teatro::system::Claim;
+    use teatro::system::ClaimNumber;
+    use teatro::system::Eligible;
+    use teatro::system::Release;
+    use teatro_fixtures::Nats;
+    use teatro_fixtures::nats;
+    use teatro_silo::ClusterConfig;
+    use teatro_tokio::Tokio;
+
+    use super::NatsDirectory;
+    use crate::DirectoryConfig;
+    use crate::golden::records;
+
+    type Directory = NatsDirectory<u8, Postcard>;
+
+    /// The directory of the silo `1`, named `north`, with every time that
+    /// reaches a header set.
+    async fn directory(server: &Nats) -> Directory {
+        let cluster = ClusterConfig {
+            name: Some("north".to_owned()),
+            lease: Duration::from_secs(30),
+            renew_every: Duration::from_secs(10),
+            ..ClusterConfig::default()
+        };
+        let settings = DirectoryConfig::builder()
+            .coalesce(Duration::from_secs(1))
+            .ttl_margin(Duration::from_secs(15))
+            .start_allowance(Duration::from_secs(15))
+            .marker_ttl(Duration::from_secs(60))
+            .build();
+        Directory::open(
+            jetstream::new(server.connect().await),
+            &1,
+            &Tokio::current().unwrap(),
+            Postcard,
+            teatro_tokio::seed().unwrap(),
+            &cluster,
+            &settings,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The records of `kind`, with the id of the session of `directory` read
+    /// as `<session>`.
+    async fn kept(server: &Nats, directory: &Directory, kind: &str) -> String {
+        let session = format!("{:016x}", directory.session.id().unwrap().0);
+        let mark = hex::encode(&directory.record[directory.me.len()..]);
+        records(
+            server.connect().await,
+            "teatro-directory",
+            &format!("teatro.directory.{kind}."),
+            &[(session, "<session>"), (mark, "<inbox>")],
+        )
+        .await
+    }
+
+    /// A silo whose session another cannot find is taken to have ended, so a
+    /// version that looks under another subject takes over the grains of
+    /// running silos, and two silos hold one grain. One that does not read
+    /// the mark of an ended session as an end leaves that session's grains
+    /// taken.
+    #[rstest]
+    #[tokio::test]
+    async fn sessions_keep_their_records(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let mut directory = directory(&server).await;
+        let runs = kept(&server, &directory, "session").await;
+        let session = format!("{:016x}", directory.session.id().unwrap().0);
+        directory.leave().await.unwrap();
+        let ended = records(
+            server.connect().await,
+            "teatro-directory",
+            "teatro.directory.session.",
+            &[(session, "<session>")],
+        )
+        .await;
+
+        insta::assert_snapshot!(format!("running\n{runs}left\n{ended}"));
+    }
+
+    /// A silo that starts under a name ends the session it finds there. A
+    /// version that keeps names otherwise does not end the earlier run,
+    /// whose claims then stand until its session expires.
+    #[rstest]
+    #[tokio::test]
+    async fn names_keep_their_records(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let directory = directory(&server).await;
+
+        insta::assert_snapshot!(kept(&server, &directory, "name").await);
+    }
+
+    /// The publisher announces the silos it reads in these records. A silo
+    /// whose record the publishing version cannot find or read is never
+    /// announced, as joined or as left.
+    #[rstest]
+    #[tokio::test]
+    async fn members_keep_their_records(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let directory = directory(&server).await;
+
+        insta::assert_snapshot!(kept(&server, &directory, "member").await);
+    }
+
+    /// Claims keep one activation per grain. A silo of a version that names
+    /// the subject otherwise does not see this claim, and one that reads
+    /// another session out of the value finds no such session and takes
+    /// the claim over: either way two silos hold the grain. A release it
+    /// does not read as one leaves the grain taken.
+    #[rstest]
+    #[tokio::test]
+    async fn claims_keep_their_records(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let directory = directory(&server).await;
+        let interface = Fingerprint::from(0xab);
+        let key = Bytes::from_static(b"\x01/");
+        let claim = Claim::new(interface, key.clone(), ClaimNumber(7));
+        assert_eq!(directory.claim(claim).await, Ok(Ok(())));
+        let claimed = kept(&server, &directory, "claim").await;
+        let release = Release {
+            interface,
+            key,
+            number: ClaimNumber(7),
+        };
+        assert_eq!(directory.release(release).await, Ok(()));
+        let released = kept(&server, &directory, "claim").await;
+
+        insta::assert_snapshot!(format!("claimed\n{claimed}released\n{released}"));
+    }
+
+    /// Advertisements say which silos host an interface. A version that
+    /// lays them out otherwise does not find these hosts, or reads a wrong
+    /// version, session or address for them, until the advertising silo is
+    /// replaced too.
+    #[rstest]
+    #[tokio::test]
+    async fn advertisements_keep_their_records(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let mut directory = directory(&server).await;
+        let advert = |eligible, lease| Advertise {
+            interface: Fingerprint::from(0xab),
+            version: 0x0102,
+            eligible,
+            lease,
+        };
+        let keyed = Eligible::Key(Bytes::from_static(b"\xff\x00"));
+        for eligible in [Eligible::AnyKey, keyed.clone()] {
+            let advert = advert(eligible, Duration::from_secs(30));
+            assert_eq!(directory.advertise(advert).await, Ok(()));
+        }
+        let advertised = kept(&server, &directory, "advert").await;
+        let withdraw = advert(keyed, Duration::ZERO);
+        assert_eq!(directory.advertise(withdraw).await, Ok(()));
+        let withdrawn = kept(&server, &directory, "advert").await;
+
+        insta::assert_snapshot!(format!(
+            "advertised\n{advertised}one withdrawn\n{withdrawn}"
+        ));
+    }
+}

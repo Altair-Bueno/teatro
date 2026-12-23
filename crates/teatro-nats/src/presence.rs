@@ -545,34 +545,87 @@ impl<P: Clone, C: Decode<P>> Publisher<P, C> {
 mod tests {
     use core::num::NonZeroU64;
 
+    use async_nats::jetstream;
+    use rstest::rstest;
+    use teatro::runtime::Postcard;
+    use teatro_fixtures::Nats;
+    use teatro_fixtures::nats;
+    use teatro_silo::ClusterConfig;
+    use teatro_tokio::Tokio;
+
     use super::Member;
     use super::Standing;
+    use super::Turn;
+    use crate::DirectoryConfig;
+    use crate::NatsDirectory;
+    use crate::golden::records;
     use crate::ledger::SessionId;
 
+    /// The publisher of either version reads every silo's record. One that
+    /// reads another standing, departure, session or address from these
+    /// bytes announces silos that did not join or leave, or misses ones
+    /// that did; one that cannot read them skips the silo.
     #[test]
-    fn members_are_stored_as_before() {
-        const LEFT: u64 = 0x0102_0304_0506_0708;
-        let owed = NonZeroU64::new(LEFT);
-        let records = [
-            (Standing::Joining { left: None }, 0, 0),
-            (Standing::Joining { left: owed }, LEFT, 0),
-            (Standing::Joined, 0, 1),
-            (Standing::Leaving, 0, 2),
-            (Standing::Announcing { left: None }, 0, 3),
-            (Standing::Announcing { left: owed }, LEFT, 3),
+    fn members_keep_their_encoding() {
+        let owed = NonZeroU64::new(0x0102_0304_0506_0708);
+        let standings = [
+            Standing::Joining { left: None },
+            Standing::Joining { left: owed },
+            Standing::Joined,
+            Standing::Leaving,
+            Standing::Announcing { left: None },
+            Standing::Announcing { left: owed },
         ];
-        for (standing, left, byte) in records {
-            let member = Member {
-                standing,
-                session: SessionId(0x1112_1314_1516_1718),
-                peer: b"peer",
-            };
-            let mut bytes = vec![byte];
-            bytes.extend_from_slice(&left.to_be_bytes());
-            bytes.extend_from_slice(&crate::ledger::signed(member.session, member.peer));
-            assert_eq!(member.encode(), bytes, "{member:?}");
-            assert_eq!(Member::decode(&bytes), Some(member));
-        }
+        let lines: Vec<String> = standings
+            .into_iter()
+            .map(|standing| {
+                let member = Member {
+                    standing,
+                    session: SessionId(0x1112_1314_1516_1718),
+                    peer: b"peer",
+                };
+                let bytes = member.encode();
+                assert_eq!(Member::decode(&bytes), Some(member));
+                format!("{standing:?}: {}\n", hex::encode(bytes))
+            })
+            .collect();
+
+        insta::assert_snapshot!(lines.concat());
+    }
+
+    /// One silo at a time publishes who joins and leaves. A version with
+    /// another subject for the turn elects a publisher of its own beside
+    /// this one, and silos hear each event twice.
+    #[rstest]
+    #[tokio::test]
+    async fn the_publisher_keeps_its_record(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let directory = NatsDirectory::<u8, Postcard>::open(
+            jetstream::new(server.connect().await),
+            &1,
+            &Tokio::current().unwrap(),
+            Postcard,
+            teatro_tokio::seed().unwrap(),
+            &ClusterConfig::default(),
+            &DirectoryConfig::default(),
+        )
+        .await
+        .unwrap();
+        let publisher = directory.publisher();
+        assert!(matches!(publisher.bid().await, Ok(Turn::Mine)));
+        let own = publisher.ledger.member(&publisher.me);
+        let me = publisher.ledger.read(&own).await.unwrap().value.unwrap();
+        let session = Member::decode(&me).unwrap().session;
+
+        let kept = records(
+            server.connect().await,
+            "teatro-directory",
+            "teatro.directory.publisher",
+            &[(format!("{:016x}", session.0), "<session>")],
+        )
+        .await;
+
+        insta::assert_snapshot!(kept);
     }
 
     #[test]

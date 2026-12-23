@@ -1,0 +1,14 @@
+---
+source: crates/teatro-nats/src/directory.rs
+expression: "format!(\"claimed\\n{claimed}released\\n{released}\")"
+---
+claimed
+teatro.directory.claim.00000000000000ab.k012f
+  Nats-Expected-Last-Subject-Sequence: 0
+  <session>000000000000000701
+released
+teatro.directory.claim.00000000000000ab.k012f
+  KV-Operation: PURGE
+  Nats-Expected-Last-Subject-Sequence: <revision>
+  Nats-TTL: 60
+  (empty)

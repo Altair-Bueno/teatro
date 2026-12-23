@@ -1,0 +1,6 @@
+---
+source: crates/teatro-nats/src/wire.rs
+expression: "format!(\"frame: {subject}\\ninbox: {}\", to.inbox(&prefix))"
+---
+frame: teatro.link.right.0000000000000002.left.ffffffffffffffff
+inbox: teatro.link.right.0000000000000002.*.*

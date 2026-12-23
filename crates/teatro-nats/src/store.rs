@@ -878,6 +878,7 @@ mod tests {
     use super::NatsStore;
     use super::NonZeroUsize;
     use super::Position;
+    use super::ScanCursor;
     use super::Shared;
     use super::pull;
     use super::whole_seconds;
@@ -889,6 +890,19 @@ mod tests {
         for (asked, given) in [(0, 1_000), (1, 1_000), (1_001, 2_000), (3_000, 3_000)] {
             assert_eq!(whole_seconds(millis(asked)), millis(given), "{asked} ms");
         }
+    }
+
+    /// A scan returns where to go on, and the caller may hand that to a
+    /// silo of another version, which then refuses it or skips and repeats
+    /// grains.
+    #[test]
+    fn scan_cursors_keep_their_bytes() {
+        let cursor = ScanCursor::from(Position {
+            next: 0x0102_0304_0506_0708,
+            end: 0x1112_1314_1516_1718,
+        });
+
+        insta::assert_snapshot!(hex::encode(cursor.as_bytes()));
     }
 
     async fn shared(server: &Nats) -> Arc<Shared<Postcard>> {

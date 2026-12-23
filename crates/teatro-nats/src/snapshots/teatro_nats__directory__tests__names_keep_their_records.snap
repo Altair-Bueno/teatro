@@ -1,0 +1,7 @@
+---
+source: crates/teatro-nats/src/directory.rs
+expression: "kept(&server, &directory, \"name\").await"
+---
+teatro.directory.name.n6e6f727468
+  Nats-Expected-Last-Subject-Sequence: 0
+  <session>

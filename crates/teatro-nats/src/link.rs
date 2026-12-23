@@ -239,3 +239,95 @@ where
         ready(Ok(sent))
     }
 }}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU64;
+    use core::num::NonZeroU128;
+    use core::time::Duration;
+
+    use bytes::Bytes;
+    use futures_util::StreamExt as _;
+    use futures_util::future::join;
+    use rstest::rstest;
+    use teatro::runtime::Fingerprint;
+    use teatro::runtime::Postcard;
+    use teatro::system::Fate;
+    use teatro::system::Frame;
+    use teatro::system::Header;
+    use teatro::system::Kind;
+    use teatro::system::TraceContext;
+    use teatro_fixtures::Nats;
+    use teatro_fixtures::nats;
+
+    use super::NatsLink;
+    use crate::LinkConfig;
+    use crate::wire::Peer;
+    use crate::wire::Receipt;
+
+    /// A frame crosses as one message: its subject, no headers, and the
+    /// parcel in the links' codec. A silo of a version that reads the
+    /// parcel otherwise answers that it cannot, or takes another frame out
+    /// of it, so old and new silos could not call each other. Nothing is
+    /// stored, so this matters only while both run.
+    #[rstest]
+    #[tokio::test]
+    async fn frames_keep_their_subject_headers_and_payload(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let peer = |name: &'static str, incarnation| Peer {
+            name: name.into(),
+            incarnation,
+        };
+        let settings = LinkConfig::builder().build();
+        let link = NatsLink::new(server.connect().await, peer("left", 1), Postcard, &settings);
+        let peers = server.connect().await;
+        let mut inbox = peers.subscribe("teatro.link.>").await.unwrap();
+        peers.flush().await.unwrap();
+        let frame = Frame {
+            header: Header {
+                interface: Fingerprint::from(0x0123_4567_89ab_cdef),
+                version: 2,
+                message: Fingerprint::from(0xfedc_ba98_7654_3210),
+                kind: Kind::Call(9),
+                ttl: Some(Duration::new(30, 5)),
+                waits: Some(Duration::new(2, 7)),
+                hops: 1,
+                trace: Some(TraceContext {
+                    trace: NonZeroU128::MIN.saturating_add(0x0102_0304),
+                    span: NonZeroU64::MIN.saturating_add(0x1112_1314),
+                    flags: 1,
+                }),
+            },
+            key: Bytes::from_static(b"key"),
+            payload: Bytes::from_static(b"payload"),
+            continuation: None,
+            peer: Some(peer("origin", 3)),
+        };
+        let mut shipment = None;
+        let taken = link.transmit(peer("right", 2), frame, Duration::from_secs(5), |leaving| {
+            shipment = Some(leaving);
+            true
+        });
+        assert!(taken.is_ok());
+        let shipment = shipment.unwrap();
+
+        let (fate, sent) = join(shipment.send(), async {
+            let sent = inbox.next().await.unwrap();
+            let reply = sent.reply.clone().unwrap();
+            peers
+                .publish(reply, Receipt::Accepted.into())
+                .await
+                .unwrap();
+            sent
+        })
+        .await;
+        assert_eq!(fate, Fate::Arrived);
+
+        insta::assert_snapshot!(format!(
+            "{}\nheaders: {:?}\n{}",
+            sent.subject,
+            sent.headers,
+            hex::encode(&sent.payload)
+        ));
+    }
+}

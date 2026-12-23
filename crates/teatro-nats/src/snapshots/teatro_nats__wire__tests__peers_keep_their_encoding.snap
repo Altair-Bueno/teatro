@@ -1,0 +1,5 @@
+---
+source: crates/teatro-nats/src/wire.rs
+expression: "hex::encode(written)"
+---
+046c656674888e98a8c0e0808101

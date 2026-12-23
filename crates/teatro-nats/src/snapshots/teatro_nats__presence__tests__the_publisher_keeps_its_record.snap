@@ -1,0 +1,7 @@
+---
+source: crates/teatro-nats/src/presence.rs
+expression: kept
+---
+teatro.directory.publisher
+  Nats-Expected-Last-Subject-Sequence: 0
+  <session>01

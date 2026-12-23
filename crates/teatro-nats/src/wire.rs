@@ -171,6 +171,7 @@ mod tests {
     use super::Receipt;
     use super::encode;
     use super::named;
+    use crate::LinkConfig;
 
     #[test]
     fn receipts_read_back_as_written() {
@@ -220,8 +221,12 @@ mod tests {
         }
     }
 
+    /// A silo listens on its inbox, and a sender names itself in the
+    /// subject. A silo that writes another subject than its peer listens on
+    /// finds no responders and takes the peer for gone; one that reads the
+    /// sender from another place refuses every parcel.
     #[test]
-    fn subjects_name_their_sender() {
+    fn subjects_keep_their_layout() {
         let to = Peer {
             name: "right".into(),
             incarnation: 2,
@@ -230,12 +235,50 @@ mod tests {
             name: "left".into(),
             incarnation: u64::MAX,
         };
-        let subject = to.subject("teatro.link", &from);
-        assert_eq!(
-            subject,
-            "teatro.link.right.0000000000000002.left.ffffffffffffffff"
-        );
+        let prefix = LinkConfig::builder().build().prefix;
+        let subject = to.subject(&prefix, &from);
         assert_eq!(Peer::sender(&subject), Some(from));
+
+        insta::assert_snapshot!(format!("frame: {subject}\ninbox: {}", to.inbox(&prefix)));
+    }
+
+    /// What a silo answers a parcel with. A sender that does not know an
+    /// answer reads it as unreadable, and cannot tell whether its frame
+    /// arrived.
+    #[test]
+    fn receipts_keep_their_bytes() {
+        let receipts = [
+            Receipt::Accepted,
+            Receipt::Busy,
+            Receipt::Full,
+            Receipt::Fenced(Duration::new(2, 7)),
+            Receipt::Unknown,
+            Receipt::Unreadable,
+            Receipt::Refused,
+        ];
+        let lines: Vec<String> = receipts
+            .into_iter()
+            .map(|receipt| {
+                let bytes = Bytes::from(receipt);
+                format!("{receipt:?}: {}\n", String::from_utf8_lossy(&bytes))
+            })
+            .collect();
+
+        insta::assert_snapshot!(lines.concat());
+    }
+
+    /// A [`Peer`] is also what a directory keeps in claims and records of a
+    /// silo, in the cluster's codec. A version that encodes it otherwise
+    /// reads those of the other as another silo, or not at all.
+    #[test]
+    fn peers_keep_their_encoding() {
+        let peer = Peer {
+            name: "left".into(),
+            incarnation: 0x0102_0304_0506_0708,
+        };
+        let written = encode(&Postcard, &peer, 16, 1024).unwrap();
+
+        insta::assert_snapshot!(hex::encode(written));
     }
 
     #[test]

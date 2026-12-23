@@ -1,0 +1,5 @@
+---
+source: crates/teatro-nats/src/store.rs
+expression: "hex::encode(cursor.as_bytes())"
+---
+01020304050607081112131415161718
