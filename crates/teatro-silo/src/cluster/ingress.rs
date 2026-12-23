@@ -181,6 +181,37 @@ pub(crate) fn outcome_frame<S: Silo>(
     Frame::outcome(continuation, reply, trace, BufferOf::<S>::from(Vec::new()))
 }
 
+/// Warn about the settings of a silo's cluster that its response timeout is
+/// too short for. No refusal: a silo whose messages all carry deadlines works
+/// well with them.
+#[cfg(feature = "tracing")]
+fn warn_of_short_timeout<S: Silo>(silo: &S, renew_every: Duration) {
+    let response_timeout = silo.config().response_timeout;
+    let Some(fenced_retry) = silo.network().map(|network| network.fenced_retry) else {
+        return;
+    };
+    if renew_every >= response_timeout {
+        tracing::warn!(
+            target: crate::trace::CLUSTER,
+            ?renew_every,
+            ?response_timeout,
+            "ClusterConfig::renew_every, the window of a fence, is not shorter than SiloConfig::response_timeout: messages without a deadline of their own may fail during a fence"
+        );
+    }
+    if fenced_retry >= response_timeout {
+        tracing::warn!(
+            target: crate::trace::CLUSTER,
+            ?fenced_retry,
+            ?response_timeout,
+            "ClusterConfig::fenced_retry is not shorter than SiloConfig::response_timeout: messages without a deadline of their own, outcomes of calls included, may be lost at a drain or a fence"
+        );
+    }
+}
+
+/// Nothing hears of the settings, as this silo does not trace.
+#[cfg(not(feature = "tracing"))]
+const fn warn_of_short_timeout<S: Silo>(_: &S, _: Duration) {}
+
 /// What frames sent from the current span tell whoever traces them.
 #[cfg(feature = "tracing")]
 pub(crate) fn sender<S: Silo>(silo: &S) -> Option<TraceContext> {
@@ -1370,6 +1401,7 @@ macro_rules! flavor {
                 boot.on_fence(alarmed::<S>);
                 let (lease, renew_every) = (config.lease, config.renew_every);
                 boot.join(move |silo, hooks| {
+                    crate::cluster::ingress::warn_of_short_timeout(silo, renew_every);
                     let Hooks { reached, fences, undelivered, served } = hooks;
                     let membership = Membership {
                         adverts: served

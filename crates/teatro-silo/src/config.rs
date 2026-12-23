@@ -292,6 +292,11 @@ pub struct ClusterConfig {
     /// least, so a silo fenced once its lease went unconfirmed still holds
     /// them for this long: its activations keep serving what they queued
     /// until [`fence_margin`](Self::fence_margin) before then.
+    ///
+    /// That is the window of a fence, which senders wait out. It should be
+    /// shorter than [`SiloConfig::response_timeout`], or messages without a
+    /// deadline of their own may fail during a fence. A silo starting with
+    /// one that is not warns, with the `tracing` feature, and starts.
     #[builder(default = Duration::from_secs(10))]
     pub renew_every: Duration,
     /// How long before its claims lapse in the directory a fenced silo
@@ -317,6 +322,12 @@ pub struct ClusterConfig {
     /// names no silo for the grain, unless a drain is the reason: a message
     /// told so asks again at this pace, for as long, until a silo hosts the
     /// grain.
+    ///
+    /// It should be shorter than [`SiloConfig::response_timeout`], or a
+    /// message without a deadline of its own, the outcome of a call
+    /// included, gets no second attempt and may be lost at a drain or a
+    /// fence. A silo starting with one that is not warns, with the `tracing`
+    /// feature, and starts.
     #[builder(default = Duration::from_secs(1))]
     pub fenced_retry: Duration,
     /// How many silos may forward a request whose grain moved on before it

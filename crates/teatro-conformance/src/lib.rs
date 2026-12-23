@@ -5013,6 +5013,8 @@ struct Joint<'a, B: Binding> {
 /// Capacities and settings of the suite's cluster silos.
 #[derive(Debug, Clone, Copy)]
 struct Tuning {
+    /// The silos' response timeout.
+    response_timeout: Duration,
     /// The counters' capacities, and the spawner's.
     tight: Tight,
     /// How many deferred turns of a counter trigger a save.
@@ -5049,6 +5051,7 @@ impl Tuning {
     /// Everything unbounded, no deferred turn, and every tick grain on every
     /// silo.
     const LOOSE: Self = Self {
+        response_timeout: RESPONSE_TIMEOUT,
         tight: Tight::LOOSE,
         defer_turns: Capacity::Unbounded,
         defer_for: None,
@@ -5095,11 +5098,11 @@ impl Tuning {
         counters
     }
 
-    /// The settings of a silo tuned so: the suite's response timeout, and
+    /// The settings of a silo tuned so: its response timeout, and
     /// short waits between attempts to deliver a topic item.
     fn silo(&self) -> SiloConfig {
         SiloConfig::builder()
-            .response_timeout(RESPONSE_TIMEOUT)
+            .response_timeout(self.response_timeout)
             .delivery_attempts(self.delivery_attempts)
             .deliveries_per_task(self.deliveries.0)
             .spawn_timeout(Some(self.deliveries.1))
@@ -5642,6 +5645,25 @@ fn lone_silo<H: Harness>(
     Kit::read(right, right_frames, None);
     let late = Late { silo, boot, frames };
     (Client::new(right), running, late)
+}
+
+/// Silos with `response_timeout` join their cluster as `config` says, and
+/// one reaches a grain on the other. What the settings they start with cost
+/// is told to subscribers.
+pub async fn silos_join_with<H: Harness>(
+    binding: H::Binding,
+    response_timeout: Duration,
+    config: ClusterConfig,
+) {
+    let tuning = Tuning {
+        response_timeout,
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Host, Role::Remote);
+    let (left, right, _running) =
+        tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
+    advertised(&binding, Client::new(left)).await;
+    assert_eq!(count(Client::new(right), 1).await, Ok(0));
 }
 
 /// The counter whose messages take the places to [`RIGHT`], which hosts it.

@@ -6,12 +6,15 @@
 use core::fmt;
 use core::future::Future;
 use core::ptr;
+use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::mpsc::channel;
 
 use teatro_conformance as kit;
 use teatro_conformance::Harness as _;
+use teatro_silo::ClusterConfig;
+use teatro_silo::SiloConfig;
 use teatro_tokio::TokioLocal;
 use tokio::runtime::Builder;
 use tracing::Event;
@@ -352,4 +355,45 @@ fn what_gets_lost_is_told() {
     assert!(forwarded.told(Level::WARN, "frame lost"));
     let lapsed = Trace::of(kit::silos_whose_lease_lapsed_fence_at_once::<Harness>);
     assert!(lapsed.told(Level::WARN, "silo fenced"));
+}
+
+/// What a subscriber hears of the settings of silos that join as `config`
+/// says, with the default response timeout.
+fn joined(config: ClusterConfig) -> Trace {
+    Trace::of(move |binding| kit::silos_join_with::<Harness>(binding, response_timeout(), config))
+}
+
+fn response_timeout() -> Duration {
+    SiloConfig::builder().build().response_timeout
+}
+
+#[test]
+fn default_settings_raise_no_warning() {
+    let trace = joined(ClusterConfig::default());
+    assert!(
+        !trace.told(Level::WARN, "response_timeout"),
+        "{:?}",
+        trace.events
+    );
+}
+
+#[test]
+fn a_fence_window_as_long_as_the_response_timeout_is_told() {
+    let config = ClusterConfig::builder()
+        .lease(response_timeout() * 2)
+        .renew_every(response_timeout())
+        .build();
+    let trace = joined(config);
+    assert!(trace.told(Level::WARN, "renew_every"));
+    assert!(!trace.told(Level::WARN, "fenced_retry"));
+}
+
+#[test]
+fn a_retry_as_long_as_the_response_timeout_is_told() {
+    let config = ClusterConfig::builder()
+        .fenced_retry(response_timeout())
+        .build();
+    let trace = joined(config);
+    assert!(trace.told(Level::WARN, "fenced_retry"));
+    assert!(!trace.told(Level::WARN, "renew_every"));
 }
