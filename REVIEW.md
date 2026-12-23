@@ -20,7 +20,7 @@ Look for what the tools cannot see:
 - **State that outlives a retry.** A place in a queue, a deadline or a count belongs to the message, not to one registration or attempt, or each retry starts it anew.
 - **Repeats and batches.** A step moved into a retry loop runs again on state that others may have changed: it names what the first attempt found. When work is retried in batches, check what one bad item does to the good ones before it. State recorded only after several steps succeeded is lost when one fails half way: record the intention first.
 - **What a panic still does.** It ends the process, but whatever is dropped before the abort may still act: a dropped sink answers its caller. A panic in a future that many requests share ends them all.
-- **Waking runs foreign code.** A waker may drop a permit or a receiver of the same channel, so code queues its own waker before it wakes another, or it sleeps through that news.
+- **Wakers run foreign code.** Cloning, waking and dropping one may drop a permit or a receiver of the same channel, or poll a sender of it. So state is whole before any of them, and code that cloned looks again before it waits, or it sleeps through that news.
 - **Waiting inside a turn.** A turn that awaits a grain which may be awaiting this one stalls until the timeout. A pinned grain that awaits in a write turn holds up all its callers.
 - **Remote and local alike.** A grain on another silo must behave as one on this silo. A difference needs a decision.
 - **Every kind of silo.** Follow the change on a silo that only calls the grain and never hosts it, one that may host it but has not advertised yet or prefers not to, one that is draining or fenced itself, and one without a network.
