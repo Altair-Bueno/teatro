@@ -1000,8 +1000,10 @@ impl<S: Silo> Boot<S> {
     /// grains, such as those that decode what a peer sent, or one the
     /// application spawned: on tokio it ends only that task. An
     /// [undelivered hook](Self::on_undelivered) is the exception, as is a
-    /// loop that runs under [`fatal`](crate::fatal), such as the listener and
-    /// the firings of teatro-nats or the firings of teatro-turso.
+    /// loop that runs under [`fatal`](crate::fatal), such as the listener,
+    /// the firings, the upkeep and the presence publisher of teatro-nats, the
+    /// lease watch and the presence publisher of teatro-etcd, and the firings
+    /// of teatro-turso. The last message of the process names what panicked.
     ///
     /// # Errors
     ///
