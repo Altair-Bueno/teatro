@@ -43,6 +43,7 @@ use teatro::system::Frame;
 use teatro::system::Leave;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::SpawnApi;
@@ -173,7 +174,7 @@ impl<C: Send> Handle<Locate<Bytes, Peer>, C> for Borders {
         &mut self,
         _: Locate<Bytes, Peer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Option<Peer>, Infallible>> + Send {
+    ) -> impl Future<Output = Result<Located<Peer>, Infallible>> + Send {
         let named = if self.borders.len() > 1 {
             Some(self.borders.remove(0))
         } else {
@@ -182,7 +183,7 @@ impl<C: Send> Handle<Locate<Bytes, Peer>, C> for Borders {
         if let Some(border) = &named {
             let _test_gone = self.located.send(border.clone());
         }
-        ready(Ok(named))
+        ready(Ok(named.map_or(Located::Nowhere, Located::At)))
     }
 }
 

@@ -32,6 +32,7 @@ use teatro::runtime::Postcard;
 use teatro::system::DirectoryApi;
 use teatro::system::Kind;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Loss;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -327,7 +328,10 @@ async fn holder(client: Client<Node>, key: u32) -> Option<Peer> {
         .request(&GrainId::<Dir>::new(()), locate)
         .await
         .ok()?;
-    awaiting.reply().await.ok()?
+    match awaiting.reply().await {
+        Ok(Located::At(holder)) => Some(holder),
+        Ok(Located::Draining | Located::Nowhere) | Err(_) => None,
+    }
 }
 
 /// Whether `check` held within [`PATIENCE`].

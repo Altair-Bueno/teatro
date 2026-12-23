@@ -25,6 +25,7 @@ use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
@@ -166,7 +167,7 @@ impl<B: 'static, P: 'static> Asking<B, P> {
         R: Respond<Locate<B, P>> + Respond<Claim<B, P>>,
     {
         match self {
-            Self::Locate(_) => Respond::<Locate<B, P>>::respond(responder, Some(peer)),
+            Self::Locate(_) => Respond::<Locate<B, P>>::respond(responder, Located::At(peer)),
             Self::Claim(_) => Respond::<Claim<B, P>>::respond(responder, Err(Claimed(peer))),
         }
     }
@@ -378,10 +379,10 @@ duplicate! {
     query_trait maybe_send message reply agreed bounds;
     [LocalQuery] [] [Claim<B, P>] [Result<(), Claimed<P>>] [Ok(())] [];
     [LocalQuery] [] [Release<B>] [()] [()] [];
-    [LocalQuery] [] [Locate<B, P>] [Option<P>] [None] [];
+    [LocalQuery] [] [Locate<B, P>] [Located<P>] [Located::Nowhere] [];
     [Query] [+ Send] [Claim<B, P>] [Result<(), Claimed<P>>] [Ok(())] [P: Send];
     [Query] [+ Send] [Release<B>] [()] [()] [];
-    [Query] [+ Send] [Locate<B, P>] [Option<P>] [None] [P: Send];
+    [Query] [+ Send] [Locate<B, P>] [Located<P>] [Located::Nowhere] [P: Send];
 ]
 impl<B: 'static, P: 'static, C> query_trait<message, C> for Alone<B, P>
 where

@@ -48,10 +48,12 @@ use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
 use teatro::system::Frame;
 use teatro::system::Header;
+use teatro::system::Hosting;
 use teatro::system::Kind;
 use teatro::system::Leave;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Loss;
 use teatro::system::Publish;
 use teatro::system::Release;
@@ -88,6 +90,7 @@ use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
+use teatro_silo::pick_advertiser;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
@@ -397,7 +400,7 @@ pub(super) trait RegistryApi {
 /// number of the claim. Every silo has an address of its own, for one run.
 #[derive(Debug, Default, teatro::Dispatch)]
 pub(super) struct Registry {
-    advertised: Vec<(Fingerprint, Eligible<Bytes>, Peer, u16)>,
+    advertised: Vec<(Peer, Advertise<Bytes>)>,
     claims: Vec<(Fingerprint, Bytes, Peer, ClaimNumber)>,
 }
 
@@ -416,19 +419,20 @@ impl Registry {
             .map(|(_, _, holder, _)| holder.clone())
     }
 
-    fn locate(&self, interface: Fingerprint, key: &[u8]) -> Option<Peer> {
-        self.holder(interface, key).or_else(|| {
-            self.advertised
-                .iter()
-                .find(|(at, eligible, _, _)| {
-                    *at == interface
-                        && match eligible {
-                            Eligible::AnyKey => true,
-                            Eligible::Key(only) => only == key,
-                        }
-                })
-                .map(|(_, _, peer, _)| peer.clone())
-        })
+    fn locate(&self, interface: Fingerprint, version: u16, key: &[u8]) -> Located<Peer> {
+        if let Some(holder) = self.holder(interface, key) {
+            return Located::At(holder);
+        }
+        let covering = self.advertised.iter().filter(|(_, advert)| {
+            advert.interface == interface
+                && match &advert.eligible {
+                    Eligible::AnyKey => true,
+                    Eligible::Key(only) => only == key,
+                }
+        });
+        let advertisers =
+            covering.map(|(peer, advert)| (advert.version, advert.hosting, peer.clone()));
+        pick_advertiser(advertisers, version, 0)
     }
 }
 
@@ -452,7 +456,7 @@ where
     fn handle(&mut self, _: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> + Send {
         let asking = cx.id().key().clone();
         self.claims.retain(|(_, _, holder, _)| *holder != asking);
-        self.advertised.retain(|(_, _, peer, _)| *peer != asking);
+        self.advertised.retain(|(peer, _)| *peer != asking);
         ready(Ok(()))
     }
 }
@@ -467,11 +471,13 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         let asking = cx.id().key().clone();
-        self.advertised
-            .retain(|(at, _, peer, _)| !(*at == advert.interface && *peer == asking));
-        if !advert.lease.is_zero() {
-            self.advertised
-                .push((advert.interface, advert.eligible, asking, advert.version));
+        self.advertised.retain(|(peer, before)| {
+            !(before.interface == advert.interface
+                && before.eligible == advert.eligible
+                && *peer == asking)
+        });
+        if advert.hosting != Hosting::Withdrawn {
+            self.advertised.push((asking, advert));
         }
         ready(Ok(()))
     }
@@ -535,8 +541,12 @@ where
         &mut self,
         locate: Locate<Bytes, Peer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Option<Peer>, NoReply>> + Send {
-        ready(Ok(self.locate(locate.interface, &locate.key)))
+    ) -> impl Future<Output = Result<Located<Peer>, NoReply>> + Send {
+        ready(Ok(self.locate(
+            locate.interface,
+            locate.version,
+            &locate.key,
+        )))
     }
 }
 
@@ -902,7 +912,7 @@ async fn advertised(client: Client<Node>, asking: &Peer) -> bool {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(CallError::Refused),
         };
-        if matches!(found, Ok(Some(_))) {
+        if matches!(found, Ok(Located::At(_))) {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1069,7 +1079,10 @@ async fn holder(client: Client<Node>, key: u32) -> Option<Peer> {
         .request(&GrainId::<RegistryApi>::new(anyone()), locate)
         .await
         .ok()?;
-    found.reply().await.ok()?
+    match found.reply().await {
+        Ok(Located::At(holder)) => Some(holder),
+        Ok(Located::Draining | Located::Nowhere) | Err(_) => None,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1159,7 +1172,7 @@ async fn forget(client: Client<Node>, silo: &Peer, key: u32) {
         interface,
         version: TallyApi::VERSION,
         eligible: Eligible::AnyKey,
-        lease: Duration::ZERO,
+        hosting: Hosting::Withdrawn,
     };
     let withdrawn = client.request(&registry, withdraw).await.unwrap();
     assert!(withdrawn.reply().await.is_ok());

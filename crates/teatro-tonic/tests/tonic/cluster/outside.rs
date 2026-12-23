@@ -19,6 +19,7 @@ use prost::Message as _;
 use rcgen::CertificateParams;
 use rcgen::KeyPair;
 use teatro::system::ClaimNumber;
+use teatro::system::Hosting;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_tonic::ClientCertificates;
@@ -264,7 +265,7 @@ async fn outsider(
         interface: Fingerprint::interface::<TallyApi>(),
         version: 1,
         eligible: Eligible::AnyKey,
-        lease: PATIENCE,
+        hosting: Hosting::Open,
     };
     let registry = GrainId::<RegistryApi>::new(to.clone());
     let advertised = Client::new(silo).request(&registry, hosts).await.unwrap();

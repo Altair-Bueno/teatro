@@ -16,6 +16,7 @@ use teatro::system::Advertise;
 use teatro::system::Eligible;
 use teatro::system::Frame;
 use teatro::system::Header;
+use teatro::system::Hosting;
 use teatro::system::Kind;
 use teatro::system::Loss;
 use teatro::system::SpawnApi;
@@ -222,7 +223,7 @@ async fn sender(peer: &Peer, cluster: ClusterConfig) -> Site {
         interface: Fingerprint::interface::<KeptApi>(),
         version: 1,
         eligible: Eligible::AnyKey,
-        lease: PATIENCE,
+        hosting: Hosting::Open,
     };
     let registry = GrainId::<RegistryApi>::new(peer.clone());
     let advertised = site.caller.0.request(&registry, hosts).await.unwrap();

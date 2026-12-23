@@ -32,6 +32,7 @@ use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Loss;
 use teatro::system::SpawnApi;
 use teatro::system::Undeliverable;
@@ -597,7 +598,7 @@ impl Caller {
         let found = eventually(|| async {
             let locate = Locate::new(interface, 1, key.clone());
             let located = self.0.request(&registry, locate).await.unwrap();
-            located.reply().await.unwrap().is_some()
+            matches!(located.reply().await.unwrap(), Located::At(_))
         })
         .await;
         assert!(found, "no silo advertised {hosting:?}");

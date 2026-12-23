@@ -33,6 +33,7 @@ use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Receive;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -291,7 +292,7 @@ async fn advertised(client: Client<Node>) -> bool {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(CallError::Refused),
         };
-        if matches!(found, Ok(Some(_))) {
+        if matches!(found, Ok(Located::At(_))) {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;

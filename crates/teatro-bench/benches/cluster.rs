@@ -35,6 +35,7 @@ use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::SpawnApi;
@@ -256,8 +257,9 @@ impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Always {
         &mut self,
         _: Locate<Bytes, Peer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Option<Peer>, Infallible>> {
-        ready(Ok(self.0.clone()))
+    ) -> impl Future<Output = Result<Located<Peer>, Infallible>> {
+        let holder = self.0.clone();
+        ready(Ok(holder.map_or(Located::Nowhere, Located::At)))
     }
 }
 

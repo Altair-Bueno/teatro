@@ -25,8 +25,10 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
+use teatro::system::Hosting;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
@@ -91,13 +93,13 @@ duplicate! {
     [LocalHandle] [] [Advertise<Vec<u8>>] [()] [()];
     [LocalHandle] [] [Release<Vec<u8>>] [()] [()];
     [LocalHandle] [] [Claim<Vec<u8>, Peer>] [Result<(), Claimed<Peer>>] [Err(Claimed(HOLDER))];
-    [LocalHandle] [] [Locate<Vec<u8>, Peer>] [Option<Peer>] [Some(HOLDER)];
+    [LocalHandle] [] [Locate<Vec<u8>, Peer>] [Located<Peer>] [Located::At(HOLDER)];
     [Handle] [+ Send] [Renew] [Result<Term, Superseded>] [Err(Superseded)];
     [Handle] [+ Send] [Leave] [()] [()];
     [Handle] [+ Send] [Advertise<Vec<u8>>] [()] [()];
     [Handle] [+ Send] [Release<Vec<u8>>] [()] [()];
     [Handle] [+ Send] [Claim<Vec<u8>, Peer>] [Result<(), Claimed<Peer>>] [Err(Claimed(HOLDER))];
-    [Handle] [+ Send] [Locate<Vec<u8>, Peer>] [Option<Peer>] [Some(HOLDER)];
+    [Handle] [+ Send] [Locate<Vec<u8>, Peer>] [Located<Peer>] [Located::At(HOLDER)];
 ]
 impl<C> handle_trait<message, C> for Domain {
     fn handle(
@@ -272,9 +274,9 @@ macro_rules! scenarios {
                     replace(silo, routes).await;
                     let claimed = ask(silo, claim::<DeviceApi>(7)).await.unwrap();
                     assert_eq!(claimed, Err(Claimed(SECOND)));
-                    assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(Some(SECOND)));
+                    assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(Located::At(SECOND)));
                     // No route is left of the first table.
-                    assert_eq!(ask(silo, locate::<OtherApi>(7)).await, Ok(Some(HOLDER)));
+                    assert_eq!(ask(silo, locate::<OtherApi>(7)).await, Ok(Located::At(HOLDER)));
                     replace(silo, Routes::new()).await;
                     let claimed = ask(silo, claim::<DeviceApi>(7)).await.unwrap();
                     assert_eq!(claimed, Err(Claimed(HOLDER)));
@@ -308,15 +310,15 @@ macro_rules! scenarios {
                 });
                 let scenario = async {
                     for _ in 0..3 {
-                        assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(Some(KEYED)));
+                        assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(Located::At(KEYED)));
                         let claimed = ask(silo, claim::<DeviceApi>(7)).await.unwrap();
                         assert_eq!(claimed, Err(Claimed(KEYED)));
                         tokio::time::advance(Duration::from_secs(1)).await;
                     }
-                    assert_eq!(ask(silo, locate::<OtherApi>(7)).await, Ok(Some(KEYED)));
+                    assert_eq!(ask(silo, locate::<OtherApi>(7)).await, Ok(Located::At(KEYED)));
                     assert!(asked.try_recv().is_err(), "the domain heard of a route");
 
-                    assert_eq!(ask(silo, locate::<OtherApi>(8)).await, Ok(Some(HOLDER)));
+                    assert_eq!(ask(silo, locate::<OtherApi>(8)).await, Ok(Located::At(HOLDER)));
                     let claimed = ask(silo, claim::<OtherApi>(8)).await.unwrap();
                     assert_eq!(claimed, Err(Claimed(HOLDER)));
                     let (interface, lease) =
@@ -326,7 +328,7 @@ macro_rules! scenarios {
                         interface,
                         version: 1,
                         eligible: Eligible::AnyKey,
-                        lease,
+                        hosting: Hosting::Open,
                     };
                     assert_eq!(ask(silo, advertise).await, Ok(()));
                     let release = Release {
@@ -366,7 +368,10 @@ macro_rules! scenarios {
                 let scenario = async {
                     let (mut located, mut claimed) = (HashSet::new(), HashSet::new());
                     for _ in 0..64 {
-                        located.insert(ask(silo, locate::<DeviceApi>(8)).await.unwrap().unwrap());
+                        let Ok(Located::At(border)) = ask(silo, locate::<DeviceApi>(8)).await else {
+                            panic!("the border stands in for the directory");
+                        };
+                        located.insert(border);
                         let held = ask(silo, claim::<DeviceApi>(8)).await.unwrap();
                         claimed.insert(held.unwrap_err().0);
                         tokio::time::advance(Duration::from_secs(6)).await;
@@ -383,7 +388,7 @@ macro_rules! scenarios {
                 let scenario = async {
                     let lease = Duration::from_secs(1);
                     assert_eq!(ask(silo, Renew { lease }).await, Ok(Ok(Term::OPENING)));
-                    assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(None));
+                    assert_eq!(ask(silo, locate::<DeviceApi>(7)).await, Ok(Located::Nowhere));
                     assert_eq!(ask(silo, claim::<DeviceApi>(7)).await.unwrap(), Ok(()));
                     assert_eq!(ask(silo, Leave).await, Ok(()));
                     assert_eq!(ask(silo, Renew { lease }).await, Err(NoReply));

@@ -35,6 +35,7 @@ use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Receive;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -272,7 +273,7 @@ pub async fn advertised(client: Client<Pool>, config: &BenchConfig) -> bool {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(CallError::Refused),
         };
-        if matches!(found, Ok(Some(_))) {
+        if matches!(found, Ok(Located::At(_))) {
             return true;
         }
         tokio::time::sleep(config.poll_every).await;
