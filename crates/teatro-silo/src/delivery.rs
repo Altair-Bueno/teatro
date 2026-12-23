@@ -842,12 +842,14 @@ macro_rules! delivery {
             /// [fenced](Loss::Fenced) or [refused](Loss::Refused), whichever
             /// kept it back last; or as [lost](Loss::Lost) when its link
             /// never told whether it took it, as it may have run then.
+            /// Tells whether any was given up.
             pub(crate) async fn hand_back<J, S>(
                 silo: &'static S,
                 key: J::Key,
                 leftovers: alloc::vec::Vec<Envelope<J, S, Mail<J, S>>>,
                 cutoff: Option<Duration>,
-            ) where
+            ) -> bool
+            where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
                 $($routed)*
@@ -858,7 +860,7 @@ macro_rules! delivery {
                     let until = cutoff.map_or(until, |cutoff| until.min(cutoff));
                     hand_on::<J, S>(silo, key.clone(), envelope, until)
                 });
-                futures_util::future::join_all(handing).await;
+                futures_util::future::join_all(handing).await.into_iter().any(|gave_up| gave_up)
             }
 
             /// Hand `envelope` on to the grain `key`, asking its activator
@@ -866,13 +868,15 @@ macro_rules! delivery {
             /// or the silo it names did not take it, until `until`, then
             /// give it up as [`hand_back`] says. A silo without a network
             /// that answers for no activation, as while it drains, gives it
-            /// up at once: the grain can live nowhere else.
+            /// up at once: the grain can live nowhere else. Tells whether it
+            /// was given up.
             async fn hand_on<J, S>(
                 silo: &'static S,
                 key: J::Key,
                 envelope: Envelope<J, S, Mail<J, S>>,
                 until: Duration,
-            ) where
+            ) -> bool
+            where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
                 $($routed)*
@@ -897,14 +901,14 @@ macro_rules! delivery {
                     let nowhere = silo.network().is_none() && matches!(delivered, Err(Refusal::Refused(_)));
                     let loss;
                     (envelope, loss) = match (delivered, handover) {
-                        (Ok(()), _) => return,
+                        (Ok(()), _) => return false,
                         (Err(Refusal::Remote(peer, at, envelope)), Some(handover)) => {
                             match cross::<J, S>(silo, peer.clone(), &at, envelope, handover).await {
-                                Crossed::Sent => return,
+                                Crossed::Sent => return false,
                                 Crossed::Unconfirmed(envelope) => {
                                     evict::<J, S>(silo, at, peer, None).await;
                                     give_up::<J, S>(silo, envelope, None, Loss::Lost);
-                                    return;
+                                    return true;
                                 }
                                 Crossed::Unfit(envelope) => (envelope, Loss::Refused),
                                 Crossed::Refused(envelope) => {
@@ -920,7 +924,7 @@ macro_rules! delivery {
                     };
                     if nowhere || !wait_out(silo, Duration::ZERO, until).await {
                         give_up_queued::<J, S>(silo, &key, envelope, loss);
-                        return;
+                        return true;
                     }
                 }
             }

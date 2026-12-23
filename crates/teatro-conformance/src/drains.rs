@@ -65,6 +65,7 @@ use super::BusApi;
 use super::Busy;
 use super::Count;
 use super::CounterApi;
+use super::FENCE_MARGIN;
 use super::Get;
 use super::HELD;
 use super::Hang;
@@ -74,6 +75,7 @@ use super::KitInbox;
 use super::KitReceipt;
 use super::LEFT;
 use super::Listen;
+use super::Note;
 use super::POOL;
 use super::PoolApi;
 use super::RESPONSE_TIMEOUT;
@@ -100,6 +102,7 @@ use super::directory;
 use super::drain_fully;
 use super::draining_cluster;
 use super::eventually;
+use super::fenced_config;
 use super::from_right;
 use super::held_turn;
 use super::hold_the_spawner;
@@ -1213,4 +1216,66 @@ pub async fn drains_after_one_that_a_turn_outlasted_wait_for_it<H: Harness>(bind
             "another silo may claim the grain after drain {time}"
         );
     }
+}
+
+/// Drain the only silo that hosts counters while the store holds the last
+/// save of counter [`HELD`], and let that save end once `send` has sent the
+/// counter something. Returns how the drain ended, and what `send` did.
+async fn sent_to_the_last_host<H: Harness, T>(
+    binding: H::Binding,
+    send: impl AsyncFnOnce(Client<Kit<H::Binding>>, GrainId<CounterApi>) -> T,
+) -> (Drained, T) {
+    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
+    let saves = SaveGate {
+        entered,
+        release: released,
+    };
+    let tuning = Tuning {
+        defer_turns: Capacity::from_const(100),
+        ..Tuning::LOOSE
+    };
+    let (_left, silo, running) = steered_cluster::<H>(
+        binding,
+        (Role::Remote, Role::Host),
+        None,
+        fenced_config(FENCE_MARGIN),
+        tuning,
+        (Some(saves), (None, None), None, None, None),
+    );
+    let client = Client::new(silo);
+    let noted = ask::<_, CounterApi, _>(client, HELD, Note { n: 1 }).await;
+    assert_eq!(noted, Ok(1));
+    join(running.drain(DrainConfig::default()), async {
+        let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+        assert_eq!(saving, Some(HELD), "the retiring activation never saved");
+        let told = send(client, GrainId::new(HELD)).await;
+        drop(release);
+        told
+    })
+    .await
+}
+
+/// A drain that gives up a one-way message taken in for a retiring
+/// activation, as no other silo hosts its grain, says that it was cut short.
+pub async fn drains_are_cut_short_by_messages_no_silo_takes<H: Harness>(binding: H::Binding) {
+    let (drained, posted) = sent_to_the_last_host::<H, _>(binding, async |client, grain| {
+        client.post_local(&grain, Add(1)).await.is_ok()
+    })
+    .await;
+    assert!(posted, "the one-way message was refused at once");
+    assert_eq!(drained, cut_short(0));
+}
+
+/// A drain that gives up a call taken in for a retiring activation, as no
+/// other silo hosts its grain, says that it was cut short, and the caller
+/// gets an error.
+pub async fn drains_are_cut_short_by_calls_no_silo_takes<H: Harness>(binding: H::Binding) {
+    let (drained, asked) = sent_to_the_last_host::<H, _>(binding, async |client, grain| {
+        client.request_local(&grain, Add(1)).await.ok()
+    })
+    .await;
+    assert!(asked.is_some(), "the call was refused at once");
+    assert_eq!(reply(asked).await, Err(CallError::Refused));
+    assert_eq!(drained, cut_short(0));
 }

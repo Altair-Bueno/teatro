@@ -350,7 +350,8 @@ macro_rules! flavor {
             /// Drain the activator of `I` until `until`, when given,
             /// handing what reached its grains while their activations
             /// retired on to their next activations, and tell how that
-            /// went: see [`Running::drain`](crate::Running::drain).
+            /// went, cut short too when one of those messages was given
+            /// up: see [`Running::drain`](crate::Running::drain).
             async fn drain<I, S>(silo: &'static S, until: Option<Duration>) -> Drained
             where
                 I: GrainInterface<Key: Hash>,
@@ -377,7 +378,9 @@ macro_rules! flavor {
                         {
                             return Poll::Ready(Some(Some(report)));
                         }
-                        while let Poll::Ready(Some(())) = handing.poll_next_unpin(cx) {}
+                        while let Poll::Ready(Some(gave_up)) = handing.poll_next_unpin(cx) {
+                            drained.cut_short = gave_up || drained.cut_short;
+                        }
                         let ended = finished.is_terminated() || finished.as_mut().poll(cx).is_ready();
                         if ended && !reading && handing.is_empty() {
                             return Poll::Ready(None);
@@ -410,7 +413,7 @@ macro_rules! flavor {
                         DrainReport::Unsaved(_) => drained.unsaved += 1,
                     }
                 }
-                while let Some(()) = handing.next().await {}
+                while handing.next().await.is_some() {}
                 drained.cut_short = true;
                 drained
             }
@@ -422,13 +425,14 @@ macro_rules! flavor {
             /// host until `window`, the end of the drain's window, or the
             /// response timeout after the one before it left, whichever
             /// comes first; once one waited that long, the others are given
-            /// up with it rather than each waiting in turn.
+            /// up with it rather than each waiting in turn. Tells whether
+            /// any was given up.
             async fn hand_parked<I, S>(
                 silo: &'static S,
                 key: I::Key,
                 mut inbox: Inbox<I, S, Mail<I, S>>,
                 window: Option<Duration>,
-            )
+            ) -> bool
             where
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
@@ -440,18 +444,21 @@ macro_rules! flavor {
                     window.map_or(timeout, |window| window.min(timeout))
                 };
                 let mut cutoff = next();
+                let mut gave_up = false;
                 for envelope in leftovers::<I, S>(&mut inbox, None).await {
                     if silo.binding().now() >= cutoff {
                         delivery::give_up::<I, S>(silo, envelope, None, Loss::Refused);
+                        gave_up = true;
                         continue;
                     }
                     let parked = alloc::vec![envelope];
                     let until = Some(cutoff);
-                    delivery::hand_back::<I, S>(silo, key.clone(), parked, until).await;
+                    gave_up |= delivery::hand_back::<I, S>(silo, key.clone(), parked, until).await;
                     if silo.binding().now() < cutoff {
                         cutoff = next();
                     }
                 }
+                gave_up
             }
 
             /// Give up every message queued in `inbox` for a grain whose
@@ -497,7 +504,7 @@ macro_rules! flavor {
                 let handing = Box::pin(async move {
                     drop(done);
                     retired::<I, S>(silo, key.clone(), generation, unsaved).await;
-                    delivery::hand_back::<I, S>(silo, key, leftovers, None).await;
+                    let _gave_up = delivery::hand_back::<I, S>(silo, key, leftovers, None).await;
                 });
                 select(handing, pin!(hold_drains::<S>(stop))).await;
             }

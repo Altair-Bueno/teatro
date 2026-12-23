@@ -6312,7 +6312,8 @@ pub async fn one_way_messages_from_a_draining_silo_reach_grains_remembered_on_it
 }
 
 /// When no other silo may host a grain, a sender on its draining silo
-/// waits for one until its message's deadline, and fails only then.
+/// waits for one until its message's deadline, and fails only then. The
+/// drain, which had taken the message in, says that it was cut short.
 pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder()
         .fenced_retry(Duration::from_millis(20))
@@ -6329,7 +6330,7 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
         )
         .await
         .ok();
-    let ((added, waited), ()) = join(
+    let ((added, waited), drained) = join(
         async {
             binding.sleep(RETIRING / 4).await;
             let sent = binding.now();
@@ -6338,11 +6339,12 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
         },
         async {
             binding.sleep(RETIRING / 8).await;
-            drain_fully(&running).await;
+            running.drain(DrainConfig::default()).await
         },
     )
     .await;
     assert_eq!(reply(busy).await, Ok(()));
+    assert!(drained.cut_short, "the drain ended {drained:?}");
     assert!(
         matches!(added, Err(CallError::Refused | CallError::NoReply)),
         "{added:?}"
@@ -7839,7 +7841,8 @@ pub async fn drains_wait_for_outcomes_sent_on_for_a_retiring_grain<H: Harness>(
 
 /// A call from another silo to a grain whose only host drains waits for a
 /// host until its message's deadline, and fails only then, with no reply,
-/// rather than at its first retry.
+/// rather than at its first retry. The drain, which had taken the call in,
+/// says that it was cut short.
 pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H: Harness>(
     binding: H::Binding,
 ) {
@@ -7859,7 +7862,7 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
         )
         .await
         .ok();
-    let ((added, waited), ()) = join(
+    let ((added, waited), drained) = join(
         async {
             binding.sleep(RETIRING / 4).await;
             let sent = binding.now();
@@ -7868,11 +7871,12 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
         },
         async {
             binding.sleep(RETIRING / 8).await;
-            drain_fully(&running).await;
+            running.drain(DrainConfig::default()).await
         },
     )
     .await;
     assert_eq!(reply(busy).await, Ok(()));
+    assert!(drained.cut_short, "the drain ended {drained:?}");
     assert!(
         matches!(added, Err(CallError::Refused | CallError::NoReply)),
         "{added:?}"
@@ -8590,7 +8594,8 @@ async fn drain_fully<S: Silo>(running: &Running<S>) {
 
 /// A drain of the last silo that may host a grain gives up the messages
 /// taken in for it within one response timeout of the activation's end,
-/// all of them together, rather than one response timeout per message.
+/// all of them together, rather than one response timeout per message, and
+/// says that it was cut short.
 pub async fn drains_of_the_last_host_give_parked_messages_up_together<H: Harness>(
     binding: H::Binding,
 ) {
@@ -8608,7 +8613,7 @@ pub async fn drains_of_the_last_host_give_parked_messages_up_together<H: Harness
         .await
         .ok();
     let started = binding.now();
-    let (posted, ()) = join(
+    let (posted, drained) = join(
         async {
             binding.sleep(RETIRING / 4).await;
             let mut posted = 0;
@@ -8619,12 +8624,13 @@ pub async fn drains_of_the_last_host_give_parked_messages_up_together<H: Harness
             }
             posted
         },
-        drain_fully(&running),
+        running.drain(DrainConfig::default()),
     )
     .await;
     let took = binding.now().saturating_sub(started);
     assert_eq!(reply(busy).await, Ok(()));
     assert_eq!(posted, QUEUED, "one-way messages were refused at once");
+    assert!(drained.cut_short, "the drain ended {drained:?}");
     assert!(
         took < RETIRING + RESPONSE_TIMEOUT * 2,
         "the drain took {took:?}"
@@ -15368,6 +15374,8 @@ macro_rules! conformance_tests {
             grains_whose_turn_outlasts_a_drain_move_once_their_claim_lapsed,
             drains_past_their_window_fence_without_their_directory,
             drains_after_one_that_a_turn_outlasted_wait_for_it,
+            drains_are_cut_short_by_messages_no_silo_takes,
+            drains_are_cut_short_by_calls_no_silo_takes,
         );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>
