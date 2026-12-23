@@ -596,6 +596,10 @@ impl Wake<Shared> for Bomb {
         Box::pin(async { panic!("{PANIC}") })
     }
 
+    fn another(&self) -> Box<dyn Wake<Shared> + Send + Sync> {
+        Box::new(Self)
+    }
+
     fn hash_into(&self, state: &mut dyn Hasher) {
         state.write_u8(0);
     }

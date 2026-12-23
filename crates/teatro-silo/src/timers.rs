@@ -43,7 +43,6 @@ use teatro::system::ReminderName;
 use teatro::system::Start;
 use teatro::system::TimerApi;
 
-use crate::binding::Binding as _;
 use crate::binding::Route;
 use crate::binding::Silo;
 use crate::clock::ClockApi;
@@ -52,6 +51,7 @@ use crate::cluster::encode_mail;
 use crate::config::FiringConfig;
 use crate::config::Pacing;
 use crate::config::TimersConfig;
+use crate::delivery::Whereabouts;
 use crate::host::Host;
 use crate::host::Implemented;
 use crate::stored::Stored;
@@ -1044,23 +1044,29 @@ macro_rules! flavor {
                 let silo = self.silo;
                 let key = self.key.clone();
                 Box::pin(async move {
-                    let began = silo.binding().now();
-                    let grain = GrainId::<J>::new(key.clone());
+                    match crate::delivery::$flavor::await_host::<J, S>(silo, key.clone()).await {
+                        Whereabouts::Somewhere => {}
+                        Whereabouts::Doubtful => return crate::clock::Told::Missed,
+                        Whereabouts::Nowhere => {
+                            let kept = Route::<J>::host(silo).store_outlives_silo();
+                            return crate::clock::Told::Nowhere { kept };
+                        }
+                    }
+                    let grain = GrainId::<J>::new(key);
                     let answered = match crate::context::Client::new(silo).$request::<J, Due>(&grain, Due).await {
                         Ok(awaiting) => awaiting.reply().await.is_ok(),
                         Err(_) => false,
                     };
                     if answered {
-                        return crate::clock::Told::Answered;
+                        crate::clock::Told::Answered
+                    } else {
+                        crate::clock::Told::Missed
                     }
-                    let waited = silo.binding().now().saturating_sub(began);
-                    let whole = silo.network().is_none() || waited >= silo.config().response_timeout;
-                    if whole && crate::delivery::$flavor::nowhere::<J, S>(silo, key).await {
-                        let kept = Route::<J>::host(silo).store_outlives_silo();
-                        return crate::clock::Told::Nowhere { kept };
-                    }
-                    crate::clock::Told::Missed
                 })
+            }
+
+            fn another(&self) -> Box<<$kind as crate::clock::ClockFlavor>::Wake> {
+                Box::new(Self { silo: self.silo, key: self.key.clone() })
             }
 
             fn due(&self) -> $task {

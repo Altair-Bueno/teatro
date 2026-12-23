@@ -116,6 +116,18 @@ pub(crate) enum Patience {
     Hasty,
 }
 
+/// Where a grain lives, for a draining silo that waited for it.
+pub(crate) enum Whereabouts {
+    /// Some silo hosts it, or may.
+    Somewhere,
+    /// Every answer of the directory during a whole response timeout named no
+    /// silo that could host it.
+    Nowhere,
+    /// The silo is fenced, or the directory did not answer, or named this
+    /// silo, which no longer may.
+    Doubtful,
+}
+
 /// Wait until a fenced silo's claims lapsed `lapse_in` from now, or for
 /// the silo's [`fenced_retry`](crate::ClusterConfig::fenced_retry) if that
 /// is longer, or without a network its
@@ -186,7 +198,7 @@ macro_rules! delivery {
             };
             use crate::context::{Awaiting, deadline_of};
             use crate::host::{ChannelsOf, Envelope, Implemented, Mail, Resolved, Sink, Target, recv_within};
-            use super::{Handed, Patience, Place, wait_out};
+            use super::{Handed, Patience, Place, Whereabouts, wait_out};
 
             type SenderOf<S, T> = <ChannelsOf<S> as crate::binding::Channels>::Sender<T>;
 
@@ -405,26 +417,37 @@ macro_rules! delivery {
                 recv_within(silo, &mut resolution, wait).await
             }
 
-            /// Whether this silo, which drains, knows for certain that no
-            /// silo can host the grain `key` now: the directory just said
-            /// so, or there is no other silo, as without a network. `false`
-            /// whenever that is in doubt, as while the silo is fenced or the
-            /// directory does not answer.
-            pub(crate) async fn nowhere<J, S>(silo: &'static S, key: J::Key) -> bool
+            /// Wait, on a silo that drains, until some silo hosts the grain
+            /// `key`, for the response timeout. An activation of it still
+            /// retiring here is waited for first. Without a network it is
+            /// [nowhere](Whereabouts::Nowhere) at once.
+            pub(crate) async fn await_host<J, S>(silo: &'static S, key: J::Key) -> Whereabouts
             where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J>,
                 $($routed)*
             {
                 if silo.network().is_none() {
-                    return true;
+                    return Whereabouts::Nowhere;
                 }
                 let Some(activator) = Route::<J>::host(silo).activator().cloned() else {
-                    return false;
+                    return Whereabouts::Somewhere;
                 };
-                let until = until(silo, None);
-                let resolved = resolve::<J, S, Mail<J, S>>(silo, activator, key, until, (true, false)).await;
-                matches!(resolved, Some(Resolved::Nowhere))
+                let mut nowhere_until = None;
+                loop {
+                    let asked = until(silo, None);
+                    let asking = resolve::<J, S, Mail<J, S>>(silo, activator.clone(), key.clone(), asked, (false, false));
+                    match asking.await {
+                        Some(Resolved::Nowhere) => {}
+                        Some(Resolved::Local(..) | Resolved::Remote(_)) => return Whereabouts::Somewhere,
+                        None | Some(Resolved::Draining | Resolved::Fenced(_)) => return Whereabouts::Doubtful,
+                    }
+                    let until = *nowhere_until.get_or_insert_with(|| until(silo, None));
+                    if silo.binding().now() >= until {
+                        return Whereabouts::Nowhere;
+                    }
+                    wait_out(silo, Duration::ZERO, until).await;
+                }
             }
 
             /// Why a value did not reach a grain of `J` on this silo.

@@ -9753,6 +9753,37 @@ pub async fn drains_keep_timers_while_the_directory_is_silent<H: Harness>(bindin
     );
 }
 
+/// A grain is given up only once every answer during a whole response timeout
+/// named no silo: a directory that was silent for the first part of it leaves
+/// a silo that comes back after it as long as ever to take the timer.
+pub async fn drains_count_the_wait_for_a_silo_from_when_the_directory_answers<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::builder()
+        .renew_every(RESPONSE_TIMEOUT / 10)
+        .fenced_retry(RESPONSE_TIMEOUT / 50)
+        .build();
+    let (right, running, late) = lone_silo::<H>(binding.clone(), false, config);
+    time(right, 211, "late", adding(DRAINED * 100, None, 1)).await;
+    let released = eventually(&binding, || async {
+        reminders_held(right, 211).await.is_none()
+    });
+    assert!(released.await, "the reminder grain did not idle out");
+    assert_eq!(directory(right, Outage(true)).await, Ok(()));
+    let mut drain = Box::pin(running.drain(DrainConfig::default()));
+    let silent = RESPONSE_TIMEOUT * 9 / 10;
+    let drained = ended_within(&binding, silent, drain.as_mut()).await;
+    assert_eq!(drained, None, "the drain ended on a directory's silence");
+    assert_eq!(directory(right, Outage(false)).await, Ok(()));
+    let drained = ended_within(&binding, RESPONSE_TIMEOUT / 3, drain.as_mut()).await;
+    assert_eq!(drained, None, "the silence counted as an answer");
+    let left = late.join();
+    let drained = ended_within(&binding, DRAINED, drain).await;
+    assert_eq!(drained, Some(Drained::default()));
+    assert_eq!(reminders_held(right, 211).await, Some(LEFT));
+    assert_eq!(clock_slots(left).await, Ok(1), "the timer did not move");
+}
+
 /// The one-shot timers of many grains move at a drain through views of the
 /// directory whose mailboxes hold only a few requests: each still fires
 /// once.
@@ -14556,6 +14587,7 @@ macro_rules! conformance_tests {
             last_silos_tell_of_the_timers_that_end_with_them,
             silos_joining_as_the_last_one_drains_take_its_timers,
             drains_keep_timers_while_the_directory_is_silent,
+            drains_count_the_wait_for_a_silo_from_when_the_directory_answers,
             timers_of_many_grains_move_through_a_narrow_directory,
             stops_from_another_silo_win_while_the_timer_s_grain_is_busy,
             stops_win_while_the_timer_s_grain_is_busy_elsewhere,

@@ -1594,7 +1594,9 @@ fn drainable<B: Binding + SpawnLocal>(binding: B) -> (&'static Tower<B>, Running
         HostConfig::default(),
         &TimersConfig::default(),
         ClockConfig::default(),
-        SiloConfig::default(),
+        SiloConfig::builder()
+            .response_timeout(RESPONSE_TIMEOUT)
+            .build(),
         MemoryStores,
     )
 }
@@ -1612,13 +1614,18 @@ impl<B: Binding> Wake<Local> for Scripted<B> {
     }
 
     fn tell(&self) -> <Local as ClockFlavor>::Telling {
-        let (answer, mut answered) = B::Channels::channel(Capacity::ONE);
-        let asked = B::Channels::try_send(&self.1, answer).is_ok();
+        let asks = self.1.clone();
         Box::pin(async move {
+            let (answer, mut answered) = B::Channels::channel(Capacity::ONE);
+            let asked = B::Channels::try_send(&asks, answer).is_ok();
             assert!(asked, "the scenario no longer answers");
             let told = B::Channels::recv(&mut answered).await;
             told.unwrap_or(Told::Answered)
         })
+    }
+
+    fn another(&self) -> Box<dyn Wake<Local>> {
+        Box::new(Self(self.0, self.1.clone()))
     }
 
     fn hash_into(&self, state: &mut dyn Hasher) {
@@ -1667,16 +1674,15 @@ async fn answer<B: Binding>(
     assert!(sent, "the clock stopped waiting for the grain");
 }
 
-/// A draining clock gives a grain up only after a round that found no silo
-/// for it and that no round in doubt came right before.
-pub async fn draining_clocks_give_up_only_grains_that_certainly_have_no_silo<H: TimerHarness>(
+/// A draining clock tells a grain again for as long as some silo may take it,
+/// and gives it up once none can.
+pub async fn draining_clocks_tell_grains_until_no_silo_can_host_them<H: TimerHarness>(
     binding: H::Binding,
 ) {
-    let nowhere = Told::Nowhere { kept: false };
     let (silo, running) = drainable(binding);
     let mut asked = scripted(silo, 1).await;
     let answering = async {
-        for told in [Told::Missed, nowhere, Told::Missed, nowhere, nowhere] {
+        for told in [Told::Missed, Told::Missed, Told::Nowhere { kept: false }] {
             answer::<H::Binding>(&mut asked, told).await;
         }
     };
@@ -1691,13 +1697,13 @@ pub async fn draining_clocks_give_up_only_grains_that_certainly_have_no_silo<H: 
 }
 
 /// A grain that asks a clock for a deadline once its silo drains is told as
-/// well, and the drain waits for that: it is cut short when the grain is given
-/// up with its state, and clean when the grain answered.
+/// well, and the drain waits for that, however long it takes, and reports it
+/// as it does any other.
 pub async fn drains_hear_of_grains_that_ask_a_draining_clock<H: TimerHarness>(binding: H::Binding) {
-    for (told, cut_short) in [
-        (Told::Answered, false),
-        (Told::Nowhere { kept: true }, false),
-        (Told::Nowhere { kept: false }, true),
+    for (told, unwoken) in [
+        (Told::Answered, 0),
+        (Told::Nowhere { kept: true }, 0),
+        (Told::Nowhere { kept: false }, 1),
     ] {
         let (silo, running) = drainable(binding.clone());
         let mut first = scripted(silo, 1).await;
@@ -1708,15 +1714,44 @@ pub async fn drains_hear_of_grains_that_ask_a_draining_clock<H: TimerHarness>(bi
                 <H::Binding as Binding>::Channels::try_send(&flushed, Told::Answered).is_ok()
             });
             assert_eq!(sent, Some(true), "the drain told the first grain nothing");
-            answer::<H::Binding>(&mut late, told).await;
+            let telling = <H::Binding as Binding>::Channels::recv(&mut late).await;
+            silo.binding.sleep(RESPONSE_TIMEOUT * 3).await;
+            let sent = telling
+                .map(|telling| <H::Binding as Binding>::Channels::try_send(&telling, told).is_ok());
+            assert_eq!(sent, Some(true), "the drain told the late grain nothing");
         };
         let (drained, ()) = join(running.drain(DrainConfig::default()), answering).await;
         let expected = Drained {
-            cut_short,
+            unwoken,
             ..Drained::default()
         };
         assert_eq!(drained, expected, "{told:?}");
     }
+}
+
+/// A drain after one that its window cut short waits for the grains the clock
+/// still tells, and reports those given up, before that window passed too.
+pub async fn later_drains_report_the_timers_an_earlier_one_left<H: TimerHarness>(
+    binding: H::Binding,
+) {
+    let nowhere = Told::Nowhere { kept: false };
+    let (silo, running) = drainable(binding);
+    let mut early = scripted(silo, 1).await;
+    let mut late = scripted(silo, 2).await;
+    let window = DrainConfig::builder().window(Some(SETTLED)).build();
+    let answering = answer::<H::Binding>(&mut early, nowhere);
+    let (cut, ()) = join(running.drain(window), answering).await;
+    assert!(cut.cut_short, "the drain did not wait for the second grain");
+    assert_eq!(cut.unwoken, 0, "a cut drain counted what it left out");
+    let answering = answer::<H::Binding>(&mut late, nowhere);
+    let (drained, ()) = join(running.drain(DrainConfig::default()), answering).await;
+    let expected = Drained {
+        unwoken: 2,
+        ..Drained::default()
+    };
+    assert_eq!(drained, expected);
+    let drained = running.drain(DrainConfig::default()).await;
+    assert_eq!(drained, Drained::default(), "a loss was told twice");
 }
 
 /// Drain a silo without a network whose bell has a timer armed, its table in
@@ -1804,8 +1839,9 @@ macro_rules! timer_tests {
             starts_defer_their_save_to_a_store_that_ends_with_the_silo,
             starts_are_saved_first_in_a_store_that_outlives_the_silo,
             deferred_starts_are_saved_as_their_reminder_grain_idles_out,
-            draining_clocks_give_up_only_grains_that_certainly_have_no_silo,
+            draining_clocks_tell_grains_until_no_silo_can_host_them,
             drains_hear_of_grains_that_ask_a_draining_clock,
+            later_drains_report_the_timers_an_earlier_one_left,
             silos_without_a_network_drain_while_timers_are_armed,
             silos_without_a_network_tell_of_the_timers_that_end_with_them,
         );

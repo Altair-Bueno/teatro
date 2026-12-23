@@ -729,7 +729,7 @@ type Join<S> = Box<dyn FnOnce(&'static S, Hooks<S>) -> Result<(), Refused>>;
 type Start<S> = Box<dyn FnOnce(&'static S) -> Result<(), Refused>>;
 
 /// Drains the activations of one interface.
-type DrainHook<S> = Box<dyn Fn(&'static S) -> Pin<Box<dyn Future<Output = Drained>>>>;
+type DrainHook<S> = Box<dyn Fn(&'static S) -> Pin<Box<dyn Future<Output = ()>>>>;
 
 /// Retires the activations of one interface, for a drain that may take
 /// until the instant given, and tells how that went.
@@ -740,6 +740,8 @@ type RetireHook<S> =
 /// retired every activation, one after the other, as each may still hand
 /// something to those after it. Each tells how that went.
 struct Waits<S: Silo> {
+    /// The grains with timers that move to other silos.
+    moved: Vec<RetireHook<S>>,
     /// The requests the silo's ingress had.
     replied: Vec<RetireHook<S>>,
     /// What activators have queued, and the turns of stateless grains they
@@ -798,6 +800,7 @@ impl<S: Silo> Boot<S> {
             drains: Vec::new(),
             retiring: Vec::new(),
             waits: Waits {
+                moved: Vec::new(),
                 replied: Vec::new(),
                 activators: Vec::new(),
                 pinned: Vec::new(),
@@ -873,21 +876,6 @@ impl<S: Silo> Boot<S> {
     where
         F: Future<Output = ()> + 'static,
     {
-        self.on_drain_telling(move |silo| {
-            let draining = drain(silo);
-            async move {
-                draining.await;
-                Drained::default()
-            }
-        });
-    }
-
-    /// [`on_drain`](Self::on_drain), whose futures tell how that went,
-    /// which counts unless the drain is cut short before they all did.
-    pub(crate) fn on_drain_telling<F>(&mut self, drain: impl Fn(&'static S) -> F + 'static)
-    where
-        F: Future<Output = Drained> + 'static,
-    {
         self.drains
             .push(Box::new(move |silo| Box::pin(drain(silo))));
     }
@@ -917,6 +905,19 @@ impl<S: Silo> Boot<S> {
         self.waits
             .replied
             .push(Box::new(move |silo, until| Box::pin(replied(silo, until))));
+    }
+
+    /// [`on_replied`](Self::on_replied), before the drain waits for anything
+    /// else, to wait for the grains with timers to move to other silos.
+    pub(crate) fn on_moved<F>(
+        &mut self,
+        moved: impl Fn(&'static S, Option<Duration>) -> F + 'static,
+    ) where
+        F: Future<Output = Drained> + 'static,
+    {
+        self.waits
+            .moved
+            .push(Box::new(move |silo, until| Box::pin(moved(silo, until))));
     }
 
     /// [`on_replied`](Self::on_replied), once pinned grains finished what
@@ -1272,6 +1273,7 @@ impl<S: Silo> Running<S> {
             .map(|retire| retire(silo, until))
             .collect();
         let draining: Vec<_> = self.drains.iter().map(|drain| drain(silo)).collect();
+        let moved = call(&self.waits.moved, silo, until);
         let replied = call(&self.waits.replied, silo, until);
         let activators = self.waits.activators.clone();
         let pinned = self.waits.pinned.clone();
@@ -1282,23 +1284,20 @@ impl<S: Silo> Running<S> {
             tracing::info!(target: crate::trace::CLUSTER, "silo draining");
             let hooks = async move {
                 let draining = pin!(join_all(draining));
-                let whole =
-                    |parts: Vec<_>| parts.into_iter().fold(Drained::default(), Drained::and);
                 let Some(until) = until else {
-                    return whole(draining.await);
+                    draining.await;
+                    return Drained::default();
                 };
                 let left = until.saturating_sub(silo.binding().now());
                 let lapsed = pin!(silo.binding().sleep(left));
-                match select(draining, lapsed).await {
-                    Either::Left((parts, _)) => whole(parts),
-                    Either::Right(_) => Drained {
-                        cut_short: true,
-                        ..Drained::default()
-                    },
+                Drained {
+                    cut_short: matches!(select(draining, lapsed).await, Either::Right(_)),
+                    ..Drained::default()
                 }
             };
             let (retired, hooked) = join(join_all(retiring), hooks).await;
             let report = retired.into_iter().fold(hooked, Drained::and);
+            let report = report.and(moved.await);
             let retired = silo.binding().now();
             let mut report = report.and(replied.await);
             let waited = silo.binding().now().saturating_sub(retired);
