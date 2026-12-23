@@ -197,10 +197,13 @@ impl<T: ClockFlavor> Message for WakeAt<T> {
 }
 
 /// The clock took no deadline: it already wakes as many grains as its
-/// [`ClockConfig::entries`] allows, or, flushed as its silo drains, the
-/// silo's spawner did not take the task telling the grain at once that it
-/// is due. A reminder grain then refuses the start that asked, or does not
-/// answer the `Due` that woke it, so that its sender tells it again.
+/// [`ClockConfig::entries`] allows, or the silo's spawner did not take the
+/// task it needs: its sleeper, when none runs yet, or, flushed as its silo
+/// drains, the one telling the grain at once that it is due. The clock then
+/// holds what it held before: nothing for a grain it did not know, and the
+/// deadline it had for one it knew. A reminder grain refuses the start that
+/// asked, or does not answer the `Due` that woke it, so that its sender tells
+/// it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClockFull;
 
@@ -355,7 +358,9 @@ impl<T: ClockFlavor> fmt::Debug for Flushed<T> {
 pub struct ClockConfig {
     /// How many grains the clock holds an entry for at once. A grain keeps
     /// its entry from its first [`WakeAt`] until it forgets it, also while
-    /// it is being told it is due; one more is refused with [`ClockFull`].
+    /// it is being told it is due; one more is refused with [`ClockFull`], as
+    /// is any whose deadline finds no sleeper running and no room in the
+    /// silo's spawner to start one.
     #[builder(default = Capacity::Unbounded)]
     pub entries: Capacity,
     /// How long after a grain did not answer that it was told it is due the
@@ -401,8 +406,8 @@ struct Entry<T: ClockFlavor> {
 /// it is answered at once.
 ///
 /// A grain told it is due keeps its entry, without a deadline, until it
-/// asks again or forgets it, so that a bounded clock never refuses a grain
-/// it already wakes. The task telling it waits for its answer: a grain that
+/// asks again or forgets it, so that a clock full of others still has room for
+/// it. The task telling it waits for its answer: a grain that
 /// did not answer, because the message was given up on its way or no answer
 /// came within the response timeout, is told again after the clock's
 /// [`retry`](ClockConfig::retry), as [`Missed`] asks, unless it asked for a
@@ -548,7 +553,7 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
         hash: u64,
         at: Option<Duration>,
         wake: Box<T::Wake>,
-    ) -> Result<(), ClockFull> {
+    ) -> Result<usize, ClockFull> {
         if self
             .entries
             .limit()
@@ -579,20 +584,40 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
                 .map_or(0, |entry| Self::hash(hasher, &entry.wake))
         });
         self.timeline.extend(at.map(|at| (at, slot)));
-        Ok(())
+        Ok(slot)
     }
 
-    /// Take [`WakeAt`]; `true` when the sleeper must wake up to learn of an
-    /// earlier deadline.
-    fn wake_at(&mut self, WakeAt { at, wake }: WakeAt<T>) -> Result<bool, ClockFull> {
+    /// Take [`WakeAt`], starting the sleeper with `start` when it is not
+    /// running: without one, nothing changes for the grain.
+    fn wake_at(
+        &mut self,
+        WakeAt { at, wake }: WakeAt<T>,
+        start: impl FnOnce(C::Receiver<Steer<T>>, C::Sender<()>) -> bool,
+    ) -> Result<(), ClockFull> {
         let hash = Self::hash(&self.hasher, &wake);
-        match (self.find(hash, &wake), at) {
-            (Some(slot), Some(at)) => self.retime(slot, Some(at)),
-            (Some(slot), None) => self.forget(hash, slot),
-            (None, Some(_)) => self.insert(hash, at, wake)?,
-            (None, None) => {}
+        let found = self.find(hash, &wake);
+        let Some(at) = at else {
+            if let Some(slot) = found {
+                self.forget(hash, slot);
+            }
+            return Ok(());
+        };
+        let before = found.and_then(|slot| self.entry(slot)?.at);
+        let slot = if let Some(slot) = found {
+            self.retime(slot, Some(at));
+            slot
+        } else {
+            self.insert(hash, Some(at), wake)?
+        };
+        if !self.earlier() || self.poke(start) {
+            return Ok(());
         }
-        Ok(self.earlier())
+        if found.is_some() {
+            self.retime(slot, before);
+        } else {
+            self.forget(hash, slot);
+        }
+        Err(ClockFull)
     }
 
     /// Whether the earliest deadline is earlier than the one the sleeper
@@ -665,19 +690,20 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
         }
     }
 
-    /// Wake the sleeper, starting it with `start` when it is not running.
-    fn poke(&mut self, start: impl FnOnce(C::Receiver<Steer<T>>, C::Sender<()>) -> bool) {
+    /// Wake the sleeper, starting it with `start` when it is not running;
+    /// whether one runs.
+    fn poke(&mut self, start: impl FnOnce(C::Receiver<Steer<T>>, C::Sender<()>) -> bool) -> bool {
         if self.poked {
-            return;
+            return true;
         }
         if let Some(sleeper) = &self.sleeper {
             if C::try_send(sleeper, Steer::Poke).is_ok() {
                 self.poked = true;
-                return;
+                return true;
             }
             self.sleeper = None;
         }
-        self.start(start);
+        self.start(start)
     }
 
     /// Whether the sleeper still holds its end of the channel the clock
@@ -689,16 +715,20 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
     }
 
     /// Start a sleeper with `start`, which sends [`Tick`] first and holds
-    /// the sender of [`ended`](Self::ended) until it ends.
-    fn start(&mut self, start: impl FnOnce(C::Receiver<Steer<T>>, C::Sender<()>) -> bool) {
-        let (steer, steered) = C::channel(Capacity::from_const(2));
+    /// the sender of [`ended`](Self::ended) until it ends; whether it took it.
+    fn start(&mut self, start: impl FnOnce(C::Receiver<Steer<T>>, C::Sender<()>) -> bool) -> bool {
+        // Room for a poke that found the sleeper awake, the answer to its
+        // `Tick`, and the poke for a deadline asked for after that.
+        let (steer, steered) = C::channel(Capacity::from_const(3));
         let (alive, ended) = C::channel(Capacity::ONE);
-        if start(steered, alive) {
+        let started = start(steered, alive);
+        if started {
             self.sleeper = Some(steer);
             self.ended = Some(ended);
         } else {
             self.told = None;
         }
+        started
     }
 
     /// Take [`Flush`]: forget every deadline, handing back what wakes the
@@ -737,11 +767,9 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
             }
             (Some(_), Some(_)) | (None, None) => {}
             (None, Some(_)) => {
-                self.insert(hash, None, wake.another())?;
-                if !tell(wake.another()) {
-                    if let Some(slot) = self.find(hash, &wake) {
-                        self.forget(hash, slot);
-                    }
+                let slot = self.insert(hash, None, wake.another())?;
+                if !tell(wake) {
+                    self.forget(hash, slot);
                     self.settle();
                     return Err(ClockFull);
                 }
@@ -1163,11 +1191,10 @@ duplicate::duplicate! {
                 });
                 return ready(Ok(woken));
             }
-            let woken = self.wake_at(wake);
-            if woken == Ok(true) {
-                self.poke(|steered, alive| flavor::start_sleeper(silo, steered, alive));
-            }
-            ready(Ok(woken.map(|_| ())))
+            let woken = self.wake_at(wake, |steered, alive| {
+                flavor::start_sleeper(silo, steered, alive)
+            });
+            ready(Ok(woken))
         }
     }
 
@@ -1215,5 +1242,152 @@ duplicate::duplicate! {
         ) -> impl Future<Output = Result<bool, NoReply>> maybe_send {
             ready(Ok(self.sleeping()))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::boxed::Box;
+    use core::any::Any;
+    use core::future::ready;
+    use core::hash::Hasher;
+    use core::time::Duration;
+
+    use super::Clock;
+    use super::ClockConfig;
+    use super::ClockFull;
+    use super::Local;
+    use super::Steer;
+    use super::Told;
+    use super::Wake;
+    use super::WakeAt;
+    use crate::binding::Channels;
+    use crate::binding::LocalTask;
+    use crate::still::Wires;
+
+    /// The wake-up of the grain of this number, which nobody hears.
+    struct Numbered(u8);
+
+    impl Wake<Local> for Numbered {
+        fn due(&self) -> LocalTask {
+            Box::pin(ready(()))
+        }
+
+        fn tell(&self) -> <Local as super::ClockFlavor>::Telling {
+            Box::pin(ready(Told::Answered))
+        }
+
+        fn another(&self) -> Box<dyn Wake<Local>> {
+            Box::new(Self(self.0))
+        }
+
+        fn hash_into(&self, state: &mut dyn Hasher) {
+            state.write_u8(self.0);
+        }
+
+        fn same(&self, other: &dyn Any) -> bool {
+            other
+                .downcast_ref::<Self>()
+                .is_some_and(|other| other.0 == self.0)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+    }
+
+    /// What a sleeper that was started holds.
+    type Sleeper = (
+        <Wires as Channels>::Receiver<Steer<Local>>,
+        <Wires as Channels>::Sender<()>,
+    );
+
+    fn clock() -> Clock<Local, Wires> {
+        Clock::new(&ClockConfig::default())
+    }
+
+    fn seconds(count: u64) -> Duration {
+        Duration::from_secs(count)
+    }
+
+    /// Ask `clock` to wake grain `grain` at `at`, when a sleeper that is
+    /// started goes to `sleeper`, or is refused when there is no such place.
+    fn ask(
+        clock: &mut Clock<Local, Wires>,
+        grain: u8,
+        at: Option<Duration>,
+        sleeper: Option<&mut Option<Sleeper>>,
+    ) -> Result<(), ClockFull> {
+        let wake: Box<dyn Wake<Local>> = Box::new(Numbered(grain));
+        let wake = WakeAt { at, wake };
+        clock.wake_at(wake, |steered, alive| {
+            sleeper.is_some_and(|sleeper| {
+                assert!(sleeper.is_none(), "a second sleeper was started");
+                *sleeper = Some((steered, alive));
+                true
+            })
+        })
+    }
+
+    #[test]
+    fn deadlines_that_no_sleeper_waits_for_are_refused() {
+        let mut clock = clock();
+        assert_eq!(
+            ask(&mut clock, 1, Some(seconds(5)), None),
+            Err(ClockFull),
+            "the grain believes that it is woken"
+        );
+        assert!(clock.index.is_empty(), "the refused grain has an entry");
+        assert_eq!(clock.timeline.first(), None);
+        assert_eq!(ask(&mut clock, 1, None, None), Ok(()));
+
+        let mut sleeper = None;
+        let asked = ask(&mut clock, 1, Some(seconds(5)), Some(&mut sleeper));
+        assert_eq!(asked, Ok(()));
+        assert!(sleeper.is_some(), "the next deadline started no sleeper");
+        assert_eq!(clock.index.len(), 1);
+    }
+
+    #[test]
+    fn refused_deadlines_leave_the_one_before() {
+        let mut clock = clock();
+        let mut sleeper = None;
+        let asked = ask(&mut clock, 1, Some(seconds(5)), Some(&mut sleeper));
+        assert_eq!(asked, Ok(()));
+        // Its executor is gone, and the next one finds no room.
+        sleeper = None;
+        assert_eq!(
+            ask(&mut clock, 1, Some(seconds(3)), None),
+            Err(ClockFull),
+            "the grain believes that it is woken earlier"
+        );
+        let kept = clock.timeline.iter().map(|&(at, _)| at);
+        assert!(kept.eq([seconds(5)]), "the grain lost its deadline");
+
+        // Any grain that asks has the sleeper started for the earliest one.
+        let asked = ask(&mut clock, 2, Some(seconds(9)), Some(&mut sleeper));
+        assert_eq!(asked, Ok(()));
+        assert!(sleeper.is_some());
+        assert_eq!(clock.told, Some(seconds(5)));
+    }
+
+    #[test]
+    fn a_sleeper_that_is_behind_is_not_replaced() {
+        let mut clock = clock();
+        let mut sleeper = None;
+        let mut asks = |clock: &mut Clock<Local, Wires>, grain, at| {
+            assert_eq!(
+                ask(clock, grain, Some(seconds(at)), Some(&mut sleeper)),
+                Ok(())
+            );
+        };
+        asks(&mut clock, 1, 9);
+        // The sleeper takes nothing it is sent from here on: a poke, the
+        // answer to a `Tick` it sent before it, and the next poke.
+        asks(&mut clock, 2, 8);
+        clock.tick(seconds(1), |_, _| unreachable!("a second sleeper"));
+        asks(&mut clock, 3, 7);
+        asks(&mut clock, 4, 6);
+        assert!(clock.sleeping());
     }
 }
