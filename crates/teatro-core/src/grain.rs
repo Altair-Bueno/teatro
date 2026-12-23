@@ -9,6 +9,7 @@ use derive_where::derive_where;
 
 use crate::InterfaceId;
 use crate::Placement;
+use crate::Settled;
 use crate::SingleActivation;
 use crate::Worker;
 
@@ -151,7 +152,22 @@ pub trait Grain: 'static {
 /// // Workers run many activations at once: their counts would diverge.
 /// impl Virtual for Count {}
 /// ```
-pub trait Virtual: Grain<Interface: GrainInterface<Placement: SingleActivation>> + Default {}
+pub trait Virtual: Grain<Interface: GrainInterface<Placement: SingleActivation>> + Default {
+    /// Where the grain keeps which messages of persistent channels it
+    /// settled: `None`, the default, when it keeps that nowhere and so runs
+    /// none.
+    ///
+    /// A grain that hands out a [`Settled`] does so in every state, its
+    /// [`Default`] included, and stores it with the rest of its value. The
+    /// runtime alone changes it, and takes it out before every write turn, so
+    /// a handler finds it empty and what it leaves there is dropped: one that
+    /// sets the whole grain back to its [`Default`] does not lose it. A turn
+    /// that asks for [`Persistence::Clear`](crate::Persistence::Clear) does not
+    /// either, as described there.
+    fn settled(&mut self) -> Option<&mut Settled> {
+        None
+    }
+}
 
 /// A grain without state: never loaded or stored, activated as many times as
 /// needed on any silo that registered it, and dropped between turns.

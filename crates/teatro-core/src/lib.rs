@@ -3,8 +3,9 @@
 //! Grains are the only building block. Timers, reminders, persistence and
 //! task spawning are grain interfaces too, defined in `teatro-system` and
 //! implemented by grains placed wherever a deployment wants them. This crate
-//! holds only traits and the small types they exchange: it does not allocate,
-//! spawn or encode anything.
+//! holds only traits and the small types they exchange: it does not spawn or
+//! encode anything, and allocates only for a grain that keeps what it
+//! [`Settled`].
 //!
 //! # Virtual, stateless and pinned grains
 //!
@@ -78,6 +79,8 @@
 //! runtimes implement or call live in [`runtime`].
 #![no_std]
 
+extern crate alloc;
+
 mod capability;
 mod grain;
 mod identity;
@@ -86,6 +89,7 @@ mod persistence;
 #[cfg(feature = "postcard")]
 mod postcard;
 pub mod runtime;
+mod settled;
 mod time;
 mod wire;
 
@@ -132,4 +136,6 @@ pub use messaging::Outcome;
 pub use messaging::Undelivered;
 pub use persistence::Persist;
 pub use persistence::Persistence;
+pub use settled::ChannelId;
+pub use settled::Settled;
 pub use time::Clock;

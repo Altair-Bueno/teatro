@@ -33,6 +33,12 @@ pub enum Persistence {
     /// [`Activated`](crate::Activated) turn included. A grain meant to stay
     /// unstored must therefore not save that turn.
     ///
+    /// A grain that [settled](crate::Virtual::settled) messages of persistent
+    /// channels is not deleted, as they would then run again: its
+    /// [`Default`] is stored in its place, with what it settled, and the
+    /// activation goes on as one that was stored. The next activation starts
+    /// from that, as it would from the plain [`Default`].
+    ///
     /// The clear supersedes the deferred turns before it, which are never
     /// saved. Clearing a grain that was never stored, or cleared since,
     /// asks the store too, which refuses if it holds the grain after all: an
