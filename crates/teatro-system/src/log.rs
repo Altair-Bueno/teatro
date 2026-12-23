@@ -1,0 +1,197 @@
+use alloc::vec::Vec;
+use core::num::NonZeroUsize;
+use core::ops::RangeInclusive;
+use core::time::Duration;
+
+use teatro_core::ChannelId;
+use teatro_core::Message;
+use teatro_core::SiloOnly;
+use teatro_core::runtime::Fingerprint;
+
+/// The log in which a persistent channel keeps the messages it has not
+/// settled yet: a capability of the silo that reads the channel, whose only
+/// key is `()`, as one log serves every interface of a silo.
+///
+/// The channel alone writes it, one request after the other. An *entry* is a
+/// message with its position; a [`Line`] is what waits for one grain.
+///
+/// Whoever writes a log keeps to this:
+///
+/// - **Stored before answered.** When [`Append`] is answered, its messages
+///   survive the end of the process. What else they survive, such as a loss of
+///   power, is the log's to say.
+/// - **All or none.** One [`Append`] stores every message of it, or none.
+/// - **No position twice.** Positions rise over the whole log, across lines,
+///   and none is ever given out again, not even after the newest entry was
+///   forgotten and the log opened again.
+/// - **One identity.** [`Identify`] answers the same [`ChannelId`] for as long
+///   as positions go on. A log that was restored from a backup, or copied, must
+///   be given a new one before it is used: under the old one, positions that
+///   grains settled would be given out again, and those messages dropped.
+///
+/// A turn may fail, or never be answered. Then nothing is known:
+///
+/// - of an [`Append`], whether its messages were stored, though not only some
+///   of them were;
+/// - of a [`ForgetEntries`], which of its entries are gone, so it is sent
+///   again;
+/// - [`Identify`], [`Lines`] and [`Read`] change nothing.
+#[teatro_macros::interface(
+    crate = ::teatro_core,
+    name = "_teatro.log",
+    version = 1,
+    key = (),
+    placement = SiloOnly,
+)]
+pub trait LogApi {
+    #[accepts]
+    #[local]
+    fn identify(_: Identify);
+    #[accepts]
+    #[local]
+    fn append(_: Append);
+    #[accepts]
+    #[local]
+    fn lines(_: Lines);
+    #[accepts]
+    #[local]
+    fn read(_: Read);
+    #[accepts]
+    #[local]
+    fn forget(_: ForgetEntries);
+}
+
+/// What waits in a log for one grain.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Line {
+    /// Fingerprint of the grain's interface.
+    pub interface: Fingerprint,
+    /// The grain's key, encoded.
+    pub key: Vec<u8>,
+}
+
+/// Ask for the identity of the log, drawn at random when it was created and
+/// kept in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identify;
+
+impl Message for Identify {
+    const NAME: &'static str = "_teatro.log.identify";
+    type Reply = ChannelId;
+}
+
+/// A message to keep until it is forgotten.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsettled {
+    /// The grain it is for.
+    pub line: Line,
+    /// The message.
+    pub message: Fingerprint,
+    /// The message, encoded.
+    pub payload: Vec<u8>,
+    /// When its time to live runs out, as the time since the Unix epoch,
+    /// unless never. The log only keeps it: it drops no entry by itself.
+    pub expires: Option<Duration>,
+}
+
+/// Store messages; the reply is the position of the first one, and the others
+/// follow it without a gap, in the order given. Without messages, nothing is
+/// stored and the reply is `None`.
+///
+/// How many messages one request may carry is bounded only by what the log can
+/// store at once: one that cannot store them all fails the turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Append {
+    /// The messages, those of one grain in the order they are to run in.
+    pub messages: Vec<Unsettled>,
+}
+
+impl Message for Append {
+    const NAME: &'static str = "_teatro.log.append";
+    type Reply = Option<u64>;
+}
+
+/// Ask for the next page of the lines that have entries, in an order of the
+/// log's choosing. Following the pages misses no line that had an entry all
+/// along, whatever was appended or forgotten meanwhile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lines {
+    /// Where the previous page ended, its [`next`](LinePage::next), or `None`
+    /// to start with the first one.
+    pub after: Option<Line>,
+    /// How many lines the page holds at most.
+    pub limit: NonZeroUsize,
+}
+
+impl Message for Lines {
+    const NAME: &'static str = "_teatro.log.lines";
+    type Reply = LinePage;
+}
+
+/// The lines a [`Lines`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinePage {
+    /// The lines.
+    pub lines: Vec<Waiting>,
+    /// Where the next page starts after, or `None` once there are no more.
+    /// The page after it may be empty.
+    pub next: Option<Line>,
+}
+
+/// A line that has entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Waiting {
+    /// The line.
+    pub line: Line,
+    /// How many entries it has.
+    pub entries: usize,
+    /// The position of its oldest entry.
+    pub first: u64,
+}
+
+/// Read entries of a line, the oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Read {
+    /// The line.
+    pub line: Line,
+    /// The lowest position to read.
+    pub from: u64,
+    /// How many entries to read at most.
+    pub entries: NonZeroUsize,
+    /// How many bytes of payload to read at most, over all entries. The first
+    /// entry is read however large it is.
+    pub bytes: usize,
+}
+
+impl Message for Read {
+    const NAME: &'static str = "_teatro.log.read";
+    type Reply = Vec<Logged>;
+}
+
+/// An entry of a log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Logged {
+    /// Where the log keeps it.
+    pub position: u64,
+    /// The message.
+    pub message: Fingerprint,
+    /// The message, encoded.
+    pub payload: Vec<u8>,
+    /// As [`Unsettled::expires`] of the message.
+    pub expires: Option<Duration>,
+}
+
+/// Drop the entries of a line at these positions, those that are there.
+/// Sending it again does no harm, and an empty range drops nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgetEntries {
+    /// The line.
+    pub line: Line,
+    /// The positions.
+    pub positions: RangeInclusive<u64>,
+}
+
+impl Message for ForgetEntries {
+    const NAME: &'static str = "_teatro.log.forget";
+    type Reply = ();
+}
