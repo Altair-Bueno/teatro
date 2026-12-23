@@ -19,6 +19,7 @@ use teatro::Pinned;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
+use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
@@ -108,7 +109,7 @@ fn locate<J: GrainInterface>(key: u8) -> Locate<Vec<u8>, Peer> {
 }
 
 fn claim<J: GrainInterface>(key: u8) -> Claim<Vec<u8>, Peer> {
-    Claim::new(Fingerprint::interface::<J>(), vec![key])
+    Claim::new(Fingerprint::interface::<J>(), vec![key], ClaimNumber(1))
 }
 
 fn routed(inner: Domain) -> Beyond<Domain, Peer> {
@@ -218,6 +219,7 @@ macro_rules! scenarios {
                     let release = Release {
                         interface,
                         key: vec![7],
+                        number: ClaimNumber(1),
                     };
                     assert_eq!(ask(silo, release).await, Ok(()));
                     assert_eq!(ask(silo, Leave).await, Ok(()));
