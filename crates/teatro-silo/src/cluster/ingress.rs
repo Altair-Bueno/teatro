@@ -607,7 +607,7 @@ macro_rules! flavor {
             };
             use crate::config::HostConfig;
             use crate::delivery::$flavor as delivery;
-            use crate::delivery::Handed;
+            use crate::delivery::{Handed, Times, confirmed_by};
             use crate::host::{Boot, ChannelsOf, Continue, Drained, Envelope, Hold, Hooks, Host, Owed, Sink, Standing};
             use crate::placement::Placed;
             use crate::crash::fatal;
@@ -662,20 +662,24 @@ macro_rules! flavor {
                 }
             }
 
-            /// Hand `frame` to the link to `peer` and wait until it took or
-            /// refused it, for as long as the frame may wait.
+            /// Hand `frame` to the link to `peer`, saying what is left of its
+            /// `times`, and wait until it took or refused it, for as long as
+            /// they say.
             async fn transmit<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
-                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                mut frame: Frame<BufferOf<S>, PeerOf<S>>,
+                times: Times,
             ) -> crate::delivery::Handed
             where
                 S: Silo,
                 $($bounds)*
             {
-                let deadline = frame.header.ttl.map(|ttl| silo.binding().now().saturating_add(ttl));
-                let until = delivery::until(silo, deadline);
-                delivery::hand(silo, peer, frame, deadline, until, None).await
+                let now = silo.binding().now();
+                times.stamp(now, &mut frame.header);
+                let until = delivery::until(silo, times.leaves_by());
+                let confirmed_by = confirmed_by(now, times.gives_up, times.ends);
+                delivery::hand(silo, peer, frame, times.deadline, until, confirmed_by).await
             }
 
             /// [`transmit`] `frame` to `holder`, which this silo knows to
@@ -685,6 +689,7 @@ macro_rules! flavor {
                 silo: &'static S,
                 (holder, at): (PeerOf<S>, I::Key),
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
+                times: Times,
             ) -> Handed
             where
                 I: GrainInterface<Key: Hash>,
@@ -692,9 +697,9 @@ macro_rules! flavor {
                 $($bounds)*
                 $($inbound)*
             {
-                let handed = transmit(silo, holder.clone(), frame).await;
+                let handed = transmit(silo, holder.clone(), frame, times).await;
                 if handed == Handed::Unconfirmed {
-                    delivery::evict::<I, S>(silo, at, holder, None).await;
+                    delivery::evict::<I, S>(silo, at, holder, times.gives_up).await;
                 }
                 handed
             }
@@ -709,6 +714,7 @@ macro_rules! flavor {
                 origin: PeerOf<S>,
                 (holder, at): (PeerOf<S>, I::Key),
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
+                times: Times,
             ) -> Result<(), Loss>
             where
                 I: GrainInterface<Key: Hash>,
@@ -737,7 +743,7 @@ macro_rules! flavor {
                 let _spawner_full = spawn_detached(silo, send_frame(silo, origin.clone(), notice, Sink::nobody()));
                 frame.header.hops += 1;
                 frame.peer = Some(origin);
-                match transmit_to::<I, S>(silo, (holder, at), frame).await {
+                match transmit_to::<I, S>(silo, (holder, at), frame, times).await {
                     Handed::Taken => Ok(()),
                     Handed::Unconfirmed => Err(Loss::Lost),
                     Handed::Busy | Handed::Refused => Err(Loss::Unreachable),
@@ -848,7 +854,8 @@ macro_rules! flavor {
             /// answer, it waits as long only once a drain is known to be
             /// the reason: as the attempt says, or as the directory names a
             /// silo under the `draining` interface, if the silo knows it.
-            /// Either way a retried frame waits first, as its attempt says.
+            /// Either way a retried frame waits first, as its attempt says,
+            /// and a call is given up in time for its caller to hear of it.
             async fn relay_to<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
@@ -869,22 +876,23 @@ macro_rules! flavor {
                 if header.hops >= limit {
                     return Err(Loss::Forwarded);
                 }
-                let deadline = header.ttl.map(|ttl| silo.binding().now().saturating_add(ttl));
-                rest(silo, attempt, deadline).await?;
-                let until = delivery::until(silo, deadline);
+                let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
+                let times = Times::of(silo, &header, &origin, attempt != Attempt::First);
+                rest(silo, attempt, times.leaves_by()).await?;
+                let until = delivery::until(silo, times.leaves_by());
                 let (retried, mut drained) = (attempt != Attempt::First, attempt.drained());
                 if !retried {
                     frame.header.hops += 1;
                 }
-                frame.peer = Some(frame.peer.clone().unwrap_or_else(|| from.clone()));
+                frame.peer = Some(origin);
                 loop {
                     let locate = Locate::new(header.interface, header.version, frame.key.clone());
-                    let asked = ask_directory(silo, locate).await;
+                    let asked = ask_directory_by(silo, locate, times.gives_up).await;
                     let answered = asked.is_some();
                     let Some(holder) = asked.flatten().filter(|holder| *holder != me) else {
                         if let Some(draining) = draining.filter(|_| retried && answered && !drained) {
                             let locate = Locate::new(draining, header.version, frame.key.clone());
-                            drained = ask_directory(silo, locate).await.flatten().is_some();
+                            drained = ask_directory_by(silo, locate, times.gives_up).await.flatten().is_some();
                         }
                         if drained && crate::delivery::wait_out(silo, Duration::ZERO, until).await {
                             continue;
@@ -895,15 +903,13 @@ macro_rules! flavor {
                         if header.kind == Kind::Send && header.hops > 0 && holder == from {
                             return Err(Loss::Lost);
                         }
-                        return match transmit(silo, holder, frame).await {
+                        return match transmit(silo, holder, frame, times).await {
                             Handed::Taken => Ok(()),
                             Handed::Unconfirmed => Err(Loss::Lost),
                             Handed::Busy | Handed::Refused => Err(Loss::Unreachable),
                         };
                     }
-                    let mut onward = frame.clone();
-                    onward.header.ttl = deadline.map(|deadline| deadline.saturating_sub(silo.binding().now()));
-                    match transmit(silo, holder, onward).await {
+                    match transmit(silo, holder, frame.clone(), times).await {
                         Handed::Taken => return Ok(()),
                         Handed::Unconfirmed => return Err(Loss::Lost),
                         Handed::Busy | Handed::Refused => {}
@@ -937,12 +943,13 @@ macro_rules! flavor {
 
             /// Where the outcome of call `id` from `peer` goes: back across
             /// the link, as its encoded reply or as no reply.
-            fn answer<S>(peer: PeerOf<S>, id: u64, header: Header) -> Continue<S>
+            fn answer<S>(silo: &'static S, peer: PeerOf<S>, id: u64, header: Header) -> Continue<S>
             where
                 S: Route<SpawnApi<$task>>,
                 $($bounds)*
             {
-                Box::new(Answering::<S> { peer, id, header })
+                let ends = Times::of(silo, &header, &peer, false).ends;
+                Box::new(Answering::<S> { peer, id, header, ends })
             }
 
             /// The outcome of call `id` from `peer`, made with `header`, on
@@ -952,6 +959,8 @@ macro_rules! flavor {
                 peer: PeerOf<S>,
                 id: u64,
                 header: Header,
+                /// When its caller stops waiting, if `header` says so.
+                ends: Option<Duration>,
             }
 
             impl<S> crate::host::Proceed<S> for Answering<S>
@@ -966,7 +975,7 @@ macro_rules! flavor {
                     owed: Owed<S>,
                 ) {
                     let reply = encoded::<S>(outcome);
-                    let Self { peer, id, header } = *self;
+                    let Self { peer, id, header, .. } = *self;
                     let frame = answer_frame::<S>(header, id, reply);
                     let answer = (peer, frame, owed);
                     let sent = try_spawn_with(silo, answer, |(peer, frame, owed)| {
@@ -983,6 +992,10 @@ macro_rules! flavor {
 
                 fn caller(&self) -> Option<(PeerOf<S>, u64)> {
                     Some((self.peer.clone(), self.id))
+                }
+
+                fn ends(&self) -> Option<Duration> {
+                    self.ends
                 }
             }
 
@@ -1003,7 +1016,8 @@ macro_rules! flavor {
             /// it was refused. An outcome
             /// for a grain retiring from this silo as it drains, which
             /// cannot cross again as a request, waits for the activation to
-            /// end and is sent on as it came. The silo's drains wait for
+            /// end and is sent on as it came. A call held for another silo is
+            /// given up in time for its caller to hear of it. The silo's drains wait for
             /// all of this, and for the reply it leads to, through `held`.
             fn inbound<I, S>(
                 silo: &'static S,
@@ -1023,14 +1037,15 @@ macro_rules! flavor {
                 Box::pin(async move {
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
-                    let deadline = header.ttl.map(|ttl| silo.binding().now().saturating_add(ttl));
+                    let times = Times::of(silo, &header, &origin, attempt != Attempt::First);
+                    let deadline = times.deadline;
                     let sink = sink_of::<S>(silo, &frame, &origin, held.clone());
                     let Some((mut key, request)) = decoded::<I, S>(silo, &frame) else {
                         return give_up(silo, (header, &origin), Loss::Undecodable, sink, receipt);
                     };
                     #[cfg(feature = "tracing")]
                     let name = <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(header.message);
-                    let until = delivery::until(silo, deadline);
+                    let until = delivery::until(silo, times.leaves_by());
                     let (waits, call) = (attempt != Attempt::First || receipt.awaited().is_none(), matches!(header.kind, Kind::Call(_)));
                     let hasty = !waits && call;
                     let (mut fresh, mut drained) = (header.hops > 0 || attempt != Attempt::First, attempt.drained());
@@ -1043,7 +1058,7 @@ macro_rules! flavor {
                             crate::cluster::routed::<I, S>,
                             key,
                             value,
-                            deadline,
+                            times.leaves_by(),
                             fresh,
                             matches!(header.kind, Kind::Send | Kind::Call(_)),
                             if hasty { crate::delivery::Patience::Hasty } else { crate::delivery::Patience::Refuse },
@@ -1061,9 +1076,7 @@ macro_rules! flavor {
                         };
                         (key, value) = match refusal {
                             delivery::Refusal::Remote(holder, at, (request, sink)) if attempt != Attempt::First => {
-                                let mut onward = frame.clone();
-                                onward.header.ttl = deadline.map(|deadline| deadline.saturating_sub(silo.binding().now()));
-                                match transmit_to::<I, S>(silo, (holder, at.clone()), onward).await {
+                                match transmit_to::<I, S>(silo, (holder, at.clone()), frame.clone(), times).await {
                                     Handed::Taken => {
                                         sink.release();
                                         return took(receipt);
@@ -1085,7 +1098,7 @@ macro_rules! flavor {
                                 return give_up(silo, (header, &origin), Loss::Lost, sink, receipt);
                             }
                             delivery::Refusal::Remote(holder, at, (_, sink)) => {
-                                if let Err(loss) = forward::<I, S>(silo, origin.clone(), (holder, at), frame).await {
+                                if let Err(loss) = forward::<I, S>(silo, origin.clone(), (holder, at), frame, times).await {
                                     return give_up(silo, (header, &origin), loss, sink, receipt);
                                 }
                                 sink.release();
@@ -1134,7 +1147,7 @@ macro_rules! flavor {
             {
                 let header = frame.header;
                 match (header.kind, frame.continuation.clone()) {
-                    (Kind::Call(id), _) => Sink::wire(silo, answer::<S>(origin.clone(), id, header), held),
+                    (Kind::Call(id), _) => Sink::wire(silo, answer::<S>(silo, origin.clone(), id, header), held),
                     (Kind::Send, Some(continuation)) => {
                         Sink::wire(silo, outcome::<S>(continuation, header.trace), held)
                     }
@@ -1240,14 +1253,14 @@ macro_rules! flavor {
             {
                 Box::pin(async move {
                     let header = frame.header;
-                    let deadline = header.ttl.map(|ttl| silo.binding().now().saturating_add(ttl));
-                    if let Err(loss) = rest(silo, attempt, deadline).await {
-                        let origin = frame.peer.unwrap_or(peer);
+                    let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
+                    let times = Times::of(silo, &header, &origin, attempt != Attempt::First);
+                    if let Err(loss) = rest(silo, attempt, times.leaves_by()).await {
                         let continuation = frame.continuation.filter(|_| header.kind == Kind::Send);
                         abandon(silo, header, origin, continuation, loss, held).await;
                         return gave_up(receipt);
                     }
-                    frame.header.ttl = deadline.map(|deadline| deadline.saturating_sub(silo.binding().now()));
+                    times.stamp(silo.binding().now(), &mut frame.header);
                     inbound::<I, S>(silo, peer, frame, receipt, attempt, held).await;
                 })
             }
@@ -1427,8 +1440,7 @@ macro_rules! flavor {
                     };
                     let ingress: $task = Box::pin(fatal("the ingress", grain.run(silo, Requests::new([inbox, own, overflowed], began, retired))));
                     silo.binding().$method(ingress).map_err(|_task| Refused)?;
-                    let told = (alarms, outlasting);
-                    let renewing: $task = Box::pin(fatal("the lease renewal", membership.run(silo, fences, told, withdrawn, (left, windows))));
+                    let renewing: $task = Box::pin(fatal("the lease renewal", membership.run(silo, fences, (alarms, outlasting), withdrawn, (left, windows))));
                     silo.binding().$method(renewing).map_err(|_task| Refused)
                 });
                 boot.on_drain(move |_| steer::<S>(withdraw.clone()));
@@ -1467,6 +1479,7 @@ macro_rules! flavor {
                     max_forwards: config.max_forwards,
                     fence_margin: config.fence_margin,
                     fenced_retry: config.fenced_retry,
+                    refusal_margin: config.refusal_margin,
                     alarm,
                     outlasted,
                     links,
@@ -1489,13 +1502,25 @@ macro_rules! flavor {
                 <teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>> as GrainInterface>::Request: From<M>,
                 $($bounds)*
             {
+                ask_directory_by(silo, msg, None).await
+            }
+
+            /// [`ask_directory`], waiting until `by` at most, if given.
+            async fn ask_directory_by<S, M>(silo: &'static S, msg: M, by: Option<Duration>) -> Option<M::Reply>
+            where
+                S: Silo,
+                M: teatro::Message<Reply: Send> $($send)*,
+                <teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>> as GrainInterface>::Request: From<M>,
+                $($bounds)*
+            {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                delivery::to_pinned(silo, crate::cluster::directory::<S>, (), msg, None, |key, msg| {
+                delivery::to_pinned(silo, crate::cluster::directory::<S>, (), msg, by, |key, msg| {
                     Envelope::new(key, msg.into(), Sink::awaiting(sender), None)
                 })
                 .await
                 .ok()?;
-                crate::context::Awaiting::<S, M::Reply>::new(silo, receiver).reply().await.ok()
+                let until = delivery::until(silo, by);
+                crate::context::Awaiting::<S, M::Reply>::ending(silo, receiver, until).reply().await.ok()
             }
 
             /// How the directory answered a renewal, if it did.

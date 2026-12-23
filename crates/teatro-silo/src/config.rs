@@ -350,6 +350,19 @@ pub struct ClusterConfig {
     /// is refused.
     #[builder(default = 2)]
     pub max_forwards: u8,
+    /// How long before the caller of a call stops waiting a silo that holds
+    /// the call for another one gives it up, such as one it sent on to a
+    /// silo that is fenced or cannot be reached; or half of the time left as
+    /// it takes the call in, if that is less. One that comes back to it, as
+    /// the next silo is fenced, has to have more than the whole margin left.
+    /// It covers the way back, so that
+    /// the caller hears whether its call was refused instead of timing out,
+    /// which tells it nothing. A longer margin gives up calls that a silo might
+    /// still have taken; with one shorter than the way back, callers get
+    /// [`CallError::NoReply`](teatro::CallError::NoReply) for calls that never
+    /// ran.
+    #[builder(default = Duration::from_millis(100))]
+    pub refusal_margin: Duration,
     /// The largest encoded key, message or reply the silo sends.
     #[builder(default = teatro::system::DEFAULT_FRAME_LIMIT)]
     pub frame_limit: usize,

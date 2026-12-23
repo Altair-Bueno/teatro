@@ -81,6 +81,11 @@ pub(crate) trait Proceed<S: Silo>: Send {
     fn caller(&self) -> Option<(PeerOf<S>, u64)> {
         None
     }
+
+    /// When that silo's caller stops waiting, if it said so.
+    fn ends(&self) -> Option<Duration> {
+        None
+    }
 }
 
 impl<S: Silo, F: FnOnce(&'static S, Result<Reply, CallError>, Owed<S>) + Send> Proceed<S> for F {
@@ -134,9 +139,17 @@ impl<S: Silo> Drop for Owed<S> {
     }
 }
 
+/// How a caller waits for a reply that may come from another silo.
+#[derive_where::derive_where(Clone, Copy)]
+struct Calling<S: Silo> {
+    decode: crate::cluster::Decoder<S>,
+    /// When it stops waiting.
+    ends: Duration,
+}
+
 enum Outcome<S: Silo> {
     Ignore,
-    Await(ReplySender<S>, Option<crate::cluster::Decoder<S>>),
+    Await(ReplySender<S>, Option<Calling<S>>),
     Owe(Owed<S>),
     Board(ReplySender<S>, &'static S, Berth<PeerOf<S>>),
     Continue(&'static S, Continue<S>),
@@ -204,14 +217,15 @@ impl<S: Silo> Sink<S> {
         }
     }
 
-    /// A caller awaits the reply, which `decode` reads back when it comes
-    /// from another silo.
+    /// A caller awaits the reply until `ends`, which `decode` reads back when
+    /// it comes from another silo.
     pub(crate) const fn calling(
         sender: ReplySender<S>,
         decode: crate::cluster::Decoder<S>,
+        ends: Duration,
     ) -> Self {
         Self {
-            outcome: Some(Outcome::Await(sender, Some(decode))),
+            outcome: Some(Outcome::Await(sender, Some(Calling { decode, ends }))),
             wire: None,
         }
     }
@@ -313,7 +327,7 @@ impl<S: Silo> Sink<S> {
     /// the caller said.
     pub(crate) fn decoder(&self) -> Option<crate::cluster::Decoder<S>> {
         match &self.outcome {
-            Some(Outcome::Await(_, decode)) => *decode,
+            Some(Outcome::Await(_, calling)) => calling.map(|calling| calling.decode),
             Some(
                 Outcome::Ignore | Outcome::Owe(_) | Outcome::Board(..) | Outcome::Continue(..),
             )
@@ -328,6 +342,16 @@ impl<S: Silo> Sink<S> {
             Some(Outcome::Continue(_, next)) => next.caller(),
             Some(Outcome::Ignore | Outcome::Await(..) | Outcome::Owe(_) | Outcome::Board(..))
             | None => None,
+        }
+    }
+
+    /// When whoever awaits the reply, here or on another silo, stops waiting,
+    /// if that is known.
+    pub(crate) fn ends(&self) -> Option<Duration> {
+        match &self.outcome {
+            Some(Outcome::Await(_, calling)) => calling.map(|calling| calling.ends),
+            Some(Outcome::Continue(_, next)) => next.ends(),
+            Some(Outcome::Ignore | Outcome::Owe(_) | Outcome::Board(..)) | None => None,
         }
     }
 

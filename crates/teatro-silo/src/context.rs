@@ -1736,8 +1736,9 @@ where
     M: Message<Reply: Send>,
 {
     let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-    let sink = Sink::calling(sender, crate::cluster::decoder::<S, J, M>());
-    let awaiting = Awaiting::new(silo, receiver);
+    let ends = local::until(silo, None);
+    let sink = Sink::calling(sender, crate::cluster::decoder::<S, J, M>(), ends);
+    let awaiting = Awaiting::ending(silo, receiver, ends);
     (sink, awaiting, deadline_of::<S, M>(silo, None))
 }
 

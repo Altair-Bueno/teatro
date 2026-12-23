@@ -135,6 +135,7 @@ fn node() -> &'static Node {
             max_forwards: 1,
             fence_margin: Duration::ZERO,
             fenced_retry: Duration::ZERO,
+            refusal_margin: Duration::ZERO,
             alarm,
             outlasted,
             links: Host::nothing(),

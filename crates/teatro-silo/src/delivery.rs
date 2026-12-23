@@ -152,6 +152,95 @@ pub(crate) async fn wait_out<S: crate::binding::Silo>(
     silo.binding().now() < until
 }
 
+/// When a silo gives up a call it holds, made by `origin`, whose caller stops
+/// waiting at `ends`: then, or for a call of another silo
+/// [`refusal_margin`](crate::ClusterConfig::refusal_margin) before, so that
+/// the caller still hears of it. A call with less than twice that left gets
+/// half of its time, but not one that `came_back`: each attempt would halve
+/// what is left again, until the caller hears nothing in time. `None` once
+/// nobody waits any more, as nobody hears of it either way.
+fn gives_up<S: crate::binding::Silo>(
+    silo: &'static S,
+    origin: &crate::cluster::PeerOf<S>,
+    ends: core::time::Duration,
+    came_back: bool,
+) -> Option<core::time::Duration> {
+    use crate::binding::Binding as _;
+    let left = ends.saturating_sub(silo.binding().now());
+    if left.is_zero() {
+        return None;
+    }
+    let network = silo.network().filter(|network| network.me != *origin);
+    let margin = network.map_or(core::time::Duration::ZERO, |network| network.refusal_margin);
+    let margin = if came_back {
+        margin
+    } else {
+        margin.min(left / 2)
+    };
+    Some(ends.saturating_sub(margin))
+}
+
+/// Until when to wait for a link to tell whether it took a call that is given
+/// up at `gives_up` and whose caller stops waiting at `ends`: until it is
+/// given up, or for half of the time left if that is later, as the caller of
+/// one handed to its link just before would otherwise hear that it may have
+/// run.
+pub(crate) fn confirmed_by(
+    now: core::time::Duration,
+    gives_up: Option<core::time::Duration>,
+    ends: Option<core::time::Duration>,
+) -> Option<core::time::Duration> {
+    let half = ends?.saturating_sub(now) / 2;
+    Some(gives_up?.max(now.saturating_add(half)))
+}
+
+/// Until when a silo holds a request it read from a frame, by its own clock.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Times {
+    /// When the message expires, if it does.
+    pub(crate) deadline: Option<core::time::Duration>,
+    /// When the caller of a call stops waiting, if the frame says so.
+    pub(crate) ends: Option<core::time::Duration>,
+    /// When the silo [gives a call up](gives_up).
+    pub(crate) gives_up: Option<core::time::Duration>,
+}
+
+impl Times {
+    /// Those of a frame with `header`, sent first by `origin`, that this silo
+    /// takes in now, or that `came_back` to it after it had sent it.
+    pub(crate) fn of<S: crate::binding::Silo>(
+        silo: &'static S,
+        header: &teatro::system::Header,
+        origin: &crate::cluster::PeerOf<S>,
+        came_back: bool,
+    ) -> Self {
+        use crate::binding::Binding as _;
+        let now = silo.binding().now();
+        let waits = header
+            .waits
+            .filter(|_| matches!(header.kind, teatro::system::Kind::Call(_)));
+        let ends = waits.map(|waits| now.saturating_add(waits));
+        Self {
+            deadline: header.ttl.map(|ttl| now.saturating_add(ttl)),
+            ends,
+            gives_up: ends.and_then(|ends| gives_up(silo, origin, ends, came_back)),
+        }
+    }
+
+    /// Until when the request may wait to be delivered or to leave, unless
+    /// the response timeout passes first.
+    pub(crate) fn leaves_by(self) -> Option<core::time::Duration> {
+        self.deadline.into_iter().chain(self.gives_up).min()
+    }
+
+    /// Have `header` say what is left of both times `now`, as its frame
+    /// leaves.
+    pub(crate) fn stamp(self, now: core::time::Duration, header: &mut teatro::system::Header) {
+        header.ttl = self.deadline.map(|deadline| deadline.saturating_sub(now));
+        header.waits = self.ends.map(|ends| ends.saturating_sub(now));
+    }
+}
+
 /// Whether a link took the frame it answered with `outcome`.
 pub(crate) fn took(outcome: &Result<crate::host::Reply, CallError>) -> bool {
     outcome.as_ref().is_ok_and(|reply| {
@@ -848,7 +937,8 @@ macro_rules! delivery {
             /// so that one that cannot go yet holds none of the others back: each
             /// goes to the grain's next activation once its activator knows
             /// where that is, or is given up once its own deadline, the
-            /// response timeout from now, or `cutoff`, passed first: as
+            /// response timeout from now, `cutoff`, or the time to [give
+            /// up](super::gives_up) a call of another silo passed first: as
             /// [fenced](Loss::Fenced) or [refused](Loss::Refused), whichever
             /// kept it back last; or as [lost](Loss::Lost) when its link
             /// never told whether it took it, as it may have run then.
@@ -867,10 +957,18 @@ macro_rules! delivery {
             {
                 let handing = leftovers.into_iter().map(|envelope| {
                     let until = until(silo, envelope.deadline);
-                    let until = cutoff.map_or(until, |cutoff| until.min(cutoff));
+                    let gives_up = given_up_by(silo, &envelope.sink);
+                    let until = cutoff.into_iter().chain(gives_up).fold(until, Duration::min);
                     hand_on::<J, S>(silo, key.clone(), envelope, until)
                 });
                 futures_util::future::join_all(handing).await.into_iter().any(|gave_up| gave_up)
+            }
+
+            /// When this silo [gives up](super::gives_up) the call of another
+            /// silo that `sink` answers, if it is one.
+            fn given_up_by<S: Silo>(silo: &'static S, sink: &Sink<S>) -> Option<Duration> {
+                let (origin, _) = sink.caller()?;
+                super::gives_up(silo, &origin, sink.ends()?, false)
             }
 
             /// Hand `envelope` on to the grain `key`, asking its activator
@@ -1003,6 +1101,7 @@ macro_rules! delivery {
                 let (refused, sink) = match sink.caller() {
                     Some((origin, id)) => {
                         let now = silo.binding().now();
+                        let gives_up = given_up_by(silo, &sink);
                         let frame = Frame {
                             header: Header {
                                 interface: to.0,
@@ -1010,7 +1109,7 @@ macro_rules! delivery {
                                 message,
                                 kind: Kind::Call(id),
                                 ttl: deadline.map(|deadline| deadline.saturating_sub(now)),
-                                waits: None,
+                                waits: sink.ends().map(|ends| ends.saturating_sub(now)),
                                 hops: 1,
                                 trace: crate::cluster::sender(silo),
                             },
@@ -1019,8 +1118,9 @@ macro_rules! delivery {
                             continuation: None,
                             peer: Some(origin),
                         };
-                        let until = until(silo, deadline);
-                        match hand(silo, peer, frame, deadline, until, None).await {
+                        let until = until(silo, deadline.into_iter().chain(gives_up).min());
+                        let confirmed_by = super::confirmed_by(now, gives_up, sink.ends());
+                        match hand(silo, peer, frame, deadline, until, confirmed_by).await {
                             Handed::Taken => {
                                 sink.release();
                                 return Crossed::Sent;
@@ -1354,7 +1454,6 @@ macro_rules! delivery {
                 if silo.network().is_none() {
                     return Offered::Failed((), sink, Loss::Refused);
                 }
-                let now = silo.binding().now();
                 let kind = match (sink.awaited(), terms.decode.or_else(|| sink.decoder())) {
                     (None, _) => Kind::Send,
                     (Some(_), None) => return Offered::Failed((), sink, Loss::Refused),
@@ -1365,6 +1464,8 @@ macro_rules! delivery {
                         Kind::Call(id)
                     }
                 };
+                let now = silo.binding().now();
+                let ends = terms.ends.or_else(|| sink.ends());
                 let frame = Frame {
                     header: Header {
                         interface,
@@ -1372,7 +1473,7 @@ macro_rules! delivery {
                         message,
                         kind,
                         ttl: terms.deadline.map(|deadline| deadline.saturating_sub(now)),
-                        waits: None,
+                        waits: ends.map(|ends| ends.saturating_sub(now)),
                         hops: 0,
                         trace: crate::cluster::sender(silo),
                     },
@@ -1657,7 +1758,7 @@ macro_rules! delivery {
                 let ends = until(silo, None);
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let decode = crate::cluster::decoder::<S, J, M>();
-                let sink = Sink::calling(sender, decode);
+                let sink = Sink::calling(sender, decode, ends);
                 let terms = Terms { deadline, ends: Some(ends), decode: Some(decode) };
                 match post(silo, key, msg, sink, terms).await {
                     Ok(()) => Ok(Awaiting::called(silo, receiver, ends)),
@@ -1773,7 +1874,7 @@ macro_rules! delivery {
                 let leaves_by = terms.leaves_by();
                 let until = until(silo, leaves_by);
                 let mut key = key;
-                let mut value = (mail, Sink::calling(sender, answered::<S>));
+                let mut value = (mail, Sink::calling(sender, answered::<S>, ends));
                 let mut drained = false;
                 loop {
                     let delivered = deliver_to::<J, S, _, _>(
@@ -1902,7 +2003,7 @@ macro_rules! delivery {
                         message,
                         kind: Kind::Call(id),
                         ttl: deadline.map(|deadline| deadline.saturating_sub(now)),
-                        waits: None,
+                        waits: Some(ends.saturating_sub(now)),
                         hops: 0,
                         trace: crate::cluster::sender(silo),
                     },

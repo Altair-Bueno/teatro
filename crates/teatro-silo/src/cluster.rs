@@ -580,6 +580,7 @@ pub struct Network<S: Silo> {
     pub(crate) max_forwards: u8,
     pub(crate) fence_margin: core::time::Duration,
     pub(crate) fenced_retry: core::time::Duration,
+    pub(crate) refusal_margin: core::time::Duration,
     /// Where the silo's membership hears when the silo was fenced, so that
     /// it lifts the fence once it renewed the lease after that.
     pub(crate) alarm: crate::host::Done<S>,

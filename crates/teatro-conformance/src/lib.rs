@@ -7857,7 +7857,7 @@ pub async fn drains_wait_for_outcomes_sent_on_for_a_retiring_grain<H: Harness>(
 }
 
 /// A call from another silo to a grain whose only host drains waits for a
-/// host until its message's deadline, and fails only then, with no reply,
+/// host until just before its caller stops waiting, and fails only then,
 /// rather than at its first retry. The drain, which had taken the call in,
 /// says that it was cut short.
 pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H: Harness>(
@@ -7865,6 +7865,7 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
 ) {
     let config = ClusterConfig::builder()
         .fenced_retry(Duration::from_millis(20))
+        .refusal_margin(Duration::from_millis(20))
         .build();
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
@@ -15377,8 +15378,13 @@ macro_rules! conformance_tests {
             calls_a_silo_cannot_take_are_told_so,
             calls_to_a_grain_that_never_starts_are_told_so,
             calls_that_meet_a_closed_mailbox_reach_the_next_activation,
+            calls_sent_on_are_refused_while_their_caller_still_waits,
+            calls_sent_on_unconfirmed_get_no_reply_in_time,
             calls_queued_as_their_caller_stops_waiting_still_run,
             messages_a_silo_could_not_send_on_are_refused_once,
+            calls_tell_how_long_their_caller_waits,
+            calls_handed_over_tell_how_long_their_caller_waits,
+            calls_nobody_takes_over_are_refused_while_their_caller_waits,
         );
         $crate::conformance_tests!(@delivery $harness;
             messages_outlast_activations_that_idle_out,

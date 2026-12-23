@@ -88,6 +88,10 @@ const IDLE: Duration = Duration::from_millis(10);
 /// How long a silo waits before it looks for a grain again.
 const AGAIN: Duration = Duration::from_millis(10);
 
+/// How long before the caller of a call stops waiting [`RIGHT`] gives it up in
+/// a [`stale`] cluster.
+const MARGIN: Duration = Duration::from_millis(200);
+
 type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
 
 type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
@@ -343,10 +347,11 @@ async fn stale<H: Harness>(
 ) -> Stale<H::Binding> {
     let config = ClusterConfig::builder()
         .fenced_retry(AGAIN)
+        .refusal_margin(MARGIN)
         .in_flight(in_flight)
         .build();
     let (to_third, third) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (hold, held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (hold, requests) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let hold = holding.then_some(Holding::Abreast(hold));
     let ((left, right, _running), _wires) = linked_cluster::<H>(
         binding.clone(),
@@ -368,7 +373,7 @@ async fn stale<H: Harness>(
         left,
         right,
         third,
-        held,
+        held: requests,
     }
 }
 
@@ -391,11 +396,13 @@ pub async fn calls_sent_on_are_refused_while_their_caller_still_waits<H: Harness
     let key = 112;
     let mut stale = stale::<H>(&binding, key, Capacity::Unbounded, false).await;
     let (met, mut frames) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let started = binding.now();
     let asked = pin!(ask::<_, CounterApi, _>(stale.left, key, Add(1)));
     let declining = pin!(decline_all::<H::Binding>(&mut stale.third, &met));
     let Either::Left((asked, _)) = select(asked, declining).await else {
         unreachable!("the wire outlives the scenario");
     };
+    let waited = binding.now().saturating_sub(started);
     let mut attempts = 0;
     while let Some(frame) = <H::Binding as Binding>::Channels::try_recv(&mut frames) {
         assert!(matches!(frame.header.kind, Kind::Call(_)));
@@ -403,6 +410,11 @@ pub async fn calls_sent_on_are_refused_while_their_caller_still_waits<H: Harness
     }
     assert!(attempts > 1, "the call was not sent on again");
     assert_eq!(asked, Err(CallError::Refused));
+    // However often the call came back, what is left is not halved again.
+    assert!(
+        waited < RESPONSE_TIMEOUT.saturating_sub(MARGIN / 2),
+        "the call was refused after {waited:?}"
+    );
 }
 
 /// A call that a second silo sent on over a link that never tells whether it
@@ -484,7 +496,7 @@ pub async fn messages_pass_while_their_silo_sends_others_on<H: Harness>(binding:
 /// message, whoever waits for its outcome hears once that it was refused, and
 /// the hooks of the silo that sent it first hear nothing of a loss.
 pub async fn messages_a_silo_could_not_send_on_are_refused_once<H: Harness>(binding: H::Binding) {
-    let (gone, asker) = (116, 117);
+    let (gone, waiting) = (116, 117);
     let mut stale = stale::<H>(&binding, gone, Capacity::Unbounded, true).await;
     let refusing = async |held: &mut Receiver<H::Binding, Held<H::Binding>>| {
         let held = <H::Binding as Binding>::Channels::recv(held).await;
@@ -507,14 +519,14 @@ pub async fn messages_a_silo_could_not_send_on_are_refused_once<H: Harness>(bind
             Kind::Send,
             alloc::vec::Vec::new(),
         );
-        frame.continuation = Some(super::reported_to(asker, gone));
+        frame.continuation = Some(super::reported_to(waiting, gone));
         stale.right.receive_local(LEFT, frame).await
     };
     let (received, refused) = join(received, refusing(&mut stale.held)).await;
     assert!(refused, "the call for a grain never reached the link");
     assert_eq!(received, Ok(()), "the silo that sent it on answers for it");
     let heard = eventually(&binding, || async {
-        ask::<_, CounterApi, _>(stale.right, asker, LastReport).await
+        ask::<_, CounterApi, _>(stale.right, waiting, LastReport).await
             == Ok(Some(Err(CallError::Refused)))
     });
     assert!(
@@ -667,11 +679,12 @@ pub async fn calls_handed_over_tell_how_long_their_caller_waits<H: Harness>(bind
 pub async fn calls_nobody_takes_over_are_refused_while_their_caller_waits<H: Harness>(
     binding: H::Binding,
 ) {
-    let waits = RESPONSE_TIMEOUT / 2;
-    let started = binding.now();
+    let waits = RESPONSE_TIMEOUT;
+    let mut started = binding.now();
     let mut taken = TakenOver::by::<H>(&binding, super::GONE, async |right| {
         let mut frame = add_one(HELD, Kind::Call(7));
         frame.header.waits = Some(waits);
+        started = binding.now();
         assert_eq!(right.receive_local(THIRD, frame).await, Ok(()));
     })
     .await;
