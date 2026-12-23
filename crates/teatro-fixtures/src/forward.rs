@@ -35,8 +35,9 @@ pub(crate) async fn forward(socket: PathBuf) -> (u16, JoinHandle<()>) {
 }
 
 /// Forwards every connection to `127.0.0.1` on the returned port to the
-/// last address `targets` gave, refusing it while there is none, until the
-/// task is aborted, which cuts every connection it carries.
+/// last address `targets` gave, until the task is aborted, which cuts every
+/// connection it carries. While there is no address it accepts each
+/// connection and closes it at once.
 pub(crate) async fn forward_tcp(
     mut targets: mpsc::UnboundedReceiver<Option<SocketAddr>>,
 ) -> (u16, JoinHandle<()>) {
