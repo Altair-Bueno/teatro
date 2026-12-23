@@ -206,7 +206,6 @@ pub trait Edges {
 
 #[cfg(test)]
 mod tests {
-    #![expect(clippy::unwrap_used, reason = "tests fail loudly")]
 
     use alloc::vec;
 

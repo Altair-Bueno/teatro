@@ -182,7 +182,6 @@ impl ClusterArgs {
 
 #[cfg(test)]
 mod tests {
-    #![expect(clippy::unwrap_used, reason = "tests fail loudly")]
 
     use clap::Parser;
 

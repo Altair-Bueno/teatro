@@ -305,7 +305,6 @@ fn write(directory: &Path, name: &str, certificate: &str, key: &str) -> io::Resu
 
 #[cfg(test)]
 mod tests {
-    #![expect(clippy::unwrap_used, reason = "tests fail loudly")]
 
     use super::*;
 
