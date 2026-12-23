@@ -15,7 +15,7 @@ Read CLAUDE.md and HACKING.md; the rules there are binding. Start from the tip o
 - Write the test first and see it fail for the right reason. A test must not depend on timing, nor on the order in which messages from another silo arrive.
 - Use plain `cargo`, without job or thread counts: mr-boxington shares the cache and the cores between worktrees. If the output does not end with an `mbx[cache]` line, use `mise x -- cargo` instead.
 - While working, check and test only the crate you change (`cargo check -p <crate> --tests`). Develop conformance scenarios on teatro-tokio, and run teatro-embassy once at the end. Run new tests ten times, once they are final.
-- Run anything longer than a minute with `run_in_background: true`, as one script that prints one summary, and **end your turn**: a notification wakes you. A hook refuses commands that sleep or poll.
+- Run anything longer than a minute with `run_in_background: true`, as one script that prints one summary, and **end your turn**: a notification wakes you. A hook refuses commands that sleep or poll. Do not wait with `tail -f file | rg -m1 done` either: it never ends once the file stops growing. Before you `kill` an id, see with `ps` that the process is one you started.
 - Read the part of a file you need, found with `rg` or `ast-grep`, not the whole file. Keep logs in `target/`, and show only failures. Edit with the editor tool, not with scripts.
 - Keep commands short and plain, one thing each: one that needs a person's permission hangs without a word.
 - Commit in small steps in the style of `git log`, ending each message with the attribution line you were given. Commit before every long run too, as `wip:` if need be, and squash those before the review: a usage limit may stop you at any time.
@@ -27,7 +27,7 @@ Read CLAUDE.md and HACKING.md; the rules there are binding. Start from the tip o
 2. Run clippy with `--all-targets --all-features` and the tests of the crates you changed, and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features -p <crate>` where rustdoc changed. After changing a public signature or bound, also `cargo check --all-targets` the crates that call it, teatro-router above all. Leave the whole suite, the embedded build and the failover tests to `mise run verify`, unless your change is about them. For a change on the path of messages, compare `mise run bench-alloc` with `sweep`.
 3. For each "every", "never", "always", "only" or "nothing is lost" you wrote, in documents and commit messages too, try a full spawner, a remote silo, no network, a second drain and a cleared grain. Name the exception or drop the word.
 4. Search rustdoc, docs/decisions.md, docs/backlog.md and docs/design/ for the old behaviour, closed items and "not built yet". The last commit updates the documents the change makes untrue.
-5. Break the code the way each new test is meant to catch, and see it fail.
+5. Break the code the way each new test is meant to catch, and see it fail. Where you changed a sequence of steps, break each step in turn, not only those the new tests aim at.
 6. For each behaviour you changed, compare failure, timeout and drain with what the base did: nothing may be worse.
 
 Report in at most 20 lines: branch and tip, how it works, what changed for users, which checks ran with their results, what is not covered, and faults seen on the way. When a message woke you, also send that report with SendMessage to the lead your brief names.
