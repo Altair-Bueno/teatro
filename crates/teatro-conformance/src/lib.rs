@@ -258,6 +258,7 @@ pub mod firings;
 pub mod full;
 pub mod panics;
 pub mod refusals;
+pub mod replay;
 pub mod timeouts;
 pub mod timers;
 pub mod topics;
@@ -15560,6 +15561,31 @@ macro_rules! conformance_tests {
             requests_behind_a_refused_save_outlast_activations_that_never_start,
             bursts_for_grains_that_cannot_be_loaded_are_all_reported,
         );
+        $crate::conformance_tests!(@replay $harness;
+            entries_run_in_order_and_share_saves,
+            entries_stay_settled_after_a_reset,
+            entries_stay_settled_after_a_clear,
+            grains_that_settled_nothing_are_cleared,
+            entries_that_clear_their_grain_are_settled,
+            entries_that_change_nothing_are_settled,
+            attempts_run_beside_no_other_read,
+            channels_settle_apart,
+            attempts_save_what_was_deferred_before,
+            entries_behind_a_refused_save_run_again,
+            entries_that_fail_are_settled,
+            expired_entries_are_named_and_never_run,
+            undecodable_entries_hold_up_only_those_behind,
+            fences_end_attempts_between_entries,
+            entries_saved_late_are_not_claimed_as_settled,
+            attempts_end_at_their_limit,
+            attempts_behind_a_refused_save_are_not_handed_on,
+            attempts_for_a_grain_that_cannot_be_loaded_are_not_told_as_lost,
+            attempts_at_a_drain_are_not_run_elsewhere,
+            attempts_for_a_grain_that_moves_go_unanswered,
+            unsaved_entries_are_not_lost_by_a_drain,
+            attempts_do_not_cross_yet,
+            grains_that_settle_nothing_say_why,
+        );
         $crate::conformance_tests!(@topics $harness;
             delisted_types_cost_items_nothing,
             delisted_types_are_heard_again_once_one_subscribes,
@@ -15703,6 +15729,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::refusals::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@replay $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::replay::$scenario::<$harness>,
                 );
             }
         )*

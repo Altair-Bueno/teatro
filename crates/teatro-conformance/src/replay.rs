@@ -1,0 +1,1497 @@
+//! Scenarios for the messages that a persistent channel keeps, which a grain
+//! runs together as an attempt: once and in order, and settled by the save
+//! that holds what they did.
+
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::fmt;
+use core::future::Future;
+use core::future::ready;
+use core::pin::pin;
+use core::time::Duration;
+
+use derive_where::derive_where;
+use duplicate::duplicate;
+use futures_util::future::Either;
+use futures_util::future::join;
+use futures_util::future::select;
+use teatro::Activation;
+use teatro::Anywhere;
+use teatro::ChannelId;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
+use teatro::Message;
+use teatro::NoReply;
+use teatro::Persist as _;
+use teatro::Persistence;
+use teatro::Pinned;
+use teatro::Settled;
+use teatro::Stateless;
+use teatro::Virtual;
+use teatro::Worker;
+use teatro::runtime::Fingerprint;
+use teatro::system::Attempt;
+use teatro::system::Clear;
+use teatro::system::Conflict;
+use teatro::system::ETag;
+use teatro::system::Entry;
+use teatro::system::Held;
+use teatro::system::Load;
+use teatro::system::Progress;
+use teatro::system::Receive;
+use teatro::system::Save;
+use teatro::system::Saved;
+use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
+use teatro::system::Unrunnable;
+use teatro_silo::Binding;
+use teatro_silo::Boot;
+use teatro_silo::Capacity;
+use teatro_silo::Channels;
+use teatro_silo::Client;
+use teatro_silo::ClusterConfig;
+use teatro_silo::Cx;
+use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
+use teatro_silo::Host;
+use teatro_silo::HostConfig;
+use teatro_silo::Joining;
+use teatro_silo::LocalTask;
+use teatro_silo::Loss;
+use teatro_silo::MemoryStores;
+use teatro_silo::Network;
+use teatro_silo::PoolConfig;
+use teatro_silo::Running;
+use teatro_silo::Silo;
+use teatro_silo::SiloConfig;
+use teatro_silo::SpawnLocal;
+use teatro_silo::Stored;
+use teatro_silo::StoredConfig;
+use teatro_silo::Undeliverable;
+use teatro_silo::local;
+
+use super::Harness;
+use super::KitClaims;
+use super::KitClaimsApi;
+use super::KitCluster;
+use super::KitCodec;
+use super::KitDirectory;
+use super::KitFrames;
+use super::KitInbox;
+use super::KitLink;
+use super::KitPeer;
+use super::KitStore;
+use super::KitWire;
+use super::LEFT;
+use super::MEMBERS;
+use super::RIGHT;
+use super::SETTLE;
+use super::UNREADABLE;
+use super::fenced_config;
+use super::read_pair;
+use super::write_pair;
+
+/// What a turn does besides noting its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum How {
+    /// Nothing: the grain is saved.
+    Save,
+    /// It defers its save.
+    Defer,
+    /// It skips its save.
+    Skip,
+    /// It has the grain cleared.
+    Clear,
+    /// It sets the grain back to its default before it notes the number.
+    Reset,
+    /// It fails.
+    Fail,
+    /// It waits until the test lets it go, and defers its save.
+    Pause,
+}
+
+const HOWS: [How; 7] = [
+    How::Save,
+    How::Defer,
+    How::Skip,
+    How::Clear,
+    How::Reset,
+    How::Fail,
+    How::Pause,
+];
+
+/// Suite message `kit.replay.enter`: note a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.replay.enter", reply = ())]
+pub struct Enter(pub u32, pub How);
+
+/// Suite message `kit.replay.glance`: a read that tells the test its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.replay.glance", reply = ())]
+pub struct Glance(pub u32);
+
+impl KitWire for Enter {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        let how = HOWS.iter().position(|known| *known == self.1)?;
+        write_pair(self.0, u32::try_from(how).ok()?, out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        let (n, how) = read_pair(bytes)?;
+        let how = HOWS.get(usize::try_from(how).ok()?)?;
+        Some(Self(n, *how))
+    }
+}
+
+impl KitWire for Glance {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.0.write(out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        u32::read(bytes).map(Self)
+    }
+}
+
+impl KitWire for List {
+    fn write(&self, _: &mut [u8]) -> Option<usize> {
+        Some(0)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        bytes.is_empty().then_some(Self)
+    }
+}
+
+impl KitWire for Vec<u32> {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.iter()
+            .try_fold(0, |at, n| Some(at + n.write(out.get_mut(at..)?)?))
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        bytes.chunks(4).map(u32::read).collect()
+    }
+}
+
+/// Grains that keep what they settled.
+#[teatro::interface(
+    name = "kit.replay.ledger",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Debug, Clone, Copy, PartialEq, Eq),
+    mailbox(derive(Debug, Clone)),
+)]
+pub trait LedgerApi {
+    #[accepts]
+    fn enter(_: Enter);
+    #[accepts]
+    #[query]
+    fn glance(_: Glance);
+    /// Suite message `kit.replay.list`: every number noted.
+    #[query]
+    fn list() -> Vec<u32>;
+}
+
+/// Virtual grains that keep nothing they settled.
+#[teatro::interface(
+    name = "kit.replay.slate",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    mailbox(derive(Debug, Clone)),
+)]
+pub trait SlateApi {
+    #[accepts]
+    fn enter(_: Enter);
+}
+
+/// Pinned grains that keep nothing they settled.
+#[teatro::interface(
+    name = "kit.replay.desk",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    mailbox(derive(Debug, Clone)),
+)]
+pub trait DeskApi {
+    #[accepts]
+    fn enter(_: Enter);
+}
+
+/// Pooled grains that keep nothing they settled.
+#[teatro::interface(
+    name = "kit.replay.bench",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    mailbox(derive(Debug, Clone)),
+)]
+pub trait BenchApi {
+    #[accepts]
+    fn enter(_: Enter);
+}
+
+/// Stateless grains.
+#[teatro::interface(name = "kit.replay.clerk", version = 1, key = u32, placement = Worker)]
+pub trait ClerkApi {
+    #[accepts]
+    #[query]
+    fn glance(_: Glance);
+}
+
+/// Every number its turns noted, and what it settled.
+#[derive(Debug, Default, Clone, PartialEq, Eq, teatro::LocalDispatch)]
+pub struct Ledger {
+    numbers: Vec<u32>,
+    settled: Settled,
+}
+
+impl Grain for Ledger {
+    type Interface = LedgerApi;
+    type Error = NoReply;
+}
+
+impl Virtual for Ledger {
+    fn settled(&mut self) -> Option<&mut Settled> {
+        Some(&mut self.settled)
+    }
+}
+
+impl<B: Binding> LocalHandle<Enter, Cx<Archive<B>, LedgerApi>> for Ledger {
+    async fn handle(
+        &mut self,
+        Enter(n, how): Enter,
+        cx: &mut Cx<Archive<B>, LedgerApi>,
+    ) -> Result<(), NoReply> {
+        cx.silo().tell(*cx.id().key(), Event::Ran(n));
+        if how == How::Reset {
+            *self = Self::default();
+        }
+        self.numbers.push(n);
+        match how {
+            How::Save | How::Reset => {}
+            How::Defer => cx.persist(Persistence::Defer),
+            How::Skip => cx.persist(Persistence::Skip),
+            How::Clear => cx.persist(Persistence::Clear),
+            How::Fail => return Err(NoReply),
+            How::Pause => {
+                cx.silo().pause().await;
+                cx.persist(Persistence::Defer);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<B: Binding> LocalQuery<Glance, Cx<Archive<B>, LedgerApi>> for Ledger {
+    async fn query(
+        &self,
+        Glance(n): Glance,
+        cx: &mut Cx<Archive<B>, LedgerApi>,
+    ) -> Result<(), NoReply> {
+        cx.silo().tell(*cx.id().key(), Event::Ran(n));
+        if n == LINGERING {
+            cx.silo().pause().await;
+        }
+        Ok(())
+    }
+}
+
+impl<C> LocalQuery<List, C> for Ledger {
+    fn query(&self, List: List, _: &mut C) -> impl Future<Output = Result<Vec<u32>, NoReply>> {
+        ready(Ok(self.numbers.clone()))
+    }
+}
+
+duplicate! {
+    [
+        Keeper  Api;
+        [Slate] [SlateApi];
+        [Desk]  [DeskApi];
+        [Bench] [BenchApi];
+    ]
+    /// A grain that only tells the test of its turns.
+    #[derive(Debug, Default, Clone, teatro::LocalDispatch)]
+    pub struct Keeper;
+
+    impl Grain for Keeper {
+        type Interface = Api;
+        type Error = NoReply;
+    }
+
+    impl<B: Binding> LocalHandle<Enter, Cx<Archive<B>, Api>> for Keeper {
+        fn handle(
+            &mut self,
+            Enter(n, _): Enter,
+            cx: &mut Cx<Archive<B>, Api>,
+        ) -> impl Future<Output = Result<(), NoReply>> {
+            cx.silo().tell(*cx.id().key(), Event::Ran(n));
+            ready(Ok(()))
+        }
+    }
+}
+
+impl Virtual for Slate {}
+impl Pinned for Desk {}
+impl Pinned for Bench {}
+
+/// A stateless grain that tells the test of its turns.
+#[derive(Debug, Default, teatro::LocalDispatch)]
+pub struct Clerk;
+
+impl Grain for Clerk {
+    type Interface = ClerkApi;
+    type Error = NoReply;
+}
+
+impl Stateless for Clerk {}
+
+impl<B: Binding> LocalQuery<Glance, Cx<Archive<B>, ClerkApi>> for Clerk {
+    fn query(
+        &self,
+        Glance(n): Glance,
+        cx: &mut Cx<Archive<B>, ClerkApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        cx.silo().tell(*cx.id().key(), Event::Ran(n));
+        ready(Ok(()))
+    }
+}
+
+/// What the test hears of, in the order it happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Event {
+    /// The turn of this number began.
+    Ran(u32),
+    /// The store handed the grain out, or that it has none.
+    Loaded,
+    /// The store took the grain with these numbers.
+    Saved(Vec<u32>),
+    /// The store deleted the grain.
+    Cleared,
+    /// The store refused a save.
+    Refused,
+    /// The store waits for the test before it answers a save.
+    Waiting,
+    /// The silo gave up a message.
+    Lost(Loss),
+}
+
+/// What the store does with the next save. Without an order, it takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Take,
+    Refuse,
+    /// Wait for the next order, and follow that.
+    Wait,
+}
+
+type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
+type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
+
+/// Lets a [paused](How::Pause) turn go.
+type Relief<B> = Sender<B, ()>;
+
+/// The ledgers' store, which every silo of a scenario shares: it tells the test
+/// what it is asked, and refuses the saves the test tells it to.
+#[derive(teatro::LocalDispatch)]
+#[derive_where(Debug)]
+#[derive_where(skip_inner)]
+pub struct Vault<B: Binding> {
+    store: KitStore<Ledger>,
+    events: Sender<B, (u32, Event)>,
+    orders: Receiver<B, Order>,
+}
+
+impl<B: Binding> Grain for Vault<B> {
+    type Interface = StoreApi<Ledger>;
+    type Error = ();
+}
+
+impl<B: Binding> Pinned for Vault<B> {}
+
+impl<B: Binding> Vault<B> {
+    fn tell(&self, key: u32, event: Event) {
+        let _test_gone = B::Channels::try_send(&self.events, (key, event));
+    }
+}
+
+impl<B, C> LocalHandle<Load<Ledger>, C> for Vault<B>
+where
+    B: Binding,
+    C: Activation<Interface = StoreApi<Ledger>>,
+{
+    async fn handle(
+        &mut self,
+        load: Load<Ledger>,
+        cx: &mut C,
+    ) -> Result<Option<(Ledger, ETag)>, ()> {
+        self.tell(*cx.id().key().key(), Event::Loaded);
+        self.store.handle(load, cx).await
+    }
+}
+
+impl<B, C> LocalHandle<Save<Ledger>, C> for Vault<B>
+where
+    B: Binding,
+    C: Activation<Interface = StoreApi<Ledger>>,
+{
+    async fn handle(&mut self, save: Save<Ledger>, cx: &mut C) -> Result<Saved<Ledger>, ()> {
+        let key = *cx.id().key().key();
+        let mut order = B::Channels::try_recv(&mut self.orders);
+        while order == Some(Order::Wait) {
+            self.tell(key, Event::Waiting);
+            order = B::Channels::recv(&mut self.orders).await;
+        }
+        if order == Some(Order::Refuse) {
+            self.tell(key, Event::Refused);
+            return Ok(Saved {
+                grain: save.grain,
+                outcome: Err(Conflict),
+            });
+        }
+        let saved = self.store.handle(save, cx).await?;
+        self.tell(
+            key,
+            match saved.outcome {
+                Ok(_) => Event::Saved(saved.grain.numbers.clone()),
+                Err(Conflict) => Event::Refused,
+            },
+        );
+        Ok(saved)
+    }
+}
+
+impl<B, C> LocalHandle<Clear<Ledger>, C> for Vault<B>
+where
+    B: Binding,
+    C: Activation<Interface = StoreApi<Ledger>>,
+{
+    async fn handle(
+        &mut self,
+        clear: Clear<Ledger>,
+        cx: &mut C,
+    ) -> Result<Result<(), Conflict>, ()> {
+        let cleared = self.store.handle(clear, cx).await?;
+        if cleared.is_ok() {
+            self.tell(*cx.id().key().key(), Event::Cleared);
+        }
+        Ok(cleared)
+    }
+}
+
+/// A silo that hosts ledgers and one grain of every kind that settles
+/// nothing.
+pub struct Archive<B: Binding> {
+    binding: B,
+    config: SiloConfig,
+    spawner: Host<SpawnApi<LocalTask>, Self>,
+    ledgers: Host<LedgerApi, Self>,
+    vault: Host<StoreApi<Ledger>, Self>,
+    slates: Stored<Slate, Self>,
+    desks: Host<DeskApi, Self>,
+    benches: Host<BenchApi, Self>,
+    clerks: Host<ClerkApi, Self>,
+    claims: Host<KitClaimsApi, Self>,
+    network: Option<Network<Self>>,
+    events: Sender<B, (u32, Event)>,
+    paused: Sender<B, Relief<B>>,
+}
+
+impl<B: Binding> fmt::Debug for Archive<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Archive")
+    }
+}
+
+impl<B: Binding> Archive<B> {
+    fn tell(&self, key: u32, event: Event) {
+        let _test_gone = B::Channels::try_send(&self.events, (key, event));
+    }
+
+    /// Wait until the test lets the turn go.
+    async fn pause(&self) {
+        let (release, mut released) = B::Channels::channel(Capacity::ONE);
+        let _test_gone = B::Channels::try_send(&self.paused, release);
+        let _released_or_gone: Option<()> = B::Channels::recv(&mut released).await;
+    }
+}
+
+impl<B: Binding> Silo for Archive<B> {
+    type Binding = B;
+    type Cluster = KitCluster;
+
+    fn binding(&self) -> &B {
+        &self.binding
+    }
+
+    fn config(&self) -> &SiloConfig {
+        &self.config
+    }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        self.network.as_ref()
+    }
+
+    fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
+        self.tell(KEY, Event::Lost(lost.loss));
+    }
+}
+
+teatro_silo::routes!(impl<B: Binding> Archive<B> {
+    SpawnApi<LocalTask> => spawner,
+    LedgerApi => ledgers,
+    StoreApi<Ledger> => vault,
+    stored SlateApi = Slate => slates,
+    DeskApi => desks,
+    BenchApi => benches,
+    ClerkApi => clerks,
+    KitClaimsApi => claims,
+});
+
+/// The grain of a scenario, and another whose saves tell when both have heard
+/// of a fence.
+const KEY: u32 = 1;
+const OTHER: u32 = 2;
+
+/// The number a read notes that waits until the test lets it go.
+const LINGERING: u32 = 100;
+
+/// The channel of a scenario, and another one.
+const LOG: ChannelId = ChannelId::from_bytes([7; 16]);
+const OTHER_LOG: ChannelId = ChannelId::from_bytes([8; 16]);
+
+/// How long a reply may take: no scenario waits for it to pass, on a busy
+/// machine either, but the one whose grain moves away.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// How long a grain that is to retire waits for messages.
+const IDLE: Duration = Duration::from_millis(10);
+
+/// Long enough for every attempt that is not to run into its limit.
+const UNLIMITED: Duration = Duration::MAX;
+
+/// An entry at position `n` that has its grain note `n`.
+fn enter(n: u32, how: How) -> Entry<Vec<u8>> {
+    let mut payload = alloc::vec![0; 8];
+    assert_eq!(Enter(n, how).write(&mut payload), Some(8));
+    Entry {
+        position: n.into(),
+        message: Fingerprint::message::<Enter>(),
+        payload,
+        ttl: None,
+    }
+}
+
+/// An entry at position `n` that only reads.
+fn glance(n: u32) -> Entry<Vec<u8>> {
+    Entry {
+        position: n.into(),
+        message: Fingerprint::message::<Glance>(),
+        payload: n.to_le_bytes().to_vec(),
+        ttl: None,
+    }
+}
+
+/// The entry at position `n` whose message no interface here knows.
+fn unknown(n: u32) -> Entry<Vec<u8>> {
+    Entry {
+        message: Fingerprint::message::<super::Add>(),
+        ..enter(n, How::Save)
+    }
+}
+
+/// The attempt to run `entries` of [`LOG`].
+fn attempt(entries: impl IntoIterator<Item = Entry<Vec<u8>>>) -> Attempt<Vec<u8>> {
+    Attempt {
+        channel: LOG,
+        limit: UNLIMITED,
+        entries: entries.into_iter().collect(),
+    }
+}
+
+/// What a grain answers that settled everything up to `position`.
+fn settled(position: u32) -> Progress {
+    Progress {
+        settled: Some(position.into()),
+        ..Progress::default()
+    }
+}
+
+/// What a grain answers that settled everything up to `settled`, and can never
+/// run the entry `position`.
+fn held(settled: Option<u32>, position: u32, why: Unrunnable) -> Progress {
+    Progress {
+        settled: settled.map(u64::from),
+        expired: Vec::new(),
+        held: Some(Held {
+            position: position.into(),
+            why,
+        }),
+    }
+}
+
+/// How the silos of a scenario host ledgers.
+#[derive(Debug, Clone, Copy)]
+struct Terms {
+    idle: Option<Duration>,
+    defer_turns: Capacity,
+}
+
+impl Terms {
+    /// Grains stay, and every turn that defers its save is saved at once.
+    const PLAIN: Self = Self {
+        idle: None,
+        defer_turns: Capacity::Unbounded,
+    };
+
+    /// Ordinary turns may defer their save for long.
+    const DEFERRING: Self = Self {
+        defer_turns: Capacity::from_const(100),
+        ..Self::PLAIN
+    };
+
+    /// Grains retire soon.
+    const RETIRING: Self = Self {
+        idle: Some(IDLE),
+        ..Self::PLAIN
+    };
+}
+
+/// A silo's way to another one.
+type Wire<B> = (KitPeer, KitFrames<B>);
+
+/// A silo of a [`Reading`].
+struct Site<B: Binding> {
+    silo: &'static Archive<B>,
+    client: Client<Archive<B>>,
+    running: Running<Archive<B>>,
+}
+
+/// The silos of a scenario, and what the test hears of them.
+struct Reading<B: Binding> {
+    binding: B,
+    events: Receiver<B, (u32, Event)>,
+    paused: Receiver<B, Relief<B>>,
+    orders: Sender<B, Order>,
+}
+
+impl<B: Binding + SpawnLocal + Clone> Reading<B> {
+    /// A silo that is a cluster of its own.
+    fn alone<H: Harness<Binding = B>>(binding: B, terms: Terms) -> (Self, Site<B>) {
+        let (reading, [site]) = Self::open::<H, 1>(binding, [LEFT], terms);
+        (reading, site)
+    }
+
+    /// A cluster of the silos `peers`, which share the ledgers' store.
+    fn open<H: Harness<Binding = B>, const N: usize>(
+        binding: B,
+        peers: [KitPeer; N],
+        terms: Terms,
+    ) -> (Self, [Site<B>; N]) {
+        let (events, heard) = B::Channels::channel(Capacity::Unbounded);
+        let (pausing, paused) = B::Channels::channel(Capacity::Unbounded);
+        let (orders, ordered) = B::Channels::channel(Capacity::Unbounded);
+        let (wires, frames): (Vec<Wire<B>>, Vec<KitInbox<B>>) = peers
+            .into_iter()
+            .map(|peer| {
+                let (wire, frames) = B::Channels::channel(Capacity::Unbounded);
+                ((peer, wire), frames)
+            })
+            .unzip();
+        let mut frames = frames.into_iter();
+        let mut vault = Some(Vault::<B> {
+            store: KitStore::default(),
+            events: events.clone(),
+            orders: ordered,
+        });
+        let mut first: Option<&'static Archive<B>> = None;
+        let sites = peers.map(|me| {
+            let mut boot = Boot::new();
+            let config = ClusterConfig {
+                renew_every: Duration::from_millis(50),
+                ..fenced_config(Duration::from_millis(1))
+            };
+            let shared =
+                first.and_then(|first| Some((first.claims.share()?, first.vault.share()?)));
+            let (claims, vault) = shared.unwrap_or_else(|| {
+                let claims = KitClaims::new(config.renew_every);
+                let Some(vault) = vault.take() else {
+                    unreachable!("the first silo starts once");
+                };
+                (
+                    local::pin_all(&mut boot, HostConfig::default(), claims),
+                    local::pin_all(&mut boot, HostConfig::default(), vault),
+                )
+            });
+            let joining = Joining {
+                me,
+                codec: KitCodec,
+                seed: H::seed().child(u64::from(me)),
+                config,
+                links: local::pin_all(
+                    &mut boot,
+                    HostConfig::default(),
+                    KitLink::<B>::new(me, wires.clone()),
+                ),
+                directory: local::pin_all(&mut boot, HostConfig::default(), KitDirectory::new(me)),
+            };
+            let ledgers = HostConfig::builder()
+                .idle(terms.idle)
+                .defer_turns(terms.defer_turns)
+                .build();
+            let pool = PoolConfig::builder().members(MEMBERS).build();
+            let silo: &'static Archive<B> = Box::leak(Box::new(Archive {
+                binding: binding.clone(),
+                config: SiloConfig::builder().response_timeout(PATIENCE).build(),
+                network: Some(local::network(&mut boot, joining)),
+                spawner: local::spawner(&mut boot, HostConfig::default()),
+                ledgers: local::host_virtual::<Ledger, _>(&mut boot, ledgers),
+                vault,
+                slates: local::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
+                desks: local::pin(&mut boot, HostConfig::default(), [(KEY, Desk)]),
+                benches: local::pool::<Bench, _>(&mut boot, pool, [KEY]),
+                clerks: local::host_stateless::<Clerk, _>(&mut boot, HostConfig::default()),
+                claims,
+                events: events.clone(),
+                paused: pausing.clone(),
+            }));
+            first.get_or_insert(silo);
+            let started = boot.start(silo);
+            assert!(started.is_ok(), "the binding refused a grain");
+            let Ok(running) = started else {
+                unreachable!("asserted above");
+            };
+            if let Some(frames) = frames.next() {
+                read(silo, frames);
+            }
+            Site {
+                silo,
+                client: Client::new(silo),
+                running,
+            }
+        });
+        let reading = Self {
+            binding,
+            events: heard,
+            paused,
+            orders,
+        };
+        (reading, sites)
+    }
+
+    /// What happened to the grain `key` next.
+    async fn next(&mut self, key: u32) -> Event {
+        loop {
+            let next = B::Channels::recv(&mut self.events);
+            let next = in_time_for(&self.binding, "the next event", next).await;
+            assert!(next.is_some(), "the silos are gone");
+            if let Some((_, event)) = next.filter(|(at, _)| *at == key) {
+                return event;
+            }
+        }
+    }
+
+    /// Wait until the grain [`KEY`] did `events`, one after the other and
+    /// nothing else.
+    async fn expect(&mut self, events: impl IntoIterator<Item = Event>) {
+        for event in events {
+            assert_eq!(self.next(KEY).await, event);
+        }
+    }
+
+    /// Whether nothing happened to the grain [`KEY`] that the test did not hear
+    /// of yet.
+    fn is_quiet(&mut self) -> bool {
+        core::iter::from_fn(|| B::Channels::try_recv(&mut self.events)).all(|(at, _)| at != KEY)
+    }
+
+    /// Have the store follow `orders` for the next saves.
+    fn order(&self, orders: impl IntoIterator<Item = Order>) {
+        for order in orders {
+            assert!(B::Channels::try_send(&self.orders, order).is_ok());
+        }
+    }
+
+    /// What lets the turn go that pauses next.
+    async fn pausing(&mut self) -> Relief<B> {
+        let paused = B::Channels::recv(&mut self.paused);
+        let Some(relief) = in_time_for(&self.binding, "the pause", paused).await else {
+            unreachable!("the silos live as long as the process");
+        };
+        relief
+    }
+
+    /// Wait until the grain [`KEY`], which nothing else asks meanwhile, retired
+    /// and was loaded again.
+    async fn reloaded(&mut self, site: &Site<B>) {
+        let reloading = async {
+            loop {
+                self.binding.sleep(IDLE * 2).await;
+                let _numbers = site.numbers(KEY).await;
+                while let Some((at, event)) = B::Channels::try_recv(&mut self.events) {
+                    if at == KEY && event == Event::Loaded {
+                        return;
+                    }
+                }
+            }
+        };
+        in_time_for(&self.binding, "the reload", reloading).await;
+    }
+
+    /// Fence `site`, whose claims lapse `window` from now, and wait until the
+    /// grain [`KEY`] heard of it. [`OTHER`], which must hold a deferred turn,
+    /// hears it from the same turn of their activator, and saves.
+    async fn fence(&mut self, site: &Site<B>, window: Duration) {
+        site.running.fencer().fence_within(window);
+        while !matches!(self.next(OTHER).await, Event::Saved(_)) {}
+    }
+}
+
+/// What `future` resolves to, for what no scenario waits for on a busy machine
+/// either.
+async fn in_time_for<B: Binding, T>(binding: &B, what: &str, future: impl Future<Output = T>) -> T {
+    match select(pin!(future), pin!(binding.sleep(PATIENCE * 2))).await {
+        Either::Left((done, _)) => done,
+        Either::Right(((), _)) => unreachable!("{what} took too long"),
+    }
+}
+
+/// Hand every frame arriving on `frames` to `silo`, each in a task of its own
+/// that tells its sender whether the silo took it.
+fn read<B: Binding + SpawnLocal>(silo: &'static Archive<B>, mut frames: KitInbox<B>) {
+    let reading: LocalTask = Box::pin(async move {
+        while let Some((Receive { from, frame }, receipt)) = B::Channels::recv(&mut frames).await {
+            let taking: LocalTask = Box::pin(async move {
+                let taken = Client::new(silo).receive_local(from, frame).await;
+                let _sender_gone = B::Channels::try_send(&receipt, taken);
+            });
+            let _executor_gone = silo.binding().offer_local(taking).await;
+        }
+    });
+    assert!(
+        silo.binding().spawn_local(reading).is_ok(),
+        "the binding refused a link reader"
+    );
+}
+
+impl<B: Binding + SpawnLocal> Site<B> {
+    /// Hand `attempt` to the ledger [`KEY`].
+    async fn attempt(&self, attempt: Attempt<Vec<u8>>) -> Option<Progress> {
+        let ledger = GrainId::<LedgerApi>::new(KEY);
+        let attempting = self.client.attempt_local(&ledger, attempt);
+        in_time_for(self.silo.binding(), "the attempt", attempting).await
+    }
+
+    /// Send the ledger `key` an ordinary message.
+    async fn post(&self, key: u32, n: u32, how: How) {
+        let ledger = GrainId::<LedgerApi>::new(key);
+        assert!(self.client.post_local(&ledger, Enter(n, how)).await.is_ok());
+    }
+
+    /// What the ledger `key` noted.
+    async fn numbers(&self, key: u32) -> Option<Vec<u32>> {
+        let ledger = GrainId::<LedgerApi>::new(key);
+        let asked = self.client.request_local(&ledger, List).await.ok()?;
+        asked.reply().await.ok()
+    }
+}
+
+/// The entries of an attempt run once and in order. Those that defer or skip
+/// their save share the one at its end, whatever the host sets for ordinary
+/// turns, and one that asks for a save gets its own.
+pub async fn entries_run_in_order_and_share_saves<H: Harness>(binding: H::Binding) {
+    let hosts = [
+        Terms::PLAIN,
+        Terms {
+            defer_turns: Capacity::ONE,
+            ..Terms::PLAIN
+        },
+        Terms::DEFERRING,
+    ];
+    for terms in hosts {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let entries = [
+            enter(1, How::Defer),
+            enter(2, How::Defer),
+            enter(3, How::Save),
+            enter(4, How::Defer),
+            glance(5),
+            enter(6, How::Skip),
+        ];
+        assert_eq!(site.attempt(attempt(entries)).await, Some(settled(6)));
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(1),
+                Event::Ran(2),
+                Event::Ran(3),
+                Event::Saved(alloc::vec![1, 2, 3]),
+                Event::Ran(4),
+                Event::Ran(5),
+                Event::Ran(6),
+                Event::Saved(alloc::vec![1, 2, 3, 4, 6]),
+            ])
+            .await;
+        assert!(reading.is_quiet());
+    }
+}
+
+/// An attempt handed over again after its save runs nothing and saves nothing,
+/// and is answered as settled: also once the grain was `reset` by an ordinary
+/// message, or cleared, and loaded again.
+async fn settled_entries_stay_settled<H: Harness>(binding: H::Binding, reset: How) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::RETIRING);
+    let entries = || attempt([enter(1, How::Save), enter(2, How::Defer)]);
+    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+    site.post(KEY, 9, reset).await;
+    while reading.next(KEY).await != Event::Ran(9) {}
+    let kept = if reset == How::Clear {
+        Vec::new()
+    } else {
+        alloc::vec![9]
+    };
+    reading.expect([Event::Saved(kept.clone())]).await;
+    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+    reading.reloaded(&site).await;
+    assert_eq!(site.numbers(KEY).await, Some(kept));
+    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+    let ran = core::iter::from_fn(|| {
+        <<H::Binding as Binding>::Channels as Channels>::try_recv(&mut reading.events)
+    })
+    .any(|(_, event)| event != Event::Loaded);
+    assert!(!ran, "a settled entry ran again");
+}
+
+/// An ordinary message that sets the whole grain back leaves what it settled.
+pub async fn entries_stay_settled_after_a_reset<H: Harness>(binding: H::Binding) {
+    settled_entries_stay_settled::<H>(binding, How::Reset).await;
+}
+
+/// So does one that has the grain cleared: its default is stored instead.
+pub async fn entries_stay_settled_after_a_clear<H: Harness>(binding: H::Binding) {
+    settled_entries_stay_settled::<H>(binding, How::Clear).await;
+}
+
+/// A grain that settled nothing yet is deleted by a clear as any other is.
+pub async fn grains_that_settled_nothing_are_cleared<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    site.post(KEY, 1, How::Save).await;
+    site.post(KEY, 2, How::Clear).await;
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(1),
+            Event::Saved(alloc::vec![1]),
+            Event::Ran(2),
+            Event::Cleared,
+        ])
+        .await;
+}
+
+/// An entry that clears its grain, or sets it back, settles those before it
+/// and itself, and the entries behind it go on from the grain it left.
+pub async fn entries_that_clear_their_grain_are_settled<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    let entries = || {
+        attempt([
+            enter(1, How::Defer),
+            enter(2, How::Clear),
+            enter(3, How::Save),
+            enter(4, How::Reset),
+        ])
+    };
+    assert_eq!(site.attempt(entries()).await, Some(settled(4)));
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(1),
+            Event::Ran(2),
+            Event::Saved(Vec::new()),
+            Event::Ran(3),
+            Event::Saved(alloc::vec![1, 2, 3]),
+            Event::Ran(4),
+            Event::Saved(alloc::vec![4]),
+        ])
+        .await;
+    assert_eq!(site.attempt(entries()).await, Some(settled(4)));
+    assert!(reading.is_quiet());
+}
+
+/// Entries that only read, or skip their save, are settled by the one at the
+/// end of their attempt, and so do not run again.
+pub async fn entries_that_change_nothing_are_settled<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::RETIRING);
+    for (at, entry) in [glance(1), enter(2, How::Skip)].into_iter().enumerate() {
+        let position = u32::try_from(entry.position).ok();
+        let Some(position) = position else {
+            unreachable!("positions are small");
+        };
+        let entry = || attempt([entry.clone()]);
+        assert_eq!(site.attempt(entry()).await, Some(settled(position)));
+        while reading.next(KEY).await != Event::Ran(position) {}
+        let numbers = if at == 0 { Vec::new() } else { alloc::vec![2] };
+        reading.expect([Event::Saved(numbers)]).await;
+        reading.reloaded(&site).await;
+        assert_eq!(site.attempt(entry()).await, Some(settled(position)));
+    }
+    assert!(!matches!(
+        <<H::Binding as Binding>::Channels as Channels>::try_recv(&mut reading.events),
+        Some((_, Event::Ran(_) | Event::Saved(_)))
+    ));
+}
+
+/// An attempt that begins with a read does not join the reads that run
+/// already: it waits for them, and what comes behind it waits for all of it.
+pub async fn attempts_run_beside_no_other_read<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    let ledger = GrainId::<LedgerApi>::new(KEY);
+    let lingering = site.client.post_local(&ledger, Glance(LINGERING)).await;
+    assert!(lingering.is_ok());
+    let relief = reading.pausing().await;
+    let relieving = async {
+        assert!(site.client.post_local(&ledger, Glance(9)).await.is_ok());
+        reading.expect([Event::Loaded, Event::Ran(LINGERING)]).await;
+        reading.binding.sleep(SETTLE).await;
+        assert!(reading.is_quiet());
+        drop(relief);
+    };
+    let entries = attempt([glance(1), glance(2), enter(3, How::Defer)]);
+    let (progress, ()) = join(site.attempt(entries), relieving).await;
+    assert_eq!(progress, Some(settled(3)));
+    reading
+        .expect([
+            Event::Ran(1),
+            Event::Ran(2),
+            Event::Ran(3),
+            Event::Saved(alloc::vec![3]),
+            Event::Ran(9),
+        ])
+        .await;
+}
+
+/// What a channel settled says nothing of another one's positions.
+pub async fn channels_settle_apart<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    assert_eq!(
+        site.attempt(attempt([enter(5, How::Save)])).await,
+        Some(settled(5))
+    );
+    let other = Attempt {
+        channel: OTHER_LOG,
+        ..attempt([enter(3, How::Save)])
+    };
+    assert_eq!(site.attempt(other).await, Some(settled(3)));
+    assert_eq!(site.attempt(attempt([])).await, Some(Progress::default()));
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(5),
+            Event::Saved(alloc::vec![5]),
+            Event::Ran(3),
+            Event::Saved(alloc::vec![5, 3]),
+        ])
+        .await;
+    assert!(reading.is_quiet());
+}
+
+/// Ordinary turns deferred before an attempt are saved with it, and are not
+/// lost by the drain that follows.
+pub async fn attempts_save_what_was_deferred_before<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::DEFERRING);
+    site.post(KEY, 1, How::Defer).await;
+    let entries = attempt([enter(2, How::Defer)]);
+    assert_eq!(site.attempt(entries).await, Some(settled(2)));
+    assert_eq!(
+        site.running.drain(DrainConfig::default()).await,
+        Drained::default()
+    );
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(1),
+            Event::Ran(2),
+            Event::Saved(alloc::vec![1, 2]),
+        ])
+        .await;
+    assert!(reading.is_quiet());
+}
+
+/// Behind a save that the store refuses, nothing is settled, and the next
+/// attempt runs what is left from the state saved last.
+pub async fn entries_behind_a_refused_save_run_again<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    let entries = || {
+        attempt([
+            enter(1, How::Save),
+            enter(2, How::Defer),
+            enter(3, How::Save),
+            enter(4, How::Defer),
+        ])
+    };
+    reading.order([Order::Take, Order::Refuse]);
+    assert_eq!(site.attempt(entries()).await, Some(settled(1)));
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(1),
+            Event::Saved(alloc::vec![1]),
+            Event::Ran(2),
+            Event::Ran(3),
+            Event::Refused,
+        ])
+        .await;
+    reading.order([Order::Take, Order::Refuse]);
+    assert_eq!(site.attempt(entries()).await, Some(settled(3)));
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(2),
+            Event::Ran(3),
+            Event::Saved(alloc::vec![1, 2, 3]),
+            Event::Ran(4),
+            Event::Refused,
+        ])
+        .await;
+    assert_eq!(site.attempt(entries()).await, Some(settled(4)));
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(4),
+            Event::Saved(alloc::vec![1, 2, 3, 4]),
+        ])
+        .await;
+    assert!(reading.is_quiet());
+}
+
+/// A handler that fails is saved at once and settled like any other, and the
+/// next entry runs.
+pub async fn entries_that_fail_are_settled<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    let entries = || attempt([enter(1, How::Fail), enter(2, How::Defer)]);
+    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(1),
+            Event::Saved(alloc::vec![1]),
+            Event::Ran(2),
+            Event::Saved(alloc::vec![1, 2]),
+        ])
+        .await;
+    assert!(reading.is_quiet());
+}
+
+/// An entry whose time ran out does not run. The answer names it, and nobody
+/// else hears of it, while those around it run.
+pub async fn expired_entries_are_named_and_never_run<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    let expired = |n| Entry {
+        ttl: Some(Duration::ZERO),
+        ..enter(n, How::Save)
+    };
+    let entries = [enter(1, How::Defer), expired(2), enter(3, How::Defer)];
+    let progress = Progress {
+        settled: Some(3),
+        expired: alloc::vec![2],
+        held: None,
+    };
+    assert_eq!(site.attempt(attempt(entries)).await, Some(progress));
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(1),
+            Event::Ran(3),
+            Event::Saved(alloc::vec![1, 3]),
+        ])
+        .await;
+    let progress = Progress {
+        settled: Some(3),
+        expired: alloc::vec![4],
+        held: None,
+    };
+    assert_eq!(site.attempt(attempt([expired(4)])).await, Some(progress));
+    assert!(reading.is_quiet());
+}
+
+/// An entry the silo cannot decode ends its attempt after those before it
+/// settled, whether its message is unknown or its payload is not one, and says
+/// so alone as well.
+pub async fn undecodable_entries_hold_up_only_those_behind<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    let garbled = Entry {
+        payload: alloc::vec![1],
+        ..enter(2, How::Save)
+    };
+    let entries = [enter(1, How::Defer), garbled, enter(3, How::Save)];
+    assert_eq!(
+        site.attempt(attempt(entries)).await,
+        Some(held(Some(1), 2, Unrunnable::Undecodable))
+    );
+    let entries = [unknown(2), enter(3, How::Save)];
+    assert_eq!(
+        site.attempt(attempt(entries)).await,
+        Some(held(Some(1), 2, Unrunnable::Undecodable))
+    );
+    assert_eq!(
+        site.attempt(attempt([unknown(2)])).await,
+        Some(held(None, 2, Unrunnable::Undecodable))
+    );
+    reading
+        .expect([Event::Loaded, Event::Ran(1), Event::Saved(alloc::vec![1])])
+        .await;
+    assert!(reading.is_quiet());
+}
+
+/// A fence ends an attempt between two entries: those that ran are saved and
+/// settled, and those behind them do not run.
+pub async fn fences_end_attempts_between_entries<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::DEFERRING);
+    site.post(OTHER, 1, How::Defer).await;
+    while reading.next(OTHER).await != Event::Ran(1) {}
+    let entries = attempt([
+        enter(1, How::Defer),
+        enter(2, How::Pause),
+        enter(3, How::Defer),
+    ]);
+    let fencing = async {
+        let relief = reading.pausing().await;
+        reading.fence(&site, PATIENCE).await;
+        drop(relief);
+    };
+    let (progress, ()) = join(site.attempt(entries), fencing).await;
+    assert_eq!(progress, Some(settled(2)));
+    reading.expect([Event::Saved(alloc::vec![1, 2])]).await;
+    assert!(reading.is_quiet());
+}
+
+/// Entries saved only after the claims of their silo lapsed are not answered as
+/// settled, as another silo may have loaded the grain without them. The next
+/// attempt finds out.
+pub async fn entries_saved_late_are_not_claimed_as_settled<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::DEFERRING);
+    site.post(OTHER, 1, How::Defer).await;
+    while reading.next(OTHER).await != Event::Ran(1) {}
+    let entries = || attempt([enter(1, How::Pause), enter(2, How::Defer)]);
+    let fencing = async {
+        let relief = reading.pausing().await;
+        reading.fence(&site, Duration::ZERO).await;
+        drop(relief);
+    };
+    let (progress, ()) = join(site.attempt(entries()), fencing).await;
+    assert_eq!(progress, Some(Progress::default()));
+    reading.expect([Event::Saved(alloc::vec![1])]).await;
+    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(2),
+            Event::Saved(alloc::vec![1, 2]),
+        ])
+        .await;
+}
+
+/// An attempt that ran for as long as it may ends before its next entry, and
+/// says how far it got. What is settled already takes none of its time.
+pub async fn attempts_end_at_their_limit<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    let entries = || Attempt {
+        limit: Duration::ZERO,
+        ..attempt([enter(1, How::Defer), enter(2, How::Defer)])
+    };
+    assert_eq!(site.attempt(entries()).await, Some(settled(1)));
+    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(1),
+            Event::Saved(alloc::vec![1]),
+            Event::Ran(2),
+            Event::Saved(alloc::vec![1, 2]),
+        ])
+        .await;
+}
+
+/// An attempt that waits behind a turn whose save the store refuses is not
+/// handed on with the ordinary message behind it, nor told as lost.
+pub async fn attempts_behind_a_refused_save_are_not_handed_on<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    reading.order([Order::Wait]);
+    site.post(KEY, 1, How::Save).await;
+    reading
+        .expect([Event::Loaded, Event::Ran(1), Event::Waiting])
+        .await;
+    let refusing = async {
+        site.post(KEY, 2, How::Save).await;
+        reading.order([Order::Refuse]);
+        reading
+            .expect([
+                Event::Refused,
+                Event::Loaded,
+                Event::Ran(2),
+                Event::Saved(alloc::vec![2]),
+            ])
+            .await;
+    };
+    let entries = attempt([enter(3, How::Save)]);
+    let (progress, ()) = join(site.attempt(entries), refusing).await;
+    assert_eq!(progress, None);
+    assert_eq!(site.numbers(KEY).await, Some(alloc::vec![2]));
+    assert!(reading.is_quiet());
+}
+
+/// Nor is one for a grain that the store cannot load.
+pub async fn attempts_for_a_grain_that_cannot_be_loaded_are_not_told_as_lost<H: Harness>(
+    binding: H::Binding,
+) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    let ledger = GrainId::<LedgerApi>::new(UNREADABLE);
+    let entries = attempt([enter(1, How::Save)]);
+    let attempting = site.client.attempt_local(&ledger, entries);
+    let progress = in_time_for(site.silo.binding(), "the attempt", attempting).await;
+    assert_eq!(progress, None);
+    assert_eq!(reading.next(UNREADABLE).await, Event::Loaded);
+    assert!(reading.is_quiet());
+}
+
+/// A drain that finds an attempt behind a refused save hands the ordinary
+/// message behind it to another silo, and the attempt to none: it goes
+/// unanswered, and the drain loses nothing by it.
+pub async fn attempts_at_a_drain_are_not_run_elsewhere<H: Harness>(binding: H::Binding) {
+    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], Terms::PLAIN);
+    reading.order([Order::Wait]);
+    left.post(KEY, 1, How::Save).await;
+    reading
+        .expect([Event::Loaded, Event::Ran(1), Event::Waiting])
+        .await;
+    let draining = async {
+        left.post(KEY, 2, How::Save).await;
+        let refusing = async {
+            reading.order([Order::Refuse]);
+            reading
+                .expect([
+                    Event::Refused,
+                    Event::Loaded,
+                    Event::Ran(2),
+                    Event::Saved(alloc::vec![2]),
+                ])
+                .await;
+        };
+        join(left.running.drain(DrainConfig::default()), refusing)
+            .await
+            .0
+    };
+    let entries = attempt([enter(3, How::Save)]);
+    let asking = left.silo.binding().now();
+    let (progress, drained) = join(left.attempt(entries), draining).await;
+    let waited = left.silo.binding().now().saturating_sub(asking);
+    assert_eq!(progress, None);
+    assert_eq!(drained, Drained::default());
+    assert!(
+        waited < PATIENCE,
+        "the attempt was still offered to the other silo after {waited:?}"
+    );
+    assert_eq!(right.numbers(KEY).await, Some(alloc::vec![2]));
+    assert!(reading.is_quiet());
+}
+
+/// An attempt that a draining silo is handed while its grain still runs there
+/// waits for that to end, and then goes unanswered, as the grain lives
+/// elsewhere from then on.
+pub async fn attempts_for_a_grain_that_moves_go_unanswered<H: Harness>(binding: H::Binding) {
+    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], Terms::PLAIN);
+    left.post(KEY, 1, How::Pause).await;
+    let relief = reading.pausing().await;
+    let late = async {
+        let relieving = async { drop(relief) };
+        join(
+            left.attempt(attempt([enter(2, How::Save), enter(3, How::Save)])),
+            relieving,
+        )
+        .await
+        .0
+    };
+    let draining = left.running.drain(DrainConfig::default());
+    let (drained, progress) = join(draining, late).await;
+    assert_eq!(drained, Drained::default());
+    assert_eq!(progress, None);
+    assert_eq!(right.numbers(KEY).await, Some(alloc::vec![1]));
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(1),
+            Event::Saved(alloc::vec![1]),
+            Event::Loaded,
+        ])
+        .await;
+    assert!(reading.is_quiet());
+}
+
+/// Entries whose save is refused while their silo drains run again, so the
+/// drain does not count them as deferred turns that were lost.
+pub async fn unsaved_entries_are_not_lost_by_a_drain<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::DEFERRING);
+    let draining = async {
+        let relief = reading.pausing().await;
+        reading.order([Order::Refuse]);
+        let relieving = async { drop(relief) };
+        join(site.running.drain(DrainConfig::default()), relieving)
+            .await
+            .0
+    };
+    let entries = attempt([enter(1, How::Defer), enter(2, How::Pause)]);
+    let (progress, drained) = join(site.attempt(entries), draining).await;
+    assert_eq!(progress, Some(Progress::default()));
+    assert_eq!(drained, Drained::default());
+    reading
+        .expect([Event::Loaded, Event::Ran(1), Event::Ran(2), Event::Refused])
+        .await;
+    assert!(reading.is_quiet());
+}
+
+/// An attempt for a grain on another silo goes unanswered, and runs nowhere.
+pub async fn attempts_do_not_cross_yet<H: Harness>(binding: H::Binding) {
+    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], Terms::PLAIN);
+    right.post(KEY, 1, How::Save).await;
+    reading
+        .expect([Event::Loaded, Event::Ran(1), Event::Saved(alloc::vec![1])])
+        .await;
+    assert_eq!(left.attempt(attempt([enter(2, How::Save)])).await, None);
+    assert_eq!(left.attempt(attempt([unknown(2)])).await, None);
+    assert!(reading.is_quiet());
+}
+
+/// A grain that keeps no [`Settled`], and one that is never saved, run no
+/// entry and say why.
+pub async fn grains_that_settle_nothing_say_why<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    let entries = || attempt([enter(4, How::Save), enter(5, How::Save)]);
+    let client = site.client;
+    let answers = [
+        client
+            .attempt_local(&GrainId::<SlateApi>::new(KEY), entries())
+            .await,
+        client
+            .attempt_local(&GrainId::<DeskApi>::new(KEY), entries())
+            .await,
+        client
+            .attempt_local(&GrainId::<BenchApi>::new(KEY), entries())
+            .await,
+        client
+            .attempt_local(&GrainId::<ClerkApi>::new(KEY), attempt([glance(4)]))
+            .await,
+    ];
+    let reasons = [
+        Unrunnable::Unsettled,
+        Unrunnable::Unsaved,
+        Unrunnable::Unsaved,
+        Unrunnable::Unsaved,
+    ];
+    assert_eq!(answers, reasons.map(|why| Some(held(None, 4, why))));
+    assert!(reading.is_quiet());
+}
