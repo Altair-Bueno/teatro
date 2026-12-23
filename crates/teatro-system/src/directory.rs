@@ -258,9 +258,10 @@ impl<B: 'static, P: 'static> Message for Claim<B, P> {
 ///
 /// A claim that arrives only after the release that names its number is
 /// granted, and stands though nothing runs. The silo releases it once more
-/// on hearing the answer. If the answer is lost too, the claim stands until
-/// the silo was asked for the grain again and released it, or its lease
-/// ends.
+/// on hearing the answer. If the answer is lost too, or the release itself,
+/// the claim stands until the silo was asked for the grain again and
+/// released it, as a draining silo does without running the grain, or its
+/// lease ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release<B> {
     /// Interface of the grain.

@@ -408,27 +408,26 @@ struct Entry<T: ClockFlavor> {
 /// per `retry` for as long as it takes the message but its answer does not
 /// come back.
 ///
-/// When its silo drains, the clock is sent [`Flush`]: it hands back a task
-/// telling every grain it holds an entry for that it is due, again after
-/// each `retry` until the grain answered or was given up, keeps none, and
-/// ends its sleeper.
-/// Each grain told so is then activated where it lives next, through the
-/// draining silo's activators, and asks the clock of that silo for its
-/// deadline. From then on the clock tells any grain asking it for a
-/// deadline at once, without keeping it, so that a grain still retiring on
-/// the drained silo is woken on the next one too, by a task that tells it
-/// again after `retry` in the same way, and that drains wait for.
+/// When its silo drains, the clock is sent [`Flush`]: it ends its sleeper and
+/// hands back a task telling every grain it holds an entry for that it is
+/// due, again after each `retry` until the grain answered or was given up,
+/// when the task sends [`Ended`] and the clock lets the entry go. Each grain
+/// told so is then activated where it lives next, through the draining
+/// silo's activators, and asks the clock of that silo for its deadline. From
+/// then on a grain that asks this clock for a deadline, as one still retiring
+/// may, is told at once in the same way, unless it is being told already.
+/// Drains wait until no entry is left, as [`Settle`] says, a later drain
+/// also for those an earlier one left.
 ///
 /// It goes on telling a grain for as long as some silo may take it: one that
 /// has no room for it, or whose clock has none, one that is fenced, or one
-/// that a directory which does not answer might name. It gives a grain up only
-/// when the grain did not answer for a whole response timeout and the
-/// directory then names no silo that could host it, as [`Told::Nowhere`]
-/// says, so that a silo coming up within that time takes the grain. When
-/// the telling before had left that in doubt, the grain gets one such time
-/// more. Without a network no other silo exists, and the grain is given up at
-/// once. What is lost with it depends on where its state is: see
-/// [`Drained::unwoken`](crate::Drained::unwoken).
+/// that a directory which does not answer might name. A grain is given up only
+/// once every answer of the directory during a whole response timeout named
+/// no silo that could host it, as [`Told::Nowhere`] says; any other answer, or
+/// none, starts that time anew. So a silo that comes up, or comes back with
+/// the directory, has that long to take it. Without a network no other silo
+/// exists, and the grain is given up at once. What is lost with it depends on
+/// where its state is: see [`Drained::unwoken`](crate::Drained::unwoken).
 ///
 /// Hosted with [`local::clock`](crate::local::clock) or
 /// [`shared::clock`](crate::shared::clock).
@@ -971,13 +970,12 @@ duplicate::duplicate! {
         /// the directory, or because no clock keeps its deadline, is told
         /// again after the clock's retry, unless no silo can host it: see
         /// [`Clock`](crate::Clock). The drain returns once each grain
-        /// answered or was given up and the clock's sleeper ended, or at its window; the
-        /// clock then holds no entry. The grains are told by a task of
-        /// their own, which a drain cut short by its window leaves running,
-        /// telling them again for as long as the drained silo runs: one
-        /// still unanswered when the silo stops is lost. A grain whose
-        /// state stays
-        /// in the drained silo's own store, such as a reminder grain on
+        /// answered or was given up and the clock's sleeper ended, when the
+        /// clock holds no entry, or at its window. The grains are told by a
+        /// task of their own, which a drain cut short by its window leaves
+        /// running, telling them again for as long as the drained silo runs:
+        /// a later drain waits for them, and one still unanswered when the
+        /// silo stops is lost. A grain whose state stays in the drained silo's own store, such as a reminder grain on
         /// [`MemoryStores`](crate::MemoryStores), forgets its deadlines on
         /// the next silo.
         pub fn clock<S>(boot: &mut Boot<S>, config: ClockConfig) -> Host<ClockApi<kind>, S>
