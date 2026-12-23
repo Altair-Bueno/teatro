@@ -24,4 +24,4 @@ Several silos of different types or flavours in one process (say a persistent on
 2. **Two silos of different types call each other over the kit link**, test first, with no engine change. Done when both directions work on two runtimes.
 3. **Link A as a product.**
 4. **Link B**, only if step 1 shows protocol cost dominates.
-5. **A shared ingress**, only if one lease per process matters. Until then members join an outside cluster as separate peers, and drain in this order: withdraw advertisements, drain both, let stores save, then `Leave`.
+5. **A shared ingress**, only if one lease per process matters. Until then members join an outside cluster as separate peers, and drain in this order: let both advertise that they drain, drain both, let stores save, then `Leave`.
