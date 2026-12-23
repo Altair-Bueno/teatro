@@ -2729,6 +2729,9 @@ macro_rules! flavor {
                         Envelope::internal(key, back.into())
                     });
                     if told.await.is_err() {
+                        if offered {
+                            drop(Turn::of(silo, call.clone(), Duration::ZERO));
+                        }
                         let _refused = self.allow(silo, keeping, Allow::End { call, expired: true }).await;
                     }
                 }
