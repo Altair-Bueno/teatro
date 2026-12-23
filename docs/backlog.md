@@ -13,9 +13,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 ## Timers and reminders
 
-- **45. Reminders become the only scheduling concept.** What is left is the one API of [design/reminders.md](design/reminders.md). A reminder of the NATS backend whose turn outlasts `response_timeout` counts as failed and is delivered again without end, although it succeeds; reproduced for NATS, and turso has the same code.
 - **151. A drain can wait for a clock that was full.** Three messages of a drain are posted to the silo's clock once, and an error is ignored (`flavor` in teatro-silo `clock.rs`): `Flush`, `Ended` and `Settle`. With a bounded mailbox in `ClockConfig::host` that has no room for a whole response timeout, a lost `Flush` leaves the clock's grains untold, and a lost `Ended` leaves an entry in the clock for good, so that the drain waits until its window and reports `cut_short`, or never returns without a window. What a lost `Settle` does is still to be read. Found by reading, not reproduced. Recommended: post each again after the clock's `retry` for as long as the clock is there and the window is open, as is done for `Missed`.
-- **7. `SetReminder` for one concrete grain type doesn't compile.** A rustc limitation hits hand-written contexts implementing `SetReminder<G>` for a single `G`; implementing it for any `G` works. Recommended: document that workaround until the trait is next reworked. **Waits:** the next rework of that trait.
 
 ## Router and trust
 
@@ -43,7 +41,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
   Decided by the owner: these steps also split the large files of teatro-silo (`delivery.rs`, `activation.rs`, `activator.rs`, `context.rs`, `host.rs`, `timers.rs` and `cluster/ingress.rs`) into modules by what they do, so that pieces of work on different parts no longer meet in one file. Each file is split when its step comes, in a commit that only moves code, and no public path changes. A file whose step is dropped is split all the same.
 
-  Written per flavour in any case: impls of traits users see in two flavours, such as `Handle` and `LocalHandle`, which is all that `cluster/calls.rs`, `store.rs` and `reminder.rs` repeat, and most of `context.rs`.
+  Written per flavour in any case: impls of traits users see in two flavours, such as `Handle` and `LocalHandle`, which is all that `cluster/calls.rs` and `store.rs` repeat, and most of `context.rs`.
 
 - **27. Implicit state machines** (all in teatro-silo unless named; clarity only). Make explicit: `Slot::Active` and `draining`/`drained` in `activator.rs`; `fenced`/`alarmed` and the `started`/`receipt` pair in `cluster/ingress.rs`; `Unsaved` and `Retiring` with `closed` in `activation.rs`; `Place` in `delivery.rs`; `Sink::wire` in `host.rs`; the hand-kept `remembered` and `flying` counters.
 - **31. Where delivery time goes.** Left for the end: profile before changing anything, and nothing covers the etcd and NATS directories or `Send` grains over gRPC (`teatro-bench`). The parked one-shot reply channel (branch `oneshot-followup`, breaking for `Channels` implementors) cuts allocations but slows one-way sends to stored grains, and needs a rebase and a comparison. Decided: the one-shot reply channel is not taken. **Waits:** a use case that is measured to be too slow.

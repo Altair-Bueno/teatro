@@ -380,7 +380,7 @@ These numbers decide what may be checked per message.
 **teatro mapping.**
 
 - Embassy silo; `Signer` pinned `SiloOnly`, on the MCU's secure element if present.
-- Reminders deliver queued commands when the device appears. design/reminders: the reminder backend is the silo's choice.
+- Reminders deliver queued commands when the device appears. Whether they are durable is the silo's choice of store for them (see decisions.md).
 - A persistent channel that replays queued one-way sends (owner decision: channels are pluggable).
 - The TTL is a duration counted from arrival (V, link.rs:55): good, no clock needed. But a command queued for hours needs "valid until counter N" semantics, not a TTL.
 
