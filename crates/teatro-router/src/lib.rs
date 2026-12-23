@@ -167,6 +167,7 @@ pub use exports::Exported;
 pub use exports::Exports;
 pub use exports::Reach;
 pub use exports::Refusal;
+pub use exports::encoded_key;
 pub use identity::Attributes;
 pub use identity::Authenticate;
 pub use identity::AuthenticateApi;

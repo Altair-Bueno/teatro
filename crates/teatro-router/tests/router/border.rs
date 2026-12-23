@@ -6,14 +6,17 @@ use core::time::Duration;
 
 use teatro::CallError;
 use teatro::Message as _;
+use teatro::runtime::Postcard;
 use teatro::system::Kind;
 use teatro_router::Answer;
 use teatro_router::Credentials;
 use teatro_router::GrantsFromSubject;
 use teatro_router::Refusal;
 use teatro_router::RouterConfig;
+use teatro_router::encoded_key;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
+use teatro_silo::FrameSize;
 use teatro_silo::HostConfig;
 use teatro_silo::shared;
 use teatro_tokio::TokioChannels;
@@ -30,6 +33,7 @@ use crate::plugs::alice;
 use crate::plugs::table;
 use crate::silo::Add;
 use crate::silo::Breaks;
+use crate::silo::CounterApi;
 use crate::silo::Get;
 use crate::silo::Hold;
 use crate::silo::Reset;
@@ -1201,4 +1205,14 @@ async fn a_late_answer_does_not_open_a_session_opened_again() {
         assert!(asked.1.send(Ok(alice())).is_ok());
         assert_eq!(recv(again).await, Some(replied(&0_u32)));
     }
+}
+
+#[test]
+fn a_key_is_encoded_as_frames_name_it() {
+    let key = 70_000_u32;
+    let size = FrameSize { first: 1, limit: 8 };
+    let own = encoded_key::<CounterApi, _>(&Postcard, &key, size);
+    assert_eq!(own, Ok(call(key, &Get).key));
+    let small = FrameSize { first: 1, limit: 2 };
+    assert!(encoded_key::<CounterApi, _>(&Postcard, &key, small).is_err());
 }

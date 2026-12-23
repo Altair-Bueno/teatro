@@ -84,7 +84,7 @@ pub struct Context {
 ///
 /// Keys are compared as their encoding in the codec of the border's
 /// exports, so a value meant to match one, such as an attribute, must be
-/// encoded in that codec too.
+/// encoded in that codec too, as [`encoded_key`](crate::encoded_key) does.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeyRule {
     /// Every key.

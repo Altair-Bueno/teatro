@@ -93,7 +93,8 @@ impl<P> Routes<P> {
     }
 
     /// Also find the grain of `J` under `key` at `peer`, or at one of
-    /// `others`. The key is encoded in the codec of the silo's cluster.
+    /// `others`. The key is encoded in the codec of the silo's cluster, as
+    /// [`encoded_key`](crate::encoded_key) does.
     #[must_use]
     pub fn key<J: GrainInterface<Placement: Remote>>(
         mut self,

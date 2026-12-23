@@ -266,6 +266,24 @@ where
     Some((GrainId::new(key), msg))
 }
 
+/// `key` of a grain of `J` in `codec`, as frames name it, in at most
+/// `size.limit` bytes: what [`Routes::key`](crate::Routes::key), a
+/// [`KeyRule::OneOf`](crate::KeyRule::OneOf) and an attribute that a
+/// [`KeyRule::EqualsAttribute`](crate::KeyRule::EqualsAttribute) compares with a
+/// key are to be given. `codec` is the one of the border's exports, or, for a
+/// route, of the silo's cluster.
+///
+/// # Errors
+///
+/// When `codec` cannot represent the key, or it does not fit.
+pub fn encoded_key<J, D>(codec: &D, key: &J::Key, size: FrameSize) -> Result<Vec<u8>, D::Error>
+where
+    J: GrainInterface,
+    D: Encode<J::Key>,
+{
+    encode_growing(size.first, size.limit, |buffer| codec.encode(key, buffer))
+}
+
 /// The answer to a peer whose call ended with `reply`.
 pub(crate) fn replied<R, D: Encode<R>>(
     codec: &D,
