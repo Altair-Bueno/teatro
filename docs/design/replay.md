@@ -8,7 +8,7 @@ The case it is for: large amounts of data that need no answer, in a homogeneous 
 
 ## How it works
 
-1. The user routes an interface through a **persistent channel**: a pinned system grain, as stores and links are, which implements `LogApi`. A crate brings it, teatro-turso first. Its log belongs to one silo and outlives it.
+1. The user routes an interface through a **persistent channel**: a pinned system grain, as stores and links are. It keeps its messages in a log, a grain that implements `LogApi` of teatro-system; teatro-turso has one, `MessageLog`. The log belongs to one silo and outlives it.
 2. A `send` to that interface encodes the message with the cluster's codec, as for another silo, and hands it to the channel, even for a grain at home. Once stored, it is an **entry** with a position, and the sender hears `Ok`.
 3. The channel hands the entries of each grain to the engine in the order of their positions, as **attempts**. An attempt carries the oldest entry of one grain and those behind it that are waiting already, up to a number and a size that the user sets, wherever the grain lives. A grain has one attempt of a channel at a time.
 4. The grain runs them one after the other, saves, and its silo answers **up to which position they are settled**. The channel forgets those, and starts the grain's next attempt. If the attempt did not get to its end, or no answer came in time, what is left is tried again after a growing pause, **one entry at a time until every entry the failed attempt carried is settled, expired or deleted**. So an entry that fails makes those before it run again once at most, and a batch too large for a link crosses in parts.
@@ -65,7 +65,6 @@ What the rustdoc must say:
 
 - **What a turn did outside its grain before its save failed or its silo crashed is the exception: it is repeated**, a request to another service as well as the messages it sent. A receiver behind a persistent channel of its own does not recognise the repeat, which is stored as a new entry with a new position. One that must not count it twice needs an id of its own in the message. With `Defer` that can be a whole attempt, once: the entries of a failed attempt are then tried one at a time.
 - **Restoring the grains' database from a backup loses what was settled since**, as the channel forgot it. Keeping settled entries for a while would mend that, and is not part of this plan.
-- The identity of a log is drawn when the log is created and kept in it, not derived from the silo's name, and a log restored from a backup draws a new one: see `ChannelId`.
 - `#[local]` messages and those of `SiloOnly` interfaces have no encoding and are not replayed, nor are topic items and firings of timers, whose senders keep them themselves. `Client::deliver` and `deliver_mail`, which take a message already built, are left to the build, which must say what holds.
 - A channel needs the codec of a cluster, so a `Standalone` silo cannot have one. A lone silo joins a cluster of one.
 
@@ -79,8 +78,8 @@ Left to who builds one; the plan only has to leave room for it. A consumer commi
 
 Names not in the code are proposed.
 
-1. **The channel**, in teatro-system and teatro-silo: attempts for grains on other silos, with the variants of `Kind` for an attempt and its answer, and `inbound` and `decoded` in `cluster/ingress.rs`; `LogApi`; the way in, in `send` of `delivery.rs`; the way out, on `Client`, whose answer comes back to the channel as a message; the route and its line in `routes!`; the step of the drain; and the order per grain with its pauses, as a plain type that every channel can use. The scenarios run on a channel in memory that outlives its silo.
-2. **teatro-turso**: a log in a file of its own, which should not be the database whose failure it is there to survive. Its positions are never used twice, not even after the newest entry was deleted. Measure messages per second against sending without a channel.
+1. **The channel**, in teatro-system and teatro-silo: attempts for grains on other silos, with the variants of `Kind` for an attempt and its answer, and `inbound` and `decoded` in `cluster/ingress.rs`; the way in, in `send` of `delivery.rs`; the way out, on `Client`, whose answer comes back to the channel as a message; the route and its line in `routes!`; the step of the drain; and the order per grain with its pauses, as a plain type that every channel can use. The scenarios run on a channel in memory that outlives its silo.
+2. **teatro-turso**: measure messages per second against sending without a channel, which takes a channel over `MessageLog`.
 
 ## Done when
 
