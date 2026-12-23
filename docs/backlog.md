@@ -35,6 +35,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 - **41. Where remote and local still differ.** Callers of a drained silo's `Worker` grains keep sending there while they remember it, as an ignored test in teatro-tonic `tests/tonic/alike.rs` shows.
 - **44. Silos in one process.** One silo runs grains on two executors, as the test `two_executors` of teatro-tokio shows, within the limits [decisions.md](decisions.md) names. What linking several silos would take is in [design/silo-groups.md](design/silo-groups.md). **Waits:** a process that has to run several silos, which one silo with two executors can't serve.
 - **37. etcd can't wait on a single-threaded binding.** `EtcdDirectory::connect` needs a `Send + Sync` binding, so a silo on `TokioLocal` passes a `Tokio` one beside it. Recommended: leave it until a silo needs a clock that isn't tokio's. **Waits:** a silo on a clock that isn't tokio's.
+- **146. etcd logins after a change of roles.** With JWT tokens, etcd may answer "revision of auth store is old" once users or roles changed, and `etcd-client` does not log in again for that answer. Found by reading, not reproduced. **Waits:** a cluster that changes etcd roles while its silos run.
 
 ## Engine and code health
 
