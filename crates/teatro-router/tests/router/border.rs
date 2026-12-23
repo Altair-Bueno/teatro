@@ -5,8 +5,13 @@ use core::num::NonZeroU16;
 use core::time::Duration;
 
 use teatro::CallError;
+use teatro::ChannelId;
 use teatro::Message as _;
+use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
+use teatro::system::ATTEMPT;
+use teatro::system::Attempt;
+use teatro::system::Entry;
 use teatro::system::Kind;
 use teatro_router::Answer;
 use teatro_router::Credentials;
@@ -192,6 +197,44 @@ async fn messages_the_border_does_not_export_are_refused_whatever_is_granted() {
         [],
         "a counter saw a message the border does not export"
     );
+}
+
+/// An attempt settles messages for a channel, which is no business of a peer
+/// outside the domain.
+#[tokio::test(start_paused = true)]
+async fn attempts_are_refused_though_every_message_is_permitted() {
+    let (asked, _questions) = mpsc::unbounded_channel();
+    let mut border = start(RouterConfig::default(), |boot| {
+        (
+            shared::pin_all(boot, HostConfig::default(), table()),
+            shared::pin_all(boot, HostConfig::default(), Permitting(asked)),
+        )
+    });
+    assert_eq!(
+        border.submit("a", Some("alice"), call(7, &Get)).await,
+        Some(replied(&0_u32))
+    );
+    for kind in [Kind::Call(1), Kind::Send] {
+        let mut attempt = frame(7, kind, &Add { n: 1 });
+        attempt.header.message = ATTEMPT;
+        attempt.payload = Attempt {
+            channel: ChannelId::from_bytes([7; 16]),
+            limit: Duration::MAX,
+            entries: vec![Entry {
+                position: 1,
+                message: Fingerprint::message::<Add>(),
+                payload: attempt.payload,
+                ttl: None,
+            }],
+        }
+        .to_bytes()
+        .unwrap();
+        assert_eq!(
+            border.submit("a", Some("alice"), attempt).await,
+            Some(refused(Refusal::Denied))
+        );
+    }
+    assert_eq!(border.seen(), [(7, Get::NAME)]);
 }
 
 #[tokio::test(start_paused = true)]

@@ -37,6 +37,7 @@ use teatro::Virtual;
 use teatro::runtime::Decodes;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
+use teatro::system::ATTEMPT;
 use teatro::system::Delivery;
 use teatro::system::Enlist;
 use teatro::system::Frame;
@@ -1248,7 +1249,7 @@ async fn malformed_certificates_and_frames_do_an_edge_no_harm() {
             let answer = edge.submit(unreadable, set()).await;
             assert_eq!(answer, refused(Refusal::Unauthenticated));
         }
-        let changes: [(Change, Refusal); 11] = [
+        let changes: [(Change, Refusal); 12] = [
             (
                 |frame| frame.header.kind = Kind::Reply(1),
                 Refusal::NotAccepted,
@@ -1278,6 +1279,7 @@ async fn malformed_certificates_and_frames_do_an_edge_no_harm() {
                 |frame| frame.header.message = u64::MAX.into(),
                 Refusal::Denied,
             ),
+            (|frame| frame.header.message = ATTEMPT, Refusal::Denied),
             (|frame| frame.key = Vec::new(), Refusal::Malformed),
             (|frame| frame.key = vec![255; 1 << 20], Refusal::Malformed),
             (|frame| frame.payload = vec![255; 32], Refusal::Malformed),

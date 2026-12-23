@@ -496,6 +496,9 @@ async fn requests_that_do_not_decode_are_refused() {
     let mut unknown = request("call", 7, &Add { n: 1 }, Some(&alice), None);
     *unknown.uri_mut() = "/call/test.counter/test.counter.reset/07".parse().unwrap();
     assert_eq!(send(&http, unknown).await, status(StatusCode::FORBIDDEN));
+    let mut attempt = request("call", 7, &Add { n: 1 }, Some(&alice), None);
+    *attempt.uri_mut() = "/call/test.counter/_teatro.attempt/07".parse().unwrap();
+    assert_eq!(send(&http, attempt).await, status(StatusCode::FORBIDDEN));
     assert_eq!(border.seen(), []);
 }
 
