@@ -1042,6 +1042,12 @@ pub struct Drained {
     /// [`CallInto`](teatro::CallInto), were still on their way to other silos.
     /// Also when the silo gave up, since the drain began, such an outcome
     /// that a task of it carried, as no grain here took it in time.
+    ///
+    /// Activations of virtual grains may still run then, which this does not
+    /// tell apart: their silo is fenced and keeps their claims until its lease
+    /// lapses. Whoever ends that lease sooner, as by revoking it in the
+    /// directory while the process goes on, lets other silos run those grains
+    /// beside them.
     pub cut_short: bool,
     /// How many activations ended during the drain without saving the
     /// turns they deferred, because the store refused or did not answer
@@ -1184,7 +1190,18 @@ impl<S: Silo> Running<S> {
     /// [`Boot::on_drain`], for the requests waiting to be sent again, for the
     /// replies to other silos and for pinned and stateless grains, leaving them
     /// to the executor, ends the lease, and returns
-    /// [cut short](Drained::cut_short). It waits for the directory's answer
+    /// [cut short](Drained::cut_short). When activations still run by then,
+    /// it does not end the lease, as other silos could run their grains
+    /// beside them. It fences the silo instead, as
+    /// [`Fencer::fence_within`] does, and stops renewing the lease, which
+    /// lapses with their claims as told below, also when the process stops.
+    /// Until then their grains are served nowhere else and their senders
+    /// wait, while a grain whose activation ended is free at once. A write
+    /// turn that ends after the claims lapsed gets no reply. The silo claims
+    /// nothing any more, and draining it again waits for those activations
+    /// but does not end the lease.
+    ///
+    /// Otherwise it waits for the directory's answer
     /// to its first request to end the lease, but no longer past the
     /// window while the directory does not answer: the silo keeps asking,
     /// while the executor runs, for at most a lease
@@ -1312,7 +1329,8 @@ impl<S: Silo> Fencer<S> {
     ///
     /// Until the silo's next confirmed renewal lifts the fence, it claims
     /// no grain: what it is sent meanwhile waits, and silos sending to it
-    /// are told to try again once its claims lapsed.
+    /// are told to try again once its claims lapsed. While the silo drains,
+    /// this goes only for grains whose activation still runs on it.
     pub fn fence(&self) {
         self.fence_until(self.silo.binding().now());
     }

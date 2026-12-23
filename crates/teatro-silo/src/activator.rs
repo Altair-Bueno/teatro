@@ -689,7 +689,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// that activation, or with a question to the directory; or else ask
     /// the directory where the grain lives, claiming nothing. Unless
     /// `fresh`, the silo remembered to hold the grain is trusted. A
-    /// standalone silo has nowhere to send it.
+    /// standalone silo has nowhere to send it. While the silo is fenced, only
+    /// the senders to a grain whose activation still runs here wait for the
+    /// claims to lapse: a draining silo claims nothing, and may stay fenced
+    /// for good.
     fn redirect(
         &mut self,
         silo: &'static S,
@@ -700,16 +703,21 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         if silo.network().is_none() {
             return Plan::Done;
         }
-        if let Some(lapse) = self.lapse {
-            Self::refuse(silo, &reply, lapse);
-            return Plan::Done;
-        }
         let now = silo.binding().now();
         let patience = silo.config().response_timeout;
         let ttl = self.locating.ttl;
         let most = self.mailbox;
         let overdue = self.overdue;
         match self.slots.get_mut(&key) {
+            Some(
+                Slot::Active(_)
+                | Slot::Pending {
+                    previous: Some(_), ..
+                },
+            ) if let Some(lapse) = self.lapse => {
+                Self::refuse(silo, &reply, lapse);
+                return Plan::Done;
+            }
             Some(Slot::Active(_)) if overdue => return Plan::Done,
             Some(Slot::Active(active)) if crosses => {
                 Self::take_in(active, &reply, most, now);
@@ -1204,20 +1212,30 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         self.handing.push(stopper);
     }
 
+    /// Whether an activation runs here, as far as the activator heard.
+    fn runs(&self) -> bool {
+        self.slots.values().any(|slot| {
+            matches!(
+                slot,
+                Slot::Active(_)
+                    | Slot::Pending {
+                        previous: Some(_),
+                        ..
+                    }
+            )
+        })
+    }
+
     /// Let a drain finish once no activation runs here any more, and no
     /// sender waits for the directory to say where a grain lives.
     fn settle_drain(&mut self) {
-        let running = self.slots.values().any(|slot| match slot {
-            Slot::Active(_)
-            | Slot::Pending {
-                previous: Some(_), ..
-            } => true,
+        let asked = self.slots.values().any(|slot| match slot {
             Slot::Pending { parked, .. } => parked
                 .iter()
                 .any(|parked| ChannelsOf::<S>::room(parked).is_some()),
-            Slot::Elsewhere { .. } => false,
+            Slot::Active(_) | Slot::Elsewhere { .. } => false,
         });
-        if !running {
+        if !asked && !self.runs() {
             self.drained = None;
             self.report = None;
         }
@@ -1244,9 +1262,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// The window of the drain passed: hand the drain the messages taken
     /// in for the activations still retiring, to give them up, drop every
     /// sender waiting for such an activation or for the directory, and let
-    /// the drain go.
-    fn overdue(&mut self) {
+    /// the drain go. When an activation still runs, the silo's membership
+    /// hears of it before the drain does, so that it keeps the claims.
+    fn overdue(&mut self, silo: &'static S) {
         self.overdue = true;
+        if self.runs()
+            && let Some(network) = silo.network()
+        {
+            let _membership_gone = ChannelsOf::<S>::try_send(&network.outlasted, ());
+        }
         let mut parked = Vec::new();
         for (key, slot) in &mut self.slots {
             match slot {
@@ -1440,8 +1464,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Fence, I, S, Q
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Overdue<S>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, _: &'static S, Overdue { done }: Overdue<S>) -> Plan<I, S, Q> {
-        self.overdue();
+    fn decide(&mut self, silo: &'static S, Overdue { done }: Overdue<S>) -> Plan<I, S, Q> {
+        self.overdue(silo);
         drop(done);
         Plan::Done
     }

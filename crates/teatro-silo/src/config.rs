@@ -467,6 +467,12 @@ pub struct DrainConfig {
     /// outlasts the window only while a link it already
     /// handed such a message to has not answered, the response timeout at
     /// most.
+    ///
+    /// The grains of activations still running then stay unavailable until
+    /// the silo's lease lapses, a [lease](crate::ClusterConfig::lease) and a
+    /// [renewal period](crate::ClusterConfig::renew_every) after it was last
+    /// renewed, or until they end, if that is sooner. So a window should
+    /// outlast the slowest turn.
     #[builder(required, default = None)]
     pub window: Option<Duration>,
 }

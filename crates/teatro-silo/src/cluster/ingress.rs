@@ -1364,6 +1364,7 @@ macro_rules! flavor {
                 let (leave, left) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let (window, windows) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let (alarm, alarms) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+                let (outlasted, outlasting) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let (begin, began) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let (retire, retired) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 boot.on_fence(alarmed::<S>);
@@ -1393,7 +1394,8 @@ macro_rules! flavor {
                     };
                     let ingress: $task = Box::pin(fatal(grain.run(silo, Requests::new([inbox, own, overflowed], began, retired))));
                     silo.binding().$method(ingress).map_err(|_task| Refused)?;
-                    let renewing: $task = Box::pin(fatal(membership.run(silo, fences, alarms, withdrawn, (left, windows))));
+                    let told = (alarms, outlasting);
+                    let renewing: $task = Box::pin(fatal(membership.run(silo, fences, told, withdrawn, (left, windows))));
                     silo.binding().$method(renewing).map_err(|_task| Refused)
                 });
                 boot.on_drain(move |_| steer::<S>(withdraw.clone()));
@@ -1433,6 +1435,7 @@ macro_rules! flavor {
                     fence_margin: config.fence_margin,
                     fenced_retry: config.fenced_retry,
                     alarm,
+                    outlasted,
                     links,
                     directory,
                     calls,
@@ -1779,6 +1782,35 @@ macro_rules! flavor {
                     drop(done);
                 }
 
+                /// Let the lease lapse, last confirmed at `confirmed`, as
+                /// activations outlasted the window of the drain waiting on
+                /// `done`: their claims keep other silos from running their
+                /// grains meanwhile. The activations are fenced first, as
+                /// what follows may hang and nothing renews the lease any
+                /// more; the drain, whose window passed, waits for no answer
+                /// of the directory. The withdrawals only spare senders a
+                /// wait: what they miss goes with the lease.
+                async fn outlast(
+                    &self,
+                    silo: &'static S,
+                    fences: &[crate::host::Fence<S>],
+                    done: crate::host::Done<S>,
+                    confirmed: Duration,
+                ) where
+                    $($bounds)*
+                {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        target: crate::trace::CLUSTER,
+                        "silo fenced: its drain ended while activations ran"
+                    );
+                    fence(silo, fences, Standing::Fenced(self.lapse(confirmed)));
+                    drop(done);
+                    for adverts in [&self.adverts, &self.draining] {
+                        let _lapses_otherwise = withdraw(silo, adverts).await;
+                    }
+                }
+
                 /// The instant the directory lets the silo's claims lapse at
                 /// the earliest, when it last confirmed the lease renewed
                 /// at `confirmed`: it keeps them for the renewal period past
@@ -1808,23 +1840,30 @@ macro_rules! flavor {
 
                 /// Keep the lease and the advertisements until the silo
                 /// drained, as [`attend`](Self::attend) does, then drop what
-                /// the directory did not answer yet and end the lease.
+                /// the directory did not answer yet and end the lease, or
+                /// [let it lapse](Self::outlast) when `outlasting` tells that
+                /// activations still ran as a drain's window passed.
                 /// Dropped requests that still reach the directory do no
                 /// harm: what they renew or advertise goes with the lease,
-                /// and the directory refuses the silo once it left.
+                /// and the directory refuses the silo once it left. One that
+                /// renews a lease left to lapse only makes it last longer.
                 async fn run(
                     self,
                     silo: &'static S,
                     fences: Vec<crate::host::Fence<S>>,
-                    mut alarms: crate::host::Finished<S>,
+                    (mut alarms, mut outlasting): (crate::host::Finished<S>, crate::host::Finished<S>),
                     mut withdrawn: crate::host::Stop<S>,
                     (mut left, mut windows): (crate::host::Stop<S>, crate::host::DeadlineReceiver<S>),
                 ) where
                     $($bounds)*
                 {
-                    let done = self
+                    let (done, confirmed) = self
                         .attend(silo, &fences, &mut alarms, &mut withdrawn, &mut left)
                         .await;
+                    if ChannelsOf::<S>::try_recv(&mut outlasting).is_some() {
+                        drop((withdrawn, left));
+                        return self.outlast(silo, &fences, done, confirmed).await;
+                    }
                     let until = ChannelsOf::<S>::try_recv(&mut windows);
                     self.end(silo, done, until).await;
                 }
@@ -1869,7 +1908,8 @@ macro_rules! flavor {
                 /// still miss both. Withdrawals that went unanswered are
                 /// asked again after the next renewal. The drain waits until
                 /// the silo tried to advertise that it drains, and then, if
-                /// that was confirmed, to withdraw.
+                /// that was confirmed, to withdraw. Handed back with what
+                /// waits on `left` is when the lease was last confirmed.
                 async fn attend(
                     &self,
                     silo: &'static S,
@@ -1877,7 +1917,7 @@ macro_rules! flavor {
                     alarms: &mut crate::host::Finished<S>,
                     withdrawn: &mut crate::host::Stop<S>,
                     left: &mut crate::host::Stop<S>,
-                ) -> crate::host::Done<S>
+                ) -> (crate::host::Done<S>, Duration)
                 where
                     $($bounds)*
                 {
@@ -1957,7 +1997,7 @@ macro_rules! flavor {
                                 draining = Some(done);
                                 adverts.retire();
                             }
-                            News::Moved(Phase::Drained(done)) => return done,
+                            News::Moved(Phase::Drained(done)) => return (done, confirmed),
                         }
                         if adverts.retired() {
                             adverts = Adverts::new(&self.draining);

@@ -10203,25 +10203,24 @@ pub async fn draining_silos_withdraw_their_advertisements_once_the_directory_ans
 }
 
 /// How long the lease of the silos of
-/// [`drains_cut_short_during_a_directory_outage_leave_once_it_answers`]
+/// [`drains_during_a_directory_outage_leave_once_it_answers`]
 /// holds.
 const OUTAGE_LEASE: Duration = Duration::from_millis(1000);
 
-/// A drain whose window passed before it began still waits for the
-/// directory to answer that the silo left, when it answers: once the drain
-/// returned, the directory holds no lease of the silo, so stopping the
-/// executor then leaves nothing behind.
+/// A drain whose window passed before it began, on a silo that runs no
+/// activation, still waits for the directory to answer that the silo left,
+/// when it answers: once the drain returned, the directory holds no lease of
+/// the silo, so stopping the executor then leaves nothing behind.
 pub async fn drains_past_their_window_still_leave_the_directory<H: Harness>(binding: H::Binding) {
-    let (left, right, running) = draining_cluster::<H>(
+    let (left, _right, running) = draining_cluster::<H>(
         binding.clone(),
         Role::Host,
         Role::Host,
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let left = Client::new(left);
     advertised(&binding, left).await;
-    assert_eq!(ask::<_, CounterApi, _>(right, 60, Add(1)).await, Ok(1));
     assert_eq!(directory(left, Leases).await, Ok(2));
     let _cut_short_or_not = running
         .drain(DrainConfig::builder().window(Some(Duration::ZERO)).build())
@@ -10233,46 +10232,33 @@ pub async fn drains_past_their_window_still_leave_the_directory<H: Harness>(bind
     );
 }
 
-/// A drain cut short by its window while the directory does not answer
-/// returns at its window, not once the drained silo gave up ending its
+/// A drain of a silo that runs no activation returns at its window while the
+/// directory does not answer, not once the drained silo gave up ending its
 /// lease; and once the directory answers again, the drained silo leaves
-/// it well before that lease runs out, so another silo takes its grains
-/// over.
-pub async fn drains_cut_short_during_a_directory_outage_leave_once_it_answers<H: Harness>(
+/// it well before that lease runs out.
+pub async fn drains_during_a_directory_outage_leave_once_it_answers<H: Harness>(
     binding: H::Binding,
 ) {
     let config = ClusterConfig::builder()
         .lease(OUTAGE_LEASE)
         .renew_every(OUTAGE_LEASE / 10)
         .build();
-    let (left, right, running) =
+    let (left, _right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let left = Client::new(left);
     advertised(&binding, left).await;
     let key = 59;
-    assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
-    let busy = right
-        .request_local(
-            &GrainId::<CounterApi>::new(key),
-            Busy {
-                duration: RETIRING * 3,
-            },
-        )
-        .await
-        .ok();
     assert_eq!(directory(left, Outage(true)).await, Ok(()));
     let started = binding.now();
-    let drained = running
+    let _cut_short_or_not = running
         .drain(DrainConfig::builder().window(Some(RETIRING)).build())
         .await;
     let took = binding.now().saturating_sub(started);
     assert_eq!(directory(left, Outage(false)).await, Ok(()));
-    assert!(drained.cut_short, "the drain ended {drained:?}");
     assert!(
         took < RETIRING + OUTAGE_LEASE / 2,
         "the drain took {took:?}, past its window"
     );
-    assert_eq!(reply(busy).await, Ok(()));
     let interface = Fingerprint::interface::<CounterApi>();
     let left_it = eventually(&binding, || async {
         directory(left, Leases).await == Ok(1)
@@ -10285,7 +10271,7 @@ pub async fn drains_cut_short_during_a_directory_outage_leave_once_it_answers<H:
         directory(left, Leases).await,
         directory(left, Locate::new(interface, 1, counter_key(key))).await,
     );
-    assert!(settles_at(&binding, left, key, 4).await);
+    assert_eq!(ask::<_, CounterApi, _>(left, key, Add(4)).await, Ok(4));
 }
 
 /// A silo that could not renew its lease for a whole lease retires its
@@ -14295,7 +14281,7 @@ macro_rules! conformance_tests {
             stale_locations_are_forwarded,
             calls_leave_a_hung_holder_once_its_location_lapsed,
             drained_silos_withdraw_their_advertisements,
-            drains_cut_short_during_a_directory_outage_leave_once_it_answers,
+            drains_during_a_directory_outage_leave_once_it_answers,
             draining_silos_withdraw_their_advertisements_once_the_directory_answers,
             drains_past_their_window_still_leave_the_directory,
             silos_that_lose_their_lease_fence_their_grains,
@@ -14521,6 +14507,10 @@ macro_rules! conformance_tests {
             drains_are_cut_short_by_outcomes_given_up_on_their_way,
             outcomes_wait_behind_no_request_in_flight,
             drains_wait_for_outcomes_of_the_last_turns_of_pinned_grains,
+            drains_past_their_window_keep_the_claims_of_running_turns,
+            grains_whose_turn_outlasts_a_drain_move_once_their_claim_lapsed,
+            drains_past_their_window_fence_without_their_directory,
+            drains_after_one_that_a_turn_outlasted_wait_for_it,
         );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>

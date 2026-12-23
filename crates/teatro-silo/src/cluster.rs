@@ -587,6 +587,9 @@ pub struct Network<S: Silo> {
     /// Where the silo's membership hears when the silo was fenced, so that
     /// it lifts the fence once it renewed the lease after that.
     pub(crate) alarm: crate::host::Done<S>,
+    /// Where the silo's membership hears that activations still ran as the
+    /// window of a drain passed, so that it does not free their claims.
+    pub(crate) outlasted: crate::host::Done<S>,
     pub(crate) links: Links<S>,
     pub(crate) directory: Directory<S>,
     pub(crate) calls: Host<CallsApi<S>, S>,

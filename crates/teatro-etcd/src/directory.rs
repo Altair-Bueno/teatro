@@ -477,8 +477,13 @@ impl Revoker {
     /// Revoke the silo's lease, dropping its claims, advertisements and
     /// presence at once, as an operator would. A silo whose
     /// [`Running::drain`](teatro_silo::Running::drain) returned revoked it
-    /// already; a silo still running is told at its next renewal, and
-    /// fences.
+    /// already, unless activations outlasted the drain's window; a silo still
+    /// running is told at its next renewal, and fences.
+    ///
+    /// After a drain that was
+    /// [cut short](teatro_silo::Drained::cut_short), revoke only once the
+    /// process stopped: a turn that still runs would lose its claim, and
+    /// another silo could run its grain beside it.
     ///
     /// # Errors
     ///
@@ -746,6 +751,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
 
     /// Revoke the silo's lease, dropping its claims, advertisements and
     /// presence at once, as a silo that finished draining does.
+    /// [`Revoker::revoke`] tells when that lets a grain run twice.
     ///
     /// # Errors
     ///
