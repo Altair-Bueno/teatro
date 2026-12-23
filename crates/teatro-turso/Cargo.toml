@@ -23,6 +23,7 @@ turso = { workspace = true }
 [dev-dependencies]
 teatro = { workspace = true, features = ["postcard", "testing"] }
 teatro-conformance = { workspace = true }
+teatro-router = { workspace = true }
 teatro-silo = { workspace = true, features = ["serde"] }
 teatro-tokio = { workspace = true }
 teatro-fixtures = { workspace = true }

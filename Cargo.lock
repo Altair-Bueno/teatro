@@ -4310,6 +4310,7 @@ dependencies = [
  "teatro",
  "teatro-conformance",
  "teatro-fixtures",
+ "teatro-router",
  "teatro-silo",
  "teatro-tokio",
  "tokio",

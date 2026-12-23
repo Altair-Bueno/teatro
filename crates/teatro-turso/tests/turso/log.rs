@@ -7,6 +7,8 @@
     reason = "test fixtures fail loudly"
 )]
 
+mod replay;
+
 use alloc::sync::Arc;
 use core::future::Future as _;
 use core::num::NonZeroUsize;
