@@ -92,11 +92,6 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
         downcast::<T>(reply).map_err(|NoReply| CallError::NoReply)
     }
 
-    /// Wait until the grain answered, whatever its reply.
-    pub(crate) async fn answered(self) -> Result<(), CallError> {
-        self.outcome().await.map(drop)
-    }
-
     async fn outcome(mut self) -> Result<Reply, CallError> {
         let wait = self.until.saturating_sub(self.silo.binding().now());
         let lapsed = pin!(self.silo.binding().sleep(wait));

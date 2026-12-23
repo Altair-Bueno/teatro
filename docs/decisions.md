@@ -100,7 +100,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 - **Whether a call was refused is believed from whoever hosts the grain, a border included** (2026-12-23). Nothing at the caller could check it: a border that lies has its peers run a call twice, which it could do itself.
 - **Call ids are a counter in the `Calls` grain** (2026-12-22). They need only be unique per caller inside a trusted domain. Rejected: random, seed-derived or snowflake ids, which complicated minting.
 - **The last parameter of the bundles follows the silo's route** (2026-12-22). `Stored<Lamp, Self>` and `TimerHosts<LampApi, Self>` are right however the grain is routed. Rejected: an alias per bundle, a second name for each to learn.
-- **`host_remote` routes are not checked against a grain** (2026-12-22). A silo that only reaches grains should not need their type. It never keeps or fires their timers, so it needs `as Grain` only to send a message it stored encoded. See `routes!`.
+- **`host_remote` routes are not checked against a grain** (2026-12-22). A silo that only reaches grains should not need their type. It never keeps or fires their timers, and hands the stored messages of an attempt on for the holder to decode. See `routes!`.
 
 ### Who hears what
 

@@ -535,7 +535,7 @@ macro_rules! delivery {
 
             use futures_util::TryFutureExt as _;
             use futures_util::future::{Either, select};
-            use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
+            use teatro::runtime::{Encode, EncodeMail, Fingerprint};
             use teatro::system::{ATTEMPT, Frame, Header, Kind, Located, OneWayId, Progress, Receive, Retry, Transmit};
             use teatro::{CallError, GrainInterface, Message, Receives, Undelivered};
 
@@ -2211,132 +2211,6 @@ macro_rules! delivery {
                         sink.release();
                         Undelivered::new(msg, loss.into())
                     })
-            }
-
-            /// Send message `M`, encoded as `payload`, to the grain `key`,
-            /// returning its outcome to await: decoded into what the grain
-            /// takes when it is here, so that `M` may belong to any interface
-            /// the grain implements, and handed on as it is to the silo that
-            /// holds the grain otherwise. An error when it certainly went
-            /// nowhere. One response timeout from now covers both.
-            pub(crate) async fn call_encoded<S, J, M>(
-                silo: &'static S,
-                key: J::Key,
-                payload: BufferOf<S>,
-            ) -> Result<Awaiting<S, ()>, CallError>
-            where
-                S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
-                J: GrainInterface<Key: Hash>,
-                M: Message,
-                CodecOf<S>: Encode<J::Key>,
-                $($routed)*
-                $($remote)*
-            {
-                #[cfg(feature = "tracing")]
-                let to = key.clone();
-                let called = reach_encoded::<S, J, M>(silo, key, payload).await;
-                #[cfg(feature = "tracing")]
-                if called.is_err() {
-                    crate::trace::undelivered::<J>(&to, Some(M::NAME));
-                }
-                called
-            }
-
-            /// [`call_encoded`], without telling where it went nowhere.
-            async fn reach_encoded<S, J, M>(
-                silo: &'static S,
-                key: J::Key,
-                payload: BufferOf<S>,
-            ) -> Result<Awaiting<S, ()>, CallError>
-            where
-                S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
-                J: GrainInterface<Key: Hash>,
-                M: Message,
-                CodecOf<S>: Encode<J::Key>,
-                $($routed)*
-                $($remote)*
-            {
-                let ends = until(silo, None);
-                let message = Fingerprint::message::<M>();
-                let decoded = silo.network().and_then(|network| {
-                    <S as Route<J>>::Implements::decode_mail(&network.codec, message, payload.as_ref()).ok()
-                });
-                let mail = <S as Route<J>>::mail(decoded.ok_or(CallError::Refused)?);
-                let deadline = deadline_of::<S, M>(silo, None);
-                let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let mut terms = Terms::awaited(deadline, ends, answered::<S>, true);
-                let until = terms.leaves_by();
-                let mut key = key;
-                let mut value = (mail, Sink::calling(sender, answered::<S>, ends));
-                let mut drained = false;
-                let mut turn = None::<Turn<S>>;
-                loop {
-                    let (waits_until, patience) = on_turn(turn.as_ref(), until);
-                    let delivered = deliver_to::<J, S, _, _>(
-                        silo,
-                        routed::<J, S>,
-                        key,
-                        value,
-                        waits_until,
-                        turn.is_some(),
-                        true,
-                        false,
-                        patience,
-                        &mut drained,
-                        |key, (mail, sink)| Envelope::new(key, mail, sink, deadline).caused(Some(M::NAME)),
-                    )
-                    .await;
-                    let (peer, at, (mail, sink)) = match delivered {
-                        Err(Refusal::Remote(peer, at, value)) => (peer, at, value),
-                        delivered => {
-                            let held = turn.take();
-                            let waits = held.is_some();
-                            if let Some(turn) = held {
-                                step_aside(silo, turn).await;
-                            }
-                            match delivered {
-                                Ok(()) => return Ok(Awaiting::called(silo, receiver, ends)),
-                                Err(Refusal::Fenced(lapse_in, at, refused)) if waits => {
-                                    if !wait_out(silo, lapse_in, until).await {
-                                        return Err(CallError::Refused);
-                                    }
-                                    key = at;
-                                    value = refused;
-                                    continue;
-                                }
-                                Err(_) => return Err(CallError::Refused),
-                            }
-                        }
-                    };
-                    let encoded = silo
-                        .network()
-                        .and_then(|network| encode(&network.codec, &at, network.frame(silo)))
-                        .ok_or(CallError::Refused)?;
-                    let payload = payload.clone();
-                    let to = (Fingerprint::interface::<J>(), J::VERSION, message);
-                    match alloc::boxed::Box::pin(transmit_encoded::<S>(silo, peer.clone(), to, encoded, payload, sink, &mut terms, turn.take())).await {
-                        Offered::Sent => return Ok(Awaiting::called(silo, receiver, ends)),
-                        Offered::Look((), sink, granted) => {
-                            key = at;
-                            value = (mail, sink);
-                            turn = Some(granted);
-                        }
-                        Offered::Failed((), _, _) => return Err(CallError::Refused),
-                        Offered::Unconfirmed((), sink) => {
-                            evict::<J, S>(silo, at, peer, terms.ends).await;
-                            sink.fail(CallError::NoReply);
-                            return Ok(Awaiting::called(silo, receiver, ends));
-                        }
-                        Offered::Retry((), sink) => {
-                            evict::<J, S>(silo, at.clone(), peer, terms.ends).await;
-                            key = at;
-                            value = (mail, sink);
-                            if !wait_out(silo, Duration::ZERO, until).await {
-                                return Err(CallError::Refused);
-                            }
-                        }
-                    }
-                }
             }
 
             /// Hand `attempt`, encoded, to `peer`, which held the grain `key`

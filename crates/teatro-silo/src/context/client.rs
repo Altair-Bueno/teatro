@@ -10,8 +10,6 @@ use teatro::GrainInterface;
 use teatro::Message;
 use teatro::Receives;
 use teatro::Undelivered;
-use teatro::runtime::DecodeMail;
-use teatro::runtime::Encode;
 use teatro::system::LinkApi;
 
 use crate::activator::ActivatorApi;
@@ -24,7 +22,6 @@ use crate::binding::Silo;
 use crate::cluster::Awaits;
 use crate::cluster::BufferOf;
 use crate::cluster::CallsApi;
-use crate::cluster::CodecOf;
 use crate::cluster::PeerOf;
 use crate::cluster::Sends;
 use crate::context::Awaiting;
@@ -333,54 +330,6 @@ impl<S: Silo> Client<S> {
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         shared::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
-    }
-
-    /// Deliver message `M`, stored encoded as `payload`, to `to`. A silo
-    /// routing `J` to a grain that implements other interfaces too decodes it
-    /// into what the grain takes, so `M` may belong to any of them; the silo
-    /// that holds the grain receives it as stored. Resolves once the grain
-    /// answered, as a future that stays on the current thread.
-    ///
-    /// # Errors
-    ///
-    /// [`CallError::Refused`] when this silo's route of `J` does not decode
-    /// `M`, or it reached no grain and never will. [`CallError::NoReply`]
-    /// when the turn failed, the response timeout elapsed first, or nobody
-    /// knows whether it reached the grain.
-    pub fn request_encoded_local<J, M>(
-        &self,
-        to: &GrainId<J>,
-        payload: BufferOf<S>,
-    ) -> impl Future<Output = Result<(), CallError>> + use<S, J, M>
-    where
-        S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
-        J: GrainInterface<Key: Hash>,
-        M: Message,
-        CodecOf<S>: Encode<J::Key>,
-    {
-        let called = local::call_encoded::<S, J, M>(self.silo, to.key().clone(), payload);
-        async move { called.await?.answered().await }
-    }
-
-    /// [`request_encoded_local`](Self::request_encoded_local), as a future
-    /// that moves between threads.
-    ///
-    /// # Errors
-    ///
-    /// As [`request_encoded_local`](Self::request_encoded_local).
-    pub fn request_encoded<J, M>(
-        &self,
-        to: &GrainId<J>,
-        payload: BufferOf<S>,
-    ) -> impl Future<Output = Result<(), CallError>> + Send + use<S, J, M>
-    where
-        S: SharedRoute<J, Implements: DecodeMail<CodecOf<S>>>,
-        J: GrainInterface<Key: Hash + Send>,
-        M: Message,
-        CodecOf<S>: Encode<J::Key>,
-    {
-        let called = shared::call_encoded::<S, J, M>(self.silo, to.key().clone(), payload);
-        async move { called.await?.answered().await }
     }
 }
 

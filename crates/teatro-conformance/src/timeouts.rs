@@ -25,7 +25,6 @@ use super::CounterApi;
 use super::Harness;
 use super::Kit;
 use super::KitDecision;
-use super::KitWire as _;
 use super::Listen;
 use super::NEVER_RECEIVED;
 use super::RESPONSE_TIMEOUT;
@@ -124,30 +123,13 @@ pub async fn calls_their_link_took_late_end_after_one_timeout<H: Harness>(bindin
     assert_eq!(called, Some(Err(CallError::NoReply)));
 }
 
-/// The same for a call sent as it was stored, already encoded.
-pub async fn encoded_calls_their_link_took_late_end_after_one_timeout<H: Harness>(
-    binding: H::Binding,
-) {
-    let (left, mut decisions) = held::<H>(&binding).await;
-    let counter = GrainId::<CounterApi>::new(1);
-    let mut payload = alloc::vec![0; 16];
-    let written = ENDLESS.write(&mut payload);
-    assert!(written.is_some(), "the message was not encoded");
-    payload.truncate(written.unwrap_or(0));
-    let called = left.request_encoded_local::<CounterApi, Busy>(&counter, payload);
-    let called = after_one_timeout(&binding, called);
-    let (called, ()) = join(called, let_go_late(&binding, &mut decisions)).await;
-    assert_eq!(called, Some(Err(CallError::NoReply)));
-}
-
-/// The reply to an encoded call that arrives before the link answered
+/// The reply to a call that arrives before the link answered
 /// whether it took the call reaches its caller, although the link never
 /// answers.
 pub async fn replies_that_overtake_their_links_answer_are_heard<H: Harness>(binding: H::Binding) {
     let (left, mut decisions) = held::<H>(&binding).await;
-    let counter = GrainId::<CounterApi>::new(1);
     let one = || 1_u32.to_le_bytes().to_vec();
-    let called = left.request_encoded_local::<CounterApi, Add>(&counter, one());
+    let called = ask::<_, CounterApi, _>(left, 1, Add(1));
     let answered = async {
         let undecided = <H::Binding as Binding>::Channels::recv(&mut decisions).await;
         // Which id the call got shows only in its frame, which the link
@@ -161,7 +143,7 @@ pub async fn replies_that_overtake_their_links_answer_are_heard<H: Harness>(bind
     };
     let (called, undecided) = join(after_one_timeout(&binding, called), answered).await;
     assert!(undecided.is_some(), "the call never reached its link");
-    assert_eq!(called, Some(Ok(())));
+    assert_eq!(called, Some(Ok(1)));
 }
 
 /// Have the link holding each request told at `decisions` take it at once.
