@@ -63,6 +63,9 @@ pub struct NextTo<C>(PhantomData<fn() -> C>);
 /// The two need not share a silo: the grain only stays off the silos that
 /// `J`'s cannot live on, for lack of a host or because `J`'s own placement
 /// forbids it there.
+///
+/// Two interfaces must not be placed as each other, nor one as itself: the
+/// question where their grains may live then never ends.
 #[derive_where(Debug)]
 #[derive_where(skip_inner)]
 pub struct SameAs<J>(PhantomData<fn() -> J>);
