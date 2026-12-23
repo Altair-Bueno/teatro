@@ -33,6 +33,12 @@ pub trait Message: 'static {
     /// handled; its caller sees
     /// [`CallError::NoReply`](crate::CallError::NoReply). A call made during
     /// a turn expires no later than the request that turn is handling.
+    ///
+    /// The time of a message a reminder delivers counts from when the
+    /// reminder was due by its schedule, not from when it was set, first sent
+    /// or sent again, and not from the request of the turn that set it. What
+    /// becomes of a reminder whose message expired, and how far the clocks of
+    /// silos matter, is told with the reminders of teatro-system.
     const TTL: Option<Duration> = None;
     /// Value returned to a caller by a successful turn.
     type Reply: 'static;

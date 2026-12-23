@@ -127,7 +127,8 @@ pub enum Pacing {
     /// Each delivery is due a period after the previous one was due, so
     /// timers on time do not drift. Deliveries missed while the timer could
     /// not run collapse into one late delivery, and the next is due a full
-    /// period after it.
+    /// period after it. Whether that one [expired](teatro::Message::TTL)
+    /// counts from the latest delivery missed.
     FixedRate,
     /// Each delivery is due a full period after the previous one was handed
     /// over, so a late delivery delays all the following ones.
@@ -141,7 +142,8 @@ pub enum Pacing {
 ///
 /// A firing counts as delivered once a turn of the timer's grain handled
 /// it, on whichever silo that grain lives. One that was not, refused, lost,
-/// or whose turn failed, is delivered again; and a firing whose outcome the
+/// or whose turn failed, is delivered again, unless its message
+/// [expired](teatro::Message::TTL); and a firing whose outcome the
 /// reminder grain did not hear of within [`ack_wait`](Self::ack_wait) counts
 /// as lost, and is delivered again although it may still arrive: firings are
 /// at least once. A firing whose link broke, so that nobody can tell whether
@@ -205,7 +207,9 @@ pub struct FiringConfig {
     /// up. In a store that outlives the silo, each is counted there before it
     /// leaves, at the price of a save, so that a firing that ends its silo is
     /// one as well. [`Capacity::Unbounded`] delivers it until it is delivered,
-    /// or the timer is stopped or replaced.
+    /// or the timer is stopped or replaced. With either, a one-shot whose
+    /// message [expired](teatro::Message::TTL) is given up in the same way,
+    /// and told of as the same loss, however few its attempts were.
     #[builder(default = Capacity::Unbounded)]
     pub attempts: Capacity,
 }

@@ -97,12 +97,29 @@ type StartOf<G> = Start<<G as teatro_core::Grain>::Interface, <G as Interfaces>:
 /// see [`TimerApi`] for what a silo keeps and who finds it.
 ///
 /// The message of a one-shot reminder is sent until a turn of the grain
-/// handled it, or the silo's limit of attempts, if it sets one, is reached.
-/// That of a periodic reminder that was lost, or whose turn failed, is not
-/// sent again: the next period's is. A grain may see a message twice. One
-/// that expired by its time to live is delivered all the same. Deliveries
-/// that come due while nobody can make them may collapse into a single late
-/// one.
+/// handled it, the silo's limit of attempts, if it sets one, is reached, or
+/// the message expired. That of a periodic reminder that was lost, or whose
+/// turn failed, is not sent again: the next period's is. A grain may see a
+/// message twice. Deliveries that come due while nobody can make them may
+/// collapse into a single late one.
+///
+/// A message with a [`Message::TTL`] expires that long after its reminder was
+/// due, however often it was sent since, and no turn takes it after that, but
+/// for what [`Message::TTL`] says of time in transit and for silos whose clocks
+/// disagree. A one-shot reminder is then given up, and its silo reports it like
+/// one that reached its limit of attempts; while a delivery is on its way, only
+/// once it is known not to have been handled. A periodic reminder skips that
+/// period and goes on with the next, which nobody is told of. Missed deliveries
+/// that collapse into one count from the latest of them. A message without a
+/// TTL is delivered however late.
+///
+/// In a store that outlives the silo, these times are read on the wall clock
+/// of the silo that holds the reminder. One whose clock is ahead delivers early
+/// by that much; if it is ahead by the TTL or more, it finds a one-shot expired
+/// that is not due yet, and gives it up. One whose clock is behind may deliver
+/// an expired message, late by as much as it is behind. A reminder of a crashed
+/// silo waits until another silo looks for it, so one with a shorter TTL than
+/// that takes is given up instead of delivered late.
 ///
 /// A reminder may run on another silo than the grain and reach it there, so
 /// its message must be decoded from frames: a private message only if
@@ -134,7 +151,7 @@ pub trait LocalSetReminder<G: Interfaces>:
         G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
     {
         let timer = (self.id().clone(), name);
-        let start = StartOf::<G>::new(schedule, G::mail(msg));
+        let start = StartOf::<G>::new(schedule, G::mail(msg)).with_ttl(M::TTL);
         async move { LocalOnSilo::<TimersOf<G>, _>::call_local(self, &timer, start).await }
     }
 
@@ -183,7 +200,7 @@ pub trait SetReminder<G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key
         G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
     {
         let timer = (self.id().clone(), name);
-        let start = StartOf::<G>::new(schedule, G::mail(msg));
+        let start = StartOf::<G>::new(schedule, G::mail(msg)).with_ttl(M::TTL);
         async move { OnSilo::<TimersOf<G>, _>::call_local(self, &timer, start).await }
     }
 

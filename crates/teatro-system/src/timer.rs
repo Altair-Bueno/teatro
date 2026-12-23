@@ -1,5 +1,6 @@
 use core::fmt;
 use core::marker::PhantomData;
+use core::time::Duration;
 
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
@@ -46,7 +47,10 @@ use crate::reminder::Schedule;
 /// deadlines in time since the Unix epoch, so a silo that knows that time
 /// reads them as they were set, and one with a network keeps only messages
 /// its codec encodes. After their silo crashed or restarted, a silo that
-/// looks through that store finds them, and they fire late rather than never.
+/// looks through that store finds them, and they fire late rather than never,
+/// unless their message [expired](Start::ttl) meanwhile: a one-shot timer is
+/// then given up, which its silo reports, and a periodic one goes on with its
+/// next period.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.timer",
@@ -69,19 +73,31 @@ pub trait TimerApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Reques
 pub struct Start<I: GrainInterface, Q = <I as GrainInterface>::Request> {
     /// When to deliver the request.
     pub schedule: Schedule,
+    /// How long after it came due the request is still worth delivering, as
+    /// [`Message::TTL`]; `None` for ever.
+    pub ttl: Option<Duration>,
     /// Request delivered to the target grain.
     pub request: Q,
     interface: PhantomData<fn() -> I>,
 }
 
 impl<I: GrainInterface, Q> Start<I, Q> {
-    /// Deliver `request` on `schedule`.
+    /// Deliver `request` on `schedule`, however late.
     pub const fn new(schedule: Schedule, request: Q) -> Self {
         Self {
             schedule,
+            ttl: None,
             request,
             interface: PhantomData,
         }
+    }
+
+    /// The same start, whose request is worth delivering for `ttl` after
+    /// each time it comes due, if any.
+    #[must_use]
+    pub const fn with_ttl(mut self, ttl: Option<Duration>) -> Self {
+        self.ttl = ttl;
+        self
     }
 }
 
@@ -89,6 +105,7 @@ impl<I: GrainInterface, Q> fmt::Debug for Start<I, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Start")
             .field("schedule", &self.schedule)
+            .field("ttl", &self.ttl)
             .finish_non_exhaustive()
     }
 }

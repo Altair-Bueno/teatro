@@ -246,6 +246,7 @@ fn the_messages_of_reminder_grains_keep_their_encoding() {
     let arm = ArmEncoded {
         name: ReminderName::new("water the plants"),
         schedule: Schedule::every(Duration::new(3600, 0)).starting_after(Duration::new(60, 7)),
+        ttl: Some(Duration::new(5, 9)),
         pacing: Pacing::FixedDelay,
         firings,
         message: 0x0123_4567_89ab_cdef,

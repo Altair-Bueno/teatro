@@ -601,7 +601,7 @@ trait PingerApi {
 trait PingerTimers {
     #[message(name = "test.pinger.tick")]
     fn tick();
-    #[message(name = "test.pinger.tock")]
+    #[message(name = "test.pinger.tock", ttl = Duration::from_mins(5))]
     fn tock();
     fn drift();
 }
@@ -782,11 +782,15 @@ fn shared_grains_set_reminders_for_their_private_messages() {
 type PingerMail = <Pinger as Interfaces>::Mailbox;
 type PingerReminders = TimerApi<PingerApi, PingerMail>;
 
+/// The schedule a timer was asked for with, and the time to live of its
+/// message.
+type Timing = (Schedule, Option<Duration>);
+
 /// A context written by hand for one grain type, which keeps what it is
 /// asked for.
 struct Desk {
     id: GrainId<PingerApi>,
-    asked: Vec<(ReminderName, Option<Schedule>)>,
+    asked: Vec<(ReminderName, Option<Timing>)>,
 }
 
 impl Activation for Desk {
@@ -803,7 +807,7 @@ impl OnSilo<PingerReminders, Start<PingerApi, PingerMail>> for Desk {
         (_, name): &(GrainId<PingerApi>, ReminderName),
         start: Start<PingerApi, PingerMail>,
     ) -> impl Future<Output = Result<(), CallError>> + Send {
-        self.asked.push((*name, Some(start.schedule)));
+        self.asked.push((*name, Some((start.schedule, start.ttl))));
         ready(Ok(()))
     }
 }
@@ -830,7 +834,8 @@ fn contexts_written_for_one_grain_type_remind_and_forget() {
     assert_eq!(pollster::block_on(reminded), Ok(()));
     let forgotten = SetReminder::<Pinger>::forget(&mut desk, TOCK);
     assert_eq!(pollster::block_on(forgotten), Ok(()));
-    assert_eq!(desk.asked, [(TOCK, Some(daily)), (TOCK, None)]);
+    let set = Some((daily, Some(Duration::from_mins(5))));
+    assert_eq!(desk.asked, [(TOCK, set), (TOCK, None)]);
 }
 
 #[test]

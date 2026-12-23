@@ -1005,13 +1005,14 @@ macro_rules! delivery {
             /// grain. Unless `fresh`, it trusts where the activator
             /// remembers the grain to live. A request that can cross is
             /// taken in at once for a grain retiring from a draining silo,
-            /// to be handed on.
+            /// to be handed on. Once it left, no turn takes it at or after
+            /// `deadline`: `sink` hears then that it was refused.
             pub(crate) async fn send_into<J, S>(
                 silo: &'static S,
                 key: J::Key,
                 request: Implemented<J, S>,
                 sink: Sink<S>,
-                (until, fresh): (Duration, bool),
+                (until, deadline, fresh): (Duration, Option<Duration>, bool),
             ) -> bool
             where
                 J: GrainInterface<Key: Hash>,
@@ -1035,14 +1036,14 @@ macro_rules! delivery {
                     false,
                     Patience::Hasty,
                     &mut false,
-                    |key, (request, sink)| Envelope::new(key, S::mail(request), sink, None).caused(None),
+                    |key, (request, sink)| Envelope::new(key, S::mail(request), sink, deadline).caused(None),
                 )
                 .await;
                 let (sent, sink) = match delivered {
                     Ok(()) => return true,
                     Err(Refusal::Refused((_, sink)) | Refusal::Full((_, sink)) | Refusal::Ended((_, sink)) | Refusal::Fenced(_, _, (_, sink))) => (false, sink),
                     Err(Refusal::Remote(_, at, (request, sink))) => {
-                        let frame = crossing::<J, S>(silo, &at, &request, &sink);
+                        let frame = crossing::<J, S>(silo, &at, &request, &sink, deadline);
                         (frame.is_some_and(|frame| crate::cluster::route(silo, frame)), sink)
                     }
                 };
@@ -1055,13 +1056,14 @@ macro_rules! delivery {
             }
 
             /// The one-way frame carrying `request` to the grain `key`, its
-            /// outcome going where `sink` says; `None` when one of them
-            /// cannot be encoded.
+            /// outcome going where `sink` says, with what is left until
+            /// `deadline`; `None` when one of them cannot be encoded.
             fn crossing<J, S>(
                 silo: &'static S,
                 key: &J::Key,
                 request: &Implemented<J, S>,
                 sink: &Sink<S>,
+                deadline: Option<Duration>,
             ) -> Option<Frame<BufferOf<S>, PeerOf<S>>>
             where
                 J: GrainInterface,
@@ -1078,7 +1080,7 @@ macro_rules! delivery {
                         version: J::VERSION,
                         message,
                         kind: Kind::Send,
-                        ttl: None,
+                        ttl: deadline.map(|deadline| deadline.saturating_sub(silo.binding().now())),
                         waits: None,
                         leave: None,
                         hops: 0,

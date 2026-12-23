@@ -3266,6 +3266,9 @@ impl KitWire for ArmEncoded {
         *out.get_mut(at)? = u8::from(self.schedule.period.is_some());
         let period = self.schedule.period.unwrap_or_default();
         let at = at + 1 + period.write(out.get_mut(at + 1..)?)?;
+        *out.get_mut(at)? = u8::from(self.ttl.is_some());
+        let ttl = self.ttl.unwrap_or_default();
+        let at = at + 1 + ttl.write(out.get_mut(at + 1..)?)?;
         *out.get_mut(at)? = u8::from(self.pacing == Pacing::FixedDelay);
         let at = at + 1;
         let at = at + self.firings.write(out.get_mut(at..)?)?;
@@ -3282,6 +3285,8 @@ impl KitWire for ArmEncoded {
         let (due, bytes) = bytes.split_at_checked(4)?;
         let (periodic, bytes) = bytes.split_first()?;
         let (period, bytes) = bytes.split_at_checked(4)?;
+        let (expires, bytes) = bytes.split_first()?;
+        let (ttl, bytes) = bytes.split_at_checked(4)?;
         let (delayed, bytes) = bytes.split_first()?;
         let (firings, bytes) = bytes.split_at_checked(16)?;
         let (message, payload) = bytes.split_at_checked(8)?;
@@ -3293,6 +3298,9 @@ impl KitWire for ArmEncoded {
                     .then(|| Duration::read(period))
                     .flatten(),
             },
+            ttl: bool::read(&[*expires])?
+                .then(|| Duration::read(ttl))
+                .flatten(),
             pacing: if bool::read(&[*delayed])? {
                 Pacing::FixedDelay
             } else {
