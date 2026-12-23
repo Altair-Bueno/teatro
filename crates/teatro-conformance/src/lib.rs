@@ -15648,6 +15648,7 @@ macro_rules! conformance_tests {
             silos_take_no_one_way_messages_after_a_dropped_drain,
             silos_that_drained_send_on_what_lives_elsewhere,
             messages_sent_on_are_tried_until_their_deadline,
+            drains_wait_for_what_no_silo_hosts_yet,
         );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>

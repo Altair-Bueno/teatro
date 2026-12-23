@@ -1247,7 +1247,7 @@ macro_rules! flavor {
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
                     let times = Times::of(silo, &header, &origin, attempt.again());
                     let deadline = times.deadline;
-                    let sink = sink_of::<S>(silo, &frame, &origin, passage.held);
+                    let sink = sink_of::<S>(silo, &frame, &origin, passage.held.clone());
                     let mut entering = passage.entering;
                     let Some((mut key, request)) = decoded::<I, S>(silo, &frame) else {
                         return give_up(silo, (header, &origin), Loss::Undecodable, sink, receipt);

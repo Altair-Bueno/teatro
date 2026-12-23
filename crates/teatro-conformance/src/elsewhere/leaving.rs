@@ -492,3 +492,55 @@ pub async fn messages_sent_on_are_tried_until_their_deadline<H: Harness>(binding
     assert!(waited >= HURRY, "given up after {waited:?}");
     assert!(yard.stays_quiet().await);
 }
+
+/// What a silo sends to a grain of another silo, one way.
+#[derive(Debug, Clone, Copy)]
+enum OneWay {
+    Message,
+    CallInto,
+    Outcome,
+}
+
+/// A drain waits for a one-way message of its silo, or for the outcome of a
+/// call, that a silo which drained declines time and again, until the next host
+/// of its grain took it.
+pub async fn drains_wait_for_what_no_silo_hosts_yet<H: Harness>(binding: H::Binding) {
+    for hosting in BOTH {
+        for sent in [OneWay::Message, OneWay::CallInto, OneWay::Outcome] {
+            let (mut yard, [one, _none]) = departing::<H>(binding.clone()).await;
+            let two = yard.start(TWO, &[THERE], None).await;
+            yard.finds(&two, THERE, Some(TWO)).await;
+            learn(&mut yard, &two, hosting, HERE).await;
+            let drained = one.running.drain(DrainConfig::default()).await;
+            assert_eq!(drained, Drained::default(), "{hosting:?} {sent:?}");
+            yard.forget_questions();
+            let (accepted, runs) = match sent {
+                OneWay::Message => (two.post(hosting, HERE, 1).await == Ok(()), Ran::Stow(1)),
+                OneWay::CallInto => (two.call_into(hosting, HERE, THERE, 1).await, Ran::Stow(1)),
+                OneWay::Outcome => {
+                    let called = two.call_into(hosting, THERE, HERE, 1).await;
+                    assert_eq!(yard.turn().await, (TWO, THERE, Ran::Stow(1)));
+                    (called, Ran::Stowed(Ok(1)))
+                }
+            };
+            assert!(
+                accepted,
+                "{hosting:?} {sent:?}: the message was handed back"
+            );
+            yard.questioned([TWO; 2], HERE, 3).await;
+            let draining = Box::pin(two.running.drain(DrainConfig::default()));
+            let while_nobody_hosts = Box::pin(binding.sleep(RETRY * 5));
+            let raced = select(draining, while_nobody_hosts).await;
+            assert!(
+                matches!(raced, Either::Right(_)),
+                "{hosting:?} {sent:?}: the drain did not wait"
+            );
+            let Either::Right(((), draining)) = raced else {
+                unreachable!("asserted above");
+            };
+            let _later = succeed(&mut yard).await;
+            assert_eq!(draining.await, Drained::default(), "{hosting:?} {sent:?}");
+            assert_eq!(yard.turn().await, (LATER, HERE, runs), "{hosting:?}");
+        }
+    }
+}
