@@ -164,6 +164,12 @@ pub trait Virtual: Grain<Interface: GrainInterface<Placement: SingleActivation>>
     /// sets the whole grain back to its [`Default`] does not lose it. A turn
     /// that asks for [`Persistence::Clear`](crate::Persistence::Clear) does not
     /// either, as described there.
+    ///
+    /// So each message takes effect once in the grain's state. What a turn did
+    /// outside its grain, such as the messages it sent, is repeated when its
+    /// save failed or its silo crashed: a receiver that must not count it twice
+    /// needs an id of its own in the message, even behind a persistent channel,
+    /// which stores the repeat as a new message.
     fn settled(&mut self) -> Option<&mut Settled> {
         None
     }

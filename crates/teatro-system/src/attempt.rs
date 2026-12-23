@@ -5,14 +5,15 @@ use teatro_core::ChannelId;
 use teatro_core::runtime::Fingerprint;
 
 /// One-way messages of a persistent channel that a grain runs together, one
-/// after the other, and that are then [settled](Progress) together.
+/// after the other, and that are then [settled](Progress) together. Each takes
+/// effect once, however often it is attempted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attempt<B> {
     /// The channel that keeps the messages.
     pub channel: ChannelId,
     /// How long the attempt may run: once it did, no further entry starts.
-    /// One always does, so that an attempt gets somewhere however short this
-    /// is.
+    /// However short it is, one entry runs, so that an attempt gets somewhere,
+    /// unless a fence or a drain comes first.
     pub limit: Duration,
     /// The messages, in the order of their positions. One that comes after a
     /// higher position counts as settled and never runs.

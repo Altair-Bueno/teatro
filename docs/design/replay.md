@@ -4,6 +4,8 @@ A silo whose user plugs in a persistent channel runs, once it starts again, ever
 
 The case it is for: large amounts of data that need no answer, in a homogeneous cluster whose silos all stop because the database of their grains failed. The operator mends it and starts the silos again, and they run what was pending. Where another silo takes grains over after a crash, nobody plugs a channel in, and nothing changes.
 
+**Each message takes effect once.** The position saved in the grain's `Settled` is what counts, as the offset a Kafka consumer commits is. What a crash or a refused save undid runs again from there, and the grain's state looks as if each message had arrived once.
+
 ## How it works
 
 1. The user routes an interface through a **persistent channel**: a pinned system grain, as stores and links are, which implements `LogApi`. A crate brings it, teatro-turso first. Its log belongs to one silo and outlives it.
@@ -21,9 +23,9 @@ A refused save thus needs no restart: that grain's entries wait until the store 
 A silo runs the attempts for grains that live on it: see `Client::attempt_local` in teatro-silo, `Attempt` and `Progress` in teatro-system, `Virtual::settled` and `Settled` in teatro-core, and the scenarios in `replay.rs` of teatro-conformance. What a channel has to know besides:
 
 - `Client::attempt_local` waits for its answer without a limit, so the channel sets its own, and tries again when it passed. It hears nothing when the attempt never began, and does not learn why.
-- An answer that settles less than the attempt carried does not say whether the limit, a fence or a refused save ended it. It says so only of an entry that can never run.
-- An activation that a drain retires still runs the attempts it had queued. One that comes later waits for that activation to end, and then goes unanswered.
-- When no entry of an attempt can be decoded, the silo answers without asking the grain, as a mailbox holds only decoded requests. So an entry that was settled, and that the grain's silo can no longer decode when it comes again, is held instead of settled. Nothing runs twice, and it settles once the silo can decode it again.
+- An answer that settles less than the attempt carried does not say whether the limit, a fence or a drain, or a refused save ended it. It says so only of an entry that can never run.
+- A drain ends an attempt between two entries. The attempts still queued then run nothing, and are answered with what was settled before. One that comes later waits for that activation to end, and then goes unanswered.
+- When no entry of an attempt can be decoded, the silo answers without asking the grain, as a mailbox holds only decoded requests. So an entry that was settled, and that the grain's silo can no longer decode when it comes again, is held instead of settled. It still takes effect once, and settles once the silo can decode it again.
 - A late answer still settles what it names. It must reach the channel directly, as the calls grain drops late replies.
 
 **An entry whose time to live ran out does not run.** The channel hands out none, and the answer to an attempt names those that ran out on the way, so that none is forgotten unseen. Time in the channel counts, the time its silo was down included, so a channel needs a wall clock, or refuses messages with a time to live. `Silo::undelivered` hears `Loss::Refused` if the entry certainly never ran, and `Loss::Lost` if an attempt with it got no clear answer or may have been under way as the silo died.
@@ -57,15 +59,17 @@ A silo that never starts again keeps its entries. Where that matters, the channe
 ## What it costs
 
 - With a channel: an encoding per message, a durable write to store it, which messages that wait together can share, a save per attempt at least, and one write to forget what it settled.
-- Without one: a route's method that returns `None`, known at compile time; a check and a pointer per envelope, as another silo may have a channel; and nothing on the wire, where attempts and their answers are new variants of `Kind`.
+- Without one: a route's method that returns `None`, known at compile time; a check per envelope, as another silo may have a channel; and nothing on the wire, where attempts and their answers are new variants of `Kind`.
 
 What the rustdoc must say:
 
-- A turn that was not saved runs again, and sends its messages again. With `Defer` that can be a whole attempt, once: the entries of a failed attempt are then tried one at a time.
+- **What a turn did outside its grain before its save failed or its silo crashed is the exception: it is repeated**, a request to another service as well as the messages it sent. A receiver behind a persistent channel of its own does not recognise the repeat, which is stored as a new entry with a new position. One that must not count it twice needs an id of its own in the message. With `Defer` that can be a whole attempt, once: the entries of a failed attempt are then tried one at a time.
 - **Restoring the grains' database from a backup loses what was settled since**, as the channel forgot it. Keeping settled entries for a while would mend that, and is not part of this plan.
 - The identity of a log is drawn when the log is created and kept in it, not derived from the silo's name, and a log restored from a backup draws a new one: see `ChannelId`.
 - `#[local]` messages and those of `SiloOnly` interfaces have no encoding and are not replayed, nor are topic items and firings of timers, whose senders keep them themselves. `Client::deliver` and `deliver_mail`, which take a message already built, are left to the build, which must say what holds.
 - A channel needs the codec of a cluster, so a `Standalone` silo cannot have one. A lone silo joins a cluster of one.
+
+**Decided against for now: holding back an entry's one-way sends until its save.** It trades a repeat for a loss: a silo that crashes between the save and the sends has settled the entry, so nobody sends them again, and nobody hears of it. `send` could also no longer hand a message that was refused back to the turn, as `Undelivered`, and calls, which cannot be held back, would overtake earlier sends. Only an outbox saved with the state gives neither loss nor repeat, and it is not planned now.
 
 ## Shared channels, such as Kafka
 
@@ -84,7 +88,7 @@ Each holds as a conformance scenario on tokio and embassy, unless another place 
 
 - messages accepted while the store refuses saves run once it takes them again, in order, without a restart;
 - after the silo was dropped with entries pending, a new one on the same channel runs them, each once and in order (also in teatro-turso, over a file);
-- after a crash before the save that deferred entries share, all of them run again from the saved state;
+- after a crash before the save that deferred entries share, all of them run again from the saved state, and take effect once;
 - an entry that was saved, but whose answer was lost on a link, does not run again;
 - an attempt slower than the response timeout runs each entry once;
 - an entry whose save is always refused does not keep those before it from settling, and a batch too large for a link arrives in parts;

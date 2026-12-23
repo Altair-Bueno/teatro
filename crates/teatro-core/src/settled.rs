@@ -31,8 +31,9 @@ impl ChannelId {
 /// A [`Virtual`](crate::Virtual) grain that takes messages from persistent
 /// channels keeps one in its state and hands it out in
 /// [`Virtual::settled`](crate::Virtual::settled). The runtime keeps it up to
-/// date, so whatever saves the grain saves both together, and a message that
-/// comes again is recognised and does not run twice.
+/// date, so whatever saves the grain saves both together, and each message
+/// takes effect once: one that comes again is recognised, and one whose turn
+/// was not saved runs again from the state before it.
 ///
 /// It grows by one position for each channel that ever sent to the grain, and
 /// allocates nothing before the first. In a grain stored before it had one,
