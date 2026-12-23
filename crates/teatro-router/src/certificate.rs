@@ -5,11 +5,15 @@ use core::future::ready;
 use core::time::Duration;
 
 use hashbrown::HashMap;
+use hashbrown::HashSet;
 use teatro::Clock;
 use teatro::Dispatch;
 use teatro::Grain;
+use teatro::GrainId;
+use teatro::Handle;
 use teatro::Pinned;
 use teatro::Query;
+use teatro_silo::Cx;
 use x509_parser::asn1_rs::Sequence;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::certificate::X509CertificateParser;
@@ -20,6 +24,7 @@ use x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME;
 use x509_parser::prelude::FromDer as _;
 use x509_parser::time::ASN1Time;
 
+use crate::exports::Reach;
 use crate::identity::Attributes;
 use crate::identity::Authenticate;
 use crate::identity::AuthenticateApi;
@@ -30,15 +35,47 @@ use crate::identity::Scheme;
 use crate::identity::Subject;
 
 /// What is known about each peer besides its identity: a certificate says
-/// who a peer is, and the border's operator what it is.
+/// who a peer is, and the border's operator what it is, or that it is let in
+/// no more.
+///
+/// It is also the grain that holds it, for the silo's
+/// [`CertificateAuthenticator`]: pin one next to that, with what is known as
+/// the silo starts, and route [`AttributesApi`] to it.
 ///
 /// ```ignore
-/// let attributes = AttributeTable::new()
+/// let table = AttributeTable::new()
 ///     .attribute("spiffe://plant.example/device/7", "role", "thermostat")
-///     .attribute("spiffe://plant.example/device/7", "device", encoded_key);
+///     .attribute("spiffe://plant.example/device/7", "device", encoded_key)
+///     .revoke("spiffe://plant.example/device/8");
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct AttributeTable(HashMap<Identity, Attributes>);
+///
+/// # Changing it while the border runs
+///
+/// The table is asked each time a peer authenticates, and the operator's code
+/// replaces it whole. It has to do so on every border silo of the domain, and
+/// then have the open sessions there authenticate again:
+///
+/// ```ignore
+/// let table = GrainId::<AttributesApi>::new(());
+/// let replaced = Client::new(silo).request(&table, ReplaceAttributes { table: now });
+/// // Wait for the reply, then:
+/// reauthenticate(silo, &router, Reauthenticate::Peer(identity)).await?;
+/// ```
+///
+/// Once both returned on a silo, that silo admits nothing more from a peer by
+/// the table from before. Told in the other order, a session may authenticate
+/// by the old table in between. When the second step is forgotten or fails, a
+/// session goes by the old table for up to
+/// [`RouterConfig::reauthenticate_every`](crate::RouterConfig::reauthenticate_every).
+/// A border silo that was left out keeps its own table, and lets the peer in.
+///
+/// The table lives as long as the silo, and is saved nowhere: the operator's
+/// code gives the current one as it starts a silo.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Dispatch)]
+pub struct AttributeTable {
+    attributes: HashMap<Identity, Attributes>,
+    revoked: HashSet<Identity>,
+}
 
 impl AttributeTable {
     /// A table that knows nobody.
@@ -50,7 +87,8 @@ impl AttributeTable {
     /// Also give the peer `identity` a value `value` of the attribute `name`,
     /// besides those it has. A value that a
     /// [`KeyRule::EqualsAttribute`](crate::KeyRule::EqualsAttribute) compares
-    /// with a key must be encoded in the codec of the border's exports.
+    /// with a key must be encoded in the codec of the border's exports, as
+    /// [`encoded_key`](crate::encoded_key) does.
     #[must_use]
     pub fn attribute(
         mut self,
@@ -58,7 +96,7 @@ impl AttributeTable {
         name: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Self {
-        self.0
+        self.attributes
             .entry(Identity(identity.into()))
             .or_default()
             .0
@@ -66,20 +104,74 @@ impl AttributeTable {
         self
     }
 
-    /// The attributes of `identity`: none when the table does not list it.
+    /// Also refuse the peer `identity`, whatever attributes it has and however
+    /// long its certificate is good. A peer that the table merely does not
+    /// list is accepted, without attributes, and may do what a
+    /// [`Rule`](crate::Rule) grants to everybody.
     #[must_use]
-    pub fn attributes(&self, identity: &Identity) -> Attributes {
-        self.0.get(identity).cloned().unwrap_or_default()
+    pub fn revoke(mut self, identity: impl Into<Vec<u8>>) -> Self {
+        self.revoked.insert(Identity(identity.into()));
+        self
+    }
+
+    /// The attributes of `identity`, none when the table does not list it, or
+    /// `None` when it is [revoked](Self::revoke).
+    #[must_use]
+    pub fn attributes(&self, identity: &Identity) -> Option<Attributes> {
+        if self.revoked.contains(identity) {
+            return None;
+        }
+        Some(self.attributes.get(identity).cloned().unwrap_or_default())
     }
 }
 
-/// Settings of a [`CertificateAuthenticator`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
-pub struct CertificateAuthenticatorConfig {
-    /// The attributes of each peer, by the identity its certificate gives.
-    /// A peer the table does not list is still accepted, without attributes.
-    #[builder(default)]
-    pub attributes: AttributeTable,
+/// The [`AttributeTable`] of one silo, which its [`CertificateAuthenticator`]
+/// asks about each peer that authenticates.
+///
+/// Only the silo's own code reaches it, so no peer changes or reads it. The
+/// operator's code sends [`ReplaceAttributes`] to each border silo.
+#[teatro::interface(
+    name = "teatro.router.attributes",
+    version = 1,
+    key = (),
+    placement = teatro::SiloOnly,
+    derive(Debug, Clone, PartialEq, Eq),
+)]
+pub trait AttributesApi {
+    /// Hold `table`, and nothing of the one before, from now on. Whoever
+    /// authenticates after the reply came does so by it.
+    fn replace_attributes(table: AttributeTable);
+    /// The attributes of `identity`, or `None` when it is revoked.
+    #[query]
+    fn find_attributes(identity: Identity) -> Option<Attributes>;
+}
+
+impl Grain for AttributeTable {
+    type Interface = AttributesApi;
+    type Error = Infallible;
+}
+
+impl Pinned for AttributeTable {}
+
+impl<C: Send> Handle<ReplaceAttributes, C> for AttributeTable {
+    fn handle(
+        &mut self,
+        msg: ReplaceAttributes,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+        *self = msg.table;
+        ready(Ok(()))
+    }
+}
+
+impl<C: Send> Query<FindAttributes, C> for AttributeTable {
+    fn query(
+        &self,
+        msg: FindAttributes,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<Attributes>, Infallible>> + Send {
+        ready(Ok(self.attributes(&msg.identity)))
+    }
 }
 
 /// The authentication plug for client certificates.
@@ -96,13 +188,17 @@ pub struct CertificateAuthenticatorConfig {
 /// URI there, or with several, is refused. So whoever may sign certificates
 /// under those roots decides who a peer is.
 ///
-/// The certificate grants nothing: the subject has the attributes the config
-/// lists for its identity, and a policy such as
-/// [`RulePolicy`](crate::RulePolicy) decides what it may do. The subject's
+/// The certificate grants nothing: the subject has the attributes that the
+/// silo's [`AttributeTable`] lists for its identity, and a policy such as
+/// [`RulePolicy`](crate::RulePolicy) decides what it may do. A peer that the
+/// table revokes is refused, and so is every peer while the table gives no
+/// answer. The table is asked each time, so
+/// [replacing](AttributeTable#changing-it-while-the-border-runs) it cuts a peer
+/// off, or changes what it may do. The subject's
 /// [`renew_after`](Subject::renew_after) is the time left until the
 /// certificate's `notAfter`. An expired one is refused.
 ///
-/// It is pinned with its config, and reads the time from the silo's
+/// It is pinned next to its table, and reads the time from the silo's
 /// [`Clock`], whose instant must convert into the time since the Unix
 /// epoch. **A silo whose clock does not tell that must not use this
 /// authenticator**: by a clock that counts from the start of the silo no
@@ -114,10 +210,8 @@ pub struct CertificateAuthenticatorConfig {
 /// passes. The transport checks both dates too. Where its clock is ahead of the
 /// silo's, a certificate issued moments ago may be refused until the silo's
 /// clock catches up.
-#[derive(Debug, Dispatch)]
-pub struct CertificateAuthenticator {
-    config: CertificateAuthenticatorConfig,
-}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Dispatch)]
+pub struct CertificateAuthenticator;
 
 impl Grain for CertificateAuthenticator {
     type Interface = AuthenticateApi;
@@ -127,21 +221,16 @@ impl Grain for CertificateAuthenticator {
 impl Pinned for CertificateAuthenticator {}
 
 impl CertificateAuthenticator {
-    /// An authenticator with `config`.
-    #[must_use]
-    pub const fn new(config: CertificateAuthenticatorConfig) -> Self {
-        Self { config }
-    }
-
     /// The subject `credentials` establish at `now`, the time since the
-    /// Unix epoch.
+    /// Unix epoch, before the [`AttributeTable`] was asked: without
+    /// attributes, and also when it is revoked.
     ///
     /// # Errors
     ///
     /// [`Refused`] when the credentials are not a certificate chain the
     /// transport verified, or its first certificate names no peer or is not
     /// good at `now`.
-    pub fn subject(&self, credentials: &Credentials, now: Duration) -> Result<Subject, Refused> {
+    pub fn subject(credentials: &Credentials, now: Duration) -> Result<Subject, Refused> {
         if credentials.scheme != Scheme::Certificate || !credentials.transport_verified {
             return Err(Refused);
         }
@@ -160,7 +249,7 @@ impl CertificateAuthenticator {
             return Err(Refused);
         }
         Ok(Subject {
-            attributes: self.config.attributes.attributes(&identity),
+            attributes: Attributes::default(),
             identity,
             grants: None,
             revision: good_from,
@@ -169,17 +258,36 @@ impl CertificateAuthenticator {
     }
 }
 
-impl<C> Query<Authenticate, C> for CertificateAuthenticator
+impl<S> Query<Authenticate, Cx<S, AuthenticateApi>> for CertificateAuthenticator
 where
-    C: Clock<Instant: Into<Duration>> + Send,
+    S: Reach<AttributesApi, FindAttributes> + Clock<Instant: Into<Duration>>,
 {
     fn query(
         &self,
         msg: Authenticate,
-        cx: &mut C,
+        cx: &mut Cx<S, AuthenticateApi>,
     ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
-        ready(Ok(self.subject(&msg.credentials, cx.now().into())))
+        let silo = cx.silo();
+        let subject = Self::subject(&msg.credentials, Clock::now(silo).into());
+        async move { Ok(listed(silo, subject).await) }
     }
+}
+
+/// `subject` with the attributes that the table of `silo` lists for it, unless
+/// it is revoked or the table gives no answer.
+async fn listed<S>(silo: &'static S, subject: Result<Subject, Refused>) -> Result<Subject, Refused>
+where
+    S: Reach<AttributesApi, FindAttributes>,
+{
+    let subject = subject?;
+    let find = FindAttributes {
+        identity: subject.identity.clone(),
+    };
+    let attributes = silo.ask(GrainId::new(()), find).await;
+    Ok(Subject {
+        attributes: attributes.ok().flatten().ok_or(Refused)?,
+        ..subject
+    })
 }
 
 /// Who the peer is whose own certificate, which its transport verified, is

@@ -58,11 +58,11 @@ use teatro_router::Answer;
 use teatro_router::Arrived;
 use teatro_router::AttributeTable;
 use teatro_router::Attributes;
+use teatro_router::AttributesApi;
 use teatro_router::AuthenticateApi;
 use teatro_router::AuthorizeApi;
 use teatro_router::Beyond;
 use teatro_router::CertificateAuthenticator;
-use teatro_router::CertificateAuthenticatorConfig;
 use teatro_router::Exports;
 use teatro_router::Grant;
 use teatro_router::KeyRule;
@@ -730,6 +730,7 @@ struct Cloud {
     listening: Stored<ReportListeners, Self>,
     authenticate: Host<AuthenticateApi, Self>,
     authorize: Host<AuthorizeApi, Self>,
+    attributes: Host<AttributesApi, Self>,
     sessions: Host<SessionsApi<TokioChannels>, Self>,
     telling: Telling,
     lost: mpsc::UnboundedSender<Undeliverable<Peer>>,
@@ -778,6 +779,7 @@ teatro_silo::routes!(Cloud {
     stored SubscribersApi<Reports, ListenerApi, Heard> = ReportListeners => listening,
     AuthenticateApi => authenticate,
     AuthorizeApi => authorize,
+    AttributesApi => attributes,
     SessionsApi<TokioChannels> => sessions,
     RoutesApi<Peer> => table,
 });
@@ -799,13 +801,10 @@ struct StartedCloud {
 
 /// Edges draw from the depot of their own device, and publish what that device
 /// reports.
-fn plugs() -> (CertificateAuthenticator, RulePolicy) {
+fn plugs() -> (AttributeTable, RulePolicy) {
     let attributes = AttributeTable::new()
         .attribute(SEVEN, "device", encoded(&7_u32))
         .attribute(EIGHT, "device", encoded(&8_u32));
-    let authenticator = CertificateAuthenticatorConfig::builder()
-        .attributes(attributes)
-        .build();
     let own = || KeyRule::EqualsAttribute(b"device".to_vec());
     let rules = vec![Rule {
         attributes: Attributes::default(),
@@ -817,7 +816,7 @@ fn plugs() -> (CertificateAuthenticator, RulePolicy) {
         ],
     }];
     (
-        CertificateAuthenticator::new(authenticator),
+        attributes,
         RulePolicy::new(RulePolicyConfig::builder().rules(rules).build()),
     )
 }
@@ -857,7 +856,7 @@ impl StartedCloud {
         let (reports, listening) = shared::topic(&mut boot, TopicConfig::default(), MemoryStores)
             .subscriber::<ListenerApi, Heard>(StoredConfig::default())
             .finish();
-        let (authenticator, policy) = plugs();
+        let (attributes, policy) = plugs();
         let exports = Exports::new()
             .call::<DepotApi, Draw, _>(Postcard)
             .publish::<Reports, _>(Postcard)
@@ -877,7 +876,8 @@ impl StartedCloud {
             listeners: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
             reports,
             listening,
-            authenticate: shared::pin_all(&mut boot, config(), authenticator),
+            authenticate: shared::pin_all(&mut boot, config(), CertificateAuthenticator),
+            attributes: shared::pin_all(&mut boot, config(), attributes),
             authorize: shared::pin_all(&mut boot, config(), policy),
             sessions: pin_sessions(&mut boot, config(), sharding, &Arc::new(exports)),
             table: shared::pin_all(&mut boot, config(), RouteTable::new(routes)),

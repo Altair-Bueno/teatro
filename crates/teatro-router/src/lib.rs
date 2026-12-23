@@ -98,7 +98,8 @@
 //!
 //! - For authentication, `TokenAuthenticator` verifies JSON Web Tokens, and
 //!   `CertificateAuthenticator` knows a peer by the client certificate its
-//!   transport verified.
+//!   transport verified, and what it is from the `AttributeTable` of its silo,
+//!   which the operator's code replaces while the border runs.
 //! - For authorisation, [`GrantsFromSubject`] enforces what the credential
 //!   itself grants, as a token does, and [`RulePolicy`] decides by rules over
 //!   the subject's attributes, as for a certificate, which grants nothing.
@@ -157,9 +158,13 @@ pub use beyond::Beyond;
 #[cfg(feature = "certificate")]
 pub use certificate::AttributeTable;
 #[cfg(feature = "certificate")]
+pub use certificate::AttributesApi;
+#[cfg(feature = "certificate")]
 pub use certificate::CertificateAuthenticator;
 #[cfg(feature = "certificate")]
-pub use certificate::CertificateAuthenticatorConfig;
+pub use certificate::FindAttributes;
+#[cfg(feature = "certificate")]
+pub use certificate::ReplaceAttributes;
 pub use config::RouterConfig;
 pub use exports::Answer;
 pub use exports::ChannelsOf;

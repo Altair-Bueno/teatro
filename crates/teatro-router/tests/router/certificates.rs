@@ -1,6 +1,7 @@
 //! Peers known by a client certificate their transport verified, and rules
 //! over their attributes deciding what each may do.
 
+use core::future::Future;
 use core::time::Duration;
 
 use rcgen::CertificateParams;
@@ -8,31 +9,46 @@ use rcgen::CustomExtension;
 use rcgen::KeyPair;
 use rcgen::SanType;
 use rcgen::date_time_ymd;
+use teatro::Dispatch;
+use teatro::Grain;
+use teatro::GrainId;
+use teatro::Handle;
 use teatro::Message as _;
+use teatro::NoReply;
+use teatro::Pinned;
+use teatro::Query;
 use teatro::system::Kind;
 use teatro_router::Answer;
 use teatro_router::AttributeTable;
 use teatro_router::Attributes;
+use teatro_router::AttributesApi;
 use teatro_router::CertificateAuthenticator;
-use teatro_router::CertificateAuthenticatorConfig;
 use teatro_router::Credentials;
+use teatro_router::FindAttributes;
 use teatro_router::Grant;
 use teatro_router::Identity;
 use teatro_router::KeyRule;
+use teatro_router::Reauthenticate;
 use teatro_router::Refusal;
 use teatro_router::Refused;
+use teatro_router::ReplaceAttributes;
 use teatro_router::RouterConfig;
 use teatro_router::Rule;
 use teatro_router::RulePolicy;
 use teatro_router::RulePolicyConfig;
 use teatro_router::Scheme;
 use teatro_router::Subject;
+use teatro_router::reauthenticate;
+use teatro_silo::Boot;
+use teatro_silo::Client;
+use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::shared;
 
 use crate::silo::Add;
 use crate::silo::CounterApi;
 use crate::silo::EPOCH;
+use crate::silo::Edge;
 use crate::silo::Get;
 use crate::silo::Hold;
 use crate::silo::Started;
@@ -41,7 +57,7 @@ use crate::silo::encoded;
 use crate::silo::frame;
 use crate::silo::recv;
 use crate::silo::replied;
-use crate::silo::start;
+use crate::silo::start_knowing;
 
 /// Device 7, at the lab.
 pub(crate) const SEVEN: &str = "spiffe://plant.test/device/7";
@@ -53,18 +69,14 @@ pub(crate) const STRANGER: &str = "spiffe://plant.test/stranger";
 /// The object identifier of the subject alternative names.
 const ALTERNATIVE_NAMES: &[u64] = &[2, 5, 29, 17];
 
-fn authenticator() -> CertificateAuthenticator {
-    let attributes = AttributeTable::new()
+/// What the border knows as it starts.
+pub(crate) fn known() -> AttributeTable {
+    AttributeTable::new()
         .attribute(SEVEN, "role", "device")
         .attribute(SEVEN, "device", encoded(&7_u32))
         .attribute(SEVEN, "site", "lab")
         .attribute(EIGHT, "role", "device")
-        .attribute(EIGHT, "device", encoded(&8_u32));
-    CertificateAuthenticator::new(
-        CertificateAuthenticatorConfig::builder()
-            .attributes(attributes)
-            .build(),
-    )
+        .attribute(EIGHT, "device", encoded(&8_u32))
 }
 
 fn having(attributes: &[(&str, &str)]) -> Attributes {
@@ -99,13 +111,40 @@ fn rules() -> Vec<Rule> {
 }
 
 fn border_with(router: RouterConfig, rules: Vec<Rule>) -> Started {
+    border_knowing(router, rules, |boot| {
+        shared::pin_all(boot, HostConfig::default(), known())
+    })
+}
+
+fn border_knowing(
+    router: RouterConfig,
+    rules: Vec<Rule>,
+    attributes: impl FnOnce(&mut Boot<Edge>) -> Host<AttributesApi, Edge>,
+) -> Started {
     let policy = RulePolicy::new(RulePolicyConfig::builder().rules(rules).build());
-    start(router, |boot| {
+    start_knowing(router, attributes, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), authenticator()),
+            shared::pin_all(boot, HostConfig::default(), CertificateAuthenticator),
             shared::pin_all(boot, HostConfig::default(), policy),
         )
     })
+}
+
+/// Have the border know `table` instead, as its operator's code does.
+pub(crate) async fn replace(border: &Started, table: AttributeTable) {
+    let to = GrainId::<AttributesApi>::new(());
+    let sent = Client::new(border.silo).request(&to, ReplaceAttributes { table });
+    let replaced = sent.await.ok().unwrap();
+    assert_eq!(replaced.reply().await, Ok(()));
+}
+
+/// Have the border know `table` instead, and the sessions of `identity` go by
+/// it.
+pub(crate) async fn change(border: &Started, table: AttributeTable, identity: &str) {
+    replace(border, table).await;
+    let who = Reauthenticate::Peer(Identity(identity.as_bytes().to_vec()));
+    let told = reauthenticate(border.silo, &border.silo.router, who).await;
+    assert_eq!(told, Ok(()));
 }
 
 pub(crate) fn border(router: RouterConfig) -> Started {
@@ -399,7 +438,7 @@ async fn malformed_chains_are_refused_and_the_next_peer_is_served() {
 
 /// The subject of `chain` when the border starts.
 fn subject(chain: Vec<u8>) -> Result<Subject, Refused> {
-    authenticator().subject(&verified(chain), EPOCH)
+    CertificateAuthenticator::subject(&verified(chain), EPOCH)
 }
 
 #[test]
@@ -409,14 +448,7 @@ fn only_the_first_certificate_of_a_chain_names_the_peer() {
     let chain = [leaf, certificate(EIGHT), certificate(STRANGER)].concat();
     let subject = subject(chain).unwrap();
     assert_eq!(subject.identity, Identity(SEVEN.as_bytes().to_vec()));
-    assert_eq!(
-        subject.attributes,
-        Attributes(vec![
-            (b"role".to_vec(), b"device".to_vec()),
-            (b"device".to_vec(), encoded(&7_u32)),
-            (b"site".to_vec(), b"lab".to_vec()),
-        ])
-    );
+    assert_eq!(subject.attributes, Attributes::default());
     assert_eq!(subject.grants, None);
     assert_eq!(subject.renew_after, Some(Duration::from_mins(1)));
 }
@@ -447,7 +479,7 @@ fn a_certificate_is_refused_until_the_clock_of_the_silo_finds_it_good() {
     let mut params = params(vec![uri(SEVEN)], Duration::from_hours(1));
     params.not_before = date_time_ymd(1970, 1, 1) + EPOCH;
     let issued = verified(signed(&params));
-    let at = |now| authenticator().subject(&issued, now).map(|_| ());
+    let at = |now| CertificateAuthenticator::subject(&issued, now).map(|_| ());
     assert_eq!(at(EPOCH), Ok(()), "it is good right now");
     let second = Duration::from_secs(1);
     assert_eq!(at(EPOCH.saturating_sub(second)), Err(Refused));
@@ -458,7 +490,7 @@ fn a_certificate_is_refused_until_the_clock_of_the_silo_finds_it_good() {
     // The guard has a limit, which the rustdoc of the authenticator names.
     params.not_before = date_time_ymd(1970, 1, 1);
     let always = verified(signed(&params));
-    assert!(authenticator().subject(&always, Duration::ZERO).is_ok());
+    assert!(CertificateAuthenticator::subject(&always, Duration::ZERO).is_ok());
 }
 
 /// A pinned grain that panics ends the process of its border.
@@ -475,4 +507,130 @@ fn no_change_to_a_certificate_makes_the_authenticator_panic() {
             let _accepted_or_refused = subject(changed);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_revoked_in_the_table_is_cut_off_until_it_is_back() {
+    let border = border(RouterConfig::default());
+    let seven = verified(certificate(SEVEN));
+    let eight = verified(certificate(EIGHT));
+    let served = Some(replied(&0_u32));
+    let cut_off = Some(refused(Refusal::Unauthenticated));
+    assert_eq!(get(&border, "7", Some(seven.clone()), 7).await, served);
+    assert_eq!(get(&border, "8", Some(eight), 8).await, served);
+    change(&border, known().revoke(SEVEN), SEVEN).await;
+    for session in ["7", "another"] {
+        assert_eq!(
+            get(&border, session, Some(seven.clone()), 7).await,
+            cut_off,
+            "{session}"
+        );
+    }
+    assert_eq!(
+        get(&border, "8", None, 8).await,
+        served,
+        "another peer was cut off"
+    );
+    change(&border, known(), SEVEN).await;
+    assert_eq!(get(&border, "7", Some(seven), 7).await, served);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_loses_what_an_attribute_let_it_do() {
+    let border = border(RouterConfig::default());
+    let seven = || Some(verified(certificate(SEVEN)));
+    let served = Some(replied(&0_u32));
+    assert_eq!(get(&border, "7", seven(), 8).await, served);
+    let moved_out = AttributeTable::new()
+        .attribute(SEVEN, "role", "device")
+        .attribute(SEVEN, "device", encoded(&7_u32));
+    change(&border, moved_out, SEVEN).await;
+    let denied = Some(refused(Refusal::Denied));
+    assert_eq!(get(&border, "7", seven(), 8).await, denied);
+    assert_eq!(get(&border, "7", None, 7).await, served);
+    change(&border, AttributeTable::new(), SEVEN).await;
+    assert_eq!(
+        get(&border, "7", seven(), 7).await,
+        denied,
+        "a peer that is no longer listed is known, and may do nothing"
+    );
+}
+
+/// The operator's code replaced the table, and told no session.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_table_holds_for_every_session_once_the_period_passed() {
+    let every = Duration::from_secs(20);
+    let router = RouterConfig::builder()
+        .reauthenticate_every(Some(every))
+        .build();
+    let border = border(router);
+    let seven = || Some(verified(certificate(SEVEN)));
+    let served = Some(replied(&0_u32));
+    assert_eq!(get(&border, "7", seven(), 7).await, served);
+    replace(&border, known().revoke(SEVEN)).await;
+    tokio::time::advance(every).await;
+    assert_eq!(
+        get(&border, "7", seven(), 7).await,
+        Some(refused(Refusal::Unauthenticated))
+    );
+}
+
+/// A table that gives no answer, and lets its caller know at once.
+#[derive(Debug, Dispatch)]
+struct Silent;
+
+impl Grain for Silent {
+    type Interface = AttributesApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Silent {}
+
+impl<C: Send> Handle<ReplaceAttributes, C> for Silent {
+    fn handle(
+        &mut self,
+        _: ReplaceAttributes,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        core::future::ready(Err(NoReply))
+    }
+}
+
+impl<C: Send> Query<FindAttributes, C> for Silent {
+    fn query(
+        &self,
+        _: FindAttributes,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<Attributes>, NoReply>> + Send {
+        core::future::ready(Err(NoReply))
+    }
+}
+
+/// Not even as a peer nothing is known about, whom a rule may let in.
+#[tokio::test(start_paused = true)]
+async fn nobody_gets_in_while_the_table_does_not_answer() {
+    let everyone = Rule {
+        attributes: Attributes::default(),
+        grants: vec![Grant::call::<CounterApi, Get>(KeyRule::Any)],
+    };
+    let mut border = border_knowing(RouterConfig::default(), vec![everyone], |boot| {
+        shared::pin_all(boot, HostConfig::default(), Silent)
+    });
+    assert_eq!(
+        get(&border, "7", Some(verified(certificate(SEVEN))), 7).await,
+        Some(refused(Refusal::Unauthenticated))
+    );
+    assert_eq!(border.seen(), []);
+}
+
+#[test]
+fn a_revoked_peer_has_no_attributes_and_an_unknown_one_none_to_name() {
+    let table = AttributeTable::new()
+        .revoke(SEVEN)
+        .attribute(SEVEN, "role", "device")
+        .attribute(EIGHT, "role", "device");
+    let of = |identity: &str| table.attributes(&Identity(identity.as_bytes().to_vec()));
+    assert_eq!(of(SEVEN), None);
+    assert_eq!(of(EIGHT), Some(having(&[("role", "device")])));
+    assert_eq!(of(STRANGER), Some(Attributes::default()));
 }

@@ -33,6 +33,8 @@ use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::SpawnApi;
 use teatro_router::Answer;
+use teatro_router::AttributeTable;
+use teatro_router::AttributesApi;
 use teatro_router::AuthenticateApi;
 use teatro_router::AuthorizeApi;
 use teatro_router::Border;
@@ -253,6 +255,7 @@ pub(crate) struct Edge {
     counters: Host<CounterApi, Self>,
     authenticate: Host<AuthenticateApi, Self>,
     authorize: Host<AuthorizeApi, Self>,
+    attributes: Host<AttributesApi, Self>,
     sessions: Host<SessionsApi<TokioChannels>, Self>,
     /// The router's settings.
     pub(crate) router: RouterConfig,
@@ -310,6 +313,7 @@ route!(
     CounterApi => counters,
     AuthenticateApi => authenticate,
     AuthorizeApi => authorize,
+    AttributesApi => attributes,
     SessionsApi<TokioChannels> => sessions,
 );
 
@@ -563,7 +567,26 @@ pub(crate) fn start_with(
         shards: HostConfig::default(),
         still: None,
     };
-    start_on(router, hosting, exports(), plugs)
+    start_on(router, hosting, exports(), nobody, plugs)
+}
+
+/// [`start`], with the table of attributes that `attributes` hosts.
+pub(crate) fn start_knowing(
+    router: RouterConfig,
+    attributes: impl FnOnce(&mut Boot<Edge>) -> Host<AttributesApi, Edge>,
+    plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
+) -> Started {
+    let hosting = Hosting {
+        counters: HostConfig::default(),
+        shards: HostConfig::default(),
+        still: None,
+    };
+    start_on(router, hosting, exports(), attributes, plugs)
+}
+
+/// A table that knows nobody.
+fn nobody(boot: &mut Boot<Edge>) -> Host<AttributesApi, Edge> {
+    shared::pin_all(boot, HostConfig::default(), AttributeTable::new())
 }
 
 /// [`start`], but calls of `reset` and `hold` and one-way `add` are exported
@@ -582,7 +605,7 @@ pub(crate) fn start_breaking(
         .call::<CounterApi, Reset, _>(Breaking(breaks))
         .call::<CounterApi, Hold, _>(Breaking(breaks))
         .send::<CounterApi, Add, _>(Breaking(breaks));
-    start_on(router, hosting, exports, plugs)
+    start_on(router, hosting, exports, nobody, plugs)
 }
 
 /// [`start`], with the shards hosted with `hosted`, on a clock that stands
@@ -598,7 +621,7 @@ pub(crate) fn start_still(
         shards: hosted,
         still: Some(wait),
     };
-    (start_on(router, hosting, exports(), plugs), waits)
+    (start_on(router, hosting, exports(), nobody, plugs), waits)
 }
 
 /// How a border hosts its grains, and on which clock.
@@ -640,6 +663,7 @@ fn start_on(
     router: RouterConfig,
     hosting: Hosting,
     exports: Exports<Edge>,
+    attributes: impl FnOnce(&mut Boot<Edge>) -> Host<AttributesApi, Edge>,
     plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
 ) -> Started {
     let (seen, seen_rx) = mpsc::unbounded_channel();
@@ -662,6 +686,7 @@ fn start_on(
         counters: shared::pin_all(&mut boot, hosting.counters, counters),
         authenticate,
         authorize,
+        attributes: attributes(&mut boot),
         sessions: host_shards(&mut boot, hosting.shards, router, &exports),
         router,
     }));

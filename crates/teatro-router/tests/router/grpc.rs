@@ -32,6 +32,8 @@ use crate::certificates::SEVEN;
 use crate::certificates::STRANGER;
 use crate::certificates::border;
 use crate::certificates::certificate;
+use crate::certificates::change;
+use crate::certificates::known;
 use crate::certificates::verified;
 use crate::far::Authority;
 use crate::far::DEADLINE;
@@ -379,5 +381,22 @@ async fn malformed_and_extreme_frames_do_no_harm() {
     let mut late = add();
     late.header.ttl = Some(Duration::ZERO);
     seven.transmit(&gate.me, late).await;
+    assert_eq!(seven.call(7, Get).await, Ok(0));
+}
+
+/// Its connection stays open: only the router stops serving it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_silo_is_cut_off_over_its_open_connection() {
+    let mut gate = Gate::open(RouterConfig::default());
+    let (seven, eight) = (gate.outsider(SEVEN), gate.outsider(EIGHT));
+    let admitted = tokio::spawn(seven.call(7, Hold));
+    until_seen(&mut gate.border, Hold::NAME).await;
+    change(&gate.border, known().revoke(SEVEN), SEVEN).await;
+    assert_eq!(seven.call(7, Get).await, Err(CallError::Refused));
+    gate.border.gate.send(5).unwrap();
+    assert_eq!(admitted.await.unwrap(), Ok(5));
+    assert_eq!(gate.border.seen(), []);
+    assert_eq!(eight.call(8, Get).await, Ok(0));
+    change(&gate.border, known(), SEVEN).await;
     assert_eq!(seven.call(7, Get).await, Ok(0));
 }
