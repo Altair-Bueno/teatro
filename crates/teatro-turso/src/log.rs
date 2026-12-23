@@ -316,8 +316,11 @@ impl Statements {
 /// # For operators
 ///
 /// [`Read`] shows the entries of a line, and [`ForgetEntries`] with the
-/// position of one as both ends of its range deletes it. A file restored from
-/// a backup, or copied, needs
+/// position of one as both ends of its range deletes it. While a silo runs the
+/// channel, delete with `Client::delete_entry` of teatro-silo instead, so that
+/// the channel knows of it.
+///
+/// A file restored from a backup, or copied, needs
 /// [`renew_identity`](Self::renew_identity) before a silo uses it.
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct MessageLog {
