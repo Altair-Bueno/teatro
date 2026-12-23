@@ -986,6 +986,37 @@ impl<S: Silo> Client<S> {
         local::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
     }
 
+    /// [`deliver_local`](Self::deliver_local), for a call: hand `msg` to `to`
+    /// only if the grain lives on this silo, and never to another one. One
+    /// response timeout from when the future is first polled covers the wait
+    /// for room and the reply.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it, as when another silo
+    /// holds the grain: the call never runs.
+    pub fn deliver_call_local<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>> + use<S, J, M>
+    where
+        S: Route<J>,
+        J: Receives<M> + GrainInterface<Key: Hash, Placement: Awaits<S, J, M>>,
+        M: Message<Reply: Send>,
+    {
+        let (silo, key) = (self.silo, to.key().clone());
+        async move {
+            let (sink, awaiting, deadline) = calling::<S, J, M>(silo);
+            local::deliver::<J, S, _>(silo, key, (msg, sink), deadline, |key, (msg, sink)| {
+                Envelope::message(key, msg, sink, deadline)
+            })
+            .await
+            .map_err(|(msg, _sink)| Undelivered::new(msg))?;
+            Ok(awaiting)
+        }
+    }
+
     /// [`deliver_local`](Self::deliver_local), for a request already in
     /// what grains of `J` take on this silo, such as a message of another
     /// interface the grain implements.
@@ -1087,6 +1118,45 @@ impl<S: Silo> Client<S> {
         <S::Binding as Binding>::Sleep: Send,
     {
         shared::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
+    }
+
+    /// [`deliver_call_local`](Self::deliver_call_local), as a future that
+    /// moves between threads.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when the silo cannot take it.
+    pub fn deliver_call<J, M>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+    ) -> impl Future<Output = Result<Awaiting<S, M::Reply>, Undelivered<M>>> + Send + use<S, J, M>
+    where
+        J: Receives<M>,
+        M: Message<Reply: Send> + Send,
+        S: Route<J> + Sync,
+        J: GrainInterface<Key: Hash + Send, Placement: Awaits<S, J, M>>,
+        ChannelsOf<S>: SendChannels,
+        Envelope<J, S, Mail<J, S>>: Send,
+        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        Mailbox<J, S, Mail<J, S>>: Send,
+        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
+        Resolution<J, S, Mail<J, S>>: Send,
+        Resolver<J, S, Mail<J, S>>: Send,
+        <S::Binding as Binding>::Sleep: Send,
+        ReplySender<S>: Send,
+        ReplyReceiver<S>: Send,
+    {
+        let (silo, key) = (self.silo, to.key().clone());
+        async move {
+            let (sink, awaiting, deadline) = calling::<S, J, M>(silo);
+            shared::deliver::<J, S, _>(silo, key, (msg, sink), deadline, |key, (msg, sink)| {
+                Envelope::message(key, msg, sink, deadline)
+            })
+            .await
+            .map_err(|(msg, _sink)| Undelivered::new(msg))?;
+            Ok(awaiting)
+        }
     }
 
     /// [`deliver_mail_local`](Self::deliver_mail_local), as a future that
@@ -1429,6 +1499,20 @@ links_side!(
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     ]
 );
+
+/// Where the outcome of a call of `J` with `M` made now goes, its reply to
+/// await, and the instant the call expires, if it does.
+fn calling<S, J, M>(silo: &'static S) -> (Sink<S>, Awaiting<S, M::Reply>, Option<Duration>)
+where
+    S: Silo,
+    J: GrainInterface<Placement: Awaits<S, J, M>>,
+    M: Message<Reply: Send>,
+{
+    let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
+    let sink = Sink::calling(sender, crate::cluster::decoder::<S, J, M>());
+    let awaiting = Awaiting::new(silo, receiver);
+    (sink, awaiting, deadline_of::<S, M>(silo, None))
+}
 
 /// A request nobody awaits the outcome of.
 fn ignored<I: GrainInterface, S: Silo>(key: I::Key, request: I::Request) -> Envelope<I, S> {

@@ -311,6 +311,28 @@ async fn calls_reach_send_grains_on_other_silos() {
     assert_eq!(ask(left, 7, Read).await, Ok((5, 1)));
 }
 
+/// A call that may not leave its silo reaches a grain there, and comes back
+/// at once from one that another silo holds, whether its silo could host it
+/// or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_delivered_on_its_silo_never_leaves_it() {
+    for left_hosts in [true, false] {
+        let (left, right) = pool(left_hosts, true);
+        assert!(advertised(left).await, "no silo advertised tallies");
+        let bump = |silo: Client<Pool>, by| async move {
+            let tally = GrainId::<TallyApi>::new(7);
+            let taken = silo.deliver_call(&tally, Bump { by }).await;
+            match taken {
+                Ok(awaiting) => Ok(awaiting.reply().await),
+                Err(undelivered) => Err(undelivered.into_message()),
+            }
+        };
+        assert_eq!(bump(right, 2).await, Ok(Ok(2)));
+        assert_eq!(bump(left, 3).await, Err(Bump { by: 3 }));
+        assert_eq!(bump(right, 4).await, Ok(Ok(6)));
+    }
+}
+
 /// Silos hand back the trace context of a message whether or not they trace it,
 /// so clusters may mix both kinds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
