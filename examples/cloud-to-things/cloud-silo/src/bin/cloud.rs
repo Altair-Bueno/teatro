@@ -67,7 +67,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let tracing = trace.start(name.as_deref().unwrap_or("cloud"))?;
     let deployment = cluster.deployment(name.as_deref(), login.credentials());
     let certified = Certified::read(&cluster.node.certificates, "cloud")?;
-    let settings = certified.settings(cluster.node.server(edge_listen));
+    let settings = certified.settings(cluster.edges_server(edge_listen));
     let border = Border::builder()
         .listener(Listener::bind(&settings, teatro_tokio::seed()?)?)
         .settings(settings)

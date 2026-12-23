@@ -1,5 +1,6 @@
 //! The command line the silos share.
 
+use alloc::borrow::ToOwned as _;
 use alloc::string::String;
 use alloc::vec;
 use core::net::SocketAddr;
@@ -20,10 +21,6 @@ use crate::EdgeDeployment;
 /// What every silo takes, whether of the cloud or of an edge.
 #[derive(Debug, Args)]
 pub struct NodeArgs {
-    /// URI other silos reach this one at, when it is not the address it
-    /// listens on.
-    #[arg(long)]
-    advertise: Option<String>,
     /// Directory of the certificates that `provision` made.
     #[arg(long, env = "HVAC_CERTIFICATES", default_value = ".data/certificates")]
     pub certificates: PathBuf,
@@ -42,15 +39,6 @@ pub struct NodeArgs {
 }
 
 impl NodeArgs {
-    /// How a server of this silo listens at `bind`, before TLS.
-    #[must_use]
-    pub fn server(&self, bind: SocketAddr) -> TonicConfig {
-        TonicConfig::builder()
-            .bind(bind)
-            .maybe_advertise(self.advertise.clone())
-            .build()
-    }
-
     fn silo(&self) -> SiloConfig {
         SiloConfig::builder()
             .response_timeout(Duration::from_millis(self.reply_ms))
@@ -75,6 +63,15 @@ impl NodeArgs {
     }
 }
 
+/// How a server listens at `bind` and is reached at `advertise`, before TLS.
+#[must_use]
+pub fn server(bind: SocketAddr, advertise: Option<&str>) -> TonicConfig {
+    TonicConfig::builder()
+        .bind(bind)
+        .maybe_advertise(advertise.map(str::to_owned))
+        .build()
+}
+
 /// How a cloud silo joins its cluster.
 #[derive(Debug, Args)]
 pub struct ClusterArgs {
@@ -89,6 +86,14 @@ pub struct ClusterArgs {
     /// an edge is on.
     #[arg(long, default_value = "127.0.0.1:0")]
     listen: SocketAddr,
+    /// URI the other cloud silos reach this one at, when it is not the address
+    /// it listens on.
+    #[arg(long)]
+    advertise: Option<String>,
+    /// URI edges reach this silo at, when it is not the address its border
+    /// listens on.
+    #[arg(long)]
+    edge_advertise: Option<String>,
     /// How long the cluster trusts a silo that went silent, in
     /// milliseconds. Every silo must use the same.
     #[arg(long, default_value_t = 2_000)]
@@ -143,6 +148,12 @@ fn login(user: Option<&str>, password: Option<&str>) -> Option<Credentials> {
 }
 
 impl ClusterArgs {
+    /// How the border of this silo's edges listens at `bind`, before TLS.
+    #[must_use]
+    pub fn edges_server(&self, bind: SocketAddr) -> TonicConfig {
+        server(bind, self.edge_advertise.as_deref())
+    }
+
     /// How the silo called `name` runs, logged in to etcd as `credentials`.
     #[must_use]
     pub fn deployment(&self, name: Option<&str>, credentials: Option<Credentials>) -> Deployment {
@@ -163,8 +174,41 @@ impl ClusterArgs {
                     .build(),
             )
             .silo(self.node.silo())
-            .tonic(TonicConfig::builder().bind(self.listen).build())
+            .tonic(server(self.listen, self.advertise.as_deref()))
             .grains(self.node.grains())
             .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::unwrap_used, reason = "tests fail loudly")]
+
+    use clap::Parser;
+
+    use super::*;
+
+    #[derive(Debug, Parser)]
+    struct Cloud {
+        #[command(flatten)]
+        cluster: ClusterArgs,
+    }
+
+    #[test]
+    fn each_listener_of_a_cloud_silo_is_advertised_by_a_flag_of_its_own() {
+        let line = [
+            "cloud",
+            "--advertise",
+            "http://peers:1",
+            "--edge-advertise",
+            "https://edges:2",
+        ];
+        let cluster = Cloud::try_parse_from(line).unwrap().cluster;
+        let peers = cluster.deployment(None, None).tonic.advertise;
+        assert_eq!(peers.as_deref(), Some("http://peers:1"));
+        let edges = cluster
+            .edges_server("127.0.0.1:0".parse().unwrap())
+            .advertise;
+        assert_eq!(edges.as_deref(), Some("https://edges:2"));
     }
 }

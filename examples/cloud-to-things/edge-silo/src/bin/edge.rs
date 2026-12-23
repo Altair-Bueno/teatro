@@ -27,6 +27,7 @@ use cloud_to_things_edge_silo::EdgeSilo;
 use cloud_to_things_edge_silo::unit::SimulatedUnit;
 use cloud_to_things_runtime::Exit;
 use cloud_to_things_runtime::args::NodeArgs;
+use cloud_to_things_runtime::args::server;
 use cloud_to_things_runtime::certificates::Certified;
 use cloud_to_things_runtime::shell::edge_shell;
 use cloud_to_things_runtime::trace::TraceArgs;
@@ -50,6 +51,10 @@ struct Edge {
     /// Address the cloud reaches the silo at, which it has to be told.
     #[arg(long)]
     listen: SocketAddr,
+    /// URI the cloud reaches the silo at, when it is not the address it
+    /// listens on.
+    #[arg(long)]
+    advertise: Option<String>,
     /// Address of a cloud silo's border, such as `https://127.0.0.1:7001`.
     /// Repeat it for more.
     #[arg(long = "cloud", required = true)]
@@ -119,7 +124,7 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
         .build();
     let deployment = edge.node.edge(&name);
     let certified = Certified::read(&edge.node.certificates, &name)?;
-    let settings = certified.settings(edge.node.server(edge.listen));
+    let settings = certified.settings(server(edge.listen, edge.advertise.as_deref()));
     let border = Border {
         listener: Listener::bind(&settings, teatro_tokio::seed()?)?,
         settings,
