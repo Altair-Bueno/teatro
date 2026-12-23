@@ -8,9 +8,11 @@
     reason = "the grains panic on purpose, and test fixtures fail loudly"
 )]
 
+use core::any::Any;
 use core::future::Future;
 use core::future::pending;
 use core::future::ready;
+use core::hash::Hasher;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::panic::catch_unwind;
@@ -36,6 +38,7 @@ use teatro::runtime::Postcard;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
+use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::Load;
@@ -57,6 +60,8 @@ use teatro_silo::Awaits;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Client;
+use teatro_silo::ClockApi;
+use teatro_silo::ClockConfig;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Host;
@@ -67,10 +72,13 @@ use teatro_silo::PoolConfig;
 use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Sends;
+use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Spawn;
 use teatro_silo::Standalone;
+use teatro_silo::Wake;
+use teatro_silo::WakeAt;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
@@ -226,6 +234,24 @@ impl<C: Send> Query<Read, C> for Spark {
     }
 }
 
+/// Waits in a mailbox, and tells when a panic drops it, as what would answer
+/// its caller is dropped then.
+#[derive(Debug, Message)]
+#[message(name = "test.crashes.behind", reply = u32)]
+struct Behind(Witness);
+
+/// See [`Behind`].
+#[derive(Debug, Clone)]
+struct Witness;
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            tell(format_args!("dropped a waiting message while unwinding"));
+        }
+    }
+}
+
 duplicate! {
     [
         grain          api              named                          kind          placed;
@@ -238,6 +264,9 @@ duplicate! {
         #[accepts]
         #[query]
         fn read(_: Read);
+        #[accepts]
+        #[query]
+        fn behind(_: Behind);
     }
 
     /// Panics before any turn, as it is made.
@@ -259,6 +288,12 @@ duplicate! {
 
     impl<C> Query<Read, C> for grain {
         fn query(&self, _: Read, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
+            ready(Ok(0))
+        }
+    }
+
+    impl<C> Query<Behind, C> for grain {
+        fn query(&self, _: Behind, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
             ready(Ok(0))
         }
     }
@@ -368,6 +403,7 @@ struct Node {
     dud_store: Host<StoreApi<Dud>, Self>,
     dud_sparks: Host<DudSparkApi, Self>,
     dud_pool: Host<DudMemberApi, Self>,
+    clock: Host<ClockApi<Shared>, Self>,
 }
 
 impl Silo for Node {
@@ -394,6 +430,7 @@ teatro_silo::routes!(Node {
     StoreApi<Dud> => dud_store,
     DudSparkApi => dud_sparks,
     DudMemberApi => dud_pool,
+    ClockApi<Shared> => clock,
 });
 
 /// Start a silo on the runtime of the current context.
@@ -417,6 +454,7 @@ fn node(tasks: Option<mpsc::UnboundedSender<AbortHandle>>) -> Client<Node> {
         dud_store: shared::pin_all(&mut boot, config(), MemoryStore::<Dud>::default()),
         dud_sparks: shared::host_stateless::<DudSpark, _>(&mut boot, config()),
         dud_pool: shared::pool::<DudMember, _>(&mut boot, members(), [KEY]),
+        clock: shared::clock(&mut boot, ClockConfig::default()),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
     Client::new(silo)
@@ -475,8 +513,8 @@ teatro_silo::routes!(Hooked {
     KitClaimsApi => claims,
 });
 
-/// Report a message lost to a silo whose undelivered hook panics.
-async fn lose() {
+/// Start a silo of a cluster whose undelivered hook panics.
+fn hooked() -> Client<Hooked> {
     const ME: KitPeer = 1;
     let mut boot = Boot::new();
     let config = HostConfig::default;
@@ -499,24 +537,86 @@ async fn lose() {
         network,
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
+    Client::new(silo)
+}
+
+/// The header of a message to a grain that no silo here hosts.
+fn unhosted() -> Header {
+    Header {
+        interface: Fingerprint::interface::<PlugApi>(),
+        version: 1,
+        message: Fingerprint::message::<Count>(),
+        kind: Kind::Send,
+        ttl: None,
+        hops: 0,
+        trace: None,
+    }
+}
+
+/// Report a message lost, so that the silo's ingress calls the hook.
+async fn lose() {
     let lost = Undeliverable {
-        header: Header {
-            interface: Fingerprint::interface::<PlugApi>(),
-            version: 1,
-            message: Fingerprint::message::<Count>(),
-            kind: Kind::Send,
-            ttl: None,
-            hops: 0,
-            trace: None,
-        },
-        origin: ME,
+        header: unhosted(),
+        origin: 1,
         loss: Loss::Lost,
     };
-    assert!(Client::new(silo).undelivered(lost).await.is_ok());
+    assert!(hooked().undelivered(lost).await.is_ok());
+}
+
+/// Hand the silo a message it cannot send on, so that the task relaying it
+/// calls the hook.
+async fn relay() {
+    let frame = Frame {
+        header: unhosted(),
+        key: Vec::new(),
+        payload: Vec::new(),
+        continuation: None,
+        peer: None,
+    };
+    let _the_hook_panics_first = hooked().receive(2, frame).await;
+}
+
+/// A wake-up whose task panics, as one does whose grain's key cannot be hashed
+/// or encoded on the way to that grain.
+struct Bomb;
+
+impl Wake<Shared> for Bomb {
+    fn due(&self) -> SendTask {
+        Box::pin(async { panic!("{PANIC}") })
+    }
+
+    fn tell(&self) -> core::pin::Pin<Box<dyn Future<Output = bool> + Send>> {
+        Box::pin(ready(true))
+    }
+
+    fn hash_into(&self, state: &mut dyn Hasher) {
+        state.write_u8(0);
+    }
+
+    fn same(&self, other: &dyn Any) -> bool {
+        other.is::<Self>()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// Ask the clock of a silo to wake a [`Bomb`] at once.
+async fn wake() {
+    let wake = WakeAt::<Shared> {
+        at: Some(Duration::ZERO),
+        wake: Box::new(Bomb),
+    };
+    let client = node(None);
+    let asked = client
+        .request_local(&GrainId::<ClockApi<Shared>>::new(()), wake)
+        .await;
+    assert!(asked.is_ok(), "the clock took no message");
 }
 
 /// Every way here to make a grain panic, by the name the child is given.
-const PARTS: [&str; 9] = [
+const PARTS: [&str; 11] = [
     "virtual write",
     "pinned write",
     "pinned read",
@@ -526,6 +626,8 @@ const PARTS: [&str; 9] = [
     "stateless default",
     "pool member default",
     "undelivered hook",
+    "undelivered hook in a task",
+    "clock sleeper",
 ];
 
 /// Have the grain of `part` panic, in the child process.
@@ -543,14 +645,31 @@ async fn play(part: &str) {
         "stateless" => ask::<SparkApi, _>(node(None), Read).await,
         "virtual default" => ask::<DudApi, _>(node(None), Read).await,
         "stateless default" => ask::<DudSparkApi, _>(node(None), Read).await,
-        "pool member default" => ask::<DudMemberApi, _>(node(None), Read).await,
+        "pool member default" => {
+            let client = node(None);
+            let id = GrainId::<DudMemberApi>::new(KEY);
+            let first = client.request_local(&id, Read).await;
+            let behind = client.request_local(&id, Behind(Witness)).await;
+            assert!(first.is_ok() && behind.is_ok(), "the pool took no message");
+            behind.unwrap().reply().await
+        }
         "undelivered hook" => {
             lose().await;
             Ok(0)
         }
+        "undelivered hook in a task" => {
+            relay().await;
+            Ok(0)
+        }
+        "clock sleeper" => {
+            wake().await;
+            Ok(0)
+        }
         unknown => panic!("no part {unknown}"),
     };
-    tell(format_args!("answered {answer:?}"));
+    if part != "clock sleeper" {
+        tell(format_args!("answered {answer:?}"));
+    }
     // The clock is paused: by its end, whatever could run has run.
     tokio::time::sleep(Duration::from_secs(1)).await;
     tell(format_args!("{WENT_ON}"));

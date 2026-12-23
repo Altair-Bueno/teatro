@@ -279,7 +279,7 @@ macro_rules! flavor {
             use crate::cluster::{CodecOf, DrainingApi, Loss, Serves};
             use crate::config::{Deferral, HostConfig, Locating, PoolConfig};
             use crate::context::{Awaiting, Cx, Responder};
-            use crate::crash::fatal;
+            use crate::crash::{fatal, fatal_call};
             use crate::delivery::$flavor as delivery;
             use crate::host::{
                 Activate, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Reply,
@@ -1027,7 +1027,7 @@ macro_rules! flavor {
             {
                 match store::<G, S, Load<G>>(silo, id, Load::new()).await {
                     Ok(Some((grain, tag))) => Some((grain, Some(tag))),
-                    Ok(None) => Some((G::default(), None)),
+                    Ok(None) => Some((fatal_call(G::default), None)),
                     Err(_) => {
                         #[cfg(feature = "tracing")]
                         tracing::error!(
@@ -1145,7 +1145,7 @@ macro_rules! flavor {
                     new = tag.is_none(),
                     "grain activated"
                 );
-                let mut first = G::activated()
+                let mut first = fatal_call(G::activated)
                     .map(|request| Envelope::request(key.clone(), request, Some(ACTIVATED)));
                 let mut held = None;
                 let mut closed = false;
@@ -1513,7 +1513,7 @@ macro_rules! flavor {
                     envelope.sink.fail(CallError::Refused);
                     return;
                 }
-                let grain = G::default();
+                let grain = fatal_call(G::default);
                 turn!(silo, envelope, query_turn(silo, &grain, envelope)).await;
             }
 
@@ -1574,7 +1574,7 @@ macro_rules! flavor {
                 S: Silo,
             {
                 let mut held = key.and_then(|key| {
-                    G::activated().map(|request| {
+                    fatal_call(G::activated).map(|request| {
                         let envelope = Envelope::request(key, request, Some(ACTIVATED));
                         (backlog.take(&envelope), envelope)
                     })
@@ -1845,7 +1845,7 @@ macro_rules! flavor {
                             }
                             let member = idle
                                 .pop()
-                                .map_or_else(|| (G::default(), Some(key.clone())), |grain| (grain, None));
+                                .map_or_else(|| (fatal_call(G::default), Some(key.clone())), |grain| (grain, None));
                             busy.push(serve::<G, S>(silo, member, envelope).map(move |member| (ticket, member)));
                         }
                     }
@@ -1866,7 +1866,7 @@ macro_rules! flavor {
                 S: Silo,
             {
                 if let Some(key) = new
-                    && let Some(request) = G::activated()
+                    && let Some(request) = fatal_call(G::activated)
                 {
                     let first = Envelope::request(key, request, Some(ACTIVATED));
                     if !turn!(silo, first, unstored_turn(silo, &mut grain, first)).await {

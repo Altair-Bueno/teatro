@@ -729,9 +729,27 @@ duplicate::duplicate! {
 
         use crate::binding::{Capacity, Channels, Route, Silo, task};
         use pin_all_path as _;
+        use crate::crash::fatal;
+        use crate::spawner::spawn_detached;
         use super::kind;
         use crate::context::Client;
         use crate::host::{Boot, Host};
+
+        /// Start the [`sleeper`] of the silo's clock; `false` when the
+        /// spawner did not take it. It is the clock's own loop, so that a
+        /// panic in it ends the process, as one in a turn does.
+        pub(crate) fn start_sleeper<S>(
+            silo: &'static S,
+            steered: <crate::host::ChannelsOf<S> as Channels>::Receiver<Steer<kind>>,
+            alive: <crate::host::ChannelsOf<S> as Channels>::Sender<()>,
+        ) -> bool
+        where
+            S: Route<ClockApi<kind>> + Route<SpawnApi<task>>,
+            shared_bounds
+        {
+            let sleeper: task = Box::pin(fatal(sleeper::<S>(silo, steered, alive)));
+            spawn_detached(silo, sleeper)
+        }
 
         /// The sleeper of the silo's clock: asks it what is due, tells
         /// those grains, and sleeps until the next deadline or a poke. It
@@ -891,10 +909,7 @@ duplicate::duplicate! {
                 return ready(Ok(()));
             }
             if self.missed(silo.binding().now(), &*wake) {
-                self.poke(|steered, alive| {
-                    let sleeper: task = Box::pin(flavor::sleeper::<S>(silo, steered, alive));
-                    spawn_detached(silo, sleeper)
-                });
+                self.poke(|steered, alive| flavor::start_sleeper(silo, steered, alive));
             }
             ready(Ok(()))
         }
@@ -919,10 +934,7 @@ duplicate::duplicate! {
             }
             let woken = self.wake_at(wake);
             if woken == Ok(true) {
-                self.poke(|steered, alive| {
-                    let sleeper: task = Box::pin(flavor::sleeper::<S>(silo, steered, alive));
-                    spawn_detached(silo, sleeper)
-                });
+                self.poke(|steered, alive| flavor::start_sleeper(silo, steered, alive));
             }
             ready(Ok(woken.map(|_| ())))
         }
@@ -940,8 +952,7 @@ duplicate::duplicate! {
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
             let silo = cx.silo();
             self.tick(silo.binding().now(), |steered, alive| {
-                let sleeper: task = Box::pin(flavor::sleeper::<S>(silo, steered, alive));
-                spawn_detached(silo, sleeper)
+                flavor::start_sleeper(silo, steered, alive)
             });
             ready(Ok(()))
         }

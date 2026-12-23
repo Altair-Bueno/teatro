@@ -42,6 +42,7 @@ use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Route;
 use crate::binding::Silo;
+use crate::crash::fatal_call;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Done;
@@ -137,8 +138,18 @@ pub(crate) fn lose<S: Silo>(
         origin: origin.clone(),
         loss,
     };
+    call_hooks(silo, hooks, &undeliverable);
+}
+
+/// Call every hook in `hooks` with `undeliverable`. A hook that panics ends
+/// the process, whatever task called it.
+fn call_hooks<S: Silo>(
+    silo: &'static S,
+    hooks: &[OnUndelivered<S>],
+    undeliverable: &Undeliverable<PeerOf<S>>,
+) {
     for hook in hooks {
-        hook(silo, &undeliverable);
+        fatal_call(|| hook(silo, undeliverable));
     }
 }
 
@@ -2123,9 +2134,7 @@ macro_rules! flavor {
                                     &undeliverable.origin,
                                     undeliverable.loss,
                                 );
-                                for hook in self.undelivered {
-                                    hook(silo, &undeliverable);
-                                }
+                                super::call_hooks(silo, self.undelivered, &undeliverable);
                                 took(sink);
                             }
                             teatro::system::IngressApiRequest::__Phantom(_, never) => match never {},

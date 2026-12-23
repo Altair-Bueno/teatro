@@ -24,11 +24,18 @@ impl<F: Future> Future for Fatal<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        let mut poll = Unwinding(true);
-        let polled = self.project().inner.poll(cx);
-        poll.0 = false;
-        polled
+        fatal_call(|| self.project().inner.poll(cx))
     }
+}
+
+/// Run `call`, and abort the process when it panics, before anything outside
+/// of it is dropped: for user code that is called outside of a turn, where
+/// [`fatal`] alone would first drop what the loop around the call holds.
+pub(crate) fn fatal_call<T>(call: impl FnOnce() -> T) -> T {
+    let mut unwinding = Unwinding(true);
+    let returned = call();
+    unwinding.0 = false;
+    returned
 }
 
 /// Aborts as it is dropped, while it holds `true`.
@@ -66,6 +73,7 @@ mod tests {
     fn what_does_not_panic_is_left_alone() {
         let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(pin!(fatal(ready(7))).poll(&mut cx), Poll::Ready(7));
+        assert_eq!(fatal_call(|| 7), 7);
         let mut halfway = Box::pin(fatal(pending::<()>()));
         assert!(halfway.as_mut().poll(&mut cx).is_pending());
         drop(halfway);

@@ -843,9 +843,7 @@ impl<S: Silo> Boot<S> {
     /// network never calls them, and only traces what it gives up.
     ///
     /// A hook that panics ends the process, as [a grain does](Self::start),
-    /// where the silo's ingress calls it: for what links report and what the
-    /// silo itself gives up. For a frame that a peer sent, the task delivering
-    /// that frame may call it, and on tokio such a panic ends only that task.
+    /// whether the silo's ingress calls it or a task delivering a message.
     pub fn on_undelivered(&mut self, hook: OnUndelivered<S>) {
         self.hooks.undelivered.push(hook);
     }
@@ -951,9 +949,10 @@ impl<S: Silo> Boot<S> {
     /// **A panic in any grain ends the process**, on every binding, whether it
     /// comes in a turn or outside of one, such as from the grain's `Default`.
     /// Other silos in the process, and everything else in it, end with it. The
-    /// panic hook runs first, then the process aborts, without dropping what
-    /// it holds. Where panics do not unwind, as on a microcontroller, the
-    /// panic handler decides instead.
+    /// panic hook runs first, then the process aborts: what the panicking turn
+    /// itself held is dropped on the way, and nothing outside of it. Where
+    /// panics do not unwind, as on a microcontroller, the panic handler
+    /// decides instead.
     ///
     /// Nothing of the turn that panicked is saved or answered, and turns that
     /// were answered but [deferred](teatro::Persistence::Defer) their save are
@@ -966,18 +965,20 @@ impl<S: Silo> Boot<S> {
     ///   or a watchdog.
     /// - A [`name`](crate::ClusterConfig::name), with which the grains are free
     ///   as soon as the silo is back.
-    /// - A limit on what is delivered again, as a message that always panics
-    ///   ends each silo that runs it. By default there is none for a one-shot
-    ///   timer, whose limit is [`attempts`](crate::FiringConfig::attempts), nor
-    ///   for the reminders of teatro-turso and teatro-nats, whose limit is
-    ///   their `delivery_attempts`. `attempts` is no safeguard where the firing
-    ///   ends the silo that keeps the timer as well: its count is saved later,
-    ///   and lost with that silo.
+    /// - An eye on what is delivered again, as a message that always panics
+    ///   ends each silo that runs it, and no setting stops such a message
+    ///   reliably today; stopping or replacing its timer does. The reminders of
+    ///   teatro-turso and teatro-nats look at their `delivery_attempts` only
+    ///   once a delivery returned, which one that ends the delivering silo
+    ///   never does. [`attempts`](crate::FiringConfig::attempts) limits
+    ///   one-shot timers only, and its count is saved later, so it is lost when
+    ///   the firing ends the silo that keeps the timer as well.
     ///
     /// A panic that the grain catches itself, or a future dropped halfway
     /// through a turn, is no such panic. Neither is one in a task beside the
     /// grains, such as those that decode what a peer sent, or one the
-    /// application spawned: on tokio it ends only that task.
+    /// application spawned: on tokio it ends only that task. An
+    /// [undelivered hook](Self::on_undelivered) is the exception.
     ///
     /// # Errors
     ///
