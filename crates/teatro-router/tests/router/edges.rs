@@ -12,6 +12,7 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
+use duplicate::duplicate;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -60,7 +61,6 @@ use teatro_router::Attributes;
 use teatro_router::AuthenticateApi;
 use teatro_router::AuthorizeApi;
 use teatro_router::Beyond;
-use teatro_router::BeyondConfig;
 use teatro_router::CertificateAuthenticator;
 use teatro_router::CertificateAuthenticatorConfig;
 use teatro_router::Exports;
@@ -138,8 +138,7 @@ use crate::silo::replied;
 /// The cloud, as its certificate names it.
 const CLOUD: &str = "spiffe://plant.test/cloud";
 
-/// How soon a silo asks again where a grain is, and a route names another
-/// peer.
+/// How soon a silo asks again where a grain is.
 const AGAIN: Duration = Duration::from_millis(20);
 
 /// Devices, on edges.
@@ -320,6 +319,7 @@ struct Edge {
     config: SiloConfig,
     spawner: Host<SpawnApi<LocalTask>, Self>,
     devices: Host<DeviceApi, Self>,
+    twins: Host<StoreApi<Twin>, Self>,
     depots: Host<DepotApi, Self>,
     publisher: Host<TopicApi<Reports>, Self>,
     streams: Host<StreamApi<Reports>, Self>,
@@ -348,6 +348,7 @@ impl Silo for Edge {
 teatro_silo::routes!(Edge {
     SpawnApi<LocalTask> => spawner,
     DeviceApi => devices,
+    StoreApi<Twin> => twins,
     DepotApi => depots,
     TopicApi<Reports> => publisher,
     StreamApi<Reports> => streams,
@@ -395,8 +396,7 @@ fn cluster() -> ClusterConfig {
 }
 
 fn beyond(routes: Routes<Peer>) -> Beyond<Alone<Bytes, Peer>, Peer> {
-    let config = BeyondConfig::builder().turn_every(AGAIN).build();
-    Beyond::new(config, routes, Alone::new())
+    Beyond::new(teatro_tokio::seed().unwrap(), routes, Alone::new())
 }
 
 fn reporting(timeout: Duration) -> SiloConfig {
@@ -413,15 +413,36 @@ struct StartedEdge {
     losses: mpsc::UnboundedReceiver<Undeliverable<Peer>>,
 }
 
+/// How an edge has its devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wired {
+    /// Pinned to it.
+    Here,
+    /// Activated where they are needed, but for a route that says the cloud
+    /// has every one of them.
+    InTheCloud,
+}
+
 impl StartedEdge {
+    /// [`start_with`](Self::start_with), with its devices pinned to it.
+    fn start(
+        binding: &TokioLocal,
+        socket: Socket,
+        name: u32,
+        open_frames: Capacity,
+        cloud: &Peer,
+    ) -> Self {
+        Self::start_with(binding, socket, name, open_frames, (cloud, Wired::Here))
+    }
+
     /// Start the edge listening at `socket`, whose devices answer `name`, and
     /// which finds depots and streams at `cloud`.
-    fn start(
+    fn start_with(
         binding: &TokioLocal,
         Socket { listener, settings }: Socket,
         name: u32,
         open_frames: Capacity,
-        cloud: &Peer,
+        (cloud, wired): (&Peer, Wired),
     ) -> Self {
         let mut boot = Boot::new();
         boot.on_undelivered(|silo: &'static Edge, lost| {
@@ -435,6 +456,10 @@ impl StartedEdge {
         let routes = Routes::new()
             .every::<DepotApi>(cloud.clone(), [])
             .every::<StreamApi<Reports>>(cloud.clone(), []);
+        let routes = match wired {
+            Wired::Here => routes,
+            Wired::InTheCloud => routes.every::<DeviceApi>(cloud.clone(), []),
+        };
         let joining = Joining {
             me: me.clone(),
             codec: Postcard,
@@ -460,7 +485,11 @@ impl StartedEdge {
             binding: binding.clone(),
             config: reporting(DEADLINE),
             spawner: local::spawner(&mut boot, config()),
-            devices: local::pin_all(&mut boot, config(), devices),
+            devices: match wired {
+                Wired::Here => local::pin_all(&mut boot, config(), devices),
+                Wired::InTheCloud => local::host_virtual::<Twin, _>(&mut boot, config()),
+            },
+            twins: local::pin_all(&mut boot, config(), MemoryStore::<Twin>::default()),
             depots: local::host_remote(&mut boot, config()),
             publisher: local::pin_all(&mut boot, config(), Publisher::<Reports>::default()),
             streams: local::host_remote(&mut boot, config()),
@@ -576,9 +605,9 @@ impl Handle<Scrubbed, DepotCx> for Depots {
     }
 }
 
-/// A device that lives in the cloud, as those without an edge may. It answers
+/// A device that its domain activates only where no route names it. It answers
 /// zero.
-#[derive(Debug, Default, Clone, Dispatch)]
+#[derive(Debug, Default, Clone, LocalDispatch, Dispatch)]
 struct Twin;
 
 impl Grain for Twin {
@@ -588,22 +617,25 @@ impl Grain for Twin {
 
 impl Virtual for Twin {}
 
-impl<C: Send> Handle<Set, C> for Twin {
-    fn handle(&mut self, _: Set, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
-        ready(Ok(0))
+duplicate! {
+[
+    handle_trait maybe_send bounds message reply answer;
+    [LocalHandle] [] [C] [Set] [u32] [0];
+    [LocalHandle] [] [C] [Hold] [u32] [0];
+    [LocalHandle] [] [C] [Wipe] [()] [()];
+    [Handle] [+ Send] [C: Send] [Set] [u32] [0];
+    [Handle] [+ Send] [C: Send] [Hold] [u32] [0];
+    [Handle] [+ Send] [C: Send] [Wipe] [()] [()];
+]
+impl<bounds> handle_trait<message, C> for Twin {
+    fn handle(
+        &mut self,
+        _: message,
+        _: &mut C,
+    ) -> impl Future<Output = Result<reply, NoReply>> maybe_send {
+        ready(Ok(answer))
     }
 }
-
-impl<C: Send> Handle<Hold, C> for Twin {
-    fn handle(&mut self, _: Hold, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
-        ready(Ok(0))
-    }
-}
-
-impl<C: Send> Handle<Wipe, C> for Twin {
-    fn handle(&mut self, _: Wipe, _: &mut C) -> impl Future<Output = Result<(), NoReply>> + Send {
-        ready(Ok(()))
-    }
 }
 
 #[derive(Debug, Default, Clone, Dispatch)]
@@ -731,6 +763,8 @@ fn plugs() -> (CertificateAuthenticator, RulePolicy) {
         grants: vec![
             Grant::call::<DepotApi, Draw>(own()),
             Grant::publish::<Reports>(own()),
+            Grant::call::<DeviceApi, Set>(own()),
+            Grant::send::<DeviceApi, Set>(own()),
         ],
     }];
     (
@@ -770,7 +804,9 @@ impl StartedCloud {
         let (authenticator, policy) = plugs();
         let exports = Exports::new()
             .call::<DepotApi, Draw, _>(Postcard)
-            .publish::<Reports, _>(Postcard);
+            .publish::<Reports, _>(Postcard)
+            .call::<DeviceApi, Set, _>(Postcard)
+            .send::<DeviceApi, Set, _>(Postcard);
         let sharding = RouterConfig::default();
         let silo: &'static Cloud = Box::leak(Box::new(Cloud {
             binding: Tokio::current().unwrap(),
@@ -983,6 +1019,32 @@ async fn a_cloud_activates_only_the_devices_without_a_route() {
         .await;
 }
 
+/// Each names the other for device 7, and each exports it to the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_does_not_go_round_between_two_domains_that_route_it_to_each_other() {
+    let binding = TokioLocal::current().unwrap();
+    let trusted = authority();
+    let (cloud, edge) = (Socket::bind(&trusted, CLOUD), Socket::bind(&trusted, SEVEN));
+    let (address, routes) = (cloud.address(), device(7, &edge));
+    binding
+        .run_until(Box::pin(async {
+            let wired = (&address, Wired::InTheCloud);
+            let mut edge = StartedEdge::start_with(&binding, edge, 70, ROOM, wired);
+            let mut cloud = StartedCloud::start(cloud, routes, Twins::None, DEADLINE);
+            let called = cloud.call::<DeviceApi, _>(7, Set { target: 1 });
+            let soon = tokio::time::timeout(DEADLINE / 2, called).await;
+            assert_eq!(soon, Ok(Err(CallError::Refused)));
+
+            let to = GrainId::<DeviceApi>::new(7);
+            let sent = Client::new(cloud.silo).post_local(&to, Set { target: 2 });
+            assert!(sent.await.is_ok());
+            assert_eq!(next(&mut cloud.losses).await.loss, Loss::Lost);
+            assert!(cloud.losses.try_recv().is_err());
+            assert!(edge.losses.try_recv().is_err());
+        }))
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edge_that_is_down_gives_its_callers_an_error() {
     let trusted = authority();
@@ -994,6 +1056,28 @@ async fn an_edge_that_is_down_gives_its_callers_an_error() {
     let called = cloud.call::<DeviceApi, _>(7, Set { target: 1 });
     let answered = tokio::time::timeout(DEADLINE, called).await;
     assert!(answered.unwrap().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_finds_the_border_that_answers_beside_one_that_does_not() {
+    let binding = TokioLocal::current().unwrap();
+    let trusted = authority();
+    let cloud = Socket::bind(&trusted, CLOUD);
+    let (dead, edge) = (Socket::bind(&trusted, EIGHT), Socket::bind(&trusted, SEVEN));
+    // Several keys, so that some lookup names the dead one first.
+    let routes = Routes::new().every::<DeviceApi>(dead.address(), [edge.address()]);
+    let address = cloud.address();
+    drop(dead);
+    binding
+        .run_until(Box::pin(async {
+            let _edge = StartedEdge::start(&binding, edge, 70, ROOM, &address);
+            let cloud = StartedCloud::start(cloud, routes, Twins::None, DEADLINE);
+            for key in 0..16 {
+                let set = cloud.call::<DeviceApi, _>(key, Set { target: 1 });
+                assert_eq!(set.await, Ok(70), "device {key}");
+            }
+        }))
+        .await;
 }
 
 /// Its certificate is of the same authority, but the edge does not list it.
@@ -1142,7 +1226,7 @@ async fn a_draining_edge_answers_what_it_took_and_leaves_the_rest_to_another() {
             let routes = Routes::new().key::<DeviceApi>(encoded(&7_u32), one, [two]);
             let cloud = StartedCloud::start(cloud, routes, Twins::None, DEADLINE);
             let held = binding.spawn_local(cloud.call::<DeviceApi, _>(7, Hold));
-            // Whichever had its turn.
+            // Whichever the route named.
             let (mut drained, mut other, name) = tokio::select! {
                 held = one_edge.told.recv() => {
                     assert_eq!(held, Some(Told::Holding(7)));

@@ -655,6 +655,11 @@ impl<S: Silo> Sessions<S> {
 /// `0..config.session_shards`, proxying what `exports` lists, for the silo's
 /// route of [`SessionsApi`].
 ///
+/// Do not export to a peer what this domain [routes](crate::Beyond) back to
+/// that peer. Each message is sent anew from here, with new hops and a new time
+/// to live, so between two borders that do it goes round for ever, and nobody
+/// hears that it is lost.
+///
 /// The mailbox of the shards, as `hosted` sets it, may be bounded: a full
 /// one loses no answer of a plug and no place of an answered message. They
 /// wait for the shard's next message, though, when all that filled the

@@ -29,7 +29,6 @@ use teatro_silo::FrameSize;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Route;
-use teatro_silo::Sends;
 use teatro_silo::Silo;
 use teatro_silo::SpawnLocal;
 use teatro_silo::local;
@@ -91,8 +90,7 @@ impl<S: Silo> LocalExports<S> {
     pub fn call<J, M, D>(self, codec: D) -> Self
     where
         S: Route<J>,
-        J: Receives<M>
-            + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>>,
+        J: Receives<M> + GrainInterface<Key: Hash, Placement: Remote + Awaits<S, J, M>>,
         M: Crosses<J> + Message<Reply: Send>,
         D: Decode<J::Key> + Decode<M> + Encode<M::Reply> + Clone + 'static,
     {
@@ -103,7 +101,7 @@ impl<S: Silo> LocalExports<S> {
                 let Some((to, msg)) = decoded else {
                     return Answer::Refused(Refusal::Malformed);
                 };
-                match Client::new(silo).request_local(&to, msg).await {
+                match Client::new(silo).deliver_call_local(&to, msg).await {
                     Ok(awaiting) => replied(&codec, awaiting.reply().await, size),
                     Err(_undelivered) => Answer::Undelivered,
                 }
@@ -118,7 +116,7 @@ impl<S: Silo> LocalExports<S> {
     pub fn send<J, M, D>(self, codec: D) -> Self
     where
         S: Route<J>,
-        J: Receives<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M>>,
+        J: Receives<M> + GrainInterface<Key: Hash, Placement: Remote>,
         M: Crosses<J>,
         D: Decode<J::Key> + Decode<M> + 'static,
     {
@@ -126,7 +124,9 @@ impl<S: Silo> LocalExports<S> {
             let decoded = decoded::<J, M, D>(&codec, key, payload);
             Box::pin(async move {
                 match decoded {
-                    Some((to, msg)) => taken(Client::new(silo).post_local(&to, msg).await),
+                    Some((to, msg)) => {
+                        taken(Client::new(silo).deliver_local(&to, msg.into()).await)
+                    }
                     None => Answer::Refused(Refusal::Malformed),
                 }
             })
@@ -218,6 +218,12 @@ impl<K: Channels> Message for Arrived<K> {
 /// Like the sessions, it takes only calls and one-way messages, calls or sends
 /// each as a client of the silo, and never follows the peer a frame names.
 ///
+/// **Nothing it takes leaves the silo again.** It reaches grains that live
+/// here, and answers at once that a message is undelivered when a route or the
+/// directory has its grain elsewhere. The peer's silo reports a one-way message
+/// as lost then. So no message goes round between two domains whose routes
+/// point at each other.
+///
 /// # Draining
 ///
 /// From the moment a [drain](teatro_silo::Running::drain) of the silo begins,
@@ -225,7 +231,7 @@ impl<K: Channels> Message for Arrived<K> {
 /// even when the drain's future is dropped. The drain waits for the frames
 /// taken before, as for what any pinned grain runs. A virtual grain that
 /// retires meanwhile takes no more messages, so a message on its way to one
-/// fails at its timeout when no other silo of this domain may host the grain.
+/// fails at its timeout.
 #[derive(teatro::LocalDispatch)]
 pub struct LocalBorder<S: Silo> {
     config: LocalBorderConfig,

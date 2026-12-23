@@ -141,7 +141,6 @@ pub use authorize::KeyRule;
 pub use authorize::Resource;
 pub use beyond::Alone;
 pub use beyond::Beyond;
-pub use beyond::BeyondConfig;
 pub use beyond::Routes;
 #[cfg(feature = "certificate")]
 pub use certificate::AttributeTable;

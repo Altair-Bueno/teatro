@@ -5,6 +5,7 @@ use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
 use core::time::Duration;
+use std::collections::HashSet;
 
 use duplicate::duplicate;
 use teatro::Anywhere;
@@ -28,12 +29,12 @@ use teatro::system::Release;
 use teatro::system::Renew;
 use teatro_router::Alone;
 use teatro_router::Beyond;
-use teatro_router::BeyondConfig;
 use teatro_router::Routes;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
+use teatro_silo::Seed;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
@@ -115,7 +116,7 @@ fn routed(inner: Domain) -> Beyond<Domain, Peer> {
         .every::<DeviceApi>(FIRST, [SECOND, THIRD])
         .key::<DeviceApi>([7], KEYED, [])
         .key::<OtherApi>([7], KEYED, []);
-    Beyond::new(BeyondConfig::default(), routes, inner)
+    Beyond::new(Seed::from_bytes([7; 16]), routes, inner)
 }
 
 /// Runs a scenario where the grains of its silo run too.
@@ -239,19 +240,24 @@ macro_rules! scenarios {
                 silo.binding.drive(scenario).await;
             }
 
+            /// Whatever the pace at which it is asked: here one that a turn
+            /// taken from the clock would never see change.
             #[tokio::test(start_paused = true)]
-            async fn a_route_goes_on_to_its_next_peer_and_back_to_the_first() {
+            async fn a_route_with_several_peers_names_each_of_them_in_time() {
                 let (told, _asked) = mpsc::unbounded_channel();
                 let silo = start(|boot| {
                     $flavour::pin_all(boot, HostConfig::default(), routed(Domain(told)))
                 });
                 let scenario = async {
-                    for peer in [FIRST, SECOND, THIRD, FIRST] {
-                        assert_eq!(ask(silo, locate::<DeviceApi>(8)).await, Ok(Some(peer)));
-                        let claimed = ask(silo, claim::<DeviceApi>(9)).await.unwrap();
-                        assert_eq!(claimed, Err(Claimed(peer)));
-                        tokio::time::advance(Duration::from_secs(1)).await;
+                    let (mut located, mut claimed) = (HashSet::new(), HashSet::new());
+                    for _ in 0..64 {
+                        located.insert(ask(silo, locate::<DeviceApi>(8)).await.unwrap().unwrap());
+                        let held = ask(silo, claim::<DeviceApi>(8)).await.unwrap();
+                        claimed.insert(held.unwrap_err().0);
+                        tokio::time::advance(Duration::from_secs(6)).await;
                     }
+                    let all = HashSet::from([FIRST, SECOND, THIRD]);
+                    assert_eq!((located, claimed), (all.clone(), all));
                 };
                 silo.binding.drive(scenario).await;
             }

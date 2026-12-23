@@ -284,7 +284,7 @@ pub(crate) fn replied<R, D: Encode<R>>(
 }
 
 /// The answer to a peer whose one-way message was handed to the silo.
-pub(crate) fn taken<M>(sent: Result<(), Undelivered<M>>) -> Answer {
+pub(crate) fn taken<E>(sent: Result<(), E>) -> Answer {
     match sent {
         Ok(()) => Answer::Taken,
         Err(_undelivered) => Answer::Undelivered,

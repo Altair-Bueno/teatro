@@ -33,25 +33,9 @@ use teatro::system::Release;
 use teatro::system::Renew;
 use teatro_silo::Binding as _;
 use teatro_silo::Cx;
+use teatro_silo::Domain;
+use teatro_silo::Seed;
 use teatro_silo::Silo;
-
-/// Settings of a [`Beyond`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
-pub struct BeyondConfig {
-    /// How long a route with several peers names one of them before it goes
-    /// on to the next. A silo that a peer refused, because it drains or could
-    /// not be reached, asks again after
-    /// [`ClusterConfig::fenced_retry`](teatro_silo::ClusterConfig::fenced_retry):
-    /// with the same time here, as by default, it is then told of another one.
-    #[builder(default = Duration::from_secs(1))]
-    pub turn_every: Duration,
-}
-
-impl Default for BeyondConfig {
-    fn default() -> Self {
-        Self::builder().build()
-    }
-}
 
 /// The peers that serve the grains of one route.
 #[derive(Debug, Clone)]
@@ -61,11 +45,11 @@ struct Peers<P> {
 }
 
 impl<P> Peers<P> {
-    /// The one whose turn is the `turn`th.
-    fn at(&self, turn: u128) -> &P {
-        let place = u128::try_from(self.others.len())
+    /// The one that `draw`, a random number, picks.
+    fn at(&self, draw: u64) -> &P {
+        let place = u64::try_from(self.others.len())
             .ok()
-            .and_then(|others| turn.checked_rem(others.saturating_add(1)))
+            .and_then(|others| draw.checked_rem(others.saturating_add(1)))
             .and_then(|place| usize::try_from(place).ok());
         place
             .and_then(|place| place.checked_sub(1))
@@ -170,16 +154,26 @@ impl<P> Routes<P> {
 ///
 /// A silo asks where a grain lives, or claims it before it would activate it.
 /// For a grain with a route, both are answered with a peer, so this domain
-/// never activates it. With several peers the answer moves on from one to the
-/// next as [`BeyondConfig::turn_every`] says, so that a caller whom one refused
-/// as it drains finds another. Renewals, advertisements and releases go to `D`
-/// as they are.
+/// never activates it. With several peers, each answer names any of them, drawn
+/// anew. So a message that one refused as it drains, or could not reach,
+/// usually finds another when its silo asks again, but not always: it may take
+/// several tries, each [`ClusterConfig::fenced_retry`](teatro_silo::ClusterConfig::fenced_retry)
+/// apart at least. Renewals, advertisements and releases go to `D` as they are.
 ///
 /// Before routing an interface, know that:
 ///
 /// - **Every silo of the domain needs the same routes.** One without them
 ///   activates the grain itself, or sends its calls on through another silo,
 ///   where the reply finds no way back.
+/// - **Routes are fixed once the grain is pinned.** A new or moved key takes a
+///   restart of the domain's silos, one after the other. Until the last one has
+///   the route, a grain that this domain still hosts can run in both domains.
+///   So first stop hosting the key here, on every silo, and then add the route.
+/// - **No border of this domain may export to a peer what is routed back to
+///   that peer.** A border sends each message anew, with new hops and a new
+///   time to live. Between two domains that route a grain to each other, one
+///   message goes round for ever, and nobody hears that it is lost. Only a
+///   `LocalBorder` cannot take part in that: it delivers to its own silo alone.
 /// - A silo that pins grains of the interface, or hosts them
 ///   [`Stateless`](teatro::Stateless), asks no directory about them and serves
 ///   them itself. One that hosts them [`Virtual`](teatro::Virtual) does ask,
@@ -198,17 +192,18 @@ impl<P> Routes<P> {
 /// route may name any, and holds across restarts of the peer.
 #[derive(Debug)]
 pub struct Beyond<D, P> {
-    config: BeyondConfig,
+    seed: Seed,
     routes: Routes<P>,
     inner: D,
 }
 
 impl<D, P> Beyond<D, P> {
-    /// `inner`, but for the grains that `routes` names.
+    /// `inner`, but for the grains that `routes` names. The silo's `seed`
+    /// spreads lookups among the peers of a route.
     #[must_use]
-    pub const fn new(config: BeyondConfig, routes: Routes<P>, inner: D) -> Self {
+    pub const fn new(seed: Seed, routes: Routes<P>, inner: D) -> Self {
         Self {
-            config,
+            seed,
             routes,
             inner,
         }
@@ -223,13 +218,12 @@ impl<D, P> Beyond<D, P> {
         Q: Holds<Locate<B, P>> + Holds<Claim<B, P>> + From<Locate<B, P>> + From<Claim<B, P>>,
         R: Respond<Locate<B, P>> + Respond<Claim<B, P>>,
     {
-        let turn = now
-            .as_nanos()
-            .checked_div(self.config.turn_every.as_nanos())
-            .unwrap_or_default();
-        let peer = |interface, key: &B| {
+        let nanos = u64::try_from(now.as_nanos()).unwrap_or(u64::MAX);
+        let peer = |interface: Fingerprint, key: &B| {
             let peers = self.routes.peers(interface, key.as_ref())?;
-            Some(peers.at(turn).clone())
+            let inputs = [interface.get(), nanos];
+            let draw = self.seed.mix_bytes(Domain::Locate, &inputs, key.as_ref());
+            Some(peers.at(draw).clone())
         };
         let request = match Holds::<Locate<B, P>>::take(request) {
             Ok(locate) => match peer(locate.interface, &locate.key) {
