@@ -11985,6 +11985,7 @@ pub async fn answers_to_an_earlier_claim_settle_nothing<H: Harness>(binding: H::
 /// for the grain any more. Hands back the reply to that turn, which gets
 /// none if it ends after the claims lapsed.
 async fn claim_beside_a_fenced_turn<H: Harness>(
+    binding: &H::Binding,
     right: Client<Kit<H::Binding>>,
     fencer: &teatro_silo::Fencer<Kit<H::Binding>>,
     entering: &mut <<H::Binding as Binding>::Channels as Channels>::Receiver<u32>,
@@ -11993,6 +11994,8 @@ async fn claim_beside_a_fenced_turn<H: Harness>(
     let busy = Busy { duration };
     let grain = GrainId::<CounterApi>::new(counter);
     let ending = right.request_local(&grain, busy).await.ok();
+    // One fenced before its turn began would hand it to the next activation.
+    binding.sleep(duration / 4).await;
     fencer.fence();
     let claimed_again = matches!(
         select(
@@ -12017,7 +12020,8 @@ pub async fn claims_granted_while_fenced_are_given_back<H: Harness>(binding: H::
     advertised(&binding, left).await;
     let fencer = running.fencer();
     let turn = (REGAINED, RETIRING);
-    let _ending = claim_beside_a_fenced_turn::<H>(right, &fencer, &mut entering, turn).await;
+    let _ending =
+        claim_beside_a_fenced_turn::<H>(&binding, right, &fencer, &mut entering, turn).await;
     fencer.fence();
     drop(release);
     let freed = eventually(&binding, || async move {
@@ -12086,7 +12090,8 @@ pub async fn activations_ending_while_the_directory_is_asked_leave_no_claim<H: H
     assert!(lasting.is_some(), "the drain has no turn to wait for");
     let turn = (UNANSWERED, RETIRING);
     let fencer = running.fencer();
-    let ending = claim_beside_a_fenced_turn::<H>(right, &fencer, &mut entering, turn).await;
+    let ending =
+        claim_beside_a_fenced_turn::<H>(&binding, right, &fencer, &mut entering, turn).await;
     assert_eq!(reply(ending).await, Err(CallError::NoReply));
     binding.sleep(RETIRING / 4).await;
     let mut draining = pin!(running.drain(DrainConfig::default()));
