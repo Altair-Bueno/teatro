@@ -67,6 +67,7 @@ use crate::host::Resolver;
 use crate::host::Sink;
 use crate::host::Standing;
 use crate::host::StandingReceiver;
+use crate::host::Stop;
 use crate::host::Stopper;
 
 #[cfg(test)]
@@ -100,13 +101,13 @@ pub trait ActivatorApi<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInter
     fn resolve(_: Resolve<I, S, Q>);
     #[accepts]
     #[local]
-    fn retired(_: Retired<I>);
+    fn retired(_: Retired<I, S, Q>);
     #[accepts]
     #[local]
     fn handing(_: Handing<S>);
     #[accepts]
     #[local]
-    fn drain(_: Drain<I, S, Q>);
+    fn drain(_: Drain<S>);
     #[accepts]
     #[local]
     fn overdue(_: Overdue<S>);
@@ -174,20 +175,58 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
 }
 
 /// The activation `generation` of `key` ended: the activator forgets it
-/// unless a newer one replaced it, and tells a drain of the silo when the
-/// activation's turns it deferred were lost.
-#[derive_where(Debug)]
+/// unless a newer one replaced it, and hands it back what it took in for the
+/// grain meanwhile, as the silo drained. The activation, whose task still
+/// runs, sends that on.
 #[derive(Message)]
 #[message(name = "_teatro.activator.retired", reply = ())]
-pub struct Retired<I: GrainInterface> {
+pub struct Retired<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
     /// The grain of the activation.
     pub key: I::Key,
     /// Which of its activations ended.
     pub generation: u64,
-    /// Whether it ended because the store did not save the turns it
-    /// deferred, or without saving them, losing them.
-    pub unsaved: bool,
+    /// Where the activation, before its task ends, takes what was kept for
+    /// the grain: one [`Parked`], or dropped when there is nothing.
+    pub offer: Offer<I, S, Q>,
 }
+
+impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Retired<I, S, Q> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Retired")
+            .field("key", &self.key)
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The messages that reached a grain while its activation retired from a
+/// draining silo, for that activation to send on to the grain's next one now
+/// that it ended.
+pub struct Parked<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
+    /// The grain they are for.
+    pub key: I::Key,
+    /// Where they are queued, and nothing sends to any more.
+    pub inbox: Inbox<I, S, Q>,
+    /// Where every drain sends a [`Done`], held until the last message was
+    /// handed on or given up.
+    pub stop: Stop<S>,
+    /// When the last window of the drains that run passes, and what was not
+    /// handed on is given up: `None` when one of them has no window, or none
+    /// runs any more.
+    pub until: Option<Duration>,
+}
+
+impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Parked<I, S, Q> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Parked")
+            .field("until", &self.until)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Where an activator hands an activation that ended its [`Parked`] messages.
+pub type Offer<I, S, Q = <I as GrainInterface>::Request> =
+    <ChannelsOf<S> as crate::binding::Channels>::Sender<Parked<I, S, Q>>;
 
 /// An activation that ends hands the requests it never ran on to its
 /// grain's next activation, which goes on once the activator forgot it: a
@@ -211,36 +250,42 @@ impl<S: Silo> fmt::Debug for Handing<S> {
 /// holding the grain, without claiming the grain; on a standalone silo it
 /// is dropped unanswered. Messages for an activation still retiring that
 /// can cross to another silo are taken into a mailbox kept for them, and
-/// handed to `report` once it ended, to go to the grain's next activation;
-/// the senders of others wait for it to end.
+/// [handed](Parked) to that activation once it ended, to send them to the
+/// grain's next one; the senders of others wait for it to end. Several
+/// drains may run at once, and each waits for all of this.
 #[derive(Message)]
 #[message(name = "_teatro.activator.drain", reply = ())]
-pub struct Drain<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
+pub struct Drain<S: Silo> {
     /// Dropped by the activator once no activation runs and no sender waits
     /// for the directory, and by every activation once it ended and handed
-    /// on what it never ran.
+    /// on what it never ran and what was kept for its grain.
     pub done: Done<S>,
-    /// Where the activator tells the drain what it must still do.
-    pub report: DrainReporter<I, S, Q>,
+    /// When the drain's window passes, if it has one.
+    pub until: Option<Duration>,
 }
 
-impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Drain<I, S, Q> {
+impl<S: Silo> fmt::Debug for Drain<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Drain")
+        f.debug_struct("Drain")
+            .field("until", &self.until)
+            .finish_non_exhaustive()
     }
 }
 
-/// The window of the silo's drain passed: hand the drain, to give them up,
-/// the messages taken in for activations still retiring, drop every sender
-/// still waiting for the directory, and from then on drop every sender to
-/// a grain whose activation still retires, until the silo is fenced for that
-/// activation: they are told to wait then. The activator drops `done`
-/// once it did.
+/// The window of one of the silo's drains passed: give up the messages taken
+/// in for activations still retiring, drop every sender still waiting for
+/// the directory, and from then on drop every sender to a grain whose
+/// activation still retires, until the silo is fenced for that activation:
+/// they are told to wait then. Another drain that still runs goes on
+/// waiting, and tells of what this gave up too.
 #[derive(Message)]
 #[message(name = "_teatro.activator.overdue", reply = ())]
 pub struct Overdue<S: Silo> {
-    /// Dropped once the activator did.
+    /// Dropped once the activator did, and once every activation that sends
+    /// [`Parked`] messages on until `until` or before gave up the rest.
     pub done: Done<S>,
+    /// When the window passed.
+    pub until: Duration,
 }
 
 impl<S: Silo> fmt::Debug for Overdue<S> {
@@ -248,34 +293,6 @@ impl<S: Silo> fmt::Debug for Overdue<S> {
         f.write_str("Overdue")
     }
 }
-
-/// What an activator tells the drain of its silo it must still do.
-pub enum DrainReport<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
-    /// The messages that reached the grain `I::Key` while its activation
-    /// retired, queued in this mailbox, which nothing sends to any more:
-    /// each goes to the grain's next activation.
-    Parked(I::Key, Inbox<I, S, Q>),
-    /// An activation of the grain `I::Key` ended without saving the turns
-    /// it deferred: they are lost.
-    Unsaved(I::Key),
-}
-
-impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for DrainReport<I, S, Q> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Parked(key, _) => f.debug_tuple("Parked").field(key).finish_non_exhaustive(),
-            Self::Unsaved(key) => f.debug_tuple("Unsaved").field(key).finish(),
-        }
-    }
-}
-
-/// Where an activator sends its [`DrainReport`]s.
-pub type DrainReporter<I, S, Q = <I as GrainInterface>::Request> =
-    <ChannelsOf<S> as crate::binding::Channels>::Sender<DrainReport<I, S, Q>>;
-
-/// Where a drain reads the [`DrainReport`]s of an activator.
-pub type DrainReports<I, S, Q = <I as GrainInterface>::Request> =
-    <ChannelsOf<S> as crate::binding::Channels>::Receiver<DrainReport<I, S, Q>>;
 
 /// What the directory answered about a grain.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,8 +401,8 @@ type Parking<I, S, Q> = (Mailbox<I, S, Q>, Inbox<I, S, Q>);
 /// that closed its mailbox may still take a request a sender had room
 /// reserved for. While the silo drains, senders queue their messages in
 /// `parking`, made for the first of them, as many as the grain's mailbox
-/// holds, until the activation ended or the drain's window passed: the
-/// drain then hands them to where the grain lives next, or gives them up.
+/// holds, until the activation ended, which then sends them to where the
+/// grain lives next, or until a drain's window passed, which gives them up.
 /// Senders whose messages cannot cross to another silo wait in `waiting`
 /// instead, as many as the grain's mailbox holds, until the activation
 /// ended, to be told where the grain lives next. The list of senders a
@@ -516,23 +533,26 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     /// Whether the silo began to drain, for an activator of stateless
     /// grains, which no drain retires: those of peers go to other silos.
     leaving: bool,
-    /// Whether the window of the drain passed: senders to grains still
-    /// retiring are dropped, until the silo is fenced, and wait from then on.
+    /// Whether the window of a drain passed since the last one began: senders
+    /// to grains still retiring are dropped, until the silo is fenced, and
+    /// wait from then on.
     overdue: bool,
-    /// Held while draining, until every activation ended and its claim's
-    /// release reached the directory, and no sender waits for the
-    /// directory to say where a grain lives.
-    drained: Option<Done<S>>,
-    /// Where the drain hears what it must still do, held with `drained`.
-    report: Option<DrainReporter<I, S, Q>>,
-    /// Reaches the activations that ended but may still hand requests on.
-    handing: Vec<Stopper<S>>,
+    /// The drains that wait and when their windows pass, held until every
+    /// activation ended and its claim's release reached the directory, and
+    /// no sender waits for the directory to say where a grain lives.
+    drains: Vec<(Done<S>, Option<Duration>)>,
+    /// Reaches the activations that ended but may still hand requests on,
+    /// with the instant by which one gives up what was [`Parked`] for it.
+    handing: Vec<(Stopper<S>, Option<Duration>)>,
     /// What those must still be sent by the end of the turn, for a drain to
     /// wait for them.
     asking: Holds<S>,
-    /// Mailboxes kept for the messages of retiring grains that no drain
-    /// took, given up by the end of the turn.
+    /// Mailboxes kept for the messages of retiring grains that no activation
+    /// sends on, given up by the end of the turn.
     abandoned: Vec<Inbox<I, S, Q>>,
+    /// A drain whose window passed, let go at the end of the turn, once the
+    /// loss of `abandoned` was told.
+    letting_go: Option<Done<S>>,
     /// Where the silo's fences, and the renewals that lift them, arrive,
     /// read before every turn.
     fences: StandingReceiver<S>,
@@ -599,11 +619,11 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             draining: false,
             leaving: false,
             overdue: false,
-            drained: None,
-            report: None,
+            drains: Vec::new(),
             handing: Vec::new(),
             asking: Vec::new(),
             abandoned: Vec::new(),
+            letting_go: None,
             fences,
             lapse: None,
             starting,
@@ -1362,11 +1382,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         claim.map_or(Plan::Done, |claim| Plan::Release(key, claim))
     }
 
-    /// Hand every activation a clone of `done` to hold until it ends, tell
-    /// `report` what the drain must still do, and start no more. That goes for
-    /// a fenced one too while the directory is asked about its grain, as a
-    /// later drain takes the place of `done` here.
-    fn drain(&mut self, Drain { done, report }: Drain<I, S, Q>) {
+    /// Hand every activation a clone of `done` to hold until it ends, and
+    /// start no more. That goes for a fenced one too while the directory is
+    /// asked about its grain.
+    fn drain(&mut self, Drain { done, until }: Drain<S>) {
         self.draining = true;
         self.overdue = false;
         for slot in self.slots.values() {
@@ -1379,24 +1398,31 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 let _ended = ChannelsOf::<S>::try_send(&active.stopper, done.clone());
             }
         }
-        self.handing
-            .retain(|stopper| ChannelsOf::<S>::room(stopper).is_some());
-        let handing = self.handing.iter().cloned();
+        self.forget_gone();
+        let handing = self.handing.iter();
         self.asking
-            .extend(handing.map(|stopper| (stopper, done.clone())));
-        self.drained = Some(done);
-        self.report = Some(report);
+            .extend(handing.map(|(stopper, _)| (stopper.clone(), done.clone())));
+        self.drains.push((done, until));
     }
 
-    /// Have the drains, one already running too, wait for the activation
-    /// behind `stopper`, which hands requests on.
-    fn handing(&mut self, stopper: Stopper<S>) {
-        if let Some(done) = &self.drained {
-            self.asking.push((stopper.clone(), done.clone()));
-        }
+    /// Forget the drains that no longer wait, and the activations that
+    /// handed everything on.
+    fn forget_gone(&mut self) {
+        self.drains
+            .retain(|(done, _)| ChannelsOf::<S>::room(done).is_some());
         self.handing
-            .retain(|stopper| ChannelsOf::<S>::room(stopper).is_some());
-        self.handing.push(stopper);
+            .retain(|(stopper, _)| ChannelsOf::<S>::room(stopper).is_some());
+    }
+
+    /// Have the drains, those already running too, wait for the activation
+    /// behind `stopper`, which hands requests on, until `window` if it gives
+    /// them up then.
+    fn handing(&mut self, stopper: Stopper<S>, window: Option<Duration>) {
+        self.forget_gone();
+        let drains = self.drains.iter();
+        self.asking
+            .extend(drains.map(|(done, _)| (stopper.clone(), done.clone())));
+        self.handing.push((stopper, window));
     }
 
     /// Whether an activation runs here, as far as the activator heard.
@@ -1413,9 +1439,14 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         })
     }
 
-    /// Let a drain finish once no activation runs here any more, and no
-    /// sender waits for the directory to say where a grain lives.
+    /// Let the drains finish once no activation runs here any more, and no
+    /// sender waits for the directory to say where a grain lives. One whose
+    /// window passed goes now.
     fn settle_drain(&mut self) {
+        self.letting_go = None;
+        if self.drains.is_empty() {
+            return;
+        }
         let asked = self.slots.values().any(|slot| match slot {
             Slot::Pending { parked, .. } => parked
                 .iter()
@@ -1423,59 +1454,73 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Slot::Active(_) | Slot::Elsewhere { .. } => false,
         });
         if !asked && !self.runs() {
-            self.drained = None;
-            self.report = None;
+            self.drains.clear();
         }
     }
 
-    /// Hand the drain the mailbox `parking` kept for the messages of `key`
-    /// while its activation retired. Without a drain to take it, as once
-    /// the drain's future was dropped, they are given up by the end of the
-    /// turn.
-    fn hand_parked(&mut self, key: I::Key, parking: Option<Parking<I, S, Q>>) {
+    /// Hand the activation behind `offer`, which ended, the mailbox
+    /// `parking` kept for the messages of its grain `key` as it retired, and
+    /// have the drains wait until it sent them on. Its last cutoff is the end
+    /// of the last window among the drains that still wait. When its task is
+    /// gone, they are given up by the end of the turn.
+    fn hand_parked(
+        &mut self,
+        key: &I::Key,
+        parking: Option<Parking<I, S, Q>>,
+        offer: &Offer<I, S, Q>,
+    ) {
         let Some((_, inbox)) = parking else {
             return;
         };
-        let parked = DrainReport::Parked(key, inbox);
-        let unread = match &self.report {
-            Some(report) => ChannelsOf::<S>::try_send(report, parked).err(),
-            None => Some(parked),
+        self.forget_gone();
+        let windows = self.drains.iter().map(|(_, until)| *until);
+        let until = windows.max_by_key(|until| (until.is_none(), *until));
+        let until = until.flatten();
+        let (stopper, stop) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+        let parked = Parked {
+            key: key.clone(),
+            inbox,
+            stop,
+            until,
         };
-        if let Some(DrainReport::Parked(_, inbox)) = unread {
-            self.abandoned.push(inbox);
+        match ChannelsOf::<S>::try_send(offer, parked) {
+            Ok(()) => self.handing(stopper, until),
+            Err(Parked { inbox, .. }) => self.abandoned.push(inbox),
         }
     }
 
-    /// The window of the drain passed: hand the drain the messages taken
-    /// in for the activations still retiring, to give them up, drop every
-    /// sender waiting for such an activation or for the directory, and let
-    /// the drain go. When an activation still runs, the silo's membership
-    /// hears of it before the drain does, so that it keeps the claims.
-    fn overdue(&mut self, silo: &'static S) {
+    /// The window of a drain passed at `until`: give up the messages taken
+    /// in for the activations still retiring, drop every sender waiting for
+    /// such an activation or for the directory, and let the drain go once
+    /// the activations that send such messages on until then gave up the
+    /// rest. When an activation still runs, the silo's membership hears of
+    /// it before the drain does, so that it keeps the claims.
+    fn overdue(&mut self, silo: &'static S, Overdue { done, until }: Overdue<S>) {
         self.overdue = true;
         if self.runs()
             && let Some(network) = silo.network()
         {
             let _membership_gone = ChannelsOf::<S>::try_send(&network.outlasted, ());
         }
-        let mut parked = Vec::new();
-        for (key, slot) in &mut self.slots {
+        for slot in self.slots.values_mut() {
             match slot {
                 Slot::Active(active) => {
-                    if let Some(parking) = active.parking.take() {
-                        parked.push((key.clone(), parking));
-                    }
+                    let parking = active.parking.take();
+                    self.abandoned.extend(parking.map(|(_, inbox)| inbox));
                     active.waiting.clear();
                 }
                 Slot::Pending { parked, .. } => parked.clear(),
                 Slot::Elsewhere { .. } => {}
             }
         }
-        for (key, parking) in parked {
-            self.hand_parked(key, Some(parking));
-        }
-        self.drained = None;
-        self.report = None;
+        self.forget_gone();
+        let lapsing = self
+            .handing
+            .iter()
+            .filter(|(_, window)| window.is_some_and(|window| window <= until));
+        self.asking
+            .extend(lapsing.map(|(stopper, _)| (stopper.clone(), done.clone())));
+        self.letting_go = Some(done);
     }
 
     fn retired(
@@ -1484,18 +1529,13 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         Retired {
             key,
             generation,
-            unsaved,
-        }: Retired<I>,
+            offer,
+        }: Retired<I, S, Q>,
     ) -> Plan<I, S, Q> {
-        if unsaved && let Some(report) = &self.report {
-            let _drain_gone = ChannelsOf::<S>::try_send(report, DrainReport::Unsaved(key.clone()));
-        }
         if let Some(Slot::Pending { previous, .. }) = self.slots.get_mut(&key)
-            && previous
-                .as_ref()
-                .is_some_and(|previous| previous.generation == generation)
+            && let Some(ended) = previous.take_if(|previous| previous.generation == generation)
         {
-            *previous = None;
+            self.hand_parked(&key, ended.parking, &offer);
             return Plan::Done;
         }
         let ended = matches!(
@@ -1509,14 +1549,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Some(Slot::Active(active)) => (active.parking, active.waiting, active.claim),
             Some(_) | None => (None, Vec::new(), None),
         };
-        let Some(claim) = claim else {
-            return Plan::Done;
-        };
-        if parking.is_none() && waiting.is_empty() {
-            Plan::Release(key, claim)
-        } else {
-            self.hand_parked(key.clone(), parking);
-            self.hand(silo, key, claim, waiting)
+        let nothing_kept = parking.is_none() && waiting.is_empty();
+        self.hand_parked(&key, parking, &offer);
+        match claim {
+            Some(claim) if nothing_kept => Plan::Release(key, claim),
+            Some(claim) => self.hand(silo, key, claim, waiting),
+            None => Plan::Done,
         }
     }
 
@@ -1599,10 +1637,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Resolve<I, S, 
     }
 }
 
-impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Retired<I>, I, S, Q>
+impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Retired<I, S, Q>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, silo: &'static S, retired: Retired<I>) -> Plan<I, S, Q> {
+    fn decide(&mut self, silo: &'static S, retired: Retired<I, S, Q>) -> Plan<I, S, Q> {
         self.retired(silo, retired)
     }
 }
@@ -1611,15 +1649,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Handing<S>, I,
     for Activator<I, S, F, Q>
 {
     fn decide(&mut self, _: &'static S, Handing { stopper }: Handing<S>) -> Plan<I, S, Q> {
-        self.handing(stopper);
+        self.handing(stopper, None);
         Plan::Done
     }
 }
 
-impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Drain<I, S, Q>, I, S, Q>
+impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Drain<S>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, _: &'static S, drain: Drain<I, S, Q>) -> Plan<I, S, Q> {
+    fn decide(&mut self, _: &'static S, drain: Drain<S>) -> Plan<I, S, Q> {
         self.drain(drain);
         Plan::Done
     }
@@ -1662,9 +1700,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Fence, I, S, Q
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Overdue<S>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, silo: &'static S, Overdue { done }: Overdue<S>) -> Plan<I, S, Q> {
-        self.overdue(silo);
-        drop(done);
+    fn decide(&mut self, silo: &'static S, overdue: Overdue<S>) -> Plan<I, S, Q> {
+        self.overdue(silo, overdue);
         Plan::Done
     }
 }
@@ -1982,6 +2019,43 @@ macro_rules! dispatch {
             }
         }
 
+        /// Give up every message queued in `abandoned` and tell `asker`, the
+        /// activator's own, which hears it as this turn runs. An attempt among
+        /// them goes unanswered, as whoever keeps its messages tries again.
+        fn give_up_abandoned<I, S, Q>(
+            silo: &'static S,
+            abandoned: Vec<crate::host::Inbox<I, S, Q>>,
+            asker: Asker<S>,
+        ) -> impl Future<Output = ()> $($send)* + use<I, S, Q>
+        where
+            I: GrainInterface<Key: Hash>,
+            Q: 'static,
+            S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
+            CodecOf<S>: Encode<I::Key>,
+            $($bounds)*
+            $($key)*
+            $($mail)*
+        {
+            async move {
+                let mut gave_up = None;
+                for mut inbox in abandoned {
+                    ChannelsOf::<S>::close(&mut inbox);
+                    while let Some(envelope) = ChannelsOf::<S>::recv(&mut inbox).await {
+                        if envelope.is_attempt() {
+                            continue;
+                        }
+                        let loss = crate::cluster::Loss::Refused;
+                        crate::delivery::$delivery::give_up::<I, S>(silo, envelope, None, loss);
+                        gave_up = Some(crate::binding::Binding::now(silo.binding()));
+                    }
+                }
+                if let Some(at) = gave_up {
+                    let telling = crate::delivery::$delivery::offer_for(silo, asker, None, at, Ask::GaveUp);
+                    let _activator_gone = telling.await;
+                }
+            }
+        }
+
         /// Hand the activation that starts from `seed` to the silo's spawner,
         /// or `seed` back when that did not take it.
         fn spawning<I, S, Q>(
@@ -2092,13 +2166,6 @@ macro_rules! dispatch {
             $($key)*
             $($mail)*
         {
-            for mut inbox in this.abandoned.drain(..) {
-                ChannelsOf::<S>::close(&mut inbox);
-                while let Some(envelope) = ChannelsOf::<S>::try_recv(&mut inbox) {
-                    let loss = crate::cluster::Loss::Refused;
-                    crate::delivery::$delivery::give_up::<I, S>(silo, envelope, None, loss);
-                }
-            }
             let step: Step<I, S, Q, _, $task> = match plan {
                 Plan::Done => Step::Done,
                 Plan::Start(seed, active, replies) => {
@@ -2166,6 +2233,12 @@ macro_rules! dispatch {
                 },
             };
             async move {
+                if !this.abandoned.is_empty() {
+                    let abandoned = core::mem::take(&mut this.abandoned);
+                    let asker = this.starting.clone();
+                    let giving_up = Box::pin(give_up_abandoned::<I, S, Q>(silo, abandoned, asker));
+                    let ((), _fenced) = fencing(this, silo, giving_up).await;
+                }
                 match step {
                     Step::Done => {}
                     Step::Ask(asking) => {
@@ -2226,6 +2299,8 @@ mod local_flavor {
     use super::Activator;
     use super::ActivatorApi;
     use super::Active;
+    use super::Ask;
+    use super::Asker;
     use super::Box;
     use super::BufferOf;
     use super::ChannelsOf;
@@ -2279,6 +2354,8 @@ mod shared_flavor {
     use super::Activator;
     use super::ActivatorApi;
     use super::Active;
+    use super::Ask;
+    use super::Asker;
     use super::Box;
     use super::BufferOf;
     use super::ChannelsOf;
@@ -2344,6 +2421,8 @@ mod shared_flavor {
             crate::host::DeadlineSender<S>: Send,
             crate::host::DeadlineReceiver<S>: Send,
             crate::host::StandingReceiver<S>: Send,
+            Ask<S>: Send,
+            Asker<S>: Send,
             ChannelsOf<S>: crate::binding::SendChannels,
             <S::Binding as crate::binding::Binding>::Sleep: Send,
             Envelope<SpawnApi<SendTask>, S, Mail<SpawnApi<SendTask>, S>>: Send,

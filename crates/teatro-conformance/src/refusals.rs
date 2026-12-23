@@ -71,7 +71,6 @@ use super::advertised;
 use super::ask;
 use super::count;
 use super::directory;
-use super::drain_fully;
 use super::drainable;
 use super::eventually;
 use super::fenced_config;
@@ -472,7 +471,8 @@ pub async fn repeated_drains_wait_for_what_a_refused_save_left_behind<H: Harness
 }
 
 /// A standalone silo that drains has no next activation for what waits
-/// behind a refused save: its callers are refused, and the drain returns.
+/// behind a refused save: its callers are refused, and the drain returns,
+/// cut short, as a one-way message was given up.
 pub async fn drains_of_a_lone_silo_give_up_what_a_refused_save_left<H: Harness>(
     binding: H::Binding,
 ) {
@@ -491,9 +491,15 @@ pub async fn drains_of_a_lone_silo_give_up_what_a_refused_save_left<H: Harness>(
         let answers = (reply(refused).await, reply(asked).await);
         (answers, silo.binding().now().saturating_sub(asking))
     };
-    let ended = join(answers, drain_fully(&running));
-    let ((answers, waited), ()) = in_time(silo.binding(), "the drain of a lone silo", ended).await;
+    let ended = join(answers, running.drain(DrainConfig::default()));
+    let ended = in_time(silo.binding(), "the drain of a lone silo", ended).await;
+    let ((answers, waited), drained) = ended;
     assert_eq!(answers, (Err(CallError::NoReply), Err(CallError::Refused)));
+    let cut_short = Drained {
+        cut_short: true,
+        ..Drained::default()
+    };
+    assert_eq!(drained, cut_short);
     assert!(
         waited < RESPONSE_TIMEOUT / 2,
         "what was left behind was given up only after {waited:?}"

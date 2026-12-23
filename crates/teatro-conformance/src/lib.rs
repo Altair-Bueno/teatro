@@ -261,6 +261,7 @@ pub mod elsewhere;
 pub mod executor;
 pub mod firings;
 pub mod full;
+pub mod losses;
 pub mod panics;
 pub mod queues;
 pub mod refusals;
@@ -8937,11 +8938,10 @@ fn held_first_cluster<H: Harness>(
     (pair, deciding)
 }
 
-/// One-way messages taken in for a grain retiring from a draining silo,
-/// which the drain was handing on when its caller dropped its future,
-/// each reach the grain's next activation or the silo's undelivered hooks:
-/// none is lost unseen.
-pub async fn drains_dropped_while_handing_on_lose_nothing_unseen<H: Harness>(binding: H::Binding) {
+/// One-way messages taken in for a grain retiring from a draining silo, which
+/// were being handed on when the drain's caller dropped its future, each
+/// reach the grain's next activation all the same.
+pub async fn drains_dropped_while_handing_on_lose_nothing<H: Harness>(binding: H::Binding) {
     let ((left, right, running), deciding) = held_first_cluster::<H>(binding.clone());
     let (left, right) = (Client::new(left), Client::new(right));
     let scenario = pin!(async {
@@ -8972,13 +8972,8 @@ pub async fn drains_dropped_while_handing_on_lose_nothing_unseen<H: Harness>(bin
         .await;
         assert_eq!(reply(busy).await, Ok(()));
         assert_eq!(posted, QUEUED, "one-way messages were refused at once");
-        let seen = eventually(&binding, || async {
-            let arrived = count(left, key).await.map_or(0, |count| count - 4);
-            let refused = count(left, REFUSED).await.unwrap_or(0);
-            arrived + refused == QUEUED
-        })
-        .await;
-        assert!(seen, "one-way messages were lost unseen");
+        assert!(settles_at(&binding, left, key, 4 + QUEUED).await);
+        assert_eq!(count(left, REFUSED).await, Ok(0));
         assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
     });
     let Either::Left(((), _)) = select(scenario, pin!(deciding)).await else {
@@ -9162,8 +9157,8 @@ pub async fn messages_beyond_a_retiring_grains_mailbox_arrive_once<H: Harness>(
 
 /// A one-way message taken in for a grain retiring from a draining silo
 /// whose drain's caller stopped waiting for the drain, by dropping its
-/// future, is not lost unseen: the silo's undelivered hooks hear of it.
-pub async fn drains_dropped_early_lose_nothing_unseen<H: Harness>(binding: H::Binding) {
+/// future, reaches the grain's next activation all the same.
+pub async fn drains_dropped_early_lose_nothing<H: Harness>(binding: H::Binding) {
     let (left, right, running) = draining_cluster::<H>(
         binding.clone(),
         Role::Host,
@@ -9193,9 +9188,8 @@ pub async fn drains_dropped_early_lose_nothing_unseen<H: Harness>(binding: H::Bi
     .await;
     assert!(posted, "the one-way message was refused at once");
     assert_eq!(reply(busy).await, Ok(()));
-    let seen = eventually(&binding, || async { count(left, REFUSED).await == Ok(1) }).await;
-    assert!(seen, "the one-way message was lost unseen");
-    assert!(settles_at(&binding, left, key, 4).await);
+    assert!(settles_at(&binding, left, key, 5).await);
+    assert_eq!(count(left, REFUSED).await, Ok(0));
     assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
 }
 
@@ -11613,6 +11607,10 @@ pub async fn drains_of_superseded_silos_end<H: Harness>(binding: H::Binding) {
     fenced(&binding, right, 12).await;
     drop(release);
     assert_eq!(reply(held).await, Err(CallError::NoReply));
+    // The silo gives up a message as it is superseded, which a drain that
+    // begins at the same instant of a paused clock counts. The clock moves
+    // only once the silo is idle, so this puts the loss before the drain.
+    binding.sleep(FENCE_MARGIN).await;
     let drain = pin!(running.drain(DrainConfig::default()));
     let limit = pin!(binding.sleep(RESPONSE_TIMEOUT * 5));
     let Either::Left((drained, _)) = select(drain, limit).await else {
@@ -15381,7 +15379,8 @@ macro_rules! conformance_tests {
             drains_report_turns_lost_to_a_refused_clear,
             drains_report_turns_lost_to_a_refused_flush,
             drains_do_not_report_refused_turns_without_deferred_ones,
-            drains_dropped_early_lose_nothing_unseen,
+            drains_dropped_early_lose_nothing,
+            drains_dropped_while_handing_on_lose_nothing,
             messages_beyond_a_retiring_grains_mailbox_arrive_once,
             drains_past_their_window_give_up_what_they_still_hand_on,
             drains_of_the_last_host_give_parked_messages_up_together,
@@ -15742,6 +15741,18 @@ macro_rules! conformance_tests {
             fenced_drains_wait_for_the_lookups_they_asked,
             fenced_drains_ask_again_for_a_lookup_without_an_answer,
         );
+        $crate::conformance_tests!(@losses $harness;
+            drains_at_once_both_tell_of_a_message_given_up,
+            drains_wait_for_what_an_earlier_one_hands_on,
+            drains_at_once_that_lose_nothing_end_cleanly,
+            drains_outwait_the_window_of_an_earlier_one,
+            drains_tell_of_messages_behind_a_refused_save,
+            drains_tell_of_messages_to_a_grain_that_does_not_load,
+            drains_tell_of_messages_to_a_grain_whose_first_save_is_refused,
+            drains_do_not_tell_of_messages_given_up_before_them,
+            drains_hand_on_for_more_grains_than_a_channel_holds,
+            drains_count_more_unsaved_grains_than_a_channel_holds,
+        );
         $crate::conformance_tests!(@elsewhere $harness;
             silos_pinning_a_grain_reach_those_pinned_elsewhere,
             outcomes_reach_grains_pinned_elsewhere,
@@ -15783,8 +15794,6 @@ macro_rules! conformance_tests {
                 "open by design: a frame sent twice runs twice among members, who trust each other; the router refuses transports that allow replay",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
                 "open: cannot be made deterministic: a sender holding reserved room when a drain gives its mailbox up is only possible across threads, which no harness here runs",
-            drains_dropped_while_handing_on_lose_nothing_unseen =>
-                "open: dropping a drain's future drops the messages it was handing on unseen (an accepted limit)",
             messages_to_a_retired_grain_keep_their_order =>
                 "open: a message sent once the activation ended overtakes those still handed on (an accepted limit)",
         );
@@ -15906,6 +15915,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::drains::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@losses $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::losses::$scenario::<$harness>,
                 );
             }
         )*

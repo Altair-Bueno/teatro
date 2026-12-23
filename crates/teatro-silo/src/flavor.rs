@@ -12,7 +12,7 @@ use teatro::system::IngressApi;
 use teatro::system::LinkApi;
 
 use crate::activator::ActivatorApi;
-use crate::activator::DrainReport;
+use crate::activator::Parked;
 use crate::binding::Binding;
 use crate::binding::Channels;
 use crate::binding::Route;
@@ -42,7 +42,7 @@ type Requested<J, S> = Envelope<J, S>;
 type Sought<J, S> = Envelope<ActivatorApi<J, S>, S>;
 type Asked<J, S> = Envelope<ActivatorApi<J, S, Mail<J, S>>, S>;
 type Found<J, S> = Resolved<J, S, Mail<J, S>>;
-type Drained<J, S> = DrainReport<J, S, Mail<J, S>>;
+type Kept<J, S> = Parked<J, S, Mail<J, S>>;
 
 duplicate! {
     [
@@ -75,6 +75,7 @@ duplicate! {
                     Receiver<Duration>: Send,
                     Sender<Standing>: Send + Sync,
                     Receiver<Standing>: Send,
+                    Sender<Ask<this>>: Send + Sync,
                     Receiver<Ask<this>>: Send,
                     Sender<usize>: Send,
                     Sender<Sight>: Send,
@@ -154,7 +155,8 @@ duplicate! {
                     Receiver<Asked<J, this>>: Send,
                     Sender<Found<J, this>>: Send,
                     Receiver<Found<J, this>>: Send,
-                    Sender<Drained<J, this>>: Send,
+                    Sender<Kept<J, this>>: Send,
+                    Receiver<Kept<J, this>>: Send,
                     Sender<Requested<J, this>>: Send + Sync,
                     Receiver<Requested<J, this>>: Send,
                     Sender<Sought<J, this>>: Send + Sync,

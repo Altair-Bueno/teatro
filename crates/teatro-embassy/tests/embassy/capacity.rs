@@ -2,6 +2,7 @@
 //! unbounded, and of its task capacity `T` to the driver: both hold that
 //! many values and hand further ones back.
 
+use core::future::Future;
 use core::time::Duration;
 
 use futures_util::future::join_all;
@@ -9,10 +10,13 @@ use teatro::GrainId;
 use teatro_conformance::Add;
 use teatro_conformance::CounterApi;
 use teatro_conformance::Get;
+use teatro_conformance::Harness;
 use teatro_conformance::Kit;
+use teatro_conformance::losses;
 use teatro_embassy::Embassy;
 use teatro_silo::Binding as _;
 use teatro_silo::Client;
+use teatro_silo::Seed;
 use teatro_silo::Silo as _;
 use teatro_silo::SpawnLocal as _;
 
@@ -54,4 +58,41 @@ fn activations_a_full_task_queue_has_no_room_for_start_later() {
         });
         assert_eq!(join_all(asked).await, [Ok(1); 60]);
     });
+}
+
+/// The suite's silos on channels that hold `N` values: with 8, fewer than the
+/// fleet of [`losses`] has grains.
+struct Narrow<const N: usize>;
+
+impl<const N: usize> Harness for Narrow<N> {
+    type Binding = Embassy<N, 64>;
+
+    fn seed() -> Seed {
+        Seed::from_bytes([0x7e; 16])
+    }
+
+    fn run<F, T>(test: F)
+    where
+        F: FnOnce(Self::Binding) -> T,
+        T: Future<Output = ()> + 'static,
+    {
+        let (binding, tasks) = Embassy::new();
+        let binding = binding.with_since_epoch(clock::SINCE_EPOCH);
+        clock::run(tasks, test(binding));
+    }
+}
+
+#[test]
+fn drains_hand_on_for_more_grains_than_their_channel_holds() {
+    Narrow::<8>::run(losses::drains_hand_on_for_more_grains_than_a_channel_holds::<Narrow<8>>);
+}
+
+#[test]
+fn drains_outwait_an_earlier_window_on_channels_of_three() {
+    Narrow::<3>::run(losses::drains_outwait_the_window_of_an_earlier_one::<Narrow<3>>);
+}
+
+#[test]
+fn drains_count_more_unsaved_grains_than_their_channel_holds() {
+    Narrow::<8>::run(losses::drains_count_more_unsaved_grains_than_a_channel_holds::<Narrow<8>>);
 }

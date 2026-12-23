@@ -84,8 +84,10 @@
 //! silos, what pinned and stateless grains had accepted, and the one-way
 //! messages and [`CallInto`](teatro::CallInto) outcomes on their way to other
 //! silos. Only a clean drain says that the process may stop without losing
-//! more. Of drains that ran at once, none says so by itself: once all have
-//! returned, one more, begun after that, has to come back clean.
+//! more. That goes for each of several drains that ran at once, except for
+//! timers: a grain given up with them is told only to the drains that wait for
+//! the silo's [clock](Clock) right then, so look at the
+//! [`unwoken`](Drained::unwoken) of all of them.
 //!
 //! One that is not clean tells what is left:
 //!
@@ -111,21 +113,14 @@
 //! stateless grain of its own after the drain's last look, or that such a grain
 //! sends to another silo once the drain found nothing on its way there. Peers
 //! add none by then, as the silo [declines](Running::drain) their one-way
-//! messages and outcomes for those grains. And a drain may return clean
-//! although a one-way message was given up: when two drains ran at once; when a
-//! store refused a save during the drain and no silo took what that activation
-//! had queued; or when an activation started just before the drain could not
-//! load its grain, or its `Activated` turn was refused. [`Silo::undelivered`]
-//! hears of these one-way messages. Where channels are bounded, as on embassy,
-//! a drain may not know either of a burst of peers' one-way messages or of the
-//! silo's own outcomes that was lost, nor, once it was sent more reports of
-//! retiring grains than a channel holds before it read them, of messages
-//! given up although another silo hosts the grain, or of deferred turns
-//! missing from [`Drained::unsaved`]. Where no other silo can stand in,
-//! senders see more than a pause: a standalone silo hands messages back, and
-//! senders to grains that cannot leave their silo wait until their deadline.
-//! And a message that a link took and could not deliver, with nobody having
-//! told of a drain, may fail before its deadline once the drained silo left.
+//! messages and outcomes for those grains. Where channels are bounded, as on
+//! embassy, a drain may not know either of a burst of peers' one-way messages
+//! or of the silo's own outcomes that was lost. Where no other silo can stand
+//! in, senders see more than a pause: a standalone silo hands messages back,
+//! and senders to grains that cannot leave their silo wait until their
+//! deadline. And a message that a link took and could not deliver, with nobody
+//! having told of a drain, may fail before its deadline once the drained silo
+//! left.
 //!
 //! A [fence](Fencer::fence) does as much as it can: queued messages go to the
 //! grain's next activation, but one may fail at its deadline or the response
@@ -247,13 +242,12 @@ pub use activation::shared;
 pub use activator::Activator;
 pub use activator::ActivatorApi;
 pub use activator::Drain;
-pub use activator::DrainReport;
-pub use activator::DrainReporter;
-pub use activator::DrainReports;
 pub use activator::Evict;
 pub use activator::Fence;
 pub use activator::Handing;
+pub use activator::Offer;
 pub use activator::Overdue;
+pub use activator::Parked;
 pub use activator::Question;
 pub use activator::Relocated;
 pub use activator::Resolve;

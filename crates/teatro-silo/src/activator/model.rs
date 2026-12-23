@@ -11,7 +11,8 @@
 //!
 //! - an answer that is never reported: a claim served after its own release
 //!   stands then;
-//! - the end of a drain's window ([`Overdue`](super::Overdue));
+//! - the end of a drain's window ([`Overdue`](super::Overdue)), and what an
+//!   activation that ended hands on, which are in [`drains`];
 //! - what other silos tell of the grain ([`Evict`](super::Evict),
 //!   [`Relocated`](super::Relocated));
 //! - keys that may not run here, stateless grains, and more grains than one.
@@ -34,9 +35,8 @@ use teatro::system::ClaimNumber;
 use super::Activator;
 use super::Decide as _;
 use super::Drain;
-use super::DrainReport;
-use super::DrainReports;
 use super::Mode;
+use super::Parked;
 use super::Plan;
 use super::Question;
 use super::Resolve;
@@ -46,7 +46,7 @@ use super::Settled;
 use super::Settlement;
 use super::Slot;
 use crate::binding::Capacity;
-use crate::binding::Channels as _;
+use crate::binding::Channels;
 use crate::binding::Silo;
 use crate::cluster::Cluster;
 use crate::cluster::Network;
@@ -67,6 +67,8 @@ use crate::host::Standing;
 use crate::host::StandingSender;
 use crate::host::Stop;
 use crate::still::Still;
+
+mod drains;
 
 #[teatro::interface(
     name = "model.grain",
@@ -259,13 +261,14 @@ struct World {
     running: Vec<Activation>,
     ended: Vec<u64>,
     senders: Vec<Sender>,
-    reports: Option<DrainReports<ModelApi, Node, u32>>,
+    /// Where each activation that ended hears of the messages to send on.
+    offers: Vec<<Wires as Channels>::Receiver<Parked<ModelApi, Node, u32>>>,
     /// Where each drain hears that it may end, in the order they began in.
     drains: Vec<Finished<Node>>,
     /// How often a drain could end while an activation still ran.
     early: usize,
     /// Messages taken in for the grain while it retired, and those of them
-    /// handed to the drain or given up.
+    /// handed to the activation that ended or given up.
     taken_in: usize,
     accounted: usize,
     /// Senders of a draining silo dropped without an answer.
@@ -315,7 +318,7 @@ impl World {
             running: Vec::new(),
             ended: Vec::new(),
             senders: Vec::new(),
-            reports: None,
+            offers: Vec::new(),
             drains: Vec::new(),
             early: 0,
             taken_in: 0,
@@ -479,10 +482,12 @@ impl World {
 
     fn report(&mut self, generation: u64) {
         self.ended.retain(|ended| *ended != generation);
+        let (offer, offered) = Wires::channel(Capacity::ONE);
+        self.offers.push(offered);
         let retired = Retired {
             key: GRAIN,
             generation,
-            unsaved: false,
+            offer,
         };
         let plan = self.activator.decide(self.silo, retired);
         self.act(plan);
@@ -559,9 +564,9 @@ impl World {
                 self.left.drains -= 1;
                 let (done, finished) = Wires::channel(Capacity::ONE);
                 self.drains.push(finished);
-                let (report, reports) = Wires::channel(Capacity::Unbounded);
-                self.reports = Some(reports);
-                let plan = self.activator.decide(self.silo, Drain { done, report });
+                let plan = self
+                    .activator
+                    .decide(self.silo, Drain { done, until: None });
                 self.act(plan);
             }
             Event::Refuses => {
@@ -577,7 +582,7 @@ impl World {
     }
 
     /// Let activations hear of fences, senders of their answers, and the
-    /// drain of what it must hand on.
+    /// activations that ended of what they must hand on.
     fn listen(&mut self) {
         for activation in &mut self.running {
             let fence = activation.fence.as_mut();
@@ -612,10 +617,8 @@ impl World {
             false
         });
         let mut handed = core::mem::take(&mut self.activator.abandoned);
-        while let Some(DrainReport::Parked(_, inbox)) =
-            self.reports.as_mut().and_then(Wires::try_recv)
-        {
-            handed.push(inbox);
+        for offered in &mut self.offers {
+            handed.extend(Wires::try_recv(offered).map(|parked| parked.inbox));
         }
         for mut inbox in handed {
             while Wires::try_recv(&mut inbox).is_some() {
@@ -793,7 +796,7 @@ impl World {
         ) {
             return Some("a slot waits for nothing");
         }
-        if self.activator.draining && self.activator.drained.is_some() {
+        if self.activator.draining && !self.activator.drains.is_empty() {
             return Some("the drain never ends");
         }
         self.wrong()
@@ -896,7 +899,7 @@ impl World {
             }),
             flags: [
                 self.activator.draining,
-                self.activator.drained.is_some(),
+                !self.activator.drains.is_empty(),
                 self.fenced,
                 self.lapsed,
                 self.refusing,

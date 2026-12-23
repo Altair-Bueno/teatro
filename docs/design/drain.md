@@ -15,7 +15,7 @@ Draining a silo without callers seeing errors. Built: `Running::drain`, `DrainCo
 1. **Pin the per-silo store contract** with a scenario (proposed `per_silo_rows_do_not_follow_an_idle_grain`). Done when it shows a grain starting fresh elsewhere after idling out.
 2. **Rebalancing** (not designed): a per-key "retire now" that is not a drain, a policy and trigger, steering placement away from the current silo, and limits against moving a grain back and forth.
 
-Accepted limits, pinned by ignored scenarios: messages sent once an activation ended may overtake those still handed on, and dropping the `drain()` future drops what it was handing on.
+Accepted limit, pinned by an ignored scenario: messages sent once an activation ended may overtake those still handed on.
 
 Accepted limit without a scenario: a message that a link took, and that came back `Gone` or `Unreachable` without anyone having told of a drain, fails once the directory names nobody. So a message caught between a drained silo's leaving and its link's answer, or whose next host crashes too, may fail before its deadline.
 

@@ -30,6 +30,7 @@ use teatro::system::Wanted;
 use crate::activator::ActivatorApi;
 use crate::attempt::Attempted;
 use crate::attempt::held;
+use crate::backlog::Glance;
 use crate::binding::Binding;
 use crate::binding::Capacity;
 use crate::binding::Channels;
@@ -796,6 +797,14 @@ pub enum Ask<S: Silo> {
     /// activation, which counts among what the activator runs until this
     /// ends.
     Started(Finished<S>),
+    /// What an activator, or an activation it started, tells, not a drain: it
+    /// gave up a message of a grain at this instant on the binding's clock.
+    /// It says so before it lets go of what the drains wait for, so that their
+    /// [`Look`](Self::Look), which comes after, tells them.
+    GaveUp(Duration),
+    /// What an activation tells its activator, not a drain, before the drains
+    /// stop waiting for it: it ends without saving the turns it deferred.
+    Unsaved,
 }
 
 /// Which of what a pinned grain or a pool has a drain waits for.
@@ -808,19 +817,27 @@ impl<S: Silo> fmt::Debug for Ask<S> {
             Self::Carried(_) => "Carried",
             Self::Look(_) => "Look",
             Self::Started(_) => "Started",
+            Self::GaveUp(_) => "GaveUp",
+            Self::Unsaved => "Unsaved",
         })
     }
 }
 
-/// What a drain that is about to return finds at a pinned grain or a pool.
+/// What a drain finds at a pinned grain or a pool as it is about to return,
+/// and at an activator as it begins too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sight {
     /// How many one-way messages the grain runs and its mailbox holds, and
     /// how many outcomes of calls its tasks carry.
     pub unfinished: usize,
-    /// When a task last gave up the outcome it carried, by the clock of the
-    /// binding, if any did.
+    /// When a task last gave up the outcome it carried, or an activator or
+    /// one of its activations a message, by the clock of the binding, if any
+    /// did.
     pub gave_up: Option<Duration>,
+    /// How many activations of an activator ended without saving the turns
+    /// they deferred, since the silo started. A drain reports how many more
+    /// there are as it returns than there were as it began.
+    pub unsaved: usize,
 }
 
 /// Where a pinned grain tells a drain what it has left.
@@ -1288,9 +1305,11 @@ pub struct Drained {
     /// [`CallInto`](teatro::CallInto), were still on their way to other silos.
     /// Also when the silo gave up, since the drain began, such an outcome
     /// that a task of it carried, as no grain here took it in time. And when
-    /// the drain gave up a message it had taken in for a retiring grain, one
-    /// way or a call, whatever its deadline: no other silo took it in time, as
-    /// when none hosts the grain, or its link never told whether it did.
+    /// a message for a virtual grain, one way or a call, was given up since the
+    /// drain began, whatever its deadline: one taken in for a retiring grain or
+    /// left in its queue that no other silo took in time, as when none hosts
+    /// the grain, or whose link never told whether it did, or one queued for a
+    /// grain that could not be loaded or whose `Activated` turn failed.
     ///
     /// Activations of virtual grains may still run then, which this does not
     /// tell apart: their silo is fenced and keeps their claims until its lease
@@ -1340,7 +1359,9 @@ pub struct Drained {
     ///
     /// A drain [cut short](Self::cut_short) by its window while grains were
     /// still being told of their timers leaves out those given up until then.
-    /// The next drain waits for the others, and counts both.
+    /// The next drain waits for the others, and counts both. Of drains that run
+    /// at once, only those that wait for the grains as the last is given up
+    /// count them.
     pub unwoken: usize,
 }
 
@@ -1388,7 +1409,7 @@ impl<S: Silo> Running<S> {
     /// activation still retiring, its own last turns' messages to its grain
     /// included, is taken in at once, as many as the grain's mailbox holds
     /// (the senders of the others wait for room, as for a full mailbox);
-    /// once the activation ended, the drain sends them on, one after the
+    /// once the activation ended, its task sends them on, one after the
     /// other in the order they came, to the grain's next activation on
     /// another silo; a message sent once the activation ended may overtake
     /// them. A message that cannot cross to another silo, such as an
@@ -1484,10 +1505,17 @@ impl<S: Silo> Running<S> {
     /// keeps renewing its lease while activations retire, replies leave and
     /// pinned grains catch up, and ends the lease after that, so other silos
     /// may take its grains at once. Draining again waits for the same
-    /// activations, those still handing on what they never ran included, and
-    /// anew for pinned and stateless grains, but not for the messages that an
-    /// earlier drain still hands on for retired activations, which may be
-    /// given up after the later one returned. The report counts the activations that ended without saving the turns they deferred, as [`unsaved`](Drained::unsaved).
+    /// activations, those still handing on what they never ran or what was
+    /// taken in for them included, and anew for pinned and stateless grains.
+    ///
+    /// The report tells whether a message was given up that an activation had
+    /// queued or that was taken in for it, and counts, as
+    /// [`unsaved`](Drained::unsaved), the activations that ended without saving
+    /// the turns they deferred, from the beginning of the drain until it looks
+    /// for the last time. Drains that run at once each tell of all that was
+    /// lost so while they ran, whichever of them caused it. One whose window
+    /// passed may count too few, but it is [cut short](Drained::cut_short)
+    /// anyway.
     ///
     /// The drain takes at most `config`'s
     /// [window](DrainConfig::window), when it has one: once that passed,
@@ -1518,12 +1546,17 @@ impl<S: Silo> Running<S> {
     /// directory never heard end, as while it does not answer, lapses on
     /// its own, with the claims and advertisements it holds, a lease and a
     /// renewal period ([`ClusterConfig::renew_every`](crate::ClusterConfig::renew_every))
-    /// after the directory last confirmed it. Dropping the future instead
-    /// leaves the activations retiring, and the lease not ended: the messages
-    /// taken in for an activation that ends afterwards are given up, as at
-    /// the window, but those the drain was already handing on are dropped
-    /// with it, their callers getting no reply and one-way messages lost
-    /// unseen.
+    /// after the directory last confirmed it.
+    ///
+    /// Dropping the future instead leaves the activations retiring, and the
+    /// lease not ended. While the executor runs, they go on handing on what
+    /// was taken in for them: the drop itself gives no message up.
+    ///
+    /// Several drains may run at once. When the window of one passes, what
+    /// waits for activations still retiring is given up for all of them. What
+    /// an ended activation hands on by then goes on until the last window of
+    /// the drains that waited as it began, and past it if one of them has no
+    /// window.
     ///
     /// The future is not `Send`: await it where the silo was built, or in
     /// the program's main task.
@@ -1560,7 +1593,12 @@ impl<S: Silo> Running<S> {
                     ..Drained::default()
                 }
             };
-            let (retired, hooked) = join(join_all(retiring), hooks).await;
+            let retired = async {
+                let firsts = activators.iter().map(|asked| Glance::at(silo, asked));
+                let firsts = join_all(firsts).await;
+                (firsts, join_all(retiring).await)
+            };
+            let ((firsts, retired), hooked) = join(retired, hooks).await;
             let report = retired.into_iter().fold(hooked, Drained::and);
             let report = report.and(moved.await);
             let retired = silo.binding().now();
@@ -1594,8 +1632,9 @@ impl<S: Silo> Running<S> {
             let shut = until.or_else(|| report.cut_short.then(|| silo.binding().now()));
             let shut = crate::backlog::shut(silo, &shutters, Shut::Outcomes, shut).await;
             let report = report.and(shut);
-            let looks = activators.into_iter().chain(pinned);
-            let looks = looks.map(|asked| crate::backlog::look(silo, asked, began));
+            let activators = activators.into_iter().zip(firsts.into_iter().map(Some));
+            let looks = activators.chain(pinned.into_iter().map(|asked| (asked, None)));
+            let looks = looks.map(|(asked, first)| crate::backlog::look(silo, asked, first, began));
             let report = join_all(looks).await.into_iter().fold(report, Drained::and);
             #[cfg(feature = "tracing")]
             if report.is_clean() {
@@ -1690,6 +1729,7 @@ enum Hosting<I: GrainInterface, S: Silo, R: 'static> {
     Activated {
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
         fencing: StandingSender<S>,
+        asker: Asker<S>,
         places: Places<I, S>,
         handover: Option<crate::cluster::Handover<I, S, R>>,
         idle: Option<Duration>,
@@ -1768,9 +1808,9 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
         }
     }
 
-    pub(crate) const fn activated(
+    pub(crate) fn activated(
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
-        fencing: StandingSender<S>,
+        (fencing, asker): (StandingSender<S>, Asker<S>),
         places: Places<I, S>,
         handover: Option<crate::cluster::Handover<I, S, R>>,
         (idle, deferral): (Option<Duration>, Deferral),
@@ -1780,6 +1820,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
             hosting: Hosting::Activated {
                 activator,
                 fencing,
+                asker,
                 places,
                 handover,
                 idle,
@@ -1874,6 +1915,15 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     pub(crate) const fn fencing(&self) -> Option<&StandingSender<S>> {
         match &self.hosting {
             Hosting::Activated { fencing, .. } => Some(fencing),
+            Hosting::Nothing | Hosting::Pinned { .. } => None,
+        }
+    }
+
+    /// Where the activations tell their activator what they lost, for the
+    /// drains.
+    pub(crate) const fn asker(&self) -> Option<&Asker<S>> {
+        match &self.hosting {
+            Hosting::Activated { asker, .. } => Some(asker),
             Hosting::Nothing | Hosting::Pinned { .. } => None,
         }
     }

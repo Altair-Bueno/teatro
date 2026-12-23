@@ -9,6 +9,7 @@ use core::task::Poll;
 use core::time::Duration;
 
 use futures_util::future::Either;
+use futures_util::future::join;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainInterface;
@@ -17,6 +18,7 @@ use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
+use crate::delivery::local as delivery;
 use crate::host::Ask;
 use crate::host::Asker;
 use crate::host::Asks;
@@ -176,8 +178,12 @@ pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
     /// The tasks a spawner started, or its mailbox held as a drain was heard,
     /// that carry the outcomes of calls.
     tasks: Started<S, Result<Reply, CallError>>,
-    /// When one of those last gave up its outcome.
+    /// When one of those last gave up its outcome, or an activation of an
+    /// activator, or the activator itself, a message.
     gave_up: Option<Duration>,
+    /// How many activations of an activator ended without saving the turns
+    /// they deferred.
+    unsaved: usize,
 }
 
 /// Keeps in `latest` when a task last gave up the outcome it carried, by what
@@ -203,6 +209,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
             carried: Tally::new(),
             tasks: Started::new(),
             gave_up: None,
+            unsaved: 0,
         }
     }
 
@@ -281,12 +288,15 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
                     let sight = Sight {
                         unfinished: self.unwatched + self.unwatched_queued() + started,
                         gave_up: self.gave_up,
+                        unsaved: self.unsaved,
                     };
                     let _drain_gone = ChannelsOf::<S>::try_send(&told, sight);
                 }
                 Poll::Ready(Some(Ask::Started(ending))) => {
                     self.started.start(ending, &mut self.served, cx, drop);
                 }
+                Poll::Ready(Some(Ask::GaveUp(at))) => self.gave_up = self.gave_up.max(Some(at)),
+                Poll::Ready(Some(Ask::Unsaved)) => self.unsaved += 1,
                 Poll::Ready(None) => self.asks = None,
                 Poll::Pending => break,
             }
@@ -340,12 +350,13 @@ pub(crate) async fn settle<S: Silo>(
     until: Option<Duration>,
 ) -> Drained {
     let (told, mut finished) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+    let mut heard = true;
     for asked in asked {
-        let _grain_gone = ChannelsOf::<S>::try_send(asked, ask(told.clone()));
+        heard &= put(silo, asked, ask(told.clone()), until).await;
     }
     drop(told);
     Drained {
-        cut_short: !outlast::<S, _>(silo, &mut finished, until, drop).await,
+        cut_short: !(outlast::<S, _>(silo, &mut finished, until, drop).await && heard),
         ..Drained::default()
     }
 }
@@ -370,23 +381,74 @@ pub(crate) async fn shut<S: Silo>(
     }
 }
 
-/// How many one-way messages the pinned grain or pool that `ask` reaches runs,
-/// or its mailbox holds, now, and how many outcomes its tasks carry. The
-/// report is cut short when one of those tasks gave its outcome up since the
+/// Ask `ask` of the grain that `asked` reaches, waiting for the room only a
+/// binding that bounds unbounded channels too may lack until `until`, or,
+/// without it, for the response timeout. Whether the grain heard it, or is
+/// gone and has nothing to say.
+async fn put<S: Silo>(
+    silo: &'static S,
+    asked: &Asker<S>,
+    ask: Ask<S>,
+    until: Option<Duration>,
+) -> bool {
+    let until = until.unwrap_or_else(|| delivery::until(silo, None));
+    let heard = delivery::offer(silo, asked.clone(), until, ask, |ask| ask).await;
+    heard.is_ok() || ChannelsOf::<S>::room(asked).is_none()
+}
+
+/// The question what a pinned grain or a pool has left, asked and maybe not
+/// answered yet.
+pub(crate) struct Glance<S: Silo> {
+    /// Whether there was room to ask.
+    asked: bool,
+    answer: Ending<S, Sight>,
+}
+
+impl<S: Silo> Glance<S> {
+    /// Ask the grain that `asked` reaches, without waiting for its answer.
+    pub(crate) async fn at(silo: &'static S, asked: &Asker<S>) -> Self {
+        let (told, answer) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let asked = put(silo, asked, Ask::Look(told), None).await;
+        Self { asked, answer }
+    }
+
+    /// The grain's answer, `None` when it is gone, and whether it said
+    /// nothing within the response timeout.
+    async fn read(mut self, silo: &'static S) -> (Option<Sight>, bool) {
+        let mut sight = None;
+        let ended = outlast::<S, _>(silo, &mut self.answer, None, |seen| sight = Some(seen)).await;
+        (sight, !(ended && self.asked))
+    }
+}
+
+/// How many one-way messages the pinned grain or pool that `asked` reaches
+/// runs, or its mailbox holds, now, and how many outcomes its tasks carry.
+/// The report is cut short when a message or an outcome was given up since the
 /// drain `began`, and when the grain does not say within the response timeout.
-pub(crate) async fn look<S: Silo>(silo: &'static S, ask: Asker<S>, began: Duration) -> Drained {
-    let (told, mut tells) = ChannelsOf::<S>::channel(Capacity::ONE);
-    let mut unfinished = 0;
-    let mut lost = false;
-    let silent = ChannelsOf::<S>::try_send(&ask, Ask::Look(told)).is_ok()
-        && !outlast::<S, _>(silo, &mut tells, None, |sight: Sight| {
-            unfinished = sight.unfinished;
-            lost = sight.gave_up.is_some_and(|gave_up| gave_up >= began);
-        })
-        .await;
+/// It counts the activations that lost the turns they deferred since `first`,
+/// which an activator is asked as the drain begins.
+pub(crate) async fn look<S: Silo>(
+    silo: &'static S,
+    asked: Asker<S>,
+    first: Option<Glance<S>>,
+    began: Duration,
+) -> Drained {
+    let last = async { Glance::at(silo, &asked).await.read(silo).await };
+    let first = async {
+        match first {
+            Some(first) => first.read(silo).await,
+            None => (None, false),
+        }
+    };
+    let ((last, silent), (first, unheard)) = join(last, first).await;
+    let gave_up = last.and_then(|sight| sight.gave_up);
+    let unsaved = first
+        .zip(last)
+        .map_or(0, |(first, last)| last.unsaved - first.unsaved);
     Drained {
-        cut_short: silent || lost,
-        unfinished,
+        cut_short: silent || unheard || gave_up.is_some_and(|gave_up| gave_up >= began),
+        unfinished: last.map_or(0, |sight| sight.unfinished),
+        unsaved,
         ..Drained::default()
     }
 }

@@ -266,7 +266,7 @@ macro_rules! flavor {
             use core::task::{Context, Poll};
             use core::time::Duration;
 
-            use futures_util::future::{Either, Fuse, FusedFuture as _, FutureExt as _, select};
+            use futures_util::future::{Either, Fuse, FusedFuture as _, FutureExt as _, join, select};
             use futures_util::stream::{FuturesUnordered, StreamExt};
             use hashbrown::HashMap;
             use teatro::runtime::{Access, Decode, Encode, Fingerprint, $dispatch};
@@ -274,7 +274,7 @@ macro_rules! flavor {
             use teatro::{Anywhere, CallError, ChannelId, GrainId, GrainInterface, NextTo, NoReply, Persistence, Pinned, Settled, Stateless, Virtual, Worker};
 
             use super::{ACTIVATED, Backlog, Batch, Ending, Fenceable, Fenced, Fencing, Source};
-            use crate::activator::{Activator, Drain, DrainReport, Handing, Mode, Overdue, Retired};
+            use crate::activator::{Activator, Drain, Handing, Mode, Overdue, Parked, Retired};
             use crate::attempt::{Attempted, Work, held};
             use crate::binding::{Binding, Capacity, Channels, Route, Silo, $spawn};
             use crate::cluster::{CodecOf, Loss, Seeks, Serves};
@@ -284,7 +284,7 @@ macro_rules! flavor {
             use crate::delivery::refuse;
             use crate::delivery::$flavor as delivery;
             use crate::host::{
-                Activate, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Places, Reply,
+                Activate, Ask, Asker, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Places, Reply,
                 Sink, Stop,
             };
             pub use crate::cluster::$flavor::network;
@@ -305,18 +305,21 @@ macro_rules! flavor {
                 }
             }
 
-            /// Tell the activator of `I` that the activation `generation`
-            /// of `key` ended, and whether it lost the turns it deferred. The
-            /// activator must hear it, however long its mailbox stays full:
-            /// a drain waits until it did.
-            async fn retired<I, S>(silo: &'static S, key: I::Key, generation: u64, unsaved: bool)
+            /// Tell the activator of `I`, for the drains, of the `loss` of an
+            /// activation, waiting for room for as long as the activator
+            /// lives. It hears this during its own turns too. The caller
+            /// still holds what the drains wait for, so that each asks what
+            /// was lost only after this.
+            async fn tell_loss<I, S>(silo: &'static S, loss: Ask<S>)
             where
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
                 $($reach)*
             {
-                let _heard_or_gone =
-                    tell::<I, S, _>(silo, Retired::<I> { key, generation, unsaved }).await;
+                if let Some(asker) = Route::<I>::host(silo).asker().cloned() {
+                    let _activator_gone =
+                        delivery::offer_for(silo, asker, None, loss, |loss| loss).await;
+                }
             }
 
             /// Hand `msg` to the activator of `I`, waiting for room while
@@ -348,11 +351,11 @@ macro_rules! flavor {
                 }
             }
 
-            /// Drain the activator of `I` until `until`, when given,
-            /// handing what reached its grains while their activations
-            /// retired on to their next activations, and tell how that
-            /// went, cut short too when one of those messages was given
-            /// up: see [`Running::drain`](crate::Running::drain).
+            /// Drain the activator of `I` until `until`, when given, and tell
+            /// whether that came first: see
+            /// [`Running::drain`](crate::Running::drain). What was lost
+            /// meanwhile, the activator [tells](Ask::Look) as the drain is
+            /// about to return.
             async fn drain<I, S>(silo: &'static S, until: Option<Duration>) -> Drained
             where
                 I: GrainInterface<Key: Hash>,
@@ -361,79 +364,44 @@ macro_rules! flavor {
                 $($handback)*
             {
                 let (done, finished) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let (report, mut reports) = ChannelsOf::<S>::channel(Capacity::Unbounded);
-                let drain = Drain::<I, S, Mail<I, S>> { done, report };
-                if !tell::<I, S, _>(silo, drain).await {
+                if !tell::<I, S, _>(silo, Drain::<S> { done, until }).await {
                     return Drained::default();
                 }
-                let mut finished = pin!(crate::host::finished::<S>(finished).fuse());
-                let left = until.map(|until| until.saturating_sub(silo.binding().now()));
-                let mut lapse = pin!(left.map(|left| silo.binding().sleep(left)));
-                let mut handing = FuturesUnordered::new();
-                let mut reading = true;
-                let mut drained = Drained::default();
-                loop {
-                    let next = poll_fn(|cx| {
-                        if reading
-                            && let Poll::Ready(report) = ChannelsOf::<S>::poll_recv(&mut reports, cx)
-                        {
-                            return Poll::Ready(Some(Some(report)));
-                        }
-                        while let Poll::Ready(Some(gave_up)) = handing.poll_next_unpin(cx) {
-                            drained.cut_short = gave_up || drained.cut_short;
-                        }
-                        let ended = finished.is_terminated() || finished.as_mut().poll(cx).is_ready();
-                        if ended && !reading && handing.is_empty() {
-                            return Poll::Ready(None);
-                        }
-                        if let Some(lapse) = lapse.as_mut().as_pin_mut()
-                            && lapse.poll(cx).is_ready()
-                        {
-                            return Poll::Ready(Some(None));
-                        }
-                        Poll::Pending
-                    })
-                    .await;
-                    match next {
-                        Some(Some(Some(DrainReport::Parked(key, inbox)))) => {
-                            handing.push(hand_parked::<I, S>(silo, key, inbox, until));
-                        }
-                        Some(Some(Some(DrainReport::Unsaved(_)))) => drained.unsaved += 1,
-                        Some(Some(None)) => reading = false,
-                        Some(None) => break,
-                        None => return drained,
-                    }
+                let finished = crate::host::finished::<S>(finished);
+                let Some(until) = until else {
+                    finished.await;
+                    return Drained::default();
+                };
+                let ended = {
+                    let left = until.saturating_sub(silo.binding().now());
+                    let lapse = pin!(silo.binding().sleep(left));
+                    matches!(select(pin!(finished), lapse).await, Either::Left(_))
+                };
+                if ended {
+                    return Drained::default();
                 }
                 let (done, overdue) = ChannelsOf::<S>::channel(Capacity::ONE);
-                if tell::<I, S, _>(silo, Overdue::<S> { done }).await {
+                if tell::<I, S, _>(silo, Overdue::<S> { done, until }).await {
                     crate::host::finished::<S>(overdue).await;
                 }
-                while let Some(report) = ChannelsOf::<S>::try_recv(&mut reports) {
-                    match report {
-                        DrainReport::Parked(_, inbox) => give_up_parked::<I, S>(silo, inbox),
-                        DrainReport::Unsaved(_) => drained.unsaved += 1,
-                    }
-                }
-                while handing.next().await.is_some() {}
-                drained.cut_short = true;
-                drained
+                Drained { cut_short: true, ..Drained::default() }
             }
 
             /// Hand the messages queued in `inbox` for the grain `key`,
             /// while its activation retired from a draining silo, on to the
             /// grain's next activation, one after the other, so that they
             /// reach it in the order they were sent. Each may wait for a
-            /// host until `window`, the end of the drain's window, or the
+            /// host until `window`, the end of the drains' windows, or the
             /// response timeout after the one before it left, whichever
             /// comes first; once one waited that long, the others are given
-            /// up with it rather than each waiting in turn. Tells whether
-            /// any was given up.
+            /// up with it rather than each waiting in turn. The activator
+            /// hears of those given up before this ends.
             async fn hand_parked<I, S>(
                 silo: &'static S,
                 key: I::Key,
                 mut inbox: Inbox<I, S, Mail<I, S>>,
                 window: Option<Duration>,
-            ) -> bool
+            )
             where
                 I: GrainInterface<Key: Hash>,
                 S: Route<I>,
@@ -445,43 +413,35 @@ macro_rules! flavor {
                     window.map_or(timeout, |window| window.min(timeout))
                 };
                 let mut cutoff = next();
-                let mut gave_up = false;
+                let mut gave_up = None;
                 for envelope in leftovers::<I, S>(&mut inbox, None).await {
                     if silo.binding().now() >= cutoff {
                         delivery::give_up::<I, S>(silo, envelope, None, Loss::Refused);
-                        gave_up = true;
+                        gave_up = Some(silo.binding().now());
                         continue;
                     }
                     let parked = alloc::vec![envelope];
                     let until = Some(cutoff);
-                    gave_up |= delivery::hand_back::<I, S>(silo, key.clone(), parked, until).await;
+                    let lost = delivery::hand_back::<I, S>(silo, key.clone(), parked, until).await;
+                    gave_up = gave_up.max(lost);
                     if silo.binding().now() < cutoff {
                         cutoff = next();
                     }
                 }
-                gave_up
-            }
-
-            /// Give up every message queued in `inbox` for a grain whose
-            /// activation retired from a draining silo, once the drain's
-            /// window passed.
-            fn give_up_parked<I, S>(silo: &'static S, mut inbox: Inbox<I, S, Mail<I, S>>)
-            where
-                I: GrainInterface,
-                S: Route<I>,
-            {
-                ChannelsOf::<S>::close(&mut inbox);
-                while let Some(envelope) = ChannelsOf::<S>::try_recv(&mut inbox) {
-                    delivery::give_up::<I, S>(silo, envelope, None, Loss::Refused);
+                if let Some(at) = gave_up {
+                    tell_loss::<I, S>(silo, Ask::GaveUp(at)).await;
                 }
             }
 
-            /// End an activation whose mailbox was closed and emptied: let the
-            /// activation following it start, and tell its activator, and
-            /// whether it lost the turns it deferred, `unsaved`; then hand
-            /// the `leftovers` it never ran back to the silo's delivery
-            /// path. Drains wait until each was handed on or given up, those
-            /// that begin meanwhile too.
+            /// End an activation whose mailbox was closed and emptied: tell its
+            /// activator, for the drains, whether it lost the turns it
+            /// deferred, `unsaved`, then let the activation following it
+            /// start, and tell the activator that this one ended. Hand the
+            /// `leftovers` it never ran back to the silo's delivery path, and
+            /// beside them what the activator kept for the grain as the silo
+            /// drained. Drains wait until each was handed on or given up, and
+            /// the activator heard of the latter, those that begin meanwhile
+            /// too.
             async fn end<I, S>(
                 silo: &'static S,
                 key: I::Key,
@@ -496,18 +456,42 @@ macro_rules! flavor {
                 $($reach)*
                 $($handback)*
             {
+                if unsaved {
+                    tell_loss::<I, S>(silo, Ask::Unsaved).await;
+                }
+                let (offer, mut offered) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let mut parked = pin!(async move {
+                    let Some(parked) = ChannelsOf::<S>::recv(&mut offered).await else {
+                        return;
+                    };
+                    let Parked { key, inbox, stop, until } = parked;
+                    let handing = Box::pin(hand_parked::<I, S>(silo, key, inbox, until));
+                    holding::<S>(stop, handing).await;
+                });
                 if leftovers.is_empty() {
                     drop(done);
-                    return retired::<I, S>(silo, key, generation, unsaved).await;
+                    let retired = Retired::<I, S, Mail<I, S>> { key, generation, offer };
+                    let _activator_gone = tell::<I, S, _>(silo, retired).await;
+                    return parked.await;
                 }
                 let (stopper, stop) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let _activator_gone = tell::<I, S, _>(silo, Handing::<S> { stopper }).await;
                 let handing = Box::pin(async move {
                     drop(done);
-                    retired::<I, S>(silo, key.clone(), generation, unsaved).await;
-                    let _gave_up = delivery::hand_back::<I, S>(silo, key, leftovers, None).await;
+                    let retired =
+                        Retired::<I, S, Mail<I, S>> { key: key.clone(), generation, offer };
+                    let _activator_gone = tell::<I, S, _>(silo, retired).await;
+                    if let Some(at) = delivery::hand_back::<I, S>(silo, key, leftovers, None).await {
+                        tell_loss::<I, S>(silo, Ask::GaveUp(at)).await;
+                    }
                 });
-                select(handing, pin!(hold_drains::<S>(stop))).await;
+                join(holding::<S>(stop, handing), parked.as_mut()).await;
+            }
+
+            /// Run `work`, and have every drain that asks on `stop` wait
+            /// until it is over.
+            async fn holding<S: Silo>(stop: Stop<S>, work: impl Future<Output = ()> + Unpin) {
+                select(work, pin!(hold_drains::<S>(stop))).await;
             }
 
             /// Hold every drain that asks on `stop` until dropped. It keeps
@@ -1344,7 +1328,8 @@ macro_rules! flavor {
             /// on. There are none when it `served` no
             /// request, unless it was `fenced`: the next activation would
             /// most likely fail to start the same way, and handing them on
-            /// could go on for ever, so they are given up here.
+            /// could go on for ever, so they are given up here, which the
+            /// activator hears before this ends.
             async fn unserved<I, S>(
                 silo: &'static S,
                 key: &I::Key,
@@ -1360,12 +1345,13 @@ macro_rules! flavor {
                 $($handback)*
             {
                 let leftovers = leftovers::<I, S>(&mut inbox, held).await;
-                if fenced || served {
+                if fenced || served || leftovers.is_empty() {
                     return leftovers;
                 }
                 for envelope in leftovers {
                     delivery::give_up_queued::<I, S>(silo, key, envelope, Loss::Refused);
                 }
+                tell_loss::<I, S>(silo, Ask::GaveUp(silo.binding().now())).await;
                 Vec::new()
             }
 
@@ -1550,9 +1536,10 @@ macro_rules! flavor {
             }
 
             /// Start an activator of `I` once the silo is shared, and hand
-            /// back where it is reached and hears of the silo's lease. One
-            /// that only finds grains on other silos is not started on a silo
-            /// without a network, whose hosts never ask it.
+            /// back where it is reached, and where it hears of the silo's
+            /// lease and of what its activations lost. One that only finds
+            /// grains on other silos is not started on a silo without a
+            /// network, whose hosts never ask it.
             fn start_activator<I, S>(
                 boot: &mut Boot<S>,
                 activate: Activate<I, S, $task, Mail<I, S>>,
@@ -1561,7 +1548,7 @@ macro_rules! flavor {
                 config: &HostConfig,
             ) -> (
                 crate::host::Mailbox<crate::ActivatorApi<I, S, Mail<I, S>>, S>,
-                crate::host::StandingSender<S>,
+                (crate::host::StandingSender<S>, Asker<S>),
             )
             where
                 I: GrainInterface<Key: Hash>,
@@ -1572,6 +1559,7 @@ macro_rules! flavor {
             {
                 let (fencing, fences) = ChannelsOf::<S>::channel(Capacity::Unbounded);
                 let (started, asks) = boot.activator_asks();
+                let asker = started.clone();
                 let activator = Activator::new(
                     activate,
                     places.allows,
@@ -1605,7 +1593,7 @@ macro_rules! flavor {
                     Mode::Remote => {}
                 }
                 boot.reach(Fingerprint::interface::<I>(), relocate::<I, S>);
-                (mailbox, fencing)
+                (mailbox, (fencing, asker))
             }
 
             /// Start an activator of `I` once the silo is shared, and build
@@ -1625,9 +1613,9 @@ macro_rules! flavor {
                 CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
                 $($interface)*
             {
-                let (mailbox, fencing) = start_activator::<I, S>(boot, activate, places, mode, config);
+                let (mailbox, tellers) = start_activator::<I, S>(boot, activate, places, mode, config);
                 let lifetime = (config.idle, Deferral::of(config));
-                Host::activated(mailbox, fencing, places, handover, lifetime, mode == Mode::PerRequest)
+                Host::activated(mailbox, tellers, places, handover, lifetime, mode == Mode::PerRequest)
             }
 
             /// Tell the activator of `I` that `from` found that the grain
@@ -2387,6 +2375,10 @@ flavor!(
         crate::host::DeadlineReceiver<S>: Send,
         crate::host::StandingReceiver<S>: Send,
         crate::host::Resolver<Of<G>, S, Mail<Of<G>, S>>: Send,
+        Ask<S>: Send,
+        Asker<S>: Send,
+        crate::Offer<Of<G>, S, Mail<Of<G>, S>>: Send,
+        <ChannelsOf<S> as Channels>::Receiver<Parked<Of<G>, S, Mail<Of<G>, S>>>: Send,
         Envelope<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
         Envelope<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
         crate::host::Mailbox<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
@@ -2414,6 +2406,8 @@ flavor!(
         ChannelsOf<S>: crate::binding::SendChannels,
         Envelope<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,
         crate::host::Mailbox<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,
+        Ask<S>: Send,
+        Asker<S>: Send,
         I::Key: Send,
         Envelope<I, S, Mail<I, S>>: Send,
         crate::host::Resolution<I, S, Mail<I, S>>: Send,
@@ -2451,6 +2445,10 @@ flavor!(
         crate::host::StandingReceiver<S>: Send,
         crate::host::Resolver<I, S, Mail<I, S>>: Send,
         crate::host::Mailbox<I, S, Mail<I, S>>: Send,
+        Ask<S>: Send,
+        Asker<S>: Send,
+        crate::Offer<I, S, Mail<I, S>>: Send,
+        <ChannelsOf<S> as Channels>::Receiver<Parked<I, S, Mail<I, S>>>: Send,
         Envelope<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
         Envelope<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
         crate::host::Mailbox<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
