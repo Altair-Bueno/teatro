@@ -79,6 +79,7 @@ use super::Ledger;
 use super::LedgerApi;
 use super::List;
 use super::OTHER;
+use super::OTHER_LOG;
 use super::Order;
 use super::PATIENCE;
 use super::Reading;
@@ -89,7 +90,10 @@ use super::Slate;
 use super::SlateApi;
 use super::Vault;
 use super::Witness;
+use super::attempt;
+use super::enter;
 use super::in_time_for;
+use super::settled;
 use crate::Harness;
 use crate::KitClaims;
 use crate::KitClaimsApi;
@@ -366,6 +370,8 @@ struct Terms {
     replay: ReplayConfig,
     patience: Duration,
     frame_limit: usize,
+    /// The mailbox of each ledger on this silo.
+    mailbox: Capacity,
     version: Version,
     /// The wall clock as the scenario began.
     wall: Option<Duration>,
@@ -386,6 +392,7 @@ impl Terms {
             replay: replay.build(),
             patience: PATIENCE,
             frame_limit: DEFAULT_FRAME_LIMIT,
+            mailbox: HostConfig::default().mailbox,
             version: Version::Current,
             wall: Some(Duration::from_secs(1_000_000)),
         }
@@ -618,7 +625,10 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
                 .response_timeout(terms.patience)
                 .build(),
             spawner: local::spawner(&mut boot, HostConfig::default()),
-            ledgers: local::host_virtual::<Ledger, _>(&mut boot, HostConfig::default()),
+            ledgers: local::host_virtual::<Ledger, _>(
+                &mut boot,
+                HostConfig::builder().mailbox(terms.mailbox).build(),
+            ),
             vault,
             slates,
             outbox,
@@ -908,6 +918,38 @@ pub async fn a_message_that_is_never_saved_holds_up_its_grain_alone<H: Harness>(
     books.holds(1).await;
     assert_eq!(life.numbers(KEY).await, Ok((2..=9).collect()));
     assert_eq!(books.told().1, []);
+}
+
+/// Messages for a full grain on another silo are stored while it is full, and
+/// each runs once in order as soon as it has room.
+pub async fn messages_for_a_full_grain_elsewhere_are_stored<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::joining(LEFT));
+    let other = books.start::<H>(Terms {
+        channels: 0,
+        mailbox: Capacity::ONE,
+        ..Terms::joining(RIGHT)
+    });
+    let ledger = GrainId::<LedgerApi>::new(KEY);
+    let busy = Attempt {
+        channel: OTHER_LOG,
+        ..attempt([enter(1, How::Pause)])
+    };
+    let attempting = other.client.attempt_local(&ledger, busy);
+    let filling = async {
+        let relief = books.reading.pausing().await;
+        let Ok(asked) = other.client.request_local(&ledger, List).await else {
+            unreachable!("the ledger has room for one request");
+        };
+        life.enter(2..=4).await;
+        assert_eq!(books.entries().await, 3);
+        drop(relief);
+        assert_eq!(asked.reply().await, Ok(Vec::from([1])));
+    };
+    let (progress, ()) = join(attempting, filling).await;
+    assert_eq!(progress, Some(settled(1)));
+    books.holds(0).await;
+    assert_eq!(books.told(), (Vec::from([1, 2, 3, 4]), Vec::new()));
 }
 
 /// Messages that are too many for one frame reach a grain on another silo in

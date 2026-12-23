@@ -15794,6 +15794,7 @@ macro_rules! conformance_tests {
             a_lost_answer_repeats_no_message,
             a_slow_turn_runs_once,
             a_message_that_is_never_saved_holds_up_its_grain_alone,
+            messages_for_a_full_grain_elsewhere_are_stored,
             stored_messages_cross_small_frames,
             a_message_too_large_for_a_frame_is_held,
             a_failing_log_tells_what_it_stored,
