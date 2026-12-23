@@ -1626,7 +1626,8 @@ macro_rules! flavor {
                 $($interface)*
             {
                 let (mailbox, fencing) = start_activator::<I, S>(boot, activate, places, mode, config);
-                Host::activated(mailbox, fencing, places, handover, config.idle, Deferral::of(config))
+                let lifetime = (config.idle, Deferral::of(config));
+                Host::activated(mailbox, fencing, places, handover, lifetime, mode == Mode::PerRequest)
             }
 
             /// Tell the activator of `I` that `from` found that the grain

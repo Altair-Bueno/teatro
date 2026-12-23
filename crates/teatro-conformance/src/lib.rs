@@ -15636,6 +15636,12 @@ macro_rules! conformance_tests {
         $crate::conformance_tests!(@leaving $harness;
             callers_of_stateless_grains_move_on_from_a_silo_that_drains,
             callers_of_stateless_grains_are_served_by_the_last_silo_hosting_them,
+            one_way_messages_after_a_drain_wait_for_the_next_host,
+            one_way_messages_after_a_drain_are_reported_at_their_deadline,
+            drains_end_clean_under_a_stream_of_one_way_messages,
+            outcomes_reach_a_silo_until_its_drain_ends,
+            silos_take_no_one_way_messages_after_a_drain_cut_short,
+            silos_that_drained_send_on_what_lives_elsewhere,
         );
         $crate::conformance_tests!(@open $harness;
             timers_of_a_silo_cut_off_for_good_fire_elsewhere =>

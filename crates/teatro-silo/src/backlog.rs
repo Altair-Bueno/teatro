@@ -27,7 +27,9 @@ use crate::host::Drained;
 use crate::host::Envelope;
 use crate::host::Inbox;
 use crate::host::Reply;
+use crate::host::Shut;
 use crate::host::Sight;
+use crate::host::Stopper;
 use crate::spawner::GaveUp;
 
 /// A drain waiting for what a grain had when it heard of it.
@@ -340,6 +342,26 @@ pub(crate) async fn settle<S: Silo>(
     let (told, mut finished) = ChannelsOf::<S>::channel(Capacity::Unbounded);
     for asked in asked {
         let _grain_gone = ChannelsOf::<S>::try_send(asked, ask(told.clone()));
+    }
+    drop(told);
+    Drained {
+        cut_short: !outlast::<S, _>(silo, &mut finished, until, drop).await,
+        ..Drained::default()
+    }
+}
+
+/// Have the silo's ingress, which `shutters` reach, take no more of what `what`
+/// says from peers, and wait until what it took before was handed on, or its
+/// outcome left; whether that happened as for [`settle`].
+pub(crate) async fn shut<S: Silo>(
+    silo: &'static S,
+    shutters: &[(Shut, Stopper<S>)],
+    what: Shut,
+    until: Option<Duration>,
+) -> Drained {
+    let (told, mut finished) = ChannelsOf::<S>::channel(Capacity::ONE);
+    for (_, shutter) in shutters.iter().filter(|(shut, _)| *shut == what) {
+        let _ingress_gone = ChannelsOf::<S>::try_send(shutter, told.clone());
     }
     drop(told);
     Drained {

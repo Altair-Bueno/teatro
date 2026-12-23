@@ -886,9 +886,22 @@ struct Waits<S: Silo> {
     pinned: Vec<Asker<S>>,
     /// The one-way requests and outcomes on their way to other silos.
     landed: Vec<RetireHook<S>>,
+    /// Where the silo's ingress hears that it takes something from peers no
+    /// more, to hold the end given until what it took of that left.
+    shutters: Vec<(Shut, Stopper<S>)>,
     /// The end of the silo's lease, as it then holds nothing the cluster
     /// must know about.
     left: Vec<RetireHook<S>>,
+}
+
+/// What a silo's ingress takes from peers no more, for the pinned, pooled
+/// and stateless grains of the silo, once a drain says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shut {
+    /// One-way requests.
+    Requests,
+    /// Outcomes, with an answer or none.
+    Outcomes,
 }
 
 /// Run every one of `hooks`, and tell how all of them went.
@@ -939,6 +952,7 @@ impl<S: Silo> Boot<S> {
                 activators: Vec::new(),
                 pinned: Vec::new(),
                 landed: Vec::new(),
+                shutters: Vec::new(),
                 left: Vec::new(),
             },
             hooks: Hooks {
@@ -1051,6 +1065,12 @@ impl<S: Silo> Boot<S> {
         self.waits
             .landed
             .push(Box::new(move |silo, until| Box::pin(landed(silo, until))));
+    }
+
+    /// Where the silo's ingress hears that it takes no more of what `what`
+    /// says from peers.
+    pub(crate) fn on_shut(&mut self, what: Shut, shutter: Stopper<S>) {
+        self.waits.shutters.push((what, shutter));
     }
 
     /// Where a pinned grain or a pool hears the drains, which wait for what
@@ -1212,7 +1232,8 @@ pub struct Drained {
     /// first; the [silo](Silo::undelivered) does not hear
     /// of them. To have them run, keep the process up, or drain again, which
     /// waits for them anew. A message accepted after the drain looked is not
-    /// counted.
+    /// counted. Only this silo's own grains can still send one by then: it
+    /// [takes none](Running::drain) from its peers any more.
     ///
     /// A pinned grain that always has a message on its way to itself never
     /// lets a drain end cleanly, and grains that keep sending to each other
@@ -1343,6 +1364,25 @@ impl<S: Silo> Running<S> {
     /// grain itself awaits. When the requests before took the whole response
     /// timeout, it does not wait for any of this.
     ///
+    /// While stateless grains keep running, requests of peers for them go to
+    /// another silo that hosts the grain, from the start of the drain on and
+    /// for as long as this silo runs, and the peer hears of that silo. They run
+    /// here when the directory names none, or does not answer in half of the
+    /// time the request has left, as those of this silo itself always do.
+    ///
+    /// Before it waits for these three, the silo stops taking one-way messages,
+    /// a [`CallInto`](teatro::CallInto) included, from peers for its pinned,
+    /// pooled and stateless grains, so that a peer that never stops sending
+    /// them keeps no drain from ending cleanly. The peer then looks for another
+    /// silo that hosts the grain, every
+    /// [`fenced_retry`](crate::ClusterConfig::fenced_retry), and its silo
+    /// [hears](Silo::undelivered) of the message as lost when none did by its
+    /// deadline. Outcomes of calls are taken until just before the drain
+    /// returns, and then refused in the same way. Calls go on being served, as
+    /// their callers learn of a loss. **A silo that goes on running after
+    /// a drain keeps refusing those messages for good**, also when the window
+    /// passed, and when the future was dropped once the silo had begun to.
+    ///
     /// Last, it waits until the peers took the one-way messages and the
     /// outcomes that the silo's links carry to them, and until what came back
     /// was sent again or reported lost. That takes until no message is on its
@@ -1415,6 +1455,7 @@ impl<S: Silo> Running<S> {
         let replied = call(&self.waits.replied, silo, until);
         let activators = self.waits.activators.clone();
         let pinned = self.waits.pinned.clone();
+        let shutters = self.waits.shutters.clone();
         let landed = call(&self.waits.landed, silo, until);
         let left = call(&self.waits.left, silo, until);
         async move {
@@ -1438,9 +1479,16 @@ impl<S: Silo> Running<S> {
             let report = report.and(moved.await);
             let retired = silo.binding().now();
             let mut report = report.and(replied.await);
-            let waited = silo.binding().now().saturating_sub(retired);
-            if until.is_some() || waited < silo.config().response_timeout {
-                let mut settled = Drained::default();
+            let replied = silo.binding().now();
+            let in_time = replied.saturating_sub(retired) < silo.config().response_timeout;
+            let shut = if until.is_some() || in_time {
+                until
+            } else {
+                Some(replied)
+            };
+            let shut = crate::backlog::shut(silo, &shutters, Shut::Requests, shut).await;
+            if until.is_some() || in_time {
+                let mut settled = shut;
                 let waits: [(_, Awaited<S>); 3] = [
                     (&activators, Ask::Wait),
                     (&pinned, Ask::Wait),
@@ -1457,6 +1505,9 @@ impl<S: Silo> Running<S> {
                 report.cut_short = true;
             }
             let report = report.and(left.await);
+            let shut = until.or_else(|| report.cut_short.then(|| silo.binding().now()));
+            let shut = crate::backlog::shut(silo, &shutters, Shut::Outcomes, shut).await;
+            let report = report.and(shut);
             let looks = activators.into_iter().chain(pinned);
             let looks = looks.map(|asked| crate::backlog::look(silo, asked, began));
             let report = join_all(looks).await.into_iter().fold(report, Drained::and);
@@ -1557,6 +1608,8 @@ enum Hosting<I: GrainInterface, S: Silo, R: 'static> {
         handover: Option<crate::cluster::Handover<I, S, R>>,
         idle: Option<Duration>,
         deferral: Deferral,
+        /// Whether the grains are stateless.
+        stateless: bool,
     },
 }
 
@@ -1634,8 +1687,8 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
         fencing: StandingSender<S>,
         places: Places<I, S>,
         handover: Option<crate::cluster::Handover<I, S, R>>,
-        idle: Option<Duration>,
-        deferral: Deferral,
+        (idle, deferral): (Option<Duration>, Deferral),
+        stateless: bool,
     ) -> Self {
         Self {
             hosting: Hosting::Activated {
@@ -1645,6 +1698,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
                 handover,
                 idle,
                 deferral,
+                stateless,
             },
             store_outlives_silo: true,
         }
@@ -1773,6 +1827,17 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
             Hosting::Pinned { keys, any, .. } => any.is_some() || keys.contains_key(key),
             Hosting::Activated { places, .. } => (places.allows)(silo, key),
         }
+    }
+
+    /// Whether the grain `key` runs on this silo whatever becomes of its
+    /// drains, as pinned, pooled and stateless grains do.
+    pub(crate) fn keeps(&self, silo: &'static S, key: &I::Key) -> bool {
+        let keeps = match &self.hosting {
+            Hosting::Nothing => false,
+            Hosting::Pinned { .. } => true,
+            Hosting::Activated { stateless, .. } => *stateless,
+        };
+        keeps && self.may_host(silo, key)
     }
 
     /// Where a request for the grain `key` goes, as decided without

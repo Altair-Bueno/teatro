@@ -1,7 +1,13 @@
 //! Scenarios for what peers send to the pinned, pooled and stateless grains
 //! of a silo that drains, and then goes on running.
 
+use futures_util::future::Either;
+use futures_util::future::select;
+
 use super::*;
+
+/// The three kinds of grain that keep running through a drain.
+const KEPT: [Hosting; 3] = [Hosting::Pinned, Hosting::Pooled, Hosting::Hired];
 
 /// Two keys [`ONE`] pins and pools, in the scenarios here.
 const LEFT_BEHIND: &[u32] = &[HERE, MOVED];
@@ -138,5 +144,214 @@ pub async fn callers_of_stateless_grains_are_served_by_the_last_silo_hosting_the
         assert_eq!(at, ONE);
     }
     assert_eq!(sought(&mut yard, HERE), 1);
+    assert!(yard.is_quiet());
+}
+
+/// A one-way message of a peer that reaches a silo once its drain looked at
+/// what is left is not taken in for a pinned, pooled or stateless grain there:
+/// it waits for another silo that hosts the grain. A call is served as before,
+/// and so is what the silo sends itself.
+pub async fn one_way_messages_after_a_drain_wait_for_the_next_host<H: Harness>(
+    binding: H::Binding,
+) {
+    for hosting in KEPT {
+        let (mut yard, [one, none]) = departing::<H>(binding.clone()).await;
+        learn(&mut yard, &none, hosting, HERE).await;
+        let drained = one.running.drain(DrainConfig::default()).await;
+        assert_eq!(drained, Drained::default(), "{hosting:?}");
+        assert_eq!(none.call(hosting, HERE, 1).await, Learnt::Told(Ok(1)));
+        assert_eq!(yard.turn().await, (ONE, HERE, Ran::Stow(1)), "{hosting:?}");
+        assert_eq!(one.post(hosting, HERE, 2).await, Ok(()));
+        assert_eq!(yard.turn().await, (ONE, HERE, Ran::Stow(2)), "{hosting:?}");
+        assert_eq!(none.post(hosting, HERE, 3).await, Ok(()));
+        assert!(none.call_into(hosting, HERE, HERE, 4).await);
+        let _later = succeed(&mut yard).await;
+        let mut ran = Vec::new();
+        for _ in 0..3 {
+            let (at, _, turn) = yard.turn().await;
+            assert_eq!(at, LATER, "{hosting:?}: {turn:?}");
+            ran.push(turn);
+        }
+        for turn in [Ran::Stow(3), Ran::Stow(4), Ran::Stowed(Ok(4))] {
+            assert!(ran.contains(&turn), "{hosting:?}: {ran:?}");
+        }
+        assert!(yard.is_quiet(), "{hosting:?}");
+    }
+}
+
+/// Such a message is reported lost by its sender's silo at its deadline when
+/// no other silo hosts the grain by then.
+pub async fn one_way_messages_after_a_drain_are_reported_at_their_deadline<H: Harness>(
+    binding: H::Binding,
+) {
+    for hosting in KEPT {
+        let (mut yard, [one, none]) = departing::<H>(binding.clone()).await;
+        learn(&mut yard, &none, hosting, HERE).await;
+        let drained = one.running.drain(DrainConfig::default()).await;
+        assert_eq!(drained, Drained::default(), "{hosting:?}");
+        let posted = on!(hosting, Api => {
+            none.client.post_local(&GrainId::<Api>::new(HERE), Hurry(1)).await.is_ok()
+        });
+        assert!(posted, "{hosting:?}");
+        yard.loss().await;
+        assert!(yard.is_quiet(), "{hosting:?}");
+    }
+}
+
+/// How many one-way messages a peer keeps on their way at once.
+const STREAM: usize = 4;
+
+/// A drain ends clean although a peer never stops sending one-way messages to
+/// a grain of the silo: while one of them runs, the next are always on their
+/// way. Each of them runs once, there or on the next silo.
+pub async fn drains_end_clean_under_a_stream_of_one_way_messages<H: Harness>(binding: H::Binding) {
+    for hosting in KEPT {
+        let (mut yard, [one, none]) = departing::<H>(binding.clone()).await;
+        learn(&mut yard, &none, hosting, HERE).await;
+        let _later = succeed(&mut yard).await;
+        let another = async || {
+            on!(hosting, Api => {
+                let sent = none.client.post_local(&GrainId::<Api>::new(HERE), Occupy).await;
+                assert!(sent.is_ok(), "{hosting:?}: a message was handed back");
+            });
+        };
+        for _ in 0..STREAM {
+            another().await;
+        }
+        let mut running = Vec::from([heard(&binding, &mut yard.busy.1).await]);
+        let (mut sent, mut ran) = (STREAM, 1);
+        let mut draining = Box::pin(one.running.drain(DrainConfig::default()));
+        let drained = loop {
+            let turn = Box::pin(heard(&binding, &mut yard.busy.1));
+            // Stateless grains run side by side: one is let go once another
+            // runs.
+            if hosting != Hosting::Hired {
+                running.clear();
+            }
+            match select(draining, turn).await {
+                Either::Left((drained, _)) => break drained,
+                Either::Right((release, going_on)) => {
+                    ran += 1;
+                    another().await;
+                    sent += 1;
+                    running.push(release);
+                    if running.len() > 1 {
+                        running.remove(0);
+                    }
+                    draining = going_on;
+                }
+            }
+        };
+        assert_eq!(drained, Drained::default(), "{hosting:?}");
+        running.clear();
+        while ran < sent {
+            heard(&binding, &mut yard.busy.1).await;
+            ran += 1;
+        }
+        assert!(yard.is_quiet(), "{hosting:?}");
+    }
+}
+
+/// The outcome of a call reaches its grain on a silo that drains while the
+/// silo takes no one-way messages of peers any more, and once its drain ended
+/// waits for another silo that hosts the grain.
+pub async fn outcomes_reach_a_silo_until_its_drain_ends<H: Harness>(binding: H::Binding) {
+    for hosting in [Hosting::Pinned, Hosting::Pooled] {
+        let (mut yard, [one, none]) = departing::<H>(binding.clone()).await;
+        let two = yard.start(TWO, &[THERE], None).await;
+        yard.finds(&two, THERE, Some(TWO)).await;
+        for key in LEFT_BEHIND {
+            learn(&mut yard, &two, hosting, *key).await;
+            learn(&mut yard, &none, hosting, *key).await;
+        }
+        let last = occupy(&mut yard, &one, hosting, HERE).await;
+        let first = occupy(&mut yard, &two, hosting, THERE).await;
+        assert!(none.call_into(hosting, THERE, MOVED, 7).await);
+        let _later = succeed(&mut yard).await;
+        let load = async {
+            named(&yard, &none, Some(LATER)).await;
+            for item in 1.. {
+                assert_eq!(none.post(hosting, MOVED, item).await, Ok(()));
+                let (at, key, turn) = yard.turn().await;
+                assert_eq!((key, turn), (MOVED, Ran::Stow(item)), "{hosting:?}");
+                if at == LATER {
+                    break;
+                }
+            }
+            drop(first);
+            assert_eq!(yard.turn().await, (TWO, THERE, Ran::Stow(7)));
+            let outcome = (ONE, MOVED, Ran::Stowed(Ok(7)));
+            assert_eq!(yard.turn().await, outcome, "{hosting:?}");
+            let busy = occupy(&mut yard, &two, hosting, THERE).await;
+            assert!(none.call_into(hosting, THERE, MOVED, 8).await);
+            drop(last);
+            busy
+        };
+        let (drained, busy) = join(one.running.drain(DrainConfig::default()), load).await;
+        assert_eq!(drained, Drained::default(), "{hosting:?}");
+        drop(busy);
+        assert_eq!(yard.turn().await, (TWO, THERE, Ran::Stow(8)));
+        let outcome = (LATER, MOVED, Ran::Stowed(Ok(8)));
+        assert_eq!(yard.turn().await, outcome, "{hosting:?}");
+        assert!(yard.is_quiet(), "{hosting:?}");
+    }
+}
+
+/// A silo whose drain was cut short by its window takes no one-way messages
+/// of peers either, nor does it after draining again, which ends clean once
+/// its grains did what they had.
+pub async fn silos_take_no_one_way_messages_after_a_drain_cut_short<H: Harness>(
+    binding: H::Binding,
+) {
+    const AT_ONCE: DrainConfig = DrainConfig {
+        window: Some(Duration::ZERO),
+    };
+    for hosting in KEPT {
+        let (mut yard, [one, none]) = departing::<H>(binding.clone()).await;
+        learn(&mut yard, &none, hosting, HERE).await;
+        let release = occupy(&mut yard, &one, hosting, MOVED).await;
+        let drained = one.running.drain(AT_ONCE).await;
+        assert!(drained.cut_short, "{hosting:?}: {drained:?}");
+        assert_eq!(
+            drained.unfinished,
+            release.len(),
+            "{hosting:?}: {drained:?}"
+        );
+        assert_eq!(none.post(hosting, HERE, 1).await, Ok(()));
+        let _later = succeed(&mut yard).await;
+        assert_eq!(yard.turn().await, (LATER, HERE, Ran::Stow(1)));
+        drop(release);
+        let drained = one.running.drain(DrainConfig::default()).await;
+        assert_eq!(drained, Drained::default(), "{hosting:?}");
+        assert!(yard.is_quiet(), "{hosting:?}");
+    }
+}
+
+/// A one-way message for a grain that lives on a third silo is sent on by a
+/// silo that drained, as before.
+pub async fn silos_that_drained_send_on_what_lives_elsewhere<H: Harness>(binding: H::Binding) {
+    let (mut yard, [one, none]) = departing::<H>(binding).await;
+    let number = ClaimNumber(1);
+    let interface = Fingerprint::interface::<ShelfApi>();
+    let claim = Claim::new(interface, counter_key(THERE), number);
+    assert_eq!(claims(&none, ONE, claim).await, Ok(()));
+    assert_eq!(none.post(Hosting::Pinned, THERE, 1).await, Ok(()));
+    yard.loss().await;
+    let release = Release {
+        interface,
+        key: counter_key(THERE),
+        number,
+    };
+    claims(&none, ONE, release).await;
+    let drained = one.running.drain(DrainConfig::default()).await;
+    assert_eq!(drained, Drained::default());
+    let _two = yard.start(TWO, &[THERE], None).await;
+    yard.finds(&none, THERE, Some(TWO)).await;
+    yard.forget_questions();
+    assert_eq!(none.post(Hosting::Pinned, THERE, 2).await, Ok(()));
+    assert_eq!(yard.turn().await, (TWO, THERE, Ran::Stow(2)));
+    let asked = yard.questions();
+    let sent_on = (ONE, interface, counter_key(THERE));
+    assert!(asked.contains(&sent_on), "{asked:?}");
     assert!(yard.is_quiet());
 }
