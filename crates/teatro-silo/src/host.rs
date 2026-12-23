@@ -1220,8 +1220,10 @@ impl<S: Silo> Running<S> {
     /// retire, replies leave and pinned grains catch up, and ends the lease
     /// after that, so other silos
     /// may take its grains at once. Draining again waits for the same
-    /// activations, those still handing requests on included, and anew for
-    /// pinned and stateless grains. The report counts the activations that ended without saving the turns they deferred, as [`unsaved`](Drained::unsaved).
+    /// activations, those still handing on what they never ran included, and
+    /// anew for pinned and stateless grains, but not for the messages that an
+    /// earlier drain still hands on for retired activations, which may be
+    /// given up after the later one returned. The report counts the activations that ended without saving the turns they deferred, as [`unsaved`](Drained::unsaved).
     ///
     /// The drain takes at most `config`'s
     /// [window](DrainConfig::window), when it has one: once that passed,

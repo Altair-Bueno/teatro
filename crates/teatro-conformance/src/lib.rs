@@ -6344,7 +6344,13 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
     )
     .await;
     assert_eq!(reply(busy).await, Ok(()));
-    assert!(drained.cut_short, "the drain ended {drained:?}");
+    assert_eq!(
+        drained,
+        Drained {
+            cut_short: true,
+            ..Drained::default()
+        }
+    );
     assert!(
         matches!(added, Err(CallError::Refused | CallError::NoReply)),
         "{added:?}"
@@ -7876,7 +7882,13 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
     )
     .await;
     assert_eq!(reply(busy).await, Ok(()));
-    assert!(drained.cut_short, "the drain ended {drained:?}");
+    assert_eq!(
+        drained,
+        Drained {
+            cut_short: true,
+            ..Drained::default()
+        }
+    );
     assert!(
         matches!(added, Err(CallError::Refused | CallError::NoReply)),
         "{added:?}"
@@ -8630,7 +8642,13 @@ pub async fn drains_of_the_last_host_give_parked_messages_up_together<H: Harness
     let took = binding.now().saturating_sub(started);
     assert_eq!(reply(busy).await, Ok(()));
     assert_eq!(posted, QUEUED, "one-way messages were refused at once");
-    assert!(drained.cut_short, "the drain ended {drained:?}");
+    assert_eq!(
+        drained,
+        Drained {
+            cut_short: true,
+            ..Drained::default()
+        }
+    );
     assert!(
         took < RETIRING + RESPONSE_TIMEOUT * 2,
         "the drain took {took:?}"
