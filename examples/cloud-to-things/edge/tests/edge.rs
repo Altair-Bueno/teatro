@@ -39,7 +39,6 @@ use teatro::GrainInterface;
 use teatro::Persistence;
 use teatro::runtime::activated;
 use teatro::system::Publish;
-use teatro::system::Schedule;
 use teatro::system::Stop;
 use teatro::system::TimerApi;
 use teatro::system::TopicApi;
@@ -126,7 +125,7 @@ fn a_device_switches_its_unit_and_sets_a_read_back_reminder() {
 
     stage
         .on(SetPower { power: Power::On })
-        .sets_reminder(VERIFY_REMINDER, Schedule::Once(READ_BACK))
+        .sets_timer(VERIFY_REMINDER, READ_BACK, None)
         .replies(())
         .run();
 
@@ -138,7 +137,7 @@ fn a_device_reading_back_restores_a_unit_that_drifted() {
     let mut stage = kitchen::<Device>(Registers([0; 256]));
     stage
         .on(SetPower { power: Power::On })
-        .sets_reminder(VERIFY_REMINDER, Schedule::Once(READ_BACK))
+        .sets_timer(VERIFY_REMINDER, READ_BACK, None)
         .run();
     force_unit(&mut stage, Power::Off);
 
@@ -167,7 +166,7 @@ fn a_device_fails_when_the_unit_reports_garbage() {
     let mut stage = kitchen::<Device>(Registers([0; 256]));
     stage
         .on(SetPower { power: Power::On })
-        .sets_reminder(VERIFY_REMINDER, Schedule::Once(READ_BACK))
+        .sets_timer(VERIFY_REMINDER, READ_BACK, None)
         .run();
     stage.hosts(KITCHEN, HvacBus::new(Registers([0xff; 256]), UNIT));
 
@@ -218,21 +217,6 @@ fn a_sensor_samples_on_a_timer_until_it_is_stopped() {
     stage
         .on(StopSampling)
         .calls_local::<TimerApi<SensorApi>, _>(&timer, Stop, Ok(()))
-        .replies(())
-        .run();
-}
-
-#[test]
-fn an_activated_sensor_samples_again_only_if_it_was_sampling() {
-    let mut idle = kitchen::<Sensor>(Registers::measuring(21));
-    idle.deliver(activated()).replies(()).run();
-
-    let mut sampling = kitchen::<Sensor>(Registers::measuring(21));
-    let every = Duration::from_secs(10);
-    sampling.on(StartSampling { every }).accepts(|_| true).run();
-    sampling
-        .deliver(activated())
-        .starts_timer(SAMPLE_TIMER, Duration::ZERO, Some(every))
         .replies(())
         .run();
 }

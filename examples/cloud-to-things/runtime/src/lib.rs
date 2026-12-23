@@ -218,6 +218,17 @@ macro_rules! silo {
     };
     (
         @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
+        $field:ident: TimerApi<$target:ty, _> $(, $($rest:tt)*)?
+    ) => {
+        $crate::silo!(
+            @fields $head
+            [$($hosts)* $field: $crate::reexports::teatro_silo::TimerHosts<$target, Self>,]
+            [$($routes)* TimerApi<$target, _> => $field,]
+            $($($rest)*)?
+        );
+    };
+    (
+        @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
         $field:ident: $interface:ty as $grain:ty $(, $($rest:tt)*)?
     ) => {
         $crate::silo!(

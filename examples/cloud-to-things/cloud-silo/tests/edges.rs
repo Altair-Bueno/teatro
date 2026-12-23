@@ -240,7 +240,6 @@ async fn edge(
         border,
         devices,
         ":memory:",
-        ":memory:",
         vec![(DeviceId(number), unit)],
     )
     .await

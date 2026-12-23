@@ -775,6 +775,7 @@ dependencies = [
  "embedded-hal-async",
  "serde",
  "teatro",
+ "teatro-fixtures",
  "teatro-router",
  "teatro-silo",
  "teatro-tokio",

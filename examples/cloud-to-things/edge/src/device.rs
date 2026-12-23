@@ -21,9 +21,7 @@ use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::Virtual;
-use teatro::system::LocalSetReminder;
-use teatro::system::ReminderName;
-use teatro::system::Schedule;
+use teatro::system::LocalSetTimer;
 
 use crate::api::DeviceApi;
 use crate::api::DeviceSettingsApi;
@@ -76,7 +74,7 @@ impl<C> LocalQuery<GetVerifyAfter, C> for ConfiguredDevices {
 }
 
 /// Name of the read-back reminder.
-pub const VERIFY_REMINDER: ReminderName = ReminderName::new("verify-power");
+pub const VERIFY_REMINDER: &str = "verify-power";
 
 /// Register holding the unit's power state.
 pub const POWER_REGISTER: u8 = 0x10;
@@ -138,7 +136,7 @@ impl<C> LocalHandle<SetPower, C> for Device
 where
     C: LocalForKey<HvacBusApi, WritePower>
         + LocalOnSilo<DeviceSettingsApi, GetVerifyAfter>
-        + LocalSetReminder<Self>,
+        + LocalSetTimer<Self>,
 {
     async fn handle(
         &mut self,
@@ -150,7 +148,7 @@ where
         let due = LocalOnSilo::<DeviceSettingsApi, _>::call_local(cx, &(), GetVerifyAfter)
             .await
             .map_err(|_unanswered| DeviceError::Unavailable)?;
-        cx.remind(VERIFY_REMINDER, Schedule::Once(due), VerifyPower)
+        cx.after(VERIFY_REMINDER, due, VerifyPower)
             .await
             .map_err(|_unanswered| DeviceError::Unavailable)
     }

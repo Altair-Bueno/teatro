@@ -117,7 +117,6 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
         .unwrap_or_else(|| temp_dir().join("cloud-to-things").join("edges"));
     create_dir_all(&data)?;
     let database = data.join(format!("{name}.db"));
-    let reminders = data.join(format!("{name}-reminders.db"));
     let devices = DeviceConfig::builder()
         .sample_every(Duration::from_millis(edge.sample_ms.max(1)))
         .verify_after(Duration::from_millis(edge.verify_ms))
@@ -142,7 +141,6 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
         border,
         devices,
         &database.to_string_lossy(),
-        &reminders.to_string_lossy(),
         units,
     )
     .await?;

@@ -7,12 +7,10 @@ use core::time::Duration;
 
 use serde::Deserialize;
 use serde::Serialize;
-use teatro::Activated;
 use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::Interfaces;
-use teatro::LifecycleApi;
 use teatro::LocalDispatch;
 use teatro::LocalForKey;
 use teatro::LocalHandle;
@@ -43,12 +41,10 @@ use crate::device::on_bus;
 /// Name of the sampling timer.
 pub const SAMPLE_TIMER: &str = "sample";
 
-/// How often the sensor samples, and what it last published. This is the
-/// persisted state.
+/// What the sensor last published. This is the persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
-#[interfaces(LifecycleApi)]
+#[interfaces]
 pub struct Sensor {
-    every: Option<Duration>,
     last: Option<Reading>,
 }
 
@@ -59,17 +55,6 @@ impl Grain for Sensor {
 
 impl Virtual for Sensor {}
 
-async fn start_timer<C>(cx: &mut C, every: Duration) -> Result<(), DeviceError>
-where
-    C: Activation<Interface = SensorApi> + LocalOnSilo<TimerApi<SensorApi>, Start<SensorApi>>,
-{
-    let timer = (cx.id().clone(), SAMPLE_TIMER);
-    let start = Start::new(Duration::ZERO, Some(every), Sample.into());
-    cx.call_local(&timer, start)
-        .await
-        .map_err(|_unanswered| DeviceError::Unavailable)
-}
-
 impl<C> LocalHandle<StartSampling, C> for Sensor
 where
     C: Activation<Interface = SensorApi> + LocalOnSilo<TimerApi<SensorApi>, Start<SensorApi>>,
@@ -79,9 +64,11 @@ where
         StartSampling { every }: StartSampling,
         cx: &mut C,
     ) -> Result<(), DeviceError> {
-        start_timer(cx, every).await?;
-        self.every = Some(every);
-        Ok(())
+        let timer = (cx.id().clone(), SAMPLE_TIMER);
+        let start = Start::new(Duration::ZERO, Some(every), Sample.into());
+        cx.call_local(&timer, start)
+            .await
+            .map_err(|_unanswered| DeviceError::Unavailable)
     }
 }
 
@@ -93,23 +80,7 @@ where
         let timer = (cx.id().clone(), SAMPLE_TIMER);
         cx.call_local(&timer, Stop)
             .await
-            .map_err(|_unanswered| DeviceError::Unavailable)?;
-        self.every = None;
-        Ok(())
-    }
-}
-
-/// A silo does not wake a timer it stored, or lost, when it ended: a sensor
-/// that was sampling starts again as soon as it is next activated.
-impl<C> LocalHandle<Activated, C> for Sensor
-where
-    C: Activation<Interface = SensorApi> + LocalOnSilo<TimerApi<SensorApi>, Start<SensorApi>>,
-{
-    async fn handle(&mut self, _: Activated, cx: &mut C) -> Result<(), DeviceError> {
-        match self.every {
-            Some(every) => start_timer(cx, every).await,
-            None => Ok(()),
-        }
+            .map_err(|_unanswered| DeviceError::Unavailable)
     }
 }
 

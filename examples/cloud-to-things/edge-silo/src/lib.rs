@@ -28,7 +28,6 @@ use cloud_to_things_edge::device::ConfiguredDevices;
 use cloud_to_things_edge::device::Device;
 use cloud_to_things_edge::device::DeviceConfig;
 use cloud_to_things_edge::device::HvacBus;
-use cloud_to_things_edge::device::VerifyPower;
 use cloud_to_things_edge::sensor::Sensor;
 use cloud_to_things_runtime::EdgeDeployment;
 use cloud_to_things_runtime::Exit;
@@ -37,7 +36,6 @@ use cloud_to_things_runtime::certificates::CLOUD_IDENTITY;
 use cloud_to_things_runtime::silo;
 use teatro::GrainId;
 use teatro::runtime::Postcard;
-use teatro::system::ReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
 use teatro::system::TopicApi;
@@ -78,16 +76,8 @@ use teatro_tonic::TonicLink;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
-use teatro_turso::Firings;
-use teatro_turso::Known;
-use teatro_turso::LocalDelivery;
-use teatro_turso::ReminderConfig;
-use teatro_turso::ReminderTable;
-use teatro_turso::ReminderTableApi;
-use teatro_turso::ReminderTableConfig;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
-use teatro_turso::WallClock;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
@@ -103,11 +93,10 @@ silo! {
     Edge on TokioLocal {
         spawner: SpawnApi<LocalTask>,
         database: DatabaseApi,
-        reminder_table: ReminderTableApi,
         buses: HvacBusApi,
         devices: stored DeviceApi as Device,
         device_settings: DeviceSettingsApi,
-        device_reminders: ReminderApi<DeviceApi, Bytes>,
+        device_timers: TimerApi<DeviceApi, _>,
         sensors: stored SensorApi as Sensor,
         sensor_timers: TimerApi<SensorApi>,
         clock: ClockApi<Local>,
@@ -141,17 +130,15 @@ pub struct EdgeSilo {
     /// The frames that reached no grain through this silo, until taken.
     pub undelivered: Option<UnboundedReceiver<Undeliverable<Peer>>>,
     running: Running<Edge>,
-    reminding: JoinHandle<()>,
-    stop_reminding: oneshot::Sender<()>,
     stop_border: oneshot::Sender<()>,
     border_served: JoinHandle<()>,
 }
 
 impl EdgeSilo {
     /// Start a silo wired to `units`, driving them as `devices` say and
-    /// storing its grains in the database file at `database` and its reminders
-    /// in the one at `reminders`, and serve the cloud of `border`. Its grains
-    /// run while `binding` is driven.
+    /// storing its grains, their reminders included, in the database file at
+    /// `database`, and serve the cloud of `border`. Its grains run while
+    /// `binding` is driven.
     ///
     /// # Errors
     ///
@@ -162,7 +149,26 @@ impl EdgeSilo {
         border: Border,
         devices: DeviceConfig,
         database: &str,
-        reminders: &str,
+        units: Vec<(DeviceId, SimulatedUnit)>,
+    ) -> Result<Self, StartError> {
+        let wired: Vec<_> = units.iter().map(|(device, _)| *device).collect();
+        let every = devices.sample_every;
+        let edge = Self::boot(binding, deployment, border, devices, database, units).await?;
+        for device in wired {
+            let sensor = GrainId::<SensorApi>::new(device);
+            let start = StartSampling { every };
+            let _the_sensor_is_wired_here = edge.client().post_local(&sensor, start).await;
+        }
+        Ok(edge)
+    }
+
+    /// Start the silo, asking nothing of its grains.
+    async fn boot(
+        binding: &TokioLocal,
+        deployment: &EdgeDeployment,
+        border: Border,
+        devices: DeviceConfig,
+        database: &str,
         units: Vec<(DeviceId, SimulatedUnit)>,
     ) -> Result<Self, StartError> {
         let Border {
@@ -173,11 +179,7 @@ impl EdgeSilo {
         let seed = teatro_tokio::seed()?;
         let me = listener.me().clone();
         let mut boot = Boot::new();
-        let stores = Stores {
-            grains: Database::open(database, &DatabaseConfig::default()).await?,
-            reminders: ReminderTable::open(reminders, &ReminderTableConfig::default()).await?,
-        };
-        let wired: Vec<_> = units.iter().map(|(device, _)| *device).collect();
+        let grains = Database::open(database, &DatabaseConfig::default()).await?;
         let links = TonicLink::new(me.clone(), &settings);
         let directory = Beyond::new(seed, Alone::<Bytes, Peer>::new());
         let joining = Joining {
@@ -189,21 +191,16 @@ impl EdgeSilo {
             directory: local::pin_all(&mut boot, HostConfig::default(), directory),
         };
         let network = local::network(&mut boot, joining);
-        let (silo, reports, firings) = assemble(
+        let (silo, reports) = assemble(
             &mut boot,
             binding.clone(),
             deployment,
             devices,
             network,
-            stores,
+            grains,
             (units, &clouds),
         );
         let running = boot.start(silo)?;
-        let (stop_reminding, stopped) = oneshot::channel();
-        let reminding = binding.spawn_local(firings.run(silo, async {
-            let _stopped = stopped.await;
-        }));
-
         let (stop_border, stopped) = oneshot::channel::<()>();
         let border_served = binding.spawn_local(async move {
             let shutdown = async {
@@ -211,19 +208,11 @@ impl EdgeSilo {
             };
             let _stopped = serve_local(listener, silo, OutsideConfig::default(), shutdown).await;
         });
-        let every = devices.sample_every;
-        for device in wired {
-            let sensor = GrainId::<SensorApi>::new(device);
-            let start = StartSampling { every };
-            let _the_sensor_is_wired_here = Client::new(silo).post_local(&sensor, start).await;
-        }
         Ok(Self {
             silo,
             me,
             undelivered: Some(reports),
             running,
-            reminding,
-            stop_reminding,
             stop_border,
             border_served,
         })
@@ -239,16 +228,12 @@ impl EdgeSilo {
     /// drained.
     pub async fn end(self, exit: Exit) -> Drained {
         if exit == Exit::ShutDown {
-            let _reminding_ended = self.stop_reminding.send(());
-            let _reminded = self.reminding.await;
             let drained = self.running.drain(DrainConfig::default()).await;
             // The border's server answers what the drain waited for.
             let _already_ended = self.stop_border.send(());
             let _ended = self.border_served.await;
             drained
         } else {
-            self.reminding.abort();
-            let _aborted = self.reminding.await;
             self.border_served.abort();
             let _aborted = self.border_served.await;
             Drained::default()
@@ -256,33 +241,18 @@ impl EdgeSilo {
     }
 }
 
-/// Where a silo keeps its grains and its reminders.
-struct Stores {
-    grains: Database,
-    reminders: ReminderTable,
-}
-
 /// Host every grain of the silo, which reports the frames that reached no
-/// grain on the receiver returned with it and delivers the reminders of its
-/// devices through the firings returned too.
+/// grain on the receiver returned with it.
 fn assemble(
     boot: &mut Boot<Edge>,
     binding: TokioLocal,
     deployment: &EdgeDeployment,
     devices: DeviceConfig,
     network: Network<Edge>,
-    stores: Stores,
+    grain_database: Database,
     (units, clouds): (Vec<(DeviceId, SimulatedUnit)>, &[String]),
-) -> (
-    &'static Edge,
-    UnboundedReceiver<Undeliverable<Peer>>,
-    Firings<DeviceApi, Edge, LocalDelivery>,
-) {
+) -> (&'static Edge, UnboundedReceiver<Undeliverable<Peer>>) {
     let (undelivered, reports) = unbounded_channel();
-    let known = Known::<DeviceApi, Edge, LocalDelivery>::default().knowing::<VerifyPower, _>();
-    let clock = WallClock::system(&binding);
-    let (reminders, firings) =
-        teatro_turso::reminders(Postcard, clock, known, &ReminderConfig::default());
     let config = HostConfig::default;
     let grains = || deployment.grains;
     let bundle = || StoredConfig::builder().grains(grains()).build();
@@ -312,12 +282,11 @@ fn assemble(
         network,
         undelivered,
         spawner: local::spawner(boot, config()),
-        database: local::pin_all(boot, config(), stores.grains),
-        reminder_table: local::pin_all(boot, config(), stores.reminders),
+        database: local::pin_all(boot, config(), grain_database),
         buses: local::pin(boot, config(), buses),
         devices: local::host_stored(boot, bundle(), &store),
         device_settings: local::pin_all(boot, config(), ConfiguredDevices(devices)),
-        device_reminders: local::pin_all(boot, config(), reminders),
+        device_timers: local::host_timers(boot, TimersConfig::default(), &store),
         sensors: local::host_stored(boot, bundle(), &store),
         sensor_timers: local::host_timers(boot, TimersConfig::default(), &store),
         clock: local::clock(boot, ClockConfig::default()),
@@ -326,5 +295,133 @@ fn assemble(
         border: pin_border(boot, config(), border, exports),
         table: local::pin_all(boot, config(), RouteTable::new(routes)),
     }));
-    (silo, reports, firings)
+    (silo, reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::net::Ipv4Addr;
+    use core::net::SocketAddr;
+    use core::time::Duration;
+
+    use cloud_to_things_api::Power;
+    use cloud_to_things_api::Reading;
+    use cloud_to_things_runtime::certificates::Authority;
+    use cloud_to_things_runtime::certificates::Validity;
+    use cloud_to_things_runtime::certificates::edge_identity;
+    use teatro_fixtures::Patience;
+    use teatro_fixtures::Scratch;
+    use teatro_fixtures::ScratchSetup;
+    use teatro_silo::SiloConfig;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use tokio::time::timeout;
+
+    use super::*;
+
+    const DEADLINE: Duration = Duration::from_secs(20);
+    const DEVICE: DeviceId = DeviceId(1);
+    /// Where the room of the unit before the restart stays while it is off.
+    const BEFORE: i8 = 18;
+
+    fn border(authority: &Authority) -> Border {
+        let certified = authority
+            .certify(&edge_identity("edge-1"), "127.0.0.1", &Validity::default())
+            .unwrap();
+        let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let settings = certified.settings(TonicConfig::builder().bind(bind).build());
+        let listener = Listener::bind(&settings, teatro_tokio::seed().unwrap()).unwrap();
+        Border {
+            listener,
+            settings,
+            clouds: Vec::new(),
+        }
+    }
+
+    /// A unit in a room that is `coldest` to begin with.
+    fn unit(coldest: i8) -> (Vec<(DeviceId, SimulatedUnit)>, UnboundedReceiver<Power>) {
+        let (switch, switched) = unbounded_channel();
+        let unit = SimulatedUnit::new(coldest, 24, switch);
+        (Vec::from([(DEVICE, unit)]), switched)
+    }
+
+    /// Whether the sensor of `edge` comes to publish a reading that `wanted`
+    /// takes.
+    async fn reads(edge: &EdgeSilo, wanted: impl Fn(Reading) -> bool) -> bool {
+        let patience = Patience::builder()
+            .within(DEADLINE)
+            .every(Duration::from_millis(20))
+            .build();
+        let sensor = &GrainId::<SensorApi>::new(DEVICE);
+        let wanted = &wanted;
+        patience
+            .eventually(|| async move {
+                let asked = edge.client().request_local(sensor, GetReading).await;
+                match asked {
+                    Ok(asked) => asked
+                        .reply()
+                        .await
+                        .is_ok_and(|read| read.is_some_and(wanted)),
+                    Err(_) => false,
+                }
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_restarted_edge_keeps_its_read_back_and_its_sampling() {
+        let files = Scratch::new("edge", &ScratchSetup::default()).unwrap();
+        let database = files.path().join("edge.db");
+        let database = database.to_str().unwrap();
+        let authority = Authority::new().unwrap();
+        // With no cloud, telemetry goes unanswered for as long as this, which
+        // a drain waits out.
+        let timeout_of = Duration::from_secs(1);
+        let silo = SiloConfig::builder().response_timeout(timeout_of).build();
+        let deployment = EdgeDeployment::builder().silo(silo).build();
+        let devices = DeviceConfig::builder()
+            .verify_after(Duration::from_secs(3))
+            .sample_every(Duration::from_millis(50))
+            .build();
+        let binding = TokioLocal::current().unwrap();
+        binding
+            .run_until(async {
+                let (units, mut switched) = unit(BEFORE);
+                let edge = EdgeSilo::start(
+                    &binding,
+                    &deployment,
+                    border(&authority),
+                    devices,
+                    database,
+                    units,
+                )
+                .await
+                .unwrap();
+                assert!(reads(&edge, |read| read.celsius == BEFORE).await);
+                let device = GrainId::<DeviceApi>::new(DEVICE);
+                let on = SetPower { power: Power::On };
+                assert!(edge.client().post_local(&device, on).await.is_ok());
+                let first = timeout(DEADLINE, switched.recv()).await;
+                assert_eq!(first, Ok(Some(Power::On)));
+                assert!(edge.end(Exit::ShutDown).await.is_clean());
+
+                // Nothing is asked of the second silo's grains but readings.
+                let (units, mut switched) = unit(10);
+                let edge = EdgeSilo::boot(
+                    &binding,
+                    &deployment,
+                    border(&authority),
+                    devices,
+                    database,
+                    units,
+                )
+                .await
+                .unwrap();
+                let restored = timeout(DEADLINE, switched.recv()).await;
+                assert_eq!(restored, Ok(Some(Power::On)), "no read back");
+                let sampled = reads(&edge, |read| read.celsius != BEFORE).await;
+                assert!(sampled, "sampling stopped");
+                assert!(edge.end(Exit::ShutDown).await.is_clean());
+            })
+            .await;
+    }
 }
