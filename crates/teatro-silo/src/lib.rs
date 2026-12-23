@@ -73,6 +73,75 @@
 //!   so that the spans of different silos form one trace. It implies `tracing`
 //!   and needs `std`, so it is not for embedded targets.
 //!
+//! # What is promised
+//!
+//! Nothing is lost or repeated in silence, as far as the way a silo stops
+//! serving allows.
+//!
+//! A [drain](Running::drain) that returns clean ([`Drained::is_clean`]) lost
+//! no message and failed none within its deadline, but for the limits below:
+//! callers saw a pause. It waited for the activations, the requests of other
+//! silos, what pinned and stateless grains had accepted, and the one-way
+//! messages and [`CallInto`](teatro::CallInto) outcomes on their way to other
+//! silos. Only a clean drain says that the process may stop without losing
+//! more.
+//!
+//! One that is not clean tells what is left:
+//!
+//! - [`cut_short`](Drained::cut_short): something was given up or is still
+//!   under way. The undelivered hooks hear of the one-way messages given up
+//!   while they waited for a retiring grain, and not of what may still be
+//!   delivered while the process runs. Turns that outlast the window are fenced
+//!   and their silo keeps their claims until its lease lapses, so no other silo
+//!   runs those grains meanwhile.
+//! - [`unfinished`](Drained::unfinished): one-way messages, and what pinned and
+//!   stateless grains accepted, not finished. No hook hears of them, and they
+//!   are lost if the process stops first.
+//! - [`unsaved`](Drained::unsaved): activations that lost deferred turns,
+//!   although their callers saw them succeed. No hook hears of these either.
+//!
+//! No drain covers a message that a pinned or stateless grain accepts after
+//! the drain's last look, or that such a grain sends to another silo once the
+//! drain found nothing on its way there. Where channels are bounded, as on
+//! embassy, a burst of peers' one-way messages or of the silo's own outcomes
+//! may be lost without the drain knowing. Where no other silo can stand in,
+//! senders see more than a pause: a standalone silo hands messages back, and
+//! senders to grains that cannot leave their silo wait until their deadline.
+//! And a message that a link took and could not deliver, with nobody having
+//! told of a drain, may fail before its deadline once the drained silo left.
+//!
+//! A [fence](Fencer::fence) does as much as it can: queued messages go to the
+//! grain's next activation, but one may fail at its deadline or the response
+//! timeout, and a write turn saved only after the claims lapsed gets no reply,
+//! though it may be stored. What a fenced silo still holds is lost if it stops
+//! for good. A silo that does not learn of its fence in time, as when its
+//! process stalled, goes on serving. A store that checks the entity tag then
+//! keeps what callers heard succeed: it refuses the late save once the next
+//! activation saved. A late save before that is taken, and the next
+//! activation reads what it had loaded until its own save conflicts, which
+//! fails that turn and reloads the grain. A conflicting save loses the turns
+//! either activation deferred. [`ClusterConfig::fence_margin`] must outlast
+//! slow turns, reads included.
+//!
+//! A crash, which a panic in any grain is too, hands nothing over: what the
+//! silo had queued and the turns it deferred are lost. A message runs at most
+//! once, unless its sender asked for it to be sent again.
+//!
+//! Whoever sent a message can learn that it was not delivered, by the error of
+//! its call or from the [undelivered](Boot::on_undelivered) hooks, except for
+//! what a crash took and what is said above. Some losses are still only
+//! traced: those of a silo without a network, and a
+//! [`CallInto`](teatro::CallInto) outcome that its grain's mailbox did not
+//! take in time.
+//!
+//! A virtual grain has one activation at a time in the cluster, while turns
+//! end before their silo's claims lapse. One that runs longer, having
+//! outlasted a drain's window or a fence's margin, or in a process that
+//! stalled, runs beside the next activation. So may a grain whose silo's lease
+//! someone revokes in the directory while its process runs, or whose silo
+//! another replaces under its [`ClusterConfig::name`] while the old process
+//! still runs.
+//!
 //! # Shutdown
 //!
 //! [`Boot::start`] hands back a [`Running`] silo, whose
@@ -92,8 +161,9 @@
 //! for any grain no silo hosts. A standalone silo hands messages back
 //! undelivered. Pinned
 //! and stateless grains keep running, so stores stay reachable for the
-//! last saves. Stop the executor once the drain returns: by then what it
-//! took in has left the silo.
+//! last saves. Once the drain returns clean, what it took in has left the
+//! silo, so stop the executor; [`Drained`] tells what stopping after any
+//! other drain loses.
 //!
 //! What becomes of a virtual grain's state depends on its store. Silos that
 //! share the store, such as those opening one NATS key-value bucket, hand

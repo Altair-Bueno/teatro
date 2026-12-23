@@ -478,7 +478,9 @@ impl Revoker {
     /// presence at once, as an operator would. A silo whose
     /// [`Running::drain`](teatro_silo::Running::drain) returned revoked it
     /// already, unless activations outlasted the drain's window; a silo still
-    /// running is told at its next renewal, and fences.
+    /// running is told at its next renewal, and fences. Its claims are free
+    /// before that, so until then, and while the turns it runs last, another
+    /// silo may run its grains beside it.
     ///
     /// After a drain that was
     /// [cut short](teatro_silo::Drained::cut_short), revoke only once the

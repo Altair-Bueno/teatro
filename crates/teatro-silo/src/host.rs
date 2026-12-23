@@ -1149,7 +1149,8 @@ impl<S: Silo> Running<S> {
     /// Retire every activation of the silo's virtual grains, as an idle
     /// timeout does: each closes its mailbox, handles the requests already
     /// queued, saves its deferred turns and ends. From then on the silo
-    /// starts no activation of them.
+    /// starts no activation of them. [What is promised](crate#what-is-promised)
+    /// says what callers can count on.
     ///
     /// A silo in a cluster sends messages to them, from its own grains and
     /// from other silos, to the silo holding the grain, asking the
@@ -1381,6 +1382,8 @@ impl<S: Silo> Fencer<S> {
     /// the response timeout, passes first is given up: its caller gets no
     /// reply, and the silo's [undelivered](crate::Boot::on_undelivered)
     /// hooks hear of a one-way message.
+    /// [What is promised](crate#what-is-promised) says what a fence may still
+    /// let through.
     ///
     /// Until the silo's next confirmed renewal lifts the fence, it claims
     /// no grain: what it is sent meanwhile waits, and silos sending to it

@@ -275,6 +275,11 @@ pub struct ClusterConfig {
     /// the lease of the silo that started under it before, so that one's
     /// grains are free at once instead of when its lease runs out. Without a
     /// name, a silo is known by its address alone.
+    ///
+    /// Start a silo under a name only once the process that had it stopped:
+    /// one still running learns of the new one with its next renewal, and
+    /// until then, and while the turns it runs last, its grains may run
+    /// twice.
     #[builder(into)]
     pub name: Option<String>,
     /// How long the silo's lease in the directory holds without renewal,
@@ -282,7 +287,8 @@ pub struct ClusterConfig {
     /// not renew its lease for that long is fenced: its virtual activations
     /// stop serving before its claims lapse, since another silo may claim
     /// their grains then. An advertisement left unanswered fences nothing;
-    /// the silo asks for it again with its renewals.
+    /// the silo asks for it again with its renewals. See
+    /// [what is promised](crate#what-is-promised) when a lease lapses.
     #[builder(default = Duration::from_secs(30))]
     pub lease: Duration,
     /// How often the silo renews its lease and advertises again; shorter
