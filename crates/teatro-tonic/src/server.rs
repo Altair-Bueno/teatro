@@ -23,19 +23,13 @@ use futures_util::future::select;
 #[cfg(feature = "tls")]
 use futures_util::stream::FuturesUnordered;
 use teatro::system::Frame;
-use teatro::system::IngressApi;
-use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Declined;
 use teatro_silo::Domain;
-use teatro_silo::Envelope;
-use teatro_silo::Mailbox;
-use teatro_silo::ReplyReceiver;
-use teatro_silo::ReplySender;
 use teatro_silo::Seed;
-use teatro_silo::SendChannels;
+use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
 use teatro_silo::SpawnLocal;
 #[cfg(feature = "tls")]
@@ -255,13 +249,7 @@ impl Listener {
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<(), ServeError>
     where
-        S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>> + Sync,
-        <S::Binding as Binding>::Channels: SendChannels,
-        <S::Binding as Binding>::Sleep: Send,
-        Envelope<IngressApi<Bytes, Peer>, S>: Send,
-        Mailbox<IngressApi<Bytes, Peer>, S>: Send,
-        ReplySender<S>: Send,
-        ReplyReceiver<S>: Send,
+        S: SharedSilo + Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
         let gate = self.gate;
         self.run(Ingress { silo, gate }, None, shutdown, identity)
@@ -600,13 +588,7 @@ struct Ingress<S: 'static> {
 #[tonic::async_trait]
 impl<S> Link for Ingress<S>
 where
-    S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>> + Sync,
-    <S::Binding as Binding>::Channels: SendChannels,
-    <S::Binding as Binding>::Sleep: Send,
-    Envelope<IngressApi<Bytes, Peer>, S>: Send,
-    Mailbox<IngressApi<Bytes, Peer>, S>: Send,
-    ReplySender<S>: Send,
-    ReplyReceiver<S>: Send,
+    S: SharedSilo + Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
 {
     async fn deliver(&self, request: Request<Delivery>) -> Result<Response<Accepted>, Status> {
         let (from, frame) = open(request, self.gate)?;
