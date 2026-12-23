@@ -729,7 +729,7 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
             });
             let joining = Joining {
                 me,
-                codec: KitCodec,
+                codec: KitCodec::default(),
                 seed: H::seed().child(u64::from(me)),
                 config,
                 links: local::pin_all(
