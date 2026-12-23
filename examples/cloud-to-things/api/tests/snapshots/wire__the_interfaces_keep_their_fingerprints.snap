@@ -39,7 +39,7 @@ hvac.installation v1 d851e573f09b329b
   cd29bb20bca1ec0a one-way hvac.installation.set_device_power
 hvac.sensor v1 c1e4f2cb3a8b5699
   597b91a286c74584 query   hvac.sensor.get_reading
-  65d4b05332753457 local   hvac.sensor.sample
+  65d4b05332753457 one-way hvac.sensor.sample
   38d65139f8a0738f one-way hvac.sensor.start_sampling
   40d0cae3829327a3 one-way hvac.sensor.stop_sampling
 hvac.support v1 6e59fde0fded42d7

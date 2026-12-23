@@ -1,24 +1,45 @@
-//! Gives the cloud silos and the edge silos of a cluster etcd users of their
-//! own, and makes etcd require them:
+//! Makes the certificates by which the cloud and its edges know each other,
+//! and gives the cloud silos an etcd user of their own:
 //!
 //! ```sh
 //! HVAC_ROOT_PASSWORD=… HVAC_CLOUD_ETCD_USER=… HVAC_CLOUD_ETCD_PASSWORD=… \
-//! HVAC_EDGE_ETCD_USER=… HVAC_EDGE_ETCD_PASSWORD=… \
-//!     cargo run -p cloud-to-things-runtime --bin provision
+//!     cargo run -p cloud-to-things-runtime --bin provision -- \
+//!     --edge edge-1=127.0.0.1 --edge edge-2=127.0.0.1
 //! ```
 
 use core::error::Error;
+use core::time::Duration;
+use std::path::PathBuf;
 
 use clap::Parser;
 use cloud_to_things_runtime::access::Access;
+use cloud_to_things_runtime::certificates::Authority;
+use cloud_to_things_runtime::certificates::CLOUD_IDENTITY;
+use cloud_to_things_runtime::certificates::Validity;
+use cloud_to_things_runtime::certificates::edge_identity;
 use etcd_client::Client;
 use etcd_client::ConnectOptions;
 use teatro_etcd::Credentials;
 use teatro_etcd::EtcdConfig;
 
-/// Provision the etcd users of a cluster. Run it again to change passwords.
+/// Make certificates, and the etcd user of a cluster when its passwords are
+/// given. Run it again to add an edge or change a password: the authority
+/// stays.
 #[derive(Debug, Parser)]
 struct Provision {
+    /// Where the certificates go, with their keys.
+    #[arg(long, env = "HVAC_CERTIFICATES", default_value = ".data/certificates")]
+    certificates: PathBuf,
+    /// The host edges reach the cloud silos at, a DNS name or an IP address.
+    #[arg(long, default_value = "127.0.0.1")]
+    cloud_host: String,
+    /// An edge to certify, as `NAME=HOST`: the host the cloud reaches it at.
+    /// Repeat it for more.
+    #[arg(long = "edge", value_parser = edge)]
+    edges: Vec<(String, String)>,
+    /// How many days the certificates made now are good for.
+    #[arg(long, default_value_t = 365)]
+    days: u64,
     /// The etcd to provision.
     #[arg(long, env = "HVAC_ETCD", default_value = "http://127.0.0.1:2379")]
     etcd: String,
@@ -26,23 +47,26 @@ struct Provision {
     #[arg(long, default_value = "hvac")]
     cluster: String,
     /// The password of etcd's root user, created if etcd has none yet.
-    #[arg(long, env = "HVAC_ROOT_PASSWORD", hide_env_values = true)]
-    root_password: String,
+    #[arg(
+        long,
+        env = "HVAC_ROOT_PASSWORD",
+        hide_env_values = true,
+        requires_all = ["cloud_user", "cloud_password"]
+    )]
+    root_password: Option<String>,
     /// The etcd user of the cloud silos.
     #[arg(long, env = "HVAC_CLOUD_ETCD_USER")]
-    cloud_user: String,
+    cloud_user: Option<String>,
     /// Its password.
     #[arg(long, env = "HVAC_CLOUD_ETCD_PASSWORD", hide_env_values = true)]
-    cloud_password: String,
-    /// The etcd user of the edge silos.
-    #[arg(long, env = "HVAC_EDGE_ETCD_USER")]
-    edge_user: String,
-    /// Its password.
-    #[arg(long, env = "HVAC_EDGE_ETCD_PASSWORD", hide_env_values = true)]
-    edge_password: String,
-    /// What the names of edge silos start with.
-    #[arg(long)]
-    edge_silos: Option<String>,
+    cloud_password: Option<String>,
+}
+
+fn edge(written: &str) -> Result<(String, String), String> {
+    written
+        .split_once('=')
+        .map(|(name, host)| (name.to_owned(), host.to_owned()))
+        .ok_or_else(|| "an edge is written NAME=HOST".to_owned())
 }
 
 fn credentials(user: &str, password: &str) -> Credentials {
@@ -52,6 +76,26 @@ fn credentials(user: &str, password: &str) -> Credentials {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let provision = Provision::parse();
+    let directory = &provision.certificates;
+    let authority = Authority::open(directory)?;
+    let validity = Validity::builder()
+        .lifetime(Duration::from_hours(provision.days.saturating_mul(24)))
+        .build();
+    authority
+        .certify(CLOUD_IDENTITY, &provision.cloud_host, &validity)?
+        .write(directory, "cloud")?;
+    for (name, host) in &provision.edges {
+        authority
+            .certify(&edge_identity(name), host, &validity)?
+            .write(directory, name)?;
+    }
+    let (Some(root), Some(user), Some(password)) = (
+        &provision.root_password,
+        &provision.cloud_user,
+        &provision.cloud_password,
+    ) else {
+        return Ok(());
+    };
     let access = Access::builder()
         .etcd(
             EtcdConfig::builder()
@@ -59,15 +103,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 .cluster(provision.cluster.as_str())
                 .build(),
         )
-        .root(credentials("root", &provision.root_password))
-        .cloud(credentials(
-            &provision.cloud_user,
-            &provision.cloud_password,
-        ))
-        .edge(credentials(&provision.edge_user, &provision.edge_password))
-        .maybe_edge_silos(provision.edge_silos)
+        .root(credentials("root", root))
+        .cloud(credentials(user, password))
         .build();
-    let login = ConnectOptions::new().with_user("root", &provision.root_password);
+    let login = ConnectOptions::new().with_user("root", root);
     let mut client = match Client::connect([&provision.etcd], Some(login)).await {
         Ok(client) => client,
         Err(_not_authenticating) => Client::connect([&provision.etcd], None).await?,

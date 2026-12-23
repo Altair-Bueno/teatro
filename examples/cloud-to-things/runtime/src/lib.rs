@@ -13,7 +13,7 @@
 //! the others; an edge silo stores its own in a `SQLite` file.
 //!
 //! Each silo runs in a process of its own, as the `cloud` and `edge`
-//! binaries do, with a [shell](shell) to command the cluster from,
+//! binaries do, with a [shell] to command the cluster from,
 //! and can [show what it does](trace) in an OpenTelemetry viewer.
 
 extern crate alloc;

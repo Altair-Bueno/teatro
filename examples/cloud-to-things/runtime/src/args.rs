@@ -4,6 +4,7 @@ use alloc::string::String;
 use alloc::vec;
 use core::net::SocketAddr;
 use core::time::Duration;
+use std::path::PathBuf;
 
 use clap::Args;
 use teatro_etcd::Credentials;
@@ -14,34 +15,18 @@ use teatro_silo::SiloConfig;
 use teatro_tonic::TonicConfig;
 
 use crate::Deployment;
+use crate::EdgeDeployment;
 
-/// How a silo joins its cluster.
+/// What every silo takes, whether of the cloud or of an edge.
 #[derive(Debug, Args)]
-pub struct ClusterArgs {
-    /// The etcd where the silos of the cluster meet.
-    #[arg(long, env = "HVAC_ETCD", default_value = "http://127.0.0.1:2379")]
-    etcd: String,
-    /// Name of the cluster; silos of other clusters may share the etcd.
-    #[arg(long, default_value = "hvac")]
-    pub cluster: String,
-    /// Address to listen on for other silos; any free port by default.
-    #[arg(long, default_value = "127.0.0.1:0")]
-    listen: SocketAddr,
+pub struct NodeArgs {
     /// URI other silos reach this one at, when it is not the address it
     /// listens on.
     #[arg(long)]
     advertise: Option<String>,
-    /// How long the cluster trusts a silo that went silent, in
-    /// milliseconds. Every silo must use the same.
-    #[arg(long, default_value_t = 2_000)]
-    lease_ms: u64,
-    /// How often the silo renews its lease, in milliseconds.
-    #[arg(long, default_value_t = 200)]
-    renew_ms: u64,
-    /// How much longer etcd holds the lease, in milliseconds, so that a
-    /// silo cut off from it stops its grains before others start them.
-    #[arg(long, default_value_t = 3_000)]
-    margin_ms: u64,
+    /// Directory of the certificates that `provision` made.
+    #[arg(long, env = "HVAC_CERTIFICATES", default_value = ".data/certificates")]
+    pub certificates: PathBuf,
     /// How long a reply may take, in milliseconds.
     #[arg(long, default_value_t = 2_000)]
     reply_ms: u64,
@@ -54,6 +39,70 @@ pub struct ClusterArgs {
     /// Run without a shell, until interrupted.
     #[arg(long)]
     pub no_shell: bool,
+}
+
+impl NodeArgs {
+    /// How a server of this silo listens at `bind`, before TLS.
+    #[must_use]
+    pub fn server(&self, bind: SocketAddr) -> TonicConfig {
+        TonicConfig::builder()
+            .bind(bind)
+            .maybe_advertise(self.advertise.clone())
+            .build()
+    }
+
+    fn silo(&self) -> SiloConfig {
+        SiloConfig::builder()
+            .response_timeout(Duration::from_millis(self.reply_ms))
+            .build()
+    }
+
+    fn grains(&self) -> HostConfig {
+        HostConfig::builder()
+            .defer_for(Some(Duration::from_millis(self.defer_ms)))
+            .location_ttl(Some(Duration::from_millis(self.location_ms)))
+            .build()
+    }
+
+    /// How the edge silo called `name` runs.
+    #[must_use]
+    pub fn edge(&self, name: &str) -> EdgeDeployment {
+        EdgeDeployment::builder()
+            .cluster(ClusterConfig::builder().name(name).build())
+            .silo(self.silo())
+            .grains(self.grains())
+            .build()
+    }
+}
+
+/// How a cloud silo joins its cluster.
+#[derive(Debug, Args)]
+pub struct ClusterArgs {
+    /// The etcd where the cloud silos of the cluster meet.
+    #[arg(long, env = "HVAC_ETCD", default_value = "http://127.0.0.1:2379")]
+    etcd: String,
+    /// Name of the cluster; silos of other clusters may share the etcd.
+    #[arg(long, default_value = "hvac")]
+    pub cluster: String,
+    /// Address to listen on for the other cloud silos; any free port by
+    /// default. These links have no TLS: keep the address off every network
+    /// an edge is on.
+    #[arg(long, default_value = "127.0.0.1:0")]
+    listen: SocketAddr,
+    /// How long the cluster trusts a silo that went silent, in
+    /// milliseconds. Every silo must use the same.
+    #[arg(long, default_value_t = 2_000)]
+    lease_ms: u64,
+    /// How often the silo renews its lease, in milliseconds.
+    #[arg(long, default_value_t = 200)]
+    renew_ms: u64,
+    /// How much longer etcd holds the lease, in milliseconds, so that a
+    /// silo cut off from it stops its grains before others start them.
+    #[arg(long, default_value_t = 3_000)]
+    margin_ms: u64,
+    /// What it shares with the edges.
+    #[command(flatten)]
+    pub node: NodeArgs,
 }
 
 /// The etcd user of a cloud silo, from the environment of its process.
@@ -77,35 +126,6 @@ pub struct CloudLogin {
 }
 
 impl CloudLogin {
-    /// The credentials to log in to etcd with, if any were given.
-    #[must_use]
-    pub fn credentials(&self) -> Option<Credentials> {
-        login(self.etcd_user.as_deref(), self.etcd_password.as_deref())
-    }
-}
-
-/// The etcd user of an edge silo, which never reads the cloud's, from the
-/// environment of its process.
-#[derive(Debug, Args)]
-pub struct EdgeLogin {
-    /// The etcd user of the edge silos; none when etcd needs no login.
-    #[arg(
-        long = "etcd-user",
-        env = "HVAC_EDGE_ETCD_USER",
-        requires = "etcd_password"
-    )]
-    etcd_user: Option<String>,
-    /// The password of the etcd user.
-    #[arg(
-        long = "etcd-password",
-        env = "HVAC_EDGE_ETCD_PASSWORD",
-        hide_env_values = true,
-        requires = "etcd_user"
-    )]
-    etcd_password: Option<String>,
-}
-
-impl EdgeLogin {
     /// The credentials to log in to etcd with, if any were given.
     #[must_use]
     pub fn credentials(&self) -> Option<Credentials> {
@@ -142,23 +162,9 @@ impl ClusterArgs {
                     .renew_every(Duration::from_millis(self.renew_ms))
                     .build(),
             )
-            .silo(
-                SiloConfig::builder()
-                    .response_timeout(Duration::from_millis(self.reply_ms))
-                    .build(),
-            )
-            .tonic(
-                TonicConfig::builder()
-                    .bind(self.listen)
-                    .maybe_advertise(self.advertise.clone())
-                    .build(),
-            )
-            .grains(
-                HostConfig::builder()
-                    .defer_for(Some(Duration::from_millis(self.defer_ms)))
-                    .location_ttl(Some(Duration::from_millis(self.location_ms)))
-                    .build(),
-            )
+            .silo(self.node.silo())
+            .tonic(TonicConfig::builder().bind(self.listen).build())
+            .grains(self.node.grains())
             .build()
     }
 }

@@ -1,25 +1,33 @@
-//! A cloud silo with a shell. Start as many as you like:
+//! A cloud silo with a shell. Start as many as you like, each with the edges
+//! and an address of its own for them:
 //!
 //! ```sh
 //! etcd --data-dir /tmp/hvac-etcd
-//! cargo run -p cloud-to-things-cloud-silo --bin cloud
+//! cargo run -p cloud-to-things-runtime --bin provision -- --edge edge-1=127.0.0.1
+//! cargo run -p cloud-to-things-cloud-silo --bin cloud -- \
+//!     --edge-listen 127.0.0.1:7001 --edge edge-1,https://127.0.0.1:7101,1
 //! ```
 //!
 //! Add `--trace http://127.0.0.1:4317` to follow its messages in an
 //! OpenTelemetry viewer listening there.
 
 use core::error::Error;
+use core::net::SocketAddr;
 use std::io::Write as _;
 use std::io::stdout;
 
 use clap::Parser;
+use cloud_to_things_cloud_silo::Border;
 use cloud_to_things_cloud_silo::CloudSilo;
 use cloud_to_things_runtime::Exit;
 use cloud_to_things_runtime::args::CloudLogin;
 use cloud_to_things_runtime::args::ClusterArgs;
-use cloud_to_things_runtime::shell::shell;
+use cloud_to_things_runtime::certificates::Certified;
+use cloud_to_things_runtime::edges::EdgeSpec;
+use cloud_to_things_runtime::shell::cloud_shell;
 use cloud_to_things_runtime::trace::TraceArgs;
 use teatro_silo::Drained;
+use teatro_tonic::Listener;
 use tokio::sync::mpsc::unbounded_channel;
 
 /// Run a cloud silo: it hosts the API, the installations and everything that
@@ -30,6 +38,14 @@ struct Cloud {
     /// same name takes its place.
     #[arg(long)]
     name: Option<String>,
+    /// Address edges reach the silo at; any free port by default.
+    #[arg(long, default_value = "127.0.0.1:0")]
+    edge_listen: SocketAddr,
+    /// An edge, as `NAME,URI,DEVICE...`, such as
+    /// `edge-1,https://127.0.0.1:7101,1`: a device as `NUMBER` or
+    /// `NUMBER@INSTALLATION`. Repeat it for more.
+    #[arg(long = "edge")]
+    edges: Vec<EdgeSpec>,
     #[command(flatten)]
     cluster: ClusterArgs,
     #[command(flatten)]
@@ -42,18 +58,28 @@ struct Cloud {
 async fn main() -> Result<(), Box<dyn Error>> {
     let Cloud {
         name,
+        edge_listen,
+        edges,
         cluster,
         login,
         trace,
     } = Cloud::parse();
     let tracing = trace.start(name.as_deref().unwrap_or("cloud"))?;
     let deployment = cluster.deployment(name.as_deref(), login.credentials());
-    let mut silo = CloudSilo::start(&deployment).await?;
+    let certified = Certified::read(&cluster.node.certificates, "cloud")?;
+    let settings = certified.settings(cluster.node.server(edge_listen));
+    let border = Border::builder()
+        .listener(Listener::bind(&settings, teatro_tokio::seed()?)?)
+        .settings(settings)
+        .edges(edges)
+        .build();
+    let mut silo = CloudSilo::start(&deployment, border).await?;
     writeln!(
         stdout(),
-        "cloud silo at {} in cluster {}",
+        "cloud silo at {} in cluster {}, serving edges at {}",
         silo.me.endpoint,
-        cluster.cluster
+        cluster.cluster,
+        silo.border.endpoint
     )?;
     let (tell, events) = unbounded_channel();
     let mut undelivered = silo.undelivered.take().ok_or("already taken")?;
@@ -62,12 +88,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let _shell_gone = tell.send(format!("a message was lost: {:?}", lost.loss));
         }
     });
-    let exit = if cluster.no_shell {
+    let exit = if cluster.node.no_shell {
         tokio::signal::ctrl_c().await?;
         Exit::ShutDown
     } else {
         let name = name.as_deref().unwrap_or("cloud");
-        shell(silo.client(), &silo.me, format!("{name}> "), events).await?
+        let (client, me) = (silo.client(), silo.me.clone());
+        cloud_shell(client, &me, &mut silo, format!("{name}> "), events).await?
     };
     let drained = if exit == Exit::ShutDown {
         silo.shut_down().await

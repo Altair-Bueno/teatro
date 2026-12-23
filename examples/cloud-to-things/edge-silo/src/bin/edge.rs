@@ -1,15 +1,17 @@
 //! An edge silo with a shell, wired to simulated HVAC units. Start as many
-//! as you like, each with devices of its own:
+//! as you like, each with devices and a certificate of its own, and tell the
+//! cloud silos of each:
 //!
 //! ```sh
-//! cargo run -p cloud-to-things-edge-silo --bin edge -- --device 1
-//! cargo run -p cloud-to-things-edge-silo --bin edge -- --device 2 --device 3
+//! cargo run -p cloud-to-things-edge-silo --bin edge -- --device 1 \
+//!     --listen 127.0.0.1:7101 --cloud https://127.0.0.1:7001
 //! ```
 //!
 //! Add `--trace http://127.0.0.1:4317` to follow its messages in an
 //! OpenTelemetry viewer listening there.
 
 use core::error::Error;
+use core::net::SocketAddr;
 use core::time::Duration;
 use std::env::temp_dir;
 use std::fs::create_dir_all;
@@ -18,44 +20,42 @@ use std::io::stdout;
 use std::path::PathBuf;
 
 use clap::Parser;
-use cloud_to_things_api::Attend;
-use cloud_to_things_api::ClimateApi;
 use cloud_to_things_api::DeviceId;
-use cloud_to_things_api::Follow;
-use cloud_to_things_api::InstallationId;
-use cloud_to_things_api::SupportApi;
 use cloud_to_things_edge::device::DeviceConfig;
+use cloud_to_things_edge_silo::Border;
 use cloud_to_things_edge_silo::EdgeSilo;
 use cloud_to_things_edge_silo::unit::SimulatedUnit;
 use cloud_to_things_runtime::Exit;
-use cloud_to_things_runtime::args::ClusterArgs;
-use cloud_to_things_runtime::args::EdgeLogin;
-use cloud_to_things_runtime::ask;
-use cloud_to_things_runtime::shell::shell;
+use cloud_to_things_runtime::args::NodeArgs;
+use cloud_to_things_runtime::certificates::Certified;
+use cloud_to_things_runtime::shell::edge_shell;
 use cloud_to_things_runtime::trace::TraceArgs;
 use teatro_tokio::TokioLocal;
+use teatro_tonic::Listener;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
-use tokio::time::sleep;
 
 /// Run an edge silo: it keeps the grains of the devices wired to it on one
-/// thread, and stores them in a file of its own.
+/// thread, stores them in a file of its own and is a domain of its own.
 #[derive(Debug, Parser)]
 struct Edge {
     /// Number of a device wired to the silo; repeat it for more. No two
     /// silos may be wired to the same device.
     #[arg(long = "device", required = true)]
     devices: Vec<u64>,
-    /// Name of the silo, kept across restarts: starting another silo of the
-    /// same name takes its place. Named after its first device by default;
-    /// when etcd is provisioned, the name must start with `edge-`.
+    /// Name of the silo, and of its certificate. Named after its first
+    /// device by default.
     #[arg(long)]
     name: Option<String>,
-    /// Number of the installation the devices belong to.
-    #[arg(long, default_value_t = 1)]
-    installation: u64,
-    /// Directory of the silo's databases; one for the cluster among the
-    /// temporary files by default.
+    /// Address the cloud reaches the silo at, which it has to be told.
+    #[arg(long)]
+    listen: SocketAddr,
+    /// Address of a cloud silo's border, such as `https://127.0.0.1:7001`.
+    /// Repeat it for more.
+    #[arg(long = "cloud", required = true)]
+    clouds: Vec<String>,
+    /// Directory of the silo's databases; one among the temporary files by
+    /// default.
     #[arg(long)]
     data: Option<PathBuf>,
     /// Milliseconds between two samples of a temperature.
@@ -70,14 +70,8 @@ struct Edge {
     /// Temperature of the rooms with their units on, in degrees Celsius.
     #[arg(long, default_value_t = 24, allow_negative_numbers = true)]
     warmest: i8,
-    /// Milliseconds before asking the cloud again to follow the devices,
-    /// while no cloud silo answers.
-    #[arg(long, default_value_t = 1_000)]
-    retry_ms: u64,
     #[command(flatten)]
-    cluster: ClusterArgs,
-    #[command(flatten)]
-    login: EdgeLogin,
+    node: NodeArgs,
     #[command(flatten)]
     trace: TraceArgs,
 }
@@ -113,11 +107,9 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
     let first = edge.devices.first().ok_or("no device")?;
     let name = edge.name.unwrap_or_else(|| format!("edge-{first}"));
     let tracing = edge.trace.start(&name)?;
-    let data = edge.data.unwrap_or_else(|| {
-        temp_dir()
-            .join("cloud-to-things")
-            .join(&edge.cluster.cluster)
-    });
+    let data = edge
+        .data
+        .unwrap_or_else(|| temp_dir().join("cloud-to-things").join("edges"));
     create_dir_all(&data)?;
     let database = data.join(format!("{name}.db"));
     let reminders = data.join(format!("{name}-reminders.db"));
@@ -125,9 +117,14 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
         .sample_every(Duration::from_millis(edge.sample_ms.max(1)))
         .verify_after(Duration::from_millis(edge.verify_ms))
         .build();
-    let deployment = edge
-        .cluster
-        .deployment(Some(&name), edge.login.credentials());
+    let deployment = edge.node.edge(&name);
+    let certified = Certified::read(&edge.node.certificates, &name)?;
+    let settings = certified.settings(edge.node.server(edge.listen));
+    let border = Border {
+        listener: Listener::bind(&settings, teatro_tokio::seed()?)?,
+        settings,
+        clouds: edge.clouds,
+    };
     let (tell, events) = unbounded_channel();
     let units = edge
         .devices
@@ -137,6 +134,7 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
     let mut silo = EdgeSilo::start(
         binding,
         &deployment,
+        border,
         devices,
         &database.to_string_lossy(),
         &reminders.to_string_lossy(),
@@ -145,9 +143,8 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
     .await?;
     writeln!(
         stdout(),
-        "edge silo {name} at {} in cluster {}, storing in {}",
+        "edge silo {name} at {}, storing in {}",
         silo.me.endpoint,
-        edge.cluster.cluster,
         database.display()
     )?;
     let mut undelivered = silo.undelivered.take().ok_or("already taken")?;
@@ -156,28 +153,11 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
             let _shell_gone = tell.send(format!("a message was lost: {:?}", lost.loss));
         }
     });
-    let client = silo.client();
-    let home = InstallationId(edge.installation);
-    let retry = Duration::from_millis(edge.retry_ms);
-    for &device in &edge.devices {
-        let device = DeviceId(device);
-        let _detached = binding.spawn_local(async move {
-            while ask::<ClimateApi, _, _>(client, home, Follow { device })
-                .await
-                .is_err()
-                || ask::<SupportApi, _, _>(client, (), Attend { device })
-                    .await
-                    .is_err()
-            {
-                sleep(retry).await;
-            }
-        });
-    }
-    let exit = if edge.cluster.no_shell {
+    let exit = if edge.node.no_shell {
         tokio::signal::ctrl_c().await?;
         Exit::ShutDown
     } else {
-        shell(client, &silo.me, format!("{name}> "), events).await?
+        edge_shell(silo.client(), format!("{name}> "), events).await?
     };
     let drained = silo.end(exit).await;
     tracing.finish().await?;

@@ -1,5 +1,5 @@
-//! The shell of a silo: commands typed into any silo reach grains wherever
-//! they live in the cluster.
+//! The shell of a silo: what its commands reach. A cloud silo's shell reaches
+//! every grain, an edge silo's only the devices wired to it.
 
 use alloc::borrow::ToOwned as _;
 use alloc::boxed::Box;
@@ -58,18 +58,23 @@ use tokio::sync::oneshot;
 
 use crate::Exit;
 use crate::ask;
+use crate::edges::EdgeSpec;
+use crate::edges::Edges;
 use crate::fleet::FleetApi;
 use crate::fleet::GetSilos;
 use crate::wire::Hvac;
 
-/// A silo that reaches every grain the shell asks, whether it hosts them or
-/// not.
+/// A silo that reaches the grains of its devices.
+pub trait Wired: Silo<Cluster = Hvac> + Route<DeviceApi> + Route<SensorApi> {}
+
+impl<S> Wired for S where S: Silo<Cluster = Hvac> + Route<DeviceApi> + Route<SensorApi> {}
+
+/// A silo that reaches every grain the shell of a cloud asks, whether it
+/// hosts them or not.
 pub trait Operated:
-    Silo<Cluster = Hvac>
+    Wired
     + Route<GatewayApi>
     + Route<InstallationApi>
-    + Route<DeviceApi>
-    + Route<SensorApi>
     + Route<ClimateApi>
     + Route<SupportApi>
     + Route<FleetApi>
@@ -77,26 +82,35 @@ pub trait Operated:
 }
 
 impl<S> Operated for S where
-    S: Silo<Cluster = Hvac>
+    S: Wired
         + Route<GatewayApi>
         + Route<InstallationApi>
-        + Route<DeviceApi>
-        + Route<SensorApi>
         + Route<ClimateApi>
         + Route<SupportApi>
         + Route<FleetApi>
 {
 }
 
-/// One line typed into the shell.
+/// One line typed into the shell of a cloud silo.
 #[derive(Debug, Parser)]
 #[command(
     multicall = true,
-    about = "Commands reach grains on any silo of the cluster."
+    about = "Commands reach grains on any silo of the cluster and on its edges."
 )]
-struct Line {
+struct CloudLine {
     #[command(subcommand)]
-    command: Command,
+    command: CloudCommand,
+}
+
+/// One line typed into the shell of an edge silo.
+#[derive(Debug, Parser)]
+#[command(
+    multicall = true,
+    about = "Commands reach the devices wired to this silo."
+)]
+struct EdgeLine {
+    #[command(subcommand)]
+    command: DeviceCommand,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -114,39 +128,13 @@ impl From<Switch> for Power {
     }
 }
 
+/// What any shell does.
 #[derive(Debug, Subcommand)]
-enum Command {
-    /// Switch a device, through its installation.
-    Switch {
-        /// Number of the device.
-        device: u64,
-        /// What to switch it to.
-        power: Switch,
-        /// Number of the installation.
-        #[arg(short, long, default_value_t = 1)]
-        installation: u64,
-    },
+enum DeviceCommand {
     /// Ask a device for its power.
     Power {
         /// Number of the device.
         device: u64,
-    },
-    /// Show the power an installation last knew of a device.
-    Known {
-        /// Number of the device.
-        device: u64,
-        /// Number of the installation.
-        #[arg(short, long, default_value_t = 1)]
-        installation: u64,
-    },
-    /// Have an installation ask a device for its power; `known` shows the
-    /// answer once it came.
-    Refresh {
-        /// Number of the device.
-        device: u64,
-        /// Number of the installation.
-        #[arg(short, long, default_value_t = 1)]
-        installation: u64,
     },
     /// Show the last temperature a device published.
     Reading {
@@ -164,6 +152,44 @@ enum Command {
     Stop {
         /// Number of the device.
         device: u64,
+    },
+    /// Hand this silo's grains over and leave.
+    Quit,
+    /// Stop this silo at once, without telling anyone.
+    Crash,
+}
+
+/// What a cloud's shell does.
+#[derive(Debug, Subcommand)]
+enum CloudCommand {
+    #[command(flatten)]
+    Device(DeviceCommand),
+    /// Switch a device, through its installation.
+    Switch {
+        /// Number of the device.
+        device: u64,
+        /// What to switch it to.
+        power: Switch,
+        /// Number of the installation.
+        #[arg(short, long, default_value_t = 1)]
+        installation: u64,
+    },
+    /// Show the power an installation last knew of a device.
+    Known {
+        /// Number of the device.
+        device: u64,
+        /// Number of the installation.
+        #[arg(short, long, default_value_t = 1)]
+        installation: u64,
+    },
+    /// Have an installation ask a device for its power; `known` shows the
+    /// answer once it came.
+    Refresh {
+        /// Number of the device.
+        device: u64,
+        /// Number of the installation.
+        #[arg(short, long, default_value_t = 1)]
+        installation: u64,
     },
     /// Show the temperatures an installation follows.
     Climate {
@@ -194,12 +220,20 @@ enum Command {
     },
     /// Show the commands kept for devices that did not receive them.
     Lost,
-    /// List the silos of the cluster.
+    /// Add an edge, or move the one of its name, on this silo only: tell
+    /// each cloud silo by itself.
+    Edge {
+        /// `NAME,URI,DEVICE...`, such as `edge-3,https://127.0.0.1:7103,3`.
+        edge: EdgeSpec,
+    },
+    /// Remove an edge and let its certificate in no more, on this silo
+    /// only: tell each cloud silo by itself.
+    RemoveEdge {
+        /// The edge's name.
+        name: String,
+    },
+    /// List the silos of the cloud.
     Silos,
-    /// Hand this silo's grains over and leave the cluster.
-    Quit,
-    /// Stop this silo at once, without telling the cluster.
-    Crash,
 }
 
 /// What a command leads to.
@@ -235,13 +269,47 @@ where
     ask(client, key, msg).await.map(|()| "done".to_owned())
 }
 
-async fn run<S: Operated>(
+/// What became of a change of the edges.
+fn done(change: Result<String, String>) -> String {
+    change.unwrap_or_else(|refused| format!("refused: {refused}"))
+}
+
+async fn run_device<S: Wired>(
     client: Client<S>,
-    me: &Peer,
-    command: Command,
+    command: DeviceCommand,
 ) -> Result<Next, CallError> {
     Ok(Next::Say(match command {
-        Command::Switch {
+        DeviceCommand::Power { device } => known(
+            ask::<DeviceApi, _, _>(client, DeviceId(device), GetPower).await?,
+            |power| format!("{power:?}"),
+        ),
+        DeviceCommand::Reading { device } => known(
+            ask::<SensorApi, _, _>(client, DeviceId(device), GetReading).await?,
+            celsius,
+        ),
+        DeviceCommand::Sample { device, every } => {
+            let start = StartSampling {
+                every: Duration::from_millis(every.max(1)),
+            };
+            tell::<SensorApi, _, _>(client, DeviceId(device), start).await?
+        }
+        DeviceCommand::Stop { device } => {
+            tell::<SensorApi, _, _>(client, DeviceId(device), StopSampling).await?
+        }
+        DeviceCommand::Quit => return Ok(Next::End(Exit::ShutDown)),
+        DeviceCommand::Crash => return Ok(Next::End(Exit::Crash)),
+    }))
+}
+
+async fn run_cloud<S: Operated>(
+    client: Client<S>,
+    me: &Peer,
+    edges: &mut impl Edges,
+    command: CloudCommand,
+) -> Result<Next, CallError> {
+    Ok(Next::Say(match command {
+        CloudCommand::Device(command) => return run_device(client, command).await,
+        CloudCommand::Switch {
             device,
             power,
             installation,
@@ -252,11 +320,7 @@ async fn run<S: Operated>(
             };
             tell::<GatewayApi, _, _>(client, InstallationId(installation), post).await?
         }
-        Command::Power { device } => known(
-            ask::<DeviceApi, _, _>(client, DeviceId(device), GetPower).await?,
-            |power| format!("{power:?}"),
-        ),
-        Command::Known {
+        CloudCommand::Known {
             device,
             installation,
         } => {
@@ -268,7 +332,7 @@ async fn run<S: Operated>(
                 |power| format!("{power:?}"),
             )
         }
-        Command::Refresh {
+        CloudCommand::Refresh {
             device,
             installation,
         } => {
@@ -277,24 +341,11 @@ async fn run<S: Operated>(
             };
             tell::<InstallationApi, _, _>(client, InstallationId(installation), refresh).await?
         }
-        Command::Reading { device } => known(
-            ask::<SensorApi, _, _>(client, DeviceId(device), GetReading).await?,
-            celsius,
-        ),
-        Command::Sample { device, every } => {
-            let start = StartSampling {
-                every: Duration::from_millis(every.max(1)),
-            };
-            tell::<SensorApi, _, _>(client, DeviceId(device), start).await?
-        }
-        Command::Stop { device } => {
-            tell::<SensorApi, _, _>(client, DeviceId(device), StopSampling).await?
-        }
-        Command::Climate { installation } => listed(
+        CloudCommand::Climate { installation } => listed(
             ask::<ClimateApi, _, _>(client, InstallationId(installation), GetClimate).await?,
             |(DeviceId(device), reading)| format!("device {device}: {}", celsius(reading)),
         ),
-        Command::Follow {
+        CloudCommand::Follow {
             device,
             installation,
         } => {
@@ -303,7 +354,7 @@ async fn run<S: Operated>(
             };
             tell::<ClimateApi, _, _>(client, InstallationId(installation), follow).await?
         }
-        Command::Unfollow {
+        CloudCommand::Unfollow {
             device,
             installation,
         } => {
@@ -312,13 +363,13 @@ async fn run<S: Operated>(
             };
             tell::<ClimateApi, _, _>(client, InstallationId(installation), unfollow).await?
         }
-        Command::Attend { device } => {
+        CloudCommand::Attend { device } => {
             let attend = Attend {
                 device: DeviceId(device),
             };
             tell::<SupportApi, _, _>(client, (), attend).await?
         }
-        Command::Lost => listed(
+        CloudCommand::Lost => listed(
             ask::<SupportApi, _, _>(client, (), GetLostCommands).await?,
             |letter| {
                 format!(
@@ -327,12 +378,12 @@ async fn run<S: Operated>(
                 )
             },
         ),
-        Command::Silos => listed(ask::<FleetApi, _, _>(client, (), GetSilos).await?, |silo| {
+        CloudCommand::Edge { edge } => done(edges.set_edge(edge).await),
+        CloudCommand::RemoveEdge { name } => done(edges.remove_edge(&name).await),
+        CloudCommand::Silos => listed(ask::<FleetApi, _, _>(client, (), GetSilos).await?, |silo| {
             let here = if silo == *me { " (this silo)" } else { "" };
             format!("{}{here}", silo.endpoint)
         }),
-        Command::Quit => return Ok(Next::End(Exit::ShutDown)),
-        Command::Crash => return Ok(Next::End(Exit::Crash)),
     }))
 }
 
@@ -373,18 +424,58 @@ impl Screen {
     }
 }
 
-/// Run the shell of the silo `me` behind `client` on the standard input,
-/// printing `events` as they happen, until told how the silo ends. The end
-/// of the input quits.
+/// Run the shell of the cloud silo `me` behind `client`, which `edges` tells
+/// of new edges, until told how the silo ends. It prints `events` as they
+/// happen. The end of the input quits.
 ///
 /// # Errors
 ///
 /// When the terminal fails.
-pub async fn shell<S: Operated>(
+pub async fn cloud_shell<S: Operated>(
     client: Client<S>,
     me: &Peer,
+    edges: &mut impl Edges,
+    prompt: String,
+    events: UnboundedReceiver<String>,
+) -> io::Result<Exit> {
+    lines(
+        prompt,
+        events,
+        async |line: &str| match CloudLine::try_parse_from(line.split_whitespace()) {
+            Ok(CloudLine { command }) => Ok(run_cloud(client, me, edges, command).await),
+            Err(usage) => Err(usage.to_string()),
+        },
+    )
+    .await
+}
+
+/// Run the shell of the edge silo behind `client`, as [`cloud_shell`] does.
+///
+/// # Errors
+///
+/// When the terminal fails.
+pub async fn edge_shell<S: Wired>(
+    client: Client<S>,
+    prompt: String,
+    events: UnboundedReceiver<String>,
+) -> io::Result<Exit> {
+    lines(
+        prompt,
+        events,
+        async |line: &str| match EdgeLine::try_parse_from(line.split_whitespace()) {
+            Ok(EdgeLine { command }) => Ok(run_device(client, command).await),
+            Err(usage) => Err(usage.to_string()),
+        },
+    )
+    .await
+}
+
+/// Read lines of the standard input and have `run` do each, printing what it
+/// answers, or the usage it gives when a line is no command.
+async fn lines(
     prompt: String,
     mut events: UnboundedReceiver<String>,
+    mut run: impl AsyncFnMut(&str) -> Result<Result<Next, CallError>, String>,
 ) -> io::Result<Exit> {
     let mut editor = DefaultEditor::new().map_err(io::Error::other)?;
     let mut screen = Screen(
@@ -405,14 +496,12 @@ pub async fn shell<S: Operated>(
                 let Some((line, answered)) = line else {
                     return Ok(Exit::ShutDown);
                 };
-                match Line::try_parse_from(line.split_whitespace()) {
-                    Ok(Line { command }) => match run(client, me, command).await {
-                        Ok(Next::Say(answer)) => screen.print(&answer)?,
-                        Ok(Next::End(exit)) => return Ok(exit),
-                        Err(CallError::Refused) => screen.print(&"refused: no silo took it, so it did not run")?,
-                        Err(CallError::NoReply) => screen.print(&"no reply: it failed, or may still run")?,
-                    },
-                    Err(usage) => screen.print(&usage.to_string().trim_end())?,
+                match run(&line).await {
+                    Ok(Ok(Next::Say(answer))) => screen.print(&answer)?,
+                    Ok(Ok(Next::End(exit))) => return Ok(exit),
+                    Ok(Err(CallError::Refused)) => screen.print(&"refused: no silo took it, so it did not run")?,
+                    Ok(Err(CallError::NoReply)) => screen.print(&"no reply: it failed, or may still run")?,
+                    Err(usage) => screen.print(&usage.trim_end())?,
                 }
                 let _reader_gone = answered.send(());
             }

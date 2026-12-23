@@ -26,6 +26,13 @@ pub const COMMAND_TTL: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Timestamp(pub Duration);
 
+/// So that a cloud silo's clock can tell whether a certificate expired.
+impl From<Timestamp> for Duration {
+    fn from(Timestamp(since_the_epoch): Timestamp) -> Self {
+        since_the_epoch
+    }
+}
+
 /// Identity of an installation: a building or home with several devices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct InstallationId(pub u64);
@@ -261,8 +268,8 @@ pub trait SensorApi {
     /// The last reading published, if any.
     #[query]
     fn get_reading() -> Option<Reading>;
-    /// Timer tick: measure, and publish the temperature if it changed.
-    #[local]
+    /// Timer tick: measure, and publish the temperature if it changed. Not
+    /// `#[local]`, so that the timer sending it can be stored.
     fn sample();
 }
 

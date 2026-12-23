@@ -17,6 +17,7 @@ teatro-core = { path = "crates/teatro-core", default-features = false }
 teatro-macros = { path = "crates/teatro-macros", default-features = false }
 teatro-etcd = { path = "crates/teatro-etcd", default-features = false }
 teatro-fixtures = { path = "crates/teatro-fixtures" }
+teatro-router = { path = "crates/teatro-router", default-features = false }
 teatro-silo = { path = "crates/teatro-silo", default-features = false }
 teatro-system = { path = "crates/teatro-system", default-features = false }
 teatro-test = { path = "crates/teatro-test", default-features = false }

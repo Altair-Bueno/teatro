@@ -8,14 +8,16 @@ authors.workspace = true
 publish = false
 
 [dependencies]
+bon = { workspace = true, features = ["std"] }
 cloud-to-things-api = { path = "../api" }
 cloud-to-things-cloud = { path = "../cloud" }
 cloud-to-things-runtime = { path = "../runtime" }
 teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
 teatro-etcd = { workspace = true }
+teatro-router = { workspace = true, features = ["certificate", "tonic"] }
 teatro-silo = { workspace = true }
 teatro-tokio = { workspace = true }
-teatro-tonic = { workspace = true }
+teatro-tonic = { workspace = true, features = ["tls"] }
 teatro-turso = { workspace = true, features = ["tracing"] }
 bytes = { workspace = true, features = ["std"] }
 clap = { workspace = true, features = ["derive", "std"] }
@@ -26,6 +28,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "
 [dev-dependencies]
 cloud-to-things-edge = { path = "../edge" }
 cloud-to-things-edge-silo = { path = "../edge-silo" }
+postcard = { workspace = true, features = ["alloc"] }
 rstest = { workspace = true }
 teatro-fixtures = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }

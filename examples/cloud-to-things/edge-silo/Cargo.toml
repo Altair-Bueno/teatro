@@ -12,10 +12,10 @@ cloud-to-things-api = { path = "../api" }
 cloud-to-things-edge = { path = "../edge" }
 cloud-to-things-runtime = { path = "../runtime" }
 teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
-teatro-etcd = { workspace = true }
+teatro-router = { workspace = true, features = ["certificate", "tonic"] }
 teatro-silo = { workspace = true }
 teatro-tokio = { workspace = true }
-teatro-tonic = { workspace = true }
+teatro-tonic = { workspace = true, features = ["tls"] }
 teatro-turso = { workspace = true, features = ["tracing"] }
 bon = { workspace = true, features = ["std"] }
 bytes = { workspace = true, features = ["std"] }

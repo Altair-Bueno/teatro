@@ -99,8 +99,8 @@ where
     }
 }
 
-/// Timers end with their silo: a sensor that was sampling starts again as
-/// soon as it is next activated.
+/// A silo does not wake a timer it stored, or lost, when it ended: a sensor
+/// that was sampling starts again as soon as it is next activated.
 impl<C> LocalHandle<Activated, C> for Sensor
 where
     C: Activation<Interface = SensorApi> + LocalOnSilo<TimerApi<SensorApi>, Start<SensorApi>>,

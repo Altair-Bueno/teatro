@@ -726,6 +726,7 @@ dependencies = [
 name = "cloud-to-things-cloud-silo"
 version = "0.1.0"
 dependencies = [
+ "bon",
  "bytes",
  "clap",
  "cloud-to-things-api",
@@ -734,11 +735,13 @@ dependencies = [
  "cloud-to-things-edge-silo",
  "cloud-to-things-runtime",
  "etcd-client",
+ "postcard",
  "rstest",
  "serde",
  "teatro",
  "teatro-etcd",
  "teatro-fixtures",
+ "teatro-router",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
@@ -770,7 +773,7 @@ dependencies = [
  "embedded-hal-async",
  "serde",
  "teatro",
- "teatro-etcd",
+ "teatro-router",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",

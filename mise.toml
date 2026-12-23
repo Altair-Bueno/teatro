@@ -50,6 +50,11 @@ tools = { rust = { version = "nightly-2026-12-16", components = "rustfmt" } }
 env = { HVAC_TRACE = "http://127.0.0.1:4317" }
 daemons = ["etcd", "otel-desktop-viewer"]
 
+# An edge needs no etcd.
+[task_templates.example-edge-silo]
+env = { HVAC_TRACE = "http://127.0.0.1:4317" }
+daemons = ["otel-desktop-viewer"]
+
 [tasks.test]
 description = "Run the workspace's tests with nextest, then its doctests, with every feature"
 run = '''
@@ -187,10 +192,10 @@ run = "cargo run -q -p cloud-to-things-cloud-silo --bin cloud --"
 
 [tasks.example-edge]
 description = "Run an edge silo of the example, traced to the viewer"
-extends = "example-silo"
+extends = "example-edge-silo"
 run = "cargo run -q -p cloud-to-things-edge-silo --bin edge --"
 
 [tasks.example-provision]
-description = "Give the example's cloud and edge silos etcd users of their own, and make etcd require them"
+description = "Make the example's certificates, and give its cloud silos an etcd user when the passwords are set"
 daemons = ["etcd"]
 run = "cargo run -q -p cloud-to-things-runtime --bin provision --"
