@@ -13,7 +13,6 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 ## Timers and reminders
 
-- **152. A firing does not honour `Message::TTL` of its message.** The rustdoc of `Message::TTL` (teatro-core `grain.rs`) says an expired request is never handled, but a firing is sent without a deadline (`send_into` in teatro-silo `delivery.rs`), so one that waited in a busy grain's mailbox, for room in a full one, or for its silo is handled however late. Recommended: count the time from when the reminder was due, give a one-shot up once it passed and report it like any timer given up, and skip that period of a periodic one.
 - **153. Nothing but conformance uses `Client::request_encoded` and `request_encoded_local`.** They sent what a reminder backend stored; `request_encoded` has no caller, and `request_encoded_local` only teatro-conformance `timeouts.rs`. Recommended: remove both, with what only they need of `Route` and `call_encoded` in teatro-silo `delivery.rs`.
 
 ## Router and trust
