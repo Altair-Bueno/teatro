@@ -203,6 +203,39 @@ channels.
   its I/O driver; `request_reply_in_task/small` makes the same calls from a
   task spawned on the silos' thread, which resumes in the same pass, and the
   difference is what those waits cost.
+- `cluster_grpc/tokio_multi_thread/<local|remote>/...`: the same variants for
+  `Send` grains, both silos and their servers on one multi-threaded runtime of
+  `workers` threads. `request_reply/small` is asked from a thread outside the
+  runtime and `request_reply_in_task/small` from a task on it, so the
+  difference is what waking the outside thread costs.
+
+### `benches/directories.rs`
+
+- `directory/tokio_multi_thread/<etcd|nats>/...`: what a silo asks of its
+  cluster directory, asked of the directory grain of
+  [`teatro-etcd`](../teatro-etcd) and of
+  [`teatro-nats`](../teatro-nats) with no silo around it, one request at a
+  time, each backend against a server of its own on loopback. Per request, or
+  per pair for `claim_release`.
+  - `locate`: a silo asks where a grain is that another silo holds, and must
+    be told that silo.
+  - `claim_release`: a silo claims a grain and releases it, a grain that no
+    silo claimed before each time, as a claim of a released grain takes
+    another path in NATS. Another silo then claims the last of them.
+  - `renew/<n>_claims`: a silo renews its term while it holds `n` grains, each
+    count of `directory_claims` in turn. The NATS directory skips a renewal
+    that follows another within its `coalesce`, which the renewals of a running
+    silo, `renew_every` apart, do not, so it is set to zero here and the stream
+    must have grown with each renewal.
+
+  The servers are started by the fixtures of `teatro-fixtures`, which put a
+  forwarder between a directory and its server, so every request also pays for
+  that hop. It runs, with the server's client, on `fixture_workers` threads of a
+  runtime apart from the directories'. A backend whose server program is not
+  found (`etcd` or `nats-server` on `PATH`, or `TEATRO_ETCD` or
+  `TEATRO_NATS_SERVER`) is left out of the run: the fixture prints a `skipped`
+  line and the run succeeds, as `bench-scans` does without NATS. A baseline
+  stored that way has no figures for it.
 
 ### `benches/replay.rs`
 
@@ -309,11 +342,8 @@ server spends is not counted.
 
 ## Not measured, and why
 
-- Delivery across silos with real etcd or NATS directories: needs servers
-  running (`mise run` daemons), which a benchmark run should not depend on.
-- Cross-silo delivery of `Send` grains over gRPC: the in-tree fixture for gRPC
-  without etcd (`teatro-tonic/tests/tonic/local.rs`) hosts local grains, so the gRPC
-  benchmark runs on the current-thread binding.
+- Delivery across silos with real etcd or NATS directories: the `directory`
+  group measures what a silo asks of them, not messages delivered through them.
 - New groups on alternative channel adapters: those are covered by `delivery`
   and `fanout` in `silo.rs` only.
 - Stateless one-way messages: stateless grains are read-only.

@@ -151,7 +151,7 @@ run = "cargo bench -p teatro-bench --bench scans"
 [tasks.bench-profile]
 description = "Run one benchmark under the samply sampling profiler and save the profile to target/profiles/<bench>.json.gz"
 usage = '''
-arg "<bench>" help="Benchmark target: channels, silo, grains, topics, timers, cluster, codec or replay"
+arg "<bench>" help="Benchmark target: channels, silo, grains, topics, timers, cluster, codec, replay or directories"
 arg "<filter>" help="Regular expression over benchmark names, such as virtual_stored/request_reply/outside"
 arg "[seconds]" default="20" help="How long to profile"
 '''

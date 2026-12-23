@@ -146,6 +146,19 @@ pub struct BenchConfig {
     /// reports the look in the middle.
     #[builder(default = 5)]
     pub scan_looks: usize,
+    /// How many grains a silo holds while its term is renewed, one benchmark
+    /// each of the directory benchmarks, in growing order.
+    #[builder(default = vec![10, 1000])]
+    pub directory_claims: Vec<u64>,
+    /// The lease of the silos of the directory benchmarks, which do not
+    /// renew it while they measure something else: longer than all the
+    /// benchmarks of one backend take.
+    #[builder(default = Duration::from_secs(600))]
+    pub directory_lease: Duration,
+    /// Threads of the runtime that reaches the servers of the directory
+    /// benchmarks and forwards their connections.
+    #[builder(default = NonZeroUsize::new(1).unwrap())]
+    pub fixture_workers: NonZeroUsize,
 }
 
 impl Default for BenchConfig {
@@ -177,6 +190,7 @@ impl BenchConfig {
             .latency_warmup(500)
             .scanned(vec![1000])
             .scan_looks(1)
+            .directory_claims(vec![10])
             .build()
     }
 

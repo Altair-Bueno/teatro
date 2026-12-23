@@ -4011,6 +4011,7 @@ dependencies = [
  "serde",
  "teatro",
  "teatro-conformance",
+ "teatro-etcd",
  "teatro-fixtures",
  "teatro-nats",
  "teatro-router",
