@@ -187,10 +187,7 @@ enum Doing {
 /// [`retry_max`](ScanConfig::retry_max) late, and a drain stops them all the
 /// same. The task that asks is one the silo starts as it boots, so a silo whose
 /// executor has no room for it does not start. No drain waits for it: it ends
-/// with the next time it asks, or with its executor. The looks stop until the
-/// silo drains or starts again if the clock stops waking grains, as it can when
-/// its [mailbox](crate::ClockConfig::host) is bounded and stays full for a whole
-/// [response timeout](crate::SiloConfig::response_timeout).
+/// with the next time it asks, or with its executor.
 ///
 /// # How late a timer fires
 ///
