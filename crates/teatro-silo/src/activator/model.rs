@@ -1226,7 +1226,7 @@ fn peers_are_sent_on_only_once_the_silo_drains() {
     }
     activator.stand(silo, Standing::Leaving);
     let (plan, _answer) = sent(&mut activator, silo, Some(NOW * 2));
-    let Plan::Seek(_, question, _) = plan else {
+    let Plan::Seek(_, question, ..) = plan else {
         panic!("the directory is not asked");
     };
     let settled = Settled {
@@ -1252,14 +1252,14 @@ fn the_directory_has_half_the_time_of_the_message_that_waits_least() {
     activator.stand(silo, Standing::Leaving);
     let within = |wait: u32| Some(NOW + Duration::from_secs(1) * wait);
     let (plan, _first) = sent(&mut activator, silo, within(10));
-    let Plan::Seek(_, long, by) = plan else {
+    let Plan::Seek(_, long, by, _) = plan else {
         panic!("the directory is not asked");
     };
     assert_eq!(Some(by), within(5));
     let (plan, _second) = sent(&mut activator, silo, within(10));
     assert!(matches!(plan, Plan::Done));
     let (plan, _third) = sent(&mut activator, silo, within(4));
-    let Plan::Seek(_, short, by) = plan else {
+    let Plan::Seek(_, short, by, _) = plan else {
         panic!("the directory is not asked again");
     };
     assert_eq!(Some(by), within(2));
@@ -1277,4 +1277,37 @@ fn the_directory_has_half_the_time_of_the_message_that_waits_least() {
         };
         assert_eq!(started, waiting, "{question:?}");
     }
+}
+
+/// Once the time that the directory had is over, the messages that waited for
+/// it get their activations at once, although a later message comes before the
+/// news that the directory did not answer. Only that one asks again.
+#[test]
+fn messages_that_waited_for_the_directory_run_before_later_ones_ask_again() {
+    let silo = node();
+    let mut activator = hired();
+    activator.stand(silo, Standing::Leaving);
+    let wait = Duration::from_secs(4);
+    let (_, _first) = sent(&mut activator, silo, Some(NOW + wait));
+    let (_, _second) = sent(&mut activator, silo, Some(NOW + wait));
+    let Some(Slot::Pending { sought, .. }) = activator.slots.get_mut(&GRAIN) else {
+        panic!("the directory is not asked");
+    };
+    assert_eq!(*sought, Some(NOW + wait / 2));
+    // The clock of the model stands still.
+    *sought = Some(NOW);
+    let (plan, _third) = sent(&mut activator, silo, Some(NOW + wait));
+    let Plan::Seek(_, question, by, late) = plan else {
+        panic!("the directory is not asked again");
+    };
+    assert_eq!((by, late.len()), (NOW + wait / 2, 2));
+    let settled = Settled {
+        key: GRAIN,
+        settlement: Settlement::Failed,
+        question,
+    };
+    let Plan::StartEach(_, replies) = activator.decide(silo, settled) else {
+        panic!("the message has no activation");
+    };
+    assert_eq!(replies.len(), 1);
 }
