@@ -62,6 +62,9 @@ pub(crate) struct Departure<B> {
     pub(crate) id: Option<u64>,
     /// The grain it is for, handed back.
     pub(crate) to: Callee<B>,
+    /// Its place in the order of all calls, which it brings back if it asks to
+    /// leave again.
+    pub(crate) place: u64,
     /// When it stops waiting for room, if it holds a turn of its grain's
     /// queue, which it has to give back.
     pub(crate) turn: Option<Duration>,
@@ -173,10 +176,11 @@ enum Fate {
 /// silo made as it asked to leave, and of one it sent on for another silo as
 /// that first came back. Each queue is sorted by it, however often a call
 /// leaves and comes back, so that a call passes none that was there before it,
-/// and calls that other silos keep sending do not pass those made here. Two
-/// count as new, and go last: a call that comes back although it was lost and
-/// its leave ended, and one this silo made that asks to leave again, as its
-/// link refused it.
+/// and calls that other silos keep sending do not pass those made here. One
+/// that this silo made brings its place back when it asks to leave again, as
+/// its link refused it, but younger ones may leave while it rests. A call that
+/// comes back although it was lost and its leave ended counts as new, and goes
+/// last.
 ///
 /// The turn of a call goes to the next one of its grain as its leave ends, or
 /// sooner if the call arrived or came back. There is room for a limited number
@@ -758,6 +762,7 @@ impl<S: Silo> Calls<S> {
 mod model;
 #[cfg(test)]
 mod tests {
+    use alloc::boxed::Box;
     use alloc::vec::Vec;
     use core::num::NonZeroUsize;
     use core::time::Duration;
@@ -906,14 +911,16 @@ mod tests {
 
         /// A call to grain `to` of this silo that did not leave yet.
         fn ask(&mut self, to: u8) -> (ReplyReceiver<Probe>, ReplyReceiver<Probe>) {
-            self.ask_at(to, START)
+            self.ask_at(to, None, START)
         }
 
-        /// One that is made at `now`: where its reply goes, and where its turn
+        /// One that is made at `now`, with the `place` it got when it asked
+        /// before, if it did: where its reply goes, and where its turn
         /// is granted.
         pub(super) fn ask_at(
             &mut self,
             to: u8,
+            place: Option<u64>,
             now: Duration,
         ) -> (ReplyReceiver<Probe>, ReplyReceiver<Probe>) {
             let (reply, replies): (ReplySender<Probe>, _) =
@@ -922,6 +929,7 @@ mod tests {
             let expect = Expect {
                 to: grain(to),
                 queues: true,
+                place,
                 reply,
                 decode: |_, _| None,
                 until: END,
@@ -934,10 +942,14 @@ mod tests {
 
     /// Whether the call waiting on `granted` may leave, on a turn.
     fn leaves(granted: &mut ReplyReceiver<Probe>) -> bool {
+        departure(granted).is_some_and(|departure| departure.turn.is_some())
+    }
+
+    /// How the call waiting on `granted` leaves, if it may.
+    pub(super) fn departure(granted: &mut ReplyReceiver<Probe>) -> Option<Box<Departure<Vec<u8>>>> {
         core::iter::from_fn(|| ChannelsOf::<Probe>::try_recv(granted))
             .flatten()
-            .filter_map(|reply| reply.0.downcast::<Departure<Vec<u8>>>().ok())
-            .any(|departure| departure.turn.is_some())
+            .find_map(|reply| reply.0.downcast().ok())
     }
 
     const fn leave(call: CallId<u8>) -> Allow<u8> {
@@ -1011,6 +1023,25 @@ mod tests {
         assert_eq!(on.all_leave(START), [3, 0, 1, 2]);
         assert!(leaves(&mut last));
         asked.clear();
+    }
+
+    /// A call that its link refused, and that asks to leave again in its place,
+    /// leaves before those that came after it.
+    #[test]
+    fn a_call_that_asks_again_keeps_its_place() {
+        let mut on = Fixture::new(Capacity::Unbounded);
+        on.full(sent_on(1), 1);
+        let (_first, mut refused) = on.ask(1);
+        let (_second, mut younger) = on.ask(1);
+        let (_third, mut last) = on.ask(1);
+        on.arrived(sent_on(1), START);
+        let first = departure(&mut refused).unwrap();
+        on.arrived(own(first.id.unwrap()), START);
+        let second = departure(&mut younger).unwrap();
+        let (_again, mut again) = on.ask_at(1, Some(first.place), START);
+        on.arrived(own(second.id.unwrap()), START);
+        assert!(!leaves(&mut last), "it lost its place");
+        assert!(leaves(&mut again));
     }
 
     /// Calls that a fence held back leave in their first order once it is

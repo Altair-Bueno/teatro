@@ -1044,39 +1044,197 @@ pub async fn offers_a_link_refuses_keep_their_place<H: Harness>(binding: H::Bind
     assert_eq!(join(asked, playing).await.0, [Ok(7); 3]);
 }
 
+/// Right with own calls to a counter that is full on [`THIRD`], each of which
+/// its link holds, and counter `other` there, which has room.
+struct Own<B: Binding> {
+    binding: B,
+    on: SentOn<B>,
+    held: Receiver<B, Held<B>>,
+    key: u32,
+    other: u32,
+}
+
+impl<B: Binding + SpawnLocal + Clone> Own<B> {
+    async fn new<H: Harness<Binding = B>>(binding: B, (key, other): (u32, u32)) -> Self {
+        let (gate, held) = B::Channels::channel(Capacity::Unbounded);
+        let links = Some(Holding::Abreast(gate));
+        // A turn that nobody gives back ends only after the test gave up.
+        let tuning = Tuning {
+            response_timeout: RESPONSE_TIMEOUT * 10,
+            ..Tuning::LOOSE
+        };
+        let on = SentOn::holding::<H>(&binding, key, offering(1), (tuning, links)).await;
+        assert_eq!(claims_as(on.right, THIRD, other).await, Ok(Ok(())));
+        Self {
+            binding,
+            on,
+            held,
+            key,
+            other,
+        }
+    }
+
+    /// Call the full counter, adding `n`.
+    fn ask(&self, n: u32) -> impl Future<Output = Result<u32, CallError>> + use<B> {
+        ask::<_, CounterApi, _>(self.on.right, self.key, Add(n))
+    }
+
+    /// The next request the link is handed.
+    async fn offer(&mut self) -> Held<B> {
+        reaches_link(&self.binding, &mut self.held).await
+    }
+
+    /// The link takes `offer`, and its grain answers `value`.
+    async fn serve(&mut self, offer: &Held<B>, value: u32) {
+        decided(offer, true);
+        let came = comes(&self.binding, &mut self.on.third).await;
+        let frame = told::<B>(came, Ok(()));
+        answered(self.on.right, THIRD, &frame, value).await;
+    }
+
+    /// Another call is served, which its link refuses `refusals` times first.
+    /// The calls grain heard by then of all that asked before it, and also of
+    /// those that asked again because the link refused them before it.
+    async fn catch_up(&mut self, refusals: usize) {
+        let asked = ask::<_, CounterApi, _>(self.on.right, self.other, Add(9));
+        let serving = async {
+            for _ in 0..refusals {
+                decided(&self.offer().await, false);
+            }
+            let offer = self.offer().await;
+            self.serve(&offer, 9).await;
+        };
+        assert_eq!(join(asked, serving).await.0, Ok(9));
+    }
+
+    /// The first call comes back from the full counter, and is offered again.
+    async fn comes_back(&mut self) -> Held<B> {
+        decided(&self.offer().await, true);
+        let came = comes(&self.binding, &mut self.on.third).await;
+        told::<B>(came, Err(Declined::Full));
+        self.offer().await
+    }
+}
+
 /// A silo's own call that waited for its turn, and that the link refuses then,
 /// gives the turn back at once: it gets another before its first one would end.
 pub async fn own_offers_a_link_refuses_free_their_turn<H: Harness>(binding: H::Binding) {
-    let key = 154;
-    let (gate, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let links = Some(Holding::Abreast(gate));
-    // Its first turn would end only after the test gave up.
-    let tuning = Tuning {
-        response_timeout: RESPONSE_TIMEOUT * 10,
-        ..Tuning::LOOSE
-    };
-    let mut on = SentOn::holding::<H>(&binding, key, offering(1), (tuning, links)).await;
-    let right = on.right;
-    let first = ask::<_, CounterApi, _>(right, key, Add(1));
+    let mut own = Own::new::<H>(binding, (154, 155)).await;
+    let first = own.ask(1);
     let playing = async {
-        decided(&reaches_link(&binding, &mut held).await, true);
-        told::<H::Binding>(comes(&binding, &mut on.third).await, Err(Declined::Full));
-        let offer = reaches_link(&binding, &mut held).await;
-        let second = ask::<_, CounterApi, _>(right, key, Add(2));
+        let offer = own.comes_back().await;
+        let second = own.ask(2);
         let playing = async {
-            // The second call joins the queue while the first has the turn.
-            binding.sleep(SETTLE).await;
-            decided(&offer, true);
-            let frame = told::<H::Binding>(comes(&binding, &mut on.third).await, Ok(()));
-            answered(right, THIRD, &frame, 7).await;
-            decided(&reaches_link(&binding, &mut held).await, false);
-            decided(&reaches_link(&binding, &mut held).await, true);
-            let frame = told::<H::Binding>(comes(&binding, &mut on.third).await, Ok(()));
-            answered(right, THIRD, &frame, 8).await;
+            own.catch_up(0).await;
+            own.serve(&offer, 7).await;
+            decided(&own.offer().await, false);
+            let offer = own.offer().await;
+            own.serve(&offer, 8).await;
         };
         join(second, playing).await.0
     };
     assert_eq!(join(first, playing).await, (Ok(7), Ok(8)));
+}
+
+/// A silo's own call that the link refuses leaves before those that came after
+/// it, once it asks again. A younger one may leave while it rests.
+pub async fn own_offers_a_link_refuses_keep_their_place<H: Harness>(binding: H::Binding) {
+    let mut own = Own::new::<H>(binding, (156, 157)).await;
+    let first = own.ask(1);
+    let playing = async {
+        let offer = own.comes_back().await;
+        let asked = join_all([2, 3, 4].map(|n| own.ask(n)));
+        let playing = async {
+            own.catch_up(0).await;
+            own.serve(&offer, 7).await;
+            let oldest = own.offer().await;
+            decided(&oldest, false);
+            let younger = own.offer().await;
+            assert_ne!(younger.payload, oldest.payload, "it did not rest");
+            own.catch_up(1).await;
+            own.serve(&younger, 7).await;
+            let next = own.offer().await;
+            assert_eq!(next.payload, oldest.payload, "it lost its place");
+            own.serve(&next, 7).await;
+            let last = own.offer().await;
+            own.serve(&last, 7).await;
+        };
+        join(asked, playing).await.0
+    };
+    let (first, asked) = join(first, playing).await;
+    assert_eq!((first, asked), (Ok(7), alloc::vec![Ok(7); 3]));
+}
+
+/// A silo's own call whose caller goes away while the link decides gives its
+/// turn back once the link refuses it, whether or not the caller was still
+/// there then. The next call leaves at once, and no drain waits.
+pub async fn offers_refused_once_their_caller_left_free_their_turn<H: Harness>(
+    binding: H::Binding,
+) {
+    for late in [false, true] {
+        caller_leaves::<H>(binding.clone(), (158, 159), late, false).await;
+    }
+}
+
+/// A silo's own call whose caller goes away while the link decides keeps its
+/// turn when the link takes it, until the full grain's silo says how it fared:
+/// the next call leaves only then.
+pub async fn offers_taken_once_their_caller_left_keep_their_turn<H: Harness>(binding: H::Binding) {
+    for late in [false, true] {
+        caller_leaves::<H>(binding.clone(), (160, 161), late, true).await;
+    }
+}
+
+/// The caller of a call that the link holds goes away, before the link decided
+/// or, if `late`, before it read that. The link `takes` the call or refuses
+/// it. Another call waits behind it, and a drain ends the test.
+async fn caller_leaves<H: Harness>(binding: H::Binding, keys: (u32, u32), late: bool, takes: bool) {
+    let mut own = Own::new::<H>(binding.clone(), keys).await;
+    let first = own.ask(1);
+    let playing = async {
+        let offer = own.comes_back().await;
+        let mut leaving = alloc::boxed::Box::pin(own.ask(2));
+        let playing = async {
+            own.catch_up(0).await;
+            own.serve(&offer, 7).await;
+            own.offer().await
+        };
+        let Either::Right((offer, _)) = select(&mut leaving, pin!(playing)).await else {
+            unreachable!("the call ended before the link had it");
+        };
+        let last = own.ask(3);
+        let playing = async {
+            own.catch_up(0).await;
+            let mut leaving = Some(leaving);
+            if !late {
+                leaving = None;
+                own.catch_up(0).await;
+            }
+            decided(&offer, takes);
+            let came = if takes {
+                Some(comes(&binding, &mut own.on.third).await)
+            } else {
+                None
+            };
+            if late {
+                own.catch_up(0).await;
+            }
+            drop(leaving);
+            if let Some(came) = came {
+                // Each fails if the last call is offered instead.
+                own.catch_up(0).await;
+                own.catch_up(0).await;
+                told::<H::Binding>(came, Ok(()));
+            }
+            let offer = own.offer().await;
+            own.serve(&offer, 8).await;
+        };
+        join(last, playing).await.0
+    };
+    assert_eq!(join(first, playing).await, (Ok(7), Ok(8)), "late: {late}");
+    let drained = own.on.running.drain(DrainConfig::default());
+    let drained = in_time(&binding, "the drain", drained).await;
+    assert!(drained.is_clean(), "{drained:?}");
 }
 
 /// Expands the scenario of a full grain whose local callers never stop, for a

@@ -44,6 +44,7 @@ use crate::cluster::Served;
 use crate::cluster::encode;
 use crate::config::Deferral;
 use crate::config::DrainConfig;
+use crate::delivery::Turn;
 use crate::spawner::Refused;
 #[cfg(feature = "tracing")]
 use crate::trace::Cause;
@@ -161,6 +162,8 @@ struct Calling<S: Silo> {
     decode: crate::cluster::Decoder<S>,
     /// When it stops waiting.
     ends: Duration,
+    /// The place of its call in the order of all calls, once it asked to leave.
+    place: Option<u64>,
 }
 
 enum Outcome<S: Silo> {
@@ -168,6 +171,7 @@ enum Outcome<S: Silo> {
     Await(ReplySender<S>, Option<Calling<S>>),
     Owe(Owed<S>),
     Board(ReplySender<S>, &'static S, Berth<PeerOf<S>>),
+    Offer(ReplySender<S>, Box<Turn<S>>),
     Continue(&'static S, Continue<S>),
 }
 
@@ -189,6 +193,15 @@ impl<S: Silo> Outcome<S> {
                     crate::delivery::give_back(silo, berth, false);
                 }
                 let _gone = ChannelsOf::<S>::try_send(&sender, outcome);
+            }
+            Self::Offer(sender, turn) => {
+                let refused = crate::delivery::refused(&outcome);
+                let heard = ChannelsOf::<S>::try_send(&sender, outcome).is_ok();
+                // The turn of a call whose link took it, or never said, is not
+                // this one's to give back.
+                if heard || !refused {
+                    turn.hand();
+                }
             }
             Self::Continue(silo, next) => next.proceed(silo, outcome, owed),
         }
@@ -241,7 +254,14 @@ impl<S: Silo> Sink<S> {
         ends: Duration,
     ) -> Self {
         Self {
-            outcome: Some(Outcome::Await(sender, Some(Calling { decode, ends }))),
+            outcome: Some(Outcome::Await(
+                sender,
+                Some(Calling {
+                    decode,
+                    ends,
+                    place: None,
+                }),
+            )),
             wire: None,
         }
     }
@@ -264,6 +284,16 @@ impl<S: Silo> Sink<S> {
     ) -> Self {
         Self {
             outcome: Some(Outcome::Board(sender, silo, berth)),
+            wire: None,
+        }
+    }
+
+    /// A caller awaits whether a link takes the call offered on `turn`: once
+    /// the link refused it, the turn comes back, from the caller if it hears
+    /// so, and from here if it is gone.
+    pub(crate) fn offered(sender: ReplySender<S>, turn: Turn<S>) -> Self {
+        Self {
+            outcome: Some(Outcome::Offer(sender, Box::new(turn))),
             wire: None,
         }
     }
@@ -297,7 +327,11 @@ impl<S: Silo> Sink<S> {
         match self.outcome.take() {
             Some(Outcome::Owe(mut owed)) => owed.0.take(),
             Some(
-                Outcome::Ignore | Outcome::Await(..) | Outcome::Board(..) | Outcome::Continue(..),
+                Outcome::Ignore
+                | Outcome::Await(..)
+                | Outcome::Board(..)
+                | Outcome::Offer(..)
+                | Outcome::Continue(..),
             )
             | None => None,
         }
@@ -314,7 +348,11 @@ impl<S: Silo> Sink<S> {
         match &self.outcome {
             Some(Outcome::Await(sender, _)) => Some(sender.clone()),
             Some(
-                Outcome::Ignore | Outcome::Owe(_) | Outcome::Board(..) | Outcome::Continue(..),
+                Outcome::Ignore
+                | Outcome::Owe(_)
+                | Outcome::Board(..)
+                | Outcome::Offer(..)
+                | Outcome::Continue(..),
             )
             | None => None,
         }
@@ -334,7 +372,10 @@ impl<S: Silo> Sink<S> {
     /// Whether a caller awaits the reply.
     #[cfg(feature = "tracing")]
     const fn awaits(&self) -> bool {
-        matches!(self.outcome, Some(Outcome::Await(..) | Outcome::Board(..)))
+        matches!(
+            self.outcome,
+            Some(Outcome::Await(..) | Outcome::Board(..) | Outcome::Offer(..))
+        )
     }
 
     /// Whether the outcome becomes a message to another grain.
@@ -346,7 +387,13 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn continuation(&self) -> Option<Continuation<BufferOf<S>>> {
         match &self.outcome {
             Some(Outcome::Continue(silo, next)) => next.continuation(silo),
-            Some(Outcome::Ignore | Outcome::Await(..) | Outcome::Owe(_) | Outcome::Board(..))
+            Some(
+                Outcome::Ignore
+                | Outcome::Await(..)
+                | Outcome::Owe(_)
+                | Outcome::Board(..)
+                | Outcome::Offer(..),
+            )
             | None => None,
         }
     }
@@ -355,7 +402,13 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn wanted(&self) -> Wanted {
         match &self.outcome {
             Some(Outcome::Continue(_, next)) => next.wanted(),
-            Some(Outcome::Ignore | Outcome::Await(..) | Outcome::Owe(_) | Outcome::Board(..))
+            Some(
+                Outcome::Ignore
+                | Outcome::Await(..)
+                | Outcome::Owe(_)
+                | Outcome::Board(..)
+                | Outcome::Offer(..),
+            )
             | None => Wanted::Reply,
         }
     }
@@ -366,7 +419,11 @@ impl<S: Silo> Sink<S> {
         match &self.outcome {
             Some(Outcome::Await(_, calling)) => calling.map(|calling| calling.decode),
             Some(
-                Outcome::Ignore | Outcome::Owe(_) | Outcome::Board(..) | Outcome::Continue(..),
+                Outcome::Ignore
+                | Outcome::Owe(_)
+                | Outcome::Board(..)
+                | Outcome::Offer(..)
+                | Outcome::Continue(..),
             )
             | None => None,
         }
@@ -377,7 +434,13 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn caller(&self) -> Option<(PeerOf<S>, u64)> {
         match &self.outcome {
             Some(Outcome::Continue(_, next)) => next.caller(),
-            Some(Outcome::Ignore | Outcome::Await(..) | Outcome::Owe(_) | Outcome::Board(..))
+            Some(
+                Outcome::Ignore
+                | Outcome::Await(..)
+                | Outcome::Owe(_)
+                | Outcome::Board(..)
+                | Outcome::Offer(..),
+            )
             | None => None,
         }
     }
@@ -388,7 +451,31 @@ impl<S: Silo> Sink<S> {
         match &self.outcome {
             Some(Outcome::Await(_, calling)) => calling.map(|calling| calling.ends),
             Some(Outcome::Continue(_, next)) => next.ends(),
-            Some(Outcome::Ignore | Outcome::Owe(_) | Outcome::Board(..)) | None => None,
+            Some(Outcome::Ignore | Outcome::Owe(_) | Outcome::Board(..) | Outcome::Offer(..))
+            | None => None,
+        }
+    }
+
+    /// The place of the call whose caller awaits the reply, if it asked to
+    /// leave before.
+    pub(crate) fn place(&self) -> Option<u64> {
+        match &self.outcome {
+            Some(Outcome::Await(_, calling)) => calling.and_then(|calling| calling.place),
+            Some(
+                Outcome::Ignore
+                | Outcome::Owe(_)
+                | Outcome::Board(..)
+                | Outcome::Offer(..)
+                | Outcome::Continue(..),
+            )
+            | None => None,
+        }
+    }
+
+    /// The call has `place`, which it keeps when it asks to leave again.
+    pub(crate) const fn keep_place(&mut self, place: u64) {
+        if let Some(Outcome::Await(_, Some(calling))) = &mut self.outcome {
+            calling.place = Some(place);
         }
     }
 

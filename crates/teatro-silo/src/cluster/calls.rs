@@ -123,6 +123,8 @@ pub struct Expect<S: Silo> {
     /// Whether it waits for a turn while that grain has a queue, rather than
     /// leave at once.
     pub queues: bool,
+    /// Its place in the order of all calls, if it asked to leave before.
+    pub place: Option<u64>,
     /// Where the reply goes.
     pub reply: ReplySender<S>,
     /// Reads the reply.
@@ -321,11 +323,11 @@ impl<S: Silo> Landing<S> {
 
     /// Give back the turn of `call`, or tell that nobody knows how the call
     /// fared if it is `lost`; whether the calls grain is there to hear it. The
-    /// channel has room for each turn there is, so only a turn given back
-    /// twice, or once its call was given up, can find it full. A word that
-    /// is dropped costs no turn, as the next call has it once the leave of this
-    /// one ended, but drains wait for the call until it is given up, and then
-    /// do not end clean.
+    /// channel has room for each turn there is, so only a second word
+    /// of a call, or one of a call that was given up, can find it full. A word
+    /// that is dropped costs no turn, as the next call has it once the leave of
+    /// this one ended, but drains wait for the call until it is given up, and
+    /// then do not end clean.
     pub(crate) fn free(&self, call: CallId<PeerOf<S>>, lost: bool) -> bool {
         ChannelsOf::<S>::try_send(&self.turns, (call, lost)).is_ok()
     }
@@ -680,7 +682,7 @@ impl<S: Silo> Calls<S> {
 
     fn expect(&mut self, now: Duration, expect: Expect<S>) {
         self.expire(now);
-        let order = self.queues.place();
+        let order = expect.place.unwrap_or_else(|| self.queues.place());
         if expect.queues && self.queues.has(&expect.to) {
             self.wait_in_line(now, expect, order);
         } else {
@@ -716,6 +718,7 @@ impl<S: Silo> Calls<S> {
         let departure = Departure {
             id,
             to,
+            place: order,
             turn: turn.filter(|_| id.is_some()),
             waited,
         };
@@ -1199,6 +1202,7 @@ pub(crate) mod tests {
         let expect = Expect {
             to,
             queues: true,
+            place: None,
             reply,
             decode: |_, _| None,
             until: Duration::MAX,

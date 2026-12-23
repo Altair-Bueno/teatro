@@ -15614,6 +15614,9 @@ macro_rules! conformance_tests {
             drains_wait_for_offers_whose_receipt_is_late,
             offers_a_link_refuses_keep_their_place,
             own_offers_a_link_refuses_free_their_turn,
+            own_offers_a_link_refuses_keep_their_place,
+            offers_refused_once_their_caller_left_free_their_turn,
+            offers_taken_once_their_caller_left_keep_their_turn,
         );
         $crate::conformance_tests!(@delivery $harness;
             messages_outlast_activations_that_idle_out,
