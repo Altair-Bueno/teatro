@@ -9784,6 +9784,87 @@ pub async fn drains_count_the_wait_for_a_silo_from_when_the_directory_answers<H:
     assert_eq!(clock_slots(left).await, Ok(1), "the timer did not move");
 }
 
+/// Settings of a cluster whose directory misses the release of the grains a
+/// drain retires: a silo soon tells it again what it did not hear.
+fn missed_release() -> ClusterConfig {
+    ClusterConfig::builder()
+        .renew_every(RESPONSE_TIMEOUT / 10)
+        .fenced_retry(RESPONSE_TIMEOUT / 50)
+        .build()
+}
+
+/// Start `drain` while the directory fails, until the reminder grain of
+/// counter `key` retired and its release was lost, and have the directory
+/// answer again.
+async fn release_lost<B: Binding>(
+    binding: &B,
+    right: Client<Kit<B>>,
+    key: u32,
+    drain: impl Future<Output = Drained> + Unpin,
+) {
+    assert_eq!(reminders_held(right, key).await, Some(RIGHT));
+    assert_eq!(directory(right, Outage(true)).await, Ok(()));
+    let drained = ended_within(binding, RESPONSE_TIMEOUT / 2, drain).await;
+    assert_eq!(drained, None, "the drain ended without a directory");
+    assert_eq!(reminders_held(right, key).await, Some(RIGHT));
+    assert_eq!(directory(right, Outage(false)).await, Ok(()));
+}
+
+/// A directory that missed the release of a grain a drain retired goes on
+/// naming the draining silo: that one releases it again, so that a silo
+/// that joins takes the grain, its timer and its messages during the drain.
+pub async fn drains_free_grains_whose_release_was_lost<H: Harness>(binding: H::Binding) {
+    let (right, running, late) = lone_silo::<H>(binding.clone(), false, missed_release());
+    let due = RESPONSE_TIMEOUT * 2;
+    assert_eq!(count(right, 212).await, Ok(0));
+    time(right, 212, "once", adding(due, None, 1)).await;
+    let armed = binding.now();
+    let mut drain = Box::pin(running.drain(DrainConfig::default()));
+    release_lost(&binding, right, 212, &mut drain).await;
+    let left = late.join();
+    let drained = ended_within(&binding, DRAINED, drain).await;
+    assert_eq!(drained, Some(Drained::default()));
+    assert_eq!(reminders_held(right, 212).await, Some(LEFT));
+    binding
+        .sleep((armed + due).saturating_sub(binding.now()))
+        .await;
+    assert!(
+        eventually(&binding, || async { count(left, 212).await == Ok(1) }).await,
+        "the timer never fired"
+    );
+    binding.sleep(due).await;
+    assert_eq!(count(left, 212).await, Ok(1), "the timer fired twice");
+}
+
+/// The last silo of a cluster ends its drain although the directory missed
+/// the release of a grain with a timer.
+pub async fn last_silos_drain_although_a_release_was_lost<H: Harness>(binding: H::Binding) {
+    let (right, running, _late) = lone_silo::<H>(binding.clone(), false, missed_release());
+    time(right, 213, "late", adding(DRAINED * 100, None, 1)).await;
+    let mut drain = Box::pin(running.drain(DrainConfig::default()));
+    release_lost(&binding, right, 213, &mut drain).await;
+    let drained = ended_within(&binding, DRAINED, drain).await;
+    assert_eq!(drained, Some(Drained::default()));
+}
+
+/// The last silo drained again, after a turn outlasted its first drain and
+/// left it fenced for good, still ends although a timer is armed.
+pub async fn last_silos_left_fenced_drain_while_timers_are_armed<H: Harness>(binding: H::Binding) {
+    let (right, running, _late) = lone_silo::<H>(binding.clone(), false, ClusterConfig::default());
+    time(right, 214, "late", adding(DRAINED * 100, None, 1)).await;
+    let busy = Busy {
+        duration: RESPONSE_TIMEOUT,
+    };
+    let grain = GrainId::<CounterApi>::new(215);
+    assert!(right.post_local(&grain, busy).await.is_ok());
+    let window = DrainConfig::builder().window(Some(RETIRING)).build();
+    let drained = running.drain(window).await;
+    assert!(drained.cut_short, "the turn did not outlast the drain");
+    let drain = running.drain(DrainConfig::default());
+    let drained = ended_within(&binding, DRAINED, drain).await;
+    assert_eq!(drained, Some(Drained::default()));
+}
+
 /// The one-shot timers of many grains move at a drain through views of the
 /// directory whose mailboxes hold only a few requests: each still fires
 /// once.
@@ -14588,6 +14669,9 @@ macro_rules! conformance_tests {
             silos_joining_as_the_last_one_drains_take_its_timers,
             drains_keep_timers_while_the_directory_is_silent,
             drains_count_the_wait_for_a_silo_from_when_the_directory_answers,
+            drains_free_grains_whose_release_was_lost,
+            last_silos_drain_although_a_release_was_lost,
+            last_silos_left_fenced_drain_while_timers_are_armed,
             timers_of_many_grains_move_through_a_narrow_directory,
             stops_from_another_silo_win_while_the_timer_s_grain_is_busy,
             stops_win_while_the_timer_s_grain_is_busy_elsewhere,

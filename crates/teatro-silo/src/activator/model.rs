@@ -4,7 +4,8 @@
 //! The directory follows the contract of
 //! [`conformance::directory`](crate::conformance::directory). Requests under
 //! way are served in any order, and answers arrive in any order, or as a
-//! failure although the request was served.
+//! failure although the request was served. A release may never be served,
+//! which nobody hears.
 //!
 //! Left out:
 //!
@@ -169,6 +170,8 @@ enum Event {
     Serves(Request),
     /// The answer to a question arrives.
     Answers(Question),
+    /// The directory never serves a release, though it goes on.
+    Drops(Request),
     /// An answer is lost, and reported as a failure.
     Loses(Question),
     /// An idle activation closes its mailbox.
@@ -212,6 +215,7 @@ struct Budget {
     asks: u8,
     timeouts: u8,
     losses: u8,
+    drops: u8,
     closes: u8,
     claims: u8,
     fences: u8,
@@ -264,6 +268,11 @@ struct World {
     accounted: usize,
     /// Senders of a draining silo dropped without an answer.
     dropped: usize,
+    /// Up to which number claims may stand although nothing runs, as their
+    /// release was dropped.
+    unreleased: Option<ClaimNumber>,
+    /// Claims asked for once the silo drains.
+    late: usize,
     /// Senders told of a fence that did not stand since they asked.
     misled: usize,
     fenced: bool,
@@ -307,6 +316,8 @@ impl World {
             taken_in: 0,
             accounted: 0,
             dropped: 0,
+            unreleased: None,
+            late: 0,
             misled: 0,
             fenced: false,
             lapsed: false,
@@ -320,7 +331,10 @@ impl World {
     fn act(&mut self, plan: Plan<ModelApi, Node, u32>) {
         match plan {
             Plan::Done => {}
-            Plan::Claim(_, claim) => self.requests.push(Request::Claim(claim)),
+            Plan::Claim(_, claim) => {
+                self.late += usize::from(self.activator.draining);
+                self.requests.push(Request::Claim(claim));
+            }
             Plan::Locate(_, question) => self.requests.push(Request::Lookup(question)),
             Plan::Release(_, claim) => self.requests.push(Request::Release(claim, None)),
             Plan::Hand(_, claim, question) => {
@@ -466,24 +480,30 @@ impl World {
         self.act(plan);
     }
 
+    /// A sender asks for the grain, trusting where the activator remembers it
+    /// to live unless `fresh`.
+    fn ask(&mut self, crosses: bool, fresh: bool) {
+        let (reply, answer) = Wires::channel(Capacity::ONE);
+        self.senders.push(Sender {
+            answer,
+            draining: self.activator.draining,
+            fenced: self.fenced,
+        });
+        let resolve = Resolve {
+            key: GRAIN,
+            reply,
+            fresh,
+            crosses,
+        };
+        let plan = self.activator.decide(self.silo, resolve);
+        self.act(plan);
+    }
+
     fn step(&mut self, event: Event) {
         match event {
             Event::Asks { crosses } => {
                 self.left.asks -= 1;
-                let (reply, answer) = Wires::channel(Capacity::ONE);
-                self.senders.push(Sender {
-                    answer,
-                    draining: self.activator.draining,
-                    fenced: self.fenced,
-                });
-                let resolve = Resolve {
-                    key: GRAIN,
-                    reply,
-                    fresh: false,
-                    crosses,
-                };
-                let plan = self.activator.decide(self.silo, resolve);
-                self.act(plan);
+                self.ask(crosses, false);
             }
             Event::TimesOut => {
                 self.left.timeouts -= 1;
@@ -492,6 +512,14 @@ impl World {
                 }
             }
             Event::Serves(request) => self.serve(request),
+            Event::Drops(request) => {
+                self.left.drops -= 1;
+                self.requests.retain(|under_way| *under_way != request);
+                if let Request::Release(claim, then) = request {
+                    self.unreleased = self.unreleased.max(Some(claim));
+                    self.requests.extend(then.map(Request::Lookup));
+                }
+            }
             Event::Answers(question) => self.answer(question, false),
             Event::Loses(question) => {
                 self.left.losses -= 1;
@@ -600,7 +628,12 @@ impl World {
         if left.timeouts > 0 && waiting {
             events.push(Event::TimesOut);
         }
-        events.extend(self.requests.iter().copied().map(Event::Serves));
+        for request in self.requests.iter().copied() {
+            events.push(Event::Serves(request));
+            if left.drops > 0 && matches!(request, Request::Release(..)) {
+                events.push(Event::Drops(request));
+            }
+        }
         for (question, settlement) in &self.answers {
             events.push(Event::Answers(*question));
             if left.losses > 0 && *settlement != Settlement::Failed {
@@ -670,6 +703,7 @@ impl World {
         }
         let covered = claim.is_none_or(|claim| {
             self.covered() >= Some(claim)
+                || self.unreleased >= Some(claim)
                 || self
                     .requests
                     .iter()
@@ -681,6 +715,9 @@ impl World {
         });
         if !covered {
             return Some("nobody will give a claim back");
+        }
+        if self.late > 0 {
+            return Some("a draining silo claimed the grain");
         }
         if self.dropped > 0 {
             return Some("a sender of a draining silo was dropped");
@@ -694,9 +731,8 @@ impl World {
         None
     }
 
-    /// Deliver everything and end every activation, and tell what is wrong
-    /// then.
-    fn finish(mut self) -> Option<&'static str> {
+    /// Deliver everything and end every activation.
+    fn run_down(&mut self) {
         loop {
             if let Some(request) = self.requests.first().copied() {
                 self.serve(request);
@@ -710,6 +746,21 @@ impl World {
                 break;
             }
             self.listen();
+        }
+    }
+
+    /// Deliver everything and end every activation, and tell what is wrong
+    /// then. A claim whose release was dropped may stand until a sender asks
+    /// for the grain again.
+    fn finish(mut self) -> Option<&'static str> {
+        self.run_down();
+        if self.unreleased.is_some() && self.claim().is_some() {
+            if self.fenced {
+                self.step(Event::Renewal);
+            }
+            self.ask(false, true);
+            self.run_down();
+            self.unreleased = None;
         }
         if self.holder.is_some_and(|(silo, _)| silo == THIS) {
             return Some("a claim stands in the end");
@@ -727,6 +778,26 @@ impl World {
             return Some("the drain never ends");
         }
         self.wrong()
+    }
+
+    /// What the slot is, how many wait in it, and two flags of its own.
+    fn waits(&self) -> (u8, usize, bool, bool) {
+        match self.activator.slots.get(&GRAIN) {
+            Some(Slot::Pending {
+                parked,
+                since,
+                fenced,
+                ..
+            }) => (1, parked.len(), since.is_zero(), *fenced),
+            Some(Slot::Active(active)) => (
+                2,
+                active.waiting.len(),
+                active.parking.is_some(),
+                active.fenced,
+            ),
+            Some(Slot::Elsewhere { .. }) => (3, 0, false, false),
+            None => (0, 0, false, false),
+        }
     }
 
     /// Everything the rest of an order depends on. Of the numbers of
@@ -749,8 +820,12 @@ impl World {
         asked.dedup();
         let rank = |number: u64| asked.partition_point(|lower| *lower < number);
         let of = |question: Question| {
-            let claims = matches!(question, Question::Claim(_));
-            (claims, rank(question.number()))
+            let kind = match question {
+                Question::Claim(_) => 0,
+                Question::Lookup(_) => 1,
+                Question::Handed(_) => 2,
+            };
+            (kind, rank(question.number()))
         };
         let previous = match slot {
             Some(Slot::Pending { previous, .. }) => previous.as_ref(),
@@ -763,28 +838,12 @@ impl World {
         known.sort_unstable();
         known.dedup();
         let age = |generation: u64| known.partition_point(|older| *older < generation);
-        let waits = match slot {
-            Some(Slot::Pending {
-                parked,
-                since,
-                fenced,
-                ..
-            }) => (1, parked.len(), since.is_zero(), *fenced),
-            Some(Slot::Active(active)) => (
-                2,
-                active.waiting.len(),
-                active.parking.is_some(),
-                active.fenced,
-            ),
-            Some(Slot::Elsewhere { .. }) => (3, 0, false, false),
-            None => (0, 0, false, false),
-        };
         let mut requests: Vec<_> = self
             .requests
             .iter()
             .map(|request| match *request {
                 Request::Claim(claim) => (0, rank(claim.0), None),
-                Request::Lookup(question) => (1, rank(question.number()), None),
+                Request::Lookup(question) => (1, rank(question.number()), Some(of(question))),
                 Request::Release(claim, then) => (2, rank(claim.0), then.map(of)),
             })
             .collect();
@@ -796,7 +855,7 @@ impl World {
             .collect();
         answers.sort_unstable();
         State {
-            waits,
+            waits: self.waits(),
             settles: (question.map(of), claim.map(|claim| rank(claim.0))),
             held: held.map(age),
             requests,
@@ -824,6 +883,7 @@ impl World {
                 self.refusing,
                 self.activator.lapse.is_some(),
             ],
+            unreleased: self.claim() <= self.unreleased,
             meanwhile: self.meanwhile.len(),
             owed: (
                 self.taken_in - self.accounted,
@@ -861,6 +921,7 @@ struct State {
     ended: Vec<usize>,
     holder: Option<(u8, usize)>,
     flags: [bool; 6],
+    unreleased: bool,
     /// How much happens to the lease while the activator next asks the
     /// spawner, which tells the lists in [`MEANWHILE`] apart.
     meanwhile: usize,
@@ -874,13 +935,15 @@ struct State {
 /// drains it holds.
 type Ran = (usize, Option<usize>, [bool; 3], Vec<usize>);
 
-/// Whether a question is a claim, and its place among those left.
-type Asked = (bool, usize);
+/// Which kind a question is of, and its place among those left.
+type Asked = (u8, usize);
 
 impl Question {
     const fn number(self) -> u64 {
         match self {
-            Self::Claim(ClaimNumber(number)) | Self::Lookup(number) => number,
+            Self::Claim(ClaimNumber(number)) | Self::Lookup(number) | Self::Handed(number) => {
+                number
+            }
         }
     }
 }
@@ -976,6 +1039,9 @@ impl Explorer {
 #[case::fenced(Budget { asks: 3, timeouts: 1, fences: 2, claims: 1, ..Budget::default() })]
 #[case::fenced_while_starting(Budget { asks: 3, closes: 1, claims: 1, refusals: 1, meanwhiles: 1, ..Budget::default() })]
 #[case::draining(Budget { asks: 4, timeouts: 1, losses: 1, drains: 1, claims: 1, ..Budget::default() })]
+#[case::releases_dropped(Budget { asks: 3, drops: 2, closes: 1, claims: 1, ..Budget::default() })]
+#[case::releases_dropped_and_draining(Budget { asks: 4, drops: 2, drains: 1, losses: 1, timeouts: 1, claims: 1, ..Budget::default() })]
+#[case::releases_dropped_and_fenced(Budget { asks: 3, drops: 1, drains: 1, fences: 1, ..Budget::default() })]
 #[case::fenced_and_draining(Budget { asks: 3, timeouts: 1, fences: 1, drains: 1, claims: 1, ..Budget::default() })]
 #[case::drained_twice(Budget { asks: 3, fences: 1, drains: 2, ..Budget::default() })]
 fn every_order_keeps_one_claim_for_one_activation(
@@ -1015,7 +1081,7 @@ fn claims_that_land_after_a_hand_over_are_given_back() {
         ..Budget::default()
     };
     let claim = ClaimNumber(1);
-    let (lookup, next) = (Question::Lookup(2), Question::Lookup(3));
+    let (lookup, next) = (Question::Lookup(2), Question::Handed(3));
     let events = [
         Event::Asks { crosses: false },
         Event::TimesOut,

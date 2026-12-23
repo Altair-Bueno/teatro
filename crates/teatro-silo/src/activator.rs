@@ -297,6 +297,9 @@ pub enum Question {
     Claim(ClaimNumber),
     /// Where the grain lives.
     Lookup(u64),
+    /// Where the grain lives, once the directory was asked to release what
+    /// this silo claimed of it.
+    Handed(u64),
 }
 
 /// The directory answered a claim or a lookup of `key`.
@@ -497,6 +500,8 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     generations: u64,
     /// The number of the last question to the directory.
     questions: u64,
+    /// The highest number the activator ever asked to claim a grain under.
+    claimed: Option<ClaimNumber>,
     draining: bool,
     /// Whether the window of the drain passed: senders to grains still
     /// retiring are dropped, until the silo is fenced, and wait from then on.
@@ -572,6 +577,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             remembered: 0,
             generations: 0,
             questions: 0,
+            claimed: None,
             draining: false,
             overdue: false,
             drained: None,
@@ -1055,7 +1061,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 Question::Claim(claim) if !elsewhere && covered < Some(claim) => {
                     Plan::Release(key, claim)
                 }
-                Question::Claim(_) | Question::Lookup(_) => Plan::Done,
+                Question::Claim(_) | Question::Lookup(_) | Question::Handed(_) => Plan::Done,
             };
         }
         let Some(Slot::Pending {
@@ -1069,8 +1075,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             return Plan::Done;
         };
         if self.draining && !elsewhere {
-            let nowhere = matches!(settlement, Settlement::Nowhere | Settlement::Draining);
-            return self.settle_draining(silo, key, parked, (previous, claim), nowhere);
+            let answer = (answered, settlement);
+            return self.settle_draining(silo, key, parked, (previous, claim), answer);
         }
         if let Some(lapse) = self.lapse
             && !elsewhere
@@ -1135,32 +1141,61 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// holds it, while this silo drains: let go of what this silo may have
     /// claimed and ask again where the grain lives, or tell the senders
     /// `parked` to ask again while no other silo may host it, which only an
-    /// answer that named none, `nowhere`, says for certain. They are told so
-    /// too while `previous` is still ending, which keeps the claim until then:
-    /// they wait for that when they ask again.
+    /// answer that named none says for certain, whatever became of this
+    /// silo's lease. They are told so too while `previous` is still ending,
+    /// which keeps the claim until then: they wait for that when they ask
+    /// again.
+    ///
+    /// When the directory names this silo although nothing of the grain runs
+    /// or is claimed here, a release may have been lost, or a claim served
+    /// after it, and other silos would send the grain's messages here until
+    /// this one left. So it releases the grain again, up to the highest number
+    /// it ever asked any claim under. That number stands since the drain
+    /// began, as a draining silo claims nothing, so no newer claim exists that
+    /// the release could remove; and a release removes only claims of the
+    /// silo that asks, never another's. It does so once per lookup, since the
+    /// directory may also name this silo for an advertisement it did not
+    /// withdraw yet. Outside a drain a lost release needs nothing: the silo is
+    /// sent the grain's messages and claims it again.
     fn settle_draining(
         &mut self,
         silo: &'static S,
         key: I::Key,
         parked: Vec<Resolver<I, S, Q>>,
         (previous, claim): Held<I, S, Q>,
-        nowhere: bool,
+        (question, settlement): (Question, Settlement<PeerOf<S>>),
     ) -> Plan<I, S, Q> {
-        if let Some(claim) = claim
+        let left = settlement == Settlement::Placed && !matches!(question, Question::Handed(_));
+        let stale = claim.or_else(|| self.claimed.filter(|_| left));
+        if let Some(claim) = stale
             && previous.is_none()
             && !parked.is_empty()
         {
-            let question = self.look_up(silo, &key, parked, (None, None));
-            return Plan::Hand(key, claim, question);
+            return self.hand(silo, key, claim, parked);
         }
+        let nowhere = matches!(settlement, Settlement::Nowhere | Settlement::Draining);
         for reply in &parked {
             match self.lapse {
+                _ if nowhere && previous.is_none() => Self::nowhere(reply),
                 Some(lapse) => Self::refuse(silo, reply, lapse),
-                None if nowhere && previous.is_none() => Self::nowhere(reply),
                 None => Self::ask_again(reply),
             }
         }
         self.leave(key, (previous, claim))
+    }
+
+    /// Release the claims of `key` up to `claim`, and then ask where it lives,
+    /// for the senders `parked`.
+    fn hand(
+        &mut self,
+        silo: &'static S,
+        key: I::Key,
+        claim: ClaimNumber,
+        parked: Vec<Resolver<I, S, Q>>,
+    ) -> Plan<I, S, Q> {
+        let question = Question::Handed(self.number());
+        self.ask(silo, &key, question, parked, (None, None));
+        Plan::Hand(key, claim, question)
     }
 
     /// Claim `key` for the senders `parked`, its activation following
@@ -1173,6 +1208,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         previous: Option<Active<I, S, Q>>,
     ) -> Plan<I, S, Q> {
         let claim = ClaimNumber(self.number());
+        self.claimed = Some(claim);
         let question = Question::Claim(claim);
         self.ask(silo, &key, question, parked, (previous, Some(claim)));
         Plan::Claim(key, claim)
@@ -1347,8 +1383,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Plan::Release(key, claim)
         } else {
             self.hand_parked(key.clone(), parking);
-            let question = self.look_up(silo, &key, waiting, (None, None));
-            Plan::Hand(key, claim, question)
+            self.hand(silo, key, claim, waiting)
         }
     }
 
