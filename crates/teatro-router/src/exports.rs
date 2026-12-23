@@ -17,28 +17,15 @@ use teatro::runtime::Crosses;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
-use teatro::system::LinkApi;
 use teatro::system::Publish;
 use teatro::system::StreamApi;
 use teatro::system::Topic;
-use teatro_silo::ActivatorApi;
 use teatro_silo::Awaits;
 use teatro_silo::Binding;
-use teatro_silo::BufferOf;
-use teatro_silo::CallsApi;
 use teatro_silo::Client;
-use teatro_silo::Envelope;
 use teatro_silo::FrameSize;
-use teatro_silo::Mail;
-use teatro_silo::Mailbox;
-use teatro_silo::PeerOf;
-use teatro_silo::ReplyReceiver;
-use teatro_silo::ReplySender;
-use teatro_silo::Resolution;
-use teatro_silo::Resolver;
-use teatro_silo::Route;
-use teatro_silo::SendChannels;
 use teatro_silo::Sends;
+use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::encode_growing;
 
@@ -71,22 +58,8 @@ impl<S, J, M> Reach<J, M> for S
 where
     J: Receives<M>,
     M: Message<Reply: Send> + Send,
-    ReplyReceiver<S>: Send,
-    S: Route<J> + Sync,
+    S: SharedRoute<J>,
     J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
-    ChannelsOf<S>: SendChannels,
-    Envelope<J, S, Mail<J, S>>: Send,
-    Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-    Mailbox<J, S, Mail<J, S>>: Send,
-    Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-    Resolution<J, S, Mail<J, S>>: Send,
-    Resolver<J, S, Mail<J, S>>: Send,
-    <S::Binding as Binding>::Sleep: Send,
-    ReplySender<S>: Send,
-    Mailbox<CallsApi<S>, S>: Send,
-    Envelope<CallsApi<S>, S>: Send,
-    Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-    Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
 {
     fn ask(
         &'static self,

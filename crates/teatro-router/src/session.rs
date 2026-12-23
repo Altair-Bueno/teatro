@@ -24,21 +24,15 @@ use teatro::Handle;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::system::Frame;
-use teatro_silo::Asks;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Cx;
-use teatro_silo::Done;
-use teatro_silo::Envelope;
-use teatro_silo::Finished;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
-use teatro_silo::Mailbox;
-use teatro_silo::ReplyReceiver;
-use teatro_silo::ReplySender;
 use teatro_silo::SendTask;
+use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::Spawn;
 use teatro_silo::shared;
@@ -831,12 +825,13 @@ impl<S: Silo> Sessions<S> {
 ///
 /// # On any silo
 ///
-/// Code generic over its silo `S` needs `S: Border`, and has to state these
-/// bounds on the ends of the binding's channels, beside what
-/// [`shared::pin`](teatro_silo::shared::pin) asks for: the senders of
-/// [`Answer`], [`Report`] and [`Infallible`] and the receiver of [`Report`]
-/// are `Send + Sync`, and the receiver of [`Infallible`] is `Send`. On a
-/// silo named in full, the compiler sees that by itself.
+/// Code generic over its silo `S` needs `S: Border`, a
+/// [`SharedRoute`] for
+/// [`SessionsApi`] of its channels, and has to state these bounds on the ends
+/// of the binding's channels: the senders of [`Answer`], [`Report`] and
+/// [`Infallible`] and the receiver of [`Report`] are `Send + Sync`, and the
+/// receiver of [`Infallible`] is `Send`. On a silo named in full, the compiler
+/// sees that by itself.
 pub fn pin_sessions<S>(
     boot: &mut Boot<S>,
     hosted: HostConfig,
@@ -844,15 +839,7 @@ pub fn pin_sessions<S>(
     exports: &Arc<Exports<S>>,
 ) -> Host<SessionsApi<ChannelsOf<S>>, S>
 where
-    S: Border + Sync,
-    ReplySender<S>: Send,
-    ReplyReceiver<S>: Send,
-    Asks<S>: Send,
-    Done<S>: Send,
-    Finished<S>: Send,
-    Host<SessionsApi<ChannelsOf<S>>, S>: Sync,
-    Mailbox<SessionsApi<ChannelsOf<S>>, S>: Send,
-    <ChannelsOf<S> as Channels>::Receiver<Envelope<SessionsApi<ChannelsOf<S>>, S>>: Send,
+    S: Border + SharedRoute<SessionsApi<ChannelsOf<S>>>,
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
     <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Report<ChannelsOf<S>>>: Send + Sync,

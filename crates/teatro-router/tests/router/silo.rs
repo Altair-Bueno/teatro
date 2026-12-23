@@ -51,23 +51,17 @@ use teatro_router::SessionKey;
 use teatro_router::SessionsApi;
 use teatro_router::pin_sessions;
 use teatro_router::shard_of;
-use teatro_silo::Asks;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
-use teatro_silo::Done;
-use teatro_silo::Envelope;
-use teatro_silo::Finished;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
-use teatro_silo::Mailbox;
-use teatro_silo::ReplyReceiver;
-use teatro_silo::ReplySender;
 use teatro_silo::Route;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
+use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Spawn;
@@ -645,15 +639,7 @@ fn host_shards<S>(
     exports: &Arc<Exports<S>>,
 ) -> Host<SessionsApi<ChannelsOf<S>>, S>
 where
-    S: Border + Sync,
-    ReplySender<S>: Send,
-    ReplyReceiver<S>: Send,
-    Asks<S>: Send,
-    Done<S>: Send,
-    Finished<S>: Send,
-    Host<SessionsApi<ChannelsOf<S>>, S>: Sync,
-    Mailbox<SessionsApi<ChannelsOf<S>>, S>: Send,
-    <ChannelsOf<S> as Channels>::Receiver<Envelope<SessionsApi<ChannelsOf<S>>, S>>: Send,
+    S: Border + SharedRoute<SessionsApi<ChannelsOf<S>>>,
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
     <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Report<ChannelsOf<S>>>: Send + Sync,
