@@ -237,9 +237,13 @@ impl Listener {
     /// how long until its claims lapse when it is
     /// [fenced](teatro_silo::Declined::Fenced).
     ///
-    /// A panic while a frame is decoded does not end the process, as its
-    /// bytes come from a peer: it comes in a task of that frame's own, so the
-    /// peer is answered with `UNKNOWN` and other requests are served.
+    /// A codec that panics on the key or the payload of a frame does not end
+    /// the process, as the frame comes from a peer: the silo decodes each in
+    /// a task of its own, and serves the others. The peer that sent a request
+    /// or an outcome is answered with `UNKNOWN`; one that sent a reply or a
+    /// notice that a grain moved was answered before that was decoded. Only a
+    /// timer started with an encoded message is decoded later in a grain's
+    /// turn, where a panic ends the process.
     ///
     /// # Errors
     ///
@@ -266,8 +270,8 @@ impl Listener {
     /// [`serve`](Self::serve), for a silo keeping its grains on the current
     /// thread. The server itself may share its runtime or not: frames reach
     /// the silo over a channel, read by the returned future, which stays on
-    /// the thread of the silo. A panic while a frame is decoded costs that
-    /// frame alone, as in [`serve`](Self::serve).
+    /// the thread of the silo. A codec that panics on a frame costs what it
+    /// does in [`serve`](Self::serve).
     ///
     /// # Errors
     ///
