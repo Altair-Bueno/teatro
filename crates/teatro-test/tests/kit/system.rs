@@ -36,6 +36,14 @@ use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::TraceContext;
 use teatro::system::Unsubscribe;
+use teatro_silo::ArmEncoded;
+use teatro_silo::Disarm;
+use teatro_silo::Due;
+use teatro_silo::Firing;
+use teatro_silo::FiringConfig;
+use teatro_silo::NotArmed;
+use teatro_silo::Pacing;
+use teatro_silo::RemindersApi;
 use teatro_test::CodecCheck;
 use teatro_test::Encodings;
 use teatro_test::WireCatalog;
@@ -199,6 +207,54 @@ fn what_silos_and_reminders_store_or_publish_keeps_its_encoding() {
         .sample("reminder once", &Schedule::Once(Duration::new(60, 7)))
         .sample("reminder every", &Schedule::Every(Duration::new(60, 7)))
         .sample("reminder name", &ReminderName::new("water the plants"));
+
+    insta::assert_snapshot!(encodings.render());
+}
+
+#[test]
+fn the_interface_of_reminder_grains_keeps_its_fingerprints() {
+    let wire = WireCatalog::new()
+        .interface::<RemindersApi<ListenerApi>>()
+        .render();
+
+    insta::assert_snapshot!(wire);
+}
+
+/// The table they are stored with is pinned by a test of `teatro-silo`.
+#[test]
+fn the_messages_of_reminder_grains_keep_their_encoding() {
+    let firings = FiringConfig::builder()
+        .retry_every(Duration::from_secs(1))
+        .retry_max(Duration::from_secs(300))
+        .ack_wait(Duration::from_secs(30))
+        .build();
+    let arm = ArmEncoded {
+        name: ReminderName::new("water the plants"),
+        due: Duration::new(60, 7),
+        period: Some(Duration::new(3600, 0)),
+        pacing: Pacing::FixedDelay,
+        firings,
+        message: 0x0123_4567_89ab_cdef,
+        payload: vec![1, 2, 3],
+    };
+    let encodings = Encodings::new(postcard())
+        .sample("arm encoded", &arm)
+        .sample(
+            "disarm",
+            &Disarm {
+                name: ReminderName::new("water the plants"),
+            },
+        )
+        .sample("due", &Due)
+        .sample(
+            "firing",
+            &Firing {
+                name: ReminderName::new("water the plants"),
+                armed: 300,
+                number: 301,
+            },
+        )
+        .sample("not armed", &NotArmed);
 
     insta::assert_snapshot!(encodings.render());
 }

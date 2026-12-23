@@ -1930,6 +1930,8 @@ mod tests {
     use super::Entry;
     use super::Fired;
     use super::Firing;
+    #[cfg(feature = "serde")]
+    use super::Flight;
     use super::Reminders;
     use super::Request;
     use super::TableTime;
@@ -2008,30 +2010,79 @@ mod tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn a_table_is_encoded_in_the_order_of_its_names_and_read_back() {
-        let mut dice = Dice {
-            hasher: SipHasher24::new(),
-            thrown: 0,
+    fn a_table_is_encoded_in_the_order_of_its_names() {
+        let table = |names: [u64; 9]| {
+            let mut reminders = Timed::default();
+            for hash in names {
+                reminders
+                    .table
+                    .insert(ReminderName::from(hash), kept(hash, None));
+            }
+            postcard::to_allocvec(&reminders).unwrap()
+        };
+        assert_eq!(
+            table([5, 9, 1, 7, 3, 8, 2, 6, 4]),
+            table([1, 2, 3, 4, 5, 6, 7, 8, 9])
+        );
+    }
+
+    /// The bytes a store keeps a table as, which a silo of another version of
+    /// teatro must read: a one-shot timer with its firing on its way, and a
+    /// periodic one whose flight is not kept.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_stored_table_keeps_its_encoding() {
+        let flight = Flight {
+            firing: 9,
+            until: TableTime::at(Duration::new(1_700_000_030, 0)),
         };
         let mut reminders = Timed::default();
-        let now = TableTime::at(Duration::ZERO);
-        for hash in [5, 9, 1, 7, 3, 8, 2, 6, 4] {
+        for (name, period) in [(1, None), (2, Some(Duration::from_secs(60)))] {
             let entry = Entry {
-                request: Request::Encoded(Fingerprint::from(hash), alloc::vec![1, 2]),
-                ..dice.entry(hash, now)
+                flight: Some(flight),
+                ..kept(name, period)
             };
-            reminders.table.insert(ReminderName::from(hash), entry);
+            reminders.table.insert(ReminderName::from(name), entry);
         }
-        let encoded = serde_json::to_value(&reminders).unwrap();
-        let names: alloc::vec::Vec<_> = encoded["timers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|timer| timer["name"].as_u64().unwrap())
-            .collect();
-        assert_eq!(names, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        let read: Timed = serde_json::from_value(encoded.clone()).unwrap();
-        assert_eq!(serde_json::to_value(&read).unwrap(), encoded);
+        reminders.numbered = 9;
+        let encoded = postcard::to_allocvec(&reminders).unwrap();
+        assert_eq!(encoded, STORED);
+        let read: Timed = postcard::from_bytes(STORED).unwrap();
+        assert_eq!(postcard::to_allocvec(&read).unwrap(), STORED);
+    }
+
+    #[cfg(feature = "serde")]
+    const STORED: &[u8] = &[
+        2, 1, 1, 128, 226, 207, 170, 6, 5, 0, 0, 1, 0, 172, 2, 0, 30, 0, 0, 3, 239, 155, 175, 205,
+        248, 172, 209, 145, 1, 8, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 9, 158, 226, 207, 170, 6, 0, 1,
+        0, 2, 1, 128, 226, 207, 170, 6, 5, 1, 60, 0, 0, 1, 0, 172, 2, 0, 30, 0, 0, 3, 239, 155,
+        175, 205, 248, 172, 209, 145, 1, 8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 9,
+    ];
+
+    /// The entry of the timer `name` as a store keeps it.
+    #[cfg(feature = "serde")]
+    fn kept(name: u64, period: Option<Duration>) -> Entry<()> {
+        let firings = FiringConfig::builder()
+            .retry_every(Duration::from_secs(1))
+            .retry_max(Duration::from_secs(300))
+            .ack_wait(Duration::from_secs(30))
+            .attempts(Capacity::from_const(3))
+            .build();
+        Entry {
+            due: Some(TableTime::at(Duration::new(1_700_000_000, 5))),
+            period,
+            pacing: Pacing::FixedRate,
+            firings,
+            request: Request::Encoded(
+                Fingerprint::from(0x0123_4567_89ab_cdef),
+                name.to_le_bytes().to_vec(),
+            ),
+            again: None,
+            armed: name,
+            flight: None,
+            attempts: 1,
+            failures: 0,
+        }
     }
 
     #[test]

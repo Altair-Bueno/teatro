@@ -4178,9 +4178,9 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "pin-project-lite",
+ "postcard",
  "rstest",
  "serde",
- "serde_json",
  "siphasher",
  "teatro",
  "teatro-tokio",
@@ -4213,6 +4213,7 @@ dependencies = [
  "serde",
  "teatro",
  "teatro-core",
+ "teatro-silo",
  "teatro-system",
 ]
 

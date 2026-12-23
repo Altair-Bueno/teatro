@@ -1,0 +1,9 @@
+---
+source: crates/teatro-test/tests/kit/system.rs
+expression: encodings.render()
+---
+arm encoded: ead7f7e08fbbf0deab013c0701901c00010100ac02001e0001ef9bafcdf8acd1910103010203
+disarm: ead7f7e08fbbf0deab01
+due: (empty)
+firing: ead7f7e08fbbf0deab01ac02ad02
+not armed: (empty)

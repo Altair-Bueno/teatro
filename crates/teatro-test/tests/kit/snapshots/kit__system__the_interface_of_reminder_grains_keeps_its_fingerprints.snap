@@ -1,0 +1,10 @@
+---
+source: crates/teatro-test/tests/kit/system.rs
+expression: wire
+---
+_teatro.reminders<test.system.listener> v1 aa5d40f45e4e2e98
+  33ec336248ab4ffe local   _teatro.reminders.arm
+  f1b3e9060c3e92d2 request _teatro.reminders.arm_encoded
+  3b80fc07903c1719 one-way _teatro.reminders.disarm
+  bbabf17c7016ec93 one-way _teatro.reminders.due
+  5586432c829b3081 outcome _teatro.reminders.fired
