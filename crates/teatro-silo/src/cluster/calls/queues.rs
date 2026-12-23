@@ -173,9 +173,10 @@ enum Fate {
 /// silo made as it asked to leave, and of one it sent on for another silo as
 /// that first came back. Each queue is sorted by it, however often a call
 /// leaves and comes back, so that a call passes none that was there before it,
-/// and calls that other silos keep sending do not pass those made here. Only a
-/// call that comes back although it was lost and its leave ended counts as one
-/// that is new.
+/// and calls that other silos keep sending do not pass those made here. Two
+/// count as new, and go last: a call that comes back although it was lost and
+/// its leave ended, and one this silo made that asks to leave again, as its
+/// link refused it.
 ///
 /// The turn of a call goes to the next one of its grain as its leave ends, or
 /// sooner if the call arrived or came back. There is room for a limited number
