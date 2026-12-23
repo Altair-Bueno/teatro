@@ -1,21 +1,15 @@
 //! The channels of the binding, on their own.
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::future::Future as _;
-use core::pin::pin;
 use core::task::Context;
 use core::task::Poll;
-use core::task::Waker;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 
 use futures_util::task::ArcWake;
 use futures_util::task::waker;
-use send_wrapper::SendWrapper;
 use teatro_embassy::EmbassyChannels;
-use teatro_embassy::EmbassySender;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
 
@@ -144,53 +138,4 @@ fn values_queued_before_the_last_sender_left_are_still_received() {
     );
     assert_eq!(Small::try_recv(&mut receiver), Some(2));
     assert_eq!(Small::poll_recv(&mut receiver, &mut cx), Poll::Ready(None));
-}
-
-/// Holds a value until its last waker is woken or dropped, as the waker of
-/// a task whose executor is gone does.
-struct Holds<T>(SendWrapper<T>);
-
-impl<T> ArcWake for Holds<T> {
-    fn wake_by_ref(_: &Arc<Self>) {}
-}
-
-fn holding<T: 'static>(value: T) -> Waker {
-    waker(Arc::new(Holds(SendWrapper::new(value))))
-}
-
-/// Polls five senders for room in a full channel that keeps four wakers,
-/// the first of them with `first`, which is dropped once queued. The last
-/// must have been woken.
-fn the_last_sender_is_woken_after(first: Waker, sender: &EmbassySender<u32, 4>) {
-    let mut waiting = [(); 4].map(|()| Box::pin(Small::reserve(sender)));
-    let (other, _woken) = wakes();
-    let others = [(); 3].map(|()| waker(Arc::new(Wakes(other.0.clone()))));
-    for (waiting, waker) in waiting.iter_mut().zip([first].into_iter().chain(others)) {
-        let polled = waiting.as_mut().poll(&mut Context::from_waker(&waker));
-        assert!(polled.is_pending());
-    }
-    let (last, woken) = wakes();
-    let last = waker(last);
-    let mut waiting = pin!(Small::reserve(sender));
-    let polled = waiting.as_mut().poll(&mut Context::from_waker(&last));
-    assert!(polled.is_pending());
-    assert_eq!(woken.try_iter().next(), Some(()), "the last sender sleeps");
-    let polled = waiting.as_mut().poll(&mut Context::from_waker(&last));
-    assert!(polled.is_ready());
-}
-
-#[test]
-fn a_sender_that_finds_too_many_waiting_takes_a_permit_their_wake_drops() {
-    let (sender, _receiver) = Small::channel::<u32>(Capacity::ONE);
-    let sender: &'static _ = Box::leak(Box::new(sender));
-    let permit = Small::try_reserve(sender);
-    assert!(permit.is_some());
-    the_last_sender_is_woken_after(holding(permit), sender);
-}
-
-#[test]
-fn a_sender_that_finds_too_many_waiting_sees_a_receiver_their_wake_drops() {
-    let (sender, receiver) = Small::channel::<u32>(Capacity::ONE);
-    assert_eq!(Small::try_send(&sender, 1), Ok(()));
-    the_last_sender_is_woken_after(holding(receiver), &sender);
 }

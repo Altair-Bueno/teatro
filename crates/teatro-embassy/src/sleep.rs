@@ -11,7 +11,6 @@ use alloc::rc::Weak;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
-use core::pin::pin;
 use core::task::Context;
 use core::task::Poll;
 use core::task::Waker;
@@ -24,6 +23,7 @@ use teatro_silo::Channels as _;
 use crate::EmbassyChannels;
 use crate::EmbassyReceiver;
 use crate::EmbassySender;
+use crate::channel::Place;
 
 /// What a [`Sleep`] asks of the [`Sleepers`]: to wake `waker` at `at`,
 /// unless `awaited` is gone by then.
@@ -41,6 +41,7 @@ impl<const T: usize> Sleeps<T> {
     pub(crate) fn until(&self, at: Instant) -> Sleep<T> {
         Sleep {
             at,
+            place: self.0.place(),
             sleeps: self.clone(),
             asked: None,
         }
@@ -53,6 +54,8 @@ impl<const T: usize> Sleeps<T> {
 pub struct Sleep<const T: usize> {
     at: Instant,
     sleeps: Sleeps<T>,
+    /// Has it woken once there is room to ask, while it lives.
+    place: Place<Asked, T>,
     /// The waker the driving task was last given, and what tells it that
     /// this sleep still wants it woken.
     asked: Option<(Waker, Rc<()>)>,
@@ -70,7 +73,12 @@ impl<const T: usize> Future for Sleep<T> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let Self { at, sleeps, asked } = self.get_mut();
+        let Self {
+            at,
+            sleeps,
+            place,
+            asked,
+        } = self.get_mut();
         if *at <= Instant::now() {
             return Poll::Ready(());
         }
@@ -78,7 +86,7 @@ impl<const T: usize> Future for Sleep<T> {
         if last.is_some_and(|(waker, _)| waker.will_wake(cx.waker())) {
             return Poll::Pending;
         }
-        let room = pin!(EmbassyChannels::reserve(&sleeps.0)).poll(cx);
+        let room = sleeps.0.poll_reserve(place, cx);
         let Poll::Ready(Some(room)) = room else {
             return Poll::Pending;
         };

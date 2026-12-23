@@ -101,3 +101,8 @@ fn drains_tell_of_turns_lost_before_their_first_poll_on_channels_of_three() {
 fn drains_count_more_unsaved_grains_than_their_channel_holds() {
     Narrow::<8>::run(losses::drains_count_more_unsaved_grains_than_a_channel_holds::<Narrow<8>>);
 }
+
+#[test]
+fn drains_outwait_the_lookups_an_earlier_one_leaves_on_channels_of_three() {
+    Narrow::<3>::run(losses::drains_outwait_the_lookups_an_earlier_one_leaves::<Narrow<3>>);
+}

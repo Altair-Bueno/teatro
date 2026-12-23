@@ -66,7 +66,7 @@ fn waiting_senders_are_all_served() {
     channels::waiting_senders_are_all_served::<Channels>(5);
 }
 
-/// The channel has room for eight wakers, and the others are not lost.
+/// More senders wait than the channel holds values.
 #[test]
 fn more_waiting_senders_than_wakers_are_all_served() {
     channels::waiting_senders_are_all_served::<Channels>(20);
