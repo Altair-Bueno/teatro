@@ -84,7 +84,8 @@
 //! silos, what pinned and stateless grains had accepted, and the one-way
 //! messages and [`CallInto`](teatro::CallInto) outcomes on their way to other
 //! silos. Only a clean drain says that the process may stop without losing
-//! more.
+//! more. Of drains that ran at once, none says so by itself: once all have
+//! returned, one more, begun after that, has to come back clean.
 //!
 //! One that is not clean tells what is left:
 //!
@@ -115,8 +116,8 @@
 //! its grain, or its `Activated` turn was refused. The undelivered hooks hear
 //! of these one-way messages. Where channels are bounded, as on embassy, a
 //! drain may not know either of a burst of peers' one-way messages or of the
-//! silo's own outcomes that was lost, nor, once more grains with waiting
-//! messages retired than a channel holds before it read of them, of messages
+//! silo's own outcomes that was lost, nor, once it was sent more reports of
+//! retiring grains than a channel holds before it read them, of messages
 //! given up although another silo hosts the grain, or of deferred turns
 //! missing from [`Drained::unsaved`]. Where no other silo can stand in,
 //! senders see more than a pause: a standalone silo hands messages back, and
