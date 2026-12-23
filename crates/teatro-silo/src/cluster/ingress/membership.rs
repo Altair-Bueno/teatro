@@ -136,8 +136,8 @@ impl<'a, S: Silo> Adverts<'a, S> {
     }
 }
 
-/// Whether the silo is fenced, as the renewal of its lease under way, or
-/// the next one, sees it: a renewal lifts only the fences that came before
+/// Whether the silo is fenced, and whether it was before the last renewal
+/// of its lease was asked: a renewal lifts only the fences that came before
 /// it was asked. Going by the order the fences were heard in, not by the
 /// clock, keeps a fence and a renewal within one tick apart.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -146,7 +146,8 @@ enum Fencing {
     Unfenced,
     /// Fenced before the renewal was asked, which lifts that if confirmed.
     Fenced,
-    /// Fenced since the renewal was asked, which cannot lift that.
+    /// Fenced since the renewal was asked, which cannot lift that: only the
+    /// next one can.
     FencedSince,
 }
 
