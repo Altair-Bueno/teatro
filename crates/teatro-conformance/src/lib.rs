@@ -14838,6 +14838,7 @@ macro_rules! conformance_tests {
             silos_drawing_the_same_call_ids_answer_each_other,
             claims_answered_while_the_spawner_is_full_are_not_lost,
             outcomes_answered_while_the_spawner_is_full_are_not_lost,
+            replies_to_other_silos_while_the_spawner_is_full_are_answered,
             calls_refused_while_the_spawner_is_full_are_answered,
         );
         $crate::conformance_tests!(@executor $harness;
@@ -14923,6 +14924,7 @@ macro_rules! conformance_tests {
             drains_return_although_an_activator_was_busy_as_a_grain_retired,
             drains_send_again_the_outcomes_peers_decline,
             drains_wait_for_outcomes_the_spawner_had_no_room_for,
+            drains_wait_for_replies_the_spawner_had_no_room_for,
             drains_are_cut_short_by_outcomes_given_up_on_their_way,
             outcomes_wait_behind_no_request_in_flight,
             drains_wait_for_outcomes_of_the_last_turns_of_pinned_grains,
@@ -14942,12 +14944,10 @@ macro_rules! conformance_tests {
                 "open: an outcome frame reaches a grain that made no call (router lane 2 takes outcomes only under tokens it minted)",
             continuations_of_strangers_are_not_followed =>
                 "open: a peer's continuation sends one grain's reply to another (router lane 2 re-mints continuations at the border)",
-            replies_to_other_silos_while_the_spawner_is_full_are_answered =>
-                "open: a reply to another silo leaves from a task the reply starts on the spawner, from a callback that cannot wait, and is dropped when the spawner is full (drain lane D3)",
             replayed_frames_run_once =>
                 "open by design: a frame sent twice runs twice among members, who trust each other; the router refuses transports that allow replay",
             messages_taken_in_as_a_window_passes_are_all_accounted_for =>
-                "open: cannot be made deterministic: a sender holding reserved room when a drain gives its mailbox up is only possible across threads, which no harness here runs (drain lane D3)",
+                "open: cannot be made deterministic: a sender holding reserved room when a drain gives its mailbox up is only possible across threads, which no harness here runs",
             drains_dropped_while_handing_on_lose_nothing_unseen =>
                 "open: dropping a drain's future drops the messages it was handing on unseen (an accepted limit)",
             messages_to_a_retired_grain_keep_their_order =>

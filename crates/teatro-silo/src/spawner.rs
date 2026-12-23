@@ -156,7 +156,21 @@ where
     S: Route<SpawnApi<F>>,
     F: Future<Output = ()> + 'static,
 {
-    Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), task, |key, task| {
-        Envelope::internal(key, Run(task).into())
+    try_spawn_with(silo, task, |task| task)
+}
+
+/// Have the silo's spawner run the task `build` makes of `value`. Hands
+/// `value` back when the spawner has no room, and then nothing is built.
+pub(crate) fn try_spawn_with<S, F, T>(
+    silo: &'static S,
+    value: T,
+    build: impl FnOnce(T) -> F,
+) -> Result<(), T>
+where
+    S: Route<SpawnApi<F>>,
+    F: Future<Output = ()> + 'static,
+{
+    Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), value, |key, value| {
+        Envelope::internal(key, Run(build(value)).into())
     })
 }

@@ -27,6 +27,7 @@ use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::IngressApi;
 use teatro::system::Receive;
+use teatro::system::Respond;
 use teatro::system::TraceContext;
 
 use super::BufferOf;
@@ -49,6 +50,7 @@ use crate::host::Done;
 use crate::host::Envelope;
 use crate::host::Hold;
 use crate::host::Inbox;
+use crate::host::Owed;
 use crate::host::Reached;
 use crate::host::Released;
 use crate::host::Reply;
@@ -248,6 +250,24 @@ fn route_for<S: Silo>(
     let received = Receive { from, frame }.into();
     let envelope = Envelope::new((), received, receipt, None);
     ChannelsOf::<S>::try_send(&network.aside, envelope).is_ok()
+}
+
+/// Have the silo's own ingress hand `frame`, the answer to a call from `to`,
+/// to its link, without waiting. The silo's drains wait on `owed` until the
+/// link took it, and hear that it was lost when the binding, which may bound
+/// even unbounded channels, has no room now.
+fn respond<S: Silo>(
+    silo: &'static S,
+    to: PeerOf<S>,
+    frame: Frame<BufferOf<S>, PeerOf<S>>,
+    owed: Owed<S>,
+) {
+    let Some(network) = silo.network() else {
+        return;
+    };
+    let msg = Respond { to, frame }.into();
+    let envelope = Envelope::new((), msg, Sink::owing(owed), None);
+    let _ingress_full = ChannelsOf::<S>::try_send(&network.aside, envelope);
 }
 
 /// An interface a silo serves to other silos, registered by the host of
@@ -595,14 +615,14 @@ macro_rules! flavor {
             use teatro::runtime::{Decode, DecodeMail, DecodeRequest, Encode, EncodeMail, Fingerprint};
             use teatro::system::{
                 Advertise, Continuation, Frame, Header, Kind,
-                Leave, Locate, Receive, Renew, SpawnApi, Superseded, Term, Transmit,
+                Leave, Locate, Receive, Renew, Respond, SpawnApi, Superseded, Term, Transmit,
             };
             use teatro::GrainInterface;
 
             use teatro::{CallError, Anywhere, NextTo, Worker};
 
             use super::{
-                Advert, Adverts, Attempt, Ingress, PhantomData, Requests, Served, Serves, decline, gave_up, give_up, held, lose, outcome_frame, route_for,
+                Advert, Adverts, Attempt, Ingress, PhantomData, Requests, Served, Serves, decline, gave_up, give_up, held, lose, outcome_frame, respond, route_for,
                 took,
             };
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
@@ -616,7 +636,7 @@ macro_rules! flavor {
             use crate::host::{Boot, ChannelsOf, Continue, Drained, Envelope, Hold, Hooks, Host, Owed, Sink, Standing};
             use crate::placement::Placed;
             use crate::crash::fatal;
-            use crate::spawner::{Refused, spawn_detached, try_spawn_detached};
+            use crate::spawner::{Refused, spawn_detached, try_spawn_detached, try_spawn_with};
 
             /// A task handing `frame` to the link to `peer`, or to the
             /// silo's own ingress when `peer` is this silo, telling `receipt`
@@ -954,7 +974,8 @@ macro_rules! flavor {
             }
 
             /// The outcome of call `id` from `peer`, made with `header`, on
-            /// its way back across the link.
+            /// its way back across the link: from a task of the silo's spawner,
+            /// or, while that has no room, from the silo's [ingress](respond).
             struct Answering<S: Silo> {
                 peer: PeerOf<S>,
                 id: u64,
@@ -975,7 +996,13 @@ macro_rules! flavor {
                     let reply = encoded::<S>(outcome);
                     let Self { peer, id, header } = *self;
                     let frame = answer_frame::<S>(header, id, reply);
-                    let _spawner_full = spawn_detached(silo, send_frame(silo, peer, frame, Sink::owing(owed)));
+                    let answer = (peer, frame, owed);
+                    let sent = try_spawn_with(silo, answer, |(peer, frame, owed)| {
+                        send_frame(silo, peer, frame, Sink::owing(owed))
+                    });
+                    if let Err((peer, frame, owed)) = sent {
+                        respond(silo, peer, frame, owed);
+                    }
                 }
 
                 fn continuation(&self, _: &'static S) -> Option<Continuation<BufferOf<S>>> {
@@ -2182,9 +2209,16 @@ macro_rules! flavor {
                 /// the frame once its grain's mailbox holds it, rather than
                 /// once its turn here ends. A frame that found no room in the
                 /// ingress's mailbox, and whose deadline passed since, is
-                /// declined.
+                /// declined. The answers that found no task wait for room at
+                /// their links beside the requests, and hold up none.
                 async fn run(self, silo: &'static S, mut requests: Requests<S>) {
-                    while let Some((envelope, held)) = poll_fn(|cx| requests.poll_next(cx)).await {
+                    let mut responding = FuturesUnordered::<$task>::new();
+                    while let Some((envelope, held)) = poll_fn(|cx| {
+                        while !responding.is_empty() && responding.poll_next_unpin(cx).is_ready() {}
+                        requests.poll_next(cx)
+                    })
+                    .await
+                    {
                         let expired = envelope.expired(silo);
                         let Envelope { request, sink, .. } = envelope;
                         if expired {
@@ -2198,6 +2232,9 @@ macro_rules! flavor {
                             teatro::system::IngressApiRequest::Retry(teatro::system::Retry { from, frame, wait, loss }) => {
                                 let attempt = Attempt::Again { wait, loss };
                                 self.receive(silo, from, frame, sink, attempt, held).await;
+                            }
+                            teatro::system::IngressApiRequest::Respond(Respond { to, frame }) => {
+                                responding.push(send_frame(silo, to, frame, sink));
                             }
                             teatro::system::IngressApiRequest::Undeliverable(undeliverable) => {
                                 #[cfg(feature = "tracing")]

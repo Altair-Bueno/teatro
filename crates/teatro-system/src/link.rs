@@ -471,6 +471,9 @@ pub trait IngressApi<B: 'static, P: 'static> {
     #[accepts]
     #[local]
     fn retry(_: Retry<B, P>);
+    #[accepts]
+    #[local]
+    fn respond(_: Respond<B, P>);
 }
 
 /// Why a frame never reached its grain.
@@ -561,6 +564,22 @@ pub struct Retry<B, P> {
 
 impl<B: 'static, P: 'static> Message for Retry<B, P> {
     const NAME: &'static str = "_teatro.ingress.retry";
+    type Reply = ();
+}
+
+/// The answer to a call from another silo, which found the silo's spawner
+/// without room for a task to carry it: the ingress hands it to the link to
+/// `to` itself, taking in other frames meanwhile.
+#[derive(Debug)]
+pub struct Respond<B, P> {
+    /// The peer that made the call.
+    pub to: P,
+    /// The frame answering the call.
+    pub frame: Frame<B, P>,
+}
+
+impl<B: 'static, P: 'static> Message for Respond<B, P> {
+    const NAME: &'static str = "_teatro.ingress.respond";
     type Reply = ();
 }
 

@@ -81,12 +81,14 @@ use super::RETIRING;
 use super::RIGHT;
 use super::Reported;
 use super::Role;
+use super::SaveGate;
 use super::Sense;
 use super::SpawnGate;
 use super::Tight;
 use super::Total;
 use super::Tuning;
 use super::WorkerApi;
+use super::add_one;
 use super::adding;
 use super::advertised;
 use super::ask;
@@ -97,6 +99,7 @@ use super::directory;
 use super::drain_fully;
 use super::draining_cluster;
 use super::eventually;
+use super::from_right;
 use super::held_turn;
 use super::hold_the_spawner;
 use super::leased_cluster;
@@ -950,6 +953,56 @@ pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(bi
     assert_eq!(drained, cut_short(0), "a link still carries the outcome");
     let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
     drain_fully(&running).await;
+}
+
+/// The reply to a call from another silo that finds its silo's spawner full as
+/// a drain runs leaves before that drain returns, which then ends cleanly.
+pub async fn drains_wait_for_replies_the_spawner_had_no_room_for<H: Harness>(binding: H::Binding) {
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (unhold, release) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered,
+        release,
+    };
+    let (save_entered, mut saving) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let (finish, finished) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let saves = SaveGate {
+        entered: save_entered,
+        release: finished,
+    };
+    let tuning = Tuning {
+        tight: Tight {
+            spawner: Capacity::ONE,
+            ..Tight::LOOSE
+        },
+        ..Tuning::LOOSE
+    };
+    let config = ClusterConfig::default();
+    let gates = (Some(saves), None, Some(spawns));
+    let ((left, mut right, _third), running) =
+        watched_draining::<H>(binding, Role::Host, config, tuning, gates);
+    assert_eq!(count(Client::new(left), HELD).await, Ok(0));
+    hold_the_spawner(left, &holds, &mut held).await;
+    from_right(left, add_one(HELD, FrameKind::Call(9))).await;
+    let turn = <H::Binding as Binding>::Channels::recv(&mut saving).await;
+    assert_eq!(turn, Some(HELD), "the call never ran");
+    let mut drain = pin!(running.drain(DrainConfig::default()));
+    let replied = pin!(async {
+        let_go::<H::Binding>(&finish);
+        next_of::<H::Binding>(&mut right, FrameKind::Reply(9)).await
+    });
+    let receipt = match select(drain.as_mut(), replied).await {
+        Either::Left((drained, _)) => unreachable!("{drained:?} before the reply left"),
+        Either::Right((receipt, _)) => receipt,
+    };
+    let_go::<H::Binding>(&unhold);
+    let Some(receipt) = receipt else {
+        unreachable!("no reply left");
+    };
+    let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+    assert_eq!(drain.await, Drained::default());
 }
 
 /// A drain is cut short when a task gave up the outcome it carried while the

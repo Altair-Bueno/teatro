@@ -59,6 +59,7 @@ pub use link::LinkApi;
 pub use link::Loss;
 pub use link::Receive;
 pub use link::Refused;
+pub use link::Respond;
 pub use link::Retry;
 pub use link::TraceContext;
 pub use link::Transmit;
