@@ -10,6 +10,8 @@ use teatro::Interfaces as _;
 use teatro::runtime::Fingerprint;
 use teatro::system::Hosting;
 use teatro::system::Kind;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
 use teatro::system::Start;
 use teatro::system::Stop;
 use teatro_silo::Binding;
@@ -73,7 +75,7 @@ const HOSTS: (Role, Role) = (Role::Host, Role::Host);
 
 /// A one-shot delivering `mail` after one period.
 fn once(mail: CounterMail) -> Start<CounterApi, CounterMail> {
-    Start::new(TIMER_PERIOD, None, mail)
+    Start::new(Schedule::once(TIMER_PERIOD), mail)
 }
 
 /// Start `start` on [`LEFT`] for counter `key`, which lives on [`RIGHT`]
@@ -353,7 +355,7 @@ pub async fn drains_end_when_only_silos_that_reach_a_grain_are_left<H: Harness>(
 pub async fn starts_for_grains_no_silo_hosts_are_refused<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding, Role::Remote, Role::Remote, None);
     let left = Client::new(left);
-    let timer = GrainId::<CounterTimers>::new((GrainId::new(268), "once"));
+    let timer = GrainId::<CounterTimers>::new((GrainId::new(268), ReminderName::new("once")));
     let started = match left
         .request_local(&timer, adding(TIMER_PERIOD, None, 1))
         .await

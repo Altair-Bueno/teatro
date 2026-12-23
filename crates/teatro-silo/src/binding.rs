@@ -400,11 +400,11 @@ pub trait Route<I: GrainInterface>: Silo {
 /// A silo that only reaches such grains, through `host_remote`, can route the
 /// interface alone, `LampApi => lamps`, and need not know the grain's type.
 /// It needs `as Grain` where it has to decode messages of their private
-/// interfaces itself, to send one stored encoded, as
-/// [`Client::request_encoded`](crate::Client::request_encoded) does for a
-/// reminder. The send is otherwise refused. The timers of such grains need
-/// nothing of it: only a silo that hosts a grain keeps and fires its timers,
-/// and one that only reaches it hands starts and stops on.
+/// interfaces itself, to send one stored encoded with
+/// [`Client::request_encoded`](crate::Client::request_encoded). The send is
+/// otherwise refused. The timers of such grains need nothing of it: only a
+/// silo that hosts a grain keeps and fires its timers, and one that only
+/// reaches it hands starts and stops on.
 ///
 /// ```
 /// use teatro::system::{SpawnApi, StoreApi};

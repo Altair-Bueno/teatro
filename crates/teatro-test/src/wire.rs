@@ -115,17 +115,17 @@ where
 /// such as a reminder's: unchanged when [`Unchecked`], through the codec of
 /// a [`CodecCheck`] unless it holds a message no silo decodes from a frame.
 pub trait CarriesMail<G: Interfaces> {
-    /// `mail`, holding the message called `name`, as the silo reads it
-    /// back, or `mail` itself and why it cannot be stored.
+    /// `mail` as the silo reads it back, or `mail` itself and why it cannot
+    /// be stored, naming its message as frames do.
     ///
     /// # Errors
     ///
     /// The message cannot be encoded, does not fit or does not decode back.
-    fn carry_mail(&self, name: &str, mail: G::Mailbox) -> Result<G::Mailbox, (G::Mailbox, String)>;
+    fn carry_mail(&self, mail: G::Mailbox) -> Result<G::Mailbox, (G::Mailbox, String)>;
 }
 
 impl<G: Interfaces> CarriesMail<G> for Unchecked {
-    fn carry_mail(&self, _: &str, mail: G::Mailbox) -> Result<G::Mailbox, (G::Mailbox, String)> {
+    fn carry_mail(&self, mail: G::Mailbox) -> Result<G::Mailbox, (G::Mailbox, String)> {
         Ok(mail)
     }
 }
@@ -135,17 +135,15 @@ where
     D: Codec<Error: fmt::Debug>,
     G: Interfaces<Implements: EncodeMail<D> + DecodeMail<D>>,
 {
-    fn carry_mail(&self, name: &str, mail: G::Mailbox) -> Result<G::Mailbox, (G::Mailbox, String)> {
-        let mut message = None;
-        let encoded = self.encode("the message", name, |buf| {
-            G::Implements::encode_mail(&self.codec, &mail, buf).map_or(Ok(0), |(id, written)| {
-                message = Some(id);
-                written
-            })
-        });
-        let Some(message) = message else {
+    fn carry_mail(&self, mail: G::Mailbox) -> Result<G::Mailbox, (G::Mailbox, String)> {
+        let Some((message, _)) = G::Implements::encode_mail(&self.codec, &mail, &mut []) else {
             return Ok(mail);
         };
+        let name = <G::Implements as DecodeMail<D>>::message_name(message).unwrap_or_default();
+        let encoded = self.encode("the message", name, |buf| {
+            G::Implements::encode_mail(&self.codec, &mail, buf)
+                .map_or(Ok(0), |(_, written)| written)
+        });
         match encoded.and_then(|bytes| {
             G::Implements::decode_mail(&self.codec, message, &bytes)
                 .map_err(|error| undecodable("the message", name, &error))

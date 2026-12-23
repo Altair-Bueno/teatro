@@ -433,7 +433,7 @@ async fn silos_on_one_thread_are_reminded_until_they_forget(#[future(awt)] nats:
         .run_until(async {
             let silo = Box::pin(edge(&server, &binding, None)).await.client;
             let arm = Arm {
-                schedule: Schedule::Every(Duration::from_secs(1)),
+                schedule: Schedule::every(Duration::from_secs(1)),
                 bump: Bump { by: 1, failures: 1 },
             };
             assert_eq!(ask(silo, 1, arm).await, Ok(true));
@@ -456,7 +456,7 @@ async fn silos_on_one_thread_deliver_messages_only_their_grain_takes(
         .run_until(async {
             let silo = Box::pin(edge(&server, &binding, None)).await.client;
             let arm = ArmChime {
-                schedule: Schedule::Once(Duration::ZERO),
+                schedule: Schedule::once(Duration::ZERO),
                 by: 2,
                 failures: 1,
             };

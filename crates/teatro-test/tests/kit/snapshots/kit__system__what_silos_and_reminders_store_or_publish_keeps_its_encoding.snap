@@ -6,6 +6,6 @@ silo joined: 0003ac02
 silo left: 0103ac02
 lease term: ac02
 silo superseded: (empty)
-reminder once: 003c07
-reminder every: 013c07
+reminder once: 3c0700
+reminder every: 3c07013c07
 reminder name: ead7f7e08fbbf0deab01

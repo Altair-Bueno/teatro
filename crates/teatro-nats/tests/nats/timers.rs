@@ -6,6 +6,8 @@ use std::time::Instant;
 use rstest::rstest;
 use teatro::GrainId;
 use teatro::Interfaces as _;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
 use teatro::system::Start;
 use teatro::system::TimerApi;
 use teatro_silo::ScanConfig;
@@ -58,10 +60,13 @@ fn doomed(
     runtime.block_on(async {
         let silo = Box::pin(start_on(connect(nats).await, plan())).await;
         for key in keys {
-            let timer = GrainId::<TimerApi<TallyApi, TallyMail>>::new((GrainId::new(*key), "late"));
+            let timer = GrainId::<TimerApi<TallyApi, TallyMail>>::new((
+                GrainId::new(*key),
+                ReminderName::new("late"),
+            ));
             let arm = || async {
                 let bump = Bump { by: 1, failures: 0 };
-                let start = Start::new(due, None, Tally::mail(bump));
+                let start = Start::new(Schedule::once(due), Tally::mail(bump));
                 match silo.client.request(&timer, start).await {
                     Ok(arming) => arming.reply().await.is_ok(),
                     Err(_undelivered) => false,

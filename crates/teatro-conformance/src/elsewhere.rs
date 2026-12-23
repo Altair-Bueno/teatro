@@ -44,7 +44,9 @@ use teatro::system::Located;
 use teatro::system::Publish;
 use teatro::system::Receive;
 use teatro::system::Release;
+use teatro::system::ReminderName;
 use teatro::system::Renew;
+use teatro::system::Schedule;
 use teatro::system::Spawn;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
@@ -1093,8 +1095,8 @@ impl<B: Binding + SpawnLocal> Site<B> {
                 [Pooled] [BinApi];
             ]
             if hosting == Hosting::kind {
-                let timer = GrainId::<TimerApi<Api>>::new((GrainId::new(key), "stow"));
-                let start = Start::new(Duration::from_millis(1), None, Stow(item).into());
+                let timer = GrainId::<TimerApi<Api>>::new((GrainId::new(key), ReminderName::new("stow")));
+                let start = Start::new(Schedule::once(Duration::from_millis(1)), Stow(item).into());
                 self.asks(&timer, start).await;
             }
         }

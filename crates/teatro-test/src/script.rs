@@ -32,10 +32,6 @@ impl Effect {
         }
     }
 
-    pub(crate) const fn set_message(&mut self, message: &'static str) {
-        self.message = message;
-    }
-
     /// What kind of request the grain made.
     #[must_use]
     pub const fn kind(&self) -> Kind {
@@ -89,10 +85,6 @@ pub enum Kind {
     CallLocal,
     /// A call to the capability that shares the grain's key.
     CallColocated,
-    /// A reminder set.
-    Remind,
-    /// A reminder removed.
-    Forget,
 }
 
 impl fmt::Display for Kind {
@@ -105,15 +97,13 @@ impl fmt::Display for Kind {
             Self::Unsubscribe => "unsubscription",
             Self::CallLocal => "local call",
             Self::CallColocated => "colocated call",
-            Self::Remind => "reminder",
-            Self::Forget => "forgetting",
         })
     }
 }
 
 type Matches<A> = Box<dyn Fn(&A) -> Result<(), String> + Send>;
 
-type Answer<A, R> = Box<dyn FnOnce(A, &mut Timers) -> R + Send>;
+type Answer<A, R> = Box<dyn FnOnce(A, &mut Script) -> R + Send>;
 
 /// One expected request: whether a request matches it, and the answer it
 /// gets. `A` is what the grain passed, `R` what it gets back.
@@ -137,59 +127,29 @@ pub(crate) struct Script {
     accepts: Vec<Filter>,
     failures: Vec<String>,
     pub(crate) timers: Timers,
+    /// Whether a reminder's message went through the wire of the stage.
+    pub(crate) carried: bool,
 }
 
-/// A delivery the runtime makes when it is due: a timer or a reminder of
-/// the grain, by name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Due {
-    /// The timer of this name.
-    Timer(&'static str),
-    /// The reminder of this name.
-    Reminder(ReminderName),
-}
-
-impl From<&'static str> for Due {
-    fn from(name: &'static str) -> Self {
-        Self::Timer(name)
-    }
-}
-
-impl From<ReminderName> for Due {
-    fn from(name: ReminderName) -> Self {
-        Self::Reminder(name)
-    }
-}
-
-impl fmt::Display for Due {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Timer(name) => write!(f, "timer `{name}`"),
-            Self::Reminder(name) => write!(f, "reminder {name:?}"),
-        }
-    }
-}
-
-/// The timers and reminders expected turns set, each with the request it
-/// delivers.
+/// The reminders expected turns set, each with the request it delivers.
 #[derive(Default)]
-pub(crate) struct Timers(Vec<(Due, Box<dyn Any + Send>)>);
+pub(crate) struct Timers(Vec<(ReminderName, Box<dyn Any + Send>)>);
 
 impl Timers {
-    /// Set `due` to deliver `request`, replacing what it delivered before.
-    pub(crate) fn start(&mut self, due: Due, request: Box<dyn Any + Send>) {
-        self.forget(due);
-        self.0.push((due, request));
+    /// Set `name` to deliver `request`, replacing what it delivered before.
+    pub(crate) fn start(&mut self, name: ReminderName, request: Box<dyn Any + Send>) {
+        self.forget(name);
+        self.0.push((name, request));
     }
 
-    /// Unset `due`.
-    pub(crate) fn forget(&mut self, due: Due) {
-        self.0.retain(|(set, _)| *set != due);
+    /// Unset `name`.
+    pub(crate) fn forget(&mut self, name: ReminderName) {
+        self.0.retain(|(set, _)| *set != name);
     }
 
-    /// The request `due` delivers, if it was set.
-    pub(crate) fn fire(&mut self, due: Due) -> Option<Box<dyn Any + Send>> {
-        let at = self.0.iter().position(|(set, _)| *set == due)?;
+    /// The request `name` delivers, if it was set.
+    pub(crate) fn fire(&mut self, name: ReminderName) -> Option<Box<dyn Any + Send>> {
+        let at = self.0.iter().position(|(set, _)| *set == name)?;
         Some(self.0.remove(at).1)
     }
 }
@@ -201,6 +161,7 @@ impl fmt::Debug for Script {
             .field("accepts", &self.accepts.len())
             .field("failures", &self.failures)
             .field("timers", &self.timers.0.len())
+            .field("carried", &self.carried)
             .finish()
     }
 }
@@ -212,15 +173,16 @@ impl Script {
         matches: impl Fn(&A) -> Result<(), String> + Send + 'static,
         answer: impl FnOnce(A) -> R + Send + 'static,
     ) {
-        self.expect_with_timers(description, matches, move |args, _| answer(args));
+        self.expect_with_script(description, matches, move |args, _| answer(args));
     }
 
-    /// [`expect`](Self::expect) a request whose answer may set a timer.
-    pub(crate) fn expect_with_timers<A: 'static, R: 'static>(
+    /// [`expect`](Self::expect) a request whose answer may set a reminder
+    /// or fail the turn.
+    pub(crate) fn expect_with_script<A: 'static, R: 'static>(
         &mut self,
         description: String,
         matches: impl Fn(&A) -> Result<(), String> + Send + 'static,
-        answer: impl FnOnce(A, &mut Timers) -> R + Send + 'static,
+        answer: impl FnOnce(A, &mut Self) -> R + Send + 'static,
     ) {
         let rule: Rule<A, R> = Rule {
             matches: Box::new(matches),
@@ -266,7 +228,7 @@ impl Script {
                     .pop_front()
                     .map(|next| next.rule.downcast::<Rule<A, R>>())
                 {
-                    return (rule.answer)(args, &mut self.timers);
+                    return (rule.answer)(args, self);
                 }
                 unreachable!("the next rule was just matched")
             }
@@ -287,6 +249,11 @@ impl Script {
                 refused(args)
             }
         }
+    }
+
+    /// How many failures the turn has.
+    pub(crate) fn failed(&self) -> usize {
+        self.failures.len()
     }
 
     /// Fail the turn with `failure`.

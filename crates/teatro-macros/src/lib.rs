@@ -128,7 +128,7 @@ mod message;
 /// }
 ///
 /// async fn dim_tonight<C: LocalSetReminder<Lamp>>(cx: &mut C) {
-///     let tonight = Schedule::Once(core::time::Duration::from_hours(8));
+///     let tonight = Schedule::once(core::time::Duration::from_hours(8));
 ///     let _ = cx.remind(ReminderName::new("dim"), tonight, Dim).await;
 /// }
 /// ```
@@ -157,7 +157,7 @@ mod message;
 /// }
 ///
 /// async fn dim_tonight<C: LocalSetReminder<Lamp>>(cx: &mut C) {
-///     let tonight = Schedule::Once(core::time::Duration::from_hours(8));
+///     let tonight = Schedule::once(core::time::Duration::from_hours(8));
 ///     let _ = cx.remind(ReminderName::new("dim"), tonight, Dim).await;
 /// }
 /// ```

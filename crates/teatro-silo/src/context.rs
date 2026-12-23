@@ -1458,12 +1458,11 @@ impl<S: Silo> Client<S> {
         shared::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }
 
-    /// Deliver message `M`, stored encoded as `payload`, such as a
-    /// reminder's, to `to`. A silo routing `J` to a grain that implements
-    /// other interfaces too decodes it into what the grain takes, so `M` may
-    /// belong to any of them; the silo that holds the grain receives it as
-    /// stored. Resolves once the grain answered, as a future that stays on
-    /// the current thread.
+    /// Deliver message `M`, stored encoded as `payload`, to `to`. A silo
+    /// routing `J` to a grain that implements other interfaces too decodes it
+    /// into what the grain takes, so `M` may belong to any of them; the silo
+    /// that holds the grain receives it as stored. Resolves once the grain
+    /// answered, as a future that stays on the current thread.
     ///
     /// # Errors
     ///

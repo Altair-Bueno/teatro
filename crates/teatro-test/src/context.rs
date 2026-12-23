@@ -1,6 +1,6 @@
+use alloc::format;
 use core::any::Any;
 use core::any::TypeId;
-use core::any::type_name;
 use core::future::Future;
 use core::future::Ready;
 use core::future::ready;
@@ -19,7 +19,6 @@ use teatro_core::ForKey;
 use teatro_core::Grain;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
-use teatro_core::Interfaces;
 use teatro_core::LocalCallInto;
 use teatro_core::LocalCaller;
 use teatro_core::LocalForKey;
@@ -37,17 +36,10 @@ use teatro_core::Remote;
 use teatro_core::SingleActivation;
 use teatro_core::Undelivered;
 use teatro_core::runtime::Crosses;
-use teatro_core::runtime::Decodes;
-use teatro_core::runtime::Embed;
-use teatro_core::runtime::Pick;
 use teatro_system::Delivery;
-use teatro_system::Forget;
-use teatro_system::LocalForget;
-use teatro_system::LocalSetReminder;
 use teatro_system::LocalSubscriptions;
 use teatro_system::ReminderName;
-use teatro_system::Schedule;
-use teatro_system::SetReminder;
+use teatro_system::Start;
 use teatro_system::Stop;
 use teatro_system::Subscribe;
 use teatro_system::Subscriptions;
@@ -56,13 +48,11 @@ use teatro_system::Topic;
 use teatro_system::Unsubscribe;
 
 use crate::host::Hosts;
-use crate::script::Due;
 use crate::script::Effect;
 use crate::script::Kind;
 use crate::script::Script;
 use crate::script::unit;
 use crate::wire::Carries;
-use crate::wire::CarriesMail;
 use crate::wire::Unchecked;
 
 /// The context a [`Stage`](crate::Stage) hands its grain: every capability
@@ -74,6 +64,8 @@ pub struct StageCx<G: Grain, T = (), W = Unchecked> {
     id: GrainId<G::Interface>,
     now: T,
     pub(crate) wire: W,
+    /// Whether `wire` is the codec of a silo.
+    checks_codec: bool,
     pub(crate) script: Script,
     pub(crate) persistence: Option<Persistence>,
     pub(crate) hosts: Hosts,
@@ -85,6 +77,7 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
             id: GrainId::new(key),
             now,
             wire,
+            checks_codec: false,
             script: Script::default(),
             persistence: None,
             hosts: Hosts::default(),
@@ -96,6 +89,7 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
             id: self.id,
             now,
             wire: self.wire,
+            checks_codec: self.checks_codec,
             script: self.script,
             persistence: self.persistence,
             hosts: self.hosts,
@@ -106,11 +100,13 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
         self.now = now;
     }
 
+    /// The context passing what crosses a silo through the codec `wire`.
     pub(crate) fn with_wire<V>(self, wire: V) -> StageCx<G, T, V> {
         StageCx {
             id: self.id,
             now: self.now,
             wire,
+            checks_codec: true,
             script: self.script,
             persistence: self.persistence,
             hosts: self.hosts,
@@ -219,9 +215,21 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
         A: 'static,
     {
         let stopped = self.stopped_timer::<C, M>(key);
+        let unseen = self.unseen_reminder::<C, M>(key);
+        let failed = self.script.failed();
+        self.script.carried = false;
         let answer = self.answer_capability::<C, M, A>(effect, key, args, msg);
+        // A call that failed the turn already needs no second failure.
+        if let Some(name) =
+            unseen.filter(|_| !self.script.carried && self.script.failed() == failed)
+        {
+            self.script.fail(format!(
+                "the codec check cannot see the message of reminder {name:?} here: expect it with \
+                 `sets_reminder`"
+            ));
+        }
         if let (Some(name), Ok(_)) = (stopped, &answer) {
-            self.script.timers.forget(Due::Timer(name));
+            self.script.timers.forget(name);
         }
         answer
     }
@@ -252,31 +260,32 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
         )
     }
 
-    /// The name of the grain's own timer that message `M` to capability
-    /// `C` with key `key` stops, whatever requests the timer delivers.
-    fn stopped_timer<C: Capability, M: Message>(&self, key: &C::Key) -> Option<&'static str> {
-        let key: &dyn Any = key;
-        let (grain, name) = key.downcast_ref::<(GrainId<G::Interface>, &'static str)>()?;
-        let stops = TypeId::of::<M>() == TypeId::of::<Stop>()
-            && C::NAME == TimerApi::<G::Interface>::NAME
-            && C::PARAMS == TimerApi::<G::Interface>::PARAMS;
-        (stops && *grain == self.id).then_some(*name)
+    /// The name of the grain's own reminder that message `M` to capability
+    /// `C` with key `key` forgets, whatever requests it delivers.
+    fn stopped_timer<C: Capability, M: Message>(&self, key: &C::Key) -> Option<ReminderName> {
+        let stops = TypeId::of::<M>() == TypeId::of::<Stop>();
+        stops.then(|| self.own_reminder::<C>(key)).flatten()
     }
-}
 
-/// What setting a reminder passes: its name, its schedule and the request
-/// it delivers.
-pub(crate) type Reminded<Q> = (ReminderName, Schedule, Q);
+    /// The name of the grain's own reminder that message `M` to capability
+    /// `C` with key `key` sets, if the stage checks a codec and so has to
+    /// see what the reminder delivers.
+    fn unseen_reminder<C: Capability, M: Message>(&self, key: &C::Key) -> Option<ReminderName> {
+        let starts = M::NAME == <Start<G::Interface, ()> as Message>::NAME;
+        (self.checks_codec && starts)
+            .then(|| self.own_reminder::<C>(key))
+            .flatten()
+    }
 
-/// What removing a reminder passes: its name.
-pub(crate) type Forgotten = (ReminderName, PhantomData<fn() -> Schedule>);
-
-pub(crate) fn remind_effect<I: GrainInterface>(name: ReminderName) -> Effect {
-    Effect::new(Kind::Remind, I::NAME, "", &name)
-}
-
-pub(crate) fn forget_effect<I: GrainInterface>(name: ReminderName) -> Effect {
-    Effect::new(Kind::Forget, I::NAME, "", &name)
+    /// The name of the grain's own reminder, if `key` of capability `C` is
+    /// the key of its timer.
+    fn own_reminder<C: Capability>(&self, key: &C::Key) -> Option<ReminderName> {
+        let key: &dyn Any = key;
+        let (grain, name) = key.downcast_ref::<(GrainId<G::Interface>, ReminderName)>()?;
+        let timer = C::NAME == TimerApi::<G::Interface>::NAME
+            && C::PARAMS == TimerApi::<G::Interface>::PARAMS;
+        (timer && *grain == self.id).then_some(*name)
+    }
 }
 
 pub(crate) fn send_effect<I: GrainInterface, M: Message>(to: &GrainId<I>) -> Effect {
@@ -301,9 +310,9 @@ pub(crate) fn unsubscribe_effect<T: Topic, R: Message>(stream: &T::Key) -> Effec
 
 duplicate! {
     [
-        messenger caller call_into_trait subscriptions on_silo for_key set_reminder forget_trait maybe_send;
-        [LocalMessenger] [LocalCaller] [LocalCallInto] [LocalSubscriptions] [LocalOnSilo] [LocalForKey] [LocalSetReminder] [LocalForget] [];
-        [Messenger] [Caller] [CallInto] [Subscriptions] [OnSilo] [ForKey] [SetReminder] [Forget] [+ Send];
+        messenger caller call_into_trait subscriptions on_silo for_key maybe_send;
+        [LocalMessenger] [LocalCaller] [LocalCallInto] [LocalSubscriptions] [LocalOnSilo] [LocalForKey] [];
+        [Messenger] [Caller] [CallInto] [Subscriptions] [OnSilo] [ForKey] [+ Send];
     ]
     impl<G, T, W, I, M> messenger<I, M> for StageCx<G, T, W>
     where
@@ -472,52 +481,6 @@ duplicate! {
                 &key,
                 (msg, PhantomData),
                 |(msg, _)| msg,
-            ))
-        }
-    }
-
-    impl<G, T, W> set_reminder<G> for StageCx<G, T, W>
-    where
-        G: Interfaces,
-        W: CarriesMail<G>,
-    {
-        fn remind<M, N>(
-            &mut self,
-            name: ReminderName,
-            schedule: Schedule,
-            msg: M,
-        ) -> impl Future<Output = Result<(), CallError>> maybe_send
-        where
-            M: Message,
-            G::Implements: Pick<M, N, Interface: Decodes<M>>,
-            G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
-        {
-            let mut effect = remind_effect::<G::Interface>(name);
-            effect.set_message(M::NAME);
-            let mail = self
-                .wire
-                .carry_mail(type_name::<M>(), G::mail(msg))
-                .unwrap_or_else(|(mail, why)| {
-                    self.script.fail(why);
-                    mail
-                });
-            ready(self.script.answer::<Reminded<G::Mailbox>, Result<(), CallError>>(
-                &effect,
-                (name, schedule, mail),
-                |_| Ok(()),
-                |_| Err(CallError::NoReply),
-            ))
-        }
-    }
-
-    impl<G: Grain, T, W> forget_trait for StageCx<G, T, W> {
-        fn forget(&mut self, name: ReminderName) -> impl Future<Output = Result<(), Undelivered<()>>> maybe_send {
-            let effect = forget_effect::<G::Interface>(name);
-            ready(self.script.answer::<Forgotten, Result<(), Undelivered<()>>>(
-                &effect,
-                (name, PhantomData),
-                |_| Ok(()),
-                |_| Err(Undelivered::new((), CallError::Refused)),
             ))
         }
     }

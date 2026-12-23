@@ -24,6 +24,8 @@ use teatro::runtime::Postcard;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::SetReminder;
+use teatro::system::Start;
+use teatro::system::TimerApi;
 use teatro_test::CodecCheck;
 use teatro_test::Stage;
 
@@ -233,7 +235,7 @@ impl<C: SetReminder<Self> + Send> Handle<Remember, C> for Crier {
     async fn handle(&mut self, Remember: Remember, cx: &mut C) -> Result<(), NoReply> {
         cx.remind(
             LETTER,
-            Schedule::Once(Duration::ZERO),
+            Schedule::once(Duration::ZERO),
             Post { letter: OneWay },
         )
         .await?;
@@ -258,11 +260,29 @@ fn a_reply_to_a_call_over_the_frame_limit_fails_the_turn() {
 }
 
 #[test]
-#[should_panic(expected = "the message `kit::codec::Post` does not decode from its encoding")]
+#[should_panic(expected = "the message `test.codec.crier.post` does not decode from its encoding")]
 fn a_reminder_whose_message_does_not_decode_back_fails_the_turn() {
     crier()
         .on(Remember)
-        .sets_reminder(LETTER, Schedule::Once(Duration::ZERO))
+        .sets_reminder(LETTER, Schedule::once(Duration::ZERO))
+        .replies(())
+        .run();
+}
+
+#[test]
+#[should_panic(expected = "the codec check cannot see the message of reminder")]
+fn a_reminder_a_catch_all_accepts_fails_the_turn() {
+    crier().on(Remember).accepts(|_| true).replies(()).run();
+}
+
+#[test]
+#[should_panic(expected = "the codec check cannot see the message of reminder")]
+fn a_reminder_expected_as_a_local_call_fails_the_turn() {
+    type CrierTimer = TimerApi<CrierApi, <Crier as Interfaces>::Mailbox>;
+    type CrierStart = Start<CrierApi, <Crier as Interfaces>::Mailbox>;
+    crier()
+        .on(Remember)
+        .calls_local_where::<CrierTimer, CrierStart>(&(GrainId::new(1), LETTER), |_| true, Ok(()))
         .replies(())
         .run();
 }

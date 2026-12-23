@@ -14,6 +14,8 @@ use dhat::Alloc;
 use dhat::HeapStats;
 use dhat::Profiler;
 use teatro::GrainId;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
 use teatro::system::Start;
 use teatro::system::Stop;
 use teatro::system::TimerApi;
@@ -149,8 +151,8 @@ async fn start_timer(
     key: u32,
     name: &'static str,
 ) {
-    let timer = GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(key), name));
-    let start = Start::new(Duration::from_secs(3600), None, Poke.into());
+    let timer = GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(key), ReminderName::new(name)));
+    let start = Start::new(Schedule::once(Duration::from_secs(3600)), Poke.into());
     let asked = client.request(&timer, start).await.unwrap();
     assert_eq!(asked.reply().await, Ok(()));
 }
@@ -161,7 +163,7 @@ async fn stop_timer(
     key: u32,
     name: &'static str,
 ) {
-    let timer = GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(key), name));
+    let timer = GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(key), ReminderName::new(name)));
     let asked = client.request(&timer, Stop).await.unwrap();
     assert_eq!(asked.reply().await, Ok(()));
 }
@@ -214,9 +216,10 @@ fn timers(config: &BenchConfig, rows: &mut Vec<Row>) {
     });
     rows.push(window.row("timers/stop_the_only_one_of_a_target"));
     let window = rig.inside(async move {
-        let timer = GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(0), "beat"));
+        let timer =
+            GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(0), ReminderName::new("beat")));
         let period = Duration::from_millis(1);
-        let start = Start::new(period, Some(period), Poke.into());
+        let start = Start::new(Schedule::every(period), Poke.into());
         let asked = client.request(&timer, start).await.unwrap();
         assert_eq!(asked.reply().await, Ok(()));
         let fired = |at_least: u64| async move {

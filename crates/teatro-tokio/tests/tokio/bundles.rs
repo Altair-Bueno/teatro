@@ -124,7 +124,7 @@ macro_rules! suite {
         $handle:ident,
         $query:ident,
         $subscriptions:ident,
-        $set_timer:ident,
+        $set_reminder:ident,
         $request:ident,
         { $($routes:tt)* },
         $($test:item),* $(,)?
@@ -138,7 +138,9 @@ macro_rules! suite {
             use teatro::NoReply;
             use teatro::$handle;
             use teatro::$query;
-            use teatro::system::$set_timer;
+            use teatro::system::$set_reminder;
+            use teatro::system::ReminderName;
+            use teatro::system::Schedule;
             use teatro::system::$subscriptions;
             use teatro::system::Load;
             use teatro::system::Publish;
@@ -240,8 +242,8 @@ macro_rules! suite {
 
             impl $handle<Light, LampCx> for Lamp {
                 async fn handle(&mut self, _: Light, cx: &mut LampCx) -> Result<(), NoReply> {
-                    $set_timer::<Lamp>::after(cx, "dim", core::time::Duration::from_millis(1), Dim)
-                        .await?;
+                    let soon = Schedule::once(core::time::Duration::from_millis(1));
+                    $set_reminder::<Lamp>::remind(cx, ReminderName::new("dim"), soon, Dim).await?;
                     Ok(())
                 }
             }
@@ -398,7 +400,7 @@ suite!(
     Handle,
     Query,
     Subscriptions,
-    SetTimer,
+    SetReminder,
     request,
     {
         stored ListenerApi = Listener => listeners,
@@ -412,7 +414,7 @@ suite!(
         exercise(node(teatro_tokio::Tokio::current().unwrap())).await;
     },
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_stored_grain_with_a_private_interface_takes_its_timer() {
+    async fn a_stored_grain_with_a_private_interface_takes_its_reminder() {
         dim(node(teatro_tokio::Tokio::current().unwrap())).await;
     }
 );
@@ -426,7 +428,7 @@ suite!(
     LocalHandle,
     LocalQuery,
     LocalSubscriptions,
-    LocalSetTimer,
+    LocalSetReminder,
     request_local,
     {
         ListenerApi => listeners.grains,
@@ -451,7 +453,7 @@ suite!(
         binding.run_until(exercise(node)).await;
     },
     #[tokio::test]
-    async fn a_stored_grain_with_a_private_interface_takes_its_timer() {
+    async fn a_stored_grain_with_a_private_interface_takes_its_reminder() {
         let binding = teatro_tokio::TokioLocal::current().unwrap();
         let node = node(binding.clone());
         binding.run_until(dim(node)).await;

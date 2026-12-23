@@ -67,7 +67,6 @@ mod stage;
 mod wire;
 
 pub use context::StageCx;
-pub use script::Due;
 pub use script::Effect;
 pub use script::Kind;
 pub use snapshot::Encodings;

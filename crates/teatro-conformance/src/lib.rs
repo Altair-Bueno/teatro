@@ -108,7 +108,7 @@ use teatro::system::Kind;
 use teatro::system::Leave;
 use teatro::system::LinkApi;
 use teatro::system::Load;
-use teatro::system::LocalSetTimer;
+use teatro::system::LocalSetReminder;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Locate;
 use teatro::system::Located;
@@ -121,6 +121,7 @@ use teatro::system::ReminderName;
 use teatro::system::Renew;
 use teatro::system::Save;
 use teatro::system::Saved;
+use teatro::system::Schedule;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
@@ -481,7 +482,8 @@ impl<B: Binding + SpawnLocal> LocalHandle<Arm, Cx<Kit<B>, CounterApi>> for Count
         Arm { due }: Arm,
         cx: &mut Cx<Kit<B>, CounterApi>,
     ) -> Result<(), ()> {
-        LocalSetTimer::<Self>::after(cx, "chime", due, Chime { n: 2 })
+        let chime = ReminderName::new("chime");
+        LocalSetReminder::<Self>::remind(cx, chime, Schedule::once(due), Chime { n: 2 })
             .await
             .map_err(|_unset| ())
     }
@@ -3259,9 +3261,9 @@ impl KitWire for Firing {
 impl KitWire for ArmEncoded {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
         let at = Disarm { name: self.name }.write(out)?;
-        let at = at + self.due.write(out.get_mut(at..)?)?;
-        *out.get_mut(at)? = u8::from(self.period.is_some());
-        let period = self.period.unwrap_or_default();
+        let at = at + self.schedule.due.write(out.get_mut(at..)?)?;
+        *out.get_mut(at)? = u8::from(self.schedule.period.is_some());
+        let period = self.schedule.period.unwrap_or_default();
         let at = at + 1 + period.write(out.get_mut(at + 1..)?)?;
         *out.get_mut(at)? = u8::from(self.pacing == Pacing::FixedDelay);
         let at = at + 1;
@@ -3284,10 +3286,12 @@ impl KitWire for ArmEncoded {
         let (message, payload) = bytes.split_at_checked(8)?;
         Some(Self {
             name: Disarm::read(name)?.name,
-            due: Duration::read(due)?,
-            period: bool::read(&[*periodic])?
-                .then(|| Duration::read(period))
-                .flatten(),
+            schedule: Schedule {
+                due: Duration::read(due)?,
+                period: bool::read(&[*periodic])?
+                    .then(|| Duration::read(period))
+                    .flatten(),
+            },
             pacing: if bool::read(&[*delayed])? {
                 Pacing::FixedDelay
             } else {
@@ -9426,7 +9430,7 @@ where
     M: Message<Reply = ()>,
     CounterTimers: Accepts<M>,
 {
-    let timer = GrainId::<CounterTimers>::new((GrainId::new(key), name));
+    let timer = GrainId::<CounterTimers>::new((GrainId::new(key), ReminderName::new(name)));
     let reply = match client.request_local(&timer, msg).await {
         Ok(awaiting) => awaiting.reply().await,
         Err(_) => Err(CallError::Refused),
@@ -9436,7 +9440,7 @@ where
 
 /// A timer adding `n` to its counter after `due`, then every `period`.
 fn adding(due: Duration, period: Option<Duration>, n: u32) -> Start<CounterApi, CounterMail> {
-    Start::new(due, period, Counter::mail(Add(n)))
+    Start::new(Schedule { due, period }, Counter::mail(Add(n)))
 }
 
 /// A timer set on one silo for a grain another silo holds delivers there.
@@ -10524,7 +10528,7 @@ pub async fn stops_from_another_silo_win_while_the_timer_s_grain_is_busy<H: Harn
             .is_ok()
     );
     binding.sleep(TIMER_PERIOD * 6).await;
-    let timer = GrainId::<CounterTimers>::new((GrainId::new(241), "beat"));
+    let timer = GrainId::<CounterTimers>::new((GrainId::new(241), ReminderName::new("beat")));
     let asked = binding.now();
     let stopped = match right.request_local(&timer, Stop).await {
         Ok(awaiting) => awaiting.reply().await,
@@ -10659,7 +10663,7 @@ async fn failing_firing_is_given_up<H: Harness>(binding: H::Binding, elsewhere: 
     let counter = if elsewhere { right } else { left };
     assert_eq!(count(counter, key).await, Ok(0));
     let lost = count(left, NEVER_RECEIVED).await.unwrap_or(0);
-    let failing = Start::new(TIMER_PERIOD, None, Counter::mail(Fail));
+    let failing = Start::new(Schedule::once(TIMER_PERIOD), Counter::mail(Fail));
     time(left, key, "once", failing).await;
     assert_eq!(reminders_held(left, key).await, Some(LEFT));
     assert!(

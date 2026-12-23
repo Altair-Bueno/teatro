@@ -1,7 +1,6 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
-use alloc::string::ToString as _;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
@@ -27,9 +26,9 @@ use teatro_core::runtime::Embed;
 use teatro_core::runtime::LocalDispatch;
 use teatro_core::runtime::Pick;
 use teatro_core::runtime::Respond;
+use teatro_system::ReminderName;
 
 use crate::context::StageCx;
-use crate::script::Due;
 use crate::script::unit;
 use crate::wire::CarriesRequest;
 use crate::wire::CodecCheck;
@@ -75,10 +74,13 @@ impl<G: Grain, T> Stage<G, T> {
     /// naming the type, when one cannot be encoded, does not fit
     /// [`frame_limit`](CodecCheck::frame_limit) or does not decode back;
     /// what the grain and the turn's expectations see is the decoded copy.
+    /// A turn also fails when anything but
+    /// [`sets_reminder`](Turn::sets_reminder) answers one of its reminders,
+    /// as nothing else sees the reminder's message.
     ///
     /// `#[local]` messages, [`SiloOnly`](teatro_core::SiloOnly)
-    /// capabilities and the grain's interface when it is one, timers, and
-    /// turns run with [`deliver`](Self::deliver) or
+    /// capabilities and the grain's interface when it is one, and turns
+    /// run with [`deliver`](Self::deliver) or
     /// [`fire`](Self::fire) are never checked. The turns that check require
     /// the codec to encode what they check, as a silo's context does.
     ///
@@ -187,7 +189,7 @@ impl<G: Grain, T, W> Stage<G, T, W> {
 
     /// Prepare a turn that hands the grain `msg`, of any interface it
     /// implements: what only the runtime delivers, such as [`Activated`],
-    /// or what the grain sends itself through its timers.
+    /// or what the grain sends itself through its reminders.
     ///
     /// [`Activated`]: teatro_core::Activated
     #[track_caller]
@@ -206,30 +208,27 @@ impl<G: Grain, T, W> Stage<G, T, W> {
         }
     }
 
-    /// Prepare the turn that a timer or a reminder runs when it is due:
-    /// the request it was set with. Only what an expected turn set can
-    /// fire, and each fires once: a timer by its name, a reminder by its
-    /// [`ReminderName`](teatro_system::ReminderName). A timer the grain
-    /// stopped since, with a [`Stop`](teatro_system::Stop) that succeeded,
-    /// is no longer set.
+    /// Prepare the turn that a reminder runs when it is due: the message it
+    /// was set with. Only what an expected turn set can fire, by its
+    /// [`ReminderName`], and each fires once. A reminder the grain forgot
+    /// since, with a call that succeeded, is no longer set.
     ///
     /// # Panics
     ///
-    /// If no expected turn set `due`.
+    /// If no expected turn set `name`.
     #[track_caller]
     pub fn fire(
         &mut self,
-        due: impl Into<Due>,
+        name: ReminderName,
     ) -> Turn<'_, G, T, Fired, <G::Interface as GrainInterface>::Request, W> {
-        let due = due.into();
-        let Some(request) = self.cx.script.timers.fire(due) else {
-            fail(&[format!("no {due} was set")])
+        let Some(request) = self.cx.script.timers.fire(name) else {
+            fail(&[format!("no reminder {name:?} was set")])
         };
         Turn {
             stage: self,
             request: Request::Fired(request),
             checks: Vec::new(),
-            label: due.to_string(),
+            label: format!("reminder {name:?}"),
             at: Location::caller(),
         }
     }
@@ -274,14 +273,14 @@ impl<G: Grain, T, W> Stage<G, T, W> {
 }
 
 /// What a turn hands the grain: a request the test built, or the request
-/// a timer delivers when it fires.
+/// a reminder delivers when it fires.
 enum Request<Q> {
     Given(Q),
     Fired(Box<dyn Any + Send>),
 }
 
-/// The message of a turn a timer runs. Whatever the grain replies to a
-/// timer goes nowhere, so the turn's reply is `()`.
+/// The message of a turn a reminder runs. Whatever the grain replies to a
+/// reminder goes nowhere, so the turn's reply is `()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fired;
 
@@ -549,7 +548,7 @@ where
     }
 }
 
-/// The request of a fired timer in the grain's mailbox: started with
+/// The request of a fired reminder in the grain's mailbox: started with
 /// either the mailbox itself or the requests of the grain's interface.
 fn fired<G, C, R, F>(request: Box<dyn Any + Send>) -> Option<G::Mailbox>
 where

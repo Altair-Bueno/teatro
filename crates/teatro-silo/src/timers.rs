@@ -42,6 +42,7 @@ use teatro::runtime::EncodeMail;
 use teatro::runtime::Fingerprint;
 use teatro::system::ReminderName;
 use teatro::system::ScanApi;
+use teatro::system::Schedule;
 use teatro::system::Start;
 use teatro::system::TimerApi;
 
@@ -99,16 +100,14 @@ pub trait RemindersApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Re
 pub struct NotArmed;
 
 /// Start or replace the timer `name`: deliver `request` to the reminder
-/// grain's grain after `due`, then every `period`, spaced as `pacing` says.
+/// grain's grain on `schedule`, later deliveries spaced as `pacing` says.
 /// A reminder grain on the silo that started the timer takes it as it is;
 /// one on another silo takes it as an [`ArmEncoded`].
 pub struct Arm<Q> {
     /// The timer.
     pub name: ReminderName,
-    /// Delay before the first delivery.
-    pub due: Duration,
-    /// Interval between later deliveries; `None` fires once.
-    pub period: Option<Duration>,
+    /// When to deliver the message.
+    pub schedule: Schedule,
     /// How later deliveries are spaced.
     pub pacing: Pacing,
     /// How each delivery is made, and made again.
@@ -121,8 +120,7 @@ impl<Q> fmt::Debug for Arm<Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Arm")
             .field("name", &self.name)
-            .field("due", &self.due)
-            .field("period", &self.period)
+            .field("schedule", &self.schedule)
             .field("pacing", &self.pacing)
             .field("firings", &self.firings)
             .finish_non_exhaustive()
@@ -143,10 +141,8 @@ impl<Q: 'static> Message for Arm<Q> {
 pub struct ArmEncoded {
     /// The timer.
     pub name: ReminderName,
-    /// Delay before the first delivery.
-    pub due: Duration,
-    /// Interval between later deliveries; `None` fires once.
-    pub period: Option<Duration>,
+    /// When to deliver the message.
+    pub schedule: Schedule,
     /// How later deliveries are spaced.
     pub pacing: Pacing,
     /// How each delivery is made, and made again.
@@ -1211,8 +1207,7 @@ where
 {
     let Arm {
         name,
-        due,
-        period,
+        schedule,
         pacing,
         firings,
         request,
@@ -1221,8 +1216,7 @@ where
     let (message, payload) = encode_mail::<S, <S as Route<I>>::Implements>(silo, &mail)?;
     Some(ArmEncoded {
         name,
-        due,
-        period,
+        schedule,
         pacing,
         firings,
         message: message.get(),
@@ -1255,7 +1249,7 @@ where
 /// it: the older start may still land after that one.
 ///
 /// It stays because grains reach their timers through
-/// [`LocalSetTimer`](teatro::system::LocalSetTimer), a capability of their
+/// [`LocalSetReminder`](teatro::system::LocalSetReminder), a capability of their
 /// context that calls a grain pinned on their silo, and because a typed
 /// request crosses to a reminder grain on another silo only encoded with
 /// the starting silo's codec.
@@ -1282,11 +1276,10 @@ impl<I: GrainInterface, Q> Timers<I, Q> {
     }
 
     /// The [`Arm`] of the timer `name` that `start` starts.
-    fn arm(&self, name: &str, start: Start<I, Q>) -> Arm<Q> {
+    fn arm(&self, name: ReminderName, start: Start<I, Q>) -> Arm<Q> {
         Arm {
-            name: ReminderName::new(name),
-            due: start.due,
-            period: start.period,
+            name,
+            schedule: start.schedule,
             pacing: self.config.pacing,
             firings: self.config.firings,
             request: start.request,
@@ -1502,7 +1495,7 @@ macro_rules! flavor {
         pub(crate) mod $flavor {
             use core::future::Future;
             use core::hash::Hash;
-            use core::time::Duration;
+            use teatro::system::Schedule;
 
             use teatro::{Activation as _, GrainInterface, NoReply, Persist as _, Persistence};
             use teatro::system::{ReminderName, ScanApi, SpawnApi, Start, Stop, StoreApi, TimerApi};
@@ -1535,7 +1528,7 @@ macro_rules! flavor {
                 reminders: &mut Reminders<I, Q>,
                 cx: &mut Cx<S, Api<I, Q>>,
                 name: ReminderName,
-                (due, period, pacing, firings): (Duration, Option<Duration>, Pacing, FiringConfig),
+                (schedule, pacing, firings): (Schedule, Pacing, FiringConfig),
                 request: Request<Q>,
             ) -> Result<(), NotArmed>
             where
@@ -1568,8 +1561,8 @@ macro_rules! flavor {
                     request => request,
                 };
                 let entry = Entry {
-                    due: now.after(due),
-                    period,
+                    due: now.after(schedule.due),
+                    period: schedule.period,
                     pacing,
                     firings,
                     request,
@@ -1663,10 +1656,10 @@ macro_rules! flavor {
             {
                 async fn handle(
                     &mut self,
-                    Arm { name, due, period, pacing, firings, request }: Arm<Q>,
+                    Arm { name, schedule, pacing, firings, request }: Arm<Q>,
                     cx: &mut Cx<S, Api<I, Q>>,
                 ) -> Result<Result<(), NotArmed>, NoReply> {
-                    let timing = (due, period, pacing, firings);
+                    let timing = (schedule, pacing, firings);
                     Ok(keep(self, cx, name, timing, Request::Typed(request)).await)
                 }
             }
@@ -1687,13 +1680,13 @@ macro_rules! flavor {
                     armed: ArmEncoded,
                     cx: &mut Cx<S, Api<I, Q>>,
                 ) -> Result<Result<(), NotArmed>, NoReply> {
-                    let ArmEncoded { name, due, period, pacing, firings, message, payload } = armed;
+                    let ArmEncoded { name, schedule, pacing, firings, message, payload } = armed;
                     let request = Request::Encoded(Fingerprint::from(message), payload);
                     if request.of::<S, I>(cx.silo()).is_none() {
                         cx.persist(Persistence::Skip);
                         return Ok(Err(NotArmed));
                     }
-                    Ok(keep(self, cx, name, (due, period, pacing, firings), request).await)
+                    Ok(keep(self, cx, name, (schedule, pacing, firings), request).await)
                 }
             }
 
@@ -1830,7 +1823,7 @@ macro_rules! flavor {
                     cx: &mut Cx<S, TimerApi<I, Q>>,
                 ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
                     let (target, name) = cx.id().key().clone();
-                    let disarm = Disarm { name: ReminderName::new(name) };
+                    let disarm = Disarm { name };
                     let called = crate::delivery::$flavor::call::<S, Api<I, Q>, Disarm>(
                         cx.silo(),
                         None,

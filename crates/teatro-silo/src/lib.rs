@@ -219,7 +219,6 @@ mod lookout;
 #[doc(hidden)]
 pub mod pace;
 mod placement;
-mod reminder;
 #[doc(hidden)]
 pub mod reexport {
     pub use teatro::GrainInterface;

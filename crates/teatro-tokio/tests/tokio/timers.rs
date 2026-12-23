@@ -20,7 +20,9 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Pinned;
 use teatro::runtime::Also;
+use teatro::system::ReminderName;
 use teatro::system::ScanApi;
+use teatro::system::Schedule;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -278,15 +280,15 @@ fn shared_clocks_with<B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> 
 }
 
 fn timer(name: &'static str) -> GrainId<TimerApi<TickApi>> {
-    GrainId::new((GrainId::new(1), name))
+    GrainId::new((GrainId::new(1), ReminderName::new(name)))
 }
 
 fn every(due: u64, period: Option<u64>) -> Start<TickApi> {
-    Start::new(
-        Duration::from_secs(due),
-        period.map(Duration::from_secs),
-        Tick.into(),
-    )
+    let schedule = Schedule {
+        due: Duration::from_secs(due),
+        period: period.map(Duration::from_secs),
+    };
+    Start::new(schedule, Tick.into())
 }
 
 async fn start<B: Binding, K: ClockFlavor>(
@@ -350,11 +352,7 @@ async fn shared_timers_fire_until_stopped() {
 async fn shared_timers_fire_on_a_multi_thread_runtime() {
     let (silo, mut seen) = shared_clocks(Tokio::current().unwrap(), true);
     let client = Client::new(silo);
-    let fast = Start::new(
-        Duration::from_millis(10),
-        Some(Duration::from_millis(10)),
-        Tick.into(),
-    );
+    let fast = Start::new(Schedule::every(Duration::from_millis(10)), Tick.into());
     start(client, "beat", fast).await;
     let mut waited = 0;
     while seen.now() < 3 && waited < 200 {

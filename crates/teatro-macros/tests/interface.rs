@@ -13,10 +13,12 @@ use core::task::Waker;
 use core::time::Duration;
 
 use teatro::Activated;
+use teatro::Activation;
 use teatro::Anywhere;
 use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
+use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::Interfaces;
@@ -26,6 +28,7 @@ use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::OnSilo;
 use teatro::Outcome;
 use teatro::Persistence;
 use teatro::Query;
@@ -46,7 +49,9 @@ use teatro::runtime::Fingerprint;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::SetReminder;
-use teatro::system::SetTimer;
+use teatro::system::Start;
+use teatro::system::Stop;
+use teatro::system::TimerApi;
 use teatro::testing::Local;
 use teatro::testing::Slot;
 use teatro::testing::Stage;
@@ -677,19 +682,24 @@ impl<C: Send> Handle<Activated, C> for Pinger {
     }
 }
 
+const TICK: ReminderName = ReminderName::new("tick");
+const TOCK: ReminderName = ReminderName::new("tock");
+
 /// Being reminded to tick, a message no name keeps, does not compile.
 impl<C: SetReminder<Self> + Send> Handle<Remind, C> for Pinger {
     async fn handle(&mut self, Remind: Remind, cx: &mut C) -> Result<(), NoReply> {
-        let daily = Schedule::Every(Duration::from_hours(24));
+        let daily = Schedule::every(Duration::from_hours(24));
         Ok(cx.remind(ReminderName::new("tock"), daily, Tock).await?)
     }
 }
 
-impl<C: SetTimer<Self>> Handle<Arm, C> for Pinger {
+impl<C: SetReminder<Self> + Send> Handle<Arm, C> for Pinger {
     async fn handle(&mut self, Arm: Arm, cx: &mut C) -> Result<(), NoReply> {
-        cx.after("tick", Duration::from_secs(1), Tick).await?;
-        cx.every("tock", Duration::ZERO, Duration::from_secs(2), Tock)
-            .await?;
+        let soon = Schedule::once(Duration::from_secs(1));
+        cx.remind(TICK, soon, Tick).await?;
+        let often = Schedule::every(Duration::from_secs(2)).starting_after(Duration::ZERO);
+        cx.remind(TOCK, often, Tock).await?;
+        cx.forget(ReminderName::new("never")).await?;
         Ok(())
     }
 }
@@ -750,19 +760,77 @@ fn private_interfaces_are_named_after_their_module() {
 }
 
 #[test]
-fn shared_grains_set_timers_for_their_private_messages() {
+fn shared_grains_set_reminders_for_their_private_messages() {
     let mut stage = Stage::<Pinger>::new(());
     stage
         .on(Arm)
-        .sets_timer("tick", Duration::from_secs(1), None)
-        .sets_timer("tock", Duration::ZERO, Some(Duration::from_secs(2)))
+        .sets_reminder(TICK, Schedule::once(Duration::from_secs(1)))
+        .sets_reminder(
+            TOCK,
+            Schedule::every(Duration::from_secs(2)).starting_after(Duration::ZERO),
+        )
+        .forgets(ReminderName::new("never"))
         .replies(())
         .run();
 
-    stage.fire("tick").run();
-    stage.fire("tock").run();
+    stage.fire(TICK).run();
+    stage.fire(TOCK).run();
 
     assert_eq!(stage.grain().ticks, 11);
+}
+
+type PingerMail = <Pinger as Interfaces>::Mailbox;
+type PingerReminders = TimerApi<PingerApi, PingerMail>;
+
+/// A context written by hand for one grain type, which keeps what it is
+/// asked for.
+struct Desk {
+    id: GrainId<PingerApi>,
+    asked: Vec<(ReminderName, Option<Schedule>)>,
+}
+
+impl Activation for Desk {
+    type Interface = PingerApi;
+
+    fn id(&self) -> &GrainId<PingerApi> {
+        &self.id
+    }
+}
+
+impl OnSilo<PingerReminders, Start<PingerApi, PingerMail>> for Desk {
+    fn call_local(
+        &mut self,
+        (_, name): &(GrainId<PingerApi>, ReminderName),
+        start: Start<PingerApi, PingerMail>,
+    ) -> impl Future<Output = Result<(), CallError>> + Send {
+        self.asked.push((*name, Some(start.schedule)));
+        ready(Ok(()))
+    }
+}
+
+impl OnSilo<PingerReminders, Stop> for Desk {
+    fn call_local(
+        &mut self,
+        (_, name): &(GrainId<PingerApi>, ReminderName),
+        Stop: Stop,
+    ) -> impl Future<Output = Result<(), CallError>> + Send {
+        self.asked.push((*name, None));
+        ready(Ok(()))
+    }
+}
+
+#[test]
+fn contexts_written_for_one_grain_type_remind_and_forget() {
+    let mut desk = Desk {
+        id: GrainId::new(()),
+        asked: Vec::new(),
+    };
+    let daily = Schedule::every(Duration::from_hours(24));
+    let reminded = SetReminder::<Pinger>::remind(&mut desk, TOCK, daily, Tock);
+    assert_eq!(pollster::block_on(reminded), Ok(()));
+    let forgotten = SetReminder::<Pinger>::forget(&mut desk, TOCK);
+    assert_eq!(pollster::block_on(forgotten), Ok(()));
+    assert_eq!(desk.asked, [(TOCK, Some(daily)), (TOCK, None)]);
 }
 
 #[test]
@@ -868,15 +936,14 @@ fn unnamed_private_messages_stay_on_their_silo() {
 
 #[test]
 fn grains_set_reminders_of_their_named_private_messages() {
-    let tock = ReminderName::new("tock");
     let mut stage = Stage::<Pinger>::new(());
     stage
         .on(Remind)
-        .sets_reminder(tock, Schedule::Every(Duration::from_hours(24)))
+        .sets_reminder(TOCK, Schedule::every(Duration::from_hours(24)))
         .replies(())
         .run();
 
-    stage.fire(tock).run();
+    stage.fire(TOCK).run();
 
     assert_eq!(stage.grain().ticks, 10);
 }

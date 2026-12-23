@@ -22,6 +22,8 @@ use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Virtual;
 use teatro::runtime::Postcard;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::StoreApi;
@@ -247,8 +249,11 @@ impl Tower {
         period: Option<Duration>,
         n: u8,
     ) {
-        let timer = GrainId::<TimerApi<GongApi, GongMail>>::new((GrainId::new(GONG), name));
-        let start = Start::new(due, period, Gong::mail(Strike { n }));
+        let timer = GrainId::<TimerApi<GongApi, GongMail>>::new((
+            GrainId::new(GONG),
+            ReminderName::new(name),
+        ));
+        let start = Start::new(Schedule { due, period }, Gong::mail(Strike { n }));
         let awaiting = Client::new(self)
             .request_local(&timer, start)
             .await

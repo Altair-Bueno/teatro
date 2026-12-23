@@ -50,10 +50,12 @@ use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
 use teatro::system::Load;
-use teatro::system::LocalSetTimer;
+use teatro::system::LocalSetReminder;
+use teatro::system::ReminderName;
 use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::ScanApi;
+use teatro::system::Schedule;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -323,7 +325,7 @@ impl<C> LocalHandle<SlowestArm, C> for Bell {
 
 impl<B: Binding> LocalHandle<Chain, Cx<Tower<B>, BellApi>> for Bell
 where
-    Cx<Tower<B>, BellApi>: LocalSetTimer<Self>,
+    Cx<Tower<B>, BellApi>: LocalSetReminder<Self>,
 {
     async fn handle(
         &mut self,
@@ -332,18 +334,23 @@ where
     ) -> Result<(), NoReply> {
         self.struck.total += n;
         let started = cx.silo().binding.now();
-        let _kept_or_not = cx.after("chained", SETTLED * 100, Strike { n }).await;
+        let later = Schedule::once(SETTLED * 100);
+        let chained = ReminderName::new("chained");
+        let _kept_or_not = cx.remind(chained, later, Strike { n }).await;
         let waited = cx.silo().binding.now().saturating_sub(started);
         self.slowest_arm = self.slowest_arm.max(waited);
         Ok(())
     }
 }
 
-impl<C: LocalSetTimer<Self>> LocalHandle<Relay, C> for Bell {
+impl<C: LocalSetReminder<Self>> LocalHandle<Relay, C> for Bell {
     async fn handle(&mut self, Relay { n }: Relay, cx: &mut C) -> Result<(), NoReply> {
         self.struck.total += n;
         self.struck.activation = self.activations;
-        let relayed = cx.after("relayed", PERIOD, Strike { n }).await;
+        let relayed = ReminderName::new("relayed");
+        let relayed = cx
+            .remind(relayed, Schedule::once(PERIOD), Strike { n })
+            .await;
         assert_eq!(relayed, Ok(()), "a bell could not set a timer as one fired");
         Ok(())
     }
@@ -359,17 +366,16 @@ impl<C> LocalHandle<Listen, C> for Bell {
     }
 }
 
-impl<C: LocalSetTimer<Self>> LocalHandle<Ring, C> for Bell {
+impl<C: LocalSetReminder<Self>> LocalHandle<Ring, C> for Bell {
     async fn handle(
         &mut self,
         Ring { due, period, n }: Ring,
         cx: &mut C,
     ) -> Result<Result<(), CallError>, NoReply> {
-        let strike = Strike { n };
-        Ok(match period {
-            Some(period) => cx.every("ring", due, period, strike).await,
-            None => cx.after("ring", due, strike).await,
-        })
+        let schedule = Schedule { due, period };
+        Ok(cx
+            .remind(ReminderName::new("ring"), schedule, Strike { n })
+            .await)
     }
 }
 
@@ -864,7 +870,10 @@ impl<B: Binding> Tower<B> {
         M: Message<Reply = ()>,
         TimerApi<BellApi, BellMail>: Accepts<M>,
     {
-        let timer = GrainId::<TimerApi<BellApi, BellMail>>::new((GrainId::new(bell), name));
+        let timer = GrainId::<TimerApi<BellApi, BellMail>>::new((
+            GrainId::new(bell),
+            ReminderName::new(name),
+        ));
         match Client::new(self).request_local(&timer, msg).await {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(CallError::Refused),
@@ -953,7 +962,7 @@ impl<B: Binding> Tower<B> {
     }
 
     async fn every(&'static self, bell: u32, name: &'static str, period: Duration, strike: u32) {
-        let start = Start::new(period, Some(period), Bell::mail(Strike { n: strike }));
+        let start = Start::new(Schedule::every(period), Bell::mail(Strike { n: strike }));
         self.timer(bell, name, start).await;
     }
 
@@ -969,7 +978,8 @@ impl<B: Binding> Tower<B> {
         due: Duration,
         mail: BellMail,
     ) {
-        self.timer(bell, name, Start::new(due, None, mail)).await;
+        self.timer(bell, name, Start::new(Schedule::once(due), mail))
+            .await;
     }
 
     async fn ask<M>(&'static self, bell: u32, msg: M) -> Result<M::Reply, CallError>
@@ -1256,7 +1266,7 @@ pub async fn full_clocks_refuse_timers_and_keep_nothing<H: TimerHarness>(binding
     let silo = Tower::start_with(binding, None, &unscanned(), clock);
     silo.once(1, "far", SETTLED * 100, 1).await;
     silo.once(2, "far", SETTLED * 100, 1).await;
-    let near = |n| Start::new(PERIOD, None, Bell::mail(Strike { n }));
+    let near = |n| Start::new(Schedule::once(PERIOD), Bell::mail(Strike { n }));
     assert_eq!(
         silo.try_timer(3, "near", near(1)).await,
         Err(CallError::NoReply),
@@ -1743,7 +1753,10 @@ pub async fn periodic_firings_a_busy_grain_had_no_room_for_do_not_wait_a_period<
     let timers = firing_timers(Capacity::Unbounded, SETTLED * 100);
     let silo = busy_tower(binding, &timers);
     silo.busy(BELL, BUSY_RESPONSE / 2).await;
-    let start = Start::new(PERIOD, Some(SETTLED * 100), Bell::mail(Strike { n: 1 }));
+    let start = Start::new(
+        Schedule::every(SETTLED * 100).starting_after(PERIOD),
+        Bell::mail(Strike { n: 1 }),
+    );
     silo.timer(BELL, "beat", start).await;
     silo.binding.sleep(BUSY_RESPONSE).await;
     silo.reaches(BELL, 1).await;
@@ -1757,8 +1770,9 @@ pub async fn starts_do_not_wait_for_saves_of_other_grains<H: TimerHarness>(bindi
     let (held, mut saves) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let stores = GatedStores::<H::Binding> { held };
     let silo = Tower::start_storing(binding, &unscanned(), stores);
-    let far = || Start::new(SETTLED * 100, None, Bell::mail(Strike { n: 1 }));
-    let timer = GrainId::<TimerApi<BellApi, BellMail>>::new((GrainId::new(HELD), "far"));
+    let far = || Start::new(Schedule::once(SETTLED * 100), Bell::mail(Strike { n: 1 }));
+    let timer =
+        GrainId::<TimerApi<BellApi, BellMail>>::new((GrainId::new(HELD), ReminderName::new("far")));
     let Ok(waiting) = Client::new(silo).request_local(&timer, far()).await else {
         unreachable!("the timer grain's mailbox is unbounded");
     };
@@ -1804,7 +1818,7 @@ pub async fn starts_are_saved_first_in_a_store_that_outlives_the_silo<H: TimerHa
     binding: H::Binding,
 ) {
     let (silo, refuse) = Tower::start_lossy(binding, &unscanned(), true);
-    let far = || Start::new(SETTLED * 100, None, Bell::mail(Strike { n: 1 }));
+    let far = || Start::new(Schedule::once(SETTLED * 100), Bell::mail(Strike { n: 1 }));
     assert!(<<H::Binding as Binding>::Channels as Channels>::try_send(&refuse, true).is_ok());
     assert_eq!(
         silo.try_timer(BELL, "far", far()).await,
@@ -2159,7 +2173,13 @@ async fn drains_cleanly_with_a_firing_under_way<H: TimerHarness>(
         GatedStores::<H::Binding> { held },
         Some(ears),
     );
-    let start = Start::new(PERIOD, period, Bell::mail(Toll { n: 1 }));
+    let start = Start::new(
+        Schedule {
+            due: PERIOD,
+            period,
+        },
+        Bell::mail(Toll { n: 1 }),
+    );
     let arming = silo.timer(HELD, "toll", start);
     let armed = <H::Binding as Binding>::Channels::recv(&mut saves);
     join(arming, async { let_go::<H::Binding>(armed.await) }).await;
@@ -2290,7 +2310,7 @@ pub async fn timers_kept_longer_than_the_silo_need_the_time_since_the_epoch<H: T
     };
     let timers = unscanned();
     let silo = Tower::start_with(undated.clone(), None, &timers, ClockConfig::default());
-    let near = Start::new(PERIOD, None, Bell::mail(Strike { n: 1 }));
+    let near = Start::new(Schedule::once(PERIOD), Bell::mail(Strike { n: 1 }));
     assert_eq!(
         silo.try_timer(BELL, "near", near).await,
         Err(CallError::NoReply),
@@ -2345,9 +2365,9 @@ pub async fn timers_kept_longer_than_the_silo_must_be_encodable<H: TimerHarness>
     binding: H::Binding,
 ) {
     let (silo, _) = super::cluster::<H>(binding, Role::Host, Role::Host, None);
-    let timer = GrainId::<CounterTimers>::new((GrainId::new(BELL), "tap"));
+    let timer = GrainId::<CounterTimers>::new((GrainId::new(BELL), ReminderName::new("tap")));
     let start = |mail| async {
-        let start = Start::new(SETTLED * 100, None, mail);
+        let start = Start::new(Schedule::once(SETTLED * 100), mail);
         match Client::new(silo).request_local(&timer, start).await {
             Ok(awaiting) => awaiting.reply().await,
             Err(_) => Err(CallError::Refused),

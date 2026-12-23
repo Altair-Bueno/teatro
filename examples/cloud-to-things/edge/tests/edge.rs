@@ -13,7 +13,6 @@ use cloud_to_things_edge::api::Power;
 use cloud_to_things_edge::api::ReadPower;
 use cloud_to_things_edge::api::Reading;
 use cloud_to_things_edge::api::Sample;
-use cloud_to_things_edge::api::SensorApi;
 use cloud_to_things_edge::api::SetPower;
 use cloud_to_things_edge::api::StartSampling;
 use cloud_to_things_edge::api::StopSampling;
@@ -27,7 +26,7 @@ use cloud_to_things_edge::device::DeviceError;
 use cloud_to_things_edge::device::HvacBus;
 use cloud_to_things_edge::device::TEMPERATURE_REGISTER;
 use cloud_to_things_edge::device::VERIFY_REMINDER;
-use cloud_to_things_edge::sensor::SAMPLE_TIMER;
+use cloud_to_things_edge::sensor::SAMPLE_REMINDER;
 use cloud_to_things_edge::sensor::Sensor;
 use embedded_hal_async::i2c::ErrorKind;
 use embedded_hal_async::i2c::ErrorType;
@@ -39,8 +38,7 @@ use teatro::GrainInterface;
 use teatro::Persistence;
 use teatro::runtime::activated;
 use teatro::system::Publish;
-use teatro::system::Stop;
-use teatro::system::TimerApi;
+use teatro::system::Schedule;
 use teatro::system::TopicApi;
 use teatro::testing::Stage;
 
@@ -125,7 +123,7 @@ fn a_device_switches_its_unit_and_sets_a_read_back_reminder() {
 
     stage
         .on(SetPower { power: Power::On })
-        .sets_timer(VERIFY_REMINDER, READ_BACK, None)
+        .sets_reminder(VERIFY_REMINDER, Schedule::once(READ_BACK))
         .replies(())
         .run();
 
@@ -137,7 +135,7 @@ fn a_device_reading_back_restores_a_unit_that_drifted() {
     let mut stage = kitchen::<Device>(Registers([0; 256]));
     stage
         .on(SetPower { power: Power::On })
-        .sets_timer(VERIFY_REMINDER, READ_BACK, None)
+        .sets_reminder(VERIFY_REMINDER, Schedule::once(READ_BACK))
         .run();
     force_unit(&mut stage, Power::Off);
 
@@ -166,7 +164,7 @@ fn a_device_fails_when_the_unit_reports_garbage() {
     let mut stage = kitchen::<Device>(Registers([0; 256]));
     stage
         .on(SetPower { power: Power::On })
-        .sets_timer(VERIFY_REMINDER, READ_BACK, None)
+        .sets_reminder(VERIFY_REMINDER, Schedule::once(READ_BACK))
         .run();
     stage.hosts(KITCHEN, HvacBus::new(Registers([0xff; 256]), UNIT));
 
@@ -205,18 +203,20 @@ fn a_sensor_publishes_a_new_temperature_and_skips_the_save_of_an_unchanged_one()
 #[test]
 fn a_sensor_samples_on_a_timer_until_it_is_stopped() {
     let mut stage = kitchen::<Sensor>(Registers::measuring(21));
-    let timer = (stage.grain_id().clone(), SAMPLE_TIMER);
     let every = Duration::from_secs(10);
 
     stage
         .on(StartSampling { every })
-        .starts_timer(SAMPLE_TIMER, Duration::ZERO, Some(every))
+        .sets_reminder(
+            SAMPLE_REMINDER,
+            Schedule::every(every).starting_after(Duration::ZERO),
+        )
         .replies(())
         .run();
 
     stage
         .on(StopSampling)
-        .calls_local::<TimerApi<SensorApi>, _>(&timer, Stop, Ok(()))
+        .forgets(SAMPLE_REMINDER)
         .replies(())
         .run();
 }

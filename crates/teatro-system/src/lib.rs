@@ -9,8 +9,8 @@
 //! that host them.
 //!
 //! Some capabilities are reached through context traits of their own, such
-//! as [`LocalSetReminder`] and [`LocalSubscriptions`]: the context encodes the
-//! typed message for the system grain, so business code never handles bytes.
+//! as [`LocalSetReminder`] and [`LocalSubscriptions`]: business code hands them
+//! a typed message and never handles bytes.
 //!
 //! Every message travels like any other: asynchronously, and failing only as
 //! [`Undelivered`](teatro_core::Undelivered) or
@@ -88,15 +88,10 @@ pub use log::Logged;
 pub use log::Read;
 pub use log::Unsettled;
 pub use log::Waiting;
-pub use reminder::Forget;
-pub use reminder::LocalForget;
 pub use reminder::LocalSetReminder;
-pub use reminder::Register;
-pub use reminder::ReminderApi;
 pub use reminder::ReminderName;
 pub use reminder::Schedule;
 pub use reminder::SetReminder;
-pub use reminder::Unregister;
 pub use scan::Scan;
 pub use scan::ScanApi;
 pub use scan::ScanCursor;
@@ -110,8 +105,6 @@ pub use store::Load;
 pub use store::Save;
 pub use store::Saved;
 pub use store::StoreApi;
-pub use timer::LocalSetTimer;
-pub use timer::SetTimer;
 pub use timer::Start;
 pub use timer::Stop;
 pub use timer::TimerApi;

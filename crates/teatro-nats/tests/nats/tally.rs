@@ -4,7 +4,6 @@ use core::future::ready;
 use duplicate::duplicate;
 use serde::Deserialize;
 use serde::Serialize;
-use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -12,19 +11,16 @@ use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
-use teatro::LocalOnSilo;
 use teatro::LocalQuery;
 use teatro::NoReply;
-use teatro::OnSilo;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::Query;
 use teatro::Virtual;
-use teatro::system::LocalSetTimer;
+use teatro::system::LocalSetReminder;
+use teatro::system::ReminderName;
 use teatro::system::Schedule;
-use teatro::system::SetTimer;
-use teatro::system::Stop;
-use teatro::system::TimerApi;
+use teatro::system::SetReminder;
 
 /// A counter that reminds itself to count.
 #[teatro::interface(
@@ -71,7 +67,7 @@ pub(crate) trait TallyReminders {
 /// [`TallyReminders`].
 pub(crate) type TallyMail = <Tally as Interfaces>::Mailbox;
 
-pub(crate) const WAKE: &str = "wake";
+pub(crate) const WAKE: ReminderName = ReminderName::new("wake");
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Dispatch, Interfaces)]
 #[interfaces(TallyReminders)]
@@ -101,9 +97,9 @@ impl Tally {
 
 duplicate! {
 [
-    handle_trait set_timer_trait on_silo maybe_send any_cx;
-    [LocalHandle] [LocalSetTimer] [LocalOnSilo] [] [C];
-    [Handle] [SetTimer] [OnSilo] [+ Send] [C: Send];
+    handle_trait set_reminder_trait maybe_send any_cx;
+    [LocalHandle] [LocalSetReminder] [] [C];
+    [Handle] [SetReminder] [+ Send] [C: Send];
 ]
 impl<C> handle_trait<Bump, C> for Tally {
     fn handle(
@@ -125,23 +121,15 @@ impl<C> handle_trait<Chime, C> for Tally {
     }
 }
 
-impl<C: set_timer_trait<Self> maybe_send> handle_trait<Arm, C> for Tally {
+impl<C: set_reminder_trait<Self> maybe_send> handle_trait<Arm, C> for Tally {
     async fn handle(&mut self, Arm { schedule, bump }: Arm, cx: &mut C) -> Result<bool, NoReply> {
-        let set = match schedule {
-            Schedule::Once(due) => cx.after(WAKE, due, bump).await,
-            Schedule::Every(period) => cx.every(WAKE, period, period, bump).await,
-        };
-        Ok(set.is_ok())
+        Ok(cx.remind(WAKE, schedule, bump).await.is_ok())
     }
 }
 
-impl<C> handle_trait<Disarm, C> for Tally
-where
-    C: Activation<Interface = TallyApi> + on_silo<TimerApi<TallyApi, TallyMail>, Stop> maybe_send,
-{
+impl<C: set_reminder_trait<Self> maybe_send> handle_trait<Disarm, C> for Tally {
     async fn handle(&mut self, Disarm {}: Disarm, cx: &mut C) -> Result<bool, NoReply> {
-        let timer = (cx.id().clone(), WAKE);
-        Ok(cx.call_local(&timer, Stop).await.is_ok())
+        Ok(cx.forget(WAKE).await.is_ok())
     }
 }
 
@@ -166,18 +154,14 @@ impl<C> handle_trait<Ballast, C> for Tally {
     }
 }
 
-impl<C: set_timer_trait<Self> maybe_send> handle_trait<ArmChime, C> for Tally {
+impl<C: set_reminder_trait<Self> maybe_send> handle_trait<ArmChime, C> for Tally {
     async fn handle(
         &mut self,
         ArmChime { schedule, by, failures }: ArmChime,
         cx: &mut C,
     ) -> Result<bool, NoReply> {
         let chime = Chime { by, failures };
-        let set = match schedule {
-            Schedule::Once(due) => cx.after(WAKE, due, chime).await,
-            Schedule::Every(period) => cx.every(WAKE, period, period, chime).await,
-        };
-        Ok(set.is_ok())
+        Ok(cx.remind(WAKE, schedule, chime).await.is_ok())
     }
 }
 }

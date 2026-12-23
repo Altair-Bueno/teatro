@@ -28,9 +28,11 @@ use teatro::NoReply;
 use teatro::Virtual;
 use teatro::runtime::Postcard;
 use teatro::system::Load;
+use teatro::system::ReminderName;
 use teatro::system::Save;
 use teatro::system::Scan;
 use teatro::system::ScanApi;
+use teatro::system::Schedule;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::StoreApi;
@@ -206,8 +208,11 @@ where
 /// Keep the table of a grain with one timer, not due for long, for each of
 /// the grains `from..to`.
 async fn fill(client: Client<Node>, from: u32, to: u32) {
-    let timer = GrainId::<TimerApi<ChimeApi, ChimeMail>>::new((GrainId::new(u32::MAX), "chime"));
-    let start = Start::new(NEVER, None, Chime::mail(Strike { n: 1 }));
+    let timer = GrainId::<TimerApi<ChimeApi, ChimeMail>>::new((
+        GrainId::new(u32::MAX),
+        ReminderName::new("chime"),
+    ));
+    let start = Start::new(Schedule::once(NEVER), Chime::mail(Strike { n: 1 }));
     let armed = client.request_local(&timer, start).await.unwrap();
     assert_eq!(armed.reply().await, Ok(()));
     let tables = |key| GrainId::<StoreApi<Tables>>::new(GrainId::new(key));

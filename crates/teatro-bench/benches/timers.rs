@@ -17,6 +17,8 @@ use teatro::Grain;
 use teatro::GrainId;
 use teatro::Handle;
 use teatro::Pinned;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
@@ -120,7 +122,7 @@ fn names(count: usize) -> Vec<&'static str> {
 }
 
 fn timer(target: u32, name: &'static str) -> GrainId<TimerApi<TickApi>> {
-    GrainId::new((GrainId::new(target), name))
+    GrainId::new((GrainId::new(target), ReminderName::new(name)))
 }
 
 /// The timers `names` of one target.
@@ -138,7 +140,7 @@ fn of_many_targets(count: usize) -> Vec<GrainId<TimerApi<TickApi>>> {
 async fn start_all(client: Client<Node>, timers: &[GrainId<TimerApi<TickApi>>], due: Duration) {
     let mut asking = Vec::with_capacity(timers.len());
     for timer in timers {
-        let start = Start::new(due, None, Tick.into());
+        let start = Start::new(Schedule::once(due), Tick.into());
         asking.push(client.request(timer, start).await.unwrap());
     }
     for asked in asking {

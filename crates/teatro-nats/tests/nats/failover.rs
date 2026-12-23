@@ -197,7 +197,7 @@ fn doomed(
         });
         assert!(counted.await);
         let arm = || Arm {
-            schedule: Schedule::Once(DUE),
+            schedule: Schedule::once(DUE),
             bump: bump(10),
         };
         assert!(eventually(|| async { ask(silo.client, key, arm()).await == Ok(true) }).await);

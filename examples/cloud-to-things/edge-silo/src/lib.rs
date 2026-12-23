@@ -98,7 +98,7 @@ silo! {
         device_settings: DeviceSettingsApi,
         device_timers: TimerApi<DeviceApi, _>,
         sensors: stored SensorApi as Sensor,
-        sensor_timers: TimerApi<SensorApi>,
+        sensor_timers: TimerApi<SensorApi, _>,
         clock: ClockApi<Local>,
         telemetry: TopicApi<Telemetry>,
         telemetry_streams: StreamApi<Telemetry>,

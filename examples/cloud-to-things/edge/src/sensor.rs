@@ -15,15 +15,14 @@ use teatro::LocalDispatch;
 use teatro::LocalForKey;
 use teatro::LocalHandle;
 use teatro::LocalMessenger;
-use teatro::LocalOnSilo;
 use teatro::LocalQuery;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::Virtual;
+use teatro::system::LocalSetReminder;
 use teatro::system::Publish;
-use teatro::system::Start;
-use teatro::system::Stop;
-use teatro::system::TimerApi;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
 use teatro::system::TopicApi;
 
 use crate::api::GetReading;
@@ -38,8 +37,8 @@ use crate::api::Telemetry;
 use crate::device::DeviceError;
 use crate::device::on_bus;
 
-/// Name of the sampling timer.
-pub const SAMPLE_TIMER: &str = "sample";
+/// Name of the sampling reminder.
+pub const SAMPLE_REMINDER: ReminderName = ReminderName::new("sample");
 
 /// What the sensor last published. This is the persisted state.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
@@ -57,16 +56,15 @@ impl Virtual for Sensor {}
 
 impl<C> LocalHandle<StartSampling, C> for Sensor
 where
-    C: Activation<Interface = SensorApi> + LocalOnSilo<TimerApi<SensorApi>, Start<SensorApi>>,
+    C: LocalSetReminder<Self>,
 {
     async fn handle(
         &mut self,
         StartSampling { every }: StartSampling,
         cx: &mut C,
     ) -> Result<(), DeviceError> {
-        let timer = (cx.id().clone(), SAMPLE_TIMER);
-        let start = Start::new(Duration::ZERO, Some(every), Sample.into());
-        cx.call_local(&timer, start)
+        let schedule = Schedule::every(every).starting_after(Duration::ZERO);
+        cx.remind(SAMPLE_REMINDER, schedule, Sample)
             .await
             .map_err(|_unanswered| DeviceError::Unavailable)
     }
@@ -74,11 +72,10 @@ where
 
 impl<C> LocalHandle<StopSampling, C> for Sensor
 where
-    C: Activation<Interface = SensorApi> + LocalOnSilo<TimerApi<SensorApi>, Stop>,
+    C: LocalSetReminder<Self>,
 {
     async fn handle(&mut self, _: StopSampling, cx: &mut C) -> Result<(), DeviceError> {
-        let timer = (cx.id().clone(), SAMPLE_TIMER);
-        cx.call_local(&timer, Stop)
+        cx.forget(SAMPLE_REMINDER)
             .await
             .map_err(|_unanswered| DeviceError::Unavailable)
     }

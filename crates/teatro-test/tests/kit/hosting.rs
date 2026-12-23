@@ -1,5 +1,5 @@
 //! A stage hosts pinned grains for the capabilities its grain calls, fires
-//! the timers its grain sets, and waits for turns that wait.
+//! the reminders its grain sets, and waits for turns that wait.
 
 use core::convert::Infallible;
 use core::future::Future;
@@ -9,7 +9,6 @@ use core::task::Context;
 use core::task::Poll;
 use core::time::Duration;
 
-use teatro::Activation;
 use teatro::Anywhere;
 use teatro::CallError;
 use teatro::Grain;
@@ -22,9 +21,7 @@ use teatro::LocalQuery;
 use teatro::Pinned;
 use teatro::SiloOnly;
 use teatro::Virtual;
-use teatro::system::LocalForget;
 use teatro::system::LocalSetReminder;
-use teatro::system::LocalSetTimer;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::Stop;
@@ -102,7 +99,11 @@ trait RoomTimers {
 
 const WAKE: ReminderName = ReminderName::new("wake");
 
-const MORNINGS: Schedule = Schedule::Every(Duration::from_hours(24));
+const DIM: ReminderName = ReminderName::new("dim");
+
+const MORNINGS: Schedule = Schedule::every(Duration::from_hours(24));
+
+const IN_A_SECOND: Schedule = Schedule::once(Duration::from_secs(1));
 
 #[derive(Debug, Default, LocalDispatch, Interfaces)]
 #[interfaces(RoomTimers)]
@@ -123,22 +124,18 @@ impl<C: LocalOnSilo<LampApi, Switch>> LocalHandle<Light, C> for Room {
     }
 }
 
-impl<C: LocalSetTimer<Self>> LocalHandle<Arm, C> for Room {
+impl<C: LocalSetReminder<Self>> LocalHandle<Arm, C> for Room {
     async fn handle(&mut self, Arm: Arm, cx: &mut C) -> Result<(), CallError> {
-        cx.after("dim", Duration::from_secs(1), Dim).await
+        cx.remind(DIM, IN_A_SECOND, Dim).await
     }
 }
 
 /// The timers that deliver a room's mail.
 type RoomTimer = TimerApi<RoomApi, <Room as Interfaces>::Mailbox>;
 
-impl<C> LocalHandle<Disarm, C> for Room
-where
-    C: Activation<Interface = RoomApi> + LocalOnSilo<RoomTimer, Stop>,
-{
+impl<C: LocalSetReminder<Self>> LocalHandle<Disarm, C> for Room {
     async fn handle(&mut self, Disarm: Disarm, cx: &mut C) -> Result<(), CallError> {
-        let timer = (cx.id().clone(), "dim");
-        cx.call_local(&timer, Stop).await
+        cx.forget(DIM).await
     }
 }
 
@@ -148,11 +145,9 @@ impl<C: LocalSetReminder<Self>> LocalHandle<Remind, C> for Room {
     }
 }
 
-impl<C: LocalForget> LocalHandle<Unremind, C> for Room {
+impl<C: LocalSetReminder<Self>> LocalHandle<Unremind, C> for Room {
     async fn handle(&mut self, Unremind: Unremind, cx: &mut C) -> Result<(), CallError> {
-        cx.forget(WAKE)
-            .await
-            .map_err(|_undelivered| CallError::Refused)
+        cx.forget(WAKE).await
     }
 }
 
@@ -256,120 +251,6 @@ fn asking_a_capability_the_stage_does_not_host_fails() {
 }
 
 #[test]
-fn a_timer_fires_the_request_it_was_set_with() {
-    let mut stage = Stage::<Room>::new(1);
-    stage
-        .on(Arm)
-        .sets_timer("dim", Duration::from_secs(1), None)
-        .replies(())
-        .run();
-
-    stage.fire("dim").persists(teatro::Persistence::Save).run();
-
-    assert_eq!(stage.grain().dims, 1);
-}
-
-#[test]
-#[should_panic(expected = "no timer `dim` was set")]
-fn a_timer_fires_once() {
-    let mut stage = Stage::<Room>::new(1);
-    stage
-        .on(Arm)
-        .sets_timer("dim", Duration::from_secs(1), None)
-        .run();
-    stage.fire("dim").run();
-
-    stage.fire("dim").run();
-}
-
-#[test]
-#[should_panic(expected = "no timer `dim` was set")]
-fn a_stopped_timer_never_fires() {
-    let mut stage = Stage::<Room>::new(1);
-    stage
-        .on(Arm)
-        .sets_timer("dim", Duration::from_secs(1), None)
-        .run();
-    stage
-        .on(Disarm)
-        .calls_local::<RoomTimer, _>(&(GrainId::new(1), "dim"), Stop, Ok(()))
-        .replies(())
-        .run();
-
-    stage.fire("dim").run();
-}
-
-#[test]
-#[should_panic(expected = "no timer `dim` was set")]
-fn a_timer_stopped_under_a_catch_all_never_fires() {
-    let mut stage = Stage::<Room>::new(1);
-    stage
-        .on(Arm)
-        .sets_timer("dim", Duration::from_secs(1), None)
-        .run();
-    stage.on(Disarm).accepts(|_| true).replies(()).run();
-
-    stage.fire("dim").run();
-}
-
-#[test]
-fn a_timer_whose_stop_failed_still_fires() {
-    let mut stage = Stage::<Room>::new(1);
-    stage
-        .on(Arm)
-        .sets_timer("dim", Duration::from_secs(1), None)
-        .run();
-    stage
-        .on(Disarm)
-        .calls_local::<RoomTimer, _>(&(GrainId::new(1), "dim"), Stop, Err(CallError::NoReply))
-        .fails(CallError::NoReply)
-        .run();
-
-    stage.fire("dim").run();
-
-    assert_eq!(stage.grain().dims, 1);
-}
-
-#[test]
-fn a_stopped_timer_set_again_fires() {
-    let mut stage = Stage::<Room>::new(1);
-    stage
-        .on(Arm)
-        .sets_timer("dim", Duration::from_secs(1), None)
-        .run();
-    stage
-        .on(Disarm)
-        .calls_local::<RoomTimer, _>(&(GrainId::new(1), "dim"), Stop, Ok(()))
-        .run();
-    stage
-        .on(Arm)
-        .sets_timer("dim", Duration::from_secs(1), None)
-        .run();
-
-    stage.fire("dim").run();
-
-    assert_eq!(stage.grain().dims, 1);
-}
-
-#[test]
-#[should_panic(expected = "the delay was 1s, expected 2s")]
-fn a_timer_set_for_another_time_fails_the_turn() {
-    Stage::<Room>::new(1)
-        .on(Arm)
-        .sets_timer("dim", Duration::from_secs(2), None)
-        .run();
-}
-
-#[test]
-#[should_panic(expected = "no timer `dim` was set")]
-fn a_timer_a_catch_all_accepted_never_fires() {
-    let mut stage = Stage::<Room>::new(1);
-    stage.on(Arm).accepts(|_| true).run();
-
-    stage.fire("dim").run();
-}
-
-#[test]
 fn a_turn_run_as_a_future_waits_for_the_grain() {
     let mut stage = Stage::<Room>::new(1);
 
@@ -393,28 +274,110 @@ fn a_reminder_fires_the_request_it_was_set_with() {
         .replies(())
         .run();
 
-    stage.fire(WAKE).run();
+    stage.fire(WAKE).persists(teatro::Persistence::Save).run();
 
     stage.on(Dims).replies(0).run();
 }
 
 #[test]
-#[should_panic(expected = "the schedule was Every(86400s), expected Once(0ns)")]
-fn a_reminder_set_on_another_schedule_fails_the_turn() {
-    Stage::<Room>::new(1)
-        .on(Remind)
-        .sets_reminder(WAKE, Schedule::Once(Duration::ZERO))
-        .run();
+#[should_panic(expected = "was set")]
+fn a_reminder_fires_once_for_each_time_it_was_set() {
+    let mut stage = Stage::<Room>::new(1);
+    stage.on(Arm).sets_reminder(DIM, IN_A_SECOND).run();
+    stage.fire(DIM).run();
+
+    stage.fire(DIM).run();
 }
 
 #[test]
 #[should_panic(expected = "was set")]
 fn a_forgotten_reminder_never_fires() {
     let mut stage = Stage::<Room>::new(1);
-    stage.on(Remind).sets_reminder(WAKE, MORNINGS).run();
-    stage.on(Unremind).forgets(WAKE).replies(()).run();
+    stage.on(Arm).sets_reminder(DIM, IN_A_SECOND).run();
+    stage.on(Disarm).forgets(DIM).replies(()).run();
 
-    stage.fire(WAKE).run();
+    stage.fire(DIM).run();
+}
+
+#[test]
+#[should_panic(expected = "was set")]
+fn a_reminder_forgotten_under_a_catch_all_never_fires() {
+    let mut stage = Stage::<Room>::new(1);
+    stage.on(Arm).sets_reminder(DIM, IN_A_SECOND).run();
+    stage.on(Disarm).accepts(|_| true).replies(()).run();
+
+    stage.fire(DIM).run();
+}
+
+#[test]
+fn a_reminder_whose_forgetting_failed_still_fires() {
+    let mut stage = Stage::<Room>::new(1);
+    stage.on(Arm).sets_reminder(DIM, IN_A_SECOND).run();
+    stage
+        .on(Disarm)
+        .calls_local::<RoomTimer, _>(&(GrainId::new(1), DIM), Stop, Err(CallError::NoReply))
+        .fails(CallError::NoReply)
+        .run();
+
+    stage.fire(DIM).run();
+
+    assert_eq!(stage.grain().dims, 1);
+}
+
+#[test]
+fn a_forgotten_reminder_set_again_fires() {
+    let mut stage = Stage::<Room>::new(1);
+    stage.on(Arm).sets_reminder(DIM, IN_A_SECOND).run();
+    stage.on(Disarm).forgets(DIM).run();
+    stage.on(Arm).sets_reminder(DIM, IN_A_SECOND).run();
+
+    stage.fire(DIM).run();
+
+    assert_eq!(stage.grain().dims, 1);
+}
+
+#[test]
+#[should_panic(expected = "the schedule was")]
+fn a_reminder_set_on_another_schedule_fails_the_turn() {
+    Stage::<Room>::new(1)
+        .on(Remind)
+        .sets_reminder(WAKE, IN_A_SECOND)
+        .run();
+}
+
+#[test]
+fn a_catch_all_answers_a_reminder_of_a_stage_that_checks_no_codec() {
+    Stage::<Room>::new(1).on(Remind).accepts(|_| true).run();
+}
+
+#[test]
+#[should_panic(expected = "the reminder was")]
+fn a_reminder_set_under_another_name_fails_the_turn() {
+    Stage::<Room>::new(1)
+        .on(Remind)
+        .sets_reminder(DIM, MORNINGS)
+        .run();
+}
+
+#[test]
+#[should_panic(expected = "unexpected local call of `_teatro.timer.start`")]
+fn a_reminder_no_turn_expects_fails_the_turn() {
+    Stage::<Room>::new(1).on(Remind).run();
+}
+
+#[test]
+#[should_panic(expected = "unexpected local call of `_teatro.timer.stop`")]
+fn a_forgetting_no_turn_expects_fails_the_turn() {
+    Stage::<Room>::new(1).on(Unremind).run();
+}
+
+#[test]
+#[should_panic(expected = "was set")]
+fn a_reminder_a_catch_all_accepted_never_fires() {
+    let mut stage = Stage::<Room>::new(1);
+    stage.on(Arm).accepts(|_| true).run();
+
+    stage.fire(DIM).run();
 }
 
 #[test]

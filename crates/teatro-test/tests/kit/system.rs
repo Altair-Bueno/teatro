@@ -219,8 +219,8 @@ fn what_silos_and_reminders_store_or_publish_keeps_its_encoding() {
         )
         .sample("lease term", &Term(300))
         .sample("silo superseded", &Superseded)
-        .sample("reminder once", &Schedule::Once(Duration::new(60, 7)))
-        .sample("reminder every", &Schedule::Every(Duration::new(60, 7)))
+        .sample("reminder once", &Schedule::once(Duration::new(60, 7)))
+        .sample("reminder every", &Schedule::every(Duration::new(60, 7)))
         .sample("reminder name", &ReminderName::new("water the plants"));
 
     insta::assert_snapshot!(encodings.render());
@@ -245,8 +245,7 @@ fn the_messages_of_reminder_grains_keep_their_encoding() {
         .build();
     let arm = ArmEncoded {
         name: ReminderName::new("water the plants"),
-        due: Duration::new(60, 7),
-        period: Some(Duration::new(3600, 0)),
+        schedule: Schedule::every(Duration::new(3600, 0)).starting_after(Duration::new(60, 7)),
         pacing: Pacing::FixedDelay,
         firings,
         message: 0x0123_4567_89ab_cdef,
