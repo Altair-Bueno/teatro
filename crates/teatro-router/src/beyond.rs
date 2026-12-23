@@ -55,10 +55,10 @@ use crate::routes::RoutesApi;
 ///
 /// A silo asks where a grain lives, or claims it before it would activate it.
 /// For a grain with a route, both are answered with a peer, so this domain
-/// never activates it. With several peers, each answer names any of them, drawn
-/// anew. So a message that one refused as it drains, or could not reach,
-/// usually finds another when its silo asks again, but not always: it may take
-/// several tries, each [`ClusterConfig::fenced_retry`](teatro_silo::ClusterConfig::fenced_retry)
+/// does not activate it from then on. With several peers, each answer names any
+/// of them, drawn anew. So a message that one refused as it drains, or could
+/// not reach, usually finds another when its silo asks again, but not always:
+/// it may take several tries, each [`ClusterConfig::fenced_retry`](teatro_silo::ClusterConfig::fenced_retry)
 /// apart at least. Renewals, advertisements and releases go to `D` as they are.
 ///
 /// # Changing routes
@@ -71,9 +71,17 @@ use crate::routes::RoutesApi;
 ///
 /// The silos differ until the last one has answered. A silo that does not know
 /// a route yet finds nobody, or its own domain's grain if it still hosts the
-/// interface. So a grain that this domain still hosts can run in both domains:
-/// first stop hosting the key here, on every silo, and then add the route. A
-/// silo goes on using an address it remembers for
+/// interface.
+///
+/// **A new route does not end an activation that already runs here.** Its silo
+/// serves it without asking, for as long as it is used, while other silos
+/// follow the route, so the grain then runs in both domains. A key that this
+/// domain may have activated can get a route only once every silo that hosts
+/// its interface [`Virtual`](teatro::Virtual) was restarted without it. Routes
+/// for keys that nobody used here yet, or of interfaces that the domain only
+/// reaches, can change at any time.
+///
+/// A silo goes on using an address it remembers for
 /// [`HostConfig::location_ttl`](teatro_silo::HostConfig::location_ttl), so a
 /// route that was moved or taken out is used that long still, and for good
 /// without one, until the peer refuses a message.
@@ -93,7 +101,7 @@ use crate::routes::RoutesApi;
 /// - A silo that pins grains of the interface, or hosts them
 ///   [`Stateless`](teatro::Stateless), asks no directory about them and serves
 ///   them itself. One that hosts them [`Virtual`](teatro::Virtual) does ask,
-///   and activates only the keys that have no route.
+///   and activates only keys that have no route as it asks.
 /// - What the peer answers is as good as the peer. Its address is this silo's
 ///   configuration, and TLS has to prove that whoever answers there is the one
 ///   meant: give each peer a server certificate for its own host alone.
