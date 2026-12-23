@@ -10,8 +10,9 @@
 //! is killed with `SIGKILL`. The logs of the servers are wiped as well, but
 //! kept when a panic fails the test, which is told where. A fixture yields
 //! `None` when the server's binary is not installed, so the test can skip.
-//! [`Patience`] polls a condition until it holds, and [`channels`] holds the
-//! checks of what every `Channels` must do.
+//! [`Patience`] polls a condition until it holds, [`rerun()`] runs a test in a
+//! process of its own, and [`channels`] holds the checks of what every
+//! `Channels` must do.
 
 #![expect(
     clippy::panic,
@@ -31,6 +32,7 @@ mod etcd_server;
 mod forward;
 mod nats_server;
 mod patience;
+mod rerun;
 mod scratch;
 mod server;
 
@@ -46,6 +48,10 @@ pub use nats_server::NatsSetup;
 pub use nats_server::nats;
 pub use patience::Patience;
 pub use patience::eventually;
+pub use rerun::Ended;
+pub use rerun::part;
+pub use rerun::rerun;
+pub use rerun::tell;
 pub use scratch::Scratch;
 pub use scratch::ScratchSetup;
 
