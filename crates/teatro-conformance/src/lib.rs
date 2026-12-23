@@ -2022,6 +2022,7 @@ pub async fn lone_silos_hear_of_messages_no_pool_member_started_for<B: Binding +
     );
     assert_eq!(lost.header.kind, Kind::Send);
     assert_eq!(lost.loss, Loss::Refused);
+    silo.binding().sleep(SETTLE).await;
     assert!(<B::Channels as Channels>::try_recv(&mut hearing).is_none());
 }
 
