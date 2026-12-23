@@ -155,7 +155,10 @@ pub trait Channels: 'static {
     where
         Self: 'a;
 
-    /// A new channel queueing up to `capacity` values.
+    /// A new channel queueing up to `capacity` values. A binding whose
+    /// channels have a size of their own may queue fewer, but one asked for
+    /// up to three values must hold as many as asked, and one asked for more
+    /// at least three, which the silo's clock relies on.
     fn channel<T: 'static>(capacity: Capacity) -> (Self::Sender<T>, Self::Receiver<T>);
 
     /// Queue `value` without waiting.

@@ -96,6 +96,8 @@
 //! [`Capacity::Bounded(n)`](teatro_silo::Capacity::Bounded) and `N` when
 //! configured as [`Capacity::Unbounded`].
 //! Single-reply channels take `N` slots too, though they hold one value.
+//! `N` is at least 3, or [`Embassy::new`] does not build, since the silo's
+//! clock steers its sleeper over a channel of three.
 //!
 //! Queues the silo configures as unbounded by default, such as activator
 //! and spawner mailboxes, therefore make senders wait once `N` are queued,
@@ -196,6 +198,13 @@ impl<const T: usize> fmt::Debug for Tasks<T> {
 ///
 /// Activations are queued to the binding's [`Tasks`], which one embassy task
 /// runs with [`drive`]. Clones of the binding share them.
+///
+/// `N` is at least 3, since the silo's clock steers its sleeper over a channel
+/// of three, so a binding with less does not build:
+///
+/// ```compile_fail,E0080
+/// let _binding_and_tasks = teatro_embassy::Embassy::<2>::new();
+/// ```
 #[derive(Clone)]
 pub struct Embassy<const N: usize = CAPACITY, const T: usize = TASK_CAPACITY> {
     origin: Instant,
@@ -221,6 +230,12 @@ impl<const N: usize, const T: usize> Embassy<N, T> {
     /// runner of those activations and of its sleeps. Its clock starts now.
     #[must_use]
     pub fn new() -> (Self, Tasks<T>) {
+        const {
+            assert!(
+                N >= 3,
+                "Embassy<N, T> needs N of at least 3: the silo's clock steers its sleeper over a channel of three"
+            );
+        }
         let (driver, activations) = LocalDriver::new(Capacity::Unbounded);
         let (sleeps, sleepers) = Sleepers::new();
         let binding = Self {
