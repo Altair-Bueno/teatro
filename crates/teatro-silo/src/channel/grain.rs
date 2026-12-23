@@ -28,6 +28,7 @@ use super::messages::ChannelApi;
 use super::messages::Delete;
 use super::messages::Heard;
 use super::messages::Keep;
+use super::messages::Kept;
 use super::messages::Todo;
 use super::messages::Turn;
 use super::messages::Watch;
@@ -100,6 +101,13 @@ impl<S: Silo> Channel<S> {
         }
     }
 
+    fn kept(&self) -> Kept {
+        Kept {
+            entries: self.machine.kept(),
+            all: self.machine.is_open(),
+        }
+    }
+
     /// Let go of the drains that stopped waiting, which no answer of the log
     /// may ever end.
     fn forget_watches(&mut self) {
@@ -135,7 +143,7 @@ impl<S: Silo> Channel<S> {
                 }
                 Step::Settled(id) => {
                     if let Some((_, told)) = self.watches.iter().find(|(it, _)| *it == id) {
-                        answer::<S>(told, self.machine.kept());
+                        answer::<S>(told, self.kept());
                     }
                 }
                 Step::Over(id) => {
@@ -287,7 +295,7 @@ duplicate::duplicate! {
             Watch { told }: Watch<S>,
             cx: &mut Cx<S, ChannelApi<S>>,
         ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            answer::<S>(&told, self.machine.kept());
+            answer::<S>(&told, self.kept());
             let id = self.next;
             self.next += 1;
             self.watches.push((id, told));

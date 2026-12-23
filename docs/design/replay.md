@@ -53,7 +53,7 @@ A grain that panics ends the process of its silo (see `Boot::start`), so its ent
 
 ## Drains
 
-The channel finishes between the end of the activations and the silo leaving the directory: the last turns may still send, and entries can only run elsewhere while the silo can look grains up. The drain waits for the entries stored by then, on the terms it has for pinned grains: as long as one settles within each response timeout, and for at most half of what is left of its window. What is left, or came later, is not lost: it runs when that silo starts again. `Drained::kept` counts it.
+The channel finishes between the end of the activations and the silo leaving the directory: the last turns may still send, and entries can only run elsewhere while the silo can look grains up. The drain waits for the entries stored by then, on the terms it has for pinned grains: as long as one settles within each response timeout, and for at most half of what is left of its window. What is left, or came later, is not lost: it runs when that silo starts again. `Drained::kept` counts it, and a drain whose channel cannot tell, as it did not read its log yet or does not answer, is cut short.
 
 A silo that never starts again keeps its entries. Where that matters, the channel must be one that all silos share.
 

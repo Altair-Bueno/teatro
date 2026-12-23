@@ -168,6 +168,8 @@ pub struct Journal<B: Binding> {
     newest: Option<u64>,
     entries: BTreeMap<u64, Unsettled>,
     orders: Receiver<B, Storing>,
+    /// Each value has it never answer the next [`Lines`], nor anything after.
+    hushed: Receiver<B, ()>,
 }
 
 impl<B: Binding> Grain for Journal<B> {
@@ -213,11 +215,10 @@ impl<B: Binding, C> LocalHandle<Append, C> for Journal<B> {
 }
 
 impl<B: Binding, C> LocalHandle<Lines, C> for Journal<B> {
-    fn handle(
-        &mut self,
-        Lines { after, limit }: Lines,
-        _: &mut C,
-    ) -> impl Future<Output = Result<LinePage, ()>> {
+    async fn handle(&mut self, Lines { after, limit }: Lines, _: &mut C) -> Result<LinePage, ()> {
+        if B::Channels::try_recv(&mut self.hushed).is_some() {
+            pending::<()>().await;
+        }
         let mut lines = BTreeMap::new();
         for (&position, entry) in &self.entries {
             let line = &entry.line;
@@ -233,7 +234,7 @@ impl<B: Binding, C> LocalHandle<Lines, C> for Journal<B> {
         let more = lines.len() > limit.get();
         let lines: Vec<_> = lines.into_values().take(limit.get()).collect();
         let next = lines.last().filter(|_| more).map(|last| last.line.clone());
-        ready(Ok(LinePage { lines, next }))
+        Ok(LinePage { lines, next })
     }
 }
 
@@ -473,6 +474,7 @@ struct Books<B: Binding> {
     /// Keeps the keeper running.
     _kept: Life<B>,
     storing: Sender<B, Storing>,
+    hush: Sender<B, ()>,
     events: Sender<B, (u32, Event)>,
     paused: Sender<B, Relief<B>>,
     wires: Vec<super::Wire<B>>,
@@ -510,6 +512,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
         let (pausing, paused) = B::Channels::channel(Capacity::Unbounded);
         let (orders, ordered) = B::Channels::channel(Capacity::Unbounded);
         let (storing, stores) = B::Channels::channel(Capacity::Unbounded);
+        let (hush, hushed) = B::Channels::channel(Capacity::Unbounded);
         let (_, asker) = B::Channels::channel(Capacity::ONE);
         let (_, leaving) = B::Channels::channel(Capacity::ONE);
         let (wires, inboxes) = [LEFT, RIGHT, NEXT, LAST]
@@ -530,6 +533,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             newest: None,
             entries: BTreeMap::new(),
             orders: stores,
+            hushed,
         };
         let claims = KitClaims::new(super::claiming().renew_every);
         let keeper: &'static Office<B> = Box::leak(Box::new(Office {
@@ -562,6 +566,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             keeper,
             _kept: kept,
             storing,
+            hush,
             events,
             paused: pausing,
             wires,
@@ -1207,6 +1212,32 @@ pub async fn a_silent_log_holds_up_no_drain<H: Harness>(binding: H::Binding) {
         let drained = life.running.drain(DrainConfig::default());
         let drained = in_time_for(&books.reading.binding, "the drain", drained);
         assert_eq!(drained.await, keeping(1));
+    }
+}
+
+/// A drain is cut short while the log did not say yet what it holds, as nobody
+/// knows then whether messages are left.
+pub async fn a_drain_does_not_vouch_for_an_unread_log<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let brief = |me| Terms {
+        patience: BRIEF,
+        ..Terms::of(me)
+    };
+    let life = books.start::<H>(brief(LEFT));
+    assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+    let _relief = books.reading.pausing().await;
+    life.crash().await;
+
+    assert!(<H::Binding as Binding>::Channels::try_send(&books.hush, ()).is_ok());
+    let life = books.start::<H>(brief(NEXT));
+    for _ in 0..2 {
+        let drained = life.running.drain(DrainConfig::default());
+        let drained = in_time_for(&books.reading.binding, "the drain", drained);
+        let unknown = Drained {
+            cut_short: true,
+            ..Drained::default()
+        };
+        assert_eq!(drained.await, unknown);
     }
 }
 

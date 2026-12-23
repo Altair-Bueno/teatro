@@ -1444,7 +1444,10 @@ pub struct Drained {
     /// the grain, or whose link never told whether it did, or one queued for a
     /// grain that could not be loaded or whose `Activated` turn failed. And
     /// when the silo's clock was gone, or said nothing by the window, before it
-    /// told how many grains it left [unwoken](Self::unwoken).
+    /// told how many grains it left [unwoken](Self::unwoken). And when the
+    /// silo's [persistent channel](crate::local::channel) did not say how many
+    /// messages it keeps, or had not read yet what its log holds, so that
+    /// [`kept`](Self::kept) is only what is known of.
     ///
     /// Activations of virtual grains may still run then, which this does not
     /// tell apart: their silo is fenced and keeps their claims until its lease
@@ -1509,10 +1512,13 @@ pub struct Drained {
     /// [clean](Self::is_clean) all the same.
     ///
     /// Those that are held for their grain count, until they are
-    /// [deleted](crate::Client::delete_entry). Not counted are those the log
-    /// did not tell of yet, so that a silo that starts on a log that does not
-    /// answer tells of none, and those a sender did not hear `Ok` for yet that
-    /// wait to be stored.
+    /// [deleted](crate::Client::delete_entry). Not counted are those a sender
+    /// did not hear `Ok` for yet that wait to be stored.
+    ///
+    /// Nor are those that the channel did not tell of, as it had not read all
+    /// of its log yet or did not answer: the drain is then
+    /// [cut short](Self::cut_short). So a count of zero means that none is left
+    /// only in a drain that is not cut short.
     pub kept: usize,
 }
 
@@ -1648,9 +1654,10 @@ impl<S: Silo> Running<S> {
     /// grains that messages are for may live on other silos: as long as grains
     /// settle some of that within each response timeout, and for at most half
     /// of what is left of the window. The rest stays in the log and is counted
-    /// as [`kept`](Drained::kept), which does not cut the drain short. So the last
-    /// silo of a cluster, with messages for grains that no silo hosts any more,
-    /// waits one response timeout for them.
+    /// as [`kept`](Drained::kept), which does not cut the drain short,
+    /// unless the channel cannot tell how much it is. So the last silo of a
+    /// cluster, with messages for grains that no silo hosts any more, waits one
+    /// response timeout for them.
     ///
     /// Last, it waits until the peers took the one-way messages and the
     /// outcomes that the silo's links carry to them, and until what came back

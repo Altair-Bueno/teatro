@@ -385,6 +385,7 @@ mod tests {
     use alloc::vec::Vec;
     use core::future::Future;
     use core::pin::Pin;
+    use core::pin::pin;
     use core::task::Context;
     use core::task::Poll;
     use core::time::Duration;
@@ -401,11 +402,15 @@ mod tests {
     use crate::binding::Capacity;
     use crate::binding::Channels as _;
     use crate::binding::Silo;
+    use crate::channel::kept;
     use crate::channel::machine::Order;
     use crate::channel::machine::Stored;
+    use crate::channel::messages::ChannelApi;
     use crate::channel::messages::Heard;
+    use crate::channel::messages::Turn;
     use crate::cluster::Standalone;
     use crate::config::SiloConfig;
+    use crate::host::Drained;
     use crate::host::Envelope;
     use crate::host::Host;
     use crate::still::Wires;
@@ -443,6 +448,7 @@ mod tests {
     struct Probe {
         config: SiloConfig,
         log: Host<LogApi, Self>,
+        outbox: Host<ChannelApi<Self>, Self>,
     }
 
     impl Silo for Probe {
@@ -460,9 +466,19 @@ mod tests {
 
     crate::routes!(Probe {
         LogApi => log,
+        ChannelApi<Probe> => outbox,
     });
 
     type Request = <LogApi as GrainInterface>::Request;
+    type ChannelRequest = <ChannelApi<Probe> as GrainInterface>::Request;
+
+    fn probe(log: Host<LogApi, Probe>) -> &'static Probe {
+        Box::leak(Box::new(Probe {
+            config: SiloConfig::default(),
+            log,
+            outbox: Host::nothing(),
+        }))
+    }
 
     /// The grain learns that the log did not answer an `Append` and then asks
     /// for the newest position. Were the `Append` to enter the log's mailbox
@@ -472,10 +488,7 @@ mod tests {
         let (mailbox, mut inbox) = Wires::channel(Capacity::ONE);
         let full = Envelope::internal((), Request::from(Identify));
         assert!(Wires::try_send(&mailbox, full).is_ok());
-        let silo: &'static Probe = Box::leak(Box::new(Probe {
-            config: SiloConfig::default(),
-            log: Host::pinned(HashMap::new(), Some(mailbox)),
-        }));
+        let silo = probe(Host::pinned(HashMap::new(), Some(mailbox)));
         let mut work = Work::new(silo, Vec::new());
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
@@ -504,10 +517,7 @@ mod tests {
     #[test]
     fn the_log_hears_requests_in_the_order_they_were_made_in() {
         let (mailbox, mut inbox) = Wires::channel(Capacity::ONE);
-        let silo: &'static Probe = Box::leak(Box::new(Probe {
-            config: SiloConfig::default(),
-            log: Host::pinned(HashMap::new(), Some(mailbox)),
-        }));
+        let silo = probe(Host::pinned(HashMap::new(), Some(mailbox)));
         let mut work = Work::new(silo, Vec::new());
         let waker = noop_waker();
         let mut cx = Context::from_waker(&waker);
@@ -523,5 +533,35 @@ mod tests {
         work.poll(&mut cx, &mut heard);
         let second = Wires::try_recv(&mut inbox).map(|envelope| envelope.request);
         assert!(matches!(second, Some(Request::Identify(_))));
+    }
+
+    /// Neither a channel without room for the question nor one that took it
+    /// ever answers here.
+    #[test]
+    fn a_drain_is_cut_short_by_a_channel_that_does_not_answer() {
+        let silo = probe(Host::nothing());
+        let unknown = Drained {
+            cut_short: true,
+            ..Drained::default()
+        };
+        for room in [false, true] {
+            let (mailbox, _inbox) = Wires::channel(Capacity::ONE);
+            if !room {
+                let turn = Turn {
+                    heard: Vec::new(),
+                    answer: Wires::channel(Capacity::ONE).0,
+                };
+                let full = Envelope::internal((), ChannelRequest::from(turn));
+                assert!(Wires::try_send(&mailbox, full).is_ok());
+            }
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut drained = pin!(kept(silo, mailbox));
+            let drained = (0..9).find_map(|_| match drained.as_mut().poll(&mut cx) {
+                Poll::Ready(drained) => Some(drained),
+                Poll::Pending => None,
+            });
+            assert_eq!(drained, Some(unknown), "with room: {room}");
+        }
     }
 }

@@ -22,6 +22,7 @@ pub use self::grain::Channel;
 pub use self::messages::ChannelApi;
 pub use self::messages::Delete;
 pub use self::messages::Keep;
+use self::messages::Kept;
 pub use self::messages::Turn;
 pub use self::messages::Watch;
 pub(crate) use self::tasks::Carry;
@@ -137,17 +138,25 @@ async fn settle<S: Silo>(
     }
 }
 
-/// How many entries `channel` keeps, as far as it knows and says within the
-/// response timeout.
+/// How many entries `channel` keeps. The drain is cut short when it does not
+/// say so within the response timeout, or did not read all of its log yet.
 async fn kept<S: Silo>(silo: &'static S, channel: Mailbox<ChannelApi<S>, S>) -> Drained {
-    let Some(mut told) = watch(silo, channel, None).await else {
-        return Drained::default();
+    let unknown = Kept {
+        entries: 0,
+        all: false,
     };
-    let timeout = silo.config().response_timeout;
-    let kept = recv_within::<S, _>(silo, &mut told, timeout).await;
-    let kept = kept.and_then(Result::ok);
+    let kept = match watch(silo, channel, None).await {
+        Some(mut told) => {
+            let timeout = silo.config().response_timeout;
+            let kept = recv_within::<S, _>(silo, &mut told, timeout).await;
+            let kept = kept.and_then(Result::ok);
+            kept.and_then(|kept| downcast(kept).ok()).unwrap_or(unknown)
+        }
+        None => unknown,
+    };
     Drained {
-        kept: kept.and_then(|kept| downcast(kept).ok()).unwrap_or(0),
+        cut_short: !kept.all,
+        kept: kept.entries,
         ..Drained::default()
     }
 }

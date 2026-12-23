@@ -15808,6 +15808,7 @@ macro_rules! conformance_tests {
             a_drained_silo_keeps_what_no_other_can_run,
             a_held_message_cuts_no_drain_short,
             a_silent_log_holds_up_no_drain,
+            a_drain_does_not_vouch_for_an_unread_log,
             channels_that_cannot_work_start_no_silo,
         );
         $crate::conformance_tests!(@topics $harness;

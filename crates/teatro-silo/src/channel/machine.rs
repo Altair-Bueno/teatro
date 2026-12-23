@@ -615,7 +615,7 @@ impl<S, D> Machine<S, D> {
     }
 
     /// Whether the lines of the log were read.
-    const fn is_open(&self) -> bool {
+    pub(crate) const fn is_open(&self) -> bool {
         matches!(self.state, State::Serving | State::InDoubt)
     }
 

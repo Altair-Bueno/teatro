@@ -83,10 +83,17 @@ impl<S: Silo> fmt::Debug for Delete<S> {
     }
 }
 
-/// Tell of the entries stored by now, or in doubt. `told` hears at once how
-/// many the channel keeps, again when a grain settled some of those, unless it
-/// did not read the last number yet, and is let go of once none of them is
-/// left.
+/// What a channel tells a drain of its entries.
+pub(super) struct Kept {
+    /// How many there are, as far as it knows.
+    pub(super) entries: usize,
+    /// Whether it read all that its log held when the silo started.
+    pub(super) all: bool,
+}
+
+/// Tell of the entries stored by now, or in doubt. `told` hears at once what
+/// the channel keeps, again when a grain settled some of those, unless it did
+/// not read the last answer yet, and is let go of once none of them is left.
 #[derive(Message)]
 #[message(name = "_teatro.channel.watch", reply = ())]
 pub struct Watch<S: Silo> {
