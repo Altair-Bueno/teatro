@@ -1,0 +1,5 @@
+---
+source: crates/teatro-tonic/src/wire.rs
+expression: asked.message()
+---
+/teatro.link.v1.Link/Deliver

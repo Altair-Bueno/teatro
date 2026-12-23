@@ -617,3 +617,55 @@ where
         Ok(Response::new(Accepted { reply: None }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+
+    use teatro_silo::Declined;
+    use tonic::Request;
+    use tonic::Status;
+
+    use super::Gate;
+    use super::declined;
+    use super::open;
+    use crate::proto::Delivery;
+
+    /// What a peer reads of a refusal: its code, and its metadata.
+    fn read(status: &Status) -> String {
+        let metadata = status.metadata().clone().into_headers();
+        let mut metadata: Vec<String> = metadata
+            .iter()
+            .map(|(name, value)| format!(" {name}={}", String::from_utf8_lossy(value.as_bytes())))
+            .collect();
+        metadata.sort();
+        format!("{:?}{}", status.code(), metadata.concat())
+    }
+
+    /// The sender of a frame tells from the code and metadata of a refusal
+    /// whether its grain got it. Silos of another version would mistake a
+    /// changed one, and lose a frame they should have sent again, or take
+    /// one that may have arrived for one that did not.
+    #[test]
+    fn refusals_keep_their_code_and_metadata() {
+        let restarted = Gate {
+            incarnation: 1,
+            #[cfg(feature = "tls")]
+            certified: false,
+        };
+        let restarted = open(Request::new(Delivery::default()), restarted).unwrap_err();
+        let refusals = [
+            ("restarted", restarted),
+            ("busy", declined(Declined::Busy)),
+            ("full", declined(Declined::Full)),
+            ("fenced", declined(Declined::Fenced(Duration::new(2, 7)))),
+            ("unknown", declined(Declined::Unknown)),
+        ];
+        let refusals: Vec<String> = refusals
+            .iter()
+            .map(|(label, status)| format!("{label}: {}\n", read(status)))
+            .collect();
+
+        insta::assert_snapshot!(refusals.concat());
+    }
+}

@@ -1,0 +1,6 @@
+---
+source: crates/teatro-tonic/src/wire.rs
+expression: encodings(samples)
+---
+taken: (empty)
+taken, with a reply: 0a2f09efcdab89674523011002191032547698badcfe2002290900000000000000380142036b65794a077061796c6f6164

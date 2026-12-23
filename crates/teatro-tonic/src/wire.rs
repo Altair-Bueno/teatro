@@ -312,6 +312,163 @@ mod tests {
     use super::lapse;
     use super::unframe;
     use crate::proto;
+    use crate::proto::link_client::LinkClient;
+
+    /// Each message as one line: its label, and in hex the bytes it is on
+    /// the wire.
+    ///
+    /// A snapshot that changed means that silos of the old and the new
+    /// version write different bytes. In protobuf, both may still read each
+    /// other when a field was only added under a number not used before:
+    /// the other skips it, and reads a field nobody sent as zero or absent.
+    fn encodings<M: prost::Message>(samples: impl IntoIterator<Item = (String, M)>) -> String {
+        let lines: Vec<String> = samples
+            .into_iter()
+            .map(|(label, message)| {
+                let bytes = message.encode_to_vec();
+                let hex: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+                let mut hex = hex.concat();
+                if hex.is_empty() {
+                    "(empty)".clone_into(&mut hex);
+                }
+                format!("{label}: {hex}\n")
+            })
+            .collect();
+        lines.concat()
+    }
+
+    fn me() -> Peer {
+        Peer {
+            endpoint: "http://silo.test:7070".to_owned(),
+            incarnation: 0x0102_0304_0506_0708,
+        }
+    }
+
+    /// A frame of `kind` with every optional field.
+    fn full_frame(kind: Kind) -> Frame<Bytes, Peer> {
+        Frame {
+            header: Header {
+                interface: Fingerprint::from(0x0123_4567_89ab_cdef),
+                version: 2,
+                message: Fingerprint::from(0xfedc_ba98_7654_3210),
+                kind,
+                ttl: Some(Duration::new(30, 5)),
+                waits: Some(Duration::new(2, 7)),
+                hops: 1,
+                trace: Some(TraceContext {
+                    trace: NonZeroU128::MIN
+                        .saturating_add(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f0f),
+                    span: NonZeroU64::MIN.saturating_add(0x1112_1314_1516_1717),
+                    flags: 1,
+                }),
+            },
+            key: Bytes::from_static(b"key"),
+            payload: Bytes::from_static(b"payload"),
+            continuation: Some(Continuation {
+                interface: Fingerprint::from(0x1111_2222_3333_4444),
+                version: 3,
+                key: Bytes::from_static(b"reply to"),
+                message: Fingerprint::from(0x5555_6666_7777_8888),
+                context: Bytes::from_static(b"context"),
+            }),
+            peer: Some(me()),
+        }
+    }
+
+    /// A frame of `kind` with none.
+    fn bare_frame(kind: Kind) -> Frame<Bytes, Peer> {
+        let full = full_frame(kind);
+        Frame {
+            header: Header {
+                ttl: None,
+                waits: None,
+                trace: None,
+                ..full.header
+            },
+            continuation: None,
+            peer: None,
+            ..full
+        }
+    }
+
+    /// Frames cross only between running silos, so a change matters while
+    /// old and new ones run side by side, as in a rolling update. A field
+    /// that moved to another number or type is then read as absent or not
+    /// at all, and a silo refuses a frame of a kind it does not know.
+    #[test]
+    fn frames_keep_their_encoding() {
+        let kinds = [
+            Kind::Send,
+            Kind::Call(9),
+            Kind::Reply(9),
+            Kind::NoReply(9, CallError::Refused),
+            Kind::NoReply(9, CallError::NoReply),
+            Kind::Outcome,
+            Kind::NoOutcome(CallError::Refused),
+            Kind::NoOutcome(CallError::NoReply),
+            Kind::Moved,
+        ];
+        let samples = kinds.into_iter().flat_map(|kind| {
+            [
+                (format!("{kind:?}"), frame(full_frame(kind))),
+                (format!("{kind:?}, bare"), frame(bare_frame(kind))),
+            ]
+        });
+
+        insta::assert_snapshot!(encodings(samples));
+    }
+
+    /// The request of `Deliver`. A silo that reads another number where `to`
+    /// was sees no incarnation and refuses every frame as meant for an
+    /// earlier run, and one that finds no `from` or `frame` refuses it too,
+    /// so old and new silos could not reach each other.
+    #[test]
+    fn deliveries_keep_their_encoding() {
+        let delivery = proto::Delivery {
+            frame: Some(frame(bare_frame(Kind::Send))),
+            from: Some(me().into()),
+            to: 0x1112_1314_1516_1718,
+        };
+
+        insta::assert_snapshot!(encodings([("delivery".to_owned(), delivery)]));
+    }
+
+    /// The answer to a `Deliver` the peer took. Only a border writes a
+    /// reply: a caller of another version that does not find it there takes
+    /// its frame as delivered and never sees the reply.
+    #[test]
+    fn answers_keep_their_encoding() {
+        let samples = [
+            ("taken", None),
+            (
+                "taken, with a reply",
+                Some(frame(bare_frame(Kind::Reply(9)))),
+            ),
+        ]
+        .map(|(label, reply)| (label.to_owned(), proto::Accepted { reply }));
+
+        insta::assert_snapshot!(encodings(samples));
+    }
+
+    /// Where a delivery is sent. A silo of another name answers
+    /// `UNIMPLEMENTED`, so no frame would pass between old and new silos,
+    /// nor from a client outside to a border.
+    #[tokio::test]
+    async fn the_method_keeps_its_path() {
+        let server = tower::service_fn(|request: tonic::codegen::http::Request<_>| {
+            let path = request.uri().path().to_owned();
+            drop::<tonic::body::Body>(request.into_body());
+            core::future::ready(Err::<tonic::codegen::http::Response<tonic::body::Body>, _>(
+                tonic::Status::aborted(path),
+            ))
+        });
+        let asked = LinkClient::new(server)
+            .deliver(proto::Delivery::default())
+            .await
+            .unwrap_err();
+
+        insta::assert_snapshot!(asked.message());
+    }
 
     fn sent(kind: Kind, ttl: Option<Duration>) -> Frame<Bytes, Peer> {
         Frame {

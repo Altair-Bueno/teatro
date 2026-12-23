@@ -43,6 +43,7 @@ teatro-fixtures = { workspace = true }
 teatro-tokio = { workspace = true }
 teatro-turso = { workspace = true }
 h2 = { workspace = true }
+insta = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 rcgen = { workspace = true }
 rstest = { workspace = true }
