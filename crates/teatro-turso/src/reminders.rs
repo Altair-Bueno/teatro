@@ -67,32 +67,20 @@ use teatro::runtime::DecodeMail;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Pick;
-use teatro::system::LinkApi;
 use teatro::system::Register;
 use teatro::system::ReminderApi;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::Unregister;
-use teatro_silo::ActivatorApi;
 use teatro_silo::Binding;
 use teatro_silo::BufferOf;
-use teatro_silo::CallsApi;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
-use teatro_silo::Cluster;
 use teatro_silo::CodecOf;
 use teatro_silo::Cx;
-use teatro_silo::Envelope;
-use teatro_silo::Mail;
-use teatro_silo::Mailbox;
-use teatro_silo::PeerOf;
-use teatro_silo::ReplyReceiver;
-use teatro_silo::ReplySender;
-use teatro_silo::Resolution;
-use teatro_silo::Resolver;
 use teatro_silo::Route;
-use teatro_silo::SendChannels;
+use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::fatal;
 use turso::Builder;
@@ -726,22 +714,7 @@ impl<I: GrainInterface, S: Silo> Known<I, S, SendDelivery> {
         I: GrainInterface<Key: Hash + Send>,
         M: Message,
         CodecOf<S>: Encode<I::Key>,
-        S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Sync,
-        Mail<I, S>: Send,
-        <S::Binding as Binding>::Channels: SendChannels,
-        <S::Binding as Binding>::Sleep: Send,
-        Envelope<I, S, Mail<I, S>>: Send,
-        Envelope<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
-        Mailbox<I, S, Mail<I, S>>: Send,
-        Mailbox<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
-        Resolution<I, S, Mail<I, S>>: Send,
-        Resolver<I, S, Mail<I, S>>: Send,
-        ReplySender<S>: Send,
-        ReplyReceiver<S>: Send,
-        Mailbox<CallsApi<S>, S>: Send,
-        Envelope<CallsApi<S>, S>: Send,
-        Mailbox<LinkApi<<S::Cluster as Cluster>::Buffer, PeerOf<S>>, S>: Send,
-        Envelope<LinkApi<<S::Cluster as Cluster>::Buffer, PeerOf<S>>, S>: Send,
+        S: SharedRoute<I, Implements: DecodeMail<CodecOf<S>>>,
     {
         self.messages
             .insert(Fingerprint::message::<M>(), |silo, key, payload| {
@@ -1083,26 +1056,10 @@ duplicate! {
     ] [
         + Send
     ] [
-        S: Sync,
+        S: SharedRoute<ReminderTableApi>,
         I::Key: Send + Sync,
         CodecOf<S>: Send + Sync,
-        Woken<S>: Send,
-        Wake<S>: Send + Sync,
-        <S::Binding as Binding>::Channels: SendChannels,
-        <S::Binding as Binding>::Sleep: Send,
-        Mail<ReminderTableApi, S>: Send,
-        Envelope<ReminderTableApi, S, Mail<ReminderTableApi, S>>: Send,
-        Envelope<ActivatorApi<ReminderTableApi, S, Mail<ReminderTableApi, S>>, S>: Send,
-        Mailbox<ReminderTableApi, S, Mail<ReminderTableApi, S>>: Send,
-        Mailbox<ActivatorApi<ReminderTableApi, S, Mail<ReminderTableApi, S>>, S>: Send,
-        Resolution<ReminderTableApi, S, Mail<ReminderTableApi, S>>: Send,
-        Resolver<ReminderTableApi, S, Mail<ReminderTableApi, S>>: Send,
-        ReplySender<S>: Send,
-        ReplyReceiver<S>: Send,
-        Mailbox<CallsApi<S>, S>: Send,
-        Envelope<CallsApi<S>, S>: Send,
-        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+        Wake<S>: Sync,
     ];
 ]
 impl<I, S> Firings<I, S, flavor>
