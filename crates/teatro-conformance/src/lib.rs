@@ -2006,6 +2006,25 @@ pub async fn pools_start_members_again_after_failed_starts<B: Binding + SpawnLoc
     assert_eq!(ping().await, Ok(()));
 }
 
+/// A silo tells once of a one-way message to a pool whose member for it
+/// failed to start.
+pub async fn lone_silos_hear_of_messages_no_pool_member_started_for<B: Binding + SpawnLocal>(
+    binding: B,
+) {
+    let (silo, mut hearing) = lone_hearing(binding);
+    let client = Client::new(silo);
+    let pool = GrainId::<FlakyPoolApi>::new(POOL);
+    assert!(client.post_local(&pool, Ping).await.is_ok());
+    let lost = told(silo.binding(), &mut hearing).await;
+    assert_eq!(
+        lost.header.interface,
+        Fingerprint::interface::<FlakyPoolApi>()
+    );
+    assert_eq!(lost.header.kind, Kind::Send);
+    assert_eq!(lost.loss, Loss::Refused);
+    assert!(<B::Channels as Channels>::try_recv(&mut hearing).is_none());
+}
+
 /// A request that expires while queued is refused, and never handled.
 pub async fn expired_requests_are_never_handled<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
@@ -15081,6 +15100,7 @@ macro_rules! conformance_tests {
             pools_take_one_request_per_member,
             pool_members_outlast_failed_turns,
             pools_start_members_again_after_failed_starts,
+            lone_silos_hear_of_messages_no_pool_member_started_for,
             expired_requests_are_never_handled,
             calls_to_a_full_grain_here_are_handed_back_and_never_handled,
             calls_to_a_capability_the_silo_lacks_are_refused,

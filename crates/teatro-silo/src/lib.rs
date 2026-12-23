@@ -146,8 +146,7 @@
 //!
 //! Whoever sent a message can learn that it was not delivered, by the error of
 //! its call or from [`Silo::undelivered`], except for what a crash took and
-//! what is said above, and for a one-way message to a pool whose member for it
-//! failed to start, which is at most traced.
+//! what is said above.
 //!
 //! A virtual grain has one activation at a time in the cluster, while turns
 //! end before their silo's claims lapse. One that runs longer, having

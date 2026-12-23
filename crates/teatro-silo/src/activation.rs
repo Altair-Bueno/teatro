@@ -1877,7 +1877,7 @@ macro_rules! flavor {
                 {
                     let first = Envelope::request(key, request, Some(ACTIVATED));
                     if !turn!(silo, first, unstored_turn(silo, &mut grain, first)).await {
-                        envelope.sink.fail(CallError::Refused);
+                        refuse(silo, envelope);
                         return None;
                     }
                 }
