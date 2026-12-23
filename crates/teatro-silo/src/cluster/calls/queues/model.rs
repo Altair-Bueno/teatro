@@ -1,4 +1,4 @@
-//! The queues reusest callers, the ingress and other silos, in every order of
+//! The queues against callers, the ingress and other silos, in every order of
 //! a few events: which calls have a turn, and which of them drains wait for,
 //! holds after each.
 //!

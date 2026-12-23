@@ -929,13 +929,14 @@ macro_rules! flavor {
 
             /// Hand `frame` to the link to `peer`, saying what is left of its
             /// `times`, and wait until it took or refused it, for as long as
-            /// they say. A call that is offered comes with its `turn`.
+            /// they say. A call that is offered comes with its `turn`, which
+            /// is left there when the call did not leave.
             async fn transmit<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
                 times: Times,
-                turn: Option<Turn<S>>,
+                turn: &mut Option<Turn<S>>,
             ) -> crate::delivery::Handed
             where
                 S: Silo,
@@ -956,7 +957,7 @@ macro_rules! flavor {
                 (holder, at): (PeerOf<S>, I::Key),
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 times: Times,
-                turn: Option<Turn<S>>,
+                turn: &mut Option<Turn<S>>,
             ) -> Handed
             where
                 I: GrainInterface<Key: Hash>,
@@ -1012,7 +1013,7 @@ macro_rules! flavor {
                 frame.header.hops += 1;
                 frame.peer = Some(origin);
                 let times = Times { leave: None, ..times };
-                match transmit_to::<I, S>(silo, (holder, at), frame, times, None).await {
+                match transmit_to::<I, S>(silo, (holder, at), frame, times, &mut None).await {
                     Handed::Taken => Ok(()),
                     Handed::Unconfirmed => Err(Loss::Lost),
                     Handed::Busy | Handed::Refused => Err(Loss::Unreachable),
@@ -1075,11 +1076,13 @@ macro_rules! flavor {
                 let relayed = if let Attempt::Allowed { .. } = attempt {
                     let mut drained = attempt.drained();
                     let times = Times::of(silo, &header, &origin, true);
-                    match relay_once(silo, from.clone(), frame.clone(), Some(&mut drained)).await {
+                    let mut turn = turn_of(silo, &header, &origin);
+                    match relay_once(silo, from.clone(), frame.clone(), Some(&mut drained), &mut turn).await {
                         Ok(()) => Ok(()),
                         Err((loss, false)) => Err(loss),
                         Err((loss, true)) => {
-                            keep_again(silo, Retry { from, frame, wait: Duration::ZERO, loss, drained }, times, held).await;
+                            let retry = Retry { from, frame, wait: Duration::ZERO, loss, drained };
+                            keep_again(silo, retry, times, held, turn).await;
                             return true;
                         }
                     }
@@ -1155,7 +1158,7 @@ macro_rules! flavor {
                 $($bounds)*
             {
                 if !attempt.again() {
-                    let relayed = relay_once(silo, from, frame, None).await;
+                    let relayed = relay_once(silo, from, frame, None, &mut None).await;
                     return relayed.map_err(|(loss, _)| loss);
                 }
                 let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
@@ -1165,7 +1168,7 @@ macro_rules! flavor {
                 let mut drained = attempt.drained();
                 loop {
                     times.stamp(silo.binding().now(), &mut frame.header);
-                    let relayed = relay_once(silo, from.clone(), frame.clone(), Some(&mut drained)).await;
+                    let relayed = relay_once(silo, from.clone(), frame.clone(), Some(&mut drained), &mut None).await;
                     match relayed {
                         Ok(()) => return Ok(()),
                         Err((loss, false)) => return Err(loss),
@@ -1182,12 +1185,14 @@ macro_rules! flavor {
             /// frame on to the silo it names, as [`relay_to`] does. `drained`
             /// is given for a frame this silo retries, and tells whether a
             /// drain is known to leave the grain without a host. Fails with
-            /// why it did not leave, and whether it may be tried again later.
+            /// why it did not leave, and whether it may be tried again later:
+            /// then the `turn` of a call that is offered is still there.
             async fn relay_once<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
                 drained: Option<&mut bool>,
+                turn: &mut Option<Turn<S>>,
             ) -> Result<(), (Loss, bool)>
             where
                 S: Silo,
@@ -1195,7 +1200,6 @@ macro_rules! flavor {
             {
                 let header = frame.header;
                 let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
-                let turn = drained.as_ref().and_then(|_| turn_of(silo, &header, &origin));
                 let Some((me, limit)) = silo
                     .network()
                     .map(|network| (network.me.clone(), network.max_forwards))
@@ -1219,7 +1223,7 @@ macro_rules! flavor {
                     }
                     frame.header.hops += 1;
                     let times = Times { leave: None, ..times };
-                    return match transmit(silo, holder, frame, times, None).await {
+                    return match transmit(silo, holder, frame, times, &mut None).await {
                         Handed::Taken => Ok(()),
                         Handed::Unconfirmed => Err((Loss::Lost, false)),
                         Handed::Busy | Handed::Refused => Err((Loss::Unreachable, false)),
@@ -1243,9 +1247,15 @@ macro_rules! flavor {
             /// Have the ingress keep the call that `retry` holds again, as it
             /// did not leave, with what is left of its `times`. It still says
             /// whether it was offered. The silo's drains wait for it through
-            /// `held` all the while.
-            async fn keep_again<S>(silo: &'static S, mut retry: Retry<BufferOf<S>, PeerOf<S>>, times: Times, held: Hold<S>)
-            where
+            /// `held` all the while. Its `turn` comes back as the calls grain
+            /// hears of the call, which keeps its place in the order that way.
+            async fn keep_again<S>(
+                silo: &'static S,
+                mut retry: Retry<BufferOf<S>, PeerOf<S>>,
+                times: Times,
+                held: Hold<S>,
+                turn: Option<Turn<S>>,
+            ) where
                 S: Silo,
                 $($bounds)*
             {
@@ -1255,7 +1265,11 @@ macro_rules! flavor {
                 let kept = delivery::aside(silo, None, retry, |retry| {
                     Envelope::new((), retry.into(), Sink::owing(Owed::to(held)), None)
                 });
-                let _ingress_gone = kept.await;
+                if kept.await.is_ok()
+                    && let Some(turn) = turn
+                {
+                    turn.hand();
+                }
             }
 
             /// Deliver the call in `frame`, for a grain of `I`, which the
@@ -1323,7 +1337,7 @@ macro_rules! flavor {
                     };
                     let (sink, wait, loss) = match refusal {
                         delivery::Refusal::Remote(holder, at, (_, sink)) => {
-                            match transmit_to::<I, S>(silo, (holder, at), frame.clone(), times, turn.take()).await {
+                            match transmit_to::<I, S>(silo, (holder, at), frame.clone(), times, &mut turn).await {
                                 Handed::Taken => return sink.release(),
                                 Handed::Unconfirmed => {
                                     return give_up(silo, (header, &origin), Loss::Lost, sink, receipt);
@@ -1343,12 +1357,8 @@ macro_rules! flavor {
                         }
                     };
                     sink.release();
-                    // It comes back as the calls grain hears of the call.
-                    if let Some(turn) = turn {
-                        turn.hand();
-                    }
                     let drained = drained || (loss == Loss::Fenced && wait.is_zero());
-                    keep_again(silo, Retry { from: peer, frame, wait, loss, drained }, times, passage.held).await;
+                    keep_again(silo, Retry { from: peer, frame, wait, loss, drained }, times, passage.held, turn).await;
                 })
             }
 
@@ -1546,7 +1556,7 @@ macro_rules! flavor {
                         drop(matches!(refusal, delivery::Refusal::Remote(..)).then(|| entering.take()));
                         (key, value) = match refusal {
                             delivery::Refusal::Remote(holder, at, (request, sink)) if attempt.again() => {
-                                match transmit_to::<I, S>(silo, (holder, at.clone()), frame.clone(), times, None).await {
+                                match transmit_to::<I, S>(silo, (holder, at.clone()), frame.clone(), times, &mut None).await {
                                     Handed::Taken => {
                                         sink.release();
                                         return took(receipt);

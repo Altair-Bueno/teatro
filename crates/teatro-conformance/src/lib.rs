@@ -5091,6 +5091,8 @@ duplicate! {
 struct Held<B: Binding> {
     /// The encoded key of the frame's grain.
     key: Vec<u8>,
+    /// The encoded message.
+    payload: Vec<u8>,
     /// Where the test decides whether the link takes the frame.
     decide: KitDecision<B>,
 }
@@ -5123,8 +5125,12 @@ where
     ) -> Result<Result<(), Refused>, Infallible> {
         if matches!(frame.header.kind, Kind::Call(_) | Kind::Send) {
             let (decide, mut decided) = B::Channels::channel(Capacity::ONE);
-            let key = frame.key.clone();
-            let _test_gone = B::Channels::try_send(&self.hold, Held { key, decide });
+            let held = Held {
+                key: frame.key.clone(),
+                payload: frame.payload.clone(),
+                decide,
+            };
+            let _test_gone = B::Channels::try_send(&self.hold, held);
             if B::Channels::recv(&mut decided).await != Some(true) {
                 return Ok(Err(Refused));
             }
@@ -15560,6 +15566,8 @@ macro_rules! conformance_tests {
             calls_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them,
             drains_wait_for_calls_kept_for_a_full_grain,
             drains_wait_for_offers_whose_receipt_is_late,
+            offers_a_link_refuses_keep_their_place,
+            own_offers_a_link_refuses_free_their_turn,
         );
         $crate::conformance_tests!(@delivery $harness;
             messages_outlast_activations_that_idle_out,

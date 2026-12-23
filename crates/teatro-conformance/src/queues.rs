@@ -32,6 +32,8 @@ use super::Busy;
 use super::CounterApi;
 use super::HELD;
 use super::Harness;
+use super::Held;
+use super::Holding;
 use super::Kind;
 use super::Kit;
 use super::KitFrame;
@@ -60,13 +62,13 @@ use super::claims_as;
 use super::count;
 use super::directory;
 use super::eventually;
+use super::linked_cluster;
 use super::once;
 use super::refusals::in_time;
 use super::reply;
 use super::reply_to;
 use super::steered_cluster;
 use super::watched_as;
-use super::wired_cluster;
 
 /// How long a silo waits before it looks for a grain again.
 const AGAIN: Duration = Duration::from_millis(10);
@@ -790,20 +792,32 @@ pub async fn calls_nobody_waits_for_get_no_turn<H: Harness>(binding: H::Binding)
 /// which sends its calls on to [`THIRD`].
 struct SentOn<B: Binding> {
     left: Client<Kit<B>>,
+    right: Client<Kit<B>>,
     running: Running<Kit<B>>,
     third: KitInbox<B>,
 }
 
 impl<B: Binding + SpawnLocal + Clone> SentOn<B> {
     async fn new<H: Harness<Binding = B>>(binding: &B, key: u32, config: ClusterConfig) -> Self {
+        Self::holding::<H>(binding, key, config, (Tuning::LOOSE, None)).await
+    }
+
+    /// One of silos as `tuning` says, whose [`RIGHT`] has links that hold
+    /// requests as `hold` says.
+    async fn holding<H: Harness<Binding = B>>(
+        binding: &B,
+        key: u32,
+        config: ClusterConfig,
+        (tuning, hold): (Tuning, Option<Holding<B>>),
+    ) -> Self {
         let (to_third, third) = B::Channels::channel(Capacity::Unbounded);
-        let ((left, right, running), _wires) = wired_cluster::<H>(
+        let ((left, right, running), _wires) = linked_cluster::<H>(
             binding.clone(),
             (Role::Remote, Role::Host),
             Some(AGAIN),
             config,
-            Tuning::LOOSE,
-            (None, (None, None), None, None, None),
+            tuning,
+            (None, (None, hold), None, None, None),
             (Some(to_third), None, |_| {}),
         );
         let (left, right) = (Client::new(left), Client::new(right));
@@ -815,6 +829,7 @@ impl<B: Binding + SpawnLocal + Clone> SentOn<B> {
         assert!(moved.await, "the counter never retired");
         Self {
             left,
+            right,
             running,
             third,
         }
@@ -946,6 +961,122 @@ pub async fn drains_wait_for_offers_whose_receipt_is_late<H: Harness>(binding: H
         };
         assert_eq!(asked, [Err(heard)], "the peer is silent: {silent}");
     }
+}
+
+/// The next request that a link of a silo holds.
+async fn reaches_link<B: Binding>(binding: &B, held: &mut Receiver<B, Held<B>>) -> Held<B> {
+    let Some(held) = in_time(binding, "a request", B::Channels::recv(held)).await else {
+        unreachable!("the silo outlives the scenario");
+    };
+    held
+}
+
+/// Whether the link that holds `held` takes it.
+fn decided<B: Binding>(held: &Held<B>, taken: bool) {
+    assert!(B::Channels::try_send(&held.decide, taken).is_ok());
+}
+
+/// A call of another silo that is offered, and that its link refuses, keeps its
+/// place before the calls that came after it. A drain waits for it meanwhile.
+pub async fn offers_a_link_refuses_keep_their_place<H: Harness>(binding: H::Binding) {
+    let (key, other) = (152, 153);
+    let (gate, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let links = Some(Holding::Abreast(gate));
+    let mut on = SentOn::holding::<H>(&binding, key, offering(1), (Tuning::LOOSE, links)).await;
+    let (left, right) = (on.left, on.right);
+    assert_eq!(claims_as(right, THIRD, other).await, Ok(Ok(())));
+    let asked = join_all([1, 2, 3].map(|n| ask::<_, CounterApi, _>(left, key, Add(n))));
+    let playing = async {
+        let mut came = Vec::new();
+        for _ in 0..3 {
+            decided(&reaches_link(&binding, &mut held).await, true);
+            came.push(comes(&binding, &mut on.third).await);
+        }
+        let mut came = came.into_iter();
+        let oldest = came
+            .next()
+            .map(|came| told::<H::Binding>(came, Err(Declined::Full)));
+        let oldest = oldest.map_or_else(Vec::new, |frame| frame.payload);
+        let mut offer = reaches_link(&binding, &mut held).await;
+        assert_eq!(offer.payload, oldest);
+        for came in came {
+            told::<H::Binding>(came, Err(Declined::Full));
+        }
+        // Another one has its turn while it rests, once that came back too.
+        while offer.payload == oldest {
+            decided(&offer, false);
+            offer = reaches_link(&binding, &mut held).await;
+        }
+        binding.sleep(SETTLE).await;
+        // The calls grain hears of this call, and by then of the end of the
+        // rest.
+        let asked = ask::<_, CounterApi, _>(right, other, Add(9));
+        let answering = async {
+            decided(&reaches_link(&binding, &mut held).await, true);
+            let frame = told::<H::Binding>(comes(&binding, &mut on.third).await, Ok(()));
+            answered(right, THIRD, &frame, 9).await;
+        };
+        assert_eq!(join(asked, answering).await.0, Ok(9));
+
+        let mut draining = alloc::boxed::Box::pin(on.running.drain(DrainConfig::default()));
+        let serve = async |offer, third: &mut KitInbox<H::Binding>| {
+            decided(&offer, true);
+            let frame = told::<H::Binding>(comes(&binding, third).await, Ok(()));
+            answered(left, THIRD, &frame, 7).await;
+        };
+        let serving = async {
+            serve(offer, &mut on.third).await;
+            let offer = reaches_link(&binding, &mut held).await;
+            assert_eq!(offer.payload, oldest, "the oldest call lost its place");
+            decided(&offer, false);
+            serve(reaches_link(&binding, &mut held).await, &mut on.third).await;
+            decided(&reaches_link(&binding, &mut held).await, true);
+            comes(&binding, &mut on.third).await
+        };
+        let Either::Right((last, _)) = select(&mut draining, pin!(serving)).await else {
+            unreachable!("the drain did not wait for the calls");
+        };
+        let frame = told::<H::Binding>(last, Ok(()));
+        answered(left, THIRD, &frame, 7).await;
+        let drained = in_time(&binding, "the drain", draining).await;
+        assert!(drained.is_clean(), "{drained:?}");
+    };
+    assert_eq!(join(asked, playing).await.0, [Ok(7); 3]);
+}
+
+/// A silo's own call that waited for its turn, and that the link refuses then,
+/// gives the turn back at once: it gets another before its first one would end.
+pub async fn own_offers_a_link_refuses_free_their_turn<H: Harness>(binding: H::Binding) {
+    let key = 154;
+    let (gate, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let links = Some(Holding::Abreast(gate));
+    // Its first turn would end only after the test gave up.
+    let tuning = Tuning {
+        response_timeout: RESPONSE_TIMEOUT * 10,
+        ..Tuning::LOOSE
+    };
+    let mut on = SentOn::holding::<H>(&binding, key, offering(1), (tuning, links)).await;
+    let right = on.right;
+    let first = ask::<_, CounterApi, _>(right, key, Add(1));
+    let playing = async {
+        decided(&reaches_link(&binding, &mut held).await, true);
+        told::<H::Binding>(comes(&binding, &mut on.third).await, Err(Declined::Full));
+        let offer = reaches_link(&binding, &mut held).await;
+        let second = ask::<_, CounterApi, _>(right, key, Add(2));
+        let playing = async {
+            // The second call joins the queue while the first has the turn.
+            binding.sleep(SETTLE).await;
+            decided(&offer, true);
+            let frame = told::<H::Binding>(comes(&binding, &mut on.third).await, Ok(()));
+            answered(right, THIRD, &frame, 7).await;
+            decided(&reaches_link(&binding, &mut held).await, false);
+            decided(&reaches_link(&binding, &mut held).await, true);
+            let frame = told::<H::Binding>(comes(&binding, &mut on.third).await, Ok(()));
+            answered(right, THIRD, &frame, 8).await;
+        };
+        join(second, playing).await.0
+    };
+    assert_eq!(join(first, playing).await, (Ok(7), Ok(8)));
 }
 
 /// Expands the scenario of a full grain whose local callers never stop, for a

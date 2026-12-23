@@ -1248,7 +1248,7 @@ macro_rules! delivery {
                         };
                         let until = until(silo, deadline.into_iter().chain(gives_up).min());
                         let confirmed_by = super::confirmed_by(now, gives_up, sink.ends());
-                        match hand(silo, peer, frame, until, confirmed_by, None).await {
+                        match hand(silo, peer, frame, until, confirmed_by, &mut None).await {
                             Handed::Taken => {
                                 sink.release();
                                 return Crossed::Sent;
@@ -1419,15 +1419,15 @@ macro_rules! delivery {
             /// answer, until `ends`, when the caller who awaits the frame's
             /// outcome stops waiting, or for the response timeout without one.
             /// The link may still take the frame after that. A call that is
-            /// offered comes with its `turn`, which is given back at once when
-            /// the call did not leave.
+            /// offered comes with its `turn`, which is left there when the call
+            /// did not leave: whoever has the call then settles it.
             pub(crate) async fn hand<S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 until: Duration,
                 ends: Option<Duration>,
-                turn: Option<Turn<S>>,
+                turn: &mut Option<Turn<S>>,
             ) -> Handed
             where
                 S: Silo,
@@ -1443,19 +1443,10 @@ macro_rules! delivery {
                 } else {
                     None
                 };
-                let turned = turn.as_ref().and_then(|turn| Some((turn.call.clone()?, turn.ends)));
-                let handed = depart(silo, peer, frame, stamped, until, ends, (place, turn)).await;
-                // The link has the call no more, or may have it for good.
-                match (handed, turned) {
-                    (Handed::Refused, Some((call, ends))) => drop(Turn::of(silo, call, ends)),
-                    (Handed::Unconfirmed, Some((call, ends))) => Turn::of(silo, call, ends).lose(),
-                    (Handed::Taken | Handed::Busy | Handed::Refused | Handed::Unconfirmed, _) => {}
-                }
-                handed
+                depart(silo, peer, frame, stamped, until, ends, (place, turn)).await
             }
 
-            /// [`hand`], for a frame that holds a place, if it boards, and a
-            /// turn, if it is offered, whose
+            /// [`hand`], for a frame that holds a place, if it boards, and whose
             /// header says what was left of its times at `stamped`.
             async fn depart<S>(
                 silo: &'static S,
@@ -1464,18 +1455,20 @@ macro_rules! delivery {
                 stamped: Duration,
                 until: Duration,
                 ends: Option<Duration>,
-                held: (Option<Place<S>>, Option<Turn<S>>),
+                (place, turn): (Option<Place<S>>, &mut Option<Turn<S>>),
             ) -> Handed
             where
                 S: Silo,
                 $($remote)*
             {
                 let (sender, mut receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let given = turn.take();
+                let lent = given.as_ref().and_then(|turn| Some((turn.call.clone()?, turn.ends)));
                 let handed = to_pinned(
                     silo,
                     links::<S>,
                     peer.clone(),
-                    (frame, held),
+                    (frame, (place, given)),
                     Some(until),
                     move |key, (mut frame, (place, turn))| {
                         let waited = silo.binding().now().saturating_sub(stamped);
@@ -1494,7 +1487,8 @@ macro_rules! delivery {
                     },
                 )
                 .await;
-                if handed.is_err() {
+                if let Err((_, (_, given))) = handed {
+                    *turn = given;
                     return Handed::Refused;
                 }
                 let wait = ends.map_or(silo.config().response_timeout, |ends| {
@@ -1502,11 +1496,21 @@ macro_rules! delivery {
                 });
                 let answer = recv_within(silo, &mut receiver, wait).await;
                 let answer = answer.and_then(Result::ok);
-                match answer.as_ref().and_then(|reply| reply.0.downcast_ref::<Result<(), Refused>>()) {
-                    Some(Ok(())) => Handed::Taken,
-                    Some(Err(Refused)) => Handed::Refused,
-                    None => Handed::Unconfirmed,
+                let lent = lent.map(|(call, ends)| Turn::of(silo, call, ends));
+                let taken = answer.as_ref().and_then(|reply| reply.0.downcast_ref::<Result<(), Refused>>());
+                // The link gives back the turn of a call it took.
+                let (handed, settle): (_, fn(Turn<S>)) = match taken {
+                    Some(Ok(())) => (Handed::Taken, Turn::hand),
+                    Some(Err(Refused)) => {
+                        *turn = lent;
+                        return Handed::Refused;
+                    }
+                    None => (Handed::Unconfirmed, Turn::lose),
+                };
+                if let Some(turn) = lent {
+                    settle(turn);
                 }
+                handed
             }
 
             /// How a message travels: until when it is worth delivering,
@@ -1656,7 +1660,9 @@ macro_rules! delivery {
                     peer: None,
                 };
                 let until = until(silo, terms.leaves_by().into_iter().chain(turn.as_ref().map(|turn| turn.ends)).min());
-                let handed = hand(silo, peer, frame, until, terms.ends, turn).await;
+                let handed = hand(silo, peer, frame, until, terms.ends, &mut turn).await;
+                // A call that did not leave takes its place anew.
+                drop(turn);
                 if handed == Handed::Taken {
                     sink.release();
                     return Offered::Sent;
