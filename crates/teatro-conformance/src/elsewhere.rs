@@ -6,6 +6,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
+use core::future::pending;
 use core::future::ready;
 use core::time::Duration;
 
@@ -43,6 +44,7 @@ use teatro::system::Publish;
 use teatro::system::Receive;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Spawn;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Subscribe;
@@ -87,6 +89,7 @@ use teatro_silo::Undeliverable;
 use teatro_silo::local;
 
 use super::Harness;
+use super::HeldSpawner;
 use super::KitClaims;
 use super::KitClaimsApi;
 use super::KitCluster;
@@ -98,10 +101,12 @@ use super::KitLink;
 use super::KitPeer;
 use super::KitWire;
 use super::MEMBERS;
+use super::SpawnGate;
 use super::Ticks;
 use super::counter_key;
 use super::ended_within;
 use super::read_pair;
+use super::spawn_gate;
 use super::write_pair;
 
 /// Suite message `kit.elsewhere.stow`: tell the test, and answer the item.
@@ -132,6 +137,14 @@ pub struct Occupy;
 pub struct Hurry(pub u32);
 
 const HURRY: Duration = Duration::from_millis(200);
+
+/// Suite message `kit.elsewhere.linger`: a [`Stow`] that expires within
+/// seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
+#[message(name = "kit.elsewhere.linger", reply = (), ttl = LINGER)]
+pub struct Linger(pub u32);
+
+const LINGER: Duration = Duration::from_secs(4);
 
 impl Outcome<Stow> for Stowed {
     type Context = u32;
@@ -164,6 +177,16 @@ impl KitWire for Stow {
 }
 
 impl KitWire for Hurry {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.0.write(out)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        u32::read(bytes).map(Self)
+    }
+}
+
+impl KitWire for Linger {
     fn write(&self, out: &mut [u8]) -> Option<usize> {
         self.0.write(out)
     }
@@ -261,6 +284,9 @@ pub trait KioskApi {
     #[accepts]
     #[query]
     fn hurry(_: Hurry);
+    #[accepts]
+    #[query]
+    fn linger(_: Linger);
 }
 
 /// Grains pinned per key that never leave their silo.
@@ -398,6 +424,17 @@ impl<B: Binding> LocalQuery<Hurry, Cx<Depot<B>, KioskApi>> for Kiosk {
     }
 }
 
+impl<B: Binding> LocalQuery<Linger, Cx<Depot<B>, KioskApi>> for Kiosk {
+    fn query(
+        &self,
+        Linger(item): Linger,
+        cx: &mut Cx<Depot<B>, KioskApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        cx.silo().ran(*cx.id().key(), Ran::Stow(item));
+        ready(Ok(()))
+    }
+}
+
 impl<B: Binding> LocalQuery<Occupy, Cx<Depot<B>, KioskApi>> for Kiosk {
     async fn query(&self, Occupy: Occupy, cx: &mut Cx<Depot<B>, KioskApi>) -> Result<(), NoReply> {
         cx.silo().occupied().await;
@@ -438,7 +475,8 @@ type Question = (KitPeer, Fingerprint, Vec<u8>);
 
 /// A silo's view of the directory, which tells the test where the silo asks
 /// that a grain lives, and names a silo of the test's choice for the grains
-/// of one key that nobody pins.
+/// of one key that nobody pins. That of the first silo stops at a question
+/// about one key.
 #[derive(teatro::LocalDispatch)]
 #[dispatch(writes, reads(Renew, Advertise<Vec<u8>>))]
 pub struct Signpost<B: Binding> {
@@ -476,6 +514,9 @@ where
     ) -> Result<Option<KitPeer>, NoReply> {
         let question = (self.me, locate.interface, locate.key.clone());
         let _test_gone = B::Channels::try_send(&self.asked, question);
+        if self.me == ONE && locate.key == counter_key(UNHEARD) {
+            return pending().await;
+        }
         if self.astray.is_some() && locate.key == counter_key(ASTRAY) {
             return Ok(self.astray);
         }
@@ -626,6 +667,8 @@ const MOVED: u32 = 5;
 /// A key nobody pins, for which the silos of an [astray](Yard::astray) yard
 /// name each other.
 const ASTRAY: u32 = 8;
+/// A key for which the directory never answers [`ONE`], nor anything after.
+const UNHEARD: u32 = 6;
 /// A key nobody pins.
 const NOBODYS: u32 = 9;
 
@@ -696,6 +739,9 @@ struct Yard<B: Binding> {
     first: Option<&'static Depot<B>>,
     /// What the next silos do with stateless grains.
     kiosks: Kiosks,
+    /// Where the spawner of the next silo, whose mailbox then has room for
+    /// one task, holds its tasks.
+    spawning: Option<SpawnGate<B>>,
     tells: (Sender<B, Turn>, Sender<B, Question>, Sender<B, Loss>),
     /// Where a grain that is [occupied](Occupy) hands what lets it go.
     busy: (Sender<B, Relief<B>>, Receiver<B, Relief<B>>),
@@ -723,6 +769,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             frames,
             first: None,
             kiosks: Kiosks::Nowhere,
+            spawning: None,
             tells: (ran, asks, lost),
             busy: B::Channels::channel(Capacity::Unbounded),
             turns,
@@ -812,7 +859,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
 
     /// Start the silo `me`, which reaches others through `network`.
     fn build(
-        &self,
+        &mut self,
         mut boot: Boot<Depot<B>>,
         me: KitPeer,
         keys: &'static [u32],
@@ -841,7 +888,13 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             me,
             binding: self.binding.clone(),
             config: SiloConfig::builder().response_timeout(PATIENCE).build(),
-            spawner: local::spawner(&mut boot, config()),
+            spawner: match self.spawning.take() {
+                None => local::spawner(&mut boot, config()),
+                gate => {
+                    let tight = HostConfig::builder().mailbox(Capacity::ONE).build();
+                    local::pin_all(&mut boot, tight, HeldSpawner::new(gate))
+                }
+            },
             clock: local::clock(&mut boot, ClockConfig::default()),
             shelves,
             bins,
@@ -1171,7 +1224,7 @@ pub async fn capabilities_pinned_elsewhere_are_not_looked_for<H: Harness>(bindin
 /// A silo without a network hands back messages for keys it does not pin at
 /// once, and drains cleanly.
 pub async fn lone_silos_refuse_grains_they_do_not_pin_at_once<H: Harness>(binding: H::Binding) {
-    let yard = Yard::new::<H>(binding);
+    let mut yard = Yard::new::<H>(binding);
     let (silo, running) = yard.build(Boot::new(), ONE, &[HERE], Host::nothing(), None);
     let site = Site {
         client: Client::new(silo),

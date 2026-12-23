@@ -153,6 +153,73 @@ pub async fn callers_of_stateless_grains_are_served_by_the_last_silo_hosting_the
     assert!(yard.stays_quiet().await);
 }
 
+/// They are also served there, by an activation each, when the directory never
+/// says whether another silo hosts them.
+pub async fn callers_of_stateless_grains_are_served_despite_a_silent_directory<H: Harness>(
+    binding: H::Binding,
+) {
+    let (mut yard, [one, none]) = departing::<H>(binding).await;
+    learn(&mut yard, &none, Hosting::Hired, UNHEARD).await;
+    let drained = one.running.drain(DrainConfig::default()).await;
+    assert_eq!(drained, Drained::default());
+    let client = none.client;
+    let calls = (1..4).map(async |item| {
+        let to = GrainId::<KioskApi>::new(UNHEARD);
+        let Ok(asked) = client.request_local(&to, Linger(item)).await else {
+            return Err(CallError::Refused);
+        };
+        asked.reply().await
+    });
+    assert_eq!(join_all(calls).await, [Ok(()); 3]);
+    for _ in 1..4 {
+        let (at, _, _) = yard.turn().await;
+        assert_eq!(at, ONE);
+    }
+    assert!(yard.stays_quiet().await);
+}
+
+/// A request of a peer for a stateless grain of a silo that does not drain
+/// starts at most one activation, however long the silo's spawner has no room
+/// for it.
+pub async fn requests_of_peers_start_one_activation_on_a_full_spawner<H: Harness>(
+    binding: H::Binding,
+) {
+    let mut yard = Yard::new::<H>(binding);
+    let (gate, (holds, mut held, release)) = spawn_gate();
+    yard.spawning = Some(gate);
+    yard.kiosks = Kiosks::Here;
+    let one = yard.start(ONE, LEFT_BEHIND, None).await;
+    yard.kiosks = Kiosks::Elsewhere;
+    let none = yard.start(NONE, &[], None).await;
+    named(&yard, &none, Some(ONE)).await;
+    learn(&mut yard, &none, Hosting::Hired, HERE).await;
+    for _ in 0..8 {
+        let _spawner_gone = <H::Binding as Binding>::Channels::try_send(&holds, ());
+    }
+    for _ in 0..2 {
+        let idle: LocalTask = Box::pin(ready(()));
+        let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
+        let handed = one.client.post_local(&spawner, Spawn(idle)).await;
+        assert!(handed.is_ok(), "the spawner took no task");
+    }
+    let to = GrainId::<KioskApi>::new(HERE);
+    assert!(none.client.post_local(&to, Hurry(1)).await.is_ok());
+    yard.binding.sleep(HURRY * 2).await;
+    for _ in 0..8 {
+        let _spawner_gone = <H::Binding as Binding>::Channels::try_send(&release, ());
+    }
+    assert_eq!(one.call(Hosting::Hired, HERE, 2).await, Learnt::Told(Ok(2)));
+    let mut started = 0;
+    while <H::Binding as Binding>::Channels::try_recv(&mut held).is_some() {
+        started += 1;
+    }
+    assert!(
+        started <= 4,
+        "the request started {} activations",
+        started - 3
+    );
+}
+
 /// A one-way message of a peer that reaches a silo once its drain looked at
 /// what is left is not taken in for a pinned, pooled or stateless grain there:
 /// it waits for another silo that hosts the grain. A call is served as before,

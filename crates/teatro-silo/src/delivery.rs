@@ -527,9 +527,7 @@ macro_rules! delivery {
 
             /// The mailbox of the activation of `key`, as its activator
             /// answers before `until`, asked as [`Resolve`] says with
-            /// `fresh`, `crosses` and `foreign`. When it does not answer a
-            /// `foreign` one in half of the time, or that the grain runs
-            /// [here](Resolved::Here), it is asked as for one of this silo.
+            /// `fresh` and `crosses`, and with `until` when `foreign`.
             pub(crate) async fn resolve<J, S, R>(
                 silo: &'static S,
                 activator: crate::host::Mailbox<crate::ActivatorApi<J, S, R>, S>,
@@ -543,24 +541,14 @@ macro_rules! delivery {
                 R: 'static,
                 $($deliver)*
             {
-                let ask = async |activator, key, until: Duration, foreign| {
-                    let (reply, mut resolution) = ChannelsOf::<S>::channel(Capacity::ONE);
-                    let asked = offer(silo, activator, until, (key, reply), |(key, reply)| {
-                        Envelope::internal((), Resolve { key, reply, fresh, crosses, foreign }.into())
-                    });
-                    asked.await.ok()?;
-                    let wait = until.saturating_sub(silo.binding().now());
-                    recv_within(silo, &mut resolution, wait).await
-                };
-                if foreign {
-                    let now = silo.binding().now();
-                    let half = now.saturating_add(until.saturating_sub(now) / 2);
-                    match ask(activator.clone(), key.clone(), half, true).await {
-                        None | Some(Resolved::Here) => {}
-                        resolved @ Some(_) => return resolved,
-                    }
-                }
-                ask(activator, key, until, false).await
+                let foreign = foreign.then_some(until);
+                let (reply, mut resolution) = ChannelsOf::<S>::channel(Capacity::ONE);
+                let asked = offer(silo, activator, until, (key, reply), |(key, reply)| {
+                    Envelope::internal((), Resolve { key, reply, fresh, crosses, foreign }.into())
+                });
+                asked.await.ok()?;
+                let wait = until.saturating_sub(silo.binding().now());
+                recv_within(silo, &mut resolution, wait).await
             }
 
             /// Wait, on a silo that drains, until some silo hosts the grain
@@ -585,7 +573,7 @@ macro_rules! delivery {
                     let asking = resolve::<J, S, Mail<J, S>>(silo, activator.clone(), key.clone(), asked, (false, false, false));
                     match asking.await {
                         Some(Resolved::Nowhere) => {}
-                        Some(Resolved::Local(..) | Resolved::Remote(_) | Resolved::Here) => return Whereabouts::Somewhere,
+                        Some(Resolved::Local(..) | Resolved::Remote(_)) => return Whereabouts::Somewhere,
                         None | Some(Resolved::Draining | Resolved::Fenced(_)) => return Whereabouts::Doubtful,
                     }
                     let until = *nowhere_until.get_or_insert_with(|| until(silo, None));
@@ -656,9 +644,8 @@ macro_rules! delivery {
             /// grain's next silo; any other waits for that activation to
             /// end, and comes back with where the grain lives next. One that is
             /// `foreign`, sent here by a peer for a stateless grain, comes back
-            /// with another silo that hosts the grain once this silo drains;
-            /// it runs here when the directory names none, or does not answer
-            /// in half of the time left.
+            /// with another silo that hosts the grain once this silo drains,
+            /// when the directory names one.
             #[expect(
                 clippy::too_many_arguments,
                 reason = "every argument is part of the delivery and none belongs with another"
@@ -722,13 +709,13 @@ macro_rules! delivery {
                     let resolved = resolve::<J, S, R>(silo, activator.clone(), key.clone(), until, (fresh, crosses, foreign)).await;
                     *drained |= matches!(resolved, Some(Resolved::Draining | Resolved::Nowhere));
                     let (mailbox, prepared) = match resolved {
-                        None | Some(Resolved::Here) if !*drained => {
+                        None if !*drained => {
                             return Err(match fenced {
                                 Some(lapse_in) => Refusal::Fenced(lapse_in, key, value),
                                 None => Refusal::Refused(value),
                             });
                         }
-                        None | Some(Resolved::Here | Resolved::Draining | Resolved::Nowhere) => {
+                        None | Some(Resolved::Draining | Resolved::Nowhere) => {
                             if patience != Patience::Wait {
                                 return Err(Refusal::Fenced(Duration::ZERO, key, value));
                             }

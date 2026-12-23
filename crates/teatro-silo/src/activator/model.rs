@@ -337,6 +337,7 @@ impl World {
                 self.requests.push(Request::Claim(claim));
             }
             Plan::Locate(_, question) => self.requests.push(Request::Lookup(question)),
+            Plan::StartEach(..) | Plan::Seek(..) => unreachable!("the grain is not stateless"),
             Plan::Release(_, claim) => self.requests.push(Request::Release(claim, None)),
             Plan::Hand(_, claim, question) => {
                 self.requests.push(Request::Release(claim, Some(question)));
@@ -495,7 +496,7 @@ impl World {
             reply,
             fresh,
             crosses,
-            foreign: false,
+            foreign: None,
         };
         let plan = self.activator.decide(self.silo, resolve);
         self.act(plan);
@@ -1152,7 +1153,7 @@ fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
         reply,
         fresh: false,
         crosses: false,
-        foreign: false,
+        foreign: None,
     };
     let Plan::Start(seed, active, _) = world.activator.decide(world.silo, resolve) else {
         panic!("no activation follows the one that closed");
@@ -1172,4 +1173,107 @@ fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
     let fence = world.running[0].fence.as_mut();
     assert_eq!(fence.and_then(Wires::try_recv), Some(early));
     assert_eq!(world.activator.lapse, Some(late));
+}
+
+/// The activator of a stateless grain of `silo`.
+fn hired() -> Activator<ModelApi, Node, (), u32> {
+    let (_, standings) = Wires::channel(Capacity::ONE);
+    let (starting, _) = Wires::channel(Capacity::ONE);
+    let locating = Locating {
+        locations: Capacity::Unbounded,
+        ttl: None,
+        prefer_local: false,
+    };
+    Activator::new(
+        |_, _, _, _| (),
+        |_, _| true,
+        Mode::PerRequest,
+        Capacity::ONE,
+        locating,
+        (standings, starting),
+    )
+}
+
+/// What a message for the grain does, and where its sender hears of it: one
+/// that a peer sent and that can wait until `foreign`, when given.
+fn sent(
+    activator: &mut Activator<ModelApi, Node, (), u32>,
+    silo: &'static Node,
+    foreign: Option<Duration>,
+) -> (Plan<ModelApi, Node, u32>, Resolution<ModelApi, Node, u32>) {
+    let (reply, answer) = Wires::channel(Capacity::ONE);
+    let resolve = Resolve {
+        key: GRAIN,
+        reply,
+        fresh: false,
+        crosses: true,
+        foreign,
+    };
+    (activator.decide(silo, resolve), answer)
+}
+
+/// A message of a peer for a stateless grain starts an activation at once, as
+/// one of the silo itself does, until the silo drains. From then on only the
+/// silo's own does.
+#[test]
+fn peers_are_sent_on_only_once_the_silo_drains() {
+    let silo = node();
+    let mut activator = hired();
+    for foreign in [None, Some(NOW * 2)] {
+        let (plan, _answer) = sent(&mut activator, silo, foreign);
+        assert!(matches!(plan, Plan::Start(..)), "{foreign:?}");
+    }
+    activator.stand(silo, Standing::Leaving);
+    let (plan, _answer) = sent(&mut activator, silo, Some(NOW * 2));
+    let Plan::Seek(_, question, _) = plan else {
+        panic!("the directory is not asked");
+    };
+    let settled = Settled {
+        key: GRAIN,
+        settlement: Settlement::Held(OTHER),
+        question,
+    };
+    for settled in [None, Some(settled)] {
+        let settles = settled.map(|settled| activator.decide(silo, settled));
+        assert!(matches!(settles, None | Some(Plan::Done)));
+        let (plan, _answer) = sent(&mut activator, silo, None);
+        assert!(matches!(plan, Plan::Start(..)));
+    }
+}
+
+/// On a silo that drains, the directory is asked again only for a message of
+/// a peer that can wait less long than those before it, and the last answer
+/// counts for them all: each of them gets an activation of its own.
+#[test]
+fn the_directory_has_half_the_time_of_the_message_that_waits_least() {
+    let silo = node();
+    let mut activator = hired();
+    activator.stand(silo, Standing::Leaving);
+    let within = |wait: u32| Some(NOW + Duration::from_secs(1) * wait);
+    let (plan, _first) = sent(&mut activator, silo, within(10));
+    let Plan::Seek(_, long, by) = plan else {
+        panic!("the directory is not asked");
+    };
+    assert_eq!(Some(by), within(5));
+    let (plan, _second) = sent(&mut activator, silo, within(10));
+    assert!(matches!(plan, Plan::Done));
+    let (plan, _third) = sent(&mut activator, silo, within(4));
+    let Plan::Seek(_, short, by) = plan else {
+        panic!("the directory is not asked again");
+    };
+    assert_eq!(Some(by), within(2));
+    for (question, waiting) in [(long, 0), (short, 3)] {
+        let settled = Settled {
+            key: GRAIN,
+            settlement: Settlement::Failed,
+            question,
+        };
+        let plan = activator.decide(silo, settled);
+        let started = if let Plan::StartEach(_, replies) = plan {
+            replies.len()
+        } else {
+            0
+        };
+        assert_eq!(started, waiting, "{question:?}");
+    }
 }

@@ -4823,14 +4823,16 @@ impl<B: Binding> Grain for HeldSpawner<B> {
 
 impl<B: Binding> Pinned for HeldSpawner<B> {}
 
-impl<B: Binding + SpawnLocal>
-    LocalHandle<teatro::system::Spawn<LocalTask>, Cx<Kit<B>, SpawnApi<LocalTask>>>
+impl<B, S> LocalHandle<teatro::system::Spawn<LocalTask>, Cx<S, SpawnApi<LocalTask>>>
     for HeldSpawner<B>
+where
+    B: Binding + SpawnLocal,
+    S: Silo<Binding = B>,
 {
     async fn handle(
         &mut self,
         teatro::system::Spawn(task): teatro::system::Spawn<LocalTask>,
-        cx: &mut Cx<Kit<B>, SpawnApi<LocalTask>>,
+        cx: &mut Cx<S, SpawnApi<LocalTask>>,
     ) -> Result<(), teatro_silo::Refused> {
         if let Some(gate) = &mut self.gate
             && B::Channels::try_recv(&mut gate.holds).is_some()
@@ -15636,6 +15638,8 @@ macro_rules! conformance_tests {
         $crate::conformance_tests!(@leaving $harness;
             callers_of_stateless_grains_move_on_from_a_silo_that_drains,
             callers_of_stateless_grains_are_served_by_the_last_silo_hosting_them,
+            callers_of_stateless_grains_are_served_despite_a_silent_directory,
+            requests_of_peers_start_one_activation_on_a_full_spawner,
             one_way_messages_after_a_drain_wait_for_the_next_host,
             one_way_messages_after_a_drain_are_reported_at_their_deadline,
             drains_end_clean_under_a_stream_of_one_way_messages,

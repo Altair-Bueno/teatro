@@ -645,10 +645,6 @@ pub enum Resolved<I: GrainInterface, S: Silo, R: 'static = <I as GrainInterface>
     /// [`Draining`](Self::Draining), from a silo that drains and that the
     /// directory just told that no silo may host the grain now.
     Nowhere,
-    /// This silo runs the stateless grain although a peer sent the message
-    /// and the silo drains, as no other silo hosts it: the sender asks again
-    /// as for a message of the silo's own.
-    Here,
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
@@ -659,7 +655,6 @@ impl<I: GrainInterface, S: Silo, R: 'static> fmt::Debug for Resolved<I, S, R> {
             Self::Fenced(lapse_in) => f.debug_tuple("Fenced").field(lapse_in).finish(),
             Self::Draining => f.write_str("Draining"),
             Self::Nowhere => f.write_str("Nowhere"),
-            Self::Here => f.write_str("Here"),
         }
     }
 }
