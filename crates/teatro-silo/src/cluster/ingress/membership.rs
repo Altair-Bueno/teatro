@@ -136,6 +136,46 @@ impl<'a, S: Silo> Adverts<'a, S> {
     }
 }
 
+/// Whether the silo is fenced, as the renewal of its lease under way, or
+/// the next one, sees it: a renewal lifts only the fences that came before
+/// it was asked. Going by the order the fences were heard in, not by the
+/// clock, keeps a fence and a renewal within one tick apart.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Fencing {
+    #[default]
+    Unfenced,
+    /// Fenced before the renewal was asked, which lifts that if confirmed.
+    Fenced,
+    /// Fenced since the renewal was asked, which cannot lift that.
+    FencedSince,
+}
+
+impl Fencing {
+    /// Take in whether a fence was `heard` of.
+    const fn hear(&mut self, heard: bool) {
+        if heard {
+            *self = Self::FencedSince;
+        }
+    }
+
+    /// A renewal is asked, after every fence heard of so far.
+    const fn ask(&mut self, heard: bool) {
+        self.hear(heard);
+        if matches!(self, Self::FencedSince) {
+            *self = Self::Fenced;
+        }
+    }
+
+    /// The renewal was confirmed: whether that lifted the fence.
+    const fn lift(&mut self) -> bool {
+        let lifted = matches!(self, Self::Fenced);
+        if lifted {
+            *self = Self::Unfenced;
+        }
+        lifted
+    }
+}
+
 macro_rules! membership {
     (
         $flavor:ident,
@@ -158,7 +198,7 @@ macro_rules! membership {
             use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
             use teatro::system::{Advertise, Hosting, Leave, Renew, Superseded, Term};
-            use super::{Advert, Adverts};
+            use super::{Advert, Adverts, Fencing};
             use crate::binding::{Binding as _, Capacity, Channels as _, Silo};
             use crate::cluster::ingress::prelude::*;
             use crate::delivery::$flavor as delivery;
@@ -334,21 +374,18 @@ macro_rules! membership {
             }
 
             /// Tell every activator what the answer to a renewal means for
-            /// the silo's lease, and hand back whether the silo is still
-            /// fenced. `fenced` tells whether it was as the renewal was
-            /// asked, and `alarms` of fences since, which it cannot lift.
-            /// Going by the order they came in, not by the clock, keeps a
-            /// fence and a renewal within one tick apart. Told again that it
-            /// was superseded, the silo stays as it is: of several fences, the
+            /// the silo's lease, and move `fencing` on: `alarms` tell of the
+            /// fences since the renewal was asked. Told again that it was
+            /// superseded, the silo stays as it is: of several fences, the
             /// earliest lapse counts.
             fn judge<S: Silo>(
                 silo: &'static S,
                 fences: &[crate::host::Fence<S>],
                 renewal: Renewal,
-                fenced: bool,
+                fencing: &mut Fencing,
                 alarms: &mut crate::host::Finished<S>,
-            ) -> bool {
-                let since = heard::<S>(alarms);
+            ) {
+                fencing.hear(heard::<S>(alarms));
                 match renewal {
                     Renewal::Lapsed => {
                         #[cfg(feature = "tracing")]
@@ -356,28 +393,27 @@ macro_rules! membership {
                         fence(silo, fences, Standing::Fenced(silo.binding().now()));
                         fence(silo, fences, Standing::Renewed);
                         let _lifted = heard::<S>(alarms);
-                        false
+                        *fencing = Fencing::Unfenced;
                     }
-                    Renewal::Confirmed if fenced && !since => {
-                        #[cfg(feature = "tracing")]
-                        tracing::info!(target: crate::trace::CLUSTER, "silo fence lifted: its lease was renewed");
-                        fence(silo, fences, Standing::Renewed);
-                        false
+                    Renewal::Confirmed => {
+                        if fencing.lift() {
+                            #[cfg(feature = "tracing")]
+                            tracing::info!(target: crate::trace::CLUSTER, "silo fence lifted: its lease was renewed");
+                            fence(silo, fences, Standing::Renewed);
+                        }
                     }
                     Renewal::Superseded => {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(target: crate::trace::CLUSTER, "silo fenced: a later run took its name");
                         fence(silo, fences, Standing::Fenced(silo.binding().now()));
-                        true
+                        fencing.hear(true);
                     }
-                    Renewal::Confirmed => since,
                     Renewal::Unconfirmed => {
                         #[cfg(feature = "tracing")]
                         tracing::warn!(
                             target: crate::trace::CLUSTER,
                             "lease not confirmed by the directory"
                         );
-                        fenced || since
                     }
                 }
             }
@@ -560,7 +596,7 @@ macro_rules! membership {
                     let mut adverts = Adverts::<S>::new(&self.adverts, Hosting::Open);
                     let mut confirmed = silo.binding().now();
                     let mut asked = confirmed;
-                    let mut fenced = false;
+                    let mut fencing = Fencing::default();
                     let mut term = Term::OPENING;
                     let mut draining = None::<crate::host::Done<S>>;
                     let mut advertising = FuturesUnordered::new();
@@ -594,7 +630,7 @@ macro_rules! membership {
                         match news {
                             News::Renewed(answer) => {
                                 let renewal = Renewal::of(answer, &mut term);
-                                fenced = judge(silo, fences, renewal, fenced, alarms);
+                                judge(silo, fences, renewal, &mut fencing, alarms);
                                 if renewal == Renewal::Lapsed {
                                     adverts.lapse();
                                 }
@@ -612,7 +648,7 @@ macro_rules! membership {
                             }
                             News::Advertised(at) => ask.extend(adverts.answered(at)),
                             News::Due => {
-                                fenced |= heard::<S>(alarms);
+                                fencing.ask(heard::<S>(alarms));
                                 asked = silo.binding().now();
                                 renewing.set(renew(silo, self.lease).fuse());
                             }
@@ -642,3 +678,44 @@ macro_rules! membership {
 }
 
 each_flavor!(membership);
+
+#[cfg(test)]
+mod tests {
+    use super::Fencing;
+    use super::Fencing::Fenced;
+    use super::Fencing::FencedSince;
+    use super::Fencing::Unfenced;
+
+    #[test]
+    fn a_renewal_lifts_only_the_fences_heard_before_it_was_asked() {
+        // From a state: as a fence is heard of or not, what hearing and
+        // asking make of it; then what a confirmed renewal does.
+        let heard = [
+            (Unfenced, false, Unfenced, Unfenced),
+            (Unfenced, true, FencedSince, Fenced),
+            (Fenced, false, Fenced, Fenced),
+            (Fenced, true, FencedSince, Fenced),
+            (FencedSince, false, FencedSince, Fenced),
+            (FencedSince, true, FencedSince, Fenced),
+        ];
+        for (from, fence, after_hearing, after_asking) in heard {
+            let (mut hearing, mut asking) = (from, from);
+            hearing.hear(fence);
+            asking.ask(fence);
+            assert_eq!(
+                (hearing, asking),
+                (after_hearing, after_asking),
+                "{from:?}, fence heard: {fence}"
+            );
+        }
+        let confirmed: [(Fencing, Fencing, bool); 3] = [
+            (Unfenced, Unfenced, false),
+            (Fenced, Unfenced, true),
+            (FencedSince, FencedSince, false),
+        ];
+        for (from, to, lifted) in confirmed {
+            let mut fencing = from;
+            assert_eq!((fencing.lift(), fencing), (lifted, to), "{from:?}");
+        }
+    }
+}
