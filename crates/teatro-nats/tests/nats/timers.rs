@@ -105,3 +105,34 @@ async fn timers_of_a_silo_that_died_fire_on_another(#[future(awt)] nats: Option<
         assert!(fired.await, "the timer of tally {key} did not fire");
     }
 }
+
+/// Timers are kept in NATS: they outlive the silo that armed them and a
+/// crash of the NATS server after it.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timers_survive_nats_crashing(#[future(awt)] nats: Option<Server>) {
+    const KEYS: [u32; 1] = [73];
+    let Some(mut server) = nats else { return };
+    let (armed, arming) = oneshot::channel();
+    let (kill, die) = oneshot::channel();
+    let address = server.address();
+    let due = Duration::from_secs(5);
+    let before = Instant::now();
+    let dying = std::thread::spawn(move || doomed(address, &KEYS, due, armed, die));
+    arming.await.unwrap();
+    kill.send(()).unwrap();
+    tokio::task::spawn_blocking(|| dying.join().unwrap())
+        .await
+        .unwrap();
+    assert!(
+        before.elapsed() < due,
+        "the timer may have fired before its silo died"
+    );
+    server.crash().await;
+    server.restart().await;
+    let survivor = Box::pin(start(&server, plan())).await;
+    let fired = eventually(|| async {
+        matches!(ask(survivor.client, KEYS[0], Read {}).await, Ok((count, _)) if count > 0)
+    });
+    assert!(fired.await, "the timer did not survive");
+}

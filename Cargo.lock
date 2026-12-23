@@ -4147,7 +4147,6 @@ dependencies = [
  "teatro-fixtures",
  "teatro-silo",
  "teatro-tokio",
- "time",
  "tokio",
  "tracing",
  "tracing-subscriber",

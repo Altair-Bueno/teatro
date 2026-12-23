@@ -1,4 +1,4 @@
-//! Silos on a multi-thread runtime, linked and reminded over a private
+//! Silos on a multi-thread runtime, linked over a private
 //! nats-server.
 
 #![expect(
@@ -27,7 +27,6 @@ mod link;
 mod local;
 mod members;
 mod presence;
-mod reminders;
 mod senders;
 mod server;
 mod sessions;

@@ -26,7 +26,6 @@ use teatro::system::Leave;
 use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::Release;
-use teatro::system::ReminderApi;
 use teatro::system::Renew;
 use teatro::system::Schedule;
 use teatro::system::Silos;
@@ -35,28 +34,30 @@ use teatro::system::StoreApi;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro::system::TopicApi;
-use teatro_nats::Known;
 use teatro_nats::LinkConfig;
-use teatro_nats::LocalDelivery;
 use teatro_nats::NatsDirectory;
 use teatro_nats::NatsLink;
 use teatro_nats::NatsListener;
 use teatro_nats::NatsStore;
 use teatro_nats::Peer;
-use teatro_nats::ReminderConfig;
 use teatro_nats::StoreConfig;
 use teatro_silo::Boot;
 use teatro_silo::Client;
+use teatro_silo::ClockApi;
+use teatro_silo::ClockConfig;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
+use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::Network;
 use teatro_silo::Running;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::TimerHosts;
+use teatro_silo::TimersConfig;
 use teatro_silo::local;
 use teatro_tokio::TokioLocal;
 use tokio::sync::oneshot;
@@ -64,7 +65,6 @@ use tokio::task::JoinHandle;
 
 use crate::presence::Feed;
 use crate::presence::Watcher;
-use crate::reminders::stored;
 use crate::server::Server;
 use crate::server::nats;
 use crate::silo::LEASE;
@@ -78,12 +78,8 @@ use crate::silo::start;
 use crate::silo::warn_on_stderr;
 use crate::tally::Arm;
 use crate::tally::ArmChime;
-use crate::tally::ArmNap;
 use crate::tally::Bump;
-use crate::tally::Chime;
 use crate::tally::Disarm;
-use crate::tally::Lapse;
-use crate::tally::Nap;
 use crate::tally::Read;
 use crate::tally::Tally;
 use crate::tally::TallyApi;
@@ -159,14 +155,15 @@ impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Everywhere {
     }
 }
 
-/// A silo on one thread, reached and reminded over NATS.
+/// A silo on one thread, reached over NATS and reminded by timers kept there.
 struct Edge {
     binding: TokioLocal,
     config: SiloConfig,
     spawner: Host<SpawnApi<LocalTask>, Self>,
     tallies: Host<TallyApi, Self, TallyMail>,
     store: Host<StoreApi<Tally>, Self>,
-    reminders: Host<ReminderApi<TallyApi, Bytes>, Self>,
+    clock: Host<ClockApi<Local>, Self>,
+    timers: TimerHosts<TallyApi, Self>,
     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
     feed: Host<TopicApi<Silos<Peer>>, Self>,
     network: Option<Network<Self>>,
@@ -193,7 +190,8 @@ teatro_silo::routes!(Edge {
     SpawnApi<LocalTask> => spawner,
     TallyApi => tallies as Tally,
     StoreApi<Tally> => store,
-    ReminderApi<TallyApi, Bytes> => reminders,
+    ClockApi<Local> => clock,
+    TimerApi<TallyApi, _> => timers,
     DirectoryApi<Bytes, Peer> => directory,
     TopicApi<Silos<Peer>> => feed,
 });
@@ -225,54 +223,21 @@ async fn open_directory(
     .unwrap()
 }
 
-/// The messages tallies remind themselves of.
-fn known() -> Known<TallyApi, Edge, LocalDelivery> {
-    Known::<_, _, LocalDelivery>::default()
-        .knowing::<Bump, _>()
-        .knowing::<Nap, _>()
-        .knowing::<Chime, _>()
-        .knowing::<Lapse, _>()
-}
-
-/// Start an [`edge_with`] the suite's response timeout, whose reminders
-/// notice failures soon. It holds firings for long, as one whose hold lapses
-/// while a loaded machine stalls is delivered twice.
+/// Start a silo on `binding`, which hosts tallies or finds them all on
+/// `holder`. A silo hosting them keeps its directory in NATS, and publishes
+/// presence.
 async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> Started {
     #[cfg(feature = "tracing")]
     warn_on_stderr();
-    let config = SiloConfig::builder()
+    let silo_config = SiloConfig::builder()
         .response_timeout(RESPONSE_TIMEOUT)
         .build();
-    let settings = ReminderConfig::builder()
-        .retry_every(Duration::from_millis(100))
-        .build();
-    Box::pin(edge_with(server, binding, holder, config, &settings)).await
-}
-
-/// Start a silo on `binding`, delivering reminders as `settings` say, which
-/// hosts tallies or finds them all on `holder`. A silo hosting them keeps
-/// its directory in NATS, and publishes presence.
-async fn edge_with(
-    server: &Server,
-    binding: &TokioLocal,
-    holder: Option<Peer>,
-    silo_config: SiloConfig,
-    settings: &ReminderConfig,
-) -> Started {
     let nats = server.connect().await;
     let link = LinkConfig::default();
     let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::seed().unwrap())
         .await
         .unwrap();
     let me = listener.me().clone();
-    let (reminders, firings) = teatro_nats::reminders(
-        async_nats::jetstream::new(nats.clone()),
-        Postcard,
-        known(),
-        settings,
-    )
-    .await
-    .unwrap();
     let jetstream = async_nats::jetstream::new(nats.clone());
     let store = NatsStore::open(
         &jetstream,
@@ -284,6 +249,7 @@ async fn edge_with(
     .unwrap();
     let mut boot = Boot::new();
     let config = HostConfig::default;
+    let timers = local::host_timers(&mut boot, TimersConfig::default(), &store);
     let tallies = if holder.is_none() {
         local::host_virtual::<Tally, _>(&mut boot, config())
     } else {
@@ -323,7 +289,8 @@ async fn edge_with(
         spawner: local::spawner(&mut boot, config()),
         tallies,
         store: local::pin_all(&mut boot, config(), store.grain::<Tally>()),
-        reminders: local::pin_all(&mut boot, config(), reminders),
+        clock: local::clock(&mut boot, ClockConfig::default()),
+        timers,
         directory: directory_host,
         feed: local::pin_all(&mut boot, config(), watcher),
         network: Some(network),
@@ -339,7 +306,6 @@ async fn edge_with(
             core::future::pending::<()>().await;
         }
     }));
-    binding.spawn_local(firings.run(silo, core::future::pending()));
     let client = Client::new(silo);
     if holder.is_none() {
         assert!(eventually(|| async { ask(client, 0, Read {}).await.is_ok() }).await);
@@ -498,31 +464,4 @@ async fn silos_on_one_thread_deliver_messages_only_their_grain_takes(
             assert!(eventually(|| async { ask(silo, 1, Read {}).await == Ok((2, 1)) }).await);
         })
         .await;
-}
-
-/// The turn takes longer than a silo may hold a firing without a word. The
-/// silo may stall for half that hold, and still ask for more time. A turn
-/// longer than the response timeout would count as failed.
-#[rstest]
-#[tokio::test]
-async fn slow_turns_on_one_thread_are_not_delivered_again(#[future(awt)] nats: Option<Server>) {
-    let Some(server) = nats else { return };
-    let binding = TokioLocal::current().unwrap();
-    let turns = Box::pin(async {
-        let config = SiloConfig::builder()
-            .response_timeout(Duration::from_secs(20))
-            .build();
-        let settings = ReminderConfig::builder()
-            .ack_wait(Duration::from_secs(6))
-            .retry_every(Duration::from_millis(100))
-            .build();
-        let edge = Box::pin(edge_with(&server, &binding, None, config, &settings)).await;
-        let silo = edge.client;
-        let nap = Nap { millis: 7_000 };
-        assert_eq!(ask(silo, 1, ArmNap { nap }).await, Ok(true));
-        assert!(eventually(|| async { ask(silo, 1, Read {}).await == Ok((1, 0)) }).await);
-        assert!(eventually(|| async { stored(&server).await == 0 }).await);
-        assert_eq!(ask(silo, 1, Read {}).await, Ok((1, 0)));
-    });
-    binding.run_until(turns).await;
 }

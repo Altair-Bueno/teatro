@@ -1,4 +1,4 @@
-//! Silos with nothing in common but NATS, for links, state and reminders,
+//! Silos with nothing in common but NATS, for links, state and timers,
 //! and either NATS or etcd for their directory.
 
 use core::time::Duration;
@@ -21,8 +21,9 @@ use teatro::system::Located;
 use teatro::system::Schedule;
 use teatro_nats::DirectoryConfig;
 use teatro_nats::Peer;
-use teatro_nats::ReminderConfig;
 use teatro_silo::ClusterConfig;
+use teatro_silo::ScanConfig;
+use teatro_silo::TimersConfig;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -51,24 +52,22 @@ use crate::tally::Nap;
 use crate::tally::Read;
 use crate::tally::TallyApi;
 
+/// How long after a doomed silo arms its reminder that one falls due: long
+/// enough for the silo to be dead by then.
+const DUE: Duration = Duration::from_secs(8);
+
 const fn bump(by: u32) -> Bump {
     Bump { by, failures: 0 }
 }
 
 fn plan(shares: Shares) -> Plan {
-    let replicas = if let Shares::Nats(replicas) = shares {
-        replicas
-    } else {
-        1
-    };
+    let scan = ScanConfig::builder()
+        .every(Some(Duration::from_millis(500)))
+        .build();
     Plan {
         hosts: true,
         shares,
-        reminders: ReminderConfig::builder()
-            .replicas(replicas)
-            .ack_wait(Duration::from_secs(1))
-            .retry_every(Duration::from_millis(100))
-            .build(),
+        timers: Some(TimersConfig::builder().scan(scan).build()),
         ..Plan::default()
     }
 }
@@ -198,7 +197,7 @@ fn doomed(
         });
         assert!(counted.await);
         let arm = || Arm {
-            schedule: Schedule::Once(Duration::from_secs(1)),
+            schedule: Schedule::Once(DUE),
             bump: bump(10),
         };
         assert!(eventually(|| async { ask(silo.client, key, arm()).await == Ok(true) }).await);
@@ -304,11 +303,16 @@ async fn dies(server: &Server, shares: impl Fn() -> Shares, survivor: &Started, 
     let (address, theirs) = (server.address(), shares());
     let dying = std::thread::spawn(move || doomed(address, theirs, key, ready, die));
     let dead = set_up.await.unwrap();
+    let armed = Instant::now();
     assert!(eventually(|| async { ask(survivor.client, key, Read {}).await == Ok((2, 0)) }).await);
     kill.send(()).unwrap();
     tokio::task::spawn_blocking(|| dying.join().unwrap())
         .await
         .unwrap();
+    assert!(
+        armed.elapsed() < DUE,
+        "the reminder may have fired before its silo died"
+    );
     let Some(hold) = hold(server, &shares(), key, &dead).await else {
         assert!(
             born.elapsed() >= cluster().lease,
@@ -325,7 +329,8 @@ async fn dies(server: &Server, shares: impl Fn() -> Shares, survivor: &Started, 
                 !stands(server, hold).await,
                 "tally {key} was served while the silo that died still held it"
             );
-            assert_eq!(read, (2, 0));
+            let (count, failed) = read;
+            assert!(count % 10 == 2 && failed == 0, "{read:?}");
             return true;
         }
         assert!(
@@ -340,14 +345,13 @@ async fn dies(server: &Server, shares: impl Fn() -> Shares, survivor: &Started, 
 /// again when its turn was not confirmed in time. Tells the last grain the
 /// survivor took over, and how many it took.
 async fn survives(server: &Server, shares: impl Fn() -> Shares) -> (Started, u32, u32) {
-    let mut survivor = Box::pin(start(server, plan(shares()))).await;
+    let survivor = Box::pin(start(server, plan(shares()))).await;
     let mut key = 4;
     while !dies(server, &shares, &survivor, key).await {
         eprintln!("the silo let go of tally {key} before it died: trying again");
         assert!(key < 14, "no silo held its grain until it died");
         key += 1;
     }
-    let _reminding = survivor.remind();
     let reminded = |read| matches!(read, Ok((count, 0)) if count >= 12 && count % 10 == 2);
     assert!(
         eventually(|| async { reminded(ask(survivor.client, key, Read {}).await) }).await,
@@ -381,11 +385,12 @@ async fn grains_of_a_silo_that_died_go_on_elsewhere_with_etcd(
     survives(&server, || Shares::Etcd(etcd.endpoint().to_owned())).await;
 }
 
-/// How many claims are in the directory, standing or not.
+/// How many claims on tallies are in the directory, standing or not.
 async fn claims(server: &Server) -> usize {
+    let tallies = Fingerprint::interface::<TallyApi>().get();
     ledger(server)
         .await
-        .info_with_subjects("teatro.directory.claim.>")
+        .info_with_subjects(format!("teatro.directory.claim.{tallies:016x}.>"))
         .await
         .unwrap()
         .count()

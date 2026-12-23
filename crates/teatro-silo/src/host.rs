@@ -1214,10 +1214,7 @@ impl<S: Silo> Boot<S> {
     ///   as soon as the silo is back.
     /// - An eye on what is delivered again, as a message that always panics
     ///   ends each silo that runs it. No setting stops one that a periodic
-    ///   timer or a reminder delivers; stopping or replacing that does. The
-    ///   reminders of teatro-turso and teatro-nats look at their
-    ///   `delivery_attempts` only once a delivery returned, which one that ends
-    ///   the delivering silo never does.
+    ///   timer delivers; stopping or replacing that does.
     ///   [`attempts`](crate::FiringConfig::attempts) limits one-shot timers
     ///   only, and counts such a firing if the store of their reminder grains
     ///   outlives the silo.

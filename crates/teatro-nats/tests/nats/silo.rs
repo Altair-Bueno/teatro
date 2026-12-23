@@ -22,7 +22,6 @@ use teatro::system::LinkApi;
 use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::Release;
-use teatro::system::ReminderApi;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -32,8 +31,6 @@ use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
 use teatro_fixtures::Patience;
 use teatro_nats::DirectoryConfig;
-use teatro_nats::Firings;
-use teatro_nats::Known;
 use teatro_nats::LinkConfig;
 use teatro_nats::NatsDirectory;
 use teatro_nats::NatsLink;
@@ -41,8 +38,6 @@ use teatro_nats::NatsListener;
 use teatro_nats::NatsStore;
 use teatro_nats::Peer;
 use teatro_nats::Publisher;
-use teatro_nats::ReminderConfig;
-use teatro_nats::SendDelivery;
 use teatro_nats::StoreConfig;
 use teatro_nats::Upkeep;
 use teatro_silo::Boot;
@@ -93,10 +88,6 @@ use crate::gate::Gate;
 use crate::gate::GateApi;
 use crate::presence::Watcher;
 use crate::server::Server;
-use crate::tally::Bump;
-use crate::tally::Chime;
-use crate::tally::Lapse;
-use crate::tally::Nap;
 use crate::tally::Tally;
 use crate::tally::TallyApi;
 use crate::tally::TallyMail;
@@ -116,7 +107,7 @@ impl Cluster for OverNats {
     type Peer = Peer;
 }
 
-/// A silo reached and reminded over NATS.
+/// A silo reached over NATS.
 pub(crate) struct Node {
     binding: Tokio,
     config: SiloConfig,
@@ -124,7 +115,6 @@ pub(crate) struct Node {
     tallies: Host<TallyApi, Self, TallyMail>,
     store: Host<StoreApi<Tally>, Self>,
     registry: Host<RegistryApi, Self>,
-    reminders: Host<ReminderApi<TallyApi, Bytes>, Self>,
     clock: Host<ClockApi<Shared>, Self>,
     timers: TimerHosts<TallyApi, Self>,
     links: Host<LinkApi<Bytes, Peer>, Self>,
@@ -164,7 +154,6 @@ teatro_silo::routes!(Node {
     TallyApi => tallies as Tally,
     StoreApi<Tally> => store,
     RegistryApi => registry,
-    ReminderApi<TallyApi, Bytes> => reminders,
     ClockApi<Shared> => clock,
     TimerApi<TallyApi, _> => timers,
     LinkApi<Bytes, Peer> => links,
@@ -181,7 +170,6 @@ pub(crate) struct Plan {
     /// The silo whose store and directory it shares.
     pub(crate) shared: Option<&'static Node>,
     pub(crate) link: LinkConfig,
-    pub(crate) reminders: ReminderConfig,
     pub(crate) lost: Option<UnboundedSender<Undeliverable<Peer>>>,
     pub(crate) shares: Shares,
     /// Takes its turn at publishing the presence of silos to this.
@@ -200,11 +188,11 @@ pub(crate) struct Plan {
     pub(crate) response_timeout: Option<Duration>,
     /// Hosts the gate, shut until sent on, with a mailbox of one message.
     pub(crate) gate: Option<oneshot::Receiver<()>>,
-    /// Hosts the timers of tallies, with their tables in the store in NATS.
+    /// Hosts the timers of tallies, with their tables in a store in NATS.
     pub(crate) timers: Option<TimersConfig>,
 }
 
-/// What the silos of a cluster share besides NATS links and reminders.
+/// What the silos of a cluster share besides NATS links.
 #[derive(Default)]
 pub(crate) enum Shares {
     /// The memory of [`Plan::shared`].
@@ -227,13 +215,12 @@ impl Shares {
     }
 }
 
-/// A running silo, serving its links but not yet delivering reminders.
+/// A running silo, serving its links.
 pub(crate) struct Started {
     pub(crate) silo: &'static Node,
     pub(crate) client: Client<Node>,
     pub(crate) me: Peer,
     running: Running<Node>,
-    firings: Option<Firings<TallyApi, Node, SendDelivery>>,
     hang_up: Option<oneshot::Sender<()>>,
     serving: JoinHandle<()>,
     publishing: Option<JoinHandle<()>>,
@@ -243,16 +230,6 @@ impl Started {
     /// What fences the silo.
     pub(crate) fn fencer(&self) -> Fencer<Node> {
         self.running.fencer()
-    }
-
-    /// Start delivering reminders; they stop with the sender.
-    pub(crate) fn remind(&mut self) -> oneshot::Sender<()> {
-        let (stop, stopped) = oneshot::channel();
-        let firings = self.firings.take().unwrap();
-        tokio::spawn(firings.run(self.silo, async {
-            let _dropped = stopped.await;
-        }));
-        stop
     }
 
     /// Drain, which leaves the cluster, but keep running.
@@ -389,8 +366,8 @@ async fn open_store(nats: &async_nats::Client, replicas: usize) -> NatsStore<Pos
     .unwrap()
 }
 
-/// The hosts of the tallies' store and timers: both kept in NATS, or the store
-/// in the memory of `shared` and no timers.
+/// The hosts of the tallies' store and timers: the store kept in NATS or in
+/// the memory of `shared`, and the timers in NATS.
 async fn tables(
     boot: &mut Boot<Node>,
     nats: &async_nats::Client,
@@ -398,20 +375,27 @@ async fn tables(
     shared: Option<&'static Node>,
     timers: Option<&TimersConfig>,
 ) -> (Host<StoreApi<Tally>, Node>, TimerHosts<TallyApi, Node>) {
-    let Some(replicas) = among.replicas() else {
-        assert!(timers.is_none(), "timers need a store in NATS");
-        let store = shared
+    let replicas = among.replicas();
+    let kept = if replicas.is_some() || timers.is_some() {
+        Some(open_store(nats, replicas.unwrap_or(1)).await)
+    } else {
+        None
+    };
+    let store = match (replicas, &kept) {
+        (Some(_), Some(kept)) => {
+            shared::pin_all(boot, HostConfig::default(), kept.grain::<Tally>())
+        }
+        _ => shared
             .and_then(|other| other.store.share())
             .unwrap_or_else(|| {
                 shared::pin_all(boot, HostConfig::default(), MemoryStore::<Tally>::default())
-            });
-        return (store, TimerHosts::nothing());
+            }),
     };
-    let kept = open_store(nats, replicas).await;
-    let store = shared::pin_all(boot, HostConfig::default(), kept.grain::<Tally>());
-    let timers = timers.map_or_else(TimerHosts::nothing, |timers| {
-        shared::host_timers(boot, *timers, &kept)
-    });
+    let timers = timers
+        .zip(kept)
+        .map_or_else(TimerHosts::nothing, |(timers, kept)| {
+            shared::host_timers(boot, *timers, &kept)
+        });
     (store, timers)
 }
 
@@ -462,15 +446,6 @@ fn work(
     announces.then(|| tokio::spawn(publisher.publish(Client::new(silo))))
 }
 
-/// The messages tallies remind themselves of.
-fn known() -> Known<TallyApi, Node, SendDelivery> {
-    Known::<_, _, SendDelivery>::default()
-        .knowing::<Bump, _>()
-        .knowing::<Nap, _>()
-        .knowing::<Chime, _>()
-        .knowing::<Lapse, _>()
-}
-
 pub(crate) async fn start(server: &Server, plan: Plan) -> Started {
     Box::pin(start_on(server.connect().await, plan)).await
 }
@@ -501,7 +476,6 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         hosts,
         shared,
         link,
-        reminders,
         lost,
         shares,
         watcher,
@@ -516,21 +490,12 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         .await
         .unwrap();
     let me = listener.me().clone();
-    let (reminders, firings) = teatro_nats::reminders(
-        async_nats::jetstream::new(nats.clone()),
-        Postcard,
-        known(),
-        &reminders,
-    )
-    .await
-    .unwrap();
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let (store, timers) = tables(&mut boot, &nats, &shares, shared, timers.as_ref()).await;
     let registry = shared
         .and_then(|other| other.registry.share())
         .unwrap_or_else(|| shared::pin_all(&mut boot, config(), Registry::default()));
-    let reminders = shared::pin_all(&mut boot, config(), reminders);
     let links = shared::pin_all(
         &mut boot,
         config(),
@@ -567,7 +532,6 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         tallies,
         store,
         registry,
-        reminders,
         clock: shared::clock(&mut boot, ClockConfig::default()),
         timers,
         links: link_host,
@@ -588,7 +552,6 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         client,
         me,
         running,
-        firings: Some(firings),
         hang_up: Some(hang_up),
         serving,
         publishing,

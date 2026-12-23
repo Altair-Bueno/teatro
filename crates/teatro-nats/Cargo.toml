@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish = false
-description = "Durable reminders, grain state and silo links for teatro, on NATS."
+description = "Grain state, a directory and silo links for teatro, on NATS."
 
 [features]
 tracing = ["dep:tracing"]
@@ -30,7 +30,6 @@ bytes = { workspace = true, features = ["std", "serde"] }
 futures-util = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive", "std"] }
-time = { workspace = true, features = ["formatting", "std"] }
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]

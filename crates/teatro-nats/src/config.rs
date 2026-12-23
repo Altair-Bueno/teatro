@@ -1,57 +1,6 @@
 use alloc::borrow::Cow;
 use core::time::Duration;
 
-use teatro_silo::Capacity;
-
-/// Settings of the reminders kept in `JetStream`.
-#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
-pub struct ReminderConfig {
-    /// Name of the stream holding the reminders, `teatro-reminders` by
-    /// default. It is created if missing.
-    #[builder(into, default = Cow::Borrowed("teatro-reminders"))]
-    pub stream: Cow<'static, str>,
-    /// What the subjects of the stream start with, `teatro.reminders` by
-    /// default.
-    #[builder(into, default = Cow::Borrowed("teatro.reminders"))]
-    pub prefix: Cow<'static, str>,
-    /// How many NATS servers keep a copy of the stream, when it is created.
-    #[builder(default = 1)]
-    pub replicas: usize,
-    /// How many fired reminders of one interface a silo delivers at once.
-    #[builder(default = Capacity::from_const(64))]
-    pub in_flight: Capacity,
-    /// How many fired reminders of one interface the whole cluster delivers
-    /// at once.
-    #[builder(default = Capacity::from_const(1_000))]
-    pub max_pending: Capacity,
-    /// How long after a silo stops working on a fired reminder another one
-    /// takes it over. A silo still working on one says so every half of it,
-    /// so it does not bound how long grains take.
-    #[builder(default = Duration::from_secs(30))]
-    pub ack_wait: Duration,
-    /// How long after a failed delivery the next one comes, and after losing
-    /// NATS a silo looks for fired reminders again.
-    #[builder(default = Duration::from_secs(5))]
-    pub retry_every: Duration,
-    /// How many times a fired reminder is delivered before it is given up.
-    #[builder(default = Capacity::Unbounded)]
-    pub delivery_attempts: Capacity,
-    /// Longest encoded grain key a reminder may have. Keys are part of NATS
-    /// subjects, at two characters a byte, and servers bound those.
-    #[builder(default = 256)]
-    pub max_key_len: usize,
-    /// Size of the first buffer a key is encoded into, doubled until the key
-    /// fits or reaches `max_key_len`.
-    #[builder(default = 64)]
-    pub initial_buffer_len: usize,
-}
-
-impl Default for ReminderConfig {
-    fn default() -> Self {
-        Self::builder().build()
-    }
-}
-
 /// Settings of a silo's NATS links.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct LinkConfig {

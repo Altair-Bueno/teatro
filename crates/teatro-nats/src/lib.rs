@@ -1,4 +1,4 @@
-//! Durable reminders, grain state and silo links for teatro, on NATS.
+//! Grain state, a directory and silo links for teatro, on NATS.
 //!
 //! The parts are independent, and share nothing but the
 //! [`async_nats::Client`] a deployment connects, with whatever credentials
@@ -6,14 +6,6 @@
 //!
 //! They work on any binding whose silo runs inside a Tokio runtime, which
 //! [`async_nats`] needs.
-//!
-//! # Reminders
-//!
-//! [`reminders`] opens the reminders of one grain interface: a
-//! [`NatsReminders`] grain, which the silo pins for all keys, and the
-//! [`Firings`] that deliver them, which it runs once started. `JetStream`
-//! keeps the schedules, so nothing in the cluster polls or holds them. They
-//! need nats-server 2.14 or later.
 //!
 //! # Grain state
 //!
@@ -56,14 +48,12 @@ extern crate alloc;
 
 mod config;
 mod directory;
-mod firings;
 #[cfg(test)]
 mod golden;
 mod ledger;
 mod link;
 mod listener;
 mod presence;
-mod reminders;
 mod server;
 mod store;
 mod timer;
@@ -73,21 +63,13 @@ mod wire;
 
 pub use config::DirectoryConfig;
 pub use config::LinkConfig;
-pub use config::ReminderConfig;
 pub use config::StoreConfig;
 pub use directory::NatsDirectory;
-pub use firings::Firings;
 pub use ledger::DirectoryError;
 pub use link::NatsLink;
 pub use listener::ListenError;
 pub use listener::NatsListener;
 pub use presence::Publisher;
-pub use reminders::Known;
-pub use reminders::LocalDelivery;
-pub use reminders::NatsReminders;
-pub use reminders::OpenError;
-pub use reminders::SendDelivery;
-pub use reminders::reminders;
 pub use store::BucketError;
 pub use store::NatsStore;
 pub use store::ScanGrain;

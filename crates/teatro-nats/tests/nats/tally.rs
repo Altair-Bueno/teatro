@@ -4,6 +4,7 @@ use core::future::ready;
 use duplicate::duplicate;
 use serde::Deserialize;
 use serde::Serialize;
+use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -11,18 +12,19 @@ use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
+use teatro::LocalOnSilo;
 use teatro::LocalQuery;
 use teatro::NoReply;
+use teatro::OnSilo;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::Query;
 use teatro::Virtual;
-use teatro::system::Forget;
-use teatro::system::LocalForget;
-use teatro::system::LocalSetReminder;
-use teatro::system::ReminderName;
+use teatro::system::LocalSetTimer;
 use teatro::system::Schedule;
-use teatro::system::SetReminder;
+use teatro::system::SetTimer;
+use teatro::system::Stop;
+use teatro::system::TimerApi;
 
 /// A counter that reminds itself to count.
 #[teatro::interface(
@@ -43,20 +45,12 @@ pub(crate) trait TallyApi {
     fn arm(schedule: Schedule, bump: Bump) -> bool;
     /// Drop the reminder, and tell whether the silo did.
     fn disarm() -> bool;
-    /// Be reminded of a message no silo knows how to deliver.
-    #[message(name = "nats.tally.arm-unknown")]
-    fn arm_unknown() -> bool;
     /// Count one, after this many milliseconds.
     fn nap(millis: u64);
-    /// Be reminded at once to nap.
-    #[message(name = "nats.tally.arm-nap")]
-    fn arm_nap(nap: Nap) -> bool;
     /// Carry bytes to nowhere.
     fn ballast(bytes: Vec<u8>);
     /// Be reminded of `chime`, and tell whether the silo took the reminder.
     fn arm_chime(schedule: Schedule, by: u32, failures: u32) -> bool;
-    /// Be reminded at once of `lapse`.
-    fn arm_lapse() -> bool;
     /// Delete the stored tally, and tell the count the activation keeps.
     fn erase() -> u32;
 }
@@ -71,16 +65,13 @@ pub(crate) trait TallyReminders {
     /// Count by `by`, after failing as often as `failures` says in total.
     #[message(name = "nats.tally.chime")]
     fn chime(by: u32, failures: u32) -> u32;
-    /// Count one, unless it expired first, which it always does.
-    #[message(name = "nats.tally.lapse", ttl = core::time::Duration::from_nanos(1))]
-    fn lapse();
 }
 
 /// What a tally takes: the requests of [`TallyApi`] and those of
 /// [`TallyReminders`].
 pub(crate) type TallyMail = <Tally as Interfaces>::Mailbox;
 
-pub(crate) const WAKE: ReminderName = ReminderName::new("wake");
+pub(crate) const WAKE: &str = "wake";
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Dispatch, Interfaces)]
 #[interfaces(TallyReminders)]
@@ -110,9 +101,9 @@ impl Tally {
 
 duplicate! {
 [
-    handle_trait set_reminder_trait forget_trait maybe_send any_cx;
-    [LocalHandle] [LocalSetReminder] [LocalForget] [] [C];
-    [Handle] [SetReminder] [Forget] [+ Send] [C: Send];
+    handle_trait set_timer_trait on_silo maybe_send any_cx;
+    [LocalHandle] [LocalSetTimer] [LocalOnSilo] [] [C];
+    [Handle] [SetTimer] [OnSilo] [+ Send] [C: Send];
 ]
 impl<C> handle_trait<Bump, C> for Tally {
     fn handle(
@@ -134,24 +125,23 @@ impl<C> handle_trait<Chime, C> for Tally {
     }
 }
 
-impl<C> handle_trait<Lapse, C> for Tally {
-    fn handle(&mut self, Lapse {}: Lapse, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
-        self.count += 1;
-        ready(Ok(()))
-    }
-}
-
-impl<C: set_reminder_trait<Self> maybe_send> handle_trait<Arm, C> for Tally {
+impl<C: set_timer_trait<Self> maybe_send> handle_trait<Arm, C> for Tally {
     async fn handle(&mut self, Arm { schedule, bump }: Arm, cx: &mut C) -> Result<bool, NoReply> {
-        Ok(set_reminder_trait::<Self>::remind(cx, WAKE, schedule, bump)
-            .await
-            .is_ok())
+        let set = match schedule {
+            Schedule::Once(due) => cx.after(WAKE, due, bump).await,
+            Schedule::Every(period) => cx.every(WAKE, period, period, bump).await,
+        };
+        Ok(set.is_ok())
     }
 }
 
-impl<C: forget_trait maybe_send> handle_trait<Disarm, C> for Tally {
+impl<C> handle_trait<Disarm, C> for Tally
+where
+    C: Activation<Interface = TallyApi> + on_silo<TimerApi<TallyApi, TallyMail>, Stop> maybe_send,
+{
     async fn handle(&mut self, Disarm {}: Disarm, cx: &mut C) -> Result<bool, NoReply> {
-        Ok(cx.forget(WAKE).await.is_ok())
+        let timer = (cx.id().clone(), WAKE);
+        Ok(cx.call_local(&timer, Stop).await.is_ok())
     }
 }
 
@@ -160,25 +150,6 @@ impl<any_cx> handle_trait<Nap, C> for Tally {
         tokio::time::sleep(core::time::Duration::from_millis(millis)).await;
         self.count += 1;
         Ok(())
-    }
-}
-
-impl<C: set_reminder_trait<Self> maybe_send> handle_trait<ArmNap, C> for Tally {
-    async fn handle(&mut self, ArmNap { nap }: ArmNap, cx: &mut C) -> Result<bool, NoReply> {
-        let soon = Schedule::Once(core::time::Duration::ZERO);
-        Ok(set_reminder_trait::<Self>::remind(cx, WAKE, soon, nap)
-            .await
-            .is_ok())
-    }
-}
-
-impl<C: set_reminder_trait<Self> maybe_send> handle_trait<ArmUnknown, C> for Tally {
-    async fn handle(&mut self, ArmUnknown {}: ArmUnknown, cx: &mut C) -> Result<bool, NoReply> {
-        let soon = Schedule::Once(core::time::Duration::ZERO);
-        let unknown = Ballast { bytes: Vec::new() };
-        Ok(set_reminder_trait::<Self>::remind(cx, WAKE, soon, unknown)
-            .await
-            .is_ok())
     }
 }
 
@@ -195,25 +166,18 @@ impl<C> handle_trait<Ballast, C> for Tally {
     }
 }
 
-impl<C: set_reminder_trait<Self> maybe_send> handle_trait<ArmChime, C> for Tally {
+impl<C: set_timer_trait<Self> maybe_send> handle_trait<ArmChime, C> for Tally {
     async fn handle(
         &mut self,
         ArmChime { schedule, by, failures }: ArmChime,
         cx: &mut C,
     ) -> Result<bool, NoReply> {
         let chime = Chime { by, failures };
-        Ok(set_reminder_trait::<Self>::remind(cx, WAKE, schedule, chime)
-            .await
-            .is_ok())
-    }
-}
-
-impl<C: set_reminder_trait<Self> maybe_send> handle_trait<ArmLapse, C> for Tally {
-    async fn handle(&mut self, ArmLapse {}: ArmLapse, cx: &mut C) -> Result<bool, NoReply> {
-        let soon = Schedule::Once(core::time::Duration::ZERO);
-        Ok(set_reminder_trait::<Self>::remind(cx, WAKE, soon, Lapse {})
-            .await
-            .is_ok())
+        let set = match schedule {
+            Schedule::Once(due) => cx.after(WAKE, due, chime).await,
+            Schedule::Every(period) => cx.every(WAKE, period, period, chime).await,
+        };
+        Ok(set.is_ok())
     }
 }
 }

@@ -29,7 +29,7 @@ pub(crate) fn unreadable(grain: &'static str) {
     );
 }
 
-/// A request for grain state or reminders failed with `error` while the
+/// A request for grain state failed with `error` while the
 /// silo was `doing` something.
 #[cfg_attr(
     not(feature = "tracing"),

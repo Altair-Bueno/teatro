@@ -402,14 +402,9 @@ pub trait Route<I: GrainInterface>: Silo {
 /// It needs `as Grain` where it has to decode messages of their private
 /// interfaces itself, to send one stored encoded, as
 /// [`Client::request_encoded`](crate::Client::request_encoded) does for a
-/// reminder. The send is otherwise refused, and naming the message with
-/// `Known::knowing` of a reminder store does not compile. The timers of such
-/// grains need nothing of it: only a silo that hosts a grain keeps and fires
-/// its timers, and one that only reaches it hands starts and stops on.
-///
-/// A silo that delivers fired reminders of a store shared with others must
-/// know every message any of them registers, or it uses up their attempts.
-/// One that cannot does not run its `Firings`.
+/// reminder. The send is otherwise refused. The timers of such grains need
+/// nothing of it: only a silo that hosts a grain keeps and fires its timers,
+/// and one that only reaches it hands starts and stops on.
 ///
 /// ```
 /// use teatro::system::{SpawnApi, StoreApi};
