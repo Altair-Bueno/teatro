@@ -584,7 +584,8 @@ impl<S: Silo> Door<S> {
     }
 
     /// Hear the drains, and let those go that wait for no request any more.
-    /// Whether a reply was lost, which these drains don't look for.
+    /// Whether a reply was lost, which none is through this hold: replies
+    /// are owed to [`Requests::underway`] alone.
     fn hear(&mut self, cx: &mut Context<'_>) -> bool {
         while let Poll::Ready(Some(drain)) = ChannelsOf::<S>::poll_recv(&mut self.shutting, cx) {
             self.shut = true;
