@@ -809,6 +809,13 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
         core::iter::from_fn(|| B::Channels::try_recv(&mut self.events)).all(|(at, _)| at != KEY)
     }
 
+    /// Whether the grains were at most loaded again since the test last heard
+    /// of them.
+    fn only_loaded(&mut self) -> bool {
+        core::iter::from_fn(|| B::Channels::try_recv(&mut self.events))
+            .all(|(_, event)| event == Event::Loaded)
+    }
+
     /// Have the store follow `orders` for the next saves.
     fn order(&self, orders: impl IntoIterator<Item = Order>) {
         for order in orders {
@@ -960,11 +967,7 @@ async fn settled_entries_stay_settled<H: Harness>(binding: H::Binding, reset: Ho
     reading.reloaded(&site).await;
     assert_eq!(site.numbers(KEY).await, Some(kept));
     assert_eq!(site.attempt(entries()).await, Some(settled(2)));
-    let ran = core::iter::from_fn(|| {
-        <<H::Binding as Binding>::Channels as Channels>::try_recv(&mut reading.events)
-    })
-    .any(|(_, event)| event != Event::Loaded);
-    assert!(!ran, "a settled entry ran again");
+    assert!(reading.only_loaded(), "a settled entry ran again");
 }
 
 /// An ordinary message that sets the whole grain back leaves what it settled.
@@ -1025,24 +1028,21 @@ pub async fn entries_that_clear_their_grain_are_settled<H: Harness>(binding: H::
 /// Entries that only read, or skip their save, are settled by the one at the
 /// end of their attempt, and so do not run again.
 pub async fn entries_that_change_nothing_are_settled<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::RETIRING);
     for (at, entry) in [glance(1), enter(2, How::Skip)].into_iter().enumerate() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), Terms::RETIRING);
         let position = u32::try_from(entry.position).ok();
         let Some(position) = position else {
             unreachable!("positions are small");
         };
         let entry = || attempt([entry.clone()]);
         assert_eq!(site.attempt(entry()).await, Some(settled(position)));
-        while reading.next(KEY).await != Event::Ran(position) {}
         let numbers = if at == 0 { Vec::new() } else { alloc::vec![2] };
-        reading.expect([Event::Saved(numbers)]).await;
+        let once = [Event::Loaded, Event::Ran(position), Event::Saved(numbers)];
+        reading.expect(once).await;
         reading.reloaded(&site).await;
         assert_eq!(site.attempt(entry()).await, Some(settled(position)));
+        assert!(reading.only_loaded(), "a settled entry ran again");
     }
-    assert!(!matches!(
-        <<H::Binding as Binding>::Channels as Channels>::try_recv(&mut reading.events),
-        Some((_, Event::Ran(_) | Event::Saved(_)))
-    ));
 }
 
 /// An attempt that begins with a read does not join the reads that run
@@ -1345,10 +1345,9 @@ pub async fn attempts_behind_a_refused_save_are_not_handed_on<H: Harness>(bindin
     assert!(reading.is_quiet());
 }
 
-/// Nor is one for a grain that the store cannot load.
-pub async fn attempts_for_a_grain_that_cannot_be_loaded_are_not_told_as_lost<H: Harness>(
-    binding: H::Binding,
-) {
+/// Whoever hands over an attempt for a grain that the store cannot load does
+/// not wait for ever: they hear that nobody can tell.
+pub async fn attempts_for_a_grain_that_cannot_be_loaded_end<H: Harness>(binding: H::Binding) {
     let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
     let ledger = GrainId::<LedgerApi>::new(UNREADABLE);
     let entries = attempt([enter(1, How::Save)]);
@@ -1397,6 +1396,41 @@ pub async fn attempts_at_a_drain_are_not_run_elsewhere<H: Harness>(binding: H::B
         "the attempt was still offered to the other silo after {waited:?}"
     );
     assert_eq!(right.numbers(KEY).await, Some(alloc::vec![2]));
+    assert!(reading.is_quiet());
+}
+
+/// A drain that comes while an entry runs ends the attempt before the next
+/// one, and nothing of the attempt behind it runs, while an ordinary message
+/// still does. Both answer what is settled, and the drain waits for no more.
+pub async fn drains_end_attempts_between_entries<H: Harness>(binding: H::Binding) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::DEFERRING);
+    site.post(OTHER, 1, How::Defer).await;
+    let behind = async {
+        let relief = reading.pausing().await;
+        let draining = async {
+            site.post(KEY, 9, How::Save).await;
+            let relieving = async {
+                while !matches!(reading.next(OTHER).await, Event::Saved(_)) {}
+                drop(relief);
+            };
+            join(site.running.drain(DrainConfig::default()), relieving)
+                .await
+                .0
+        };
+        join(site.attempt(attempt([enter(3, How::Save)])), draining).await
+    };
+    let entries = attempt([enter(1, How::Pause), enter(2, How::Save)]);
+    let (progress, (queued, drained)) = join(site.attempt(entries), behind).await;
+    assert_eq!(progress, Some(settled(1)));
+    assert_eq!(queued, Some(settled(1)));
+    assert_eq!(drained, Drained::default());
+    reading
+        .expect([
+            Event::Saved(alloc::vec![1]),
+            Event::Ran(9),
+            Event::Saved(alloc::vec![1, 9]),
+        ])
+        .await;
     assert!(reading.is_quiet());
 }
 

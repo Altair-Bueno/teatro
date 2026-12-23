@@ -4,6 +4,7 @@ use core::any::Any;
 use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
+use core::mem;
 use core::pin::Pin;
 use core::pin::pin;
 use core::time::Duration;
@@ -23,8 +24,8 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Mailboxes;
 use teatro::system::Continuation;
 use teatro::system::Eligible;
-use teatro::system::Wanted;
 use teatro::system::Unrunnable;
+use teatro::system::Wanted;
 
 use crate::activator::ActivatorApi;
 use crate::attempt::Attempted;
@@ -423,18 +424,25 @@ pub(crate) fn failed(wanted: Wanted) -> Result<Reply, CallError> {
     }
 }
 
+/// Until when a turn may begin on an envelope. An attempt never expires,
+/// only its entries do, so it shares the room of a deadline.
+enum Term<R> {
+    Never,
+    At(Duration),
+    /// The messages of a persistent channel that the request is one of: the
+    /// envelope is an attempt to run them.
+    Attempt(Box<Attempted<R>>),
+}
+
 /// One request queued for a grain.
 pub struct Envelope<I: GrainInterface, S: Silo, R = <I as GrainInterface>::Request> {
     pub(crate) key: I::Key,
     pub(crate) request: R,
     pub(crate) sink: Sink<S>,
-    pub(crate) deadline: Option<Duration>,
+    term: Term<R>,
     /// Ends once the task ended that this request asks its grain to start,
     /// when the silo's drains wait for that task.
     pub(crate) outlasted: Option<Released<S>>,
-    /// The messages of a persistent channel that `request` is one of, when
-    /// this is an attempt to run them.
-    pub(crate) attempt: Option<Box<Attempted<R>>>,
     #[cfg(feature = "tracing")]
     cause: Option<Cause>,
 }
@@ -443,7 +451,7 @@ impl<I: GrainInterface, S: Silo, R> fmt::Debug for Envelope<I, S, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Envelope")
             .field("key", &self.key)
-            .field("deadline", &self.deadline)
+            .field("deadline", &self.deadline())
             .finish_non_exhaustive()
     }
 }
@@ -478,9 +486,11 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
             key,
             request,
             sink,
-            deadline,
+            term: match deadline {
+                Some(deadline) => Term::At(deadline),
+                None => Term::Never,
+            },
             outlasted: None,
-            attempt: None,
             #[cfg(feature = "tracing")]
             cause: None,
         }
@@ -501,14 +511,37 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
 
     /// This request, one of those of `attempt`.
     pub(crate) fn attempting(mut self, attempt: Box<Attempted<R>>) -> Self {
-        self.attempt = Some(attempt);
+        self.term = Term::Attempt(attempt);
         self
+    }
+
+    /// When this request expires, if it does.
+    pub(crate) const fn deadline(&self) -> Option<Duration> {
+        match self.term {
+            Term::At(deadline) => Some(deadline),
+            Term::Never | Term::Attempt(_) => None,
+        }
+    }
+
+    pub(crate) const fn is_attempt(&self) -> bool {
+        matches!(self.term, Term::Attempt(_))
+    }
+
+    /// Take the messages out that this is an attempt to run, if it is one.
+    pub(crate) fn take_attempt(&mut self) -> Option<Box<Attempted<R>>> {
+        match mem::replace(&mut self.term, Term::Never) {
+            Term::Attempt(attempt) => Some(attempt),
+            term @ (Term::Never | Term::At(_)) => {
+                self.term = term;
+                None
+            }
+        }
     }
 
     /// Answer an attempt that its grain can never run, for `why`. A request
     /// that is none is dropped.
     pub(crate) fn decline_attempt(self, why: Unrunnable) {
-        if let Some(attempt) = self.attempt {
+        if let Term::Attempt(attempt) = self.term {
             let progress = held(attempt.first, why);
             self.sink.complete(Ok(Reply(Box::new(progress))));
         }
@@ -528,9 +561,12 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
             key: self.key,
             request: self.request.into(),
             sink: self.sink,
-            deadline: self.deadline,
+            term: match self.term {
+                Term::Never => Term::Never,
+                Term::At(deadline) => Term::At(deadline),
+                Term::Attempt(attempt) => Term::Attempt(Box::new(attempt.into_mailbox())),
+            },
             outlasted: self.outlasted,
-            attempt: self.attempt.map(|attempt| Box::new(attempt.into_mailbox())),
             #[cfg(feature = "tracing")]
             cause: self.cause,
         }
@@ -568,7 +604,7 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
 
     pub(crate) fn expired(&self, silo: &S) -> bool {
         let expired = self
-            .deadline
+            .deadline()
             .is_some_and(|deadline| silo.binding().now() >= deadline);
         #[cfg(feature = "tracing")]
         if expired {

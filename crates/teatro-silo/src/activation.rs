@@ -570,7 +570,8 @@ macro_rules! flavor {
                 G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
                 S: Silo,
             {
-                let mut cx = Cx::new(silo, GrainId::new(envelope.key), envelope.deadline);
+                let deadline = envelope.deadline();
+                let mut cx = Cx::new(silo, GrainId::new(envelope.key), deadline);
                 let mut responder = Responder::of(silo, &envelope.sink);
                 let handled = fatal(Of::<G>::NAME, grain.query(envelope.request, &mut cx, &mut responder)).await;
                 #[cfg(feature = "tracing")]
@@ -636,7 +637,7 @@ macro_rules! flavor {
                             if envelope.expired(silo) {
                                 refuse(silo, envelope);
                                 source.finish(ticket);
-                            } else if envelope.attempt.is_some() || G::access(&envelope.request) == Access::Write {
+                            } else if envelope.is_attempt() || G::access(&envelope.request) == Access::Write {
                                 running.finish(source).await;
                                 return Some((ticket, envelope));
                             } else {
@@ -922,7 +923,8 @@ macro_rules! flavor {
                 GrainId<Of<G>>: Hash,
                 $($stored)*
             {
-                let Envelope { request, sink, deadline, .. } = envelope;
+                let deadline = envelope.deadline();
+                let Envelope { request, sink, .. } = envelope;
                 let settled = grain.settled().map(core::mem::take);
                 let (handled, reply) =
                     handle(silo, &mut grain, id.clone(), request, deadline, &sink).await;
@@ -981,7 +983,8 @@ macro_rules! flavor {
                     query_turn(silo, grain, envelope).await;
                     Persistence::Defer
                 } else {
-                    let Envelope { key, request, sink, deadline, .. } = envelope;
+                    let deadline = envelope.deadline();
+                    let Envelope { key, request, sink, .. } = envelope;
                     let settled = grain.settled().map(core::mem::take);
                     let (handled, reply) =
                         handle(silo, grain, GrainId::new(key), request, deadline, &sink).await;
@@ -1033,7 +1036,8 @@ macro_rules! flavor {
             /// that could be decoded being `request`, and note in `progress`
             /// how far a save settled them. See
             /// [`Client::attempt_local`](crate::Client::attempt_local) for when
-            /// they are saved and when it ends early. Tells whether any entry
+            /// they are saved and when it ends early, for which `asked` tells
+            /// whether a drain has the activation retire. Tells whether any entry
             /// ran, and returns the grain and its tag, or `None` when it could
             /// not be saved and the activation must end.
             async fn run_entries<G, S>(
@@ -1041,7 +1045,7 @@ macro_rules! flavor {
                 id: &GrainId<Of<G>>,
                 mut kept: (G, Option<ETag>),
                 unsaved: &mut Unsaved,
-                fence: &mut Fencing<S>,
+                (fence, mut asked): (&mut Fencing<S>, impl FnMut() -> bool),
                 progress: &mut Progress,
                 (attempt, request): (Attempted<G::Mailbox>, G::Mailbox),
             ) -> (bool, Option<(G, Option<ETag>)>)
@@ -1073,7 +1077,7 @@ macro_rules! flavor {
                     }
                     let now = silo.binding().now();
                     let spent = began.is_some_and(|began| now.saturating_sub(began) >= attempt.limit);
-                    if spent || fence.heard() {
+                    if spent || fence.heard() || asked() {
                         break;
                     }
                     if entry.deadline.is_some_and(|deadline| now >= deadline) {
@@ -1116,7 +1120,7 @@ macro_rules! flavor {
                 id: &GrainId<Of<G>>,
                 kept: (G, Option<ETag>),
                 unsaved: &mut Unsaved,
-                fence: &mut Fencing<S>,
+                ending: (&mut Fencing<S>, impl FnMut() -> bool),
                 attempt: Box<Attempted<G::Mailbox>>,
                 envelope: Turn<G, S>,
             ) -> (bool, Option<(G, Option<ETag>)>)
@@ -1130,7 +1134,7 @@ macro_rules! flavor {
                 let Envelope { request, sink, .. } = envelope;
                 let mut progress = Progress::default();
                 let entries = (*attempt, request);
-                let ended = run_entries(silo, id, kept, unsaved, fence, &mut progress, entries).await;
+                let ended = run_entries(silo, id, kept, unsaved, ending, &mut progress, entries).await;
                 sink.complete(Ok(Reply(Box::new(progress))));
                 ended
             }
@@ -1162,6 +1166,37 @@ macro_rules! flavor {
                 stop: Stop<S>,
                 listening: bool,
                 held: Option<Done<S>>,
+            }
+
+            impl<S: Silo> Retiring<S> {
+                /// Retire for the drain that `done` tells once the activation
+                /// ended: `inbox` takes no more.
+                fn retire<T: 'static>(
+                    &mut self,
+                    done: Done<S>,
+                    inbox: &mut <ChannelsOf<S> as Channels>::Receiver<T>,
+                    closed: &mut bool,
+                ) {
+                    self.listening = false;
+                    self.held = Some(done);
+                    ChannelsOf::<S>::close(inbox);
+                    *closed = true;
+                }
+
+                /// Whether a drain asked, taking in without waiting whether
+                /// one did meanwhile.
+                fn asked<T: 'static>(
+                    &mut self,
+                    inbox: &mut <ChannelsOf<S> as Channels>::Receiver<T>,
+                    closed: &mut bool,
+                ) -> bool {
+                    if self.listening
+                        && let Some(done) = ChannelsOf::<S>::try_recv(&mut self.stop)
+                    {
+                        self.retire(done, inbox, closed);
+                    }
+                    self.held.is_some()
+                }
             }
 
             /// The next request for an activation reading `inbox`, or
@@ -1219,12 +1254,7 @@ macro_rules! flavor {
                         Woke::Fenced => return Next::Fenced,
                         Woke::Elapsed if flushing => return Next::Flush,
                         Woke::Asked(None) => retiring.listening = false,
-                        Woke::Asked(Some(done)) => {
-                            retiring.listening = false;
-                            retiring.held = Some(done);
-                            ChannelsOf::<S>::close(inbox);
-                            *closed = true;
-                        }
+                        Woke::Asked(Some(done)) => retiring.retire(done, inbox, closed),
                         Woke::Elapsed => {
                             ChannelsOf::<S>::close(inbox);
                             *closed = true;
@@ -1300,7 +1330,7 @@ macro_rules! flavor {
                 while let Some(envelope) = ChannelsOf::<S>::recv(inbox).await {
                     leftovers.push(envelope);
                 }
-                leftovers.retain(|envelope| envelope.attempt.is_none());
+                leftovers.retain(|envelope| !envelope.is_attempt());
                 leftovers
             }
 
@@ -1435,9 +1465,10 @@ macro_rules! flavor {
                             break save_deferred::<G, S>(silo, &id, grain, tag, unsaved, &mut fence).await;
                         }
                     };
-                    if let Some(attempt) = envelope.attempt.take() {
+                    if let Some(attempt) = envelope.take_attempt() {
                         let kept = (grain, tag);
-                        let attempting = attempt_turn(silo, &id, kept, &mut unsaved, &mut fence, attempt, envelope);
+                        let ending = (&mut fence, || retiring.asked(&mut inbox, &mut closed));
+                        let attempting = attempt_turn(silo, &id, kept, &mut unsaved, ending, attempt, envelope);
                         let (ran, kept) = Box::pin(attempting).await;
                         served |= ran;
                         match kept {
@@ -1854,7 +1885,7 @@ macro_rules! flavor {
                     return;
                 };
                 let _held_while_the_turn_runs = envelope.sink.unwatched().then_some(ending);
-                if envelope.attempt.is_some() {
+                if envelope.is_attempt() {
                     return envelope.decline_attempt(Unrunnable::Unsaved);
                 }
                 let envelope: Turn<G, S> = envelope.into_mailbox();
@@ -1936,7 +1967,7 @@ macro_rules! flavor {
                             None => return,
                         },
                     };
-                    if envelope.attempt.is_some() {
+                    if envelope.is_attempt() {
                         envelope.decline_attempt(Unrunnable::Unsaved);
                         backlog.finish(ticket);
                         continue;
@@ -2202,7 +2233,7 @@ macro_rules! flavor {
                         }
                         Either::Right(None) => open = false,
                         Either::Right(Some((ticket, envelope))) => {
-                            if envelope.attempt.is_some() {
+                            if envelope.is_attempt() {
                                 envelope.decline_attempt(Unrunnable::Unsaved);
                                 backlog.finish(ticket);
                                 continue;
@@ -2260,7 +2291,8 @@ macro_rules! flavor {
                 G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
                 S: Silo,
             {
-                let Envelope { key, request, sink, deadline, .. } = envelope;
+                let deadline = envelope.deadline();
+                let Envelope { key, request, sink, .. } = envelope;
                 let (handled, reply) =
                     handle(silo, grain, GrainId::new(key), request, deadline, &sink).await;
                 sink.complete(reply);

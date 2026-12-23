@@ -16,24 +16,18 @@ use teatro::system::Held;
 use teatro::system::Progress;
 use teatro::system::Unrunnable;
 
-use crate::activator::ActivatorApi;
-use crate::binding::Binding;
+use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Route;
-use crate::binding::SendChannels;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
 use crate::context::Client;
+use crate::flavor::SharedRoute;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
-use crate::host::Mailbox;
-use crate::host::ReplyReceiver;
-use crate::host::ReplySender;
-use crate::host::Resolution;
-use crate::host::Resolver;
 use crate::host::Sink;
 use crate::host::Target;
 
@@ -239,8 +233,9 @@ attempts!(
     /// The grain runs them one after the other, with nothing in between, and
     /// they are settled once a save holds both what their turns did and their
     /// position, which the grain keeps in
-    /// [`Virtual::settled`](teatro::Virtual::settled). One that is settled
-    /// already does not run again. A turn that asks for
+    /// [`Virtual::settled`](teatro::Virtual::settled). So each takes effect
+    /// once: one that is settled already does not run again, and one whose turn
+    /// was not saved runs again from the state before it. A turn that asks for
     /// [`Defer`](teatro::Persistence::Defer) or
     /// [`Skip`](teatro::Persistence::Skip), and a read, waits for the save at
     /// the end of the attempt, whatever
@@ -251,10 +246,13 @@ attempts!(
     /// settled like any other.
     ///
     /// The attempt ends before its last entry once it ran for its
-    /// [`limit`](Attempt::limit), as the silo is fenced, at an entry that can
-    /// never run, or as the store refuses a save, which ends the activation.
-    /// What was not settled then left no trace in the stored grain, and is to
-    /// be tried again.
+    /// [`limit`](Attempt::limit), as the silo is fenced, as a drain asks the
+    /// activation to retire, at an entry that can never run, or as the store
+    /// refuses a save, which ends the activation. An attempt that is still
+    /// queued as a fence or a drain comes runs nothing. What the answer does
+    /// not tell as settled is to be tried again. It may have been saved all the
+    /// same, when the store answered late or its answer was lost: a further
+    /// attempt finds out, and runs only what is not settled.
     ///
     /// Resolves to `None` when nobody can tell: the grain lives on another
     /// silo, which attempts do not reach yet, or could not be reached or
@@ -272,20 +270,9 @@ attempts!(
 attempts!(
     shared, attempt, [+ Send],
     [
-        S: Sync,
+        S: SharedRoute<J>,
         J::Key: Send,
-        Mail<J, S>: Send,
         BufferOf<S>: Send,
-        ReplyReceiver<S>: Send,
-        ReplySender<S>: Send,
-        ChannelsOf<S>: SendChannels,
-        Envelope<J, S, Mail<J, S>>: Send,
-        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Mailbox<J, S, Mail<J, S>>: Send,
-        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-        <S::Binding as Binding>::Sleep: Send,
     ],
     /// [`attempt_local`](Self::attempt_local), as a future that moves between
     /// threads.

@@ -956,7 +956,7 @@ macro_rules! delivery {
                 $($remote)*
             {
                 let handing = leftovers.into_iter().map(|envelope| {
-                    let until = until(silo, envelope.deadline);
+                    let until = until(silo, envelope.deadline());
                     let gives_up = given_up_by(silo, &envelope.sink);
                     let until = cutoff.into_iter().chain(gives_up).fold(until, Duration::min);
                     hand_on::<J, S>(silo, key.clone(), envelope, until)
@@ -1095,7 +1095,7 @@ macro_rules! delivery {
                 let Some((message, key, payload)) = crossing else {
                     return Crossed::Unfit(envelope);
                 };
-                let deadline = envelope.deadline;
+                let deadline = envelope.deadline();
                 let sink = core::mem::replace(&mut envelope.sink, Sink::ignore());
                 let to = (Fingerprint::interface::<J>(), J::VERSION, message);
                 let (refused, sink) = match sink.caller() {
