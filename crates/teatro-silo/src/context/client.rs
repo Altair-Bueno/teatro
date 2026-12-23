@@ -83,22 +83,26 @@ impl<S: Silo> Client<S> {
     }
 
     /// Delete the message for `to` that the [persistent
-    /// channel](crate::local::channel) of its interface keeps at `position`, as
-    /// [`Loss::Held`](teatro::system::Loss::Held) names it, as a future that
-    /// stays on the current thread. The messages after it go on.
+    /// channel](crate::local::channel) of its interface keeps at `position`, which
+    /// [`Undeliverable::position`](teatro::system::Undeliverable::position)
+    /// names, as a future that stays on the current thread. The messages after
+    /// it go on.
     ///
-    /// `true` means that the log forgot the message, which no longer starts;
-    /// `false` that the channel has none for `to` there: it took effect, or was
-    /// deleted before, or is another grain's, or another silo's log keeps it.
+    /// `true` means that the log forgot the message, so that no new attempt
+    /// carries it; `false` that the channel has none for `to` there: it took
+    /// effect, or was deleted before, or is another grain's, or another silo's
+    /// log keeps it.
     /// An attempt sent before the deletion may still reach the grain and run
     /// the message after this returned `true`.
     ///
     /// # Errors
     ///
-    /// [`CallError::Refused`] when this silo routes `J` through no persistent
-    /// channel, or the channel had no room for the request.
-    /// Another error when it was not known in time what the log did: the
-    /// message may be gone or not, and asking again is safe.
+    /// [`CallError::Refused`] when nothing was deleted: this silo routes `J`
+    /// through no persistent channel, or the channel had no room for the
+    /// request, has not read yet what its log holds, got no answer from the
+    /// log, or knows of no message as new as `position`. Another error when it
+    /// was not known in time what the log did: the message may be gone or not,
+    /// and asking again is safe.
     pub fn delete_entry_local<J>(
         &self,
         to: &GrainId<J>,
