@@ -32,6 +32,7 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::DirectoryApi;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro_etcd::EtcdConfig;
@@ -314,7 +315,10 @@ async fn holder(client: Client<Node>, key: u32) -> Option<Peer> {
         .request(&GrainId::<Dir>::new(()), locate)
         .await
         .ok()?;
-    awaiting.reply().await.ok()?
+    match awaiting.reply().await {
+        Ok(Located::At(holder)) => Some(holder),
+        Ok(Located::Draining | Located::Nowhere) | Err(_) => None,
+    }
 }
 
 async fn advertised(client: Client<Node>) -> bool {

@@ -44,8 +44,10 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
+use teatro::system::Hosting;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Release;
@@ -811,7 +813,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         self.codec.decode(bytes).map_err(|_undecodable| NoReply)
     }
 
-    /// Advertise, or withdraw with a zero lease. A silo whose lease ended
+    /// Advertise, or withdraw. A silo whose lease ended
     /// gets no reply, to either, until a renewal grants it another.
     ///
     /// An advertisement etcd holds already is only looked up, which may be
@@ -829,7 +831,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             self.silo,
             eligibility(&advert.eligible)
         );
-        if advert.lease.is_zero() {
+        if advert.hosting == Hosting::Withdrawn {
             let txn = Txn::new()
                 .when([Compare::lease(
                     self.lease.presence.clone(),
@@ -851,6 +853,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             };
         }
         let mut value = advert.version.to_be_bytes().to_vec();
+        value.push(u8::from(advert.hosting == Hosting::Draining));
         value.extend_from_slice(&self.lease.me);
         let held = Txn::new()
             .when([
@@ -992,7 +995,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             .map_err(|_unreachable| NoReply)
     }
 
-    async fn locate(&self, locate: Locate<B, P>) -> Result<Option<P>, NoReply>
+    async fn locate(&self, locate: Locate<B, P>) -> Result<Located<P>, NoReply>
     where
         B: AsRef<[u8]>,
         C: Decode<P>,
@@ -1012,10 +1015,10 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         let responses = response.op_responses();
         if let Some(held) = first_value(responses.first()) {
             let (_, holder) = claimant(&held).ok_or(NoReply)?;
-            return self.decode(holder).map(Some);
+            return self.decode(holder).map(Located::At);
         }
         let only = format!("key-{}", hex::encode(key));
-        let eligible: Vec<(u16, &[u8])> = match responses.get(1) {
+        let advertisers: Vec<_> = match responses.get(1) {
             Some(TxnOpResponse::Get(found)) => found
                 .kvs()
                 .iter()
@@ -1025,9 +1028,11 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         };
         let inputs = [locate.interface.get(), nanos(self.lease.timer.now())];
         let draw = self.seed.mix_bytes(Domain::Locate, &inputs, key);
-        pick_advertiser(eligible, locate.version, draw)
-            .map(|peer| self.decode(peer))
-            .transpose()
+        match pick_advertiser(advertisers, locate.version, draw) {
+            Located::At(peer) => self.decode(peer).map(Located::At),
+            Located::Draining => Ok(Located::Draining),
+            Located::Nowhere => Ok(Located::Nowhere),
+        }
     }
 }
 
@@ -1066,16 +1071,21 @@ fn first_value(response: Option<&TxnOpResponse>) -> Option<Vec<u8>> {
     }
 }
 
-fn advertiser<'a>(kv: &'a KeyValue, adverts: &str, only: &str) -> Option<(u16, &'a [u8])> {
+/// The version, state and address of the silo whose advertisement `kv` is,
+/// if that covers the grain.
+fn advertiser<'a>(kv: &'a KeyValue, adverts: &str, only: &str) -> Option<(u16, Hosting, &'a [u8])> {
     let rest = kv.key_str().ok()?.strip_prefix(adverts)?;
     let (_, eligible) = rest.split_once('/')?;
     if eligible != "any" && eligible != only {
         return None;
     }
-    match kv.value() {
-        [high, low, peer @ ..] => Some((u16::from_be_bytes([*high, *low]), peer)),
-        _ => None,
-    }
+    let (version, rest) = kv.value().split_first_chunk::<2>()?;
+    let (hosting, peer) = match rest.split_first()? {
+        (0, peer) => (Hosting::Open, peer),
+        (1, peer) => (Hosting::Draining, peer),
+        _ => return None,
+    };
+    Some((u16::from_be_bytes(*version), hosting, peer))
 }
 
 impl<B: 'static, P: 'static, C: 'static> Grain for EtcdDirectory<B, P, C> {
@@ -1099,7 +1109,7 @@ duplicate! {
         ];
         [LocalQuery] [] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
         [LocalQuery] [] [Release<B>] [()] [self.release(msg)];
-        [LocalQuery] [] [Locate<B, P>] [Option<P>] [self.locate(msg)];
+        [LocalQuery] [] [Locate<B, P>] [Located<P>] [self.locate(msg)];
         [Query] [+ Send] [Renew] [Result<Term, Superseded>] [
             let Renew { lease: _ } = msg;
             let renewal = self.joined().map(|()| self.renew());
@@ -1111,7 +1121,7 @@ duplicate! {
         ];
         [Query] [+ Send] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
         [Query] [+ Send] [Release<B>] [()] [self.release(msg)];
-        [Query] [+ Send] [Locate<B, P>] [Option<P>] [self.locate(msg)];
+        [Query] [+ Send] [Locate<B, P>] [Located<P>] [self.locate(msg)];
     ]
     impl<B, P, C, X> query_trait<message, X> for EtcdDirectory<B, P, C>
     where
@@ -1633,6 +1643,7 @@ mod tests {
     use teatro::system::Claim;
     use teatro::system::ClaimNumber;
     use teatro::system::Eligible;
+    use teatro::system::Hosting;
     use teatro::system::Presence;
     use teatro::system::Term;
     use teatro_fixtures::Etcd;
@@ -1763,7 +1774,7 @@ mod tests {
             interface: Fingerprint::from(7),
             version: 1,
             eligible: Eligible::AnyKey,
-            lease: Duration::from_secs(30),
+            hosting: Hosting::Open,
         };
         let mut publisher = directory.publisher();
         let Ok(Bid::Leading { from, .. }) = publisher.bid().await else {
@@ -2023,19 +2034,23 @@ mod tests {
 
     /// Advertisements say which silos host an interface. A silo of a version
     /// that lays them out otherwise does not find these hosts, or reads a
-    /// wrong version or address for them, until the advertising silo is
+    /// wrong version, state or address for them, until the advertising silo is
     /// replaced too.
     #[rstest]
     #[tokio::test]
     async fn advertisements_keep_their_keys_and_values(#[future(awt)] etcd: Option<Etcd>) {
         let Some(server) = etcd else { return };
         let directory = joined(1, None, &server).await;
-        for eligible in [Eligible::AnyKey, Eligible::Key(b"\xff\x00".to_vec())] {
+        let keyed = Eligible::Key(b"\xff\x00".to_vec());
+        for (eligible, hosting) in [
+            (Eligible::AnyKey, Hosting::Open),
+            (keyed, Hosting::Draining),
+        ] {
             let advert = Advertise {
                 interface: Fingerprint::from(0xab),
                 version: 0x0102,
                 eligible,
-                lease: Duration::from_secs(30),
+                hosting,
             };
             assert_eq!(directory.advertise(advert).await, Ok(()));
         }

@@ -2,5 +2,5 @@
 source: crates/teatro-etcd/src/directory.rs
 expression: "records(&server, &directory, \"advertise/\").await"
 ---
-/teatro/prod/advertise/00000000000000ab/01/any = 010201 under <lease>
-/teatro/prod/advertise/00000000000000ab/01/key-ff00 = 010201 under <lease>
+/teatro/prod/advertise/00000000000000ab/01/any = 01020001 under <lease>
+/teatro/prod/advertise/00000000000000ab/01/key-ff00 = 01020101 under <lease>

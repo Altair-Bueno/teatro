@@ -14,6 +14,7 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Eligible;
+use teatro::system::Hosting;
 use teatro::system::Presence;
 use teatro::system::Renew;
 use teatro::system::Term;
@@ -367,7 +368,7 @@ pub(crate) async fn advertise(stage: &mut Stage<Etcd>, key: u8) -> Result<(), No
         interface: Fingerprint::from(INTERFACE),
         eligible: Eligible::Key(vec![key]),
         version: 1,
-        lease: Duration::from_secs(30),
+        hosting: Hosting::Open,
     };
     Box::pin(stage.on(advert).run_async::<Shared>())
         .await

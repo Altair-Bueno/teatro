@@ -18,8 +18,10 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
+use teatro::system::Hosting;
 use teatro::system::Leave;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
@@ -212,13 +214,13 @@ impl DirectoryMember for Member {
         interface: Fingerprint,
         version: u16,
         eligible: Eligible<Vec<u8>>,
-        lease: Duration,
+        hosting: Hosting,
     ) -> Result<(), NoReply> {
         self.ask(Advertise {
             interface,
             version,
             eligible,
-            lease,
+            hosting,
         })
         .await
     }
@@ -252,7 +254,7 @@ impl DirectoryMember for Member {
         interface: Fingerprint,
         version: u16,
         key: &[u8],
-    ) -> Result<Option<u8>, NoReply> {
+    ) -> Result<Located<u8>, NoReply> {
         self.ask(Locate::new(interface, version, key.to_vec()))
             .await
     }
@@ -283,15 +285,17 @@ async fn lookups_spread_among_advertisers(#[future(awt)] etcd: Option<Etcd>) {
     let mut right = cluster.open(2).await;
     let tallies = Fingerprint::from(7);
     for member in [&mut left, &mut right] {
-        let advertised = member.advertise(tallies, 1, Eligible::AnyKey, LEASE).await;
+        let advertised = member
+            .advertise(tallies, 1, Eligible::AnyKey, Hosting::Open)
+            .await;
         assert_eq!(advertised, Ok(()));
     }
     let mut seen = Vec::new();
     for _ in 0..64 {
-        seen.push(left.locate(tallies, 1, b"k").await.unwrap().unwrap());
+        seen.push(left.locate(tallies, 1, b"k").await.unwrap());
     }
     assert!(
-        seen.contains(&left.peer()) && seen.contains(&right.peer()),
+        seen.contains(&Located::At(left.peer())) && seen.contains(&Located::At(right.peer())),
         "{seen:?}"
     );
 }
@@ -304,7 +308,9 @@ async fn advertisements_under_a_lapsed_lease_get_no_reply(#[future(awt)] etcd: O
     let mut left = cluster.open(1).await;
     let tallies = Fingerprint::from(7);
     cluster.lapse().await;
-    let advertised = left.advertise(tallies, 1, Eligible::AnyKey, LEASE).await;
+    let advertised = left
+        .advertise(tallies, 1, Eligible::AnyKey, Hosting::Open)
+        .await;
     assert_eq!(advertised, Err(NoReply));
     let renewed = left.renew(LEASE).await;
     assert!(

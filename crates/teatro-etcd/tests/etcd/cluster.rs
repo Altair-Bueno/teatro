@@ -39,6 +39,7 @@ use teatro::system::ClaimNumber;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Receive;
@@ -704,7 +705,7 @@ async fn advertised(client: Client<Pool>) -> bool {
     for _ in 0..400 {
         if matches!(
             directory(client, locate(tallies(), 1, &encoded(0))).await,
-            Ok(Some(_))
+            Ok(Located::At(_))
         ) {
             return true;
         }
@@ -827,7 +828,7 @@ async fn drained_silos_hand_their_grains_over(#[future(awt)] etcd: Option<EtcdSe
     assert_eq!(ask(left, 6, Bump { by: 4 }).await, Ok(4));
     assert_eq!(
         directory(right, locate(tallies(), 1, &encoded(6))).await,
-        Ok(Some(LEFT))
+        Ok(Located::At(LEFT))
     );
     assert!(
         pair.left
@@ -840,7 +841,7 @@ async fn drained_silos_hand_their_grains_over(#[future(awt)] etcd: Option<EtcdSe
     assert_eq!(ask(right, 6, Read).await, Ok((5, 2)));
     assert_eq!(
         directory(right, locate(tallies(), 1, &encoded(6))).await,
-        Ok(Some(RIGHT))
+        Ok(Located::At(RIGHT))
     );
 }
 
@@ -1214,7 +1215,7 @@ async fn restarted_silos_supersede_their_earlier_incarnation(
     assert_eq!(ask(right, 5, Bump { by: 1 }).await, Ok(1));
     assert_eq!(
         directory(right, locate(tallies(), 1, &encoded(5))).await,
-        Ok(Some(LEFT))
+        Ok(Located::At(LEFT))
     );
 }
 
