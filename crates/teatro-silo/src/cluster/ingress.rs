@@ -535,8 +535,8 @@ impl<S: Silo> Underway<S> {
         self.waiting.push(drain);
     }
 
-    /// Let those drains go that wait for no request any more. Whether a
-    /// reply was lost.
+    /// Whether a reply was lost, for the drains to be told of before they are
+    /// [let go](Self::release).
     fn sweep(&mut self, cx: &mut Context<'_>) -> bool {
         let mut lost = false;
         while let Poll::Ready(Some(_)) = ChannelsOf::<S>::poll_recv(&mut self.left, cx) {
@@ -551,10 +551,14 @@ impl<S: Silo> Underway<S> {
                 }
             }
         });
+        lost
+    }
+
+    /// Let those drains go that wait for no request any more.
+    fn release(&mut self) {
         if self.leaving.is_empty() {
             self.waiting.clear();
         }
-        lost
     }
 }
 
@@ -580,12 +584,15 @@ impl<S: Silo> Door<S> {
     }
 
     /// Hear the drains, and let those go that wait for no request any more.
-    fn hear(&mut self, cx: &mut Context<'_>) {
+    /// Whether a reply was lost, which these drains don't look for.
+    fn hear(&mut self, cx: &mut Context<'_>) -> bool {
         while let Poll::Ready(Some(drain)) = ChannelsOf::<S>::poll_recv(&mut self.shutting, cx) {
             self.shut = true;
             self.entering.wait(drain);
         }
-        let _nothing_is_told_of_these = self.entering.sweep(cx);
+        let lost = self.entering.sweep(cx);
+        self.entering.release();
+        lost
     }
 }
 
@@ -711,12 +718,11 @@ impl<S: Silo> Requests<S> {
     /// Hear the drains, tell them of the replies lost, and let those go
     /// that wait for no request any more. A drain waits for what the
     /// inboxes hold as it is heard, and not for what keeps coming.
+    ///
+    /// A drain looks for losses once it is let go, so it is told of them
+    /// before. And as a loss may follow the beginning of a drain at any time,
+    /// that is read after the losses.
     fn hear(&mut self, cx: &mut Context<'_>) {
-        while let Poll::Ready(Some(drain)) = ChannelsOf::<S>::poll_recv(&mut self.began, cx) {
-            self.told
-                .retain(|drain| ChannelsOf::<S>::room(drain).is_some());
-            self.told.push(drain);
-        }
         while let Poll::Ready(Some(drain)) = ChannelsOf::<S>::poll_recv(&mut self.retired, cx) {
             for at in 0..self.inboxes.len() {
                 while let Some(envelope) = ChannelsOf::<S>::try_recv(&mut self.inboxes[at]) {
@@ -726,13 +732,23 @@ impl<S: Silo> Requests<S> {
             }
             self.underway.wait(drain);
         }
-        self.one_way.hear(cx);
-        self.outcomes.hear(cx);
-        if self.underway.sweep(cx) {
+        let lost = self.one_way.hear(cx) | self.outcomes.hear(cx) | self.underway.sweep(cx);
+        // Tokio's channel polls as pending, whatever it holds, once the task
+        // took much in this turn.
+        while let Some(drain) = match ChannelsOf::<S>::poll_recv(&mut self.began, cx) {
+            Poll::Ready(drain) => drain,
+            Poll::Pending => ChannelsOf::<S>::try_recv(&mut self.began),
+        } {
+            self.told
+                .retain(|drain| ChannelsOf::<S>::room(drain).is_some());
+            self.told.push(drain);
+        }
+        if lost {
             for drain in &self.told {
                 let _told_already_or_gone = ChannelsOf::<S>::try_send(drain, ());
             }
         }
+        self.underway.release();
     }
 }
 
@@ -2996,32 +3012,46 @@ flavor!(
 
 #[cfg(test)]
 mod tests {
+    use alloc::boxed::Box;
+    use alloc::sync::Arc;
+    use alloc::task::Wake;
     use alloc::vec::Vec;
+    use core::error::Error;
+    use core::future::poll_fn;
     use core::task::Context;
     use core::task::Poll;
     use core::task::Waker;
 
+    use futures_util::poll;
     use rstest::rstest;
     use teatro::runtime::Fingerprint;
     use teatro::system::Frame;
     use teatro::system::Header;
+    use teatro::system::IngressApi;
     use teatro::system::Kind;
     use teatro::system::Receive;
+    use tokio::task::coop;
 
+    use super::Passage;
     use super::Requests;
     use crate::activator::model::Node;
     use crate::binding::Capacity;
-    use crate::binding::Channels as _;
+    use crate::binding::Channels;
     use crate::host::ChannelsOf;
+    use crate::host::Done;
     use crate::host::Envelope;
+    use crate::host::Hold;
+    use crate::host::Mailbox;
+    use crate::host::Owed;
     use crate::host::Sink;
+    use crate::host::Stopper;
 
     type Wires = ChannelsOf<Node>;
 
     fn frame(kind: Kind) -> Frame<Vec<u8>, u8> {
         Frame {
             header: Header {
-                interface: Fingerprint::interface::<teatro::system::IngressApi<Vec<u8>, u8>>(),
+                interface: Fingerprint::interface::<IngressApi<Vec<u8>, u8>>(),
                 version: 1,
                 message: Fingerprint::message::<teatro::system::Renew>(),
                 kind,
@@ -3038,6 +3068,152 @@ mod tests {
         }
     }
 
+    /// The far ends of what an ingress reads.
+    struct Ends {
+        link: Mailbox<IngressApi<Vec<u8>, u8>, Node>,
+        begin: Stopper<Node>,
+        retire: Stopper<Node>,
+        shutters: [Stopper<Node>; 2],
+        /// Inboxes that stay empty.
+        _idle: [Mailbox<IngressApi<Vec<u8>, u8>, Node>; 3],
+    }
+
+    fn ingress() -> (Ends, Requests<Node>) {
+        let (link, inbox) = Wires::channel(Capacity::Unbounded);
+        let (aside, own) = Wires::channel(Capacity::ONE);
+        let (overflow, overflowed) = Wires::channel(Capacity::ONE);
+        let (allow, allowed) = Wires::channel(Capacity::ONE);
+        let (begin, starts) = Wires::channel(Capacity::ONE);
+        let (retire, retired) = Wires::channel(Capacity::ONE);
+        let (one_way, outcomes) = (Wires::channel(Capacity::ONE), Wires::channel(Capacity::ONE));
+        let ends = Ends {
+            link,
+            begin,
+            retire,
+            shutters: [one_way.0, outcomes.0],
+            _idle: [aside, overflow, allow],
+        };
+        let shutting = [one_way.1, outcomes.1];
+        let inboxes = [inbox, own, overflowed, allowed];
+        (ends, Requests::new(inboxes, starts, retired, shutting))
+    }
+
+    /// What a frame of `kind` holds up, once `requests` took it from a link.
+    fn take(ends: &Ends, requests: &mut Requests<Node>, kind: Kind) -> Passage<Node> {
+        let receive = Receive {
+            from: 2,
+            frame: frame(kind),
+        };
+        let queued = Envelope::new((), receive.into(), Sink::nobody(), None);
+        assert!(Wires::try_send(&ends.link, queued).is_ok());
+        let cx = &mut Context::from_waker(Waker::noop());
+        let Poll::Ready(Some((_, passage))) = requests.poll_next(cx) else {
+            panic!("the ingress takes nothing");
+        };
+        passage
+    }
+
+    /// Tells its name when woken.
+    struct Named(&'static str, <Wires as Channels>::Sender<&'static str>);
+
+    impl Wake for Named {
+        fn wake(self: Arc<Self>) {
+            assert!(Wires::try_send(&self.1, self.0).is_ok());
+        }
+    }
+
+    /// Begins a drain when woken, and then loses a reply.
+    struct Begins {
+        begin: Stopper<Node>,
+        told: Done<Node>,
+        held: Hold<Node>,
+    }
+
+    impl Wake for Begins {
+        fn wake(self: Arc<Self>) {
+            assert!(Wires::try_send(&self.begin, self.told.clone()).is_ok());
+            drop(Owed::<Node>::to(self.held.clone()));
+        }
+    }
+
+    /// A drain looks for losses as soon as it is let go, on another thread
+    /// maybe, so it is told of the last one before.
+    #[test]
+    fn drains_hear_of_a_loss_before_they_are_let_go() {
+        let cx = &mut Context::from_waker(Waker::noop());
+        let (ends, mut requests) = ingress();
+        let passage = take(&ends, &mut requests, Kind::Call(1));
+        let (told, mut lost) = Wires::channel(Capacity::ONE);
+        assert!(Wires::try_send(&ends.begin, told).is_ok());
+        let (done, mut finished) = Wires::channel(Capacity::ONE);
+        assert!(Wires::try_send(&ends.retire, done).is_ok());
+        assert!(requests.poll_next(cx).is_pending());
+
+        let (names, mut woken) = Wires::channel(Capacity::Unbounded);
+        for (name, waiting) in [("let go", &mut finished), ("told", &mut lost)] {
+            let waker = Waker::from(Arc::new(Named(name, names.clone())));
+            let cx = &mut Context::from_waker(&waker);
+            assert!(Wires::poll_recv(waiting, cx).is_pending());
+        }
+        drop(Owed::<Node>::to(passage.held));
+        assert!(requests.poll_next(cx).is_pending());
+        let first = [(); 2].map(|()| Wires::try_recv(&mut woken));
+        assert_eq!(first, [Some("told"), Some("let go")]);
+    }
+
+    /// The end of another drain's wait at the door is where this one begins
+    /// here, while the ingress is hearing the drains.
+    #[test]
+    fn drains_that_begin_while_others_are_heard_hear_of_a_loss() {
+        let cx = &mut Context::from_waker(Waker::noop());
+        let (ends, mut requests) = ingress();
+        let mut passage = take(&ends, &mut requests, Kind::Send);
+        let (another, mut waiting) = Wires::channel(Capacity::ONE);
+        assert!(Wires::try_send(&ends.shutters[0], another).is_ok());
+        assert!(requests.poll_next(cx).is_pending());
+
+        let (told, mut lost) = Wires::channel(Capacity::ONE);
+        let waker = Waker::from(Arc::new(Begins {
+            begin: ends.begin.clone(),
+            told,
+            held: passage.held.clone(),
+        }));
+        assert!(Wires::poll_recv(&mut waiting, &mut Context::from_waker(&waker)).is_pending());
+        passage.entering = None;
+        assert!(requests.poll_next(cx).is_pending());
+        assert!(Wires::poll_recv(&mut waiting, cx).is_ready());
+        assert!(Wires::try_recv(&mut lost).is_some());
+    }
+
+    /// Tokio's channels poll as pending once a task took much from them in one
+    /// turn, which may happen between any two that the ingress reads.
+    #[test]
+    fn drains_hear_of_a_loss_however_much_the_ingress_took_before() -> Result<(), Box<dyn Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        for spent in 0.. {
+            let (ends, mut requests) = ingress();
+            let passage = take(&ends, &mut requests, Kind::Call(1));
+            let (told, mut lost) = Wires::channel(Capacity::ONE);
+            assert!(Wires::try_send(&ends.begin, told).is_ok());
+            drop(Owed::<Node>::to(passage.held));
+            let all_spent = runtime.block_on(async {
+                for _ in 0..spent {
+                    coop::consume_budget().await;
+                }
+                let all_spent = !coop::has_budget_remaining();
+                assert!(poll!(poll_fn(|cx| requests.poll_next(cx))).is_pending());
+                tokio::task::yield_now().await;
+                assert!(poll!(poll_fn(|cx| requests.poll_next(cx))).is_pending());
+                all_spent
+            });
+            assert!(Wires::try_recv(&mut lost).is_some(), "after {spent}");
+            if all_spent {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// A drain that has the silo take no more one-way messages, or outcomes,
     /// from peers waits for one taken before until its grain's mailbox holds
     /// it, and not until its reply left, for which it waits elsewhere. What
@@ -3051,35 +3227,13 @@ mod tests {
         #[case] other: Kind,
     ) {
         let cx = &mut Context::from_waker(Waker::noop());
-        let (link, inbox) = Wires::channel(Capacity::Unbounded);
-        let (_aside, own) = Wires::channel(Capacity::ONE);
-        let (_overflow, overflowed) = Wires::channel(Capacity::ONE);
-        let (_allow, allowed) = Wires::channel(Capacity::ONE);
-        let (_begin, began) = Wires::channel(Capacity::ONE);
-        let (_retire, retired) = Wires::channel(Capacity::ONE);
-        let (one_way, outcomes) = (Wires::channel(Capacity::ONE), Wires::channel(Capacity::ONE));
-        let shutters = [one_way.0, outcomes.0];
-        let shutting = [one_way.1, outcomes.1];
-        let mut requests =
-            Requests::<Node>::new([inbox, own, overflowed, allowed], began, retired, shutting);
-        let take = |cx: &mut Context<'_>, requests: &mut Requests<Node>, kind| {
-            let receive = Receive {
-                from: 2,
-                frame: frame(kind),
-            };
-            let queued = Envelope::new((), receive.into(), Sink::nobody(), None);
-            assert!(Wires::try_send(&link, queued).is_ok());
-            let Poll::Ready(Some((_, passage))) = requests.poll_next(cx) else {
-                panic!("the ingress takes nothing");
-            };
-            passage
-        };
-        let mut before = take(cx, &mut requests, kind);
-        let _another = take(cx, &mut requests, other);
+        let (ends, mut requests) = ingress();
+        let mut before = take(&ends, &mut requests, kind);
+        let _another = take(&ends, &mut requests, other);
         let (drain, mut waiting) = Wires::channel(Capacity::ONE);
-        assert!(Wires::try_send(&shutters[door], drain).is_ok());
+        assert!(Wires::try_send(&ends.shutters[door], drain).is_ok());
         assert!(!requests.shuts_out(kind));
-        let _after = take(cx, &mut requests, kind);
+        let _after = take(&ends, &mut requests, kind);
         assert!(requests.shuts_out(kind));
         assert!(!requests.shuts_out(other));
         assert!(Wires::poll_recv(&mut waiting, cx).is_pending());
