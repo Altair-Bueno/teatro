@@ -67,7 +67,8 @@ pub struct EtcdConfig {
     /// doing it twice, or late, does no harm: lookups, renewals of the lease
     /// and of advertisements etcd still holds, opening watches, taking
     /// or giving up the lease as the silo joins or leaves, and revoking that
-    /// of an earlier incarnation of the same name. When none has
+    /// of an earlier incarnation of the same name. The last harms one that
+    /// still runs: a late copy lapses it once more. When none has
     /// answered for this time divided by one more than the number of
     /// endpoints, 1.25 seconds with three, such a request also goes to the
     /// next endpoint, over a new connection, and the first answer counts. So
@@ -92,16 +93,17 @@ pub struct EtcdConfig {
     ///
     /// A connection that hangs under an open watch, such as that of
     /// [`LeaseWatch`](crate::LeaseWatch), is given up after this interval
-    /// and `keep_alive_timeout`, 7 seconds by default. Without a watch, only
-    /// a request finds out, usually one of the silo's next renewal.
+    /// and `keep_alive_timeout`, 7 seconds by default. Other requests go over
+    /// connections of their own, which carry no watch: there only a request
+    /// finds out, usually one of the silo's next renewal.
     ///
     /// For a silo that met such a connection to renew before its lease ends,
     /// its [`lease`](teatro_silo::ClusterConfig::lease) must be longer than
     /// twice [`renew_every`](teatro_silo::ClusterConfig::renew_every), this
     /// interval and `keep_alive_timeout` together, 27 seconds by default,
-    /// with room to connect. Count `renew_every` three times if no watch is
-    /// open and a renewal may end before the PING is due: it asks etcd for
-    /// the lease and the presence key at once, and gives up after
+    /// with room to connect. Count `renew_every` three times if a renewal
+    /// may end before the PING is due: it asks etcd for the lease and the
+    /// presence key at once, and gives up after
     /// [`request_timeout`](Self::request_timeout). A silo with a much
     /// shorter lease needs an etcd with a shorter
     /// `--grpc-keepalive-min-time`, and a shorter interval here.

@@ -616,7 +616,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     ///
     /// Fails if `me` cannot be encoded within the cluster's frame limit, if
     /// etcd cannot be reached or refuses the lease on every try, or with
-    /// [`Error::Held`] when another silo holds the presence.
+    /// [`Error::Held`] when another silo holds the presence. When reading or
+    /// revoking the earlier presence failed, that error is returned in place
+    /// of [`Error::Held`], even if another silo holds the name.
     pub async fn connect<T>(
         me: &P,
         binding: &T,
@@ -676,7 +678,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             me: me_bytes,
             timer,
         };
-        Box::pin(lease.supersede()).await?;
+        // A request of this that failed may leave nothing in the way, so the
+        // silo goes on. Only a name it finds taken may be its doing.
+        let superseded = Box::pin(lease.supersede()).await;
         let number = seed
             .mix(Domain::Session, &[nanos(lease.timer.now())])
             .max(1);
@@ -698,7 +702,10 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         }
         let kept = taken.map(|held| held.lease);
         Box::pin(lease.release(&granted, kept)).await;
-        let opening = taken.ok_or(failed)?;
+        let opening = taken.ok_or(match (failed, superseded) {
+            (Error::Held, Err(error)) => error,
+            (failed, _) => failed,
+        })?;
         lease.id = opening.lease;
         Ok(Self {
             lease,
@@ -1044,11 +1051,14 @@ impl Lease {
     /// Revoking is repeated when no answer came, so that a member that hangs
     /// does not leave the lease, and this silo refused. That incarnation may
     /// still run and be granted the same id again, and a late copy then ends
-    /// that lease too. That is one more lapse, which the silo learns of and
-    /// fences for as for the first, and which a revoke sent once causes as
-    /// well when it arrives late. No other silo is granted that id, and the
-    /// key is read only once, so no lease of a silo that took the name since
-    /// is ended.
+    /// that lease too: another silo may claim a grain it claimed anew and
+    /// still runs, until its next renewal or its
+    /// [`LeaseWatch`](crate::LeaseWatch) tells it. A revoke sent once, or a
+    /// supervisor that starts the silo again, opens the same window; here
+    /// each copy may, at most one more than there are endpoints. It harms
+    /// only an incarnation still running under a name another took. No other
+    /// silo is granted that id, and the key is read only once, so no lease of
+    /// a silo that took the name since is ended.
     async fn supersede(&self) -> Result<(), Error> {
         let found = self.members.get(self.presence.clone(), None).await?;
         let found = found.kvs().first();
@@ -1848,7 +1858,9 @@ mod tests {
         let mut admin = cut.client().await.unwrap();
         while admin.status().await.unwrap().leader() != 0 {}
         let mut admin = healthy.client().await.unwrap();
-        for _ in 0..10 {
+        // Without the need for a leader about one opening in four goes to the
+        // member cut off, so none of these does only once in 10^12.
+        for _ in 0..100 {
             let options = WatchOptions::new();
             let mut watch = members.watch("key".to_owned(), options).await.unwrap();
             admin.put("key", "value", None).await.unwrap();

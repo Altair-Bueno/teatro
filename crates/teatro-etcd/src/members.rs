@@ -28,7 +28,8 @@ pub(crate) enum Repeat {
     /// then do harm.
     Unsent,
     /// One that got no answer as well: arriving twice, and late, it changes
-    /// nothing that shows.
+    /// nothing that shows. The one exception is revoking the lease of an
+    /// earlier incarnation that still runs, as `supersede` says.
     Unanswered,
     /// As `Unanswered`, and one a member refused for want of a leader. This
     /// is for opening watches, the only requests that require one.
@@ -238,7 +239,9 @@ impl Members {
     ///
     /// It reads `key` first: etcd does not refuse a watch asked for with an
     /// expired token but cancels it, while it refuses the read, and the
-    /// client then logs in again.
+    /// client then logs in again. With several members the read and the watch
+    /// may go to different ones, and the watch still be cancelled. Whoever
+    /// keeps it then watches anew.
     pub(crate) async fn watch(
         &self,
         key: String,

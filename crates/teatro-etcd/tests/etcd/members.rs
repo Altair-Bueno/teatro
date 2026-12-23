@@ -156,6 +156,61 @@ async fn a_member_that_hangs_fails_no_request_that_may_be_repeated(
     assert_answered_until_dropped(&mut stage, &mut holds, 1).await;
 }
 
+/// Connecting asks for the presence key first, then revokes what it found
+/// under another silo. The one way to etcd loses what comes of one of the
+/// two: an earlier incarnation stays in the way only if the revoke never
+/// arrived, and the error then tells of that request, not of another silo.
+#[rstest]
+#[case::the_revoke_unanswered(true, Gate::MuteAt(2), true)]
+#[case::the_revoke_lost(true, Gate::HangAt(2), false)]
+#[case::the_read_unanswered_and_the_name_free(false, Gate::MuteAt(1), true)]
+#[case::the_read_unanswered_and_the_name_taken(true, Gate::MuteAt(1), false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silo_connects_unless_its_name_stays_taken(
+    #[future(awt)] etcd: Option<EtcdServer>,
+    #[case] taken: bool,
+    #[case] losing: Gate,
+    #[case] joins: bool,
+) {
+    let Some(server) = etcd else { return };
+    let (tell, mut holds, address) = gated(server.endpoint()).await;
+    let named = ClusterConfig::builder().name("silo").build();
+    let connect = async |me: u8, settings: &EtcdConfig| {
+        Box::pin(Etcd::connect(
+            &me,
+            &Tokio::current().unwrap(),
+            Postcard,
+            teatro_tokio::seed().unwrap(),
+            &named,
+            settings,
+        ))
+        .await
+    };
+    if taken {
+        let healthy = config(vec![server.endpoint().to_owned()]);
+        connect(0, &healthy).await.unwrap();
+    }
+    tell.send(losing).unwrap();
+    let settings = config(vec![format!("http://{address}")]);
+    let (connected, lost) = tokio::join!(connect(1, &settings), async {
+        let lost = holds.recv().await;
+        tell.send(Gate::Open).unwrap();
+        lost
+    });
+    assert_eq!(lost, Some(Held::Taken));
+    if joins {
+        assert!(connected.is_ok(), "{connected:?}");
+    } else {
+        assert!(
+            matches!(
+                connected,
+                Err(teatro_etcd::Error::Etcd(_) | teatro_etcd::Error::Timeout)
+            ),
+            "{connected:?}"
+        );
+    }
+}
+
 /// A silo that starts again under its name ends the lease of its earlier
 /// incarnation first. When the member that hangs swallows that request, the
 /// other one is asked, so the earlier incarnation is not taken for another
