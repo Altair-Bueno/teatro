@@ -6,4 +6,5 @@ mod crashes;
 mod reminders;
 mod silo;
 mod store;
+mod timers;
 mod topics;

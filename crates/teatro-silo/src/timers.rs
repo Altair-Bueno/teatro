@@ -447,6 +447,12 @@ impl<Q> Entry<Q> {
         }
     }
 
+    /// The firing on its way that a copy of the table keeps: a one-shot's
+    /// alone.
+    fn lasting_flight(&self) -> Option<Flight> {
+        self.flight.filter(|_| self.period.is_none())
+    }
+
     /// Whether the timer fired as often as it may.
     fn spent(&self) -> bool {
         self.period.is_none()
@@ -698,7 +704,9 @@ enum Told {
 /// deadlines on the binding's monotonic clock, which needs no wall clock.
 ///
 /// A copy of the grain, such as a store keeps, forgets what the activation
-/// told the clock, and the firings of periodic timers on their way.
+/// told the clock, and the firings of periodic timers on their way. A
+/// store that encodes its grains keeps the same, through the `serde`
+/// feature, of requests kept encoded alone.
 ///
 /// Hosted with [`local::host_timers`](crate::local::host_timers) or
 /// [`shared::host_timers`](crate::shared::host_timers).
@@ -720,7 +728,7 @@ impl<I: GrainInterface, Q: Clone> Clone for Reminders<I, Q> {
             .iter()
             .map(|(name, entry)| {
                 let entry = Entry {
-                    flight: entry.flight.filter(|_| entry.period.is_none()),
+                    flight: entry.lasting_flight(),
                     ..entry.clone()
                 };
                 (*name, entry)
@@ -734,6 +742,127 @@ impl<I: GrainInterface, Q: Clone> Clone for Reminders<I, Q> {
             numbered: self.numbered,
             told: Told::Unknown,
             interface: PhantomData,
+        }
+    }
+}
+
+/// A [`Reminders`] grain as a store that encodes its grains keeps it: the
+/// timers of its table by name, so that the same table has the same bytes,
+/// and the last number it gave. Neither is what the activation told the
+/// clock kept, nor a periodic timer's firing on its way, as its
+/// [`Clone`] forgets them too.
+#[cfg(feature = "serde")]
+mod encoding {
+    use alloc::borrow::Cow;
+    use alloc::vec::Vec;
+    use core::marker::PhantomData;
+    use core::time::Duration;
+
+    use serde::Deserialize;
+    use serde::Serialize;
+    use serde::ser::Error as _;
+    use teatro::GrainInterface;
+    use teatro::runtime::Fingerprint;
+    use teatro::system::ReminderName;
+
+    use super::Entry;
+    use super::Flight;
+    use super::Reminders;
+    use super::Request;
+    use super::Table;
+    use super::TableTime;
+    use super::Told;
+    use crate::config::FiringConfig;
+    use crate::config::Pacing;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename = "Reminders")]
+    struct Kept<T> {
+        timers: Vec<T>,
+        numbered: u64,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename = "Timer")]
+    struct Timer<'a> {
+        name: ReminderName,
+        due: Option<TableTime>,
+        period: Option<Duration>,
+        pacing: Pacing,
+        firings: FiringConfig,
+        message: u64,
+        payload: Cow<'a, [u8]>,
+        again: Option<TableTime>,
+        armed: u64,
+        flight: Option<Flight>,
+        attempts: usize,
+        failures: u32,
+    }
+
+    impl<I: GrainInterface, Q> Serialize for Reminders<I, Q> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let mut entries: Vec<_> = self.table.entries.iter().collect();
+            entries.sort_unstable_by_key(|(name, _)| name.get());
+            let timers = entries
+                .into_iter()
+                .map(|(&name, entry)| {
+                    let Request::Encoded(message, payload) = &entry.request else {
+                        return Err(S::Error::custom(
+                            "a silo without a network keeps requests that cannot be encoded",
+                        ));
+                    };
+                    Ok(Timer {
+                        name,
+                        due: entry.due,
+                        period: entry.period,
+                        pacing: entry.pacing,
+                        firings: entry.firings,
+                        message: message.get(),
+                        payload: Cow::Borrowed(payload),
+                        again: entry.again,
+                        armed: entry.armed,
+                        flight: entry.lasting_flight(),
+                        attempts: entry.attempts,
+                        failures: entry.failures,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let numbered = self.numbered;
+            Kept { timers, numbered }.serialize(serializer)
+        }
+    }
+
+    impl<'de, I: GrainInterface, Q> Deserialize<'de> for Reminders<I, Q> {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            let Kept::<Timer<'static>> { timers, numbered } = Kept::deserialize(deserializer)?;
+            let entries = timers
+                .into_iter()
+                .map(|timer| {
+                    let message = Fingerprint::from(timer.message);
+                    let entry = Entry {
+                        due: timer.due,
+                        period: timer.period,
+                        pacing: timer.pacing,
+                        firings: timer.firings,
+                        request: Request::Encoded(message, timer.payload.into_owned()),
+                        again: timer.again,
+                        armed: timer.armed,
+                        flight: timer.flight,
+                        attempts: timer.attempts,
+                        failures: timer.failures,
+                    };
+                    (timer.name, entry)
+                })
+                .collect();
+            Ok(Self {
+                table: Table {
+                    entries,
+                    earliest: super::Earliest::Unknown,
+                },
+                numbered,
+                told: Told::Unknown,
+                interface: PhantomData,
+            })
         }
     }
 }
@@ -1794,6 +1923,8 @@ mod tests {
 
     use siphasher::sip::SipHasher24;
     use teatro::Anywhere;
+    #[cfg(feature = "serde")]
+    use teatro::runtime::Fingerprint;
     use teatro::system::ReminderName;
 
     use super::Entry;
@@ -1873,6 +2004,34 @@ mod tests {
             scanned,
             "the kept deadline is not the earliest after step {step}, {done}"
         );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_table_is_encoded_in_the_order_of_its_names_and_read_back() {
+        let mut dice = Dice {
+            hasher: SipHasher24::new(),
+            thrown: 0,
+        };
+        let mut reminders = Timed::default();
+        let now = TableTime::at(Duration::ZERO);
+        for hash in [5, 9, 1, 7, 3, 8, 2, 6, 4] {
+            let entry = Entry {
+                request: Request::Encoded(Fingerprint::from(hash), alloc::vec![1, 2]),
+                ..dice.entry(hash, now)
+            };
+            reminders.table.insert(ReminderName::from(hash), entry);
+        }
+        let encoded = serde_json::to_value(&reminders).unwrap();
+        let names: alloc::vec::Vec<_> = encoded["timers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|timer| timer["name"].as_u64().unwrap())
+            .collect();
+        assert_eq!(names, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        let read: Timed = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), encoded);
     }
 
     #[test]

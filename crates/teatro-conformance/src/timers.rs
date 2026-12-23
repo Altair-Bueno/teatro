@@ -1930,6 +1930,18 @@ pub struct Elsewhere<B> {
     dated: bool,
 }
 
+impl<B> Elsewhere<B> {
+    /// `inner`, its monotonic clock running `ahead`, telling the time since
+    /// the epoch as `inner` does.
+    pub const fn new(inner: B, ahead: Duration) -> Self {
+        Self {
+            inner,
+            ahead,
+            dated: true,
+        }
+    }
+}
+
 impl<B: Binding> Binding for Elsewhere<B> {
     type Channels = B::Channels;
     type Sleep = B::Sleep;

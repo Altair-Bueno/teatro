@@ -4180,6 +4180,7 @@ dependencies = [
  "pin-project-lite",
  "rstest",
  "serde",
+ "serde_json",
  "siphasher",
  "teatro",
  "teatro-tokio",
