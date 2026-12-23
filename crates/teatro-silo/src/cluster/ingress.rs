@@ -1049,7 +1049,7 @@ macro_rules! flavor {
                 else {
                     return Ok(());
                 };
-                if header.hops >= limit {
+                if !attempt.again() && header.hops >= limit {
                     return Err(Loss::Forwarded);
                 }
                 let origin = frame.peer.clone().unwrap_or_else(|| from.clone());

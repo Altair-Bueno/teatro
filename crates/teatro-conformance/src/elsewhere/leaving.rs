@@ -470,3 +470,25 @@ pub async fn silos_that_drained_send_on_what_lives_elsewhere<H: Harness>(binding
     assert!(asked.contains(&sent_on), "{asked:?}");
     assert!(yard.stays_quiet().await);
 }
+
+/// A message that a silo sent on, and that comes back as the silo it went to
+/// drained, is sent there again until its deadline, although silos may send it
+/// on only once: that counts the silos it passed, and not how often one tried.
+pub async fn messages_sent_on_are_tried_until_their_deadline<H: Harness>(binding: H::Binding) {
+    let mut yard = Yard::new::<H>(binding.clone());
+    yard.forwards = 1;
+    let one = yard.start(ONE, &[ASTRAY], None).await;
+    let _two = yard.start(TWO, &[], Some(ONE)).await;
+    let none = yard.start(NONE, &[], Some(TWO)).await;
+    assert_eq!(none.post(Hosting::Pinned, ASTRAY, 1).await, Ok(()));
+    assert_eq!(yard.turn().await, (ONE, ASTRAY, Ran::Stow(1)));
+    let drained = one.running.drain(DrainConfig::default()).await;
+    assert_eq!(drained, Drained::default());
+    let sent_at = binding.now();
+    let to = GrainId::<ShelfApi>::new(ASTRAY);
+    assert!(none.client.post_local(&to, Hurry(2)).await.is_ok());
+    assert_eq!(yard.loss().await, Loss::Fenced);
+    let waited = binding.now().saturating_sub(sent_at);
+    assert!(waited >= HURRY, "given up after {waited:?}");
+    assert!(yard.stays_quiet().await);
+}

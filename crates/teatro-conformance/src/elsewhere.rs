@@ -742,6 +742,8 @@ struct Yard<B: Binding> {
     /// Where the spawner of the next silo, whose mailbox then has room for
     /// one task, holds its tasks.
     spawning: Option<SpawnGate<B>>,
+    /// How often the next silos let a frame be sent on.
+    forwards: u8,
     tells: (Sender<B, Turn>, Sender<B, Question>, Sender<B, Loss>),
     /// Where a grain that is [occupied](Occupy) hands what lets it go.
     busy: (Sender<B, Relief<B>>, Receiver<B, Relief<B>>),
@@ -770,6 +772,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             first: None,
             kiosks: Kiosks::Nowhere,
             spawning: None,
+            forwards: 2,
             tells: (ran, asks, lost),
             busy: B::Channels::channel(Capacity::Unbounded),
             turns,
@@ -814,7 +817,10 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         astray: Option<KitPeer>,
     ) -> Site<B> {
         let mut boot = Boot::new();
-        let config = ClusterConfig::builder().fenced_retry(RETRY).build();
+        let config = ClusterConfig::builder()
+            .fenced_retry(RETRY)
+            .max_forwards(self.forwards)
+            .build();
         let claims = self
             .first
             .and_then(|first| first.claims.share())
