@@ -197,8 +197,8 @@ impl Meddler {
         assert!(asked.is_ok(), "the connection ended");
     }
 
-    /// Keep back the answer to the next write that `chosen` picks, and all
-    /// that the server says after it.
+    /// Keep back what the server answers to the next message that `chosen`
+    /// picks, which may also be one that only reads.
     pub(crate) fn hold(&self, chosen: fn(&str) -> bool) -> Withheld {
         let (keeps, kept) = oneshot::channel();
         let (pass, passed) = oneshot::channel();
@@ -242,6 +242,7 @@ pub(crate) async fn meddling(server: &Server) -> (String, Meddler) {
         tokio::spawn(async move {
             let mut from_server = BufReader::new(from_server);
             let mut awaited = None;
+            let mut holding: Option<(String, mpsc::UnboundedSender<Vec<u8>>)> = None;
             while let Some(mut message) = command(&mut from_server).await {
                 while let Ok(next) = expected.try_recv() {
                     awaited = Some(next);
@@ -249,14 +250,31 @@ pub(crate) async fn meddling(server: &Server) -> (String, Meddler) {
                 let line = String::from_utf8_lossy(&message).into_owned();
                 let mut words = line.split_whitespace().skip(1);
                 let (subject, subscription) = (words.next(), words.next());
+                if let Some((inbox, held)) = &holding
+                    && subject == Some(inbox.as_str())
+                {
+                    let _client_gone = held.send(message);
+                    continue;
+                }
                 let answers_it = |(inbox, _): &mut (String, _)| subject == Some(inbox.as_str());
                 match awaited.take_if(answers_it) {
                     Some((inbox, Answer::Fail)) => {
                         message = failure(&inbox, subscription.unwrap());
                     }
-                    Some((_, Answer::Hold(keeps, passed))) => {
-                        let _test_gone = keeps.send(());
-                        let _dropped = passed.await;
+                    Some((inbox, Answer::Hold(keeps, passed))) => {
+                        let (held, mut back) = mpsc::unbounded_channel();
+                        let _taken = held.send(message);
+                        holding = Some((inbox, held));
+                        let answers = answers.clone();
+                        tokio::spawn(async move {
+                            let _test_gone = keeps.send(());
+                            if passed.await.is_ok() {
+                                while let Some(message) = back.recv().await {
+                                    let _client_gone = answers.send(message);
+                                }
+                            }
+                        });
+                        continue;
                     }
                     None => {}
                 }
@@ -276,8 +294,11 @@ pub(crate) async fn meddling(server: &Server) -> (String, Meddler) {
                 inboxes.push((inbox, (*subscription).to_owned()));
             }
             next = next.or_else(|| asked.try_recv().ok());
-            let writes = text.starts_with("HPUB ");
-            if let Some(meddled) = next.take_if(|next| writes && (next.chosen)(&text)) {
+            let meddles = |next: &Meddling| match next.answer {
+                Answer::Fail => text.starts_with("HPUB "),
+                Answer::Hold(..) => text.starts_with("HPUB ") || text.starts_with("PUB "),
+            };
+            if let Some(meddled) = next.take_if(|next| meddles(next) && (next.chosen)(&text)) {
                 let inbox = words.get(2).copied().unwrap();
                 if !meddled.sent {
                     let subscribed = |(to, _): &&(String, _)| inbox.starts_with(to.as_str());

@@ -1,11 +1,15 @@
 use alloc::collections::BTreeSet;
 use core::fmt;
+use core::future::Future;
 use core::marker::PhantomData;
+use core::pin::pin;
 use core::time::Duration;
 
 use async_nats::jetstream::Context as JetStream;
 use bytes::Bytes;
 use duplicate::duplicate;
+use futures_util::future::Either;
+use futures_util::future::select;
 use teatro::Grain;
 use teatro::Handle;
 use teatro::LocalHandle;
@@ -732,6 +736,20 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         found.value.map(|_stands| Ok(())).ok_or(NoReply)
     }
 
+    /// What `request` answers, unless it takes longer than
+    /// [`request_timeout`](DirectoryConfig::request_timeout) as a whole. A
+    /// renewal waits for it to end, as for every request being served.
+    async fn within<T>(
+        &self,
+        request: impl Future<Output = Result<T, NoReply>>,
+    ) -> Result<T, NoReply> {
+        let limit = self.ledger.sleep(self.ledger.timeout());
+        match select(pin!(limit), pin!(request)).await {
+            Either::Left(_) => Err(unconfirmed("the request took too long".into())),
+            Either::Right((answer, _)) => answer,
+        }
+    }
+
     async fn claim(&self, claim: Claim<Bytes, P>) -> Result<Result<(), Claimed<P>>, NoReply>
     where
         C: Decode<P>,
@@ -919,7 +937,7 @@ duplicate! {
             claim: Claim<Bytes, P>,
             _: &mut X,
         ) -> Result<Result<(), Claimed<P>>, NoReply> {
-            self.claim(claim).await
+            self.within(self.claim(claim)).await
         }
     }
 
@@ -930,7 +948,7 @@ duplicate! {
         shared_bounds
     {
         async fn query(&self, release: Release<Bytes>, _: &mut X) -> Result<(), NoReply> {
-            self.release(release).await
+            self.within(self.release(release)).await
         }
     }
 
@@ -941,7 +959,7 @@ duplicate! {
         shared_bounds
     {
         async fn query(&self, locate: Locate<Bytes, P>, _: &mut X) -> Result<Option<P>, NoReply> {
-            self.locate(locate).await
+            self.within(self.locate(locate)).await
         }
     }
 }

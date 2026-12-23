@@ -3,6 +3,8 @@
 //! test by far, so nothing rests on when the server expires them.
 
 use alloc::borrow::Cow;
+use core::future::Future;
+use core::pin::Pin;
 use core::time::Duration;
 use std::sync::mpsc;
 
@@ -26,6 +28,8 @@ use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Eligible;
 use teatro::system::Leave;
+use teatro::system::Locate;
+use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
 use teatro::system::Term;
@@ -66,6 +70,8 @@ const ALLOWANCE: Duration = Duration::from_secs(50);
 const LATE: Duration = Duration::from_secs(130);
 /// From [`COALESCE`] to [`LATE`].
 const RENEWABLE: Duration = Duration::from_secs(120);
+/// How long a claim, a release or a lookup may take.
+const REQUEST: Duration = Duration::from_secs(5);
 /// From [`LATE`] to [`OVER`].
 const MARGIN: Duration = Duration::from_secs(200);
 /// The age at which a session is over.
@@ -74,14 +80,14 @@ const OVER: Duration = Duration::from_secs(330);
 /// What is asked of the thread that keeps the time.
 enum Tick {
     Now(mpsc::Sender<Duration>),
+    Sleep(Duration, oneshot::Sender<()>),
     Step(Duration),
 }
 
-/// A clock that stands still but for the steps of the test. Sleeps, which
-/// only bound requests to the server, are tokio's.
+/// A clock that stands still but for the steps of the test, which alone end
+/// its sleeps.
 #[derive(Clone)]
 struct Stepped {
-    tokio: Tokio,
     ticks: mpsc::Sender<Tick>,
 }
 
@@ -90,17 +96,21 @@ impl Stepped {
         let (ticks, asked) = mpsc::channel();
         std::thread::spawn(move || {
             let mut now = Duration::ZERO;
+            let mut sleeping: Vec<(Duration, oneshot::Sender<()>)> = Vec::new();
             for tick in asked {
                 match tick {
                     Tick::Now(reply) => reply.send(now).unwrap(),
-                    Tick::Step(by) => now += by,
+                    Tick::Sleep(limit, woken) => sleeping.push((now + limit, woken)),
+                    Tick::Step(by) => {
+                        now += by;
+                        for (_, woken) in sleeping.extract_if(.., |(until, _)| *until <= now) {
+                            let _nobody_waits = woken.send(());
+                        }
+                    }
                 }
             }
         });
-        Self {
-            tokio: Tokio::current().unwrap(),
-            ticks,
-        }
+        Self { ticks }
     }
 
     fn step(&self, by: Duration) {
@@ -110,7 +120,7 @@ impl Stepped {
 
 impl Binding for Stepped {
     type Channels = <Tokio as Binding>::Channels;
-    type Sleep = <Tokio as Binding>::Sleep;
+    type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
 
     fn now(&self) -> Duration {
         let (reply, now) = mpsc::channel();
@@ -119,7 +129,9 @@ impl Binding for Stepped {
     }
 
     fn sleep(&self, duration: Duration) -> Self::Sleep {
-        self.tokio.sleep(duration)
+        let (wake, woken) = oneshot::channel();
+        self.ticks.send(Tick::Sleep(duration, wake)).unwrap();
+        Box::pin(async move { woken.await.unwrap() })
     }
 }
 
@@ -155,6 +167,7 @@ impl Member {
             .coalesce(COALESCE)
             .ttl_margin(MARGIN)
             .start_allowance(ALLOWANCE)
+            .request_timeout(REQUEST)
             .marker_ttl(Duration::from_secs(600))
             .build();
         let clock = Stepped::new();
@@ -209,6 +222,24 @@ impl Member {
         let key = Bytes::from_static(key.as_bytes());
         self.ask(Claim::new(Fingerprint::from(7), key, ClaimNumber(1)))
             .await
+    }
+
+    async fn release(&mut self, key: &'static str) -> Result<(), NoReply> {
+        self.ask(Release {
+            interface: Fingerprint::from(7),
+            key: Bytes::from_static(key.as_bytes()),
+            number: ClaimNumber(1),
+        })
+        .await
+    }
+
+    async fn locate(&mut self, key: &'static str) -> Result<Option<Peer>, NoReply> {
+        self.ask(Locate::<Bytes, Peer>::new(
+            Fingerprint::from(7),
+            1,
+            Bytes::from_static(key.as_bytes()),
+        ))
+        .await
     }
 }
 
@@ -289,6 +320,12 @@ impl Ledger {
 async fn kept(kept: oneshot::Receiver<()>) {
     let kept = tokio::time::timeout(Duration::from_secs(60), kept).await;
     assert!(matches!(kept, Ok(Ok(()))), "it was never sent");
+}
+
+/// `reply`, which must not wait for the server.
+async fn answered<T>(reply: impl Future<Output = T>) -> T {
+    let reply = tokio::time::timeout(Duration::from_secs(30), reply).await;
+    reply.expect("still waiting for the server")
 }
 
 /// How long the last message of a subject lasts, in seconds.
@@ -685,4 +722,62 @@ async fn later_runs_keep_the_name_they_took_from_a_starting_session(
     let renewed = former.renew().await;
     assert!(restarted(renewed), "{renewed:?}");
     assert_eq!(former.claim("k").await, Ok(Ok(())));
+}
+
+/// A renewal waits for the requests being served, so none of those may take
+/// longer than its bound, whatever the server keeps to itself.
+#[rstest]
+#[tokio::test]
+async fn claims_and_releases_are_cut_at_their_bound(
+    #[future(awt)] nats: Option<Server>,
+    #[values(false, true)] releases: bool,
+) {
+    let Some(server) = nats else { return };
+    let (address, meddler) = meddling(&server).await;
+    let mut left = Member::join(connect(address).await, LEFT).await;
+    if releases {
+        assert_eq!(left.claim("k").await, Ok(Ok(())));
+    }
+    left.clock.step(COALESCE * 2);
+    let clock = left.clock.clone();
+    let withheld = meddler.hold(|sent| sent.starts_with("HPUB ") && sent.contains(".claim."));
+    let request = async {
+        if releases {
+            left.release("k").await
+        } else {
+            left.claim("k").await.map(|_claimed| ())
+        }
+    };
+    let (replied, ()) = tokio::join!(answered(request), async {
+        kept(withheld.kept).await;
+        clock.step(REQUEST);
+    });
+    assert_eq!(replied, Err(NoReply));
+    assert_eq!(answered(left.renew()).await, Ok(Ok(Term::OPENING)));
+}
+
+/// The bound is on a lookup as a whole, though each of its two reads is
+/// quick enough.
+#[rstest]
+#[tokio::test]
+async fn lookups_are_cut_at_their_bound_as_a_whole(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let (address, meddler) = meddling(&server).await;
+    let mut left = Member::join(connect(address).await, LEFT).await;
+    assert_eq!(left.claim("k").await, Ok(Ok(())));
+    left.clock.step(COALESCE * 2);
+    let clock = left.clock.clone();
+    let reads = |sent: &str| sent.contains(".DIRECT.GET.");
+    let first = meddler.hold(reads);
+    let second = meddler.hold(reads);
+    let most = REQUEST * 3 / 5;
+    let (replied, ()) = tokio::join!(answered(left.locate("k")), async {
+        kept(first.kept).await;
+        clock.step(most);
+        first.pass.send(()).unwrap();
+        kept(second.kept).await;
+        clock.step(most);
+    });
+    assert_eq!(replied, Err(NoReply));
+    assert_eq!(answered(left.renew()).await, Ok(Ok(Term::OPENING)));
 }

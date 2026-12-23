@@ -151,9 +151,13 @@ pub struct DirectoryConfig {
     /// How many NATS servers keep a copy of the stream, when it is created.
     #[builder(default = 1)]
     pub replicas: usize,
-    /// How long a lookup may take, and NATS may pause while it lists what the
-    /// directory holds. Claims and advertisements follow the
-    /// timeout of the `JetStream` context.
+    /// How long a claim, a release or a lookup may take as a whole before it
+    /// gets no reply, and how long NATS may pause while it lists what the
+    /// directory holds. A renewal of the session waits for those being
+    /// served, so keep this well below the silo's lease less its renewal
+    /// period. A claim cut off while it is written may still land, after it
+    /// was released too. Renewals and advertisements are not cut off: they
+    /// follow the timeout of the `JetStream` context.
     #[builder(default = Duration::from_secs(5))]
     pub request_timeout: Duration,
     /// How much longer than the silo's lease and renewal period its session

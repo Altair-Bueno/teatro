@@ -133,6 +133,11 @@ pub(crate) struct Ledger {
 }
 
 impl Ledger {
+    /// [`request_timeout`](DirectoryConfig::request_timeout).
+    pub(crate) const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     pub(crate) fn now(&self) -> Duration {
         self.timer.now()
     }
