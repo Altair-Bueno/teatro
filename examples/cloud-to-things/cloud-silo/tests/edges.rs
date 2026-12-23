@@ -700,3 +700,37 @@ async fn an_edge_added_or_moved_while_the_cloud_runs_is_reached(#[future(awt)] e
     }))
     .await;
 }
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cloud_does_not_start_with_edges_that_contradict_each_other(
+    #[future(awt)] etcd: Option<Etcd>,
+) {
+    let Some(server) = etcd else {
+        return;
+    };
+    let endpoint = server.endpoint();
+    Box::pin(provisioned(endpoint)).await;
+    let authority = Authority::new().unwrap();
+    let shared = EdgeSpec::new(
+        "edge-2",
+        "https://127.0.0.1:2",
+        vec![(DeviceId(1), InstallationId(1))],
+    )
+    .unwrap();
+    let renamed = EdgeSpec {
+        name: "edge-1".to_owned(),
+        ..spec(2, 2)
+    };
+    for (second, named) in [(shared, "edge-2"), (renamed, "https://127.0.0.1:2")] {
+        let (listener, settings) = listen(&certify(&authority, CLOUD_IDENTITY), 0);
+        let border = cloud_to_things_cloud_silo::Border::builder()
+            .listener(listener)
+            .settings(settings)
+            .edges(vec![spec(1, 1), second])
+            .build();
+        let refused = CloudSilo::start(&deployment(endpoint), border).await;
+        let told = refused.unwrap_err().to_string();
+        assert!(told.contains("edge-1") && told.contains(named), "{told}");
+    }
+}

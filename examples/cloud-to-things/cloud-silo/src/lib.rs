@@ -14,14 +14,15 @@
 //!
 //! [`CloudSilo::set_edge`](Edges::set_edge) adds or moves an edge while the
 //! silo runs, and [`remove_edge`](Edges::remove_edge) takes one out: routes and
-//! rights together, on that silo alone.
+//! rights together, on that silo alone. It records the edge first
+//! ([`Intended`]) and derives both tables from the whole record, so that the
+//! same command again, or any other, completes a change that failed half way.
 
 extern crate alloc;
 
 pub mod fleet;
 pub mod store;
 
-use alloc::borrow::ToOwned as _;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -55,6 +56,7 @@ use cloud_to_things_runtime::ask;
 use cloud_to_things_runtime::certificates::edge_identity;
 use cloud_to_things_runtime::edges::EdgeSpec;
 use cloud_to_things_runtime::edges::Edges;
+use cloud_to_things_runtime::edges::Intended;
 use cloud_to_things_runtime::fleet::FleetApi;
 use cloud_to_things_runtime::fleet::SiloSeen;
 use cloud_to_things_runtime::fleet::Watch;
@@ -76,7 +78,6 @@ use teatro_router::Beyond;
 use teatro_router::CertificateAuthenticator;
 use teatro_router::Exports;
 use teatro_router::Grant;
-use teatro_router::Identity;
 use teatro_router::KeyRule;
 use teatro_router::Reauthenticate;
 use teatro_router::ReplaceAttributes;
@@ -215,10 +216,9 @@ pub struct CloudSilo {
     chores: JoinSet<()>,
     stop_border: oneshot::Sender<()>,
     border_served: JoinHandle<()>,
-    /// The edges the silo knows.
-    edges: Vec<EdgeSpec>,
-    /// The names of those it removed, whose certificates it lets in no more.
-    removed: Vec<String>,
+    /// The edges the silo knows, and those it removed, whose certificates it
+    /// lets in no more.
+    edges: Intended,
     retry: Duration,
     router: RouterConfig,
     key_size: FrameSize,
@@ -231,7 +231,8 @@ impl CloudSilo {
     ///
     /// # Errors
     ///
-    /// When the silo cannot listen, reach etcd or join.
+    /// When the edges of `border` contradict each other, or the silo cannot
+    /// listen, reach etcd or join.
     pub async fn start(deployment: &Deployment, border: Border) -> Result<Self, StartError> {
         let Border {
             listener: outside,
@@ -241,6 +242,7 @@ impl CloudSilo {
             outside: connections,
             key_size,
         } = border;
+        let intended = Intended::of(edges.iter().cloned()).map_err(StartError::Edges)?;
         let seed = teatro_tokio::seed()?;
         let listener = Listener::bind(&deployment.tonic, seed)?;
         let me = listener.me().clone();
@@ -319,14 +321,13 @@ impl CloudSilo {
             chores: JoinSet::new(),
             stop_border,
             border_served,
-            edges: Vec::new(),
-            removed: Vec::new(),
+            edges: intended,
             retry,
             router,
             key_size,
         };
-        for edge in edges {
-            started.look_after(edge);
+        for edge in &edges {
+            started.follow(edge);
         }
         Ok(started)
     }
@@ -351,8 +352,8 @@ impl CloudSilo {
         drained
     }
 
-    /// Note `edge`, and have its devices followed and attended.
-    fn look_after(&mut self, edge: EdgeSpec) {
+    /// Have the devices of `edge` followed and attended.
+    fn follow(&mut self, edge: &EdgeSpec) {
         let client = self.client();
         let retry = self.retry;
         for &(device, installation) in &edge.devices {
@@ -368,22 +369,15 @@ impl CloudSilo {
                 }
             });
         }
-        self.edges.retain(|known| known.name != edge.name);
-        self.edges.push(edge);
     }
 
-    /// Have the certificate of every edge of `edges` publish for its devices,
-    /// those of `removed` let in no more, and the sessions of `changed` learn
-    /// of it.
-    async fn grant(
-        &self,
-        edges: &[&EdgeSpec],
-        removed: &[String],
-        changed: &str,
-    ) -> Result<(), String> {
-        let table = attributes(edges.iter().copied(), self.key_size);
-        let table = removed
-            .iter()
+    /// Have the certificate of every edge publish for its devices, those of the
+    /// removed let in no more, and every session learn of it.
+    async fn grant(&self) -> Result<(), &'static str> {
+        let table = attributes(self.edges.known(), self.key_size);
+        let table = self
+            .edges
+            .removed()
             .fold(table, |table, name| table.revoke(edge_identity(name)));
         let held = GrainId::<AttributesApi>::new(());
         let replace = ReplaceAttributes { table };
@@ -393,16 +387,16 @@ impl CloudSilo {
             .reply()
             .await
             .map_err(|_unanswered| "the rights were not confirmed")?;
-        // In this order, or a session could be opened by the old rights.
-        let peer = Identity(edge_identity(changed).into_bytes());
-        reauthenticate(self.silo, &self.router, Reauthenticate::Peer(peer))
+        // In this order, or a session could be opened by the old rights. All of
+        // them, as an earlier change may have failed to tell its own.
+        reauthenticate(self.silo, &self.router, Reauthenticate::Everyone)
             .await
-            .map_err(|_unanswered| "not every session heard of it: try again".to_owned())
+            .map_err(|_unanswered| "not every session heard of it")
     }
 
-    /// Have the silo look for devices where `edges` are.
-    async fn route(&self, edges: &[&EdgeSpec]) -> Result<(), String> {
-        let routes = routes(edges.iter().copied(), self.key_size);
+    /// Have the silo look for devices where the edges are.
+    async fn route(&self) -> Result<(), &'static str> {
+        let routes = routes(self.edges.known(), self.key_size);
         let table = GrainId::<RoutesApi<Peer>>::new(());
         let replaced = self.client().request_local(&table, ReplaceRoutes(routes));
         replaced
@@ -410,52 +404,42 @@ impl CloudSilo {
             .map_err(|_undelivered| "the routes were not taken")?
             .reply()
             .await
-            .map_err(|_unanswered| "the routes were not confirmed".to_owned())
+            .map_err(|_unanswered| "the routes were not confirmed")
     }
 }
 
 impl Edges for CloudSilo {
     async fn set_edge(&mut self, edge: EdgeSpec) -> Result<String, String> {
-        let others = || self.edges.iter().filter(|known| known.name != edge.name);
-        let held = edge.devices.iter().find_map(|(device, _)| {
-            others()
-                .find(|known| known.devices.iter().any(|(held, _)| held == device))
-                .map(|holder| (device, holder))
-        });
-        if let Some((device, holder)) = held {
-            return Err(format!("device {} is {}'s", device.0, holder.name));
-        }
-        let edges: Vec<_> = others().chain([&edge]).collect();
-        let mut removed = self.removed.clone();
-        removed.retain(|name| *name != edge.name);
+        self.edges
+            .set(edge.clone())
+            .map_err(|why| format!("refused: {why}"))?;
+        self.follow(&edge);
+        let EdgeSpec { name, address, .. } = edge;
         // The rights first: once routed to, the edge may publish.
-        self.grant(&edges, &removed, &edge.name).await?;
-        self.route(&edges).await?;
-        let told = format!(
-            "{} is at {} as far as this silo knows; tell each cloud silo by itself",
-            edge.name, edge.address
-        );
-        self.removed = removed;
-        self.look_after(edge);
-        Ok(told)
+        let applied = match self.grant().await {
+            Ok(()) => self.route().await,
+            failed => failed,
+        };
+        applied.map_err(|why| {
+            format!("{name} is recorded, but {why}: type its `edge` command again")
+        })?;
+        Ok(format!(
+            "{name} is at {address} as far as this silo knows; tell each cloud silo by itself"
+        ))
     }
 
     async fn remove_edge(&mut self, name: &str) -> Result<String, String> {
-        if !self.edges.iter().any(|known| known.name == name) {
-            return Err(format!("this silo knows no edge {name}"));
-        }
-        let edges: Vec<_> = self
-            .edges
-            .iter()
-            .filter(|known| known.name != name)
-            .collect();
-        let mut removed = self.removed.clone();
-        removed.push(name.to_owned());
+        self.edges
+            .remove(name)
+            .map_err(|why| format!("refused: {why}"))?;
         // The routes first: nothing is sent to an edge that lost its rights.
-        self.route(&edges).await?;
-        self.grant(&edges, &removed, name).await?;
-        self.removed = removed;
-        self.edges.retain(|known| known.name != name);
+        let applied = match self.route().await {
+            Ok(()) => self.grant().await,
+            failed => failed,
+        };
+        applied.map_err(|why| {
+            format!("{name} is recorded as removed, but {why}: type `remove-edge {name}` again")
+        })?;
         Ok(format!(
             "{name} is let in no more by this silo; tell each cloud silo by itself"
         ))

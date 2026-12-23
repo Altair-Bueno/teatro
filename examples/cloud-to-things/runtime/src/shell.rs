@@ -271,7 +271,7 @@ where
 
 /// What became of a change of the edges.
 fn done(change: Result<String, String>) -> String {
-    change.unwrap_or_else(|refused| format!("refused: {refused}"))
+    change.unwrap_or_else(|failed| failed)
 }
 
 async fn run_device<S: Wired>(

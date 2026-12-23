@@ -111,6 +111,8 @@ pub enum StartError {
     Database(turso::Error),
     /// Its executor refused one of its grains.
     Refused,
+    /// The edges it was given contradict each other.
+    Edges(String),
     /// It ended before it was ready.
     Ended,
 }
@@ -118,6 +120,7 @@ pub enum StartError {
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::Edges(why) => why,
             Self::Seed(_) => "the operating system gave the silo no random seed",
             Self::Io(_) => "the silo's thread, runtime or socket failed",
             Self::Directory(_) => "the silo could not join the directory",
@@ -135,7 +138,7 @@ impl Error for StartError {
             Self::Io(error) => Some(error),
             Self::Directory(error) => Some(error),
             Self::Database(error) => Some(error),
-            Self::Refused | Self::Ended => None,
+            Self::Refused | Self::Edges(_) | Self::Ended => None,
         }
     }
 }
