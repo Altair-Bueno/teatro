@@ -1,0 +1,70 @@
+use alloc::vec::Vec;
+use core::time::Duration;
+
+use teatro_core::ChannelId;
+use teatro_core::runtime::Fingerprint;
+
+/// One-way messages of a persistent channel that a grain runs together, one
+/// after the other, and that are then [settled](Progress) together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attempt<B> {
+    /// The channel that keeps the messages.
+    pub channel: ChannelId,
+    /// How long the attempt may run: once it did, no further entry starts.
+    /// One always does, so that an attempt gets somewhere however short this
+    /// is.
+    pub limit: Duration,
+    /// The messages, in the order of their positions. One that comes after a
+    /// higher position counts as settled and never runs.
+    pub entries: Vec<Entry<B>>,
+}
+
+/// A message that a persistent channel keeps for a grain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry<B> {
+    /// Where the channel keeps it. A channel uses no position twice, and
+    /// gives later messages higher ones.
+    pub position: u64,
+    /// The message.
+    pub message: Fingerprint,
+    /// The message, encoded with the cluster's codec.
+    pub payload: B,
+    /// How long it may still wait for its turn to begin, unless for ever.
+    pub ttl: Option<Duration>,
+}
+
+/// How far a grain got with an [`Attempt`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// The highest position of the channel that the grain settled, in this
+    /// attempt or before it: up to it, every entry either ran and never runs
+    /// again, or [expired](Self::expired).
+    pub settled: Option<u64>,
+    /// The entries that never ran in this attempt and never will, as their
+    /// time to live ran out.
+    pub expired: Vec<u64>,
+    /// The entry that kept those from it on from running, if one did.
+    pub held: Option<Held>,
+}
+
+/// An entry that its grain can never run where it lives now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Held {
+    /// Its position.
+    pub position: u64,
+    /// Why it cannot run.
+    pub why: Unrunnable,
+}
+
+/// Why a grain can never run an [`Entry`] where it lives now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unrunnable {
+    /// The silo of the grain does not know the message, or cannot decode it.
+    Undecodable,
+    /// The grain keeps no [`Settled`](teatro_core::Settled), so nothing would
+    /// tell that the entry ran: see
+    /// [`Virtual::settled`](teatro_core::Virtual::settled).
+    Unsettled,
+    /// The grain is pinned, pooled or stateless, so it is never saved.
+    Unsaved,
+}

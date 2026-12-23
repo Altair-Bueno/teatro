@@ -8,7 +8,7 @@ authors.workspace = true
 publish = false
 
 [features]
-serde = ["dep:serde"]
+serde = ["dep:serde", "teatro-core/serde"]
 
 [dependencies]
 derive-where = { workspace = true }

@@ -19,6 +19,7 @@
 
 extern crate alloc;
 
+mod attempt;
 #[cfg(feature = "serde")]
 mod call_error;
 mod directory;
@@ -32,6 +33,11 @@ mod store;
 mod timer;
 mod topic;
 
+pub use attempt::Attempt;
+pub use attempt::Entry;
+pub use attempt::Held;
+pub use attempt::Progress;
+pub use attempt::Unrunnable;
 pub use directory::Advertise;
 pub use directory::Claim;
 pub use directory::ClaimNumber;
