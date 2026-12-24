@@ -303,7 +303,7 @@ pub struct ClusterConfig {
     /// stop serving before its claims lapse, since another silo may claim
     /// their grains then. An advertisement left unanswered fences nothing;
     /// the silo asks for it again with its renewals. See
-    /// [what is promised](crate#what-is-promised) when a lease lapses.
+    /// [what is promised](crate::lifecycle#what-is-promised) when a lease lapses.
     #[builder(default = Duration::from_secs(30))]
     pub lease: Duration,
     /// How often the silo renews its lease and advertises again; shorter

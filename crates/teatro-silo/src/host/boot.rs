@@ -371,44 +371,8 @@ impl<S: Silo> Boot<S> {
     /// Start every grain registered while building `silo`, and hand back
     /// the handle that drains it.
     ///
-    /// # When a grain panics
-    ///
-    /// **A panic in any grain ends the process**, on every binding, whether it
-    /// comes in a turn or outside of one, such as from the grain's `Default`
-    /// or from a wake-up the silo's clock hands on while the silo drains.
-    /// Other silos in the process, and everything else in it, end with it. The
-    /// panic hook runs first, then the process aborts: what the panicking turn
-    /// itself held is dropped on the way, and nothing outside of it. Where
-    /// panics do not unwind, as on a microcontroller, the panic handler
-    /// decides instead.
-    ///
-    /// Nothing of the turn that panicked is saved or answered, and turns that
-    /// were answered but [deferred](teatro::Persistence::Defer) their save are
-    /// lost. Other silos see a crash: they may claim this silo's grains once
-    /// the directory let its claims go, a [`lease`](crate::ClusterConfig::lease) and a
-    /// [`renew_every`](crate::ClusterConfig::renew_every) after the last
-    /// renewal. So whoever runs a silo needs:
-    ///
-    /// - Something that starts the process again, such as systemd, Kubernetes
-    ///   or a watchdog.
-    /// - A [`name`](crate::ClusterConfig::name), with which the grains are free
-    ///   as soon as the silo is back.
-    /// - An eye on what is delivered again, as a message that always panics
-    ///   ends each silo that runs it. No setting stops one that a periodic
-    ///   reminder delivers; stopping or replacing that does.
-    ///   [`attempts`](crate::FiringConfig::attempts) limits one-shot reminders
-    ///   only, and counts such a firing if the store of their reminder grains
-    ///   outlives the silo.
-    ///
-    /// A panic that the grain catches itself, or a future dropped halfway
-    /// through a turn, is no such panic. Neither is one in a task beside the
-    /// grains, such as those that decode what a peer sent, or one the
-    /// application spawned: on tokio it ends only that task. A panic in
-    /// [`Silo::undelivered`] is the exception, as is a
-    /// loop that runs under [`fatal`](crate::fatal), such as the listener,
-    /// the upkeep and the presence publisher of teatro-nats, and the lease
-    /// watch and the presence publisher of teatro-etcd. The last message of
-    /// the process names what panicked.
+    /// A panic in any grain then [ends the
+    /// process](crate::lifecycle#when-a-grain-panics).
     ///
     /// # Errors
     ///
