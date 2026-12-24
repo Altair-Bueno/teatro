@@ -59,7 +59,7 @@ pub(crate) fn border(router: RouterConfig) -> Started {
     start(router, |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
+            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
         )
     })
 }
@@ -70,7 +70,7 @@ pub(crate) fn steered(router: RouterConfig) -> (Started, mpsc::UnboundedReceiver
     let border = start(router, |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), Steered(asked)),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
+            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
         )
     });
     (border, questions)
@@ -776,7 +776,7 @@ pub(crate) fn breaking(router: RouterConfig, breaks: Breaks) -> Started {
     start_breaking(router, breaks, |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
+            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
         )
     })
 }
@@ -859,7 +859,7 @@ async fn a_call_the_border_silo_cannot_take_is_told_apart_from_no_reply() {
     let mut border = start_with(RouterConfig::default(), hosted, |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
+            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
         )
     });
     let held = border.post("a", Some("alice"), call(7, &Hold)).await;
@@ -1171,7 +1171,7 @@ async fn a_session_that_closes_ends_its_refresh() {
     let border = start(crowded(1), |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), Known(asked)),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
+            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
         )
     });
     let idle = tasks();

@@ -5,8 +5,10 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
+use core::marker::PhantomData;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use hashbrown::HashMap;
 use jsonwebtoken::Algorithm;
 use jsonwebtoken::DecodingKey;
@@ -220,23 +222,28 @@ pub struct TokenAuthenticatorConfig {
 /// which the operator's code changes. Then
 /// [`reauthenticate`](crate::reauthenticate) has the open sessions ask the plug
 /// again.
-#[derive(Debug, Dispatch)]
-pub struct TokenAuthenticator {
+#[derive_where(Debug)]
+#[derive(Dispatch)]
+pub struct TokenAuthenticator<B> {
     config: TokenAuthenticatorConfig,
+    border: PhantomData<fn() -> B>,
 }
 
-impl Grain for TokenAuthenticator {
-    type Interface = AuthenticateApi;
+impl<B: 'static> Grain for TokenAuthenticator<B> {
+    type Interface = AuthenticateApi<B>;
     type Error = Infallible;
 }
 
-impl Pinned for TokenAuthenticator {}
+impl<B: 'static> Pinned for TokenAuthenticator<B> {}
 
-impl TokenAuthenticator {
+impl<B> TokenAuthenticator<B> {
     /// An authenticator with `config`.
     #[must_use]
     pub const fn new(config: TokenAuthenticatorConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            border: PhantomData,
+        }
     }
 
     /// The subject `credentials` establish at `now`, the time since the
@@ -312,7 +319,7 @@ impl TokenAuthenticator {
     }
 }
 
-impl<C> Query<Authenticate, C> for TokenAuthenticator
+impl<B: 'static, C> Query<Authenticate, C> for TokenAuthenticator<B>
 where
     C: Clock<Instant: Into<Duration>> + Send,
 {

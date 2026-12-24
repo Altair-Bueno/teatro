@@ -2,8 +2,10 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
+use core::marker::PhantomData;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
 use teatro::Clock;
@@ -11,6 +13,7 @@ use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::Handle;
+use teatro::Message;
 use teatro::Pinned;
 use teatro::Query;
 use teatro_silo::Cx;
@@ -71,13 +74,15 @@ use crate::identity::Subject;
 ///
 /// The table lives as long as the silo, and is saved nowhere: the operator's
 /// code gives the current one as it starts a silo.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Dispatch)]
-pub struct AttributeTable {
+#[derive_where(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Dispatch)]
+pub struct AttributeTable<B> {
     attributes: HashMap<Identity, Attributes>,
     revoked: HashSet<Identity>,
+    border: PhantomData<fn() -> B>,
 }
 
-impl AttributeTable {
+impl<B> AttributeTable<B> {
     /// A table that knows nobody.
     #[must_use]
     pub fn new() -> Self {
@@ -137,26 +142,40 @@ impl AttributeTable {
     placement = teatro::SiloOnly,
     derive(Debug, Clone, PartialEq, Eq),
 )]
-pub trait AttributesApi {
-    /// Hold `table`, and nothing of the one before, from now on. Whoever
-    /// authenticates after the reply came does so by it.
-    fn replace_attributes(table: AttributeTable);
+pub trait AttributesApi<B: 'static> {
+    #[accepts]
+    #[silo_only]
+    fn replace_attributes(_: ReplaceAttributes<B>);
     /// The attributes of `identity`, or `None` when it is revoked.
     #[query]
     fn find_attributes(identity: Identity) -> Option<Attributes>;
 }
 
-impl Grain for AttributeTable {
-    type Interface = AttributesApi;
+/// Have the [`AttributesApi`] of the border `B` hold `table`, and nothing of
+/// the one before, from now on. Whoever authenticates after the reply came
+/// does so by it.
+#[derive_where(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceAttributes<B> {
+    /// What the border knows about its peers from now on.
+    pub table: AttributeTable<B>,
+}
+
+impl<B: 'static> Message for ReplaceAttributes<B> {
+    const NAME: &'static str = "teatro.router.attributes.replace_attributes";
+    type Reply = ();
+}
+
+impl<B: 'static> Grain for AttributeTable<B> {
+    type Interface = AttributesApi<B>;
     type Error = Infallible;
 }
 
-impl Pinned for AttributeTable {}
+impl<B: 'static> Pinned for AttributeTable<B> {}
 
-impl<C: Send> Handle<ReplaceAttributes, C> for AttributeTable {
+impl<B: 'static, C: Send> Handle<ReplaceAttributes<B>, C> for AttributeTable<B> {
     fn handle(
         &mut self,
-        msg: ReplaceAttributes,
+        msg: ReplaceAttributes<B>,
         _: &mut C,
     ) -> impl Future<Output = Result<(), Infallible>> + Send {
         *self = msg.table;
@@ -164,7 +183,7 @@ impl<C: Send> Handle<ReplaceAttributes, C> for AttributeTable {
     }
 }
 
-impl<C: Send> Query<FindAttributes, C> for AttributeTable {
+impl<B: 'static, C: Send> Query<FindAttributes, C> for AttributeTable<B> {
     fn query(
         &self,
         msg: FindAttributes,
@@ -210,17 +229,24 @@ impl<C: Send> Query<FindAttributes, C> for AttributeTable {
 /// passes. The transport checks both dates too. Where its clock is ahead of the
 /// silo's, a certificate issued moments ago may be refused until the silo's
 /// clock catches up.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Dispatch)]
-pub struct CertificateAuthenticator;
+#[derive_where(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Dispatch)]
+pub struct CertificateAuthenticator<B>(PhantomData<fn() -> B>);
 
-impl Grain for CertificateAuthenticator {
-    type Interface = AuthenticateApi;
+impl<B: 'static> Grain for CertificateAuthenticator<B> {
+    type Interface = AuthenticateApi<B>;
     type Error = Infallible;
 }
 
-impl Pinned for CertificateAuthenticator {}
+impl<B: 'static> Pinned for CertificateAuthenticator<B> {}
 
-impl CertificateAuthenticator {
+impl<B> CertificateAuthenticator<B> {
+    /// The authenticator of the border `B`, which asks the table of that one.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+
     /// The subject `credentials` establish at `now`, the time since the
     /// Unix epoch, before the [`AttributeTable`] was asked: without
     /// attributes, and also when it is revoked.
@@ -258,32 +284,35 @@ impl CertificateAuthenticator {
     }
 }
 
-impl<S> Query<Authenticate, Cx<S, AuthenticateApi>> for CertificateAuthenticator
+impl<S, B: 'static> Query<Authenticate, Cx<S, AuthenticateApi<B>>> for CertificateAuthenticator<B>
 where
-    S: Reach<AttributesApi, FindAttributes> + Clock<Instant: Into<Duration>>,
+    S: Reach<AttributesApi<B>, FindAttributes> + Clock<Instant: Into<Duration>>,
 {
     fn query(
         &self,
         msg: Authenticate,
-        cx: &mut Cx<S, AuthenticateApi>,
+        cx: &mut Cx<S, AuthenticateApi<B>>,
     ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
         let silo = cx.silo();
         let subject = Self::subject(&msg.credentials, Clock::now(silo).into());
-        async move { Ok(listed(silo, subject).await) }
+        async move { Ok(listed::<S, B>(silo, subject).await) }
     }
 }
 
 /// `subject` with the attributes that the table of `silo` lists for it, unless
 /// it is revoked or the table gives no answer.
-async fn listed<S>(silo: &'static S, subject: Result<Subject, Refused>) -> Result<Subject, Refused>
+async fn listed<S, B: 'static>(
+    silo: &'static S,
+    subject: Result<Subject, Refused>,
+) -> Result<Subject, Refused>
 where
-    S: Reach<AttributesApi, FindAttributes>,
+    S: Reach<AttributesApi<B>, FindAttributes>,
 {
     let subject = subject?;
     let find = FindAttributes {
         identity: subject.identity.clone(),
     };
-    let attributes = silo.ask(GrainId::new(()), find).await;
+    let attributes = silo.ask(GrainId::<AttributesApi<B>>::new(()), find).await;
     Ok(Subject {
         attributes: attributes.ok().flatten().ok_or(Refused)?,
         ..subject

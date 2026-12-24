@@ -113,6 +113,19 @@ impl Grain for Counters {
 impl Pinned for Counters {}
 
 impl Counters {
+    /// Counters at zero that tell the test on `seen` what reaches them, and
+    /// wait for `gate` to hold no longer.
+    pub(crate) fn new(
+        seen: mpsc::UnboundedSender<Seen>,
+        gate: mpsc::UnboundedReceiver<u32>,
+    ) -> Self {
+        Self {
+            counts: HashMap::new(),
+            seen,
+            gate,
+        }
+    }
+
     fn saw<C: Activation<Interface = CounterApi>>(&self, cx: &C, name: &'static str) -> u32 {
         let key = *cx.id().key();
         let _test_gone = self.seen.send((key, name));
@@ -197,6 +210,16 @@ pub(crate) struct Timed {
     still: Option<mpsc::UnboundedSender<Wait>>,
 }
 
+impl Timed {
+    /// On the current runtime, and on its clock.
+    pub(crate) fn running() -> Self {
+        Self {
+            tokio: Tokio::new(Runtime::current()),
+            still: None,
+        }
+    }
+}
+
 impl Binding for Timed {
     type Channels = TokioChannels;
     type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -246,16 +269,19 @@ impl Spawn for Timed {
 /// instant, so tokens can be minted for it.
 pub(crate) const EPOCH: Duration = Duration::from_hours(500_000);
 
+/// The one border of [`Edge`].
+pub(crate) struct Plant;
+
 /// A border silo of the domain.
 pub(crate) struct Edge {
     binding: Timed,
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
     counters: Host<CounterApi, Self>,
-    authenticate: Host<AuthenticateApi, Self>,
-    authorize: Host<AuthorizeApi, Self>,
-    attributes: Host<AttributesApi, Self>,
-    sessions: Host<SessionsApi<TokioChannels>, Self>,
+    authenticate: Host<AuthenticateApi<Plant>, Self>,
+    authorize: Host<AuthorizeApi<Plant>, Self>,
+    attributes: Host<AttributesApi<Plant>, Self>,
+    sessions: Host<SessionsApi<TokioChannels, Plant>, Self>,
     /// The router's settings.
     pub(crate) router: RouterConfig,
 }
@@ -310,10 +336,10 @@ macro_rules! route {
 route!(
     SpawnApi<SendTask> => spawner,
     CounterApi => counters,
-    AuthenticateApi => authenticate,
-    AuthorizeApi => authorize,
-    AttributesApi => attributes,
-    SessionsApi<TokioChannels> => sessions,
+    AuthenticateApi<Plant> => authenticate,
+    AuthorizeApi<Plant> => authorize,
+    AttributesApi<Plant> => attributes,
+    SessionsApi<TokioChannels, Plant> => sessions,
 );
 
 /// What a [`Breaking`] codec panics on.
@@ -471,7 +497,10 @@ impl Started {
             answer,
         };
         let posted = Client::new(self.silo)
-            .post(&GrainId::<SessionsApi<TokioChannels>>::new(shard), inbound)
+            .post(
+                &GrainId::<SessionsApi<TokioChannels, Plant>>::new(shard),
+                inbound,
+            )
             .await;
         assert!(posted.is_ok(), "the shard took no frame");
     }
@@ -519,7 +548,10 @@ impl Started {
             answer,
         };
         let posted = Client::new(self.silo)
-            .post(&GrainId::<SessionsApi<TokioChannels>>::new(shard), refresh)
+            .post(
+                &GrainId::<SessionsApi<TokioChannels, Plant>>::new(shard),
+                refresh,
+            )
             .await;
         assert!(posted.is_ok(), "the shard took no refresh");
         answered
@@ -531,7 +563,7 @@ impl Started {
         let shard = shard_of(&session, self.silo.router.session_shards);
         let posted = Client::new(self.silo)
             .post(
-                &GrainId::<SessionsApi<TokioChannels>>::new(shard),
+                &GrainId::<SessionsApi<TokioChannels, Plant>>::new(shard),
                 Close { session },
             )
             .await;
@@ -550,7 +582,12 @@ pub(crate) async fn recv(
 /// authentication and authorisation plugs `plugs` hosts.
 pub(crate) fn start(
     router: RouterConfig,
-    plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
+    plugs: impl FnOnce(
+        &mut Boot<Edge>,
+    ) -> (
+        Host<AuthenticateApi<Plant>, Edge>,
+        Host<AuthorizeApi<Plant>, Edge>,
+    ),
 ) -> Started {
     start_with(router, HostConfig::default(), plugs)
 }
@@ -559,7 +596,12 @@ pub(crate) fn start(
 pub(crate) fn start_with(
     router: RouterConfig,
     hosted: HostConfig,
-    plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
+    plugs: impl FnOnce(
+        &mut Boot<Edge>,
+    ) -> (
+        Host<AuthenticateApi<Plant>, Edge>,
+        Host<AuthorizeApi<Plant>, Edge>,
+    ),
 ) -> Started {
     let hosting = Hosting {
         counters: hosted,
@@ -572,8 +614,13 @@ pub(crate) fn start_with(
 /// [`start`], with the table of attributes that `attributes` hosts.
 pub(crate) fn start_knowing(
     router: RouterConfig,
-    attributes: impl FnOnce(&mut Boot<Edge>) -> Host<AttributesApi, Edge>,
-    plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
+    attributes: impl FnOnce(&mut Boot<Edge>) -> Host<AttributesApi<Plant>, Edge>,
+    plugs: impl FnOnce(
+        &mut Boot<Edge>,
+    ) -> (
+        Host<AuthenticateApi<Plant>, Edge>,
+        Host<AuthorizeApi<Plant>, Edge>,
+    ),
 ) -> Started {
     let hosting = Hosting {
         counters: HostConfig::default(),
@@ -584,7 +631,7 @@ pub(crate) fn start_knowing(
 }
 
 /// A table that knows nobody.
-fn nobody(boot: &mut Boot<Edge>) -> Host<AttributesApi, Edge> {
+fn nobody(boot: &mut Boot<Edge>) -> Host<AttributesApi<Plant>, Edge> {
     shared::pin_all(boot, HostConfig::default(), AttributeTable::new())
 }
 
@@ -593,7 +640,12 @@ fn nobody(boot: &mut Boot<Edge>) -> Host<AttributesApi, Edge> {
 pub(crate) fn start_breaking(
     router: RouterConfig,
     breaks: Breaks,
-    plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
+    plugs: impl FnOnce(
+        &mut Boot<Edge>,
+    ) -> (
+        Host<AuthenticateApi<Plant>, Edge>,
+        Host<AuthorizeApi<Plant>, Edge>,
+    ),
 ) -> Started {
     let hosting = Hosting {
         counters: HostConfig::default(),
@@ -612,7 +664,12 @@ pub(crate) fn start_breaking(
 pub(crate) fn start_still(
     router: RouterConfig,
     hosted: HostConfig,
-    plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
+    plugs: impl FnOnce(
+        &mut Boot<Edge>,
+    ) -> (
+        Host<AuthenticateApi<Plant>, Edge>,
+        Host<AuthorizeApi<Plant>, Edge>,
+    ),
 ) -> (Started, mpsc::UnboundedReceiver<Wait>) {
     let (wait, waits) = mpsc::unbounded_channel();
     let hosting = Hosting {
@@ -638,33 +695,34 @@ fn host_shards<S>(
     hosted: HostConfig,
     router: RouterConfig,
     exports: &Arc<Exports<S>>,
-) -> Host<SessionsApi<ChannelsOf<S>>, S>
+) -> Host<SessionsApi<ChannelsOf<S>, Plant>, S>
 where
-    S: Border + SharedRoute<SessionsApi<ChannelsOf<S>>>,
+    S: Border<Plant> + SharedRoute<SessionsApi<ChannelsOf<S>, Plant>>,
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
     <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Report<ChannelsOf<S>>>: Send + Sync,
     <ChannelsOf<S> as Channels>::Sender<Infallible>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
 {
-    pin_sessions(boot, hosted, router, exports)
+    pin_sessions::<Plant, _>(boot, hosted, router, exports)
 }
 
 fn start_on(
     router: RouterConfig,
     hosting: Hosting,
     exports: Exports<Edge>,
-    attributes: impl FnOnce(&mut Boot<Edge>) -> Host<AttributesApi, Edge>,
-    plugs: impl FnOnce(&mut Boot<Edge>) -> (Host<AuthenticateApi, Edge>, Host<AuthorizeApi, Edge>),
+    attributes: impl FnOnce(&mut Boot<Edge>) -> Host<AttributesApi<Plant>, Edge>,
+    plugs: impl FnOnce(
+        &mut Boot<Edge>,
+    ) -> (
+        Host<AuthenticateApi<Plant>, Edge>,
+        Host<AuthorizeApi<Plant>, Edge>,
+    ),
 ) -> Started {
     let (seen, seen_rx) = mpsc::unbounded_channel();
     let (gate, gate_rx) = mpsc::unbounded_channel();
     let mut boot = Boot::new();
-    let counters = Counters {
-        counts: HashMap::new(),
-        seen,
-        gate: gate_rx,
-    };
+    let counters = Counters::new(seen, gate_rx);
     let exports = Arc::new(exports);
     let (authenticate, authorize) = plugs(&mut boot);
     let silo = Box::leak(Box::new(Edge {

@@ -2,7 +2,9 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
+use core::marker::PhantomData;
 
+use derive_where::derive_where;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::LocalDispatch;
@@ -74,23 +76,28 @@ pub struct RulePolicyConfig {
 ///         .build(),
 /// );
 /// ```
-#[derive(Debug, Clone, Default, PartialEq, Eq, LocalDispatch, Dispatch)]
-pub struct RulePolicy {
+#[derive_where(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(LocalDispatch, Dispatch)]
+pub struct RulePolicy<B> {
     config: RulePolicyConfig,
+    border: PhantomData<fn() -> B>,
 }
 
-impl Grain for RulePolicy {
-    type Interface = AuthorizeApi;
+impl<B: 'static> Grain for RulePolicy<B> {
+    type Interface = AuthorizeApi<B>;
     type Error = Infallible;
 }
 
-impl Pinned for RulePolicy {}
+impl<B: 'static> Pinned for RulePolicy<B> {}
 
-impl RulePolicy {
+impl<B> RulePolicy<B> {
     /// A policy with `config`.
     #[must_use]
     pub const fn new(config: RulePolicyConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            border: PhantomData,
+        }
     }
 
     /// The decision for `subject` doing `action` on `resource`.
@@ -101,13 +108,13 @@ impl RulePolicy {
     }
 }
 
-impl<C> LocalQuery<Decide, C> for RulePolicy {
+impl<B: 'static, C> LocalQuery<Decide, C> for RulePolicy<B> {
     fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         ready(Ok(self.decision(&msg.subject, &msg.resource, msg.action)))
     }
 }
 
-impl<C> Query<Decide, C> for RulePolicy {
+impl<B: 'static, C> Query<Decide, C> for RulePolicy<B> {
     fn query(
         &self,
         msg: Decide,

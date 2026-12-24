@@ -4162,6 +4162,7 @@ dependencies = [
  "axum",
  "bon",
  "bytes",
+ "derive-where",
  "duplicate",
  "futures-util",
  "hashbrown 0.17.2",

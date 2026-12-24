@@ -29,6 +29,7 @@ use crate::silo::Add;
 use crate::silo::CounterApi;
 use crate::silo::Get;
 use crate::silo::Hold;
+use crate::silo::Plant;
 use crate::silo::Reset;
 use crate::silo::call;
 use crate::silo::encoded;
@@ -39,7 +40,7 @@ use crate::silo::encoded;
 pub(crate) struct Table(pub HashMap<Vec<u8>, Subject>);
 
 impl Grain for Table {
-    type Interface = AuthenticateApi;
+    type Interface = AuthenticateApi<Plant>;
     type Error = Infallible;
 }
 
@@ -74,7 +75,7 @@ pub(crate) type Asked = (Vec<u8>, oneshot::Sender<Result<Subject, Refused>>);
 pub(crate) struct Steered(pub mpsc::UnboundedSender<Asked>);
 
 impl Grain for Steered {
-    type Interface = AuthenticateApi;
+    type Interface = AuthenticateApi<Plant>;
     type Error = Infallible;
 }
 
@@ -152,7 +153,7 @@ pub(crate) fn table() -> Table {
 pub(crate) struct PerMessage;
 
 impl Grain for PerMessage {
-    type Interface = AuthorizeApi;
+    type Interface = AuthorizeApi<Plant>;
     type Error = Infallible;
 }
 
@@ -182,7 +183,7 @@ impl<C: Send> Query<Decide, C> for PerMessage {
 pub(crate) struct PerKey(pub mpsc::UnboundedSender<oneshot::Sender<Decision>>);
 
 impl Grain for PerKey {
-    type Interface = AuthorizeApi;
+    type Interface = AuthorizeApi<Plant>;
     type Error = Infallible;
 }
 
@@ -212,7 +213,7 @@ impl<C: Send> Query<Decide, C> for PerKey {
 pub(crate) struct Mute;
 
 impl Grain for Mute {
-    type Interface = AuthorizeApi;
+    type Interface = AuthorizeApi<Plant>;
     type Error = Infallible;
 }
 
@@ -233,7 +234,7 @@ impl<C: Send> Query<Decide, C> for Mute {
 pub(crate) struct Known(pub mpsc::UnboundedSender<oneshot::Sender<Result<Subject, Refused>>>);
 
 impl Grain for Known {
-    type Interface = AuthenticateApi;
+    type Interface = AuthenticateApi<Plant>;
     type Error = Infallible;
 }
 
@@ -260,7 +261,7 @@ impl<C: Send> Query<Authenticate, C> for Known {
 pub(crate) struct Permitting(pub mpsc::UnboundedSender<oneshot::Sender<Decision>>);
 
 impl Grain for Permitting {
-    type Interface = AuthorizeApi;
+    type Interface = AuthorizeApi<Plant>;
     type Error = Infallible;
 }
 

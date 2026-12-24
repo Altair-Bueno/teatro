@@ -26,6 +26,7 @@ use cloud_to_things_api::SetPower;
 use cloud_to_things_api::SupportApi;
 use cloud_to_things_api::Telemetry;
 use cloud_to_things_cloud_silo::CloudSilo;
+use cloud_to_things_cloud_silo::Publishers;
 use cloud_to_things_edge::device::DeviceConfig;
 use cloud_to_things_edge_silo::EdgeSilo;
 use cloud_to_things_edge_silo::unit::SimulatedUnit;
@@ -277,7 +278,7 @@ impl World {
         let identity = Identity(edge_identity(name).into_bytes());
         let find = FindAttributes { identity };
         let client = self.cloud.client();
-        let found = ask::<AttributesApi, _, _>(client, (), find).await;
+        let found = ask::<AttributesApi<Publishers>, _, _>(client, (), find).await;
         found.unwrap().is_some()
     }
 

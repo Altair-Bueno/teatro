@@ -45,6 +45,7 @@ use crate::far::settings;
 use crate::silo::Add;
 use crate::silo::Get;
 use crate::silo::Hold;
+use crate::silo::Plant;
 use crate::silo::Started;
 use crate::silo::call;
 use crate::silo::frame;
@@ -73,7 +74,7 @@ impl Gate {
             Listener::bind(&settings(&trusted, None), teatro_tokio::seed().unwrap()).unwrap();
         let me = listener.me().clone();
         let (stop, stopped) = oneshot::channel();
-        let serving = serve(
+        let serving = serve::<Plant, _>(
             listener,
             border.silo,
             router,

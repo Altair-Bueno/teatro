@@ -2,7 +2,9 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
+use core::marker::PhantomData;
 
+use derive_where::derive_where;
 use teatro::Accepts;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -246,7 +248,7 @@ impl Grant {
     placement = teatro::SiloOnly,
     derive(Debug, Clone, PartialEq, Eq),
 )]
-pub trait AuthorizeApi {
+pub trait AuthorizeApi<B: 'static> {
     /// Decide whether `subject` may do `action` on `resource`.
     #[query]
     fn decide(subject: Subject, resource: Resource, action: Action, context: Context) -> Decision;
@@ -256,17 +258,24 @@ pub trait AuthorizeApi {
 /// authorisation, such as the scopes of a token: it permits exactly what
 /// the subject's [`grants`](Subject::grants) list, for the session, and
 /// denies everything to a subject without grants.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, LocalDispatch, Dispatch)]
-pub struct GrantsFromSubject;
+#[derive_where(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(LocalDispatch, Dispatch)]
+pub struct GrantsFromSubject<B>(PhantomData<fn() -> B>);
 
-impl Grain for GrantsFromSubject {
-    type Interface = AuthorizeApi;
+impl<B: 'static> Grain for GrantsFromSubject<B> {
+    type Interface = AuthorizeApi<B>;
     type Error = Infallible;
 }
 
-impl Pinned for GrantsFromSubject {}
+impl<B: 'static> Pinned for GrantsFromSubject<B> {}
 
-impl GrantsFromSubject {
+impl<B> GrantsFromSubject<B> {
+    /// The plug of the border `B`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+
     /// The decision for `subject` doing `action` on `resource`.
     #[must_use]
     pub fn decision(subject: &Subject, resource: &Resource, action: Action) -> Decision {
@@ -274,13 +283,13 @@ impl GrantsFromSubject {
     }
 }
 
-impl<C> LocalQuery<Decide, C> for GrantsFromSubject {
+impl<B: 'static, C> LocalQuery<Decide, C> for GrantsFromSubject<B> {
     fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         ready(Ok(Self::decision(&msg.subject, &msg.resource, msg.action)))
     }
 }
 
-impl<C> Query<Decide, C> for GrantsFromSubject {
+impl<B: 'static, C> Query<Decide, C> for GrantsFromSubject<B> {
     fn query(
         &self,
         msg: Decide,

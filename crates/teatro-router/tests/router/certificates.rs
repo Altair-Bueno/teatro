@@ -51,6 +51,7 @@ use crate::silo::EPOCH;
 use crate::silo::Edge;
 use crate::silo::Get;
 use crate::silo::Hold;
+use crate::silo::Plant;
 use crate::silo::Started;
 use crate::silo::call;
 use crate::silo::encoded;
@@ -70,7 +71,7 @@ pub(crate) const STRANGER: &str = "spiffe://plant.test/stranger";
 const ALTERNATIVE_NAMES: &[u64] = &[2, 5, 29, 17];
 
 /// What the border knows as it starts.
-pub(crate) fn known() -> AttributeTable {
+pub(crate) fn known() -> AttributeTable<Plant> {
     AttributeTable::new()
         .attribute(SEVEN, "role", "device")
         .attribute(SEVEN, "device", encoded(&7_u32))
@@ -119,20 +120,20 @@ fn border_with(router: RouterConfig, rules: Vec<Rule>) -> Started {
 fn border_knowing(
     router: RouterConfig,
     rules: Vec<Rule>,
-    attributes: impl FnOnce(&mut Boot<Edge>) -> Host<AttributesApi, Edge>,
+    attributes: impl FnOnce(&mut Boot<Edge>) -> Host<AttributesApi<Plant>, Edge>,
 ) -> Started {
     let policy = RulePolicy::new(RulePolicyConfig::builder().rules(rules).build());
     start_knowing(router, attributes, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), CertificateAuthenticator),
+            shared::pin_all(boot, HostConfig::default(), CertificateAuthenticator::new()),
             shared::pin_all(boot, HostConfig::default(), policy),
         )
     })
 }
 
 /// Have the border know `table` instead, as its operator's code does.
-pub(crate) async fn replace(border: &Started, table: AttributeTable) {
-    let to = GrainId::<AttributesApi>::new(());
+pub(crate) async fn replace(border: &Started, table: AttributeTable<Plant>) {
+    let to = GrainId::<AttributesApi<Plant>>::new(());
     let sent = Client::new(border.silo).request(&to, ReplaceAttributes { table });
     let replaced = sent.await.ok().unwrap();
     assert_eq!(replaced.reply().await, Ok(()));
@@ -140,10 +141,10 @@ pub(crate) async fn replace(border: &Started, table: AttributeTable) {
 
 /// Have the border know `table` instead, and the sessions of `identity` go by
 /// it.
-pub(crate) async fn change(border: &Started, table: AttributeTable, identity: &str) {
+pub(crate) async fn change(border: &Started, table: AttributeTable<Plant>, identity: &str) {
     replace(border, table).await;
     let who = Reauthenticate::Peer(Identity(identity.as_bytes().to_vec()));
-    let told = reauthenticate(border.silo, &border.silo.router, who).await;
+    let told = reauthenticate::<Plant, _>(border.silo, &border.silo.router, who).await;
     assert_eq!(told, Ok(()));
 }
 
@@ -438,7 +439,7 @@ async fn malformed_chains_are_refused_and_the_next_peer_is_served() {
 
 /// The subject of `chain` when the border starts.
 fn subject(chain: Vec<u8>) -> Result<Subject, Refused> {
-    CertificateAuthenticator::subject(&verified(chain), EPOCH)
+    CertificateAuthenticator::<Plant>::subject(&verified(chain), EPOCH)
 }
 
 #[test]
@@ -479,7 +480,7 @@ fn a_certificate_is_refused_until_the_clock_of_the_silo_finds_it_good() {
     let mut params = params(vec![uri(SEVEN)], Duration::from_hours(1));
     params.not_before = date_time_ymd(1970, 1, 1) + EPOCH;
     let issued = verified(signed(&params));
-    let at = |now| CertificateAuthenticator::subject(&issued, now).map(|_| ());
+    let at = |now| CertificateAuthenticator::<Plant>::subject(&issued, now).map(|_| ());
     assert_eq!(at(EPOCH), Ok(()), "it is good right now");
     let second = Duration::from_secs(1);
     assert_eq!(at(EPOCH.saturating_sub(second)), Err(Refused));
@@ -490,7 +491,7 @@ fn a_certificate_is_refused_until_the_clock_of_the_silo_finds_it_good() {
     // The guard has a limit, which the rustdoc of the authenticator names.
     params.not_before = date_time_ymd(1970, 1, 1);
     let always = verified(signed(&params));
-    assert!(CertificateAuthenticator::subject(&always, Duration::ZERO).is_ok());
+    assert!(CertificateAuthenticator::<Plant>::subject(&always, Duration::ZERO).is_ok());
 }
 
 /// A pinned grain that panics ends the process of its border.
@@ -580,16 +581,16 @@ async fn a_replaced_table_holds_for_every_session_once_the_period_passed() {
 struct Silent;
 
 impl Grain for Silent {
-    type Interface = AttributesApi;
+    type Interface = AttributesApi<Plant>;
     type Error = NoReply;
 }
 
 impl Pinned for Silent {}
 
-impl<C: Send> Handle<ReplaceAttributes, C> for Silent {
+impl<C: Send> Handle<ReplaceAttributes<Plant>, C> for Silent {
     fn handle(
         &mut self,
-        _: ReplaceAttributes,
+        _: ReplaceAttributes<Plant>,
         _: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         core::future::ready(Err(NoReply))
@@ -625,7 +626,7 @@ async fn nobody_gets_in_while_the_table_does_not_answer() {
 
 #[test]
 fn a_revoked_peer_has_no_attributes_and_an_unknown_one_none_to_name() {
-    let table = AttributeTable::new()
+    let table = AttributeTable::<Plant>::new()
         .revoke(SEVEN)
         .attribute(SEVEN, "role", "device")
         .attribute(EIGHT, "role", "device");

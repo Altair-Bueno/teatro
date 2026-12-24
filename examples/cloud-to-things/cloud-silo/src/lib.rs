@@ -156,10 +156,10 @@ silo! {
         support_subscribers: stored SupportSubscribers = Subscribers<DeadLetters, SupportApi, CommandLost>,
         silos: topic Silos<Peer>,
         fleet_subscribers: stored FleetSubscribers = Subscribers<Silos<Peer>, FleetApi, SiloSeen>,
-        authenticate: AuthenticateApi,
-        authorize: AuthorizeApi,
-        sessions: SessionsApi<TokioChannels>,
-        attributes: AttributesApi,
+        authenticate: AuthenticateApi<Publishers>,
+        authorize: AuthorizeApi<Publishers>,
+        sessions: SessionsApi<TokioChannels, Publishers>,
+        attributes: AttributesApi<Publishers>,
         table: RoutesApi<Peer>,
     }
 }
@@ -175,6 +175,11 @@ impl Clock for Cloud {
         )
     }
 }
+
+/// Names the one border of a cloud silo, the one its edges publish through, in
+/// the plugs and sessions of [`Cloud`].
+#[derive(Debug)]
+pub struct Publishers;
 
 /// The border a cloud silo serves its edges at.
 #[derive(Debug, bon::Builder)]
@@ -295,7 +300,7 @@ impl CloudSilo {
             let _stopped = listener.serve(silo, core::future::pending()).await;
         });
         let (stop_border, stopped) = oneshot::channel();
-        let serving = serve(outside, silo, router, connections, async {
+        let serving = serve::<Publishers, _>(outside, silo, router, connections, async {
             let _stopped = stopped.await;
         });
         let border_served = tokio::spawn(async move {
@@ -379,7 +384,7 @@ impl CloudSilo {
             .edges
             .removed()
             .fold(table, |table, name| table.revoke(edge_identity(name)));
-        let held = GrainId::<AttributesApi>::new(());
+        let held = GrainId::<AttributesApi<Publishers>>::new(());
         let replace = ReplaceAttributes { table };
         let replaced = self.client().request(&held, replace).await;
         replaced
@@ -389,7 +394,7 @@ impl CloudSilo {
             .map_err(|_unanswered| "the rights were not confirmed")?;
         // In this order, or a session could be opened by the old rights. All of
         // them, as an earlier change may have failed to tell its own.
-        reauthenticate(self.silo, &self.router, Reauthenticate::Everyone)
+        reauthenticate::<Publishers, _>(self.silo, &self.router, Reauthenticate::Everyone)
             .await
             .map_err(|_unanswered| "not every session heard of it")
     }
@@ -475,7 +480,7 @@ const DEVICE: &[u8] = b"device";
 fn attributes<'a>(
     edges: impl IntoIterator<Item = &'a EdgeSpec>,
     size: FrameSize,
-) -> AttributeTable {
+) -> AttributeTable<Publishers> {
     edges
         .into_iter()
         .fold(AttributeTable::new(), |table, edge| {
@@ -486,7 +491,7 @@ fn attributes<'a>(
 }
 
 /// Let an edge publish for the devices its certificate is listed with.
-fn policy() -> RulePolicy {
+fn policy() -> RulePolicy<Publishers> {
     let own = KeyRule::EqualsAttribute(DEVICE.to_vec());
     let rules = Vec::from([Rule {
         attributes: Attributes::default(),
@@ -540,10 +545,10 @@ fn assemble(
         support_subscribers,
         silos,
         fleet_subscribers,
-        authenticate: shared::pin_all(boot, config(), CertificateAuthenticator),
+        authenticate: shared::pin_all(boot, config(), CertificateAuthenticator::new()),
         authorize: shared::pin_all(boot, config(), policy()),
         attributes: shared::pin_all(boot, config(), attributes(edges, key_size)),
-        sessions: pin_sessions(boot, config(), router, &Arc::new(exports)),
+        sessions: pin_sessions::<Publishers, _>(boot, config(), router, &Arc::new(exports)),
         table: shared::pin_all(boot, config(), RouteTable::new(routes(edges, key_size))),
     }))
 }

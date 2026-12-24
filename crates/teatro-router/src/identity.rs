@@ -154,7 +154,7 @@ pub struct Refused;
     placement = teatro::SiloOnly,
     derive(Debug, Clone, PartialEq, Eq),
 )]
-pub trait AuthenticateApi {
+pub trait AuthenticateApi<B: 'static> {
     /// Accept `credentials` as a subject, or refuse them.
     #[query]
     fn authenticate(credentials: Credentials) -> Result<Subject, Refused>;

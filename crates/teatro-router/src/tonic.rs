@@ -163,7 +163,7 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 ///
 /// [`ServeError::Insecure`] when the settings of `listener` hold no TLS: it
 /// then serves nobody. Otherwise when the socket or the server fails.
-pub async fn serve<S>(
+pub async fn serve<B: 'static, S>(
     listener: Listener,
     silo: &'static S,
     router: RouterConfig,
@@ -171,11 +171,11 @@ pub async fn serve<S>(
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError>
 where
-    S: Reach<SessionsApi<ChannelsOf<S>>, Inbound<ChannelsOf<S>>>,
+    S: Reach<SessionsApi<ChannelsOf<S>, B>, Inbound<ChannelsOf<S>>>,
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
 {
-    let handler = move |outside| handle(silo, router, outside);
+    let handler = move |outside| handle::<B, S>(silo, router, outside);
     listener.serve_outside(handler, config, shutdown).await
 }
 
@@ -242,7 +242,7 @@ where
 }
 
 /// Hand a frame to its session, wait for what becomes of it, and say so.
-async fn handle<S>(
+async fn handle<B: 'static, S>(
     silo: &'static S,
     router: RouterConfig,
     Outside {
@@ -251,14 +251,15 @@ async fn handle<S>(
     }: Outside,
 ) -> Result<Option<Frame<Bytes, Peer>>, NotTaken>
 where
-    S: Reach<SessionsApi<ChannelsOf<S>>, Inbound<ChannelsOf<S>>>,
+    S: Reach<SessionsApi<ChannelsOf<S>, B>, Inbound<ChannelsOf<S>>>,
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
 {
     let header = frame.header;
     let waits = Waits::of(&frame);
     let session = session_of(certificates.leaf());
-    let to = GrainId::new(shard_of(&session, router.session_shards));
+    let to =
+        GrainId::<SessionsApi<ChannelsOf<S>, B>>::new(shard_of(&session, router.session_shards));
     let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
     let inbound = Inbound {
         session,

@@ -115,12 +115,15 @@ impl<C> Handle<Bump, C> for Tally {
     }
 }
 
+/// The one border of the silo.
+struct Plant;
+
 /// Accepts every bearer token as `outsider`, who may bump every tally.
 #[derive(Debug, Dispatch)]
 struct Anyone;
 
 impl Grain for Anyone {
-    type Interface = AuthenticateApi;
+    type Interface = AuthenticateApi<Plant>;
     type Error = Infallible;
 }
 
@@ -162,9 +165,9 @@ struct Node {
     tallies: Host<TallyApi, Self>,
     store: Host<StoreApi<Tally>, Self>,
     claims: Host<KitClaimsApi, Self>,
-    authenticate: Host<AuthenticateApi, Self>,
-    authorize: Host<AuthorizeApi, Self>,
-    sessions: Host<SessionsApi<TokioChannels>, Self>,
+    authenticate: Host<AuthenticateApi<Plant>, Self>,
+    authorize: Host<AuthorizeApi<Plant>, Self>,
+    sessions: Host<SessionsApi<TokioChannels, Plant>, Self>,
     network: Option<Network<Self>>,
 }
 
@@ -190,9 +193,9 @@ teatro_silo::routes!(Node {
     TallyApi => tallies,
     StoreApi<Tally> => store,
     KitClaimsApi => claims,
-    AuthenticateApi => authenticate,
-    AuthorizeApi => authorize,
-    SessionsApi<TokioChannels> => sessions,
+    AuthenticateApi<Plant> => authenticate,
+    AuthorizeApi<Plant> => authorize,
+    SessionsApi<TokioChannels, Plant> => sessions,
 });
 
 type Frames = KitFrames<Tokio>;
@@ -226,8 +229,8 @@ fn node(
     let (authenticate, authorize, sessions) = if border {
         (
             shared::pin_all(&mut boot, config(), Anyone),
-            shared::pin_all(&mut boot, config(), GrantsFromSubject),
-            pin_sessions(&mut boot, config(), router, &exports),
+            shared::pin_all(&mut boot, config(), GrantsFromSubject::new()),
+            pin_sessions::<Plant, _>(&mut boot, config(), router, &exports),
         )
     } else {
         (Host::nothing(), Host::nothing(), Host::nothing())
@@ -330,7 +333,10 @@ async fn bumped_from_outside(border: &'static Node) -> Option<Answer> {
         answer,
     };
     let posted = Client::new(border)
-        .post(&GrainId::<SessionsApi<TokioChannels>>::new(shard), inbound)
+        .post(
+            &GrainId::<SessionsApi<TokioChannels, Plant>>::new(shard),
+            inbound,
+        )
         .await;
     assert!(posted.is_ok());
     TokioChannels::recv(&mut answered).await

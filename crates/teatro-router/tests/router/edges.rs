@@ -134,6 +134,7 @@ use crate::far::Grpc;
 use crate::far::authority;
 use crate::far::certified;
 use crate::far::settings;
+use crate::silo::Plant;
 use crate::silo::continuation;
 use crate::silo::encoded;
 use crate::silo::recv;
@@ -730,10 +731,10 @@ struct Cloud {
     listeners: Stored<Listening, Self>,
     reports: TopicHosts<Reports, Self>,
     listening: Stored<ReportListeners, Self>,
-    authenticate: Host<AuthenticateApi, Self>,
-    authorize: Host<AuthorizeApi, Self>,
-    attributes: Host<AttributesApi, Self>,
-    sessions: Host<SessionsApi<TokioChannels>, Self>,
+    authenticate: Host<AuthenticateApi<Plant>, Self>,
+    authorize: Host<AuthorizeApi<Plant>, Self>,
+    attributes: Host<AttributesApi<Plant>, Self>,
+    sessions: Host<SessionsApi<TokioChannels, Plant>, Self>,
     telling: Telling,
     lost: mpsc::UnboundedSender<Undeliverable<Peer>>,
     network: Network<Self>,
@@ -783,10 +784,10 @@ teatro_silo::routes!(Cloud {
     stored ListenerApi = Listening => listeners,
     topic Reports => reports,
     stored SubscribersApi<Reports, ListenerApi, Heard> = ReportListeners => listening,
-    AuthenticateApi => authenticate,
-    AuthorizeApi => authorize,
-    AttributesApi => attributes,
-    SessionsApi<TokioChannels> => sessions,
+    AuthenticateApi<Plant> => authenticate,
+    AuthorizeApi<Plant> => authorize,
+    AttributesApi<Plant> => attributes,
+    SessionsApi<TokioChannels, Plant> => sessions,
     RoutesApi<Peer> => table,
 });
 
@@ -807,7 +808,7 @@ struct StartedCloud {
 
 /// Edges draw from the depot of their own device, and publish what that device
 /// reports.
-fn plugs() -> (AttributeTable, RulePolicy) {
+fn plugs() -> (AttributeTable<Plant>, RulePolicy<Plant>) {
     let attributes = AttributeTable::new()
         .attribute(SEVEN, "device", encoded(&7_u32))
         .attribute(EIGHT, "device", encoded(&8_u32));
@@ -879,10 +880,10 @@ impl StartedCloud {
             listeners: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
             reports,
             listening,
-            authenticate: shared::pin_all(&mut boot, config(), CertificateAuthenticator),
+            authenticate: shared::pin_all(&mut boot, config(), CertificateAuthenticator::new()),
             attributes: shared::pin_all(&mut boot, config(), attributes),
             authorize: shared::pin_all(&mut boot, config(), policy),
-            sessions: pin_sessions(&mut boot, config(), sharding, &Arc::new(exports)),
+            sessions: pin_sessions::<Plant, _>(&mut boot, config(), sharding, &Arc::new(exports)),
             table: shared::pin_all(&mut boot, config(), RouteTable::new(routes)),
             telling,
             lost,
@@ -890,9 +891,10 @@ impl StartedCloud {
         }));
         let _running = boot.start(silo).unwrap();
         let (stop, stopped) = oneshot::channel();
-        let serving = serve(listener, silo, sharding, OutsideConfig::default(), async {
-            let _stopped = stopped.await;
-        });
+        let serving =
+            serve::<Plant, _>(listener, silo, sharding, OutsideConfig::default(), async {
+                let _stopped = stopped.await;
+            });
         Self {
             silo,
             served: Served {

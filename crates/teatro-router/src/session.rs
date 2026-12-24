@@ -5,6 +5,7 @@ use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
+use core::marker::PhantomData;
 use core::num::NonZeroU16;
 use core::pin::pin;
 use core::time::Duration;
@@ -96,7 +97,7 @@ pub type OutsideFrame = Frame<Vec<u8>, Vec<u8>>;
     key = u16,
     placement = teatro::SiloOnly,
 )]
-pub trait SessionsApi<K: Channels> {
+pub trait SessionsApi<K: Channels, B: 'static> {
     #[accepts]
     #[silo_only]
     fn inbound(_: Inbound<K>);
@@ -274,13 +275,13 @@ enum Finding<K: Channels> {
 }
 
 /// Takes the report of one task to the shard that spawned it.
-struct Reporter<S: Silo> {
+struct Reporter<S: Silo, B: 'static> {
     silo: &'static S,
-    shard: GrainId<SessionsApi<ChannelsOf<S>>>,
+    shard: GrainId<SessionsApi<ChannelsOf<S>, B>>,
     reports: <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>,
 }
 
-impl<S: Border> Reporter<S> {
+impl<S: Border<B>, B: 'static> Reporter<S, B> {
     /// Queue `finding` for the shard to read in its next turn.
     fn report(&self, finding: Finding<ChannelsOf<S>>) {
         let _shard_gone = ChannelsOf::<S>::try_send(&self.reports, Report(finding));
@@ -309,19 +310,19 @@ impl<S: Border> Reporter<S> {
 /// answer's sender is dropped, which tells the peer that there is no reply.
 /// Only then does the shard hear that the peer was answered, as a drain
 /// waits for that.
-struct Admitted<S: Border>(Option<Unanswered<S>>);
+struct Admitted<S: Border<B>, B: 'static>(Option<Unanswered<S, B>>);
 
-struct Unanswered<S: Border> {
-    reporter: Reporter<S>,
+struct Unanswered<S: Border<B>, B: 'static> {
+    reporter: Reporter<S, B>,
     session: SessionKey,
     call: u64,
     answer: <ChannelsOf<S> as Channels>::Sender<Answer>,
 }
 
-impl<S: Border> Admitted<S> {
+impl<S: Border<B>, B: 'static> Admitted<S, B> {
     /// Answer the peer with `answer`, or tell it that there is none, unless
     /// that was done, and hand back the reporter to wake the shard with.
-    fn end(&mut self, answer: Option<Answer>) -> Option<Reporter<S>> {
+    fn end(&mut self, answer: Option<Answer>) -> Option<Reporter<S, B>> {
         let Unanswered {
             reporter,
             session,
@@ -346,7 +347,7 @@ impl<S: Border> Admitted<S> {
     }
 }
 
-impl<S: Border> Drop for Admitted<S> {
+impl<S: Border<B>, B: 'static> Drop for Admitted<S, B> {
     fn drop(&mut self) {
         // A drop cannot wait to post the wake-up. A place matters only to a
         // later message, whose turn reads the report first, and a drain wakes
@@ -355,23 +356,91 @@ impl<S: Border> Drop for Admitted<S> {
     }
 }
 
-/// A silo that can be a border: it spawns `Send` tasks and reaches the
-/// plugs and its own session shards from them. Every silo on a
-/// work-stealing binding that routes [`AuthenticateApi`], [`AuthorizeApi`]
-/// and [`SessionsApi`] has it.
-pub trait Border:
+/// A silo that has the plugs and the sessions of the border `B`: it spawns
+/// `Send` tasks and reaches them from those. Every silo on a work-stealing
+/// binding that routes [`AuthenticateApi<B>`], [`AuthorizeApi<B>`] and
+/// [`SessionsApi<_, B>`](SessionsApi) has it.
+///
+/// `B` is a marker type of the application's that names the border, and is
+/// never built. Each border of a silo has plugs and sessions of its own, so a
+/// border without plugs does not build, whatever another one of the silo
+/// routes:
+///
+/// ```
+/// # use teatro_router::{AuthenticateApi, AuthorizeApi, Border, SessionsApi};
+/// # use teatro_silo::{Host, Silo, SiloConfig, Standalone, routes};
+/// # use teatro_tokio::{Tokio, TokioChannels};
+/// struct Plant;
+///
+/// # pub struct App {
+/// #     binding: Tokio,
+/// #     config: SiloConfig,
+/// #     authenticate: Host<AuthenticateApi<Plant>, App>,
+/// #     authorize: Host<AuthorizeApi<Plant>, App>,
+/// #     sessions: Host<SessionsApi<TokioChannels, Plant>, App>,
+/// # }
+/// # impl Silo for App {
+/// #     type Binding = Tokio;
+/// #     type Cluster = Standalone;
+/// #     fn binding(&self) -> &Tokio { &self.binding }
+/// #     fn config(&self) -> &SiloConfig { &self.config }
+/// # }
+/// routes!(App {
+///     AuthenticateApi<Plant> => authenticate,
+///     AuthorizeApi<Plant> => authorize,
+///     SessionsApi<TokioChannels, Plant> => sessions,
+/// });
+///
+/// fn border<S: Border<Plant>>() {}
+/// const _: fn() = border::<App>;
+/// # fn main() {}
+/// ```
+///
+/// With no authorisation plug but that of another border, it does not:
+///
+/// ```compile_fail,E0277
+/// # use teatro_router::{AuthenticateApi, AuthorizeApi, Border, SessionsApi};
+/// # use teatro_silo::{Host, Silo, SiloConfig, Standalone, routes};
+/// # use teatro_tokio::{Tokio, TokioChannels};
+/// struct Plant;
+/// struct Office;
+///
+/// # pub struct App {
+/// #     binding: Tokio,
+/// #     config: SiloConfig,
+/// #     authenticate: Host<AuthenticateApi<Plant>, App>,
+/// #     authorize: Host<AuthorizeApi<Office>, App>,
+/// #     sessions: Host<SessionsApi<TokioChannels, Plant>, App>,
+/// # }
+/// # impl Silo for App {
+/// #     type Binding = Tokio;
+/// #     type Cluster = Standalone;
+/// #     fn binding(&self) -> &Tokio { &self.binding }
+/// #     fn config(&self) -> &SiloConfig { &self.config }
+/// # }
+/// routes!(App {
+///     AuthenticateApi<Plant> => authenticate,
+///     AuthorizeApi<Office> => authorize,
+///     SessionsApi<TokioChannels, Plant> => sessions,
+/// });
+///
+/// fn border<S: Border<Plant>>() {}
+/// const _: fn() = border::<App>;
+/// # fn main() {}
+/// ```
+pub trait Border<B: 'static>:
     Silo<Binding: Spawn + Binding<Sleep: Send>>
-    + Reach<AuthenticateApi, Authenticate>
-    + Reach<AuthorizeApi, Decide>
-    + Reach<SessionsApi<ChannelsOf<Self>>, Reported>
+    + Reach<AuthenticateApi<B>, Authenticate>
+    + Reach<AuthorizeApi<B>, Decide>
+    + Reach<SessionsApi<ChannelsOf<Self>, B>, Reported>
 {
 }
 
-impl<S> Border for S where
+impl<S, B: 'static> Border<B> for S where
     S: Silo<Binding: Spawn + Binding<Sleep: Send>>
-        + Reach<AuthenticateApi, Authenticate>
-        + Reach<AuthorizeApi, Decide>
-        + Reach<SessionsApi<ChannelsOf<S>>, Reported>
+        + Reach<AuthenticateApi<B>, Authenticate>
+        + Reach<AuthorizeApi<B>, Decide>
+        + Reach<SessionsApi<ChannelsOf<S>, B>, Reported>
 {
 }
 
@@ -678,8 +747,10 @@ fn room(capacity: Capacity, used: usize) -> bool {
 /// timer, and so does the plug's answer about them: no frame enters without a
 /// turn, which checks them first.
 #[derive(Dispatch)]
-struct Sessions<S: Silo> {
+struct Sessions<S: Silo, B: 'static> {
     config: RouterConfig,
+    /// The border the sessions are of, whose plugs they ask.
+    border: PhantomData<fn() -> B>,
     exports: Arc<Exports<S>>,
     /// The sessions being authenticated; none of them is in `open`.
     opening: HashMap<SessionKey, Opening<ChannelsOf<S>>>,
@@ -707,7 +778,7 @@ struct Sessions<S: Silo> {
     sweep: Duration,
 }
 
-impl<S: Silo> fmt::Debug for Sessions<S> {
+impl<S: Silo, B> fmt::Debug for Sessions<S, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sessions")
             .field("config", &self.config)
@@ -718,19 +789,20 @@ impl<S: Silo> fmt::Debug for Sessions<S> {
     }
 }
 
-impl<S: Silo> Grain for Sessions<S> {
-    type Interface = SessionsApi<ChannelsOf<S>>;
+impl<S: Silo, B: 'static> Grain for Sessions<S, B> {
+    type Interface = SessionsApi<ChannelsOf<S>, B>;
     type Error = Infallible;
 }
 
-impl<S: Silo> Pinned for Sessions<S> {}
+impl<S: Silo, B: 'static> Pinned for Sessions<S, B> {}
 
-impl<S: Silo> Sessions<S> {
+impl<S: Silo, B: 'static> Sessions<S, B> {
     /// A shard with `config`, proxying what `exports` lists.
     fn new(config: RouterConfig, exports: Arc<Exports<S>>) -> Self {
         let (reports, reported) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         Self {
             config,
+            border: PhantomData,
             exports,
             opening: HashMap::new(),
             open: HashMap::new(),
@@ -832,14 +904,14 @@ impl<S: Silo> Sessions<S> {
 /// [`Infallible`] and the receiver of [`Report`] are `Send + Sync`, and the
 /// receiver of [`Infallible`] is `Send`. On a silo named in full, the compiler
 /// sees that by itself.
-pub fn pin_sessions<S>(
+pub fn pin_sessions<B: 'static, S>(
     boot: &mut Boot<S>,
     hosted: HostConfig,
     config: RouterConfig,
     exports: &Arc<Exports<S>>,
-) -> Host<SessionsApi<ChannelsOf<S>>, S>
+) -> Host<SessionsApi<ChannelsOf<S>, B>, S>
 where
-    S: Border + SharedRoute<SessionsApi<ChannelsOf<S>>>,
+    S: Border<B> + SharedRoute<SessionsApi<ChannelsOf<S>, B>>,
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
     <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Report<ChannelsOf<S>>>: Send + Sync,
@@ -847,7 +919,7 @@ where
     <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
 {
     let shards: Vec<_> = (0..config.session_shards.get())
-        .map(|key| (key, Sessions::new(config, Arc::clone(exports))))
+        .map(|key| (key, Sessions::<S, B>::new(config, Arc::clone(exports))))
         .collect();
     let reports: Vec<_> = shards
         .iter()
@@ -856,7 +928,7 @@ where
     boot.on_drain(move |silo| {
         let drained: Vec<_> = reports
             .iter()
-            .map(|(key, reports)| drain(silo, *key, reports))
+            .map(|(key, reports)| drain::<S, B>(silo, *key, reports))
             .collect();
         async move {
             join_all(drained).await;
@@ -904,26 +976,28 @@ where
 /// shard may go on as before, so call it again. Until that succeeds, or when
 /// nobody calls it at all, a session goes by what the plugs said before for up
 /// to [`reauthenticate_every`](RouterConfig::reauthenticate_every).
-pub async fn reauthenticate<S>(
+pub async fn reauthenticate<B: 'static, S>(
     silo: &'static S,
     router: &RouterConfig,
     who: Reauthenticate,
 ) -> Result<(), CallError>
 where
-    S: Reach<SessionsApi<ChannelsOf<S>>, Reauthenticate>,
+    S: Reach<SessionsApi<ChannelsOf<S>, B>, Reauthenticate>,
 {
-    let told =
-        (0..router.session_shards.get()).map(|shard| silo.ask(GrainId::new(shard), who.clone()));
+    let told = (0..router.session_shards.get()).map(|shard| {
+        let shard = GrainId::<SessionsApi<ChannelsOf<S>, B>>::new(shard);
+        silo.ask(shard, who.clone())
+    });
     join_all(told).await.into_iter().collect()
 }
 
 /// Tell the shard `key` that the silo drains, through its channel for
 /// `reports`, and wait until it owes no answer, or is gone.
-fn drain<S: Border>(
+fn drain<S: Border<B>, B: 'static>(
     silo: &'static S,
     key: u16,
     reports: &<ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>,
-) -> impl Future<Output = ()> + use<S> {
+) -> impl Future<Output = ()> + use<S, B> {
     let (owing, mut owed) = ChannelsOf::<S>::channel(Capacity::ONE);
     let _shard_gone = ChannelsOf::<S>::try_send(reports, Report(Finding::Draining(owing)));
     async move {
@@ -954,14 +1028,14 @@ async fn within<S: Silo, F: Future>(
 }
 
 /// The turns of a shard, on silo `S`.
-struct Turn<'a, S: Border> {
-    shard: &'a mut Sessions<S>,
+struct Turn<'a, S: Border<B>, B: 'static> {
+    shard: &'a mut Sessions<S, B>,
     silo: &'static S,
     key: u16,
     now: Duration,
 }
 
-impl<S: Border> Turn<'_, S>
+impl<S: Border<B>, B: 'static> Turn<'_, S, B>
 where
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send,
     <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>: Send,
@@ -988,7 +1062,7 @@ where
         }))
     }
 
-    fn reporter(&self) -> Reporter<S> {
+    fn reporter(&self) -> Reporter<S, B> {
         Reporter {
             silo: self.silo,
             shard: GrainId::new(self.key),
@@ -1200,7 +1274,10 @@ where
         let max = self.shard.config.max_identity_len;
         let (task, left) = ChannelsOf::<S>::channel(Capacity::ONE);
         let asking = async move {
-            let asked = silo.ask(GrainId::new(()), Authenticate { credentials });
+            let asked = silo.ask(
+                GrainId::<AuthenticateApi<B>>::new(()),
+                Authenticate { credentials },
+            );
             let subject = within(silo, timeout, asked)
                 .await
                 .and_then(Result::ok)
@@ -1588,7 +1665,7 @@ where
         let timeout = self.shard.config.plug_timeout;
         let key = session.clone();
         let task = async move {
-            let asked = silo.ask(GrainId::new(()), question);
+            let asked = silo.ask(GrainId::<AuthorizeApi<B>>::new(()), question);
             let decision = within(silo, timeout, asked)
                 .await
                 .and_then(Result::ok)
@@ -1710,9 +1787,9 @@ where
 macro_rules! handle {
     ($($message:ident$(<$k:ident>)? => |$turn:ident, $msg:ident| $body:block)*) => {
         $(
-            impl<S> Handle<$message$(<$k<S>>)?, Cx<S, SessionsApi<ChannelsOf<S>>>> for Sessions<S>
+            impl<S, B: 'static> Handle<$message$(<$k<S>>)?, Cx<S, SessionsApi<ChannelsOf<S>, B>>> for Sessions<S, B>
             where
-                S: Border,
+                S: Border<B>,
                 <ChannelsOf<S> as Channels>::Sender<Answer>: Send,
                 <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>: Send,
                 <ChannelsOf<S> as Channels>::Receiver<Report<ChannelsOf<S>>>: Send,
@@ -1722,7 +1799,7 @@ macro_rules! handle {
                 fn handle(
                     &mut self,
                     $msg: $message$(<$k<S>>)?,
-                    cx: &mut Cx<S, SessionsApi<ChannelsOf<S>>>,
+                    cx: &mut Cx<S, SessionsApi<ChannelsOf<S>, B>>,
                 ) -> impl Future<Output = Result<(), Infallible>> + Send {
                     let silo = cx.silo();
                     let mut $turn = Turn {

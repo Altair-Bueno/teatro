@@ -26,6 +26,7 @@ use teatro::system::Header;
 use teatro::system::Kind;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
+use teatro_silo::Silo;
 
 use crate::config::RouterConfig;
 use crate::exports::Answer;
@@ -61,21 +62,22 @@ impl Default for HttpConfig {
     }
 }
 
-/// A silo that can serve the HTTP front-end: it reaches its session shards
-/// from any thread, and its channels carry answers between threads.
-pub trait Front:
-    Reach<SessionsApi<ChannelsOf<Self>>, Inbound<ChannelsOf<Self>>>
-    + Reach<SessionsApi<ChannelsOf<Self>>, Refresh<ChannelsOf<Self>>>
+/// A silo that can serve the HTTP front-end of the border `B`: it reaches the
+/// session shards of that one from any thread, and its channels carry answers
+/// between threads.
+pub trait Front<B: 'static>:
+    Reach<SessionsApi<ChannelsOf<Self>, B>, Inbound<ChannelsOf<Self>>>
+    + Reach<SessionsApi<ChannelsOf<Self>, B>, Refresh<ChannelsOf<Self>>>
 {
 }
 
-impl<S> Front for S where
-    S: Reach<SessionsApi<ChannelsOf<S>>, Inbound<ChannelsOf<S>>>
-        + Reach<SessionsApi<ChannelsOf<S>>, Refresh<ChannelsOf<S>>>
+impl<S, B: 'static> Front<B> for S where
+    S: Reach<SessionsApi<ChannelsOf<S>, B>, Inbound<ChannelsOf<S>>>
+        + Reach<SessionsApi<ChannelsOf<S>, B>, Refresh<ChannelsOf<S>>>
 {
 }
 
-struct Shared<S: Front> {
+struct Shared<S: Silo> {
     silo: &'static S,
     router: RouterConfig,
     exports: Arc<Exports<S>>,
@@ -88,8 +90,8 @@ pub fn session_of(token: &[u8]) -> SessionKey {
     SessionKey(Sha256::digest(token).to_vec())
 }
 
-/// The HTTP front-end of the border silo `silo`: a border binding that
-/// terminates bearer tokens and hands each request to its session as a
+/// The HTTP front-end of the border `B` of the silo `silo`: a border binding
+/// that terminates bearer tokens and hands each request to its session as a
 /// frame. Serve it with any `axum` server, behind TLS.
 ///
 /// TLS is what keeps a third party from replaying requests, so plain HTTP
@@ -148,7 +150,7 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// | `425 Too Early` | the request came in TLS early data, as its `Early-Data` header says |
 /// | `502 Bad Gateway` | the message may have run: the turn of a call failed, the response timeout passed, or nobody knows whether the message, a one-way one included, reached the grain |
 /// | `503 Service Unavailable` | the border silo drains, a capacity of the router was reached, no grain could be reached, or the grain had no room, on any silo of the domain: the message never ran, so sending it again is safe |
-pub fn front<S: Front>(
+pub fn front<B: 'static, S: Front<B>>(
     silo: &'static S,
     router: RouterConfig,
     exports: Arc<Exports<S>>,
@@ -164,15 +166,15 @@ where
         exports,
     });
     Router::new()
-        .route("/call/{interface}/{message}/{key}", post(call::<S>))
-        .route("/send/{interface}/{message}/{key}", post(send::<S>))
+        .route("/call/{interface}/{message}/{key}", post(call::<B, S>))
+        .route("/send/{interface}/{message}/{key}", post(send::<B, S>))
         .layer(DefaultBodyLimit::max(config.max_body))
         .with_state(shared)
 }
 
 type Named = Path<(String, String, String)>;
 
-async fn call<S: Front>(
+async fn call<B: 'static, S: Front<B>>(
     state: State<Arc<Shared<S>>>,
     path: Named,
     headers: HeaderMap,
@@ -182,10 +184,10 @@ where
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
 {
-    handle(state, path, &headers, body, Kind::Call(0)).await
+    handle::<B, S>(state, path, &headers, body, Kind::Call(0)).await
 }
 
-async fn send<S: Front>(
+async fn send<B: 'static, S: Front<B>>(
     state: State<Arc<Shared<S>>>,
     path: Named,
     headers: HeaderMap,
@@ -195,7 +197,7 @@ where
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
 {
-    handle(state, path, &headers, body, Kind::Send).await
+    handle::<B, S>(state, path, &headers, body, Kind::Send).await
 }
 
 fn unauthorized() -> Response {
@@ -229,7 +231,7 @@ fn bearer(headers: &HeaderMap) -> Option<&[u8]> {
     (!token.is_empty()).then_some(token)
 }
 
-async fn handle<S: Front>(
+async fn handle<B: 'static, S: Front<B>>(
     State(shared): State<Arc<Shared<S>>>,
     Path((interface, message, key)): Named,
     headers: &HeaderMap,
@@ -252,7 +254,7 @@ where
     if let Some(previous) = headers.get(REFRESHES) {
         let session = session_of(previous.as_bytes());
         let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
-        let to = GrainId::new(shard_of(&session, shards));
+        let to = GrainId::<SessionsApi<ChannelsOf<S>, B>>::new(shard_of(&session, shards));
         let refresh = Refresh {
             session,
             credentials: Credentials::bearer(token.clone()),
@@ -292,7 +294,7 @@ where
         id: None,
     };
     let session = session_of(&token);
-    let to = GrainId::new(shard_of(&session, shards));
+    let to = GrainId::<SessionsApi<ChannelsOf<S>, B>>::new(shard_of(&session, shards));
     let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
     let inbound = Inbound {
         session,

@@ -44,6 +44,7 @@ use crate::silo::CounterApi;
 use crate::silo::EPOCH;
 use crate::silo::Get;
 use crate::silo::Hold;
+use crate::silo::Plant;
 use crate::silo::Started;
 use crate::silo::encoded;
 use crate::silo::start_with;
@@ -52,7 +53,7 @@ const SECRET: &[u8] = b"a key only the issuer and the border know";
 const ISSUER: &str = "https://issuer.test";
 const AUDIENCE: &str = "teatro-border";
 
-fn authenticator(leeway: Duration) -> TokenAuthenticator {
+fn authenticator(leeway: Duration) -> TokenAuthenticator<Plant> {
     let own = || KeyRule::EqualsAttribute(b"device".to_vec());
     let grants = GrantTable::new()
         .scope("counter:add", Grant::call::<CounterApi, Add>(own()))
@@ -87,10 +88,10 @@ fn border_with(router: RouterConfig, hosted: HostConfig) -> (Started, Router) {
     let started = start_with(router, hosted, |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), authenticator(Duration::ZERO)),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
+            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
         )
     });
-    let http = front(
+    let http = front::<Plant, _>(
         started.silo,
         router,
         Arc::clone(&started.exports),
@@ -613,7 +614,8 @@ async fn a_replaced_token_ends_when_sessions_authenticate_again() {
         let refresh = request("call", 7, &Get, Some(&narrow), Some(&wide));
         assert_eq!(send(&http, refresh).await, ok(1));
         if told {
-            let done = reauthenticate(border.silo, &router, Reauthenticate::Everyone).await;
+            let done =
+                reauthenticate::<Plant, _>(border.silo, &router, Reauthenticate::Everyone).await;
             assert_eq!(done, Ok(()));
         } else {
             tokio::time::advance(every).await;

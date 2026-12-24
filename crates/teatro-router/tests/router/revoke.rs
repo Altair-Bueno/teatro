@@ -42,6 +42,7 @@ use crate::silo::Add;
 use crate::silo::CounterApi;
 use crate::silo::Get;
 use crate::silo::Hold;
+use crate::silo::Plant;
 use crate::silo::Started;
 use crate::silo::call;
 use crate::silo::recv;
@@ -141,7 +142,10 @@ impl Peers {
     /// Tell the shards about `who`, as the operator's code does.
     async fn tell(&self, who: Reauthenticate) {
         let silo = self.border.silo;
-        assert_eq!(reauthenticate(silo, &silo.router, who).await, Ok(()));
+        assert_eq!(
+            reauthenticate::<Plant, _>(silo, &silo.router, who).await,
+            Ok(())
+        );
     }
 
     /// Have alice's sessions go stale, as `by` says.
@@ -716,12 +720,14 @@ async fn a_frame_posted_right_after_the_word_is_held() {
     let border = start(router(), |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), crate::plugs::table()),
-            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject),
+            shared::pin_all(boot, HostConfig::default(), GrantsFromSubject::new()),
         )
     });
     let served = border.submit("s", Some("alice"), get()).await;
     assert_eq!(served, Some(replied(&0_u32)));
-    let told = reauthenticate(border.silo, &border.silo.router, Reauthenticate::Everyone).await;
+    let told =
+        reauthenticate::<Plant, _>(border.silo, &border.silo.router, Reauthenticate::Everyone)
+            .await;
     assert_eq!(told, Ok(()));
     let next = border.submit("s", Some("mallory"), get()).await;
     assert_eq!(next, Some(refused(Refusal::Unauthenticated)));
