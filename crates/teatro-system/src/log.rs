@@ -1,4 +1,111 @@
 //! The log that keeps the messages of persistent channels.
+//!
+//! Read this to write a log: your own database or file. A persistent channel
+//! keeps in it the messages it has not settled yet. The log is a capability of
+//! the silo that reads the channel, whose only key is `()`, as one log serves
+//! every interface of a silo. The channel alone writes it, one request after
+//! the other.
+//!
+//! What the channel sends, here as a function over any context that reaches the
+//! log:
+//!
+//! ```
+//! use teatro::messaging::CallError;
+//! use teatro::placement::LocalOnSilo;
+//! use teatro::system::log::{Append, LogApi, Unsettled};
+//!
+//! /// Stores a message, and answers its position.
+//! pub async fn keep<C>(cx: &mut C, message: Unsettled) -> Result<Option<u64>, CallError>
+//! where
+//!     C: LocalOnSilo<LogApi, Append>,
+//! {
+//!     let messages = vec![message];
+//!     cx.call_on_silo(&(), Append { messages }).await
+//! }
+//! ```
+//!
+//! The conformance tests have a log kept in memory, `Journal` in
+//! `teatro-conformance/src/replay/channel.rs`.
+//!
+//! An *entry* is a message with its position. A [`Line`] is what waits for one
+//! grain. The channel stores with [`Append`], asks how far the log got with
+//! [`Identify`], finds what waits with [`Lines`] and [`Read`], and drops what
+//! is settled with [`ForgetEntries`].
+//!
+//! # Stored before answered
+//!
+//! When an [`Append`] is answered, its messages survive the end of the process.
+//! What else they survive, such as a loss of power, is the log's to say.
+//!
+//! # All or none
+//!
+//! One [`Append`] stores every message of it, or none. Their positions follow
+//! each other without a gap, in the order given. Without messages, nothing is
+//! stored and the reply is `None`.
+//!
+//! A log that cannot store them all at once fails the turn. The channel sends
+//! no more in one request than its settings allow, so a log with a limit of its
+//! own names it to whoever chooses them.
+//!
+//! # No position twice
+//!
+//! Positions rise over the whole log, across lines, and none is ever given out
+//! again, not even after the newest entry was forgotten and the log opened
+//! again.
+//!
+//! # The newest position tells what was stored
+//!
+//! An answer to [`Identify`] counts every [`Append`] asked for before it,
+//! whether that turn ended, failed or was dropped, and one that is not stored
+//! by then never is. So if the newest position rose over a failed [`Append`],
+//! all of its messages were stored, at the positions that end there; otherwise
+//! none were.
+//!
+//! # One identity
+//!
+//! [`Identify`] answers the same
+//! [`ChannelId`] for as long as positions go
+//! on. A log draws it at random when it is created and keeps it. A log that was
+//! restored from a backup, or copied, must be given a new one before it is
+//! used: under the old one, positions that grains settled would be given out
+//! again, and those messages dropped.
+//!
+//! A log may get a new one while a channel uses it, with or without entries.
+//! It then has to fail everything else until it was asked [`Identify`], also
+//! what was sent to the log before and is still to be done. The channel asks
+//! again after a request that failed or had no answer, so one that has nothing
+//! to do does not notice, and sends nothing else until it has the answer, as
+//! its positions may be those of other messages here. Then it goes on with what
+//! this log has:
+//!
+//! - whoever waited for an [`Append`] hears that its message may be
+//!   [lost](crate::link::Loss::Lost), as a copy may hold it;
+//! - entries of the log before that this one lacks are gone, and as the channel
+//!   no longer has them it can only trace an error;
+//! - entries that a grain settled before the log was copied, and that the copy
+//!   still holds, run once more.
+//!
+//! # Time to live
+//!
+//! The log only keeps when an entry [expires](Unsettled::expires): it drops no
+//! entry by itself.
+//!
+//! # Reading
+//!
+//! Following the pages of [`Lines`] misses no line that had an entry all along,
+//! whatever was appended or forgotten meanwhile. The order of lines is the
+//! log's to choose. A [`Read`] returns the oldest entries first.
+//!
+//! # Failed turns
+//!
+//! A turn may fail, or never be answered. Then nothing is known:
+//!
+//! - of an [`Append`], whether its messages were stored, which [`Identify`]
+//!   tells;
+//! - of a [`ForgetEntries`], which of its entries are gone, so it is sent
+//!   again, and sending it again must do no harm.
+//!
+//! [`Identify`], [`Lines`] and [`Read`] change nothing.
 
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
@@ -10,51 +117,9 @@ use teatro_core::Message;
 use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
 
-/// The log in which a persistent channel keeps the messages it has not
-/// settled yet: a capability of the silo that reads the channel, whose only
-/// key is `()`, as one log serves every interface of a silo.
+/// The log in which a persistent channel keeps what it has not settled yet.
 ///
-/// The channel alone writes it, one request after the other. An *entry* is a
-/// message with its position; a [`Line`] is what waits for one grain.
-///
-/// Whoever writes a log keeps to this:
-///
-/// - **Stored before answered.** When [`Append`] is answered, its messages
-///   survive the end of the process. What else they survive, such as a loss of
-///   power, is the log's to say.
-/// - **All or none.** One [`Append`] stores every message of it, or none.
-/// - **No position twice.** Positions rise over the whole log, across lines,
-///   and none is ever given out again, not even after the newest entry was
-///   forgotten and the log opened again.
-/// - **The newest position tells what was stored.** An answer to [`Identify`]
-///   counts every [`Append`] asked for before it, whether that turn ended,
-///   failed or was dropped, and one that is not stored by then never is. So if
-///   the newest position rose over a failed [`Append`], all of its messages
-///   were stored, at the positions that end there; otherwise none were.
-/// - **One identity.** [`Identify`] answers the same [`ChannelId`] for as long
-///   as positions go on. A log that was restored from a backup, or copied, must
-///   be given a new one before it is used: under the old one, positions that
-///   grains settled would be given out again, and those messages dropped.
-///
-///   It may get a new one while a channel uses it, with or without entries. It
-///   then has to fail everything else until it was asked [`Identify`], also
-///   what was sent to the log before and is still to be done. The channel asks
-///   again after a request that failed or had no answer, so one that has
-///   nothing to do does not notice, and sends nothing else until it has the
-///   answer, as its positions may be those of other messages here. Then it
-///   goes on with what this log has: whoever waited for an [`Append`] hears
-///   that its message may be [lost](crate::Loss::Lost), as a copy may hold it.
-///   Entries of the log before that this one lacks are gone, and as the channel
-///   no longer has them it can only trace an error. Those a grain settled
-///   before the log was copied, and that the copy still holds, run once more.
-///
-/// A turn may fail, or never be answered. Then nothing is known:
-///
-/// - of an [`Append`], whether its messages were stored, which [`Identify`]
-///   tells;
-/// - of a [`ForgetEntries`], which of its entries are gone, so it is sent
-///   again;
-/// - [`Identify`], [`Lines`] and [`Read`] change nothing.
+/// See [the module](crate::log) for what a log must keep.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.log",
@@ -123,13 +188,10 @@ pub struct Unsettled {
     pub expires: Option<Duration>,
 }
 
-/// Store messages; the reply is the position of the first one, and the others
-/// follow it without a gap, in the order given. Without messages, nothing is
-/// stored and the reply is `None`.
+/// Store messages; the reply is the position of the first one, or `None`
+/// without messages.
 ///
-/// A log that cannot store them all at once fails the turn. The channel sends
-/// no more in one request than its settings allow, so a log with a limit of its
-/// own names it to whoever chooses them.
+/// See [all or none](crate::log#all-or-none).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Append {
     /// The messages, those of one grain in the order they are to run in.
@@ -141,9 +203,8 @@ impl Message for Append {
     type Reply = Option<u64>;
 }
 
-/// Ask for the next page of the lines that have entries, in an order of the
-/// log's choosing. Following the pages misses no line that had an entry all
-/// along, whatever was appended or forgotten meanwhile.
+/// Ask for the next page of the lines that have entries: see
+/// [reading](crate::log#reading).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lines {
     /// Where the previous page ended, its [`next`](LinePage::next), or `None`
