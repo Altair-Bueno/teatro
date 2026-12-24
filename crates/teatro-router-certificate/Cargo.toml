@@ -20,7 +20,10 @@ x509-parser = { workspace = true }
 [dev-dependencies]
 teatro-router-fixtures = { workspace = true }
 rcgen = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
+serde = { workspace = true }
+teatro-postcard = { workspace = true }
+teatro-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 
 [lints]
 workspace = true

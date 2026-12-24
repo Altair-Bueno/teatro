@@ -1,11 +1,185 @@
-//! The authentication plug of
-//! [`teatro-router`](teatro_router) for peers that present a client
-//! certificate: [`CertificateAuthenticator`].
+//! The authentication plug of [`teatro-router`](teatro_router) for peers that
+//! present a client certificate: [`CertificateAuthenticator`].
 //!
-//! It asks the [`AttributeTable`](teatro_router::authorize::AttributeTable) of
-//! `teatro-router` what the border's operator knows about each peer. Pin both,
-//! and route [`AuthenticateApi`] to the authenticator and [`AttributesApi`] to
-//! the table.
+//! Pick it when your peers hold certificates that your own authority issued,
+//! such as machines and edge silos over mutual TLS. For bearer tokens, use
+//! `teatro-router-token`.
+//!
+//! # A border that knows its peers
+//!
+//! A border silo pins the authenticator, the table of what the operator knows
+//! about each peer, and a policy that says what they may do. Here the edge
+//! silo of one device may call that device and no other.
+//!
+//! ```no_run
+//! use core::time::Duration;
+//! use std::time::SystemTime;
+//! use std::time::UNIX_EPOCH;
+//!
+//! use serde::Deserialize;
+//! use serde::Serialize;
+//! use teatro::time::Clock;
+//! use teatro_router::authenticate::AuthenticateApi;
+//! use teatro_router::authenticate::Attributes;
+//! use teatro_router::authorize::AttributeTable;
+//! use teatro_router::authorize::AttributesApi;
+//! use teatro_router::authorize::AuthorizeApi;
+//! use teatro_router::authorize::Grant;
+//! use teatro_router::authorize::KeyRule;
+//! use teatro_router::authorize::Rule;
+//! use teatro_router::authorize::RulePolicy;
+//! use teatro_router::authorize::RulePolicyConfig;
+//! use teatro_router::border::encoded_key;
+//! use teatro_router_certificate::CertificateAuthenticator;
+//! use teatro_postcard::Postcard;
+//! use teatro_silo::Boot;
+//! use teatro_silo::FrameSize;
+//! use teatro_silo::Host;
+//! use teatro_silo::HostConfig;
+//! use teatro_silo::SendTask;
+//! use teatro_silo::Silo;
+//! use teatro_silo::SiloConfig;
+//! use teatro_silo::Standalone;
+//! use teatro_silo::shared;
+//! use teatro_tokio::Tokio;
+//! use teatro::system::spawn::SpawnApi;
+//!
+//! #[teatro::interface(
+//!     name = "doc.device",
+//!     version = 1,
+//!     key = u32,
+//!     placement = teatro::placement::Anywhere,
+//!     derive(Serialize, Deserialize),
+//! )]
+//! trait DeviceApi {
+//!     fn switch(on: bool);
+//! }
+//!
+//! /// Names this border, apart from any other of the same silo.
+//! struct Plant;
+//!
+//! struct Edge {
+//!     binding: Tokio,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<SendTask>, Self>,
+//!     authenticate: Host<AuthenticateApi<Plant>, Self>,
+//!     authorize: Host<AuthorizeApi<Plant>, Self>,
+//!     attributes: Host<AttributesApi<Plant>, Self>,
+//! }
+//!
+//! impl Silo for Edge {
+//!     type Binding = Tokio;
+//!     type Cluster = Standalone;
+//!
+//!     fn binding(&self) -> &Tokio {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//! }
+//!
+//! // Certificates expire, so this must be the time since the Unix epoch.
+//! impl Clock for Edge {
+//!     type Instant = Duration;
+//!
+//!     fn now(&self) -> Duration {
+//!         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Edge {
+//!     SpawnApi<SendTask> => spawner,
+//!     AuthenticateApi<Plant> => authenticate,
+//!     AuthorizeApi<Plant> => authorize,
+//!     AttributesApi<Plant> => attributes,
+//! });
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     // What the operator knows: who belongs to which device.
+//!     let table = AttributeTable::new().attribute(
+//!         "spiffe://plant.example/edge/7",
+//!         "device",
+//!         encoded_key::<DeviceApi, _>(&Postcard, &7, FrameSize { first: 16, limit: 64 })?,
+//!     );
+//!     // What that lets them do: switch the device listed for them.
+//!     let own = KeyRule::EqualsAttribute(b"device".to_vec());
+//!     let policy = RulePolicy::new(
+//!         RulePolicyConfig::builder()
+//!             .rules(vec![Rule {
+//!                 attributes: Attributes::default(),
+//!                 grants: vec![Grant::call::<DeviceApi, Switch>(own)],
+//!             }])
+//!             .build(),
+//!     );
+//!
+//!     let config = HostConfig::default;
+//!     let mut boot = Boot::new();
+//!     let silo: &'static Edge = Box::leak(Box::new(Edge {
+//!         binding: Tokio::new(tokio::runtime::Handle::current()),
+//!         config: SiloConfig::default(),
+//!         spawner: shared::spawner(&mut boot, config()),
+//!         authenticate: shared::pin_all(&mut boot, config(), CertificateAuthenticator::default()),
+//!         authorize: shared::pin_all(&mut boot, config(), policy),
+//!         attributes: shared::pin_all(&mut boot, config(), table),
+//!     }));
+//!     let _running = boot.start(silo)?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! To let the peers in, host the router's sessions and serve the border with
+//! `teatro-router-tonic`.
+//!
+//! # What a peer must present
+//!
+//! A certificate chain, its own certificate first. **The crate verifies no
+//! certificate**: whoever [vouches](Credentials::vouched) for it did, the chain
+//! and the proof that the peer holds its key, against the roots the border
+//! trusts for its peers. That is the [transport](Vouched::Transport), as TLS
+//! does, or one of the
+//! [`fronts`](CertificateAuthenticatorConfig::fronts) it is configured with,
+//! such as a proxy that ends TLS. Credentials of any other [`Scheme`], and
+//! those that [nobody](Vouched::Nobody) or another front vouches for, are
+//! refused.
+//!
+//! The peer's identity is the one URI among the subject alternative names of
+//! its own certificate, such as a [SPIFFE](https://spiffe.io/) ID its operator
+//! issued. A certificate with no URI there, or with several, is refused. So
+//! whoever may sign certificates under those roots decides who a peer is.
+//!
+//! # What a peer may do
+//!
+//! The certificate grants nothing. The subject has the attributes that the
+//! border's [`AttributeTable`](teatro_router::authorize::AttributeTable) lists for its
+//! identity, and a policy such as [`RulePolicy`](teatro_router::authorize::RulePolicy)
+//! decides what that permits. A peer that the table revokes is refused, and so
+//! is every peer while the table gives no answer. The table is asked each time,
+//! so
+//! [replacing](teatro_router::authorize::AttributeTable#changing-it-while-the-border-runs)
+//! it cuts a peer off, or changes what it may do.
+//!
+//! # Time
+//!
+//! The authenticator reads the silo's [`Clock`], whose
+//! instant must convert into the time since the Unix epoch. **A silo whose
+//! clock does not tell that must not use this authenticator**: by a clock that
+//! counts from the start of the silo no certificate ever expires. A deployment
+//! has to get the time first, from NTP or a real-time clock, or authenticate
+//! its peers with a grain of its own.
+//!
+//! - An expired certificate is refused, and the subject's
+//!   [`renew_after`](Subject::renew_after) is the time left until its
+//!   `notAfter`.
+//! - As a guard, a certificate that is not good yet (`notBefore`) by the clock
+//!   is refused, which a silo that counts from its start finds of every
+//!   certificate issued later after 1970 than it has been running. One said to
+//!   be good since 1970 or before passes.
+//! - Whoever vouches for the certificate checks both dates too. Where its clock
+//!   is ahead of the silo's, a certificate issued moments ago may be refused
+//!   until the silo's clock catches up.
 #![no_std]
 
 extern crate alloc;
@@ -67,44 +241,12 @@ pub struct CertificateAuthenticatorConfig {
     pub fronts: HashSet<FrontName>,
 }
 
-/// The authentication plug for client certificates.
+/// The authentication plug for client certificates, to pin next to its
+/// [`AttributeTable`](teatro_router::authorize::AttributeTable).
 ///
-/// **It verifies no certificate**: whoever
-/// [vouches](Credentials::vouched) for it did, the chain and the proof that the
-/// peer holds its key, against the roots the border trusts for its peers. That
-/// is the [transport](Vouched::Transport), as TLS does, or one of the
-/// [`fronts`](CertificateAuthenticatorConfig::fronts) it is configured with.
-/// Credentials of any other [`Scheme`], and those that
-/// [nobody](Vouched::Nobody) or another front vouches for, are refused.
-///
-/// The identity is the one URI among the subject alternative names of the
-/// peer's own certificate, the first of the chain, such as a
-/// [SPIFFE](https://spiffe.io/) ID its operator issued. A certificate with no
-/// URI there, or with several, is refused. So whoever may sign certificates
-/// under those roots decides who a peer is.
-///
-/// The certificate grants nothing: the subject has the attributes that the
-/// border's [`AttributeTable`](teatro_router::authorize::AttributeTable) lists for its
-/// identity, and a policy such as [`RulePolicy`](teatro_router::authorize::RulePolicy)
-/// decides what it may do. A peer that the table revokes is refused, and so is
-/// every peer while the table gives no answer. The table is asked each time, so
-/// [replacing](teatro_router::authorize::AttributeTable#changing-it-while-the-border-runs)
-/// it cuts a peer off, or changes what it may do. The subject's
-/// [`renew_after`](Subject::renew_after) is the time left until the
-/// certificate's `notAfter`. An expired one is refused.
-///
-/// It is pinned next to its table, and reads the time from the silo's
-/// [`Clock`], whose instant must convert into the time since the Unix
-/// epoch. **A silo whose clock does not tell that must not use this
-/// authenticator**: by a clock that counts from the start of the silo no
-/// certificate ever expires. A deployment has to get the time first, from NTP
-/// or a real-time clock, or authenticate its peers with a grain of its own.
-/// As a guard, a certificate that is not good yet (`notBefore`) by the clock is
-/// refused, which such a silo finds of every certificate issued later after
-/// 1970 than it has been running. One said to be good since 1970 or before
-/// passes. Whoever vouches for the certificate checks both dates too. Where its
-/// clock is ahead of the silo's, a certificate issued moments ago may be
-/// refused until the silo's clock catches up.
+/// **It verifies no certificate**, and needs a silo whose clock tells the
+/// time since the Unix epoch. The [crate page](crate) says what a peer must
+/// present and what it may then do.
 #[derive_where(Debug, Clone, Default, PartialEq, Eq)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct CertificateAuthenticator<B> {
