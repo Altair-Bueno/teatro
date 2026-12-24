@@ -16,8 +16,9 @@ use crate::seed::Domain;
 ///
 /// - [`Among`](Located::Among) all of these, each silo once, when all serve the
 ///   grain [by themselves](Sharing::Each);
-/// - [`At`](Located::At) one of them, chosen by `draw`, a random number, when
-///   any does not;
+/// - [`At`](Located::At) one of those that do [not](Sharing::One), chosen by
+///   `draw`, a random number, when there are any: only they may claim the
+///   grain, so its state and its one activation are with them;
 /// - without any, whether another one [drains](Hosting::Draining).
 #[must_use]
 pub fn pick_advertiser<T: PartialEq>(
@@ -35,14 +36,14 @@ pub fn pick_advertiser<T: PartialEq>(
             Hosting::Withdrawn => {}
         }
     }
-    let chosen = if current.is_empty() { older } else { current };
-    let shared = chosen.iter().all(|(sharing, _)| *sharing == Sharing::Each);
-    let silos = chosen.into_iter().map(|(_, silo)| silo);
-    if !shared {
-        return drawn(silos.collect(), draw).map_or(none, Located::At);
+    let mut chosen = if current.is_empty() { older } else { current };
+    if chosen.iter().any(|(sharing, _)| *sharing == Sharing::One) {
+        chosen.retain(|(sharing, _)| *sharing == Sharing::One);
+        let holders = chosen.into_iter().map(|(_, silo)| silo).collect();
+        return drawn(holders, draw).map_or(none, Located::At);
     }
-    let mut among = Vec::with_capacity(silos.len());
-    for silo in silos {
+    let mut among = Vec::with_capacity(chosen.len());
+    for (_, silo) in chosen {
         if !among.contains(&silo) {
             among.push(silo);
         }
@@ -237,10 +238,15 @@ mod tests {
     }
 
     #[test]
-    fn one_silo_is_drawn_when_the_chosen_disagree() {
-        let mixed = [(1, Open, Each, 'a'), (1, Open, One, 'b')];
-        assert_eq!(pick_advertiser(mixed, 1, 0), Located::At('a'));
-        assert_eq!(pick_advertiser(mixed, 1, 1), Located::At('b'));
+    fn those_that_hold_the_grain_alone_are_drawn_when_the_chosen_disagree() {
+        let mixed = [
+            (1, Open, Each, 'a'),
+            (1, Open, One, 'b'),
+            (1, Open, Each, 'c'),
+            (1, Open, One, 'd'),
+        ];
+        let drawn = [0, 1, 2, 3].map(|draw| pick_advertiser(mixed, 1, draw));
+        assert_eq!(drawn, ['b', 'd', 'b', 'd'].map(Located::At));
     }
 
     #[test]
@@ -252,5 +258,6 @@ mod tests {
         ];
         let set = pick_advertiser(advertisers, 2, 0);
         assert_eq!(set, Located::Among(vec!['c']));
+        assert_eq!(pick_advertiser(advertisers, 3, 0), Located::At('a'));
     }
 }

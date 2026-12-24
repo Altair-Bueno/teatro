@@ -160,8 +160,9 @@
 //!   the same.
 //! - If any says [`Sharing::One`], as all do for most grains and some do during
 //!   a rolling update that changes the kind of grain, answer [`Located::At`]
-//!   one of them. How to choose is the directory's policy: random, hashed,
-//!   closest to the caller or least loaded.
+//!   one of those that do, and never one that says [`Sharing::Each`]. How to
+//!   choose is the directory's policy: random, hashed, closest to the caller or
+//!   least loaded.
 //! - When there are none, the answer tells whether a silo advertises the grain
 //!   as [`Hosting::Draining`].
 //!
@@ -315,7 +316,9 @@ pub enum Sharing {
     /// A sender stays with the silo it was told until it asks the directory
     /// again, as for virtual grains, which one silo holds at a time, and
     /// pinned ones: two silos that pin the same key each keep a state of their
-    /// own, and a later answer may name the other.
+    /// own, and a later answer may name the other. Of the silos
+    /// that [`Locate`] chooses among, those that say this go before those that
+    /// say [`Each`](Self::Each), as only they may claim the grain.
     One,
     /// Every advertiser serves the grain by itself, so a sender may use any of
     /// them for each message, as for pools and stateless grains.
@@ -458,8 +461,8 @@ impl<B: 'static, P: 'static> Message for Locate<B, P> {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Located<P> {
-    /// The silo `P` holds it, or may host it. Its sender stays with that silo
-    /// until it asks again.
+    /// The silo `P` holds it, or may host it as [`Sharing::One`]. Its sender
+    /// stays with that silo until it asks again.
     At(P),
     /// No silo holds it, and each of these [serves it by itself](Sharing::Each),
     /// so its sender may use any of them for each message. Never empty, each

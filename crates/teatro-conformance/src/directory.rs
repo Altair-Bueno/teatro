@@ -914,12 +914,12 @@ pub async fn silos_that_stop_serving_a_key_leave_its_set<H: DirectoryHarness>(mu
     );
 }
 
-/// Advertisers that disagree on the sharing give one of them, and so does a
-/// claim, whatever they advertise.
+/// When advertisers disagree on the sharing, one that says [`Sharing::One`] is
+/// named, and so is the holder of a claim, whatever it advertises.
 ///
 /// Fails when a directory answers a set as long as any silo, or every silo
-/// but the last, says [`Sharing::Each`], or names the advertisers of a claimed
-/// grain rather than its holder.
+/// but the last, says [`Sharing::Each`], draws among all of them, or names the
+/// advertisers of a claimed grain rather than its holder.
 pub async fn lookups_name_one_silo_where_not_each_may_serve<H: DirectoryHarness>(mut cluster: H) {
     let mut left = cluster.open(1).await;
     let mut right = cluster.open(2).await;
@@ -927,9 +927,13 @@ pub async fn lookups_name_one_silo_where_not_each_may_serve<H: DirectoryHarness>
     assert_eq!(advertised.await, Ok(()));
     let advertised = right.advertise(tallies(), 1, Eligible::AnyKey, Hosting::Open);
     assert_eq!(advertised.await, Ok(()));
-    let either = [Ok(Located::At(left.peer())), Ok(Located::At(right.peer()))];
-    let located = left.locate(tallies(), 1, b"k").await;
-    assert!(either.contains(&located), "{located:?} is not one of them");
+    // Backends draw anew for each lookup.
+    for _ in 0..16 {
+        assert_eq!(
+            left.locate(tallies(), 1, b"k").await,
+            Ok(Located::At(right.peer()))
+        );
+    }
 
     let agreed = right.advertise_each(tallies(), 1, Eligible::AnyKey, Hosting::Open);
     assert_eq!(agreed.await, Ok(()));
