@@ -1442,9 +1442,11 @@ async fn a_late_answer_does_not_open_a_session_opened_again() {
         };
         let mut again = border.post("s", Some("bob"), get()).await;
         assert_eq!(recv(left).await, Some(refused(refusal)));
-        let mut asked = questions.recv().await.unwrap();
-        if evict {
-            asked = questions.recv().await.unwrap();
+        // The question about `o`, which closed at once, need not have left.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let mut asked = questions.try_recv().unwrap();
+        while let Ok(newer) = questions.try_recv() {
+            asked = newer;
         }
         assert_eq!(
             border.refresh("s", "alice").await,

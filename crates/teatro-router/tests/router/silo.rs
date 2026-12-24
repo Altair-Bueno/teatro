@@ -210,6 +210,10 @@ pub(crate) struct Timed {
     still: Option<mpsc::UnboundedSender<Wait>>,
     /// Takes tasks while there is room here.
     room: mpsc::Sender<()>,
+    /// Runs tasks at once while there is room here.
+    prompt: mpsc::Sender<()>,
+    /// Where the others go.
+    late: mpsc::UnboundedSender<SendTask>,
 }
 
 impl Timed {
@@ -219,6 +223,8 @@ impl Timed {
             tokio: Tokio::new(Runtime::current()),
             still: None,
             room: mpsc::channel(1).0,
+            prompt: mpsc::channel(1).0,
+            late: mpsc::unbounded_channel().0,
         }
     }
 }
@@ -262,6 +268,9 @@ impl Spawn for Timed {
     fn spawn(&self, task: SendTask) -> Result<(), SendTask> {
         if self.room.capacity() == 0 {
             return Err(task);
+        }
+        if self.prompt.capacity() == 0 {
+            return self.late.send(task).map_err(|refused| refused.0);
         }
         Spawn::spawn(&self.tokio, task)
     }
@@ -440,6 +449,10 @@ pub(crate) struct Started {
     pub(crate) exports: Arc<Exports<Edge>>,
     /// Whether the binding takes tasks: not while there is something here.
     full: mpsc::Receiver<()>,
+    /// Whether tasks run at once: not while there is something here.
+    busy: mpsc::Receiver<()>,
+    /// The tasks that did not run yet.
+    late: mpsc::UnboundedReceiver<SendTask>,
 }
 
 impl Started {
@@ -451,6 +464,24 @@ impl Started {
     /// Have the binding take tasks again.
     pub(crate) fn take_tasks(&mut self) {
         assert!(self.full.try_recv().is_ok());
+    }
+
+    /// Have the binding take tasks but run none of them, until
+    /// [`run_tasks`](Self::run_tasks), as an executor with much to do does.
+    pub(crate) fn delay_tasks(&self) {
+        assert!(self.silo.binding.prompt.try_send(()).is_ok());
+    }
+
+    /// Have the binding run the tasks it took, and new ones at once: how many
+    /// waited.
+    pub(crate) fn run_tasks(&mut self) -> usize {
+        assert!(self.busy.try_recv().is_ok());
+        let mut late = 0;
+        while let Ok(task) = self.late.try_recv() {
+            assert!(Spawn::spawn(&self.silo.binding.tokio, task).is_ok());
+            late += 1;
+        }
+        late
     }
 
     /// What reached a counter since last asked.
@@ -763,6 +794,8 @@ fn start_on(
     let (seen, seen_rx) = mpsc::unbounded_channel();
     let (gate, gate_rx) = mpsc::unbounded_channel();
     let (room, full) = mpsc::channel(1);
+    let (prompt, busy) = mpsc::channel(1);
+    let (later, late) = mpsc::unbounded_channel();
     let mut boot = Boot::new();
     let counters = Counters::new(seen, gate_rx);
     let exports = Arc::new(exports);
@@ -772,6 +805,8 @@ fn start_on(
             tokio: Tokio::new(Runtime::current()),
             still: hosting.still,
             room,
+            prompt,
+            late: later,
         },
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
@@ -790,6 +825,8 @@ fn start_on(
         gate,
         exports,
         full,
+        busy,
+        late,
     }
 }
 

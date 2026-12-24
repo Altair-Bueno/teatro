@@ -1125,14 +1125,17 @@ where
     /// ends the task with that. A report is queued without waiting, so the
     /// end cuts off at most the wake-up after it, and the sender is dropped
     /// only in a turn, which read the report first. The query the plug took
-    /// runs on. `false` when the binding takes no task.
+    /// runs on, but nothing is asked if the end comes before the task first
+    /// ran. `false` when the binding takes no task.
     fn spawn_asking(
         &self,
         mut left: <ChannelsOf<S> as Channels>::Receiver<Infallible>,
         asking: impl Future<Output = ()> + Send + 'static,
     ) -> bool {
         self.spawn(Box::pin(async move {
-            select(pin!(asking), ChannelsOf::<S>::recv(&mut left)).await;
+            // `left` first: a question given up meanwhile must not reach a
+            // plug, which might ask a person.
+            select(ChannelsOf::<S>::recv(&mut left), pin!(asking)).await;
         }))
     }
 

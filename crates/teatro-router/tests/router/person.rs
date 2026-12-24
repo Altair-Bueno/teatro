@@ -256,6 +256,23 @@ async fn one_message_prompts_once() {
     }
 }
 
+/// The question is a task of its own, which may first run after the shard gave
+/// its message up.
+#[tokio::test(start_paused = true)]
+async fn nobody_is_asked_about_a_message_given_up_before_the_question_left() {
+    let mut bus = Bus::start(router());
+    let answered = bus.border.post_waiting("s", "s", add(8)).await;
+    bus.know(Ok(forever())).await;
+    let kind = bus.check(None, false).await;
+    bus.border.delay_tasks();
+    assert!(kind.send(Decision::AskEach).is_ok());
+    settle().await;
+    bus.border.close("s").await;
+    assert_eq!(recv(answered).await, Some(refused(Refusal::Challenged)));
+    assert_eq!(bus.border.run_tasks(), 1, "no question was about to leave");
+    bus.not_asked().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn nobody_is_asked_for_a_caller_that_does_not_wait() {
     let mut bus = Bus::open(router(), forever()).await;
