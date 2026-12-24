@@ -3,15 +3,16 @@
 //! nats-server refuses.
 //!
 //! Where the stream loses what it had, by a rollback or as it is created
-//! anew, the writes on their way are lost with it: they were sent to the
-//! servers that went down. A log that opens the stream afterwards cannot tell
-//! that it happened, and needs another identity from its operator, so none is
-//! opened here then.
+//! anew, the writes on their way may arrive all the same: a server that was cut
+//! off comes back with them and leads the stream. A log that opens the stream
+//! afterwards cannot tell that it happened, and needs another identity from its
+//! operator, so none is opened here then.
 
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use std::collections::HashSet;
 
+use rstest::rstest;
 use teatro::ChannelId;
 use teatro::system::Identity;
 
@@ -42,6 +43,10 @@ impl Stream {
         }
     }
 
+    fn last_mark(&self) -> u64 {
+        self.mark.map_or(0, |(at, _)| at)
+    }
+
     /// Whether the append that `log` is in doubt about is where the log
     /// looks for it.
     fn has_append(&self, log: &Log, seen: Seen) -> bool {
@@ -53,8 +58,12 @@ impl Stream {
     /// Store what expects the stream as it is, or nothing.
     fn write(&mut self, what: &What) -> Option<u64> {
         match what {
-            What::Append { expected, ids } => {
-                if *expected != self.last {
+            What::Append {
+                expected,
+                mark,
+                ids,
+            } => {
+                if (*expected, *mark) != (self.last, self.last_mark()) {
                     return None;
                 }
                 for &id in ids {
@@ -63,8 +72,7 @@ impl Stream {
                 }
             }
             What::Mark(proposal) => {
-                let last_mark = self.mark.map_or(0, |(at, _)| at);
-                if (proposal.last, proposal.last_mark) != (self.last, last_mark) {
+                if (proposal.last, proposal.last_mark()) != (self.last, self.last_mark()) {
                     return None;
                 }
                 self.last += 1;
@@ -77,7 +85,11 @@ impl Stream {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum What {
-    Append { expected: u64, ids: Vec<Id> },
+    Append {
+        expected: u64,
+        mark: u64,
+        ids: Vec<Id>,
+    },
     Mark(Proposal),
 }
 
@@ -92,6 +104,8 @@ struct Log {
     identity: Option<(ChannelId, Option<u64>)>,
     /// The append the channel does not know the outcome of.
     unknown: Vec<Id>,
+    /// Whether another log stored a mark after the last one of this log.
+    outranked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -155,9 +169,18 @@ impl World {
         let stored = self.stream.write(what);
         if stored.is_some() {
             self.before.push(before);
-            if let What::Append { ids, .. } = what {
-                let late = ids.iter().find(|id| self.refused.contains(id));
-                assert_eq!(late, None, "stored after all: {self:#?}");
+            match what {
+                What::Append { ids, .. } => {
+                    let late = ids.iter().find(|id| self.refused.contains(id));
+                    // Where the stream lost the mark that kept it out, nothing
+                    // stops a late append.
+                    assert!(self.lost || late.is_none(), "stored after all: {self:#?}");
+                }
+                What::Mark(proposal) => {
+                    for log in self.logs.iter_mut().filter(|log| log.fence.mark > 0) {
+                        log.outranked = log.fence.owner != proposal.mark.owner;
+                    }
+                }
             }
         }
         stored
@@ -189,6 +212,13 @@ impl World {
                 let channel = *channel;
                 for (at, id) in (first..).zip(ids) {
                     self.give(n, channel, at, id);
+                }
+                // The log goes on as before, so nothing may have changed. The
+                // mark may be another log's only if that one got the sequence
+                // of the own one after a loss.
+                let owner = self.stream.mark.map(|(_, mark)| mark.owner);
+                if owner.is_none_or(|owner| owner == self.logs[n].fence.owner) {
+                    self.check_index(n);
                 }
             }
             What::Mark(proposal) => match log.fence.settled(&proposal, at).unwrap() {
@@ -240,23 +270,31 @@ impl World {
         let log = &self.logs[n];
         let owner = self.stream.mark.map(|(_, mark)| mark.owner);
         let writes = owner == Some(log.fence.owner) && !log.fence.in_doubt();
-        // A loss shows with the next write. So does what another log wrote,
-        // whose own stream was as long as the one that took its place.
-        if writes && !(self.lost && log.fence.last != self.stream.last) {
-            let known = |entries: &BTreeMap<u64, Id>| -> Vec<_> {
-                let left = entries.iter().map(|(&at, &id)| (at, id));
-                left.filter(|(_, id)| !self.lost || !self.forgotten.contains(id))
-                    .collect()
-            };
-            let index = log.index.as_ref().map(known);
-            assert_eq!(index, Some(known(&self.stream.entries)), "{self:#?}");
+        // A loss shows with the next write.
+        let ends = (self.stream.last, self.stream.last_mark());
+        if writes && (!self.lost || ends == (log.fence.last, log.fence.mark)) {
+            self.check_index(n);
         }
+    }
+
+    /// The log `n` holds what the stream holds, but for what was forgotten: a
+    /// loss brings that back, and another log may forget an entry as well.
+    fn check_index(&self, n: usize) {
+        let known = |entries: &BTreeMap<u64, Id>| -> Vec<_> {
+            let exact = !self.lost && self.logs.len() == 1;
+            let left = entries.iter().map(|(&at, &id)| (at, id));
+            left.filter(|(_, id)| exact || !self.forgotten.contains(id))
+                .collect()
+        };
+        let index = self.logs[n].index.as_ref().map(known);
+        assert_eq!(index, Some(known(&self.stream.entries)), "{self:#?}");
     }
 
     /// Settling ends every doubt once nothing goes wrong, unless another log
     /// was opened since.
     fn check_settles(&self, n: usize) {
         if self.logs[n].fence.taken_over {
+            assert!(self.logs[n].outranked, "nobody took over: {self:#?}");
             return;
         }
         let mut world = self.clone();
@@ -280,6 +318,7 @@ impl World {
             }
             Err(refusal) => {
                 assert!(!opening && marked != Some(owner), "{refusal:?} {self:#?}");
+                assert!(self.logs[n].outranked, "{refusal:?} {self:#?}");
             }
         }
     }
@@ -302,6 +341,7 @@ impl World {
                     waits: None,
                     identity: None,
                     unknown: Vec::new(),
+                    outranked: false,
                 });
             });
         }
@@ -396,10 +436,14 @@ impl World {
         let ids: Vec<_> = (self.ids..).take(count.into()).collect();
         self.ids += count;
         let log = &mut self.logs[n];
-        let expected = log.fence.last();
+        let (expected, mark) = (log.fence.last(), log.fence.mark());
         log.fence.append(count.into());
         log.unknown.clone_from(&ids);
-        let what = What::Append { expected, ids };
+        let what = What::Append {
+            expected,
+            mark,
+            ids,
+        };
         log.waits = Some(what.clone());
         self.sent.push(what);
     }
@@ -409,11 +453,7 @@ impl World {
         self.appends -= 1;
         self.before.push(self.stream.clone());
         self.forgotten.extend(self.stream.entries.remove(&at));
-        // An entry gone from the index of another log is not the matter here.
-        for log in &mut self.logs {
-            log.index.as_mut().map(|index| index.remove(&at));
-        }
-        debug_assert!(self.logs[n].index.is_some());
+        self.logs[n].index.as_mut().unwrap().remove(&at);
     }
 
     fn settle(&mut self, n: usize, seen: Seen) {
@@ -433,7 +473,6 @@ impl World {
         self.losses -= 1;
         self.lost = true;
         self.stream = stream;
-        self.sent.clear();
         self.logs.retain(|log| log.fence.mark > 0);
         for log in &mut self.logs {
             log.waits = None;
@@ -479,18 +518,21 @@ fn of_two_logs_the_one_opened_last_writes() {
 
 #[test]
 fn two_logs_and_a_loss_do_not_mix_up_messages() {
-    let worlds = explored(World::new(2, 2, 3, 0, 1));
+    let worlds = explored(World::new(2, 2, 3, 1, 1));
     assert!(worlds > 1_000, "{worlds}");
+}
+
+fn drawn(n: u8) -> Drawn {
+    Drawn {
+        channel: ChannelId::from_bytes([n; 16]),
+        owner: Owner(n.into()),
+    }
 }
 
 /// A late append of the same size, sent before the stream lost entries, may
 /// get the positions that the append in doubt was to have.
 #[test]
 fn an_append_in_doubt_is_not_taken_for_another_one() {
-    let drawn = |n: u8| Drawn {
-        channel: ChannelId::from_bytes([n; 16]),
-        owner: Owner(n.into()),
-    };
     let mut fence = Fence::new(drawn(1));
     let first = fence.propose(Stream::default().seen(), false, drawn(2));
     let first = first.unwrap();
@@ -507,14 +549,80 @@ fn an_append_in_doubt_is_not_taken_for_another_one() {
     assert_ne!(fence.tell().channel, told.channel);
 }
 
+/// A log that was opened on `stream`, with its mark stored last there.
+fn opened(stream: &mut Stream, n: u8) -> Fence {
+    let mut fence = Fence::new(drawn(n));
+    let first = fence.propose(stream.seen(), false, drawn(n)).unwrap();
+    let at = stream.write(&What::Mark(first)).unwrap();
+    fence.settled(&first, at).unwrap();
+    fence.tell();
+    fence
+}
+
+/// Two servers lose the mark at 4 and the entry at 5, and one that was cut off
+/// before comes back with an append that had been refused, at 4 and 5.
+#[rstest]
+#[case::its_own_older_one(true)]
+#[case::none(false)]
+fn a_log_whose_mark_is_gone_gets_another_identity(#[case] older: bool) {
+    let mut stream = Stream::default();
+    let mut fence = opened(&mut stream, 1);
+    let old = stream.mark.filter(|_| older);
+    stream.last = 3;
+    fence.doubt();
+    let second = fence.propose(stream.seen(), false, drawn(2)).unwrap();
+    assert_eq!(fence.settled(&second, 4), Some(Found::Other));
+    let told = fence.tell();
+    fence.append(1);
+    assert_eq!(fence.appended(5), Some(5));
+
+    fence.doubt();
+    let seen = Seen { last: 5, mark: old };
+    let third = fence.propose(seen, false, drawn(3)).unwrap();
+    assert_eq!(fence.settled(&third, 6), Some(Found::Other));
+    assert_ne!(fence.tell().channel, told.channel);
+}
+
+/// The mark that a log replaced is no sign of a takeover. If a server is only
+/// behind, the stream refuses what is proposed over it.
+#[test]
+fn the_mark_a_log_replaced_does_not_oust_it() {
+    let mut stream = Stream::default();
+    opened(&mut stream, 1);
+    let before = stream.seen();
+    let mut fence = opened(&mut stream, 2);
+    fence.doubt();
+    let behind = fence.propose(before, false, drawn(3)).unwrap();
+    assert_eq!(stream.write(&What::Mark(behind)), None);
+    let next = fence.propose(stream.seen(), false, drawn(4)).unwrap();
+    let at = stream.write(&What::Mark(next)).unwrap();
+    assert_eq!(fence.settled(&next, at), Some(Found::Known));
+}
+
+/// The stream lost the mark of a log before another one was opened on it and
+/// wrote more than there had been. Or a server is so far behind.
+#[test]
+fn an_older_mark_of_a_third_log_ousts_one_that_gives_up() {
+    let mut stream = Stream::default();
+    opened(&mut stream, 1);
+    let before = stream.seen();
+    opened(&mut stream, 2);
+    let mut fence = opened(&mut stream, 3);
+    fence.doubt();
+    let seen = Seen { last: 9, ..before };
+    let refused = fence.propose(seen, false, drawn(4));
+    assert_eq!(refused, Err(Refusal::Stale));
+    let mut patient = fence.clone();
+    assert!(patient.propose(stream.seen(), false, drawn(5)).is_ok());
+    fence.give_up();
+    let refused = fence.propose(stream.seen(), false, drawn(5));
+    assert_eq!(refused, Err(Refusal::TakenOver));
+}
+
 /// The channel would take positions of a new identity for those of the old
 /// one.
 #[test]
 fn a_new_identity_has_to_be_told() {
-    let drawn = |n: u8| Drawn {
-        channel: ChannelId::from_bytes([n; 16]),
-        owner: Owner(n.into()),
-    };
     let mut fence = Fence::new(drawn(1));
     let empty = Stream::default().seen();
     let first = fence.propose(empty, false, drawn(2)).unwrap();

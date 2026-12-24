@@ -73,11 +73,16 @@ use crate::config::LogConfig;
 use crate::headers::decimal;
 use crate::headers::required;
 use crate::headers::wire_len;
+use crate::server::decided;
 use crate::server::outdated;
 use crate::timer::Timer;
 
 /// The header that a consumer without payloads tells their size in.
 const SIZE: &str = "Nats-Msg-Size";
+
+/// The header that names the subject whose last sequence a write expects,
+/// where that is not its own.
+const EXPECTED_SUBJECT: &str = "Nats-Expected-Last-Subject-Sequence-Subject";
 
 /// Why a [`NatsLog`] could not be opened, or failed a turn.
 #[derive(Debug)]
@@ -360,16 +365,18 @@ async fn within<T>(
 /// write, and draws a new identity, so that its channel starts over with what
 /// is left. One that is opened afterwards cannot tell, and needs
 /// [`renew_identity`](Self::renew_identity). An entry forgotten shortly before
-/// may come back and be handed over again.
+/// may come back and be handed over again, and one whose sender heard that it
+/// was not stored may turn up.
 ///
 /// # Writes without an answer
 ///
 /// When the connection drops, a server dies or the leader of the stream
 /// changes, a write may be stored or not, or still be on its way. The turn
 /// fails, and the next one first stores a *mark* in the stream, a message that
-/// says who owns it. Every write expects a certain last message of the stream,
-/// so once the mark is stored, whatever was sent before it is refused if it
-/// arrives. A turn tries for [`LogConfig::settle_for`] to store the mark.
+/// says who owns it. Every write expects a certain last message of the stream
+/// and the last mark to be the log's own, so once another mark is stored,
+/// whatever was sent before it is refused if it arrives. A turn tries for
+/// [`LogConfig::settle_for`] to store the mark.
 ///
 /// # One silo per stream
 ///
@@ -378,8 +385,9 @@ async fn within<T>(
 /// [`LogError::TakenOver`]. It learns so by its next [`Append`], and may read
 /// and forget entries until then. The silo that took over runs the entries it
 /// found, also those of another cluster that shares the stream by mistake, and
-/// some of them may run in both silos. If the stream loses entries as well
-/// while both have it open, either may take the messages of the other one.
+/// some of them may run in both silos. If the stream also loses entries or is
+/// created anew, before or after the second silo opens it, either may take or
+/// delete messages of the other one.
 ///
 /// # Limits
 ///
@@ -535,13 +543,19 @@ impl NatsLog {
     /// identity `renewed`, if there is one.
     async fn settle(&mut self, renewed: Option<ChannelId>) -> Result<(), LogError> {
         let deadline = self.timer.now().saturating_add(self.settings.settle_for);
+        let mut outranked = false;
         while self.fence.in_doubt() {
             let timer = self.timer.clone();
             let left = deadline.saturating_sub(timer.now());
             let limit = left.min(self.settings.request_timeout);
-            match within(&timer, limit, self.mark(renewed)).await {
+            match within(&timer, limit, self.mark(renewed, &mut outranked)).await {
                 Ok(()) => {}
-                Err(error) if error.is_final() || timer.now() >= deadline => return Err(error),
+                Err(error) if error.is_final() => return Err(error),
+                Err(_) if outranked && timer.now() >= deadline => {
+                    self.fence.give_up();
+                    return Err(LogError::TakenOver);
+                }
+                Err(error) if timer.now() >= deadline => return Err(error),
                 Err(_) => timer.sleep(self.settings.settle_every).await,
             }
         }
@@ -549,7 +563,13 @@ impl NatsLog {
     }
 
     /// Try once to store a mark, over the stream as some server says it is.
-    async fn mark(&mut self, renewed: Option<ChannelId>) -> Result<(), LogError> {
+    /// Tells in `outranked` whether the last mark is another log's, though it
+    /// is older than the own one.
+    async fn mark(
+        &mut self,
+        renewed: Option<ChannelId>,
+        outranked: &mut bool,
+    ) -> Result<(), LogError> {
         let subject = entry::mark_subject(&self.settings.prefix);
         let last_mark = async {
             match self.stream.get_last_raw_message_by_subject(&subject).await {
@@ -577,13 +597,12 @@ impl NatsLog {
             None => false,
         };
         let drawn = self.drawn(seen.last);
-        let mut proposal = self
-            .fence
-            .propose(seen, appended, drawn)
-            .map_err(|refusal| match refusal {
-                Refusal::TakenOver => LogError::TakenOver,
-                Refusal::Stale => LogError::request("a server that is behind answered"),
-            })?;
+        let proposed = self.fence.propose(seen, appended, drawn);
+        *outranked = matches!(proposed, Err(Refusal::Stale));
+        let mut proposal = proposed.map_err(|refusal| match refusal {
+            Refusal::TakenOver => LogError::TakenOver,
+            Refusal::Stale => LogError::request("the last mark is an older one of another log"),
+        })?;
         if let Some(renewed) = renewed {
             proposal.mark.channel = renewed;
         }
@@ -592,7 +611,7 @@ impl NatsLog {
         headers.insert(NATS_EXPECTED_LAST_SEQUENCE, proposal.last.to_string());
         headers.insert(
             NATS_EXPECTED_LAST_SUBJECT_SEQUENCE,
-            proposal.last_mark.to_string(),
+            proposal.last_mark().to_string(),
         );
         let at = self.publish(subject, headers, Bytes::new()).await?;
         // No await from here on, so that a turn dropped half way leaves the
@@ -630,6 +649,18 @@ impl NatsLog {
             .publish_with_headers(subject, headers, payload);
         let stored = sent.await.map_err(LogError::request)?;
         Ok(stored.await.map_err(LogError::request)?.sequence)
+    }
+
+    /// Send a batch, whose last message has the servers store it.
+    async fn send(&self, batch: &[(String, HeaderMap, Bytes)]) -> Result<u64, LogError> {
+        let (commit, staged) = batch.split_last().ok_or(LogError::TooLarge)?;
+        let client = self.jetstream.client();
+        for (subject, headers, payload) in staged.iter().cloned() {
+            let sent = client.publish_with_headers(subject, headers, payload);
+            sent.await.map_err(LogError::request)?;
+        }
+        let (subject, headers, payload) = commit.clone();
+        self.publish(subject, headers, payload).await
     }
 
     fn enter(&mut self, first: u64, sent: Vec<(Line, usize)>) {
@@ -758,6 +789,8 @@ impl NatsLog {
         self.draws = self.draws.saturating_add(1);
         let batch = format!("{}-{}", self.fence.owner(), self.draws);
         let expected = self.fence.last();
+        let mark = self.fence.mark();
+        let mark_subject = entry::mark_subject(&self.settings.prefix);
         let largest = self.jetstream.client().max_payload();
         let mut sent = Vec::with_capacity(messages.len());
         let mut batched = Vec::with_capacity(messages.len());
@@ -770,6 +803,8 @@ impl NatsLog {
             headers.insert(NATS_BATCH_SEQUENCE, at.saturating_add(1).to_string());
             if at == 0 {
                 headers.insert(NATS_EXPECTED_LAST_SEQUENCE, expected.to_string());
+                headers.insert(NATS_EXPECTED_LAST_SUBJECT_SEQUENCE, mark.to_string());
+                headers.insert(EXPECTED_SUBJECT, mark_subject.as_str());
             }
             if at == last {
                 headers.insert(NATS_BATCH_COMMIT, NATS_BATCH_COMMIT_FINAL);
@@ -786,17 +821,13 @@ impl NatsLog {
         self.fence.append(count);
         self.sent = sent;
         self.batch = batch;
-        let stored = within(&self.timer, self.settings.request_timeout, async {
-            let commit = batched.pop();
-            let client = self.jetstream.client();
-            for (subject, headers, payload) in batched {
-                let staged = client.publish_with_headers(subject, headers, payload);
-                staged.await.map_err(LogError::request)?;
-            }
-            let (subject, headers, payload) = commit.ok_or(LogError::TooLarge)?;
-            self.publish(subject, headers, payload).await
-        });
-        let at = stored.await?;
+        // A leader answers a write before it is done with the mark that the
+        // write expected, and may refuse the next one until then. It stored
+        // nothing of that, so the batch may be sent again under the same id.
+        let limit = self.settings.request_timeout;
+        let deadline = self.timer.now().saturating_add(self.settings.settle_for);
+        let send = || within(&self.timer, limit, self.send(&batched));
+        let at = decided(&self.timer, deadline, self.settings.settle_every, send).await?;
         let first = self.fence.appended(at).ok_or_else(misplaced)?;
         let sent = mem::take(&mut self.sent);
         self.enter(first, sent);

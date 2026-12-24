@@ -124,6 +124,59 @@ async fn an_append_that_arrives_after_the_mark_is_refused(#[future(awt)] nats: O
     assert_eq!(append(&jetstream, "b", 2, 5).await, Ok(7));
 }
 
+/// An append names the mark it expects, on a single server and on several.
+async fn expects_the_mark(jetstream: &Context, replicas: usize) {
+    let stream = created(jetstream, replicas).await;
+    assert_eq!(mark(jetstream, 0, 0).await, Ok(1));
+    let append = async |id: &'static str, last: u64, last_mark: u64| {
+        for at in 1..=2 {
+            let mut headers = headers(id, at, last);
+            if at == 1 {
+                headers.insert(NATS_EXPECTED_LAST_SUBJECT_SEQUENCE, last_mark.to_string());
+                headers.insert("Nats-Expected-Last-Subject-Sequence-Subject", MARK);
+                let client = jetstream.client();
+                let staged = client.publish_with_headers(ENTRY, headers, Bytes::new());
+                staged.await.unwrap();
+            } else {
+                headers.insert(NATS_BATCH_COMMIT, NATS_BATCH_COMMIT_FINAL);
+                return sent(jetstream, ENTRY, headers).await;
+            }
+        }
+        unreachable!()
+    };
+    let decided = async |id: &'static str, last: u64, last_mark: u64| loop {
+        let outcome = append(id, last, last_mark).await;
+        if outcome != Err(ErrorCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT) {
+            return outcome;
+        }
+    };
+    let refused = Err(ErrorCode::STREAM_WRONG_LAST_SEQUENCE);
+    assert_eq!(decided("none", 1, 0).await, refused);
+    assert_eq!(decided("newer", 1, 2).await, refused);
+    assert_eq!(state(&stream).await, (1, 1));
+    // The id of a batch that was refused is free again.
+    assert_eq!(decided("none", 1, 1).await, Ok(3));
+    assert_eq!(decided("next", 3, 1).await, Ok(5));
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_append_that_expects_another_mark_is_refused(#[future(awt)] nats: Option<Nats>) {
+    let Some(server) = nats else { return };
+    expects_the_mark(&jetstream::new(server.connect().await), 1).await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_cluster_refuses_an_append_that_expects_another_mark(
+    #[future(awt)] nats_cluster: Option<NatsCluster>,
+) {
+    let Some(cluster) = nats_cluster else {
+        return;
+    };
+    expects_the_mark(&jetstream::new(cluster.connect().await), 3).await;
+}
+
 /// As above, where the leader that took the mark is not the one that gets the
 /// append.
 #[rstest]

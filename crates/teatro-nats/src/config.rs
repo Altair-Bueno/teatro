@@ -224,21 +224,30 @@ pub struct LogConfig {
     /// default. Those of two streams must not overlap.
     #[builder(into, default = Cow::Owned(format!("teatro.log.{stream}")))]
     pub prefix: Cow<'static, str>,
-    /// How many NATS servers keep a copy of the stream, when it is created.
+    /// How many NATS servers keep a copy of the stream, when it is created. One
+    /// that exists keeps the number it has.
+    ///
+    /// By default nats-server syncs its files only every two minutes, so a loss
+    /// of power at the only server, or at most of them at once, takes confirmed
+    /// entries with it. Set `sync_interval: always` in the servers' `jetstream`
+    /// block. A log opened after such a loss needs
+    /// [`renew_identity`](crate::NatsLog::renew_identity).
     #[builder(default = 1)]
     pub replicas: usize,
     /// How long one request to the servers may take before the turn fails:
-    /// all of an [`Append`](teatro::system::Append), and each message of a
+    /// all of an [`Append`](teatro::system::Append) sent once, and each message of a
     /// [`Read`](teatro::system::Read). It is also how long NATS may pause
     /// while it lists what the stream holds.
     #[builder(default = Duration::from_secs(5))]
     pub request_timeout: Duration,
     /// How long a turn tries to find out what became of a write that got no
     /// answer, before it fails and the next turn goes on trying. Longer than
-    /// it takes the servers to elect another leader, turns outlast that.
+    /// it takes the servers to elect another leader, turns outlast that. An
+    /// [`Append`](teatro::system::Append) is also sent again for so long while
+    /// the servers refuse it because the write before it is still undecided.
     #[builder(default = Duration::from_secs(15))]
     pub settle_for: Duration,
-    /// How long it pauses between two tries.
+    /// How long it pauses between two tries of either.
     #[builder(default = Duration::from_millis(20))]
     pub settle_every: Duration,
     /// How many messages of a [`Read`](teatro::system::Read) are asked for at

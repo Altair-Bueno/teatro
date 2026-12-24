@@ -8,8 +8,12 @@
 //! leads the stream, but such a server cannot store the mark.
 //!
 //! A stream that loses entries counts from a lower sequence again, and then a
-//! late write may find there what it expects. So an append in doubt was stored
-//! only if its own messages are where they should be.
+//! late write may find there what it expects, and bring the stream back to the
+//! length it had with other messages in it. So the length proves nothing. Every
+//! append also expects the log's own mark to be the last one still, and a log
+//! that finds an older one in its place, or none, takes the stream for one that
+//! lost entries. An append in doubt was stored only if its own messages are
+//! where they should be.
 
 use core::fmt;
 
@@ -75,10 +79,17 @@ pub(super) struct Proposal {
     pub(super) mark: Mark,
     /// The last sequence it expects.
     pub(super) last: u64,
-    /// The sequence of the last mark it expects, 0 for none.
-    pub(super) last_mark: u64,
+    /// The sequence and the owner of the last mark, which it expects.
+    replaces: Option<(u64, Owner)>,
     /// What holds once it is stored.
     found: Found,
+}
+
+impl Proposal {
+    /// The sequence of the last mark it expects, 0 for none.
+    pub(super) fn last_mark(&self) -> u64 {
+        self.replaces.map_or(0, |(at, _)| at)
+    }
 }
 
 /// What a stored mark says of the entries.
@@ -97,7 +108,10 @@ pub(super) enum Found {
 pub(super) enum Refusal {
     /// Another log was opened on the stream since.
     TakenOver,
-    /// The server is behind, or its answers do not fit together: ask again.
+    /// The last mark is another log's, but older than the own one. Either the
+    /// server is behind, or the stream lost the own mark before the other log
+    /// was opened on it: ask again, and [`give_up`](Fence::give_up) if that
+    /// does not change.
     Stale,
 }
 
@@ -121,6 +135,8 @@ pub(super) struct Fence {
     last: u64,
     /// The sequence of the log's own last mark; 0 while it is opening.
     mark: u64,
+    /// The mark that this log replaced as it opened.
+    replaced: Option<(u64, Owner)>,
     newest: Option<u64>,
     doubt: Doubt,
     taken_over: bool,
@@ -135,6 +151,7 @@ impl Fence {
             told: drawn.channel,
             last: 0,
             mark: 0,
+            replaced: None,
             newest: None,
             doubt: Doubt::Other,
             taken_over: false,
@@ -153,7 +170,13 @@ impl Fence {
         }
     }
 
-    /// The sequence of the log's last mark.
+    /// The stream is left to the log whose mark is the last one.
+    pub(super) const fn give_up(&mut self) {
+        self.taken_over = true;
+    }
+
+    /// The sequence of the log's last mark, which the next append has to
+    /// expect.
     pub(super) const fn mark(&self) -> u64 {
         self.mark
     }
@@ -226,11 +249,15 @@ impl Fence {
         }
         let opening = self.mark == 0;
         let (last, last_mark) = (seen.last(), seen.last_mark());
-        // The server lost what it had confirmed, or the stream is another one.
-        let shrunk = last < self.last;
+        let replaces = seen.mark.map(|(at, mark)| (at, mark.owner));
+        let others = replaces.is_some_and(|(_, owner)| owner != self.owner);
+        // The servers lost what they had confirmed, or the stream is another
+        // one. If one of them is only behind, the mark proposed here expects
+        // an older one than the last, and is refused.
+        let unmarked = last_mark < self.mark && (!others || replaces == self.replaced);
+        let shrunk = last < self.last || unmarked;
         let kept = seen.mark.map(|(_, mark)| mark).filter(|_| !shrunk);
         if !opening && kept.is_some_and(|mark| mark.owner != self.owner) {
-            // The mark this log replaced as it opened says nothing.
             if last_mark < self.mark {
                 return Err(Refusal::Stale);
             }
@@ -265,7 +292,7 @@ impl Fence {
                 newest,
             },
             last,
-            last_mark,
+            replaces,
             found,
         })
     }
@@ -283,6 +310,7 @@ impl Fence {
         } = proposal.mark;
         if self.mark == 0 {
             self.told = channel;
+            self.replaced = proposal.replaces;
         }
         self.owner = owner;
         self.channel = channel;

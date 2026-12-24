@@ -38,6 +38,7 @@ use tokio::select;
 use crate::server::Fate;
 use crate::server::Server;
 use crate::server::Trio;
+use crate::server::UNDECIDED;
 use crate::server::connect;
 use crate::server::meddling;
 use crate::server::nats;
@@ -357,6 +358,123 @@ async fn a_stream_created_anew_gets_another_identity(#[future(awt)] nats: Option
     stored(&mut log, &line, &["next"]).await;
     assert_eq!(payloads(&mut log, &line).await, ["next"]);
     assert_eq!(identity(&mut log).await.0, other);
+}
+
+/// The stream lost the mark of the log and grew back to the length it had,
+/// with other messages: its length alone says that nothing happened.
+#[rstest]
+#[case::with_an_older_mark_of_the_log(true)]
+#[case::without_a_mark(false)]
+#[tokio::test]
+async fn a_stream_that_grew_back_gets_another_identity(
+    #[future(awt)] nats: Option<Server>,
+    #[case] marked: bool,
+) {
+    let Some(server) = nats else { return };
+    let jetstream = jetstream::new(server.connect().await);
+    let mut log = open(server.connect().await).await;
+    let stream = jetstream.get_stream(STREAM).await.unwrap();
+    let first = stream.get_raw_message(1).await.unwrap();
+    let line = line(b"a");
+    // Refused by the server, so that the log stores another mark.
+    let refused = ask(&mut log, append(&line, &["x"; 1_001])).await;
+    assert!(matches!(refused, Err(LogError::Request(_))), "{refused:?}");
+    let (channel, _) = identity(&mut log).await;
+    assert_eq!(stored(&mut log, &line, &["mine"]).await, 3);
+
+    let settings = stream.cached_info().config.clone();
+    jetstream.delete_stream(STREAM).await.unwrap();
+    jetstream.create_stream(settings).await.unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("Teatro-Message", "0000000000000007");
+    let subject = format!("teatro.log.log.entry.{:016x}.k61", line.interface.get());
+    let other = (subject, headers);
+    let start = if marked {
+        (first.subject.to_string(), first.headers)
+    } else {
+        other.clone()
+    };
+    for (subject, headers) in [start, other.clone(), other] {
+        let sent = jetstream.publish_with_headers(subject, headers, "other".into());
+        sent.await.unwrap().await.unwrap();
+    }
+
+    let refused = ask(&mut log, append(&line, &["refused"])).await;
+    assert!(matches!(refused, Err(LogError::Request(_))), "{refused:?}");
+    let (renewed, newest) = identity(&mut log).await;
+    assert_ne!(renewed, channel);
+    assert_eq!(newest, Some(3));
+    let others = if marked { 2 } else { 3 };
+    assert_eq!(payloads(&mut log, &line).await, vec!["other"; others]);
+}
+
+/// The stream was made anew before another log was opened on it, whose mark is
+/// older than that of the first log for good.
+#[rstest]
+#[tokio::test]
+async fn a_log_with_a_newer_mark_than_the_owner_learns_that_it_was_ousted(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let jetstream = jetstream::new(server.connect().await);
+    let config = LogConfig::builder()
+        .stream(STREAM)
+        .settle_for(Duration::from_secs(1))
+        .build();
+    let mut ousted = open_as(server.connect().await, &config).await.unwrap();
+    ousted.renew_identity().await.unwrap();
+    jetstream.delete_stream(STREAM).await.unwrap();
+    let mut owner = open(server.connect().await).await;
+    let line = line(b"a");
+    stored(&mut owner, &line, &["one", "two"]).await;
+
+    let refused = ask(&mut ousted, append(&line, &["lost"])).await;
+    assert!(matches!(refused, Err(LogError::Request(_))), "{refused:?}");
+    let refused = ask(&mut ousted, Identify).await;
+    assert!(matches!(refused, Err(LogError::TakenOver)), "{refused:?}");
+    stored(&mut owner, &line, &["three"]).await;
+    assert_eq!(payloads(&mut owner, &line).await, ["one", "two", "three"]);
+}
+
+/// The leader answers a write before it is done with the mark it expected.
+#[rstest]
+#[tokio::test]
+async fn an_append_refused_as_the_last_write_is_undecided_is_sent_again(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let (address, meddler) = meddling(&server).await;
+    let mut log = open(connect(address).await).await;
+    let line = line(b"a");
+    for _ in 0..3 {
+        meddler.refuse(UNDECIDED, Fate::Unsent, commits);
+    }
+    let first = stored(&mut log, &line, &["one"]).await;
+    assert_eq!(stored(&mut log, &line, &["two", "three"]).await, first + 1);
+    assert_eq!(payloads(&mut log, &line).await, ["one", "two", "three"]);
+}
+
+/// Neither the mark just stored nor the append before may keep one out.
+#[rstest]
+#[tokio::test]
+async fn a_cluster_takes_appends_one_straight_after_the_other(
+    #[future(awt)] nats_cluster: Option<Trio>,
+) {
+    let Some(cluster) = nats_cluster else {
+        return;
+    };
+    let config = LogConfig::builder().stream(STREAM).replicas(3).build();
+    let line = line(b"a");
+    let mut expected = Vec::new();
+    for _ in 0..5 {
+        let mut log = open_as(cluster.connect().await, &config).await.unwrap();
+        for _ in 0..40 {
+            let payload = expected.len().to_string();
+            stored(&mut log, &line, &[&payload]).await;
+            expected.push(payload);
+        }
+        assert_eq!(payloads(&mut log, &line).await, expected);
+    }
 }
 
 /// As the stream counts from the start again, an append sent to the old one
