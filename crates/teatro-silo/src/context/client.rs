@@ -11,20 +11,14 @@ use teatro::Message;
 use teatro::Receives;
 use teatro::Undelivered;
 use teatro::runtime::Encode;
-use teatro::system::LinkApi;
 
-use crate::activator::ActivatorApi;
-use crate::binding::Binding;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Route;
-use crate::binding::SendChannels;
 use crate::binding::Silo;
 use crate::cluster::Awaits;
 use crate::cluster::BufferOf;
-use crate::cluster::CallsApi;
 use crate::cluster::CodecOf;
-use crate::cluster::PeerOf;
 use crate::cluster::Sends;
 use crate::context::Awaiting;
 use crate::context::Client;
@@ -37,11 +31,6 @@ use crate::flavor::SharedRoute;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
-use crate::host::Mailbox;
-use crate::host::ReplyReceiver;
-use crate::host::ReplySender;
-use crate::host::Resolution;
-use crate::host::Resolver;
 use crate::host::Sink;
 
 /// Queue `msg` with `sink` for the grain `key` of `J`, only if it lives on
@@ -376,22 +365,8 @@ impl<S: Silo> Client<S> {
     where
         J: Receives<M>,
         M: Message<Reply: Send> + Send,
-        ReplyReceiver<S>: Send,
-        S: Route<J> + Sync,
+        S: SharedRoute<J>,
         J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
-        ChannelsOf<S>: SendChannels,
-        Envelope<J, S, Mail<J, S>>: Send,
-        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Mailbox<J, S, Mail<J, S>>: Send,
-        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-        <S::Binding as Binding>::Sleep: Send,
-        ReplySender<S>: Send,
-        Mailbox<CallsApi<S>, S>: Send,
-        Envelope<CallsApi<S>, S>: Send,
-        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         Delivery::<Shared>::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }

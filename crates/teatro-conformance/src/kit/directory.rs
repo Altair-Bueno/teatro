@@ -25,7 +25,6 @@ use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Leave;
-use teatro::system::LinkApi;
 use teatro::system::Locate;
 use teatro::system::Located;
 #[cfg(doc)]
@@ -37,24 +36,12 @@ use teatro::system::Silos;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro::system::TopicApi;
-use teatro_silo::ActivatorApi;
 use teatro_silo::Awaits;
 use teatro_silo::Binding;
-use teatro_silo::BufferOf;
-use teatro_silo::CallsApi;
 use teatro_silo::Channels as _;
 use teatro_silo::Client;
-use teatro_silo::Envelope;
-use teatro_silo::Mail;
-use teatro_silo::Mailbox;
-use teatro_silo::PeerOf;
-use teatro_silo::ReplyReceiver;
-use teatro_silo::ReplySender;
-use teatro_silo::Resolution;
-use teatro_silo::Resolver;
-use teatro_silo::Route;
-use teatro_silo::SendChannels;
 use teatro_silo::Sends;
+use teatro_silo::SharedRoute;
 
 use crate::Asked;
 use crate::CONFLICTING;
@@ -107,32 +94,10 @@ impl KitPresence {
     /// it runs until dropped.
     pub async fn publish<S>(self, silo: &'static S)
     where
-        S: Route<KitClaimsApi> + Route<TopicApi<Silos<KitPeer>>> + Sync,
+        S: SharedRoute<KitClaimsApi> + SharedRoute<TopicApi<Silos<KitPeer>>>,
         SiloOnly: Sends<S, KitClaimsApi, Presences> + Awaits<S, KitClaimsApi, Presences>,
         Anywhere: Sends<S, TopicApi<Silos<KitPeer>>, Publish<Silos<KitPeer>>>
             + Awaits<S, TopicApi<Silos<KitPeer>>, Publish<Silos<KitPeer>>>,
-        <S::Binding as Binding>::Channels: SendChannels,
-        Envelope<KitClaimsApi, S, Mail<KitClaimsApi, S>>: Send,
-        Envelope<ActivatorApi<KitClaimsApi, S, Mail<KitClaimsApi, S>>, S>: Send,
-        Mailbox<KitClaimsApi, S, Mail<KitClaimsApi, S>>: Send,
-        Mailbox<ActivatorApi<KitClaimsApi, S, Mail<KitClaimsApi, S>>, S>: Send,
-        Resolution<KitClaimsApi, S, Mail<KitClaimsApi, S>>: Send,
-        Resolver<KitClaimsApi, S, Mail<KitClaimsApi, S>>: Send,
-        Envelope<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>: Send,
-        Envelope<ActivatorApi<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>, S>:
-            Send,
-        Mailbox<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>: Send,
-        Mailbox<ActivatorApi<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>, S>:
-            Send,
-        Resolution<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>: Send,
-        Resolver<TopicApi<Silos<KitPeer>>, S, Mail<TopicApi<Silos<KitPeer>>, S>>: Send,
-        <S::Binding as Binding>::Sleep: Send,
-        ReplySender<S>: Send,
-        ReplyReceiver<S>: Send,
-        Mailbox<CallsApi<S>, S>: Send,
-        Envelope<CallsApi<S>, S>: Send,
-        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
         let client = Client::new(silo);
         let claims = GrainId::<KitClaimsApi>::new(self.me);
