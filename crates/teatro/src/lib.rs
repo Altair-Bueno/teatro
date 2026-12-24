@@ -1,8 +1,77 @@
-//! Teatro: virtual actors from the cloud to the things.
+//! Build a program from grains: actors with a key that keep their state, on one
+//! microcontroller or on many servers.
 //!
-//! This crate re-exports the modules of `teatro-core`, which hold the grain
-//! model, the system grain interfaces of `teatro-system` as [`system`], and
-//! the macros.
+//! A grain handles messages in turns. You send them to its interface and key,
+//! and teatro finds the grain, loads its state, runs it and saves it. This
+//! crate has what you need to write grains. Here is a lamp that remembers
+//! whether it is lit:
+//!
+//! ```
+//! use teatro::LocalDispatch;
+//! use teatro::grain::{Grain, LocalHandle, LocalQuery, Virtual};
+//! use teatro::interface;
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::Anywhere;
+//!
+//! // What others may ask of a lamp, which has a `u8` as its key.
+//! #[interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! pub trait LampApi {
+//!     fn switch(on: bool);
+//!     #[query]
+//!     fn lit() -> bool;
+//! }
+//!
+//! // Its state.
+//! #[derive(Clone, Default, LocalDispatch)]
+//! pub struct Lamp(bool);
+//!
+//! impl Grain for Lamp {
+//!     type Interface = LampApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! // It is stored, and made when first used.
+//! impl Virtual for Lamp {}
+//!
+//! // What it does with each message.
+//! impl<C> LocalHandle<Switch, C> for Lamp {
+//!     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
+//!         self.0 = on;
+//!         Ok(())
+//!     }
+//! }
+//!
+//! impl<C> LocalQuery<Lit, C> for Lamp {
+//!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
+//!         Ok(self.0)
+//!     }
+//! }
+//! ```
+//!
+//! To run it, host it on a silo, the part of your program that runs grains.
+//! Several silos can form a cluster. The page of teatro-tokio does so with this
+//! very lamp. On a microcontroller, use teatro-embassy.
+//!
+//! # Where to look
+//!
+//! | You want to                                           | Open                 |
+//! | ----------------------------------------------------- | -------------------- |
+//! | write a grain, and choose its kind                    | [`grain`]            |
+//! | declare an interface                                  | [`interface`]        |
+//! | send messages, wait for replies, handle failures      | [`messaging`]        |
+//! | choose where grains run, or use hardware of the silo  | [`placement`]        |
+//! | save less often, or delete a grain                    | [`persistence`]      |
+//! | read the clock                                        | [`time`]             |
+//! | be woken later                                        | [`system::reminder`] |
+//! | publish to many grains                                | [`system::topic`]    |
+//! | write a store, a directory or a link                  | [`system`]           |
+//! | write a codec, or check what goes over the wire       | [`wire`]             |
+//! | write a runtime                                       | [`runtime`]          |
+//!
+//! # Features
+//!
+//! - `serde`: derives `Serialize` and `Deserialize` for [`Settled`], and for
+//!   the types of [`system`] that are stored or cross silos.
 #![no_std]
 
 #[doc(inline)]
