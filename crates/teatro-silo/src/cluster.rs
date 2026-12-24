@@ -8,7 +8,7 @@
 //! [`local::network`]. Two things connect it to the
 //! others, and other crates of teatro provide them: links, which carry frames
 //! between silos, and a directory, which says which silos there are and which
-//! one holds each grain.
+//! of them serve each grain.
 //!
 //! # Join a cluster
 //!
@@ -155,10 +155,27 @@
 //! The directory holds which silo claimed each virtual grain. A silo that
 //! sends to an unclaimed grain it hosts itself claims it, unless
 //! [`prefer_own_silo`](crate::host::HostConfig::prefer_own_silo) says
-//! otherwise. Else the directory names a silo that hosts it, preferring one
-//! whose version of the interface is at least the sender's. A silo that joins
-//! moves no grain: it gets grains that nobody holds. A stateless grain runs on
-//! the sender's silo when that hosts it, and needs no claim.
+//! otherwise. Else the directory names a silo that hosts it. It chooses among
+//! those whose version of the interface is at least the sender's, or among the
+//! older ones when there are none. A silo that joins moves no claim.
+//!
+//! A stateless grain, or the key of a pool, needs no claim: each silo that
+//! hosts it serves it by itself. While such a silo does not drain, it serves
+//! its own messages. Each message of another silo goes to one of them, drawn
+//! for that message. A silo that passes one on does not draw the silo it came
+//! from while another serves the grain, though one that kept it for an
+//! activation of its own may. A key pinned without a pool is not drawn for
+//! each message: a sender stays with the silo it was named, and silos that pin
+//! the same key each keep a state of their own.
+//! [`Locate`](teatro::system::directory::Locate) says what the directory
+//! answers during a rolling update that changes the kind of a grain.
+//!
+//! A sender remembers an answer for the `location_ttl` of
+//! [`HostConfig`](crate::host::HostConfig::location_ttl) or
+//! [`PoolConfig`](crate::host::PoolConfig::location_ttl). Once a link refused a
+//! message, or did not confirm it, the sender sends nothing more of that key to
+//! that silo until it asks the directory again. Where it knows several silos,
+//! the others go on getting the messages.
 //!
 //! # Messages between silos
 //!
@@ -174,9 +191,9 @@
 //! new frame.
 //!
 //! A message to a grain whose silo cannot be reached, is fenced or is draining
-//! waits and asks again, until its deadline or the response timeout, and is
-//! then given up. A sender cannot count on its messages arriving in the order
-//! it sent them. A one-way message that must take effect goes through a
+//! waits and is tried again, until its deadline or the response timeout, and
+//! is then given up. A sender cannot count on its messages arriving in the
+//! order it sent them. A one-way message that must take effect goes through a
 //! persistent channel.
 //!
 //! # Leaving
