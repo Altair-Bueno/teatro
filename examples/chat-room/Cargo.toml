@@ -1,0 +1,21 @@
+[package]
+name = "chat-room"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true, features = ["alloc", "derive"] }
+teatro = { workspace = true, features = ["serde"] }
+teatro-silo = { workspace = true }
+teatro-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+teatro-test = { workspace = true }
+
+[lints]
+workspace = true
