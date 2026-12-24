@@ -692,7 +692,7 @@ where
     /// not sent on: `peer` hears where the grain is, and that no answer will
     /// come. The silo's drains wait for all of this through `passage`, but not
     /// for a fence to lapse or for a silo that hosts the grain.
-    async fn attempted(arrival: Arrival<S>, arrived: Duration)
+    fn attempted(arrival: Arrival<S>, arrived: Duration) -> impl Future<Output = ()> + 'static
     where
         F: Reaches<I, S, Mail<I, S>>,
     {
@@ -705,46 +705,49 @@ where
             times,
             passage,
         } = arrival;
-        if times.over(silo.binding().now()) {
-            let what = (receipt, passage.held);
-            return Relay::<F, S>::overdue(silo, peer, frame, (attempt, times), what).await;
-        }
-        let header = frame.header;
-        let origin = frame.peer.clone().unwrap_or(peer);
-        let need = need_of::<S>(&frame);
-        let sink = Self::sink_of(silo, &frame, &origin, times.ends, passage.held);
-        let receipt = answers_for(receipt);
-        let decoded = silo.network().and_then(|network| {
-            let key = network.codec.decode(frame.key.as_ref()).ok()?;
-            let attempt = teatro::system::Attempt::from_bytes(frame.payload.as_ref())?;
-            let decoded = crate::attempt::decode::<I, S, _>(silo, &attempt, arrived);
-            Some((key, decoded))
-        });
-        let Some((key, decoded)) = decoded else {
-            let why = (need, Loss::Undecodable);
-            return give_up(silo, (header, &origin), why, sink, receipt);
-        };
-        let asker = Some(origin.clone());
-        let offered = Attempts::<F, I, S>::offer(silo, key, decoded, asker, Patience::Refuse).await;
-        took(receipt);
-        let progress = match offered {
-            Offered::Queued(answer) => crate::attempt::answered::<S>(answer).await,
-            Offered::Answered(progress) => Some(progress),
-            Offered::Elsewhere(holder) => {
-                let empty = BufferOf::<S>::from(Vec::new());
-                let notice = Frame::moved(header, frame.key, empty, holder);
-                let notice = Relay::<F, S>::send_frame(silo, origin, notice, Sink::nobody());
-                let _spawner_full = spawn_detached(silo, notice);
-                None
+        async move {
+            if times.over(silo.binding().now()) {
+                let what = (receipt, passage.held);
+                return Relay::<F, S>::overdue(silo, peer, frame, (attempt, times), what).await;
             }
-            Offered::Unknown => None,
-        };
-        match progress {
-            Some(progress) => {
-                let progress = BufferOf::<S>::from(progress.to_bytes());
-                sink.complete(Ok(Reply(Box::new(Encoded(progress)))));
+            let header = frame.header;
+            let origin = frame.peer.clone().unwrap_or(peer);
+            let need = need_of::<S>(&frame);
+            let sink = Self::sink_of(silo, &frame, &origin, times.ends, passage.held);
+            let receipt = answers_for(receipt);
+            let decoded = silo.network().and_then(|network| {
+                let key = network.codec.decode(frame.key.as_ref()).ok()?;
+                let attempt = teatro::system::Attempt::from_bytes(frame.payload.as_ref())?;
+                let decoded = crate::attempt::decode::<I, S, _>(silo, &attempt, arrived);
+                Some((key, decoded))
+            });
+            let Some((key, decoded)) = decoded else {
+                let why = (need, Loss::Undecodable);
+                return give_up(silo, (header, &origin), why, sink, receipt);
+            };
+            let asker = Some(origin.clone());
+            let offered =
+                Attempts::<F, I, S>::offer(silo, key, decoded, asker, Patience::Refuse).await;
+            took(receipt);
+            let progress = match offered {
+                Offered::Queued(answer) => crate::attempt::answered::<S>(answer).await,
+                Offered::Answered(progress) => Some(progress),
+                Offered::Elsewhere(holder) => {
+                    let empty = BufferOf::<S>::from(Vec::new());
+                    let notice = Frame::moved(header, frame.key, empty, holder);
+                    let notice = Relay::<F, S>::send_frame(silo, origin, notice, Sink::nobody());
+                    let _spawner_full = spawn_detached(silo, notice);
+                    None
+                }
+                Offered::Unknown => None,
+            };
+            match progress {
+                Some(progress) => {
+                    let progress = BufferOf::<S>::from(progress.to_bytes());
+                    sink.complete(Ok(Reply(Box::new(Encoded(progress)))));
+                }
+                None => sink.fail(CallError::NoReply),
             }
-            None => sink.fail(CallError::NoReply),
         }
     }
 }
