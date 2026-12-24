@@ -230,11 +230,11 @@ impl<T: Topic, J: Receives<R>, R: Delivery<T>> Virtual for Subscribers<T, J, R> 
 )]
 pub trait FanoutApi<T: Topic> {
     #[accepts]
-    #[local]
+    #[silo_only]
     #[query]
     fn spread(_: Spread<T>);
     #[accepts]
-    #[local]
+    #[silo_only]
     #[query]
     fn reaches(_: Reaches);
 }

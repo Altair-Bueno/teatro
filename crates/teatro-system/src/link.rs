@@ -528,7 +528,7 @@ impl Fate {
 )]
 pub trait LinkApi<B: 'static, P: Clone + Eq + fmt::Debug + 'static> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn transmit(_: Transmit<B, P>);
 }
 
@@ -567,16 +567,16 @@ impl<B: 'static, P: 'static> Message for Transmit<B, P> {
 )]
 pub trait IngressApi<B: 'static, P: 'static> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn receive(_: Receive<B, P>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn retry(_: Retry<B, P>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn respond(_: Respond<B, P>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn allow(_: Allow<P>);
 }
 

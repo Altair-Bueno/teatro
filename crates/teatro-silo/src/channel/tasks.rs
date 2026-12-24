@@ -333,7 +333,7 @@ duplicate::duplicate! {
         /// is deployed or it is
         /// [deleted](crate::Client::delete_entry).
         ///
-        /// These do not go through the channel: messages that are `#[local]`,
+        /// These do not go through the channel: messages that are `#[silo_only]`,
         /// interfaces placed [`SiloOnly`](teatro::SiloOnly), topic items,
         /// firings of timers, and what [`Client::deliver`](crate::Client::deliver),
         /// [`Client::deliver_post`](crate::Client::deliver_post) and

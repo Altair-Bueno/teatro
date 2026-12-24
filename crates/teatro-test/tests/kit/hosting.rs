@@ -37,7 +37,7 @@ use teatro_test::Stage;
 )]
 trait LampApi {
     /// Switch the lamp, and tell whether it was on.
-    #[local]
+    #[silo_only]
     fn switch(on: bool) -> bool;
 }
 

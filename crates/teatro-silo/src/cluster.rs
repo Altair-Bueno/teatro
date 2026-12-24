@@ -422,7 +422,7 @@ where
 /// encode the key and the message, and the interface to decode the message
 /// ([`Crosses`]); [`SiloOnly`] capabilities never leave their silo and
 /// require nothing. A standalone silo's codec satisfies every codec
-/// requirement, but a `#[local]` message still cannot be sent to a grain
+/// requirement, but a `#[silo_only]` message still cannot be sent to a grain
 /// that may live on another silo, so that it does not compile on a
 /// standalone silo only to fail once the grain lives elsewhere:
 ///
@@ -434,7 +434,7 @@ where
 /// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
 /// trait LampApi {
 ///     fn switch(on: bool);
-///     #[local]
+///     #[silo_only]
 ///     fn blink();
 /// }
 ///
@@ -447,7 +447,7 @@ where
 /// }
 /// ```
 ///
-/// The `#[local]` message does not compile, whatever the codec:
+/// The `#[silo_only]` message does not compile, whatever the codec:
 ///
 /// ```compile_fail,E0277
 /// use teatro::GrainId;
@@ -457,7 +457,7 @@ where
 /// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
 /// trait LampApi {
 ///     fn switch(on: bool);
-///     #[local]
+///     #[silo_only]
 ///     fn blink();
 /// }
 ///

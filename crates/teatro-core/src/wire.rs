@@ -116,7 +116,7 @@ impl Acknowledgement {
 /// Interface `Self` decodes message `M` from the request frames it
 /// receives, so that `M` may travel or be stored encoded, as a reminder
 /// stores its message, and reach a grain of `Self` on any silo. Generated
-/// per message next to [`DecodeRequest`]; `#[local]` messages and private
+/// per message next to [`DecodeRequest`]; `#[silo_only]` messages and private
 /// ones that `#[message(name)]` does not name have none.
 ///
 /// Sending a message to an interface whose placement lets its grains live
@@ -125,8 +125,8 @@ impl Acknowledgement {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` does not decode `{M}`, so `{M}` cannot reach a grain of `{Self}` on another silo nor be stored in a reminder",
     label = "`{M}` never leaves its silo",
-    note = "`#[local]` messages, and private ones that `#[message(name)]` does not name, are never decoded from a frame",
-    note = "remove `#[local]` from `{M}` in `{Self}`, or give `{Self}` the `SiloOnly` placement if its grains always live on the sender's silo"
+    note = "`#[silo_only]` messages, and private ones that `#[message(name)]` does not name, are never decoded from a frame",
+    note = "remove `#[silo_only]` from `{M}` in `{Self}`, or give `{Self}` the `SiloOnly` placement if its grains always live on the sender's silo"
 )]
 pub trait Decodes<M: Message>: GrainInterface {}
 

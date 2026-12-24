@@ -81,16 +81,16 @@ type Tables<I, Q> = ScanApi<Reminders<I, Q>>;
 )]
 pub trait LookoutApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Request> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn look(_: Look);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn paged(_: Paged<I, Q>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn woken(_: Woken);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn rest(_: Rest);
 }
 

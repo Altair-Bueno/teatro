@@ -22,28 +22,28 @@ use super::Told;
 )]
 pub trait ClockApi<T: ClockFlavor> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn wake_at(_: WakeAt<T>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn tick(_: Tick);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn slots(_: Slots);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn sleeping(_: Sleeping);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn flush(_: Flush<T>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn ended(_: Ended<T>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn settle(_: Settle<T>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn missed(_: Missed<T>);
 }
 

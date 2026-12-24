@@ -98,19 +98,19 @@ pub type OutsideFrame = Frame<Vec<u8>, Vec<u8>>;
 )]
 pub trait SessionsApi<K: Channels> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn inbound(_: Inbound<K>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn refresh(_: Refresh<K>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn close(_: Close);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn reauthenticate(_: Reauthenticate);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn reported(_: Reported);
 }
 

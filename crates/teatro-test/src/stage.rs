@@ -78,7 +78,7 @@ impl<G: Grain, T> Stage<G, T> {
     /// [`sets_reminder`](Turn::sets_reminder) answers one of its reminders,
     /// as nothing else sees the reminder's message.
     ///
-    /// `#[local]` messages, [`SiloOnly`](teatro_core::SiloOnly)
+    /// `#[silo_only]` messages, [`SiloOnly`](teatro_core::SiloOnly)
     /// capabilities and the grain's interface when it is one, and turns
     /// run with [`deliver`](Self::deliver) or
     /// [`fire`](Self::fire) are never checked. The turns that check require

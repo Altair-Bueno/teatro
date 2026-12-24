@@ -312,7 +312,7 @@ where
 /// with the codec its keys, payloads and replies travel in. Nothing else
 /// crosses, whatever a decision permits.
 ///
-/// Only messages that may cross silos can be exported: `#[local]` messages
+/// Only messages that may cross silos can be exported: `#[silo_only]` messages
 /// and capabilities never can.
 ///
 /// That leaves out `TimerApi`: a peer has a timer started inside the domain

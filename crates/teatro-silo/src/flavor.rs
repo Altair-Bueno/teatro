@@ -132,7 +132,7 @@ duplicate! {
             /// #[teatro::interface(name = "counter", version = 1, key = u64, placement = SiloOnly)]
             /// trait CounterApi {
             ///     #[accepts]
-            ///     #[local]
+            ///     #[silo_only]
             ///     fn add(_: Add);
             /// }
             ///

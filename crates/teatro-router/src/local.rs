@@ -167,7 +167,7 @@ pub struct LocalBorderConfig {
 )]
 pub trait LocalBorderApi<K: Channels> {
     #[accepts]
-    #[local]
+    #[silo_only]
     #[query]
     fn arrived(_: Arrived<K>);
 }

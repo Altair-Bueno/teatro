@@ -75,7 +75,7 @@ trait CounterApi {
     #[outcome(Get)]
     #[message(name = "test.counter.heard")]
     fn got(from: u8, count: Result<u32, CallError>);
-    #[local]
+    #[silo_only]
     fn poke();
 }
 
@@ -216,7 +216,7 @@ fn requests_are_decoded_by_fingerprint() {
 }
 
 #[test]
-fn local_outcome_and_activated_messages_are_not_requests() {
+fn silo_only_outcome_and_activated_messages_are_not_requests() {
     let decode = |message| CounterApi::decode_request(&Bytes, message, &[]);
     for message in [
         Fingerprint::message::<Poke>(),
@@ -335,7 +335,7 @@ fn requests_are_encoded_with_their_fingerprint() {
 }
 
 #[test]
-fn local_and_outcome_messages_are_not_encoded() {
+fn silo_only_and_outcome_messages_are_not_encoded() {
     let got = Got {
         from: 1,
         count: Ok(2),
@@ -592,10 +592,10 @@ trait PingerApi {
     #[query]
     fn pings() -> u32;
     /// Tick once, and tock every two seconds.
-    #[local]
+    #[silo_only]
     fn arm();
     /// Be reminded to tock every day.
-    #[local]
+    #[silo_only]
     fn remind();
 }
 
@@ -1298,7 +1298,7 @@ fn grains_with_several_interfaces_take_single_messages_as_reads() {
 
 #[teatro::interface(name = "test.handoff", version = 1, key = (), placement = Anywhere)]
 trait HandoffApi {
-    #[local]
+    #[silo_only]
     fn hand(token: Rc<u32>) -> u32;
 }
 

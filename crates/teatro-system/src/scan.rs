@@ -27,7 +27,7 @@ use teatro_core::Virtual;
 )]
 pub trait ScanApi<G: Virtual> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn scan(_: Scan<G>);
 }
 

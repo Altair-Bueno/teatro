@@ -60,7 +60,7 @@ trait CrierApi {
     /// Remind itself to take what never decodes.
     fn remember();
     /// Remember a note that never leaves the silo.
-    #[local]
+    #[silo_only]
     fn note(scrap: Scrap);
 }
 
@@ -207,7 +207,7 @@ fn a_message_that_does_not_decode_back_fails_the_turn() {
 }
 
 #[test]
-fn local_messages_are_not_checked() {
+fn silo_only_messages_are_not_checked() {
     let mut stage = crier();
 
     stage

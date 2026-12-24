@@ -58,19 +58,19 @@ use teatro_core::runtime::Fingerprint;
 )]
 pub trait LogApi {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn identify(_: Identify);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn append(_: Append);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn lines(_: Lines);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn read(_: Read);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn forget(_: ForgetEntries);
 }
 

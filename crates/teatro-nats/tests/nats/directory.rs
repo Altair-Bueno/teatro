@@ -31,22 +31,22 @@ use teatro_silo::pick_advertiser;
 #[teatro::interface(name = "nats.registry", version = 1, key = Peer, placement = SiloOnly)]
 pub(crate) trait RegistryApi {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn renew(_: Renew);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn leave(_: Leave);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn advertise(_: Advertise<Bytes>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn claim(_: Claim<Bytes, Peer>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn release(_: Release<Bytes>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn locate(_: Locate<Bytes, Peer>);
 }
 

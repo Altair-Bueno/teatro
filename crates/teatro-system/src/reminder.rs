@@ -123,7 +123,7 @@ type StartOf<G> = Start<<G as teatro_core::Grain>::Interface, <G as Interfaces>:
 ///
 /// A reminder may run on another silo than the grain and reach it there, so
 /// its message must be decoded from frames: a private message only if
-/// `#[message(name)]` names it, and never a `#[local]` one, refused at
+/// `#[message(name)]` names it, and never a `#[silo_only]` one, refused at
 /// compile time since the interface does not [`Decodes`] it. A silo without
 /// a network delivers it as it is.
 ///

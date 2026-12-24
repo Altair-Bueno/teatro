@@ -163,31 +163,31 @@ use slots::Slots;
 )]
 pub trait ActivatorApi<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface>::Request> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn resolve(_: Resolve<I, S, Q>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn retired(_: Retired<I, S, Q>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn handing(_: Handing<S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn drain(_: Drain<S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn overdue(_: Overdue<S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn settled(_: Settled<I, S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn evict(_: Evict<I, S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn relocated(_: Relocated<I, S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn fence(_: Fence);
 }
 

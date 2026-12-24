@@ -184,16 +184,16 @@ impl DatabaseConfig {
 )]
 pub trait DatabaseApi {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn load(_: LoadRow);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn save(_: SaveRow);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn clear(_: ClearRow);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn scan(_: ScanRows);
 }
 

@@ -40,7 +40,7 @@ use crate::config::Pacing;
 )]
 pub trait RemindersApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Request> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn arm(_: Arm<Q>);
     #[accepts]
     fn arm_encoded(_: ArmEncoded);

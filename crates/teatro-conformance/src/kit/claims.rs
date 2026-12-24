@@ -79,70 +79,70 @@ impl Cluster for KitCluster {
 )]
 pub trait KitClaimsApi {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn renew(_: Renew);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn leave(_: Leave);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn advertise(_: Advertise<Vec<u8>>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn claim(_: Claim<Vec<u8>, KitPeer>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn release(_: Release<Vec<u8>>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn locate(_: Locate<Vec<u8>, KitPeer>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn outage(_: Outage);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn lapse(_: Lapse);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn hang(_: Hang);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn hang_from(_: HangFrom);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn lapse_then_hang(_: LapseThenHang);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn lapse_unheard(_: LapseUnheard);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn hung(_: Hung);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn unanswered(_: Unanswered);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn renewals(_: Renewals);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn repeated(_: Repeated);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn advertises(_: Advertises);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn join(_: Join);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn leases(_: Leases);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn presences(_: Presences);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn holder(_: Holder);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn sought(_: Sought);
 }
 

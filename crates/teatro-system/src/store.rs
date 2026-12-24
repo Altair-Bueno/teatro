@@ -32,13 +32,13 @@ use teatro_core::Virtual;
 )]
 pub trait StoreApi<G: Virtual> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn load(_: Load<G>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn save(_: Save<G>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn clear(_: Clear<G>);
 }
 

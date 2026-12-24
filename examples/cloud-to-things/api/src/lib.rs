@@ -142,13 +142,13 @@ pub trait DeviceApi {
 )]
 pub trait HvacBusApi {
     /// Apply a power state to the unit.
-    #[local]
+    #[silo_only]
     fn write_power(power: Power) -> Result<(), UnitFault>;
     /// Read the unit's power state.
-    #[local]
+    #[silo_only]
     fn read_power() -> Result<Power, UnitFault>;
     /// Read the temperature the unit measures, in degrees Celsius.
-    #[local]
+    #[silo_only]
     fn read_temperature() -> Result<i8, UnitFault>;
 }
 
@@ -175,7 +175,7 @@ pub enum UnitFault {
 pub trait DeviceSettingsApi {
     /// How long after switching its unit a device reads it back.
     #[query]
-    #[local]
+    #[silo_only]
     fn get_verify_after() -> Duration;
 }
 
@@ -269,7 +269,7 @@ pub trait SensorApi {
     #[query]
     fn get_reading() -> Option<Reading>;
     /// Timer tick: measure, and publish the temperature if it changed. Not
-    /// `#[local]`, so that the timer sending it can be stored.
+    /// `#[silo_only]`, so that the timer sending it can be stored.
     fn sample();
 }
 

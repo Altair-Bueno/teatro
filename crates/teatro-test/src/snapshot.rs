@@ -125,7 +125,7 @@ fn named(id: &InterfaceId) -> String {
 
 fn kind(message: &MessageInfo) -> &'static str {
     match message.reach() {
-        Reach::Local => "local",
+        Reach::SiloOnly => "on-silo",
         Reach::Outcome => "outcome",
         Reach::Request if message.read() => "query",
         Reach::Request if message.replies() => "request",

@@ -64,7 +64,7 @@ mod message;
 /// turns, the rest as write turns, or every one in the turns the grain's
 /// `#[dispatch(reads)]` or `#[dispatch(writes)]` says. The mailbox is `Holds`
 /// of every message, for the grains that take single ones as reads with
-/// `#[dispatch(reads(..))]`. `#[local]` messages are
+/// `#[dispatch(reads(..))]`. `#[silo_only]` messages are
 /// never decoded from a frame, so they reach only grains on the sender's
 /// silo: sending one to an interface whose placement lets its grains live on
 /// another silo does not compile. `#[outcome(M)]` ones are decoded only as the

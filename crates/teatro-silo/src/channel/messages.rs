@@ -32,16 +32,16 @@ use crate::host::ReplySender;
 #[teatro::interface(name = "_teatro.channel", version = 1, key = (), placement = SiloOnly)]
 pub trait ChannelApi<S: Silo> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn keep(_: Keep<S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn delete(_: Delete<S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn watch(_: Watch<S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn turn(_: Turn<S>);
 }
 

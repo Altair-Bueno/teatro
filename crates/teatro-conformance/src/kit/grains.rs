@@ -414,7 +414,7 @@ impl<C> LocalHandle<Mutate, C> for Reader {
 )]
 pub trait BusApi {
     /// Suite message `kit.bus.sense`.
-    #[local]
+    #[silo_only]
     fn sense() -> u32;
 }
 
@@ -451,11 +451,11 @@ impl<C: teatro::Activation<Interface = BusApi>> LocalHandle<Sense, C> for Bus {
 )]
 pub trait TallyApi {
     /// Suite message `kit.tally.bump`: count one more.
-    #[local]
+    #[silo_only]
     fn bump();
     /// Suite message `kit.tally.tallied`.
     #[query]
-    #[local]
+    #[silo_only]
     fn tallied() -> u32;
 }
 
@@ -495,14 +495,14 @@ impl<C: teatro::Activation<Interface = TallyApi>> LocalQuery<Tallied, C> for Tal
 pub trait EchoApi {
     /// Suite message `kit.echo.name`.
     #[query]
-    #[local]
+    #[silo_only]
     fn name(after: Duration) -> u32;
     /// Suite message `kit.echo.relay`: send counter `to` [`Add`] of `n`
     /// one way, answering whether it left.
-    #[local]
+    #[silo_only]
     fn relay(to: u32, n: u32) -> bool;
     /// Suite message `kit.echo.feel`: what bus `bus` of this silo answers.
-    #[local]
+    #[silo_only]
     fn feel(bus: u32) -> Result<u32, CallError>;
 }
 
@@ -593,13 +593,13 @@ pub trait PoolApi {
     /// Suite message `kit.pool.wait`: tell `gate` that request `request`
     /// started, keep the member until `gate` releases it, and answer how
     /// many turns the member has run since it opened its resource.
-    #[local]
+    #[silo_only]
     fn wait(request: usize, gate: Gate) -> u32;
     /// Suite message `kit.pool.count`: answer the same, at once.
-    #[local]
+    #[silo_only]
     fn count() -> u32;
     /// Suite message `kit.pool.refuse`: fail the turn, which still counts.
-    #[local]
+    #[silo_only]
     fn refuse();
 }
 
@@ -679,7 +679,7 @@ impl<C> LocalHandle<Refuse, C> for Member {
 )]
 pub trait FlakyPoolApi {
     /// Suite message `kit.pool.flaky.ping`.
-    #[local]
+    #[silo_only]
     fn ping();
 }
 

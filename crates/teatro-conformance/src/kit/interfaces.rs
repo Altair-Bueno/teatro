@@ -121,7 +121,7 @@ pub trait CounterApi {
     fn arm(due: Duration);
     /// Suite message `kit.counter.tap`: count one more, from the silo the
     /// counter lives on only.
-    #[local]
+    #[silo_only]
     fn tap();
 }
 

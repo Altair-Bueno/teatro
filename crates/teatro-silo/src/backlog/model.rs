@@ -60,7 +60,7 @@ type Wires = ChannelsOf<Node>;
 )]
 trait LaneApi {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn run(_: Run);
 }
 

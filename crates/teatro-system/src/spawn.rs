@@ -19,7 +19,7 @@ use teatro_core::SiloOnly;
 )]
 pub trait SpawnApi<F: Future<Output = ()> + 'static> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn spawn(_: Spawn<F>);
 }
 

@@ -31,24 +31,24 @@ use crate::Topic;
 )]
 pub trait DirectoryApi<B: 'static, P: 'static> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn renew(_: Renew);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn leave(_: Leave);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn advertise(_: Advertise<B>);
     #[accepts]
-    #[local]
+    #[silo_only]
     #[query]
     fn claim(_: Claim<B, P>);
     #[accepts]
-    #[local]
+    #[silo_only]
     #[query]
     fn release(_: Release<B>);
     #[accepts]
-    #[local]
+    #[silo_only]
     #[query]
     fn locate(_: Locate<B, P>);
 }

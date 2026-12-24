@@ -61,10 +61,10 @@ use crate::reminder::Schedule;
 )]
 pub trait TimerApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Request> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn start(_: Start<I, Q>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn stop(_: Stop);
 }
 

@@ -16,7 +16,7 @@ pub(crate) enum Wire {
     /// Decoded from a request frame.
     Request,
     /// Never sent across silos.
-    Local,
+    SiloOnly,
     /// Decoded from the outcome of a call.
     Outcome(Box<Call>),
 }
@@ -93,7 +93,7 @@ pub(crate) fn decode_request(
     } in variants
     {
         match wire {
-            Wire::Local => {}
+            Wire::SiloOnly => {}
             Wire::Request => {
                 predicates.push(parse_quote!(#codec: #runtime::Decode<#message>));
                 named.push(message);
@@ -197,7 +197,7 @@ pub(crate) fn encode_request(
                         )),
                     }
                 }
-                Wire::Local | Wire::Outcome(_) => {
+                Wire::SiloOnly | Wire::Outcome(_) => {
                     quote!(#request::#ident(_) => ::core::option::Option::None,)
                 }
             },

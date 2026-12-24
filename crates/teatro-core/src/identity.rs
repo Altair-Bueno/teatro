@@ -107,7 +107,7 @@ pub enum Reach {
     /// The runtime delivers it as the outcome of a call a grain made.
     Outcome,
     /// It never leaves the silo of the grain.
-    Local,
+    SiloOnly,
 }
 
 /// What an interface declares about one of its messages: what silos running

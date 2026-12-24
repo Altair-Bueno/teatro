@@ -23,7 +23,7 @@ trait LampApi {
     fn dim(percent: u8);
     #[query]
     fn is_on() -> bool;
-    #[local]
+    #[silo_only]
     fn flicker();
 }
 
@@ -64,7 +64,7 @@ fn a_message_is_listed_with_how_it_reaches_its_grain() {
     assert!(line(&text, "test.snapshot.lamp.switch").contains(" request "));
     assert!(line(&text, "test.snapshot.lamp.dim").contains(" one-way "));
     assert!(line(&text, "test.snapshot.lamp.is_on").contains(" query "));
-    assert!(line(&text, "test.snapshot.lamp.flicker").contains(" local "));
+    assert!(line(&text, "test.snapshot.lamp.flicker").contains(" on-silo "));
 }
 
 #[test]

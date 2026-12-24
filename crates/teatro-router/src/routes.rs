@@ -141,10 +141,10 @@ impl<P> Routes<P> {
 )]
 pub trait RoutesApi<P: Send + 'static> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn replace(_: ReplaceRoutes<P>);
     #[accepts]
-    #[local]
+    #[silo_only]
     #[query]
     fn find(_: FindRoute<P>);
 }

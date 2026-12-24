@@ -126,9 +126,9 @@ fn markers(attrs: &[Attribute]) -> syn::Result<(Markers, Vec<&Attribute>)> {
         } else if path.is_ident("callback") {
             attr.meta.require_path_only()?;
             markers.callback = true;
-        } else if path.is_ident("local") {
+        } else if path.is_ident("silo_only") {
             attr.meta.require_path_only()?;
-            markers.wire = Some(Wire::Local);
+            markers.wire = Some(Wire::SiloOnly);
         } else if path.is_ident("outcome") {
             markers.wire = Some(Wire::Outcome(Box::new(attr.parse_args()?)));
         } else if path.is_ident("message") {
@@ -145,7 +145,7 @@ fn markers(attrs: &[Attribute]) -> syn::Result<(Markers, Vec<&Attribute>)> {
         } else {
             return Err(syn::Error::new(
                 attr.span(),
-                "expected `#[query]`, `#[accepts]`, `#[callback]`, `#[local]`, `#[outcome(M)]` or `#[message(..)]`",
+                "expected `#[query]`, `#[accepts]`, `#[callback]`, `#[silo_only]`, `#[outcome(M)]` or `#[message(..)]`",
             ));
         }
     }
@@ -328,7 +328,7 @@ fn entries(cx: &Context<'_>, item: &ItemTrait) -> syn::Result<(Vec<Entry>, Token
         };
         let named = markers.accepts || markers.name.is_some();
         let wire = markers.wire.unwrap_or(match cx.naming {
-            Naming::Private(_) if !named => Wire::Local,
+            Naming::Private(_) if !named => Wire::SiloOnly,
             Naming::Literal(_) | Naming::Private(_) | Naming::Explicit => Wire::Request,
         });
         let callback = markers.callback || matches!(wire, Wire::Outcome(_));
@@ -545,7 +545,7 @@ fn catalog(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
         let reach = match variant.wire {
             Wire::Request => quote!(Request),
             Wire::Outcome(_) => quote!(Outcome),
-            Wire::Local => quote!(Local),
+            Wire::SiloOnly => quote!(SiloOnly),
         };
         quote! {
             #runtime::MessageInfo::of::<#message>(#runtime::Reach::#reach, #read)

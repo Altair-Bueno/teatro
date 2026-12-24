@@ -49,31 +49,31 @@ use crate::host::Teller;
 #[teatro::interface(name = "_teatro.calls", version = 1, key = (), placement = SiloOnly)]
 pub trait CallsApi<S: Silo> {
     #[accepts]
-    #[local]
+    #[silo_only]
     fn expect(_: Expect<S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn answer(_: Answer<BufferOf<S>>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn forget(_: Forget);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn given_back(_: GivenBack<S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn time_out(_: TimeOut);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn board(_: Board<S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn landed(_: Landed);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn sound(_: Sound<S>);
     #[accepts]
-    #[local]
+    #[silo_only]
     fn abandoned(_: Abandoned<S>);
 }
 
