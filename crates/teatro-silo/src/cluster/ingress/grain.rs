@@ -303,16 +303,18 @@ macro_rules! grain {
                             let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
                             let continuation = frame.continuation.clone();
                             let declining = receipt.awaited();
-                            let (started, receipt) =
+                            // `Ok` says whether the task that now owns the receipt was
+                            // started; `Err` hands it back where nothing serves the frame.
+                            let started =
                                 match (self.inbound.get(&header.interface), header.kind) {
-                                    (Some(inbound), _) => (Some(inbound(silo, from, frame, receipt, attempt, passage)), None),
+                                    (Some(inbound), _) => Ok(inbound(silo, from, frame, receipt, attempt, passage)),
                                     (None, Kind::Send | Kind::Outcome | Kind::NoOutcome(_)) => {
                                         let relaying: $task = Box::pin(relay(silo, from, frame, receipt, attempt, held.clone()));
-                                        (Some(start(silo, relaying)), None)
+                                        Ok(start(silo, relaying))
                                     }
                                     (None, Kind::Call(_)) if attempt.again() => {
                                         let relaying: $task = Box::pin(relay(silo, from, frame, receipt, attempt, held.clone()));
-                                        (Some(start(silo, relaying)), None)
+                                        Ok(start(silo, relaying))
                                     }
                                     (
                                         None,
@@ -320,12 +322,14 @@ macro_rules! grain {
                                         | Kind::Reply(_)
                                         | Kind::NoReply(..)
                                         | Kind::Moved,
-                                    ) => (None, Some(receipt)),
+                                    ) => Err(receipt),
                                 };
-                            let loss = if started.is_some() { Loss::Refused } else { Loss::Unserved };
-                            if started == Some(true) {
-                                return None;
-                            }
+                            let unserved = match started {
+                                Ok(true) => return None,
+                                Ok(false) => None,
+                                Err(receipt) => Some(receipt),
+                            };
+                            let loss = if unserved.is_some() { Loss::Unserved } else { Loss::Refused };
                             if matches!(attempt, Attempt::Allowed { .. }) {
                                 drop(turn_of(silo, (&header, id), &origin));
                             }
@@ -337,7 +341,7 @@ macro_rules! grain {
                                 return None;
                             }
                             let error = CallError::from(loss);
-                            if let Some(receipt) = receipt {
+                            if let Some(receipt) = unserved {
                                 took(receipt);
                             }
                             match (header.kind, continuation) {
