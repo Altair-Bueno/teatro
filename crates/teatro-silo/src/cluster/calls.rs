@@ -18,6 +18,7 @@ use teatro::Grain;
 use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
+use teatro::Message;
 use teatro::Pinned;
 use teatro::system::CallId;
 use teatro::system::SpawnApi;
@@ -55,6 +56,10 @@ use crate::binding::Silo;
 use crate::binding::Spawn;
 use crate::binding::SpawnLocal;
 use crate::context::Cx;
+use crate::flavor::Flavor;
+use crate::flavor::Local;
+use crate::flavor::Shared;
+use crate::flavor::Spawns;
 use crate::host::ChannelsOf;
 use crate::host::Reply;
 use crate::host::ReplySender;
@@ -529,182 +534,162 @@ impl<S: Silo> Calls<S> {
             self.let_go(id);
         }
     }
+
+    fn turn<M: Message<Reply = ()>>(&mut self, silo: &'static S, msg: M)
+    where
+        Self: Takes<M>,
+    {
+        self.absorb(silo);
+        self.take(msg, || silo.binding().now());
+        self.plan_ahead();
+    }
+
+    /// End the turn of an [`Answer`]: have a task of its own run `decoding`, if
+    /// there is any.
+    fn decode<F: Spawns<S::Binding>>(
+        &mut self,
+        silo: &'static S,
+        decoding: Option<F::Boxed<()>>,
+    ) -> impl Future<Output = Result<(), Infallible>> + use<F, S>
+    where
+        S: Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
+    {
+        let unplaced = decoding.and_then(|decoding| {
+            let refused = F::spawn(silo.binding(), decoding).err()?;
+            try_spawn_detached(silo, refused).err()
+        });
+        self.plan_ahead();
+        async move {
+            // Nobody has room for the task, which happens only on
+            // executors with a bounded queue, such as embassy's. The
+            // reply is decoded here rather than lost: there a panic
+            // ends everything in whichever task it happens. This
+            // waits for nothing, as decoding never does.
+            if let Some(decoding) = unplaced {
+                decoding.await;
+            }
+            Ok(())
+        }
+    }
 }
 
-macro_rules! handlers {
-    ($handle:ident, $spawn:ident :: $method:ident, $task:ty, [$($send:tt)*], [$($bounds:tt)*], [$($decoding:tt)*]) => {
-        impl<S: Silo> $handle<Expect<S>, Cx<S, CallsApi<S>>> for Calls<S>
-        where
-            $($bounds)*
-        {
-            fn handle(
-                &mut self,
-                msg: Expect<S>,
-                cx: &mut Cx<S, CallsApi<S>>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb(cx.silo());
-                self.expect(cx.silo().binding().now(), msg);
-                self.plan_ahead();
-                ready(Ok(()))
-            }
-        }
-
-        impl<S: Silo> $handle<Answer<BufferOf<S>>, Cx<S, CallsApi<S>>> for Calls<S>
-        where
-            S: Route<SpawnApi<$task>>,
-            S::Binding: $spawn,
-            $($bounds)*
-            $($decoding)*
-        {
-            fn handle(
-                &mut self,
-                msg: Answer<BufferOf<S>>,
-                cx: &mut Cx<S, CallsApi<S>>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                let silo = cx.silo();
-                self.absorb(silo);
-                let unplaced = self.answer(silo, msg).and_then(|decoding| {
-                    let decoding: $task = Box::pin(decoding);
-                    let refused = silo.binding().$method(decoding).err()?;
-                    try_spawn_detached(silo, refused).err()
-                });
-                self.plan_ahead();
-                async move {
-                    // Nobody has room for the task, which happens only on
-                    // executors with a bounded queue, such as embassy's. The
-                    // reply is decoded here rather than lost: there a panic
-                    // ends everything in whichever task it happens. This
-                    // waits for nothing, as decoding never does.
-                    if let Some(decoding) = unplaced {
-                        decoding.await;
-                    }
-                    Ok(())
-                }
-            }
-        }
-
-        impl<S: Silo> $handle<Board<S>, Cx<S, CallsApi<S>>> for Calls<S>
-        where
-            $($bounds)*
-        {
-            fn handle(
-                &mut self,
-                msg: Board<S>,
-                cx: &mut Cx<S, CallsApi<S>>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb(cx.silo());
-                self.board(cx.silo().binding().now(), msg);
-                self.plan_ahead();
-                ready(Ok(()))
-            }
-        }
-
-        impl<S: Silo> $handle<Landed, Cx<S, CallsApi<S>>> for Calls<S>
-        where
-            $($bounds)*
-        {
-            fn handle(
-                &mut self,
-                Landed: Landed,
-                cx: &mut Cx<S, CallsApi<S>>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb(cx.silo());
-                self.plan_ahead();
-                ready(Ok(()))
-            }
-        }
-
-        impl<S: Silo> $handle<Sound<S>, Cx<S, CallsApi<S>>> for Calls<S>
-        where
-            $($bounds)*
-        {
-            fn handle(
-                &mut self,
-                msg: Sound<S>,
-                cx: &mut Cx<S, CallsApi<S>>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb(cx.silo());
-                self.sound(msg);
-                self.plan_ahead();
-                ready(Ok(()))
-            }
-        }
-
-        impl<S: Silo> $handle<Abandoned<S>, Cx<S, CallsApi<S>>> for Calls<S>
-        where
-            $($bounds)*
-        {
-            fn handle(
-                &mut self,
-                Abandoned { call }: Abandoned<S>,
-                cx: &mut Cx<S, CallsApi<S>>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb(cx.silo());
-                self.abandon(&call);
-                self.plan_ahead();
-                ready(Ok(()))
-            }
-        }
-
-        impl<S: Silo> $handle<Forget, Cx<S, CallsApi<S>>> for Calls<S>
-        where
-            $($bounds)*
-        {
-            fn handle(
-                &mut self,
-                msg: Forget,
-                cx: &mut Cx<S, CallsApi<S>>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb(cx.silo());
-                self.forget(cx.silo().binding().now(), msg);
-                self.plan_ahead();
-                ready(Ok(()))
-            }
-        }
-
-        impl<S: Silo> $handle<GivenBack<S>, Cx<S, CallsApi<S>>> for Calls<S>
-        where
-            $($bounds)*
-        {
-            fn handle(
-                &mut self,
-                msg: GivenBack<S>,
-                cx: &mut Cx<S, CallsApi<S>>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb(cx.silo());
-                self.take_back(cx.silo().binding().now(), msg);
-                self.plan_ahead();
-                ready(Ok(()))
-            }
-        }
-
-        impl<S: Silo> $handle<TimeOut, Cx<S, CallsApi<S>>> for Calls<S>
-        where
-            $($bounds)*
-        {
-            fn handle(
-                &mut self,
-                TimeOut { at }: TimeOut,
-                cx: &mut Cx<S, CallsApi<S>>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                self.absorb(cx.silo());
-                self.expire(at.max(cx.silo().binding().now()));
-                self.plan_ahead();
-                ready(Ok(()))
-            }
-        }
-    };
+/// Takes messages `M`, whose turns wait for nothing.
+///
+/// It is a trait of the grain and not of the message, as only so can the
+/// compiler tell that it leaves out [`Answer`], which has handlers of its own.
+trait Takes<M: Message<Reply = ()>> {
+    /// Do what `msg` asks, once the grain took in what was given back and
+    /// before it plans ahead. `now` reads the silo's clock.
+    fn take(&mut self, msg: M, now: impl FnOnce() -> Duration);
 }
 
-handlers!(LocalHandle, SpawnLocal::spawn_local, LocalTask, [], [], []);
-handlers!(
-    Handle,
-    Spawn::spawn,
-    SendTask,
-    [+ Send],
-    [Self: Send,],
-    [S: Sync, ReplySender<S>: Send,]
-);
+impl<S: Silo> Takes<Expect<S>> for Calls<S> {
+    fn take(&mut self, msg: Expect<S>, now: impl FnOnce() -> Duration) {
+        self.expect(now(), msg);
+    }
+}
+
+impl<S: Silo> Takes<Board<S>> for Calls<S> {
+    fn take(&mut self, msg: Board<S>, now: impl FnOnce() -> Duration) {
+        self.board(now(), msg);
+    }
+}
+
+impl<S: Silo> Takes<Landed> for Calls<S> {
+    fn take(&mut self, Landed: Landed, _: impl FnOnce() -> Duration) {}
+}
+
+impl<S: Silo> Takes<Sound<S>> for Calls<S> {
+    fn take(&mut self, msg: Sound<S>, _: impl FnOnce() -> Duration) {
+        self.sound(msg);
+    }
+}
+
+impl<S: Silo> Takes<Abandoned<S>> for Calls<S> {
+    fn take(&mut self, Abandoned { call }: Abandoned<S>, _: impl FnOnce() -> Duration) {
+        self.abandon(&call);
+    }
+}
+
+impl<S: Silo> Takes<Forget> for Calls<S> {
+    fn take(&mut self, msg: Forget, now: impl FnOnce() -> Duration) {
+        self.forget(now(), msg);
+    }
+}
+
+impl<S: Silo> Takes<GivenBack<S>> for Calls<S> {
+    fn take(&mut self, msg: GivenBack<S>, now: impl FnOnce() -> Duration) {
+        self.take_back(now(), msg);
+    }
+}
+
+impl<S: Silo> Takes<TimeOut> for Calls<S> {
+    fn take(&mut self, TimeOut { at }: TimeOut, now: impl FnOnce() -> Duration) {
+        self.expire(at.max(now()));
+    }
+}
+
+impl<S: Silo, M: Message<Reply = ()>> LocalHandle<M, Cx<S, CallsApi<S>>> for Calls<S>
+where
+    Self: Takes<M>,
+{
+    fn handle(
+        &mut self,
+        msg: M,
+        cx: &mut Cx<S, CallsApi<S>>,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        self.turn(cx.silo(), msg);
+        ready(Ok(()))
+    }
+}
+
+impl<S: Silo, M: Message<Reply = ()>> Handle<M, Cx<S, CallsApi<S>>> for Calls<S>
+where
+    Self: Takes<M> + Send,
+{
+    fn handle(
+        &mut self,
+        msg: M,
+        cx: &mut Cx<S, CallsApi<S>>,
+    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+        self.turn(cx.silo(), msg);
+        ready(Ok(()))
+    }
+}
+
+impl<S> LocalHandle<Answer<BufferOf<S>>, Cx<S, CallsApi<S>>> for Calls<S>
+where
+    S: Route<SpawnApi<LocalTask>, Binding: SpawnLocal>,
+{
+    fn handle(
+        &mut self,
+        msg: Answer<BufferOf<S>>,
+        cx: &mut Cx<S, CallsApi<S>>,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        self.absorb(cx.silo());
+        let decoding = self.answer(cx.silo(), msg);
+        let task = decoding.map(|decoding| -> LocalTask { Box::pin(decoding) });
+        self.decode::<Local>(cx.silo(), task)
+    }
+}
+
+impl<S> Handle<Answer<BufferOf<S>>, Cx<S, CallsApi<S>>> for Calls<S>
+where
+    Self: Send,
+    S: Route<SpawnApi<SendTask>, Binding: Spawn> + Sync,
+    ReplySender<S>: Send,
+{
+    fn handle(
+        &mut self,
+        msg: Answer<BufferOf<S>>,
+        cx: &mut Cx<S, CallsApi<S>>,
+    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+        self.absorb(cx.silo());
+        let decoding = self.answer(cx.silo(), msg);
+        let task = decoding.map(|decoding| -> SendTask { Box::pin(decoding) });
+        self.decode::<Shared>(cx.silo(), task)
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod tests {
