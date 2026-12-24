@@ -4,15 +4,21 @@
 
 use core::time::Duration;
 
+use teatro::system::DirectoryApi;
 use teatro::system::Frame;
 use teatro::system::Header;
+use teatro::system::IngressApi;
 
 use super::BufferOf;
 use super::Loss;
 use super::PeerOf;
 use crate::binding::Silo;
 use crate::delivery::Times;
+use crate::flavor::Carries;
+use crate::flavor::Crosses;
 use crate::held_back::HeldBack;
+use crate::host::ChannelsOf;
+use crate::host::Envelope;
 use crate::host::Hold;
 use crate::host::Sink;
 
@@ -94,6 +100,22 @@ mod prelude {
     pub(super) use crate::host::ChannelsOf;
     pub(super) use crate::host::Envelope;
     pub(super) use crate::host::Host;
+}
+
+/// A flavour that carries what the ingress of a silo reads, and what it sends
+/// on: to the directory, the calls grain and the links.
+trait Joins<S: Silo>:
+    Crosses<S>
+    + Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>
+    + Carries<Envelope<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>
+{
+}
+
+impl<F, S: Silo> Joins<S> for F where
+    F: Crosses<S>
+        + Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>
+        + Carries<Envelope<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>
+{
 }
 
 mod alarm;

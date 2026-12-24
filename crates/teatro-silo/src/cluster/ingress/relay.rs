@@ -64,7 +64,7 @@ macro_rules! relay {
 
             use crate::binding::{Binding as _, Route, Silo};
             use crate::cluster::ingress::Attempt;
-            use crate::cluster::ingress::membership::$flavor::ask_directory_by;
+            use crate::cluster::ingress::membership::ask_directory;
             use crate::cluster::ingress::prelude::*;
             use crate::cluster::ingress::receipts::{answers_for, decline, gave_up, lose, need_of, outcome_frame, took, turn_until};
             use crate::cluster::Loss;
@@ -440,7 +440,7 @@ macro_rules! relay {
                 };
                 frame.peer = Some(origin);
                 let locate = Locate::new(header.interface, header.version, frame.key.clone());
-                let asked = ask_directory_by(silo, locate, times.gives_up).await;
+                let asked = ask_directory::<$kind, _, _>(silo, locate, times.gives_up).await;
                 let Some(kept) = kept else {
                     let holder = match asked {
                         Some(Located::At(holder)) if holder != me => holder,

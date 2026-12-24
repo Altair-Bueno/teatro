@@ -72,7 +72,7 @@ macro_rules! grain {
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
             use crate::cluster::ingress::{Attempt, Passage};
             use crate::cluster::ingress::inbound::$flavor::start;
-            use crate::cluster::ingress::membership::$flavor::{Membership, alarmed, steer};
+            use crate::cluster::ingress::membership::{Membership, alarmed, steer};
             use crate::cluster::ingress::prelude::*;
             use crate::cluster::ingress::receipts::{call_of, decline, lose, need_of, outcome_frame, route_for, took, turn_of};
             use crate::cluster::ingress::relay::{Keeping, Kept};
@@ -139,14 +139,11 @@ macro_rules! grain {
                 boot.join(spawns, move |silo, hooks| {
                     crate::cluster::ingress::membership::warn_of_short_timeout(silo, renew_every);
                     let Hooks { reached, fences, served } = hooks;
-                    let membership = Membership {
-                        adverts: served
+                    let adverts = served
                             .iter()
                             .map(|served| (served.interface, served.version, served.eligibility))
-                            .collect(),
-                        lease,
-                        renew_every,
-                    };
+                            .collect();
+                    let membership = Membership::<$kind, S>::new(adverts, lease, renew_every);
                     let grain = Ingress::<S, $task> {
                         inbound: served
                             .into_iter()
