@@ -42,6 +42,8 @@ use super::steered_cluster;
 use super::tick;
 use super::tuned_cluster;
 
+pub(crate) mod requests;
+
 /// How long a call of the scenarios waits before a grain has it.
 const WAITING: Duration = Duration::from_millis(125);
 

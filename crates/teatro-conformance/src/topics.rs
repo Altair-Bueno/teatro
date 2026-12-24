@@ -37,6 +37,9 @@ use super::count;
 use super::eventually;
 use super::wired_cluster;
 
+pub(crate) mod handovers;
+pub(crate) mod one_silo;
+
 /// The streams of [`Ticks`]. One asked to publish replies once its fanout
 /// handed the item out.
 type Streams = StreamApi<Ticks>;

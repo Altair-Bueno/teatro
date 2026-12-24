@@ -151,6 +151,14 @@ use super::time;
 use super::tuned_cluster;
 use super::watched_draining;
 
+pub(crate) mod cuts;
+pub(crate) mod handover;
+pub(crate) mod ingress;
+pub(crate) mod last_host;
+pub(crate) mod one_silo;
+pub(crate) mod retiring;
+pub(crate) mod windows;
+
 /// Suite message `kit.quay.moor`: tell the test that turn `ship` began,
 /// wait until it lets it end, then send `onward` one way to the pinned
 /// grain of its key.

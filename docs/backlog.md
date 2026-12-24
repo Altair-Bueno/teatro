@@ -1,6 +1,6 @@
 # Backlog
 
-Items marked **Waits** name the need that starts them. Numbers are stable, so finished items leave gaps; remove an item in the commit that finishes it. Work pinned by an ignored scenario is listed with its reason in the `@open` lists of [teatro-conformance](../crates/teatro-conformance/src/lib.rs) and its [timers.rs](../crates/teatro-conformance/src/timers.rs), and is repeated here only to add to it.
+Items marked **Waits** name the need that starts them. Numbers are stable, so finished items leave gaps; remove an item in the commit that finishes it. Work pinned by an ignored scenario is listed with its reason in the `@open` lists of [teatro-conformance](../crates/teatro-conformance/src/suite.rs) and its [timers.rs](../crates/teatro-conformance/src/timers.rs), and is repeated here only to add to it.
 
 ## Delivery, drains and fences
 

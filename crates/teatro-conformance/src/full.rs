@@ -92,6 +92,9 @@ use super::watched_in;
 use super::watched_with;
 use super::wired_cluster;
 
+pub(crate) mod mailboxes;
+pub(crate) mod spawner;
+
 /// How long the counters of the scenarios may idle.
 const IDLE: Duration = Duration::from_millis(10);
 

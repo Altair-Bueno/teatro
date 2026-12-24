@@ -92,6 +92,8 @@ use super::watched;
 use super::watched_draining;
 use super::watched_with;
 
+pub(crate) mod senders;
+
 /// The counter of [`THIRD`] that waits for the outcomes of the scenarios.
 const ASKER: u32 = 88;
 

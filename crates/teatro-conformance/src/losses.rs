@@ -58,6 +58,8 @@ use super::raw;
 use super::reply;
 use super::steered_cluster;
 
+pub(crate) mod heard;
+
 type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
 type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
 
