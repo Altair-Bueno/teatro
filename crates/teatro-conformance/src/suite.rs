@@ -9,7 +9,8 @@ use crate::Harness;
 /// all of them names one instead, `($harness:ty, on_silo)`, `cluster`, `room`,
 /// `queues` or `recovery`, and other binaries take the rest. A new list goes
 /// inside one of these groups: a new group would have to be named by every
-/// such binary.
+/// such binary. No group runs on a real clock: the `live` tests of
+/// teatro-tokio list the scenarios that need one, and say which do.
 #[macro_export]
 macro_rules! conformance_tests {
     ($harness:ty) => {
