@@ -15,6 +15,7 @@ use teatro::Grain;
 use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
+use teatro::Message;
 use teatro::Pinned;
 use teatro::runtime::Fingerprint;
 use teatro::system::Line;
@@ -245,87 +246,89 @@ fn replaced(log: teatro::ChannelId) {
     let _ = log;
 }
 
-duplicate::duplicate! {
-    [
-        handle_trait maybe_send send_bounds;
-        [LocalHandle] [] [];
-        [Handle] [+ Send] [ReplySender<S>: Send,];
-    ]
-    impl<S: Silo> handle_trait<Keep<S>, Cx<S, ChannelApi<S>>> for Channel<S>
-    where
-        send_bounds
-    {
-        fn handle(
-            &mut self,
-            Keep { message, until, answer }: Keep<S>,
-            cx: &mut Cx<S, ChannelApi<S>>,
-        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            if self.named(message.line.interface).is_some() {
-                self.machine.send(message, until, answer);
-            } else {
-                // No host of the interface said how an attempt would reach its
-                // grains, so nothing would ever run what is stored.
-                self::answer::<S>(&answer, Err::<(), _>(Loss::Refused));
-            }
-            self.advance_and_poke(cx.silo());
-            ready(Ok(()))
-        }
-    }
+/// How the channel takes `M`, within its turn. Every message of
+/// [`ChannelApi`] is one of these.
+trait Takes<M, S> {
+    fn take(&mut self, msg: M, silo: &'static S);
+}
 
-    impl<S: Silo> handle_trait<Delete<S>, Cx<S, ChannelApi<S>>> for Channel<S>
-    where
-        send_bounds
-    {
-        fn handle(
-            &mut self,
-            Delete { line, position, until, answer }: Delete<S>,
-            cx: &mut Cx<S, ChannelApi<S>>,
-        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            self.machine.delete(line, position, until, answer);
-            self.advance_and_poke(cx.silo());
-            ready(Ok(()))
+impl<S: Silo> Takes<Keep<S>, S> for Channel<S> {
+    fn take(&mut self, keep: Keep<S>, silo: &'static S) {
+        if self.named(keep.message.line.interface).is_some() {
+            self.machine.send(keep.message, keep.until, keep.answer);
+        } else {
+            // No host of the interface said how an attempt would reach its
+            // grains, so nothing would ever run what is stored.
+            answer::<S>(&keep.answer, Err::<(), _>(Loss::Refused));
         }
+        self.advance_and_poke(silo);
     }
+}
 
-    impl<S: Silo> handle_trait<Watch<S>, Cx<S, ChannelApi<S>>> for Channel<S>
-    where
-        send_bounds
-    {
-        fn handle(
-            &mut self,
-            Watch { told }: Watch<S>,
-            cx: &mut Cx<S, ChannelApi<S>>,
-        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            answer::<S>(&told, self.kept());
-            let id = self.next;
-            self.next += 1;
-            self.watches.push((id, told));
-            self.machine.watch(id);
-            self.advance_and_poke(cx.silo());
-            ready(Ok(()))
-        }
+impl<S: Silo> Takes<Delete<S>, S> for Channel<S> {
+    fn take(&mut self, delete: Delete<S>, silo: &'static S) {
+        let Delete {
+            line,
+            position,
+            until,
+            answer,
+        } = delete;
+        self.machine.delete(line, position, until, answer);
+        self.advance_and_poke(silo);
     }
+}
 
-    impl<S: Silo> handle_trait<Turn<S>, Cx<S, ChannelApi<S>>> for Channel<S>
-    where
-        send_bounds
-    {
-        fn handle(
-            &mut self,
-            Turn { heard, answer: runner }: Turn<S>,
-            cx: &mut Cx<S, ChannelApi<S>>,
-        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            for heard in heard {
-                self.hear(cx.silo(), heard);
-            }
-            self.advance(cx.silo());
-            self.wake_at = self.machine.wake_at();
-            let todo = Todo {
-                orders: mem::take(&mut self.orders),
-                wake_at: self.wake_at,
-            };
-            answer::<S>(&runner, todo);
-            ready(Ok(()))
+impl<S: Silo> Takes<Watch<S>, S> for Channel<S> {
+    fn take(&mut self, Watch { told }: Watch<S>, silo: &'static S) {
+        answer::<S>(&told, self.kept());
+        let id = self.next;
+        self.next += 1;
+        self.watches.push((id, told));
+        self.machine.watch(id);
+        self.advance_and_poke(silo);
+    }
+}
+
+impl<S: Silo> Takes<Turn<S>, S> for Channel<S> {
+    fn take(&mut self, turn: Turn<S>, silo: &'static S) {
+        for heard in turn.heard {
+            self.hear(silo, heard);
         }
+        self.advance(silo);
+        self.wake_at = self.machine.wake_at();
+        let todo = Todo {
+            orders: mem::take(&mut self.orders),
+            wake_at: self.wake_at,
+        };
+        answer::<S>(&turn.answer, todo);
+    }
+}
+
+impl<S: Silo, M: Message<Reply = ()>> LocalHandle<M, Cx<S, ChannelApi<S>>> for Channel<S>
+where
+    Self: Takes<M, S>,
+{
+    fn handle(
+        &mut self,
+        msg: M,
+        cx: &mut Cx<S, ChannelApi<S>>,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        self.take(msg, cx.silo());
+        ready(Ok(()))
+    }
+}
+
+impl<S: Silo, M: Message<Reply = ()>> Handle<M, Cx<S, ChannelApi<S>>> for Channel<S>
+where
+    Self: Takes<M, S>,
+    ReplySender<S>: Send,
+{
+    fn handle(
+        &mut self,
+        msg: M,
+        cx: &mut Cx<S, ChannelApi<S>>,
+    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+        self.take(msg, cx.silo());
+        ready(Ok(()))
     }
 }
