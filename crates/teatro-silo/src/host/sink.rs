@@ -136,11 +136,15 @@ pub(super) enum Outcome<S: Silo> {
     Owe(Owed<S>),
     Board(ReplySender<S>, &'static S, Berth<PeerOf<S>>),
     Offer(ReplySender<S>, Box<Turn<S>>),
-    Continue(&'static S, Continue<S>),
+    /// Beside it what holds up the silo's drains until the outcome left, when
+    /// it crosses a link.
+    Continue(&'static S, Continue<S>, Option<Hold<S>>),
 }
 
 impl<S: Silo> Outcome<S> {
-    fn deliver(self, outcome: Result<Reply, CallError>, owed: Owed<S>) {
+    /// `need` says whether the outcome is missed, should it cross a link and
+    /// never leave.
+    fn deliver(self, outcome: Result<Reply, CallError>, need: Need) {
         match self {
             Self::Ignore => {}
             Self::Await(sender, _) => {
@@ -177,7 +181,7 @@ impl<S: Silo> Outcome<S> {
                     turn.lose();
                 }
             }
-            Self::Continue(silo, next) => next.proceed(silo, outcome, owed),
+            Self::Continue(silo, next, held) => next.proceed(silo, outcome, Owed(held, need)),
         }
     }
 }
@@ -190,26 +194,19 @@ impl<S: Silo> Outcome<S> {
 /// says so with [`fail`](Self::fail).
 pub(crate) struct Sink<S: Silo> {
     outcome: Option<Outcome<S>>,
-    /// What holds up the silo's drains until the outcome left, when it
-    /// crosses a link.
-    wire: Option<Hold<S>>,
 }
 
 impl<S: Silo> Sink<S> {
     /// A request the engine sends for its own sake, or an acknowledgement:
     /// nobody misses it.
     pub(crate) const fn nobody() -> Self {
-        Self {
-            outcome: None,
-            wire: None,
-        }
+        Self { outcome: None }
     }
 
     /// A one-way message: nobody waits.
     pub(crate) const fn ignore() -> Self {
         Self {
             outcome: Some(Outcome::Ignore),
-            wire: None,
         }
     }
 
@@ -217,7 +214,6 @@ impl<S: Silo> Sink<S> {
     pub(crate) const fn awaiting(sender: ReplySender<S>) -> Self {
         Self {
             outcome: Some(Outcome::Await(sender, None)),
-            wire: None,
         }
     }
 
@@ -240,7 +236,6 @@ impl<S: Silo> Sink<S> {
                     expendable,
                 }),
             )),
-            wire: None,
         }
     }
 
@@ -249,7 +244,6 @@ impl<S: Silo> Sink<S> {
     pub(crate) const fn owing(owed: Owed<S>) -> Self {
         Self {
             outcome: Some(Outcome::Owe(owed)),
-            wire: None,
         }
     }
 
@@ -262,7 +256,6 @@ impl<S: Silo> Sink<S> {
     ) -> Self {
         Self {
             outcome: Some(Outcome::Board(sender, silo, berth)),
-            wire: None,
         }
     }
 
@@ -272,15 +265,13 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn offered(sender: ReplySender<S>, turn: Turn<S>) -> Self {
         Self {
             outcome: Some(Outcome::Offer(sender, Box::new(turn))),
-            wire: None,
         }
     }
 
     /// The outcome becomes a message to another grain.
     pub(crate) fn then(silo: &'static S, next: Continue<S>) -> Self {
         Self {
-            outcome: Some(Outcome::Continue(silo, next)),
-            wire: None,
+            outcome: Some(Outcome::Continue(silo, next, None)),
         }
     }
 
@@ -289,8 +280,7 @@ impl<S: Silo> Sink<S> {
     /// through `held` until it left, or until the sink is released.
     pub(crate) fn wire(silo: &'static S, next: Continue<S>, held: Hold<S>) -> Self {
         Self {
-            outcome: Some(Outcome::Continue(silo, next)),
-            wire: Some(held),
+            outcome: Some(Outcome::Continue(silo, next, Some(held))),
         }
     }
 
@@ -321,13 +311,12 @@ impl<S: Silo> Sink<S> {
         };
         Self {
             outcome: Some(outcome),
-            wire: None,
         }
     }
 
     /// Whether the turn encodes its reply for the wire.
     pub(crate) const fn is_wire(&self) -> bool {
-        self.wire.is_some()
+        matches!(self.outcome, Some(Outcome::Continue(_, _, Some(_))))
     }
 
     /// What holds up the silo's drains for a request the ingress gets back, as
@@ -402,7 +391,7 @@ impl<S: Silo> Sink<S> {
     /// Where the outcome goes, encoded for a frame to another silo.
     pub(crate) fn continuation(&self) -> Option<Continuation<BufferOf<S>>> {
         match &self.outcome {
-            Some(Outcome::Continue(silo, next)) => next.continuation(silo),
+            Some(Outcome::Continue(silo, next, _)) => next.continuation(silo),
             Some(
                 Outcome::Ignore
                 | Outcome::Await(..)
@@ -418,7 +407,7 @@ impl<S: Silo> Sink<S> {
     /// What the outcome is to tell of the request.
     pub(crate) fn wanted(&self) -> Wanted {
         match &self.outcome {
-            Some(Outcome::Continue(_, next)) => next.wanted(),
+            Some(Outcome::Continue(_, next, _)) => next.wanted(),
             Some(
                 Outcome::Ignore
                 | Outcome::Await(..)
@@ -438,7 +427,7 @@ impl<S: Silo> Sink<S> {
         match &self.outcome {
             None => true,
             Some(Outcome::Await(_, calling)) => calling.is_some_and(|calling| calling.expendable),
-            Some(Outcome::Continue(_, next)) => next.expendable(),
+            Some(Outcome::Continue(_, next, _)) => next.expendable(),
             Some(
                 Outcome::Ignore
                 | Outcome::Counted(..)
@@ -470,7 +459,7 @@ impl<S: Silo> Sink<S> {
     /// id, when it is the reply to a call from another silo.
     pub(crate) fn caller(&self) -> Option<(PeerOf<S>, u64)> {
         match &self.outcome {
-            Some(Outcome::Continue(_, next)) => next.caller(),
+            Some(Outcome::Continue(_, next, _)) => next.caller(),
             Some(
                 Outcome::Ignore
                 | Outcome::Await(..)
@@ -488,7 +477,7 @@ impl<S: Silo> Sink<S> {
     pub(crate) fn ends(&self) -> Option<Duration> {
         match &self.outcome {
             Some(Outcome::Await(_, calling)) => calling.map(|calling| calling.ends),
-            Some(Outcome::Continue(_, next)) => next.ends(),
+            Some(Outcome::Continue(_, next, _)) => next.ends(),
             Some(
                 Outcome::Ignore
                 | Outcome::Counted(..)
@@ -543,7 +532,7 @@ impl<S: Silo> Sink<S> {
     fn deliver(&mut self, outcome: Result<Reply, CallError>) {
         let need = Need::of(self);
         if let Some(sink) = self.outcome.take() {
-            sink.deliver(outcome, Owed(self.wire.take(), need));
+            sink.deliver(outcome, need);
         }
     }
 
