@@ -79,7 +79,7 @@ Work runs without anyone waiting for the owner. Each role hands on only its resu
 - It keeps the state of the loop in an untracked file under `.claude/notes-archive/`, brought up to date at each landing, so that a new session can take over at any time.
 - An agent that shows no activity for 15 minutes may be waiting for a permission nobody will give: it looks once.
 
-**Review.** Lints and tests find what they can first: the builder runs clippy and the tests it touches before a review starts. Then:
+**Review.** Lints and tests find what they can first: the builder runs clippy and the tests it touches before a review starts, and nothing more: what only `verify` would find is found there, once for several landings. Then:
 
 1. The reviewer reads the diff against [REVIEW.md](REVIEW.md), without the builder's report.
 2. On `FIX`, a new builder mends the findings, or the first one if a few lines are enough, or the lead rejects one with a reason. The same reviewer reads what changed.
@@ -93,7 +93,7 @@ Work runs without anyone waiting for the owner. Each role hands on only its resu
 
 It changes no behaviour and overrules nothing in [docs/decisions.md](docs/decisions.md): a proposal that would is dropped.
 
-**Verifying.** Nobody runs a check that `verify` runs anyway, except on what they touch: failing late costs less than checking twice. The coordinator starts `mise run verify` whenever `sweep` is ahead of `master` and none is running. When it fails, `master` stays, and the lead whose change broke it mends it in a new branch or reverts it; until then only that mend matters for `sweep`.
+**Verifying.** Nobody runs a check that `verify` runs anyway, except on what they touch: failing late costs less than checking twice. The coordinator starts `mise run verify` once several changes have landed, or when nothing else is about to, and none is running. When it fails, `master` stays, and the lead whose change broke it mends it in a new branch or reverts it; until then only that mend matters for `sweep`.
 
 **Measuring.** When a landing changed the path of messages, the coordinator runs `mise run bench-compare` for the calls it touched once `verify` has passed, before the next builds start. A slowdown that a second run confirms becomes a backlog item at once, while it is still clear which change caused it.
 
@@ -104,7 +104,7 @@ A kind of fault that reviews find twice becomes a line in REVIEW.md, or better, 
 - as many leads as there are open items whose files no running work touches, each ending with its item. Usage may run out, as long as it was spent on the work: no agent is started only to fill a gap;
 - no build with less than 10 GB of disk free as `df` counts it, since one takes 4 to 6 GB. System Settings shows more, as it adds what macOS would delete for room, which a build cannot count on. When it runs short, clean the worktrees of finished work first;
 - cargo runs through [mr-boxington](https://mr-boxington.jdx.dev), as `mise.toml` sets up: every worktree shares its cache, and all builds share its pool of cores, so nobody passes job or thread counts of their own. Its limits are set per machine: `mbx settings set gc.max_total_size 50GiB`, `gc.min_free_size 10GiB`, `scheduler.tests false` (test runs waited for cores longer than they ran), `learned_incremental false`, and `share_workspace_root true`, without which it mixes up macro crates of different worktrees (E0463);
-- in the first hour, and whenever work seems slow, the coordinator looks at what builds wait for, which their output says: a program that takes most of the memory to compile lets only one build run at a time, and is split first. No more builders start than can compile at once;
+- in the first hour, and whenever work seems slow, the coordinator looks at what builds wait for, which their output says: a program that takes most of the memory to compile lets only one build run at a time, and is split first. Builders may outnumber the builds that fit, as long as they mostly write;
 - the whole suite runs only in `mise run verify`, and benchmarks only with nothing else running;
 - every agent is started with its model named: Sonnet for builders and reviewers, Opus for changes to concurrency, leases, claims, fences, drains, replay or delivery and for their first review, and after a Sonnet builder failed twice at the same thing;
 - nobody polls a running agent or job, or repeats its work: whoever waits ends its turn and is woken. Every message wakes an agent that then reads its whole context again, so it is sent only to someone who must act.
