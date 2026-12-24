@@ -256,6 +256,7 @@ use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Sharing;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro_silo::Binding;
@@ -1013,11 +1014,15 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         let advertisers = offers
             .iter()
             .filter(|&&(_, session, ..)| lives(session))
-            .map(|&(version, _, hosting, peer)| (version, hosting, peer));
+            .map(|&(version, _, hosting, peer)| (version, hosting, Sharing::One, peer));
         let inputs = [locate.interface.get(), nanos(self.ledger.now())];
         let draw = self.seed.mix_bytes(Domain::Locate, &inputs, &locate.key);
         match pick_advertiser(advertisers, locate.version, draw) {
             Located::At(peer) => self.decode(peer).map(Located::At),
+            Located::Among(peers) => {
+                let peers: Result<_, _> = peers.into_iter().map(|peer| self.decode(peer)).collect();
+                peers.map(Located::Among)
+            }
             Located::Draining => Ok(Located::Draining),
             Located::Nowhere => Ok(Located::Nowhere),
         }
@@ -1119,6 +1124,7 @@ mod tests {
     use teatro::system::Eligible;
     use teatro::system::Hosting;
     use teatro::system::Release;
+    use teatro::system::Sharing;
     use teatro_fixtures::Nats;
     use teatro_fixtures::nats;
     use teatro_postcard::Postcard;
@@ -1261,6 +1267,7 @@ mod tests {
             version: 0x0102,
             eligible,
             hosting,
+            sharing: Sharing::One,
         };
         let keyed = Eligible::Key(Bytes::from_static(b"\xff\x00"));
         for eligible in [Eligible::AnyKey, keyed.clone()] {

@@ -31,6 +31,7 @@ use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Sharing;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro_router::beyond::Alone;
@@ -329,6 +330,7 @@ macro_rules! scenarios {
                         version: 1,
                         eligible: Eligible::AnyKey,
                         hosting: Hosting::Open,
+                        sharing: Sharing::One,
                     };
                     assert_eq!(ask(silo, advertise).await, Ok(()));
                     let release = Release {

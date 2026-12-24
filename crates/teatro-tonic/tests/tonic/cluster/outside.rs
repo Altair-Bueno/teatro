@@ -20,6 +20,7 @@ use rcgen::CertificateParams;
 use rcgen::KeyPair;
 use teatro::system::ClaimNumber;
 use teatro::system::Hosting;
+use teatro::system::Sharing;
 use teatro::system::TraceContext;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
@@ -300,6 +301,7 @@ async fn outsider_as(
         version: 1,
         eligible: Eligible::AnyKey,
         hosting: Hosting::Open,
+        sharing: Sharing::One,
     };
     let registry = GrainId::<RegistryApi>::new(to.clone());
     let advertised = Client::new(silo).request(&registry, hosts).await.unwrap();

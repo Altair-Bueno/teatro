@@ -29,6 +29,7 @@ use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Sharing;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro_nats::directory::DirectoryConfig;
@@ -171,6 +172,7 @@ impl Member {
             version: 1,
             eligible: Eligible::AnyKey,
             hosting: Hosting::Open,
+            sharing: Sharing::One,
         })
         .await
     }

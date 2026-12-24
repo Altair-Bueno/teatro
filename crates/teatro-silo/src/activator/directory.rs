@@ -37,8 +37,10 @@ use crate::binding::Silo;
 use crate::cluster;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
+use crate::cluster::Found;
 use crate::cluster::PeerOf;
 use crate::cluster::encode;
+use crate::cluster::found;
 use crate::context::downcast;
 use crate::delivery::Delivery;
 use crate::delivery::until;
@@ -72,6 +74,7 @@ pub(super) fn is_me<S: Silo>(silo: &'static S, peer: &PeerOf<S>) -> bool {
 /// that names this silo as the holder means a former run of it.
 pub(super) fn claimed<S: Silo>(
     silo: &'static S,
+    _: Question,
     outcome: Result<Reply, NoReply>,
 ) -> Settlement<PeerOf<S>> {
     match outcome.and_then(downcast::<Result<(), Claimed<PeerOf<S>>>>) {
@@ -82,16 +85,21 @@ pub(super) fn claimed<S: Silo>(
     }
 }
 
-/// What the directory's reply to a lookup means for this silo.
+/// What the directory's reply to the lookup `question` means for this silo.
 pub(super) fn located<S: Silo>(
     silo: &'static S,
+    question: Question,
     outcome: Result<Reply, NoReply>,
 ) -> Settlement<PeerOf<S>> {
-    match outcome.and_then(downcast::<Located<PeerOf<S>>>) {
-        Ok(Located::At(peer)) if is_me(silo, &peer) => Settlement::Placed,
-        Ok(Located::At(peer)) => Settlement::Held(peer),
-        Ok(Located::Draining) => Settlement::Draining,
-        Ok(Located::Nowhere) => Settlement::Nowhere,
+    let (Question::Claim(ClaimNumber(number))
+    | Question::Lookup(number)
+    | Question::Handed(number)) = question;
+    let located = outcome.and_then(downcast::<Located<PeerOf<S>>>);
+    match located.map(|located| found(silo, located, (number, &[]), &[])) {
+        Ok(Found::At(peer)) if is_me(silo, &peer) => Settlement::Placed,
+        Ok(Found::At(peer)) => Settlement::Held(peer),
+        Ok(Found::Draining) => Settlement::Draining,
+        Ok(Found::Nowhere) => Settlement::Nowhere,
         Err(NoReply) => Settlement::Failed,
     }
 }
@@ -151,7 +159,7 @@ pub(super) struct Settling<I: GrainInterface, S: Silo> {
     silo: &'static S,
     key: I::Key,
     answer: ReplyReceiver<S>,
-    settle: fn(&'static S, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
+    settle: fn(&'static S, Question, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
     question: Question,
     by: Option<Duration>,
 }
@@ -177,7 +185,7 @@ where
             Some(by) => recv_until(silo, &mut answer, by).await,
             None => ChannelsOf::<S>::recv(&mut answer).await,
         };
-        let settlement = settle(silo, answered(reply));
+        let settlement = settle(silo, question, answered(reply));
         let settled = Settled::<I, S> {
             key,
             settlement,
@@ -310,7 +318,7 @@ where
         silo: &'static S,
         key: I::Key,
         msg: M,
-        settle: fn(&'static S, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
+        settle: fn(&'static S, Question, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
         (question, by): (Question, Option<Duration>),
     ) where
         M: Message,

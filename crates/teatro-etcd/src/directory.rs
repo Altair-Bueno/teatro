@@ -52,6 +52,7 @@ use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Sharing;
 use teatro::system::Silos;
 use teatro::system::Superseded;
 use teatro::system::Term;
@@ -996,6 +997,10 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         let draw = self.seed.mix_bytes(Domain::Locate, &inputs, key);
         match pick_advertiser(advertisers, locate.version, draw) {
             Located::At(peer) => self.decode(peer).map(Located::At),
+            Located::Among(peers) => {
+                let peers: Result<_, _> = peers.into_iter().map(|peer| self.decode(peer)).collect();
+                peers.map(Located::Among)
+            }
             Located::Draining => Ok(Located::Draining),
             Located::Nowhere => Ok(Located::Nowhere),
         }
@@ -1039,7 +1044,11 @@ fn first_value(response: Option<&TxnOpResponse>) -> Option<Vec<u8>> {
 
 /// The version, state and address of the silo whose advertisement `kv` is,
 /// if that covers the grain.
-fn advertiser<'a>(kv: &'a KeyValue, adverts: &str, only: &str) -> Option<(u16, Hosting, &'a [u8])> {
+fn advertiser<'a>(
+    kv: &'a KeyValue,
+    adverts: &str,
+    only: &str,
+) -> Option<(u16, Hosting, Sharing, &'a [u8])> {
     let rest = kv.key_str().ok()?.strip_prefix(adverts)?;
     let (_, eligible) = rest.split_once('/')?;
     if eligible != "any" && eligible != only {
@@ -1051,7 +1060,7 @@ fn advertiser<'a>(kv: &'a KeyValue, adverts: &str, only: &str) -> Option<(u16, H
         (1, peer) => (Hosting::Draining, peer),
         _ => return None,
     };
-    Some((u16::from_be_bytes(*version), hosting, peer))
+    Some((u16::from_be_bytes(*version), hosting, Sharing::One, peer))
 }
 
 impl<B: 'static, P: 'static, C: 'static> Grain for EtcdDirectory<B, P, C> {
@@ -1590,6 +1599,7 @@ mod tests {
     use teatro::system::Eligible;
     use teatro::system::Hosting;
     use teatro::system::Presence;
+    use teatro::system::Sharing;
     use teatro::system::Term;
     use teatro_fixtures::Etcd;
     use teatro_fixtures::etcd;
@@ -1721,6 +1731,7 @@ mod tests {
             version: 1,
             eligible: Eligible::AnyKey,
             hosting: Hosting::Open,
+            sharing: Sharing::One,
         };
         let mut publisher = directory.publisher();
         let Ok(Bid::Leading { from, .. }) = publisher.bid().await else {
@@ -1997,6 +2008,7 @@ mod tests {
                 version: 0x0102,
                 eligible,
                 hosting,
+                sharing: Sharing::One,
             };
             assert_eq!(directory.advertise(advert).await, Ok(()));
         }

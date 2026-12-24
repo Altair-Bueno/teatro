@@ -451,7 +451,8 @@ impl KitClaims {
                     Eligible::Key(only) => only == key,
                 }
         });
-        let advertisers = covering.map(|(peer, advert)| (advert.version, advert.hosting, *peer));
+        let advertisers =
+            covering.map(|(peer, advert)| (advert.version, advert.hosting, advert.sharing, *peer));
         pick_advertiser(advertisers, version, 0)
     }
 }
@@ -789,7 +790,7 @@ duplicate! {
                 Err(NoReply)
             } else {
                 let located = self.locate(locate.interface, locate.version, &locate.key);
-                if !matches!(located, Located::At(_)) {
+                if matches!(located, Located::Draining | Located::Nowhere) {
                     self.sought.push(locate.key);
                 }
                 Ok(located)

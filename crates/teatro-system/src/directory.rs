@@ -149,12 +149,21 @@
 //!
 //! # Locating
 //!
-//! [`Locate`] is answered with the silo holding the activation, or else one
-//! chosen among those advertising it as [`Hosting::Open`], preferring those at
-//! the caller's version or above. How to choose is the directory's policy:
-//! random, hashed, closest to the caller or least loaded. When there is none
-//! either, the answer tells whether a silo advertises the grain as
-//! [`Hosting::Draining`].
+//! [`Locate`] is answered with [`Located::At`] the silo holding the activation.
+//! Without one, it depends on the silos advertising the grain as
+//! [`Hosting::Open`]: those at the caller's version or above, or the older ones
+//! when there are none.
+//!
+//! - If all of these advertise it as [`Sharing::Each`], answer
+//!   [`Located::Among`] with all of them, even when there is only one. A silo
+//!   may advertise both one key and any key of an interface: name it once all
+//!   the same.
+//! - If any says [`Sharing::One`], as all do for most grains and some do during
+//!   a rolling update that changes the kind of grain, answer [`Located::At`]
+//!   one of them. How to choose is the directory's policy: random, hashed,
+//!   closest to the caller or least loaded.
+//! - When there are none, the answer tells whether a silo advertises the grain
+//!   as [`Hosting::Draining`].
 //!
 //! Answer from one snapshot of the claims and the advertisements, or a silo
 //! that starts to drain meanwhile may be seen neither as a host nor as
@@ -175,6 +184,7 @@
 //! revisions of different silos, which would drop changes that merely arrived
 //! late.
 
+use alloc::vec::Vec;
 use core::fmt;
 use core::marker::PhantomData;
 use core::time::Duration;
@@ -292,6 +302,24 @@ pub struct Advertise<B> {
     pub eligible: Eligible<B>,
     /// Whether the silo takes these grains.
     pub hosting: Hosting,
+    /// Whether other silos that advertise the same grain serve it as well as
+    /// this one, whichever a message goes to.
+    pub sharing: Sharing,
+}
+
+/// Whether every silo that [advertises](Advertise) a grain serves it by
+/// itself, which decides whether its senders may change between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum Sharing {
+    /// A sender stays with the silo it was told until it asks the directory
+    /// again, as for virtual grains, which one silo holds at a time, and
+    /// pinned ones: two silos that pin the same key each keep a state of their
+    /// own, and a later answer may name the other.
+    One,
+    /// Every advertiser serves the grain by itself, so a sender may use any of
+    /// them for each message, as for pools and stateless grains.
+    Each,
 }
 
 /// Whether a silo takes the grains it [advertises](Advertise).
@@ -427,11 +455,16 @@ impl<B: 'static, P: 'static> Message for Locate<B, P> {
 }
 
 /// Where a grain lives, as a directory answers a [`Locate`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Located<P> {
-    /// The silo `P` holds it, or may host it.
+    /// The silo `P` holds it, or may host it. Its sender stays with that silo
+    /// until it asks again.
     At(P),
+    /// No silo holds it, and each of these [serves it by itself](Sharing::Each),
+    /// so its sender may use any of them for each message. Never empty, each
+    /// silo once, in no particular order, and without those that drain.
+    Among(Vec<P>),
     /// No silo holds it or may host it, but one that may have hosted it
     /// drains, and did not leave the directory yet.
     Draining,

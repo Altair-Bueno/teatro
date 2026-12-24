@@ -30,6 +30,7 @@ use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Sharing;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro_bench::BenchConfig;
@@ -144,6 +145,7 @@ async fn join<D: Turns>(holder: &mut D, other: &mut D, lease: Duration) {
         version: 1,
         eligible: Eligible::AnyKey,
         hosting: Hosting::Open,
+        sharing: Sharing::One,
     };
     other.advertise(advert).await.unwrap();
 }

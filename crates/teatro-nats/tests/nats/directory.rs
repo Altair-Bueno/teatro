@@ -84,8 +84,8 @@ impl Registry {
                     Eligible::Key(only) => only == key,
                 }
         });
-        let advertisers =
-            covering.map(|(peer, advert)| (advert.version, advert.hosting, peer.clone()));
+        let advertisers = covering
+            .map(|(peer, advert)| (advert.version, advert.hosting, advert.sharing, peer.clone()));
         pick_advertiser(advertisers, version, 0)
     }
 }

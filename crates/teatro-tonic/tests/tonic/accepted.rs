@@ -18,6 +18,7 @@ use teatro::system::Header;
 use teatro::system::Hosting;
 use teatro::system::Kind;
 use teatro::system::Loss;
+use teatro::system::Sharing;
 use teatro::system::SpawnApi;
 use teatro::system::Undeliverable;
 use teatro_postcard::Postcard;
@@ -234,6 +235,7 @@ async fn sender(peer: &Peer, plan: Plan) -> Site {
         version: 1,
         eligible: Eligible::AnyKey,
         hosting: Hosting::Open,
+        sharing: Sharing::One,
     };
     let registry = GrainId::<RegistryApi>::new(peer.clone());
     let advertised = site.caller.0.request(&registry, hosts).await.unwrap();

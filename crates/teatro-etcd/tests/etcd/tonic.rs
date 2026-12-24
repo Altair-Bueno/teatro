@@ -317,7 +317,7 @@ async fn holder(client: Client<Node>, key: u32) -> Option<Peer> {
         .ok()?;
     match awaiting.reply().await {
         Ok(Located::At(holder)) => Some(holder),
-        Ok(Located::Draining | Located::Nowhere) | Err(_) => None,
+        Ok(Located::Among(_) | Located::Draining | Located::Nowhere) | Err(_) => None,
     }
 }
 

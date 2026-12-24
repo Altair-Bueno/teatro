@@ -23,9 +23,11 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::Callee;
+use crate::cluster::Found;
 use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::cluster::Sort;
+use crate::cluster::found;
 use crate::cluster::links;
 use crate::context::Awaiting;
 use crate::context::deadline_of;
@@ -92,18 +94,19 @@ impl<F> Delivery<F> {
         let mut kept = HeldBack::default();
         loop {
             let located = Self::located(silo, (interface, version), key.clone(), ends).await;
-            let holder = match located {
-                Some(Located::At(holder)) if holder != me => holder,
+            let about = (interface.get(), key.as_ref());
+            let holder = match located.map(|located| found(silo, located, about, &[])) {
+                Some(Found::At(holder)) if holder != me => holder,
                 located => {
                     let waits_until = turn.as_ref().map(|turn| turn.ends);
                     let (reply, place) = (sink.awaited(), sink.place());
                     sink.release();
                     let entered = match (located, reply) {
                         (None, _) => Err(Unrouted::Silent),
-                        (Some(Located::Draining), _) => Err(Unrouted::Draining),
-                        (Some(Located::Nowhere), _) => Err(Unrouted::Nowhere),
-                        (Some(Located::At(_)), None) => Err(Unrouted::Here(crate::Declined::Busy)),
-                        (Some(Located::At(me)), Some(reply)) => {
+                        (Some(Found::Draining), _) => Err(Unrouted::Draining),
+                        (Some(Found::Nowhere), _) => Err(Unrouted::Nowhere),
+                        (Some(Found::At(_)), None) => Err(Unrouted::Here(crate::Declined::Busy)),
+                        (Some(Found::At(me)), Some(reply)) => {
                             let deadline = deadline.into_iter().chain(waits_until).min();
                             let sent = (key.clone(), payload.clone());
                             Self::enter(silo, me, to, sent, (reply, place), (deadline, ends)).await

@@ -19,6 +19,7 @@ use teatro::system::Hosting;
 use teatro::system::Kind;
 use teatro::system::Locate;
 use teatro::system::Located;
+use teatro::system::Sharing;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
@@ -636,6 +637,7 @@ pub(crate) async fn declined_by_a_host_that_left<H: Harness>(
                     version: 1,
                     eligible: Eligible::AnyKey,
                     hosting: Hosting::Draining,
+                    sharing: Sharing::One,
                 };
                 assert_eq!(directory_as(left, GONE, advert).await, Ok(()));
             }

@@ -19,6 +19,7 @@ use teatro::system::Continuation;
 use teatro::system::Eligible;
 use teatro::system::Hosting;
 use teatro::system::Kind as FrameKind;
+use teatro::system::Sharing;
 use teatro::system::Wanted;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
@@ -338,6 +339,7 @@ pub async fn frames_first_sent_on_during_a_drain_are_reported_for_it<H: Harness>
         version: 1,
         eligible: Eligible::AnyKey,
         hosting: Hosting::Draining,
+        sharing: Sharing::One,
     };
     assert_eq!(directory_as(client, THIRD, drains).await, Ok(()));
     let logged = Fingerprint::message::<Logged>();
@@ -378,6 +380,7 @@ pub async fn items_for_unknown_types_wait_out_a_drain_of_their_last_host<H: Harn
             version: 1,
             eligible: Eligible::AnyKey,
             hosting,
+            sharing: Sharing::One,
         };
         let drains = directory_as(client, RIGHT, advertise(Hosting::Draining)).await;
         assert_eq!(drains, Ok(()));
@@ -453,6 +456,7 @@ pub async fn outcomes_of_calls_answered_here_are_reported_for_what_kept_them<H: 
         version: CounterApi::VERSION,
         eligible: Eligible::AnyKey,
         hosting: Hosting::Draining,
+        sharing: Sharing::One,
     };
     assert_eq!(directory_as(client, THIRD, drains).await, Ok(()));
     called_for_a_counter(client).await;

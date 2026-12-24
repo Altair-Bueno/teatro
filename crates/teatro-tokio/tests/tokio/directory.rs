@@ -32,6 +32,7 @@ use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Sharing;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::Superseded;
@@ -374,6 +375,7 @@ impl DirectoryMember for Member {
             version,
             eligible,
             hosting,
+            sharing: Sharing::One,
         })
         .await
     }

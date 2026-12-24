@@ -57,6 +57,7 @@ use teatro::system::Loss;
 use teatro::system::Publish;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Sharing;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::StreamApi;
@@ -431,8 +432,8 @@ impl Registry {
                     Eligible::Key(only) => only == key,
                 }
         });
-        let advertisers =
-            covering.map(|(peer, advert)| (advert.version, advert.hosting, peer.clone()));
+        let advertisers = covering
+            .map(|(peer, advert)| (advert.version, advert.hosting, advert.sharing, peer.clone()));
         pick_advertiser(advertisers, version, 0)
     }
 }
@@ -1137,7 +1138,7 @@ async fn holder(client: Client<Node>, key: u32) -> Option<Peer> {
         .ok()?;
     match found.reply().await {
         Ok(Located::At(holder)) => Some(holder),
-        Ok(Located::Draining | Located::Nowhere) | Err(_) => None,
+        Ok(Located::Among(_) | Located::Draining | Located::Nowhere) | Err(_) => None,
     }
 }
 
@@ -1229,6 +1230,7 @@ async fn forget(client: Client<Node>, silo: &Peer, key: u32) {
         version: TallyApi::VERSION,
         eligible: Eligible::AnyKey,
         hosting: Hosting::Withdrawn,
+        sharing: Sharing::One,
     };
     let withdrawn = client.request(&registry, withdraw).await.unwrap();
     assert!(withdrawn.reply().await.is_ok());

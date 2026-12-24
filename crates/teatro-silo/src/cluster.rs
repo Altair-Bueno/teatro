@@ -49,6 +49,8 @@ pub(crate) use ingress::sender;
 pub(crate) use ingress::shared;
 pub(crate) use ingress::turn_of;
 pub(crate) use ingress::undelivered;
+pub(crate) use lookup::Found;
+pub(crate) use lookup::found;
 pub use lookup::pick_advertiser;
 use teatro::Anywhere;
 use teatro::GrainInterface;

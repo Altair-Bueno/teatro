@@ -16,6 +16,7 @@ use teatro::system::Eligible;
 use teatro::system::Hosting;
 use teatro::system::Presence;
 use teatro::system::Renew;
+use teatro::system::Sharing;
 use teatro::system::Term;
 use teatro_etcd::Credentials;
 use teatro_etcd::EtcdConfig;
@@ -369,6 +370,7 @@ pub(crate) async fn advertise(stage: &mut Stage<Etcd>, key: u8) -> Result<(), No
         eligible: Eligible::Key(vec![key]),
         version: 1,
         hosting: Hosting::Open,
+        sharing: Sharing::One,
     };
     Box::pin(stage.on(advert).run_async::<Shared>())
         .await

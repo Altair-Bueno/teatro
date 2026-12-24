@@ -23,6 +23,7 @@ use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
+use teatro::system::Sharing;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro_conformance::directory::DirectoryHarness;
@@ -221,6 +222,7 @@ impl DirectoryMember for Member {
             version,
             eligible,
             hosting,
+            sharing: Sharing::One,
         })
         .await
     }

@@ -38,7 +38,7 @@ async fn named<B: Binding + SpawnLocal + Clone>(
     located: Located<KitPeer>,
 ) {
     for key in LEFT_BEHIND {
-        yard.finds(site, *key, located).await;
+        yard.finds(site, *key, located.clone()).await;
     }
     let interface = Fingerprint::interface::<KioskApi>();
     while claims(site, ONE, Locate::new(interface, 1, counter_key(HERE))).await != located {

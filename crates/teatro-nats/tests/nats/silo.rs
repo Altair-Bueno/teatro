@@ -20,6 +20,7 @@ use teatro::system::LinkApi;
 use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::Release;
+use teatro::system::Sharing;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -619,6 +620,7 @@ pub(crate) async fn forget(client: Client<Node>, silo: Peer, key: u32) {
         version: 1,
         eligible: Eligible::AnyKey,
         hosting: Hosting::Withdrawn,
+        sharing: Sharing::One,
     };
     let withdrawn = client.request(&registry, withdraw).await.unwrap();
     withdrawn.reply().await.unwrap();

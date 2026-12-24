@@ -15,6 +15,7 @@ use teatro::system::Advertise;
 use teatro::system::Eligible;
 use teatro::system::Hosting;
 use teatro::system::Kind;
+use teatro::system::Sharing;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
@@ -77,6 +78,7 @@ pub async fn hosts_not_advertised_yet_take_the_grains_they_may_host<H: Harness>(
         version: 1,
         eligible: Eligible::AnyKey,
         hosting: Hosting::Withdrawn,
+        sharing: Sharing::One,
     };
     assert_eq!(directory(left, withdraw).await, Ok(()));
     assert_eq!(ask::<_, CounterApi, _>(left, 83, Add(1)).await, Ok(1));

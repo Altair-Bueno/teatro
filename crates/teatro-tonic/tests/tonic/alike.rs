@@ -21,6 +21,7 @@ use teatro::system::Eligible;
 use teatro::system::Hosting as Advertised;
 use teatro::system::Kind;
 use teatro::system::Loss;
+use teatro::system::Sharing;
 use teatro_silo::Capacity;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
@@ -497,6 +498,7 @@ async fn outcomes_answered_across_threads_are_reported_for_a_drain() {
         version: PooledApi::VERSION,
         eligible: Eligible::AnyKey,
         hosting: Advertised::Draining,
+        sharing: Sharing::One,
     };
     let registry = GrainId::<RegistryApi>::new(anyone());
     let told = client.request(&registry, draining).await.unwrap();

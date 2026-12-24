@@ -20,7 +20,6 @@ use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
-use teatro::system::Located;
 use teatro::system::Retry;
 use teatro::system::SpawnApi;
 use teatro::system::Transmit;
@@ -45,9 +44,11 @@ use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::CallsApi;
+use crate::cluster::Found;
 use crate::cluster::Loss;
 use crate::cluster::Network;
 use crate::cluster::PeerOf;
+use crate::cluster::found;
 use crate::cluster::links;
 use crate::delivery;
 use crate::delivery::Delivery;
@@ -566,7 +567,9 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     }
 
     /// Ask the directory once for the grain of `frame`, and send the
-    /// frame on to the silo it names, as [`relay_to`](Self::relay_to) does. A one-way
+    /// frame on to the silo it names, as [`relay_to`](Self::relay_to) does. Of
+    /// several it takes neither this silo nor the one the frame came from while
+    /// others are left. A one-way
     /// message that would go back to the silo which sent it on may have
     /// run there, and is lost, however often it was forwarded. `kept`
     /// is given for a frame this silo retries, and takes note of
@@ -592,11 +595,16 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
         };
         frame.peer = Some(origin);
         let locate = Locate::new(header.interface, header.version, frame.key.clone());
-        let asked = ask_directory::<F, _, _>(silo, locate, times.gives_up).await;
+        let asked = ask_directory::<F, _, _>(silo, locate, times.gives_up)
+            .await
+            .map(|located| {
+                let about = (header.interface.get(), frame.key.as_ref());
+                found(silo, located, about, &[&me, &from])
+            });
         let Some(kept) = kept else {
             let holder = match asked {
-                Some(Located::At(holder)) if holder != me => holder,
-                Some(Located::Draining) => return Err((Loss::Drained, false)),
+                Some(Found::At(holder)) if holder != me => holder,
+                Some(Found::Draining) => return Err((Loss::Drained, false)),
                 _ => return Err((Loss::Unserved, false)),
             };
             if header.kind == Kind::Send && header.hops > 0 && holder == from {
@@ -617,16 +625,16 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
             };
         };
         let holder = match asked {
-            Some(Located::At(holder)) if holder != me => holder,
+            Some(Found::At(holder)) if holder != me => holder,
             other => {
-                let nowhere = matches!(other, Some(Located::Draining | Located::Nowhere));
+                let nowhere = matches!(other, Some(Found::Draining | Found::Nowhere));
                 let need = need_of::<S>(&frame);
                 let done_without = nowhere
                     && need == Need::Expendable
                     && silo.network().is_some_and(Network::drains);
                 let loss = match other {
                     None => kept.loss(Loss::Unreachable),
-                    Some(Located::At(_) | Located::Nowhere) if !kept.drained() => Loss::Unserved,
+                    Some(Found::At(_) | Found::Nowhere) if !kept.drained() => Loss::Unserved,
                     Some(_) => {
                         kept.drain();
                         Loss::Drained

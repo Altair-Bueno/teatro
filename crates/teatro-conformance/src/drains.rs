@@ -46,6 +46,7 @@ use teatro::system::Hosting;
 use teatro::system::Kind as FrameKind;
 use teatro::system::Publish;
 use teatro::system::Receive;
+use teatro::system::Sharing;
 use teatro::system::Spawn;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -1887,6 +1888,7 @@ pub(super) async fn lets_go<B: Binding>(
         version: 1,
         eligible: Eligible::AnyKey,
         hosting: Hosting::Draining,
+        sharing: Sharing::One,
     };
     assert_eq!(directory_as(client, RIGHT, draining).await, Ok(()));
     let released = teatro::system::Release {
@@ -1943,6 +1945,7 @@ async fn outcome_waits_out_a_drain<H: Harness>(
         version: 1,
         eligible: Eligible::AnyKey,
         hosting: Hosting::Open,
+        sharing: Sharing::One,
     };
     let hosts = directory_as(client, THIRD, open).await;
     assert_eq!(hosts, Ok(()));

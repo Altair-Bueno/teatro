@@ -22,6 +22,7 @@ use teatro::system::DirectoryApi;
 use teatro::system::Hosting;
 use teatro::system::Leave;
 use teatro::system::Renew;
+use teatro::system::Sharing;
 use teatro::system::Superseded;
 use teatro::system::Term;
 
@@ -426,6 +427,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
                     version,
                     eligible,
                     hosting,
+                    sharing: Sharing::One,
                 },
                 None,
             )

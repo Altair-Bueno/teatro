@@ -108,6 +108,8 @@ pub use directory::Release;
 #[doc(hidden)]
 pub use directory::Renew;
 #[doc(hidden)]
+pub use directory::Sharing;
+#[doc(hidden)]
 pub use directory::Silos;
 #[doc(hidden)]
 pub use directory::Superseded;

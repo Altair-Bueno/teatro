@@ -427,18 +427,18 @@ async fn left_the_silo<B: Binding>(
     binding: &B,
     client: Client<Kit<B>>,
     key: u32,
-    next: Located<KitPeer>,
+    next: &Located<KitPeer>,
 ) {
     let interface = Fingerprint::interface::<CounterApi>();
     let left = eventually(binding, || async move {
         let locate = Locate::new(interface, 1, counter_key(key));
-        directory(client, locate).await == Ok(next)
+        directory(client, locate).await.as_ref() == Ok(next)
     });
     assert!(left.await, "counter {key} never left the silo");
 }
 
 /// Wait until every counter of the fleet [left the silo](left_the_silo).
-async fn fleet_left<B: Binding>(binding: &B, client: Client<Kit<B>>, next: Located<KitPeer>) {
+async fn fleet_left<B: Binding>(binding: &B, client: Client<Kit<B>>, next: &Located<KitPeer>) {
     for key in FLEET..IDLE {
         left_the_silo(binding, client, key, next).await;
     }
@@ -462,14 +462,14 @@ pub async fn drains_hand_on_for_more_grains_than_a_channel_holds<H: Harness>(bin
     drain_until(&mut drain, async {
         // Once the idle counter left, the activator knows of the drain, and
         // the others still run the turn that the store holds.
-        left_the_silo(&binding, dock.left, IDLE, Located::At(LEFT)).await;
+        left_the_silo(&binding, dock.left, IDLE, &Located::At(LEFT)).await;
         for key in FLEET..IDLE {
             dock.post(key, 1).await;
         }
     })
     .await;
     drop(dock.release);
-    fleet_left(&binding, dock.left, Located::At(LEFT)).await;
+    fleet_left(&binding, dock.left, &Located::At(LEFT)).await;
     assert_eq!(drain.await, Drained::default());
     for key in FLEET..IDLE {
         assert_eq!(count(dock.left, key).await, Ok(2), "counter {key}");
@@ -489,7 +489,7 @@ pub async fn drains_count_more_unsaved_grains_than_a_channel_holds<H: Harness>(
     let mut drain = pin!(dock.running.drain(DrainConfig::default()));
     // The claims lapsed already, so no save counts any more.
     drain_until(&mut drain, async { dock.running.fencer().fence() }).await;
-    fleet_left(&binding, dock.left, Located::Draining).await;
+    fleet_left(&binding, dock.left, &Located::Draining).await;
     let drained = drain.await;
     assert_eq!(u32::try_from(drained.unsaved), Ok(SHIPS), "{drained:?}");
 }
