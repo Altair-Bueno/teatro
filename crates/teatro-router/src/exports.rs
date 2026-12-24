@@ -115,9 +115,9 @@ pub enum Refusal {
     /// caller did not wait for that: the authorisation plug answered
     /// [`Decision::Challenge`](crate::Decision::Challenge). Or it
     /// [did](crate::Inbound::interactive), and the border stopped waiting, or
-    /// did not begin to: the session closed, its credentials expired or its
-    /// subject was replaced, or the silo drains. The message did not run, and a
-    /// person may still be looking at a prompt about it.
+    /// did not begin to: the session closed, its credentials expired, it had to
+    /// authenticate again or took a refresh, or the silo drains. The message
+    /// did not run, and a person may still be looking at a prompt about it.
     Challenged,
     /// The session closed, as when its credentials expired without a
     /// refresh. Or it has to [authenticate again](crate::reauthenticate) and
