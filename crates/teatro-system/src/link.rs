@@ -1,5 +1,141 @@
 //! What silos send each other: frames, the links that carry them and the
 //! ingress that takes them in.
+//!
+//! Read this to write a link over a transport of your own: MQTT, TCP, a Kafka
+//! topic, a serial line. A link is a pinned grain per peer that serves
+//! [`LinkApi<B, P>`], where `P` is the address of a peer silo and `B` the
+//! link's owned byte buffer. It is one-way: the silo hands it a [`Frame`] with
+//! [`Transmit`], and whatever comes back reaches the silo's [`IngressApi`] as
+//! frames of its own. Transports with richer models, such as D-Bus, implement
+//! the messaging traits directly instead.
+//!
+//! What a silo sends, here as a function over any context that reaches its
+//! links:
+//!
+//! ```
+//! use teatro::messaging::CallError;
+//! use teatro::placement::LocalOnSilo;
+//! use teatro::system::link::{Frame, LinkApi, Transmit};
+//!
+//! /// Hands a frame to the link to `peer`, and says whether it took it.
+//! pub async fn transmit<C>(
+//!     cx: &mut C,
+//!     peer: u32,
+//!     frame: Frame<Vec<u8>, u32>,
+//! ) -> Result<bool, CallError>
+//! where
+//!     C: LocalOnSilo<LinkApi<Vec<u8>, u32>, Transmit<Vec<u8>, u32>>,
+//! {
+//!     Ok(cx.call_on_silo(&peer, Transmit(frame)).await?.is_ok())
+//! }
+//! ```
+//!
+//! The conformance tests have a link that carries frames in memory, in
+//! `teatro-conformance/src/kit/links.rs`.
+//!
+//! # Writing frames
+//!
+//! A link writes the payload as the body of its transport's message, and the
+//! rest as metadata of that message, by the names and types the transport has.
+//! One whose transport has no metadata can write the whole frame with a codec
+//! instead, given the feature `serde`. Keys and contexts are encoded once by
+//! the caller and read back elsewhere, so a cluster agrees on one encoding for
+//! them whatever its links do. The payload stays one contiguous encoding, so it
+//! can be signed later.
+//!
+//! [`Frame::id`] is never written to the wire. It means nothing to any other
+//! silo, and a silo ignores the one of a frame it receives from a peer. A link
+//! settles the frame it was given, with the `id` it had.
+//!
+//! A cluster limits how large an encoded key, message or reply a silo sends;
+//! unless configured otherwise, the limit is [`DEFAULT_FRAME_LIMIT`].
+//!
+//! # Taking a frame or refusing it
+//!
+//! Answer [`Transmit`] once the transport took the frame, or with [`Refused`]
+//! once it will not: the peer is unreachable, the frame cannot cross, or the
+//! link is shutting down. A link that answers [`Refused`], or fails its turn,
+//! did not take the frame, and does not settle it.
+//!
+//! The sender waits for this answer for its silo's response timeout, which for
+//! a call began when it was made. Only a [`Refused`] tells it the frame did not
+//! leave, and only then does the silo try again, possibly elsewhere. A link
+//! that has not answered by then may still take the frame and deliver it, so
+//! the silo never sends it again: the sender of a one-way message gets it back,
+//! which then means "not confirmed" rather than "not delivered", and a call
+//! gets [no reply](teatro_core::messaging::CallError::NoReply). The place the
+//! request holds among those on their way to the peer stays taken until the
+//! link answers, and, if it took the frame, settles it.
+//!
+//! # Settling
+//!
+//! A link tells its silo how every frame it took fared, as a [`Fate`], once the
+//! peer answered or never will, through the silo's client (`settle` in
+//! `teatro-silo`), handing back that frame as it was given it. The silo bounds
+//! how many requests are on their way to a peer at once, and a request keeps
+//! its place until then.
+//!
+//! A peer answers a frame once the mailbox of the grain it is for took it, so a
+//! busy grain slows its senders on other silos down as it does those on its
+//! own. The variants of [`Fate`] say what a link may claim: it says a frame was
+//! [declined](Fate::Declined) or met a [full](Fate::Full) grain only when the
+//! peer did.
+//!
+//! # Outcomes of one-way requests
+//!
+//! Where the answer to a one-way request may bring the outcome for the grain
+//! that made it, the link hands the silo that outcome through `settle_answered`
+//! of the same client, with the request as it was given it, and does not settle
+//! the request as well. It must not wait for the silo to take the outcome
+//! before the request's place is free: the grain's mailbox may be full until a
+//! turn that waits for that place ends.
+//!
+//! # Giving up
+//!
+//! A peer that declines a one-way frame as [`Loss::Refused`] leaves the report
+//! to the silo that sent it.
+//!
+//! A persistent channel gives up a message whose time to live is over as
+//! [`Loss::Refused`] if it certainly never ran. It says so before its log
+//! forgets the message, so that a crash in between hides no loss. The silo then
+//! hears of it again after its next start, but if the wall clock was set back
+//! meanwhile, the message may still run.
+//!
+//! # Order
+//!
+//! Links need not keep frames in order, and senders cannot rely on it.
+//!
+//! # Time to live
+//!
+//! A link bounds the time a frame spends in transit: it maps [`Header::ttl`]
+//! onto the transport's own expiry (the MQTT 5 message expiry interval, a Kafka
+//! record's timestamp). It does not subtract the transit time on receipt: the
+//! receiving silo restarts the countdown from [`Header::ttl`], so a request may
+//! be handled up to its transit time late. A link that cannot bound transit
+//! time, such as a store-and-forward line without a clock, refuses frames that
+//! carry a TTL, so their senders get
+//! [`Undelivered`](teatro_core::messaging::Undelivered) instead of a stale
+//! delivery.
+//!
+//! # Receiving
+//!
+//! A link reads its transport outside of grain turns, in a task of its own, and
+//! sends each frame to [`IngressApi`] with [`Receive`]. That is the silo's
+//! router: it decodes requests and hands them to their targets' mailboxes
+//! without awaiting their turns, files replies for calls this silo awaits, and
+//! answers calls it cannot decode with [`Kind::NoReply`], or with
+//! [`Kind::NoOutcome`] to their [`Continuation`].
+//!
+//! # Outcomes and continuations
+//!
+//! A call whose outcome goes to a grain carries a [`Continuation`]. The callee
+//! answers with a [`Kind::Outcome`] frame carrying the encoded reply, or an
+//! [`Acknowledgement`](teatro_core::runtime::Acknowledgement) when that is what
+//! is [`wanted`](Continuation::wanted), or with a [`Kind::NoOutcome`] frame,
+//! addressed to that grain and echoing the continuation. If it
+//! [declines](Fate::Declined) the call, the silo that sent it answers instead,
+//! as it does when it gives the call up itself. The receiving silo rebuilds the
+//! [`Outcome`](teatro_core::messaging::Outcome) message from both.
 
 use core::error::Error;
 use core::fmt;
@@ -61,30 +197,23 @@ pub struct Header {
     /// What the frame carries.
     pub kind: Kind,
     /// Time left before the request expires, from
-    /// [`Message::TTL`], as the sender computed it
-    /// when the mailbox of its link had room for the frame; `None` never
-    /// expires. The receiving silo counts it from the frame's arrival, so
-    /// neither the time in the link's mailbox nor the transit time is part
-    /// of it.
+    /// [`Message::TTL`], as the sender
+    /// computed it when the link's mailbox had room for the frame; `None`
+    /// never expires. The receiver counts it from the frame's arrival: see
+    /// [time to live](crate::link#time-to-live).
     pub ttl: Option<Duration>,
-    /// How long whoever made the call still waits for its reply, on a
-    /// [`Kind::Call`], as the sender computed it when the mailbox of its link
-    /// had room for the frame. A call queued for its grain runs even after
-    /// that, unless its [`ttl`](Self::ttl) passed too: this only tells a silo that holds the
-    /// call for another one until when its caller hears what became of it.
-    /// `None` when nobody waits, as for a call whose outcome goes to a
-    /// [`Continuation`], or the sender did not say. Like the `ttl`, it is
-    /// counted from the frame's arrival, so neither the time in the link's
-    /// mailbox nor the transit time is part of it.
+    /// How long the caller of a [`Kind::Call`] still waits for its reply,
+    /// counted as [`ttl`](Self::ttl) is; `None` when nobody waits or the
+    /// sender did not say. A queued call runs even after that, unless its
+    /// [`ttl`](Self::ttl) passed too: this only tells a silo holding it for
+    /// another one how long to hold it.
     pub waits: Option<Duration>,
-    /// On a [`Kind::Call`] or [`Kind::Send`] that is offered to a grain which
-    /// had no room before: how long the receiving silo may let it wait for
-    /// room, in line with the senders on the grain's silo, before it gives it
-    /// back as [`Full`](Fate::Full). `None` leaves the request no time to wait: a
-    /// full grain gives it back at once. It ends before [`ttl`](Self::ttl) and
-    /// [`waits`](Self::waits), so that the sender hears of it in time, and is
-    /// counted like them from the frame's arrival. A silo that sends the
-    /// request on leaves it out.
+    /// For a [`Kind::Call`] or [`Kind::Send`] offered to a grain that had no
+    /// room before: how long the receiver may let it wait for room, in line
+    /// with the senders on the grain's own silo, before giving it back as
+    /// [`Full`](Fate::Full); `None` means it gives it back at once. It ends
+    /// before [`ttl`](Self::ttl) and [`waits`](Self::waits), is counted as they
+    /// are, and a silo that sends the request on leaves it out.
     pub leave: Option<Duration>,
     /// How many silos forwarded the frame because the grain it names had
     /// moved on; silos stop forwarding past their own limit.
@@ -178,14 +307,7 @@ impl Error for ParseTraceContextError {}
 /// Where the outcome of a call goes when nobody awaits it: message `message`
 /// of the grain `key` of `interface`, with the caller's encoded `context`.
 ///
-/// The callee answers with a [`Kind::Outcome`] frame carrying the encoded
-/// reply, or an [`Acknowledgement`](teatro_core::runtime::Acknowledgement)
-/// when that is what is [`wanted`](Self::wanted), or with a
-/// [`Kind::NoOutcome`] frame, addressed to that grain and
-/// echoing this continuation, unless it [declines](Fate::Declined) the call:
-/// then the silo that sent it answers, as it does when it gives the call up
-/// itself; the receiving silo rebuilds the
-/// [`Outcome`](teatro_core::Outcome) message from both.
+/// See [outcomes](crate::link#outcomes-and-continuations).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Continuation<B> {
@@ -233,17 +355,10 @@ pub struct OneWayId {
     pub until: Duration,
 }
 
-/// One message, reply or outcome crossing a link. `B` is the link's owned
-/// byte buffer: a `Vec<u8>`, a fixed-capacity buffer, shared bytes. `P` is
-/// the address of a peer silo.
+/// One message, reply or outcome crossing a link, with buffers of type `B`
+/// between peers of address type `P`.
 ///
-/// A link writes the payload as the body of its transport's message, and the
-/// rest as metadata of that message, by the names and types the transport
-/// has. One whose transport has no metadata can write the whole frame with a
-/// codec instead, given the `serde` feature. Keys and contexts are encoded
-/// once by the caller and read back elsewhere, so a cluster agrees on one
-/// encoding for them whatever its links do. The payload stays one contiguous
-/// encoding, so it can be signed later.
+/// See [writing frames](crate::link#writing-frames).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Frame<B, P> {
@@ -254,18 +369,15 @@ pub struct Frame<B, P> {
     /// Encoded message or reply.
     pub payload: B,
     /// Where the outcome goes, for calls made with
-    /// [`LocalCallInto`](teatro_core::LocalCallInto) and for the outcomes
+    /// [`LocalCallInto`](teatro_core::messaging::LocalCallInto) and for the outcomes
     /// themselves.
     pub continuation: Option<Continuation<B>>,
     /// For a request another silo forwarded, the silo that sent it first,
     /// where its reply goes; for a [`Kind::Moved`] notice, the silo holding
     /// the grain.
     pub peer: Option<P>,
-    /// On a [`Kind::Send`] on its way, how the silo that sends it knows it. It
-    /// means nothing to any other silo, so no
-    /// link writes it to the wire: a silo ignores the one of a frame it
-    /// receives from a peer. A link settles the frame it was given, with the
-    /// `id` it had.
+    /// On a [`Kind::Send`] on its way, how the silo that sends it knows it.
+    /// No link [writes it](crate::link#writing-frames) to the wire.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub id: Option<OneWayId>,
 }
@@ -388,7 +500,7 @@ pub enum Fate {
     /// ingress is full. The frame certainly reached no mailbox. A link says
     /// so only when the peer did, which then answers nobody: whoever waits
     /// for the outcome of a call learns from this silo that it was
-    /// [refused](teatro_core::CallError::Refused), and may make it again.
+    /// [refused](teatro_core::messaging::CallError::Refused), and may make it again.
     Declined,
     /// The peer holds the grain, whose mailbox is open but had no room for
     /// the frame, at once or before the [leave](Header::leave) of an offered
@@ -532,52 +644,10 @@ impl Fate {
     }
 }
 
-/// Links from this silo to peers of address type `P`, moving frames in
-/// buffers of type `B`: MQTT, TCP, a Kafka topic, a serial line.
+/// The link from this silo to a peer of address type `P`, moving frames in
+/// buffers of type `B`.
 ///
-/// A link is a pinned grain per peer. It is one-way: [`Transmit`] returns as
-/// soon as the frame is handed to the transport, and replies come back as
-/// frames through [`IngressApi`]. Transports with richer models of their own,
-/// such as D-Bus, implement the messaging traits directly instead.
-///
-/// A link tells its silo how every frame it took fared, once the peer
-/// answered or never will, through the silo's client (`settle` in
-/// `teatro-silo`), handing back that frame as it was given it: the silo bounds
-/// how many requests are on their way to a peer at once, and a request keeps
-/// its place until then. A peer answers
-/// a frame once the mailbox of the grain it is for took it, so a busy grain
-/// slows its senders on other silos down as it does those on its own. A link
-/// that answers [`Transmit`] with a [`Refused`], or fails its turn, did not
-/// take the frame, and does not settle it.
-///
-/// Where the answer to a one-way request may bring the outcome for the grain
-/// that made it, the link hands the silo that outcome through `settle_answered`
-/// of the same client, with the request as it was given it, and does not settle
-/// the request as well. It must not
-/// wait for the silo to take the outcome before the request's place is free:
-/// the grain's mailbox may be full until a turn that waits for that place ends.
-///
-/// Links need not keep frames in order, and senders cannot rely on it.
-///
-/// A sender waits for a link's answer to [`Transmit`] for its silo's
-/// response timeout, which for a call began when it was made. Only a
-/// [`Refused`] tells it the frame did not leave, and only then does the silo
-/// try again, possibly elsewhere. A link that has not answered by then may
-/// still take the frame and deliver it, so the silo never sends it again: the
-/// sender of a one-way message gets it back, which then means "not confirmed"
-/// rather than "not delivered", and a call gets [no reply](teatro_core::CallError::NoReply). The place the
-/// request holds among those on their way to the peer stays taken until the
-/// link answers, and, if it took the frame, settles it.
-///
-/// A link bounds the time a frame spends in transit: it maps
-/// [`Header::ttl`] onto the transport's own expiry (the MQTT 5 message
-/// expiry interval, a Kafka record's timestamp). It does not subtract the
-/// transit time on receipt: the receiving silo restarts the countdown from
-/// [`Header::ttl`], so a request may be handled up to its transit time late.
-/// A link that cannot bound transit time, such as a
-/// store-and-forward line without a clock, refuses frames that carry a TTL,
-/// so their senders get [`Undelivered`](teatro_core::Undelivered) instead of
-/// a stale delivery.
+/// See [the module](crate::link) for what a link must do.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.link",
@@ -591,16 +661,15 @@ pub trait LinkApi<B: 'static, P: Clone + Eq + fmt::Debug + 'static> {
     fn transmit(_: Transmit<B, P>);
 }
 
-/// Hand a frame to the transport. A link answers once the transport took
-/// the frame, or with [`Refused`] once it will not: an answer that comes
-/// after the sender's response timeout leaves the sender unsure whether
-/// the frame left, as [`LinkApi`] tells.
+/// Hand a frame to the transport.
+///
+/// See [taking a frame or refusing it](crate::link#taking-a-frame-or-refusing-it).
 #[derive(Debug)]
 pub struct Transmit<B, P>(pub Frame<B, P>);
 
-/// The link could not take the frame: the peer is unreachable, the frame
-/// cannot cross, or the link is shutting down. The sender still owns the
-/// message and hands it back to its grain as [`Undelivered`](teatro_core::Undelivered).
+/// The link could not take the frame. The sender still owns the message and
+/// hands it back to its grain as
+/// [`Undelivered`](teatro_core::messaging::Undelivered).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Refused;
 
@@ -612,11 +681,7 @@ impl<B: 'static, P: 'static> Message for Transmit<B, P> {
 /// Where links deliver the frames they receive from peers of address type
 /// `P`: the silo's router.
 ///
-/// The router decodes requests and hands them to their targets' mailboxes
-/// without awaiting their turns, files replies for calls this silo awaits,
-/// and answers calls it cannot decode with [`Kind::NoReply`], or with
-/// [`Kind::NoOutcome`] to their [`Continuation`]. A link reads its transport
-/// outside of grain turns, in a task of its own, and sends each frame here.
+/// See [receiving](crate::link#receiving).
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.ingress",
@@ -648,20 +713,10 @@ pub enum Loss {
     /// The frame's key, message or continuation could not be decoded, or
     /// the silo sending the message could not encode it.
     Undecodable,
-    /// The grain could not take it: its silo may not host it, no
-    /// activation could start, as when its store could not load it, or its
-    /// mailbox stayed full until the frame's deadline or the response
-    /// timeout; or it waited behind a turn that the store refused to save,
-    /// and no next activation took it by then. A peer declining a one-way frame
-    /// for this reason has the silo that sent it report it. So is a message
-    /// whose deadline passed before its turn began, and a write to a
-    /// stateless grain.
-    ///
-    /// A persistent channel gives up a message whose time to live is over with
-    /// this if it certainly never ran. It says so before its log forgets the
-    /// message, so that a crash in between hides no loss. The silo then
-    /// hears of it again after its next start, but if the wall clock was set
-    /// back meanwhile, the message may still run.
+    /// The grain could not take it, so its turn never began. Its silo may
+    /// not host it, no activation could start, it found no room or no next
+    /// activation in time, its deadline passed first, or it wrote to a
+    /// stateless grain. See [giving up](crate::link#giving-up).
     Refused,
     /// It was forwarded as often as the silo allows, chasing a grain that
     /// kept moving.
