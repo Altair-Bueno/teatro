@@ -8,6 +8,7 @@
 )]
 
 use core::future::Future;
+use core::future::ready;
 use core::net::SocketAddr;
 use core::num::NonZeroUsize;
 use core::pin::pin;
@@ -24,9 +25,11 @@ use teatro::GrainId;
 use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::Outcome;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::Stateless;
+use teatro::Virtual;
 use teatro::Worker;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -35,6 +38,7 @@ use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::Loss;
 use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
 use teatro::system::Undeliverable;
 use teatro_fixtures::eventually;
 use teatro_silo::Boot;
@@ -53,6 +57,7 @@ use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::shared;
+use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
 use teatro_tonic::Listener;
 use teatro_tonic::Peer;
@@ -91,10 +96,27 @@ pub(super) trait KeptApi {
     fn fleeting(_: Fleeting);
 }
 
+/// The outcome of a [`Pass`], told to a pooled grain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "grpc.gated.passed", reply = ())]
+pub(super) struct Passed(Option<u32>);
+
+impl Outcome<Pass> for Passed {
+    type Context = ();
+}
+
+impl From<((), Result<u32, CallError>)> for Passed {
+    fn from(((), passed): ((), Result<u32, CallError>)) -> Self {
+        Self(passed.ok())
+    }
+}
+
 #[teatro::interface(name = "grpc.pooled", version = 1, key = u32, placement = Anywhere)]
 pub(super) trait PooledApi {
     #[accepts]
     fn pass(_: Pass);
+    #[accepts]
+    fn passed(_: Passed);
 }
 
 #[teatro::interface(name = "grpc.hired", version = 1, key = u32, placement = Worker)]
@@ -102,6 +124,13 @@ pub(super) trait HiredApi {
     #[accepts]
     #[query]
     fn pass(_: Pass);
+}
+
+/// A virtual grain, which only a silo that claims it may run.
+#[teatro::interface(name = "grpc.told", version = 1, key = u32, placement = Anywhere)]
+pub(super) trait ToldApi {
+    #[accepts]
+    fn passed(_: Passed);
 }
 
 /// A turn that began, and ends once the test says how.
@@ -153,11 +182,18 @@ struct Pooled;
 #[derive(Debug, Default, teatro::Dispatch)]
 struct Hired;
 
+/// Is told how a [`Pass`] went.
+#[derive(Debug, Clone, Default, teatro::Dispatch)]
+struct Told;
+
+impl Virtual for Told {}
+
 #[duplicate_item(
     grain    interface;
     [Kept]   [KeptApi];
     [Pooled] [PooledApi];
     [Hired]  [HiredApi];
+    [Told]   [ToldApi];
 )]
 impl Grain for grain {
     type Interface = interface;
@@ -186,6 +222,21 @@ impl Handle<message, Cx<Node, interface>> for grain {
     }
 }
 
+#[duplicate_item(
+    grain    interface;
+    [Pooled] [PooledApi];
+    [Told]   [ToldApi];
+)]
+impl Handle<Passed, Cx<Node, interface>> for grain {
+    fn handle(
+        &mut self,
+        _: Passed,
+        _: &mut Cx<Node, interface>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        ready(Ok(()))
+    }
+}
+
 impl Query<Pass, Cx<Node, HiredApi>> for Hired {
     async fn query(&self, Pass(id): Pass, cx: &mut Cx<Node, HiredApi>) -> Result<u32, NoReply> {
         cx.silo().turn(id).await
@@ -208,6 +259,8 @@ pub(super) struct Node {
     kept: Host<KeptApi, Self>,
     pooled: Host<PooledApi, Self>,
     hired: Host<HiredApi, Self>,
+    told: Host<ToldApi, Self>,
+    told_state: Host<StoreApi<Told>, Self>,
     registry: Host<RegistryApi, Self>,
     turns: mpsc::UnboundedSender<Turn>,
     lost: mpsc::Sender<Undeliverable<Peer>>,
@@ -254,6 +307,8 @@ teatro_silo::routes!(Node {
     KeptApi => kept,
     PooledApi => pooled,
     HiredApi => hired,
+    ToldApi => told,
+    StoreApi<Told> => told_state,
     RegistryApi => registry,
 });
 
@@ -490,6 +545,8 @@ impl Plan {
             kept,
             pooled,
             hired,
+            told: shared::host_virtual::<Told, _>(&mut boot, config()),
+            told_state: shared::pin_all(&mut boot, config(), MemoryStore::<Told>::default()),
             registry,
             turns,
             lost,

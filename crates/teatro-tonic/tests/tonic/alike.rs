@@ -9,19 +9,36 @@ use core::ops::Range;
 use core::pin::pin;
 use core::time::Duration;
 
+use duplicate::duplicate_item;
 use futures_util::future::join_all;
 use teatro::CallError;
+use teatro::CallInto;
+use teatro::GrainId;
+use teatro::GrainInterface;
+use teatro::runtime::Fingerprint;
+use teatro::system::Advertise;
+use teatro::system::Eligible;
+use teatro::system::Hosting as Advertised;
 use teatro::system::Kind;
 use teatro::system::Loss;
 use teatro_silo::Capacity;
+use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use tokio::time::timeout;
 
+use super::cluster::RegistryApi;
+use super::cluster::anyone;
 use super::gated::Caller;
 use super::gated::Hosting;
+use super::gated::KeptApi;
 use super::gated::Learnt;
+use super::gated::Pass;
+use super::gated::Passed;
 use super::gated::Plan;
+use super::gated::PooledApi;
 use super::gated::Site;
+use super::gated::ToldApi;
+use super::gated::Turn;
 use super::gated::Turns;
 
 /// The key of the grain that silos hosting one pin or pool.
@@ -431,4 +448,84 @@ async fn drains_count_one_way_messages_from_any_silo() {
             assert!(drained.is_clean(), "{hosting:?} {from:?}: {drained:?}");
         }
     }
+}
+
+/// The key of the grain an outcome goes to.
+const ASKER: u32 = 5;
+
+/// Call the kept grain [`KEY`] on `site`, whose outcome goes to the grain
+/// [`ASKER`] of `interface`, and wait until its turn begins.
+#[duplicate_item(
+    call                 interface;
+    [call_for_a_pool]    [PooledApi];
+    [call_for_a_virtual] [ToldApi];
+)]
+async fn call(site: &Site, turns: &mut Turns) -> Turn {
+    let Caller(mut client) = site.caller;
+    let called = CallInto::<KeptApi, Pass, interface, Passed>::call_into(
+        &mut client,
+        &GrainId::new(KEY),
+        Pass(1),
+        &GrainId::new(ASKER),
+        (),
+    )
+    .await;
+    assert!(called.is_ok(), "{called:?}");
+    turns.next().await
+}
+
+/// The loss of the one [`Passed`] `site` gave up.
+async fn lost_outcome<R: GrainInterface>(site: &mut Site) -> Loss {
+    let lost = site.losses.next().await;
+    assert_eq!(lost.header.interface, Fingerprint::interface::<R>());
+    lost.loss
+}
+
+/// The outcome of a call answered on a silo of threads is reported for what
+/// left its grain without one: a drain of its last host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outcomes_answered_across_threads_are_reported_for_a_drain() {
+    let plan = Plan {
+        response_timeout: Duration::from_secs(1),
+        ..hosts(Hosting::Kept)
+    };
+    let (mut site, mut turns) = plan.start();
+    let Caller(client) = site.caller;
+    let draining = Advertise {
+        interface: Fingerprint::interface::<PooledApi>(),
+        version: PooledApi::VERSION,
+        eligible: Eligible::AnyKey,
+        hosting: Advertised::Draining,
+    };
+    let registry = GrainId::<RegistryApi>::new(anyone());
+    let told = client.request(&registry, draining).await.unwrap();
+    assert!(told.reply().await.is_ok());
+
+    call_for_a_pool(&site, &mut turns).await.pass();
+
+    assert_eq!(lost_outcome::<PooledApi>(&mut site).await, Loss::Drained);
+}
+
+/// So it is for a fence of the silo, met once the call was answered. The
+/// outcome goes to a virtual grain: only the activator of one hears of a
+/// fence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outcomes_answered_across_threads_are_reported_for_a_fence() {
+    let plan = Plan {
+        response_timeout: Duration::from_secs(1),
+        cluster: ClusterConfig::builder()
+            .lease(Duration::from_secs(60))
+            .renew_every(Duration::from_secs(20))
+            .build(),
+        ..hosts(Hosting::Kept)
+    };
+    let (mut site, mut turns) = plan.start();
+    // Fence a silo that joined and advertised, as one in service has.
+    site.caller.finds(Hosting::Kept, KEY).await;
+    let turn = call_for_a_virtual(&site, &mut turns).await;
+
+    site.running.fencer().fence();
+    turn.pass();
+
+    assert_eq!(lost_outcome::<ToldApi>(&mut site).await, Loss::Fenced);
 }
