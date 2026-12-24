@@ -120,7 +120,7 @@
 //! | Kind | What a drain does |
 //! |---|---|
 //! | Virtual | Each activation handles what was queued, saves its deferred turns and ends, and no new one starts. In a cluster, its messages go on to the grain's next silo, so callers see a pause, not an error. |
-//! | With [reminders](crate::reminder) | The [silo's clock](crate::clock#drain) hands them to the silos that host them next. |
+//! | With [reminders](crate::reminder) | Where their store outlives the silo, the [silo's clock](crate::clock#drain) hands them to the silos that host them next. Otherwise they are [lost and counted](#unwoken-grains). |
 //! | Stateless | Keep running. From the start of the drain on, requests of peers go to another silo that hosts the grain, and run here when the directory names none in time. The drain waits for the turns of one-way messages. |
 //! | Pinned and pools | Keep running. The drain waits for what they had queued when it got to them, not for what comes later. |
 //! | [Persistent channels](crate::channel) | The drain waits while grains settle what was stored, for at most half of what is left of the window. The rest stays in the log. |
@@ -136,7 +136,7 @@
 //! Without a window it waits for pinned and stateless grains while something
 //! of theirs finishes within each response timeout, so a drain awaited by one
 //! of their own turns ends cut short. A directory that never answers holds up
-//! such a drain of a silo with reminders.
+//! such a drain of a silo with reminders in a store that outlives it.
 //!
 //! You may drain again, which waits anew. Dropping a drain's future undoes
 //! nothing. Of several drains at once, the window of one ends only its wait.
@@ -206,12 +206,15 @@
 //!
 //! ## Unwoken grains
 //!
-//! [`unwoken`](Drained::unwoken) counts the grains, not the reminders, with
-//! reminders that no silo could take, and whose reminder table is in a store
-//! that [ends with this silo](crate::store::Stores::outlives_silo). Their
-//! reminders are lost: set them again. A drain cut short, or one of several at
-//! once, may count too few. Reminders whose table outlives the silo are not
-//! counted, as a [lookout](crate::reminder::Lookout) finds them.
+//! [`unwoken`](Drained::unwoken) counts the grains, not the reminders, whose
+//! table here still holds a reminder, in a store that
+//! [ends with this silo](crate::store::Stores::outlives_silo), whether or not
+//! another silo hosts them. Their reminders are lost: set them again. It may
+//! count grains that lost nothing: after a one-shot ran whose acknowledgement
+//! had not come back, a stop that another silo took, or a last reminder that
+//! ended while the clock had no room to hear of it. A drain cut short, or one
+//! of several at once, may count too few. Reminders whose table outlives the
+//! silo are not counted, as a [lookout](crate::reminder::Lookout) finds them.
 //!
 //! ## Kept messages
 //!
@@ -258,9 +261,6 @@
 //!   take it. [`Silo::undelivered`] hears of it.
 //! - [Topic](crate::topic#what-happens-to-an-item) items that the cluster is
 //!   still delivering when the process stops are lost without a report.
-//! - The [reminders](crate::reminder#drains-and-crashes) of a store that ends
-//!   with its silo are lost uncounted when another silo takes their grain
-//!   without them.
 //!
 //! ## After a fence
 //!

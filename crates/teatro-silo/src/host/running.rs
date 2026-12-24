@@ -50,7 +50,9 @@ use crate::host::call;
 /// a drain leaves the activations retiring and the lease not ended, and
 /// gives nothing up.
 pub(super) struct Waits<S: Silo> {
-    /// The grains with reminders that move to other silos.
+    /// The grains with reminders that the clock wakes: those whose state
+    /// outlives the silo are handed to other silos, and the others counted as
+    /// lost.
     pub(super) moved: Vec<RetireHook<S>>,
     /// The requests from other silos that the silo's ingress had by the time
     /// the activations ended, and the silo's own that a peer refused or never

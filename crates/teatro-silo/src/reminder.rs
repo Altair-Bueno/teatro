@@ -262,17 +262,17 @@
 //!
 //! # Drains and crashes
 //!
-//! At a drain, [the silo's clock](crate::clock#drain) tells each reminder grain
-//! it wakes that it is due, on the silo where it lives next. With a shared
-//! store the reminders go on there, a firing that fell due during the move late
-//! by at most the move. With a store per silo they are lost: the next silo's
-//! reminder grain starts with an empty table, and the drain does not count
-//! them, so it may still be clean.
-//! [`Drained::unwoken`](crate::lifecycle::Drained::unwoken) counts only the
-//! grains that no silo could take. A silo whose clock
-//! is full, or that lacks the time since the Unix epoch, leaves the grain
-//! unanswered, so the draining silo asks again. A fenced silo's clock waits out
-//! the fence.
+//! At a drain, with a store that outlives the silo,
+//! [the silo's clock](crate::clock#drain) tells each reminder grain it wakes
+//! that it is due, on the silo where it lives next. The reminders go on there,
+//! a firing that fell due during the move late by at most the move. A silo
+//! whose clock is full, or that lacks the time since the Unix epoch, leaves the
+//! grain unanswered, so the draining silo asks again. A fenced silo's clock
+//! waits out the fence.
+//!
+//! With a store that ends with the silo they are lost: no other silo is told,
+//! and the drain counts the grain as
+//! [unwoken](crate::lifecycle#unwoken-grains).
 //!
 //! No clock wakes a reminder grain whose silo crashed or stays cut off from the
 //! directory, or one that no silo could host for a whole response timeout

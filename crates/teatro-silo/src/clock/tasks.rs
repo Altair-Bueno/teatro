@@ -449,8 +449,8 @@ where
 }
 
 /// Wait until the silo's flushed clock holds no grain, or until `until`, and
-/// tell how many it gave up with their state. A clock without room is asked
-/// again after each `retry`.
+/// tell how many grains were lost with their state. A clock without room is
+/// asked again after each `retry`.
 async fn settled<F, S>(silo: &'static S, until: Option<Duration>, retry: Duration) -> Drained
 where
     S: Route<ClockApi<F>>,
