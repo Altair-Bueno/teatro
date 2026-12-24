@@ -772,6 +772,11 @@ pub struct ReplayConfig {
     /// doubles the wait, up to [`retry_max`](Self::retry_max). An attempt also
     /// fails when its grain just moved to another silo, so a long wait delays
     /// the messages of every grain that moves.
+    ///
+    /// The channel also asks its log which it is when the log fails to read or
+    /// to forget entries, and stores nothing until that is answered. While the
+    /// log goes on failing so but says that it is the same, it is asked again
+    /// after this long at the earliest.
     #[builder(default = Duration::from_millis(100))]
     pub retry_every: Duration,
     /// The longest such wait, which is also how often an entry that its grain

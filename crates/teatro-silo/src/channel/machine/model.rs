@@ -107,8 +107,7 @@ struct Budget {
     failures: usize,
     deletes: usize,
     crashes: usize,
-    /// Logs replaced by an empty one or by a copy, while they are asked to
-    /// store something: the channel asks which log it has at no other time.
+    /// Logs replaced by an empty one or by a copy.
     replaced: usize,
     watches: usize,
     /// Those who wait for entries to settle and go away.
@@ -261,6 +260,8 @@ enum Reply {
     Logged(Vec<Logged>),
     Forgotten,
     Progress(Progress),
+    /// It did nothing, as it is another log than the channel takes it for.
+    Failed,
 }
 
 /// A request that may still have an effect, or whose answer is still to come.
@@ -308,6 +309,9 @@ struct World {
     life: usize,
     logs: u8,
     log: Log,
+    /// The log took the place of another, and nobody asked it since which it
+    /// is: until then it fails everything else.
+    renamed: bool,
     config: ReplayConfig,
     machine: Machine<usize, usize>,
     sent: Vec<Sent>,
@@ -373,6 +377,7 @@ impl World {
             life: 0,
             logs: 1,
             log: Log::new(1),
+            renamed: false,
             config,
             machine: machine(config, 0),
             sent: Vec::new(),
@@ -450,7 +455,7 @@ impl World {
             Step::Do(Order::List(number, lines)) => Request::List(number, lines),
             Step::Do(Order::Append(number, messages)) => {
                 let mut asked = self.pending.iter();
-                let twice = asked.any(|p| !p.told && matches!(p.request, Request::Append(..)));
+                let twice = asked.any(|p| p.open && matches!(p.request, Request::Append(..)));
                 assert!(!twice, "one append at a time");
                 self.storing = messages.iter().map(self::number).collect();
                 self.check_batch();
@@ -733,13 +738,11 @@ impl World {
         if left.sends > 0 {
             events.extend([Event::Send(0), Event::Send(1)]);
         }
-        let mut pending = self.pending.iter();
-        let storing = pending.any(|p| !p.told && matches!(p.request, Request::Append(..)));
         let others = [
             (left.times > 0, Event::Time),
             (left.deletes > 0, Event::Delete),
             (left.crashes > 0, Event::Crash),
-            (left.replaced > 0 && storing, Event::Replace),
+            (left.replaced > 0, Event::Replace),
             (left.watches > 0, Event::Watch),
         ];
         events.extend(
@@ -814,10 +817,12 @@ impl World {
             Event::Replace => {
                 self.left.replaced -= 1;
                 self.replace();
+                self.renamed = true;
+                // What the log before answered may still arrive.
                 for pending in &mut self.pending {
-                    if !matches!(pending.request, Request::Attempt(..)) {
+                    if pending.open && !matches!(pending.request, Request::Attempt(..)) {
                         pending.open = false;
-                        pending.reply = None;
+                        pending.reply = (!pending.told).then_some(Reply::Failed);
                     }
                 }
             }
@@ -890,7 +895,17 @@ impl World {
         self.pending[at].open = false;
         let log = &mut self.log;
         let reply = match &self.pending[at].request {
+            Request::List(..)
+            | Request::Append(..)
+            | Request::Read(..)
+            | Request::Forget(..)
+            | Request::Find(_)
+                if self.renamed =>
+            {
+                Reply::Failed
+            }
             Request::Identify(_) => {
+                self.renamed = false;
                 let reply = Reply::Identity(Identity {
                     channel: log.channel,
                     newest: log.next.checked_sub(1),
@@ -1021,6 +1036,7 @@ impl World {
         let pending = &mut self.pending[at];
         pending.told = true;
         let reply = pending.reply.clone();
+        let reply = reply.filter(|reply| !matches!(reply, Reply::Failed));
         let machine = &mut self.machine;
         match &mut pending.request {
             Request::Identify(number) => {
@@ -1080,7 +1096,7 @@ impl World {
         let era = self.era();
         let pending = &self.pending[at];
         if let Request::Find(Some(deletion)) = &pending.request
-            && pending.reply.is_none()
+            && matches!(pending.reply, None | Some(Reply::Failed))
         {
             let deletes = self.deletes.iter_mut();
             for delete in deletes.filter(|it| it.era == era && it.position == deletion.position) {
@@ -1253,6 +1269,10 @@ fn read(reply: Reply) -> Vec<Logged> {
 #[case::a_delete_and_a_crash(14, Budget { sends: 1, deletes: 1, crashes: 1, ..Budget::default() })]
 #[case::two_of_a_grain_and_a_crash(14, Budget { sends: 2, crashes: 1, ..Budget::default() })]
 #[case::log_replaced(14, Budget { sends: 2, replaced: 1, losses: 1, opened: true, ..Budget::default() })]
+#[case::log_replaced_between_messages(14, Budget { sends: 1, replaced: 1, times: 1, opened: true, ..Budget::default() })]
+#[case::log_replaced_as_its_lines_are_read(14, Budget { sends: 1, crashes: 1, replaced: 1, ..Budget::default() })]
+#[case::log_replaced_twice(12, Budget { sends: 1, replaced: 2, opened: true, ..Budget::default() })]
+#[case::a_read_fails_as_it_stores(14, Budget { sends: 2, losses: 2, opened: true, ..Budget::default() })]
 #[case::log_replaced_as_it_stores_two(14, Budget { sends: 2, replaced: 1, losses: 1, pairs: true, opened: true, ..Budget::default() })]
 #[case::log_replaced_and_a_delete(12, Budget { sends: 1, deletes: 1, replaced: 1, losses: 1, opened: true, ..Budget::default() })]
 #[case::drains(12, Budget { sends: 2, watches: 1, opened: true, ..Budget::default() })]
@@ -1307,7 +1327,7 @@ fn random_orders_of_many_events_keep_what_was_promised() {
         failures: 5,
         deletes: 4,
         crashes: 2,
-        replaced: 1,
+        replaced: 2,
         watches: 3,
         unwatched: 1,
         clockless: 2,
@@ -1538,6 +1558,210 @@ fn an_answer_about_the_log_before_is_dropped() {
     assert!(!machine.schedule.is_empty());
     machine.forgotten(ticket, true, now);
     assert!(machine.schedule.is_empty());
+}
+
+/// Has the first message stored, up to the request to read it.
+fn store_one(machine: &mut Machine<usize, ()>) -> (Ticket, Logged) {
+    let (batch, messages) = send(machine, 0);
+    machine.appended(batch, Stored::From(0), Duration::ZERO);
+    let Some(Step::Do(Order::Read(ticket, _))) = steps(machine).pop() else {
+        panic!("it is not read");
+    };
+    (ticket, logged((0, &messages[0])))
+}
+
+/// The questions to the log which it is, in these steps.
+fn questions(steps: &[Step<usize, ()>]) -> Vec<u64> {
+    let questions = steps.iter().filter_map(|step| {
+        let Step::Do(Order::Identify(number)) = step else {
+            return None;
+        };
+        Some(*number)
+    });
+    questions.collect()
+}
+
+/// The answer of the log that [`open`] calls `number`.
+fn identity(number: u8, newest: Option<u64>) -> Identity {
+    let channel = ChannelId::from_bytes([number; 16]);
+    Identity { channel, newest }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Failing {
+    Read,
+    Clock,
+    Forget,
+    Find,
+}
+
+#[rstest]
+#[case::a_read(Failing::Read, 1)]
+#[case::the_clock_and_not_the_log(Failing::Clock, 0)]
+#[case::to_forget(Failing::Forget, 1)]
+#[case::to_find_what_is_deleted(Failing::Find, 1)]
+fn a_log_that_fails_a_request_is_asked_once_which_it_is(
+    #[case] failing: Failing,
+    #[case] times: usize,
+) {
+    let now = Duration::ZERO;
+    let mut machine = machine(config(1), 0);
+    open(&mut machine, 1);
+    let (ticket, mut entry) = store_one(&mut machine);
+    match failing {
+        Failing::Read => machine.read(ticket, None, Some(EPOCH), now),
+        Failing::Clock => {
+            entry.expires = Some(EPOCH);
+            machine.read(ticket, Some(vec![entry]), None, now);
+        }
+        Failing::Forget => {
+            machine.read(ticket, Some(vec![entry]), Some(EPOCH), now);
+            let Some(Step::Do(Order::Attempt(ticket, _))) = steps(&mut machine).pop() else {
+                panic!("it is not attempted");
+            };
+            let progress = Progress {
+                settled: Some(0),
+                ..Progress::default()
+            };
+            machine.attempted(&ticket, &[(0, fingerprint(0))], Some(&progress), now);
+            let Some(Step::Do(Order::Forget(ticket, _))) = steps(&mut machine).pop() else {
+                panic!("it is not forgotten");
+            };
+            machine.forgotten(&ticket, false, now);
+        }
+        Failing::Find => {
+            machine.delete(line(0), 0, SECOND, ());
+            let Some(Step::Do(Order::Find(deletion))) = steps(&mut machine).pop() else {
+                panic!("it is not looked for");
+            };
+            machine.found(deletion, None, now);
+        }
+    }
+    assert_eq!(questions(&steps(&mut machine)).len(), times);
+}
+
+/// The log fails every read and says each time that it is the same.
+#[test]
+fn lines_that_cannot_be_read_hold_up_no_append_and_ask_with_pauses() {
+    let config = ReplayConfig {
+        retry_every: SECOND,
+        ..ReplayConfig::default()
+    };
+    let mut machine = machine(config, 0);
+    open(&mut machine, 1);
+    let mut asked = Vec::new();
+    for number in 0..40_u32 {
+        let now = number * SECOND / 4;
+        let grain = usize::try_from(number).unwrap();
+        let message = Unsettled {
+            line: line(grain),
+            message: fingerprint(grain),
+            payload: Vec::new(),
+            expires: None,
+        };
+        machine.send(message, now + SECOND, grain);
+        let mut stored = false;
+        while let Some(step) = machine.next(now) {
+            match step {
+                Step::Do(Order::Identify(question)) => {
+                    asked.push(now);
+                    let newest = u64::from(number).checked_sub(1);
+                    let newest = if stored { Some(number.into()) } else { newest };
+                    machine.identified(question, Some(identity(1, newest)), now);
+                }
+                Step::Do(Order::Append(batch, _)) => {
+                    machine.appended(batch, Stored::From(number.into()), now);
+                    stored = true;
+                }
+                Step::Do(Order::Read(ticket, _)) => machine.read(ticket, None, Some(EPOCH), now),
+                other => assert_eq!(other, Step::Answer(grain, Ok(()))),
+            }
+        }
+        assert!(stored, "{number} waits");
+    }
+    assert!(asked.len() > 2, "{asked:?}");
+    let pauses = asked.windows(2).map(|pair| pair[1].saturating_sub(pair[0]));
+    assert!(pauses.min() >= Some(SECOND), "{asked:?}");
+}
+
+/// A read fails while the log stores a message, whose fate then comes twice.
+#[rstest]
+#[case::the_append_is_answered_first(true)]
+#[case::the_question_is_answered_first(false)]
+fn a_batch_that_is_out_as_a_read_fails_is_decided_once(#[case] append_first: bool) {
+    let now = Duration::ZERO;
+    let mut machine = machine(config(1), 0);
+    open(&mut machine, 1);
+    let (ticket, _) = store_one(&mut machine);
+    let (batch, _) = send(&mut machine, 1);
+    machine.read(ticket, None, Some(EPOCH), now);
+    let question = questions(&steps(&mut machine))[0];
+    // It is not known yet which log would store this one.
+    arrive(&mut machine, 2, 0, SECOND);
+    assert_eq!(append(&steps(&mut machine)), None);
+
+    let same = Some(identity(1, Some(1)));
+    let (first, second) = if append_first {
+        machine.appended(batch, Stored::From(1), now);
+        let first = steps(&mut machine);
+        machine.identified(question, same, now);
+        (first, steps(&mut machine))
+    } else {
+        machine.identified(question, same, now);
+        let first = steps(&mut machine);
+        machine.appended(batch, Stored::Nothing, now);
+        (first, steps(&mut machine))
+    };
+    assert!(first.contains(&Step::Answer(1, Ok(()))), "{first:?}");
+    let mut answers = second.iter();
+    let twice = answers.any(|step| matches!(step, Step::Answer(..)));
+    assert!(!twice, "{second:?}");
+    let next = append(&first).or_else(|| append(&second));
+    let (_, messages) = next.expect("one waits");
+    assert_eq!(messages, [fingerprint(2)]);
+}
+
+/// Where the log is asked to go on listing its lines.
+fn listing(steps: &[Step<usize, ()>]) -> (u64, Option<Line>) {
+    match steps.last() {
+        Some(Step::Do(Order::List(question, lines))) => (*question, lines.after.clone()),
+        _ => panic!("{steps:?}"),
+    }
+}
+
+#[test]
+fn a_page_that_failed_is_asked_for_again_unless_the_log_is_another() {
+    let mut machine = machine(config(1), 0);
+    let question = questions(&steps(&mut machine))[0];
+    machine.identified(question, Some(identity(1, Some(5))), Duration::ZERO);
+    let (question, _) = listing(&steps(&mut machine));
+    let page = LinePage {
+        lines: Vec::new(),
+        next: Some(line(0)),
+    };
+    machine.listed(question, Some(page), Duration::ZERO);
+
+    let mut now = Duration::ZERO;
+    for pause in [SECOND, 2 * SECOND] {
+        let (question, after) = listing(&steps_at(&mut machine, now));
+        assert_eq!(after, Some(line(0)));
+        machine.listed(question, None, now);
+        assert_eq!(steps_at(&mut machine, now), []);
+        now += pause;
+        assert_eq!(machine.wake_at(), Some(now));
+        let question = questions(&steps_at(&mut machine, now))[0];
+        machine.identified(question, Some(identity(1, Some(5))), now);
+    }
+
+    let (question, _) = listing(&steps_at(&mut machine, now));
+    machine.listed(question, None, now);
+    now += 4 * SECOND;
+    let question = questions(&steps_at(&mut machine, now))[0];
+    machine.identified(question, Some(identity(2, None)), now);
+    let asked = steps_at(&mut machine, now);
+    let channel = ChannelId::from_bytes([2; 16]);
+    assert_eq!(asked[0], Step::Replaced(channel));
+    assert_eq!(listing(&asked).1, None);
 }
 
 /// A drain also waits until the log forgot what was deleted, and meanwhile

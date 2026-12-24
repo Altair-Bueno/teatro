@@ -36,9 +36,11 @@ use teatro_core::runtime::Fingerprint;
 ///   be given a new one before it is used: under the old one, positions that
 ///   grains settled would be given out again, and those messages dropped.
 ///
-///   It may get a new one while a channel uses it, with or without entries. The
-///   channel asks again only after an [`Append`] had no answer. Then it goes on
-///   with what this log has: whoever waited for that [`Append`] hears that its
+///   It may get a new one while a channel uses it, with or without entries. It
+///   then has to fail everything else until it was asked [`Identify`]: the
+///   channel asks again after a request that failed or had no answer, so one
+///   that has nothing to do does not notice. Then it goes on with what this log
+///   has: whoever waited for an [`Append`] hears that its
 ///   message may be [lost](crate::Loss::Lost), as a copy may hold it. Entries of
 ///   the log before that this one lacks are gone, and as the channel no longer
 ///   has them it can only trace an error. Those a grain settled before the log

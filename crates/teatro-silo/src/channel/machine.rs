@@ -146,8 +146,8 @@ impl<D> Deleting<D> {
     }
 }
 
-/// How far the channel is with its log. A question to it is
-/// [asked](Question) in any but `Serving`.
+/// How far the channel is with its log. It waits for a [`Question`] in any but
+/// `Serving`, where one may be due later.
 #[derive(Debug)]
 enum State {
     /// It asks which log it is.
@@ -157,10 +157,13 @@ enum State {
         /// Where the last page ended.
         after: Option<Line>,
         found: Box<Schedule<Line>>,
+        /// It gave no answer: it asks which log it is before it goes on.
+        unsure: bool,
     },
     Serving,
-    /// Nobody knows whether the log stored the batch: it asks again which log
-    /// it is, since the newest position tells.
+    /// The log failed at something: it asks again which log it is, as it may
+    /// be another. If it was to store a batch, the newest position tells
+    /// whether it did.
     InDoubt,
 }
 
@@ -225,6 +228,9 @@ pub(crate) struct Machine<S, D> {
     question: Question,
     /// How long to wait before the log is asked again.
     pace: Pace,
+    /// Until then a failed read or the like is not worth a question, as the
+    /// log just said that it is the same.
+    calm_until: Duration,
     /// The log, once it told.
     channel: Option<ChannelId>,
     /// The highest position the log is known to have given out.
@@ -261,6 +267,7 @@ impl<S, D> Machine<S, D> {
             state: State::Opening,
             question: Question::Due(Duration::ZERO),
             pace: Pace::new(every, max, jitter, seed.draws(Domain::Pace).draw()),
+            calm_until: Duration::ZERO,
             channel: None,
             newest: None,
             log: 0,
@@ -380,9 +387,10 @@ impl<S, D> Machine<S, D> {
         let Some(identity) = self.answer(number, identity, now) else {
             return;
         };
-        match self.state {
+        let replaced = self.channel != Some(identity.channel);
+        match &mut self.state {
             State::Opening => self.list(identity, now),
-            State::InDoubt if self.channel != Some(identity.channel) => {
+            State::Listing { .. } | State::InDoubt if replaced => {
                 self.steps.push_back(Step::Replaced(identity.channel));
                 // It may be a copy that has the batch, under any positions.
                 if let Some(batch) = self.batch.take() {
@@ -399,15 +407,22 @@ impl<S, D> Machine<S, D> {
                 }
                 self.list(identity, now);
             }
+            // The pace is not reset, as it is the page that failed.
+            State::Listing { unsure, .. } => {
+                *unsure = false;
+                self.question = Question::Due(now);
+            }
             State::InDoubt => {
                 self.state = State::Serving;
+                self.pace.reset();
+                self.calm_until = now.saturating_add(self.config.retry_every);
                 let batch = self.batch.as_ref();
                 let after = batch.map_or(0, |batch| batch.lines.len().saturating_sub(1));
                 let after = u64::try_from(after).unwrap_or(u64::MAX);
                 let stored = identity.newest.filter(|_| identity.newest > self.newest);
                 self.decide(stored.map(|newest| newest.saturating_sub(after)), now);
             }
-            State::Listing { .. } | State::Serving => {}
+            State::Serving => {}
         }
     }
 
@@ -416,7 +431,8 @@ impl<S, D> Machine<S, D> {
         let Some(page) = self.answer(number, page, now) else {
             return;
         };
-        let State::Listing { after, found } = &mut self.state else {
+        self.pace.reset();
+        let State::Listing { after, found, .. } = &mut self.state else {
             return;
         };
         for waiting in page.lines {
@@ -444,16 +460,27 @@ impl<S, D> Machine<S, D> {
     /// What the log answered of batch `number`, if it did.
     pub(crate) fn appended(&mut self, number: u64, stored: Stored, now: Duration) {
         let asked = self.batch.as_ref().map(|batch| batch.number);
-        if asked != Some(number) || !matches!(self.state, State::Serving) {
+        if asked != Some(number) {
             return;
         }
         match stored {
             Stored::From(first) => self.decide(Some(first), now),
             Stored::Nothing => self.decide(None, now),
-            Stored::Unknown => {
+            Stored::Unknown if matches!(self.state, State::Serving) => {
                 self.state = State::InDoubt;
                 self.question = Question::Due(now);
             }
+            Stored::Unknown => {}
+        }
+    }
+
+    /// The log failed at something other than a batch, or did not answer: ask
+    /// which it is, but not again right after it said so. Until the question is
+    /// asked the log still stores messages, so that one line whose reads fail
+    /// does not hold up the others.
+    fn doubt(&mut self, now: Duration) {
+        if matches!(self.state, State::Serving) && self.question == Question::None {
+            self.question = Question::Due(now.max(self.calm_until));
         }
     }
 
@@ -469,6 +496,9 @@ impl<S, D> Machine<S, D> {
     ) {
         if ticket.log != self.log {
             return;
+        }
+        if logged.is_none() {
+            self.doubt(now);
         }
         let Ticket { line, number, .. } = &ticket;
         let timed = |entry: &Logged| wall.is_some() || entry.expires.is_none();
@@ -533,6 +563,7 @@ impl<S, D> Machine<S, D> {
             }
             self.changed(&ticket.line);
         } else {
+            self.doubt(now);
             self.schedule.failed(&ticket.line, ticket.number, now);
         }
     }
@@ -589,6 +620,9 @@ impl<S, D> Machine<S, D> {
         if log != self.log {
             return;
         }
+        if logged.is_none() {
+            self.doubt(now);
+        }
         let entry = logged.map(|logged| logged.first().filter(|entry| entry.position == position));
         let known = entry.flatten();
         let deleted = known.filter(|_| self.schedule.deleted(&line, position, now));
@@ -633,9 +667,11 @@ impl<S, D> Machine<S, D> {
         }
         if answer.is_some() {
             self.question = Question::None;
-            self.pace.reset();
         } else {
             self.question = Question::Due(now.saturating_add(self.pace.wait()));
+            if let State::Listing { unsure, .. } = &mut self.state {
+                *unsure = true;
+            }
         }
         answer
     }
@@ -645,9 +681,11 @@ impl<S, D> Machine<S, D> {
         self.channel = Some(identity.channel);
         self.newest = identity.newest;
         self.log += 1;
+        self.pace.reset();
         self.state = State::Listing {
             after: None,
             found: Box::new(schedule(&self.config, self.seed, self.log, identity.newest)),
+            unsure: false,
         };
         self.question = Question::Due(now);
     }
@@ -696,14 +734,22 @@ impl<S, D> Machine<S, D> {
         }
         let number = self.number();
         self.question = Question::Asked(number);
-        Some(match &self.state {
-            State::Listing { after, .. } => {
+        Some(Step::Do(match &mut self.state {
+            State::Listing {
+                after,
+                unsure: false,
+                ..
+            } => {
                 let after = after.clone();
                 let limit = self.config.page;
-                Step::Do(Order::List(number, Lines { after, limit }))
+                Order::List(number, Lines { after, limit })
             }
-            State::Opening | State::Serving | State::InDoubt => Step::Do(Order::Identify(number)),
-        })
+            State::Opening | State::Listing { .. } | State::InDoubt => Order::Identify(number),
+            serving @ State::Serving => {
+                *serving = State::InDoubt;
+                Order::Identify(number)
+            }
+        }))
     }
 
     /// Have the log store what waited longest, as much as may go at once,
