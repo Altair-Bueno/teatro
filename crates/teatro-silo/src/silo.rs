@@ -54,8 +54,10 @@ pub trait Silo: Sized + 'static {
     /// [`Client::undelivered`]; and every
     /// message the silo itself gives up, such as a topic item offered as
     /// often as [`delivery_attempts`](crate::SiloConfig::delivery_attempts)
-    /// allows, or a reminder that its reminder grain gives up. Every silo calls
-    /// it, one without a network too.
+    /// allows, or a reminder that its reminder grain gives up. A grain that
+    /// passes messages on to something outside the cluster tells of those it
+    /// could not with [`given_up`](crate::given_up). Every silo calls this, one
+    /// without a network too.
     ///
     /// It hears nothing of a single firing of a reminder that was lost, nor of
     /// a lost [acknowledgement] of one. A one-shot reminder fires again until
@@ -202,9 +204,11 @@ pub trait Route<I: GrainInterface>: Silo {
 /// deriving `Interfaces`, routed `as Lamp` as below; one holding a
 /// [`TopicHosts`](crate::TopicHosts), as
 /// `topic Chatter => chatter`, which routes its publisher, streams, store
-/// and fanout. A path such as `lamps.grains` routes a single host of a
-/// bundle. The names `stored` and `topic` are only read where a route would
-/// otherwise be two types side by side.
+/// and fanout; and one holding a [`SourcedHosts`](crate::SourcedHosts), as
+/// `sourced Chatter => chatter`, which routes its publisher. A path such as
+/// `lamps.grains` routes a single host of a bundle. The names `stored`, `topic`
+/// and `sourced` are only read where a route would otherwise be two types side
+/// by side.
 ///
 /// An interface routed `through` a field, as `through outbox: OrderApi =>
 /// orders`, has its one-way messages go through the [persistent
@@ -560,6 +564,13 @@ macro_rules! routes {
             $crate::reexport::StreamApi<$topic> => $field $(. $part)* . streams . grains,
             $crate::reexport::StoreApi<$crate::Stream<$topic>> => $field $(. $part)* . streams . store,
             $crate::FanoutApi<$topic> => $field $(. $part)* . fanout,
+            $($($rest)*)?
+        );
+    };
+    (@each [$($generics:tt)*] $silo:ty; sourced $topic:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+        $crate::routes!(
+            @each [$($generics)*] $silo;
+            $crate::reexport::TopicApi<$topic> => $field $(. $part)* . publisher,
             $($($rest)*)?
         );
     };

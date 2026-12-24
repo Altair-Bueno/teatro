@@ -13,5 +13,6 @@ mod seed;
 mod shared;
 mod sleeps;
 mod topics;
+mod topics_sourced;
 mod topics_standalone;
 mod two_executors;

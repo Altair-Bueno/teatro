@@ -7,6 +7,7 @@ use core::fmt;
 use core::future::Future;
 use core::future::ready;
 use core::hash::Hash;
+use core::marker::PhantomData;
 
 use derive_where::derive_where;
 use futures_util::StreamExt as _;
@@ -70,9 +71,28 @@ use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::host::Mail;
 
+/// The mark of [`Subscribers`] of a topic with a [`Stream`](super::Stream):
+/// a grain that subscribes enlists its type there first, so that the stream
+/// hands the type its items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Enlists {}
+
+/// The mark of [`Subscribers`] of a topic whose items an outside source
+/// keeps, which hands them out itself: they enlist nowhere, as no
+/// [`Stream`](super::Stream) serves the topic. See
+/// [`shared::sourced`](crate::shared::sourced).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sourced {}
+
 /// The subscribers of interface `J` to one stream of topic `T` that receive
 /// items as message `R`: the state of the virtual grain behind
 /// [`SubscribersApi`].
+///
+/// `E` says what the grain does before it takes a subscriber, and whoever
+/// hosts it chooses: [`Enlists`], the default, or [`Sourced`]. Their stored
+/// form is the same, so a topic may change from one to the other and keep its
+/// subscribers. After a change to [`Enlists`] those of a stream hear nothing
+/// until one of them subscribes again, which enlists the type for all of them.
 #[derive_where(Default, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(
@@ -83,11 +103,13 @@ use crate::host::Mail;
     ))
 )]
 #[derive(LocalDispatch, Dispatch)]
-pub struct Subscribers<T: Topic, J: GrainInterface, R: Delivery<T>> {
+pub struct Subscribers<T: Topic, J: GrainInterface, R: Delivery<T>, E = Enlists> {
     subscribers: Vec<(J::Key, R::Context)>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    enlisting: PhantomData<fn() -> E>,
 }
 
-impl<T: Topic, J: GrainInterface, R: Delivery<T>> Subscribers<T, J, R> {
+impl<T: Topic, J: GrainInterface, R: Delivery<T>, E> Subscribers<T, J, R, E> {
     fn subscribe(&mut self, subscriber: J::Key, context: R::Context) {
         let known = self
             .subscribers
@@ -104,7 +126,7 @@ impl<T: Topic, J: GrainInterface, R: Delivery<T>> Subscribers<T, J, R> {
     }
 }
 
-impl<T: Topic, J: GrainInterface, R: Delivery<T>> fmt::Debug for Subscribers<T, J, R> {
+impl<T: Topic, J: GrainInterface, R: Delivery<T>, E> fmt::Debug for Subscribers<T, J, R, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
             .entries(self.subscribers.iter().map(|(subscriber, _)| subscriber))
@@ -112,12 +134,12 @@ impl<T: Topic, J: GrainInterface, R: Delivery<T>> fmt::Debug for Subscribers<T, 
     }
 }
 
-impl<T: Topic, J: Receives<R>, R: Delivery<T>> Grain for Subscribers<T, J, R> {
+impl<T: Topic, J: Receives<R>, R: Delivery<T>, E: 'static> Grain for Subscribers<T, J, R, E> {
     type Interface = SubscribersApi<T, J, R>;
     type Error = NoReply;
 }
 
-impl<T: Topic, J: Receives<R>, R: Delivery<T>> Virtual for Subscribers<T, J, R> {}
+impl<T: Topic, J: Receives<R>, R: Delivery<T>, E: 'static> Virtual for Subscribers<T, J, R, E> {}
 
 /// The task sending `item` as message `M` to each of `subscribers`, all at
 /// once.
@@ -227,13 +249,13 @@ impl<S: SharedRoute<SpawnApi<SendTask>>> Makes<SharingOut<Self, S>> for Shared {
     }
 }
 
-impl<T: Topic, J: Receives<M>, M: Delivery<T>> Subscribers<T, J, M> {
+impl<T: Topic, J: Receives<M>, M: Delivery<T>, E: 'static> Subscribers<T, J, M, E> {
     /// Hand `item`, for every subscriber, to one task.
     fn publish<F, S>(
         &self,
         item: &T::Item,
         cx: &Cx<S, SubscribersApi<T, J, M>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + use<F, S, T, J, M>
+    ) -> impl Future<Output = Result<(), NoReply>> + use<F, S, T, J, M, E>
     where
         F: Starts<S> + Makes<Delivering<S, T, J, M>> + Makes<SharingOut<F, S>>,
         S: Silo,
@@ -337,13 +359,56 @@ where
     }
 }
 
-impl<T, S, J, M> LocalHandle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
-    for Subscribers<T, J, M>
+impl<T, S, J, M> LocalHandle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M, Sourced>
 where
     T: Topic,
     S: Silo,
     J: Receives<M>,
     M: Delivery<T>,
+{
+    fn handle(
+        &mut self,
+        Subscribe {
+            subscriber,
+            context,
+        }: Subscribe<J::Key, M::Context>,
+        _: &mut Cx<S, SubscribersApi<T, J, M>>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.subscribe(subscriber, context);
+        ready(Ok(()))
+    }
+}
+
+impl<T, S, J, M> Handle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M, Sourced>
+where
+    T: Topic,
+    S: Silo,
+    J: Receives<M> + GrainInterface<Key: Send>,
+    M: Delivery<T, Context: Send>,
+{
+    fn handle(
+        &mut self,
+        Subscribe {
+            subscriber,
+            context,
+        }: Subscribe<J::Key, M::Context>,
+        _: &mut Cx<S, SubscribersApi<T, J, M>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.subscribe(subscriber, context);
+        ready(Ok(()))
+    }
+}
+
+impl<T, S, J, M, E> LocalHandle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M, E>
+where
+    T: Topic,
+    S: Silo,
+    J: Receives<M>,
+    M: Delivery<T>,
+    E: 'static,
 {
     fn handle(
         &mut self,
@@ -355,13 +420,14 @@ where
     }
 }
 
-impl<T, S, J, M> Handle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
-    for Subscribers<T, J, M>
+impl<T, S, J, M, E> Handle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M, E>
 where
     T: Topic,
     S: Silo,
     J: Receives<M> + GrainInterface<Key: Send>,
     M: Delivery<T, Context: Send>,
+    E: 'static,
 {
     fn handle(
         &mut self,
@@ -373,13 +439,15 @@ where
     }
 }
 
-impl<T, S, J, M> LocalQuery<Publish<T>, Cx<S, SubscribersApi<T, J, M>>> for Subscribers<T, J, M>
+impl<T, S, J, M, E> LocalQuery<Publish<T>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M, E>
 where
     T: Topic<Item: Clone>,
     S: Route<SpawnApi<LocalTask>>,
     J: Receives<M>,
     M: Delivery<T>,
     Local: Makes<Delivering<S, T, J, M>>,
+    E: 'static,
 {
     fn query(
         &self,
@@ -390,13 +458,14 @@ where
     }
 }
 
-impl<T, S, J, M> Query<Publish<T>, Cx<S, SubscribersApi<T, J, M>>> for Subscribers<T, J, M>
+impl<T, S, J, M, E> Query<Publish<T>, Cx<S, SubscribersApi<T, J, M>>> for Subscribers<T, J, M, E>
 where
     T: Topic<Item: Clone>,
     S: SharedRoute<SpawnApi<SendTask>>,
     J: Receives<M> + GrainInterface<Key: Send + Sync>,
     M: Delivery<T, Context: Send + Sync>,
     Shared: Makes<Delivering<S, T, J, M>>,
+    E: 'static,
 {
     fn query(
         &self,
@@ -407,13 +476,14 @@ where
     }
 }
 
-impl<T, S, J, M> LocalQuery<Roster<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
-    for Subscribers<T, J, M>
+impl<T, S, J, M, E> LocalQuery<Roster<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M, E>
 where
     T: Topic,
     S: Silo,
     J: Receives<M>,
     M: Delivery<T>,
+    E: 'static,
 {
     fn query(
         &self,
@@ -424,13 +494,14 @@ where
     }
 }
 
-impl<T, S, J, M> Query<Roster<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
-    for Subscribers<T, J, M>
+impl<T, S, J, M, E> Query<Roster<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M, E>
 where
     T: Topic,
     S: Silo,
     J: Receives<M> + GrainInterface<Key: Send + Sync>,
     M: Delivery<T, Context: Send + Sync>,
+    E: 'static,
 {
     fn query(
         &self,

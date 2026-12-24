@@ -50,7 +50,10 @@ pub enum HandedOut {
     /// [reported](Silo::undelivered). The source may forget the item.
     Done,
     /// The roster could not be read. Nobody was handed the item and nothing
-    /// was reported: the source keeps the item and hands it out again later.
+    /// was reported: the source keeps the item and hands it out again later. A
+    /// roster that can never be read, such as one too large for a frame between
+    /// silos, ends like this every time, so whoever keeps the item should trace
+    /// an item that keeps coming back.
     Again,
 }
 
@@ -193,6 +196,11 @@ pub(super) mod shared {
     /// heard the item. Hand it out again then, as after
     /// [`HandedOut::Again`]. So a subscriber may hear an item more than once.
     ///
+    /// A drain of the silo does not wait for this future. Let it end, or drop
+    /// it, before the silo drains: attempts that the drain refuses count too,
+    /// so an item may be given up that the source could still have handed out
+    /// later.
+    ///
     /// A silo that does not learn of its fence in time may answer with an
     /// outdated roster, as [what is promised](crate#what-is-promised) says of
     /// any grain. Whoever subscribed since then does not hear the item, though
@@ -226,6 +234,11 @@ pub(super) mod local {
 
     /// [`shared::hand_out`](crate::shared::hand_out), for a silo whose grains
     /// stay on the current thread.
+    ///
+    /// A drain of the silo does not wait for this future either. Let it end, or
+    /// drop it, before the silo drains: attempts that the drain refuses count
+    /// too, so an item may be given up that the source could still have handed
+    /// out later.
     pub fn hand_out<T, J, R, S>(
         silo: &'static S,
         stream: T::Key,

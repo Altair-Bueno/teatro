@@ -33,7 +33,10 @@
 //! attempts, and a report, for a type that no silo serves any more.
 //!
 //! A backend that keeps the items of a topic outside the cluster needs only
-//! the [`Subscribers`]: it hands each item out with
+//! the [`Subscribers`], marked [`Sourced`], which
+//! [`shared::sourced`](crate::shared::sourced) or
+//! [`local::sourced`](crate::local::sourced) hosts beside a grain of its own
+//! that serves [`TopicApi`]. It hands each item out with
 //! [`shared::hand_out`](crate::shared::hand_out) or
 //! [`local::hand_out`](crate::local::hand_out), and keeps it until that says
 //! [`HandedOut::Done`].
@@ -49,6 +52,7 @@
 mod fanout;
 mod hand_out;
 mod offer;
+mod sourced;
 mod stream;
 mod subscribers;
 
@@ -61,8 +65,13 @@ pub use fanout::Reaches;
 pub use fanout::Spread;
 pub use hand_out::HandedOut;
 pub use hand_out::HandsOut;
+pub use sourced::SourcedBuilder;
+pub use sourced::SourcedHosts;
+pub use sourced::given_up;
 pub use stream::Publisher;
 pub use stream::Stream;
+pub use subscribers::Enlists;
+pub use subscribers::Sourced;
 pub use subscribers::Subscribers;
 use teatro::GrainInterface;
 use teatro::Receives;
@@ -251,6 +260,7 @@ pub(crate) mod shared {
     use super::TopicHosts;
     use super::With;
     pub use super::hand_out::shared::hand_out;
+    pub use super::sourced::shared::sourced;
     use crate::activation::shared::HostVirtual;
     use crate::activation::shared::PinAll;
     use crate::activation::shared::host_stored;
@@ -356,6 +366,7 @@ pub(crate) mod local {
     use super::TopicHosts;
     use super::With;
     pub use super::hand_out::local::hand_out;
+    pub use super::sourced::local::sourced;
     use crate::activation::local::HostVirtual;
     use crate::activation::local::PinAll;
     use crate::activation::local::host_stored;

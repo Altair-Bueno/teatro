@@ -572,6 +572,8 @@ pub use stored::Stores;
 #[doc(hidden)]
 pub use teatro::runtime::activated;
 #[doc(hidden)]
+pub use topic::Enlists;
+#[doc(hidden)]
 pub use topic::Fanout;
 #[doc(hidden)]
 pub use topic::FanoutApi;
@@ -582,6 +584,9 @@ pub use topic::HandsOut;
 pub use topic::Publisher;
 #[doc(hidden)]
 pub use topic::Reaches;
+pub use topic::Sourced;
+pub use topic::SourcedBuilder;
+pub use topic::SourcedHosts;
 #[doc(hidden)]
 pub use topic::Spread;
 pub use topic::Stream;
@@ -589,6 +594,7 @@ pub use topic::Subscribers;
 pub use topic::TopicBuilder;
 pub use topic::TopicConfig;
 pub use topic::TopicHosts;
+pub use topic::given_up;
 #[doc(hidden)]
 pub use tuple::Append;
 #[doc(hidden)]

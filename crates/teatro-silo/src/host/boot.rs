@@ -40,6 +40,7 @@ pub struct Boot<S: Silo> {
     join: Option<(Spawns<S>, Join<S>)>,
     routing: Vec<Routing<S>>,
     channels: Vec<Channel<S>>,
+    store_ends: Option<&'static str>,
 }
 
 /// Tells the activator of one interface that the peer given first found
@@ -119,6 +120,7 @@ impl<S: Silo> fmt::Debug for Boot<S> {
             .field("networked", &self.join.is_some())
             .field("routing", &self.routing.len())
             .field("channels", &self.channels.len())
+            .field("store_ends", &self.store_ends)
             .finish()
     }
 }
@@ -156,6 +158,7 @@ impl<S: Silo> Boot<S> {
             join: None,
             routing: Vec::new(),
             channels: Vec::new(),
+            store_ends: None,
         }
     }
 
@@ -206,6 +209,15 @@ impl<S: Silo> Boot<S> {
         start: impl FnOnce(&'static S, Vec<Routed<S>>) -> Result<(), Refused> + 'static,
     ) {
         self.channels.push(Box::new(start));
+    }
+
+    /// Refuse to start, as the store of the subscribers of `interface` ends
+    /// with the silo and their topic needs one that does not. The first refusal
+    /// counts.
+    pub(crate) const fn store_ends(&mut self, interface: &'static str) {
+        if self.store_ends.is_none() {
+            self.store_ends = Some(interface);
+        }
     }
 
     /// The interfaces the silo sends to through its persistent channel, each
@@ -403,10 +415,14 @@ impl<S: Silo> Boot<S> {
     /// [`NotStarted::Refused`] when the binding could not take one of their
     /// tasks; the grains started before it keep running. Any other
     /// [`NotStarted`] says what the silo lacks to join its cluster, such as a
-    /// [spawner](NotStarted::NoSpawner), or to have its
-    /// [persistent channel](crate::local::channel), and then nothing was
+    /// [spawner](NotStarted::NoSpawner), to have its
+    /// [persistent channel](crate::local::channel), or to host the
+    /// [subscribers](NotStarted::StoreEnds) of a topic, and then nothing was
     /// started.
     pub fn start(self, silo: &'static S) -> Result<Running<S>, NotStarted> {
+        if let Some(interface) = self.store_ends {
+            return Err(NotStarted::StoreEnds { interface });
+        }
         if self.join.as_ref().is_some_and(|(spawns, _)| !spawns(silo)) {
             return Err(NotStarted::NoSpawner);
         }
@@ -463,6 +479,15 @@ pub enum NotStarted {
     /// [`network`](crate::local::network). A silo without a network needs
     /// none to start.
     NoSpawner,
+    /// The silo hosts the subscribers of `interface` to a topic whose items an
+    /// outside source keeps, with a store that
+    /// [ends with the silo](crate::Stores::outlives_silo). With it the list of
+    /// subscribers would be lost, and the source would forget items that
+    /// nobody heard: see [`shared::sourced`](crate::shared::sourced).
+    StoreEnds {
+        /// The name of the interface of the subscribers.
+        interface: &'static str,
+    },
 }
 
 impl From<Refused> for NotStarted {
@@ -484,6 +509,11 @@ impl fmt::Display for NotStarted {
             Self::NoSpawner => f.write_str(
                 "a silo in a cluster needs a spawner: host one with local::spawner or \
                  shared::spawner",
+            ),
+            Self::StoreEnds { interface } => write!(
+                f,
+                "the subscribers of {interface} need a store that outlives the silo, as an outside \
+                 source hands them their items"
             ),
         }
     }

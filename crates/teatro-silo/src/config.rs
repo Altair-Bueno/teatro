@@ -105,6 +105,9 @@ pub struct SiloConfig {
     /// the spawner has room for them; every subscriber gets it at once
     /// either way. [`Capacity::Unbounded`]
     /// hands it to all of them from a single task.
+    ///
+    /// [`hand_out`](crate::shared::hand_out) does not follow this setting: it
+    /// offers an item to all subscribers from the one future it returns.
     #[builder(default = Capacity::from_const(16))]
     pub deliveries_per_task: Capacity,
     /// Size of the first buffer a key, message or reply is encoded into
