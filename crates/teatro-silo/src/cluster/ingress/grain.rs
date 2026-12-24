@@ -220,8 +220,8 @@ macro_rules! grain {
                 mut lost: crate::host::Finished<S>,
                 until: Option<Duration>,
             ) -> bool {
-                let left = delivery::until(silo, until).saturating_sub(silo.binding().now());
-                let lapsed = pin!(silo.binding().sleep(left));
+                let until = delivery::until(silo, until);
+                let lapsed = pin!(silo.binding().sleep_until(until));
                 matches!(select(pin!(steer::<S>(retire)), lapsed).await, Either::Left(_))
                     && ChannelsOf::<S>::try_recv(&mut lost).is_none()
             }

@@ -33,11 +33,10 @@ pub(crate) type Routing<S> = fn(&'static S) -> Result<Option<Routed<S>>, NotStar
 
 /// Wait until `at`, or for ever.
 async fn sleep_until<S: Silo>(silo: &'static S, at: Option<Duration>) {
-    let Some(at) = at else {
-        return pending().await;
-    };
-    let binding = silo.binding();
-    binding.sleep(at.saturating_sub(binding.now())).await;
+    match at {
+        Some(at) => silo.binding().sleep_until(at).await,
+        None => pending().await,
+    }
 }
 
 duplicate::duplicate! {

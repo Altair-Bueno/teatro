@@ -120,10 +120,9 @@ impl<S: Silo> Fencing<S> {
         let Some(until) = self.until else {
             return Poll::Pending;
         };
-        let wait = until.saturating_sub(silo.binding().now());
         let lapse = self
             .lapse
-            .get_or_insert_with(|| Box::pin(silo.binding().sleep(wait)));
+            .get_or_insert_with(|| Box::pin(silo.binding().sleep_until(until)));
         lapse.as_mut().poll(cx).map(|()| Fenced::Lapsed)
     }
 }

@@ -990,9 +990,7 @@ impl<B: Binding> Tower<B> {
 
     /// Wait until `at` on the binding's clock.
     async fn sleep_until(&'static self, at: Duration) {
-        self.binding
-            .sleep(at.saturating_sub(self.binding.now()))
-            .await;
+        self.binding.sleep_until(at).await;
     }
 
     /// How many grains the silo's clock holds an entry for.

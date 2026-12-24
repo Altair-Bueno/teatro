@@ -81,9 +81,7 @@ async fn sleep_until<S: Silo, T: ClockFlavor>(
     let poked = poll_fn(|cx| C::<S>::poll_recv(steered, cx));
     match at {
         Some(at) => {
-            let sleeping = silo
-                .binding()
-                .sleep(at.saturating_sub(silo.binding().now()));
+            let sleeping = silo.binding().sleep_until(at);
             match select(pin!(poked), pin!(sleeping)).await {
                 Either::Left((Some(_), _)) | Either::Right(((), _)) => true,
                 Either::Left((None, _)) => false,
@@ -339,7 +337,7 @@ duplicate::duplicate! {
             let told = match until {
                 None => settling.await,
                 Some(until) => {
-                    let lapsed = silo.binding().sleep(until.saturating_sub(silo.binding().now()));
+                    let lapsed = silo.binding().sleep_until(until);
                     match select(core::pin::pin!(settling), core::pin::pin!(lapsed)).await {
                         Either::Left((told, _)) => told,
                         Either::Right(_) => None,

@@ -2,7 +2,6 @@
 
 use core::time::Duration;
 
-use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
@@ -23,7 +22,7 @@ use crate::flavor::Crosses;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::ReplyReceiver;
-use crate::host::recv_within;
+use crate::host::recv_until;
 
 /// A call, or a one-way message to `peer`, that asked the calls grain to leave.
 /// Dropped before it heard that it may, it gives back the turn or the place it
@@ -136,8 +135,7 @@ impl<F> Delivery<F> {
         .ok()?;
         let mut answer = ChannelsOf::<S>::recv(&mut asking.granted).await?.ok()?;
         if answer.0.is::<Waits>() {
-            let wait = until.saturating_sub(silo.binding().now());
-            answer = recv_within(silo, &mut asking.granted, wait).await?.ok()?;
+            answer = recv_until(silo, &mut asking.granted, until).await?.ok()?;
         }
         asking.leaving(answer)
     }

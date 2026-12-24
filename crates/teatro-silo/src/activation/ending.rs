@@ -104,8 +104,7 @@ macro_rules! ending {
                     return Drained::default();
                 };
                 let ended = {
-                    let left = until.saturating_sub(silo.binding().now());
-                    let lapse = pin!(silo.binding().sleep(left));
+                    let lapse = pin!(silo.binding().sleep_until(until));
                     matches!(select(pin!(finished), lapse).await, Either::Left(_))
                 };
                 if ended {

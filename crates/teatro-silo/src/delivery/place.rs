@@ -1,12 +1,7 @@
 //! Places among what is on its way to a peer.
 
-use core::pin::pin;
 use core::time::Duration;
 
-use futures_util::future::Either;
-use futures_util::future::select;
-
-use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
@@ -22,6 +17,7 @@ use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::ReplyReceiver;
 use crate::host::Target;
+use crate::host::recv_until;
 
 /// A place a request or an outcome holds, or is about to be granted, among
 /// those on their way to a peer. Dropping it gives the place back, unless what
@@ -222,13 +218,8 @@ impl<F> Delivery<F> {
         S: Silo,
         F: Crosses<S>,
     {
-        let wait = until.saturating_sub(silo.binding().now());
-        let timeout = silo.binding().sleep(wait);
         let grant = place.state.grant()?;
-        match select(ChannelsOf::<S>::recv(grant), pin!(timeout)).await {
-            Either::Left((Some(Ok(_)), _)) => {}
-            Either::Left((Some(Err(_)) | None, _)) | Either::Right(((), _)) => return None,
-        }
+        recv_until(silo, grant, until).await?.ok()?;
         place.state = State::Held { returned: false };
         Some(place)
     }

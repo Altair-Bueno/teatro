@@ -39,7 +39,7 @@ use crate::flavor::Crosses;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Sink;
-use crate::host::recv_within;
+use crate::host::recv_until;
 
 /// What became of a frame handed to a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,10 +161,9 @@ impl<F> Delivery<F> {
             *turn = given;
             return Handed::Refused;
         }
-        let wait = ends.saturating_sub(silo.binding().now());
         let lent = lent.map(|(call, ends)| Turn::of(silo, call, ends));
         let mut lent = Lent { answer, turn: lent };
-        let answer = recv_within(silo, &mut lent.answer, wait).await;
+        let answer = recv_until(silo, &mut lent.answer, ends).await;
         let handed = match answer.or_else(|| lent.close()) {
             Some(answer) if refused(&answer) => {
                 *turn = lent.turn.take();

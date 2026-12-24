@@ -22,8 +22,7 @@ impl<S: Silo> Alarm<S> {
 
     /// Ring at `at`, and not when asked before.
     pub(super) fn set(&mut self, silo: &'static S, at: Duration) {
-        let wait = at.saturating_sub(silo.binding().now());
-        self.0 = Some((at, Box::pin(silo.binding().sleep(wait))));
+        self.0 = Some((at, Box::pin(silo.binding().sleep_until(at))));
     }
 
     /// Ring at `at` too, unless it rings before.

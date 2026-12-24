@@ -421,8 +421,7 @@ impl<S: Silo> Running<S> {
                     draining.await;
                     return Drained::default();
                 };
-                let left = until.saturating_sub(silo.binding().now());
-                let lapsed = pin!(silo.binding().sleep(left));
+                let lapsed = pin!(silo.binding().sleep_until(until));
                 Drained {
                     cut_short: matches!(select(draining, lapsed).await, Either::Right(_)),
                     ..Drained::default()
