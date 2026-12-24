@@ -745,6 +745,7 @@ dependencies = [
  "teatro-fixtures",
  "teatro-postcard",
  "teatro-router",
+ "teatro-router-certificate",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
@@ -781,6 +782,7 @@ dependencies = [
  "teatro-fixtures",
  "teatro-postcard",
  "teatro-router",
+ "teatro-router-certificate",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
@@ -4204,7 +4206,6 @@ dependencies = [
  "hex",
  "jsonwebtoken",
  "postcard",
- "rcgen",
  "serde",
  "serde_json",
  "sha2",
@@ -4212,12 +4213,28 @@ dependencies = [
  "teatro-conformance",
  "teatro-fixtures",
  "teatro-postcard",
+ "teatro-router-certificate",
  "teatro-router-fixtures",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
  "tokio",
  "tower",
+]
+
+[[package]]
+name = "teatro-router-certificate"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "derive-where",
+ "hashbrown 0.17.2",
+ "rcgen",
+ "teatro",
+ "teatro-router",
+ "teatro-router-fixtures",
+ "teatro-silo",
+ "tokio",
  "x509-parser",
 ]
 

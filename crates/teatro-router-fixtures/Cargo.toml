@@ -11,7 +11,7 @@ description = "The border silo, plugs and peers that the tests of teatro-router 
 [dependencies]
 teatro = { workspace = true, features = ["macros", "serde"] }
 teatro-postcard = { workspace = true }
-teatro-router = { workspace = true, features = ["certificate"] }
+teatro-router = { workspace = true }
 teatro-silo = { workspace = true }
 teatro-tokio = { workspace = true }
 teatro-tonic = { workspace = true, features = ["tls"] }

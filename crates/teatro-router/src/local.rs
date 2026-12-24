@@ -245,9 +245,9 @@ impl<K: Channels> Message for Arrived<K> {
 ///
 /// So what a plug takes back, as when a peer is revoked, holds from the next
 /// frame on. A frame whose plugs were asked before may still be let in. The
-/// dates of a certificate that a
-/// [`CertificateAuthenticator`](crate::CertificateAuthenticator) reads are
-/// read for every frame, also on a connection that stays open.
+/// dates of a certificate that the `CertificateAuthenticator` of
+/// `teatro-router-certificate` reads are read for every frame, also on a
+/// connection that stays open.
 ///
 /// There is no bound per peer. **Let only a domain in that this silo trusts**,
 /// as an edge trusts its cloud:

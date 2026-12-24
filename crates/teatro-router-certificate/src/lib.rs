@@ -1,24 +1,45 @@
+//! The authentication plug of
+//! [`teatro-router`](teatro_router) for peers that present a client
+//! certificate: [`CertificateAuthenticator`].
+//!
+//! It asks the [`AttributeTable`](teatro_router::AttributeTable) of
+//! `teatro-router` what the border's operator knows about each peer. Pin both,
+//! and route [`AuthenticateApi`] to the authenticator and [`AttributesApi`] to
+//! the table.
+#![no_std]
+
+extern crate alloc;
+
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::future::Future;
-use core::future::ready;
 use core::marker::PhantomData;
 use core::time::Duration;
 
 use derive_where::derive_where;
-use hashbrown::HashMap;
 use hashbrown::HashSet;
 use teatro::Clock;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::LocalDispatch;
-use teatro::LocalHandle;
 use teatro::LocalQuery;
-use teatro::Message;
 use teatro::Pinned;
 use teatro::Query;
+use teatro_router::Attributes;
+use teatro_router::AttributesApi;
+use teatro_router::Authenticate;
+use teatro_router::AuthenticateApi;
+use teatro_router::Credentials;
+use teatro_router::FindAttributes;
+use teatro_router::FrontName;
+use teatro_router::Identity;
+use teatro_router::Reach;
+use teatro_router::Refused;
+use teatro_router::Scheme;
+use teatro_router::Subject;
+use teatro_router::Vouched;
+use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::Route;
 use teatro_silo::Silo;
@@ -31,201 +52,6 @@ use x509_parser::nom::Parser as _;
 use x509_parser::oid_registry::OID_X509_EXT_SUBJECT_ALT_NAME;
 use x509_parser::prelude::FromDer as _;
 use x509_parser::time::ASN1Time;
-
-use crate::exports::Reach;
-use crate::identity::Attributes;
-use crate::identity::Authenticate;
-use crate::identity::AuthenticateApi;
-use crate::identity::Credentials;
-use crate::identity::FrontName;
-use crate::identity::Identity;
-use crate::identity::Refused;
-use crate::identity::Scheme;
-use crate::identity::Subject;
-use crate::identity::Vouched;
-use crate::local::called;
-
-/// What is known about each peer besides its identity: a certificate says
-/// who a peer is, and the border's operator what it is, or that it is let in
-/// no more.
-///
-/// It is also the grain that holds it, for the [`CertificateAuthenticator`] of
-/// the border `B`: pin one next to that, with what is known as the silo starts,
-/// and route [`AttributesApi<B>`](AttributesApi) to it. Each border of a silo
-/// has a table of its own: a peer listed or revoked in one is not thereby in
-/// another.
-///
-/// ```ignore
-/// let table = AttributeTable::<Plant>::new()
-///     .attribute("spiffe://plant.example/device/7", "role", "thermostat")
-///     .attribute("spiffe://plant.example/device/7", "device", encoded_key)
-///     .revoke("spiffe://plant.example/device/8");
-/// ```
-///
-/// # Changing it while the border runs
-///
-/// The table is asked each time a peer authenticates, and the operator's code
-/// replaces it whole. It has to do so on every border silo of the domain, and
-/// then have the open sessions there authenticate again:
-///
-/// ```ignore
-/// let table = GrainId::<AttributesApi<Plant>>::new(());
-/// let replaced = Client::new(silo).request(&table, ReplaceAttributes { table: now });
-/// // Wait for the reply, then:
-/// reauthenticate::<Plant, _>(silo, &router, Reauthenticate::Peer(identity)).await?;
-/// ```
-///
-/// Once both returned on a silo, that silo admits nothing more from a peer by
-/// the table from before. Told in the other order, a session may authenticate
-/// by the old table in between. When the second step is forgotten or fails, a
-/// session goes by the old table for up to
-/// [`RouterConfig::reauthenticate_every`](crate::RouterConfig::reauthenticate_every).
-/// A border silo that was left out keeps its own table, and lets the peer in.
-///
-/// A [`LocalBorder`](crate::LocalBorder) has no sessions to authenticate again:
-/// it goes by the new table from the next frame on.
-///
-/// The table lives as long as the silo, and is saved nowhere: the operator's
-/// code gives the current one as it starts a silo.
-#[derive_where(Debug, Clone, Default, PartialEq, Eq)]
-#[derive(LocalDispatch, Dispatch)]
-pub struct AttributeTable<B> {
-    attributes: HashMap<Identity, Attributes>,
-    revoked: HashSet<Identity>,
-    border: PhantomData<fn() -> B>,
-}
-
-impl<B> AttributeTable<B> {
-    /// A table that knows nobody.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Also give the peer `identity` a value `value` of the attribute `name`,
-    /// besides those it has. A value that a
-    /// [`KeyRule::EqualsAttribute`](crate::KeyRule::EqualsAttribute) compares
-    /// with a key must be encoded in the codec of the border's exports, as
-    /// [`encoded_key`](crate::encoded_key) does.
-    #[must_use]
-    pub fn attribute(
-        mut self,
-        identity: impl Into<Vec<u8>>,
-        name: impl Into<Vec<u8>>,
-        value: impl Into<Vec<u8>>,
-    ) -> Self {
-        self.attributes
-            .entry(Identity(identity.into()))
-            .or_default()
-            .0
-            .push((name.into(), value.into()));
-        self
-    }
-
-    /// Also refuse the peer `identity`, whatever attributes it has and however
-    /// long its certificate is good. A peer that the table merely does not
-    /// list is accepted, without attributes, and may do what a
-    /// [`Rule`](crate::Rule) grants to everybody.
-    #[must_use]
-    pub fn revoke(mut self, identity: impl Into<Vec<u8>>) -> Self {
-        self.revoked.insert(Identity(identity.into()));
-        self
-    }
-
-    /// The attributes of `identity`, none when the table does not list it, or
-    /// `None` when it is [revoked](Self::revoke).
-    #[must_use]
-    pub fn attributes(&self, identity: &Identity) -> Option<Attributes> {
-        if self.revoked.contains(identity) {
-            return None;
-        }
-        Some(self.attributes.get(identity).cloned().unwrap_or_default())
-    }
-}
-
-/// The [`AttributeTable`] of the border `B` of one silo, which the border's
-/// [`CertificateAuthenticator`] asks about each peer that authenticates.
-///
-/// Only the silo's own code reaches it, so no peer changes or reads it. The
-/// operator's code sends [`ReplaceAttributes`] to each border silo.
-#[teatro::interface(
-    name = "teatro.router.attributes",
-    version = 1,
-    key = (),
-    placement = teatro::SiloOnly,
-    derive(Debug, Clone, PartialEq, Eq),
-)]
-pub trait AttributesApi<B: 'static> {
-    #[accepts]
-    #[silo_only]
-    fn replace_attributes(_: ReplaceAttributes<B>);
-    /// The attributes of `identity`, or `None` when it is revoked.
-    #[query]
-    fn find_attributes(identity: Identity) -> Option<Attributes>;
-}
-
-/// Have the [`AttributesApi`] of the border `B` hold `table`, and nothing of
-/// the one before, from now on. Whoever authenticates after the reply came
-/// does so by it.
-#[derive_where(Debug, Clone, PartialEq, Eq)]
-pub struct ReplaceAttributes<B> {
-    /// What the border knows about its peers from now on.
-    pub table: AttributeTable<B>,
-}
-
-impl<B: 'static> Message for ReplaceAttributes<B> {
-    const NAME: &'static str = "teatro.router.attributes.replace_attributes";
-    type Reply = ();
-}
-
-impl<B: 'static> Grain for AttributeTable<B> {
-    type Interface = AttributesApi<B>;
-    type Error = Infallible;
-}
-
-impl<B: 'static> Pinned for AttributeTable<B> {}
-
-impl<B: 'static, C: Send> Handle<ReplaceAttributes<B>, C> for AttributeTable<B> {
-    fn handle(
-        &mut self,
-        msg: ReplaceAttributes<B>,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        *self = msg.table;
-        ready(Ok(()))
-    }
-}
-
-impl<B: 'static, C: Send> Query<FindAttributes, C> for AttributeTable<B> {
-    fn query(
-        &self,
-        msg: FindAttributes,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Option<Attributes>, Infallible>> + Send {
-        ready(Ok(self.attributes(&msg.identity)))
-    }
-}
-
-impl<B: 'static, C> LocalHandle<ReplaceAttributes<B>, C> for AttributeTable<B> {
-    fn handle(
-        &mut self,
-        msg: ReplaceAttributes<B>,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        *self = msg.table;
-        ready(Ok(()))
-    }
-}
-
-impl<B: 'static, C> LocalQuery<FindAttributes, C> for AttributeTable<B> {
-    fn query(
-        &self,
-        msg: FindAttributes,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Option<Attributes>, Infallible>> {
-        ready(Ok(self.attributes(&msg.identity)))
-    }
-}
 
 /// Settings of a [`CertificateAuthenticator`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
@@ -258,12 +84,12 @@ pub struct CertificateAuthenticatorConfig {
 /// under those roots decides who a peer is.
 ///
 /// The certificate grants nothing: the subject has the attributes that the
-/// border's [`AttributeTable`] lists for its identity, and a policy such as
-/// [`RulePolicy`](crate::RulePolicy) decides what it may do. A peer that the
-/// table revokes is refused, and so is every peer while the table gives no
-/// answer. The table is asked each time, so
-/// [replacing](AttributeTable#changing-it-while-the-border-runs) it cuts a peer
-/// off, or changes what it may do. The subject's
+/// border's [`AttributeTable`](teatro_router::AttributeTable) lists for its
+/// identity, and a policy such as [`RulePolicy`](teatro_router::RulePolicy)
+/// decides what it may do. A peer that the table revokes is refused, and so is
+/// every peer while the table gives no answer. The table is asked each time, so
+/// [replacing](teatro_router::AttributeTable#changing-it-while-the-border-runs)
+/// it cuts a peer off, or changes what it may do. The subject's
 /// [`renew_after`](Subject::renew_after) is the time left until the
 /// certificate's `notAfter`. An expired one is refused.
 ///
@@ -304,7 +130,8 @@ impl<B> CertificateAuthenticator<B> {
     }
 
     /// The subject `credentials` establish at `now`, the time since the
-    /// Unix epoch, before the [`AttributeTable`] was asked: without
+    /// Unix epoch, before the [`AttributeTable`](teatro_router::AttributeTable)
+    /// was asked: without
     /// attributes, and also when it is revoked.
     ///
     /// # Errors
@@ -376,7 +203,12 @@ where
             Err(refused) => return Ok(Err(refused)),
         };
         let find = sought(&subject);
-        let found = called::<S, AttributesApi<B>, _>(silo, find).await;
+        let table = GrainId::<AttributesApi<B>>::new(());
+        let taken = Client::new(silo).deliver_call_local(&table, find).await;
+        let found = match taken.ok() {
+            Some(call) => call.reply().await.ok(),
+            None => None,
+        };
         Ok(with_attributes(subject, found.flatten()))
     }
 }

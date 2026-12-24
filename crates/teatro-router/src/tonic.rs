@@ -84,8 +84,8 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// `listener` verifies the client's certificate against the `client_ca_root`
 /// of its settings, and turns away clients without one. The session gets it as
 /// [`Credentials`] that the [transport](Vouched::Transport) vouches for, for a
-/// plug such as
-/// `CertificateAuthenticator`. They are also
+/// plug such as the `CertificateAuthenticator` of
+/// `teatro-router-certificate`. They are also
 /// [protected against replays](Credentials::replay_protected): TLS keeps third
 /// parties from replaying a frame within a connection, and the server takes no
 /// early data (0-RTT), as [`Listener::serve_outside`] says.

@@ -1,0 +1,26 @@
+[package]
+name = "teatro-router-certificate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "The authentication plug of teatro-router for client certificates."
+
+[dependencies]
+teatro = { workspace = true, features = ["macros"] }
+teatro-silo = { workspace = true }
+teatro-router = { workspace = true }
+bon = { workspace = true }
+derive-where = { workspace = true }
+hashbrown = { workspace = true }
+x509-parser = { workspace = true }
+
+[dev-dependencies]
+teatro-router-fixtures = { workspace = true }
+rcgen = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
+
+[lints]
+workspace = true

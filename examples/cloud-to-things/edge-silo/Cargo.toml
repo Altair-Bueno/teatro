@@ -13,7 +13,8 @@ cloud-to-things-edge = { path = "../edge" }
 cloud-to-things-runtime = { path = "../runtime" }
 teatro = { workspace = true, features = ["macros", "serde"] }
 teatro-postcard = { workspace = true }
-teatro-router = { workspace = true, features = ["certificate", "tonic"] }
+teatro-router = { workspace = true, features = ["tonic"] }
+teatro-router-certificate = { workspace = true }
 teatro-silo = { workspace = true }
 teatro-tokio = { workspace = true }
 teatro-tonic = { workspace = true, features = ["tls"] }

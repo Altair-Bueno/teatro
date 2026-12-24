@@ -1,6 +1,8 @@
 //! Peers known by a client certificate their transport verified, and rules
 //! over their attributes deciding what each may do.
 
+#![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
+
 use core::future::Future;
 use core::time::Duration;
 
@@ -20,8 +22,6 @@ use teatro_router::AttributeTable;
 use teatro_router::Attributes;
 use teatro_router::AttributesApi;
 use teatro_router::AuthenticateApi;
-use teatro_router::CertificateAuthenticator;
-use teatro_router::CertificateAuthenticatorConfig;
 use teatro_router::Credentials;
 use teatro_router::FindAttributes;
 use teatro_router::FrontName;
@@ -38,6 +38,8 @@ use teatro_router::RulePolicyConfig;
 use teatro_router::Scheme;
 use teatro_router::Subject;
 use teatro_router::Vouched;
+use teatro_router_certificate::CertificateAuthenticator;
+use teatro_router_certificate::CertificateAuthenticatorConfig;
 use teatro_router_fixtures::peers;
 use teatro_router_fixtures::peers::EIGHT;
 use teatro_router_fixtures::peers::SEVEN;

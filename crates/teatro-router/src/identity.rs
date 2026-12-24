@@ -175,8 +175,8 @@ pub struct Refused;
 ///
 /// The router asks the grain this interface routes to on the border silo, for
 /// the border `B`:
-/// a `TokenAuthenticator` (feature `token`), a `CertificateAuthenticator`
-/// (feature `certificate`), or any grain of the application's own, such as
+/// a `TokenAuthenticator` (feature `token`), the `CertificateAuthenticator` of
+/// `teatro-router-certificate`, or any grain of the application's own, such as
 /// one asking an external identity provider.
 ///
 /// A plug has to bound its own work. The router stops waiting after

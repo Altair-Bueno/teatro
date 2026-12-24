@@ -81,12 +81,12 @@
 //! takes it. A silo that has one border names it too. See [`Border`].
 //!
 //! Apart between the borders of a silo are the plugs, the sessions with their
-//! capacities, the [`Exports`] given to each, and the `AttributeTable` of the
-//! certificate plugs. So neither goes by the subject or the decisions of the
-//! other, and taking a peer's rights away at both takes a change to what each
-//! one's plugs read and a [`reauthenticate`] for each. They share the silo:
-//! the grains behind the router, what runs its tasks, and its drain. Plugs of
-//! the application's own are apart only as far as what they read is.
+//! capacities, the [`Exports`] given to each, and the [`AttributeTable`] of the
+//! border. So neither goes by the subject or the decisions of the other, and
+//! taking a peer's rights away at both takes a change to what each one's plugs
+//! read and a [`reauthenticate`] for each. They share the silo: the grains
+//! behind the router, what runs its tasks, and its drain. Plugs of the
+//! application's own are apart only as far as what they read is.
 //!
 //! # Edges
 //!
@@ -120,11 +120,12 @@
 //! ends the border's process**, as
 //! [any grain does](teatro_silo::Boot::start).
 //!
-//! - For authentication, `TokenAuthenticator` verifies JSON Web Tokens, and
-//!   `CertificateAuthenticator` knows a peer by the client certificate that its
-//!   transport, or a front it was told to trust, verified, and what it is from
-//!   the `AttributeTable` of its border, which the operator's code replaces
-//!   while the border runs.
+//! - For authentication, `TokenAuthenticator` verifies JSON Web Tokens, and the
+//!   `CertificateAuthenticator` of the crate `teatro-router-certificate` knows
+//!   a peer by the client certificate that its transport, or a front it was
+//!   told to trust, verified. A plug whose credentials carry no attributes asks
+//!   what the peer is from the [`AttributeTable`] of its border, which the
+//!   operator's code replaces while the border runs.
 //! - For authorisation, [`GrantsFromSubject`] enforces what the credential
 //!   itself grants, as a token does, and [`RulePolicy`] decides by rules over
 //!   the subject's attributes, as for a certificate, which grants nothing.
@@ -135,8 +136,6 @@
 //!
 //! All are on by default.
 //!
-//! - `certificate`: `CertificateAuthenticator`, which reads the identity of a
-//!   verified client certificate with the `x509-parser` crate.
 //! - `token`: `TokenAuthenticator`, which verifies JSON Web Tokens with the
 //!   `jsonwebtoken` crate and maps their claims to attributes and grants.
 //! - `http`: an HTTP front-end on `axum` that terminates bearer tokens.
@@ -150,10 +149,9 @@
 
 extern crate alloc;
 
+mod attributes;
 mod authorize;
 mod beyond;
-#[cfg(feature = "certificate")]
-mod certificate;
 mod config;
 mod exports;
 #[cfg(feature = "http")]
@@ -168,6 +166,10 @@ mod token;
 #[cfg(feature = "tonic")]
 pub mod tonic;
 
+pub use attributes::AttributeTable;
+pub use attributes::AttributesApi;
+pub use attributes::FindAttributes;
+pub use attributes::ReplaceAttributes;
 pub use authorize::Action;
 pub use authorize::AuthorizeApi;
 pub use authorize::Context;
@@ -180,18 +182,6 @@ pub use authorize::PermitExported;
 pub use authorize::Resource;
 pub use beyond::Alone;
 pub use beyond::Beyond;
-#[cfg(feature = "certificate")]
-pub use certificate::AttributeTable;
-#[cfg(feature = "certificate")]
-pub use certificate::AttributesApi;
-#[cfg(feature = "certificate")]
-pub use certificate::CertificateAuthenticator;
-#[cfg(feature = "certificate")]
-pub use certificate::CertificateAuthenticatorConfig;
-#[cfg(feature = "certificate")]
-pub use certificate::FindAttributes;
-#[cfg(feature = "certificate")]
-pub use certificate::ReplaceAttributes;
 pub use config::RouterConfig;
 pub use exports::Answer;
 pub use exports::ChannelsOf;
