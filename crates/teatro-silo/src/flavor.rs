@@ -189,8 +189,20 @@ duplicate! {
     }
 }
 
-/// The flavour of a silo, [`Local`] or [`Shared`]: which tasks it runs.
-pub trait Flavor: Sized + 'static {
+mod sealed {
+    #[expect(
+        unnameable_types,
+        reason = "nobody outside this crate can name it, which is what seals `Flavor`"
+    )]
+    pub trait Sealed {}
+
+    impl Sealed for super::Local {}
+    impl Sealed for super::Shared {}
+}
+
+/// The flavour of a silo, [`Local`] or [`Shared`]: which tasks it runs. There
+/// is no other, and none can be added outside this crate.
+pub trait Flavor: sealed::Sealed + Sized + 'static {
     /// A boxed future that ends with a `T`. One that ends with nothing is a
     /// task the silo hands to its binding.
     type Boxed<T: 'static>: Future<Output = T> + Unpin + 'static;
