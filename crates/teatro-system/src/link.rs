@@ -61,7 +61,7 @@ pub struct Header {
     /// What the frame carries.
     pub kind: Kind,
     /// Time left before the request expires, from
-    /// [`Message::TTL`](teatro_core::Message::TTL), as the sender computed it
+    /// [`Message::TTL`], as the sender computed it
     /// when the mailbox of its link had room for the frame; `None` never
     /// expires. The receiving silo counts it from the frame's arrival, so
     /// neither the time in the link's mailbox nor the transit time is part
