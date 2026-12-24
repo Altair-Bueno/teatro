@@ -58,10 +58,18 @@ use crate::identity::Credentials;
 use crate::identity::Identity;
 use crate::identity::Scheme;
 use crate::identity::Subject;
+use crate::identity::Vouched;
 
 /// The key a border binding chooses for a session: the link to the peer,
 /// or a digest of the token for a binding without connections, such as
 /// HTTP. Frames under one key share one subject and its grants.
+///
+/// The router does not compare the credentials of a later frame with those the
+/// session was opened with: it takes whoever sends under the key for the peer
+/// it authenticated. So a key has to cover [who vouched](crate::Credentials::vouched)
+/// and for whom. **Two peers behind one front must never share a key**, such as
+/// one named after the link to a bus or a proxy that several of them go
+/// through.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionKey(pub Vec<u8>);
 
@@ -489,20 +497,20 @@ struct Question<K: Channels> {
 }
 
 /// What the authentication plug was asked about, but for the secret.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct About {
     /// When it was asked, on the binding's clock.
     asked: Duration,
     scheme: Scheme,
-    transport_verified: bool,
+    vouched: Vouched,
 }
 
 impl About {
-    const fn new(credentials: &Credentials, asked: Duration) -> Self {
+    fn new(credentials: &Credentials, asked: Duration) -> Self {
         Self {
             asked,
             scheme: credentials.scheme,
-            transport_verified: credentials.transport_verified,
+            vouched: credentials.vouched.clone(),
         }
     }
 }
@@ -543,7 +551,7 @@ impl<K: Channels> Opening<K> {
 /// An open session of a shard.
 struct Session<K: Channels> {
     scheme: Scheme,
-    transport_verified: bool,
+    vouched: Vouched,
     subject: Subject,
     /// What the authentication plug is being asked, one thing at a time.
     question: Option<Question<K>>,
@@ -590,7 +598,7 @@ impl<K: Channels> Session<K> {
     fn new(opening: &Opening<K>, subject: Subject, now: Duration) -> Self {
         Self {
             scheme: opening.about.scheme,
-            transport_verified: opening.about.transport_verified,
+            vouched: opening.about.vouched.clone(),
             question: None,
             held: Vec::new(),
             credentials: Some(opening.credentials.clone()),
@@ -635,7 +643,7 @@ impl<K: Channels> Session<K> {
     /// Go by `subject`, whom the credentials `about` established.
     fn replace(&mut self, about: About, subject: Subject) {
         self.scheme = about.scheme;
-        self.transport_verified = about.transport_verified;
+        self.vouched = about.vouched;
         self.subject = subject;
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -701,7 +709,7 @@ impl<K: Channels> Session<K> {
     fn context(&self) -> Context {
         Context {
             scheme: self.scheme,
-            transport_verified: self.transport_verified,
+            vouched: self.vouched.clone(),
             epoch: self.epoch,
         }
     }
@@ -1582,9 +1590,9 @@ where
             return held.answer(Answer::Refused(Refusal::NotAccepted));
         };
         let used = (header.interface, header.message, action);
-        if !self.shard.exports.exports(used.0, used.1, used.2) {
+        let Some((interface_name, message_name)) = self.shard.exports.names_of(used) else {
             return held.answer(Answer::Refused(Refusal::Denied));
-        }
+        };
         let (backlog, per_message) = (
             self.shard.config.decision_backlog,
             self.shard.config.per_message_decisions,
@@ -1599,6 +1607,8 @@ where
             interface: header.interface,
             version: header.version,
             message: header.message,
+            interface_name,
+            message_name,
             key,
         };
         match session.decisions.get_mut(&used) {

@@ -23,8 +23,10 @@ use teatro_router::AttributeTable;
 use teatro_router::Attributes;
 use teatro_router::AttributesApi;
 use teatro_router::CertificateAuthenticator;
+use teatro_router::CertificateAuthenticatorConfig;
 use teatro_router::Credentials;
 use teatro_router::FindAttributes;
+use teatro_router::FrontName;
 use teatro_router::Grant;
 use teatro_router::Identity;
 use teatro_router::KeyRule;
@@ -38,6 +40,7 @@ use teatro_router::RulePolicy;
 use teatro_router::RulePolicyConfig;
 use teatro_router::Scheme;
 use teatro_router::Subject;
+use teatro_router::Vouched;
 use teatro_router::reauthenticate;
 use teatro_silo::Boot;
 use teatro_silo::Client;
@@ -125,7 +128,11 @@ fn border_knowing(
     let policy = RulePolicy::new(RulePolicyConfig::builder().rules(rules).build());
     start_knowing(router, attributes, |boot| {
         (
-            shared::pin_all(boot, HostConfig::default(), CertificateAuthenticator::new()),
+            shared::pin_all(
+                boot,
+                HostConfig::default(),
+                CertificateAuthenticator::default(),
+            ),
             shared::pin_all(boot, HostConfig::default(), policy),
         )
     })
@@ -178,9 +185,9 @@ pub(crate) fn certificate(identity: &str) -> Vec<u8> {
 /// `chain`, as a transport that verified it hands it over.
 pub(crate) fn verified(chain: Vec<u8>) -> Credentials {
     Credentials {
-        scheme: Scheme::Certificate,
+        scheme: Scheme::CERTIFICATE,
         presented: chain,
-        transport_verified: true,
+        vouched: Vouched::Transport,
         replay_protected: true,
     }
 }
@@ -204,11 +211,11 @@ async fn credentials_the_transport_did_not_verify_are_refused() {
     let mut border = border(RouterConfig::default());
     let chain = certificate(SEVEN);
     let unverified = Credentials {
-        transport_verified: false,
+        vouched: Vouched::Nobody,
         ..verified(chain.clone())
     };
     let bearer = Credentials {
-        scheme: Scheme::Bearer,
+        scheme: Scheme::BEARER,
         ..verified(chain.clone())
     };
     for (session, credentials) in [
@@ -297,7 +304,7 @@ async fn a_rule_without_conditions_holds_for_every_authenticated_peer() {
     let border = border_with(RouterConfig::default(), vec![everyone]);
     let stranger = verified(certificate(STRANGER));
     let unverified = Credentials {
-        transport_verified: false,
+        vouched: Vouched::Nobody,
         ..stranger.clone()
     };
     assert_eq!(
@@ -437,9 +444,67 @@ async fn malformed_chains_are_refused_and_the_next_peer_is_served() {
     }
 }
 
+fn front(name: &str) -> Vouched {
+    Vouched::Front(FrontName(name.as_bytes().to_vec()))
+}
+
+/// An authenticator that trusts the proxy `edge-proxy` beside the transport.
+fn behind_a_proxy() -> CertificateAuthenticator<Plant> {
+    let config = CertificateAuthenticatorConfig::builder().fronts(["edge-proxy"]);
+    CertificateAuthenticator::new(config.build())
+}
+
+#[test]
+fn a_certificate_is_taken_from_the_transport_and_from_the_listed_fronts() {
+    let plain = CertificateAuthenticator::<Plant>::default();
+    let proxied = behind_a_proxy();
+    let chain = certificate(SEVEN);
+    let taken = |plug: &CertificateAuthenticator<Plant>, vouched| {
+        let credentials = Credentials {
+            vouched,
+            ..verified(chain.clone())
+        };
+        plug.subject(&credentials, EPOCH).map(|_| ())
+    };
+    assert_eq!(taken(&plain, Vouched::Transport), Ok(()));
+    assert_eq!(taken(&plain, front("edge-proxy")), Err(Refused));
+    assert_eq!(taken(&proxied, Vouched::Transport), Ok(()));
+    assert_eq!(taken(&proxied, front("edge-proxy")), Ok(()));
+    assert_eq!(taken(&proxied, front("other-proxy")), Err(Refused));
+    assert_eq!(taken(&proxied, Vouched::Nobody), Err(Refused));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_hosted_authenticator_trusts_the_fronts_it_was_configured_with() {
+    let policy = RulePolicy::new(RulePolicyConfig::builder().rules(rules()).build());
+    let mut border = start_knowing(
+        RouterConfig::default(),
+        |boot| shared::pin_all(boot, HostConfig::default(), known()),
+        |boot| {
+            (
+                shared::pin_all(boot, HostConfig::default(), behind_a_proxy()),
+                shared::pin_all(boot, HostConfig::default(), policy),
+            )
+        },
+    );
+    let by = |name| Credentials {
+        vouched: front(name),
+        ..verified(certificate(SEVEN))
+    };
+    assert_eq!(
+        get(&border, "o", Some(by("other-proxy")), 7).await,
+        Some(refused(Refusal::Unauthenticated))
+    );
+    assert_eq!(border.seen(), []);
+    assert_eq!(
+        get(&border, "e", Some(by("edge-proxy")), 7).await,
+        Some(replied(&0_u32))
+    );
+}
+
 /// The subject of `chain` when the border starts.
 fn subject(chain: Vec<u8>) -> Result<Subject, Refused> {
-    CertificateAuthenticator::<Plant>::subject(&verified(chain), EPOCH)
+    CertificateAuthenticator::<Plant>::default().subject(&verified(chain), EPOCH)
 }
 
 #[test]
@@ -480,7 +545,11 @@ fn a_certificate_is_refused_until_the_clock_of_the_silo_finds_it_good() {
     let mut params = params(vec![uri(SEVEN)], Duration::from_hours(1));
     params.not_before = date_time_ymd(1970, 1, 1) + EPOCH;
     let issued = verified(signed(&params));
-    let at = |now| CertificateAuthenticator::<Plant>::subject(&issued, now).map(|_| ());
+    let at = |now| {
+        CertificateAuthenticator::<Plant>::default()
+            .subject(&issued, now)
+            .map(|_| ())
+    };
     assert_eq!(at(EPOCH), Ok(()), "it is good right now");
     let second = Duration::from_secs(1);
     assert_eq!(at(EPOCH.saturating_sub(second)), Err(Refused));
@@ -491,7 +560,11 @@ fn a_certificate_is_refused_until_the_clock_of_the_silo_finds_it_good() {
     // The guard has a limit, which the rustdoc of the authenticator names.
     params.not_before = date_time_ymd(1970, 1, 1);
     let always = verified(signed(&params));
-    assert!(CertificateAuthenticator::<Plant>::subject(&always, Duration::ZERO).is_ok());
+    assert!(
+        CertificateAuthenticator::<Plant>::default()
+            .subject(&always, Duration::ZERO)
+            .is_ok()
+    );
 }
 
 /// A pinned grain that panics ends the process of its border.

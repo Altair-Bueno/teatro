@@ -880,7 +880,7 @@ impl StartedCloud {
             listeners: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
             reports,
             listening,
-            authenticate: shared::pin_all(&mut boot, config(), CertificateAuthenticator::new()),
+            authenticate: shared::pin_all(&mut boot, config(), CertificateAuthenticator::default()),
             attributes: shared::pin_all(&mut boot, config(), attributes),
             authorize: shared::pin_all(&mut boot, config(), policy),
             sessions: pin_sessions::<Plant, _>(&mut boot, config(), sharding, &Arc::new(exports)),

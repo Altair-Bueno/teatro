@@ -5,6 +5,7 @@ use core::future::ready;
 use core::marker::PhantomData;
 
 use derive_where::derive_where;
+use hashbrown::HashSet;
 use teatro::Accepts;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -21,8 +22,10 @@ use teatro::system::StreamApi;
 use teatro::system::Topic;
 
 use crate::identity::Attributes;
+use crate::identity::Identity;
 use crate::identity::Scheme;
 use crate::identity::Subject;
+use crate::identity::Vouched;
 
 /// What a peer asks to do with a grain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,6 +56,10 @@ impl Action {
 }
 
 /// The grain message a decision is about.
+///
+/// It names the interface and the message twice: by fingerprint, as a frame
+/// does, and by the names on the wire, as a policy written outside Rust has
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Resource {
     /// Interface of the grain.
@@ -61,6 +68,14 @@ pub struct Resource {
     pub version: u16,
     /// The message.
     pub message: Fingerprint,
+    /// The name of the interface, its
+    /// [`GrainInterface::NAME`](teatro::GrainInterface::NAME). For a published
+    /// topic it is the topic's [`NAMESPACE`](Topic::NAMESPACE), which the
+    /// border exports it by, and not that of its streams.
+    pub interface_name: &'static str,
+    /// The name of the message, its [`Message::NAME`]; `_teatro.topic.publish`
+    /// for a published topic.
+    pub message_name: &'static str,
     /// The encoded key of the grain, or `None` when the decision covers
     /// every key and the core checks the key itself with the decision's
     /// [`KeyRule`].
@@ -69,12 +84,12 @@ pub struct Resource {
 
 /// What the core knows about the session a decision is asked for, besides
 /// its subject. It carries no wall-clock time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Context {
     /// How the peer proved who it is.
     pub scheme: Scheme,
-    /// Whether the transport verified the peer's credentials.
-    pub transport_verified: bool,
+    /// Who vouched for what it presented.
+    pub vouched: Vouched,
     /// How many times the session's subject was replaced, by a refresh or by
     /// [authenticating again](crate::reauthenticate).
     pub epoch: u64,
@@ -296,5 +311,97 @@ impl<B: 'static, C> Query<Decide, C> for GrantsFromSubject<B> {
         _: &mut C,
     ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
         ready(Ok(Self::decision(&msg.subject, &msg.resource, msg.action)))
+    }
+}
+
+/// The authorisation plug for peers that a system in front of the border
+/// already decided about, such as one a broker's access control lets write only
+/// to what is theirs: it permits every key of whatever the border exports, for
+/// the session, to the identities it lists, and denies every other one.
+///
+/// It fits only where that decision was made before: it takes no notice of the
+/// [grants](Subject::grants) of a subject, of its attributes, or of who
+/// [vouched](Context::vouched) for it, which is the authentication plug's to
+/// check. What a border does not export stays refused all the same.
+///
+/// Nothing chooses it for you: it has no `Default`, an empty list permits
+/// nobody, and only [`to_every_authenticated_peer`] permits whoever the
+/// authentication plug accepts.
+///
+/// [`to_every_authenticated_peer`]: Self::to_every_authenticated_peer
+#[derive_where(Debug, Clone, PartialEq, Eq)]
+#[derive(LocalDispatch, Dispatch)]
+pub struct PermitExported<B> {
+    who: Permitted,
+    border: PhantomData<fn() -> B>,
+}
+
+/// Whom a [`PermitExported`] permits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Permitted {
+    Listed(HashSet<Identity>),
+    EveryAuthenticatedPeer,
+}
+
+impl<B: 'static> Grain for PermitExported<B> {
+    type Interface = AuthorizeApi<B>;
+    type Error = Infallible;
+}
+
+impl<B: 'static> Pinned for PermitExported<B> {}
+
+impl<B> PermitExported<B> {
+    /// The plug of the border `B` that permits `identities`, and nobody else.
+    #[must_use]
+    pub fn to(identities: impl IntoIterator<Item: Into<Vec<u8>>>) -> Self {
+        let listed = identities.into_iter().map(|one| Identity(one.into()));
+        Self::of(Permitted::Listed(listed.collect()))
+    }
+
+    /// The plug of the border `B` that permits every peer its authentication
+    /// plug accepts.
+    #[must_use]
+    pub const fn to_every_authenticated_peer() -> Self {
+        Self::of(Permitted::EveryAuthenticatedPeer)
+    }
+
+    const fn of(who: Permitted) -> Self {
+        Self {
+            who,
+            border: PhantomData,
+        }
+    }
+
+    /// The decision for `subject`, on anything the border exports.
+    #[must_use]
+    pub fn decision(&self, subject: &Subject) -> Decision {
+        let permitted = match &self.who {
+            Permitted::Listed(listed) => listed.contains(&subject.identity),
+            Permitted::EveryAuthenticatedPeer => true,
+        };
+        if permitted {
+            Decision::Permit {
+                keys: KeyRule::Any,
+                cache: Cache::Session,
+            }
+        } else {
+            Decision::Deny
+        }
+    }
+}
+
+impl<B: 'static, C> LocalQuery<Decide, C> for PermitExported<B> {
+    fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
+        ready(Ok(self.decision(&msg.subject)))
+    }
+}
+
+impl<B: 'static, C> Query<Decide, C> for PermitExported<B> {
+    fn query(
+        &self,
+        msg: Decide,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+        ready(Ok(self.decision(&msg.subject)))
     }
 }

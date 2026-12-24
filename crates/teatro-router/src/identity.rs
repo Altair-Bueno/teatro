@@ -3,32 +3,78 @@ use core::time::Duration;
 
 use crate::authorize::Grant;
 
-/// How a peer proved who it is, as its border binding saw it.
+/// How a peer proved who it is, as its border binding saw it: a name that the
+/// binding and the authentication plug agree on, which says how
+/// [`Credentials::presented`] is written.
+///
+/// The router names the two that a binding and a plug from different crates
+/// have to agree on. The crate of an integration defines its own, as a `const`,
+/// and documents how `presented` is written for it. Two crates that chose the
+/// same name would take each other's credentials, so a name starts with that
+/// of its crate or system.
+///
+/// ```
+/// use teatro_router::Scheme;
+///
+/// /// The unique name a D-Bus message bus gave the sender, such as `:1.42`,
+/// /// in UTF-8.
+/// pub const UNIQUE_NAME: Scheme = Scheme("teatro-dbus.unique-name");
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Scheme {
-    /// A bearer token, such as a JWT in an HTTP `Authorization` header.
-    Bearer,
-    /// A certificate chain the transport checked, such as a TLS client
-    /// certificate.
-    Certificate,
+pub struct Scheme(pub &'static str);
+
+impl Scheme {
+    /// A bearer token, such as a JWT in an HTTP `Authorization` header:
+    /// `presented` is the token.
+    pub const BEARER: Self = Self("bearer");
+
+    /// A certificate chain, such as that of a TLS client: `presented` is the
+    /// chain in DER, the peer's own certificate first and each one right after
+    /// the other. DER says where each ends, so nothing goes between them.
+    pub const CERTIFICATE: Self = Self("certificate");
+}
+
+/// The name of a system in front of a border, such as a message bus, a broker
+/// or a proxy that terminates TLS. The operator gives it to the binding in its
+/// configuration and to the plugs that trust it; the router only compares it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FrontName(pub Vec<u8>);
+
+/// Who checked, before the router saw the request, that the peer holds what it
+/// presented: what tells a plug whether to believe it.
+///
+/// Only the border binding says it, and it must not say more than it checked.
+/// It reports a [front](Self::Front) only once it verified that this request
+/// came through that front, as by the front's own certificate or a socket only
+/// the front can write to. From every other request it drops whatever looks
+/// like that front's headers or fields: a peer that reaches the border on
+/// another path can write them itself.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Vouched {
+    /// Nobody: the authentication plug verifies `presented` itself, as it
+    /// does the signature of a bearer token.
+    Nobody,
+    /// The transport of the peer's own connection, as TLS verifies a client
+    /// certificate and the proof that the peer holds its key.
+    Transport,
+    /// A system in front of the border, which checked the peer and says who it
+    /// is.
+    Front(FrontName),
 }
 
 /// What a border binding hands over about a peer: what it presented, and
-/// what the transport already guarantees about it. The authentication plug
-/// adds only what the transport did not do.
+/// who already vouches for it. The authentication plug adds only what nobody
+/// did yet.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credentials {
     /// How the peer proved who it is.
     pub scheme: Scheme,
-    /// What it presented, as the binding read it: the token, or its
-    /// certificate chain in DER, the peer's own certificate first and each
-    /// one right after the other. DER says where each ends, so nothing goes
-    /// between them.
+    /// What it presented, as the binding read it, written as its
+    /// [`Scheme`] says.
     pub presented: Vec<u8>,
-    /// Whether the transport already verified `presented`, as TLS verifies
-    /// a client certificate. A bearer token read from a request is not.
-    pub transport_verified: bool,
+    /// Who already verified `presented`. Nobody did for a bearer token read
+    /// from a request.
+    pub vouched: Vouched,
     /// Whether no third party can replay the peer's frames: `true` only if
     /// the binding guarantees that a frame somebody recorded and sends again
     /// never reaches the router, as TLS does within one connection, though
@@ -44,8 +90,8 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    /// A bearer token read from a request that came over TLS: not verified
-    /// by the transport, which keeps third parties from replaying the
+    /// A bearer token read from a request that came over TLS: nobody vouches
+    /// for it, and the transport keeps third parties from replaying the
     /// request within one connection.
     ///
     /// Not for one read over plain HTTP, nor for one from TLS early data:
@@ -55,9 +101,9 @@ impl Credentials {
     #[must_use]
     pub const fn bearer(token: Vec<u8>) -> Self {
         Self {
-            scheme: Scheme::Bearer,
+            scheme: Scheme::BEARER,
             presented: token,
-            transport_verified: false,
+            vouched: Vouched::Nobody,
             replay_protected: true,
         }
     }

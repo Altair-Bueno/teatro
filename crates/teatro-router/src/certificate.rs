@@ -32,10 +32,12 @@ use crate::identity::Attributes;
 use crate::identity::Authenticate;
 use crate::identity::AuthenticateApi;
 use crate::identity::Credentials;
+use crate::identity::FrontName;
 use crate::identity::Identity;
 use crate::identity::Refused;
 use crate::identity::Scheme;
 use crate::identity::Subject;
+use crate::identity::Vouched;
 
 /// What is known about each peer besides its identity: a certificate says
 /// who a peer is, and the border's operator what it is, or that it is let in
@@ -195,13 +197,29 @@ impl<B: 'static, C: Send> Query<FindAttributes, C> for AttributeTable<B> {
     }
 }
 
+/// Settings of a [`CertificateAuthenticator`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
+pub struct CertificateAuthenticatorConfig {
+    /// The systems in front of the border that may hand over the certificate
+    /// of a peer, besides the transport of the peer's own connection, such as
+    /// a proxy that terminates TLS. Each is trusted to have verified the chain,
+    /// against the roots the border trusts for its peers, and the proof that
+    /// the peer holds the key. None by default.
+    #[builder(default, with = |fronts: impl IntoIterator<Item: Into<Vec<u8>>>| {
+        fronts.into_iter().map(|front| FrontName(front.into())).collect()
+    })]
+    pub fronts: HashSet<FrontName>,
+}
+
 /// The authentication plug for client certificates.
 ///
-/// **It verifies no certificate**: the transport did, as TLS does with the
-/// chain of a client and the proof that it holds the key, against the roots
-/// the border trusts for its peers. Credentials of any other
-/// [`Scheme`], and those that do not say
-/// [`transport_verified`](Credentials::transport_verified), are refused.
+/// **It verifies no certificate**: whoever
+/// [vouches](Credentials::vouched) for it did, the chain and the proof that the
+/// peer holds its key, against the roots the border trusts for its peers. That
+/// is the [transport](Vouched::Transport), as TLS does, or one of the
+/// [`fronts`](CertificateAuthenticatorConfig::fronts) it is configured with.
+/// Credentials of any other [`Scheme`], and those that
+/// [nobody](Vouched::Nobody) or another front vouches for, are refused.
 ///
 /// The identity is the one URI among the subject alternative names of the
 /// peer's own certificate, the first of the chain, such as a
@@ -231,9 +249,12 @@ impl<B: 'static, C: Send> Query<FindAttributes, C> for AttributeTable<B> {
 /// passes. The transport checks both dates too. Where its clock is ahead of the
 /// silo's, a certificate issued moments ago may be refused until the silo's
 /// clock catches up.
-#[derive_where(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive_where(Debug, Clone, Default, PartialEq, Eq)]
 #[derive(Dispatch)]
-pub struct CertificateAuthenticator<B>(PhantomData<fn() -> B>);
+pub struct CertificateAuthenticator<B> {
+    config: CertificateAuthenticatorConfig,
+    border: PhantomData<fn() -> B>,
+}
 
 impl<B: 'static> Grain for CertificateAuthenticator<B> {
     type Interface = AuthenticateApi<B>;
@@ -245,8 +266,11 @@ impl<B: 'static> Pinned for CertificateAuthenticator<B> {}
 impl<B> CertificateAuthenticator<B> {
     /// The authenticator of the border `B`, which asks the table of that one.
     #[must_use]
-    pub const fn new() -> Self {
-        Self(PhantomData)
+    pub fn new(config: CertificateAuthenticatorConfig) -> Self {
+        Self {
+            config,
+            border: PhantomData,
+        }
     }
 
     /// The subject `credentials` establish at `now`, the time since the
@@ -255,11 +279,16 @@ impl<B> CertificateAuthenticator<B> {
     ///
     /// # Errors
     ///
-    /// [`Refused`] when the credentials are not a certificate chain the
-    /// transport verified, or its first certificate names no peer or is not
-    /// good at `now`.
-    pub fn subject(credentials: &Credentials, now: Duration) -> Result<Subject, Refused> {
-        if credentials.scheme != Scheme::Certificate || !credentials.transport_verified {
+    /// [`Refused`] when the credentials are not a certificate chain that the
+    /// transport or a configured front vouches for, or its first certificate
+    /// names no peer or is not good at `now`.
+    pub fn subject(&self, credentials: &Credentials, now: Duration) -> Result<Subject, Refused> {
+        let trusted = match &credentials.vouched {
+            Vouched::Transport => true,
+            Vouched::Front(front) => self.config.fronts.contains(front),
+            Vouched::Nobody => false,
+        };
+        if credentials.scheme != Scheme::CERTIFICATE || !trusted {
             return Err(Refused);
         }
         let leaf = leaf(&credentials.presented)?;
@@ -296,7 +325,7 @@ where
         cx: &mut Cx<S, AuthenticateApi<B>>,
     ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
         let silo = cx.silo();
-        let subject = Self::subject(&msg.credentials, Clock::now(silo).into());
+        let subject = self.subject(&msg.credentials, Clock::now(silo).into());
         async move { Ok(listed::<S, B>(silo, subject).await) }
     }
 }

@@ -207,6 +207,10 @@ pub struct TokenAuthenticatorConfig {
 /// enforces. The subject's [`renew_after`](Subject::renew_after) is the
 /// time left until `exp`, plus the leeway.
 ///
+/// It checks the signature itself, so who
+/// [vouched](Credentials::vouched) for a token does not matter to it: a token
+/// that a system in front of the border hands over is verified all the same.
+///
 /// It is pinned with its config, and reads the time from the silo's
 /// [`Clock`], whose instant must convert into the time since the Unix
 /// epoch.
@@ -254,7 +258,7 @@ impl<B> TokenAuthenticator<B> {
     /// [`Refused`] when the credentials are not a bearer token this
     /// authenticator accepts at `now`.
     pub fn subject(&self, credentials: &Credentials, now: Duration) -> Result<Subject, Refused> {
-        if credentials.scheme != Scheme::Bearer {
+        if credentials.scheme != Scheme::BEARER {
             return Err(Refused);
         }
         let config = &self.config;

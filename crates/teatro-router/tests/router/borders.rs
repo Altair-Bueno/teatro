@@ -35,6 +35,7 @@ use teatro_router::Identity;
 use teatro_router::Inbound;
 use teatro_router::KeyRule;
 use teatro_router::OutsideFrame;
+use teatro_router::PermitExported;
 use teatro_router::Reach;
 use teatro_router::Reauthenticate;
 use teatro_router::Refusal;
@@ -184,7 +185,7 @@ where
     let config = HostConfig::default;
     let policy = RulePolicyConfig::builder().rules(rules).build();
     (
-        shared::pin_all(boot, config(), CertificateAuthenticator::new()),
+        shared::pin_all(boot, config(), CertificateAuthenticator::default()),
         shared::pin_all(boot, config(), RulePolicy::new(policy)),
     )
 }
@@ -520,7 +521,8 @@ fn the_supplied_plugs_ask_nothing_of_their_border() {
     #[cfg(feature = "token")]
     fn plug<T: Debug + Send + Sync + 'static>() {}
     unit::<GrantsFromSubject<A>>();
-    unit::<CertificateAuthenticator<A>>();
+    held::<CertificateAuthenticator<A>>();
+    held::<PermitExported<A>>();
     held::<RulePolicy<A>>();
     held::<AttributeTable<A>>();
     held::<ReplaceAttributes<A>>();

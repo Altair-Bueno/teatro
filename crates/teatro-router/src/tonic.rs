@@ -37,6 +37,7 @@ use crate::exports::Reach;
 use crate::exports::Refusal;
 use crate::identity::Credentials;
 use crate::identity::Scheme;
+use crate::identity::Vouched;
 #[cfg(feature = "certificate")]
 use crate::local::Arrived;
 #[cfg(feature = "certificate")]
@@ -83,7 +84,8 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 ///
 /// `listener` verifies the client's certificate against the `client_ca_root`
 /// of its settings, and turns away clients without one. The session gets it as
-/// [`Credentials`] that the transport verified, for a plug such as
+/// [`Credentials`] that the [transport](Vouched::Transport) vouches for, for a
+/// plug such as
 /// `CertificateAuthenticator`. They are also
 /// [protected against replays](Credentials::replay_protected): TLS keeps third
 /// parties from replaying a frame within a connection, and the server takes no
@@ -265,9 +267,9 @@ where
     let inbound = Inbound {
         session,
         credentials: Some(Credentials {
-            scheme: Scheme::Certificate,
+            scheme: Scheme::CERTIFICATE,
             presented: certificates.chain().flatten().copied().collect(),
-            transport_verified: true,
+            vouched: Vouched::Transport,
             replay_protected: true,
         }),
         frame: outside(frame, waits),

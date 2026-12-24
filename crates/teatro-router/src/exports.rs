@@ -183,9 +183,13 @@ impl Exported {
 /// An interface, one of its messages, and what a peer does with it.
 pub(crate) type Use = (Fingerprint, Fingerprint, Action);
 
-/// What a border exports, each with the proxy `P` that carries it out.
+/// The names of an exported interface and message on the wire.
+pub(crate) type Names = (&'static str, &'static str);
+
+/// What a border exports, each with the names it goes by and the proxy `P`
+/// that carries it out.
 pub(crate) struct Table<P> {
-    proxies: HashMap<Use, P>,
+    proxies: HashMap<Use, (Names, P)>,
     pub(crate) names: HashMap<(&'static str, &'static str), Exported>,
 }
 
@@ -218,13 +222,20 @@ impl<P> Table<P> {
         action: Action,
         proxy: P,
     ) {
-        self.proxies
-            .insert((exported.interface, exported.message, action), proxy);
+        self.proxies.insert(
+            (exported.interface, exported.message, action),
+            (name, proxy),
+        );
         self.names.insert(name, exported);
     }
 
     pub(crate) fn get(&self, used: Use) -> Option<&P> {
-        self.proxies.get(&used)
+        self.proxies.get(&used).map(|(_, proxy)| proxy)
+    }
+
+    /// The names that what `used` names was exported by.
+    pub(crate) fn names_of(&self, used: Use) -> Option<Names> {
+        self.proxies.get(&used).map(|&(names, _)| names)
     }
 }
 
@@ -609,6 +620,11 @@ impl<S: Silo> Exports<S> {
     #[must_use]
     pub fn exports(&self, interface: Fingerprint, message: Fingerprint, action: Action) -> bool {
         self.0.get((interface, message, action)).is_some()
+    }
+
+    /// The names of what `used` names; `None` when it is not exported.
+    pub(crate) fn names_of(&self, used: Use) -> Option<Names> {
+        self.0.names_of(used)
     }
 
     /// Proxy the message and action `used` names, with key and payload as

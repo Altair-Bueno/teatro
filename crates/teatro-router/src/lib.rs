@@ -12,8 +12,8 @@
 //!
 //! The router keeps a session for each peer. A border binding, such as the
 //! HTTP front-end of the `http` feature, hands each frame it reads to the
-//! session with the [`Credentials`] the peer presented, and saying what its
-//! transport already verified. Then:
+//! session with the [`Credentials`] the peer presented, saying who already
+//! [vouched](Vouched) for them. Then:
 //!
 //! - **Authentication** turns the credentials into a [`Subject`]: an opaque
 //!   [`Identity`], [`Attributes`], and the [`Grant`]s the credential carries,
@@ -64,8 +64,10 @@
 //!   prevent.
 //!
 //! Some transports already authenticate or authorise their peers, as TLS
-//! does with client certificates. The router takes what they provide, and
-//! adds its own checks only where they do not.
+//! does with client certificates, and so may a system in front of the border,
+//! such as a message bus, a broker or a proxy. The router takes what they
+//! provide, and adds its own checks only where they do not. A plug is told the
+//! [`Scheme`] and who vouched, so it can refuse the wrong one.
 //!
 //! # Several borders
 //!
@@ -115,12 +117,15 @@
 //! [any grain does](teatro_silo::Boot::start).
 //!
 //! - For authentication, `TokenAuthenticator` verifies JSON Web Tokens, and
-//!   `CertificateAuthenticator` knows a peer by the client certificate its
-//!   transport verified, and what it is from the `AttributeTable` of its
-//!   border, which the operator's code replaces while the border runs.
+//!   `CertificateAuthenticator` knows a peer by the client certificate that its
+//!   transport, or a front it was told to trust, verified, and what it is from
+//!   the `AttributeTable` of its border, which the operator's code replaces
+//!   while the border runs.
 //! - For authorisation, [`GrantsFromSubject`] enforces what the credential
 //!   itself grants, as a token does, and [`RulePolicy`] decides by rules over
 //!   the subject's attributes, as for a certificate, which grants nothing.
+//!   [`PermitExported`] permits whatever is exported to whom it lists, where a
+//!   system in front already decided.
 //!
 //! # Features
 //!
@@ -170,6 +175,7 @@ pub use authorize::Decision;
 pub use authorize::Grant;
 pub use authorize::GrantsFromSubject;
 pub use authorize::KeyRule;
+pub use authorize::PermitExported;
 pub use authorize::Resource;
 pub use beyond::Alone;
 pub use beyond::Beyond;
@@ -179,6 +185,8 @@ pub use certificate::AttributeTable;
 pub use certificate::AttributesApi;
 #[cfg(feature = "certificate")]
 pub use certificate::CertificateAuthenticator;
+#[cfg(feature = "certificate")]
+pub use certificate::CertificateAuthenticatorConfig;
 #[cfg(feature = "certificate")]
 pub use certificate::FindAttributes;
 #[cfg(feature = "certificate")]
@@ -195,10 +203,12 @@ pub use identity::Attributes;
 pub use identity::Authenticate;
 pub use identity::AuthenticateApi;
 pub use identity::Credentials;
+pub use identity::FrontName;
 pub use identity::Identity;
 pub use identity::Refused;
 pub use identity::Scheme;
 pub use identity::Subject;
+pub use identity::Vouched;
 #[cfg(feature = "certificate")]
 pub use local::Arrived;
 #[cfg(feature = "certificate")]

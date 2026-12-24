@@ -545,7 +545,7 @@ fn assemble(
         support_subscribers,
         silos,
         fleet_subscribers,
-        authenticate: shared::pin_all(boot, config(), CertificateAuthenticator::new()),
+        authenticate: shared::pin_all(boot, config(), CertificateAuthenticator::default()),
         authorize: shared::pin_all(boot, config(), policy()),
         attributes: shared::pin_all(boot, config(), attributes(edges, key_size)),
         sessions: pin_sessions::<Publishers, _>(boot, config(), router, &Arc::new(exports)),

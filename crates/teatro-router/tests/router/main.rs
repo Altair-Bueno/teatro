@@ -22,3 +22,4 @@ mod plugs;
 mod reports;
 mod revoke;
 mod silo;
+mod vouched;
