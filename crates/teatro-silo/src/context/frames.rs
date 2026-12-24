@@ -121,10 +121,11 @@ macro_rules! links_side {
             /// [those it holds](crate::ClusterConfig::ingress_requests), a call
             /// is declined at once, and any other frame waits as long, or until
             /// its leave ended, in a queue of the silo, which a drain
-            /// waits for: dropping the future does not take it back. Replies
-            /// wait for room in the mailbox alone. Links call it
-            /// from the task that reads their transport, one per frame, and
-            /// answer the peer once it returns.
+            /// waits for: dropping the future does not take it back. While the
+            /// ingress's mailbox is full, the leave does not run yet: it starts
+            /// once the ingress reads the frame. Replies wait for room in the
+            /// mailbox alone. Links call it from the task that reads their
+            /// transport, one per frame, and answer the peer once it returns.
             ///
             /// # Errors
             ///
