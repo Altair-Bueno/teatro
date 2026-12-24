@@ -1,0 +1,156 @@
+//! Asking the calls grain whether a message may leave the silo.
+
+use core::time::Duration;
+
+use crate::binding::Binding as _;
+use crate::binding::Capacity;
+use crate::binding::Channels as _;
+use crate::binding::Silo;
+use crate::cluster::Berth;
+use crate::cluster::BufferOf;
+use crate::cluster::Callee;
+use crate::cluster::Expect;
+use crate::cluster::Forget;
+use crate::cluster::PeerOf;
+use crate::cluster::Sort;
+use crate::cluster::Waits;
+use crate::cluster::calls;
+use crate::delivery::Delivery;
+use crate::delivery::place::Place;
+use crate::delivery::times::until;
+use crate::delivery::turn::Turn;
+use crate::flavor::Crosses;
+use crate::host::ChannelsOf;
+use crate::host::Envelope;
+use crate::host::ReplyReceiver;
+use crate::host::recv_within;
+
+/// A call, or a one-way message to `peer`, that asked the calls grain to leave.
+/// Dropped before it heard that it may, it gives back the turn or the place it
+/// may have been granted meanwhile.
+struct Asking<S: Silo> {
+    silo: &'static S,
+    peer: Option<PeerOf<S>>,
+    granted: ReplyReceiver<S>,
+}
+
+/// A call or a one-way message that may leave. Dropped, it gives back the turn
+/// or the place it has.
+pub(super) struct Leaving<S: Silo> {
+    /// The grain it is for.
+    pub(super) to: Callee<BufferOf<S>>,
+    /// Its [`id`](teatro::system::CallId::id).
+    pub(super) id: u64,
+    /// Its place in the order of all that leave the silo.
+    pub(super) order: u64,
+    /// Its turn, if its grain has a queue.
+    pub(super) turn: Option<Turn<S>>,
+    /// The place of a one-way message without a turn.
+    pub(super) place: Option<Place<S>>,
+    /// Whether it waited for its turn.
+    pub(super) waited: bool,
+}
+
+impl<S: Silo> Asking<S> {
+    /// How it leaves, if `reply` tells that it may.
+    fn leaving(&self, reply: crate::host::Reply) -> Option<Leaving<S>> {
+        type Granted<S> = crate::cluster::Departure<BufferOf<S>>;
+        let departure = *reply.0.downcast::<Granted<S>>().ok()?;
+        let id = departure.id?;
+        let silo = self.silo;
+        let turn = departure.turn.map(|ends| {
+            let origin = self.peer.is_some().then(|| silo.network());
+            let origin = origin.flatten().map(|network| network.me.clone());
+            Turn::of(silo, teatro::system::CallId { origin, id }, ends)
+        });
+        let place = self.peer.as_ref().filter(|_| turn.is_none()).map(|peer| {
+            let berth = Berth {
+                peer: peer.clone(),
+                outcome: false,
+            };
+            Place::settling(silo, berth, false)
+        });
+        Some(Leaving {
+            to: departure.to,
+            id,
+            order: departure.place,
+            turn,
+            place,
+            waited: departure.waited,
+        })
+    }
+}
+
+impl<S: Silo> Drop for Asking<S> {
+    fn drop(&mut self) {
+        use crate::binding::Channels as _;
+        ChannelsOf::<S>::close(&mut self.granted);
+        while let Some(reply) = ChannelsOf::<S>::try_recv(&mut self.granted) {
+            drop(reply.ok().and_then(|reply| self.leaving(reply)));
+        }
+    }
+}
+
+impl<F> Delivery<F> {
+    /// Ask that a call or a one-way message may leave for the grain
+    /// `to`, a call once the silo awaits its reply, and return how:
+    /// while that grain has a queue and it `queues`, once it has a
+    /// turn, in the `order` it got when it asked before, if it did,
+    /// and a one-way message without a turn once it has a place.
+    /// `None` when the silo awaits as many replies as it may, or
+    /// neither came until `deadline`.
+    pub(super) async fn expect<S>(
+        silo: &'static S,
+        to: Callee<BufferOf<S>>,
+        sort: Sort<S>,
+        deadline: Option<Duration>,
+        (queues, order): (bool, Option<u64>),
+    ) -> Option<Leaving<S>>
+    where
+        S: Silo,
+        F: Crosses<S>,
+    {
+        let (grant, granted) = ChannelsOf::<S>::channel(Capacity::from_const(2));
+        let peer = match &sort {
+            Sort::Call { .. } => None,
+            Sort::OneWay { peer } => Some(peer.clone()),
+        };
+        let mut asking = Asking {
+            silo,
+            peer,
+            granted,
+        };
+        let until = until(silo, deadline);
+        let expect = Expect::<S> {
+            to,
+            queues,
+            place: order,
+            sort,
+            until,
+            grant,
+        };
+        Self::to_pinned(silo, calls::<S>, (), expect, None, |key, msg| {
+            Envelope::internal(key, msg.into())
+        })
+        .await
+        .ok()?;
+        let mut answer = ChannelsOf::<S>::recv(&mut asking.granted).await?.ok()?;
+        if answer.0.is::<Waits>() {
+            let wait = until.saturating_sub(silo.binding().now());
+            answer = recv_within(silo, &mut asking.granted, wait).await?.ok()?;
+        }
+        asking.leaving(answer)
+    }
+
+    /// Expect the reply of the call `id` no more: it did not leave.
+    pub(super) async fn forget<S>(silo: &'static S, id: u64)
+    where
+        S: Silo,
+        F: Crosses<S>,
+    {
+        let _calls_gone = Self::to_pinned(silo, calls::<S>, (), Forget { id }, None, |key, msg| {
+            Envelope::internal(key, msg.into())
+        })
+        .await;
+    }
+}

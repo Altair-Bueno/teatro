@@ -1,0 +1,217 @@
+//! Places among what is on its way to a peer.
+
+use core::pin::pin;
+use core::time::Duration;
+
+use futures_util::future::Either;
+use futures_util::future::select;
+
+use crate::binding::Binding as _;
+use crate::binding::Capacity;
+use crate::binding::Channels as _;
+use crate::binding::Silo;
+use crate::cluster::Berth;
+use crate::cluster::Board;
+use crate::cluster::Load;
+use crate::cluster::PeerOf;
+use crate::cluster::calls;
+use crate::delivery::Delivery;
+use crate::delivery::turn::nudge;
+use crate::flavor::Crosses;
+use crate::host::ChannelsOf;
+use crate::host::Envelope;
+use crate::host::ReplyReceiver;
+use crate::host::Target;
+
+/// A place a request or an outcome holds, or is about to be granted, among
+/// those on their way to a peer. Dropping it gives the place back, unless what
+/// holds it was handed to a link, whose answer gives it back unless the link
+/// took the frame, which gives it back once the peer answered.
+pub(crate) struct Place<S: Silo> {
+    silo: &'static S,
+    berth: Option<Berth<PeerOf<S>>>,
+    grant: Option<ReplyReceiver<S>>,
+    /// Whether the grant only turns the place, which a request holds until
+    /// then, into one of an outcome.
+    turns: bool,
+    /// Whether what held it comes back to the silo as well.
+    returned: bool,
+}
+
+impl<S: Silo> Place<S> {
+    /// The place `berth` that a frame has, as it is about to leave, or as the
+    /// link that carried it settles it. While it is held, the silo's drains
+    /// wait for the frame: it goes back only once the ingress has what is sent
+    /// again, and the silo was told of what is lost, as `returned` says of the
+    /// frame.
+    pub(crate) const fn settling(
+        silo: &'static S,
+        berth: Berth<PeerOf<S>>,
+        returned: bool,
+    ) -> Self {
+        Self {
+            silo,
+            berth: Some(berth),
+            grant: None,
+            turns: false,
+            returned,
+        }
+    }
+
+    /// Somebody else gives the place back: the answer of the link that the
+    /// frame is handed to, or who settles it.
+    pub(crate) fn hand(mut self) -> Option<Berth<PeerOf<S>>> {
+        self.berth.take()
+    }
+}
+
+impl<S: Silo> Drop for Place<S> {
+    fn drop(&mut self) {
+        use crate::binding::Channels as _;
+        let Some(mut berth) = self.berth.take() else {
+            return;
+        };
+        if let Some(grant) = self.grant.as_mut() {
+            ChannelsOf::<S>::close(grant);
+            let granted = ChannelsOf::<S>::try_recv(grant).is_some();
+            if self.turns {
+                berth.outcome = granted;
+            } else if !granted {
+                return;
+            }
+        }
+        give_back(self.silo, berth, self.returned);
+    }
+}
+
+/// Give back, without waiting, the place `berth`: it goes to the calls grain's
+/// channel for places of its kind, which has room for every one out, and the
+/// grain is woken to read it unless its mailbox is full, which already holds
+/// its next turn. `returned` tells whether what held it came back to the silo,
+/// to be sent again through its ingress or to be told as lost.
+pub(crate) fn give_back<S: Silo>(silo: &'static S, berth: Berth<PeerOf<S>>, returned: bool) {
+    let Some(network) = silo.network() else {
+        return;
+    };
+    if network.landing.give_back(berth, returned) {
+        nudge(silo);
+    }
+}
+
+impl<F> Delivery<F> {
+    /// Take a place for an outcome among those on their way to `peer`,
+    /// until `until`. `None` when no place came in time.
+    pub(super) async fn board<S>(
+        silo: &'static S,
+        peer: PeerOf<S>,
+        until: Duration,
+    ) -> Option<Place<S>>
+    where
+        S: Silo,
+        F: Crosses<S>,
+    {
+        let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let berth = Some(Berth {
+            peer: peer.clone(),
+            outcome: true,
+        });
+        let place = Place {
+            silo,
+            berth,
+            grant: Some(granted),
+            turns: false,
+            returned: false,
+        };
+        Self::to_pinned(
+            silo,
+            calls::<S>,
+            (),
+            Board::<S> {
+                peer,
+                load: Load::Outcome,
+                grant,
+            },
+            Some(until),
+            |key, msg| Envelope::internal(key, msg.into()),
+        )
+        .await
+        .ok()?;
+        Self::seat(silo, place, until).await
+    }
+
+    /// Turn the place of a request to `peer` into one of the outcome
+    /// that its answer brought, so that the next request may leave
+    /// while the silo takes the outcome in, and hand it back; or, for
+    /// a request that was `offered` on a turn, and so has no place,
+    /// take a new one. A drain
+    /// sees one of the two all the while. It waits without limit, for
+    /// the calls grain alone, unless as many outcomes are on their way
+    /// as the binding has room for: then for one of them to land.
+    pub(crate) async fn turn<S>(silo: &'static S, peer: PeerOf<S>, offered: bool) -> Place<S>
+    where
+        S: Silo,
+        F: Crosses<S>,
+    {
+        let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let berth = Some(Berth {
+            peer: peer.clone(),
+            outcome: offered,
+        });
+        let mut place = Place {
+            silo,
+            berth,
+            grant: Some(granted),
+            turns: !offered,
+            returned: false,
+        };
+        let mailbox = calls::<S>(silo).and_then(|host| match host.target(silo, &()) {
+            Target::Grain(mailbox) => Some(mailbox.clone()),
+            Target::Refused | Target::Activator(_) => None,
+        });
+        let Some(mailbox) = mailbox else {
+            return place;
+        };
+        let load = if offered {
+            Load::Outcome
+        } else {
+            Load::Brought
+        };
+        let _calls_gone = Self::offer_for(
+            silo,
+            mailbox,
+            None,
+            Board::<S> { peer, load, grant },
+            |msg| Envelope::internal((), msg.into()),
+        )
+        .await;
+        let Some(grant) = place.grant.as_mut() else {
+            return place;
+        };
+        if ChannelsOf::<S>::recv(grant).await.is_some() {
+            place.grant = None;
+            place.berth = place.berth.take().map(|berth| Berth {
+                outcome: true,
+                ..berth
+            });
+        }
+        place
+    }
+
+    /// Wait until `place` is granted, or until `until`. `None` when
+    /// no grant came in time, or the grant closed unheard.
+    async fn seat<S>(silo: &'static S, mut place: Place<S>, until: Duration) -> Option<Place<S>>
+    where
+        S: Silo,
+        F: Crosses<S>,
+    {
+        let wait = until.saturating_sub(silo.binding().now());
+        let timeout = silo.binding().sleep(wait);
+        let grant = place.grant.as_mut()?;
+        match select(ChannelsOf::<S>::recv(grant), pin!(timeout)).await {
+            Either::Left((Some(Ok(_)), _)) => {}
+            Either::Left((Some(Err(_)) | None, _)) | Either::Right(((), _)) => return None,
+        }
+        place.grant = None;
+        Some(place)
+    }
+}
