@@ -1,4 +1,384 @@
-//! Declaring a silo and calling it.
+//! Declare a silo, say what it serves, and call its grains.
+//!
+//! You have a grain and want to run it. A silo is a struct of your own that
+//! has one field for each kind of grain it hosts. You implement [`Silo`] for
+//! it, list its fields in [`routes!`](crate::routes), fill them with the
+//! functions of [`host`](crate::host), start it with a
+//! [`Boot`](crate::lifecycle::Boot), and call its grains with a [`Client`].
+//! The [crate page](crate) shows all of it in one program.
+//!
+//! # Declaring a silo
+//!
+//! This silo hosts lamps and their store. Its spawner starts the lamps when
+//! they are first called:
+//!
+//! ```
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::{Grain, Virtual};
+//! # use teatro::messaging::NoReply;
+//! # use teatro::placement::Anywhere;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro_silo::Standalone;
+//! use teatro_silo::binding::LocalTask;
+//! use teatro_silo::host::{Host, Stored};
+//! use teatro_silo::silo::{Silo, SiloConfig};
+//! use teatro_tokio::TokioLocal;
+//! #
+//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! # pub trait LampApi {}
+//! # #[derive(Clone, Default, LocalDispatch)]
+//! # pub struct Lamp;
+//! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
+//! # impl Virtual for Lamp {}
+//!
+//! struct Node {
+//!     binding: TokioLocal,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<LocalTask>, Self>,
+//!     lamps: Stored<Lamp, Self>,
+//! }
+//!
+//! impl Silo for Node {
+//!     type Binding = TokioLocal;
+//!     type Cluster = Standalone;
+//!
+//!     fn binding(&self) -> &TokioLocal {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<LocalTask> => spawner,
+//!     stored LampApi = Lamp => lamps,
+//! });
+//! ```
+//!
+//! A grain can send to an interface, or use a capability, only on a silo that
+//! has a [`Route`] for it. If one is missing, the silo cannot host the grain:
+//! the program does not compile. [`Cx`] is what the silo gives each turn to
+//! send with.
+//!
+//! A silo lives as long as the program, so teatro takes it as `&'static`: leak
+//! a `Box`, or use a `static` cell where there is no heap.
+//!
+//! # Calling grains from outside
+//!
+//! Code that is no grain, such as `main` or a web server, uses a [`Client`].
+//! `post_local` sends one way. `request_local` sends a request and gives back
+//! an [`Awaiting`], whose `reply` waits for the answer:
+//!
+//! ```
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::{Grain, LocalHandle, LocalQuery, Virtual};
+//! # use teatro::messaging::NoReply;
+//! # use teatro::placement::Anywhere;
+//! # use teatro::system::spawn::SpawnApi;
+//! # use teatro_silo::Standalone;
+//! # use teatro_silo::binding::LocalTask;
+//! # use teatro_silo::host::{Host, Stored};
+//! # use teatro_silo::silo::{Silo, SiloConfig};
+//! # use teatro_tokio::TokioLocal;
+//! use teatro::grain::GrainId;
+//! use teatro::messaging::CallError;
+//! use teatro_silo::silo::Client;
+//! #
+//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! # pub trait LampApi {
+//! #     fn switch(on: bool);
+//! #     #[query]
+//! #     fn lit() -> bool;
+//! # }
+//! # #[derive(Clone, Default, LocalDispatch)]
+//! # pub struct Lamp(bool);
+//! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
+//! # impl Virtual for Lamp {}
+//! # impl<C> LocalHandle<Switch, C> for Lamp {
+//! #     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
+//! #         self.0 = on;
+//! #         Ok(())
+//! #     }
+//! # }
+//! # impl<C> LocalQuery<Lit, C> for Lamp {
+//! #     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
+//! #         Ok(self.0)
+//! #     }
+//! # }
+//! # struct Node {
+//! #     binding: TokioLocal,
+//! #     config: SiloConfig,
+//! #     spawner: Host<SpawnApi<LocalTask>, Self>,
+//! #     lamps: Stored<Lamp, Self>,
+//! # }
+//! # impl Silo for Node {
+//! #     type Binding = TokioLocal;
+//! #     type Cluster = Standalone;
+//! #     fn binding(&self) -> &TokioLocal { &self.binding }
+//! #     fn config(&self) -> &SiloConfig { &self.config }
+//! # }
+//! # teatro_silo::routes!(Node {
+//! #     SpawnApi<LocalTask> => spawner,
+//! #     stored LampApi = Lamp => lamps,
+//! # });
+//!
+//! async fn is_lit(node: &'static Node, key: u8) -> Result<bool, CallError> {
+//!     let lamp = GrainId::<LampApi>::new(key);
+//!     let asked = Client::new(node).request_local(&lamp, Lit).await;
+//!     asked.map_err(|undelivered| undelivered.error())?.reply().await
+//! }
+//! ```
+//!
+//! `post` and `request` do the same with futures that may move between
+//! threads. The `deliver_*` methods are for grains on this silo only, and go
+//! past the grain's persistent channel. What the errors mean is on the page of
+//! [`messaging`](teatro::messaging#what-a-failure-means).
+//!
+//! # Grains with several interfaces
+//!
+//! A grain that derives [`Interfaces`](teatro::Interfaces) is routed `as` its
+//! type. The silo can then decode every message the grain may have stored for
+//! itself, such as a reminder's:
+//!
+//! ```
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::{Grain, LocalHandle, Virtual};
+//! # use teatro::messaging::NoReply;
+//! # use teatro::placement::Anywhere;
+//! # use teatro::system::spawn::SpawnApi;
+//! # use teatro_silo::Standalone;
+//! # use teatro_silo::binding::LocalTask;
+//! # use teatro_silo::silo::{Silo, SiloConfig};
+//! # use teatro_tokio::TokioLocal;
+//! use teatro_silo::host::{Host, Stored, StoredConfig};
+//! use teatro_silo::lifecycle::Boot;
+//! use teatro_silo::local;
+//! use teatro_silo::store::MemoryStores;
+//! #
+//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! # trait LampApi {}
+//!
+//! #[teatro::interface(private)]
+//! trait LampReminders {
+//!     #[message(name = "doc.lamp.dim")]
+//!     fn dim();
+//! }
+//!
+//! #[derive(Clone, Default, LocalDispatch, teatro::Interfaces)]
+//! #[interfaces(LampReminders)]
+//! struct Lamp;
+//! #
+//! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
+//! # impl Virtual for Lamp {}
+//! # impl<C> LocalHandle<Dim, C> for Lamp {
+//! #     async fn handle(&mut self, _: Dim, _: &mut C) -> Result<(), NoReply> {
+//! #         Ok(())
+//! #     }
+//! # }
+//!
+//! struct Node {
+//!     spawner: Host<SpawnApi<LocalTask>, Self>,
+//!     lamps: Stored<Lamp, Self>,
+//! #     binding: TokioLocal,
+//! #     config: SiloConfig,
+//! }
+//! #
+//! # impl Silo for Node {
+//! #     type Binding = TokioLocal;
+//! #     type Cluster = Standalone;
+//! #     fn binding(&self) -> &TokioLocal { &self.binding }
+//! #     fn config(&self) -> &SiloConfig { &self.config }
+//! # }
+//!
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<LocalTask> => spawner,
+//!     stored LampApi as Lamp => lamps,
+//! });
+//!
+//! fn lamps(boot: &mut Boot<Node>) -> Stored<Lamp, Node> {
+//!     local::host_stored(boot, StoredConfig::default(), MemoryStores)
+//! }
+//! ```
+//!
+//! A [`Stored`](crate::host::Stored) field is written the same for every
+//! grain. A [`Host`] field names what its mailboxes carry,
+//! `Host<LampApi, Self, Mail<LampApi, Self>>`, and its route is
+//! `LampApi => lamps as Lamp`. Without `as Lamp`, the silo cannot host the
+//! grain:
+//!
+//! ```compile_fail,E0271
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::{Grain, LocalHandle, Virtual};
+//! # use teatro::messaging::NoReply;
+//! # use teatro::placement::Anywhere;
+//! # use teatro::system::spawn::SpawnApi;
+//! # use teatro::system::store::StoreApi;
+//! # use teatro_silo::Standalone;
+//! # use teatro_silo::binding::LocalTask;
+//! # use teatro_silo::host::{Host, HostConfig};
+//! # use teatro_silo::lifecycle::Boot;
+//! # use teatro_silo::local;
+//! # use teatro_silo::silo::{Silo, SiloConfig};
+//! # use teatro_tokio::TokioLocal;
+//! #
+//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! # trait LampApi {}
+//! # #[teatro::interface(private)]
+//! # trait LampReminders {
+//! #     #[message(name = "doc.lamp.dim")]
+//! #     fn dim();
+//! # }
+//! # #[derive(Default, LocalDispatch, teatro::Interfaces)]
+//! # #[interfaces(LampReminders)]
+//! # struct Lamp;
+//! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
+//! # impl Virtual for Lamp {}
+//! # impl<C> LocalHandle<Dim, C> for Lamp {
+//! #     async fn handle(&mut self, _: Dim, _: &mut C) -> Result<(), NoReply> {
+//! #         Ok(())
+//! #     }
+//! # }
+//! # struct Node {
+//! #     binding: TokioLocal,
+//! #     config: SiloConfig,
+//! #     spawner: Host<SpawnApi<LocalTask>, Self>,
+//! #     lamps: Host<LampApi, Self>,
+//! #     lamp_store: Host<StoreApi<Lamp>, Self>,
+//! # }
+//! # impl Silo for Node {
+//! #     type Binding = TokioLocal;
+//! #     type Cluster = Standalone;
+//! #     fn binding(&self) -> &TokioLocal { &self.binding }
+//! #     fn config(&self) -> &SiloConfig { &self.config }
+//! # }
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<LocalTask> => spawner,
+//!     LampApi => lamps,
+//!     StoreApi<Lamp> => lamp_store,
+//! });
+//!
+//! fn lamps(boot: &mut Boot<Node>) {
+//!     let _ = local::host_virtual::<Lamp, Node>(boot, HostConfig::default());
+//! }
+//! ```
+//!
+//! A silo that only reaches such grains on other silos, with
+//! [`host_remote`](crate::shared::host_remote), can route the interface alone
+//! and need not know the grain's type. The messages of an attempt
+//! ([`Client::attempt_local`]) travel on as they were stored, and the silo that
+//! holds the grain decodes them. `as Lamp` changes one thing there. While the
+//! directory says that only draining silos host the grain, an attempt of
+//! private messages alone waits for the next host, for the response timeout at
+//! most. Without `as Lamp` it resolves to `None` at once. Reminders need
+//! nothing of it: only a silo that hosts a grain keeps and fires its reminders,
+//! and one that only reaches it hands starts and stops on.
+//!
+//! # Turns
+//!
+//! The rules of every runtime are in [`teatro::runtime`]. This is how a silo
+//! follows them:
+//!
+//! - A virtual grain is loaded from its store when first addressed. It starts
+//!   from [`Default`] only when the store answers that it was never stored.
+//!   When the load gets no reply, all that is queued for the grain is answered
+//!   [`Refused`].
+//! - Queries run side by side. Another request runs alone, and the grain is
+//!   saved after it, whatever its outcome. The reply leaves only once the save
+//!   succeeded.
+//! - A turn that succeeds may
+//!   [choose](teatro::persistence#choosing-what-a-turn-stores) to skip its
+//!   save: it replies at once and keeps the entity tag. Or it may defer it: it
+//!   replies at once and is saved later, within the bounds of its
+//!   [`HostConfig`](crate::host::HostConfig), by the next turn that saves, or
+//!   before the activation ends. A long run of overlapping queries delays a
+//!   save that is due until it ends.
+//! - A save that fails or conflicts ends the activation, so the next request
+//!   loads the stored value again.
+//! - An expired request is answered [`Refused`] without running.
+//! - A call given up before any turn of it started comes back as
+//!   [`Undelivered`], or resolves to [`Refused`]. Once a turn of it started, or
+//!   may have, it resolves to [`NoReply`].
+//! - Waiting for a reply ends with [`NoReply`] once
+//!   [`response_timeout`](SiloConfig::response_timeout) passed since the call
+//!   was made.
+//!
+//! # Delivery
+//!
+//! A message waits while the grain's mailbox is full, until the response
+//! timeout or the message's time to live. A call gets that timeout once, for
+//! this wait and its reply together. A message is handed back [`Undelivered`]
+//! only when:
+//!
+//! - no grain serves it here,
+//! - its placement forbids it,
+//! - no activation could be started for it,
+//! - its mailbox stayed full, or
+//! - each activation it was offered to had ended before it arrived, as often as
+//!   [`resolve_attempts`](SiloConfig::resolve_attempts) allows or until its
+//!   deadline.
+//!
+//! A message to a virtual grain first asks for the grain's activation and then
+//! waits for room in its mailbox, so a busy activation slows only its own
+//! senders. An idle activation closes its mailbox, handles what was queued and
+//! ends. A sender that finds the mailbox closed asks again, and the new
+//! activation waits for the old one to end before it loads the grain.
+//!
+//! Messages, replies and virtual grains must be `Send`, on one thread too.
+//!
+//! # Hearing of lost messages
+//!
+//! Sending gives back an error when the message cannot be handed on, and a
+//! call that fails resolves to one. What the silo gives up later goes to
+//! [`Silo::undelivered`], which does nothing by default. Every silo calls it,
+//! one without a network too. It hears of:
+//!
+//! - a frame its network drops: it was forwarded too often, no grain here
+//!   serves or could take it, it could not be decoded, or no link would carry
+//!   it on,
+//! - a frame that a link took but could not carry, which the link reports with
+//!   [`Client::undelivered`],
+//! - a message the silo itself gives up, such as a topic item offered as often
+//!   as [`delivery_attempts`](SiloConfig::delivery_attempts) allows, or a
+//!   reminder that its reminder grain gives up,
+//! - what a grain that passes messages on to something outside the cluster
+//!   could not pass on, which it tells with
+//!   [`given_up`](crate::topic::given_up).
+//!
+//! It does not hear of a single firing of a reminder that was lost, nor of a
+//! lost [acknowledgement](teatro::system::Wanted::Acknowledgement) of one. A
+//! one-shot reminder fires again until it is given up, which the silo of its
+//! reminder grain tells once. A periodic one goes on with its next firing. Two
+//! losses of a firing are told all the same: a frame that could not be
+//! decoded, and one that a link reports.
+//!
+//! When you implement it:
+//!
+//! - Do not block. It runs in the task or turn that gave the message up, so
+//!   hand any work to a grain or a task.
+//! - Do not panic: that ends the process, as [a grain's panic
+//!   does](crate::lifecycle#when-a-grain-panics).
+//! - Expect bursts. A whole queue may be given up at once, with no other task
+//!   running in between, as when a grain cannot be loaded. If you pass the
+//!   messages on through a bounded channel, give it room for the burst or count
+//!   what it refuses. On embassy, unbounded channels are bounded too.
+//!
+//! The outcome of a [`call_into`](teatro::messaging::CallInto) answered on this
+//! silo waits until the binding has room for a task to carry it. It is given up
+//! for want of room only when neither a pinned grain here nor the ingress of a
+//! silo in a cluster takes it either, and only on a binding that bounds its
+//! unbounded channels, such as embassy's, or on a silo without a network and
+//! without a [spawner](teatro::system::spawn::SpawnApi). An outcome on its way
+//! to or from a grain on another silo may also be given up while neither the
+//! binding nor the spawner's mailbox has room.
+//!
+//! What a silo that stops may lose, and who is told, is on the page of
+//! [`lifecycle`](crate::lifecycle#what-is-promised).
+//!
+//! [`Refused`]: teatro::messaging::CallError::Refused
+//! [`NoReply`]: teatro::messaging::CallError::NoReply
+//! [`Undelivered`]: teatro::messaging::Undelivered
 
 use teatro::GrainInterface;
 use teatro::runtime::Mailboxes;
@@ -47,52 +427,11 @@ pub trait Silo: Sized + 'static {
         None
     }
 
-    /// Hear of a message the silo gave up: a frame its network drops, as it
-    /// was forwarded too often, no grain here serves or could take it, it
-    /// could not be decoded, or no link would carry it on; a frame a link
-    /// took but could not carry, which it reports through
-    /// [`Client::undelivered`]; and every
-    /// message the silo itself gives up, such as a topic item offered as
-    /// often as [`delivery_attempts`](crate::SiloConfig::delivery_attempts)
-    /// allows, or a reminder that its reminder grain gives up. A grain that
-    /// passes messages on to something outside the cluster tells of those it
-    /// could not with [`given_up`](crate::given_up). Every silo calls this, one
-    /// without a network too.
+    /// Hears of a message the silo gave up. By default, it does nothing.
     ///
-    /// It hears nothing of a single firing of a reminder that was lost, nor of
-    /// a lost [acknowledgement] of one. A one-shot reminder fires again until
-    /// it is given up, which is told once, by the silo of its reminder grain; a
-    /// periodic one goes on with its next firing, so nobody tells of the lost
-    /// one. Two losses of a firing are told all the same: a frame of one that
-    /// could not be decoded, as nothing else says why the reminder does not get
-    /// through, and one that a link reports through `Client::undelivered`,
-    /// which cannot tell it from another message.
-    ///
-    /// [acknowledgement]: teatro::system::Wanted::Acknowledgement
-    ///
-    /// It runs in whatever task or turn gave the message up, so it must not
-    /// block: hand any work to a grain or a task. A panic in it ends the
-    /// process, as [a grain's does](crate::Boot::start).
-    ///
-    /// A whole queue may be given up in one go, one call after the other with
-    /// no other task running in between, as when a grain cannot be loaded. A
-    /// hook that hands its work on through a bounded channel then needs room
-    /// for the whole burst, or has to count what it could not pass on: what a
-    /// full channel refuses it is heard of no more. On embassy, the unbounded
-    /// channels are bounded too.
-    ///
-    /// When a [`call_into`](teatro::CallInto) is answered on this silo, its
-    /// outcome is not given up for want of room for a task to carry it: it
-    /// waits, however many do, until the binding has room. Only on a binding
-    /// that bounds its unbounded channels, such as embassy's, or on a silo
-    /// without a network that hosts no [spawner](teatro::system::SpawnApi),
-    /// may it come here for that reason: when neither a pinned grain here nor
-    /// the ingress of a silo in a cluster takes it either. An outcome for a
-    /// grain on another silo, on its way there or back from it, may also come
-    /// here while neither the binding nor the spawner's mailbox has room, as
-    /// the silo's ingress needs a task of its own for it.
-    ///
-    /// By default, it does nothing.
+    /// It must not block, and a panic in it ends the process. What it hears of,
+    /// and what not, is under [hearing of lost
+    /// messages](crate::silo#hearing-of-lost-messages).
     fn undelivered(&'static self, lost: &Undeliverable<PeerOf<Self>>) {
         let _ = lost;
     }
@@ -170,267 +509,42 @@ pub trait Route<I: GrainInterface>: Silo {
     }
 }
 
-/// Implements [`Route`] for a silo, one interface per field that holds its
-/// [`Host`]. `as Grain` names the grain hosted there when it implements
-/// other interfaces too, with `Interfaces`. `SetReminderApi<Api, _>` routes a
-/// field holding the [`ReminderHosts`](crate::ReminderHosts) of `Api`, whose
-/// reminders hold what the silo's route of `Api` carries: it routes their
-/// `SetReminderApi`, `RemindersApi` and the reminder grains' `StoreApi`, next
-/// to the silo's `ClockApi` routed on its own line. `SetReminderApi<Api>` and
-/// `SetReminderApi<Api, Mail>` route reminders that deliver the requests of
-/// `Api`, or `Mail`, the same way. A [`ReminderHosts<Api, Self>`](crate::ReminderHosts) field holds what
-/// `SetReminderApi<Api, _>` routes; one routed `SetReminderApi<Api>` for a
-/// grain routed `as Grain` names the requests, `ReminderHosts<Api, Self, <Api
-/// as GrainInterface>::Request>`. The macro matches `SetReminderApi` by that
-/// name, and a reminder route under any other routes each through paths such as
-/// `device_reminders.front`.
+/// Implements [`Route`] for each interface a silo serves, one line per field.
 ///
-/// ```ignore
-/// routes!(Node {
-///     CounterApi => counters,
-///     SpawnApi<SendTask> => spawner,
-///     DeviceApi => devices as Device,
-///     ClockApi<Shared> => clock,
-///     SetReminderApi<DeviceApi, _> => device_reminders,
-/// });
-/// routes!(impl<B: Binding> Kit<B> {
-///     CounterApi => counters,
-/// });
-/// ```
+/// The [`silo`](crate::silo) page shows it in use. A line is one of:
 ///
-/// A field holding a [`Stored`](crate::Stored) is routed in one line, as
-/// `stored LampApi = Lamp => lamps`, which routes `LampApi` and
-/// `StoreApi<Lamp>`, or `stored LampApi as Lamp => lamps` for a grain
-/// deriving `Interfaces`, routed `as Lamp` as below; one holding a
-/// [`TopicHosts`](crate::TopicHosts), as
-/// `topic Chatter => chatter`, which routes its publisher, streams, store
-/// and fanout; and one holding a [`SourcedHosts`](crate::SourcedHosts), as
-/// `sourced Chatter => chatter`, which routes its publisher. A path such as
-/// `lamps.grains` routes a single host of a bundle. The names `stored`, `topic`
-/// and `sourced` are only read where a route would otherwise be two types side
-/// by side.
+/// | Line                                    | The field holds                                    |
+/// | --------------------------------------- | -------------------------------------------------- |
+/// | `Api => field`                          | the [`Host`] of `Api`                              |
+/// | `Api => field as Grain`                 | the same, for a grain deriving `Interfaces`        |
+/// | `stored Api = Grain => field`           | the [`Stored`](crate::Stored) of `Grain`           |
+/// | `stored Api as Grain => field`          | the same, for a grain deriving `Interfaces`        |
+/// | `topic T => field`                      | the [`TopicHosts`](crate::TopicHosts) of `T`       |
+/// | `sourced T => field`                    | the [`SourcedHosts`](crate::topic::SourcedHosts) of `T` |
+/// | `SetReminderApi<Api, _> => field`       | the [`ReminderHosts<Api, Self>`](crate::ReminderHosts) |
+/// | `through ch: ` before a line of the first four forms | what that form says                   |
 ///
-/// An interface routed `through` a field, as `through outbox: OrderApi =>
-/// orders`, has its one-way messages go through the [persistent
-/// channel](crate::local::channel) whose `Host<ChannelApi<Self>, Self>` that
-/// field holds: they are stored before the sender hears that they were taken.
-/// It comes before the other forms of one interface too, as in `through outbox:
-/// OrderApi => orders as Order` and `through outbox: stored OrderApi = Order =>
-/// orders`. The name `through` is only read where it, too, would otherwise be a
-/// type side by side with another. The channel needs no route of its own.
+/// - A field may be a path, such as `lamps.grains` for one host of a bundle.
+/// - `stored` also routes `StoreApi<Grain>`. `topic` routes the publisher,
+///   streams, their store and the fanout, and `sourced` only the publisher.
+/// - `through` sends the interface's one-way messages through the [persistent
+///   channel](crate::local::channel) whose `Host<ChannelApi<Self>, Self>` the
+///   field `ch` holds: they are stored before the sender hears that they were
+///   taken. The channel needs no route of its own.
+/// - `SetReminderApi<Api, _>` routes `SetReminderApi`, `RemindersApi`, and the
+///   store, scanner and lookout of the reminders. The silo's `ClockApi` needs a
+///   line of its own. These reminders hold what the silo's route of `Api`
+///   carries. With `SetReminderApi<Api>` they hold the requests of `Api`, and
+///   with `SetReminderApi<Api, Mail>` they hold `Mail`. For a grain routed `as
+///   Grain`, the field of `SetReminderApi<Api>` is a `ReminderHosts<Api, Self,
+///   <Api as GrainInterface>::Request>`.
+/// - The macro knows `SetReminderApi` by that name only. Under another name,
+///   route each part by its path, such as `device_reminders.front`.
+/// - `stored`, `topic`, `sourced` and `through` are read as such only where a
+///   line would otherwise have two types side by side.
 ///
-/// A silo hosts a grain through a route whose mail is the grain's mailbox,
-/// so a grain deriving `Interfaces`, such as one that implements a private
-/// interface, is routed `as Grain`: the silo then decodes every message
-/// the grain may have stored for itself, such as a reminder's. A field
-/// holding such a host names its mail: `Host<LampApi, Self, Mail<LampApi,
-/// Self>>`.
-///
-/// A silo that only reaches such grains, through `host_remote`, can route the
-/// interface alone, `LampApi => lamps`, and need not know the grain's type.
-/// The messages of an attempt
-/// ([`Client::attempt_local`]), those of
-/// private interfaces too, travel on as stored to the silo that holds the
-/// grain, which decodes them. `as Grain` changes one thing for it: while the
-/// directory says that only draining silos host the grain, an attempt of
-/// private messages alone then waits here for the next host, for the response
-/// timeout at most, rather than resolve to `None` at once. The reminders of
-/// such grains need nothing of it: only a silo that hosts a grain keeps and
-/// fires its reminders, and one that only reaches it hands starts and stops on.
-///
-/// ```
-/// use teatro::system::{SpawnApi, StoreApi};
-/// use teatro_silo::{Boot, Host, HostConfig, LocalTask, Mail, Silo, SiloConfig, Standalone, local};
-/// use teatro_tokio::TokioLocal;
-///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
-/// trait LampApi {}
-///
-/// #[teatro::interface(private)]
-/// trait LampReminders {
-///     #[message(name = "doc.lamp.dim")]
-///     fn dim();
-/// }
-///
-/// #[derive(Default, teatro::LocalDispatch, teatro::Interfaces)]
-/// #[interfaces(LampReminders)]
-/// struct Lamp;
-///
-/// impl teatro::Grain for Lamp {
-///     type Interface = LampApi;
-///     type Error = teatro::NoReply;
-/// }
-///
-/// impl teatro::Virtual for Lamp {}
-///
-/// impl<C> teatro::LocalHandle<Dim, C> for Lamp {
-///     async fn handle(&mut self, _: Dim, _: &mut C) -> Result<(), teatro::NoReply> {
-///         Ok(())
-///     }
-/// }
-///
-/// struct Node {
-///     binding: TokioLocal,
-///     config: SiloConfig,
-///     spawner: Host<SpawnApi<LocalTask>, Self>,
-///     lamps: Host<LampApi, Self, Mail<LampApi, Self>>,
-///     lamp_store: Host<StoreApi<Lamp>, Self>,
-/// }
-///
-/// impl Silo for Node {
-///     type Binding = TokioLocal;
-///     type Cluster = Standalone;
-///
-///     fn binding(&self) -> &TokioLocal {
-///         &self.binding
-///     }
-///
-///     fn config(&self) -> &SiloConfig {
-///         &self.config
-///     }
-/// }
-///
-/// teatro_silo::routes!(Node {
-///     SpawnApi<LocalTask> => spawner,
-///     LampApi => lamps as Lamp,
-///     StoreApi<Lamp> => lamp_store,
-/// });
-///
-/// fn lamps(boot: &mut Boot<Node>) {
-///     let _ = local::host_virtual::<Lamp, Node>(boot, HostConfig::default());
-/// }
-/// ```
-///
-/// Routed without `as Lamp`, the silo cannot host the grain:
-///
-/// ```compile_fail,E0271
-/// use teatro::system::{SpawnApi, StoreApi};
-/// use teatro_silo::{Boot, Host, HostConfig, LocalTask, Silo, SiloConfig, Standalone, local};
-/// use teatro_tokio::TokioLocal;
-///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
-/// trait LampApi {}
-///
-/// #[teatro::interface(private)]
-/// trait LampReminders {
-///     #[message(name = "doc.lamp.dim")]
-///     fn dim();
-/// }
-///
-/// #[derive(Default, teatro::LocalDispatch, teatro::Interfaces)]
-/// #[interfaces(LampReminders)]
-/// struct Lamp;
-///
-/// impl teatro::Grain for Lamp {
-///     type Interface = LampApi;
-///     type Error = teatro::NoReply;
-/// }
-///
-/// impl teatro::Virtual for Lamp {}
-///
-/// impl<C> teatro::LocalHandle<Dim, C> for Lamp {
-///     async fn handle(&mut self, _: Dim, _: &mut C) -> Result<(), teatro::NoReply> {
-///         Ok(())
-///     }
-/// }
-///
-/// struct Node {
-///     binding: TokioLocal,
-///     config: SiloConfig,
-///     spawner: Host<SpawnApi<LocalTask>, Self>,
-///     lamps: Host<LampApi, Self>,
-///     lamp_store: Host<StoreApi<Lamp>, Self>,
-/// }
-///
-/// impl Silo for Node {
-///     type Binding = TokioLocal;
-///     type Cluster = Standalone;
-///
-///     fn binding(&self) -> &TokioLocal {
-///         &self.binding
-///     }
-///
-///     fn config(&self) -> &SiloConfig {
-///         &self.config
-///     }
-/// }
-///
-/// teatro_silo::routes!(Node {
-///     SpawnApi<LocalTask> => spawner,
-///     LampApi => lamps,
-///     StoreApi<Lamp> => lamp_store,
-/// });
-///
-/// fn lamps(boot: &mut Boot<Node>) {
-///     let _ = local::host_virtual::<Lamp, Node>(boot, HostConfig::default());
-/// }
-/// ```
-///
-/// Such a grain hosted with its store is routed `stored LampApi as Lamp`. Its
-/// [`Stored`](crate::Stored) field follows the route, so it is written as for
-/// any other grain:
-///
-/// ```
-/// use teatro::system::SpawnApi;
-/// use teatro_silo::{Boot, Host, LocalTask, MemoryStores, Silo, SiloConfig, Standalone, Stored};
-/// use teatro_silo::{StoredConfig, local};
-/// use teatro_tokio::TokioLocal;
-///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
-/// trait LampApi {}
-///
-/// #[teatro::interface(private)]
-/// trait LampReminders {
-///     #[message(name = "doc.lamp.dim")]
-///     fn dim();
-/// }
-///
-/// #[derive(Default, Clone, teatro::LocalDispatch, teatro::Interfaces)]
-/// #[interfaces(LampReminders)]
-/// struct Lamp;
-///
-/// impl teatro::Grain for Lamp {
-///     type Interface = LampApi;
-///     type Error = teatro::NoReply;
-/// }
-///
-/// impl teatro::Virtual for Lamp {}
-///
-/// impl<C> teatro::LocalHandle<Dim, C> for Lamp {
-///     async fn handle(&mut self, _: Dim, _: &mut C) -> Result<(), teatro::NoReply> {
-///         Ok(())
-///     }
-/// }
-///
-/// struct Node {
-///     binding: TokioLocal,
-///     config: SiloConfig,
-///     spawner: Host<SpawnApi<LocalTask>, Self>,
-///     lamps: Stored<Lamp, Self>,
-/// }
-///
-/// impl Silo for Node {
-///     type Binding = TokioLocal;
-///     type Cluster = Standalone;
-///
-///     fn binding(&self) -> &TokioLocal {
-///         &self.binding
-///     }
-///
-///     fn config(&self) -> &SiloConfig {
-///         &self.config
-///     }
-/// }
-///
-/// teatro_silo::routes!(Node {
-///     SpawnApi<LocalTask> => spawner,
-///     stored LampApi as Lamp => lamps,
-/// });
-///
-/// fn lamps(boot: &mut Boot<Node>) -> Stored<Lamp, Node> {
-///     local::host_stored(boot, StoredConfig::default(), MemoryStores)
-/// }
-/// ```
+/// For a silo with generics, write `impl<B: Binding> Kit<B> { .. }` in place of
+/// `Node { .. }`.
 #[macro_export]
 macro_rules! routes {
     (@each [$($generics:tt)*] $silo:ty; $(,)?) => {};
