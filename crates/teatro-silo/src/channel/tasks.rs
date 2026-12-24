@@ -42,9 +42,9 @@ async fn sleep_until<S: Silo>(silo: &'static S, at: Option<Duration>) {
 
 duplicate::duplicate! {
     [
-        flavor route_trait spawn_name method task_name maybe_send runner_bounds;
-        [local] [crate::binding::Route] [SpawnLocal] [spawn_local] [LocalTask] [] [];
-        [shared] [crate::SharedRoute] [Spawn] [spawn] [SendTask] [+ Send] [
+        flavor delivered_as route_trait spawn_name method task_name maybe_send runner_bounds;
+        [local] [crate::flavor::Local] [crate::binding::Route] [SpawnLocal] [spawn_local] [LocalTask] [] [];
+        [shared] [crate::flavor::Shared] [crate::SharedRoute] [Spawn] [spawn] [SendTask] [+ Send] [
             S: crate::SharedSilo,
             Envelope<ChannelApi<S>, S>: Send,
             Mailbox<ChannelApi<S>, S>: Send + Sync,
@@ -105,7 +105,7 @@ duplicate::duplicate! {
         use crate::config::ReplayConfig;
         use crate::context::downcast;
         use crate::crash::fatal;
-        use crate::delivery::flavor as delivery;
+        use crate::delivery::Delivery;
         use crate::host::Boot;
         use crate::host::ChannelsOf;
         use crate::host::Envelope;
@@ -134,7 +134,7 @@ duplicate::duplicate! {
             M: Message<Reply: Send> maybe_send,
         {
             Box::pin(async move {
-                match delivery::attempt::<S, LogApi, M>(silo, None, (), msg).await {
+                match Delivery::<delivered_as>::attempt::<S, LogApi, M>(silo, None, (), msg).await {
                     Ok(answer) => {
                         let working: Working =
                             Box::pin(async move { hear(answer.reply().await.ok()) });
@@ -261,7 +261,7 @@ duplicate::duplicate! {
                 let (answer, mut todo) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let turn = Turn { heard: mem::take(&mut heard), answer };
                 let mailbox = channel.clone();
-                let told = delivery::offer_for(silo, mailbox, None, turn, |turn| {
+                let told = Delivery::<delivered_as>::offer_for(silo, mailbox, None, turn, |turn| {
                     Envelope::internal((), turn.into())
                 });
                 if told.await.is_err() {

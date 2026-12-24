@@ -152,6 +152,11 @@ pub(crate) fn undelivered<I: GrainInterface>(key: &I::Key, request: Option<&'sta
     tracing::warn!(target: MESSAGE, grain = I::NAME, ?key, request, "message undelivered");
 }
 
+/// The link to `peer` refused a message of `I` to `key`.
+pub(crate) fn peer_refused<I: GrainInterface>(key: &I::Key, peer: &impl fmt::Debug) {
+    tracing::trace!(target: CLUSTER, grain = I::NAME, ?key, ?peer, "peer refused the message");
+}
+
 /// The message that `given_up` describes was dropped, on its way `to` the grain
 /// of this name and key, when known.
 pub(crate) fn lost(

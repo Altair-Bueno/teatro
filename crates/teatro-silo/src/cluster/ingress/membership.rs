@@ -183,6 +183,7 @@ macro_rules! membership {
         $handle:ident,
         $spawn:ident :: $method:ident,
         $task:ty,
+        $kind:ty,
         [$($send:tt)*],
         [$($bounds:tt)*],
         [$($inbound:tt)*],
@@ -202,7 +203,8 @@ macro_rules! membership {
             use super::{Advert, Adverts, Fencing};
             use crate::binding::{Binding as _, Capacity, Channels as _, Silo};
             use crate::cluster::ingress::prelude::*;
-            use crate::delivery::$flavor as delivery;
+            use crate::delivery;
+            use crate::delivery::Delivery;
             use crate::host::{Sink, Standing};
 
             /// Send `msg` to the silo's directory and wait for its reply. No
@@ -227,7 +229,7 @@ macro_rules! membership {
                 $($bounds)*
             {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                delivery::to_pinned(silo, crate::cluster::directory::<S>, (), msg, by, |key, msg| {
+                Delivery::<$kind>::to_pinned(silo, crate::cluster::directory::<S>, (), msg, by, |key, msg| {
                     Envelope::new(key, msg.into(), Sink::awaiting(sender), None)
                 })
                 .await

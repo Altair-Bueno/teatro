@@ -20,8 +20,12 @@ use crate::cluster::BufferOf;
 use crate::cluster::CallsApi;
 use crate::cluster::PeerOf;
 use crate::context::Client;
-use crate::delivery::local;
-use crate::delivery::shared;
+use crate::delivery;
+use crate::delivery::Delivery;
+use crate::flavor::Carries;
+use crate::flavor::Crosses;
+use crate::flavor::Local;
+use crate::flavor::Shared;
 use crate::flavor::SharedSilo;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -103,7 +107,7 @@ pub(crate) async fn taken<S: Silo>(
 
 macro_rules! links_side {
     (
-        $receive:ident, $settle:ident, $settle_answered:ident, $flavor:ident,
+        $receive:ident, $settle:ident, $settle_answered:ident, $kind:ty,
         [$($send:tt)*], [$($bounds:tt)*], [$($settles:tt)*]
     ) => {
         impl<S: Silo> Client<S> {
@@ -162,8 +166,8 @@ macro_rules! links_side {
                 let deadline = deadline_of_frame(silo, &frame.header);
                 let call = matches!(frame.header.kind, Kind::Call(_));
                 let (sender, receipt) = receipt_for_drop_and_decline::<S>();
-                let until = $flavor::until(silo, deadline);
-                let queued = $flavor::admit(silo, from, frame, sender, until);
+                let until = delivery::until(silo, deadline);
+                let queued = Delivery::<$kind>::admit(silo, from, frame, sender, until);
                 async move {
                     if !queued.await {
                         return Err(Declined::Busy);
@@ -196,65 +200,7 @@ macro_rules! links_side {
             where
                 $($settles)*
             {
-                let silo = self.silo;
-                let kind = frame.header.kind;
-                let mut frame = frame;
-                let turn = turn_of_frame(silo, &frame);
-                let boarded = (turn.is_none() && crate::cluster::boards(silo, kind)).then(|| {
-                    let outcome = crate::cluster::is_outcome(kind);
-                    crate::cluster::Berth { peer: to.clone(), outcome }
-                });
-                let retried = match fate {
-                    teatro::system::Fate::Fenced(_) | teatro::system::Fate::Unreachable | teatro::system::Fate::Gone => true,
-                    teatro::system::Fate::Full => frame.header.waits.is_none(),
-                    teatro::system::Fate::Arrived | teatro::system::Fate::Declined | teatro::system::Fate::Unknown => false,
-                };
-                if retried && crate::cluster::for_grain(frame.header.kind) {
-                    let timeout = silo.config().response_timeout;
-                    let left = frame.id.map_or(timeout, |sent| {
-                        sent.until.saturating_sub(silo.binding().now()).saturating_add(elapsed)
-                    });
-                    frame.header.ttl = frame.header.ttl.or(Some(left));
-                }
-                let need = crate::cluster::need_of::<S>(&frame);
-                let aftermath = silo.network().map(|network| {
-                    let empty = BufferOf::<S>::from(alloc::vec::Vec::new());
-                    fate.aftermath(network.me.clone(), to, frame, empty, elapsed)
-                });
-                async move {
-                    let returned = aftermath
-                        .as_ref()
-                        .is_some_and(|aftermath| aftermath.retry.is_some() || aftermath.lost.is_some());
-                    let _given_back_last =
-                        boarded.map(|berth| crate::delivery::Place::settling(silo, berth, returned));
-                    let mut turn = turn;
-                    let Some(teatro::system::Aftermath { forget, unanswered, lost, retry }) = aftermath else {
-                        return;
-                    };
-                    if let Some((from, frame, wait, loss)) = retry {
-                        $flavor::retry(silo, from, frame, wait, loss).await;
-                        // The turn comes back as the calls grain hears of the
-                        // call.
-                        if let Some(turn) = turn.take() {
-                            turn.hand();
-                        }
-                    }
-                    if let Some((from, frame)) = forget {
-                        let _ingress_gone = $flavor::aside(silo, None, Receive { from, frame }, |msg| {
-                            Envelope::internal((), msg.into())
-                        })
-                        .await;
-                    }
-                    if let Some((origin, frame)) = unanswered {
-                        $flavor::unanswered(silo, origin, frame).await;
-                    }
-                    if let Some(lost) = lost {
-                        crate::cluster::undelivered(silo, need, &lost, None);
-                    }
-                    if let Some(turn) = turn.filter(|_| fate == teatro::system::Fate::Unknown) {
-                        turn.lose();
-                    }
-                }
+                settled::<$kind, S>(self.silo, to, frame, fate, elapsed)
             }
 
             /// [`settle`](Self::settle) the one-way `request` that the peer `to`
@@ -280,7 +226,7 @@ macro_rules! links_side {
                 let client = Client::new(self.silo);
                 let turn = turn_of_frame(client.silo, &request);
                 async move {
-                    let place = $flavor::turn(client.silo, to.clone(), turn.is_some()).await;
+                    let place = Delivery::<$kind>::turn(client.silo, to.clone(), turn.is_some()).await;
                     drop(turn);
                     let received = client.$receive(to.clone(), outcome.clone()).await;
                     let fate = match received {
@@ -299,11 +245,99 @@ macro_rules! links_side {
     };
 }
 
+/// What [`Client::settle`] and [`Client::settle_local`] do, as a future of
+/// flavour `F`.
+fn settled<F, S>(
+    silo: &'static S,
+    to: PeerOf<S>,
+    frame: Frame<BufferOf<S>, PeerOf<S>>,
+    fate: teatro::system::Fate,
+    elapsed: Duration,
+) -> impl Future<Output = ()> + use<F, S>
+where
+    S: Silo,
+    F: Crosses<S> + Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>,
+{
+    let kind = frame.header.kind;
+    let mut frame = frame;
+    let turn = turn_of_frame(silo, &frame);
+    let boarded = (turn.is_none() && crate::cluster::boards(silo, kind)).then(|| {
+        let outcome = crate::cluster::is_outcome(kind);
+        crate::cluster::Berth {
+            peer: to.clone(),
+            outcome,
+        }
+    });
+    let retried = match fate {
+        teatro::system::Fate::Fenced(_)
+        | teatro::system::Fate::Unreachable
+        | teatro::system::Fate::Gone => true,
+        teatro::system::Fate::Full => frame.header.waits.is_none(),
+        teatro::system::Fate::Arrived
+        | teatro::system::Fate::Declined
+        | teatro::system::Fate::Unknown => false,
+    };
+    if retried && crate::cluster::for_grain(frame.header.kind) {
+        let timeout = silo.config().response_timeout;
+        let left = frame.id.map_or(timeout, |sent| {
+            sent.until
+                .saturating_sub(silo.binding().now())
+                .saturating_add(elapsed)
+        });
+        frame.header.ttl = frame.header.ttl.or(Some(left));
+    }
+    let need = crate::cluster::need_of::<S>(&frame);
+    let aftermath = silo.network().map(|network| {
+        let empty = BufferOf::<S>::from(alloc::vec::Vec::new());
+        fate.aftermath(network.me.clone(), to, frame, empty, elapsed)
+    });
+    async move {
+        let returned = aftermath
+            .as_ref()
+            .is_some_and(|aftermath| aftermath.retry.is_some() || aftermath.lost.is_some());
+        let _given_back_last =
+            boarded.map(|berth| delivery::Place::settling(silo, berth, returned));
+        let mut turn = turn;
+        let Some(teatro::system::Aftermath {
+            forget,
+            unanswered,
+            lost,
+            retry,
+        }) = aftermath
+        else {
+            return;
+        };
+        if let Some((from, frame, wait, loss)) = retry {
+            Delivery::<F>::retry(silo, from, frame, wait, loss).await;
+            // The turn comes back as the calls grain hears of the
+            // call.
+            if let Some(turn) = turn.take() {
+                turn.hand();
+            }
+        }
+        if let Some((from, frame)) = forget {
+            let _ingress_gone = Delivery::<F>::aside(silo, None, Receive { from, frame }, |msg| {
+                Envelope::internal((), msg.into())
+            })
+            .await;
+        }
+        if let Some((origin, frame)) = unanswered {
+            Delivery::<F>::unanswered(silo, origin, frame).await;
+        }
+        if let Some(lost) = lost {
+            crate::cluster::undelivered(silo, need, &lost, None);
+        }
+        if let Some(turn) = turn.filter(|_| fate == teatro::system::Fate::Unknown) {
+            turn.lose();
+        }
+    }
+}
+
 links_side!(
     receive_local,
     settle_local,
     settle_answered_local,
-    local,
+    Local,
     [],
     [],
     []
@@ -313,7 +347,7 @@ links_side!(
     receive,
     settle,
     settle_answered,
-    shared,
+    Shared,
     [+ Send],
     [S: SharedSilo,],
     [
@@ -336,7 +370,7 @@ links_side!(
 fn turn_of_frame<S: Silo>(
     silo: &'static S,
     frame: &Frame<BufferOf<S>, PeerOf<S>>,
-) -> Option<crate::delivery::Turn<S>> {
+) -> Option<delivery::Turn<S>> {
     let me = || silo.network().map(|network| &network.me);
     let origin = frame.peer.as_ref().or_else(me)?;
     crate::cluster::turn_of(silo, (&frame.header, frame.id), origin)
@@ -346,7 +380,7 @@ impl<S: Silo> Client<S> {
     /// Tell the silo of a frame a link took but could not carry, as
     /// [`Silo::undelivered`] hears of it.
     pub fn undelivered(&self, undeliverable: &Undeliverable<PeerOf<S>>) {
-        let need = crate::delivery::Need::Needed;
+        let need = delivery::Need::Needed;
         crate::cluster::undelivered(self.silo, need, undeliverable, None);
     }
 }

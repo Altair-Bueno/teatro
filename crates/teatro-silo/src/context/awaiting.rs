@@ -19,7 +19,7 @@ use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::context::downcast;
-use crate::delivery::local;
+use crate::delivery;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Reply;
@@ -47,7 +47,7 @@ impl<S: Silo, T> fmt::Debug for Awaiting<S, T> {
 impl<S: Silo, T: 'static> Awaiting<S, T> {
     /// A reply awaited for the silo's response timeout from now on.
     pub(crate) fn new(silo: &'static S, receiver: ReplyReceiver<S>) -> Self {
-        Self::ending(silo, receiver, local::until(silo, None))
+        Self::ending(silo, receiver, delivery::until(silo, None))
     }
 
     /// A reply awaited until `until`.

@@ -18,7 +18,8 @@ use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
-use crate::delivery::local as delivery;
+use crate::delivery;
+use crate::delivery::Delivery;
 use crate::host::Ask;
 use crate::host::Asker;
 use crate::host::Asks;
@@ -399,7 +400,8 @@ async fn put<S: Silo>(
     until: Option<Duration>,
 ) -> bool {
     let until = until.unwrap_or_else(|| delivery::until(silo, None));
-    let heard = delivery::offer(silo, asked.clone(), until, ask, |ask| ask).await;
+    let heard =
+        Delivery::<crate::flavor::Local>::offer(silo, asked.clone(), until, ask, |ask| ask).await;
     heard.is_ok() || ChannelsOf::<S>::room(asked).is_none()
 }
 

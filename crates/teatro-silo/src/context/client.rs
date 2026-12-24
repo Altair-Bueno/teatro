@@ -29,8 +29,10 @@ use crate::cluster::Sends;
 use crate::context::Awaiting;
 use crate::context::Client;
 use crate::context::deadline_of;
-use crate::delivery::local;
-use crate::delivery::shared;
+use crate::delivery;
+use crate::delivery::Delivery;
+use crate::flavor::Local;
+use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -45,8 +47,8 @@ use crate::host::Sink;
 /// Queue `msg` with `sink` for the grain `key` of `J`, only if it lives on
 /// this silo, waiting while its mailbox is full and `deadline` allows.
 macro_rules! to_this_silo {
-    ($flavor:ident, $grains:ty, $silo:ident, $key:ident, $msg:ident, $sink:expr, $deadline:ident) => {
-        $flavor::deliver::<$grains, S, _>(
+    ($kind:ty, $grains:ty, $silo:ident, $key:ident, $msg:ident, $sink:expr, $deadline:ident) => {
+        Delivery::<$kind>::deliver::<$grains, S, _>(
             $silo,
             $key,
             ($msg, $sink),
@@ -79,7 +81,7 @@ impl<S: Silo> Client<S> {
         J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M>>,
         M: Message,
     {
-        local::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
+        Delivery::<Local>::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }
 
     /// Delete the message for `to` that the [persistent
@@ -113,7 +115,7 @@ impl<S: Silo> Client<S> {
         J: GrainInterface<Key: Hash>,
         CodecOf<S>: Encode<J::Key>,
     {
-        local::delete_entry::<S, J>(self.silo, to.key().clone(), position)
+        Delivery::<Local>::delete_entry::<S, J>(self.silo, to.key().clone(), position)
     }
 
     /// [`delete_entry_local`](Self::delete_entry_local), as a future that moves
@@ -133,7 +135,7 @@ impl<S: Silo> Client<S> {
         CodecOf<S>: Encode<J::Key>,
         BufferOf<S>: Send,
     {
-        shared::delete_entry::<S, J>(self.silo, to.key().clone(), position)
+        Delivery::<Shared>::delete_entry::<S, J>(self.silo, to.key().clone(), position)
     }
 
     /// Queue an already built request for `to`, waiting while its mailbox
@@ -154,7 +156,7 @@ impl<S: Silo> Client<S> {
         S: Route<J>,
         J: GrainInterface<Key: Hash>,
     {
-        local::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
+        Delivery::<Local>::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
     }
 
     /// [`deliver_local`](Self::deliver_local), for a call: hand `msg` to `to`
@@ -179,7 +181,7 @@ impl<S: Silo> Client<S> {
         let (silo, key) = (self.silo, to.key().clone());
         async move {
             let (sink, awaiting, deadline) = calling::<S, J, M>(silo);
-            to_this_silo!(local, J, silo, key, msg, sink, deadline)?;
+            to_this_silo!(Local, J, silo, key, msg, sink, deadline)?;
             Ok(awaiting)
         }
     }
@@ -207,7 +209,7 @@ impl<S: Silo> Client<S> {
         let (silo, key) = (self.silo, to.key().clone());
         async move {
             let deadline = deadline_of::<S, M>(silo, None);
-            to_this_silo!(local, J, silo, key, msg, Sink::ignore(), deadline)
+            to_this_silo!(Local, J, silo, key, msg, Sink::ignore(), deadline)
         }
     }
 
@@ -227,7 +229,7 @@ impl<S: Silo> Client<S> {
         S: Route<J>,
         J: GrainInterface<Key: Hash>,
     {
-        local::deliver_mail::<J, S>(self.silo, to.key().clone(), request, None)
+        Delivery::<Local>::deliver_mail::<J, S>(self.silo, to.key().clone(), request, None)
     }
 
     /// Call `to` with `msg`, also reaching capabilities and other interfaces
@@ -250,7 +252,7 @@ impl<S: Silo> Client<S> {
         J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
         M: Message<Reply: Send>,
     {
-        local::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
+        Delivery::<Local>::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }
 
     /// [`post_local`](Self::post_local), as a future that moves between
@@ -270,7 +272,7 @@ impl<S: Silo> Client<S> {
         S: SharedRoute<J>,
         J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M>>,
     {
-        shared::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
+        Delivery::<Shared>::send::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }
 
     /// [`deliver_local`](Self::deliver_local), as a future that moves
@@ -289,7 +291,7 @@ impl<S: Silo> Client<S> {
         S: SharedRoute<J>,
         J: GrainInterface<Key: Hash + Send>,
     {
-        shared::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
+        Delivery::<Shared>::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
     }
 
     /// [`deliver_call_local`](Self::deliver_call_local), as a future that
@@ -312,7 +314,7 @@ impl<S: Silo> Client<S> {
         let (silo, key) = (self.silo, to.key().clone());
         async move {
             let (sink, awaiting, deadline) = calling::<S, J, M>(silo);
-            to_this_silo!(shared, J, silo, key, msg, sink, deadline)?;
+            to_this_silo!(Shared, J, silo, key, msg, sink, deadline)?;
             Ok(awaiting)
         }
     }
@@ -337,7 +339,7 @@ impl<S: Silo> Client<S> {
         let (silo, key) = (self.silo, to.key().clone());
         async move {
             let deadline = deadline_of::<S, M>(silo, None);
-            to_this_silo!(shared, J, silo, key, msg, Sink::ignore(), deadline)
+            to_this_silo!(Shared, J, silo, key, msg, Sink::ignore(), deadline)
         }
     }
 
@@ -356,7 +358,7 @@ impl<S: Silo> Client<S> {
         S: SharedRoute<J>,
         J: GrainInterface<Key: Hash + Send>,
     {
-        shared::deliver_mail::<J, S>(self.silo, to.key().clone(), request, None)
+        Delivery::<Shared>::deliver_mail::<J, S>(self.silo, to.key().clone(), request, None)
     }
 
     /// [`request_local`](Self::request_local), as a future that moves
@@ -390,7 +392,7 @@ impl<S: Silo> Client<S> {
         Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
-        shared::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
+        Delivery::<Shared>::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
     }
 }
 
@@ -403,7 +405,7 @@ where
     M: Message<Reply: Send>,
 {
     let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-    let ends = local::until(silo, None);
+    let ends = delivery::until(silo, None);
     let sink = Sink::calling(sender, crate::cluster::decoder::<S, J, M>(), ends, false);
     let awaiting = Awaiting::ending(silo, receiver, ends);
     (sink, awaiting, deadline_of::<S, M>(silo, None))

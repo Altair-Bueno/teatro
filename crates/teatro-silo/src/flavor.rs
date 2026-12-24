@@ -1,7 +1,11 @@
-//! What a silo must be for its futures to move between threads: one bound
-//! for the silo and one for each interface it routes, instead of a list of
-//! the channel ends those futures hold.
+//! The two flavours of the engine, [`Local`] and [`Shared`], and what differs
+//! between them. Also what a silo must be for its futures to move between
+//! threads: one bound for the silo and one for each interface it routes,
+//! instead of a list of the channel ends those futures hold.
 
+use alloc::boxed::Box;
+use core::future::Future;
+use core::pin::Pin;
 use core::time::Duration;
 
 use duplicate::duplicate;
@@ -15,14 +19,20 @@ use crate::activator::ActivatorApi;
 use crate::activator::Parked;
 use crate::binding::Binding;
 use crate::binding::Channels;
+use crate::binding::LocalTask;
 use crate::binding::Route;
 use crate::binding::SendChannels;
+use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::channel::ChannelApi;
+use crate::clock::Flushed;
+use crate::clock::Told;
+use crate::clock::Wake;
 use crate::cluster::BufferOf;
 use crate::cluster::CallsApi;
 use crate::cluster::PeerOf;
 use crate::host::Ask;
+use crate::host::ChannelsOf;
 use crate::host::Done;
 use crate::host::Envelope;
 use crate::host::Mail;
@@ -168,4 +178,91 @@ duplicate! {
         >
     {
     }
+}
+
+/// How a [`Clock`](crate::clock::Clock) runs: the task its sleeper runs to tell a grain it is
+/// due, and the [`Wake`] it keeps for that grain.
+pub trait ClockFlavor: Sized + 'static {
+    /// The task telling a grain it is due.
+    type Task: Future<Output = ()> + Unpin + 'static;
+    /// The task telling a grain it is due, and how that went.
+    type Telling: Future<Output = Told> + Unpin + 'static;
+    /// The [`Wake`] of a grain, boxed in a [`WakeAt`](crate::clock::WakeAt).
+    type Wake: ?Sized + Wake<Self>;
+    /// What takes what a clock hands over, boxed in a [`Flush`](crate::clock::Flush).
+    type HandOver: ?Sized + FnOnce(Flushed<Self>);
+    /// What takes the count of a [`Settle`](crate::clock::Settle), boxed in it, and tells whether
+    /// anybody still wants it.
+    type Settled: ?Sized + FnOnce(usize) -> bool;
+}
+
+/// A silo running local grains, whose tasks are [`LocalTask`]s and stay on
+/// their thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Local {}
+
+/// A silo running `Send` grains, whose tasks are [`SendTask`]s and may move
+/// between threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Shared {}
+
+impl ClockFlavor for Local {
+    type Task = LocalTask;
+    type Telling = Pin<Box<dyn Future<Output = Told>>>;
+    type Wake = dyn Wake<Self>;
+    type HandOver = dyn FnOnce(Flushed<Self>);
+    type Settled = dyn FnOnce(usize) -> bool;
+}
+
+impl ClockFlavor for Shared {
+    type Task = SendTask;
+    type Telling = Pin<Box<dyn Future<Output = Told> + Send>>;
+    type Wake = dyn Wake<Self> + Send + Sync;
+    type HandOver = dyn FnOnce(Flushed<Self>) + Send;
+    type Settled = dyn FnOnce(usize) -> bool + Send + Sync;
+}
+
+/// A flavour whose futures wait for room in the mailboxes of `C` that hold
+/// `T`: any value for [`Local`], one that is `Send` for [`Shared`].
+pub(crate) trait Carries<T: 'static, C: Channels> {
+    /// [`Channels::reserve`], as a future of this flavour.
+    fn reserve(sender: &C::Sender<T>) -> impl Future<Output = Option<C::Permit<'_, T>>>;
+}
+
+impl<T: 'static, C: Channels> Carries<T, C> for Local {
+    fn reserve(sender: &C::Sender<T>) -> impl Future<Output = Option<C::Permit<'_, T>>> {
+        C::reserve(sender)
+    }
+}
+
+impl<T: Send + 'static, C: SendChannels> Carries<T, C> for Shared {
+    fn reserve(sender: &C::Sender<T>) -> impl Future<Output = Option<C::Permit<'_, T>>> {
+        C::reserve_send(sender)
+    }
+}
+
+/// A flavour that carries what a grain of `J` and its activator read, where
+/// its mailbox holds `R`.
+pub(crate) trait Reaches<J: GrainInterface, S: Silo, R: 'static>:
+    Carries<Envelope<J, S, R>, ChannelsOf<S>>
+    + Carries<Envelope<ActivatorApi<J, S, R>, S>, ChannelsOf<S>>
+{
+}
+
+impl<F, J: GrainInterface, S: Silo, R: 'static> Reaches<J, S, R> for F where
+    F: Carries<Envelope<J, S, R>, ChannelsOf<S>>
+        + Carries<Envelope<ActivatorApi<J, S, R>, S>, ChannelsOf<S>>
+{
+}
+
+/// A flavour that carries what the calls grain and the links of a silo read:
+/// all that a message for another silo passes through.
+pub(crate) trait Crosses<S: Silo>:
+    Carries<Calls<S>, ChannelsOf<S>> + Carries<Links<S>, ChannelsOf<S>>
+{
+}
+
+impl<F, S: Silo> Crosses<S> for F where
+    F: Carries<Calls<S>, ChannelsOf<S>> + Carries<Links<S>, ChannelsOf<S>>
+{
 }

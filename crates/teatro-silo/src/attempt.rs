@@ -223,7 +223,7 @@ where
 
 macro_rules! attempts {
     (
-        $flavor:ident, $attempt:ident, $task:ty, [$($send:tt)*], [$($offer:tt)*], [$($remote:tt)*],
+        $flavor:ident, $attempt:ident, $task:ty, $kind:ty, [$($send:tt)*], [$($offer:tt)*], [$($remote:tt)*],
         [$($bounds:tt)*],
         $(#[$doc:meta])*
     ) => {
@@ -236,8 +236,9 @@ macro_rules! attempts {
             use crate::cluster::routed;
             use crate::delivery::Need;
             use crate::delivery::Patience;
-            use crate::delivery::$flavor as delivery;
-            use crate::delivery::$flavor::Refusal;
+            use crate::delivery;
+            use crate::delivery::Delivery;
+            use crate::delivery::Refusal;
             use crate::host::Resolved;
             use crate::spawner::spawn_detached;
 
@@ -267,7 +268,7 @@ macro_rules! attempts {
                     loop {
                         let until = delivery::until(silo, None);
                         let asked = (fresh, false, false);
-                        match delivery::resolve(silo, activator.clone(), key.clone(), until, asked, Need::Needed).await {
+                        match Delivery::<$kind>::resolve(silo, activator.clone(), key.clone(), until, asked, Need::Needed).await {
                             Some(Resolved::Local(..)) => break,
                             Some(Resolved::Remote(holder)) if !fresh && asker.as_ref() == Some(&holder) => {
                                 fresh = true;
@@ -317,7 +318,7 @@ macro_rules! attempts {
                 let mut value = (request, Box::new(attempted), Sink::awaiting(sender));
                 let mut fresh = false;
                 loop {
-                    let delivered = delivery::deliver_to::<J, S, _, _>(
+                    let delivered = Delivery::<$kind>::deliver_to::<J, S, _, _>(
                         silo,
                         routed::<J, S>,
                         key,
@@ -404,7 +405,7 @@ macro_rules! attempts {
                     return oversized(&attempt);
                 };
                 drop(attempt);
-                delivery::attempt_encoded::<S, J>(silo, holder, (key, encoded), bytes.into()).await
+                Delivery::<$kind>::attempt_encoded::<S, J>(silo, holder, (key, encoded), bytes.into()).await
             }
 
             /// [`hand`], on a silo that runs no grains of `J` and so decodes
@@ -531,7 +532,7 @@ macro_rules! attempts {
 }
 
 attempts!(
-    local, attempt_local, crate::binding::LocalTask, [], [], [], [],
+    local, attempt_local, crate::binding::LocalTask, crate::flavor::Local, [], [], [], [],
     /// Have the grain `to` run the messages of `attempt`, which a persistent
     /// channel keeps, and resolve to how far they are settled, as a future
     /// that stays on the current thread.
@@ -583,7 +584,7 @@ attempts!(
 );
 
 attempts!(
-    shared, attempt, crate::binding::SendTask, [+ Send],
+    shared, attempt, crate::binding::SendTask, crate::flavor::Shared, [+ Send],
     [
         ChannelsOf<S>: crate::binding::SendChannels,
         J::Key: Send,

@@ -34,7 +34,9 @@ use crate::binding::Binding as _;
 use crate::binding::Silo;
 use crate::cluster::Sends;
 use crate::context::downcast;
-use crate::delivery::local as delivery;
+use crate::delivery;
+use crate::delivery::Delivery;
+use crate::flavor::Local;
 use crate::host::Drained;
 use crate::host::Host;
 use crate::host::Mailbox;
@@ -110,7 +112,7 @@ async fn watch<S: Silo>(
     until: Option<Duration>,
 ) -> Option<ReplyReceiver<S>> {
     let until = delivery::until(silo, until);
-    delivery::ask(silo, channel, until, |told| Watch { told }).await
+    Delivery::<Local>::ask(silo, channel, until, |told| Watch { told }).await
 }
 
 /// Wait until none of the entries that `channel` has stored by now is left, or

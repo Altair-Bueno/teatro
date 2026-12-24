@@ -18,8 +18,8 @@ enum Step<I: GrainInterface, S: Silo, Q: 'static, W, A> {
 }
 
 macro_rules! dispatch {
-    ($handle:ident, $task:ty, $delivery:ident, [$($send:tt)*], [$($bounds:tt)*], [$($key:tt)*], [$($mail:tt)*]) => {
-        mod $delivery {
+    ($handle:ident, $task:ty, $flavor:ident, $kind:ty, [$($send:tt)*], [$($bounds:tt)*], [$($key:tt)*], [$($mail:tt)*]) => {
+        mod $flavor {
             use alloc::boxed::Box;
             use alloc::vec::Vec;
             use alloc::vec;
@@ -43,10 +43,10 @@ macro_rules! dispatch {
             use crate::activator::Question;
             use crate::activator::Seed;
             use crate::activator::directory::claimed;
-            use crate::activator::directory::$delivery::ask_directory;
-            use crate::activator::directory::$delivery::boxed;
-            use crate::activator::directory::$delivery::hand_over;
-            use crate::activator::directory::$delivery::release;
+            use crate::activator::directory::$flavor::ask_directory;
+            use crate::activator::directory::$flavor::boxed;
+            use crate::activator::directory::$flavor::hand_over;
+            use crate::activator::directory::$flavor::release;
             use crate::activator::directory::encoded_key;
             use crate::activator::directory::located;
             use crate::activator::directory::lookup;
@@ -112,7 +112,7 @@ macro_rules! dispatch {
                 $($bounds)*
             {
                 for (stopper, done) in asking {
-                    let sending = crate::delivery::$delivery::offer_for(silo, stopper, None, done, |done| done);
+                    let sending = crate::delivery::Delivery::<$kind>::offer_for(silo, stopper, None, done, |done| done);
                     let _ended = sending.await;
                 }
             }
@@ -146,7 +146,7 @@ macro_rules! dispatch {
                     let mut gave_up = None;
                     if !turned_away.is_empty() {
                         let (asker, at) = (asker.clone(), now());
-                        let telling = crate::delivery::$delivery::offer_for(silo, asker, None, at, Ask::GaveUp);
+                        let telling = crate::delivery::Delivery::<$kind>::offer_for(silo, asker, None, at, Ask::GaveUp);
                         let _activator_gone = telling.await;
                         drop(turned_away);
                         gave_up = Some(now());
@@ -159,14 +159,14 @@ macro_rules! dispatch {
                             }
                             let loss = crate::cluster::Loss::Refused;
                             let expendable = envelope.sink.expendable();
-                            crate::delivery::$delivery::give_up::<I, S>(silo, envelope, None, loss);
+                            crate::delivery::give_up::<I, S>(silo, envelope, None, loss);
                             if !expendable {
                                 gave_up = Some(now());
                             }
                         }
                     }
                     if let Some(at) = gave_up {
-                        let telling = crate::delivery::$delivery::offer_for(silo, asker, None, at, Ask::GaveUp);
+                        let telling = crate::delivery::Delivery::<$kind>::offer_for(silo, asker, None, at, Ask::GaveUp);
                         let _activator_gone = telling.await;
                     }
                 }
@@ -189,7 +189,7 @@ macro_rules! dispatch {
                 $($mail)*
             {
                 let activate = this.activate;
-                crate::delivery::$delivery::forward::<SpawnApi<$task>, S, _>(
+                crate::delivery::Delivery::<$kind>::forward::<SpawnApi<$task>, S, _>(
                     silo,
                     (),
                     seed,

@@ -25,6 +25,7 @@ macro_rules! each_flavor {
             LocalHandle,
             SpawnLocal::spawn_local,
             crate::binding::LocalTask,
+            crate::flavor::Local,
             [],
             [],
             [],
@@ -36,6 +37,7 @@ macro_rules! each_flavor {
             Handle,
             Spawn::spawn,
             crate::binding::SendTask,
+            crate::flavor::Shared,
             [+ Send],
             [
                 S: Sync,

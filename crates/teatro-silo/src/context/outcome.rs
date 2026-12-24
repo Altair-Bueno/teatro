@@ -1,6 +1,7 @@
 //! Sending the outcome of a `call_into` to the grain that hears it.
 
 use alloc::boxed::Box;
+use core::future::Future;
 use core::hash::Hash;
 use core::marker::PhantomData;
 
@@ -17,6 +18,7 @@ use teatro::runtime::Fingerprint;
 use teatro::system::Continuation;
 use teatro::system::Frame;
 use teatro::system::Header;
+use teatro::system::IngressApi;
 use teatro::system::Kind;
 use teatro::system::Loss;
 use teatro::system::SpawnApi;
@@ -35,9 +37,13 @@ use crate::cluster::FrameSize;
 use crate::cluster::PeerOf;
 use crate::cluster::Replies;
 use crate::cluster::encode;
+use crate::delivery::Delivery;
 use crate::delivery::Need;
-use crate::delivery::local;
-use crate::delivery::shared;
+use crate::delivery::Refusal;
+use crate::flavor::Carries;
+use crate::flavor::Local;
+use crate::flavor::Reaches;
+use crate::flavor::Shared;
 use crate::host::ChannelsOf;
 use crate::host::Continue;
 use crate::host::Envelope;
@@ -358,26 +364,52 @@ where
     R: Outcome<M>,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
+    Box::pin(sending::<Local, S, M, K, R>(
+        silo, to, context, outcome, reply, underway,
+    ))
+}
+
+/// What [`send_local`] and [`send_shared`] do, as a future of flavour `F`.
+fn sending<F, S, M, K, R>(
+    silo: &'static S,
+    to: K::Key,
+    context: R::Context,
+    outcome: Result<M::Reply, CallError>,
+    reply: EncodeReply<S, M>,
+    underway: Underway<S>,
+) -> impl Future<Output = ()> + use<F, S, M, K, R>
+where
+    S: Route<K>,
+    K: Receives<R> + GrainInterface<Key: Hash>,
+    M: Message,
+    R: Outcome<M>,
+    CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
+    F: Reaches<K, S, Mail<K, S>>
+        + Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>,
+{
     #[cfg(feature = "tracing")]
     let span = crate::trace::detached::<K, S>(silo, &to, R::NAME);
     let wanted = underway.wanted();
     let need = need_for(wanted);
-    let sent =
-        local::forward_to::<K, S, _>(silo, to, (context, outcome), need, move |key, value| {
-            outcome_of::<S, M, K, R>(wanted, key, value)
-        });
+    let sent = Delivery::<F>::deliver_told::<K, S, _>(
+        silo,
+        to,
+        (context, outcome),
+        need,
+        move |key, value| outcome_of::<S, M, K, R>(wanted, key, value),
+    );
     let sending = async move {
         let (to, context, outcome) = match sent.await {
             Ok(()) => return underway.left(),
-            Err(local::Refusal::Remote(_, to, (context, outcome))) => (to, context, outcome),
+            Err(Refusal::Remote(_, to, (context, outcome))) => (to, context, outcome),
             Err(
-                local::Refusal::Refused((_, outcome))
-                | local::Refusal::Full((_, outcome))
-                | local::Refusal::Ended((_, outcome)),
+                Refusal::Refused((_, outcome))
+                | Refusal::Full((_, outcome))
+                | Refusal::Ended((_, outcome)),
             ) => {
                 return lose_outcome::<S, M, K, R>(silo, wanted, &outcome, Loss::Refused);
             }
-            Err(local::Refusal::Fenced(lapse_in, _, (_, outcome))) => {
+            Err(Refusal::Fenced(lapse_in, _, (_, outcome))) => {
                 return lose_outcome::<S, M, K, R>(
                     silo,
                     wanted,
@@ -390,7 +422,7 @@ where
         else {
             return lose_outcome::<S, M, K, R>(silo, wanted, &outcome, Loss::Undecodable);
         };
-        if local::reroute(silo, frame, Sink::ignore()).await {
+        if Delivery::<F>::reroute(silo, frame, Sink::ignore()).await {
             underway.left();
         } else {
             lose_outcome::<S, M, K, R>(silo, wanted, &outcome, Loss::Refused);
@@ -398,7 +430,7 @@ where
     };
     #[cfg(feature = "tracing")]
     let sending = tracing::Instrument::instrument(sending, span);
-    Box::pin(sending)
+    sending
 }
 
 /// Whether an outcome waits for a silo that can host its grain: not an
@@ -450,47 +482,9 @@ where
     ReplySender<S>: Send,
     ReplyReceiver<S>: Send,
 {
-    #[cfg(feature = "tracing")]
-    let span = crate::trace::detached::<K, S>(silo, &to, R::NAME);
-    let wanted = underway.wanted();
-    let need = need_for(wanted);
-    let sent =
-        shared::forward_to::<K, S, _>(silo, to, (context, outcome), need, move |key, value| {
-            outcome_of::<S, M, K, R>(wanted, key, value)
-        });
-    let sending = async move {
-        let (to, context, outcome) = match sent.await {
-            Ok(()) => return underway.left(),
-            Err(shared::Refusal::Remote(_, to, (context, outcome))) => (to, context, outcome),
-            Err(
-                shared::Refusal::Refused((_, outcome))
-                | shared::Refusal::Full((_, outcome))
-                | shared::Refusal::Ended((_, outcome)),
-            ) => {
-                return lose_outcome::<S, M, K, R>(silo, wanted, &outcome, Loss::Refused);
-            }
-            Err(shared::Refusal::Fenced(lapse_in, _, (_, outcome))) => {
-                return lose_outcome::<S, M, K, R>(
-                    silo,
-                    wanted,
-                    &outcome,
-                    Loss::held_back(lapse_in),
-                );
-            }
-        };
-        let Some(frame) = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply)
-        else {
-            return lose_outcome::<S, M, K, R>(silo, wanted, &outcome, Loss::Undecodable);
-        };
-        if shared::reroute(silo, frame, Sink::ignore()).await {
-            underway.left();
-        } else {
-            lose_outcome::<S, M, K, R>(silo, wanted, &outcome, Loss::Refused);
-        }
-    };
-    #[cfg(feature = "tracing")]
-    let sending = tracing::Instrument::instrument(sending, span);
-    Box::pin(sending)
+    Box::pin(sending::<Shared, S, M, K, R>(
+        silo, to, context, outcome, reply, underway,
+    ))
 }
 
 pub(crate) fn downcast<T: 'static>(reply: Reply) -> Result<T, NoReply> {

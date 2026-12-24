@@ -41,13 +41,14 @@ use crate::host::Stopper;
 macro_rules! each_flavor {
     ($stamp:ident) => {
         $stamp!(
-            LocalHandle, LocalTask, local, [], [], [], []
+            LocalHandle, LocalTask, local, crate::flavor::Local, [], [], [], []
         );
 
         $stamp!(
             Handle,
             SendTask,
             shared,
+            crate::flavor::Shared,
             [+ Send],
             [
                 S: Sync,

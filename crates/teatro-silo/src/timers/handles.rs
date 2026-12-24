@@ -135,7 +135,7 @@ macro_rules! flavor {
                     crate::context::$outcome::<S, Delivery, Api<I, Q>, Fired>,
                 );
                 let sink = Sink::then(silo, then);
-                crate::delivery::$flavor::send_into::<I, S>(silo, key.clone(), request, sink, (until, deadline, fresh)).await
+                crate::delivery::Delivery::<$kind>::send_into::<I, S>(silo, key.clone(), request, sink, (until, deadline, fresh)).await
             }
 
             /// Tell the silo of the one-shot timer `timer` of the grain `key`,

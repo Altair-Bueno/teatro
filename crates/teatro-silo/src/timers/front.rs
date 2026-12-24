@@ -226,7 +226,7 @@ macro_rules! flavor {
             use crate::cluster::CodecOf;
             use crate::config::TimersConfig;
             use crate::context::{Awaiting, Cx};
-            use crate::delivery::$flavor::Refusal;
+            use crate::delivery::Refusal;
             use crate::host::{Boot, ChannelsOf, Host, Sink};
             use crate::lookout::Lookout;
             use crate::stored::{Scans, StoredConfig};
@@ -286,7 +286,7 @@ macro_rules! flavor {
                 ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
                     let (target, name) = cx.id().key().clone();
                     let disarm = Disarm { name };
-                    let called = crate::delivery::$flavor::call::<S, Api<I, Q>, Disarm>(
+                    let called = crate::delivery::Delivery::<$kind>::call::<S, Api<I, Q>, Disarm>(
                         cx.silo(),
                         None,
                         target.key().clone(),
@@ -312,7 +312,7 @@ macro_rules! flavor {
                 $($front)*
             {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let forwarded = crate::delivery::$flavor::forward_to::<Api<I, Q>, S, _>(
+                let forwarded = crate::delivery::Delivery::<$kind>::forward_to::<Api<I, Q>, S, _>(
                     silo,
                     key,
                     (arm, Sink::awaiting(sender)),
@@ -329,7 +329,7 @@ macro_rules! flavor {
                     Err(Refusal::Remote(_, key, (arm, _sink))) => (key, arm),
                 };
                 let encoded = encoded::<S, I, Q>(silo, arm).ok_or(NoReply)?;
-                crate::delivery::$flavor::call::<S, Api<I, Q>, ArmEncoded>(silo, None, key, encoded)
+                crate::delivery::Delivery::<$kind>::call::<S, Api<I, Q>, ArmEncoded>(silo, None, key, encoded)
                     .await
                     .map_err(|_undelivered| NoReply)?
                     .reply()

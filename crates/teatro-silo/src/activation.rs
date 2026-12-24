@@ -246,6 +246,7 @@ macro_rules! flavor {
         $dispatch:ident,
         $spawn:ident :: $method:ident,
         $task:ty,
+        $kind:ty,
         [$($extra:tt)*],
         [$($activated:tt)*],
         [$($spawner:tt)*],
@@ -282,7 +283,8 @@ macro_rules! flavor {
             use crate::context::{Awaiting, Cx, Responder};
             use crate::crash::{fatal, fatal_call};
             use crate::delivery::refuse;
-            use crate::delivery::$flavor as delivery;
+            use crate::delivery;
+            use crate::delivery::Delivery;
             use crate::host::{
                 Activate, Ask, Asker, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Places, Reply,
                 Sink, Stop,
@@ -319,7 +321,7 @@ macro_rules! flavor {
             {
                 if let Some(asker) = Route::<I>::host(silo).asker().cloned() {
                     let _activator_gone =
-                        delivery::offer_for(silo, asker, None, loss, |loss| loss).await;
+                        Delivery::<$kind>::offer_for(silo, asker, None, loss, |loss| loss).await;
                 }
             }
 
@@ -340,7 +342,7 @@ macro_rules! flavor {
                 loop {
                     let until = delivery::until(silo, None);
                     let offered =
-                        delivery::offer(silo, activator.clone(), until, msg, |msg| {
+                        Delivery::<$kind>::offer(silo, activator.clone(), until, msg, |msg| {
                             Envelope::internal((), msg.into())
                         })
                         .await;
@@ -427,7 +429,7 @@ macro_rules! flavor {
                     }
                     let parked = alloc::vec![envelope];
                     let until = Some(cutoff);
-                    let lost = delivery::hand_back::<I, S>(silo, key.clone(), parked, until).await;
+                    let lost = Delivery::<$kind>::hand_back::<I, S>(silo, key.clone(), parked, until).await;
                     gave_up = gave_up.max(lost);
                     if silo.binding().now() < cutoff {
                         cutoff = next();
@@ -487,7 +489,7 @@ macro_rules! flavor {
                     let retired =
                         Retired::<I, S, Mail<I, S>> { key: key.clone(), generation, offer };
                     let _activator_gone = tell::<I, S, _>(silo, retired).await;
-                    if let Some(at) = delivery::hand_back::<I, S>(silo, key, leftovers, None).await {
+                    if let Some(at) = Delivery::<$kind>::hand_back::<I, S>(silo, key, leftovers, None).await {
                         tell_loss::<I, S>(silo, Ask::GaveUp(at)).await;
                     }
                 });
@@ -534,7 +536,7 @@ macro_rules! flavor {
                 $($stored)*
             {
                 let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let delivered = delivery::deliver::<StoreApi<G>, S, _>(
+                let delivered = Delivery::<$kind>::deliver::<StoreApi<G>, S, _>(
                     silo,
                     id.clone(),
                     msg,
@@ -1656,7 +1658,7 @@ macro_rules! flavor {
                     };
                     let until = delivery::until(silo, None);
                     let relocated = crate::activator::Relocated::<I, S> { key, peer, from };
-                    let _activator_gone = delivery::offer(silo, activator, until, relocated, |msg| {
+                    let _activator_gone = Delivery::<$kind>::offer(silo, activator, until, relocated, |msg| {
                         Envelope::internal((), msg.into())
                     })
                     .await;
@@ -2356,6 +2358,7 @@ flavor!(
     LocalDispatch,
     SpawnLocal::spawn_local,
     crate::binding::LocalTask,
+    crate::flavor::Local,
     [],
     [],
     [],
@@ -2372,6 +2375,7 @@ flavor!(
     Dispatch,
     Spawn::spawn,
     crate::binding::SendTask,
+    crate::flavor::Shared,
     [
         S: Sync,
         <S::Binding as Binding>::Sleep: Send,

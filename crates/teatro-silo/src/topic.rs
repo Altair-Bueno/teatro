@@ -475,6 +475,7 @@ macro_rules! flavor {
         $on_silo:ident,
         $subscriptions:ident,
         $task:ty,
+        $kind:ty,
         [$($send:tt)*],
         [$($common:tt)*],
         [$($frames:tt)*],
@@ -515,8 +516,8 @@ macro_rules! flavor {
                             let to = addressee::<SubscribersApi<T, J, R>, Publish<T>>();
                             $flavor::insist(silo, to, || {
                                 let key = subscribers.key().clone();
-                                let deadline = crate::delivery::$flavor::until(silo, None);
-                                let asked = crate::delivery::$flavor::attempt::<S, SubscribersApi<T, J, R>, _>(
+                                let deadline = crate::delivery::until(silo, None);
+                                let asked = crate::delivery::Delivery::<$kind>::attempt::<S, SubscribersApi<T, J, R>, _>(
                                     silo,
                                     Some(deadline),
                                     key,
@@ -778,7 +779,7 @@ macro_rules! flavor {
                             let delivering = $flavor::insist(silo, addressee::<J, M>(), move || {
                                 let delivery = M::from((context.clone(), item.clone()));
                                 let key = subscriber.key().clone();
-                                let asked = crate::delivery::$flavor::attempt::<S, J, _>(silo, None, key, delivery);
+                                let asked = crate::delivery::Delivery::<$kind>::attempt::<S, J, _>(silo, None, key, delivery);
                                 async move { confirmed(asked.await.map_err(|(_item, loss)| loss)?).await }
                             });
                             #[cfg(feature = "tracing")]
@@ -807,7 +808,7 @@ macro_rules! flavor {
                     .map(|subscribers| deliver(subscribers.to_vec(), item.clone()));
                 let first = chunks.next();
                 let others: Vec<$task> = chunks.collect();
-                let deadline = crate::delivery::$flavor::until(silo, cx.deadline());
+                let deadline = crate::delivery::until(silo, cx.deadline());
                 async move {
                     let Some(first) = first else {
                         return Ok(());
@@ -948,7 +949,7 @@ macro_rules! flavor {
                     let Some(spawner) = spawner else {
                         return Err(task);
                     };
-                    crate::delivery::$flavor::offer_for(silo, spawner, timeout, task, |task| {
+                    crate::delivery::Delivery::<$kind>::offer_for(silo, spawner, timeout, task, |task| {
                         Envelope::internal((), Run(task).into()).into_mailbox()
                     })
                     .await
@@ -974,7 +975,7 @@ macro_rules! flavor {
                 let to = (subscribers.interface, subscribers.version);
                 let missed = (subscribers.interface, subscribers.version, Fingerprint::message::<M>());
                 insist(silo, missed, move || {
-                    let called = crate::delivery::$flavor::call_unrouted::<S, M>(silo, to, key.clone(), payload.clone());
+                    let called = crate::delivery::Delivery::<$kind>::call_unrouted::<S, M>(silo, to, key.clone(), payload.clone());
                     async move { confirmed(called.await?).await }
                 })
             }
@@ -1100,6 +1101,7 @@ flavor!(
     LocalOnSilo,
     LocalSubscriptions,
     LocalTask,
+    crate::flavor::Local,
     [],
     [],
     [],
@@ -1120,6 +1122,7 @@ flavor!(
     OnSilo,
     Subscriptions,
     SendTask,
+    crate::flavor::Shared,
     [+ Send],
     [
         S: Sync,

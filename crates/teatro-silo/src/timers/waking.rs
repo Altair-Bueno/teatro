@@ -52,7 +52,7 @@ macro_rules! flavor {
                 let silo = self.silo;
                 let key = self.key.clone();
                 Box::pin(async move {
-                    match crate::delivery::$flavor::await_host::<J, S>(silo, key.clone()).await {
+                    match crate::delivery::Delivery::<$kind>::await_host::<J, S>(silo, key.clone()).await {
                         Whereabouts::Somewhere => {}
                         Whereabouts::Doubtful => return crate::clock::Told::Missed,
                         Whereabouts::Nowhere => {

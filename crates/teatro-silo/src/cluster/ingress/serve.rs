@@ -114,6 +114,7 @@ macro_rules! serve {
         $handle:ident,
         $spawn:ident :: $method:ident,
         $task:ty,
+        $kind:ty,
         [$($send:tt)*],
         [$($bounds:tt)*],
         [$($inbound:tt)*],

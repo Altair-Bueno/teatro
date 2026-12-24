@@ -44,8 +44,9 @@ use crate::context::outcome::EncodeReply;
 use crate::context::outcome::reply_into;
 use crate::context::send_local;
 use crate::context::send_shared;
-use crate::delivery::local;
-use crate::delivery::shared;
+use crate::delivery::Delivery;
+use crate::flavor::Local;
+use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 
 macro_rules! messaging {
@@ -62,7 +63,7 @@ macro_rules! messaging {
                 to: &GrainId<J>,
                 msg: M,
             ) -> impl Future<Output = Result<(), Undelivered<M>>> {
-                local::send::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg)
+                Delivery::<Local>::send::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg)
             }
         }
 
@@ -79,7 +80,7 @@ macro_rules! messaging {
                 to: &GrainId<J>,
                 msg: M,
             ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send {
-                shared::send::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg)
+                Delivery::<Shared>::send::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg)
             }
         }
 
@@ -97,7 +98,7 @@ macro_rules! messaging {
                 to: &GrainId<J>,
                 msg: M,
             ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>> {
-                let called = local::call::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg);
+                let called = Delivery::<Local>::call::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg);
                 async move {
                     called
                         .await
@@ -121,7 +122,7 @@ macro_rules! messaging {
                 to: &GrainId<J>,
                 msg: M,
             ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>> + Send {
-                let called = shared::call::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg);
+                let called = Delivery::<Shared>::call::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg);
                 async move {
                     called
                         .await
@@ -153,7 +154,7 @@ macro_rules! messaging {
                     send_local::<S, M, K, R>,
                     EncodeReply::replied::<J>(),
                 );
-                local::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)
+                Delivery::<Local>::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)
             }
         }
 
@@ -182,7 +183,7 @@ macro_rules! messaging {
                     send_shared::<S, M, K, R>,
                     EncodeReply::replied::<J>(),
                 );
-                shared::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)
+                Delivery::<Shared>::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)
             }
         }
     };
@@ -203,7 +204,7 @@ where
         key: &C::Key,
         msg: M,
     ) -> impl Future<Output = Result<M::Reply, CallError>> {
-        ask(local::call::<S, C, M>(
+        ask(Delivery::<Local>::call::<S, C, M>(
             self.silo,
             self.deadline,
             key.clone(),
@@ -225,7 +226,7 @@ where
         key: &C::Key,
         msg: M,
     ) -> impl Future<Output = Result<M::Reply, CallError>> + Send {
-        ask(shared::call::<S, C, M>(
+        ask(Delivery::<Shared>::call::<S, C, M>(
             self.silo,
             self.deadline,
             key.clone(),
@@ -243,7 +244,7 @@ where
     M: Message<Reply: Send>,
 {
     fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, CallError>> {
-        ask(local::call::<S, C, M>(
+        ask(Delivery::<Local>::call::<S, C, M>(
             self.silo,
             self.deadline,
             self.id.key().clone(),
@@ -265,7 +266,7 @@ where
         &mut self,
         msg: M,
     ) -> impl Future<Output = Result<M::Reply, CallError>> + Send {
-        ask(shared::call::<S, C, M>(
+        ask(Delivery::<Shared>::call::<S, C, M>(
             self.silo,
             self.deadline,
             self.id.key().clone(),

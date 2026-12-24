@@ -47,6 +47,7 @@ macro_rules! relay {
         $handle:ident,
         $spawn:ident :: $method:ident,
         $task:ty,
+        $kind:ty,
         [$($send:tt)*],
         [$($bounds:tt)*],
         [$($inbound:tt)*],
@@ -67,7 +68,8 @@ macro_rules! relay {
             use crate::cluster::ingress::prelude::*;
             use crate::cluster::ingress::receipts::{answers_for, gave_up, lose, need_of, outcome_frame, took, turn_of};
             use crate::cluster::Loss;
-            use crate::delivery::$flavor as delivery;
+            use crate::delivery;
+            use crate::delivery::Delivery;
             use crate::delivery::{Handed, Need, Times, Turn, confirmed_by};
             use crate::held_back::HeldBack;
             use crate::host::{Hold, Owed, Sink};
@@ -88,10 +90,10 @@ macro_rules! relay {
             {
                 Box::pin(async move {
                     if silo.network().is_some_and(|network| network.me == peer) {
-                        let _ingress_has_it = delivery::reroute(silo, frame, receipt).await;
+                        let _ingress_has_it = Delivery::<$kind>::reroute(silo, frame, receipt).await;
                         return;
                     }
-                    let _refused_or_sent = delivery::to_pinned(
+                    let _refused_or_sent = Delivery::<$kind>::to_pinned(
                         silo,
                         crate::cluster::links::<S>,
                         peer,
@@ -142,7 +144,7 @@ macro_rules! relay {
                 times.stamp(now, &mut frame.header);
                 let until = delivery::until(silo, times.waits_until());
                 let confirmed_by = confirmed_by(now, times.gives_up, times.ends);
-                delivery::hand(silo, peer, frame, until, confirmed_by, turn).await
+                Delivery::<$kind>::hand(silo, peer, frame, until, confirmed_by, turn).await
             }
 
             /// [`transmit`] `frame` to `holder`, which this silo knows to
@@ -163,7 +165,7 @@ macro_rules! relay {
             {
                 let handed = transmit(silo, holder.clone(), frame, times, turn).await;
                 if handed == Handed::Unconfirmed {
-                    delivery::evict::<I, S>(silo, at, holder, times.ends.and(times.gives_up)).await;
+                    Delivery::<$kind>::evict::<I, S>(silo, at, holder, times.ends.and(times.gives_up)).await;
                 }
                 handed
             }
@@ -294,7 +296,7 @@ macro_rules! relay {
                 let error = CallError::from(loss);
                 if let Some(continuation) = continuation {
                     let none = outcome_frame::<S>(continuation, Err(error), header.trace);
-                    let _ingress_has_it = delivery::reroute(silo, none, Sink::owing(Owed::to(held.clone(), need))).await;
+                    let _ingress_has_it = Delivery::<$kind>::reroute(silo, none, Sink::owing(Owed::to(held.clone(), need))).await;
                 }
                 if let Kind::Call(id) = header.kind {
                     let none = answer_frame::<S>(header, id, Err(error));
@@ -458,7 +460,7 @@ macro_rules! relay {
                 let need = need_of::<S>(&retry.frame);
                 times.stamp(silo.binding().now(), &mut retry.frame.header);
                 retry.frame.header.leave = leave;
-                let kept = delivery::aside(silo, None, retry, |retry| {
+                let kept = Delivery::<$kind>::aside(silo, None, retry, |retry| {
                     Envelope::new((), retry.into(), Sink::owing(Owed::to(held, need)), None)
                 });
                 if kept.await.is_ok()

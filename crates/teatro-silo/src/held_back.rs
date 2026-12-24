@@ -264,7 +264,7 @@ mod tests {
     /// another silo that holds the grain. Tells how many it heard, how long it
     /// waited, and its loss if it was given up.
     ///
-    /// [`call_unrouted`]: crate::delivery::local::call_unrouted
+    /// [`call_unrouted`]: crate::delivery::Delivery::call_unrouted
     fn unrouted(answers: &[Option<Unrouted>], left: Duration) -> (usize, Duration, Option<Loss>) {
         let mut held = HeldBack::default();
         let mut waited = Duration::ZERO;

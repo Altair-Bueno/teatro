@@ -77,8 +77,8 @@ where
 }
 
 macro_rules! dispatch {
-    ($handle:ident, $task:ty, $delivery:ident, [$($send:tt)*], [$($bounds:tt)*], [$($key:tt)*], [$($mail:tt)*]) => {
-        pub(in crate::activator) mod $delivery {
+    ($handle:ident, $task:ty, $flavor:ident, $kind:ty, [$($send:tt)*], [$($bounds:tt)*], [$($key:tt)*], [$($mail:tt)*]) => {
+        pub(in crate::activator) mod $flavor {
             use alloc::boxed::Box;
             use core::future::Future;
             use core::hash::Hash;
@@ -124,8 +124,8 @@ macro_rules! dispatch {
             {
                 let mut task = task;
                 loop {
-                    let until = crate::delivery::$delivery::until(silo, None);
-                    let spawning = crate::delivery::$delivery::forward::<SpawnApi<$task>, S, _>(
+                    let until = crate::delivery::until(silo, None);
+                    let spawning = crate::delivery::Delivery::<$kind>::forward::<SpawnApi<$task>, S, _>(
                         silo,
                         (),
                         task,
@@ -153,7 +153,7 @@ macro_rules! dispatch {
                 $($bounds)*
             {
                 let (sender, answer) = ChannelsOf::<S>::channel(crate::binding::Capacity::ONE);
-                let _answered_on_drop = crate::delivery::$delivery::to_pinned(
+                let _answered_on_drop = crate::delivery::Delivery::<$kind>::to_pinned(
                     silo,
                     crate::cluster::directory::<S>,
                     (),
@@ -195,8 +195,8 @@ macro_rules! dispatch {
                 let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
                     return;
                 };
-                let until = crate::delivery::$delivery::until(silo, None);
-                let _activator_gone = crate::delivery::$delivery::offer(
+                let until = crate::delivery::until(silo, None);
+                let _activator_gone = crate::delivery::Delivery::<$kind>::offer(
                     silo,
                     activator,
                     until,
@@ -261,7 +261,7 @@ macro_rules! dispatch {
                     return;
                 };
                 let msg = Release { interface: Fingerprint::interface::<I>(), key, number: claim };
-                let _directory_gone = crate::delivery::$delivery::to_pinned(
+                let _directory_gone = crate::delivery::Delivery::<$kind>::to_pinned(
                     silo,
                     crate::cluster::directory::<S>,
                     (),

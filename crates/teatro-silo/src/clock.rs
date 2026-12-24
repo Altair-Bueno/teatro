@@ -10,9 +10,7 @@ mod tasks;
 
 use alloc::boxed::Box;
 use core::any::Any;
-use core::future::Future;
 use core::hash::Hasher;
-use core::pin::Pin;
 use core::time::Duration;
 
 pub use self::grain::Clock;
@@ -32,9 +30,10 @@ pub use self::messages::WakeAt;
 pub(crate) use self::tasks::local;
 pub(crate) use self::tasks::shared;
 use crate::binding::Capacity;
-use crate::binding::LocalTask;
-use crate::binding::SendTask;
 use crate::config::HostConfig;
+pub use crate::flavor::ClockFlavor;
+pub use crate::flavor::Local;
+pub use crate::flavor::Shared;
 
 /// What a [`Clock`] holds for one grain it wakes: how to tell that grain it
 /// is due, and what tells it apart from every other grain the clock wakes,
@@ -85,48 +84,6 @@ pub enum Told {
         /// [outlives this silo](crate::Stores::outlives_silo).
         kept: bool,
     },
-}
-
-/// How a [`Clock`] runs: the task its sleeper runs to tell a grain it is
-/// due, and the [`Wake`] it keeps for that grain.
-pub trait ClockFlavor: Sized + 'static {
-    /// The task telling a grain it is due.
-    type Task: Future<Output = ()> + Unpin + 'static;
-    /// The task telling a grain it is due, and how that went.
-    type Telling: Future<Output = Told> + Unpin + 'static;
-    /// The [`Wake`] of a grain, boxed in a [`WakeAt`].
-    type Wake: ?Sized + Wake<Self>;
-    /// What takes what a clock hands over, boxed in a [`Flush`].
-    type HandOver: ?Sized + FnOnce(Flushed<Self>);
-    /// What takes the count of a [`Settle`], boxed in it, and tells whether
-    /// anybody still wants it.
-    type Settled: ?Sized + FnOnce(usize) -> bool;
-}
-
-/// The clock of a silo running local grains, whose tasks are
-/// [`LocalTask`]s.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Local {}
-
-/// The clock of a silo running `Send` grains, whose tasks are
-/// [`SendTask`]s.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Shared {}
-
-impl ClockFlavor for Local {
-    type Task = LocalTask;
-    type Telling = Pin<Box<dyn Future<Output = Told>>>;
-    type Wake = dyn Wake<Self>;
-    type HandOver = dyn FnOnce(Flushed<Self>);
-    type Settled = dyn FnOnce(usize) -> bool;
-}
-
-impl ClockFlavor for Shared {
-    type Task = SendTask;
-    type Telling = Pin<Box<dyn Future<Output = Told> + Send>>;
-    type Wake = dyn Wake<Self> + Send + Sync;
-    type HandOver = dyn FnOnce(Flushed<Self>) + Send;
-    type Settled = dyn FnOnce(usize) -> bool + Send + Sync;
 }
 
 /// Settings of a silo's [`Clock`].

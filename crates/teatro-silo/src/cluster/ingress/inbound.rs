@@ -6,6 +6,7 @@ macro_rules! inbound {
         $handle:ident,
         $spawn:ident :: $method:ident,
         $task:ty,
+        $kind:ty,
         [$($send:tt)*],
         [$($bounds:tt)*],
         [$($inbound:tt)*],
@@ -28,7 +29,9 @@ macro_rules! inbound {
             use crate::cluster::ingress::receipts::{answers_for, decline, give_up, need_of, outcome_frame, respond, route_for, took, turn_of};
             use crate::cluster::ingress::relay::$flavor::{abandon, answer_frame, forward, keep_again, rest, send_frame, transmit_to};
             use crate::cluster::{CodecOf, Encoded, Loss};
-            use crate::delivery::$flavor as delivery;
+            use crate::delivery;
+            use crate::delivery::Delivery;
+            use crate::delivery::Refusal;
             use crate::delivery::{Handed, Need, Times};
             use crate::host::{Continue, Hold, Owed, Sink};
             use crate::spawner::{spawn_detached, try_spawn_with};
@@ -75,7 +78,7 @@ macro_rules! inbound {
                         let name = <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(header.message);
                         crate::trace::Cause::frame(&header, &origin, name)
                     };
-                    let delivered = delivery::deliver_to::<I, S, _, _>(
+                    let delivered = Delivery::<$kind>::deliver_to::<I, S, _, _>(
                         silo,
                         crate::cluster::routed::<I, S>,
                         key,
@@ -98,7 +101,7 @@ macro_rules! inbound {
                         return;
                     };
                     let (sink, wait, loss) = match refusal {
-                        delivery::Refusal::Remote(holder, at, (_, sink)) => {
+                        Refusal::Remote(holder, at, (_, sink)) => {
                             match transmit_to::<I, S>(silo, (holder, at), frame.clone(), times, &mut turn).await {
                                 Handed::Taken => return sink.release(),
                                 Handed::Unconfirmed => {
@@ -109,15 +112,15 @@ macro_rules! inbound {
                             (sink, Duration::ZERO, Loss::Unreachable)
                         }
                         // Not as refused, which would say that its grain is full.
-                        delivery::Refusal::Fenced(lapse_in, _, (_, sink)) => {
+                        Refusal::Fenced(lapse_in, _, (_, sink)) => {
                             (sink, lapse_in, kept.loss(Loss::Unreachable))
                         }
-                        delivery::Refusal::Full((_, sink)) => {
+                        Refusal::Full((_, sink)) => {
                             // Its leave ended: it is offered no more.
                             frame.header.leave = Some(Duration::ZERO);
                             (sink, Duration::ZERO, Loss::Refused)
                         }
-                        delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Ended((_, sink)) => {
+                        Refusal::Refused((_, sink)) | Refusal::Ended((_, sink)) => {
                             return give_up(silo, (header, &origin), (need, kept.loss(Loss::Refused)), sink, receipt);
                         }
                     };
@@ -304,7 +307,7 @@ macro_rules! inbound {
                     loop {
                         #[cfg(feature = "tracing")]
                         let cause = crate::trace::Cause::frame(&header, &origin, name);
-                        let delivered = delivery::deliver_to::<I, S, _, _>(
+                        let delivered = Delivery::<$kind>::deliver_to::<I, S, _, _>(
                             silo,
                             crate::cluster::routed::<I, S>,
                             key,
@@ -326,9 +329,9 @@ macro_rules! inbound {
                         let Err(refusal) = delivered else {
                             return took(receipt);
                         };
-                        drop(matches!(refusal, delivery::Refusal::Remote(..)).then(|| entering.take()));
+                        drop(matches!(refusal, Refusal::Remote(..)).then(|| entering.take()));
                         (key, value) = match refusal {
-                            delivery::Refusal::Remote(holder, at, (request, sink)) if attempt.again() => {
+                            Refusal::Remote(holder, at, (request, sink)) if attempt.again() => {
                                 match transmit_to::<I, S>(silo, (holder, at.clone()), frame.clone(), times, &mut None).await {
                                     Handed::Taken => {
                                         sink.release();
@@ -344,13 +347,13 @@ macro_rules! inbound {
                                 }
                                 (at, (request, sink))
                             }
-                            delivery::Refusal::Remote(holder, at, value) if !fresh && holder == origin => (at, value),
-                            delivery::Refusal::Remote(holder, _, (_, sink))
+                            Refusal::Remote(holder, at, value) if !fresh && holder == origin => (at, value),
+                            Refusal::Remote(holder, _, (_, sink))
                                 if header.kind == Kind::Send && header.hops > 0 && holder == peer =>
                             {
                                 return give_up(silo, (header, &origin), (need, Loss::Lost), sink, receipt);
                             }
-                            delivery::Refusal::Remote(holder, at, (_, sink)) => {
+                            Refusal::Remote(holder, at, (_, sink)) => {
                                 let receipt = answers_for(receipt);
                                 if let Err(loss) = forward::<I, S>(silo, origin.clone(), (holder, at), frame, times).await {
                                     return give_up(silo, (header, &origin), (need, loss), sink, receipt);
@@ -358,25 +361,25 @@ macro_rules! inbound {
                                 sink.release();
                                 return took(receipt);
                             }
-                            delivery::Refusal::Fenced(lapse_in, _, (_, sink)) if !waits => {
+                            Refusal::Fenced(lapse_in, _, (_, sink)) if !waits => {
                                 sink.release();
                                 return decline(receipt, crate::Declined::Fenced(lapse_in));
                             }
-                            delivery::Refusal::Fenced(lapse_in, at, (request, sink)) => {
+                            Refusal::Fenced(lapse_in, at, (request, sink)) => {
                                 if !crate::delivery::wait_out(silo, lapse_in, until).await {
                                     return give_up(silo, (header, &origin), (need, kept.loss(Loss::Refused)), sink, receipt);
                                 }
                                 (at, (request, sink))
                             }
-                            delivery::Refusal::Full((_, sink)) if declines => {
+                            Refusal::Full((_, sink)) if declines => {
                                 sink.release();
                                 return decline(receipt, crate::Declined::Full);
                             }
-                            delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Full((_, sink)) | delivery::Refusal::Ended((_, sink)) if receipt.awaited().is_some() && (declines || !call) => {
+                            Refusal::Refused((_, sink)) | Refusal::Full((_, sink)) | Refusal::Ended((_, sink)) if receipt.awaited().is_some() && (declines || !call) => {
                                 sink.release();
                                 return decline(receipt, crate::Declined::Busy);
                             }
-                            delivery::Refusal::Refused((_, sink)) | delivery::Refusal::Full((_, sink)) | delivery::Refusal::Ended((_, sink)) => {
+                            Refusal::Refused((_, sink)) | Refusal::Full((_, sink)) | Refusal::Ended((_, sink)) => {
                                 return give_up(silo, (header, &origin), (need, kept.loss(Loss::Refused)), sink, receipt);
                             }
                         };

@@ -48,6 +48,7 @@ macro_rules! grain {
         $handle:ident,
         $spawn:ident :: $method:ident,
         $task:ty,
+        $kind:ty,
         [$($send:tt)*],
         [$($bounds:tt)*],
         [$($inbound:tt)*],
@@ -79,7 +80,8 @@ macro_rules! grain {
             use crate::cluster::ingress::requests::Requests;
             use crate::cluster::{Answer, Callee, GivenBack, Joining, Loss, Network, Queues};
             use crate::config::HostConfig;
-            use crate::delivery::$flavor as delivery;
+            use crate::delivery;
+            use crate::delivery::Delivery;
             use crate::delivery::{Times, Turn};
             use crate::host::{Boot, Drained, Hold, Hooks, Owed, Sink};
             use crate::crash::fatal;
@@ -255,7 +257,7 @@ macro_rules! grain {
                 $($bounds)*
             {
                 let (told, mut tells) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let asked = delivery::to_pinned(
+                let asked = Delivery::<$kind>::to_pinned(
                     silo,
                     crate::cluster::calls::<S>,
                     (),
@@ -439,7 +441,7 @@ macro_rules! grain {
                     let kept = Kept { from, frame, times, loss, drained, held };
                     let _of_an_earlier_run = keeping.calls.insert(call.clone(), kept);
                     let calls = crate::cluster::calls::<S>;
-                    let told = delivery::to_pinned(silo, calls, (), back, None, |key, back| {
+                    let told = Delivery::<$kind>::to_pinned(silo, calls, (), back, None, |key, back| {
                         Envelope::internal(key, back.into())
                     });
                     if told.await.is_ok() {
@@ -515,7 +517,7 @@ macro_rules! grain {
                 $($bounds)*
             {
                 let calls = crate::cluster::calls::<S>;
-                let _calls_gone = delivery::to_pinned(silo, calls, (), answer, None, |key, answer| {
+                let _calls_gone = Delivery::<$kind>::to_pinned(silo, calls, (), answer, None, |key, answer| {
                     Envelope::internal(key, answer.into())
                 })
                 .await;
