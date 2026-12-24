@@ -143,7 +143,7 @@ mod tests {
 
     #[test]
     fn an_older_progress_takes_nothing_back() {
-        let at = HEARD - NANO;
+        let at = HEARD.saturating_sub(NANO);
         assert_eq!(heard_of(HEARD, at, HEARD, ACK_WAIT), HEARD);
     }
 }

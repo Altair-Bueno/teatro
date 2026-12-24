@@ -129,7 +129,7 @@ struct Work {
 
 impl Work {
     fn heard(&self) -> Duration {
-        NOW - STEP * self.silent.into()
+        NOW.saturating_sub(STEP * self.silent.into())
     }
 
     /// A sign of progress sent now is confirmed at once.

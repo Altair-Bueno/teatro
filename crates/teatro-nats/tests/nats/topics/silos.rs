@@ -14,14 +14,17 @@ use futures_util::future;
 use futures_util::future::join_all;
 use rstest::rstest;
 use teatro::Activation as _;
+use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::NoReply;
 use teatro::Virtual;
+use teatro::runtime::Fingerprint;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
 use teatro::system::LinkApi;
+use teatro::system::Loss;
 use teatro::system::Publish;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
@@ -29,6 +32,7 @@ use teatro::system::SubscribersApi;
 use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
+use teatro::system::Undeliverable;
 use teatro_nats::HandOut;
 use teatro_nats::LinkConfig;
 use teatro_nats::NatsDirectory;
@@ -235,6 +239,7 @@ pub(crate) struct Paper {
     binding: Tokio,
     config: SiloConfig,
     told: mpsc::UnboundedSender<Told>,
+    lost: Option<mpsc::UnboundedSender<Undeliverable<Peer>>>,
     held: fn(Kind, u32) -> bool,
     gate: Option<Gate>,
     spawner: Host<SpawnApi<SendTask>, Self>,
@@ -265,6 +270,13 @@ impl Silo for Paper {
     fn network(&self) -> Option<&Network<Self>> {
         self.network.as_ref()
     }
+
+    /// Tell the test of a message the silo gave up.
+    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
+        if let Some(lost) = &self.lost {
+            let _test_over = lost.send(undeliverable.clone());
+        }
+    }
 }
 
 teatro_silo::routes!(Paper {
@@ -292,6 +304,8 @@ pub(crate) fn gate() -> (oneshot::Sender<()>, Gate) {
 pub(crate) struct Plan {
     pub(crate) at: u8,
     pub(crate) told: mpsc::UnboundedSender<Told>,
+    /// Hears of the messages it gives up.
+    pub(crate) lost: Option<mpsc::UnboundedSender<Undeliverable<Peer>>>,
     /// Whether it hands items out.
     pub(crate) serves: bool,
     /// The subscribers that answer only once `gate` is open.
@@ -299,6 +313,7 @@ pub(crate) struct Plan {
     pub(crate) gate: Option<Gate>,
     pub(crate) stream: TopicStreamConfig,
     pub(crate) topic: NatsTopicConfig,
+    pub(crate) config: SiloConfig,
 }
 
 impl Plan {
@@ -306,11 +321,15 @@ impl Plan {
         Self {
             at,
             told: told.clone(),
+            lost: None,
             serves: true,
             held: |_, _| false,
             gate: None,
             stream: TopicStreamConfig::default(),
             topic: NatsTopicConfig::builder().ack_wait(WAIT).build(),
+            config: SiloConfig::builder()
+                .response_timeout(RESPONSE_TIMEOUT)
+                .build(),
         }
     }
 }
@@ -400,11 +419,13 @@ async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let Plan {
         at,
         told,
+        lost,
         serves,
         held,
         gate,
         stream,
         topic,
+        config: silo_config,
     } = plan;
     let link = LinkConfig::default();
     let listener = NatsListener::bind(nats.clone(), &link, teatro_tokio::seed().unwrap())
@@ -455,10 +476,9 @@ async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let silo: &'static Paper = Box::leak(Box::new(Paper {
         at,
         binding,
-        config: SiloConfig::builder()
-            .response_timeout(RESPONSE_TIMEOUT)
-            .build(),
+        config: silo_config,
         told,
+        lost,
         held,
         gate,
         spawner: shared::spawner(&mut boot, config()),
@@ -518,11 +538,25 @@ pub(crate) async fn subscribe(client: Client<Paper>, kind: Kind, key: u32, strea
 
 /// Publish, and tell whether the publisher was answered.
 pub(crate) async fn publish(client: Client<Paper>, stream: u32, item: u32) -> bool {
+    published(client, stream, item).await.is_ok()
+}
+
+/// Publish, and return what the publisher hears.
+async fn published(client: Client<Paper>, stream: u32, item: u32) -> Result<(), CallError> {
     let id = GrainId::<TopicApi<News>>::new(stream);
     match client.request(&id, Publish(item)).await {
-        Ok(awaiting) => awaiting.reply().await.is_ok(),
-        Err(_undelivered) => false,
+        Ok(awaiting) => awaiting.reply().await,
+        Err(undelivered) => Err(undelivered.error()),
     }
+}
+
+/// The next message that a silo gave up: which one, and why.
+async fn given_up(lost: &mut mpsc::UnboundedReceiver<Undeliverable<Peer>>) -> (Fingerprint, Loss) {
+    let given_up = timeout(DUE, lost.recv())
+        .await
+        .unwrap_or_else(|_| panic!("nothing was given up in time"))
+        .unwrap();
+    (given_up.header.message, given_up.loss)
 }
 
 pub(crate) async fn next(told: &mut mpsc::UnboundedReceiver<Told>) -> Told {
@@ -676,6 +710,79 @@ async fn a_subscriber_that_subscribes_and_publishes_in_its_turn_holds_nobody_up(
     silo.stop().await;
 }
 
+/// The settings of a silo that waits longer for its subscribers than a test
+/// holds them.
+fn patient() -> SiloConfig {
+    SiloConfig::builder()
+        .response_timeout(Duration::from_secs(60))
+        .build()
+}
+
+/// The servers hand an item out again once they did not hear of it for one ack
+/// wait.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_being_handed_out_for_long_is_not_repeated(#[future(awt)] nats: Option<Server>) {
+    const LONG: Duration = Duration::from_secs(2);
+    let Some(server) = nats else { return };
+    let (told, mut heard) = mpsc::unbounded_channel();
+    let (open, gate) = gate();
+    let plan = Plan {
+        held: |_, _| true,
+        gate: Some(gate),
+        topic: NatsTopicConfig::builder().ack_wait(LONG).build(),
+        config: patient(),
+        ..Plan::new(1, &told)
+    };
+    let silo = start(server.connect().await, plan).await;
+    subscribe(silo.client, Kind::First, 1, 1).await;
+    subscribe(silo.client, Kind::Second, 2, 1).await;
+    assert!(publish(silo.client, 1, 1).await);
+    until_heard(&mut heard, &[(Kind::First, 1, 1), (Kind::Second, 2, 1)]).await;
+    let more = timeout(LONG * 3, heard.recv()).await;
+    assert!(more.is_err(), "heard {more:?}");
+    consumers_are(&server, |info| {
+        (info.num_ack_pending, info.num_redelivered) == (1, 0)
+    })
+    .await;
+    open.send(()).unwrap();
+    emptied(&server).await;
+    silo.stop().await;
+}
+
+/// It is lost for the subscriber that did not answer, and settled, so that it
+/// takes no place for ever.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_its_subscriber_does_not_answer_is_reported_and_settled(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let (told, mut heard) = mpsc::unbounded_channel();
+    let (lost, mut losses) = mpsc::unbounded_channel();
+    let (open, gate) = gate();
+    let plan = Plan {
+        lost: Some(lost),
+        held: |_, _| true,
+        gate: Some(gate),
+        config: SiloConfig::builder()
+            .response_timeout(RESPONSE_TIMEOUT)
+            .delivery_attempts(Capacity::ONE)
+            .build(),
+        ..Plan::new(1, &told)
+    };
+    let silo = start(server.connect().await, plan).await;
+    subscribe(silo.client, Kind::First, 1, 1).await;
+    assert!(publish(silo.client, 1, 1).await);
+    until_heard(&mut heard, &[(Kind::First, 1, 1)]).await;
+    let expected = (Fingerprint::message::<first::Heard>(), Loss::Lost);
+    assert_eq!(given_up(&mut losses).await, expected);
+    emptied(&server).await;
+    assert!(losses.try_recv().is_err(), "reported twice");
+    open.send(()).unwrap();
+    silo.stop().await;
+}
+
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_clean_stop_repeats_nothing(#[future(awt)] nats: Option<Server>) {
@@ -691,6 +798,7 @@ async fn a_clean_stop_repeats_nothing(#[future(awt)] nats: Option<Server>) {
         held: |_, _| true,
         gate: Some(gate),
         topic: one,
+        config: patient(),
         ..Plan::new(1, &told)
     };
     let mut leaving = start(server.connect().await, plan).await;
@@ -701,6 +809,8 @@ async fn a_clean_stop_repeats_nothing(#[future(awt)] nats: Option<Server>) {
         assert!(publish(leaving.client, stream, stream).await);
     }
     let begun = next(&mut heard).await;
+    // There is room for one at once.
+    quiet(&mut heard).await;
     let ended = leaving.halt();
     open.send(()).unwrap();
     timeout(DUE, ended).await.unwrap().unwrap();
@@ -807,7 +917,9 @@ async fn a_full_stream_refuses_items_and_keeps_the_old_ones(#[future(awt)] nats:
     };
     let max = NonZeroU64::MIN.saturating_add(2047);
     let small = || TopicStreamConfig::builder().max_bytes(max).build();
+    let (lost, mut losses) = mpsc::unbounded_channel();
     let plan = Plan {
+        lost: Some(lost),
         serves: false,
         stream: small(),
         topic: topic(),
@@ -823,9 +935,12 @@ async fn a_full_stream_refuses_items_and_keeps_the_old_ones(#[future(awt)] nats:
         taken.push((Kind::First, 1, item));
     }
     assert!(!taken.is_empty() && taken.len() < 200, "{}", taken.len());
+    let expected = (Fingerprint::message::<Publish<News>>(), Loss::Lost);
+    assert_eq!(given_up(&mut losses).await, expected);
     let stored = kept(&server, &small().stream).await;
     assert_eq!(stored, u64::try_from(taken.len()).unwrap());
     full.stop().await;
+    assert!(losses.try_recv().is_err(), "reported twice");
     let plan = Plan {
         stream: small(),
         topic: topic(),
@@ -835,6 +950,83 @@ async fn a_full_stream_refuses_items_and_keeps_the_old_ones(#[future(awt)] nats:
     until_heard(&mut heard, &taken).await;
     emptied(&server).await;
     draining.stop().await;
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_too_large_to_publish_is_reported(#[future(awt)] nats: Option<Server>) {
+    // Encoded in two bytes.
+    const LARGE: u32 = 128;
+    let Some(server) = nats else { return };
+    let (told, _heard) = mpsc::unbounded_channel();
+    let (lost, mut losses) = mpsc::unbounded_channel();
+    let plan = Plan {
+        lost: Some(lost),
+        serves: false,
+        topic: NatsTopicConfig::builder().max_encoded_len(1).build(),
+        ..Plan::new(1, &told)
+    };
+    let silo = start(server.connect().await, plan).await;
+    assert!(publish(silo.client, 1, LARGE - 1).await);
+    let answer = published(silo.client, 1, LARGE).await;
+    assert_eq!(answer, Err(CallError::NoReply));
+    let expected = (Fingerprint::message::<Publish<News>>(), Loss::Undecodable);
+    assert_eq!(given_up(&mut losses).await, expected);
+    silo.stop().await;
+    assert!(losses.try_recv().is_err(), "reported twice");
+}
+
+/// What it published may still arrive once NATS is back.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_published_while_nats_is_away_is_reported(#[future(awt)] nats: Option<Server>) {
+    let Some(mut server) = nats else { return };
+    let (told, _heard) = mpsc::unbounded_channel();
+    let (lost, mut losses) = mpsc::unbounded_channel();
+    let plan = Plan {
+        lost: Some(lost),
+        serves: false,
+        topic: NatsTopicConfig::builder()
+            .resend_every(Duration::from_millis(100))
+            .resend_for(Duration::from_millis(500))
+            .build(),
+        config: patient(),
+        ..Plan::new(1, &told)
+    };
+    let silo = start(server.connect().await, plan).await;
+    server.crash().await;
+    let answer = published(silo.client, 1, 1).await;
+    assert_eq!(answer, Err(CallError::NoReply));
+    let expected = (Fingerprint::message::<Publish<News>>(), Loss::Lost);
+    assert_eq!(given_up(&mut losses).await, expected);
+    server.restart().await;
+    silo.stop().await;
+}
+
+/// The one that comes second finds a stream whose settings are not its own.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_with_other_settings_open_one_stream_at_once(#[future(awt)] nats: Option<Server>) {
+    const WINDOWS: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(90)];
+    let Some(server) = nats else { return };
+    let clients = [server.connect().await, server.connect().await].map(jetstream::new);
+    let binding = Tokio::current().unwrap();
+    for round in 0..10 {
+        let configs = WINDOWS.map(|window| {
+            TopicStreamConfig::builder()
+                .stream(format!("raced-{round}"))
+                .prefix(format!("raced.{round}"))
+                .duplicate_window(window)
+                .build()
+        });
+        let opening = clients
+            .iter()
+            .zip(&configs)
+            .map(|(client, config)| TopicStream::open(client, &binding, Postcard, config));
+        for opened in join_all(opening).await {
+            assert!(opened.is_ok(), "round {round}: {opened:?}");
+        }
+    }
 }
 
 #[rstest]
@@ -958,6 +1150,7 @@ async fn a_stream_that_would_delete_consumers_is_refused(#[future(awt)] nats: Op
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_consumer_that_would_drop_items_is_mended(#[future(awt)] nats: Option<Server>) {
+    const ACK_WAIT: Duration = Duration::from_secs(7);
     let Some(server) = nats else { return };
     let context = jetstream::new(server.connect().await);
     let binding = Tokio::current().unwrap();
@@ -965,7 +1158,7 @@ async fn a_consumer_that_would_drop_items_is_mended(#[future(awt)] nats: Option<
     let stream = TopicStream::open(&context, &binding, Postcard, &config)
         .await
         .unwrap();
-    let topic = NatsTopicConfig::default();
+    let topic = NatsTopicConfig::builder().ack_wait(ACK_WAIT).build();
     let open = || {
         stream
             .topic::<News>()
@@ -992,12 +1185,14 @@ async fn a_consumer_that_would_drop_items_is_mended(#[future(awt)] nats: Option<
         ..Default::default()
     };
     kept.create_consumer(worse).await.unwrap();
-    assert_eq!(limits().await.max_deliver, 1);
+    let changed = limits().await;
+    assert_eq!(changed.max_deliver, 1);
+    assert_ne!(changed.ack_wait, ACK_WAIT);
     let _topic = open().await.unwrap();
     let mended = limits().await;
     assert_eq!(mended.max_deliver, -1);
     assert_eq!(mended.inactive_threshold, Duration::ZERO);
-    assert_eq!(mended.ack_wait, good.ack_wait);
+    assert_eq!(mended.ack_wait, ACK_WAIT);
 }
 
 #[rstest]
