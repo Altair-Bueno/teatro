@@ -301,7 +301,7 @@ struct World {
 impl World {
     fn new(silo: &'static Node, prefer_own_silo: bool, left: Budget) -> Self {
         let (fences, standings) = Wires::channel(Capacity::Unbounded);
-        let (starting, _) = Wires::channel(Capacity::ONE);
+        let (asker, _) = Wires::channel(Capacity::ONE);
         let locating = Locating {
             locations: Capacity::Unbounded,
             ttl: None,
@@ -316,7 +316,7 @@ impl World {
                 Mode::PerKey,
                 mailbox,
                 locating,
-                (standings, starting),
+                (standings, asker, None),
             ),
             _fences: fences,
             holder: None,
@@ -1211,6 +1211,7 @@ fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
 /// The activator of a stateless grain of `silo`.
 fn hired() -> Activator<ModelApi, Node, (), u32> {
     let (_, standings) = Wires::channel(Capacity::ONE);
+    let (asker, _) = Wires::channel(Capacity::ONE);
     let (starting, _) = Wires::channel(Capacity::ONE);
     let locating = Locating {
         locations: Capacity::Unbounded,
@@ -1223,7 +1224,7 @@ fn hired() -> Activator<ModelApi, Node, (), u32> {
         Mode::PerRequest,
         Capacity::ONE,
         locating,
-        (standings, starting),
+        (standings, asker, Some(starting)),
     )
 }
 

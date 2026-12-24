@@ -132,11 +132,11 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         replies: &[Asking<I, S, Q>],
         fenced: Option<Duration>,
     ) {
-        if self.mode == Mode::PerRequest
+        if let Some(starting) = &self.starting
             && let Some(ending) = active.finished.take()
         {
             let _read_before_the_next_turn =
-                ChannelsOf::<S>::try_send(&self.starting, Ask::Started(ending));
+                ChannelsOf::<S>::try_send(starting, Ask::Started(ending));
         }
         match fenced {
             Some(lapse) => {

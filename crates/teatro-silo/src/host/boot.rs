@@ -333,7 +333,7 @@ impl<S: Silo> Boot<S> {
     }
 
     /// [`asks`](Self::asks), for an activator, which drains wait for before
-    /// any other pinned grain, and where it tells itself what it started.
+    /// any other pinned grain, and where its activations tell what they lost.
     pub(crate) fn activator_asks(&mut self) -> (Asker<S>, Asks<S>) {
         let (asker, asks) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         self.waits.activators.push(asker.clone());

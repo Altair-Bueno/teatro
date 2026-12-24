@@ -83,18 +83,20 @@ macro_rules! activators {
                 $($interface)*
             {
                 let (fencing, fences) = ChannelsOf::<S>::channel(Capacity::Unbounded);
-                let (started, asks) = boot.activator_asks();
-                let asker = started.clone();
+                let (asker, asks) = boot.activator_asks();
+                let (starting, started) = (mode == Mode::PerRequest)
+                    .then(|| ChannelsOf::<S>::channel(Capacity::Unbounded))
+                    .unzip();
                 let activator = Activator::new(
                     activate,
                     places.allows,
                     mode,
                     config.mailbox,
                     Locating::of(config),
-                    (fences, started),
+                    (fences, asker.clone(), starting),
                 );
                 let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
-                let backlog = Backlog::new(inbox, asks, config.activator);
+                let backlog = Backlog::new(inbox, asks, config.activator).hearing(started);
                 boot.defer(move |silo| {
                     if mode == Mode::Remote && silo.network().is_none() {
                         return Ok(());

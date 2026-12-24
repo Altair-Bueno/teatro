@@ -12,7 +12,7 @@
 //!   it: that outcome counts as lost here;
 //! - a channel of the drains without room;
 //! - what wakes the spawner: it hears a drain, or that a task ended, at any
-//!   time after it happened.
+//!   time after it happened; [`wakes`] has that.
 
 extern crate std;
 
@@ -48,6 +48,8 @@ use crate::host::Host;
 use crate::host::Lanes;
 use crate::host::Mailbox;
 use crate::spawner::Underway;
+
+mod wakes;
 
 type Wires = ChannelsOf<Node>;
 

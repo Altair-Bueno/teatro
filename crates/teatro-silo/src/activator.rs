@@ -418,9 +418,11 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     fences: StandingReceiver<S>,
     /// While the silo is fenced, the instant its claims lapse.
     lapse: Option<Duration>,
+    /// Reaches the activator itself, as the silo's drains do.
+    asker: Asker<S>,
     /// Where it tells its own loop of the stateless activations it starts,
-    /// which the silo's drains wait for.
-    starting: Asker<S>,
+    /// which the silo's drains wait for: `None` when it starts no such.
+    starting: Option<Asker<S>>,
 }
 
 impl<I: GrainInterface, S: Silo, F, Q: 'static> fmt::Debug for Activator<I, S, F, Q> {
@@ -463,7 +465,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         mode: Mode,
         mailbox: Capacity,
         locating: Locating,
-        (fences, starting): (StandingReceiver<S>, Asker<S>),
+        (fences, asker, starting): (StandingReceiver<S>, Asker<S>, Option<Asker<S>>),
     ) -> Self {
         Self {
             slots: Slots::new(),
@@ -484,6 +486,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             letting_go: None,
             fences,
             lapse: None,
+            asker,
             starting,
         }
     }

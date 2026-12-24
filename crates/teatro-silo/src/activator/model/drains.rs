@@ -240,7 +240,7 @@ impl Overlap {
             Mode::PerKey,
             Capacity::from_const(8),
             locating,
-            (standings, asker.clone()),
+            (standings, asker.clone(), None),
         );
         let (reply, _answer) = Wires::channel(Capacity::ONE);
         let Plan::Claim(_, claim) = activator.decide(silo, resolve(reply, false, false)) else {

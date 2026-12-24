@@ -352,7 +352,7 @@ macro_rules! dispatch {
                     if !this.abandoned.is_empty() || !this.turned_away.is_empty() {
                         let turned_away = core::mem::take(&mut this.turned_away);
                         let abandoned = core::mem::take(&mut this.abandoned);
-                        let asker = this.starting.clone();
+                        let asker = this.asker.clone();
                         let giving_up = Box::pin(give_up_abandoned::<I, S, Q>(silo, turned_away, abandoned, asker));
                         let ((), _fenced) = fencing(this, silo, giving_up).await;
                     }
