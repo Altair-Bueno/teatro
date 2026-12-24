@@ -246,9 +246,9 @@ pub struct CertificateAuthenticatorConfig {
 /// As a guard, a certificate that is not good yet (`notBefore`) by the clock is
 /// refused, which such a silo finds of every certificate issued later after
 /// 1970 than it has been running. One said to be good since 1970 or before
-/// passes. The transport checks both dates too. Where its clock is ahead of the
-/// silo's, a certificate issued moments ago may be refused until the silo's
-/// clock catches up.
+/// passes. Whoever vouches for the certificate checks both dates too. Where its
+/// clock is ahead of the silo's, a certificate issued moments ago may be
+/// refused until the silo's clock catches up.
 #[derive_where(Debug, Clone, Default, PartialEq, Eq)]
 #[derive(Dispatch)]
 pub struct CertificateAuthenticator<B> {

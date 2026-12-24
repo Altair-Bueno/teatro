@@ -1601,7 +1601,6 @@ where
         let Some(session) = self.shard.open.get_mut(key) else {
             return held.answer(Answer::Refused(Refusal::Closed));
         };
-        let subject = session.subject.clone();
         let resource = |key: Option<Vec<u8>>| Resource {
             interface: header.interface,
             version: header.version,
@@ -1635,7 +1634,7 @@ where
                 };
                 session.asking.insert(ticket, alone);
                 let question = Decide {
-                    subject,
+                    subject: session.subject.clone(),
                     resource: asked,
                     action,
                     context: session.context(),
@@ -1654,7 +1653,7 @@ where
                     },
                 );
                 let question = Decide {
-                    subject,
+                    subject: session.subject.clone(),
                     resource: resource(None),
                     action,
                     context: session.context(),

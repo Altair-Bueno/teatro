@@ -1,6 +1,6 @@
 # The router for untrusted peers
 
-How peers outside a domain reach its grains. The built part is the core, the `AuthenticateApi` and `AuthorizeApi` plugs, `TokenAuthenticator`, `CertificateAuthenticator` with its `AttributeTable`, `GrantsFromSubject`, `RulePolicy`, cutting a peer off while the border runs (`reauthenticate`), the HTTP front-end, the gRPC border binding, and what an edge needs to be a domain of its own (`Beyond`, `RouteTable`, `Alone`, `LocalBorder`), all in `crates/teatro-router`; its crate rustdoc and `RouterConfig` hold the facts. Trusted links bind a frame's sender to the transport: `Senders` in `crates/teatro-tonic`, and the subjects of `crates/teatro-nats` (`wire.rs`).
+How peers outside a domain reach its grains. The built part is the core, the `AuthenticateApi` and `AuthorizeApi` plugs, `TokenAuthenticator`, `CertificateAuthenticator` with its `AttributeTable`, `GrantsFromSubject`, `RulePolicy`, `PermitExported`, cutting a peer off while the border runs (`reauthenticate`), the HTTP front-end, the gRPC border binding, and what an edge needs to be a domain of its own (`Beyond`, `RouteTable`, `Alone`, `LocalBorder`), all in `crates/teatro-router`; its crate rustdoc and `RouterConfig` hold the facts. Trusted links bind a frame's sender to the transport: `Senders` in `crates/teatro-tonic`, and the subjects of `crates/teatro-nats` (`wire.rs`).
 
 ## Trust and threat model
 
