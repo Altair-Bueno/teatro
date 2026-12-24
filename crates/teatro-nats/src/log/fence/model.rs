@@ -11,8 +11,8 @@ use alloc::collections::BTreeSet;
 use std::collections::HashSet;
 
 use rstest::rstest;
-use teatro::ChannelId;
-use teatro::system::Identity;
+use teatro::persistence::ChannelId;
+use teatro::system::log::Identity;
 
 use super::Fence;
 use super::Found;

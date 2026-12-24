@@ -235,22 +235,22 @@ pub struct LogConfig {
     #[builder(default = 1)]
     pub replicas: usize,
     /// How long one request to the servers may take before the turn fails:
-    /// all of an [`Append`](teatro::system::Append) sent once, and each message of a
-    /// [`Read`](teatro::system::Read). It is also how long NATS may pause
-    /// while it lists what the stream holds.
+    /// all of an [`Append`](teatro::system::log::Append) sent once, and each
+    /// message of a [`Read`](teatro::system::log::Read). It is also how long
+    /// NATS may pause while it lists what the stream holds.
     #[builder(default = Duration::from_secs(5))]
     pub request_timeout: Duration,
     /// How long a turn tries to find out what became of a write that got no
     /// answer, before it fails and the next turn goes on trying. Longer than
     /// it takes the servers to elect another leader, turns outlast that. An
-    /// [`Append`](teatro::system::Append) is also sent again for so long while
+    /// [`Append`](teatro::system::log::Append) is also sent again for so long while
     /// the servers refuse it because the write before it is still undecided.
     #[builder(default = Duration::from_secs(15))]
     pub settle_for: Duration,
     /// How long it pauses between two tries of either.
     #[builder(default = Duration::from_millis(20))]
     pub settle_every: Duration,
-    /// How many messages of a [`Read`](teatro::system::Read) are asked for at
+    /// How many messages of a [`Read`](teatro::system::log::Read) are asked for at
     /// the same time.
     #[builder(default = NonZeroUsize::MIN.saturating_add(15))]
     pub concurrent_reads: NonZeroUsize,

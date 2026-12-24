@@ -7,11 +7,11 @@ use core::num::NonZeroUsize;
 use core::ops::Bound;
 use core::ops::RangeInclusive;
 
-use teatro::runtime::Fingerprint;
-use teatro::system::Line;
-use teatro::system::LinePage;
-use teatro::system::Read;
-use teatro::system::Waiting;
+use teatro::system::log::Line;
+use teatro::system::log::LinePage;
+use teatro::system::log::Read;
+use teatro::system::log::Waiting;
+use teatro::wire::Fingerprint;
 
 type Key = (u64, Vec<u8>);
 

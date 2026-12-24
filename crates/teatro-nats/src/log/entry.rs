@@ -8,10 +8,10 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use async_nats::HeaderMap;
-use teatro::ChannelId;
-use teatro::runtime::Fingerprint;
-use teatro::system::Line;
-use teatro::system::Logged;
+use teatro::persistence::ChannelId;
+use teatro::system::log::Line;
+use teatro::system::log::Logged;
+use teatro::wire::Fingerprint;
 
 use super::fence::Mark;
 use super::fence::Owner;
@@ -112,9 +112,9 @@ mod tests {
     use async_nats::HeaderMap;
     use insta::assert_debug_snapshot;
     use rstest::rstest;
-    use teatro::ChannelId;
-    use teatro::runtime::Fingerprint;
-    use teatro::system::Line;
+    use teatro::persistence::ChannelId;
+    use teatro::system::log::Line;
+    use teatro::wire::Fingerprint;
 
     use super::Mark;
     use super::Owner;

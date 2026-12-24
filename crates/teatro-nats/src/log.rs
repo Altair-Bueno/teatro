@@ -42,25 +42,25 @@ use futures_util::TryStreamExt as _;
 use futures_util::future::Either;
 use futures_util::future::select;
 use futures_util::future::try_join;
-use teatro::ChannelId;
-use teatro::Grain;
-use teatro::Handle;
-use teatro::LocalHandle;
-use teatro::Message;
-use teatro::Pinned;
-use teatro::system::Append;
-use teatro::system::ForgetEntries;
-use teatro::system::Identify;
-use teatro::system::Identity;
-use teatro::system::Line;
-use teatro::system::LinePage;
-use teatro::system::Lines;
-use teatro::system::LogApi;
-use teatro::system::Logged;
-use teatro::system::Read;
-use teatro_silo::Binding;
-use teatro_silo::Domain;
-use teatro_silo::Seed;
+use teatro::grain::Grain;
+use teatro::grain::Handle;
+use teatro::grain::LocalHandle;
+use teatro::grain::Message;
+use teatro::grain::Pinned;
+use teatro::persistence::ChannelId;
+use teatro::system::log::Append;
+use teatro::system::log::ForgetEntries;
+use teatro::system::log::Identify;
+use teatro::system::log::Identity;
+use teatro::system::log::Line;
+use teatro::system::log::LinePage;
+use teatro::system::log::Lines;
+use teatro::system::log::LogApi;
+use teatro::system::log::Logged;
+use teatro::system::log::Read;
+use teatro_silo::binding::Binding;
+use teatro_silo::seed::Domain;
+use teatro_silo::seed::Seed;
 
 use self::fence::Fence;
 use self::fence::Found;
@@ -241,12 +241,19 @@ async fn within<T>(
 /// ```
 /// use async_nats::jetstream;
 /// use serde::{Deserialize, Serialize};
-/// use teatro::system::{LogApi, SpawnApi};
+/// use teatro::grain::{Grain, Handle, Virtual};
+/// use teatro::messaging::NoReply;
+/// use teatro::persistence::Settled;
+/// use teatro::placement::Anywhere;
+/// use teatro::system::log::LogApi;
+/// use teatro::system::spawn::SpawnApi;
 /// use teatro_nats::{LogConfig, NatsLog, NatsStore, StoreConfig};
 /// use teatro_postcard::Postcard;
+/// use teatro_silo::binding::SendTask;
+/// use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
+/// use teatro_silo::seed::Seed;
 /// use teatro_silo::{
-///     Boot, ChannelApi, Cluster, Host, HostConfig, Network, ReplayConfig, Seed, SendTask, Silo,
-///     SiloConfig, Stored, StoredConfig, shared,
+///     Boot, ChannelApi, Cluster, Network, ReplayConfig, Silo, SiloConfig, shared,
 /// };
 /// use teatro_tokio::Tokio;
 ///
@@ -254,7 +261,7 @@ async fn within<T>(
 ///     name = "doc.order",
 ///     version = 1,
 ///     key = u64,
-///     placement = teatro::Anywhere,
+///     placement = Anywhere,
 ///     derive(Clone, Serialize, Deserialize),
 /// )]
 /// trait OrderApi {
@@ -266,22 +273,22 @@ async fn within<T>(
 /// struct Order {
 ///     items: Vec<u32>,
 ///     // Saved with the items, so that a message handed over again adds nothing.
-///     settled: teatro::Settled,
+///     settled: Settled,
 /// }
 ///
-/// impl teatro::Grain for Order {
+/// impl Grain for Order {
 ///     type Interface = OrderApi;
-///     type Error = teatro::NoReply;
+///     type Error = NoReply;
 /// }
 ///
-/// impl teatro::Virtual for Order {
-///     fn settled(&mut self) -> Option<&mut teatro::Settled> {
+/// impl Virtual for Order {
+///     fn settled(&mut self) -> Option<&mut Settled> {
 ///         Some(&mut self.settled)
 ///     }
 /// }
 ///
-/// impl<C: Send> teatro::Handle<Add, C> for Order {
-///     async fn handle(&mut self, Add { item }: Add, _: &mut C) -> Result<(), teatro::NoReply> {
+/// impl<C: Send> Handle<Add, C> for Order {
+///     async fn handle(&mut self, Add { item }: Add, _: &mut C) -> Result<(), NoReply> {
 ///         self.items.push(item);
 ///         Ok(())
 ///     }

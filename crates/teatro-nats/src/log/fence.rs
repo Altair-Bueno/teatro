@@ -17,8 +17,8 @@
 
 use core::fmt;
 
-use teatro::ChannelId;
-use teatro::system::Identity;
+use teatro::persistence::ChannelId;
+use teatro::system::log::Identity;
 
 /// Who writes the stream, drawn each time a log is opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
