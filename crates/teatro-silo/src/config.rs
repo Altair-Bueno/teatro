@@ -127,90 +127,46 @@ impl Default for SiloConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Pacing {
-    /// Each delivery is due a period after the previous one was due, so
-    /// reminders on time do not drift. Deliveries missed while the reminder
-    /// could not run collapse into one late delivery, and the next is due a
-    /// full period after it. Whether that one [expired](teatro::Message::TTL)
-    /// counts from the latest delivery missed.
+    /// Each delivery is due a period after the previous one was due. Missed
+    /// deliveries collapse into one late one, the next a full period after it,
+    /// and its TTL counts from the latest missed.
     FixedRate,
     /// Each delivery is due a full period after the previous one was handed
-    /// over, so a late delivery delays all the following ones.
+    /// over, so a late one delays all that follow.
     FixedDelay,
 }
 
-/// How a reminder grain delivers the firings of one reminder, and when it tries
-/// again. A reminder started on a silo takes the settings of that silo's
-/// [`RemindersConfig::firings`], and keeps them wherever its reminder grain
-/// lives.
-///
-/// A firing counts as delivered once a turn of the reminder's grain handled
-/// it, on whichever silo that grain lives. One that was not, refused, lost,
-/// or whose turn failed, is delivered again, unless its message
-/// [expired](teatro::Message::TTL); and a firing whose outcome the
-/// reminder grain did not hear of within [`ack_wait`](Self::ack_wait) counts
-/// as lost, and is delivered again although it may still arrive: firings are
-/// at least once. A firing whose link broke, so that nobody can tell whether
-/// it arrived, does not wait that long: it counts as failed at once and is
-/// delivered again after [`retry_every`](Self::retry_every), so that a second
-/// turn may run beside the first.
-///
-/// A drain may cause such a second delivery too, even one that returns clean:
-/// when no other silo can take the reminder grain, as on a silo without a
-/// network, and the turn of a firing ends only once that grain retired, its
-/// outcome reaches nobody. With a store that outlives the silo, the reminder is
-/// still in its table then, and a one-shot whose turn ran is delivered again
-/// once a silo [finds](crate::Lookout) its reminder grain. Neither the drain nor
-/// [`Silo::undelivered`](crate::Silo::undelivered) tells of that outcome, as no
-/// message is lost with it.
+/// How a reminder grain delivers the firings of one reminder and repeats them.
+/// A reminder takes the settings of the silo that starts it and keeps them
+/// wherever its reminder grain lives. Firings are at least once: see
+/// [delivery](crate::reminder#delivery). A firing whose link broke, so that
+/// nobody can tell whether it arrived, counts as failed at once and is sent
+/// again after `retry_every`, so a second turn may run beside the first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, bon::Builder)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FiringConfig {
-    /// How long after a one-shot reminder's firing was not delivered it is
-    /// delivered again. Each further time in a row that a firing is lost or
-    /// its turn fails, the wait doubles, up to
-    /// [`retry_max`](Self::retry_max). A firing that could not leave the
-    /// reminder grain always waits `retry_every`, a periodic reminder's too,
-    /// and that one only until the next period's is due. That is so when the
-    /// mailbox of the reminder's grain on the same silo was full, and also when
-    /// no silo was found to hold that grain: the reminder grain does not tell
-    /// the two apart. It never waits for room in that mailbox, so this is how
-    /// often it looks for some.
-    /// It is also the longest a turn of the reminder grain waits to learn
-    /// where the reminder's grain lives.
+    /// Wait before a one-shot that was lost or failed is delivered again,
+    /// doubling up to `retry_max`. A firing that could not leave the reminder
+    /// grain (full mailbox, or no silo found) always waits exactly this, also
+    /// a periodic one until the next is due. Also the longest a turn waits to
+    /// learn where the grain lives. Default 1 s.
     #[builder(default = Duration::from_secs(1))]
     pub retry_every: Duration,
-    /// The longest a one-shot reminder's firing that was lost, or whose turn
-    /// failed, waits to be delivered again, however often that happened.
-    /// Less than [`retry_every`](Self::retry_every) counts as that long.
+    /// Longest wait between deliveries of a lost or failed one-shot. Less than
+    /// `retry_every` counts as that. Default 60 s.
     #[builder(default = Duration::from_secs(60))]
     pub retry_max: Duration,
-    /// How long a reminder grain waits to hear whether a firing it sent was
-    /// handled before it delivers it again. That takes as long as the
-    /// firing waits in the mailbox of the reminder's grain, and its turn runs,
-    /// so `ack_wait` should outlast both, or the grain is delivered a
-    /// firing it still holds a second time. A firing that may still run
-    /// although nobody knows, as when its silo crashed or its link cannot tell
-    /// whether it arrived, counts as lost only then. One that certainly never
-    /// ran, or whose turn failed, does not wait for this. This wait never
-    /// grows.
+    /// How long to wait for the outcome of a firing before delivering it
+    /// again, although it may still arrive. It should outlast the time in the
+    /// grain's mailbox plus its turn. Only for firings that may still run; it
+    /// never grows. Default 90 s.
     #[builder(default = Duration::from_secs(90))]
     pub ack_wait: Duration,
-    /// How many times a one-shot reminder's firing is delivered before the
-    /// reminder grain gives it up, drops the reminder, and [the silo
-    /// hears](crate::Silo::undelivered) of the firing as a one-way message:
-    /// as [`Loss::Refused`](teatro::system::Loss::Refused) if none of its
-    /// firings can have run, and as [`Loss::Lost`](teatro::system::Loss::Lost)
-    /// otherwise. Finding the grain's
-    /// mailbox full counts as one, and finding that the silo cannot decode the
-    /// message does not. A firing whose outcome did not come in
-    /// time counts as not delivered, and may still arrive, even once given
-    /// up. In a store that outlives the silo, each is counted there before it
-    /// leaves, at the price of a save, so that a firing that ends its silo is
-    /// one as well; so is each of a one-shot whose message expires, without a
-    /// limit too. [`Capacity::Unbounded`] delivers it until it is delivered,
-    /// or the reminder is stopped or replaced. With either, a one-shot whose
-    /// message [expired](teatro::Message::TTL) is given up in the same way,
-    /// and told of as the same loss, however few its attempts were.
+    /// How often a one-shot is delivered before it is given up and reported;
+    /// default unbounded. A full mailbox counts, a message the silo cannot
+    /// decode does not, and a firing with no outcome in time counts although
+    /// it may still arrive. A store that outlives the silo counts each before
+    /// it leaves, at the price of a save, as it does for a one-shot with a TTL.
     #[builder(default = Capacity::Unbounded)]
     pub attempts: Capacity,
 }
@@ -238,103 +194,67 @@ impl Default for FiringConfig {
     }
 }
 
-/// Settings of the reminder grains: the [`ReminderFront`](crate::ReminderFront) grain each
-/// silo pins, the [`Reminders`](crate::Reminders) grains keeping the
-/// reminders of each target grain, and their store.
+/// Settings of the reminders of one silo. `pacing` and `firings` go with each
+/// reminder the silo starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct RemindersConfig {
-    /// How periodic reminders started on this silo space their deliveries.
+    /// How periodic reminders started on this silo are spaced. Default
+    /// [`Pacing::FixedRate`](crate::reminder::Pacing::FixedRate).
     #[builder(default = Pacing::FixedRate)]
     pub pacing: Pacing,
-    /// How the firings of reminders started on this silo are delivered, and
-    /// delivered again.
+    /// How firings of reminders started on this silo are delivered and
+    /// repeated.
     #[builder(default = FiringConfig::builder().build())]
     pub firings: FiringConfig,
-    /// Settings of the host of the [`ReminderFront`](crate::ReminderFront) grain.
+    /// Host of the grain that takes starts and stops.
     #[builder(default = HostConfig::builder().build())]
     pub front: HostConfig,
-    /// Settings of the host of the reminder grains. A reminder grain idle
-    /// for `idle` retires, with its table saved and the silo's clock still
-    /// holding its next deadline, which activates it again; one with
-    /// nothing armed leaves nothing behind once it retires. A silo that
-    /// claims the reminder grains of the grains it hosts and starts reminders
-    /// for keeps their reminders next to them, as `prefer_own_silo` does by
-    /// default.
-    ///
-    /// A reminder grain saves its whole table before it answers a turn that
-    /// starts, stops or ends a reminder, or, in a store that outlives the silo,
-    /// counts a firing of a one-shot that has a
-    /// [limit](FiringConfig::attempts) or whose message
-    /// [expires](teatro::Message::TTL); of these, only a start defers its save, as a
-    /// firing does, when the store does not outlive the silo, as
-    /// [`Stores::outlives_silo`](crate::Stores::outlives_silo) says. A later
-    /// save the store refuses or does not answer then loses the reminders
-    /// started since the last save, as a crash of the silo loses the whole
-    /// store. A periodic firing only moves its
-    /// reminder to its next deadline, and defers that save as `defer_turns`
-    /// and `defer_for` allow: by default it waits up to a minute, the
-    /// idle timeout, so that a grain that keeps firing saves at most once
-    /// a minute and one that idles out saves once as it retires, drains or
-    /// is fenced. The cost, with a durable store: a crash before the
-    /// deferred save loses it, and after the reload the firings made since
-    /// the last save repeat once, collapsed into one late firing. Periodic
-    /// reminders are at least once.
+    /// Host of the reminder grains. By default they retire after 60 s idle and
+    /// defer saves for up to 60 s: see [when the table is
+    /// saved](crate::reminder#when-the-table-is-saved).
     #[builder(default = HostConfig::builder()
         .idle(Some(Duration::from_secs(60)))
         .defer_for(Some(Duration::from_secs(60)))
         .build())]
     pub reminders: HostConfig,
-    /// Settings of the host of the reminder grains' store.
+    /// Host of the reminder grains' store.
     #[builder(default = HostConfig::builder().build())]
     pub store: HostConfig,
-    /// How the silo finds, in a store that outlives silos, the reminders whose
-    /// silo crashed.
+    /// How the silo finds reminders whose silo crashed.
     #[builder(default = ScanConfig::builder().build())]
     pub scan: ScanConfig,
 }
 
-/// How a silo looks through the store of its reminder grains for reminders that
-/// no clock wakes any more, as their silo crashed: the settings of the
-/// [`Lookout`](crate::Lookout). A silo whose store [ends with
-/// it](crate::Stores::outlives_silo) looks for nothing.
-///
-/// Each look reads every table of the store, so its cost grows with the
-/// reminders of the whole cluster where all silos share one, and each silo
-/// looks for itself. On a large shared store, raise [`every`](Self::every), or
-/// switch the looking off on all silos but a few that are always there.
+/// How a silo looks through a shared reminder store for reminders nobody
+/// wakes. A silo whose store ends with it never looks. Each look reads every
+/// table, and each silo looks for itself, so on a large store raise `every` or
+/// switch looking off on all but a few silos that host the grain and are
+/// always there. A silo that cannot host the grain never looks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct ScanConfig {
-    /// How often the silo looks through the store, besides once as it starts.
-    /// `None`, or zero, never looks, not even then. The reminders of a silo
-    /// that crashed may fire this much later than its
-    /// [claims lapse](crate::Lookout#how-late-a-reminder-fires).
+    /// Time between looks, besides one at start. `None` or zero never looks,
+    /// not even at start. Default 300 s.
     #[builder(required, default = Some(Duration::from_secs(300)))]
     pub every: Option<Duration>,
-    /// How many tables the store reads at a time. The silo wakes at most this
-    /// many reminder grains at once, besides those of earlier pages that are
-    /// late to answer, see [`patience`](Self::patience).
+    /// Tables read at a time, and so reminder grains woken at once, besides
+    /// late ones of earlier pages. Default 256.
     #[builder(default = NonZeroUsize::MIN.saturating_add(255))]
     pub page: NonZeroUsize,
-    /// How long a look waits for the reminder grains of a page to answer that
-    /// they were woken before it reads the next page. One that takes longer,
-    /// as when its silo hangs, is still waited for, up to the
-    /// [response timeout](SiloConfig::response_timeout), beside the pages
-    /// that follow. A look waits for no more pages at once than this fits
-    /// into the response timeout, and one more. With zero it waits for none of
-    /// them, and nothing then limits how many pages of grains are waited for at
-    /// once.
+    /// How long a look waits for a page's grains to answer before reading the
+    /// next. Late ones are still awaited up to the response timeout, on no
+    /// more pages at once than fit into it, plus one. Zero waits for none,
+    /// with no limit on pages. Default 1 s.
     #[builder(default = Duration::from_secs(1))]
     pub patience: Duration,
-    /// How long after the store failed to read a page it is asked again. Each
-    /// further time in a row the wait doubles, up to
-    /// [`retry_max`](Self::retry_max).
+    /// Wait before asking again for a page the store failed, doubling up to
+    /// `retry_max`. Default 1 s.
     #[builder(default = Duration::from_secs(1))]
     pub retry_every: Duration,
-    /// The longest a page the store failed waits to be asked for again. Less
-    /// than [`retry_every`](Self::retry_every) counts as that long.
+    /// Longest wait for a failed page. Less than `retry_every` counts as that.
+    /// Default 60 s.
     #[builder(default = Duration::from_secs(60))]
     pub retry_max: Duration,
-    /// Settings of the host of the [`Lookout`](crate::Lookout).
+    /// Host of the lookout.
     #[builder(default = HostConfig::builder().build())]
     pub host: HostConfig,
 }

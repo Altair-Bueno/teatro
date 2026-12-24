@@ -167,60 +167,11 @@ enum Doing {
     Resting,
 }
 
-/// The grain behind [`LookoutApi`]: it looks through the tables the silo's
-/// store holds of the [`Reminders`] of `I`, as the silo starts and every
-/// [`every`](ScanConfig::every), and tells each reminder grain with a reminder
-/// due before the next look that it is [`Due`]. The grain is activated where
-/// it lives or may live, fires what is due, and has the clock of that silo
-/// wake it for the rest. That is how a reminder goes on whose silo crashed.
-///
-/// It reads page after page, and asks for one only once every reminder grain
-/// of the last answered or was given up, or [`patience`](ScanConfig::patience)
-/// passed, so that neither it nor the silo ever holds all that is due. Its
-/// turns wait for none of that: the page and the answers are awaited by tasks
-/// of the silo's spawner, which tell it with [`Paged`] and [`Woken`]. A page
-/// the store fails is asked for again, after waits that grow, until the next
-/// look starts over from the first one.
-///
-/// A reminder grain that does not answer, as when its mailbox or its silo's
-/// clock is full, is left to the next look. A `Due` too many, as when several
-/// silos look through one store or the grain is active, does no harm: the
-/// grain has one activation, which fires what is due and nothing else.
-///
-/// Silos started together look at different times, as their seed says. One
-/// that may not host the reminder grains, one whose store
-/// [ends with it](crate::Stores::outlives_silo), and one that is told
-/// [not to](ScanConfig::every) do not look at all. A silo that drains stops
-/// after the page it is reading, and does not wait for the reminder grains it
-/// told.
-///
-/// The silo's clock wakes the lookout for each look but the first, so a silo
-/// whose clock [cannot](crate::ClockFull) as it starts asks the lookout again
-/// and again to look, after waits that grow like those for a page, until the
-/// clock can. Meanwhile the looks go on, each up to
-/// [`retry_max`](ScanConfig::retry_max) late, and a drain stops them all the
-/// same. The task that asks is one the silo starts as it boots, so a silo whose
-/// executor has no room for it does not start. No drain waits for it: it ends
-/// with the next time it asks, or with its executor.
-///
-/// # How late a reminder fires
-///
-/// A reminder due while its silo is down fires as another silo, or the same one
-/// started again, looks. Until the directory lets go of what the crashed
-/// silo claimed, its reminder grain cannot live elsewhere, and a look in the
-/// meantime does not reach it. So it fires at most
-/// [`lease`](crate::ClusterConfig::lease) and
-/// [`renew_every`](crate::ClusterConfig::renew_every), for which claims
-/// outlast the lease, then one [`every`](ScanConfig::every), and the time a
-/// look takes, after the crash or its deadline, whichever is later. A look
-/// waits up to `patience` for each page that has grains to wake, and one that
-/// lasts longer than `every` skips the looks due meanwhile. A look
-/// that meets a full mailbox or clock, or a store that fails, adds another
-/// `every` each time. Where the silo hangs rather than ends, so that its
-/// links do not refuse, another silo may go on asking it for its
-/// [`location_ttl`](crate::HostConfig::location_ttl) as well. A silo started again
-/// under the same [name](crate::ClusterConfig::name), or without a network,
-/// waits for no lease, and fires as it starts.
+/// The grain that looks through a shared store at start and every
+/// `ScanConfig::every`, and wakes each reminder grain with a reminder due
+/// before the next look. See [how late a reminder
+/// fires](crate::reminder#how-late-a-reminder-fires). A silo that drains stops
+/// after the page it is reading, and does not wait for the grains it told.
 #[derive_where(Debug)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct Lookout<I: GrainInterface, Q> {

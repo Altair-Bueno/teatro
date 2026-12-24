@@ -98,39 +98,12 @@ where
     })
 }
 
-/// The grain behind [`SetReminderApi`] on one silo, the way grains of interface
-/// `I` start and stop their reminders: it hands each to the [`Reminders`]
-/// grain of the target grain, wherever the directory places it, and answers
-/// once that grain did, so a grain that started a reminder and then stops it,
-/// or moved to another silo since, reaches the same reminder. A start for a
-/// grain no silo can host, or that the reminder grain did not keep, or whose
-/// request this silo cannot encode for another silo holding the reminder grain,
-/// is answered with no reply.
-///
-/// It takes starts and stops in read turns, side by side, so none waits
-/// until the reminder grain of another target answered. They keep no order
-/// among themselves: only a start or stop answered `Ok` comes before the
-/// later ones of its reminder. A stop sent while the start is on its way may
-/// be taken first, as it is when the reminder grain lives on another silo,
-/// to which a start takes one step more, and the reminder then stays.
-///
-/// A sender that got no reply knows no order either. It stops waiting after
-/// one response timeout, while its start may still be on its way, and may
-/// take effect after a later stop, or replace the reminder of a later start.
-/// No single response timeout bounds that: finding the reminder grain and
-/// then handing the start to its silo may take one each, and a link may
-/// deliver it later still. Nor does an `Ok` for a later start or stop settle
-/// it: the older start may still land after that one.
-///
-/// It stays because grains reach their reminders through
-/// [`LocalSetReminder`](teatro::system::LocalSetReminder), a capability of their
-/// context that calls a grain pinned on their silo, and because a typed
-/// request crosses to a reminder grain on another silo only encoded with
-/// the starting silo's codec.
-///
-/// One instance serves every reminder of `I` on its silo: hosted by
-/// [`local::host_reminders`](crate::local::host_reminders) or
-/// [`shared::host_reminders`](crate::shared::host_reminders) for all keys.
+/// The grain grains start and stop reminders through, one per interface and
+/// silo. It answers once the reminder grain did. Starts and stops keep no
+/// order unless answered `Ok`: after no reply, an old start may still take
+/// effect after a later stop or start, even one answered `Ok`. Waiting one
+/// response timeout does not rule that out. A start no silo can host, keep or
+/// encode gets no reply.
 #[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
 #[dispatch(reads)]
@@ -177,35 +150,19 @@ impl<I: GrainInterface, Q: 'static> Grain for ReminderFront<I, Q> {
 
 impl<I: GrainInterface, Q: 'static> Pinned for ReminderFront<I, Q> {}
 
-/// The hosts of the reminders of grains of interface `I` that deliver
-/// requests `Q`, as returned by
-/// [`local::host_reminders`](crate::local::host_reminders) and
-/// [`shared::host_reminders`](crate::shared::host_reminders).
-///
-/// A silo holds one as a field and routes its hosts in one line, next to the
-/// route of the silo's clock. By default `Q` is what the silo's route of `I`
-/// carries, [`Mail`](crate::Mail), as `SetReminderApi<I, _>` routes them: `ReminderHosts<LampApi,
-/// Self>` is right however the lamps are routed. A silo routing a grain `as
-/// Grain` but its reminders `SetReminderApi<LampApi>`, delivering the requests
-/// of `LampApi` alone, names those: `ReminderHosts<LampApi, Self, <LampApi as
-/// GrainInterface>::Request>`. So does code generic over a silo without a
-/// route of `I`.
-///
-/// ```ignore
-/// teatro_silo::routes!(Node {
-///     ClockApi<Local> => clock,
-///     SetReminderApi<LampApi, _> => lamp_reminders,
-/// });
-/// ```
+/// The hosts of the reminders of interface `I`, returned by `host_reminders`
+/// and held as a field of the silo. `Q` is what is delivered: by default what
+/// the silo's route of `I` carries. Name `<I as GrainInterface>::Request` to
+/// deliver only the requests of `I`, also in code generic over a silo without
+/// a route of `I`. See [host reminders](crate::reminder#host-reminders).
 pub struct ReminderHosts<I: GrainInterface, S: Silo, Q: 'static = Mail<I, S>> {
-    /// The host of [`SetReminderApi`].
+    /// Host through which grains start and stop reminders.
     pub front: Host<SetReminderApi<I, Q>, S>,
-    /// The hosts of [`RemindersApi`] and of its store.
+    /// Hosts of the reminder grains and their store.
     pub reminders: Stored<Reminders<I, Q>, S, <RemindersApi<I, Q> as GrainInterface>::Request>,
-    /// The host of the grain that finds the reminder grains in their store.
+    /// Host of the grain that reads the store page by page.
     pub scanner: Host<ScanApi<Reminders<I, Q>>, S>,
-    /// The host of the [`Lookout`](crate::Lookout), which wakes those whose
-    /// reminders are due.
+    /// Host of the [`Lookout`](crate::reminder::Lookout).
     pub lookout: Host<LookoutApi<I, Q>, S>,
 }
 
@@ -457,51 +414,8 @@ pub(super) mod shared {
     #[cfg(doc)]
     use crate::reminders::Fired;
 
-    /// Host the reminders of grains of interface `I` that deliver
-    /// requests `Q`: the [`ReminderFront`] grain grains reach them
-    /// through, configured by `config`, pinned for every key, and
-    /// the [`Reminders`] grains keeping them, stored virtual
-    /// grains activated on demand on a silo where their grain may
-    /// live too, first on this one if it hosts `I`, together with the store
-    /// `stores` hands out for them, such as
-    /// [`MemoryStores`](crate::MemoryStores).
-    ///
-    /// The store decides whether reminders are one per grain and name
-    /// across a cluster. With a store of each silo's own, a
-    /// reminder grain next activated on another silo, after a
-    /// drain, a fence, a crash or an ordinary idle retirement,
-    /// starts there with an empty table: a stop taken there misses
-    /// a reminder the first silo still keeps, and that reminder fires. A
-    /// single silo is not affected. A cluster that needs every stop
-    /// to win passes a store that all silos share, such as the
-    /// `NatsStore` of `teatro-nats`. That is why `stores` has no
-    /// default: the silo decides whether stops and firings follow a
-    /// reminder grain to another silo.
-    ///
-    /// A start is saved before it is answered if `stores` hands out
-    /// a store that outlives the silo, and otherwise deferred like
-    /// a firing: see [its source](crate::Stores::outlives_silo) and [`Reminders`].
-    ///
-    /// A store that outlives the silo also asks for a binding that
-    /// tells the time since the Unix epoch, and keeps the requests
-    /// encoded: a silo without a network cannot keep reminders in a
-    /// store that encodes them. See [`Reminders`].
-    ///
-    /// A firing defers its save as `config.reminders` allows, so a
-    /// reminder grain saves once as it retires rather than at every
-    /// firing. With a durable store, a crash before that save makes
-    /// the firings since the last save repeat once after the reload.
-    /// Firings are one-way messages whose outcome comes back to the
-    /// reminder grain as [`Fired`]: a one-shot's firing is
-    /// delivered again, as `config.firings` says, until a turn of
-    /// its grain handled it, and any firing whose outcome comes
-    /// late may be delivered twice. Reminders are at least once.
-    ///
-    /// The reminder grains are woken by the silo's clock, which the
-    /// silo hosts with [`clock`](crate::shared::clock) and
-    /// routes as `ClockApi`. The silo routes [`SetReminderApi`],
-    /// [`RemindersApi`] and its [`StoreApi`] through the hosts
-    /// returned, in one line of [`routes!`](crate::routes).
+    /// [`local::host_reminders`](crate::local::host_reminders) for `Send`
+    /// grains.
     pub fn host_reminders<I, S, Q, P>(
         boot: &mut Boot<S>,
         config: RemindersConfig,
@@ -536,8 +450,10 @@ pub(super) mod local {
     use crate::activation::local::PinAll;
     use crate::activation::local::host_stored;
 
-    /// [`shared::host_reminders`](crate::shared::host_reminders), for grains
-    /// that stay on the current thread.
+    /// Hosts the reminders of grains of interface `I`, woken by the silo's
+    /// [clock](crate::clock). The store decides whether stops and firings
+    /// follow a reminder grain to another silo, so there is no default: see
+    /// [choose a store](crate::reminder#choose-a-store).
     pub fn host_reminders<I, S, Q, P>(
         boot: &mut Boot<S>,
         config: RemindersConfig,
