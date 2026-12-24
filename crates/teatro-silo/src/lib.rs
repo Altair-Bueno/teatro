@@ -244,6 +244,7 @@ mod tuple;
 
 pub use activation::HostRemote;
 pub use activation::HostsStateless;
+pub use activation::HostsVirtual;
 pub use activation::Pins;
 pub use activation::PinsAll;
 pub use activation::Pools;
