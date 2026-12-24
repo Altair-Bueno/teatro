@@ -581,6 +581,7 @@ pub use topic::Forwards;
 pub use topic::HandedOut;
 #[doc(hidden)]
 pub use topic::HandsOut;
+#[doc(hidden)]
 pub use topic::HostsTopic;
 pub use topic::Publisher;
 #[doc(hidden)]
