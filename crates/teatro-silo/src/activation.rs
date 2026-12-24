@@ -71,6 +71,7 @@ pub mod local {
     pub use crate::clock::local::clock;
     pub use crate::cluster::local::network;
     pub use crate::reminders::local::host_reminders;
+    pub use crate::topic::local::hand_out;
     pub use crate::topic::local::topic;
 }
 
@@ -91,5 +92,6 @@ pub mod shared {
     pub use crate::clock::shared::clock;
     pub use crate::cluster::shared::network;
     pub use crate::reminders::shared::host_reminders;
+    pub use crate::topic::shared::hand_out;
     pub use crate::topic::shared::topic;
 }

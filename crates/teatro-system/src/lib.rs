@@ -200,6 +200,8 @@ pub use topic::LocalSubscriptions;
 #[doc(hidden)]
 pub use topic::Publish;
 #[doc(hidden)]
+pub use topic::Roster;
+#[doc(hidden)]
 pub use topic::StreamApi;
 #[doc(hidden)]
 pub use topic::Subscribe;

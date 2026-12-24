@@ -11,6 +11,7 @@ use teatro::system::Delist;
 use teatro::system::Enlist;
 use teatro::system::Publish;
 use teatro::system::ReminderName;
+use teatro::system::Roster;
 use teatro::system::Schedule;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
@@ -435,6 +436,29 @@ impl KitWire for Unsubscribe<u32> {
 
     fn read(bytes: &[u8]) -> Option<Self> {
         u32::read(bytes).map(|subscriber| Self { subscriber })
+    }
+}
+
+impl KitWire for Roster<u32, u32> {
+    fn write(&self, _: &mut [u8]) -> Option<usize> {
+        Some(0)
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        bytes.is_empty().then(Self::default)
+    }
+}
+
+/// Subscribers with their contexts, as [`Roster`] answers.
+impl KitWire for Vec<(u32, u32)> {
+    fn write(&self, out: &mut [u8]) -> Option<usize> {
+        self.iter().try_fold(0, |at, &(subscriber, context)| {
+            Some(at + write_pair(subscriber, context, out.get_mut(at..)?)?)
+        })
+    }
+
+    fn read(bytes: &[u8]) -> Option<Self> {
+        bytes.chunks(8).map(read_pair).collect()
     }
 }
 

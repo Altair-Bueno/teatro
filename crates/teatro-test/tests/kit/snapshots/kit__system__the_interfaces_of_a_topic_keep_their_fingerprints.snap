@@ -9,6 +9,7 @@ _teatro.stream<test.system.chatter> v1 fb3843883a699687
   55f5bf5110ed1424 one-way _teatro.stream.enlist
   b3429b80ef3c6966 query   _teatro.topic.publish
 _teatro.subscribers<test.system.chatter,test.system.listener,test.system.listener.heard> v1 acbbf6d5c6e444b3
+  c765adaa8ba6cd69 query   _teatro.subscribers.roster
   90a6bbfd64a808c5 one-way _teatro.subscribers.subscribe
   c35a91302d05e437 one-way _teatro.subscribers.unsubscribe
   b3429b80ef3c6966 query   _teatro.topic.publish

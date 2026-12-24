@@ -1,7 +1,9 @@
 //! Topics: streams of items that grains subscribe to.
 
+use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
+use core::marker::PhantomData;
 
 use derive_where::derive_where;
 use teatro_core::Anywhere;
@@ -192,6 +194,9 @@ pub trait SubscribersApi<T: Topic, J: Receives<R>, R: Delivery<T>> {
     #[accepts]
     #[query]
     fn publish(_: Publish<T>);
+    #[accepts]
+    #[query]
+    fn roster(_: Roster<J::Key, R::Context>);
 }
 
 /// Names message `R` among the parameters of an interface.
@@ -231,6 +236,21 @@ pub struct Unsubscribe<K> {
 impl<K: 'static> Message for Unsubscribe<K> {
     const NAME: &'static str = "_teatro.subscribers.unsubscribe";
     type Reply = ();
+}
+
+/// Who the subscribers are, each with the context it subscribed with.
+///
+/// For whoever hands out the items of a topic itself, such as a backend that
+/// keeps them outside the cluster. The answer is the whole state of the grain,
+/// so between silos it must fit one frame.
+#[derive_where(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(bound = ""))]
+pub struct Roster<K, C>(PhantomData<fn() -> (K, C)>);
+
+impl<K: 'static, C: 'static> Message for Roster<K, C> {
+    const NAME: &'static str = "_teatro.subscribers.roster";
+    type Reply = Vec<(K, C)>;
 }
 
 /// A message that carries one item of topic `T`, together with the context

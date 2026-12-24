@@ -576,6 +576,9 @@ pub use topic::Fanout;
 #[doc(hidden)]
 pub use topic::FanoutApi;
 pub use topic::Forwards;
+pub use topic::HandedOut;
+#[doc(hidden)]
+pub use topic::HandsOut;
 pub use topic::Publisher;
 #[doc(hidden)]
 pub use topic::Reaches;

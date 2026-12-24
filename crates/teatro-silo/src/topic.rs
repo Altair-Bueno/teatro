@@ -32,6 +32,12 @@
 //! [`Delist`](teatro::system::Delist) it. Until then, every item costs all its
 //! attempts, and a report, for a type that no silo serves any more.
 //!
+//! A backend that keeps the items of a topic outside the cluster needs only
+//! the [`Subscribers`]: it hands each item out with
+//! [`shared::hand_out`](crate::shared::hand_out) or
+//! [`local::hand_out`](crate::local::hand_out), and keeps it until that says
+//! [`HandedOut::Done`].
+//!
 //! Streams and subscribers are saved through the silo's stores like any other
 //! virtual grain, with or without a network, so subscriptions last as long as
 //! those stores keep them.
@@ -41,6 +47,7 @@
 //! message the [`Subscribers`] grain of their type.
 
 mod fanout;
+mod hand_out;
 mod offer;
 mod stream;
 mod subscribers;
@@ -52,6 +59,8 @@ pub use fanout::FanoutApi;
 pub use fanout::Forwards;
 pub use fanout::Reaches;
 pub use fanout::Spread;
+pub use hand_out::HandedOut;
+pub use hand_out::HandsOut;
 pub use stream::Publisher;
 pub use stream::Stream;
 pub use subscribers::Subscribers;
@@ -241,6 +250,7 @@ pub(crate) mod shared {
     use super::TopicConfig;
     use super::TopicHosts;
     use super::With;
+    pub use super::hand_out::shared::hand_out;
     use crate::activation::shared::HostVirtual;
     use crate::activation::shared::PinAll;
     use crate::activation::shared::host_stored;
@@ -345,6 +355,7 @@ pub(crate) mod local {
     use super::TopicConfig;
     use super::TopicHosts;
     use super::With;
+    pub use super::hand_out::local::hand_out;
     use crate::activation::local::HostVirtual;
     use crate::activation::local::PinAll;
     use crate::activation::local::host_stored;

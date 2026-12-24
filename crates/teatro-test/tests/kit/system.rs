@@ -23,6 +23,7 @@ use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::Presence;
 use teatro::system::ReminderName;
+use teatro::system::Roster;
 use teatro::system::Schedule;
 use teatro::system::Silos;
 use teatro::system::StreamApi;
@@ -197,7 +198,9 @@ fn the_messages_of_a_topic_keep_their_encoding() {
                 context: 6_u8,
             },
         )
-        .sample("unsubscribe", &Unsubscribe { subscriber: 5_u32 });
+        .sample("unsubscribe", &Unsubscribe { subscriber: 5_u32 })
+        .sample("roster", &Roster::<u32, u8>::default())
+        .sample("roster reply", &vec![(5_u32, 6_u8), (7, 8)]);
 
     insta::assert_snapshot!(encodings.render());
 }

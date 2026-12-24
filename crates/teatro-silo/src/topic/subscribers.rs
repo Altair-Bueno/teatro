@@ -36,6 +36,7 @@ use teatro::system::Delivery;
 use teatro::system::Enlist;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
+use teatro::system::Roster;
 use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
 use teatro::system::Subscribe;
@@ -120,12 +121,12 @@ impl<T: Topic, J: Receives<R>, R: Delivery<T>> Virtual for Subscribers<T, J, R> 
 
 /// The task sending `item` as message `M` to each of `subscribers`, all at
 /// once.
-struct Delivering<S: Silo, T: Topic, J: GrainInterface, M: Delivery<T>> {
-    silo: &'static S,
-    subscribers: Vec<(J::Key, M::Context)>,
-    item: T::Item,
+pub(super) struct Delivering<S: Silo, T: Topic, J: GrainInterface, M: Delivery<T>> {
+    pub(super) silo: &'static S,
+    pub(super) subscribers: Vec<(J::Key, M::Context)>,
+    pub(super) item: T::Item,
     #[cfg(feature = "tracing")]
-    span: tracing::Span,
+    pub(super) span: tracing::Span,
 }
 
 impl<F, S, T, J, M> Job<F> for Delivering<S, T, J, M>
@@ -403,6 +404,40 @@ where
         cx: &mut Cx<S, SubscribersApi<T, J, M>>,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         self.publish::<Shared, S>(&item, cx)
+    }
+}
+
+impl<T, S, J, M> LocalQuery<Roster<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M>
+where
+    T: Topic,
+    S: Silo,
+    J: Receives<M>,
+    M: Delivery<T>,
+{
+    fn query(
+        &self,
+        _: Roster<J::Key, M::Context>,
+        _: &mut Cx<S, SubscribersApi<T, J, M>>,
+    ) -> impl Future<Output = Result<Vec<(J::Key, M::Context)>, NoReply>> {
+        ready(Ok(self.subscribers.clone()))
+    }
+}
+
+impl<T, S, J, M> Query<Roster<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M>
+where
+    T: Topic,
+    S: Silo,
+    J: Receives<M> + GrainInterface<Key: Send + Sync>,
+    M: Delivery<T, Context: Send + Sync>,
+{
+    fn query(
+        &self,
+        _: Roster<J::Key, M::Context>,
+        _: &mut Cx<S, SubscribersApi<T, J, M>>,
+    ) -> impl Future<Output = Result<Vec<(J::Key, M::Context)>, NoReply>> + Send {
+        ready(Ok(self.subscribers.clone()))
     }
 }
 

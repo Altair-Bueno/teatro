@@ -38,12 +38,17 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cx;
+use teatro_silo::DrainConfig;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
+use teatro_silo::HandedOut;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
+use teatro_silo::Loss;
+use teatro_silo::PeerOf;
 use teatro_silo::Publisher;
 use teatro_silo::Refused;
+use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
@@ -51,6 +56,7 @@ use teatro_silo::Spawn;
 use teatro_silo::Standalone;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
+use teatro_silo::Undeliverable;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
@@ -171,6 +177,8 @@ impl Query<Logged, ListenerCx> for Listener {
 
 /// A silo with no peers.
 struct Lone {
+    /// Hears why each message was given up.
+    given_up: <TokioChannels as Channels>::Sender<Loss>,
     binding: Tokio,
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
@@ -194,6 +202,10 @@ impl Silo for Lone {
 
     fn config(&self) -> &SiloConfig {
         &self.config
+    }
+
+    fn undelivered(&'static self, lost: &Undeliverable<PeerOf<Self>>) {
+        let _nobody_listens = TokioChannels::try_send(&self.given_up, lost.loss);
     }
 }
 
@@ -264,6 +276,21 @@ fn lone_hosting(
     spawn_timeout: Option<Duration>,
     spawner: impl FnOnce(&mut Boot<Lone>) -> Host<SpawnApi<SendTask>, Lone>,
 ) -> &'static Lone {
+    let (given_up, _nobody_listens) = TokioChannels::channel(Capacity::Unbounded);
+    let (silo, _running) =
+        lone_reporting(before, fanout, per_task, spawn_timeout, spawner, given_up);
+    silo
+}
+
+/// [`lone_hosting`], which tells `given_up` why it gave each message up.
+fn lone_reporting(
+    before: Option<&'static Lone>,
+    fanout: Fanout<Chatter, Lone, SendTask>,
+    per_task: Capacity,
+    spawn_timeout: Option<Duration>,
+    spawner: impl FnOnce(&mut Boot<Lone>) -> Host<SpawnApi<SendTask>, Lone>,
+    given_up: <TokioChannels as Channels>::Sender<Loss>,
+) -> (&'static Lone, Running<Lone>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let listener_store = keep(before.map(|silo| &silo.listener_store), || {
@@ -284,6 +311,7 @@ fn lone_hosting(
         )
     });
     let silo: &'static Lone = Box::leak(Box::new(Lone {
+        given_up,
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
@@ -303,8 +331,8 @@ fn lone_hosting(
         ),
         chatter_subscriber_store,
     }));
-    let _running = boot.start(silo).unwrap();
-    silo
+    let running = boot.start(silo).unwrap();
+    (silo, running)
 }
 
 async fn ask<M>(client: Client<Lone>, key: u32, msg: M) -> Result<M::Reply, CallError>
@@ -574,4 +602,72 @@ async fn every_subscriber_hears_every_item(client: Client<Lone>) {
         .map(|key| (42..=45).map(|item| (key * 10, item)).collect::<Vec<_>>())
         .collect();
     assert!(eventually(|| async { heard_by(client, &keys).await == every }).await);
+}
+
+/// A started silo handing out items of its own, and why it gave messages up.
+fn lone_source() -> (
+    &'static Lone,
+    Running<Lone>,
+    <TokioChannels as Channels>::Receiver<Loss>,
+) {
+    let (sender, given_up) = TokioChannels::channel(Capacity::Unbounded);
+    let config = SiloConfig::default();
+    let (silo, running) = lone_reporting(
+        None,
+        Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
+        config.deliveries_per_task,
+        config.spawn_timeout,
+        |boot| shared::spawner(boot, HostConfig::default()),
+        sender,
+    );
+    (silo, running, given_up)
+}
+
+/// Hand `item` of `stream` out to the listeners.
+fn hand_out(silo: &'static Lone, stream: u32, item: u32) -> impl Future<Output = HandedOut> + Send {
+    shared::hand_out::<Chatter, ListenerApi, Heard, _>(silo, stream, item)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_item_handed_out_is_done_once_every_subscriber_answered() {
+    let (silo, _running, mut given_up) = lone_source();
+    let client = Client::new(silo);
+    for key in [1, 2] {
+        assert_eq!(ask(client, key, Listen { stream: 5 }).await, Ok(true));
+    }
+    assert_eq!(hand_out(silo, 5, 42).await, HandedOut::Done);
+    let heard = heard_by(client, &[1, 2]).await;
+    assert_eq!(heard, [vec![(10, 42)], vec![(20, 42)]]);
+    assert_eq!(hand_out(silo, 6, 43).await, HandedOut::Done);
+    assert_eq!(TokioChannels::try_recv(&mut given_up), None);
+}
+
+/// A subscriber that never answers is reported, once, and does not keep the
+/// item from the others nor its source from forgetting it.
+#[tokio::test(start_paused = true)]
+async fn an_item_handed_out_is_done_once_a_silent_subscriber_was_given_up() {
+    const SILENT: u32 = 9;
+    let (silo, _running, mut given_up) = lone_source();
+    let client = Client::new(silo);
+    for key in [1, SILENT] {
+        assert_eq!(ask(client, key, Listen { stream: 5 }).await, Ok(true));
+    }
+    let duration = Duration::from_hours(24);
+    assert_eq!(ask(client, SILENT, Stall { duration }).await, Ok(()));
+    assert_eq!(hand_out(silo, 5, 42).await, HandedOut::Done);
+    assert_eq!(TokioChannels::try_recv(&mut given_up), Some(Loss::Lost));
+    assert_eq!(TokioChannels::try_recv(&mut given_up), None);
+    assert_eq!(heard_by(client, &[1]).await, [vec![(10, 42)]]);
+}
+
+/// A drained silo without peers starts no grain any more, so nobody can tell
+/// who subscribed.
+#[tokio::test(start_paused = true)]
+async fn an_item_whose_roster_cannot_be_read_is_handed_out_again() {
+    let (silo, running, mut given_up) = lone_source();
+    let client = Client::new(silo);
+    assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
+    assert!(running.drain(DrainConfig::default()).await.is_clean());
+    assert_eq!(hand_out(silo, 5, 42).await, HandedOut::Again);
+    assert_eq!(TokioChannels::try_recv(&mut given_up), None);
 }
