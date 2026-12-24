@@ -67,125 +67,43 @@ pub struct Running<S: Silo> {
     pub(super) fences: Vec<Fence<S>>,
 }
 
-/// How a [drain](Running::drain) ended.
+/// How a [drain](Running::drain) ended: what stopping the process now would
+/// lose, and what is lost already.
+///
+/// [What a drain reports](crate::lifecycle#what-a-drain-reports) tells what
+/// each field means and what may be done about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[must_use = "a drain cut short gave messages up"]
 pub struct Drained {
-    /// Whether the drain's [window](DrainConfig::window) passed first: it
-    /// gave up what still waited for a retiring grain, unless another drain
-    /// waited for that too, and left the activations still running, the
-    /// requests still on their way through the silo's ingress with their
-    /// replies, those waiting to be sent again included, of which no hook
-    /// hears, and the futures of [`Boot::on_drain`] still pending, to the
-    /// executor. Also set, with or without a window, when a response timeout
-    /// after the activations ended some of those requests, from other silos or
-    /// the silo's own that wait to be sent again, had not left, or when a reply
-    /// to another silo, of any grain, was lost since the drain began: a link
-    /// refused it, or the silo's spawner or ingress had no room for it. Also
-    /// set when pinned grains, pools or stateless grains had not
-    /// [finished](Self::unfinished) what the drain waits for by the window,
-    /// or, without one, when none of it finished for a response timeout, and
-    /// when one-way messages, or outcomes of a
-    /// [`CallInto`](teatro::CallInto), were still on their way to other silos.
-    /// Also when the silo gave up, since the drain began, such an outcome
-    /// that a task of it carried, as no grain here took it in time. And when
-    /// a message for a virtual grain, one way or a call, was given up since the
-    /// drain began, whatever its deadline: one taken in for a retiring grain or
-    /// left in its queue that no other silo took in time, as when none hosts
-    /// the grain, or whose link never told whether it did, or one queued for a
-    /// grain that could not be loaded or whose `Activated` turn failed. And
-    /// when the silo's clock was gone, or said nothing by the window, before it
-    /// told how many grains it left [unwoken](Self::unwoken). And when the
-    /// silo's [persistent channel](crate::local::channel) did not say how many
-    /// messages it keeps, or had not read yet what its log holds, so that
-    /// [`kept`](Self::kept) is only what is known of.
-    ///
-    /// Giving up a reminder's firing, the [acknowledgement] of one, or what the
-    /// clock tells a reminder grain does not set it by itself, as the reminder
-    /// stays in its table and fires again. Such a message still under way as
-    /// the window passes does, like any other.
-    ///
-    /// [acknowledgement]: teatro::system::Wanted::Acknowledgement
-    ///
-    /// Activations of virtual grains may still run then, which this does not
-    /// tell apart: their silo is fenced and keeps their claims until its lease
-    /// lapses. Whoever ends that lease sooner, as by revoking it in the
-    /// directory while the process goes on, lets other silos run those grains
-    /// beside them.
+    /// Whether something was given up or is still under way, as when the
+    /// drain's [window](DrainConfig::window) passed first. Activations may
+    /// still run then. See [cut short](crate::lifecycle#cut-short).
     pub cut_short: bool,
-    /// How many activations ended during the drain without saving the
-    /// turns they deferred, because the store refused or did not answer
-    /// the save, or a save or clear that would have covered them, or
-    /// answered it only after a fence's claims lapsed: those turns are
-    /// lost, or may be, although their callers saw them succeed. Those lost as
-    /// the drain begins, before its future first runs, may be counted as one
-    /// activation, however many there were.
+    /// How many activations ended during the drain without saving the turns
+    /// they deferred, although their callers saw them succeed. See
+    /// [unsaved turns](crate::lifecycle#unsaved-turns).
     pub unsaved: usize,
-    /// How many one-way messages, calls whose outcome becomes a message
-    /// included, pinned grains, pools and stateless grains had accepted and
-    /// not finished as the drain returned: they came after the drain counted
-    /// what it waits for, or it was cut short. A stateless grain counts from
-    /// when its activation started, whatever message it waits for. An outcome
-    /// of such a call counts too while a task of the silo carries it to its
-    /// grain.
-    ///
-    /// They still run while the process goes on, and are lost if it stops
-    /// first; the [silo](Silo::undelivered) does not hear
-    /// of them. To have them run, keep the process up, or drain again, which
-    /// waits for them anew. A message accepted after the drain looked is not
-    /// counted. Only this silo's own grains can still send one by then: it
-    /// [takes none](Running::drain) from its peers any more.
-    ///
-    /// A pinned grain that always has a message on its way to itself never
-    /// lets a drain end cleanly, and grains that keep sending to each other
-    /// may not. The messages of a grain this silo [shares](Host::share) count,
-    /// whichever silo they came from.
+    /// How many one-way messages pinned grains, pools and stateless grains had
+    /// accepted and not finished. They still run while the process goes on. See
+    /// [unfinished messages](crate::lifecycle#unfinished-messages).
     pub unfinished: usize,
     /// How many grains lost every [reminder](crate::Reminders) they had here,
-    /// as their table is in a store that
-    /// [ends with this silo](crate::Stores::outlives_silo), whether or not
-    /// another silo hosts them next. It counts grains, not reminders.
-    ///
-    /// Not counted are those whose table outlives the silo, as nothing is
-    /// lost: they fire once a silo that hosts them
-    /// [finds](crate::Lookout) them there.
-    ///
-    /// What counts is that the table here still holds a reminder. So does one
-    /// with a one-shot that ran, if its acknowledgement had not come back
-    /// before the grain keeping the table retired, and one with a reminder
-    /// whose stop another silo took. A grain whose last reminder ended counts
-    /// too if the silo's clock had no room to hear of that.
-    ///
-    /// A drain [cut short](Self::cut_short) by its window before it heard the
-    /// count leaves the grains to the next one, which counts them. Of drains
-    /// that run at once, only those that wait for the clock as it tells the
-    /// count have them.
+    /// as their table is in a store that ends with this silo, whether or not
+    /// another silo hosts them next. It counts grains, not reminders. See
+    /// [unwoken grains](crate::lifecycle#unwoken-grains).
     pub unwoken: usize,
     /// How many messages the silo's [persistent channel](crate::local::channel)
-    /// still kept in its log as the drain returned, at most: a grain may have
-    /// settled some of them already without the channel having heard of it.
-    /// They are not lost, but they run only while this silo's process goes on,
-    /// or once this silo starts again on its log: no other silo runs them
-    /// meanwhile. Until then a drain with some of them is
-    /// [clean](Self::is_clean) all the same.
-    ///
-    /// Those that are held for their grain count, until they are
-    /// [deleted](crate::Client::delete_entry). Not counted are those a sender
-    /// did not hear `Ok` for yet that wait to be stored.
-    ///
-    /// Nor are those that the channel did not tell of, as it had not read all
-    /// of its log yet or did not answer: the drain is then
-    /// [cut short](Self::cut_short). So a count of zero means that none is left
-    /// only in a drain that is not cut short.
+    /// still keeps in its log, at most, of those it told of. They are not lost.
+    /// See [kept messages](crate::lifecycle#kept-messages).
     pub kept: usize,
 }
 
 impl Drained {
-    /// Whether the drain did all it had to, lost no deferred turn, left no
-    /// one-way message it saw [unfinished](Self::unfinished), and gave up no
-    /// reminders that [end with the silo](Self::unwoken). A clean drain may still
-    /// have [kept](Self::kept) messages that run only once this silo starts
-    /// again on its log.
+    /// Whether the drain was not [cut short](Self::cut_short) and counts no
+    /// [unsaved](Self::unsaved) turns, [unfinished](Self::unfinished) messages
+    /// or [unwoken](Self::unwoken) grains. It may still have
+    /// [kept](Self::kept) messages. See
+    /// [after a clean drain](crate::lifecycle#after-a-clean-drain).
     #[must_use]
     pub const fn is_clean(&self) -> bool {
         !self.cut_short && self.unsaved == 0 && self.unfinished == 0 && self.unwoken == 0
@@ -215,184 +133,16 @@ impl<S: Silo> fmt::Debug for Running<S> {
 }
 
 impl<S: Silo> Running<S> {
-    /// Retire every activation of the silo's virtual grains, as an idle
-    /// timeout does: each closes its mailbox, handles the requests already
-    /// queued, saves its deferred turns and ends. From then on the silo
-    /// starts no activation of them. [What is promised](crate::lifecycle#what-is-promised)
-    /// says what callers can count on.
+    /// Retire the silo's virtual grains, let what it took in finish or leave,
+    /// and tell what stopping now would lose. `config` may bound the wait with
+    /// a window.
     ///
-    /// A silo in a cluster sends messages to them, from its own grains and
-    /// from other silos, to the silo holding the grain, asking the
-    /// directory where that is without claiming the grain. A message for an
-    /// activation still retiring, its own last turns' messages to its grain
-    /// included, is taken in at once, as many as the grain's mailbox holds
-    /// (the senders of the others wait for room, as for a full mailbox);
-    /// once the activation ended, its task sends them on, one after the
-    /// other in the order they came, to the grain's next activation on
-    /// another silo; a message sent once the activation ended may overtake
-    /// them. A message that cannot cross to another silo, such as an
-    /// outcome or a request only the grain's own silo may send, is not
-    /// taken in: its sender waits for the activation to end and is told
-    /// where the grain lives next, as for any grain another silo holds, so
-    /// that a [`Client::deliver_local`](crate::Client::deliver_local) hands
-    /// it back. While no other silo may host the grain,
-    /// its senders ask again until their message's deadline, then fail as
-    /// for a fenced silo. Callers thus see a pause, not an error. A
-    /// standalone silo has nowhere to send them, and hands them back
-    /// undelivered.
+    /// Dropping the future does not undo what the drain began. A silo that goes
+    /// on running [refuses some messages](crate::lifecycle#messages-a-drain-refuses)
+    /// for good. The future is not `Send`: await it where the silo was built,
+    /// or in the program's main task.
     ///
-    /// Resolves once every such activation ended, every message taken in
-    /// for them was handed to the link of the silo holding the grain next,
-    /// or given up, at the latest a response timeout after its activation
-    /// ended or the message before it left, which has the drain
-    /// [cut short](Drained::cut_short), every activation that had ended before, as when its
-    /// store refused a save or the silo was fenced, was done handing on or
-    /// giving up the requests it never ran, no sender waits for the directory
-    /// to say where a grain lives, and every request that the silo's ingress
-    /// had by the time the activations ended was handed on or answered, its
-    /// reply taken by the link: replies of reads, failures and outcomes of a
-    /// [`CallInto`](teatro::CallInto) included, and those of pinned and
-    /// stateless grains too, as a drain should lose no reply. Those are the
-    /// requests from other silos, one-way ones that found the ingress's
-    /// [mailbox](crate::ClusterConfig::ingress_mailbox) full, or
-    /// [as many held](crate::ClusterConfig::ingress_requests) as may be,
-    /// included, and
-    /// those that another silo refused or never received, the silo's own or
-    /// sent on for another, which wait to be sent again.
-    /// It waits for them for the response timeout at most once the
-    /// activations ended, and reports that it was
-    /// [cut short](Drained::cut_short) when one did not leave by then, or
-    /// was lost since the drain began.
-    ///
-    /// Before it waits for those requests, the silo's [clock](crate::Clock)
-    /// has handed the grains with reminders over to the silos that host them
-    /// next. The drain waits for that as long as some silo may take such a
-    /// grain, and gives the grain up once every answer of the directory during
-    /// a whole response timeout named none. So the last silo of a cluster
-    /// drains too, while a directory that never answers holds up a drain
-    /// without a window. A silo without a network gives them up at once. Those
-    /// whose reminders end with the silo are not handed over, but reported as
-    /// [`unwoken`](Drained::unwoken).
-    ///
-    /// The drain then waits for the turns that stateless grains run for
-    /// one-way messages, and after them for what pinned grains and pools run
-    /// or hold in their mailboxes, the silo's system grains included, and then
-    /// for the tasks that carry the outcomes of a
-    /// [`CallInto`](teatro::CallInto) answered on this silo to their grains,
-    /// those of the last turns it waited for included. It counts each of the
-    /// three as it gets there, and does not wait for what comes later, such as
-    /// a message one of those turns sends to another pinned grain, but reports
-    /// what is [unfinished](Drained::unfinished) as it returns. Without a
-    /// window, it waits for each of the three as long as something it counted
-    /// there, of any grain, finishes within each response timeout, and is cut
-    /// short otherwise: so ends a drain that a turn of a pinned or stateless
-    /// grain itself awaits. When the requests before took the whole response
-    /// timeout, it does not wait for any of this.
-    ///
-    /// While stateless grains keep running, requests of peers for them go to
-    /// another silo that hosts the grain, from the start of the drain on and
-    /// for as long as this silo runs, and the peer hears of that silo. They run
-    /// here when the directory names none, or gave no answer by half of the
-    /// time the request had left, as those of this silo itself always do.
-    ///
-    /// Before it waits for these three, the silo stops taking one-way messages,
-    /// a [`CallInto`](teatro::CallInto) included, from peers for its pinned,
-    /// pooled and stateless grains, also those a peer only sent on, so that a
-    /// peer that never stops sending them keeps no drain from ending cleanly.
-    /// It waits first until the mailboxes of their grains hold those it took.
-    /// The peer then looks for another silo that hosts the grain, every
-    /// [`fenced_retry`](crate::ClusterConfig::fenced_retry), and its silo
-    /// [hears](Silo::undelivered) of the message as lost when none did by its
-    /// deadline. Outcomes of calls are taken until just before the drain
-    /// returns, and then refused in the same way. Calls go on being served, as
-    /// their callers learn of a loss. **A silo that goes on running after
-    /// a drain keeps refusing those messages for good**, also when the window
-    /// passed, and when the future was dropped once the silo had begun to.
-    ///
-    /// After these three, it waits for what the silo's
-    /// [persistent channel](crate::local::channel) had stored by then, as the
-    /// grains that messages are for may live on other silos: as long as grains
-    /// settle some of that within each response timeout, and for at most half
-    /// of what is left of the window. The rest stays in the log and is counted
-    /// as [`kept`](Drained::kept), which does not cut the drain short,
-    /// unless the channel cannot tell how much it is. So the last silo of a
-    /// cluster, with messages for grains that no silo hosts any more, waits one
-    /// response timeout for them.
-    ///
-    /// Last, it waits until the peers took the one-way messages and the
-    /// outcomes that the silo's links carry to them, and until what came back
-    /// was sent again or reported lost. That takes until no message is on its
-    /// way to any of these peers for a moment, within the window, or one
-    /// response timeout without one, and is skipped when the wait before was
-    /// cut short. Without a window it is skipped too, along with the waits for
-    /// stateless and pinned grains, when the requests before took the whole
-    /// response timeout, and the drain is then cut short.
-    ///
-    /// Pinned and stateless grains keep running, so that the last saves
-    /// reach their stores. A silo in a cluster tells its directory as the
-    /// drain starts that it [drains](teatro::system::Hosting::Draining), so
-    /// that it gets no more grains and their senders wait for another silo. It
-    /// keeps renewing its lease while activations retire, replies leave and
-    /// pinned grains catch up, and ends the lease after that, so other silos
-    /// may take its grains at once. Draining again waits for the same
-    /// activations, those still handing on what they never ran or what was
-    /// taken in for them included, and anew for pinned and stateless grains.
-    ///
-    /// The report tells whether a message was given up that an activation had
-    /// queued or that was taken in for it, and counts, as
-    /// [`unsaved`](Drained::unsaved), the activations that ended without saving
-    /// the turns they deferred, from the beginning of the drain until it looks
-    /// for the last time. Drains that run at once each tell of all that was
-    /// lost so while they ran, whichever of them caused it. One whose window
-    /// passed may count too few, but it is [cut short](Drained::cut_short)
-    /// anyway.
-    ///
-    /// The drain takes at most `config`'s
-    /// [window](DrainConfig::window), when it has one: once that passed,
-    /// it gives up what still waits for a retiring grain, unless another
-    /// drain waits for that too, stops waiting for what ended activations still
-    /// hand on, for the futures of [`Boot::on_drain`], for the requests waiting
-    /// to be sent again, for the replies to other silos and for pinned and
-    /// stateless grains, leaving them to the executor, ends the lease, and
-    /// returns [cut short](Drained::cut_short). When activations still run by then,
-    /// it does not end the lease, as other silos could run their grains
-    /// beside them. It fences the silo instead, as
-    /// [`Fencer::fence_within`] does, and stops renewing the lease, which
-    /// lapses with their claims as told below, also when the process stops.
-    /// Until then their grains are served nowhere else and their senders on
-    /// other silos wait, while a grain whose activation ended is free at
-    /// once. Senders on this silo wait until the activation ended, or until
-    /// their deadline: they cannot reach a grain that moved to another silo
-    /// after the lapse while its old turn still runs here. A write
-    /// turn that ends after the claims lapsed gets no reply. The silo claims
-    /// nothing any more, and draining it again waits for those activations
-    /// but does not end the lease.
-    ///
-    /// Otherwise it waits for the directory's answer
-    /// to its first request to end the lease, but no longer past the
-    /// window while the directory does not answer: the silo keeps asking,
-    /// while the executor runs, for at most a lease
-    /// ([`ClusterConfig::lease`](crate::ClusterConfig::lease)). A lease the
-    /// directory never heard end, as while it does not answer, lapses on
-    /// its own, with the claims and advertisements it holds, a lease and a
-    /// renewal period ([`ClusterConfig::renew_every`](crate::ClusterConfig::renew_every))
-    /// after the directory last confirmed it.
-    ///
-    /// Dropping the future instead leaves the activations retiring, and the
-    /// lease not ended. While the executor runs, they go on handing on what
-    /// was taken in for them: the drop itself gives no message up.
-    ///
-    /// Several drains may run at once, and the window of one ends only its own
-    /// wait: what waits for activations still retiring, or for the directory,
-    /// is given up then only when no other drain waits for these any more.
-    /// What was taken in for an activation that has ended by then is handed on
-    /// until the last window of the drains that waited as that began, or
-    /// without a window if one of them has none; the requests it never ran are
-    /// handed on whatever the windows. Either is given up at the latest as told
-    /// above.
-    ///
-    /// The future is not `Send`: await it where the silo was built, or in
-    /// the program's main task.
+    /// See [what a drain does](crate::lifecycle#what-a-drain-does).
     pub fn drain(&self, config: DrainConfig) -> impl Future<Output = Drained> + use<S> {
         let silo = self.silo;
         let began = silo.binding().now();
@@ -509,27 +259,11 @@ impl<S: Silo> fmt::Debug for Fencer<S> {
 }
 
 impl<S: Silo> Fencer<S> {
-    /// Fence the silo, whose claims lapsed already, as the silo does when
-    /// its lease ended: another silo may claim its grains now. Every
-    /// activation of its virtual grains stops serving at once: it finishes
-    /// the write turn it is running, which cannot be interrupted and, if it
-    /// is saved or cleared, gets no reply, and the reads it is running, whose
-    /// requests went to the grain already, saves the turns it deferred,
-    /// and hands
-    /// every request and one-way message still queued for it back to the
-    /// silo, which sends each to the grain's next activation once the
-    /// directory names it: on the silo that took the grain over, or here
-    /// once this silo claimed it again. A message whose own deadline, or
-    /// the response timeout, passes first is given up: its caller gets no
-    /// reply, and the [silo](Silo::undelivered)
-    /// hears of a one-way message.
-    /// [What is promised](crate::lifecycle#what-is-promised) says what a fence may still
-    /// let through.
+    /// Fence the silo, whose claims lapsed already, as the silo does when its
+    /// lease ended: its virtual grains stop serving, and another silo may
+    /// claim them now.
     ///
-    /// Until the silo's next confirmed renewal lifts the fence, it claims
-    /// no grain: what it is sent meanwhile waits, and silos sending to it
-    /// are told to try again once its claims lapsed. While the silo drains,
-    /// this goes only for grains whose activation still runs on it.
+    /// See [after a fence](crate::lifecycle#after-a-fence).
     pub fn fence(&self) {
         self.fence_until(self.silo.binding().now());
     }
