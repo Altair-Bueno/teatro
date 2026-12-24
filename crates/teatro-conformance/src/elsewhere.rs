@@ -801,13 +801,19 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         (yard, sites)
     }
 
-    /// The silos [`ONE`] and [`TWO`], whose directories each name the other
-    /// for [`ASTRAY`].
-    async fn astray<H: Harness<Binding = B>>(binding: B) -> (Self, [Site<B>; 2]) {
+    /// The silos [`ONE`] and [`TWO`], which pin `keys`, let a frame be sent on
+    /// `forwards` times, and whose directories each name the other for
+    /// [`ASTRAY`].
+    async fn astray<H: Harness<Binding = B>>(
+        binding: B,
+        [ones, twos]: [&'static [u32]; 2],
+        forwards: u8,
+    ) -> (Self, [Site<B>; 2]) {
         let mut yard = Self::new::<H>(binding);
+        yard.forwards = forwards;
         let sites = [
-            yard.start(ONE, &[HERE], Some(TWO)).await,
-            yard.start(TWO, &[THERE], Some(ONE)).await,
+            yard.start(ONE, ones, Some(TWO)).await,
+            yard.start(TWO, twos, Some(ONE)).await,
         ];
         (yard, sites)
     }
@@ -1253,23 +1259,31 @@ pub async fn lone_silos_refuse_grains_they_do_not_pin_at_once<H: Harness>(bindin
     assert_eq!(drained, Drained::default());
 }
 
-/// Two silos that pin other keys, and whose directories each name the other
-/// for a grain nobody pins, do not send its messages round for ever: a call
-/// is refused as forwarded too often, and a one-way message is lost once it
-/// comes back.
+/// Two silos whose directories each name the other for a grain nobody pins do
+/// not send its messages round for ever. A one-way message is lost once it
+/// comes back, whether the silos pin other such grains or none, and however
+/// often a frame may be sent on. Where none may be, it never comes back, and is
+/// known not to have run. A call is refused: as forwarded too often, or by a
+/// silo that pins none, which sends no call on.
 pub async fn silos_naming_each_other_for_a_grain_end_its_messages<H: Harness>(binding: H::Binding) {
-    let (mut yard, [one, two]) = Yard::astray::<H>(binding).await;
-    for hosting in BOTH {
-        for site in [&one, &two] {
-            let called = site.call(hosting, ASTRAY, 7).await;
-            let refused = Learnt::Told(Err(CallError::Refused));
-            assert_eq!(called, refused, "{hosting:?}");
-            assert_eq!(yard.loss().await, Loss::Forwarded, "{hosting:?}");
-            assert_eq!(site.post(hosting, ASTRAY, 8).await, Ok(()), "{hosting:?}");
-            assert_eq!(yard.loss().await, Loss::Lost, "{hosting:?}");
+    for (forwards, astray) in [(0, Loss::Forwarded), (1, Loss::Lost), (2, Loss::Lost)] {
+        let pinning = ([&[HERE][..], &[THERE][..]], Loss::Forwarded);
+        for (keys, refusal) in [pinning, ([&[][..], &[][..]], Loss::Unserved)] {
+            let (mut yard, sites) = Yard::astray::<H>(binding.clone(), keys, forwards).await;
+            for hosting in BOTH {
+                let case = (forwards, keys, hosting);
+                for site in &sites {
+                    let called = site.call(hosting, ASTRAY, 7).await;
+                    let refused = Learnt::Told(Err(CallError::Refused));
+                    assert_eq!(called, refused, "{case:?}");
+                    assert_eq!(yard.loss().await, refusal, "{case:?}");
+                    assert_eq!(site.post(hosting, ASTRAY, 8).await, Ok(()), "{case:?}");
+                    assert_eq!(yard.loss().await, astray, "{case:?}");
+                }
+            }
+            assert!(yard.is_quiet());
         }
     }
-    assert!(yard.is_quiet());
 }
 
 /// A silo that is sent a message for a grain it does not pin, by one that

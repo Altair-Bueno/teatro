@@ -409,7 +409,9 @@ macro_rules! relay {
             }
 
             /// Ask the directory once for the grain of `frame`, and send the
-            /// frame on to the silo it names, as [`relay_to`] does. `kept`
+            /// frame on to the silo it names, as [`relay_to`] does. A one-way
+            /// message that would go back to the silo which sent it on may have
+            /// run there, and is lost, however often it was forwarded. `kept`
             /// is given for a frame this silo retries, and takes note of
             /// what keeps it back, which names its loss while the directory
             /// does not answer. Fails with
@@ -434,9 +436,6 @@ macro_rules! relay {
                 else {
                     return Ok(());
                 };
-                if kept.is_none() && header.hops >= limit {
-                    return Err((Loss::Forwarded, false));
-                }
                 let times = Times::of(silo, &header, &origin, kept.is_some());
                 frame.peer = Some(origin);
                 let locate = Locate::new(header.interface, header.version, frame.key.clone());
@@ -449,6 +448,9 @@ macro_rules! relay {
                     };
                     if header.kind == Kind::Send && header.hops > 0 && holder == from {
                         return Err((Loss::Lost, false));
+                    }
+                    if header.hops >= limit {
+                        return Err((Loss::Forwarded, false));
                     }
                     frame.header.hops += 1;
                     let times = Times { leave: None, ..times };
