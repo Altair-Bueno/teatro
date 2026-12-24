@@ -643,6 +643,18 @@ impl Caller {
 
     /// Wait until the directory names a silo for the grain `key`.
     pub(super) async fn finds(self, hosting: Hosting, key: u32) {
+        let says = |located: &_| matches!(located, Located::At(_) | Located::Among(_));
+        self.finds_where(hosting, key, says).await;
+    }
+
+    /// Wait until the directory names `silo` among those that serve the grain
+    /// `key`. The caller's silo does not learn of it.
+    pub(super) async fn finds_at(self, hosting: Hosting, key: u32, silo: &Peer) {
+        let says = |located: &_| matches!(located, Located::Among(silos) if silos.contains(silo));
+        self.finds_where(hosting, key, says).await;
+    }
+
+    async fn finds_where(self, hosting: Hosting, key: u32, says: impl Fn(&Located<Peer>) -> bool) {
         let mut buf = [0; 8];
         let written = Encode::<u32>::encode(&Postcard, &key, &mut buf).unwrap();
         let key = Bytes::copy_from_slice(&buf[..written]);
@@ -655,10 +667,7 @@ impl Caller {
         let found = eventually(|| async {
             let locate = Locate::new(interface, 1, key.clone());
             let located = self.0.request(&registry, locate).await.unwrap();
-            matches!(
-                located.reply().await.unwrap(),
-                Located::At(_) | Located::Among(_)
-            )
+            says(&located.reply().await.unwrap())
         })
         .await;
         assert!(found, "no silo advertised {hosting:?}");

@@ -368,6 +368,7 @@ async fn callers_of_workers_move_on_from_a_silo_that_stopped() {
     let caller = pair.other.caller;
     let busy = occupy(&pair.host, &mut pair.turns, caller, hired).await;
     let mut next = hosts(hired).join(&pair.host);
+    caller.finds_at(hired, KEY, &next.me).await;
     drain_under_load(&pair.host, &mut pair.turns, caller, hired, busy).await;
     pair.turns.pass(9).await;
     assert_eq!(pair.turns.numbers(), (0..9).collect::<Vec<_>>());
@@ -395,6 +396,7 @@ async fn callers_of_workers_move_on_from_a_drained_silo() {
     let caller = pair.other.caller;
     let busy = occupy(&pair.host, &mut pair.turns, caller, hired).await;
     let next = hosts(hired).join(&pair.host);
+    caller.finds_at(hired, KEY, &next.me).await;
     drain_under_load(&pair.host, &mut pair.turns, caller, hired, busy).await;
     pair.turns.pass(9).await;
     assert_eq!(pair.turns.numbers(), (0..9).collect::<Vec<_>>());
