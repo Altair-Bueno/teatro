@@ -312,6 +312,7 @@ pub use cluster::Calls;
 pub use cluster::CallsApi;
 pub use cluster::Cluster;
 pub use cluster::CodecOf;
+pub use cluster::Connects;
 pub use cluster::Decoder;
 pub use cluster::Directory;
 pub use cluster::Expect;

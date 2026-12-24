@@ -91,7 +91,6 @@ mod prelude {
     pub(super) use teatro::GrainInterface;
 
     pub(super) use crate::cluster::BufferOf;
-    pub(super) use crate::cluster::Calls;
     pub(super) use crate::cluster::PeerOf;
     pub(super) use crate::host::ChannelsOf;
     pub(super) use crate::host::Envelope;
@@ -137,6 +136,7 @@ mod relay;
 mod requests;
 mod serve;
 
+pub use grain::Connects;
 pub use grain::Ingress;
 pub(crate) use line::Counted;
 pub(crate) use receipts::lose;
