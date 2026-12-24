@@ -249,7 +249,7 @@ pub struct LogConfig {
     pub max_key_len: usize,
 }
 
-/// Settings of a [`TopicStream`](crate::TopicStream), the same on every silo
+/// Settings of a [`TopicStream`](crate::topic::TopicStream), the same on every silo
 /// that opens it.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct TopicStreamConfig {
@@ -286,7 +286,7 @@ impl Default for TopicStreamConfig {
     }
 }
 
-/// Settings of one topic on a [`TopicStream`](crate::TopicStream).
+/// Settings of one topic on a [`TopicStream`](crate::topic::TopicStream).
 ///
 /// Those of the consumers, [`ack_wait`](Self::ack_wait) and
 /// [`max_ack_pending`](Self::max_ack_pending), are kept by the servers: where

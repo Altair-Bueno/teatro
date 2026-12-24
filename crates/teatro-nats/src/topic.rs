@@ -33,6 +33,7 @@ use async_nats::jetstream::stream::RetentionPolicy;
 use async_nats::jetstream::stream::StorageType;
 use duplicate::duplicate;
 pub use hand_out::HandOut;
+#[doc(hidden)]
 pub use publisher::NatsTopic;
 use teatro::Receives;
 use teatro::system::Delivery;
@@ -50,14 +51,19 @@ use teatro_silo::SourcedHosts;
 use teatro_silo::StoredConfig;
 use teatro_silo::local;
 use teatro_silo::shared;
+#[doc(hidden)]
 pub use types::HandOutTo;
+#[doc(hidden)]
 pub use types::HandsOutTypes;
+#[doc(hidden)]
 pub use types::HostsTypes;
+#[doc(hidden)]
 pub use types::SubscriberType;
+#[doc(hidden)]
 pub use types::SubscriberTypes;
 
-use crate::config::NatsTopicConfig;
-use crate::config::TopicStreamConfig;
+pub use crate::config::NatsTopicConfig;
+pub use crate::config::TopicStreamConfig;
 use crate::server::outdated;
 use crate::timer::Timer;
 use crate::wire::named;

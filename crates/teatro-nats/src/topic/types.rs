@@ -60,7 +60,7 @@ impl SubscriberType {
     }
 }
 
-/// The types of subscriber added to a [`NatsTopicBuilder`](crate::NatsTopicBuilder)
+/// The types of subscriber added to a [`NatsTopicBuilder`](super::NatsTopicBuilder)
 /// of topic `T`. There is nothing to implement.
 pub trait SubscriberTypes<T: Topic> {
     /// Each type, in the order they were added.

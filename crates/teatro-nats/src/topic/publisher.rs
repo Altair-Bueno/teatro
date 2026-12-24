@@ -35,8 +35,8 @@ use teatro_silo::Silo;
 use teatro_silo::given_up;
 
 use super::wire;
-use crate::NatsTopicConfig;
-use crate::TopicStreamConfig;
+use crate::config::NatsTopicConfig;
+use crate::config::TopicStreamConfig;
 use crate::server::code;
 use crate::timer::Timer;
 use crate::trace;
