@@ -169,8 +169,9 @@
 //! to [`delivery_attempts`](crate::silo::SiloConfig::delivery_attempts) times.
 //! The silo making the attempts [hears](Silo::undelivered) of an item it gave
 //! up on, once for each grain that missed it. The attempts live in its memory:
-//! if it crashes or exits, they are lost without a report, and
-//! [no drain waits for them](crate::lifecycle#limits-of-a-drain).
+//! if it crashes, they are lost without a report. A
+//! [drain](crate::lifecycle#what-a-drain-does) waits for them, and tells when
+//! some were given up or are left.
 //!
 //! So an item may reach a subscriber more than once, as when the reply to an
 //! attempt got lost or came too late, and items may arrive in another order
@@ -183,7 +184,8 @@
 //!
 //! A [`Stream`] keeps a type of subscriber until told to
 //! [`Delist`](teatro::system::topic::Delist) it. Until then, every item costs
-//! all its attempts, and a report, for a type that no silo serves any more.
+//! all its attempts, and a report, for a type that no silo serves any more, and
+//! a drain meanwhile is not clean.
 //!
 //! # Keep the items outside the cluster
 //!

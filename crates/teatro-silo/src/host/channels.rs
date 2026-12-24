@@ -109,8 +109,8 @@ pub enum Ask<S: Silo> {
     /// runs and its mailbox holds, and drop it once they all did.
     Wait(Done<S>),
     /// Tell this end of every task that ends among those the grain started,
-    /// or its mailbox asks it to start, to carry the outcome of a call, and
-    /// drop it once they all did.
+    /// or its mailbox asks it to start, to carry the outcome of a call or
+    /// offer an item of a topic, and drop it once they all did.
     Carried(Done<S>),
     /// The drain is about to return: tell this end what the grain has left.
     Look(Viewer<S>),
@@ -157,9 +157,10 @@ impl<S: Silo> fmt::Debug for Ask<S> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sight {
     /// How many one-way messages the grain runs and its mailbox holds, and
-    /// how many outcomes of calls its tasks carry.
+    /// how many of its tasks carry the outcome of a call or offer an item of
+    /// a topic.
     pub unfinished: usize,
-    /// When a task last gave up the outcome it carried, or an activator or
+    /// When a task last gave up the outcome or item it had, or an activator or
     /// one of its activations a message, by the clock of the binding, if any
     /// did.
     pub gave_up: Option<Duration>,

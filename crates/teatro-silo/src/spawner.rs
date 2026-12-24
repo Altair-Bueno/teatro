@@ -100,10 +100,11 @@ where
     }
 }
 
-/// Held by a task that carries the outcome of a call to its grain, and tells
-/// the other end as it is dropped, wherever that is: the outcome
-/// [left](Self::left), or was given up, as when the task never ran, which only
-/// one that was to bring the [reply](Wanted::Reply) tells.
+/// Held by a task that carries the outcome of a call to its grain, or offers
+/// an item of a topic, and tells the other end as it is dropped, wherever that
+/// is: the outcome or item [left](Self::left), or was given up, as when the
+/// task never ran, which an outcome tells only if it was to bring the
+/// [reply](Wanted::Reply).
 pub(crate) struct Underway<S: Silo> {
     silo: &'static S,
     held: Hold<S>,
@@ -111,7 +112,7 @@ pub(crate) struct Underway<S: Silo> {
     left: bool,
 }
 
-/// What [`Underway`] tells of an outcome that was given up, and when.
+/// What [`Underway`] tells of an outcome or item that was given up, and when.
 pub(crate) struct GaveUp(pub(crate) Duration);
 
 impl<S: Silo> Underway<S> {
@@ -134,7 +135,8 @@ impl<S: Silo> Underway<S> {
     }
 
     /// The outcome is in its grain's mailbox, or with the silo's ingress,
-    /// which answers for it from now on.
+    /// which answers for it from now on; or whoever the item was offered to
+    /// took it.
     pub(crate) fn left(mut self) {
         self.left = true;
     }

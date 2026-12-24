@@ -123,6 +123,7 @@
 //! | With [reminders](crate::reminder) | Where their store outlives the silo, the [silo's clock](crate::clock#drain) hands them to the silos that host them next. Otherwise they are [lost and counted](#unwoken-grains). |
 //! | Stateless | Keep running. From the start of the drain on, requests of peers go to another silo that hosts the grain, and run here when the directory names none in time. The drain waits for the turns of one-way messages. |
 //! | Pinned and pools | Keep running. The drain waits for what they had queued when it got to them, not for what comes later. |
+//! | [Topics](crate::topic) | The drain waits for the items that this silo is offering, those not yet offered to every subscriber included. |
 //! | [Persistent channels](crate::channel) | The drain waits while grains settle what was stored, for at most half of what is left of the window. The rest stays in the log. |
 //!
 //! It also waits for replies and requests of other silos to leave, a response
@@ -135,8 +136,10 @@
 //!
 //! Without a window it waits for pinned and stateless grains while something
 //! of theirs finishes within each response timeout, so a drain awaited by one
-//! of their own turns ends cut short. A directory that never answers holds up
-//! such a drain of a silo with reminders in a store that outlives it.
+//! of their own turns ends cut short. So does one with an item of a topic that
+//! no subscriber takes, or whose next attempt is further away than that. A
+//! directory that never answers holds up such a drain of a silo with reminders
+//! in a store that outlives it.
 //!
 //! You may drain again, which waits anew. Dropping a drain's future undoes
 //! nothing. Of several drains at once, the window of one ends only its wait.
@@ -178,8 +181,8 @@
 //! up; or something did not finish, leave or answer in time. What was given up
 //! is lost, and a call among it fails for its caller. [`Silo::undelivered`]
 //! hears of the one-way messages given up while they waited for a retiring
-//! grain. Stopping now also loses what is still under way, so keep the process
-//! up, or drain again.
+//! grain, and of the items of topics. Stopping now also loses what is still
+//! under way, so keep the process up, or drain again.
 //!
 //! Activations may still run, in a cluster on a
 //! [fenced](#as-the-window-passes) silo. Do not end its lease sooner, as by
@@ -201,8 +204,9 @@
 //! outcome becomes a message included, that pinned grains, pools and stateless
 //! grains had accepted and not finished. They still run while the process goes
 //! on, and are lost if it stops first, without [`Silo::undelivered`] hearing of
-//! them. Keep the process up, or drain again. A pinned grain that keeps sending
-//! to itself never lets a drain end clean.
+//! them. It also counts each task that still offers an item of a topic, for one
+//! subscriber or several. Keep the process up, or drain again. A pinned grain
+//! that keeps sending to itself never lets a drain end clean.
 //!
 //! ## Unwoken grains
 //!
@@ -269,8 +273,10 @@
 //! - With [`prefer_own_silo`](crate::host::HostConfig::prefer_own_silo) off, a
 //!   silo that does not drain may give up a message that a draining one sent it
 //!   before its deadline, while the directory still names the draining one.
-//! - [Topic](crate::topic#what-happens-to-an-item) items that the cluster is
-//!   still delivering when the process stops are lost without a report.
+//! - A [topic](crate::topic#what-happens-to-an-item) item that got no task, as
+//!   the spawner had no room for
+//!   [`spawn_timeout`](crate::silo::SiloConfig::spawn_timeout), is lost without
+//!   the drain telling. [`Silo::undelivered`] hears of it.
 //!
 //! ## After a fence
 //!

@@ -13,7 +13,7 @@ use derive_where::derive_where;
 use futures_util::StreamExt as _;
 use futures_util::future::join;
 use futures_util::future::join_all;
-use futures_util::stream;
+use futures_util::stream::FuturesUnordered;
 use teatro::Activation as _;
 use teatro::CallError;
 use teatro::Caller;
@@ -52,6 +52,8 @@ use super::offer::addressee;
 use super::offer::confirmed;
 use super::offer::insist;
 use crate::binding::Binding as _;
+use crate::binding::Capacity;
+use crate::binding::Channels as _;
 use crate::binding::LocalTask;
 use crate::binding::Route;
 use crate::binding::SendTask;
@@ -69,7 +71,9 @@ use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
+use crate::host::ChannelsOf;
 use crate::host::Mail;
+use crate::host::finished;
 
 /// The mark of [`Subscribers`] of a topic with a [`Stream`](super::Stream):
 /// a grain that subscribes enlists its type there first, so that the stream
@@ -142,7 +146,7 @@ impl<T: Topic, J: Receives<R>, R: Delivery<T>, E: 'static> Grain for Subscribers
 impl<T: Topic, J: Receives<R>, R: Delivery<T>, E: 'static> Virtual for Subscribers<T, J, R, E> {}
 
 /// The task sending `item` as message `M` to each of `subscribers`, all at
-/// once.
+/// once, which says whether all of them took it.
 pub(super) struct Delivering<S: Silo, T: Topic, J: GrainInterface, M: Delivery<T>> {
     pub(super) silo: &'static S,
     pub(super) subscribers: Vec<(J::Key, M::Context)>,
@@ -159,9 +163,9 @@ where
     J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
     M: Delivery<T> + Message<Reply: Send>,
 {
-    type Output = ();
+    type Output = bool;
 
-    fn run(self) -> impl Future<Output = ()> + 'static {
+    fn run(self) -> impl Future<Output = bool> + 'static {
         let Self {
             silo,
             subscribers,
@@ -188,9 +192,9 @@ where
             match <[_; 1]>::try_from(subscribers) {
                 Ok([subscriber]) => Box::pin(deliver_one(subscriber)).await,
                 Err(subscribers) => {
-                    stream::iter(subscribers)
-                        .for_each_concurrent(None, deliver_one)
-                        .await;
+                    let deliveries = subscribers.into_iter().map(deliver_one);
+                    let deliveries: FuturesUnordered<_> = deliveries.collect();
+                    deliveries.fold(true, |all, took| ready(all && took)).await
                 }
             }
         };
@@ -200,7 +204,7 @@ where
     }
 }
 
-impl<S, T, J, M> Makes<Delivering<S, T, J, M>> for Shared
+impl<S, T, J, M> Makes<Delivering<S, T, J, M>, bool> for Shared
 where
     S: SharedRoute<J>,
     T: Topic<Item: Clone + Send + Sync>,
@@ -208,43 +212,53 @@ where
         + GrainInterface<Key: Hash + Send + Sync, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
     M: Delivery<T, Context: Send + Sync> + Message<Reply: Send> + Send,
 {
-    fn task(job: Delivering<S, T, J, M>) -> SendTask {
+    fn task(job: Delivering<S, T, J, M>) -> Self::Boxed<bool> {
         Box::pin(Job::<Self>::run(job))
     }
 }
 
 /// The task that runs `first` and hands `others` to the silo's spawner,
 /// running itself those the spawner does not take in time, all at once: none
-/// of them waits for another.
+/// of them waits for another. It ends after all of them, so that a drain that
+/// counted it waits also for those handed on since. It says whether all it ran
+/// itself were taken; the others tell the spawner.
 struct SharingOut<F: Flavor, S: Silo> {
     silo: &'static S,
-    first: F::Boxed<()>,
-    others: Vec<F::Boxed<()>>,
+    first: F::Boxed<bool>,
+    others: Vec<F::Boxed<bool>>,
 }
 
 impl<F: Starts<S>, S: Silo> Job<F> for SharingOut<F, S> {
-    type Output = ();
+    type Output = bool;
 
-    fn run(self) -> impl Future<Output = ()> + 'static {
+    fn run(self) -> impl Future<Output = bool> + 'static {
         let Self {
             silo,
             first,
             others,
         } = self;
-        let sharing = join_all(others.into_iter().map(|task| async move {
-            let timeout = silo.config().spawn_timeout;
-            if let Err(task) = F::spawn(silo, timeout, task).await {
-                task.await;
+        let (ends, ended) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let sharing = join_all(others.into_iter().map(|task| {
+            let ends = Some(ends.clone());
+            async move {
+                let timeout = silo.config().spawn_timeout;
+                match F::spawn(silo, timeout, task, ends).await {
+                    Ok(()) => true,
+                    Err(task) => task.await,
+                }
             }
         }));
+        drop(ends);
         async move {
-            join(first, sharing).await;
+            let (first, others) = join(first, sharing).await;
+            finished::<S>(ended).await;
+            first && others.into_iter().all(|took| took)
         }
     }
 }
 
-impl<S: SharedRoute<SpawnApi<SendTask>>> Makes<SharingOut<Self, S>> for Shared {
-    fn task(job: SharingOut<Self, S>) -> SendTask {
+impl<S: SharedRoute<SpawnApi<SendTask>>> Makes<SharingOut<Self, S>, bool> for Shared {
+    fn task(job: SharingOut<Self, S>) -> Self::Boxed<bool> {
         Box::pin(Job::<Self>::run(job))
     }
 }
@@ -257,7 +271,7 @@ impl<T: Topic, J: Receives<M>, M: Delivery<T>, E: 'static> Subscribers<T, J, M, 
         cx: &Cx<S, SubscribersApi<T, J, M>>,
     ) -> impl Future<Output = Result<(), NoReply>> + use<F, S, T, J, M, E>
     where
-        F: Starts<S> + Makes<Delivering<S, T, J, M>> + Makes<SharingOut<F, S>>,
+        F: Starts<S> + Makes<Delivering<S, T, J, M>, bool> + Makes<SharingOut<F, S>, bool>,
         S: Silo,
         T::Item: Clone,
     {
@@ -280,7 +294,7 @@ impl<T: Topic, J: Receives<M>, M: Delivery<T>, E: 'static> Subscribers<T, J, M, 
                     })
                 });
         let first = tasks.next();
-        let others: Vec<F::Boxed<()>> = tasks.collect();
+        let others: Vec<F::Boxed<bool>> = tasks.collect();
         let deadline = until(silo, cx.deadline());
         async move {
             let Some(first) = first else {
@@ -303,7 +317,7 @@ impl<T: Topic, J: Receives<M>, M: Delivery<T>, E: 'static> Subscribers<T, J, M, 
                 .config()
                 .spawn_timeout
                 .map_or(left, |wait| wait.min(left));
-            let spawned = F::spawn(silo, Some(patience), task).await;
+            let spawned = F::spawn(silo, Some(patience), task, None).await;
             spawned.map_err(|_spawner_full| NoReply)
         }
     }
@@ -446,7 +460,7 @@ where
     S: Route<SpawnApi<LocalTask>>,
     J: Receives<M>,
     M: Delivery<T>,
-    Local: Makes<Delivering<S, T, J, M>>,
+    Local: Makes<Delivering<S, T, J, M>, bool>,
     E: 'static,
 {
     fn query(
@@ -464,7 +478,7 @@ where
     S: SharedRoute<SpawnApi<SendTask>>,
     J: Receives<M> + GrainInterface<Key: Send + Sync>,
     M: Delivery<T, Context: Send + Sync>,
-    Shared: Makes<Delivering<S, T, J, M>>,
+    Shared: Makes<Delivering<S, T, J, M>, bool>,
     E: 'static,
 {
     fn query(

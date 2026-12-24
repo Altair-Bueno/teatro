@@ -115,7 +115,7 @@ pub struct Reaches(pub(super) SubscriberType);
 /// Builds the task handing an item of a stream to the subscribers of one
 /// type.
 type Forward<T, S, F> =
-    fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) -> <F as Flavor>::Boxed<()>;
+    fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) -> <F as Flavor>::Boxed<bool>;
 
 /// The grain behind [`FanoutApi`], passing items on in tasks of flavour `F`.
 /// Pin one on each silo, serving every key, that knows every type of
@@ -183,9 +183,9 @@ where
     Anywhere: Awaits<S, SubscribersApi<T, J, R>, Publish<T>>,
     CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
 {
-    type Output = ();
+    type Output = bool;
 
-    fn run(self) -> impl Future<Output = ()> + 'static {
+    fn run(self) -> impl Future<Output = bool> + 'static {
         let Self {
             silo,
             subscribers,
@@ -208,7 +208,7 @@ where
                 );
                 async move { confirmed(asked.await.map_err(|(_item, loss)| loss)?).await }
             })
-            .await;
+            .await
         };
         #[cfg(feature = "tracing")]
         let forwarding = tracing::Instrument::instrument(forwarding, span);
@@ -216,7 +216,7 @@ where
     }
 }
 
-impl<S, T, J, R> Makes<Forwarding<S, T, J, R>> for Shared
+impl<S, T, J, R> Makes<Forwarding<S, T, J, R>, bool> for Shared
 where
     S: SharedRoute<SubscribersApi<T, J, R>>,
     T: Topic<Key: Hash + Send + Sync, Item: Clone + Send + Sync>,
@@ -225,7 +225,7 @@ where
     Anywhere: Awaits<S, SubscribersApi<T, J, R>, Publish<T>>,
     CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
 {
-    fn task(job: Forwarding<S, T, J, R>) -> SendTask {
+    fn task(job: Forwarding<S, T, J, R>) -> Self::Boxed<bool> {
         Box::pin(Job::<Self>::run(job))
     }
 }
@@ -240,19 +240,20 @@ where
 /// silo encodes both. For [`Shared`](crate::Shared), what the topic and the
 /// silo hold must be `Send` too. There is nothing to implement.
 pub trait Forwards<T: Topic, S: Silo, F: Flavor> {
-    /// The task offering `item` of `stream` to the grain of that stream.
-    fn forward(silo: &'static S, stream: T::Key, item: T::Item) -> F::Boxed<()>;
+    /// The task offering `item` of `stream` to the grain of that stream, which
+    /// says whether the grain took it.
+    fn forward(silo: &'static S, stream: T::Key, item: T::Item) -> F::Boxed<bool>;
 }
 
 impl<F, S, T, J, R> Forwards<T, S, F> for Subscribers<T, J, R>
 where
-    F: Makes<Forwarding<S, T, J, R>>,
+    F: Makes<Forwarding<S, T, J, R>, bool>,
     S: Silo,
     T: Topic,
     J: Receives<R>,
     R: Delivery<T>,
 {
-    fn forward(silo: &'static S, stream: T::Key, item: T::Item) -> F::Boxed<()> {
+    fn forward(silo: &'static S, stream: T::Key, item: T::Item) -> F::Boxed<bool> {
         F::task(Forwarding {
             silo,
             subscribers: GrainId::new(stream),
@@ -284,9 +285,9 @@ where
     S: Silo,
     T: Topic,
 {
-    type Output = ();
+    type Output = bool;
 
-    fn run(self) -> impl Future<Output = ()> + 'static {
+    fn run(self) -> impl Future<Output = bool> + 'static {
         let Self {
             silo,
             to,
@@ -312,8 +313,8 @@ where
     }
 }
 
-impl<S: SharedSilo, T: Topic> Makes<HandingOver<S, T>> for Shared {
-    fn task(job: HandingOver<S, T>) -> SendTask {
+impl<S: SharedSilo, T: Topic> Makes<HandingOver<S, T>, bool> for Shared {
+    fn task(job: HandingOver<S, T>) -> Self::Boxed<bool> {
         Box::pin(Job::<Self>::run(job))
     }
 }
@@ -344,7 +345,7 @@ impl<T: Topic, S: Silo, F: Flavor> Fanout<T, S, F> {
     /// subscribers of `stream`.
     async fn spread(&self, silo: &'static S, stream: T::Key, Spread { item, types }: Spread<T>)
     where
-        F: Starts<S> + Makes<HandingOver<S, T>>,
+        F: Starts<S> + Makes<HandingOver<S, T>, bool>,
         T::Item: Clone,
         CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
     {

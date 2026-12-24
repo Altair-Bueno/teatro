@@ -115,7 +115,8 @@
 //!   `SiloConfig::delivery_attempts` times. The silo making the attempts is
 //!   told of each item given up, once for each grain that missed it. The
 //!   attempts live in its memory, so if it crashes they are lost and nobody is
-//!   told.
+//!   told. A drain waits for them, and tells in its report when some were given
+//!   up or are left. They are lost if the process stops then.
 //! - Subscriptions are state of virtual grains, so they last as long as the
 //!   silo's store keeps them.
 //! - With the cluster backend of `teatro-silo`, a stream remembers which
@@ -123,7 +124,7 @@
 //!   `Delist` (in this module, hidden from these pages), although no silo
 //!   serves it any more: it cannot tell a retired type from one whose only silo
 //!   is away for a while. Until then, every item costs the attempts to deliver
-//!   it.
+//!   it, and a silo that drains during them does not drain cleanly.
 //!
 //! # Hosting
 //!

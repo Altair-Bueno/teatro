@@ -18,7 +18,6 @@ use crate::binding::Silo;
 use crate::config::DrainConfig;
 use crate::host::Ask;
 use crate::host::Asker;
-use crate::host::Awaited;
 #[cfg(doc)]
 use crate::host::Boot;
 use crate::host::DrainHook;
@@ -43,6 +42,8 @@ use crate::host::call;
 /// [activators](Self::activators) and [pinned](Self::pinned) grains have
 /// queued, [`settled`](Self::settled) and [`landed`](Self::landed), and is cut
 /// short; it leaves out `landed` too when the waits before it were cut short.
+/// The wait for the tasks of [`pinned`](Self::pinned) does not count for that:
+/// an item that no subscriber takes costs other messages no wait.
 ///
 /// Each drain asks everything anew: a further one waits for the same
 /// activations, those still handing on what they never ran included, and
@@ -69,8 +70,9 @@ pub(super) struct Waits<S: Silo> {
     pub(super) activators: Vec<Asker<S>>,
     /// What the other pinned grains have queued, waited for after the
     /// [activators](Self::activators), and then the tasks that carry the
-    /// outcomes of calls answered on this silo, those of the last turns
-    /// included.
+    /// outcomes of calls answered on this silo or offer the items of topics,
+    /// those of the last turns included. A task that shares an item out ends
+    /// after those it started, which the drain may not have counted.
     pub(super) pinned: Vec<Asker<S>>,
     /// What pinned grains go on with that is in no mailbox.
     pub(super) settled: Vec<RetireHook<S>>,
@@ -230,19 +232,16 @@ impl<S: Silo> Running<S> {
             let shut = crate::backlog::shut(silo, &shutters, Shut::Requests, shut).await;
             if until.is_some() || in_time {
                 let mut settled = shut;
-                let waits: [(_, Awaited<S>); 3] = [
-                    (&activators, Ask::Wait),
-                    (&pinned, Ask::Wait),
-                    (&pinned, Ask::Carried),
-                ];
-                for (asked, ask) in waits {
-                    settled = settled.and(crate::backlog::settle(silo, asked, ask, until).await);
+                for asked in [&activators, &pinned] {
+                    let asked = crate::backlog::settle(silo, asked, Ask::Wait, until).await;
+                    settled = settled.and(asked);
                 }
+                let carried = crate::backlog::settle(silo, &pinned, Ask::Carried, until).await;
                 settled = settled.and(pinned_settled.await);
                 if until.is_some() || !settled.cut_short {
                     settled = settled.and(landed.await);
                 }
-                report = report.and(settled);
+                report = report.and(settled).and(carried);
             } else {
                 report.cut_short = true;
             }

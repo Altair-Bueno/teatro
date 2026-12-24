@@ -574,6 +574,12 @@ macro_rules! conformance_tests {
             channels_that_cannot_work_start_no_silo,
         );
         $crate::conformance_tests!(@topics $harness;
+            clean_drains_leave_no_item_waiting_for_its_next_offer,
+            clean_drains_wait_for_offers_started_after_they_counted,
+            drains_end_despite_a_subscriber_that_never_takes_its_item,
+            drains_of_the_last_silo_tell_of_an_item_under_way,
+            drains_tell_of_an_item_given_up_while_they_wait,
+            items_a_window_cut_off_are_heard_before_the_next_clean_drain,
             delisted_types_cost_items_nothing,
             delisted_types_are_heard_again_once_one_subscribes,
             silos_delist_types_they_do_not_reach,

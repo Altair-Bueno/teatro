@@ -108,7 +108,7 @@ where
     R: Delivery<T, Context: Send>,
     Anywhere: Awaits<S, SubscribersApi<T, J, R>, RosterOf<T, J, R>>,
     CodecOf<S>: Encode<T::Key> + Encode<RosterOf<T, J, R>>,
-    Delivering<S, T, J, R>: Job<F, Output = ()>,
+    Delivering<S, T, J, R>: Job<F, Output = bool>,
 {
     type Output = HandedOut;
 
@@ -148,7 +148,7 @@ where
                 #[cfg(feature = "tracing")]
                 span,
             };
-            Job::<F>::run(delivering).await;
+            let _taken_or_reported = Job::<F>::run(delivering).await;
             HandedOut::Done
         }
     }

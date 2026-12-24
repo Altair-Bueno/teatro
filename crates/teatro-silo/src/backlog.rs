@@ -244,10 +244,10 @@ pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
     /// The drains that wait for tasks.
     carried: Tally<S>,
     /// The tasks a spawner started, or its mailbox or lane held as a drain was
-    /// heard, that carry the outcomes of calls.
+    /// heard, that carry the outcomes of calls or offer items of topics.
     tasks: Started<S, Result<Reply, CallError>>,
-    /// When one of those last gave up its outcome, or an activation of an
-    /// activator, or the activator itself, a message.
+    /// When one of those last gave up its outcome or item, or an activation of
+    /// an activator, or the activator itself, a message.
     gave_up: Option<Duration>,
     /// How many activations of an activator ended without saving the turns
     /// they deferred.
@@ -256,7 +256,7 @@ pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
     turns_lost: Option<Duration>,
 }
 
-/// Keeps in `latest` when a task last gave up the outcome it carried, by what
+/// Keeps in `latest` when a task last gave up its outcome or item, by what
 /// the tasks tell as they end.
 fn given_up(latest: &mut Option<Duration>) -> impl FnMut(Result<Reply, CallError>) {
     |told| {
@@ -575,12 +575,12 @@ impl<S: Silo> Glance<S> {
 }
 
 /// How many one-way messages the pinned grain or pool that `asked` reaches
-/// runs, or its mailbox holds, now, and how many outcomes its tasks carry.
-/// The report is cut short when a message or an outcome was given up since the
-/// drain `began`, and when the grain does not say within the response timeout.
-/// It counts the activations that lost the turns they deferred since `first`,
-/// which an activator is asked as the drain is first polled, and one at least
-/// when the last did so since the drain `began`.
+/// runs, or its mailbox holds, now, and how many of its tasks carry an outcome
+/// or offer an item. The report is cut short when a message, an outcome or an
+/// item was given up since the drain `began`, and when the grain does not say
+/// within the response timeout. It counts the activations that lost the turns
+/// they deferred since `first`, which an activator is asked as the drain is
+/// first polled, and one at least when the last did so since the drain `began`.
 ///
 /// What is unfinished came after the drain counted what it waits for, or the
 /// drain was cut short. A stateless grain counts from when its activation
