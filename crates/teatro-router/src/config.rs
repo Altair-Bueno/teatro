@@ -17,7 +17,8 @@ pub struct RouterConfig {
     /// still counts until the messages it admitted are answered, so a shard
     /// never has more than `sessions_per_shard` times
     /// [`pending_per_session`](Self::pending_per_session) of them
-    /// unanswered. When a session is authenticated and the shard is full, the
+    /// unanswered, or, where people confirm messages, times the sum of that and
+    /// [`decision_backlog`](Self::decision_backlog). When a session is authenticated and the shard is full, the
     /// shard drops the sessions that expired or idled, and refuses the new
     /// one's frames as busy if that frees no place.
     #[builder(default = Capacity::from_const(4096))]
@@ -51,6 +52,11 @@ pub struct RouterConfig {
     /// answered. Beyond it, the session's new ones are refused as busy. A
     /// session opened again under the key of one that ended starts with those
     /// that one still has unanswered.
+    ///
+    /// No person is asked about a message beyond it, but one that a person
+    /// confirmed is served even if others took the room meanwhile. So a session
+    /// may have up to [`decision_backlog`](Self::decision_backlog) more
+    /// unanswered.
     #[builder(default = Capacity::from_const(64))]
     pub pending_per_session: Capacity,
     /// Frames of one session held while its credentials are being

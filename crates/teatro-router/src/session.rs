@@ -736,6 +736,16 @@ impl<K: Channels> Session<K> {
         }
     }
 
+    /// Whether one more message fits among the unanswered ones, of which there
+    /// may be `pending`.
+    fn vacancy(&self, pending: Capacity) -> Result<(), Refusal> {
+        if room(pending, self.pending.len()) {
+            Ok(())
+        } else {
+            Err(Refusal::Busy)
+        }
+    }
+
     /// What a plug hears about the session, and whether it may ask a person.
     fn context(&self, interactive: bool) -> Context {
         Context {
@@ -1710,10 +1720,9 @@ where
                 if interactive && draining {
                     return held.answer(Answer::Refused(Refusal::Challenged));
                 }
-                // Nobody confirms a message that is then refused for want of
-                // room.
-                if interactive && !room(pending, session.pending.len()) {
-                    return held.answer(Answer::Refused(Refusal::Busy));
+                // Before a person is asked, as one that is confirmed is served.
+                if interactive && let Err(busy) = session.vacancy(pending) {
+                    return held.answer(Answer::Refused(busy));
                 }
                 if !room(backlog, session.asking.len()) {
                     return held.answer(Answer::Refused(Refusal::Busy));
@@ -1735,7 +1744,9 @@ where
                 self.decide(left, key.clone(), ticket, question);
             }
             Some(Known::Decided(decision)) => {
-                let verdict = decision.admit(&held.frame.key, &session.subject.attributes);
+                let verdict = decision
+                    .admit(&held.frame.key, &session.subject.attributes)
+                    .and_then(|()| session.vacancy(pending));
                 self.apply(key, used, verdict, held);
             }
             None => {
@@ -1798,13 +1809,19 @@ where
     /// Without one, what waited for it is refused, and nothing is kept: the
     /// next message of that type asks again.
     fn decided(&mut self, key: &SessionKey, ticket: u64, decision: Option<Decision>) {
+        let pending = self.shard.config.pending_per_session;
         let Some(session) = self.live(key) else {
             return;
         };
         if let Some(Alone { used, held, .. }) = session.asking.remove(&ticket) {
-            let verdict = decision.map_or(Err(Refusal::Denied), |decision| {
+            let mut verdict = decision.map_or(Err(Refusal::Denied), |decision| {
                 decision.admit(&held.frame.key, &session.subject.attributes)
             });
+            // What a person confirmed is not refused for want of room: sent
+            // again, it would prompt again.
+            if !held.interactive {
+                verdict = verdict.and_then(|()| session.vacancy(pending));
+            }
             return self.apply(key, used, verdict, held);
         }
         let Some(used) = session
@@ -1840,7 +1857,6 @@ where
         verdict: Result<(), Refusal>,
         held: Held<ChannelsOf<S>>,
     ) {
-        let pending = self.shard.config.pending_per_session;
         let size = self.shard.config.reply_size;
         let call = self.shard.mint();
         let Some(session) = self.shard.open.get_mut(key) else {
@@ -1848,9 +1864,6 @@ where
         };
         if let Err(refusal) = verdict {
             return held.answer(Answer::Refused(refusal));
-        }
-        if !room(pending, session.pending.len()) {
-            return held.answer(Answer::Refused(Refusal::Busy));
         }
         session.pending.insert(call);
         self.shard.answering += 1;

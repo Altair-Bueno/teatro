@@ -3,6 +3,7 @@
 //! what the plugs are asked, and when a drain ends.
 
 use alloc::collections::BTreeMap;
+use alloc::collections::VecDeque;
 use core::future::Future;
 use core::future::poll_fn;
 use core::mem::take;
@@ -142,8 +143,9 @@ struct Model {
     session: Session,
     /// The frames that wait, and whether their callers wait for a person.
     waiting: BTreeMap<usize, (bool, State)>,
-    /// The frame a grain runs: there is room for one.
-    running: Option<usize>,
+    /// The frames admitted, of which the grain runs the first: there is room
+    /// for one, and for what people confirmed.
+    running: VecDeque<usize>,
     /// When the frames that wait for a person are given up, once the silo
     /// drains.
     limit: Option<u64>,
@@ -161,7 +163,7 @@ impl Model {
             now: 0,
             session: Session::None,
             waiting: BTreeMap::new(),
-            running: None,
+            running: VecDeque::new(),
             limit: None,
             answers: Vec::new(),
             asked: Vec::new(),
@@ -238,7 +240,7 @@ impl Model {
             Kind::AskEach if interactive && self.limit.is_some() => {
                 return self.refuse(at, Refusal::Challenged);
             }
-            Kind::AskEach if interactive && self.running.is_some() => {
+            Kind::AskEach if interactive && !self.running.is_empty() => {
                 return self.refuse(at, Refusal::Busy);
             }
             Kind::AskEach => {
@@ -349,11 +351,11 @@ impl Model {
         }
         if !permits {
             self.refuse(at, Refusal::Denied);
-        } else if self.running.is_some() {
-            self.refuse(at, Refusal::Busy);
-        } else {
+        } else if self.waiting[&at].0 || self.running.is_empty() {
             self.waiting.remove(&at);
-            self.running = Some(at);
+            self.running.push_back(at);
+        } else {
+            self.refuse(at, Refusal::Busy);
         }
     }
 
@@ -471,7 +473,7 @@ impl Model {
 
     /// Whether a peer waits for anything.
     fn owes(&self) -> bool {
-        self.running.is_some() || self.answers.iter().any(Option::is_none)
+        !self.running.is_empty() || self.answers.iter().any(Option::is_none)
     }
 }
 
@@ -671,7 +673,7 @@ impl Replay {
             Event::Permit if !self.checks.is_empty() => self.permit().await,
             Event::Who { .. } | Event::AskEach | Event::Permit => return false,
             Event::Finish => {
-                let Some(at) = self.model.running.take() else {
+                let Some(at) = self.model.running.pop_front() else {
                     return false;
                 };
                 assert!(self.bus.border.gate.send(1).is_ok());

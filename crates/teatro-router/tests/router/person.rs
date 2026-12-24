@@ -273,6 +273,42 @@ async fn nobody_is_asked_about_a_message_given_up_before_the_question_left() {
     bus.not_asked().await;
 }
 
+/// A person who confirmed a message is not told that there is no room for it.
+#[tokio::test(start_paused = true)]
+async fn all_messages_that_people_confirm_are_served() {
+    let config = RouterConfig {
+        pending_per_session: Capacity::from_const(1),
+        ..router()
+    };
+    let mut bus = Bus::open(config, forever()).await;
+    let mut confirmed = Vec::new();
+    for key in [8, 9] {
+        let answered = bus.border.post_waiting("s", "s", call(key, &Hold)).await;
+        if key == 8 {
+            bus.answer(None, Decision::AskEach).await;
+        }
+        confirmed.push((answered, bus.check(Some(key), true).await));
+    }
+    let mut answers = Vec::new();
+    for (answered, person) in confirmed {
+        assert!(person.send(PERMIT).is_ok());
+        settle().await;
+        answers.push(answered);
+    }
+    for answered in &mut answers {
+        assert_eq!(TokioChannels::try_recv(answered), None);
+    }
+    for answered in answers {
+        // Each counts all the same, for what comes after it.
+        let full = bus.border.post_waiting("s", "s", call(10, &Hold)).await;
+        assert_eq!(recv(full).await, Some(refused(Refusal::Busy)));
+        assert!(bus.border.gate.send(5).is_ok());
+        assert_eq!(recv(answered).await, Some(replied(&5_u32)));
+        settle().await;
+    }
+    bus.not_asked().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn nobody_is_asked_for_a_caller_that_does_not_wait() {
     let mut bus = Bus::open(router(), forever()).await;
