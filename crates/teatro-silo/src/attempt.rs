@@ -348,11 +348,13 @@ macro_rules! attempts {
                 }
             }
 
-            /// See [`Client::attempt_local`].
+            /// See [`Client::attempt_local`]. The entries' times to live count
+            /// from `asked`, also while the task that runs this waits for room.
             pub(super) async fn hand<J, S, B>(
                 silo: &'static S,
                 key: J::Key,
                 attempt: Attempt<B>,
+                asked: Duration,
             ) -> Option<Progress>
             where
                 B: AsRef<[u8]> $($send)*,
@@ -362,7 +364,6 @@ macro_rules! attempts {
                 $($offer)*
                 $($remote)*
             {
-                let asked = silo.binding().now();
                 let attempted = decode::<J, S, _>(silo, &attempt, asked);
                 let holder = match offer::<J, S>(silo, key.clone(), attempted, None, Patience::Wait).await {
                     Offered::Queued(answer) => {
@@ -414,6 +415,7 @@ macro_rules! attempts {
                 silo: &'static S,
                 key: J::Key,
                 attempt: Attempt<B>,
+                asked: Duration,
             ) -> Option<Progress>
             where
                 B: AsRef<[u8]> $($send)*,
@@ -423,7 +425,6 @@ macro_rules! attempts {
                 $($offer)*
                 $($remote)*
             {
-                let asked = silo.binding().now();
                 let first = attempt.entries.first()?;
                 let first = (first.position, first.ttl.map(|ttl| asked.saturating_add(ttl)));
                 match undecodable::<J, S>(silo, key.clone(), None, first).await {
@@ -492,7 +493,8 @@ macro_rules! attempts {
             {
                 Ok(routed_by::<J, S>(silo, |silo, key, attempt, answer| {
                     let terms = terms(silo, &attempt);
-                    carry_with::<J, S, _>(silo, &key, terms, answer, |key| hand::<J, S, _>(silo, key, attempt))
+                    let asked = silo.binding().now();
+                    carry_with::<J, S, _>(silo, &key, terms, answer, |key| hand::<J, S, _>(silo, key, attempt, asked))
                 }))
             }
 
@@ -507,7 +509,8 @@ macro_rules! attempts {
             {
                 Ok(routed_by::<J, S>(silo, |silo, key, attempt, answer| {
                     let terms = terms(silo, &attempt);
-                    carry_with::<J, S, _>(silo, &key, terms, answer, |key| hand_away::<J, S, _>(silo, key, attempt))
+                    let asked = silo.binding().now();
+                    carry_with::<J, S, _>(silo, &key, terms, answer, |key| hand_away::<J, S, _>(silo, key, attempt, asked))
                 }))
             }
         }
@@ -525,7 +528,8 @@ macro_rules! attempts {
                 CodecOf<S>: Encode<J::Key>,
                 $($bounds)*
             {
-                $flavor::hand::<J, S, _>(self.silo(), to.key().clone(), attempt)
+                let silo = self.silo();
+                $flavor::hand::<J, S, _>(silo, to.key().clone(), attempt, silo.binding().now())
             }
         }
     };

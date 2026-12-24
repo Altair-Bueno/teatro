@@ -116,6 +116,10 @@ use crate::Version;
 pub struct Mortal<B: Binding> {
     binding: B,
     driver: LocalDriver<B::Channels>,
+    /// Full while the silo's executor has no room for another task.
+    open: Sender<B, ()>,
+    /// Hears of each task that waits for room.
+    waits: Sender<B, ()>,
     /// The wall clock as the binding's own clock began, if the silo has one.
     wall: Option<Duration>,
 }
@@ -145,12 +149,32 @@ impl<B: Binding> Binding for Mortal<B> {
 
 impl<B: Binding> SpawnLocal for Mortal<B> {
     fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
-        self.driver.spawn(task)
+        if B::Channels::try_reserve(&self.open).is_some() {
+            self.driver.spawn(task)
+        } else {
+            Err(task)
+        }
     }
 
-    fn offer_local(&self, task: LocalTask) -> impl Future<Output = Result<(), LocalTask>> {
-        self.driver.offer(task)
+    async fn offer_local(&self, task: LocalTask) -> Result<(), LocalTask> {
+        if B::Channels::try_reserve(&self.open).is_none() {
+            let _nobody_listens = B::Channels::try_send(&self.waits, ());
+        }
+        if B::Channels::reserve(&self.open).await.is_some() {
+            self.driver.offer(task).await
+        } else {
+            pending().await
+        }
     }
+}
+
+/// The test's ends of the executor of a silo.
+struct Executor<B: Binding> {
+    tasks: teatro_silo::LocalTasks<B::Channels>,
+    /// Makes room again by receiving.
+    room: Receiver<B, ()>,
+    /// Hears of each task that waits for room.
+    waiting: Receiver<B, ()>,
 }
 
 /// What the log does with the next [`Append`]. Without an order, it stores
@@ -424,6 +448,10 @@ struct Life<B: Binding> {
     /// Each value sent has the silo miss one reply from another silo.
     deaf: Sender<B, ()>,
     alive: Sender<B, ()>,
+    /// Makes room in the executor again by receiving.
+    room: Receiver<B, ()>,
+    /// Hears of each task that waits for room in the executor.
+    waiting: Receiver<B, ()>,
     /// Closed once everything the silo ran is gone.
     ended: Receiver<B, ()>,
 }
@@ -531,7 +559,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             })
             .unzip();
         let mut boot = Boot::new();
-        let (binding_of, tasks) = mortal(&binding, None);
+        let (binding_of, executor) = mortal(&binding, None);
         let vault = Vault::<B> {
             store: KitStore::default(),
             events: events.clone(),
@@ -559,7 +587,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             paused: pausing.clone(),
         }));
         let (deaf, _) = B::Channels::channel(Capacity::ONE);
-        let Ok(kept) = begin(&binding, keeper, boot, tasks, deaf) else {
+        let Ok(kept) = begin(&binding, keeper, boot, executor, deaf) else {
             unreachable!("the keeper starts");
         };
         Self {
@@ -586,7 +614,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
     fn try_start<H: Harness<Binding = B>>(&mut self, terms: Terms) -> Result<Life<B>, NotStarted> {
         let Terms { me, .. } = terms;
         let mut boot = Boot::new();
-        let (binding, tasks) = mortal(&self.reading.binding, terms.wall);
+        let (binding, executor) = mortal(&self.reading.binding, terms.wall);
         let config = ClusterConfig {
             frame_limit: terms.frame_limit,
             ..super::claiming()
@@ -640,7 +668,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             paused: self.paused.clone(),
         }));
         let (deaf, misses) = B::Channels::channel(Capacity::ONE);
-        let life = begin(&self.reading.binding, silo, boot, tasks, deaf)?;
+        let life = begin(&self.reading.binding, silo, boot, executor, deaf)?;
         let mine = self.inboxes.iter().position(|(peer, _)| *peer == me);
         if let Some(mine) = mine {
             read(silo, self.inboxes.swap_remove(mine).1, misses);
@@ -725,17 +753,23 @@ fn no_slates<B: Binding>() -> Stored<Slate, Office<B>> {
 }
 
 /// A binding over `binding` that ends with its silo, and what it runs.
-fn mortal<B: Binding + Clone>(
-    binding: &B,
-    wall: Option<Duration>,
-) -> (Mortal<B>, teatro_silo::LocalTasks<B::Channels>) {
+fn mortal<B: Binding + Clone>(binding: &B, wall: Option<Duration>) -> (Mortal<B>, Executor<B>) {
     let (driver, tasks) = LocalDriver::new(Capacity::Unbounded);
+    let (open, room) = B::Channels::channel(Capacity::ONE);
+    let (waits, waiting) = B::Channels::channel(Capacity::Unbounded);
     let binding = Mortal {
         binding: binding.clone(),
         driver,
+        open,
+        waits,
         wall,
     };
-    (binding, tasks)
+    let executor = Executor {
+        tasks,
+        room,
+        waiting,
+    };
+    (binding, executor)
 }
 
 /// Start `silo`, whose tasks run on `binding` until its life ends.
@@ -743,13 +777,13 @@ fn begin<B: Binding + SpawnLocal>(
     binding: &B,
     silo: &'static Office<B>,
     boot: Boot<Office<B>>,
-    tasks: teatro_silo::LocalTasks<B::Channels>,
+    executor: Executor<B>,
     deaf: Sender<B, ()>,
 ) -> Result<Life<B>, NotStarted> {
     let running = boot.start(silo)?;
     let (alive, until) = B::Channels::channel(Capacity::ONE);
     let (ending, ended) = B::Channels::channel(Capacity::ONE);
-    let living: LocalTask = Box::pin(live::<B>(tasks, until, ending));
+    let living: LocalTask = Box::pin(live::<B>(executor.tasks, until, ending));
     assert!(binding.spawn_local(living).is_ok());
     Ok(Life {
         silo,
@@ -757,6 +791,8 @@ fn begin<B: Binding + SpawnLocal>(
         running,
         deaf,
         alive,
+        room: executor.room,
+        waiting: executor.waiting,
         ended,
     })
 }
@@ -1061,6 +1097,33 @@ pub async fn a_message_that_expires_behind_another_does_not_run<H: Harness>(bind
     assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1, 2, 4])));
     let (ran, lost) = books.told();
     assert_eq!((ran, lost.len()), (Vec::from([1, 2, 4]), 1), "{lost:?}");
+}
+
+/// A message whose time ends while the attempt to run it waits for room in the
+/// executor does not run, and the silo tells that it never did.
+pub async fn a_message_that_expires_as_its_attempt_waits_does_not_run<H: Harness>(
+    binding: H::Binding,
+) {
+    type Fibers<H> = <<H as Harness>::Binding as Binding>::Channels;
+    let mut books = Books::open(binding.clone());
+    let mut life = books.start::<H>(Terms::of(LEFT));
+    life.enter([1]).await;
+    books.holds(0).await;
+
+    assert!(Fibers::<H>::try_send(&life.silo.binding.open, ()).is_ok());
+    assert_eq!(life.send(KEY, Fleeting(2)).await, Ok(()));
+    let waiting = Fibers::<H>::recv(&mut life.waiting);
+    let waited = in_time_for(&binding, "the attempt", waiting).await;
+    assert_eq!(waited, Some(()), "no attempt waited for room");
+    binding.sleep(FLEETING * 2).await;
+    assert_eq!(Fibers::<H>::recv(&mut life.room).await, Some(()));
+
+    books.holds(0).await;
+    assert_eq!(life.numbers(KEY).await, Ok(Vec::from([1])));
+    assert_eq!(
+        books.told(),
+        (Vec::from([1]), Vec::from([(Loss::Refused, Some(2))]))
+    );
 }
 
 /// A silo that cannot tell the time stores no message that has to run by a

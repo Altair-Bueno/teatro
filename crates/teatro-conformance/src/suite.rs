@@ -548,6 +548,7 @@ macro_rules! conformance_tests {
             a_failing_log_tells_what_it_stored,
             a_next_life_runs_no_expired_message,
             a_message_that_expires_behind_another_does_not_run,
+            a_message_that_expires_as_its_attempt_waits_does_not_run,
             a_silo_without_a_wall_clock_stores_nothing_that_expires,
             messages_out_of_a_drained_mailbox_run_once,
             messages_out_of_a_fenced_mailbox_take_effect_once,
