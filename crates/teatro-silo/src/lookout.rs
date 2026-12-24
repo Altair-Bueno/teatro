@@ -6,6 +6,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::future::Future;
+use core::future::ready;
 use core::hash::Hash;
 use core::hash::Hasher;
 use core::marker::PhantomData;
@@ -38,27 +39,38 @@ use teatro::system::ScanPage;
 use teatro::system::SpawnApi;
 
 use crate::binding::Binding as _;
-use crate::binding::LocalTask;
 use crate::binding::Route;
 use crate::binding::SendTask;
 use crate::binding::Silo;
-use crate::binding::Spawn;
-use crate::binding::SpawnLocal;
+use crate::channel::ChannelApi;
+use crate::clock;
 use crate::clock::ClockApi;
 use crate::clock::ClockFlavor;
+use crate::clock::ClockFull;
 use crate::clock::Local;
 use crate::clock::Shared;
 use crate::clock::Told;
 use crate::clock::Wake;
 use crate::clock::WakeAt;
+use crate::cluster::Cluster;
 use crate::cluster::CodecOf;
 use crate::config::ScanConfig;
-use crate::context::Client;
 use crate::context::Cx;
+use crate::context::ask;
 use crate::crash::fatal;
+use crate::delivery::Delivery;
+use crate::flavor::Carries;
+use crate::flavor::Crosses;
 use crate::flavor::Flavor;
+use crate::flavor::Job;
+use crate::flavor::Makes;
+use crate::flavor::Reaches;
 use crate::flavor::SharedRoute;
+use crate::flavor::Spawns;
 use crate::host::Boot;
+use crate::host::ChannelsOf;
+use crate::host::Envelope;
+use crate::host::Mail;
 use crate::reminders::Due;
 use crate::reminders::Reminders;
 use crate::reminders::RemindersApi;
@@ -66,6 +78,7 @@ use crate::reminders::TableTime;
 use crate::reminders::table_now;
 use crate::reminders::undated;
 use crate::seed::Domain;
+use crate::spawner::spawn_at_boot;
 use crate::spawner::spawn_detached;
 
 type Api<I, Q> = RemindersApi<I, Q>;
@@ -247,7 +260,7 @@ fn following(last: Duration, now: Duration, every: Duration) -> Duration {
 
 /// What a [`Lookout`] has a task of the silo's spawner do, which tells it with
 /// [`Paged`] or [`Woken`] when that is done.
-enum Job<I: GrainInterface, Q: 'static> {
+enum Errand<I: GrainInterface, Q: 'static> {
     /// Read a page.
     Read(Scan<Reminders<I, Q>>),
     /// Tell these reminder grains that they are due.
@@ -286,7 +299,7 @@ impl<I: GrainInterface, Q: Clone + 'static> Lookout<I, Q> {
         &mut self,
         at: Moment,
         second: impl FnOnce(Duration) -> Duration,
-        spawn: impl FnOnce(Job<I, Q>) -> bool,
+        spawn: impl FnOnce(Errand<I, Q>) -> bool,
     ) {
         let due = self.next.is_none_or(|next| next <= at.now);
         if due {
@@ -315,7 +328,7 @@ impl<I: GrainInterface, Q: Clone + 'static> Lookout<I, Q> {
         &mut self,
         page: Option<ScanPage<Api<I, Q>>>,
         at: Moment,
-        spawn: impl FnOnce(Job<I, Q>) -> bool,
+        spawn: impl FnOnce(Errand<I, Q>) -> bool,
     ) {
         if !matches!(self.doing, Doing::Paging) {
             return;
@@ -326,7 +339,7 @@ impl<I: GrainInterface, Q: Clone + 'static> Lookout<I, Q> {
                 self.proceed(next, at, spawn);
             }
             Some(ScanPage { ids, next }) => {
-                if spawn(Job::Wake(ids)) {
+                if spawn(Errand::Wake(ids)) {
                     self.failures = 0;
                     self.doing = Doing::Waking(next);
                 } else {
@@ -338,7 +351,7 @@ impl<I: GrainInterface, Q: Clone + 'static> Lookout<I, Q> {
     }
 
     /// Go on after the grains of a page were told.
-    fn woken(&mut self, at: Moment, spawn: impl FnOnce(Job<I, Q>) -> bool) {
+    fn woken(&mut self, at: Moment, spawn: impl FnOnce(Errand<I, Q>) -> bool) {
         if let Doing::Waking(next) = &mut self.doing {
             let next = next.take();
             self.proceed(next, at, spawn);
@@ -357,7 +370,7 @@ impl<I: GrainInterface, Q: Clone + 'static> Lookout<I, Q> {
         &mut self,
         next: Option<ScanCursor>,
         at: Moment,
-        spawn: impl FnOnce(Job<I, Q>) -> bool,
+        spawn: impl FnOnce(Errand<I, Q>) -> bool,
     ) {
         self.cursor = next;
         if self.cursor.is_some() {
@@ -368,7 +381,7 @@ impl<I: GrainInterface, Q: Clone + 'static> Lookout<I, Q> {
     }
 
     /// Ask for the page at the cursor, for the tables due within a period.
-    fn ask(&mut self, at: Moment, spawn: impl FnOnce(Job<I, Q>) -> bool) {
+    fn ask(&mut self, at: Moment, spawn: impl FnOnce(Errand<I, Q>) -> bool) {
         let Some(table) = at.table else {
             undated::<I>();
             self.doing = Doing::Waiting;
@@ -377,7 +390,7 @@ impl<I: GrainInterface, Q: Clone + 'static> Lookout<I, Q> {
         let by = table.saturating_after(self.every);
         let due = move |table: &Reminders<I, Q>| table.wakes_by(by);
         let scan = Scan::new(self.config.page, due).after(self.cursor.clone());
-        if spawn(Job::Read(scan)) {
+        if spawn(Errand::Read(scan)) {
             self.doing = Doing::Paging;
         } else {
             self.failed(at.now);
@@ -459,71 +472,159 @@ where
     }
 }
 
-duplicate::duplicate! {
-    [
-        flavor route_trait spawn_trait handle_trait task kind request_fn post_fn maybe_send store_bounds shared_bounds;
-        [local] [Route] [SpawnLocal] [LocalHandle] [LocalTask] [Local] [request_local] [post_local] [] [
-            S: Route<ClockApi<Local>>
-                + Route<LookoutApi<I, Q>>
-                + Route<Api<I, Q>>
-                + Route<Tables<I, Q>>
-                + Route<SpawnApi<LocalTask>>,
-            I::Key: Send,
-            CodecOf<S>: Encode<I::Key> + Encode<Due> + Decode<()>,
-        ] [
-            S: Route<ClockApi<Local>> + Route<LookoutApi<I, Q>>,
-        ];
-        [shared] [SharedRoute] [Spawn] [Handle] [SendTask] [Shared] [request] [post] [+ Send] [
-            S: SharedRoute<ClockApi<Shared>>
-                + SharedRoute<LookoutApi<I, Q>>
-                + SharedRoute<Api<I, Q>>
-                + SharedRoute<Tables<I, Q>>
-                + Route<SpawnApi<SendTask>>,
-            CodecOf<S>: Encode<I::Key> + Encode<Due> + Decode<()>,
-            I::Key: Send + Sync,
-        ] [
-            S: SharedRoute<ClockApi<Shared>> + SharedRoute<LookoutApi<I, Q>>,
-        ];
-    ]
-    pub(crate) mod flavor {
-        use super::*;
-        use crate::spawner::spawn_at_boot;
+/// A silo whose lookout of `I` looks through the store, tells the reminder
+/// grains they are due and is woken by the clock, all of flavour `F`.
+trait Looks<F: ClockFlavor, I: GrainInterface, Q: 'static>:
+    Silo<Cluster: Cluster<Codec: Encode<I::Key> + Encode<Due> + Decode<()>>>
+    + Route<ClockApi<F>>
+    + Route<LookoutApi<I, Q>>
+    + Route<Api<I, Q>>
+    + Route<Tables<I, Q>>
+    + Route<SpawnApi<<F as Flavor>::Boxed<()>>>
+{
+}
 
-        /// Have the [`Lookout`] of `I` look from when the silo starts, waiting
-        /// between two tries as `config` says, until the silo drains.
-        pub(crate) fn begin<S, I, Q>(boot: &mut Boot<S>, config: ScanConfig)
-        where
-            S: route_trait<LookoutApi<I, Q>>,
-            S::Binding: spawn_trait,
-            I: GrainInterface,
-            Q: 'static,
-        {
-            spawn_at_boot::<kind, S>(boot, move |silo| Box::pin(fatal(
-                "the first look for reminders",
-                beginning::<S, I, Q>(silo, config),
-            )));
-            boot.on_drain(|silo| async move {
-                let lookout = GrainId::<LookoutApi<I, Q>>::new(());
-                let _silo_gone = Client::new(silo).post_fn(&lookout, Rest).await;
-            });
-        }
+impl<F: ClockFlavor, I: GrainInterface, Q: 'static, S> Looks<F, I, Q> for S where
+    S: Silo<Cluster: Cluster<Codec: Encode<I::Key> + Encode<Due> + Decode<()>>>
+        + Route<ClockApi<F>>
+        + Route<LookoutApi<I, Q>>
+        + Route<Api<I, Q>>
+        + Route<Tables<I, Q>>
+        + Route<SpawnApi<<F as Flavor>::Boxed<()>>>
+{
+}
 
-        /// Ask the silo's [`Lookout`] to look until it answers that the silo's
-        /// clock wakes it from then on, or that it rests.
-        async fn beginning<S, I, Q>(silo: &'static S, config: ScanConfig)
-        where
-            S: route_trait<LookoutApi<I, Q>>,
-            I: GrainInterface,
-            Q: 'static,
-        {
-            let lookout = GrainId::<LookoutApi<I, Q>>::new(());
+/// [`Looks`], for a lookout whose turns may move between threads.
+trait SharedLooks<I: GrainInterface<Key: Send>, Q: 'static>:
+    Looks<Shared, I, Q>
+    + SharedRoute<ClockApi<Shared>>
+    + SharedRoute<LookoutApi<I, Q>>
+    + SharedRoute<Api<I, Q>>
+    + SharedRoute<Tables<I, Q>>
+{
+}
+
+impl<I: GrainInterface<Key: Send>, Q: 'static, S> SharedLooks<I, Q> for S where
+    S: Looks<Shared, I, Q>
+        + SharedRoute<ClockApi<Shared>>
+        + SharedRoute<LookoutApi<I, Q>>
+        + SharedRoute<Api<I, Q>>
+        + SharedRoute<Tables<I, Q>>
+{
+}
+
+/// A flavour that carries messages to the [`Lookout`] of `I` on silo `S`.
+trait Tells<S: Route<LookoutApi<I, Q>>, I: GrainInterface, Q: 'static>:
+    Reaches<LookoutApi<I, Q>, S, Mail<LookoutApi<I, Q>, S>>
+    + Crosses<S>
+    + Carries<Envelope<ChannelApi<S>, S>, ChannelsOf<S>>
+{
+}
+
+impl<F, S: Route<LookoutApi<I, Q>>, I: GrainInterface, Q: 'static> Tells<S, I, Q> for F where
+    F: Reaches<LookoutApi<I, Q>, S, Mail<LookoutApi<I, Q>, S>>
+        + Crosses<S>
+        + Carries<Envelope<ChannelApi<S>, S>, ChannelsOf<S>>
+{
+}
+
+/// A flavour whose clock on silo `S` wakes the [`Lookout`] of `I`.
+trait Rouses<S: 'static, I, Q>: ClockFlavor {
+    /// `rouse`, for the clock to keep.
+    fn wake(rouse: Rouse<S, I, Q>) -> Box<Self::Wake>;
+
+    /// Tell the clock that the lookout did not answer, again after each
+    /// `retry` until it took that.
+    fn missed(rouse: Rouse<S, I, Q>, retry: Duration) -> impl Future<Output = ()>;
+
+    /// What a clock that drains hears at once.
+    fn answered() -> Self::Boxed<Told>;
+}
+
+impl<S, I: GrainInterface, Q: 'static> Rouses<S, I, Q> for Local
+where
+    S: Route<ClockApi<Self>> + Route<LookoutApi<I, Q>>,
+{
+    fn wake(rouse: Rouse<S, I, Q>) -> Box<<Self as ClockFlavor>::Wake> {
+        Box::new(rouse)
+    }
+
+    fn missed(rouse: Rouse<S, I, Q>, retry: Duration) -> impl Future<Output = ()> {
+        clock::missed::<Self, S>(rouse.silo, Self::wake(rouse), retry)
+    }
+
+    fn answered() -> Self::Boxed<Told> {
+        Box::pin(ready(Told::Answered))
+    }
+}
+
+impl<S, I: GrainInterface, Q: 'static> Rouses<S, I, Q> for Shared
+where
+    S: SharedRoute<ClockApi<Self>> + SharedRoute<LookoutApi<I, Q>>,
+{
+    fn wake(rouse: Rouse<S, I, Q>) -> Box<<Self as ClockFlavor>::Wake> {
+        Box::new(rouse)
+    }
+
+    fn missed(rouse: Rouse<S, I, Q>, retry: Duration) -> impl Future<Output = ()> {
+        clock::missed::<Self, S>(rouse.silo, Self::wake(rouse), retry)
+    }
+
+    fn answered() -> Self::Boxed<Told> {
+        Box::pin(ready(Told::Answered))
+    }
+}
+
+/// Ask the silo's [`Lookout`] to look: whether it answered that the silo's
+/// clock wakes it from then on, or that it rests.
+async fn looked<F, S, I, Q>(silo: &'static S) -> bool
+where
+    F: Tells<S, I, Q>,
+    S: Route<LookoutApi<I, Q>>,
+    I: GrainInterface,
+    Q: 'static,
+{
+    let looking = Delivery::<F>::call::<S, LookoutApi<I, Q>, Look>(silo, None, (), Look);
+    ask(looking).await.is_ok()
+}
+
+/// Asks the silo's [`Lookout`] to look until it did, waiting between two tries
+/// as `config` says.
+struct Beginning<S: 'static, I, Q> {
+    rouse: Rouse<S, I, Q>,
+    config: ScanConfig,
+}
+
+/// Asks the silo's [`Lookout`] to look, and tells the clock when it did not
+/// answer.
+struct Rousing<S: 'static, I, Q> {
+    rouse: Rouse<S, I, Q>,
+    retry: Duration,
+}
+
+/// Does `errand`, and tells the silo's [`Lookout`]. It waits for the answers of
+/// the grains it wakes, but the lookout hears after `patience` at the latest.
+struct Running<S: 'static, I: GrainInterface, Q: 'static> {
+    silo: &'static S,
+    patience: Duration,
+    errand: Errand<I, Q>,
+}
+
+impl<F, S, I, Q> Job<F> for Beginning<S, I, Q>
+where
+    F: Tells<S, I, Q>,
+    S: Route<LookoutApi<I, Q>>,
+    I: GrainInterface,
+    Q: 'static,
+{
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        let Self { rouse, config } = self;
+        let silo = rouse.silo;
+        fatal("the first look for reminders", async move {
             let mut refusals = 0_u32;
-            loop {
-                if let Ok(looking) = Client::new(silo).request_fn(&lookout, Look).await
-                    && looking.reply().await.is_ok()
-                {
-                    return;
-                }
+            while !looked::<F, S, I, Q>(silo).await {
                 refusals = refusals.saturating_add(1);
                 let wait = config.retry_after(refusals);
                 #[cfg(feature = "tracing")]
@@ -537,217 +638,379 @@ duplicate::duplicate! {
                 );
                 silo.binding().sleep(wait).await;
             }
-        }
+        })
+    }
+}
 
-        /// Read the page `scan` asks for, and hand it to the silo's
-        /// [`Lookout`].
-        pub(super) fn reading<S, I, Q>(silo: &'static S, scan: Scan<Reminders<I, Q>>) -> task
-        where
-            I: GrainInterface<Key: Hash>,
-            Q: Clone + 'static,
-            store_bounds
-        {
-            Box::pin(fatal("the reading of a page of reminders", async move {
-                let tables = GrainId::<Tables<I, Q>>::new(());
-                let page = match Client::new(silo).request_fn(&tables, scan).await {
-                    Ok(reading) => reading.reply().await.ok(),
-                    Err(_undelivered) => None,
-                };
-                let lookout = GrainId::<LookoutApi<I, Q>>::new(());
-                let _silo_gone = Client::new(silo).post_fn(&lookout, Paged { page }).await;
-            }))
-        }
+impl<F, S, I, Q> Job<F> for Rousing<S, I, Q>
+where
+    F: Rouses<S, I, Q> + Tells<S, I, Q>,
+    S: Route<LookoutApi<I, Q>>,
+    I: GrainInterface,
+    Q: 'static,
+{
+    type Output = ();
 
-        /// Tell the reminder grains `ids` that they are due, side by side,
-        /// and the silo's [`Lookout`] once each answered or was given up, or
-        /// after `patience`: then the others are still waited for.
-        pub(super) fn waking<S, I, Q>(
-            silo: &'static S,
-            ids: Vec<GrainId<Api<I, Q>>>,
-            patience: Duration,
-        ) -> task
-        where
-            I: GrainInterface<Key: Hash>,
-            Q: Clone + 'static,
-            store_bounds
-        {
-            Box::pin(fatal("the waking of reminders", async move {
-                let waking = pin!(join_all(ids.into_iter().map(|id| async move {
-                    if let Ok(told) = Client::new(silo).request_fn(&id, Due).await {
-                        let _left_to_the_next_look = told.reply().await;
+    async fn run(self) {
+        let Self { rouse, retry } = self;
+        if !looked::<F, S, I, Q>(rouse.silo).await {
+            F::missed(rouse, retry).await;
+        }
+    }
+}
+
+impl<F, S, I, Q> Job<F> for Running<S, I, Q>
+where
+    F: ClockFlavor
+        + Tells<S, I, Q>
+        + Reaches<Api<I, Q>, S, Mail<Api<I, Q>, S>>
+        + Reaches<Tables<I, Q>, S, Mail<Tables<I, Q>, S>>,
+    S: Looks<F, I, Q>,
+    I: GrainInterface<Key: Hash + Send>,
+    Q: Clone + 'static,
+{
+    type Output = ();
+
+    async fn run(self) {
+        let Self {
+            silo,
+            patience,
+            errand,
+        } = self;
+        match errand {
+            Errand::Read(scan) => {
+                fatal("the reading of a page of reminders", async move {
+                    let reading =
+                        Delivery::<F>::call::<S, Tables<I, Q>, Scan<_>>(silo, None, (), scan);
+                    let page = ask(reading).await.ok();
+                    let _silo_gone = Delivery::<F>::send::<S, LookoutApi<I, Q>, _>(
+                        silo,
+                        None,
+                        (),
+                        Paged { page },
+                    )
+                    .await;
+                })
+                .await;
+            }
+            Errand::Wake(ids) => {
+                fatal("the waking of reminders", async move {
+                    let waking = pin!(join_all(ids.into_iter().map(|id| async move {
+                        let key = id.key().clone();
+                        let told = Delivery::<F>::call::<S, Api<I, Q>, Due>(silo, None, key, Due);
+                        let _left_to_the_next_look = ask(told).await;
+                    })));
+                    let enough = pin!(silo.binding().sleep(patience));
+                    let late = match select(waking, enough).await {
+                        Either::Left(_all_answered) => None,
+                        Either::Right(((), waking)) => Some(waking),
+                    };
+                    let _silo_gone =
+                        Delivery::<F>::send::<S, LookoutApi<I, Q>, _>(silo, None, (), Woken).await;
+                    if let Some(waking) = late {
+                        waking.await;
                     }
-                })));
-                let enough = pin!(silo.binding().sleep(patience));
-                let late = match select(waking, enough).await {
-                    Either::Left(_all_answered) => None,
-                    Either::Right(((), waking)) => Some(waking),
-                };
-                let lookout = GrainId::<LookoutApi<I, Q>>::new(());
-                let _silo_gone = Client::new(silo).post_fn(&lookout, Woken).await;
-                if let Some(waking) = late {
-                    waking.await;
-                }
-            }))
+                })
+                .await;
+            }
         }
+    }
+}
 
-        /// Have the silo's spawner do `job`; whether it took it.
-        pub(super) fn start<S, I, Q>(silo: &'static S, patience: Duration, job: Job<I, Q>) -> bool
-        where
-            I: GrainInterface<Key: Hash>,
-            Q: Clone + 'static,
-            store_bounds
-        {
-            spawn_detached(silo, match job {
-                Job::Read(scan) => reading::<S, I, Q>(silo, scan),
-                Job::Wake(ids) => waking::<S, I, Q>(silo, ids, patience),
-            })
-        }
+impl<S, I, Q> Makes<Beginning<S, I, Q>> for Shared
+where
+    S: SharedRoute<LookoutApi<I, Q>>,
+    I: GrainInterface,
+    Q: 'static,
+{
+    fn task(job: Beginning<S, I, Q>) -> SendTask {
+        Box::pin(Job::<Self>::run(job))
+    }
+}
 
-        /// Have the silo's clock wake `lookout` when it is to go on by
-        /// itself.
-        pub(super) async fn arm<S, I, Q>(
-            silo: &'static S,
-            lookout: &Lookout<I, Q>,
-        ) -> Result<(), NoReply>
-        where
-            I: GrainInterface,
-            Q: Clone + 'static,
-            shared_bounds
-        {
-            let wake: Box<<kind as ClockFlavor>::Wake> = Box::new(Rouse::<S, I, Q>::new(silo));
-            let at = lookout.wake();
-            let clock = GrainId::<ClockApi<kind>>::new(());
-            let asked = Client::new(silo).request_fn(&clock, WakeAt::<kind> { at, wake }).await;
-            asked.map_err(|_undelivered| NoReply)?.reply().await?.map_err(|_full| NoReply)
+impl<S, I, Q> Makes<Rousing<S, I, Q>> for Shared
+where
+    S: SharedRoute<ClockApi<Self>> + SharedRoute<LookoutApi<I, Q>>,
+    I: GrainInterface,
+    Q: 'static,
+{
+    fn task(job: Rousing<S, I, Q>) -> SendTask {
+        Box::pin(Job::<Self>::run(job))
+    }
+}
+
+impl<S, I, Q> Makes<Running<S, I, Q>> for Shared
+where
+    S: SharedLooks<I, Q>,
+    I: GrainInterface<Key: Hash + Send + Sync>,
+    Q: Clone + 'static,
+{
+    fn task(job: Running<S, I, Q>) -> SendTask {
+        Box::pin(Job::<Self>::run(job))
+    }
+}
+
+/// A flavour in which silo `S` has the [`Lookout`] of `I` look.
+pub(crate) trait Begins<S: Silo, I, Q>: Flavor {
+    /// Have the [`Lookout`] of `I` look from when the silo starts, waiting
+    /// between two tries as `config` says, until the silo drains.
+    fn begin(boot: &mut Boot<S>, config: ScanConfig);
+}
+
+impl<F, S, I, Q> Begins<S, I, Q> for F
+where
+    F: Spawns<S::Binding> + Makes<Beginning<S, I, Q>> + Tells<S, I, Q>,
+    S: Route<LookoutApi<I, Q>>,
+    I: GrainInterface,
+    Q: 'static,
+{
+    fn begin(boot: &mut Boot<S>, config: ScanConfig) {
+        spawn_at_boot::<F, S>(boot, move |silo| {
+            let rouse = Rouse::new(silo);
+            F::task(Beginning { rouse, config })
+        });
+        boot.on_drain(|silo| async move {
+            let _silo_gone =
+                Delivery::<F>::send::<S, LookoutApi<I, Q>, _>(silo, None, (), Rest).await;
+        });
+    }
+}
+
+impl<F, S, I, Q> Wake<F> for Rouse<S, I, Q>
+where
+    F: Rouses<S, I, Q> + Makes<Rousing<S, I, Q>>,
+    S: 'static,
+    I: GrainInterface,
+    Q: 'static,
+{
+    fn due(&self, retry: Duration) -> F::Boxed<()> {
+        let rouse = Self::new(self.silo);
+        F::task(Rousing { rouse, retry })
+    }
+
+    fn tell(&self) -> F::Boxed<Told> {
+        F::answered()
+    }
+
+    fn another(&self) -> Box<F::Wake> {
+        F::wake(Self::new(self.silo))
+    }
+
+    fn hash_into(&self, state: &mut dyn Hasher) {
+        state.write_u64(Fingerprint::interface::<LookoutApi<I, Q>>().get());
+    }
+
+    fn same(&self, other: &dyn Any) -> bool {
+        other.is::<Self>()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// The turns of the [`Lookout`] of `I` on silos `S`, whose futures stay on the
+/// current thread when `F` is [`Local`], or may move between threads when it
+/// is [`Shared`].
+struct Turns<F, S, I, Q>(PhantomData<(F, S, I, Q)>);
+
+impl<F, S, I, Q> Turns<F, S, I, Q>
+where
+    F: Rouses<S, I, Q>
+        + Makes<Running<S, I, Q>>
+        + Reaches<ClockApi<F>, S, Mail<ClockApi<F>, S>>
+        + Crosses<S>,
+    S: Looks<F, I, Q>,
+    I: GrainInterface<Key: Hash>,
+    Q: Clone + 'static,
+{
+    /// Has the silo's spawner do an errand; whether it took it.
+    fn start(silo: &'static S, patience: Duration) -> impl FnOnce(Errand<I, Q>) -> bool {
+        move |errand| {
+            let running = Running {
+                silo,
+                patience,
+                errand,
+            };
+            spawn_detached(silo, F::task(running))
         }
     }
 
-    impl<S, I, Q> Wake<kind> for Rouse<S, I, Q>
-    where
-        I: GrainInterface,
-        Q: 'static,
-        shared_bounds
-    {
-        fn due(&self, retry: Duration) -> task {
-            let silo = self.silo;
-            Box::pin(async move {
-                let lookout = GrainId::<LookoutApi<I, Q>>::new(());
-                let looked = match Client::new(silo).request_fn(&lookout, Look).await {
-                    Ok(looking) => looking.reply().await.is_ok(),
-                    Err(_undelivered) => false,
-                };
-                if looked {
-                    return;
-                }
-                let wake: Box<<kind as ClockFlavor>::Wake> = Box::new(Self::new(silo));
-                crate::clock::missed::<kind, _>(silo, wake, retry).await;
-            })
-        }
-
-        fn tell(&self) -> <kind as Flavor>::Boxed<Told> {
-            Box::pin(core::future::ready(Told::Answered))
-        }
-
-        fn another(&self) -> Box<<kind as ClockFlavor>::Wake> {
-            Box::new(Self::new(self.silo))
-        }
-
-        fn hash_into(&self, state: &mut dyn Hasher) {
-            state.write_u64(Fingerprint::interface::<LookoutApi<I, Q>>().get());
-        }
-
-        fn same(&self, other: &dyn Any) -> bool {
-            other.is::<Self>()
-        }
-
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
+    /// Have the silo's clock wake `lookout` when it is to go on by itself.
+    async fn arm(silo: &'static S, lookout: &Lookout<I, Q>) -> Result<(), NoReply> {
+        let wake = F::wake(Rouse::new(silo));
+        let at = lookout.wake();
+        let asked = Delivery::<F>::call::<S, ClockApi<F>, _>(silo, None, (), WakeAt { at, wake });
+        ask(asked).await?.map_err(|ClockFull| NoReply)
     }
 
-    impl<S, I, Q> handle_trait<Look, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
-    where
-        I: GrainInterface<Key: Hash>,
-        Q: Clone + 'static,
-        store_bounds
-    {
-        async fn handle(
-            &mut self,
-            Look: Look,
-            cx: &mut Cx<S, LookoutApi<I, Q>>,
-        ) -> Result<(), NoReply> {
-            let silo = cx.silo();
-            if self.next.is_none() && !hosts::<S, I, Q>(silo) {
-                self.doing = Doing::Resting;
-            }
-            if matches!(self.doing, Doing::Resting) {
-                return Ok(());
-            }
-            let second = |every| silo.network().map_or(every, |network| {
+    async fn look(
+        lookout: &mut Lookout<I, Q>,
+        cx: &mut Cx<S, LookoutApi<I, Q>>,
+    ) -> Result<(), NoReply> {
+        let silo = cx.silo();
+        if lookout.next.is_none() && !hosts::<S, I, Q>(silo) {
+            lookout.doing = Doing::Resting;
+        }
+        if matches!(lookout.doing, Doing::Resting) {
+            return Ok(());
+        }
+        let second = |every| {
+            silo.network().map_or(every, |network| {
                 let interface = Fingerprint::interface::<LookoutApi<I, Q>>().get();
                 phase(every, network.seed.mix(Domain::Scan, &[interface]))
-            });
-            let patience = self.config.patience;
-            self.look(moment::<S, I, Q>(silo), second, |job| flavor::start(silo, patience, job));
-            flavor::arm(silo, self).await
-        }
+            })
+        };
+        let start = Self::start(silo, lookout.config.patience);
+        lookout.look(moment::<S, I, Q>(silo), second, start);
+        Self::arm(silo, lookout).await
     }
 
-    impl<S, I, Q> handle_trait<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
-    where
-        I: GrainInterface<Key: Hash>,
-        Q: Clone + 'static,
-        store_bounds
-    {
-        async fn handle(
-            &mut self,
-            Paged { page }: Paged<I, Q>,
-            cx: &mut Cx<S, LookoutApi<I, Q>>,
-        ) -> Result<(), NoReply> {
-            let silo = cx.silo();
-            let patience = self.config.patience;
-            self.paged(page, moment::<S, I, Q>(silo), |job| flavor::start(silo, patience, job));
-            if self.sleeps() {
-                return flavor::arm(silo, self).await;
-            }
-            Ok(())
+    async fn paged(
+        lookout: &mut Lookout<I, Q>,
+        Paged { page }: Paged<I, Q>,
+        cx: &mut Cx<S, LookoutApi<I, Q>>,
+    ) -> Result<(), NoReply> {
+        let silo = cx.silo();
+        let start = Self::start(silo, lookout.config.patience);
+        lookout.paged(page, moment::<S, I, Q>(silo), start);
+        if lookout.sleeps() {
+            return Self::arm(silo, lookout).await;
         }
+        Ok(())
     }
 
-    impl<S, I, Q> handle_trait<Woken, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
-    where
-        I: GrainInterface<Key: Hash>,
-        Q: Clone + 'static,
-        store_bounds
-    {
-        async fn handle(
-            &mut self,
-            Woken: Woken,
-            cx: &mut Cx<S, LookoutApi<I, Q>>,
-        ) -> Result<(), NoReply> {
-            let silo = cx.silo();
-            let patience = self.config.patience;
-            self.woken(moment::<S, I, Q>(silo), |job| flavor::start(silo, patience, job));
-            if self.sleeps() {
-                return flavor::arm(silo, self).await;
-            }
-            Ok(())
+    async fn woken(
+        lookout: &mut Lookout<I, Q>,
+        cx: &mut Cx<S, LookoutApi<I, Q>>,
+    ) -> Result<(), NoReply> {
+        let silo = cx.silo();
+        let start = Self::start(silo, lookout.config.patience);
+        lookout.woken(moment::<S, I, Q>(silo), start);
+        if lookout.sleeps() {
+            return Self::arm(silo, lookout).await;
         }
+        Ok(())
     }
+}
 
-    impl<S: Silo, I, Q> handle_trait<Rest, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
-    where
-        I: GrainInterface,
-        Q: Clone + 'static,
-    {
-        fn handle(
-            &mut self,
-            Rest: Rest,
-            _: &mut Cx<S, LookoutApi<I, Q>>,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.rest();
-            core::future::ready(Ok(()))
-        }
+impl<S, I, Q> LocalHandle<Look, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+where
+    S: Looks<Local, I, Q>,
+    I: GrainInterface<Key: Hash + Send>,
+    Q: Clone + 'static,
+{
+    fn handle(
+        &mut self,
+        Look: Look,
+        cx: &mut Cx<S, LookoutApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        Turns::<Local, S, I, Q>::look(self, cx)
+    }
+}
+
+impl<S, I, Q> LocalHandle<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+where
+    S: Looks<Local, I, Q>,
+    I: GrainInterface<Key: Hash + Send>,
+    Q: Clone + 'static,
+{
+    fn handle(
+        &mut self,
+        msg: Paged<I, Q>,
+        cx: &mut Cx<S, LookoutApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        Turns::<Local, S, I, Q>::paged(self, msg, cx)
+    }
+}
+
+impl<S, I, Q> LocalHandle<Woken, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+where
+    S: Looks<Local, I, Q>,
+    I: GrainInterface<Key: Hash + Send>,
+    Q: Clone + 'static,
+{
+    fn handle(
+        &mut self,
+        Woken: Woken,
+        cx: &mut Cx<S, LookoutApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        Turns::<Local, S, I, Q>::woken(self, cx)
+    }
+}
+
+impl<S: Silo, I, Q> LocalHandle<Rest, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+where
+    I: GrainInterface,
+    Q: Clone + 'static,
+{
+    fn handle(
+        &mut self,
+        Rest: Rest,
+        _: &mut Cx<S, LookoutApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.rest();
+        ready(Ok(()))
+    }
+}
+
+impl<S, I, Q> Handle<Look, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+where
+    S: SharedLooks<I, Q>,
+    I: GrainInterface<Key: Hash + Send + Sync>,
+    Q: Clone + 'static,
+{
+    fn handle(
+        &mut self,
+        Look: Look,
+        cx: &mut Cx<S, LookoutApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        Turns::<Shared, S, I, Q>::look(self, cx)
+    }
+}
+
+impl<S, I, Q> Handle<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+where
+    S: SharedLooks<I, Q>,
+    I: GrainInterface<Key: Hash + Send + Sync>,
+    Q: Clone + 'static,
+{
+    fn handle(
+        &mut self,
+        msg: Paged<I, Q>,
+        cx: &mut Cx<S, LookoutApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        Turns::<Shared, S, I, Q>::paged(self, msg, cx)
+    }
+}
+
+impl<S, I, Q> Handle<Woken, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+where
+    S: SharedLooks<I, Q>,
+    I: GrainInterface<Key: Hash + Send + Sync>,
+    Q: Clone + 'static,
+{
+    fn handle(
+        &mut self,
+        Woken: Woken,
+        cx: &mut Cx<S, LookoutApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        Turns::<Shared, S, I, Q>::woken(self, cx)
+    }
+}
+
+impl<S: Silo, I, Q> Handle<Rest, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+where
+    I: GrainInterface,
+    Q: Clone + 'static,
+{
+    fn handle(
+        &mut self,
+        Rest: Rest,
+        _: &mut Cx<S, LookoutApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.rest();
+        ready(Ok(()))
     }
 }
 
@@ -760,7 +1023,7 @@ mod tests {
     use teatro::GrainId;
 
     use super::Doing;
-    use super::Job;
+    use super::Errand;
     use super::Lookout;
     use super::Moment;
     use super::ScanConfig;
@@ -903,9 +1166,9 @@ mod tests {
         let mut asked = None;
         let spawn = |job| {
             asked = Some(match job {
-                Job::Read(scan) if scan.cursor().is_none() => Asked::First,
-                Job::Read(_) => Asked::Later,
-                Job::Wake(ids) => {
+                Errand::Read(scan) if scan.cursor().is_none() => Asked::First,
+                Errand::Read(_) => Asked::Later,
+                Errand::Wake(ids) => {
                     assert!(!ids.is_empty(), "a task that wakes nobody");
                     Asked::Wake
                 }

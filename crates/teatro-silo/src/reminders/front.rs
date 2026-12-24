@@ -43,7 +43,6 @@ use crate::cluster::Cluster;
 use crate::cluster::CodecOf;
 use crate::cluster::encode_mail;
 use crate::config::RemindersConfig;
-use crate::config::ScanConfig;
 use crate::context::Awaiting;
 use crate::context::Cx;
 use crate::context::ask;
@@ -51,7 +50,6 @@ use crate::delivery::Delivery;
 use crate::delivery::Need;
 use crate::delivery::Refusal;
 use crate::flavor::Crosses;
-use crate::flavor::Flavor;
 use crate::flavor::Local;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
@@ -63,6 +61,7 @@ use crate::host::Host;
 use crate::host::Implemented;
 use crate::host::Mail;
 use crate::host::Sink;
+use crate::lookout::Begins;
 use crate::lookout::Lookout;
 use crate::lookout::LookoutApi;
 use crate::stored::Scans;
@@ -393,16 +392,15 @@ where
 }
 
 /// Host the reminders of `I` as `host_reminders` of flavour `F` does, with the
-/// `begin` and `host_stored` of that flavour.
+/// `host_stored` of that flavour.
 fn host<F, I, S, Q, P>(
     boot: &mut Boot<S>,
     config: &RemindersConfig,
     stores: P,
-    begin: fn(&mut Boot<S>, ScanConfig),
     host_stored: HostStored<I, S, Q, P>,
 ) -> ReminderHosts<I, S, Q>
 where
-    F: Flavor,
+    F: Begins<S, I, Q>,
     I: GrainInterface,
     S: Silo,
     Q: Clone + 'static,
@@ -426,7 +424,7 @@ where
             let scanner = stores.scanner().pin_all(boot, config.store, name);
             let name = LookoutApi::<I, Q>::NAME;
             let lookout = lookout.pin_all(boot, config.scan.host, name);
-            begin(boot, config.scan);
+            F::begin(boot, config.scan);
             (scanner, lookout)
         },
     );
@@ -456,7 +454,6 @@ pub(super) mod shared {
     use crate::activation::shared::HostVirtual;
     use crate::activation::shared::PinAll;
     use crate::activation::shared::host_stored;
-    use crate::lookout::shared::begin;
     #[cfg(doc)]
     use crate::reminders::Fired;
 
@@ -526,7 +523,7 @@ pub(super) mod shared {
                 Scanner: PinAll<S, Interface = ScanApi<Reminders<I, Q>>>,
             >,
     {
-        host::<Shared, I, S, Q, P>(boot, &config, stores, begin::<S, I, Q>, host_stored)
+        host::<Shared, I, S, Q, P>(boot, &config, stores, host_stored)
     }
 }
 
@@ -535,7 +532,6 @@ pub(super) mod local {
     use crate::activation::local::HostVirtual;
     use crate::activation::local::PinAll;
     use crate::activation::local::host_stored;
-    use crate::lookout::local::begin;
 
     /// [`shared::host_reminders`](crate::shared::host_reminders), for grains
     /// that stay on the current thread.
@@ -560,6 +556,6 @@ pub(super) mod local {
                 Scanner: PinAll<S, Interface = ScanApi<Reminders<I, Q>>>,
             >,
     {
-        host::<Local, I, S, Q, P>(boot, &config, stores, begin::<S, I, Q>, host_stored)
+        host::<Local, I, S, Q, P>(boot, &config, stores, host_stored)
     }
 }
