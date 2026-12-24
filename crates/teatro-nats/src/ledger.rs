@@ -527,7 +527,7 @@ mod tests {
     use super::seconds;
     use super::signature;
     use super::signed;
-    use crate::DirectoryConfig;
+    use crate::directory::DirectoryConfig;
     use crate::timer::Timer;
 
     /// How many records the glances of the test gather, how many it takes, and

@@ -13,7 +13,7 @@ use crate::ledger::signature;
 use crate::presence::forget;
 use crate::trace;
 
-/// The background work of a [`NatsDirectory`](crate::NatsDirectory), for
+/// The background work of a [`NatsDirectory`](crate::directory::NatsDirectory), for
 /// one silo of the cluster or more to run once started: in turns with the
 /// others, it removes from the stream what ended sessions left.
 pub struct Upkeep {
@@ -132,10 +132,10 @@ mod tests {
     use teatro_tokio::Tokio;
 
     use super::Upkeep;
-    use crate::DirectoryConfig;
-    use crate::Peer;
+    use crate::directory::DirectoryConfig;
     use crate::golden::written;
     use crate::ledger::Ledger;
+    use crate::link::Peer;
     use crate::timer::Timer;
 
     enum OverNats {}

@@ -50,7 +50,7 @@ use teatro::system::ScanPage;
 use teatro::system::StoreApi;
 use teatro_silo::Binding;
 
-use crate::config::StoreConfig;
+pub use crate::config::StoreConfig;
 use crate::server::OPERATION;
 use crate::server::decided;
 use crate::server::outdated;
@@ -890,8 +890,8 @@ mod tests {
     use super::Shared;
     use super::pull;
     use super::whole_seconds;
-    use crate::StoreConfig;
     use crate::golden::records;
+    use crate::store::StoreConfig;
 
     #[test]
     fn markers_last_whole_seconds_of_at_least_one() {

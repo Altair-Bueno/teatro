@@ -30,9 +30,11 @@ use teatro_silo::Silo;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 
-use crate::config::LinkConfig;
+pub use crate::config::LinkConfig;
 use crate::headers;
-use crate::wire::Peer;
+pub use crate::listener::ListenError;
+pub use crate::listener::NatsListener;
+pub use crate::wire::Peer;
 use crate::wire::Receipt;
 
 /// The links of a silo to its peers over NATS: one pinned grain serving
@@ -232,11 +234,11 @@ mod tests {
 
     use super::NatsLink;
     use super::Shipment;
-    use crate::LinkConfig;
     use crate::golden::written;
     use crate::headers::read;
     use crate::headers::tests::frames;
     use crate::headers::tests::full;
+    use crate::link::LinkConfig;
     use crate::wire::Peer;
     use crate::wire::Receipt;
 

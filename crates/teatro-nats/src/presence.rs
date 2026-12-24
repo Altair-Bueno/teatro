@@ -170,7 +170,7 @@ pub(crate) async fn forget(ledger: &Ledger) -> Result<(), async_nats::Error> {
 }
 
 /// One silo's turn at publishing silo presence on the [`Silos`] topic, from
-/// [`NatsDirectory::publisher`](crate::NatsDirectory::publisher).
+/// [`NatsDirectory::publisher`](crate::directory::NatsDirectory::publisher).
 ///
 /// Every silo of the cluster may run one, but only one publishes at a time;
 /// the others stand by and take over once its session ends. The directory
@@ -182,7 +182,7 @@ pub(crate) async fn forget(ledger: &Ledger) -> Result<(), async_nats::Error> {
 ///
 /// An event counts as published once the topic replied to it. Until then the
 /// publishing silo tries again every
-/// [`retry_every`](crate::DirectoryConfig::retry_every), holding back the
+/// [`retry_every`](crate::directory::DirectoryConfig::retry_every), holding back the
 /// events after it. An event may be published more than once, but always
 /// under the same [`Presence::revision`], so subscribers drop the repeats.
 ///
@@ -529,8 +529,8 @@ mod tests {
     use super::Member;
     use super::Standing;
     use super::Turn;
-    use crate::DirectoryConfig;
-    use crate::NatsDirectory;
+    use crate::directory::DirectoryConfig;
+    use crate::directory::NatsDirectory;
     use crate::golden::records;
     use crate::ledger::SessionId;
 

@@ -24,7 +24,7 @@ use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
 use teatro::system::Term;
-use teatro_nats::Peer;
+use teatro_nats::link::Peer;
 use teatro_silo::pick_advertiser;
 
 /// The directory both silos share, keyed by the silo asking.

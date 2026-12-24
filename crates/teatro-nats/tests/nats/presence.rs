@@ -19,7 +19,7 @@ use teatro::system::Presence;
 use teatro::system::Publish;
 use teatro::system::Silos;
 use teatro::system::TopicApi;
-use teatro_nats::Peer;
+use teatro_nats::link::Peer;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;

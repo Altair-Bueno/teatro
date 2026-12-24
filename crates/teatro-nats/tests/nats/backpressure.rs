@@ -14,7 +14,7 @@ use teatro::GrainInterface;
 use teatro::Message;
 use teatro::system::Loss;
 use teatro::system::Undeliverable;
-use teatro_nats::Peer;
+use teatro_nats::link::Peer;
 use teatro_silo::Capacity;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;

@@ -10,7 +10,7 @@ use serde::Serialize;
 use teatro::GrainInterface;
 use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
-use teatro_nats::Peer;
+use teatro_nats::link::Peer;
 use teatro_postcard::Postcard;
 
 /// `peer` as subjects and headers name it.

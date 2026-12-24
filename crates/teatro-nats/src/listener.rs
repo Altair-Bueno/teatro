@@ -35,7 +35,7 @@ pub enum ListenError {
     Subscribe(async_nats::SubscribeError),
     /// The subscription could not be handed to the server.
     Flush(async_nats::client::FlushError),
-    /// The silo's [name](crate::LinkConfig::name) is not one subject token.
+    /// The silo's [name](crate::link::LinkConfig::name) is not one subject token.
     Name,
 }
 

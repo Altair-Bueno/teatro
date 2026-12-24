@@ -42,9 +42,9 @@ use teatro_silo::Seed;
 use teatro_silo::pace::Pace;
 use teatro_silo::pick_advertiser;
 
-use crate::config::DirectoryConfig;
+pub use crate::config::DirectoryConfig;
 use crate::headers::nanos;
-use crate::ledger::DirectoryError;
+pub use crate::ledger::DirectoryError;
 use crate::ledger::Ledger;
 use crate::ledger::Outdated;
 use crate::ledger::SessionId;
@@ -54,11 +54,11 @@ use crate::ledger::claim_of;
 use crate::ledger::claimed;
 use crate::ledger::signature;
 use crate::ledger::signed;
-use crate::presence::Publisher;
+pub use crate::presence::Publisher;
 use crate::presence::enroll;
 use crate::timer::Timer;
 use crate::trace;
-use crate::upkeep::Upkeep;
+pub use crate::upkeep::Upkeep;
 use crate::wire::encode;
 
 /// What the silo has of a session: one at most, whatever became of those
@@ -984,7 +984,7 @@ mod tests {
     use teatro_tokio::Tokio;
 
     use super::NatsDirectory;
-    use crate::DirectoryConfig;
+    use crate::directory::DirectoryConfig;
     use crate::golden::records;
 
     type Directory = NatsDirectory<u8, Postcard>;

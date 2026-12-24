@@ -49,7 +49,7 @@ impl Default for LinkConfig {
     }
 }
 
-/// Settings of a [`NatsStore`](crate::NatsStore).
+/// Settings of a [`NatsStore`](crate::store::NatsStore).
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct StoreConfig {
     /// Name of the bucket holding the grains, `teatro-grains` by default. It
@@ -105,7 +105,7 @@ impl Default for StoreConfig {
     }
 }
 
-/// Settings of a [`NatsDirectory`](crate::NatsDirectory).
+/// Settings of a [`NatsDirectory`](crate::directory::NatsDirectory).
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct DirectoryConfig {
     /// Name of the stream holding the directory, `teatro-directory` by
@@ -139,7 +139,7 @@ pub struct DirectoryConfig {
     /// margin must leave its grains time to finish the turns they are in,
     /// and exceed how far apart the clocks of the NATS servers are. For as long
     /// as the margin runs the session is neither renewed nor replaced, as
-    /// [`NatsDirectory`](crate::NatsDirectory) says, so a longer one keeps a
+    /// [`NatsDirectory`](crate::directory::NatsDirectory) says, so a longer one keeps a
     /// silo fenced for longer after NATS was out of reach.
     #[builder(default = Duration::from_secs(15))]
     pub ttl_margin: Duration,
@@ -147,7 +147,7 @@ pub struct DirectoryConfig {
     /// instead of renewing it again. The session lasts this much longer.
     #[builder(default = Duration::from_secs(1))]
     pub coalesce: Duration,
-    /// How much later than [`NatsDirectory::open`](crate::NatsDirectory::open)
+    /// How much later than [`NatsDirectory::open`](crate::directory::NatsDirectory::open)
     /// a silo may start, on top of [`coalesce`](Self::coalesce), and claim
     /// grains before its first renewal is confirmed. Until then its session
     /// lasts this much longer, as the silo counts its own lease from when it
@@ -217,7 +217,7 @@ impl Default for DirectoryConfig {
     }
 }
 
-/// Settings of a [`NatsLog`](crate::NatsLog).
+/// Settings of a [`NatsLog`](crate::log::NatsLog).
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct LogConfig {
     /// Name of the stream holding the log, which is created if missing. It
@@ -236,7 +236,7 @@ pub struct LogConfig {
     /// of power at the only server, or at most of them at once, takes confirmed
     /// entries with it. Set `sync_interval: always` in the servers' `jetstream`
     /// block. A log opened after such a loss needs
-    /// [`renew_identity`](crate::NatsLog::renew_identity).
+    /// [`renew_identity`](crate::log::NatsLog::renew_identity).
     #[builder(default = 1)]
     pub replicas: usize,
     /// How long one request to the servers may take before the turn fails:

@@ -27,7 +27,7 @@ use crate::headers::single;
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Peer {
     /// The name the silo goes by in the subjects of its links, from
-    /// [`LinkConfig::name`](crate::LinkConfig::name).
+    /// [`LinkConfig::name`](crate::link::LinkConfig::name).
     pub name: Cow<'static, str>,
     /// Random number the silo drew when it started.
     pub incarnation: u64,
@@ -178,8 +178,8 @@ mod tests {
     use super::Receipt;
     use super::encode;
     use super::named;
-    use crate::LinkConfig;
     use crate::golden::written;
+    use crate::link::LinkConfig;
 
     const RECEIPTS: [Receipt; 7] = [
         Receipt::Accepted,

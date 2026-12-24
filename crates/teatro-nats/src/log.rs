@@ -68,7 +68,7 @@ use self::fence::Owner;
 use self::fence::Refusal;
 use self::fence::Seen;
 use self::index::Index;
-use crate::config::LogConfig;
+pub use crate::config::LogConfig;
 use crate::headers::decimal;
 use crate::headers::required;
 use crate::headers::wire_len;
@@ -250,7 +250,8 @@ async fn within<T>(
 /// use teatro::placement::Anywhere;
 /// use teatro::system::log::LogApi;
 /// use teatro::system::spawn::SpawnApi;
-/// use teatro_nats::{LogConfig, NatsLog, NatsStore, StoreConfig};
+/// use teatro_nats::log::{LogConfig, NatsLog};
+/// use teatro_nats::store::{NatsStore, StoreConfig};
 /// use teatro_postcard::Postcard;
 /// use teatro_silo::binding::SendTask;
 /// use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
