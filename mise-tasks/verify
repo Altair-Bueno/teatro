@@ -32,6 +32,7 @@ cd "$work"
 logs="$work/target/verify"
 mkdir -p "$logs"
 export CI=true
+export NEXTEST_TEST_THREADS=6
 failed=()
 not_verified() {
   {
