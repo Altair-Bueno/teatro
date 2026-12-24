@@ -56,6 +56,7 @@ use crate::config::ScanConfig;
 use crate::context::Client;
 use crate::context::Cx;
 use crate::crash::fatal;
+use crate::flavor::Flavor;
 use crate::flavor::SharedRoute;
 use crate::host::Boot;
 use crate::reminders::Due;
@@ -486,7 +487,7 @@ duplicate::duplicate! {
     ]
     pub(crate) mod flavor {
         use super::*;
-        use crate::activation::flavor::spawn_at_boot;
+        use crate::spawner::spawn_at_boot;
 
         /// Have the [`Lookout`] of `I` look from when the silo starts, waiting
         /// between two tries as `config` says, until the silo drains.
@@ -497,7 +498,7 @@ duplicate::duplicate! {
             I: GrainInterface,
             Q: 'static,
         {
-            spawn_at_boot(boot, move |silo| Box::pin(fatal(
+            spawn_at_boot::<kind, S>(boot, move |silo| Box::pin(fatal(
                 "the first look for reminders",
                 beginning::<S, I, Q>(silo, config),
             )));
@@ -643,7 +644,7 @@ duplicate::duplicate! {
             })
         }
 
-        fn tell(&self) -> <kind as ClockFlavor>::Telling {
+        fn tell(&self) -> <kind as Flavor>::Boxed<Told> {
             Box::pin(core::future::ready(Told::Answered))
         }
 

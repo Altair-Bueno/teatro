@@ -110,7 +110,7 @@ async fn ticked<S: Silo, T: ClockFlavor>(
     steered: &mut <<S::Binding as crate::binding::Binding>::Channels as Channels>::Receiver<
         Steer<T>,
     >,
-) -> Option<(Vec<T::Task>, Option<Duration>)> {
+) -> Option<(Vec<T::Boxed<()>>, Option<Duration>)> {
     type C<S> = <<S as Silo>::Binding as crate::binding::Binding>::Channels;
     loop {
         match C::<S>::recv(steered).await? {

@@ -81,7 +81,7 @@ duplicate::duplicate! {
 
         use super::Routed;
         use super::sleep_until;
-        use crate::activation::flavor::pinned_task;
+        use crate::activation::pinned_task;
         use crate::attempt::held;
         use crate::backlog::Backlog;
         use crate::binding::Capacity;
@@ -363,7 +363,7 @@ duplicate::duplicate! {
                 let backlog = Backlog::new(inbox, asks, config.mailbox);
                 let (poke, poked) = ChannelsOf::<S>::channel(Capacity::ONE);
                 let grain = Channel::new(config, network.seed, &routed, poke);
-                let grain: task_name = pinned_task::<Channel<S>, S>(silo, grain, backlog);
+                let grain: task_name = pinned_task::<delivered_as, Channel<S>, S>(silo, ChannelApi::<S>::NAME, grain, backlog);
                 let runner = run::<S>(silo, channel, poked, routed);
                 let runner: task_name = Box::pin(fatal("the runner of a persistent channel", runner));
                 for started in [grain, runner] {

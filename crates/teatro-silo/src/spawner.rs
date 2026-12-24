@@ -24,6 +24,8 @@ use crate::binding::Silo;
 use crate::binding::Spawn;
 use crate::binding::SpawnLocal;
 use crate::context::Cx;
+use crate::flavor::Spawns;
+use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Hold;
@@ -33,6 +35,17 @@ use crate::host::Reply;
 /// The executor refused a task, so it never runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Refused;
+
+/// Have the silo's binding run the task `start` makes, once the silo is shared.
+pub(crate) fn spawn_at_boot<F, S>(
+    boot: &mut Boot<S>,
+    start: impl FnOnce(&'static S) -> F::Boxed<()> + 'static,
+) where
+    F: Spawns<S::Binding>,
+    S: Silo,
+{
+    boot.defer(move |silo| F::spawn(silo.binding(), start(silo)).map_err(|_task| Refused));
+}
 
 /// The silo's [`SpawnApi`] grain: runs the tasks other grains hand it, such
 /// as the activations an activator starts, on the silo's binding.

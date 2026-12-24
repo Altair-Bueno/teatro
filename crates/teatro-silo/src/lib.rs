@@ -242,6 +242,9 @@ mod topic;
 pub mod trace;
 mod tuple;
 
+pub use activation::Pins;
+pub use activation::PinsAll;
+pub use activation::Pools;
 pub use activation::local;
 pub use activation::shared;
 pub use activator::Activator;
@@ -353,6 +356,7 @@ pub use crash::Fatal;
 pub use crash::fatal;
 pub use driver::LocalDriver;
 pub use driver::LocalTasks;
+pub use flavor::Flavor;
 pub use flavor::SharedRoute;
 pub use flavor::SharedSilo;
 pub use growing::encode_growing;

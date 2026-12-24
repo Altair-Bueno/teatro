@@ -26,14 +26,13 @@ macro_rules! activators {
             use teatro::runtime::{Decode, Encode, Fingerprint};
             use teatro::{Anywhere, NextTo, Worker};
 
-            use crate::activation::pinned::$flavor::run_pinned;
+            use crate::activation::pinned_task;
             use crate::activation::prelude::*;
             use crate::activator::Mode;
             use crate::backlog::Backlog;
             use crate::binding::{Capacity, Route, Silo, $spawn};
             use crate::cluster::{CodecOf, Seeks, Serves};
             use crate::config::{Deferral, HostConfig, Locating};
-            use crate::crash::fatal;
             use crate::delivery;
             use crate::delivery::Delivery;
             use crate::host::{Activate, Boot, Lineage, Places};
@@ -50,14 +49,6 @@ macro_rules! activators {
                     allows: <<Of<G> as GrainInterface>::Placement as Placed<S, Of<G>>>::allows,
                     eligible: <<Of<G> as GrainInterface>::Placement as Placed<S, Of<G>>>::eligible,
                 }
-            }
-
-            pub(crate) fn spawn_at_boot<S>(boot: &mut Boot<S>, start: impl FnOnce(&'static S) -> $task + 'static)
-            where
-                S: Silo,
-                S::Binding: $spawn,
-            {
-                boot.defer(move |silo| silo.binding().$method(start(silo)).map_err(|_task| Refused));
             }
 
             /// Start an activator of `I` once the silo is shared, and hand
@@ -101,10 +92,7 @@ macro_rules! activators {
                     if mode == Mode::Remote && silo.network().is_none() {
                         return Ok(());
                     }
-                    let running: $task = Box::pin(fatal(
-                        I::NAME,
-                        run_pinned::<Activator<I, S, $task, Mail<I, S>>, S>(silo, None, activator, backlog),
-                    ));
+                    let running = pinned_task::<$kind, Activator<I, S, $task, Mail<I, S>>, S>(silo, I::NAME, activator, backlog);
                     silo.binding().$method(running).map_err(|_task| Refused)
                 });
                 match mode {

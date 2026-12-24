@@ -33,6 +33,7 @@ use teatro_silo::ClockConfig;
 use teatro_silo::ClockFlavor;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Flavor;
 use teatro_silo::HostConfig;
 use teatro_silo::ReminderHosts;
 use teatro_silo::Running;
@@ -153,7 +154,7 @@ impl Wake<Shared> for Rung {
         Box::pin(self.ring())
     }
 
-    fn tell(&self) -> <Shared as ClockFlavor>::Telling {
+    fn tell(&self) -> <Shared as Flavor>::Boxed<Told> {
         let ring = self.ring();
         Box::pin(async move {
             ring.await;

@@ -28,9 +28,10 @@ use crate::binding::Route;
 use crate::binding::SendChannels;
 use crate::binding::SendTask;
 use crate::binding::Silo;
+use crate::binding::Spawn;
+use crate::binding::SpawnLocal;
 use crate::channel::ChannelApi;
 use crate::clock::Flushed;
-use crate::clock::Told;
 use crate::clock::Wake;
 use crate::cluster::BufferOf;
 use crate::cluster::CallsApi;
@@ -186,13 +187,16 @@ duplicate! {
     }
 }
 
-/// How a [`Clock`](crate::clock::Clock) runs: the task its sleeper runs to tell a grain it is
-/// due, and the [`Wake`] it keeps for that grain.
-pub trait ClockFlavor: Sized + 'static {
-    /// The task telling a grain it is due.
-    type Task: Future<Output = ()> + Unpin + 'static;
-    /// The task telling a grain it is due, and how that went.
-    type Telling: Future<Output = Told> + Unpin + 'static;
+/// The flavour of a silo, [`Local`] or [`Shared`]: which tasks it runs.
+pub trait Flavor: Sized + 'static {
+    /// A boxed future that ends with a `T`. One that ends with nothing is a
+    /// task the silo hands to its binding.
+    type Boxed<T: 'static>: Future<Output = T> + Unpin + 'static;
+}
+
+/// How a [`Clock`](crate::clock::Clock) runs: the [task](Flavor::Boxed) its sleeper runs to tell
+/// a grain it is due, and the [`Wake`] it keeps for that grain.
+pub trait ClockFlavor: Flavor {
     /// The [`Wake`] of a grain, boxed in a [`WakeAt`](crate::clock::WakeAt).
     type Wake: ?Sized + Wake<Self>;
     /// What takes what a clock hands over, boxed in a [`Flush`](crate::clock::Flush).
@@ -212,20 +216,73 @@ pub enum Local {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Shared {}
 
+impl Flavor for Local {
+    type Boxed<T: 'static> = Pin<Box<dyn Future<Output = T>>>;
+}
+
+impl Flavor for Shared {
+    type Boxed<T: 'static> = Pin<Box<dyn Future<Output = T> + Send>>;
+}
+
 impl ClockFlavor for Local {
-    type Task = LocalTask;
-    type Telling = Pin<Box<dyn Future<Output = Told>>>;
     type Wake = dyn Wake<Self>;
     type HandOver = dyn FnOnce(Flushed<Self>);
     type Settled = dyn FnOnce(usize) -> bool;
 }
 
 impl ClockFlavor for Shared {
-    type Task = SendTask;
-    type Telling = Pin<Box<dyn Future<Output = Told> + Send>>;
     type Wake = dyn Wake<Self> + Send + Sync;
     type HandOver = dyn FnOnce(Flushed<Self>) + Send;
     type Settled = dyn FnOnce(usize) -> bool + Send + Sync;
+}
+
+/// A flavour whose tasks the binding `B` runs: any that spawns local tasks for
+/// [`Local`], and `Send` ones for [`Shared`].
+pub(crate) trait Spawns<B: Binding>: Flavor {
+    /// Have `binding` run `task`, or hand it back when it cannot.
+    fn spawn(binding: &B, task: Self::Boxed<()>) -> Result<(), Self::Boxed<()>>;
+}
+
+impl<B: SpawnLocal> Spawns<B> for Local {
+    fn spawn(binding: &B, task: LocalTask) -> Result<(), LocalTask> {
+        binding.spawn_local(task)
+    }
+}
+
+impl<B: Spawn> Spawns<B> for Shared {
+    fn spawn(binding: &B, task: SendTask) -> Result<(), SendTask> {
+        binding.spawn(task)
+    }
+}
+
+/// What one kind of task starts with, and what it then does on a silo of
+/// flavour `F`.
+///
+/// Whatever holds a job asks its flavour for the task, through [`Makes`].
+pub(crate) trait Job<F>: 'static {
+    /// What the task ends with: nothing, if a binding is to run it.
+    type Output: 'static;
+
+    /// The future the task boxes. It says nothing of `Send`.
+    fn run(self) -> impl Future<Output = Self::Output> + 'static;
+}
+
+/// A flavour that makes the task of the job `J`.
+///
+/// Code generic over the flavour cannot say that the future of a job is
+/// `Send`. [`Local`] does not need it, and so makes the task of any [`Job`].
+/// [`Shared`] has one short impl for each kind of job, beside it: there the
+/// flavour and the job are named, and the compiler sees through to what the
+/// future holds. Its bounds list what must be `Send` for that.
+pub(crate) trait Makes<J, T: 'static = ()>: Flavor {
+    /// The task that runs `job`.
+    fn task(job: J) -> Self::Boxed<T>;
+}
+
+impl<J: Job<Self>> Makes<J, J::Output> for Local {
+    fn task(job: J) -> Self::Boxed<J::Output> {
+        Box::pin(job.run())
+    }
 }
 
 /// A flavour whose futures wait for room in the mailboxes of `C` that hold
@@ -253,12 +310,15 @@ impl<T: Send + 'static, C: SendChannels> Carries<T, C> for Shared {
 /// Its futures say nothing of `Send`, and need not: where the flavour is
 /// known, which is wherever a task is made, the compiler sees through them to
 /// those of [`Dispatch`], which are.
-pub(crate) trait Runs<G: Grain, S: Silo> {
+pub(crate) trait Runs<G: Grain, S: Silo>: Flavor {
     /// The requests `G` takes.
     type Mailbox: From<<G::Interface as GrainInterface>::Request> + 'static;
 
     /// Whether `request` needs a write turn.
     fn access(request: &Self::Mailbox) -> Access;
+
+    /// The request every activation of `G` handles first, if `G` asks for one.
+    fn activated() -> Option<Self::Mailbox>;
 
     /// Run the handler of `grain` for `request`.
     fn dispatch(
@@ -288,6 +348,10 @@ where
         G::access(request)
     }
 
+    fn activated() -> Option<G::Mailbox> {
+        G::activated()
+    }
+
     fn dispatch(
         grain: &mut G,
         request: G::Mailbox,
@@ -315,6 +379,10 @@ where
 
     fn access(request: &G::Mailbox) -> Access {
         G::access(request)
+    }
+
+    fn activated() -> Option<G::Mailbox> {
+        G::activated()
     }
 
     fn dispatch(

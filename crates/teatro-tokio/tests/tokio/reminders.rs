@@ -128,7 +128,7 @@ duplicate! {
 struct Clocks<B: Binding, K: ClockFlavor> {
     binding: B,
     config: SiloConfig,
-    spawner: Host<SpawnApi<K::Task>, Self>,
+    spawner: Host<SpawnApi<K::Boxed<()>>, Self>,
     ticks: Host<TickApi, Self>,
     reminders: ReminderHosts<TickApi, Self>,
     clock: Host<ClockApi<K>, Self>,
@@ -147,9 +147,9 @@ impl<B: Binding, K: ClockFlavor> Silo for Clocks<B, K> {
     }
 }
 
-impl<B: Binding, K: ClockFlavor> Route<SpawnApi<K::Task>> for Clocks<B, K> {
-    type Mail = <SpawnApi<K::Task> as GrainInterface>::Request;
-    type Implements = Also<SpawnApi<K::Task>, Infallible>;
+impl<B: Binding, K: ClockFlavor> Route<SpawnApi<K::Boxed<()>>> for Clocks<B, K> {
+    type Mail = <SpawnApi<K::Boxed<()>> as GrainInterface>::Request;
+    type Implements = Also<SpawnApi<K::Boxed<()>>, Infallible>;
 
     fn mail(request: Also<Self::Mail, Infallible>) -> Self::Mail {
         match request {
@@ -162,7 +162,7 @@ impl<B: Binding, K: ClockFlavor> Route<SpawnApi<K::Task>> for Clocks<B, K> {
         Also::Here(mail)
     }
 
-    fn host(&self) -> &Host<SpawnApi<K::Task>, Self> {
+    fn host(&self) -> &Host<SpawnApi<K::Boxed<()>>, Self> {
         &self.spawner
     }
 }

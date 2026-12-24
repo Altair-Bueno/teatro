@@ -523,7 +523,7 @@ mod tests {
             Box::pin(ready(()))
         }
 
-        fn tell(&self) -> <Local as super::ClockFlavor>::Telling {
+        fn tell(&self) -> <Local as crate::flavor::Flavor>::Boxed<Told> {
             Box::pin(ready(Told::Answered))
         }
 

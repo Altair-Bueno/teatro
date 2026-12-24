@@ -48,12 +48,12 @@ pub trait Wake<K: ClockFlavor>: Any {
     /// the task sends the clock [`Missed`] with a [`Wake`] of the same
     /// grain, again after each `retry` until the clock took it, so that the
     /// clock tells the grain again. The clock drops the task as it ends.
-    fn due(&self, retry: Duration) -> K::Task;
+    fn due(&self, retry: Duration) -> K::Boxed<()>;
 
     /// The task telling the grain, as its silo drains, that it is due once
     /// some silo hosts it, and waiting until the grain answered, or no silo
     /// can host it, or that is in doubt. It sends the clock nothing.
-    fn tell(&self) -> K::Telling;
+    fn tell(&self) -> K::Boxed<Told>;
 
     /// Another [`Wake`] of the same grain.
     fn another(&self) -> Box<K::Wake>;

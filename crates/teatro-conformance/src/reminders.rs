@@ -69,12 +69,12 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
-use teatro_silo::ClockFlavor;
 use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::Due;
 use teatro_silo::FiringConfig;
+use teatro_silo::Flavor;
 use teatro_silo::Flush;
 use teatro_silo::Flushed;
 use teatro_silo::Host;
@@ -1961,7 +1961,7 @@ impl<B: Binding> Wake<Local> for Scripted<B> {
         Box::pin(ready(()))
     }
 
-    fn tell(&self) -> <Local as ClockFlavor>::Telling {
+    fn tell(&self) -> <Local as Flavor>::Boxed<Told> {
         let asks = self.1.clone();
         Box::pin(async move {
             let (answer, mut answered) = B::Channels::channel(Capacity::ONE);

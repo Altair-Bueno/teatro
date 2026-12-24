@@ -120,7 +120,7 @@ pub(crate) enum Steer<T: ClockFlavor> {
     Poke,
     /// The answer to [`Tick`]: a task telling each grain whose deadline
     /// passed, and the earliest deadline still held.
-    Ticked(Vec<T::Task>, Option<Duration>),
+    Ticked(Vec<T::Boxed<()>>, Option<Duration>),
 }
 
 /// How many grains the clock holds an entry for, due or not.
@@ -224,9 +224,9 @@ pub struct Flushed<T: ClockFlavor> {
     /// due, so that it learns its deadline again where it lives next, until
     /// the grain [answered](Told::Answered) or can live
     /// [nowhere](Told::Nowhere), and then sending the clock [`Ended`].
-    pub due: Vec<T::Task>,
+    pub due: Vec<T::Boxed<()>>,
     /// A task that ends once the clock's sleeper ended, if it had one.
-    pub sleeper: Option<T::Task>,
+    pub sleeper: Option<T::Boxed<()>>,
 }
 
 impl<T: ClockFlavor> fmt::Debug for Flushed<T> {

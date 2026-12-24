@@ -48,7 +48,7 @@ macro_rules! flavor {
                 >,
             $($wake)*
         {
-            fn tell(&self) -> <$kind as crate::clock::ClockFlavor>::Telling {
+            fn tell(&self) -> <$kind as crate::flavor::Flavor>::Boxed<crate::clock::Told> {
                 let silo = self.silo;
                 let key = self.key.clone();
                 Box::pin(async move {

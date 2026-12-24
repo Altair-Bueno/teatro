@@ -104,16 +104,7 @@ macro_rules! each_flavor {
                 Envelope<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
                 crate::host::Mailbox<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
             ],
-            [
-                S: Sync,
-                crate::host::Asks<S>: Send,
-                Done<S>: Send,
-                Finished<S>: Send,
-                Inbox<SpawnApi<crate::binding::SendTask>, S>: Send,
-                crate::host::Mailbox<SpawnApi<crate::binding::SendTask>, S>: Send,
-                crate::host::ReplySender<S>: Send,
-                crate::host::ReplyReceiver<S>: Send,
-            ],
+            [],
             [
                 ChannelsOf<S>: crate::binding::SendChannels,
                 Envelope<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,
@@ -174,9 +165,7 @@ macro_rules! each_flavor {
                 Envelope<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
                 crate::host::Mailbox<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
             ],
-            [
-                G: Send,
-            ],
+            [],
             [
                 S: Sync,
                 <S::Binding as Binding>::Sleep: Send,
@@ -226,6 +215,11 @@ mod stored_turns;
 mod turns;
 mod virtual_grain;
 
+pub use self::pinned::Pins;
+pub use self::pinned::PinsAll;
+pub use self::pinned::Pools;
+pub(crate) use self::pinned::pinned_task;
+
 macro_rules! flavor {
     (
         $doc:literal,
@@ -246,11 +240,9 @@ macro_rules! flavor {
         #[doc = $doc]
         pub mod $flavor {
             pub use crate::activation::activators::$flavor::host_remote;
-            pub(crate) use crate::activation::activators::$flavor::spawn_at_boot;
             pub use crate::activation::pinned::$flavor::PinAll;
             pub use crate::activation::pinned::$flavor::pin;
             pub use crate::activation::pinned::$flavor::pin_all;
-            pub(crate) use crate::activation::pinned::$flavor::pinned_task;
             pub use crate::activation::pinned::$flavor::pool;
             pub use crate::activation::pinned::$flavor::spawner;
             pub use crate::activation::stateless::$flavor::host_stateless;
