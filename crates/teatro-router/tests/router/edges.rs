@@ -1924,15 +1924,15 @@ async fn a_frame_that_waits_for_a_plug_holds_its_place() {
 /// frame proxied then would fail at its timeout without having run.
 #[tokio::test(start_paused = true)]
 async fn a_drain_waits_for_a_frame_whose_plug_is_asked() {
-    let (who, mut asked) = mpsc::unbounded_channel();
+    let (what, mut asked) = mpsc::unbounded_channel();
     let plugs = |boot: &mut Boot<Edge>| {
-        let who = local::pin_all(boot, HostConfig::default(), AskedWho(who));
-        (who, permitting_the_cloud(boot))
+        let what = local::pin_all(boot, HostConfig::default(), AskedWhat(what));
+        (by_certificate(boot), what)
     };
     guarded_over(Wired::Virtual, ROOM, plugs, async |edge: StartedEdge| {
         let silo = edge.silo;
         let first = arrive(silo, cloud_peer(), setting()).await;
-        let answer = next(&mut asked).await;
+        let (_, answer) = next(&mut asked).await;
         let mut drain = pin!(edge.running.drain(DrainConfig::default()));
         let later = async { recv(arrive(silo, cloud_peer(), setting()).await).await };
         tokio::select! {
@@ -1941,7 +1941,7 @@ async fn a_drain_waits_for_a_frame_whose_plug_is_asked() {
             later = later => assert_eq!(later, Some(refused(Refusal::Draining))),
         }
         assert!(asked.try_recv().is_err());
-        answer.send(Ok(cloud_subject(None))).unwrap();
+        answer.send(Decision::Permit(KeyRule::Any)).unwrap();
         let (report, first) = tokio::join!(drain, recv(first));
         assert_eq!(first, Some(refused(Refusal::Draining)));
         assert!(report.is_clean(), "{report:?}");
