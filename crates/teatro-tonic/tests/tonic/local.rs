@@ -215,11 +215,23 @@ teatro_silo::routes!(Node {
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The response timeout of a silo whose test waits for it to pass.
+const HASTY: Duration = Duration::from_secs(1);
+
 /// Start a silo on `binding` that serves its frames and looks every grain up
 /// at `elsewhere`, or hosts doublers itself without one.
 fn start(
     binding: &TokioLocal,
     elsewhere: Option<Peer>,
+) -> (Peer, Client<Node>, UnboundedReceiver<Undeliverable<Peer>>) {
+    start_with(binding, elsewhere, RESPONSE_TIMEOUT)
+}
+
+/// [`start`] a silo that gives up after `response_timeout`.
+fn start_with(
+    binding: &TokioLocal,
+    elsewhere: Option<Peer>,
+    response_timeout: Duration,
 ) -> (Peer, Client<Node>, UnboundedReceiver<Undeliverable<Peer>>) {
     let settings = TonicConfig::builder()
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -245,7 +257,7 @@ fn start(
     let silo: &'static Node = Box::leak(Box::new(Node {
         binding: binding.clone(),
         config: SiloConfig::builder()
-            .response_timeout(RESPONSE_TIMEOUT)
+            .response_timeout(response_timeout)
             .build(),
         network: local::network(&mut boot, joining),
         spawner: local::spawner(&mut boot, config()),
@@ -299,18 +311,14 @@ async fn calls_to_an_earlier_incarnation_wait_until_their_time_ran_out() {
                 incarnation: host.incarnation.wrapping_add(1),
                 ..host
             };
-            let (_, client, _losses) = start(&binding, Some(earlier));
+            let (_, client, _losses) = start_with(&binding, Some(earlier), HASTY);
             let asked = Instant::now();
             let failed = double(client, 21).await;
             assert!(
                 matches!(failed, Err(CallError::Refused | CallError::NoReply)),
                 "{failed:?}"
             );
-            assert!(
-                asked.elapsed() >= RESPONSE_TIMEOUT / 2,
-                "{:?}",
-                asked.elapsed()
-            );
+            assert!(asked.elapsed() >= HASTY / 2, "{:?}", asked.elapsed());
         })
         .await;
 }
@@ -320,18 +328,14 @@ async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
     let binding = TokioLocal::current().unwrap();
     binding
         .run_until(async {
-            let (_, client, _losses) = start(&binding, Some(nobody()));
+            let (_, client, _losses) = start_with(&binding, Some(nobody()), HASTY);
             let asked = Instant::now();
             let failed = double(client, 21).await;
             assert!(
                 matches!(failed, Err(CallError::Refused | CallError::NoReply)),
                 "{failed:?}"
             );
-            assert!(
-                asked.elapsed() >= RESPONSE_TIMEOUT / 2,
-                "{:?}",
-                asked.elapsed()
-            );
+            assert!(asked.elapsed() >= HASTY / 2, "{:?}", asked.elapsed());
         })
         .await;
 }
@@ -341,7 +345,7 @@ async fn one_way_messages_links_could_not_carry_are_reported() {
     let binding = TokioLocal::current().unwrap();
     binding
         .run_until(async {
-            let (me, client, mut losses) = start(&binding, Some(nobody()));
+            let (me, client, mut losses) = start_with(&binding, Some(nobody()), HASTY);
             let doubler = GrainId::<DoublerApi>::new(1);
             client.post_local(&doubler, Double(21)).await.unwrap();
             let lost = timeout(RESPONSE_TIMEOUT * 2, losses.recv())

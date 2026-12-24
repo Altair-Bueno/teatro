@@ -735,6 +735,26 @@ teatro_silo::routes!(Node {
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The response timeout of a silo whose test waits for it to pass.
+const HASTY: Duration = Duration::from_secs(1);
+
+/// What a silo of [`build_as`] may do its own way.
+struct Setup {
+    tally_host: HostConfig,
+    cluster: ClusterConfig,
+    response_timeout: Duration,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            tally_host: HostConfig::default(),
+            cluster: ClusterConfig::default(),
+            response_timeout: RESPONSE_TIMEOUT,
+        }
+    }
+}
+
 fn localhost() -> TonicConfig {
     TonicConfig::builder()
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -766,6 +786,15 @@ fn reporting(me: Peer, lost: UnboundedSender<Undeliverable<Peer>>) -> (&'static 
     build(me, false, None, &localhost(), Some(lost))
 }
 
+/// A [`node`] that hosts nothing and gives up after [`HASTY`].
+fn hasty(me: Peer) -> (&'static Node, Boot<Node>) {
+    let setup = Setup {
+        response_timeout: HASTY,
+        ..Setup::default()
+    };
+    build_as(me, false, None, &localhost(), None, setup)
+}
+
 fn build(
     me: Peer,
     hosts: bool,
@@ -795,6 +824,28 @@ fn build_with(
     tally_host: HostConfig,
     cluster: ClusterConfig,
 ) -> (&'static Node, Boot<Node>) {
+    let setup = Setup {
+        tally_host,
+        cluster,
+        ..Setup::default()
+    };
+    build_as(me, hosts, shared, settings, lost, setup)
+}
+
+/// [`build_with`], as `setup` says.
+fn build_as(
+    me: Peer,
+    hosts: bool,
+    shared: Option<&'static Node>,
+    settings: &TonicConfig,
+    lost: Option<UnboundedSender<Undeliverable<Peer>>>,
+    setup: Setup,
+) -> (&'static Node, Boot<Node>) {
+    let Setup {
+        tally_host,
+        cluster,
+        response_timeout,
+    } = setup;
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let store = shared
@@ -849,7 +900,7 @@ fn build_with(
     let silo: &'static Node = Box::leak(Box::new(Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
-            .response_timeout(RESPONSE_TIMEOUT)
+            .response_timeout(response_timeout)
             .build(),
         spawner: shared::spawner(&mut boot, config()),
         tallies,
@@ -1039,13 +1090,13 @@ async fn frames_for_an_earlier_incarnation_are_refused() {
     let (left_ear, right_ear) = (listener(), listener());
     let mut earlier = right_ear.me().clone();
     earlier.incarnation = earlier.incarnation.wrapping_add(1);
-    let (left, left_boot) = node(left_ear.me().clone(), false, None);
+    let (left, left_boot) = hasty(left_ear.me().clone());
     let (right, right_boot) = node(earlier, true, Some(left));
     let _left = serve(left, left_boot, left_ear);
     let _right = serve(right, right_boot, right_ear);
     let (left, right) = (Client::new(left), Client::new(right));
     assert!(
-        advertised(left, &anyone()).await,
+        advertised(right, &anyone()).await,
         "no silo advertised tallies"
     );
     let failed = ask(left, 3, Bump { by: 1 }).await;
@@ -1251,14 +1302,14 @@ async fn drained_silos_report_not_serving() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
     let (left_ear, right_ear) = (listener(), listener());
-    let (left, left_boot) = node(left_ear.me().clone(), false, None);
+    let (left, left_boot) = hasty(left_ear.me().clone());
     let (right, right_boot) = node(right_ear.me().clone(), true, Some(left));
     drop(right_ear);
     let _left = serve(left, left_boot, left_ear);
     let _right = right_boot.start(right).unwrap();
-    let left = Client::new(left);
+    let (left, right) = (Client::new(left), Client::new(right));
     assert!(
-        advertised(left, &anyone()).await,
+        advertised(right, &anyone()).await,
         "no silo advertised tallies"
     );
     let asked = Instant::now();
@@ -1267,11 +1318,7 @@ async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
         matches!(failed, Err(CallError::Refused | CallError::NoReply)),
         "{failed:?}"
     );
-    assert!(
-        asked.elapsed() >= RESPONSE_TIMEOUT / 2,
-        "{:?}",
-        asked.elapsed()
-    );
+    assert!(asked.elapsed() >= HASTY / 2, "{:?}", asked.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1474,7 +1521,7 @@ async fn remote_senders_wait_for_slow_grains() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_a_full_grain_refused_are_told_apart_from_no_reply() {
     let (left_ear, right_ear) = (listener(), listener());
-    let (left, left_boot) = node(left_ear.me().clone(), false, None);
+    let (left, left_boot) = hasty(left_ear.me().clone());
     let (right, right_boot) = build_with(
         right_ear.me().clone(),
         true,
@@ -1488,10 +1535,10 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply() {
     let _right = serve(right, right_boot, right_ear);
     let (left, right) = (Client::new(left), Client::new(right));
     assert!(
-        advertised(left, &anyone()).await,
+        advertised(right, &anyone()).await,
         "no silo advertised tallies"
     );
-    let nap = u64::try_from(RESPONSE_TIMEOUT.as_millis()).unwrap() + 2_000;
+    let nap = u64::try_from(HASTY.as_millis()).unwrap() + 2_000;
     let napping = tokio::spawn(ask(left, 1, Nap { millis: nap }));
     tokio::time::sleep(Duration::from_millis(500)).await;
     let to = GrainId::<TallyApi>::new(1);
@@ -1500,11 +1547,7 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply() {
     }
     let asked = Instant::now();
     assert_eq!(ask(left, 1, Bump { by: 10 }).await, Err(CallError::Refused));
-    assert!(
-        asked.elapsed() > RESPONSE_TIMEOUT / 2,
-        "{:?}",
-        asked.elapsed()
-    );
+    assert!(asked.elapsed() > HASTY / 2, "{:?}", asked.elapsed());
     assert_eq!(napping.await.unwrap(), Err(CallError::NoReply));
     let handled = || async { ask(right, 1, Read).await.map(|(count, _)| count) };
     assert!(eventually(|| async { handled().await == Ok(3) }).await);

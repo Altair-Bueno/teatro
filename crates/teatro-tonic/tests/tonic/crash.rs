@@ -168,7 +168,14 @@ teatro_silo::routes!(Node {
     Dir => directory,
 });
 
-/// How long a silo waits for a reply, and the test for what it expects.
+/// How long a silo waits for a reply.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The response timeout of a silo whose test waits for it to pass: far below
+/// etcd's lease, so that the claim of a crashed silo stands until then.
+const HASTY: Duration = Duration::from_secs(3);
+
+/// How long the test waits for what it expects.
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// How often the test asks again while it waits.
@@ -188,6 +195,7 @@ struct Plan {
     database: Option<PathBuf>,
     /// Where the silo reports the frames that reached no grain.
     lost: UnboundedSender<Undeliverable<Peer>>,
+    response_timeout: Duration,
 }
 
 /// A silo that runs.
@@ -255,7 +263,9 @@ async fn start(plan: Plan) -> Started {
     let store = TursoStore::new(Postcard, &TursoConfig::default());
     let silo: &'static Node = Box::leak(Box::new(Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
-        config: SiloConfig::builder().response_timeout(PATIENCE).build(),
+        config: SiloConfig::builder()
+            .response_timeout(plan.response_timeout)
+            .build(),
         spawner: shared::spawner(&mut boot, host()),
         tallies,
         store: shared::pin_all(&mut boot, host(), store.grain()),
@@ -371,6 +381,7 @@ async fn crashed(server: EtcdServer) -> Crashed {
         name: None,
         database: None,
         lost: reports,
+        response_timeout: RESPONSE_TIMEOUT,
     })
     .await;
     let edge = || Plan {
@@ -378,6 +389,7 @@ async fn crashed(server: EtcdServer) -> Crashed {
         name: Some(EDGE),
         database: Some(files.path().join("tallies.db")),
         lost: edge_reports.clone(),
+        response_timeout: RESPONSE_TIMEOUT,
     };
     let (first, crash) = start_crashable(edge()).await;
     assert!(
@@ -441,6 +453,7 @@ async fn commands_from_a_host_to_a_crashed_silo_nobody_replaces_are_reported_unr
         name: Some(EDGE),
         database: None,
         lost: edge_reports,
+        response_timeout: RESPONSE_TIMEOUT,
     })
     .await;
     assert_eq!(ask(first.client, TALLY, Bump { by: 1 }).await, Ok(1));
@@ -450,9 +463,11 @@ async fn commands_from_a_host_to_a_crashed_silo_nobody_replaces_are_reported_unr
         name: Some("host-0"),
         database: None,
         lost: reports,
+        response_timeout: HASTY,
     })
     .await;
-    assert_eq!(holder(host.client, TALLY).await, Some(first.me.clone()));
+    let holds = || async { holder(host.client, TALLY).await == Some(first.me.clone()) };
+    assert!(eventually(holds).await, "the host does not see the claim");
 
     crash.now().await;
 

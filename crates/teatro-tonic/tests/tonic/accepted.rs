@@ -207,18 +207,20 @@ fn tight() -> Plan {
 /// A silo that sends requests to `peer`, one after the other: each leaves
 /// once `peer` answered the one before.
 async fn sender_to(peer: &Peer) -> Site {
-    let one_by_one = ClusterConfig::builder().in_flight(Capacity::ONE).build();
-    sender(peer, one_by_one).await
+    sender(peer, one_by_one()).await
+}
+
+/// A sender whose requests each leave once the one before was answered.
+fn one_by_one() -> Plan {
+    Plan {
+        cluster: ClusterConfig::builder().in_flight(Capacity::ONE).build(),
+        ..Plan::default()
+    }
 }
 
 /// A silo whose directory names `peer` for every grain of [`KeptApi`].
-async fn sender(peer: &Peer, cluster: ClusterConfig) -> Site {
-    let site = Plan {
-        cluster,
-        ..Plan::default()
-    }
-    .start()
-    .0;
+async fn sender(peer: &Peer, plan: Plan) -> Site {
+    let site = plan.start().0;
     let hosts = Advertise::<Bytes> {
         interface: Fingerprint::interface::<KeptApi>(),
         version: 1,
@@ -247,16 +249,32 @@ async fn fill(sender: &Site, turns: &mut Turns) -> Turn {
 async fn full_grains_refuse(mut host: Receiver) {
     let mut sender = sender_to(&host.me).await;
     let running = fill(&sender, &mut host.turns).await;
-    assert!(sender.caller.post(InKept, KEY, 3).await);
-    let lost = sender.losses.next().await;
+    // Once this is refused, message 2 was answered, and so queued.
+    assert!(sender.caller.post(InKept, NOBODYS, 0).await);
+    assert_eq!(sender.losses.next().await.loss, Loss::Refused);
+    // The frame waits for room as long as its sender waits for an answer:
+    // one that gives up soon sends it, over a link that is already open.
+    let waits_briefly = Plan {
+        response_timeout: ROOM,
+        ..one_by_one()
+    };
+    let mut hasty = self::sender(&host.me, waits_briefly).await;
+    assert!(hasty.caller.post(InKept, NOBODYS, 0).await);
+    hasty.losses.next().await;
+    assert!(hasty.caller.post(InKept, KEY, 3).await);
+    let lost = hasty.losses.next().await;
     assert_eq!((lost.loss, lost.header.kind), (Loss::Refused, Kind::Send));
     assert_eq!(lost.header.message, Fingerprint::message::<Pass>());
-    assert_eq!(lost.origin, Some(sender.me));
+    assert_eq!(lost.origin, Some(hasty.me));
     running.pass();
     assert_eq!(host.turns.next().await.pass(), 2);
     assert!(sender.caller.post(InKept, KEY, 4).await);
     assert_eq!(host.turns.next().await.pass(), 4, "the refused message ran");
-    assert_eq!((sender.losses.rest(), host.losses.rest()), (vec![], vec![]));
+    assert_eq!(
+        (sender.losses.rest(), hasty.losses.rest()),
+        (vec![], vec![])
+    );
+    assert_eq!(host.losses.rest(), []);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -325,8 +343,15 @@ async fn account(turns: &mut Turns, losses: &mut Losses, unsent: &mut usize, cou
 /// lost may have run as well, and then hides one that vanished from the sum:
 /// it proves that none did only when no loss is [`Loss::Lost`].
 async fn servers_stop(mut host: Receiver) {
-    let mut sender = sender(&host.me, ClusterConfig::default()).await;
-    assert!(sender.caller.post(InKept, KEY, 0).await);
+    // The frames that wait at the server wait out their sender's response
+    // timeout: theirs is short, but not that of the one that is to run.
+    let first = sender(&host.me, Plan::default()).await;
+    let waits_briefly = Plan {
+        response_timeout: ROOM,
+        ..Plan::default()
+    };
+    let mut sender = sender(&host.me, waits_briefly).await;
+    assert!(first.caller.post(InKept, KEY, 0).await);
     let running = host.turns.next().await;
     let posts = (1..=RACING).map(|id| sender.caller.post(InKept, KEY, id));
     let sent = futures_util::future::join_all(posts).await;

@@ -80,12 +80,13 @@ use super::RESPONSE_TIMEOUT;
 use super::RegistryApi;
 use super::Reports;
 use super::Running;
+use super::Setup;
 use super::Survey;
 use super::TallyApi;
 use super::TonicConfig;
 use super::Undeliverable;
 use super::ask;
-use super::build_with;
+use super::build_as;
 use super::eventually;
 use super::localhost;
 use super::node_with;
@@ -122,6 +123,11 @@ const PATIENCE: Duration = Duration::from_secs(20);
 
 /// A trace context as W3C Trace Context writes it.
 const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01";
+
+/// The response timeout of a silo whose test waits for it to pass: longer
+/// than [`super::HASTY`], as its first request to a border also opens the TLS
+/// connection to it.
+const HASTY: Duration = Duration::from_secs(2);
 
 /// What a border's handler answers.
 type Verdict = Result<Option<Frame<Bytes, Peer>>, NotTaken>;
@@ -265,7 +271,20 @@ async fn outsider(
     settings: &TonicConfig,
     cluster: ClusterConfig,
 ) -> (&'static Node, UnboundedReceiver<Undeliverable<Peer>>) {
-    let (silo, losses) = start(false, settings, cluster);
+    let setup = Setup {
+        cluster,
+        ..Setup::default()
+    };
+    outsider_as(to, settings, setup).await
+}
+
+/// [`outsider`], as `setup` says.
+async fn outsider_as(
+    to: &Peer,
+    settings: &TonicConfig,
+    setup: Setup,
+) -> (&'static Node, UnboundedReceiver<Undeliverable<Peer>>) {
+    let (silo, losses, _running) = start_as(false, settings, setup);
     let hosts = Advertise::<Bytes> {
         interface: Fingerprint::interface::<TallyApi>(),
         version: 1,
@@ -301,13 +320,30 @@ fn start_running(
     UnboundedReceiver<Undeliverable<Peer>>,
     Running<Node>,
 ) {
+    let setup = Setup {
+        tally_host: host,
+        cluster,
+        ..Setup::default()
+    };
+    start_as(hosts, settings, setup)
+}
+
+/// [`start_running`], as `setup` says.
+fn start_as(
+    hosts: bool,
+    settings: &TonicConfig,
+    setup: Setup,
+) -> (
+    &'static Node,
+    UnboundedReceiver<Undeliverable<Peer>>,
+    Running<Node>,
+) {
     let me = Peer {
         endpoint: "https://outside.test:1".to_owned(),
         incarnation: 1,
     };
     let (lost, losses) = unbounded_channel();
-    let (silo, boot): (_, Boot<Node>) =
-        build_with(me, hosts, None, settings, Some(lost), host, cluster);
+    let (silo, boot): (_, Boot<Node>) = build_as(me, hosts, None, settings, Some(lost), setup);
     let running = boot.start(silo).unwrap();
     (silo, losses, running)
 }
@@ -722,7 +758,11 @@ async fn calls_of_a_silo_outside_take_their_replies_from_the_answers() {
 async fn an_answer_that_is_no_reply_to_its_call_completes_no_call() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
-    let (silo, _losses) = outsider(&border.me, &settings, ClusterConfig::default()).await;
+    let setup = Setup {
+        response_timeout: HASTY,
+        ..Setup::default()
+    };
+    let (silo, _losses) = outsider_as(&border.me, &settings, setup).await;
     let honest = asking(silo, 1);
     let honest_asked = border.next().await;
     let awaited = honest_asked.call();
@@ -833,11 +873,16 @@ async fn callers_hear_soon_why_a_border_did_not_take_their_message() {
 /// its settings, until the time of its message runs out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_draining_border_is_asked_again_at_a_pace_until_the_deadline() {
-    let pace = Duration::from_millis(500);
+    let pace = Duration::from_millis(200);
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
     let cluster = ClusterConfig::builder().fenced_retry(pace).build();
-    let (silo, _losses) = outsider(&border.me, &settings, cluster).await;
+    let setup = Setup {
+        cluster,
+        response_timeout: HASTY,
+        ..Setup::default()
+    };
+    let (silo, _losses) = outsider_as(&border.me, &settings, setup).await;
     let mut call = asking(silo, 1);
     let mut attempts = 0_u32;
     let learnt = loop {
@@ -854,7 +899,7 @@ async fn a_draining_border_is_asked_again_at_a_pace_until_the_deadline() {
         matches!(learnt, Err(CallError::Refused | CallError::NoReply)),
         "{learnt:?}"
     );
-    let most = RESPONSE_TIMEOUT.as_millis() / pace.as_millis() + 1;
+    let most = HASTY.as_millis() / pace.as_millis() + 1;
     assert!(attempts > 1, "it was not asked again");
     assert!(u128::from(attempts) <= most, "asked {attempts} times");
     let next = asking(silo, 1);
@@ -1186,7 +1231,11 @@ async fn a_status_that_does_not_decode_is_only_a_frame_not_taken() {
 async fn a_call_that_a_border_never_answers_is_given_up() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
-    let (silo, _losses) = outsider(&border.me, &settings, ClusterConfig::default()).await;
+    let setup = Setup {
+        response_timeout: HASTY,
+        ..Setup::default()
+    };
+    let (silo, _losses) = outsider_as(&border.me, &settings, setup).await;
     let mute = asking(silo, 1);
     let mut held = border.next().await;
     assert_eq!(mute.await.unwrap(), Err(CallError::NoReply));

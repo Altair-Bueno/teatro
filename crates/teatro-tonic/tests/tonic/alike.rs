@@ -176,12 +176,13 @@ async fn call_a_full_grain(hosting: Hosting, from: From) -> (Option<Learnt>, Lea
 /// it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_grains_have_calls_from_any_silo_wait() {
-    for hosting in [Hosting::Kept, Hosting::Pooled] {
-        for from in [From::TheGrainsSilo, From::AnotherSilo] {
+    let cases = [Hosting::Kept, Hosting::Pooled].map(|hosting| {
+        [From::TheGrainsSilo, From::AnotherSilo].map(|from| async move {
             let learnt = call_a_full_grain(hosting, from).await;
             assert_eq!(learnt, (None, Learnt::Told(Ok(3))), "{hosting:?} {from:?}");
-        }
-    }
+        })
+    });
+    join_all(cases.into_iter().flatten()).await;
 }
 
 /// A call to a grain of its own silo that stays full is handed back once
