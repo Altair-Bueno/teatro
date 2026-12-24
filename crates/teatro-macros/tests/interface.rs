@@ -600,7 +600,7 @@ trait PingerApi {
 }
 
 #[teatro::interface(private)]
-trait PingerTimers {
+trait PingerOwnReminders {
     #[message(name = "test.pinger.tick")]
     fn tick();
     #[message(name = "test.pinger.tock", ttl = Duration::from_mins(5))]
@@ -611,7 +611,7 @@ trait PingerTimers {
 /// A grain for work-stealing executors with its interface, the lifecycle
 /// and a private interface.
 #[derive(Default, Dispatch, Interfaces)]
-#[interfaces(LifecycleApi, PingerTimers)]
+#[interfaces(LifecycleApi, PingerOwnReminders)]
 struct Pinger {
     pings: u32,
     ticks: u32,
@@ -763,8 +763,8 @@ fn interfaces_have_a_lane_when_they_ask_for_one() {
 
 #[test]
 fn private_interfaces_are_named_after_their_module() {
-    assert_eq!(PingerTimers::NAME, "interface::PingerTimers");
-    assert_eq!(Drift::NAME, "interface::PingerTimers.drift");
+    assert_eq!(PingerOwnReminders::NAME, "interface::PingerOwnReminders");
+    assert_eq!(Drift::NAME, "interface::PingerOwnReminders.drift");
     assert_eq!(Tick::NAME, "test.pinger.tick");
     assert_eq!(Tock::NAME, "test.pinger.tock");
 }
@@ -925,7 +925,7 @@ fn named_private_messages_cross_silos_in_the_grains_mailbox() {
     assert!(matches!(
         decoded,
         Ok(Also::There(Also::There(Also::Here(
-            PingerTimersRequest::Tock(Tock)
+            PingerOwnRemindersRequest::Tock(Tock)
         ))))
     ));
     let name = <PingerImplements as DecodeMail<Bytes>>::message_name;

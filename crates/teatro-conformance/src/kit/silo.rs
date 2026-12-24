@@ -80,11 +80,11 @@ use crate::MeterApi;
 use crate::NobodyApi;
 use crate::POOL;
 use crate::PoolApi;
+use crate::REMINDER_PERIOD;
 use crate::RESPONSE_TIMEOUT;
 use crate::RIGHT;
 use crate::Reader;
 use crate::SaveGate;
-use crate::TIMER_PERIOD;
 use crate::TallyApi;
 use crate::Ticks;
 use crate::WorkerApi;
@@ -145,7 +145,7 @@ impl<B: Binding> fmt::Debug for Kit<B> {
 }
 
 /// The timers that deliver a counter's mail.
-pub(crate) type CounterTimers = SetReminderApi<CounterApi, CounterMail>;
+pub(crate) type CounterFront = SetReminderApi<CounterApi, CounterMail>;
 
 /// The reminder grains that keep a counter's timers.
 pub(crate) type CounterReminders = teatro_silo::RemindersApi<CounterApi, CounterMail>;
@@ -173,7 +173,7 @@ pub(crate) fn kit_timers(
         .mailbox(mailbox)
         .build();
     let firings = FiringConfig::builder()
-        .retry_every(TIMER_PERIOD * 5)
+        .retry_every(REMINDER_PERIOD * 5)
         .attempts(attempts)
         .ack_wait(ack_wait)
         .build();

@@ -66,12 +66,12 @@ use crate::Member;
 use crate::MemberGates;
 use crate::Meter;
 use crate::POOL;
+use crate::REMINDER_PERIOD;
 use crate::RESPONSE_TIMEOUT;
 use crate::RIGHT;
 use crate::Reader;
 use crate::SaveGate;
 use crate::THIRD;
-use crate::TIMER_PERIOD;
 use crate::Tallies;
 use crate::TickHosts;
 use crate::TickLayout;
@@ -194,7 +194,7 @@ impl Tuning {
     fn clock_config(&self) -> ClockConfig {
         ClockConfig::builder()
             .entries(self.clock)
-            .retry(TIMER_PERIOD * 5)
+            .retry(REMINDER_PERIOD * 5)
             .build()
     }
 

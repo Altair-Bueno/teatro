@@ -87,6 +87,6 @@ impl teatro_conformance::Harness for Harness {
     }
 }
 
-impl teatro_conformance::timers::TimerHarness for Harness {
+impl teatro_conformance::timers::ReminderHarness for Harness {
     const EXACT_CLOCK: bool = true;
 }

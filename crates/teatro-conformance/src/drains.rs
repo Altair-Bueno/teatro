@@ -104,6 +104,7 @@ use super::Note;
 use super::Outage;
 use super::POOL;
 use super::PoolApi;
+use super::REMINDER_PERIOD;
 use super::RESPONSE_TIMEOUT;
 use super::RETIRING;
 use super::RIGHT;
@@ -115,7 +116,6 @@ use super::Sought;
 use super::SpawnGate;
 use super::THIRD;
 use super::TIGHT_SPAWNER;
-use super::TIMER_PERIOD;
 use super::Tallied;
 use super::TallyApi;
 use super::Tight;
@@ -1568,7 +1568,7 @@ async fn drained_while_retiring<H: Harness>(
     let (_left, silo, running) = steered_cluster::<H>(
         binding.clone(),
         (Role::Remote, Role::Host),
-        Some(TIMER_PERIOD),
+        Some(REMINDER_PERIOD),
         fenced_config(FENCE_MARGIN),
         tuning,
         (Some(saves), (None, None), None, None, None),
@@ -1580,7 +1580,7 @@ async fn drained_while_retiring<H: Harness>(
     assert_eq!(saving, Some(HELD), "the idle activation never saved");
     let period = Some(RESPONSE_TIMEOUT * 100);
     time(client, HELD, "late", adding(due, period, 1)).await;
-    binding.sleep(TIMER_PERIOD * 2).await;
+    binding.sleep(REMINDER_PERIOD * 2).await;
     let started = binding.now();
     let (drained, ()) = join(running.drain(DrainConfig::default()), async {
         binding.sleep(RESPONSE_TIMEOUT / 2).await;
@@ -1599,7 +1599,7 @@ pub async fn drains_give_up_acknowledgements_no_silo_takes_without_waiting<H: Ha
     let late = RESPONSE_TIMEOUT * 100;
     let (drained, usual) = drained_while_retiring::<H>(&binding, late).await;
     assert_eq!(drained, Drained::default(), "without a firing");
-    let (drained, took) = drained_while_retiring::<H>(&binding, TIMER_PERIOD).await;
+    let (drained, took) = drained_while_retiring::<H>(&binding, REMINDER_PERIOD).await;
     assert_eq!(drained, Drained::default(), "with a firing");
     let most = usual + RESPONSE_TIMEOUT / 4;
     assert!(took < most, "the drain took {took:?} instead of {usual:?}");
@@ -1628,7 +1628,7 @@ async fn drained_while_reminders_retire<H: Harness>(
     let let_go = <H::Binding as Binding>::Channels::try_send(&release, ());
     assert!(let_go.is_ok(), "the store is gone");
     let period = Some(RESPONSE_TIMEOUT * 100);
-    time(silo, HELD, "again", adding(TIMER_PERIOD, period, 1)).await;
+    time(silo, HELD, "again", adding(REMINDER_PERIOD, period, 1)).await;
     let started = <H::Binding as Binding>::Channels::recv(&mut entering).await;
     assert_eq!(started, Some(HELD), "the timer was not saved as it started");
     let retiring = <H::Binding as Binding>::Channels::recv(&mut entering).await;
@@ -2013,7 +2013,7 @@ async fn declined_by_the_last_host<H: Harness, T>(
 async fn firing_declined_by_the_last_host<H: Harness>(binding: H::Binding, why: Declined) {
     let frames = (Fingerprint::interface::<CounterApi>(), FrameKind::Send);
     let (drained, took) = declined_by_the_last_host::<H, _>(&binding, frames, why, async |left| {
-        time(left, HELD, "once", adding(TIMER_PERIOD, None, 1)).await;
+        time(left, HELD, "once", adding(REMINDER_PERIOD, None, 1)).await;
     })
     .await;
     assert_eq!(drained, Drained::default());

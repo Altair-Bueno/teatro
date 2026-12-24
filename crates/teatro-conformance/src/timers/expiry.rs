@@ -29,12 +29,12 @@ use super::LastingStores;
 use super::LossyStores;
 use super::PERIOD;
 use super::Release;
+use super::ReminderHarness;
 use super::RingMoot;
 use super::SETTLED;
 use super::SLOW;
 use super::Strike;
 use super::StruckAt;
-use super::TimerHarness;
 use super::Toll;
 use super::Tower;
 use super::busy_config;
@@ -109,7 +109,7 @@ async fn ends_cleanly<B: Binding + SpawnLocal>(
 /// A one-shot timer whose grain is busy until its message expired is given
 /// up, which its silo tells once, and the grain never handles it: neither
 /// when its mailbox had no room for the firing, nor when that waited there.
-pub async fn one_shots_that_expire_as_their_grain_is_busy_are_given_up_once<H: TimerHarness>(
+pub async fn one_shots_that_expire_as_their_grain_is_busy_are_given_up_once<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     for (full, outlives_silo) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -138,7 +138,9 @@ pub async fn one_shots_that_expire_as_their_grain_is_busy_are_given_up_once<H: T
 /// A periodic timer whose grain is busy until the message of a period
 /// expired skips that period, of which nobody is told, and fires again in a
 /// later one.
-pub async fn periodic_timers_skip_a_period_that_expires_as_their_grain_is_busy<H: TimerHarness>(
+pub async fn periodic_timers_skip_a_period_that_expires_as_their_grain_is_busy<
+    H: ReminderHarness,
+>(
     binding: H::Binding,
 ) {
     for full in [false, true] {
@@ -172,7 +174,9 @@ pub async fn periodic_timers_skip_a_period_that_expires_as_their_grain_is_busy<H
 /// A one-shot timer whose message was taken in time, and expired before the
 /// turn that took it ended, was delivered: nothing is told as lost, and it
 /// is not delivered again.
-pub async fn one_shots_taken_before_they_expire_are_no_loss<H: TimerHarness>(binding: H::Binding) {
+pub async fn one_shots_taken_before_they_expire_are_no_loss<H: ReminderHarness>(
+    binding: H::Binding,
+) {
     for outlives_silo in [false, true] {
         let (silo, running, mut hearing) =
             listened(binding.clone(), Capacity::Unbounded, outlives_silo);
@@ -195,7 +199,7 @@ pub async fn one_shots_taken_before_they_expire_are_no_loss<H: TimerHarness>(bin
 /// A one-shot timer whose firing ran is told as lost, not as refused, when the
 /// save that ends the timer is lost and its message expired before its table is
 /// loaded again: whoever hears `Refused` may send the message once more.
-pub async fn one_shots_that_ran_are_never_told_as_refused<H: TimerHarness>(binding: H::Binding) {
+pub async fn one_shots_that_ran_are_never_told_as_refused<H: ReminderHarness>(binding: H::Binding) {
     type Sends<H> = <<H as Harness>::Binding as Binding>::Channels;
 
     // Long enough for a slow machine to begin the turn.
@@ -249,7 +253,7 @@ pub async fn one_shots_that_ran_are_never_told_as_refused<H: TimerHarness>(bindi
 
 /// A one-shot timer whose message has no time to live is delivered, however
 /// late its grain is.
-pub async fn messages_without_a_time_to_live_are_delivered_late<H: TimerHarness>(
+pub async fn messages_without_a_time_to_live_are_delivered_late<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let (silo, running, mut hearing) = listened(binding, Capacity::Unbounded, true);
@@ -265,7 +269,7 @@ pub async fn messages_without_a_time_to_live_are_delivered_late<H: TimerHarness>
 /// A reminder takes the time to live of its message from the message: one
 /// worth nothing once it is due is never delivered. It is given up at once
 /// when it comes only once, and skips every period otherwise.
-pub async fn reminders_expire_by_the_time_to_live_of_their_message<H: TimerHarness>(
+pub async fn reminders_expire_by_the_time_to_live_of_their_message<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let (silo, running, mut hearing) = listened(binding, Capacity::Unbounded, true);

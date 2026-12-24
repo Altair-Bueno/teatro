@@ -2,14 +2,14 @@
 //! [`Reminders`] grains and the silo's [`Clock`](teatro_silo::Clock), on its channels
 //! and its clock.
 //!
-//! A binding implements [`TimerHarness`] and expands
-//! [`timer_tests!`](crate::timer_tests) next to
+//! A binding implements [`ReminderHarness`] and expands
+//! [`reminder_tests!`](crate::reminder_tests) next to
 //! [`conformance_tests!`](crate::conformance_tests):
 //!
 //! ```ignore
-//! impl TimerHarness for Harness {}
+//! impl ReminderHarness for Harness {}
 //!
-//! teatro_conformance::timer_tests!(Harness);
+//! teatro_conformance::reminder_tests!(Harness);
 //! ```
 //!
 //! Bindings choose whether late deliveries delay the next ones, so no
@@ -107,7 +107,7 @@ use teatro_silo::local;
 
 use super::Add;
 use super::Counter;
-use super::CounterTimers;
+use super::CounterFront;
 use super::Harness;
 use super::KitStore;
 use super::LastingStores;
@@ -157,7 +157,7 @@ pub use lookouts::timers_of_a_crashed_silo_fire_untouched;
 /// Runs the timer scenarios on a binding, which must tell the
 /// [time since the epoch](Binding::since_epoch): most scenarios keep their
 /// timers in a store that counts as outliving the silo.
-pub trait TimerHarness: Harness {
+pub trait ReminderHarness: Harness {
     /// Whether the binding's clock moves only while every task waits, so
     /// that a timer fires exactly at its deadline, as a paused clock does.
     const EXACT_CLOCK: bool = false;
@@ -210,7 +210,7 @@ pub trait BellApi {
     derive(Debug, Clone, Copy, PartialEq, Eq),
     mailbox(derive(Debug, Clone))
 )]
-pub trait BellTimers {
+pub trait BellOwnReminders {
     /// Suite message `kit.bell.strike`.
     #[message(name = "kit.bell.strike")]
     fn strike(n: u32);
@@ -239,12 +239,12 @@ pub trait BellTimers {
 }
 
 /// What a bell takes: the requests of [`BellApi`], [`Activated`] and those of
-/// [`BellTimers`].
+/// [`BellOwnReminders`].
 pub type BellMail = <Bell as Interfaces>::Mailbox;
 
 /// Adds up its strikes.
 #[derive(Debug, Default, Clone, LocalDispatch, Interfaces)]
-#[interfaces(LifecycleApi, BellTimers)]
+#[interfaces(LifecycleApi, BellOwnReminders)]
 pub struct Bell {
     struck: Struck,
     activations: u32,
@@ -1100,14 +1100,14 @@ impl<B: Binding> Tower<B> {
 }
 
 /// A timer with a period delivers again and again.
-pub async fn periodic_timers_keep_firing<H: TimerHarness>(binding: H::Binding) {
+pub async fn periodic_timers_keep_firing<H: ReminderHarness>(binding: H::Binding) {
     let silo = Tower::start(binding, None);
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.reaches(BELL, 5).await;
 }
 
 /// A timer without a period delivers once, not before it is due.
-pub async fn timers_without_period_fire_once<H: TimerHarness>(binding: H::Binding) {
+pub async fn timers_without_period_fire_once<H: ReminderHarness>(binding: H::Binding) {
     let silo = Tower::start(binding, None);
     let due = SETTLED;
     let earliest = silo.binding.now() + due;
@@ -1118,7 +1118,7 @@ pub async fn timers_without_period_fire_once<H: TimerHarness>(binding: H::Bindin
 }
 
 /// Starting a timer again replaces it, whether it has a period or not.
-pub async fn started_timers_replace_their_namesake<H: TimerHarness>(binding: H::Binding) {
+pub async fn started_timers_replace_their_namesake<H: ReminderHarness>(binding: H::Binding) {
     let silo = Tower::start(binding, None);
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.reaches(BELL, 3).await;
@@ -1130,7 +1130,7 @@ pub async fn started_timers_replace_their_namesake<H: TimerHarness>(binding: H::
 }
 
 /// A stopped timer delivers no more, and may be started again.
-pub async fn stopped_timers_stay_silent<H: TimerHarness>(binding: H::Binding) {
+pub async fn stopped_timers_stay_silent<H: ReminderHarness>(binding: H::Binding) {
     let silo = Tower::start(binding, None);
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.reaches(BELL, 3).await;
@@ -1141,7 +1141,9 @@ pub async fn stopped_timers_stay_silent<H: TimerHarness>(binding: H::Binding) {
 }
 
 /// Stopping a timer before it is due cancels its only delivery.
-pub async fn timers_stopped_before_they_are_due_never_fire<H: TimerHarness>(binding: H::Binding) {
+pub async fn timers_stopped_before_they_are_due_never_fire<H: ReminderHarness>(
+    binding: H::Binding,
+) {
     let silo = Tower::start(binding, None);
     silo.once(BELL, "once", SETTLED, 1).await;
     silo.timer(BELL, "once", Stop).await;
@@ -1149,7 +1151,7 @@ pub async fn timers_stopped_before_they_are_due_never_fire<H: TimerHarness>(bind
 }
 
 /// Stopping a timer that never started, or already ended, is answered.
-pub async fn stopping_absent_timers_is_harmless<H: TimerHarness>(binding: H::Binding) {
+pub async fn stopping_absent_timers_is_harmless<H: ReminderHarness>(binding: H::Binding) {
     let silo = Tower::start(binding, None);
     silo.timer(BELL, "never", Stop).await;
     silo.once(BELL, "once", PERIOD, 1).await;
@@ -1161,7 +1163,7 @@ pub async fn stopping_absent_timers_is_harmless<H: TimerHarness>(binding: H::Bin
 
 /// Timers of one grain with different names, and timers of different grains
 /// with one name, run on when another is stopped.
-pub async fn timers_are_told_apart_by_grain_and_name<H: TimerHarness>(binding: H::Binding) {
+pub async fn timers_are_told_apart_by_grain_and_name<H: ReminderHarness>(binding: H::Binding) {
     const OTHER: u32 = 2;
     const CHIME: u32 = 10_000;
     let silo = Tower::start(binding, None);
@@ -1185,7 +1187,7 @@ pub async fn timers_are_told_apart_by_grain_and_name<H: TimerHarness>(binding: H
 }
 
 /// A delivery activates its grain again when it retired meanwhile.
-pub async fn timers_wake_retired_grains<H: TimerHarness>(binding: H::Binding) {
+pub async fn timers_wake_retired_grains<H: ReminderHarness>(binding: H::Binding) {
     let idle = Duration::from_millis(50);
     let silo = Tower::start(binding, Some(idle));
     silo.once(BELL, "first", Duration::ZERO, 1).await;
@@ -1203,7 +1205,7 @@ pub async fn timers_wake_retired_grains<H: TimerHarness>(binding: H::Binding) {
 
 /// A grain sets timers on itself, once or with a period, for messages
 /// only it takes.
-pub async fn grains_set_their_own_timers<H: TimerHarness>(binding: H::Binding) {
+pub async fn grains_set_their_own_timers<H: ReminderHarness>(binding: H::Binding) {
     let silo = Tower::start(binding, None);
     let once = Ring {
         due: PERIOD,
@@ -1224,7 +1226,7 @@ pub async fn grains_set_their_own_timers<H: TimerHarness>(binding: H::Binding) {
 
 /// The reminder grain keeping a timer retires once idle, and the timer
 /// still fires, once, waking it.
-pub async fn armed_grains_idle_out_and_still_fire<H: TimerHarness>(binding: H::Binding) {
+pub async fn armed_grains_idle_out_and_still_fire<H: ReminderHarness>(binding: H::Binding) {
     let idle = Duration::from_millis(20);
     let mut timers = unscanned();
     timers.reminders.idle = Some(idle);
@@ -1238,7 +1240,7 @@ pub async fn armed_grains_idle_out_and_still_fire<H: TimerHarness>(binding: H::B
 
 /// A [`Due`] finding nothing due delivers nothing, and leaves nothing
 /// behind for a grain without timers.
-pub async fn stale_dues_fire_nothing<H: TimerHarness>(binding: H::Binding) {
+pub async fn stale_dues_fire_nothing<H: ReminderHarness>(binding: H::Binding) {
     const IDLE: u32 = 7;
     let silo = Tower::start_with(binding, None, &unscanned(), ClockConfig::default());
     silo.due(IDLE).await;
@@ -1262,7 +1264,7 @@ pub async fn stale_dues_fire_nothing<H: TimerHarness>(binding: H::Binding) {
 /// timer started again for earlier fires first, a stopped one never fires,
 /// and each fires at its deadline, exactly on a clock that moves only while
 /// every task waits.
-pub async fn one_clock_wakes_many_reminder_grains_at_their_deadlines<H: TimerHarness>(
+pub async fn one_clock_wakes_many_reminder_grains_at_their_deadlines<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     const BELLS: u32 = 6;
@@ -1311,7 +1313,7 @@ pub async fn one_clock_wakes_many_reminder_grains_at_their_deadlines<H: TimerHar
 /// A clock holding as many entries as its configuration allows refuses a
 /// timer for one more grain, which then keeps nothing, and still takes the
 /// timers of the grains it holds an entry for.
-pub async fn full_clocks_refuse_timers_and_keep_nothing<H: TimerHarness>(binding: H::Binding) {
+pub async fn full_clocks_refuse_timers_and_keep_nothing<H: ReminderHarness>(binding: H::Binding) {
     let clock = ClockConfig::builder()
         .entries(Capacity::from_const(2))
         .build();
@@ -1337,7 +1339,9 @@ pub async fn full_clocks_refuse_timers_and_keep_nothing<H: TimerHarness>(binding
 
 /// A grain that, in the turn a firing caused, sets a timer of its own is
 /// answered at once: it waits for no timeout, and the new timer fires.
-pub async fn a_target_arming_during_its_firing_does_not_wait<H: TimerHarness>(binding: H::Binding) {
+pub async fn a_target_arming_during_its_firing_does_not_wait<H: ReminderHarness>(
+    binding: H::Binding,
+) {
     let silo = Tower::start(binding, None);
     let started = silo.binding.now();
     silo.once_mail(BELL, "relay", PERIOD, Bell::mail(Relay { n: 1 }))
@@ -1351,7 +1355,7 @@ pub async fn a_target_arming_during_its_firing_does_not_wait<H: TimerHarness>(bi
 
 /// A periodic firing changes no timer the reminder grain keeps, and writes
 /// nothing to its store while the grain stays active.
-pub async fn periodic_firings_write_nothing_to_the_store<H: TimerHarness>(binding: H::Binding) {
+pub async fn periodic_firings_write_nothing_to_the_store<H: ReminderHarness>(binding: H::Binding) {
     let silo = Tower::start_with(binding, None, &unscanned(), ClockConfig::default());
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.reaches(BELL, 2).await;
@@ -1386,7 +1390,7 @@ fn idling_timers() -> RemindersConfig {
 /// A reminder grain that idles out between periodic firings saves its
 /// table as it retires, so that a reload between firings neither repeats
 /// nor skips one.
-pub async fn reminder_grains_save_their_table_as_they_idle_out<H: TimerHarness>(
+pub async fn reminder_grains_save_their_table_as_they_idle_out<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let silo = Tower::start_with(binding, None, &idling_timers(), ClockConfig::default());
@@ -1413,7 +1417,7 @@ pub async fn reminder_grains_save_their_table_as_they_idle_out<H: TimerHarness>(
 /// A reminder grain whose deferred save was lost, as a silo that crashed
 /// before saving loses it, still fires its periodic timer after a reload,
 /// and repeats only the firing made since its last save, once.
-pub async fn a_lost_deferred_save_repeats_the_last_firing_once<H: TimerHarness>(
+pub async fn a_lost_deferred_save_repeats_the_last_firing_once<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let (silo, refuse) = Tower::start_lossy(binding, &idling_timers(), true);
@@ -1438,7 +1442,7 @@ pub async fn a_lost_deferred_save_repeats_the_last_firing_once<H: TimerHarness>(
 /// firing caused while more firings of its reminder grain wait for room in
 /// that mailbox: it is answered at once rather than after the response
 /// timeout, and every firing arrives.
-pub async fn grains_arming_while_firings_fill_their_mailbox_do_not_wait<H: TimerHarness>(
+pub async fn grains_arming_while_firings_fill_their_mailbox_do_not_wait<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     const CHAINED: u32 = 3;
@@ -1488,7 +1492,7 @@ fn busy_config() -> SiloConfig {
 /// A one-shot timer whose grain has no room for its firing until the
 /// response timeout is not lost: it is delivered again once the grain has
 /// room, and then not again.
-pub async fn firings_a_busy_grain_had_no_room_for_are_retried<H: TimerHarness>(
+pub async fn firings_a_busy_grain_had_no_room_for_are_retried<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let silo = busy_tower(binding, &unscanned());
@@ -1504,7 +1508,7 @@ pub async fn firings_a_busy_grain_had_no_room_for_are_retried<H: TimerHarness>(
 /// A timer stopped while its grain has no room for its firing is stopped at
 /// once, without waiting for that grain, and the firing is not delivered
 /// again.
-pub async fn stops_win_over_firings_on_their_way<H: TimerHarness>(binding: H::Binding) {
+pub async fn stops_win_over_firings_on_their_way<H: ReminderHarness>(binding: H::Binding) {
     let silo = busy_tower(binding, &unscanned());
     silo.busy(BELL, BUSY_RESPONSE * 2).await;
     silo.once(BELL, "once", PERIOD, 1).await;
@@ -1527,7 +1531,9 @@ pub async fn stops_win_over_firings_on_their_way<H: TimerHarness>(binding: H::Bi
 /// A periodic timer whose grain stays busy for many periods piles no
 /// firings up for it: once the grain is free again, it catches up with one
 /// firing, then keeps its pace.
-pub async fn periodic_timers_of_a_busy_grain_catch_up_once<H: TimerHarness>(binding: H::Binding) {
+pub async fn periodic_timers_of_a_busy_grain_catch_up_once<H: ReminderHarness>(
+    binding: H::Binding,
+) {
     let silo = busy_tower(binding, &unscanned());
     silo.every(BELL, "beat", PERIOD, 1).await;
     silo.reaches(BELL, 2).await;
@@ -1563,7 +1569,9 @@ fn firing_timers(attempts: Capacity, ack_wait: Duration) -> RemindersConfig {
 /// A one-shot timer whose grain had no room for its firing as many times as
 /// its attempts allow is given up: it is gone from its reminder grain, which
 /// leaves nothing behind, and its firing never arrives.
-pub async fn one_shots_whose_attempts_run_out_are_given_up<H: TimerHarness>(binding: H::Binding) {
+pub async fn one_shots_whose_attempts_run_out_are_given_up<H: ReminderHarness>(
+    binding: H::Binding,
+) {
     let timers = firing_timers(Capacity::from_const(2), SETTLED * 100);
     let (ears, mut hearing) = Ears::open();
     let bells = HostConfig::builder().mailbox(Capacity::ONE).build();
@@ -1612,7 +1620,7 @@ async fn stumbled<B: Binding + SpawnLocal>(
 /// that many firings across all of them: each is counted in the store before
 /// it leaves. The next silo takes it as one that may still run, and waits for
 /// its `ack_wait` before it fires again.
-pub async fn limits_on_attempts_count_across_silos_that_end_as_they_fire<H: TimerHarness>(
+pub async fn limits_on_attempts_count_across_silos_that_end_as_they_fire<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     const LIMIT: usize = 2;
@@ -1645,7 +1653,9 @@ pub async fn limits_on_attempts_count_across_silos_that_end_as_they_fire<H: Time
 /// `ack_wait` is delivered again, while the first delivery may still arrive:
 /// firings are at least once, and a grain busy for longer than `ack_wait`
 /// may take the firing once per `ack_wait` it was busy, and no more.
-pub async fn firings_heard_of_late_may_arrive_more_than_once<H: TimerHarness>(binding: H::Binding) {
+pub async fn firings_heard_of_late_may_arrive_more_than_once<H: ReminderHarness>(
+    binding: H::Binding,
+) {
     let ack_wait = PERIOD * 5;
     let timers = firing_timers(Capacity::Unbounded, ack_wait);
     let silo = Tower::start_with(binding, None, &timers, ClockConfig::default());
@@ -1667,7 +1677,7 @@ pub async fn firings_heard_of_late_may_arrive_more_than_once<H: TimerHarness>(bi
 /// Check that `waits` passed between `instants`: exactly, on a clock that
 /// moves only while every task waits, and at least that long on any other,
 /// where a late task only makes them longer.
-fn spaced<H: TimerHarness>(instants: &[Duration], waits: &[Duration]) {
+fn spaced<H: ReminderHarness>(instants: &[Duration], waits: &[Duration]) {
     let gaps = instants
         .iter()
         .zip(instants.iter().skip(1))
@@ -1687,7 +1697,7 @@ fn spaced<H: TimerHarness>(instants: &[Duration], waits: &[Duration]) {
 /// The firings of a one-shot timer whose turn keeps failing are delivered
 /// again after waits that double up to `retry_max`, until one is delivered;
 /// the timer started after that waits `retry_every` again.
-pub async fn one_shots_whose_turn_keeps_failing_wait_longer_each_time<H: TimerHarness>(
+pub async fn one_shots_whose_turn_keeps_failing_wait_longer_each_time<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     const FAILURES: usize = 5;
@@ -1714,7 +1724,9 @@ pub async fn one_shots_whose_turn_keeps_failing_wait_longer_each_time<H: TimerHa
 /// A firing whose outcome does not come within `ack_wait` counts as one
 /// that failed: each time, the next is delivered after a longer wait, so
 /// that a grain busy for long finds few of them in its mailbox.
-pub async fn one_shots_nobody_hears_of_wait_longer_each_time<H: TimerHarness>(binding: H::Binding) {
+pub async fn one_shots_nobody_hears_of_wait_longer_each_time<H: ReminderHarness>(
+    binding: H::Binding,
+) {
     let mut timers = firing_timers(Capacity::Unbounded, PERIOD * 2);
     timers.firings.retry_max = PERIOD * 100;
     let silo = Tower::start_with(binding, None, &timers, ClockConfig::default());
@@ -1734,7 +1746,9 @@ pub async fn one_shots_nobody_hears_of_wait_longer_each_time<H: TimerHarness>(bi
 /// A grain that has no room for a one-shot timer's firing, however often,
 /// makes no later wait longer: it takes the firing within `retry_every` of
 /// having room.
-pub async fn full_mailboxes_do_not_make_firings_wait_longer<H: TimerHarness>(binding: H::Binding) {
+pub async fn full_mailboxes_do_not_make_firings_wait_longer<H: ReminderHarness>(
+    binding: H::Binding,
+) {
     let mut timers = firing_timers(Capacity::Unbounded, SETTLED * 100);
     timers.firings.retry_max = SETTLED * 100;
     let silo = busy_tower(binding, &timers);
@@ -1758,7 +1772,7 @@ pub async fn full_mailboxes_do_not_make_firings_wait_longer<H: TimerHarness>(bin
 /// way keeps its own schedule: the outcome of that firing, which arrives,
 /// changes nothing for the new timer, which fires once at its own deadline.
 pub async fn timers_started_again_while_a_firing_is_on_its_way_keep_their_schedule<
-    H: TimerHarness,
+    H: ReminderHarness,
 >(
     binding: H::Binding,
 ) {
@@ -1779,7 +1793,7 @@ pub async fn timers_started_again_while_a_firing_is_on_its_way_keep_their_schedu
 /// then forgot everything as it idled out with an empty table, and started
 /// again before that firing's outcome comes: the outcome does not end the
 /// new timer, which fires at its own deadline.
-pub async fn outcomes_of_a_stopped_timer_do_not_end_its_successor<H: TimerHarness>(
+pub async fn outcomes_of_a_stopped_timer_do_not_end_its_successor<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let silo = busy_tower(binding, &idling_timers());
@@ -1799,7 +1813,9 @@ pub async fn outcomes_of_a_stopped_timer_do_not_end_its_successor<H: TimerHarnes
 
 /// A periodic timer whose grain has no room for its firing delivers it
 /// again after `retry_every` rather than a whole period later, once.
-pub async fn periodic_firings_a_busy_grain_had_no_room_for_do_not_wait_a_period<H: TimerHarness>(
+pub async fn periodic_firings_a_busy_grain_had_no_room_for_do_not_wait_a_period<
+    H: ReminderHarness,
+>(
     binding: H::Binding,
 ) {
     let timers = firing_timers(Capacity::Unbounded, SETTLED * 100);
@@ -1818,7 +1834,7 @@ pub async fn periodic_firings_a_busy_grain_had_no_room_for_do_not_wait_a_period<
 
 /// A start and a stop for one grain are answered while the store still holds
 /// the save of a start for another grain.
-pub async fn starts_do_not_wait_for_saves_of_other_grains<H: TimerHarness>(binding: H::Binding) {
+pub async fn starts_do_not_wait_for_saves_of_other_grains<H: ReminderHarness>(binding: H::Binding) {
     let (held, mut saves) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let stores = GatedStores::<H::Binding> { held };
     let silo = Tower::start_storing(binding, &unscanned(), stores);
@@ -1853,7 +1869,7 @@ pub async fn starts_do_not_wait_for_saves_of_other_grains<H: TimerHarness>(bindi
 /// With a store that ends with the silo, a start is answered with nothing
 /// saved, even one the store would refuse to save, while a stop still saves
 /// the table at once.
-pub async fn starts_defer_their_save_to_a_store_that_ends_with_the_silo<H: TimerHarness>(
+pub async fn starts_defer_their_save_to_a_store_that_ends_with_the_silo<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let (silo, refuse) = Tower::start_lossy(binding, &unscanned(), false);
@@ -1868,7 +1884,7 @@ pub async fn starts_defer_their_save_to_a_store_that_ends_with_the_silo<H: Timer
 
 /// With a store that outlives the silo, a start is answered only once the
 /// table is saved: one the store refuses to save gets no reply.
-pub async fn starts_are_saved_first_in_a_store_that_outlives_the_silo<H: TimerHarness>(
+pub async fn starts_are_saved_first_in_a_store_that_outlives_the_silo<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let (silo, refuse) = Tower::start_lossy(binding, &unscanned(), true);
@@ -1886,7 +1902,7 @@ pub async fn starts_are_saved_first_in_a_store_that_outlives_the_silo<H: TimerHa
 
 /// A start whose save was deferred is saved as its reminder grain idles
 /// out, and its timer goes on firing after the reload.
-pub async fn deferred_starts_are_saved_as_their_reminder_grain_idles_out<H: TimerHarness>(
+pub async fn deferred_starts_are_saved_as_their_reminder_grain_idles_out<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let silo = Tower::start_storing(binding, &idling_timers(), MemoryStores);
@@ -2021,7 +2037,7 @@ async fn answer<B: Binding>(
 
 /// A draining clock tells a grain again for as long as some silo may take it,
 /// and gives it up once none can.
-pub async fn draining_clocks_tell_grains_until_no_silo_can_host_them<H: TimerHarness>(
+pub async fn draining_clocks_tell_grains_until_no_silo_can_host_them<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let (silo, running) = drainable(binding);
@@ -2044,7 +2060,9 @@ pub async fn draining_clocks_tell_grains_until_no_silo_can_host_them<H: TimerHar
 /// A grain that asks a clock for a deadline once its silo drains is told as
 /// well, and the drain waits for that, however long it takes, and reports it
 /// as it does any other.
-pub async fn drains_hear_of_grains_that_ask_a_draining_clock<H: TimerHarness>(binding: H::Binding) {
+pub async fn drains_hear_of_grains_that_ask_a_draining_clock<H: ReminderHarness>(
+    binding: H::Binding,
+) {
     for (told, unwoken) in [
         (Told::Answered, 0),
         (Told::Nowhere { kept: true }, 0),
@@ -2078,7 +2096,7 @@ pub async fn drains_hear_of_grains_that_ask_a_draining_clock<H: TimerHarness>(bi
 /// although it asks the clock for a deadline again, and not at all once it
 /// asks for none any more.
 pub async fn drains_count_grains_given_up_once_and_only_while_they_want_a_deadline<
-    H: TimerHarness,
+    H: ReminderHarness,
 >(
     binding: H::Binding,
 ) {
@@ -2120,7 +2138,7 @@ pub async fn drains_count_grains_given_up_once_and_only_while_they_want_a_deadli
 
 /// A clock that hears, once its silo drains, that a grain missed what it was
 /// told before starts no sleeper, which nothing would end.
-pub async fn draining_clocks_start_no_sleeper_for_a_late_miss<H: TimerHarness>(
+pub async fn draining_clocks_start_no_sleeper_for_a_late_miss<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let (silo, running) = drainable(binding);
@@ -2144,7 +2162,7 @@ pub async fn draining_clocks_start_no_sleeper_for_a_late_miss<H: TimerHarness>(
 
 /// A drain after one that its window cut short waits for the grains the clock
 /// still tells, and reports those given up, before that window passed too.
-pub async fn later_drains_report_the_timers_an_earlier_one_left<H: TimerHarness>(
+pub async fn later_drains_report_the_timers_an_earlier_one_left<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let nowhere = Told::Nowhere { kept: false };
@@ -2194,7 +2212,7 @@ where
 
 /// A silo without a network drains although a timer is armed: its table
 /// outlives the silo, so nothing is lost.
-pub async fn silos_without_a_network_drain_while_timers_are_armed<H: TimerHarness>(
+pub async fn silos_without_a_network_drain_while_timers_are_armed<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let drained = drained_while_armed(binding, LastingStores).await;
@@ -2202,7 +2220,7 @@ pub async fn silos_without_a_network_drain_while_timers_are_armed<H: TimerHarnes
 }
 
 /// A silo without a network whose timers end with it says so as it drains.
-pub async fn silos_without_a_network_tell_of_the_timers_that_end_with_them<H: TimerHarness>(
+pub async fn silos_without_a_network_tell_of_the_timers_that_end_with_them<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let drained = drained_while_armed(binding, MemoryStores).await;
@@ -2223,7 +2241,7 @@ fn let_go<B: Binding>(release: Option<Release<B>>) {
 /// its timer, which repeats every `period` when given, its table in a store
 /// that outlives the silo. That turn ends only once the reminder grain
 /// retired, which saves the firing on its way with its mailbox closed already.
-async fn drains_cleanly_with_a_firing_under_way<H: TimerHarness>(
+async fn drains_cleanly_with_a_firing_under_way<H: ReminderHarness>(
     binding: H::Binding,
     period: Option<Duration>,
 ) {
@@ -2268,14 +2286,14 @@ async fn drains_cleanly_with_a_firing_under_way<H: TimerHarness>(
 /// A silo without a network drains cleanly, and hears of nothing it gave up,
 /// although a one-shot timer's reminder grain retired before the turn of its
 /// firing ended: the timer is still in its table.
-pub async fn silos_without_a_network_drain_cleanly_as_a_one_shot_fires<H: TimerHarness>(
+pub async fn silos_without_a_network_drain_cleanly_as_a_one_shot_fires<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     drains_cleanly_with_a_firing_under_way::<H>(binding, None).await;
 }
 
 /// The same goes for a timer with a period.
-pub async fn silos_without_a_network_drain_cleanly_as_a_periodic_timer_fires<H: TimerHarness>(
+pub async fn silos_without_a_network_drain_cleanly_as_a_periodic_timer_fires<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     drains_cleanly_with_a_firing_under_way::<H>(binding, Some(SETTLED * 100)).await;
@@ -2336,7 +2354,7 @@ impl<B: SpawnLocal> SpawnLocal for Elsewhere<B> {
 /// A table saved by one silo and read by another whose monotonic clock has
 /// another origin, as after a restart, fires at the deadline it was started
 /// with, once something touches its reminder grain.
-pub async fn tables_read_on_another_clock_keep_their_deadlines<H: TimerHarness>(
+pub async fn tables_read_on_another_clock_keep_their_deadlines<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let far = SETTLED * 36_000;
@@ -2367,7 +2385,7 @@ pub async fn tables_read_on_another_clock_keep_their_deadlines<H: TimerHarness>(
 /// On a binding that does not know the time since the epoch, a store that
 /// outlives the silo keeps no timer, and one that ends with it keeps them as
 /// on any other.
-pub async fn timers_kept_longer_than_the_silo_need_the_time_since_the_epoch<H: TimerHarness>(
+pub async fn timers_kept_longer_than_the_silo_need_the_time_since_the_epoch<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let undated = Elsewhere {
@@ -2394,7 +2412,7 @@ pub async fn timers_kept_longer_than_the_silo_need_the_time_since_the_epoch<H: T
 
 /// A silo that does not know the time since the epoch fires nothing of the
 /// overdue table it is told is due, and keeps it for one that does.
-pub async fn tables_are_kept_by_silos_without_the_time_since_the_epoch<H: TimerHarness>(
+pub async fn tables_are_kept_by_silos_without_the_time_since_the_epoch<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     // Long enough that the table is read before the saver's own clock fires.
@@ -2429,11 +2447,11 @@ pub async fn tables_are_kept_by_silos_without_the_time_since_the_epoch<H: TimerH
 
 /// A silo with a network keeps no timer in a store that outlives it unless
 /// its codec encodes the message, although the timer's grain lives here.
-pub async fn timers_kept_longer_than_the_silo_must_be_encodable<H: TimerHarness>(
+pub async fn timers_kept_longer_than_the_silo_must_be_encodable<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let (silo, _) = super::cluster::<H>(binding, Role::Host, Role::Host, None);
-    let timer = GrainId::<CounterTimers>::new((GrainId::new(BELL), ReminderName::new("tap")));
+    let timer = GrainId::<CounterFront>::new((GrainId::new(BELL), ReminderName::new("tap")));
     let start = |mail| async {
         let start = Start::new(Schedule::once(SETTLED * 100), mail);
         match Client::new(silo).request_local(&timer, start).await {
@@ -2449,13 +2467,13 @@ pub async fn timers_kept_longer_than_the_silo_must_be_encodable<H: TimerHarness>
     );
 }
 
-/// Expands one `#[test]` per timer scenario for a [`TimerHarness`], and
+/// Expands one `#[test]` per timer scenario for a [`ReminderHarness`], and
 /// one ignored `#[test]` per open scenario, which fails today, with the
 /// reason it is open.
 #[macro_export]
-macro_rules! timer_tests {
+macro_rules! reminder_tests {
     ($harness:ty) => {
-        $crate::timer_tests!($harness;
+        $crate::reminder_tests!($harness;
             periodic_timers_keep_firing,
             timers_without_period_fire_once,
             started_timers_replace_their_namesake,
@@ -2535,7 +2553,7 @@ macro_rules! timer_tests {
             silos_looking_through_one_store_fire_a_timer_once,
             silos_that_cannot_host_the_grains_do_not_look,
         );
-        $crate::timer_tests!(@open $harness;);
+        $crate::reminder_tests!(@open $harness;);
     };
     (@open $harness:ty; $($scenario:ident => $reason:literal),* $(,)?) => {
         $(

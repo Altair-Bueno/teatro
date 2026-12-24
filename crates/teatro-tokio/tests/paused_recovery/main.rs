@@ -11,7 +11,7 @@ mod conformance_paused {
 
     teatro_conformance::conformance_tests!(Harness, recovery);
 
-    teatro_conformance::timer_tests!(Harness);
+    teatro_conformance::reminder_tests!(Harness);
 
     teatro_conformance::panic_tests!(Harness);
 

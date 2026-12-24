@@ -52,8 +52,8 @@ use super::BUSY_RESPONSE;
 use super::Bell;
 use super::BellReminders;
 use super::PERIOD;
+use super::ReminderHarness;
 use super::SLOW;
-use super::TimerHarness;
 use super::Tower;
 use super::ask_clock;
 use super::busy_config;
@@ -372,7 +372,7 @@ async fn rings<B: Binding>(
 /// wakes its grains once it takes turns again: the one that was due
 /// meanwhile, and one that asks later, whether its deadline comes after those
 /// the clock knew or before them.
-pub async fn clocks_whose_mailbox_stayed_full_wake_their_grains<H: TimerHarness>(
+pub async fn clocks_whose_mailbox_stayed_full_wake_their_grains<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     for earlier in [false, true] {
@@ -394,7 +394,9 @@ pub async fn clocks_whose_mailbox_stayed_full_wake_their_grains<H: TimerHarness>
 /// While the sleeper of a clock whose mailbox stayed full waits to ask again,
 /// it goes on telling the grains that were due before, and a drain does not
 /// wait for it.
-pub async fn sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain<H: TimerHarness>(
+pub async fn sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain<
+    H: ReminderHarness,
+>(
     binding: H::Binding,
 ) {
     let stuck = stuck(binding, RESPONSE_TIMEOUT * 1_000).await;
@@ -415,7 +417,7 @@ pub async fn sleepers_waiting_for_a_full_clock_tell_grains_and_hold_up_no_drain<
 /// A reminder grain that did not answer as it was told that it is due, while
 /// the clock had no room to hear of it for longer than the response timeout,
 /// is told again once the clock takes turns.
-pub async fn grains_a_full_clock_did_not_hear_of_are_told_again<H: TimerHarness>(
+pub async fn grains_a_full_clock_did_not_hear_of_are_told_again<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let (silo, _running, keep) = held_tower(binding, PERIOD, &unscanned(), MemoryStores);
@@ -429,7 +431,7 @@ pub async fn grains_a_full_clock_did_not_hear_of_are_told_again<H: TimerHarness>
 /// A lookout that did not answer as it was told to look, while the clock had
 /// no room to hear of it for longer than the response timeout, goes on
 /// looking once the clock takes turns.
-pub async fn lookouts_a_full_clock_did_not_hear_of_go_on_looking<H: TimerHarness>(
+pub async fn lookouts_a_full_clock_did_not_hear_of_go_on_looking<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let (stores, mut pages) = LeftBehind::new(Vec::new());
@@ -449,7 +451,7 @@ pub async fn lookouts_a_full_clock_did_not_hear_of_go_on_looking<H: TimerHarness
 
 /// A clock that is still to hear that a grain did not answer holds up no
 /// drain, however long it is until it is told so again.
-pub async fn clocks_still_to_hear_of_a_grain_hold_up_no_drain<H: TimerHarness>(
+pub async fn clocks_still_to_hear_of_a_grain_hold_up_no_drain<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let retry = RESPONSE_TIMEOUT * 1_000;
@@ -541,7 +543,7 @@ async fn drains_with_a_full_clock<B: Binding + SpawnLocal + Clone>(binding: B, u
 
 /// A drain that finds the clock without room, for longer than the response
 /// timeout, as it asks for the clock's grains still tells them.
-pub async fn drains_a_full_clock_did_not_hear_of_tell_its_grains<H: TimerHarness>(
+pub async fn drains_a_full_clock_did_not_hear_of_tell_its_grains<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     drains_with_a_full_clock(binding, Unheard::Flush).await;
@@ -550,14 +552,14 @@ pub async fn drains_a_full_clock_did_not_hear_of_tell_its_grains<H: TimerHarness
 /// A clock that had no room, for longer than the response timeout, to hear
 /// that a grain was told as its silo drains lets go of that grain later, and
 /// the drain returns.
-pub async fn grains_told_by_a_drain_leave_a_full_clock<H: TimerHarness>(binding: H::Binding) {
+pub async fn grains_told_by_a_drain_leave_a_full_clock<H: ReminderHarness>(binding: H::Binding) {
     drains_with_a_full_clock(binding, Unheard::Ended).await;
 }
 
 /// A drain that finds the clock without room, for longer than the response
 /// timeout, as it asks whether every grain was told waits for them all the
 /// same.
-pub async fn drains_a_full_clock_did_not_answer_wait_for_its_grains<H: TimerHarness>(
+pub async fn drains_a_full_clock_did_not_answer_wait_for_its_grains<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     drains_with_a_full_clock(binding, Unheard::Settle).await;
@@ -567,7 +569,7 @@ pub async fn drains_a_full_clock_did_not_answer_wait_for_its_grains<H: TimerHarn
 /// the response timeout, to hear that the first of them did, so that it hears
 /// so only once the second told the grain too and the grain asked for a
 /// deadline anew: the drains still wait until the grain was told of that one.
-pub async fn drains_wait_for_a_grain_that_asked_anew_before_a_late_answer<H: TimerHarness>(
+pub async fn drains_wait_for_a_grain_that_asked_anew_before_a_late_answer<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     // Long enough for the grain to ask anew before the clock hears again.
@@ -643,7 +645,7 @@ pub async fn drains_wait_for_a_grain_that_asked_anew_before_a_late_answer<H: Tim
 
 /// A drain without a window returns when the silo's clock is gone, cut short
 /// as nobody tells whether the clock left a grain behind.
-pub async fn drains_without_a_clock_return<H: TimerHarness>(binding: H::Binding) {
+pub async fn drains_without_a_clock_return<H: ReminderHarness>(binding: H::Binding) {
     let mut boot = Boot::new();
     // Has the drains ask the clock the silo routes to.
     drop(local::clock::<Tower<H::Binding>>(

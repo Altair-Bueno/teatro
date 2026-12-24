@@ -32,12 +32,12 @@ use crate::Harness;
 use crate::Kit;
 use crate::LEFT;
 use crate::Outage;
+use crate::REMINDER_PERIOD;
 use crate::RESPONSE_TIMEOUT;
 use crate::RETIRING;
 use crate::RIGHT;
 use crate::Role;
 use crate::SaveGate;
-use crate::TIMER_PERIOD;
 use crate::Tuning;
 use crate::adding;
 use crate::advertised;
@@ -123,10 +123,10 @@ pub async fn timers_whose_due_finds_their_silo_drained_still_fire<H: Harness>(bi
         ClusterConfig::default(),
     );
     let (left, right) = (Client::new(left), Client::new(right));
-    time(right, 52, "once", adding(TIMER_PERIOD * 30, None, 1)).await;
+    time(right, 52, "once", adding(REMINDER_PERIOD * 30, None, 1)).await;
     assert_eq!(reminders_held(right, 52).await, Some(RIGHT));
     drain_fully(&running).await;
-    binding.sleep(TIMER_PERIOD * 60).await;
+    binding.sleep(REMINDER_PERIOD * 60).await;
     assert!(
         eventually(&binding, || async { count(left, 52).await == Ok(1) }).await,
         "the timer was never woken after its Due was lost"
@@ -170,7 +170,7 @@ pub async fn one_shots_armed_on_a_drained_silo_fire_once<H: Harness>(binding: H:
         ClusterConfig::default(),
     );
     let (left, right) = (Client::new(left), Client::new(right));
-    let due = TIMER_PERIOD * 30;
+    let due = REMINDER_PERIOD * 30;
     let armed = binding.now();
     time(right, 200, "once", adding(due, None, 1)).await;
     assert_eq!(reminders_held(right, 200).await, Some(RIGHT));
@@ -247,7 +247,7 @@ pub async fn timers_firing_while_their_silo_drains_keep_firing<H: Harness>(bindi
         right,
         202,
         "beat",
-        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+        adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), 1),
     )
     .await;
     assert!(
@@ -284,7 +284,7 @@ pub async fn stops_sent_after_a_drain_win<H: Harness>(binding: H::Binding) {
         right,
         203,
         "beat",
-        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+        adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), 1),
     )
     .await;
     assert!(
@@ -296,9 +296,9 @@ pub async fn stops_sent_after_a_drain_win<H: Harness>(binding: H::Binding) {
     drain_fully(&running).await;
     clock_handed_over(right).await;
     time(left, 203, "beat", Stop).await;
-    binding.sleep(TIMER_PERIOD * 5).await;
+    binding.sleep(REMINDER_PERIOD * 5).await;
     let settled = count(left, 203).await;
-    binding.sleep(TIMER_PERIOD * 20).await;
+    binding.sleep(REMINDER_PERIOD * 20).await;
     assert_eq!(count(left, 203).await, settled, "the stopped timer fired");
     reminders_gone(&binding, left, 203).await;
 }
@@ -360,8 +360,8 @@ pub async fn timers_armed_as_their_silo_drains_fire_once<H: Harness>(binding: H:
     })
     .await;
     assert!(taking_over, "the other silo never advertised its reminders");
-    time(right, 204, "warm", adding(TIMER_PERIOD * 300, None, 1)).await;
-    let due = TIMER_PERIOD * 30;
+    time(right, 204, "warm", adding(REMINDER_PERIOD * 300, None, 1)).await;
+    let due = REMINDER_PERIOD * 30;
     join(
         drain_fully(&running),
         time(right, 204, "once", adding(due, None, 10)),
@@ -383,7 +383,7 @@ pub async fn timers_armed_as_their_silo_drains_fire_once<H: Harness>(binding: H:
 pub async fn timers_of_a_drained_silo_with_its_own_store_are_lost<H: Harness>(binding: H::Binding) {
     let (left, right, running) = per_silo_cluster::<H>(binding.clone(), None);
     let (left, right) = (Client::new(left), Client::new(right));
-    let due = TIMER_PERIOD * 30;
+    let due = REMINDER_PERIOD * 30;
     time(right, 205, "once", adding(due, None, 1)).await;
     assert_eq!(reminders_held(right, 205).await, Some(RIGHT));
     drain_fully(&running).await;
@@ -409,7 +409,7 @@ pub async fn timers_of_a_drain_cut_short_still_fire_once<H: Harness>(binding: H:
         ClusterConfig::default(),
     );
     let (left, right) = (Client::new(left), Client::new(right));
-    let due = TIMER_PERIOD * 30;
+    let due = REMINDER_PERIOD * 30;
     let keys = 220..230;
     for key in keys.clone() {
         time(right, key, "once", adding(due, None, 1)).await;
@@ -457,7 +457,7 @@ pub async fn timers_whose_hand_over_waits_past_the_window_still_fire<H: Harness>
     );
     assert_eq!(directory(left, Outage(true)).await, Ok(()));
     let window = DrainConfig::builder()
-        .window(Some(TIMER_PERIOD * 5))
+        .window(Some(REMINDER_PERIOD * 5))
         .build();
     let drained = running.drain(window).await;
     assert_eq!(directory(left, Outage(false)).await, Ok(()));
@@ -486,7 +486,7 @@ pub(crate) const DRAINED: Duration = Duration::from_secs(10);
 /// something touches its reminder grain, and then fires once.
 pub async fn last_silos_drain_while_timers_are_armed<H: Harness>(binding: H::Binding) {
     let (right, running, late) = lone_silo::<H>(binding.clone(), false, ClusterConfig::default());
-    let due = TIMER_PERIOD * 30;
+    let due = REMINDER_PERIOD * 30;
     time(right, 206, "once", adding(due, None, 1)).await;
     assert_eq!(reminders_held(right, 206).await, Some(RIGHT));
     let drain = running.drain(DrainConfig::default());
@@ -521,7 +521,7 @@ pub async fn last_silos_drain_cleanly_as_a_timer_fires<H: Harness>(binding: H::B
     let config = ClusterConfig::default();
     let (right, running, _late) =
         gated_lone_silo::<H>(binding.clone(), Tuning::LOOSE, config, gates, None);
-    time(right, HELD, "once", adding(TIMER_PERIOD, None, 1)).await;
+    time(right, HELD, "once", adding(REMINDER_PERIOD, None, 1)).await;
     let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
     assert_eq!(saving, Some(HELD), "the timer did not fire");
     let retiring = async {

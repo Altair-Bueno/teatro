@@ -61,6 +61,7 @@ use crate::Lasting;
 use crate::NEVER_RECEIVED;
 use crate::Plod;
 use crate::REFUSED;
+use crate::REMINDER_PERIOD;
 use crate::RESPONSE_TIMEOUT;
 use crate::RIGHT;
 use crate::Reported;
@@ -68,7 +69,6 @@ use crate::Role;
 use crate::SETTLE;
 use crate::SaveGate;
 use crate::THIRD;
-use crate::TIMER_PERIOD;
 use crate::Tuning;
 use crate::add_one;
 use crate::adding;
@@ -374,7 +374,7 @@ pub async fn drains_give_up_firings_that_wait_for_a_full_grain<H: Harness>(bindi
     assert!(sends(left, HELD, 1).await);
     told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
     let offer = comes(&binding, &mut right).await;
-    time(left, HELD, "once", adding(TIMER_PERIOD, None, 2)).await;
+    time(left, HELD, "once", adding(REMINDER_PERIOD, None, 2)).await;
     let (firing, receipt) = comes(&binding, &mut right).await;
     assert!(firing.continuation.is_some(), "it is no firing");
     disarm(&binding, left, HELD, "once").await;
@@ -844,11 +844,11 @@ pub async fn firings_a_full_grain_elsewhere_refuses_are_reported_once<H: Harness
         let lost = count(left, NEVER_RECEIVED).await.unwrap_or_default();
         (refused, lost)
     };
-    time(left, HELD, "once", adding(TIMER_PERIOD, None, 1)).await;
+    time(left, HELD, "once", adding(REMINDER_PERIOD, None, 1)).await;
     assert_eq!(reminders_held(left, HELD).await, Some(LEFT));
     let until = binding.now() + RESPONSE_TIMEOUT * 6;
     while binding.now() < until && reminders_stored(left, HELD).await {
-        binding.sleep(TIMER_PERIOD).await;
+        binding.sleep(REMINDER_PERIOD).await;
     }
     reminders_gone(&binding, left, HELD).await;
     binding.sleep(SETTLE).await;

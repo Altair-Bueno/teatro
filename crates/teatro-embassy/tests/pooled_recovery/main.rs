@@ -22,7 +22,7 @@ mod conformance {
 
     teatro_conformance::conformance_tests!(Harness, recovery);
 
-    teatro_conformance::timer_tests!(Harness);
+    teatro_conformance::reminder_tests!(Harness);
 
     /// How long the process may take that a panic is to end, on a busy machine.
     const WITHIN: Duration = Duration::from_secs(60);

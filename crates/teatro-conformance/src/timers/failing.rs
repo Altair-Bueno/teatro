@@ -16,7 +16,7 @@ use teatro_silo::ClusterConfig;
 
 use crate::Counter;
 use crate::CounterApi;
-use crate::CounterTimers;
+use crate::CounterFront;
 use crate::FENCE_MARGIN;
 use crate::Fail;
 use crate::Hang;
@@ -28,10 +28,10 @@ use crate::Outage;
 use crate::Plod;
 use crate::REFUSED;
 use crate::REMINDER_IDLE;
+use crate::REMINDER_PERIOD;
 use crate::RESPONSE_TIMEOUT;
 use crate::RIGHT;
 use crate::Role;
-use crate::TIMER_PERIOD;
 use crate::Tight;
 use crate::Tuning;
 use crate::adding;
@@ -125,7 +125,7 @@ pub async fn stops_from_another_silo_win_while_the_timer_s_grain_is_busy<H: Harn
         left,
         241,
         "beat",
-        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+        adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), 1),
     )
     .await;
     assert!(
@@ -142,8 +142,8 @@ pub async fn stops_from_another_silo_win_while_the_timer_s_grain_is_busy<H: Harn
             .await
             .is_ok()
     );
-    binding.sleep(TIMER_PERIOD * 6).await;
-    let timer = GrainId::<CounterTimers>::new((GrainId::new(241), ReminderName::new("beat")));
+    binding.sleep(REMINDER_PERIOD * 6).await;
+    let timer = GrainId::<CounterFront>::new((GrainId::new(241), ReminderName::new("beat")));
     let asked = binding.now();
     let stopped = match right.request_local(&timer, Stop).await {
         Ok(awaiting) => awaiting.reply().await,
@@ -155,9 +155,9 @@ pub async fn stops_from_another_silo_win_while_the_timer_s_grain_is_busy<H: Harn
         "the stop waited for the busy grain of the timer"
     );
     binding.sleep(plodding).await;
-    binding.sleep(TIMER_PERIOD * 5).await;
+    binding.sleep(REMINDER_PERIOD * 5).await;
     let settled = count(left, 241).await;
-    binding.sleep(TIMER_PERIOD * 10).await;
+    binding.sleep(REMINDER_PERIOD * 10).await;
     assert_eq!(count(left, 241).await, settled, "the stopped timer fired");
 }
 
@@ -184,10 +184,10 @@ pub async fn stops_win_while_the_timer_s_grain_is_busy_elsewhere<H: Harness>(bin
     for duration in [plodding, Duration::ZERO] {
         assert!(right.post_local(&counter, Plod { duration }).await.is_ok());
     }
-    time(left, 246, "kept", adding(TIMER_PERIOD, None, 1)).await;
+    time(left, 246, "kept", adding(REMINDER_PERIOD, None, 1)).await;
     assert_eq!(reminders_held(left, 246).await, Some(LEFT));
-    time(left, 246, "stopped", adding(TIMER_PERIOD, None, 1000)).await;
-    binding.sleep(TIMER_PERIOD * 3).await;
+    time(left, 246, "stopped", adding(REMINDER_PERIOD, None, 1000)).await;
+    binding.sleep(REMINDER_PERIOD * 3).await;
     let asked = binding.now();
     time(left, 246, "stopped", Stop).await;
     assert!(
@@ -201,7 +201,7 @@ pub async fn stops_win_while_the_timer_s_grain_is_busy_elsewhere<H: Harness>(bin
         "the firing on its way was lost: {}",
         counts().await
     );
-    binding.sleep(TIMER_PERIOD * 20).await;
+    binding.sleep(REMINDER_PERIOD * 20).await;
     let total = counts().await;
     assert!([3, 1003].contains(&total), "a timer fired twice: {total}");
 }
@@ -236,8 +236,8 @@ pub async fn one_shots_given_up_are_reported<H: Harness>(binding: H::Binding) {
     for duration in [plodding, Duration::ZERO] {
         assert!(left.post_local(&counter, Plod { duration }).await.is_ok());
     }
-    time(left, 243, "once", adding(TIMER_PERIOD, None, 1000)).await;
-    binding.sleep(plodding + TIMER_PERIOD * 5).await;
+    time(left, 243, "once", adding(REMINDER_PERIOD, None, 1000)).await;
+    binding.sleep(plodding + REMINDER_PERIOD * 5).await;
     assert!(
         eventually(&binding, || async {
             count(left, REFUSED).await == Ok(refused + 1)
@@ -247,7 +247,7 @@ pub async fn one_shots_given_up_are_reported<H: Harness>(binding: H::Binding) {
         count(left, REFUSED).await
     );
     reminders_gone(&binding, left, 243).await;
-    binding.sleep(TIMER_PERIOD * 10).await;
+    binding.sleep(REMINDER_PERIOD * 10).await;
     assert_eq!(
         count(left, 243).await,
         Ok(2),
@@ -282,7 +282,7 @@ pub(crate) async fn failing_firing_is_given_up<H: Harness>(
     let counter = if elsewhere { right } else { left };
     assert_eq!(count(counter, key).await, Ok(0));
     let lost = count(left, NEVER_RECEIVED).await.unwrap_or(0);
-    let failing = Start::new(Schedule::once(TIMER_PERIOD), Counter::mail(Fail));
+    let failing = Start::new(Schedule::once(REMINDER_PERIOD), Counter::mail(Fail));
     time(left, key, "once", failing).await;
     assert_eq!(reminders_held(left, key).await, Some(LEFT));
     assert!(
@@ -330,8 +330,8 @@ pub async fn timers_moved_onto_a_full_clock_still_fire<H: Harness>(binding: H::B
         None,
     );
     let (left, right) = (Client::new(left), Client::new(right));
-    time(left, 206, "once", adding(TIMER_PERIOD * 200, None, 1)).await;
-    let due = TIMER_PERIOD * 30;
+    time(left, 206, "once", adding(REMINDER_PERIOD * 200, None, 1)).await;
+    let due = REMINDER_PERIOD * 30;
     time(right, 207, "once", adding(due, None, 1)).await;
     drain_fully(&running).await;
     clock_handed_over(right).await;
@@ -362,7 +362,7 @@ pub async fn timers_due_while_their_silo_is_fenced_fire_once<H: Harness>(binding
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, short_lease());
     let (left, right) = (Client::new(left), Client::new(right));
-    let due = TIMER_PERIOD * 5;
+    let due = REMINDER_PERIOD * 5;
     time(right, 208, "once", adding(due, None, 1)).await;
     running.fencer().fence();
     binding.sleep(due).await;
@@ -384,7 +384,7 @@ pub async fn periodic_timers_keep_firing_across_a_fence<H: Harness>(binding: H::
         right,
         209,
         "beat",
-        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+        adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), 1),
     )
     .await;
     assert!(
@@ -394,7 +394,7 @@ pub async fn periodic_timers_keep_firing_across_a_fence<H: Harness>(binding: H::
         .await
     );
     running.fencer().fence();
-    binding.sleep(TIMER_PERIOD * 5).await;
+    binding.sleep(REMINDER_PERIOD * 5).await;
     let before = count(left, 209).await.unwrap_or(0);
     assert!(
         eventually(&binding, || async {

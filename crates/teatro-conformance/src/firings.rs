@@ -30,9 +30,9 @@ use super::Busy;
 use super::Chime;
 use super::Counter;
 use super::CounterApi;
+use super::CounterFront;
 use super::CounterMail;
 use super::CounterReminders;
-use super::CounterTimers;
 use super::DRAINED;
 use super::GaugeApi;
 use super::Get;
@@ -44,13 +44,13 @@ use super::Mishap;
 use super::NEVER_RECEIVED;
 use super::Plod;
 use super::REFUSED;
+use super::REMINDER_PERIOD;
 use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
 use super::Role;
 use super::SaveGate;
 use super::Steer;
 use super::Swell;
-use super::TIMER_PERIOD;
 use super::Tuning;
 use super::adding;
 use super::advertised;
@@ -78,7 +78,7 @@ const HOSTS: (Role, Role) = (Role::Host, Role::Host);
 
 /// A one-shot delivering `mail` after one period.
 fn once(mail: CounterMail) -> Start<CounterApi, CounterMail> {
-    Start::new(Schedule::once(TIMER_PERIOD), mail)
+    Start::new(Schedule::once(REMINDER_PERIOD), mail)
 }
 
 /// Start `start` on [`LEFT`] for counter `key`, which lives on [`RIGHT`]
@@ -131,7 +131,7 @@ pub async fn firings_whose_turn_outlasts_the_response_timeout_run_once<H: Harnes
     let duration = RESPONSE_TIMEOUT * 2;
     let plod = once(Counter::mail(Plod { duration }));
     time_apart((left, right), 261, plod).await;
-    binding.sleep(TIMER_PERIOD + duration).await;
+    binding.sleep(REMINDER_PERIOD + duration).await;
     assert!(eventually(&binding, || async { count(right, 261).await == Ok(1) }).await);
     ends(&binding, left, 261).await;
     binding.sleep(duration + RETRY * 2).await;
@@ -163,9 +163,9 @@ pub async fn firings_that_expire_on_another_silo_are_not_handled<H: Harness>(bin
 
     // Long enough for a slow machine to send the firing.
     let ttl = RESPONSE_TIMEOUT * 4;
-    let start = adding(TIMER_PERIOD, None, 1).with_ttl(Some(ttl));
+    let start = adding(REMINDER_PERIOD, None, 1).with_ttl(Some(ttl));
     time(left, HELD, "once", start).await;
-    let expired = binding.now() + TIMER_PERIOD * 2 + ttl;
+    let expired = binding.now() + REMINDER_PERIOD * 2 + ttl;
     assert_eq!(reminders_held(left, HELD).await, Some(LEFT));
     let seen = <H::Binding as Binding>::Channels::recv(&mut firings).await;
     assert_eq!(seen, Some(Kind::Send), "the firing never reached the silo");
@@ -190,7 +190,7 @@ pub async fn timers_started_from_another_silo_expire<H: Harness>(binding: H::Bin
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
-    let start = adding(TIMER_PERIOD, None, 1).with_ttl(Some(Duration::ZERO));
+    let start = adding(REMINDER_PERIOD, None, 1).with_ttl(Some(Duration::ZERO));
     time(left, 269, "once", start).await;
     assert!(eventually(&binding, || async { count(right, REFUSED).await == Ok(1) }).await);
     ends(&binding, right, 269).await;
@@ -265,8 +265,8 @@ pub async fn firings_nobody_hears_of_are_repeated_after_the_ack_wait<H: Harness>
     };
     let (clients, plan, mut firings) = steered::<H>(binding.clone(), tuning, None);
     assert!(<H::Binding as Binding>::Channels::try_send(&plan, Mishap::Lose).is_ok());
-    let sent = binding.now() + TIMER_PERIOD;
-    time_apart(clients, 263, adding(TIMER_PERIOD, None, 1)).await;
+    let sent = binding.now() + REMINDER_PERIOD;
+    time_apart(clients, 263, adding(REMINDER_PERIOD, None, 1)).await;
     for _ in 0..2 {
         let seen = <H::Binding as Binding>::Channels::recv(&mut firings).await;
         assert_eq!(seen, Some(Kind::Send));
@@ -295,7 +295,7 @@ pub async fn messages_a_silo_cannot_decode_wait_for_one_that_can<H: Harness>(bin
     assert_eq!(count(left, 264).await, Ok(0));
     time(right, 264, "once", once(Counter::mail(Chime { n: 1 }))).await;
     assert_eq!(reminders_held(left, 264).await, Some(RIGHT));
-    binding.sleep(TIMER_PERIOD + RETRY * 5).await;
+    binding.sleep(REMINDER_PERIOD + RETRY * 5).await;
     assert_eq!(count(left, 264).await, Ok(0), "RIGHT decoded the message");
     assert_eq!(reminders_held(left, 264).await, Some(RIGHT));
     drain_fully(&running).await;
@@ -356,7 +356,7 @@ pub async fn timers_given_up_are_reported_by_silos_that_cannot_decode_them<H: Ha
     };
     let until = binding.now() + RESPONSE_TIMEOUT * 2;
     while binding.now() < until && !given_up().await {
-        binding.sleep(TIMER_PERIOD).await;
+        binding.sleep(REMINDER_PERIOD).await;
     }
     assert!(
         given_up().await,
@@ -373,7 +373,7 @@ pub async fn silos_that_only_reach_a_grain_never_hold_its_timers<H: Harness>(bin
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
-    time(left, 266, "once", adding(TIMER_PERIOD, None, 1)).await;
+    time(left, 266, "once", adding(REMINDER_PERIOD, None, 1)).await;
     time(left, 266, "stopped", adding(RETRY * 2, None, 1000)).await;
     assert_eq!(reminders_held(left, 266).await, Some(RIGHT));
     time(left, 266, "stopped", Stop).await;
@@ -426,9 +426,9 @@ pub async fn drains_end_when_only_silos_that_reach_a_grain_are_left<H: Harness>(
 pub async fn starts_for_grains_no_silo_hosts_are_refused<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding, Role::Remote, Role::Remote, None);
     let left = Client::new(left);
-    let timer = GrainId::<CounterTimers>::new((GrainId::new(268), ReminderName::new("once")));
+    let timer = GrainId::<CounterFront>::new((GrainId::new(268), ReminderName::new("once")));
     let started = match left
-        .request_local(&timer, adding(TIMER_PERIOD, None, 1))
+        .request_local(&timer, adding(REMINDER_PERIOD, None, 1))
         .await
     {
         Ok(awaiting) => awaiting.reply().await,

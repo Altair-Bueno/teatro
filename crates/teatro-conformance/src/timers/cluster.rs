@@ -28,9 +28,9 @@ use crate::Add;
 use crate::Arm;
 use crate::Counter;
 use crate::CounterApi;
+use crate::CounterFront;
 use crate::CounterMail;
 use crate::CounterReminders;
-use crate::CounterTimers;
 use crate::Harness;
 use crate::Holder;
 use crate::Kit;
@@ -49,7 +49,7 @@ use crate::draining_cluster;
 use crate::eventually;
 
 /// Time between deliveries of the suite's periodic timers.
-pub(crate) const TIMER_PERIOD: Duration = Duration::from_millis(10);
+pub(crate) const REMINDER_PERIOD: Duration = Duration::from_millis(10);
 
 /// Ask the timer `name` of counter `key`, on the silo of `client`, with
 /// `msg`.
@@ -57,9 +57,9 @@ pub(crate) async fn time<B, M>(client: Client<Kit<B>>, key: u32, name: &'static 
 where
     B: Binding + SpawnLocal,
     M: Message<Reply = ()>,
-    CounterTimers: Accepts<M>,
+    CounterFront: Accepts<M>,
 {
-    let timer = GrainId::<CounterTimers>::new((GrainId::new(key), ReminderName::new(name)));
+    let timer = GrainId::<CounterFront>::new((GrainId::new(key), ReminderName::new(name)));
     let reply = match client.request_local(&timer, msg).await {
         Ok(awaiting) => awaiting.reply().await,
         Err(_) => Err(CallError::Refused),
@@ -81,7 +81,7 @@ pub async fn timers_reach_grains_on_other_silos<H: Harness>(binding: H::Binding)
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
-    time(left, 31, "once", adding(TIMER_PERIOD, None, 3)).await;
+    time(left, 31, "once", adding(REMINDER_PERIOD, None, 3)).await;
     assert!(eventually(&binding, || async { count(right, 31).await == Ok(3) }).await);
     assert_eq!(ask::<_, CounterApi, _>(right, 31, Activations).await, Ok(1));
 }
@@ -110,7 +110,7 @@ pub async fn periodic_timers_reach_grains_on_other_silos<H: Harness>(binding: H:
         left,
         33,
         "beat",
-        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+        adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), 1),
     )
     .await;
     assert!(
@@ -131,7 +131,7 @@ pub async fn stopped_timers_stay_silent_across_silos<H: Harness>(binding: H::Bin
         left,
         34,
         "beat",
-        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+        adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), 1),
     )
     .await;
     assert!(
@@ -141,13 +141,13 @@ pub async fn stopped_timers_stay_silent_across_silos<H: Harness>(binding: H::Bin
         .await
     );
     time(right, 34, "beat", Stop).await;
-    binding.sleep(TIMER_PERIOD * 10).await;
+    binding.sleep(REMINDER_PERIOD * 10).await;
     let settled = count(right, 34).await;
-    binding.sleep(TIMER_PERIOD * 10).await;
+    binding.sleep(REMINDER_PERIOD * 10).await;
     assert_eq!(count(right, 34).await, settled, "the stopped timer fired");
-    time(left, 35, "once", adding(TIMER_PERIOD * 5, None, 1)).await;
+    time(left, 35, "once", adding(REMINDER_PERIOD * 5, None, 1)).await;
     time(left, 35, "once", Stop).await;
-    binding.sleep(TIMER_PERIOD * 20).await;
+    binding.sleep(REMINDER_PERIOD * 20).await;
     assert_eq!(count(right, 35).await, Ok(0), "the stopped timer fired");
 }
 
@@ -156,7 +156,7 @@ pub async fn stopped_timers_stay_silent_across_silos<H: Harness>(binding: H::Bin
 pub(crate) const RESTARTED: u32 = 1000;
 
 /// What counter `key`, on the silo of `client`, gains over `periods` periods
-/// of [`TIMER_PERIOD`], once a timer started again delivered to it and the
+/// of [`REMINDER_PERIOD`], once a timer started again delivered to it and the
 /// deliveries already on their way from the one it replaced landed.
 pub(crate) async fn gained<B: Binding + SpawnLocal>(
     binding: &B,
@@ -171,9 +171,9 @@ pub(crate) async fn gained<B: Binding + SpawnLocal>(
         .await,
         "the timer started again never delivered"
     );
-    binding.sleep(TIMER_PERIOD * 2).await;
+    binding.sleep(REMINDER_PERIOD * 2).await;
     let before = count(client, key).await;
-    binding.sleep(TIMER_PERIOD * periods).await;
+    binding.sleep(REMINDER_PERIOD * periods).await;
     let after = count(client, key).await;
     assert!(
         before.is_ok() && after.is_ok(),
@@ -189,7 +189,7 @@ pub async fn a_timer_started_again_after_a_move_fires_once<H: Harness>(binding: 
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
-    let beat = |n| adding(TIMER_PERIOD, Some(TIMER_PERIOD), n);
+    let beat = |n| adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), n);
     time(left, 36, "beat", beat(1)).await;
     assert!(
         eventually(&binding, || async {
@@ -217,7 +217,7 @@ pub async fn a_timer_stopped_from_another_silo_stops<H: Harness>(binding: H::Bin
         left,
         37,
         "beat",
-        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+        adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), 1),
     )
     .await;
     assert!(
@@ -227,9 +227,9 @@ pub async fn a_timer_stopped_from_another_silo_stops<H: Harness>(binding: H::Bin
         .await
     );
     time(right, 37, "beat", Stop).await;
-    binding.sleep(TIMER_PERIOD * 10).await;
+    binding.sleep(REMINDER_PERIOD * 10).await;
     let settled = count(right, 37).await;
-    binding.sleep(TIMER_PERIOD * 10).await;
+    binding.sleep(REMINDER_PERIOD * 10).await;
     assert_eq!(count(right, 37).await, settled, "the stopped timer fired");
 }
 
@@ -243,7 +243,7 @@ pub async fn a_timer_started_again_replaces_the_schedule<H: Harness>(binding: H:
         left,
         38,
         "beat",
-        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+        adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), 1),
     )
     .await;
     assert!(
@@ -252,7 +252,7 @@ pub async fn a_timer_started_again_replaces_the_schedule<H: Harness>(binding: H:
         })
         .await
     );
-    let slower = TIMER_PERIOD * 4;
+    let slower = REMINDER_PERIOD * 4;
     time(right, 38, "beat", adding(slower, Some(slower), RESTARTED)).await;
     let periods = 16;
     let gained = gained(&binding, right, 38, periods).await;
@@ -277,7 +277,7 @@ pub async fn a_timer_started_again_after_its_silo_drained_fires_once<H: Harness>
         ClusterConfig::default(),
     );
     let (left, right) = (Client::new(left), Client::new(right));
-    let beat = |n| adding(TIMER_PERIOD, Some(TIMER_PERIOD), n);
+    let beat = |n| adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), n);
     time(right, 39, "beat", beat(1)).await;
     assert!(
         eventually(&binding, || async {
@@ -379,7 +379,7 @@ pub async fn stopped_timers_leave_no_grain_no_claim_no_stored_value<H: Harness>(
         left,
         40,
         "beat",
-        adding(TIMER_PERIOD, Some(TIMER_PERIOD), 1),
+        adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), 1),
     )
     .await;
     assert!(
@@ -392,7 +392,7 @@ pub async fn stopped_timers_leave_no_grain_no_claim_no_stored_value<H: Harness>(
         reminders_held(left, 40).await.is_some(),
         "no reminder grain kept the timer"
     );
-    time(left, 41, "once", adding(TIMER_PERIOD * 50, None, 1)).await;
+    time(left, 41, "once", adding(REMINDER_PERIOD * 50, None, 1)).await;
     time(left, 40, "beat", Stop).await;
     time(left, 41, "once", Stop).await;
     for key in [40, 41] {
@@ -405,7 +405,7 @@ pub async fn fired_one_shots_leave_nothing<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
-    time(left, 42, "once", adding(TIMER_PERIOD, None, 3)).await;
+    time(left, 42, "once", adding(REMINDER_PERIOD, None, 3)).await;
     assert!(eventually(&binding, || async { count(right, 42).await == Ok(3) }).await);
     reminders_gone(&binding, left, 42).await;
     assert_eq!(count(right, 42).await, Ok(3));
