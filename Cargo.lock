@@ -4199,6 +4199,7 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
+ "teatro",
  "teatro-core",
 ]
 
@@ -4334,6 +4335,7 @@ dependencies = [
  "rstest",
  "serde",
  "serde_json",
+ "teatro",
  "teatro-core",
  "teatro-system",
 ]

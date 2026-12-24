@@ -13,5 +13,9 @@ postcard = { workspace = true }
 serde = { workspace = true }
 teatro-core = { workspace = true, features = ["serde"] }
 
+[dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+teatro = { workspace = true }
+
 [lints]
 workspace = true
