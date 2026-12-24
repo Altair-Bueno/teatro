@@ -163,6 +163,15 @@
 //! may come back and be handed over again, and one whose sender heard that it
 //! was not stored may turn up.
 //!
+//! # Renewing the identity
+//!
+//! [`renew_identity`](NatsLog::renew_identity) draws a new identity and keeps
+//! it. From then on the log fails everything with [`LogError::Replaced`] until
+//! it was asked [`Identify`], so that nothing sent to it under the old identity
+//! takes effect. Only an [`Append`] without messages is answered as ever. If
+//! NATS does not confirm the renewal, the log may keep the old identity, and
+//! serve what was sent under it, or get a new one.
+//!
 //! # Writes without an answer
 //!
 //! When the connection drops, a server dies or the leader of the stream
@@ -548,16 +557,12 @@ impl NatsLog {
         Ok(log)
     }
 
-    /// Draw a new identity for the log and keep it. From then on the log
-    /// refuses everything with [`LogError::Replaced`] until it was asked
-    /// [`Identify`], so that nothing sent to it under the old identity takes
-    /// effect. Only an [`Append`] without messages is answered as ever.
+    /// Draw a new identity for the log and keep it. See
+    /// [renewing the identity](crate::log#renewing-the-identity).
     ///
     /// # Errors
     ///
-    /// Fails if NATS does not confirm it, and then the log may keep the old
-    /// identity, and serve what was sent under it, or get a new one: call it
-    /// until it succeeds.
+    /// Fails if NATS does not confirm it: call it until it succeeds.
     pub async fn renew_identity(&mut self) -> Result<ChannelId, LogError> {
         self.fence.doubt();
         let channel = self.drawn(self.fence.mark());
