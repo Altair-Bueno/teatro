@@ -47,12 +47,14 @@ use teatro_router::RulePolicyConfig;
 use teatro_router::SessionKey;
 use teatro_router::SessionsApi;
 use teatro_router::Subject;
+#[cfg(feature = "token")]
+use teatro_router::TokenAuthenticator;
 use teatro_router::pin_sessions;
 use teatro_router::reauthenticate;
 use teatro_router::shard_of;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
-use teatro_silo::Channels;
+use teatro_silo::Channels as _;
 use teatro_silo::DrainConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
@@ -346,9 +348,7 @@ fn get(key: u32) -> OutsideFrame {
     call(key, &Get)
 }
 
-fn denied() -> Option<Answer> {
-    Some(Answer::Refused(Refusal::Denied))
-}
+const DENIED: Answer = Answer::Refused(Refusal::Denied);
 
 fn token() -> Credentials {
     Credentials::bearer(b"token".to_vec())
@@ -373,7 +373,7 @@ async fn each_reaches_its_own(border: &Started, order: [At; 2], credentials: &Cr
         );
         assert_eq!(
             submit(border, at, credentials, get(other)).await,
-            denied(),
+            Some(DENIED),
             "{at:?}, {order:?}"
         );
     }
@@ -409,7 +409,7 @@ async fn each_border_keeps_its_own_decisions_about_one_identity() {
             let added = submit(&border, at, &token(), add(7)).await;
             match at {
                 At::A => assert!(matches!(added, Some(Answer::Replied(_))), "{order:?}"),
-                At::B => assert_eq!(added, denied(), "{order:?}"),
+                At::B => assert_eq!(added, Some(DENIED), "{order:?}"),
             }
         }
     }
@@ -478,7 +478,7 @@ async fn reauthenticating_one_border_leaves_the_sessions_of_the_other() {
     // Once told, B goes by its own table, which revokes nobody.
     let told = reauthenticate::<B, _>(border.silo, &border.silo.router, who).await;
     assert_eq!(told, Ok(()));
-    assert_eq!(submit(&border, At::B, &seven, get(7)).await, denied());
+    assert_eq!(submit(&border, At::B, &seven, get(7)).await, Some(DENIED));
     assert_eq!(
         submit(&border, At::B, &seven, get(8)).await,
         Some(replied(&0_u32))
@@ -503,7 +503,7 @@ async fn a_message_one_border_does_not_export_is_refused_there() {
         submit(&border, At::A, &token(), add(7)).await,
         Some(replied(&1_u32))
     );
-    assert_eq!(submit(&border, At::B, &token(), add(7)).await, denied());
+    assert_eq!(submit(&border, At::B, &token(), add(7)).await, Some(DENIED));
     assert_eq!(
         submit(&border, At::B, &token(), get(7)).await,
         Some(replied(&1_u32))
@@ -517,9 +517,13 @@ async fn a_message_one_border_does_not_export_is_refused_there() {
 fn the_supplied_plugs_ask_nothing_of_their_border() {
     fn unit<T: Debug + Clone + Copy + Default + PartialEq + Eq + Send + Sync + 'static>() {}
     fn held<T: Debug + Clone + PartialEq + Eq + Send + Sync + 'static>() {}
+    #[cfg(feature = "token")]
+    fn plug<T: Debug + Send + Sync + 'static>() {}
     unit::<GrantsFromSubject<A>>();
     unit::<CertificateAuthenticator<A>>();
     held::<RulePolicy<A>>();
     held::<AttributeTable<A>>();
     held::<ReplaceAttributes<A>>();
+    #[cfg(feature = "token")]
+    plug::<TokenAuthenticator<A>>();
 }
