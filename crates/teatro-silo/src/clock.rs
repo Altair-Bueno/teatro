@@ -14,17 +14,22 @@ use core::hash::Hasher;
 use core::time::Duration;
 
 pub use self::grain::Clock;
+#[doc(hidden)]
 pub use self::messages::Asking;
 pub use self::messages::ClockApi;
+#[doc(hidden)]
 pub use self::messages::ClockFull;
+#[doc(hidden)]
 pub use self::messages::Ended;
 pub use self::messages::Flush;
 pub use self::messages::Flushed;
 pub use self::messages::Missed;
+#[doc(hidden)]
 pub use self::messages::Settle;
 pub use self::messages::Sleeping;
 pub use self::messages::Slots;
 use self::messages::Steer;
+#[doc(hidden)]
 pub use self::messages::Tick;
 pub use self::messages::WakeAt;
 pub(crate) use self::tasks::Posts;
@@ -34,8 +39,8 @@ pub(crate) use self::tasks::shared;
 use crate::binding::Capacity;
 use crate::config::HostConfig;
 pub use crate::flavor::ClockFlavor;
-pub use crate::flavor::Local;
-pub use crate::flavor::Shared;
+pub(crate) use crate::flavor::Local;
+pub(crate) use crate::flavor::Shared;
 
 /// What a [`Clock`] holds for one grain it wakes: how to tell that grain it
 /// is due, and what tells it apart from every other grain the clock wakes,

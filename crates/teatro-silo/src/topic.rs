@@ -58,18 +58,25 @@ mod subscribers;
 
 use core::fmt;
 
+#[doc(hidden)]
 pub use fanout::Fanout;
+#[doc(hidden)]
 pub use fanout::FanoutApi;
+#[doc(hidden)]
 pub use fanout::Forwards;
+#[doc(hidden)]
 pub use fanout::Reaches;
+#[doc(hidden)]
 pub use fanout::Spread;
 pub use hand_out::HandedOut;
+#[doc(hidden)]
 pub use hand_out::HandsOut;
 pub use sourced::SourcedBuilder;
 pub use sourced::SourcedHosts;
 pub use sourced::given_up;
 pub use stream::Publisher;
 pub use stream::Stream;
+#[doc(hidden)]
 pub use subscribers::Enlists;
 pub use subscribers::Sourced;
 pub use subscribers::Subscribers;

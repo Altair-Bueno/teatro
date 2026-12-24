@@ -15,30 +15,48 @@ use core::convert::Infallible;
 use core::fmt;
 use core::hash::Hash;
 
+#[doc(hidden)]
 pub use calls::Abandoned;
+#[doc(hidden)]
 pub use calls::Answer;
 pub(crate) use calls::Berth;
+#[doc(hidden)]
 pub use calls::Board;
+#[doc(hidden)]
 pub use calls::Callee;
+#[doc(hidden)]
 pub use calls::Calls;
+#[doc(hidden)]
 pub use calls::CallsApi;
 pub(crate) use calls::Departure;
+#[doc(hidden)]
 pub use calls::Expect;
+#[doc(hidden)]
 pub use calls::Forget;
+#[doc(hidden)]
 pub use calls::GivenBack;
+#[doc(hidden)]
 pub use calls::Landed;
 pub(crate) use calls::Landing;
+#[doc(hidden)]
 pub use calls::Load;
 pub(crate) use calls::Queues;
+#[doc(hidden)]
 pub use calls::Sort;
+#[doc(hidden)]
 pub use calls::Sound;
+#[doc(hidden)]
 pub use calls::TimeOut;
 pub(crate) use calls::Waits;
+#[doc(hidden)]
 pub use ingress::Connects;
 pub(crate) use ingress::Counted;
+#[doc(hidden)]
 pub use ingress::Ingress;
+#[doc(hidden)]
 pub use ingress::Seeks;
 pub(crate) use ingress::Served;
+#[doc(hidden)]
 pub use ingress::Serves;
 pub(crate) use ingress::local;
 pub(crate) use ingress::lose;
@@ -68,13 +86,13 @@ use teatro::runtime::Fingerprint;
 use teatro::system::DirectoryApi;
 use teatro::system::IngressApi;
 use teatro::system::LinkApi;
-pub use teatro::system::Loss;
-pub use teatro::system::Undeliverable;
+pub(crate) use teatro::system::Loss;
+pub(crate) use teatro::system::Undeliverable;
 
 use crate::binding::Channels as _;
 use crate::binding::Silo;
-use crate::config::ClusterConfig;
-use crate::growing::encode_growing;
+pub use crate::config::ClusterConfig;
+pub use crate::growing::encode_growing;
 use crate::host::ChannelsOf;
 use crate::host::Host;
 use crate::host::Reply;
@@ -286,6 +304,7 @@ pub struct Standalone;
 
 /// A [`Standalone`] silo was asked to encode or decode a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[doc(hidden)]
 pub struct Unencodable;
 
 impl fmt::Display for Unencodable {
@@ -328,12 +347,15 @@ pub type BufferOf<S> = <<S as Silo>::Cluster as Cluster>::Buffer;
 pub type PeerOf<S> = <<S as Silo>::Cluster as Cluster>::Peer;
 
 /// The host of a silo's links to its peers.
+#[doc(hidden)]
 pub type Links<S> = Host<LinkApi<BufferOf<S>, PeerOf<S>>, S>;
 
 /// The host of a silo's view of the directory.
+#[doc(hidden)]
 pub type Directory<S> = Host<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>;
 
 /// The host of a silo's ingress grain.
+#[doc(hidden)]
 pub type Ingresses<S> = Host<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
 
 /// How large an encoding may be, and how large its first attempt is.
@@ -492,6 +514,7 @@ pub trait Awaits<S: Silo, I: GrainInterface, M: Message> {
 
 /// How a grain of interface `I` on silo `S` answers message `M` from a
 /// caller on another silo.
+#[doc(hidden)]
 pub trait Replies<S: Silo, I: GrainInterface, M: Message> {
     /// The encoded reply, or `None` when it cannot cross a link.
     fn reply(codec: &CodecOf<S>, reply: &M::Reply, size: FrameSize) -> Option<BufferOf<S>>;
@@ -575,6 +598,7 @@ remote_wire!(SameAs<J>, J);
 pub(crate) struct Encoded<B>(pub(crate) B);
 
 /// Decodes the reply of one awaited call.
+#[doc(hidden)]
 pub type Decoder<S> = fn(&CodecOf<S>, &[u8]) -> Option<Reply>;
 
 /// The [`Decoder`] for replies to message `M` sent to grains of `I`.
@@ -753,3 +777,6 @@ impl<S: Silo> fmt::Debug for Joining<S> {
 /// capabilities it hosts.
 pub(crate) type Eligibility<S> =
     fn(&'static S, &CodecOf<S>, FrameSize) -> Vec<teatro::system::Eligible<BufferOf<S>>>;
+
+pub use crate::flavor::SharedRoute;
+pub use crate::flavor::SharedSilo;

@@ -129,3 +129,22 @@ impl Capacity {
         }
     }
 }
+
+#[doc(hidden)]
+pub use crate::activation::HostRemote;
+#[doc(hidden)]
+pub use crate::activation::HostsStateless;
+#[doc(hidden)]
+pub use crate::activation::HostsVirtual;
+#[doc(hidden)]
+pub use crate::activation::Pins;
+#[doc(hidden)]
+pub use crate::activation::PinsAll;
+#[doc(hidden)]
+pub use crate::activation::Pools;
+#[doc(hidden)]
+pub use crate::placement::Placed;
+#[doc(hidden)]
+pub use crate::tuple::Append;
+#[doc(hidden)]
+pub use crate::tuple::Prepend;

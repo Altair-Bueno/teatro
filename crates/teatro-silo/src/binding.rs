@@ -209,3 +209,6 @@ pub trait SendChannels: Channels {
         sender: &Self::Sender<T>,
     ) -> impl Future<Output = Option<Self::Permit<'_, T>>> + Send;
 }
+
+#[doc(hidden)]
+pub use crate::crash::Fatal;

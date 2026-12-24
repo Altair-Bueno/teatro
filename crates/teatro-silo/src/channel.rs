@@ -20,10 +20,14 @@ use teatro::system::Unsettled;
 
 pub use self::grain::Channel;
 pub use self::messages::ChannelApi;
+#[doc(hidden)]
 pub use self::messages::Delete;
+#[doc(hidden)]
 pub use self::messages::Keep;
 use self::messages::Kept;
+#[doc(hidden)]
 pub use self::messages::Turn;
+#[doc(hidden)]
 pub use self::messages::Watch;
 pub(crate) use self::tasks::Carry;
 pub(crate) use self::tasks::Routed;
@@ -47,6 +51,7 @@ use crate::host::recv_within;
 /// `I` through, as [`Route::channel`](crate::Route::channel) tells. Only an
 /// interface whose grains can live on another silo can have one, as the
 /// messages are kept encoded.
+#[doc(hidden)]
 pub struct Through<'a, I, S: Silo> {
     channel: &'a Host<ChannelApi<S>, S>,
     interface: PhantomData<fn(I)>,
@@ -196,3 +201,5 @@ where
         expires,
     })
 }
+
+pub use crate::config::ReplayConfig;
