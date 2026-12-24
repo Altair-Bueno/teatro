@@ -112,7 +112,7 @@ Moves and texts are separate commits, so that a review of a move only looks for 
 | Piece                 | Files                                                                                          | Starts                                 |
 | --------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------- |
 | 13. silo, other moves | `activator`, `clock`, `cluster`, `reminder`, `topic`, `channel`, `lookout.rs`                  | now                                    |
-| 14. silo, texts       | `silo`, `host`, `lifecycle`, `store`, `binding`, `seed`, then the modules of 13                | now, then after 13 and item 183        |
+| 14. silo, texts       | `silo`, `host`, `lifecycle`, `store`, `binding`, `seed`, then the modules of 13                | now, then after 13                     |
 | 16. the old names     | imports of the whole workspace, by a script from the hidden re-exports; the lint and the check | last, when nothing else is being built |
 
 Piece 16 also removes the re-exports of `MemoryStore` and `MemoryStores` from teatro-tokio and teatro-embassy, which have their path in teatro-silo.

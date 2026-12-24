@@ -418,7 +418,7 @@ pub async fn silos_use_their_own_pool_even_when_it_is_full<H: Harness>(binding: 
 
 /// A drain of one of the silos serving a key loses no message, and moves the
 /// one-way messages of the senders to the others. The drained silo still
-/// serves calls.
+/// serves calls to its pool, and sends those to its stateless grains on.
 ///
 /// Fails when a message of a drain is lost or run twice, or when a one-way
 /// message runs on the drained silo afterwards.
