@@ -10,10 +10,7 @@ eval "patches=($usage_patches)"
 fail() { echo "STOPPED: $*" >&2; exit 2; }
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] || fail "commit your changes first"
-only=()
-for package in "${packages[@]}"; do only+=("package($package)"); done
-joined="$(printf ' | %s' "${only[@]}")"
-nextest=(cargo nextest run --all-features -E "(${joined# | }) & ($usage_filter)")
+nextest=(cargo nextest run --all-features -E "$usage_filter")
 for package in "${packages[@]}"; do nextest+=(-p "$package"); done
 
 logs=target/prove
