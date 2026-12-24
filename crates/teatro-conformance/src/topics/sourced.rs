@@ -301,9 +301,9 @@ pub async fn sourced_items_of_a_silo_that_crashes_reach_every_subscriber<H: Harn
 /// The crash is played by losing every frame between the silos from then on
 /// and ending the lease.
 ///
-/// Breaks when a subscriber out of reach is given up despite
-/// [`delivery_attempts`](teatro_silo::SiloConfig), when the item is done
-/// without it, or when its attempts are offered to the others too.
+/// Breaks when an attempt that finds a subscriber out of reach is taken for
+/// an answer, when such a subscriber is given up within two response
+/// timeouts, or when its attempts are offered to the others too.
 pub async fn sourced_items_wait_for_a_subscriber_whose_silo_crashes<H: Harness>(
     binding: H::Binding,
 ) {
