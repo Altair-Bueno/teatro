@@ -9,15 +9,19 @@
 //!
 //! As seen on nats-server 2.14.11, a late acknowledgement settles the item, and
 //! a late negative one has it handed out again while another silo works on it.
-//! So a silo sends a negative one only while its ack wait cannot have passed.
+//! So a silo sends a negative one only while, as far as it knows, its ack wait
+//! has not passed. It counts from when it looked at the item: one that hung
+//! while the item waited in its connection may still send a late one, which
+//! repeats the item.
 //!
 //! Left out: a silo that is given an item it still works on, a progress that
-//! arrives late, two negative acknowledgements under way at once, and an
-//! acknowledgement that arrives after its silo stopped waiting for it or died.
-//! So is an operator who deletes the item or its consumer: a silo sees that as
-//! a server that confirms nothing.
+//! arrives later than in the step it is sent in, two negative acknowledgements
+//! under way at once, and an acknowledgement that arrives after its silo
+//! stopped waiting for it or died. So is an operator who deletes the item or
+//! its consumer: a silo sees that as a server that confirms nothing.
 
 use core::iter;
+use core::time::Duration;
 use std::collections::HashSet;
 
 use teatro_silo::HandedOut;
@@ -25,10 +29,17 @@ use teatro_silo::HandedOut;
 use super::Event;
 use super::Item;
 use super::Send;
+use super::heard_of;
+use super::left_to_give_back;
 
 const SILOS: usize = 2;
 /// The ack wait, in the steps in which time moves.
 const WAIT: u8 = 3;
+/// One such step, and the ack wait, on the clock of a silo.
+const STEP: Duration = Duration::from_secs(1);
+const ACK_WAIT: Duration = Duration::from_secs(3);
+/// What that clock shows at every step: the model counts back from there.
+const NOW: Duration = Duration::from_secs(100);
 
 /// What becomes of an acknowledgement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,8 +90,10 @@ enum Step {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Kept {
     Waiting,
-    /// Given to a silo, last heard of so many thirds of the ack wait ago.
+    /// Given to the silo `by`, or to one that refuses it, and last heard of so
+    /// many thirds of the ack wait ago.
     Held {
+        by: Option<usize>,
         thirds: u8,
     },
     Settled,
@@ -106,8 +119,29 @@ struct Work {
     ended: Option<HandedOut>,
     /// Whether an acknowledgement is on its way.
     asked: bool,
-    /// Whether the ack wait passed since the silo got the item.
-    late: bool,
+    /// How many thirds of the ack wait ago the server last heard of the item,
+    /// as far as the silo knows: no more than all of them.
+    silent: u8,
+    /// Whether the ack wait passed while the server counted on the silo, which
+    /// cannot see it.
+    expired: bool,
+}
+
+impl Work {
+    fn heard(&self) -> Duration {
+        NOW - STEP * self.silent.into()
+    }
+
+    /// A sign of progress sent now is confirmed at once.
+    fn confirmed(&mut self) {
+        if heard_of(self.heard(), NOW, NOW, ACK_WAIT) == NOW {
+            self.silent = 0;
+        }
+    }
+
+    fn may_give_back(&self) -> bool {
+        !left_to_give_back(self.heard(), NOW, ACK_WAIT).is_zero()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -172,7 +206,10 @@ impl Stored {
         match step {
             Step::Pull { silo } => next.pull(silo)?,
             Step::Refuse { arrives } => {
-                next.kept = Kept::Held { thirds: 0 };
+                next.kept = Kept::Held {
+                    by: None,
+                    thirds: 0,
+                };
                 if arrives {
                     next.hand_out_again();
                 } else {
@@ -211,12 +248,16 @@ impl Stored {
         if self.giving == Giving::Free {
             self.giving = Giving::Given;
         }
-        self.kept = Kept::Held { thirds: 0 };
+        self.kept = Kept::Held {
+            by: Some(silo),
+            thirds: 0,
+        };
         self.works[silo] = Some(Work {
             item: Item::new(),
             ended: None,
             asked: false,
-            late: false,
+            silent: 0,
+            expired: false,
         });
         Ok(())
     }
@@ -238,7 +279,11 @@ impl Stored {
             Send::Progress => {
                 if !arrives {
                     self.giving = Giving::Faulted;
-                } else if let Kept::Held { thirds } = &mut self.kept {
+                    return Ok(());
+                }
+                // The server confirms it whoever has the item now.
+                work.confirmed();
+                if let Kept::Held { thirds, .. } = &mut self.kept {
                     *thirds = 0;
                 }
                 return Ok(());
@@ -250,8 +295,12 @@ impl Stored {
             }
             Send::GiveBack | Send::Leave => {}
         }
+        let gives_back = send == Send::GiveBack && work.may_give_back();
         let Work {
-            item, ended, late, ..
+            item,
+            ended,
+            expired,
+            ..
         } = work.clone();
         self.works[silo] = None;
         ensure(ended.is_some(), "stopped handing out before the end")?;
@@ -259,7 +308,8 @@ impl Stored {
             (send == Send::GiveBack) == (ended == Some(HandedOut::Again)),
             "gave back the wrong item, or not the right one",
         )?;
-        if send == Send::GiveBack && !late {
+        if gives_back {
+            ensure(!expired, "gave back what another silo may have")?;
             if arrives {
                 self.hand_out_again();
             } else {
@@ -294,8 +344,11 @@ impl Stored {
     }
 
     fn third(&mut self, arrives: bool) -> Result<(), Wrong> {
-        if let Kept::Held { thirds } = &mut self.kept {
+        if let Kept::Held { thirds, .. } = &mut self.kept {
             *thirds += 1;
+        }
+        for work in self.works.iter_mut().flatten() {
+            work.silent = WAIT.min(work.silent + 1);
         }
         for silo in 0..SILOS {
             if self.asked(silo) {
@@ -303,10 +356,10 @@ impl Stored {
             }
             self.tell(silo, Event::Due, arrives)?;
         }
-        if self.kept == (Kept::Held { thirds: WAIT }) {
+        if let Kept::Held { by, thirds: WAIT } = self.kept {
             self.kept = Kept::Waiting;
-            for work in self.works.iter_mut().flatten() {
-                work.late = true;
+            if let Some(work) = by.and_then(|silo| self.works[silo].as_mut()) {
+                work.expired = true;
             }
         }
         Ok(())
@@ -382,7 +435,7 @@ fn path(found: &[Found], last: usize) -> Vec<Step> {
     steps
 }
 
-/// Breaking [`Item`] shows as:
+/// Breaking [`Item`], or what a silo counts with, shows as:
 ///
 /// - "acknowledged what was not handed out": it acknowledges while still at
 ///   work, or takes `Again` for `Done`;
@@ -392,6 +445,8 @@ fn path(found: &[Found], last: usize) -> Vec<Step> {
 ///   work;
 /// - "gave back the wrong item, or not the right one": it leaves after `Again`,
 ///   or gives back an item that is done;
+/// - "gave back what another silo may have": [`heard_of`] counts a confirmation
+///   that came too late, or [`left_to_give_back`] allows too long;
 /// - "kept after it was confirmed" and "went on after it was over": as they
 ///   say;
 /// - "never ended": it waits for a server that does not answer, or counts the

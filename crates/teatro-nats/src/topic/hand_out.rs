@@ -56,10 +56,6 @@ use crate::config::NatsTopicConfig;
 use crate::timer::Timer;
 use crate::trace;
 
-/// How often a silo tells the servers within one ack wait that it still works
-/// on an item.
-const SIGNS: u32 = 3;
-
 /// Hands the items of topic `T` that the servers keep to its subscribers, of
 /// the types `L`: run [`serve`](Self::serve) while the silo does, or
 /// [`serve_local`](Self::serve_local) when its grains stay on one thread.
@@ -398,7 +394,9 @@ impl Pull {
             let Ok(Request { mut arriving, .. }) = request else {
                 return;
             };
-            // Ends the messages once the server knows of it.
+            // Ends the messages soon after the client sent this, without
+            // waiting for the server: an item still on its way is dropped,
+            // and comes again after its ack wait.
             if arriving.drain().await.is_err() {
                 return;
             }
@@ -528,8 +526,8 @@ struct Working<'a, C, B> {
     settling: Option<Told<'a>>,
     /// Resolves when the servers need another sign of progress.
     due: BoxFuture<'static, ()>,
-    /// When the last sign of progress that the servers confirmed was sent, or
-    /// else when the item was received.
+    /// When the servers last heard of the item, as [`item::heard_of`] counts
+    /// it, or else when it was received.
     heard: Duration,
 }
 
@@ -553,7 +551,8 @@ impl<'a, C, B: Future<Output = HandedOut> + Unpin> Working<'a, C, B> {
         if let Some((at, confirmed)) = answered(&mut self.progress, cx)
             && confirmed
         {
-            self.heard = self.heard.max(at);
+            let now = self.serving.timer.now();
+            self.heard = item::heard_of(self.heard, at, now, self.serving.ack_wait);
         }
         if let Some((_, confirmed)) = answered(&mut self.settling, cx) {
             return Poll::Ready(if confirmed {
@@ -634,7 +633,7 @@ async fn confirmed(
 impl<C> Serving<C> {
     /// Resolves when a sign of progress is due.
     fn due(&self) -> BoxFuture<'static, ()> {
-        Box::pin(self.timer.sleep(self.ack_wait / SIGNS))
+        Box::pin(self.timer.sleep(self.ack_wait / item::SIGNS))
     }
 
     /// The item in `message`.
@@ -659,8 +658,7 @@ impl<C> Serving<C> {
         heard: Duration,
         delay: Option<Duration>,
     ) {
-        let latest = self.ack_wait.saturating_sub(self.ack_wait / SIGNS);
-        let left = latest.saturating_sub(self.timer.now().saturating_sub(heard));
+        let left = item::left_to_give_back(heard, self.timer.now(), self.ack_wait);
         if left.is_zero() || self.client.connection_state() != State::Connected {
             return;
         }

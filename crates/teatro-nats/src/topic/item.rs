@@ -2,10 +2,45 @@
 //! subscriber: that it is still at work, that it is done, or that another silo
 //! may have the item.
 
+use core::time::Duration;
+
 use teatro_silo::HandedOut;
 
 #[cfg(test)]
 mod model;
+
+/// How often a silo tells the servers within one ack wait that it still works
+/// on an item.
+pub(crate) const SIGNS: u32 = 3;
+
+/// When the servers last heard of an item from this silo, as far as it knows:
+/// at `heard`, or later at `at`, when it sent the progress that it sees
+/// confirmed `now`.
+///
+/// The servers confirm progress of an item that they gave to another silo
+/// meanwhile too. So a confirmation says something only when less than
+/// `ack_wait` passed since `heard`, as they gave the item to nobody else until
+/// then.
+pub(crate) fn heard_of(
+    heard: Duration,
+    at: Duration,
+    now: Duration,
+    ack_wait: Duration,
+) -> Duration {
+    if now.saturating_sub(heard) < ack_wait {
+        heard.max(at)
+    } else {
+        heard
+    }
+}
+
+/// For how long from `now` on a silo may give an item back that the servers
+/// `heard` of. It is zero once most of `ack_wait` passed, as giving it back
+/// takes time too.
+pub(crate) fn left_to_give_back(heard: Duration, now: Duration, ack_wait: Duration) -> Duration {
+    let latest = ack_wait.saturating_sub(ack_wait / SIGNS);
+    latest.saturating_sub(now.saturating_sub(heard))
+}
 
 /// What happened to an item since the silo pulled it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,5 +116,34 @@ impl Item {
         };
         self.state = state;
         send
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    const ACK_WAIT: Duration = Duration::from_secs(30);
+    const HEARD: Duration = Duration::from_secs(100);
+    const NANO: Duration = Duration::from_nanos(1);
+
+    #[rstest]
+    #[case::just_before_the_ack_wait_passed(ACK_WAIT.saturating_sub(NANO), true)]
+    #[case::when_it_passed(ACK_WAIT, false)]
+    fn progress_counts_only_when_confirmed_within_the_ack_wait(
+        #[case] later: Duration,
+        #[case] counts: bool,
+    ) {
+        let at = HEARD + ACK_WAIT / SIGNS;
+        let expected = if counts { at } else { HEARD };
+        assert_eq!(heard_of(HEARD, at, HEARD + later, ACK_WAIT), expected);
+    }
+
+    #[test]
+    fn an_older_progress_takes_nothing_back() {
+        let at = HEARD - NANO;
+        assert_eq!(heard_of(HEARD, at, HEARD, ACK_WAIT), HEARD);
     }
 }
