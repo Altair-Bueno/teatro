@@ -120,7 +120,7 @@ impl Virtual for Room {}
 
 impl<C: LocalOnSilo<LampApi, Switch>> LocalHandle<Light, C> for Room {
     async fn handle(&mut self, Light { lamp }: Light, cx: &mut C) -> Result<bool, CallError> {
-        cx.call_local(&lamp, Switch { on: true }).await
+        cx.call_on_silo(&lamp, Switch { on: true }).await
     }
 }
 
@@ -217,7 +217,7 @@ fn an_expected_call_is_answered_by_the_expectation_alone() {
 
     stage
         .on(Light { lamp: 1 })
-        .calls_local::<LampApi, _>(&1, Switch { on: true }, Ok(true))
+        .calls_on_silo::<LampApi, _>(&1, Switch { on: true }, Ok(true))
         .replies(true)
         .run();
 
@@ -238,7 +238,7 @@ fn a_hosted_grain_can_be_replaced() {
 
 #[test]
 #[should_panic(
-    expected = "unexpected local call of `test.hosting.lamp.switch` to `test.hosting.lamp` 2"
+    expected = "unexpected on-silo call of `test.hosting.lamp.switch` to `test.hosting.lamp` 2"
 )]
 fn a_call_to_a_capability_nobody_hosts_fails_the_turn() {
     lit_room().on(Light { lamp: 2 }).run();
@@ -315,7 +315,7 @@ fn a_reminder_whose_forgetting_failed_still_fires() {
     stage.on(Arm).sets_reminder(DIM, IN_A_SECOND).run();
     stage
         .on(Disarm)
-        .calls_local::<RoomTimer, _>(&(GrainId::new(1), DIM), Stop, Err(CallError::NoReply))
+        .calls_on_silo::<RoomTimer, _>(&(GrainId::new(1), DIM), Stop, Err(CallError::NoReply))
         .fails(CallError::NoReply)
         .run();
 
@@ -360,13 +360,13 @@ fn a_reminder_set_under_another_name_fails_the_turn() {
 }
 
 #[test]
-#[should_panic(expected = "unexpected local call of `_teatro.timer.start`")]
+#[should_panic(expected = "unexpected on-silo call of `_teatro.timer.start`")]
 fn a_reminder_no_turn_expects_fails_the_turn() {
     Stage::<Room>::new(1).on(Remind).run();
 }
 
 #[test]
-#[should_panic(expected = "unexpected local call of `_teatro.timer.stop`")]
+#[should_panic(expected = "unexpected on-silo call of `_teatro.timer.stop`")]
 fn a_forgetting_no_turn_expects_fails_the_turn() {
     Stage::<Room>::new(1).on(Unremind).run();
 }

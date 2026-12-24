@@ -914,7 +914,7 @@ duplicate! {
                     after: scan.cursor().map(|cursor| cursor.as_bytes().to_vec()),
                     limit: scan.limit(),
                 };
-                let scanned = on_silo_trait::<DatabaseApi, ScanRows>::call_local(cx, &(), rows)
+                let scanned = on_silo_trait::<DatabaseApi, ScanRows>::call_on_silo(cx, &(), rows)
                     .await
                     .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
                 Ok(store.page(&scan, scanned))
@@ -1002,7 +1002,7 @@ duplicate! {
             let store = &*self;
             async move {
                 let row = store.row(cx)?;
-                let stored = on_silo_trait::<DatabaseApi, LoadRow>::call_local(cx, &(), LoadRow(row))
+                let stored = on_silo_trait::<DatabaseApi, LoadRow>::call_on_silo(cx, &(), LoadRow(row))
                     .await
                     .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
                 store.decode(stored)
@@ -1030,7 +1030,7 @@ duplicate! {
                     value,
                     expected,
                 };
-                let outcome = on_silo_trait::<DatabaseApi, SaveRow>::call_local(cx, &(), save)
+                let outcome = on_silo_trait::<DatabaseApi, SaveRow>::call_on_silo(cx, &(), save)
                     .await
                     .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
                 Ok(Saved { grain, outcome })
@@ -1053,7 +1053,7 @@ duplicate! {
             async move {
                 let row = store.row(cx)?;
                 let clear = ClearRow { row, expected };
-                on_silo_trait::<DatabaseApi, ClearRow>::call_local(cx, &(), clear)
+                on_silo_trait::<DatabaseApi, ClearRow>::call_on_silo(cx, &(), clear)
                     .await
                     .map_err(|unanswered| StoreError::Database(unanswered.into()))
             }

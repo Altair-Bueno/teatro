@@ -145,7 +145,7 @@ impl<I: GrainInterface<Placement = SiloOnly>> Capability for I {}
 /// grains that need it.
 pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message> {
     /// Ask the capability grain `key` to handle `msg`.
-    fn call_local(
+    fn call_on_silo(
         &mut self,
         key: &C::Key,
         msg: M,
@@ -155,7 +155,7 @@ pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message> {
 /// [`LocalOnSilo`] for work-stealing executors.
 pub trait OnSilo<C: Capability + Accepts<M>, M: Message> {
     /// Ask the capability grain `key` to handle `msg`.
-    fn call_local(
+    fn call_on_silo(
         &mut self,
         key: &C::Key,
         msg: M,

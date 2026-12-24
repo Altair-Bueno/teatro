@@ -30,8 +30,8 @@ use teatro_system::Topic;
 use crate::context::CallAnswer;
 use crate::context::CalledColocated;
 use crate::context::CalledInto;
-use crate::context::CalledLocal;
-use crate::context::LocalAnswer;
+use crate::context::CalledOnSilo;
+use crate::context::OnSiloAnswer;
 use crate::context::SendAnswer;
 use crate::context::Sent;
 use crate::context::Subscribed;
@@ -39,7 +39,7 @@ use crate::context::Unsubscribed;
 use crate::context::call_colocated_effect;
 use crate::context::call_effect;
 use crate::context::call_into_effect;
-use crate::context::call_local_effect;
+use crate::context::on_silo_effect;
 use crate::context::send_effect;
 use crate::context::subscribe_effect;
 use crate::context::unsubscribe_effect;
@@ -272,7 +272,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
 
     /// The grain calls capability `C` with key `key` on its silo with
     /// `msg`, and gets `reply`.
-    pub fn calls_local<C, N>(
+    pub fn calls_on_silo<C, N>(
         mut self,
         key: &C::Key,
         msg: N,
@@ -282,11 +282,11 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         C: Capability<Key: Send> + Accepts<N>,
         N: Message<Reply: Send> + PartialEq + fmt::Debug + Send,
     {
-        let description = format!("{} {msg:?}", call_local_effect::<C, N>(key));
+        let description = format!("{} {msg:?}", on_silo_effect::<C, N>(key));
         let expected = (key.clone(), msg);
         self.cx()
             .script
-            .expect::<CalledLocal<C, N>, LocalAnswer<N>>(
+            .expect::<CalledOnSilo<C, N>, OnSiloAnswer<N>>(
                 description,
                 move |(key, msg, PhantomData)| {
                     equal("the key", key, &expected.0)?;
@@ -299,7 +299,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
 
     /// The grain calls capability `C` with key `key` on its silo with a
     /// message `predicate` accepts, and gets `reply`.
-    pub fn calls_local_where<C, N>(
+    pub fn calls_on_silo_where<C, N>(
         mut self,
         key: &C::Key,
         predicate: impl Fn(&N) -> bool + Send + 'static,
@@ -309,12 +309,12 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         C: Capability<Key: Send> + Accepts<N>,
         N: Message<Reply: Send>,
     {
-        let description = call_local_effect::<C, N>(key).to_string();
+        let description = on_silo_effect::<C, N>(key).to_string();
         let expected = key.clone();
         let msg = satisfying(predicate);
         self.cx()
             .script
-            .expect::<CalledLocal<C, N>, LocalAnswer<N>>(
+            .expect::<CalledOnSilo<C, N>, OnSiloAnswer<N>>(
                 description,
                 move |(key, sent, PhantomData)| {
                     equal("the key", key, &expected)?;
@@ -339,7 +339,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         let msg = exactly(msg);
         self.cx()
             .script
-            .expect::<CalledColocated<C, N>, LocalAnswer<N>>(
+            .expect::<CalledColocated<C, N>, OnSiloAnswer<N>>(
                 description,
                 move |(sent, PhantomData)| msg(sent),
                 move |_| reply,
@@ -363,14 +363,14 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         let wire = self.cx().wire.clone();
         let description = format!(
             "{} {name:?} on {schedule:?}",
-            call_local_effect::<TimerApi<G::Interface, G::Mailbox>, Start<G::Interface, G::Mailbox>>(
+            on_silo_effect::<TimerApi<G::Interface, G::Mailbox>, Start<G::Interface, G::Mailbox>>(
                 &key
             )
         );
-        self.cx().script.expect_with_script::<CalledLocal<
+        self.cx().script.expect_with_script::<CalledOnSilo<
             TimerApi<G::Interface, G::Mailbox>,
             Start<G::Interface, G::Mailbox>,
-        >, LocalAnswer<Start<G::Interface, G::Mailbox>>>(
+        >, OnSiloAnswer<Start<G::Interface, G::Mailbox>>>(
             description,
             move |(reminder, start, PhantomData)| {
                 equal("the reminder", reminder, &key)?;
@@ -402,11 +402,11 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         let key = (self.stage.grain_id().clone(), name);
         let description = format!(
             "{} {name:?}",
-            call_local_effect::<TimerApi<G::Interface, G::Mailbox>, Stop>(&key)
+            on_silo_effect::<TimerApi<G::Interface, G::Mailbox>, Stop>(&key)
         );
         self.cx()
             .script
-            .expect::<CalledLocal<TimerApi<G::Interface, G::Mailbox>, Stop>, LocalAnswer<Stop>>(
+            .expect::<CalledOnSilo<TimerApi<G::Interface, G::Mailbox>, Stop>, OnSiloAnswer<Stop>>(
                 description,
                 move |(reminder, _, PhantomData)| equal("the reminder", reminder, &key),
                 |_| Ok(()),

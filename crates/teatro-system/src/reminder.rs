@@ -152,7 +152,7 @@ pub trait LocalSetReminder<G: Interfaces>:
     {
         let timer = (self.id().clone(), name);
         let start = StartOf::<G>::new(schedule, G::mail(msg)).with_ttl(M::TTL);
-        async move { LocalOnSilo::<TimersOf<G>, _>::call_local(self, &timer, start).await }
+        async move { LocalOnSilo::<TimersOf<G>, _>::call_on_silo(self, &timer, start).await }
     }
 
     /// Forget the reminder of this grain called `name`, if there is one.
@@ -162,7 +162,7 @@ pub trait LocalSetReminder<G: Interfaces>:
     /// reply, may be kept after it: see [`Stop`].
     fn forget(&mut self, name: ReminderName) -> impl Future<Output = Result<(), CallError>> {
         let timer = (self.id().clone(), name);
-        async move { LocalOnSilo::<TimersOf<G>, _>::call_local(self, &timer, Stop).await }
+        async move { LocalOnSilo::<TimersOf<G>, _>::call_on_silo(self, &timer, Stop).await }
     }
 }
 
@@ -201,7 +201,7 @@ pub trait SetReminder<G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key
     {
         let timer = (self.id().clone(), name);
         let start = StartOf::<G>::new(schedule, G::mail(msg)).with_ttl(M::TTL);
-        async move { OnSilo::<TimersOf<G>, _>::call_local(self, &timer, start).await }
+        async move { OnSilo::<TimersOf<G>, _>::call_on_silo(self, &timer, start).await }
     }
 
     /// Forget the reminder of this grain called `name`, if there is one.
@@ -211,7 +211,7 @@ pub trait SetReminder<G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key
     /// reply, may be kept after it: see [`Stop`].
     fn forget(&mut self, name: ReminderName) -> impl Future<Output = Result<(), CallError>> + Send {
         let timer = (self.id().clone(), name);
-        async move { OnSilo::<TimersOf<G>, _>::call_local(self, &timer, Stop).await }
+        async move { OnSilo::<TimersOf<G>, _>::call_on_silo(self, &timer, Stop).await }
     }
 }
 

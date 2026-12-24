@@ -282,7 +282,7 @@ fn a_reminder_expected_as_a_local_call_fails_the_turn() {
     type CrierStart = Start<CrierApi, <Crier as Interfaces>::Mailbox>;
     crier()
         .on(Remember)
-        .calls_local_where::<CrierTimer, CrierStart>(&(GrainId::new(1), LETTER), |_| true, Ok(()))
+        .calls_on_silo_where::<CrierTimer, CrierStart>(&(GrainId::new(1), LETTER), |_| true, Ok(()))
         .replies(())
         .run();
 }

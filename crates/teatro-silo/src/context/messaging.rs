@@ -199,7 +199,7 @@ where
     C: Capability<Key: Hash> + Accepts<M>,
     M: Message<Reply: Send>,
 {
-    fn call_local(
+    fn call_on_silo(
         &mut self,
         key: &C::Key,
         msg: M,
@@ -221,7 +221,7 @@ where
     S: SharedRoute<C>,
     C::Key: Send,
 {
-    fn call_local(
+    fn call_on_silo(
         &mut self,
         key: &C::Key,
         msg: M,

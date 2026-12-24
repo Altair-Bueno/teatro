@@ -181,17 +181,17 @@ pub(crate) type Unsubscribed<T, J, R> =
 
 /// What a call to a capability on the silo passes: the capability's key
 /// and the message, tagged with the capability.
-pub(crate) type CalledLocal<C, M> = (<C as GrainInterface>::Key, M, PhantomData<fn() -> C>);
+pub(crate) type CalledOnSilo<C, M> = (<C as GrainInterface>::Key, M, PhantomData<fn() -> C>);
 
 /// What a call to the colocated capability passes: the message, tagged
 /// with the capability.
 pub(crate) type CalledColocated<C, M> = (M, PhantomData<fn() -> C>);
 
 /// What a call to a capability gets back.
-pub(crate) type LocalAnswer<M> = Result<<M as Message>::Reply, CallError>;
+pub(crate) type OnSiloAnswer<M> = Result<<M as Message>::Reply, CallError>;
 
-pub(crate) fn call_local_effect<C: GrainInterface, M: Message>(key: &C::Key) -> Effect {
-    Effect::new(Kind::CallLocal, C::NAME, M::NAME, key)
+pub(crate) fn on_silo_effect<C: GrainInterface, M: Message>(key: &C::Key) -> Effect {
+    Effect::new(Kind::CallOnSilo, C::NAME, M::NAME, key)
 }
 
 pub(crate) fn call_colocated_effect<C: GrainInterface, M: Message>(key: &C::Key) -> Effect {
@@ -208,7 +208,7 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
         key: &C::Key,
         args: A,
         msg: impl FnOnce(A) -> M,
-    ) -> LocalAnswer<M>
+    ) -> OnSiloAnswer<M>
     where
         C: Capability<Request: From<M>>,
         M: Message,
@@ -240,13 +240,13 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
         key: &C::Key,
         args: A,
         msg: impl FnOnce(A) -> M,
-    ) -> LocalAnswer<M>
+    ) -> OnSiloAnswer<M>
     where
         C: Capability<Request: From<M>>,
         M: Message,
         A: 'static,
     {
-        if !self.script.next_matches::<A, LocalAnswer<M>>(&args) && self.hosts.hosts::<C>(key) {
+        if !self.script.next_matches::<A, OnSiloAnswer<M>>(&args) && self.hosts.hosts::<C>(key) {
             if let Some(reply) = self.hosts.ask::<C, M>(key, msg(args)) {
                 return reply;
             }
@@ -452,13 +452,13 @@ duplicate! {
         C: Capability<Key: 'static> + Accepts<M>,
         M: Message<Reply: 'static maybe_send> maybe_send,
     {
-        fn call_local(
+        fn call_on_silo(
             &mut self,
             key: &C::Key,
             msg: M,
-        ) -> impl Future<Output = LocalAnswer<M>> maybe_send {
-            let effect = call_local_effect::<C, M>(key);
-            ready(self.call_capability::<C, M, CalledLocal<C, M>>(
+        ) -> impl Future<Output = OnSiloAnswer<M>> maybe_send {
+            let effect = on_silo_effect::<C, M>(key);
+            ready(self.call_capability::<C, M, CalledOnSilo<C, M>>(
                 &effect,
                 key,
                 (key.clone(), msg, PhantomData),
@@ -473,7 +473,7 @@ duplicate! {
         C: Capability<Key = <G::Interface as GrainInterface>::Key> + Accepts<M>,
         M: Message<Reply: 'static maybe_send> maybe_send,
     {
-        fn call_colocated(&mut self, msg: M) -> impl Future<Output = LocalAnswer<M>> maybe_send {
+        fn call_colocated(&mut self, msg: M) -> impl Future<Output = OnSiloAnswer<M>> maybe_send {
             let key = self.id().key().clone();
             let effect = call_colocated_effect::<C, M>(&key);
             ready(self.call_capability::<C, M, CalledColocated<C, M>>(

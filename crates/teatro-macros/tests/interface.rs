@@ -812,7 +812,7 @@ impl Activation for Desk {
 }
 
 impl OnSilo<PingerReminders, Start<PingerApi, PingerMail>> for Desk {
-    fn call_local(
+    fn call_on_silo(
         &mut self,
         (_, name): &(GrainId<PingerApi>, ReminderName),
         start: Start<PingerApi, PingerMail>,
@@ -823,7 +823,7 @@ impl OnSilo<PingerReminders, Start<PingerApi, PingerMail>> for Desk {
 }
 
 impl OnSilo<PingerReminders, Stop> for Desk {
-    fn call_local(
+    fn call_on_silo(
         &mut self,
         (_, name): &(GrainId<PingerApi>, ReminderName),
         Stop: Stop,

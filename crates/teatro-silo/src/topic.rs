@@ -569,7 +569,7 @@ macro_rules! flavor {
                 cx: &mut Cx<S, StreamApi<T>>,
             ) -> Result<(), NoReply> {
                 let stream = cx.id().key().clone();
-                let reached = $on_silo::<FanoutApi<T>, Reaches>::call_local(
+                let reached = $on_silo::<FanoutApi<T>, Reaches>::call_on_silo(
                     cx,
                     &stream,
                     Reaches(subscribers),
@@ -620,7 +620,7 @@ macro_rules! flavor {
                     types: self.types.clone(),
                 };
                 let _fanout_gone =
-                    $on_silo::<FanoutApi<T>, Spread<T>>::call_local(cx, &stream, spread).await;
+                    $on_silo::<FanoutApi<T>, Spread<T>>::call_on_silo(cx, &stream, spread).await;
                 Ok(())
             }
         }

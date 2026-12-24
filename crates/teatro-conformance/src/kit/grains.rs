@@ -546,7 +546,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Feel, Cx<Kit<B>, EchoApi>> for Echo {
         Feel { bus }: Feel,
         cx: &mut Cx<Kit<B>, EchoApi>,
     ) -> Result<Result<u32, CallError>, Infallible> {
-        Ok(LocalOnSilo::<BusApi, Sense>::call_local(cx, &bus, Sense).await)
+        Ok(LocalOnSilo::<BusApi, Sense>::call_on_silo(cx, &bus, Sense).await)
     }
 }
 

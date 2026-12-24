@@ -147,7 +147,7 @@ where
     ) -> Result<(), DeviceError> {
         on_bus(cx, WritePower { power }).await?;
         self.power = Some(power);
-        let due = LocalOnSilo::<DeviceSettingsApi, _>::call_local(cx, &(), GetVerifyAfter)
+        let due = LocalOnSilo::<DeviceSettingsApi, _>::call_on_silo(cx, &(), GetVerifyAfter)
             .await
             .map_err(|_unanswered| DeviceError::Unavailable)?;
         cx.remind(VERIFY_REMINDER, Schedule::once(due), VerifyPower)

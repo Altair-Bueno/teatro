@@ -205,7 +205,7 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
             let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
+            async move { on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await.map_err(NoReply::from) }
         }
     }
 
@@ -219,7 +219,7 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> maybe_send {
             let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
+            async move { on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await.map_err(NoReply::from) }
         }
     }
 
@@ -233,7 +233,7 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
             let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
+            async move { on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await.map_err(NoReply::from) }
         }
     }
 
@@ -247,7 +247,7 @@ duplicate! {
             cx: &mut C,
         ) -> impl Future<Output = Result<Located<KitPeer>, NoReply>> maybe_send {
             let me = self.me;
-            async move { on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from) }
+            async move { on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await.map_err(NoReply::from) }
         }
     }
 }
@@ -269,10 +269,10 @@ duplicate! {
         ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> maybe_send {
             let me = self.me;
             async move {
-                if on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, Hung(me, Asked::Renewal)).await? {
+                if on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, Hung(me, Asked::Renewal)).await? {
                     pending::<()>().await;
                 }
-                on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await.map_err(NoReply::from)
+                on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await.map_err(NoReply::from)
             }
         }
     }
@@ -289,9 +289,9 @@ duplicate! {
             let me = self.me;
             async move {
                 let asked = Asked::from(&msg);
-                let answer = on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, msg).await;
+                let answer = on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await;
                 if answer.is_err()
-                    && on_silo_trait::<KitClaimsApi, _>::call_local(cx, &me, Hung(me, asked)).await?
+                    && on_silo_trait::<KitClaimsApi, _>::call_on_silo(cx, &me, Hung(me, asked)).await?
                 {
                     pending::<()>().await;
                 }

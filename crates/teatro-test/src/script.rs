@@ -82,7 +82,7 @@ pub enum Kind {
     /// The end of a subscription to a stream.
     Unsubscribe,
     /// A call to a capability on the grain's silo.
-    CallLocal,
+    CallOnSilo,
     /// A call to the capability that shares the grain's key.
     CallColocated,
 }
@@ -95,7 +95,7 @@ impl fmt::Display for Kind {
             Self::CallInto => "call into",
             Self::Subscribe => "subscription",
             Self::Unsubscribe => "unsubscription",
-            Self::CallLocal => "local call",
+            Self::CallOnSilo => "on-silo call",
             Self::CallColocated => "colocated call",
         })
     }
