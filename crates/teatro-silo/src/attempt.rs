@@ -437,16 +437,17 @@ macro_rules! attempts {
             }
 
             /// Have a task tell `answer` how the grain of `J` with the encoded
-            /// `key` got on with an attempt of the silo's persistent channel,
-            /// handed over by `handed`; `false` when the silo's spawner had no
-            /// room for the task. The task ends by the time that nobody waits
-            /// for the answer any more, `timeout` from now.
+            /// `key` got on with `attempt`, one of the silo's persistent channel,
+            /// which `hand` hands over as made now; `false` when the silo's
+            /// spawner had no room for the task. The task ends by the time that
+            /// nobody waits for the answer any more: a response timeout after
+            /// the attempt's limit.
             fn carry_with<J, S, H>(
                 silo: &'static S,
                 key: &[u8],
-                (first, timeout): (u64, Duration),
+                attempt: Attempt<Vec<u8>>,
                 answer: ReplySender<S>,
-                hand: impl FnOnce(J::Key) -> H,
+                hand: impl FnOnce(&'static S, J::Key, Attempt<Vec<u8>>, Duration) -> H,
             ) -> bool
             where
                 J: GrainInterface,
@@ -455,16 +456,19 @@ macro_rules! attempts {
                 H: Future<Output = Option<Progress>> $($send)* + 'static,
                 $($remote)*
             {
+                let asked = silo.binding().now();
                 let tell = |answer: &ReplySender<S>, progress: Progress| {
                     let progress = Ok(Reply(Box::new(progress)));
                     let _nobody_waits = ChannelsOf::<S>::try_send(answer, progress);
                 };
                 let key = silo.network().and_then(|network| network.codec.decode(key).ok());
                 let Some(key) = key else {
+                    let first = attempt.entries.first().map_or(0, |entry| entry.position);
                     tell(&answer, held(first, Unrunnable::Undecodable));
                     return true;
                 };
-                let handed = hand(key);
+                let timeout = attempt.limit.saturating_add(silo.config().response_timeout);
+                let handed = hand(silo, key, attempt, asked);
                 let timeout = silo.binding().sleep(timeout);
                 let task: $task = Box::pin(async move {
                     if let Either::Left((Some(progress), _)) = select(pin!(handed), pin!(timeout)).await {
@@ -472,13 +476,6 @@ macro_rules! attempts {
                     }
                 });
                 spawn_detached(silo, task)
-            }
-
-            /// The first position of `attempt`, and how long to wait for what
-            /// came of it.
-            fn terms<S: Silo, B>(silo: &S, attempt: &Attempt<B>) -> (u64, Duration) {
-                let first = attempt.entries.first().map_or(0, |entry| entry.position);
-                (first, attempt.limit.saturating_add(silo.config().response_timeout))
             }
 
             /// How the attempts for grains of `J`, some of which this silo runs,
@@ -492,9 +489,7 @@ macro_rules! attempts {
                 $($remote)*
             {
                 Ok(routed_by::<J, S>(silo, |silo, key, attempt, answer| {
-                    let terms = terms(silo, &attempt);
-                    let asked = silo.binding().now();
-                    carry_with::<J, S, _>(silo, &key, terms, answer, |key| hand::<J, S, _>(silo, key, attempt, asked))
+                    carry_with::<J, S, _>(silo, &key, attempt, answer, hand::<J, S, _>)
                 }))
             }
 
@@ -508,9 +503,7 @@ macro_rules! attempts {
                 $($remote)*
             {
                 Ok(routed_by::<J, S>(silo, |silo, key, attempt, answer| {
-                    let terms = terms(silo, &attempt);
-                    let asked = silo.binding().now();
-                    carry_with::<J, S, _>(silo, &key, terms, answer, |key| hand_away::<J, S, _>(silo, key, attempt, asked))
+                    carry_with::<J, S, _>(silo, &key, attempt, answer, hand_away::<J, S, _>)
                 }))
             }
         }
