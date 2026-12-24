@@ -22,13 +22,9 @@ use super::machine::Ticket;
 use crate::binding::Silo;
 use crate::host::ReplySender;
 
-/// A persistent channel of a silo: it has its [log](teatro::system::LogApi)
-/// store the one-way messages for the interfaces routed through it, answers
-/// their senders, and has the grains run them, in order for each grain, until
-/// they are settled.
-///
-/// The grain only decides. Its runner, a task of its own, asks the log and the
-/// grains, and tells it how that went.
+/// The interface of a silo's persistent channel, as
+/// [`shared::channel`](crate::shared::channel) hosts it. What it promises is
+/// on the [page of channels](crate::channel).
 #[teatro::interface(name = "_teatro.channel", version = 1, key = (), placement = SiloOnly)]
 pub trait ChannelApi<S: Silo> {
     #[accepts]

@@ -487,51 +487,11 @@ where
 pub(crate) mod shared {
     use super::*;
 
-    /// Host the persistent channel of the silo, as `config` says.
-    ///
-    /// One-way messages for grains of an interface that the silo routes
-    /// through the host returned, `through outbox: OrderApi => orders` in
-    /// [`routes!`](crate::routes), are stored in the silo's
-    /// [`LogApi`] grain before their sender hears `Ok`,
-    /// and then run once in effect, in order for each grain: a turn that
-    /// was not saved, for a refused save or a crash, runs again. After a
-    /// restart the silo goes on with what its log still holds. Calls, and
-    /// outcomes of calls that go on with a message, never go through it.
-    ///
-    /// The grains of such an interface keep what they settled, as
-    /// [`Virtual::settled`](teatro::Virtual::settled) says, and a silo
-    /// that hosts one that does not is [not started](crate::NotStarted).
-    /// The silo needs a network, whose codec encodes the messages: one that
-    /// is alone joins a cluster of one.
-    ///
-    /// What a turn did outside its grain before its save failed or its
-    /// silo crashed is repeated, such as the messages it sent and the
-    /// requests to other services. A receiver does not recognise the
-    /// repeat, even behind a channel of its own, so one that must not
-    /// count it twice needs an id in the message. With
-    /// [`Defer`](teatro::Persistence::Defer) a crash repeats the whole
-    /// attempt. Restoring the database of the grains from a backup loses
-    /// what they settled since.
-    ///
-    /// A message with a time to live needs
-    /// [`Binding::since_epoch`](crate::Binding::since_epoch), and is
-    /// refused without it. Its time goes on in the log, also while the
-    /// silo is down, and once it is over the message does not run. That
-    /// holds only while the wall clock does not go back, from one start of
-    /// the silo to the next either.
-    ///
-    /// Only this silo hands out what its log holds: if it never starts
-    /// again, those messages wait for good. A message that its grain can
-    /// never run is [held](crate::Loss::Held), and one that always panics
-    /// takes down each silo that runs it, until a version that can run it
-    /// is deployed or it is
-    /// [deleted](crate::Client::delete_entry).
-    ///
-    /// These do not go through the channel: messages that are `#[silo_only]`,
-    /// interfaces placed [`SiloOnly`](teatro::SiloOnly), topic items,
-    /// firings of reminders, and what [`Client::deliver`](crate::Client::deliver),
-    /// [`Client::deliver_post`](crate::Client::deliver_post) and
-    /// [`Client::deliver_mail`](crate::Client::deliver_mail) are given.
+    /// Host the persistent channel of the silo, as `config` says. Route the
+    /// one-way messages of an interface `through` the host returned. A silo
+    /// without a network, or with a second channel, is
+    /// [not started](crate::lifecycle::NotStarted). See
+    /// [host a channel](crate::channel#host-a-channel).
     pub fn channel<S>(boot: &mut Boot<S>, config: ReplayConfig) -> Host<ChannelApi<S>, S>
     where
         S: SharedRoute<LogApi>,
@@ -550,7 +510,7 @@ pub(crate) mod local {
     use super::*;
 
     /// [`shared::channel`](crate::shared::channel), for grains that stay on
-    /// the current thread.
+    /// the current thread. See [host a channel](crate::channel#host-a-channel).
     pub fn channel<S>(boot: &mut Boot<S>, config: ReplayConfig) -> Host<ChannelApi<S>, S>
     where
         S: Route<LogApi>,
