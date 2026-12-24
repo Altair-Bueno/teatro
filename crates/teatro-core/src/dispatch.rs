@@ -13,59 +13,59 @@ use crate::grain::LifecycleApi;
 use crate::grain::LocalHandle;
 use crate::grain::Message;
 
-/// Whether a request runs as a [`LocalHandle`] or a [`LocalQuery`](crate::grain::LocalQuery) turn.
+/// How a request runs: next to others, or alone.
 ///
-/// Query turns of one activation run alongside each other; a write turn runs
-/// alone. A write turn holds the grain across its awaits, so a call that
-/// cycles back to a grain in a write turn waits until the response timeout
-/// ends the cycle with [`CallError::NoReply`](crate::CallError::NoReply).
+/// A write turn holds its grain while it awaits. A call that comes back to the
+/// grain waits for that turn, until the response timeout ends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Access {
-    /// Query turn: leaves the grain's own value unchanged, whatever messages
-    /// it sends. Never saved.
+    /// Next to the other queries of the activation, through
+    /// [`LocalQuery`](crate::grain::LocalQuery). Never saved.
     Read,
-    /// Handle turn: saved after it ends, whatever its outcome, unless it
-    /// succeeded and chose otherwise through [`Persist`](crate::Persist).
+    /// Alone, through [`LocalHandle`]. A virtual grain is saved afterwards,
+    /// unless the turn succeeded and [chose otherwise](crate::persistence).
     Write,
 }
 
-/// Runtime-side sink for the reply to message `M`.
+/// Takes the reply to a message `M`, to pass it to the caller.
 ///
-/// The runtime picks the representation: a responder on the silo moves the
-/// reply into the caller's slot, a wire responder encodes it with its codec.
-/// Either way it holds the reply until the turn is saved, or released, when the
-/// turn skipped or deferred its save; if the save fails the caller sees
-/// [`CallError::NoReply`](crate::CallError::NoReply).
+/// A runtime implements it, for example to encode the reply. It holds the reply
+/// until the turn is saved, unless the turn skipped or deferred its save. If
+/// the save fails, the caller gets
+/// [`CallError::NoReply`](crate::messaging::CallError::NoReply) instead.
 pub trait Respond<M: Message> {
-    /// Hand over the reply of a successful handler.
+    /// Hand over the reply of a handler that succeeded.
     fn respond(&mut self, reply: M::Reply);
 }
 
-/// Routes the mailbox enum of the grain's interface to its handlers.
+/// Runs the requests of a grain with its handlers.
 ///
-/// This is what the runtime calls; grain authors implement
-/// [`LocalHandle`] and [`LocalQuery`](crate::grain::LocalQuery) and let a derive generate this trait.
-///
-/// The runtime runs read requests through [`query`](Self::query), so several
-/// can share the activation, and write requests through
-/// [`dispatch`](Self::dispatch), alone.
+/// The derive `teatro::LocalDispatch` writes it from the handlers of the grain,
+/// and a runtime calls it: [`query`](Self::query) for requests that
+/// [`access`](Self::access) says are reads, several at once if it likes, and
+/// [`dispatch`](Self::dispatch) for the others, alone. [`Dispatch`] is the same
+/// with `Send` futures.
 pub trait LocalDispatch<C, R>: Grain {
-    /// The requests the grain takes: its interface's mailbox, or the union
-    /// of the mailboxes of every interface it implements.
+    /// The requests the grain takes: those of its interface, and of the others
+    /// it [implements](crate::grain::Interfaces).
     type Mailbox: From<<Self::Interface as GrainInterface>::Request>;
 
     /// Whether `request` needs a write turn.
     fn access(request: &Self::Mailbox) -> Access;
 
-    /// The request delivered as the first turn of every activation: the
-    /// [`Activated`] message, when the interface accepts it. The derive
-    /// overrides it for such interfaces.
+    /// The first request of every activation, if the grain takes
+    /// [`Activated`].
     #[must_use]
     fn activated() -> Option<Self::Mailbox> {
         None
     }
 
-    /// Run the handler for `request` and send its reply to `responder`.
+    /// Run the handler for `request` and send its reply to `responder`, if it
+    /// succeeds.
+    ///
+    /// # Errors
+    ///
+    /// The error of the handler.
     fn dispatch(
         &mut self,
         request: Self::Mailbox,
@@ -73,8 +73,12 @@ pub trait LocalDispatch<C, R>: Grain {
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Self::Error>>;
 
-    /// Run the query handler for a read `request` and send its reply to
-    /// `responder`. A write request is handed back as `Err`, unhandled.
+    /// Run the query handler for `request` and send its reply to `responder`.
+    ///
+    /// # Errors
+    ///
+    /// The request itself, not handled, if it needs a write turn. The inner
+    /// error is that of the handler.
     fn query(
         &self,
         request: Self::Mailbox,
@@ -83,24 +87,30 @@ pub trait LocalDispatch<C, R>: Grain {
     ) -> impl Future<Output = Result<Result<(), Self::Error>, Self::Mailbox>>;
 }
 
-/// [`LocalDispatch`] for work-stealing executors.
+/// [`LocalDispatch`] with `Send` futures, for an executor of several threads.
+///
+/// The derive `teatro::Dispatch` writes it.
 pub trait Dispatch<C, R>: Grain + Send + Sync {
-    /// The requests the grain takes: its interface's mailbox, or the union
-    /// of the mailboxes of every interface it implements.
+    /// The requests the grain takes: those of its interface, and of the others
+    /// it [implements](crate::grain::Interfaces).
     type Mailbox: From<<Self::Interface as GrainInterface>::Request> + Send;
 
     /// Whether `request` needs a write turn.
     fn access(request: &Self::Mailbox) -> Access;
 
-    /// The request delivered as the first turn of every activation: the
-    /// [`Activated`] message, when the interface accepts it. The derive
-    /// overrides it for such interfaces.
+    /// The first request of every activation, if the grain takes
+    /// [`Activated`].
     #[must_use]
     fn activated() -> Option<Self::Mailbox> {
         None
     }
 
-    /// Run the handler for `request` and send its reply to `responder`.
+    /// Run the handler for `request` and send its reply to `responder`, if it
+    /// succeeds.
+    ///
+    /// # Errors
+    ///
+    /// The error of the handler.
     fn dispatch(
         &mut self,
         request: Self::Mailbox,
@@ -108,8 +118,12 @@ pub trait Dispatch<C, R>: Grain + Send + Sync {
         responder: &mut R,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
 
-    /// Run the query handler for a read `request` and send its reply to
-    /// `responder`. A write request is handed back as `Err`, unhandled.
+    /// Run the query handler for `request` and send its reply to `responder`.
+    ///
+    /// # Errors
+    ///
+    /// The request itself, not handled, if it needs a write turn. The inner
+    /// error is that of the handler.
     fn query(
         &self,
         request: Self::Mailbox,
@@ -187,7 +201,7 @@ pub trait LocalServe<G: Grain, C, R, T = Declared>: GrainInterface {
     ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Request>>;
 }
 
-/// [`LocalServe`] for work-stealing executors.
+/// [`LocalServe`] with `Send` futures, for an executor of several threads.
 pub trait Serve<G: Grain, C, R, T = Declared>: GrainInterface {
     /// Whether `request` needs a write turn.
     fn access(request: &Self::Request) -> Access;
@@ -361,9 +375,12 @@ impl<J, T: Pick<M, N>, M, N> Pick<M, After<N>> for Also<J, T> {
     }
 }
 
-/// An [`Also`] list of interfaces, and the union of their mailboxes.
+/// The interfaces of a grain, as a list whose mailboxes make one.
+///
+/// The macros build the list. It is the bound of
+/// [`Interfaces::Implements`](crate::grain::Interfaces::Implements).
 pub trait Mailboxes {
-    /// An [`Also`] list of the mailboxes of the interfaces, in their order.
+    /// The mailboxes of the interfaces, in the same order.
     type Mail;
 }
 

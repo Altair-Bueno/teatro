@@ -1,38 +1,45 @@
-//! The contract between grains and the runtimes that host them.
+//! What a runtime implements and calls to host grains.
 //!
-//! Application code does not use this module directly: [`LocalDispatch`] and
-//! [`DecodeRequest`] are generated for each grain and interface, codecs
-//! implement [`Encode`] and [`Decode`], and the rest is implemented by
-//! runtimes.
+//! Open this module to write a runtime of your own, or a context that stands in
+//! for one in tests. Applications need nothing from here: the macros write the
+//! dispatch of their grains, and teatro-silo is the runtime.
+//!
+//! A runtime keeps the mailbox of each activation and runs its requests one
+//! after the other, or its queries side by side: [`Access`] says which. For
+//! each it calls [`LocalDispatch`] or [`Dispatch`], with a context and a
+//! [`Respond`] that takes the reply. It implements the traits that grains ask
+//! of their context, those of [`messaging`](crate::messaging),
+//! [`placement`](crate::placement) and [`persistence`](crate::persistence),
+//! once with `Send` futures and once without: neither follows from the other.
 //!
 //! # Rules every runtime follows
 //!
-//! - **Activation.** A virtual grain is activated from [`Default`] only when
-//!   its store answers that it was never stored. A store that cannot read what
-//!   it holds fails its turn, and the runtime never activates a grain whose
-//!   load produced [`NoReply`](crate::NoReply): saving a default over
-//!   unreadable state would erase it.
-//! - **Response timeout.** Every awaited reply resolves to
-//!   [`CallError::NoReply`](crate::CallError::NoReply) once a configured
-//!   timeout passed since the call was made, including calls to capabilities:
-//!   the call's wait for room counts. This also ends call cycles between grains
-//!   in write turns, which can never be let in.
-//! - **Refusals.** A call resolves to
-//!   [`CallError::Refused`](crate::CallError::Refused), or comes back as
-//!   [`Undelivered`](crate::Undelivered), only when its turn certainly never
-//!   started and never will, whichever silos it passed through. When the
-//!   runtime cannot tell, the call got no reply.
-//! - **Time to live.** The remaining [`Message::TTL`](crate::Message::TTL) is
-//!   decremented on the silo's monotonic clock while a request waits. A link
-//!   bounds a frame's transit by it, but the receiving silo restarts the
-//!   countdown from what was left when the frame left. Expired requests are
-//!   answered with [`CallError::Refused`](crate::CallError::Refused), and never
-//!   handled.
+//! - **Activation.** A virtual grain starts from [`Default`] only when its
+//!   store answers that it holds none. If the store cannot read what it holds,
+//!   or does not answer, the grain is not activated: saving a default would
+//!   erase it.
+//! - **Response timeout.** Every awaited reply ends with [`CallError::NoReply`]
+//!   once a configured time has passed since the call, its wait for room
+//!   included. This holds for calls to capabilities too. It is what ends a
+//!   cycle of calls between grains in write turns.
+//! - **Refusals.** A call ends with [`CallError::Refused`], or comes back as
+//!   [`Undelivered`] with it, only when its turn certainly never started and
+//!   never will, whichever silos it passed through. When the runtime cannot
+//!   tell, the call got no reply.
+//! - **Time to live.** What is left of [`Message::TTL`] goes down while a
+//!   request waits, on the monotonic clock of its silo. A link bounds the
+//!   transit of a frame by it. The receiving silo counts on from what was left
+//!   when the frame was sent. A request that expired is never handled, and is
+//!   answered with [`CallError::Refused`].
 //! - **Versions.** A silo serves every message its interfaces know, whatever
 //!   the version in the frame, and answers the rest with
-//!   [`CallError::Refused`](crate::CallError::Refused). Given a choice of
-//!   silos, the directory prefers one advertising a version at or above the
-//!   caller's.
+//!   [`CallError::Refused`]. Given a choice, the directory prefers a silo with
+//!   the version of the caller or a later one.
+//!
+//! [`CallError::NoReply`]: crate::messaging::CallError::NoReply
+//! [`CallError::Refused`]: crate::messaging::CallError::Refused
+//! [`Message::TTL`]: crate::grain::Message::TTL
+//! [`Undelivered`]: crate::messaging::Undelivered
 
 pub use crate::dispatch::Access;
 #[doc(hidden)]
@@ -96,19 +103,19 @@ pub use crate::wire::MessageInfo;
 #[doc(hidden)]
 pub use crate::wire::Reach;
 
-/// What a silo hosts, as seen by placement.
+/// What a silo hosts, as a [`Placement`](crate::placement::Placement) asks it.
 pub trait Capabilities {
-    /// Whether the silo hosts the capability grain `id`.
+    /// Whether the silo hosts the grain `id` of a capability.
     fn hosts<C: Capability>(&self, id: &GrainId<C>) -> bool;
 
-    /// Whether the grain `id` may live on the silo: it hosts the interface,
-    /// rather than only reaching grains of it on other silos, and the
-    /// placement of the interface allows `id` there.
+    /// Whether the grain `id` may live on the silo: it hosts the interface, and
+    /// the placement of the interface allows `id` there. Being able to reach
+    /// the grain on another silo does not count.
     fn may_host<J: GrainInterface>(&self, id: &GrainId<J>) -> bool;
 }
 
-/// The [`Activated`] message, delivered as the first turn of an activation
-/// of a grain whose interface accepts it.
+/// The [`Activated`] message, for the first turn of an activation. Only
+/// runtimes make one.
 #[must_use]
 pub const fn activated() -> Activated {
     Activated::new()

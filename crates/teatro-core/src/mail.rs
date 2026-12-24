@@ -55,8 +55,8 @@ pub trait DecodeRequest<D: Codec>: GrainInterface {
     }
 
     /// Decode the outcome of a call made with
-    /// [`LocalCallInto`](crate::LocalCallInto) into the
-    /// [`Outcome`](crate::Outcome) message identified by `message`: its
+    /// [`LocalCallInto`](crate::messaging::LocalCallInto) into the
+    /// [`Outcome`](crate::messaging::Outcome) message identified by `message`: its
     /// caller-supplied `context`, and the encoded reply, or why the call
     /// produced none.
     ///
@@ -90,7 +90,7 @@ pub trait EncodeRequest<D: Codec>: GrainInterface {
 }
 
 /// Decodes the union of the mailboxes of an [`Also`] list of interfaces,
-/// such as a grain's [`Implements`](crate::Interfaces::Implements): the
+/// such as a grain's [`Implements`](crate::grain::Interfaces::Implements): the
 /// first interface that knows a message decodes it.
 pub trait DecodeMail<D: Codec>: Mailboxes {
     /// Decode the message identified by `message` into the union.
