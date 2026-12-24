@@ -1,53 +1,195 @@
-//! The cluster's own topic backend, made of ordinary grains.
+//! Hosting topics: an item published on a stream reaches every grain
+//! subscribed to it.
 //!
-//! - [`Publisher`] serves [`TopicApi`] on every silo: it hands each item to the
-//!   [`Stream`] of its key.
-//! - [`Stream`] is the virtual grain behind [`StreamApi`]: it keeps which types
-//!   of subscriber the stream has, and hands each item to the [`Fanout`] of its
-//!   own silo.
-//! - [`Fanout`] serves [`FanoutApi`] on every silo: it passes an item on to the
-//!   [`Subscribers`] of each type. Types the silo knows get it as a typed
-//!   request; the others get it encoded, in a request to the silo the directory
-//!   names for their [`Subscribers`] grain.
-//! - [`Subscribers`] is the virtual grain behind [`SubscribersApi`]: it keeps
-//!   the subscribers of one type and sends each of them every item.
+//! This is the cluster's own topic backend, made of ordinary grains, with or
+//! without a network. What a [`Topic`](teatro::system::topic::Topic) is and how
+//! a grain subscribes are on [`teatro::system::topic`].
 //!
-//! A [`Subscribers`] grain or a subscriber that does not take an item is
-//! offered it again, as often as
-//! [`delivery_attempts`](crate::SiloConfig::delivery_attempts) says, whether
-//! it lives on this silo or another, and whether this silo knows its type or
-//! not: an attempt succeeds once its reply arrives. The attempts live in the
-//! memory of the silo making them. That silo [hears](Silo::undelivered) of
-//! an item given up on, once for each grain that missed it.
+//! # Host a topic
 //!
-//! A [`Subscribers`] grain takes an item by handing it, for all its
-//! subscribers, to one task, which shares it out among more. It refuses an
-//! item only when no task took it, and an offer expires once the fanout
-//! that made it waits for the reply no more, or as much later as it took to
-//! reach another silo. So an item offered again
-//! repeats only when a task took it but the reply telling so got lost or
-//! came too late.
+//! [`shared::topic`](crate::shared::topic) or
+//! [`local::topic`](crate::local::topic) hosts a topic, with one call of
+//! [`subscriber`](TopicBuilder::subscriber) for each type of grain that
+//! subscribes to it. In [`routes!`](crate::routes), `topic` routes what
+//! [`TopicHosts`] holds, and each type of subscriber takes a `stored` route of
+//! its own. The silo also hosts a [spawner](teatro::system::spawn::SpawnApi).
+//!
+//! ```
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::{Grain, LocalHandle, Virtual};
+//! # use teatro::messaging::NoReply;
+//! # use teatro::placement::Anywhere;
+//! use teatro::grain::Activation as _;
+//! use teatro::grain::GrainId;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro::system::topic::{Delivery, LocalSubscriptions, Publish, Topic, TopicApi};
+//! use teatro::system::topic::SubscribersApi;
+//! use teatro_silo::binding::LocalTask;
+//! use teatro_silo::cluster::Standalone;
+//! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
+//! use teatro_silo::lifecycle::Boot;
+//! use teatro_silo::local;
+//! use teatro_silo::silo::{Client, Cx, Silo, SiloConfig};
+//! use teatro_silo::store::MemoryStores;
+//! use teatro_silo::topic::{Subscribers, TopicConfig, TopicHosts};
+//! use teatro_tokio::TokioLocal;
+//!
+//! /// Numbers said on streams keyed by number.
+//! enum Chatter {}
+//!
+//! impl Topic for Chatter {
+//!     const NAMESPACE: &'static str = "doc.chatter";
+//!     type Key = u32;
+//!     type Item = u32;
+//! }
+//!
+//! #[teatro::interface(
+//!     name = "doc.listener",
+//!     version = 1,
+//!     key = u32,
+//!     placement = Anywhere,
+//!     derive(Debug, Clone),
+//!     mailbox(derive(Debug)),
+//! )]
+//! trait ListenerApi {
+//!     fn listen(stream: u32);
+//!     /// An item of `Chatter`, with the context it was subscribed with.
+//!     #[callback]
+//!     fn heard(context: u32, item: u32);
+//! }
+//!
+//! impl From<(u32, u32)> for Heard {
+//!     fn from((context, item): (u32, u32)) -> Self {
+//!         Self { context, item }
+//!     }
+//! }
+//!
+//! impl Delivery<Chatter> for Heard {
+//!     type Context = u32;
+//! }
+//!
+//! type ListenerCx = Cx<Node, ListenerApi>;
+//!
+//! #[derive(Clone, Default, LocalDispatch)]
+//! struct Listener {
+//!     heard: Vec<u32>,
+//! }
+//!
+//! impl Grain for Listener {
+//!     type Interface = ListenerApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Virtual for Listener {}
+//!
+//! impl LocalHandle<Listen, ListenerCx> for Listener {
+//!     async fn handle(&mut self, Listen { stream }: Listen, cx: &mut ListenerCx) -> Result<(), NoReply> {
+//!         let me = cx.id().clone();
+//!         LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, 0)
+//!             .await
+//!             .map_err(|_| NoReply)
+//!     }
+//! }
+//!
+//! impl LocalHandle<Heard, ListenerCx> for Listener {
+//!     async fn handle(&mut self, heard: Heard, _: &mut ListenerCx) -> Result<(), NoReply> {
+//!         self.heard.push(heard.item);
+//!         Ok(())
+//!     }
+//! }
+//!
+//! struct Node {
+//!     binding: TokioLocal,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<LocalTask>, Self>,
+//!     listeners: Stored<Listener, Self>,
+//!     chatter: TopicHosts<Chatter, Self>,
+//!     listening: Stored<Subscribers<Chatter, ListenerApi, Heard>, Self>,
+//! }
+//!
+//! impl Silo for Node {
+//!     type Binding = TokioLocal;
+//!     type Cluster = Standalone;
+//!
+//!     fn binding(&self) -> &TokioLocal {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<LocalTask> => spawner,
+//!     stored ListenerApi = Listener => listeners,
+//!     topic Chatter => chatter,
+//!     stored SubscribersApi<Chatter, ListenerApi, Heard>
+//!         = Subscribers<Chatter, ListenerApi, Heard> => listening,
+//! });
+//!
+//! fn node(boot: &mut Boot<Node>, binding: TokioLocal) -> Node {
+//!     let (chatter, listening) = local::topic(boot, TopicConfig::default(), MemoryStores)
+//!         .subscriber::<ListenerApi, Heard>(StoredConfig::default())
+//!         .finish();
+//!     Node {
+//!         binding,
+//!         config: SiloConfig::default(),
+//!         spawner: local::spawner(boot, HostConfig::default()),
+//!         listeners: local::host_stored(boot, StoredConfig::default(), MemoryStores),
+//!         chatter,
+//!         listening,
+//!     }
+//! }
+//!
+//! async fn publish(node: &'static Node) {
+//!     let stream = GrainId::<TopicApi<Chatter>>::new(1);
+//!     let _ = Client::new(node).request_local(&stream, Publish(7)).await;
+//! }
+//! ```
+//!
+//! # What happens to an item
+//!
+//! - [`Publisher`] serves [`TopicApi`] on each silo that hosts the topic, and
+//!   hands each item to the [`Stream`] of its key.
+//! - The [`Stream`] keeps which types of subscriber it has, and hands the item
+//!   to the [`Fanout`] of its own silo.
+//! - The [`Fanout`] passes it on to the [`Subscribers`] of each type, also a
+//!   type that its own silo does not know.
+//! - [`Subscribers`] keeps the subscribers of one type. It hands the item to
+//!   tasks of the spawner, which send it to each of them.
+//!
+//! The `Ok` of a publish does not say that a subscriber heard the item. A
+//! subscriber that does not take an item, or fails it, is offered it again, up
+//! to [`delivery_attempts`](crate::silo::SiloConfig::delivery_attempts) times.
+//! The silo making the attempts [hears](Silo::undelivered) of an item it gave
+//! up on, once for each grain that missed it. The attempts live in its memory:
+//! if it crashes or exits, they are lost without a report, and
+//! [no drain waits for them](crate::lifecycle#limits-of-a-drain).
+//!
+//! So an item may reach a subscriber more than once, as when the reply to an
+//! attempt got lost or came too late, and items may arrive in another order
+//! than they were published in.
+//!
+//! # Subscriptions
+//!
+//! Streams and subscribers are virtual grains, saved through the stores given
+//! to the topic. Subscriptions last as long as those stores keep them.
 //!
 //! A [`Stream`] keeps a type of subscriber until told to
-//! [`Delist`](teatro::system::Delist) it. Until then, every item costs all its
-//! attempts, and a report, for a type that no silo serves any more.
+//! [`Delist`](teatro::system::topic::Delist) it. Until then, every item costs
+//! all its attempts, and a report, for a type that no silo serves any more.
 //!
-//! A backend that keeps the items of a topic outside the cluster needs only
-//! the [`Subscribers`], marked [`Sourced`], which
-//! [`shared::sourced`](crate::shared::sourced) or
-//! [`local::sourced`](crate::local::sourced) hosts beside a grain of its own
-//! that serves [`TopicApi`]. It hands each item out with
-//! [`shared::hand_out`](crate::shared::hand_out) or
-//! [`local::hand_out`](crate::local::hand_out), and keeps it until that says
-//! [`HandedOut::Done`].
+//! # Keep the items outside the cluster
 //!
-//! Streams and subscribers are saved through the silo's stores like any other
-//! virtual grain, with or without a network, so subscriptions last as long as
-//! those stores keep them.
-//!
-//! Grains subscribe through [`LocalSubscriptions`](teatro::system::LocalSubscriptions)
-//! or [`Subscriptions`](teatro::system::Subscriptions) on their context, which
-//! message the [`Subscribers`] grain of their type.
+//! A backend with a store of items of its own, such as a message broker, needs
+//! only the [`Subscribers`], marked [`Sourced`].
+//! [`shared::sourced`] or [`local::sourced`] hosts them beside a grain of the
+//! backend that serves [`TopicApi`]. That backend hands each item out with
+//! [`shared::hand_out`] or [`local::hand_out`], and keeps it until they return
+//! [`HandedOut::Done`]. A subscriber then hears the item at least once, or the
+//! silo hears that it was given up: see [`sourced`](crate::shared::sourced)
+//! for the exceptions and for what all silos must agree on.
 
 mod fanout;
 mod hand_out;
@@ -126,13 +268,8 @@ impl Default for TopicConfig {
 /// The hosts that serve one topic `T` on a silo, returned by
 /// [`TopicBuilder::finish`] ahead of those of its subscribers.
 ///
-/// A silo holds one as a field and routes each host through a path:
-///
-/// ```ignore
-/// teatro_silo::routes!(Node {
-///     topic Chatter => chatter,
-/// });
-/// ```
+/// A silo holds one as a field and routes each host through a path, as
+/// [Host a topic](crate::topic#host-a-topic) shows.
 pub struct TopicHosts<T: Topic, S: Silo> {
     /// The host of [`TopicApi`].
     pub publisher: Host<TopicApi<T>, S>,
@@ -158,13 +295,8 @@ impl<T: Topic, S: Silo> fmt::Debug for TopicHosts<T, S> {
 ///
 /// Each [`subscriber`](Self::subscriber) hosts one type, with a store from
 /// the topic's `P`, and [`finish`](Self::finish) hosts the fanout. `H` holds
-/// the hosts of the subscribers added so far, as a tuple.
-///
-/// ```ignore
-/// let (chatter, listening) = shared::topic(&mut boot, TopicConfig::default(), MemoryStores)
-///     .subscriber::<ListenerApi, Heard>(StoredConfig::default())
-///     .finish();
-/// ```
+/// the hosts of the subscribers added so far, as a tuple. The example is in
+/// [Host a topic](crate::topic#host-a-topic).
 #[must_use = "the fanout is only hosted by `finish`"]
 pub struct TopicBuilder<'b, T: Topic, S: Silo, F: Flavor, P, H = ()> {
     boot: &'b mut Boot<S>,
