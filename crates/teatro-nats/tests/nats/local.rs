@@ -155,7 +155,8 @@ impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Everywhere {
     }
 }
 
-/// A silo on one thread, reached over NATS and reminded by timers kept there.
+/// A silo on one thread, reached over NATS and reminded by reminders kept
+/// there.
 struct Edge {
     binding: TokioLocal,
     config: SiloConfig,
@@ -163,7 +164,7 @@ struct Edge {
     tallies: Host<TallyApi, Self, TallyMail>,
     store: Host<StoreApi<Tally>, Self>,
     clock: Host<ClockApi<Local>, Self>,
-    timers: ReminderHosts<TallyApi, Self>,
+    reminders: ReminderHosts<TallyApi, Self>,
     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
     feed: Host<TopicApi<Silos<Peer>>, Self>,
     network: Option<Network<Self>>,
@@ -191,7 +192,7 @@ teatro_silo::routes!(Edge {
     TallyApi => tallies as Tally,
     StoreApi<Tally> => store,
     ClockApi<Local> => clock,
-    SetReminderApi<TallyApi, _> => timers,
+    SetReminderApi<TallyApi, _> => reminders,
     DirectoryApi<Bytes, Peer> => directory,
     TopicApi<Silos<Peer>> => feed,
 });
@@ -249,7 +250,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     .unwrap();
     let mut boot = Boot::new();
     let config = HostConfig::default;
-    let timers = local::host_reminders(&mut boot, RemindersConfig::default(), &store);
+    let reminders = local::host_reminders(&mut boot, RemindersConfig::default(), &store);
     let tallies = if holder.is_none() {
         local::host_virtual::<Tally, _>(&mut boot, config())
     } else {
@@ -290,7 +291,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         tallies,
         store: local::pin_all(&mut boot, config(), store.grain::<Tally>()),
         clock: local::clock(&mut boot, ClockConfig::default()),
-        timers,
+        reminders,
         directory: directory_host,
         feed: local::pin_all(&mut boot, config(), watcher),
         network: Some(network),

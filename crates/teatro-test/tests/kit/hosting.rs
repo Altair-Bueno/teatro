@@ -90,7 +90,7 @@ trait RoomApi {
 }
 
 #[teatro::interface(private)]
-trait RoomTimers {
+trait RoomReminders {
     #[message(name = "test.hosting.room.dim")]
     fn dim();
     #[message(name = "test.hosting.room.wake")]
@@ -106,7 +106,7 @@ const MORNINGS: Schedule = Schedule::every(Duration::from_hours(24));
 const IN_A_SECOND: Schedule = Schedule::once(Duration::from_secs(1));
 
 #[derive(Debug, Default, LocalDispatch, Interfaces)]
-#[interfaces(RoomTimers)]
+#[interfaces(RoomReminders)]
 struct Room {
     dims: u32,
 }
@@ -130,8 +130,8 @@ impl<C: LocalSetReminder<Self>> LocalHandle<Arm, C> for Room {
     }
 }
 
-/// The timers that deliver a room's mail.
-type RoomTimer = SetReminderApi<RoomApi, <Room as Interfaces>::Mailbox>;
+/// The reminders that deliver a room's mail.
+type RoomReminder = SetReminderApi<RoomApi, <Room as Interfaces>::Mailbox>;
 
 impl<C: LocalSetReminder<Self>> LocalHandle<Disarm, C> for Room {
     async fn handle(&mut self, Disarm: Disarm, cx: &mut C) -> Result<(), CallError> {
@@ -315,7 +315,7 @@ fn a_reminder_whose_forgetting_failed_still_fires() {
     stage.on(Arm).sets_reminder(DIM, IN_A_SECOND).run();
     stage
         .on(Disarm)
-        .calls_on_silo::<RoomTimer, _>(&(GrainId::new(1), DIM), Stop, Err(CallError::NoReply))
+        .calls_on_silo::<RoomReminder, _>(&(GrainId::new(1), DIM), Stop, Err(CallError::NoReply))
         .fails(CallError::NoReply)
         .run();
 

@@ -317,8 +317,8 @@ pub async fn hosted_grains_answer_other_silos<H: Harness>(binding: H::Binding) {
     );
 }
 
-/// One-way frames a silo cannot decode, a timer's firing among them, or of an
-/// interface it does not serve to other silos, are dropped and reported, and
+/// One-way frames a silo cannot decode, a reminder's firing among them, or of
+/// an interface it does not serve to other silos, are dropped and reported, and
 /// nothing answers them.
 pub async fn undecodable_one_way_frames_are_dropped<H: Harness>(binding: H::Binding) {
     let (left, mut to_right) = lone::<H>(binding.clone());

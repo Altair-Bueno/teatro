@@ -145,7 +145,7 @@ arg "[filter]" default="" help="Substring of a scenario name, such as many_sende
 run = 'cargo bench -p teatro-bench --bench latency -- "$usage_filter"'
 
 [tasks.bench-scans]
-description = "Print how long a look through the stored timers takes and how much processor time it costs, on turso and NATS"
+description = "Print how long a look through the stored reminders takes and how much processor time it costs, on turso and NATS"
 run = "cargo bench -p teatro-bench --bench scans"
 
 [tasks.bench-profile]

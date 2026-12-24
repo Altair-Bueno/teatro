@@ -117,7 +117,7 @@ pub trait CounterApi {
     #[callback]
     fn heard(counter: u32, item: u32);
     /// Suite message `kit.counter.arm`: the counter adds 2 to its count
-    /// after `due`, on a timer of its own called `chime`.
+    /// after `due`, on a reminder of its own called `chime`.
     fn arm(due: Duration);
     /// Suite message `kit.counter.tap`: count one more, from the silo the
     /// counter lives on only.
@@ -125,7 +125,7 @@ pub trait CounterApi {
     fn tap();
 }
 
-/// What only a counter's timers deliver to it, which no other grain can
+/// What only a counter's reminders deliver to it, which no other grain can
 /// send.
 #[teatro::interface(
     private,

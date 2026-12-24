@@ -813,8 +813,8 @@ pub async fn sends_given_up_as_room_appears_never_arrive<H: Harness>(binding: H:
     }
 }
 
-/// A one-shot timer whose grain on another silo has no room for any of its
-/// firings is reported once over both silos, as the timer is given up, and
+/// A one-shot reminder whose grain on another silo has no room for any of its
+/// firings is reported once over both silos, as the reminder is given up, and
 /// not as each firing is. A one-way message in the same place is reported too.
 pub async fn firings_a_full_grain_elsewhere_refuses_are_reported_once<H: Harness>(
     binding: H::Binding,
@@ -852,7 +852,7 @@ pub async fn firings_a_full_grain_elsewhere_refuses_are_reported_once<H: Harness
     }
     reminders_gone(&binding, left, HELD).await;
     binding.sleep(SETTLE).await;
-    assert_eq!(reports().await, (1, 0), "as the timer was given up");
+    assert_eq!(reports().await, (1, 0), "as the reminder was given up");
     assert!(sends(left, HELD, 1).await);
     binding.sleep(RESPONSE_TIMEOUT).await;
     let told = eventually(&binding, async || reports().await == (2, 0)).await;

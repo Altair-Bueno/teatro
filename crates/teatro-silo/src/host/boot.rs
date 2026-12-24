@@ -266,7 +266,7 @@ impl<S: Silo> Boot<S> {
     }
 
     /// [`on_replied`](Self::on_replied), before the drain waits for anything
-    /// else, to wait for the grains with timers to move to other silos.
+    /// else, to wait for the grains with reminders to move to other silos.
     pub(crate) fn on_moved<F>(
         &mut self,
         moved: impl Fn(&'static S, Option<Duration>) -> F + 'static,
@@ -378,8 +378,8 @@ impl<S: Silo> Boot<S> {
     ///   as soon as the silo is back.
     /// - An eye on what is delivered again, as a message that always panics
     ///   ends each silo that runs it. No setting stops one that a periodic
-    ///   timer delivers; stopping or replacing that does.
-    ///   [`attempts`](crate::FiringConfig::attempts) limits one-shot timers
+    ///   reminder delivers; stopping or replacing that does.
+    ///   [`attempts`](crate::FiringConfig::attempts) limits one-shot reminders
     ///   only, and counts such a firing if the store of their reminder grains
     ///   outlives the silo.
     ///

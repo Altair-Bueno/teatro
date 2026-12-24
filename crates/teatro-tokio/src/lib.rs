@@ -31,7 +31,7 @@
 //! since the Unix epoch from there on by tokio's clock, which a runtime with
 //! paused time moves as well; `with_since_epoch` gives another time.
 //!
-//! Timers, hosted with
+//! Reminders, hosted with
 //! [`host_reminders`](teatro_silo::local::host_reminders), are woken by the silo's
 //! [`TokioClock`], which sleeps on tokio's timer, and [`MemoryStore`] keeps
 //! grains in memory. Silos on either binding host the
@@ -82,7 +82,7 @@ pub fn seed() -> Result<teatro_silo::Seed, getrandom::Error> {
 
 /// The clock of a silo on either binding: the one grain of the silo that
 /// sleeps, on tokio's timer, until the deadlines of the reminder grains
-/// keeping its timers. `K` is [`Local`](teatro_silo::Local) for a silo on
+/// keeping its reminders. `K` is [`Local`](teatro_silo::Local) for a silo on
 /// [`TokioLocal`], hosted with [`local::clock`](teatro_silo::local::clock),
 /// and [`Shared`](teatro_silo::Shared) for one on [`Tokio`], hosted with
 /// [`shared::clock`](teatro_silo::shared::clock).

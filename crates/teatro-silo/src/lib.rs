@@ -85,8 +85,8 @@
 //! messages and [`CallInto`](teatro::CallInto) outcomes on their way to other
 //! silos. Only a clean drain says that the process may stop without losing
 //! more. That goes for each of several drains that ran at once, except for
-//! timers: a grain given up with them is told only to the drains that wait for
-//! the silo's [clock](Clock) right then, so look at the
+//! reminders: a grain given up with them is told only to the drains that wait
+//! for the silo's [clock](Clock) right then, so look at the
 //! [`unwoken`](Drained::unwoken) of all of them.
 //!
 //! One that is not clean tells what is left:
@@ -103,11 +103,11 @@
 //!   lost if the process stops first.
 //! - [`unsaved`](Drained::unsaved): activations that lost deferred turns,
 //!   although their callers saw them succeed. Nor is it told of these.
-//! - [`unwoken`](Drained::unwoken): grains with [timers](Reminders) that no
-//!   silo could take, as when the last one drains, whose timers are lost with a
-//!   store that ends with this silo; a store that outlives it keeps them until
-//!   a silo that hosts them [looks through it](Lookout), and leaves the drain
-//!   clean.
+//! - [`unwoken`](Drained::unwoken): grains with [reminders](Reminders) that no
+//!   silo could take, as when the last one drains, whose reminders are lost
+//!   with a store that ends with this silo; a store that outlives it keeps them
+//!   until a silo that hosts them [looks through it](Lookout), and leaves the
+//!   drain clean.
 //!
 //! No drain covers a message that the silo itself sends to a pinned or
 //! stateless grain of its own after the drain's last look, or that such a grain
@@ -118,8 +118,8 @@
 //! or of the silo's own outcomes that was lost. Where no other silo can stand
 //! in, senders see more than a pause: a standalone silo hands messages back,
 //! and senders to grains that cannot leave their silo wait until their
-//! deadline. A timer's firing, and what the clock tells a reminder grain, is
-//! given up sooner, once no silo can host its grain: the timer stays in its
+//! deadline. A reminder's firing, and what the clock tells a reminder grain, is
+//! given up sooner, once no silo can host its grain: the reminder stays in its
 //! table and fires again. And a message that a link took and could not deliver,
 //! with nobody having told of a drain, may fail before its deadline once the
 //! drained silo left.
@@ -229,6 +229,7 @@ pub mod reexport {
     pub use teatro::system::StreamApi;
     pub use teatro::system::TopicApi;
 }
+mod reminders;
 mod schedule;
 mod seed;
 mod spawner;
@@ -236,7 +237,6 @@ mod spawner;
 mod still;
 mod store;
 mod stored;
-mod timers;
 mod topic;
 #[cfg(feature = "tracing")]
 pub mod trace;
@@ -394,6 +394,18 @@ pub use lookout::Paged;
 pub use lookout::Rest;
 pub use lookout::Woken;
 pub use placement::Placed;
+pub use reminders::Arm;
+pub use reminders::ArmEncoded;
+pub use reminders::Delivery;
+pub use reminders::Disarm;
+pub use reminders::Due;
+pub use reminders::Fired;
+pub use reminders::Firing;
+pub use reminders::NotArmed;
+pub use reminders::ReminderFront;
+pub use reminders::ReminderHosts;
+pub use reminders::Reminders;
+pub use reminders::RemindersApi;
 pub use seed::Domain;
 pub use seed::Draws;
 pub use seed::Seed;
@@ -407,18 +419,6 @@ pub use stored::Stored;
 pub use stored::StoredConfig;
 pub use stored::Stores;
 pub use teatro::runtime::activated;
-pub use timers::Arm;
-pub use timers::ArmEncoded;
-pub use timers::Delivery;
-pub use timers::Disarm;
-pub use timers::Due;
-pub use timers::Fired;
-pub use timers::Firing;
-pub use timers::NotArmed;
-pub use timers::ReminderFront;
-pub use timers::ReminderHosts;
-pub use timers::Reminders;
-pub use timers::RemindersApi;
 pub use topic::Fanout;
 pub use topic::FanoutApi;
 pub use topic::Publisher;

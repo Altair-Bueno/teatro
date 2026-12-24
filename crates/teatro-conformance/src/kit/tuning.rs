@@ -79,7 +79,7 @@ use crate::Ticks;
 use crate::Tight;
 use crate::Version;
 use crate::WideLink;
-use crate::kit_timers;
+use crate::kit_reminders;
 use crate::lost;
 use crate::pool_config;
 
@@ -148,7 +148,7 @@ pub(crate) struct Tuning {
     pub(crate) links: Capacity,
     /// Each reminder grain's mailbox.
     pub(crate) reminders: Capacity,
-    /// How many times a one-shot timer's firing is delivered.
+    /// How many times a one-shot reminder's firing is delivered.
     pub(crate) firing_attempts: Capacity,
     /// How long a reminder grain waits to hear what became of a firing.
     pub(crate) ack_wait: Duration,
@@ -190,7 +190,7 @@ impl Tuning {
     };
 
     /// The settings of each silo's clock, which tells a grain again five
-    /// timer periods after a message telling it was given up.
+    /// reminder periods after a message telling it was given up.
     fn clock_config(&self) -> ClockConfig {
         ClockConfig::builder()
             .entries(self.clock)
@@ -359,7 +359,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             ),
             counters,
             counter_store,
-            counter_timers: Self::timers(&mut boot, tuning, shared, tables),
+            counter_reminders: Self::reminders(&mut boot, tuning, shared, tables),
             clock: local::clock(&mut boot, tuning.clock_config()),
             workers: local::host_stateless::<Reader, _>(&mut boot, config()),
             buses: local::pin(&mut boot, config(), [(BUS, Bus)]),
@@ -389,17 +389,17 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         (silo, boot)
     }
 
-    /// The counters' timers: their reminder grains keep their tables in the
+    /// The counters' reminders: their reminder grains keep their tables in the
     /// store of `shared` when given, or in one that holds their saves at
     /// `tables`, those of firings deferred until they retire, unless `tuning`
     /// keeps stores per silo.
-    fn timers(
+    fn reminders(
         boot: &mut Boot<Self>,
         tuning: Tuning,
         shared: Option<&'static Self>,
         tables: Option<SaveGate<B>>,
     ) -> ReminderHosts<CounterApi, Self> {
-        let mut config = kit_timers(
+        let mut config = kit_reminders(
             tuning.reminders,
             tuning.firing_attempts,
             tuning.ack_wait,
@@ -411,18 +411,20 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         if tables.is_some() {
             config.reminders.defer_for = Some(RESPONSE_TIMEOUT * 100);
         }
-        let mut timers = local::host_reminders(boot, config, LastingStores);
+        let mut reminders = local::host_reminders(boot, config, LastingStores);
         if let Some(gate) = tables {
             let held = HeldTables {
                 store: MemoryStore::default(),
                 gate: Some(gate),
             };
-            timers.reminders.store = local::pin_all(boot, HostConfig::default(), held);
+            reminders.reminders.store = local::pin_all(boot, HostConfig::default(), held);
         }
-        if let Some(store) = shared.and_then(|other| other.counter_timers.reminders.store.share()) {
-            timers.reminders.store = store;
+        if let Some(store) =
+            shared.and_then(|other| other.counter_reminders.reminders.store.share())
+        {
+            reminders.reminders.store = store;
         }
-        timers
+        reminders
     }
 
     /// The pool and the pinned grain other silos reach: hosted here as

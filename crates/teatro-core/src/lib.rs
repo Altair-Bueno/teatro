@@ -1,6 +1,6 @@
 //! The grain model of teatro: virtual actors from the cloud to the things.
 //!
-//! Grains are the only building block. Timers, reminders, persistence and
+//! Grains are the only building block. Reminders, persistence and
 //! task spawning are grain interfaces too, defined in `teatro-system` and
 //! implemented by grains placed wherever a deployment wants them. This crate
 //! holds only traits and the small types they exchange: it does not spawn or

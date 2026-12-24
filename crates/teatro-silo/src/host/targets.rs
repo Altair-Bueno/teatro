@@ -191,7 +191,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     /// grains hosted without one.
     ///
     /// When it does not, a grain may defer a save it would otherwise wait
-    /// for, as [`Reminders`](crate::Reminders) does when a timer starts. A
+    /// for, as [`Reminders`](crate::Reminders) does when a reminder starts. A
     /// crash of the silo, which any grain that panics causes, or a later save
     /// the store refuses or does not answer, then loses what was deferred.
     #[must_use]

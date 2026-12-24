@@ -126,16 +126,16 @@ pub(crate) struct Script {
     expected: VecDeque<Expected>,
     accepts: Vec<Filter>,
     failures: Vec<String>,
-    pub(crate) timers: Timers,
+    pub(crate) reminders: Reminders,
     /// Whether a reminder's message went through the wire of the stage.
     pub(crate) carried: bool,
 }
 
 /// The reminders expected turns set, each with the request it delivers.
 #[derive(Default)]
-pub(crate) struct Timers(Vec<(ReminderName, Box<dyn Any + Send>)>);
+pub(crate) struct Reminders(Vec<(ReminderName, Box<dyn Any + Send>)>);
 
-impl Timers {
+impl Reminders {
     /// Set `name` to deliver `request`, replacing what it delivered before.
     pub(crate) fn start(&mut self, name: ReminderName, request: Box<dyn Any + Send>) {
         self.forget(name);
@@ -160,7 +160,7 @@ impl fmt::Debug for Script {
             .field("expected", &self.expected.len())
             .field("accepts", &self.accepts.len())
             .field("failures", &self.failures)
-            .field("timers", &self.timers.0.len())
+            .field("reminders", &self.reminders.0.len())
             .field("carried", &self.carried)
             .finish()
     }

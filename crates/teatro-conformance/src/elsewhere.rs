@@ -586,8 +586,8 @@ pub struct Depot<B: Binding> {
     bins: Host<BinApi, Self>,
     safes: Host<SafeApi, Self>,
     kiosks: Host<KioskApi, Self>,
-    shelf_timers: ReminderHosts<ShelfApi, Self>,
-    bin_timers: ReminderHosts<BinApi, Self>,
+    shelf_reminders: ReminderHosts<ShelfApi, Self>,
+    bin_reminders: ReminderHosts<BinApi, Self>,
     ticks: TopicHosts<Ticks, Self>,
     shelf_listeners: Listening<Self, ShelfApi>,
     bin_listeners: Listening<Self, BinApi>,
@@ -647,8 +647,8 @@ teatro_silo::routes!(impl<B: Binding> Depot<B> {
     BinApi => bins,
     SafeApi => safes,
     KioskApi => kiosks,
-    SetReminderApi<ShelfApi, _> => shelf_timers,
-    SetReminderApi<BinApi, _> => bin_timers,
+    SetReminderApi<ShelfApi, _> => shelf_reminders,
+    SetReminderApi<BinApi, _> => bin_reminders,
     topic Ticks => ticks,
     stored SubscribersApi<Ticks, ShelfApi, Arrived> = Subscribers<Ticks, ShelfApi, Arrived>
         => shelf_listeners,
@@ -931,12 +931,16 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
                 Kiosks::Elsewhere => local::host_remote(&mut boot, config()),
                 Kiosks::Here => local::host_stateless::<Kiosk, _>(&mut boot, config()),
             },
-            shelf_timers: local::host_reminders(
+            shelf_reminders: local::host_reminders(
                 &mut boot,
                 RemindersConfig::default(),
                 MemoryStores,
             ),
-            bin_timers: local::host_reminders(&mut boot, RemindersConfig::default(), MemoryStores),
+            bin_reminders: local::host_reminders(
+                &mut boot,
+                RemindersConfig::default(),
+                MemoryStores,
+            ),
             ticks,
             shelf_listeners,
             bin_listeners,
@@ -1105,7 +1109,7 @@ impl<B: Binding + SpawnLocal> Site<B> {
         })
     }
 
-    /// Have a timer of this silo send `item` to the pinned or pooled grain
+    /// Have a reminder of this silo send `item` to the pinned or pooled grain
     /// `key`.
     async fn arm(&self, hosting: Hosting, key: u32, item: u32) {
         duplicate! {
@@ -1115,9 +1119,9 @@ impl<B: Binding + SpawnLocal> Site<B> {
                 [Pooled] [BinApi];
             ]
             if hosting == Hosting::kind {
-                let timer = GrainId::<SetReminderApi<Api>>::new((GrainId::new(key), ReminderName::new("stow")));
+                let reminder = GrainId::<SetReminderApi<Api>>::new((GrainId::new(key), ReminderName::new("stow")));
                 let start = Start::new(Schedule::once(Duration::from_millis(1)), Stow(item).into());
-                self.asks(&timer, start).await;
+                self.asks(&reminder, start).await;
             }
         }
     }
@@ -1219,9 +1223,9 @@ pub async fn outcomes_leave_a_silo_without_a_spawner<H: Harness>(binding: H::Bin
     assert!(yard.is_quiet());
 }
 
-/// A timer kept on a silo that pins others fires at a grain that only
+/// A reminder kept on a silo that pins others fires at a grain that only
 /// another silo pins.
-pub async fn timers_reach_grains_pinned_elsewhere<H: Harness>(binding: H::Binding) {
+pub async fn reminders_reach_grains_pinned_elsewhere<H: Harness>(binding: H::Binding) {
     let (mut yard, [one, ..]) = Yard::open::<H>(binding).await;
     for hosting in BOTH {
         one.arm(hosting, THERE, 7).await;

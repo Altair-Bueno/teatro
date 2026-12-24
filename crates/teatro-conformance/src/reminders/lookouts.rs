@@ -1,5 +1,5 @@
 //! Scenarios for the [`Lookout`](teatro_silo::Lookout) of a silo: it finds
-//! the timers that no clock wakes, as the silo that armed them crashed.
+//! the reminders that no clock wakes, as the silo that armed them crashed.
 
 use alloc::vec::Vec;
 use core::fmt;
@@ -280,7 +280,7 @@ impl<B: Binding> Scans<BellReminders> for LeftBehind<B> {
     }
 }
 
-/// Timers that look every `every`, two tables at a time, and ask again
+/// Reminders that look every `every`, two tables at a time, and ask again
 /// [`PERIOD`] after a page failed.
 pub(super) fn looking(every: Duration) -> RemindersConfig {
     let scan = ScanConfig::builder()
@@ -322,7 +322,7 @@ const NEAR: Duration = SETTLED;
 
 fn tower<B: Binding + SpawnLocal>(
     binding: B,
-    timers: &RemindersConfig,
+    reminders: &RemindersConfig,
     clock: ClockConfig,
     stores: LeftBehind<B>,
 ) -> (&'static Tower<B>, Running<Tower<B>>) {
@@ -332,7 +332,7 @@ fn tower<B: Binding + SpawnLocal>(
     Tower::draining(
         binding,
         HostConfig::default(),
-        timers,
+        reminders,
         clock,
         config,
         stores,
@@ -350,10 +350,10 @@ pub(super) async fn next<B: Binding>(pages: &mut Pages<B>) -> Asked {
     })
 }
 
-/// A silo that starts over the store of one that crashed fires its timers,
+/// A silo that starts over the store of one that crashed fires its reminders,
 /// overdue or not, no earlier than they are due, reading that store page by
 /// page: nothing touches their reminder grains.
-pub async fn timers_of_a_crashed_silo_fire_untouched<H: ReminderHarness>(binding: H::Binding) {
+pub async fn reminders_of_a_crashed_silo_fire_untouched<H: ReminderHarness>(binding: H::Binding) {
     let due = binding.now() + NEAR;
     let bells = [(1, NEAR), (2, NEAR), (3, NEAR * 4), (4, NEAR), (5, NEAR)];
     let tables = left(&binding, bells).await;
@@ -368,7 +368,7 @@ pub async fn timers_of_a_crashed_silo_fire_untouched<H: ReminderHarness>(binding
     let struck = silo.ask(3, super::StruckAt).await;
     assert!(
         struck.is_ok_and(|struck| struck >= Some(due + NEAR * 3)),
-        "a timer fired early"
+        "a reminder fired early"
     );
     for from in [0, 3, 5] {
         let asked = next::<H::Binding>(&mut pages).await;
@@ -379,9 +379,9 @@ pub async fn timers_of_a_crashed_silo_fire_untouched<H: ReminderHarness>(binding
     }
 }
 
-/// A periodic timer that missed many periods while no silo ran fires once
+/// A periodic reminder that missed many periods while no silo ran fires once
 /// for all of them, and then again a full period later.
-pub async fn periodic_timers_of_a_crashed_silo_catch_up_once<H: ReminderHarness>(
+pub async fn periodic_reminders_of_a_crashed_silo_catch_up_once<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let period = Duration::from_secs(1000);
@@ -409,7 +409,7 @@ pub async fn periodic_timers_of_a_crashed_silo_catch_up_once<H: ReminderHarness>
         silo.binding.sleep(period / 2).await;
         assert_eq!(silo.total(BELL).await, 1, "the next period was cut short");
         silo.binding.sleep(period / 2).await;
-        assert_eq!(silo.total(BELL).await, 2, "the timer did not go on");
+        assert_eq!(silo.total(BELL).await, 2, "the reminder did not go on");
     }
 }
 
@@ -450,13 +450,15 @@ pub async fn later_looks_find_what_is_due_by_then<H: ReminderHarness>(binding: H
     assert!(second.at <= first.at + every || !H::EXACT_CLOCK);
     assert!(third.at == second.at + every || !H::EXACT_CLOCK);
     silo.reaches(BELL, 1).await;
-    assert!(silo.binding.now() >= due, "the timer fired early");
+    assert!(silo.binding.now() >= due, "the reminder fired early");
     assert_eq!(silo.silent(BELL).await, 1);
 }
 
 /// A reminder grain that could not have its clock wake it, as that was full,
 /// is found again by the next look.
-pub async fn timers_a_full_clock_refused_are_found_again<H: ReminderHarness>(binding: H::Binding) {
+pub async fn reminders_a_full_clock_refused_are_found_again<H: ReminderHarness>(
+    binding: H::Binding,
+) {
     let tables = left(&binding, [(1, NEAR * 2), (2, NEAR * 3)]).await;
     let (stores, _pages) = LeftBehind::new(tables);
     // One entry is the lookout's own.
@@ -497,10 +499,10 @@ pub async fn silos_whose_clock_is_full_as_they_start_go_on_looking<H: ReminderHa
 /// page and have their clock wake nothing.
 pub async fn silos_that_do_not_look_cost_nothing<H: ReminderHarness>(binding: H::Binding) {
     let tables = left(&binding, [(BELL, NEAR)]).await;
-    for (timers, outlives_silo) in [(super::unscanned(), true), (looking(PERIOD), false)] {
+    for (reminders, outlives_silo) in [(super::unscanned(), true), (looking(PERIOD), false)] {
         let (mut stores, mut pages) = LeftBehind::new(tables.clone());
         stores.outlives_silo = outlives_silo;
-        let (silo, _running) = tower(binding.clone(), &timers, ClockConfig::default(), stores);
+        let (silo, _running) = tower(binding.clone(), &reminders, ClockConfig::default(), stores);
         silo.settle().await;
         assert_eq!(silo.slots().await, 0);
         assert_eq!(
@@ -592,7 +594,7 @@ type Crammed<B> = (
 /// once its task runs.
 fn crammed<B: Binding + SpawnLocal>(
     binding: B,
-    timers: &RemindersConfig,
+    reminders: &RemindersConfig,
     clock: ClockConfig,
     stores: LeftBehind<Withheld<B>>,
 ) -> Crammed<B> {
@@ -608,7 +610,7 @@ fn crammed<B: Binding + SpawnLocal>(
     let config = SiloConfig::builder()
         .response_timeout(RESPONSE_TIMEOUT)
         .build();
-    let (silo, running) = Tower::hearing(binding, hosts, timers, clock, config, stores, None);
+    let (silo, running) = Tower::hearing(binding, hosts, reminders, clock, config, stores, None);
     let Some(spawner) = B::Channels::try_recv(&mut withheld) else {
         unreachable!("the silo started no task");
     };
@@ -658,11 +660,11 @@ pub async fn looks_refused_by_a_full_spawner_hold_up_no_drain<H: ReminderHarness
 ) {
     let tables = left(&binding, [(BELL, ONCE * 2)]).await;
     let (stores, mut pages) = LeftBehind::new(tables);
-    let mut timers = looking(ONCE);
-    timers.scan.retry_every = ONCE;
-    timers.scan.retry_max = ONCE;
+    let mut reminders = looking(ONCE);
+    reminders.scan.retry_every = ONCE;
+    reminders.scan.retry_max = ONCE;
     let clock = ClockConfig::default();
-    let (silo, running, spawner) = crammed(binding, &timers, clock, stores);
+    let (silo, running, spawner) = crammed(binding, &reminders, clock, stores);
     looked(silo).await;
     let room = silo.binding.inner.spawn_local(spawner);
     assert!(room.is_ok(), "the binding took no task");
@@ -821,19 +823,19 @@ impl Scans<BellReminders> for StuckStore {
 }
 
 /// A reminder grain that does not answer, however long it may take to, does
-/// not keep the timers behind it from firing.
+/// not keep the reminders behind it from firing.
 pub async fn grains_that_do_not_answer_hold_up_no_look<H: ReminderHarness>(binding: H::Binding) {
     let bells = [BELL, 2, 3, 4, 5].map(|bell| (bell, NEAR));
     let stores = StuckStore {
         tables: left(&binding, bells).await,
     };
-    let mut timers = looking(ONCE);
-    timers.scan.patience = PERIOD;
+    let mut reminders = looking(ONCE);
+    reminders.scan.patience = PERIOD;
     let config = SiloConfig::builder().response_timeout(ONCE).build();
     let (silo, _running) = Tower::draining(
         binding,
         HostConfig::default(),
-        &timers,
+        &reminders,
         ClockConfig::default(),
         config,
         stores,
@@ -844,9 +846,9 @@ pub async fn grains_that_do_not_answer_hold_up_no_look<H: ReminderHarness>(bindi
 }
 
 /// Two silos that keep looking through the store they share do no harm to a
-/// timer of it: before it is due its reminder grain only has its clock wake
+/// reminder of it: before it is due its reminder grain only has its clock wake
 /// it, in one place, and it fires once.
-pub async fn silos_looking_through_one_store_fire_a_timer_once<H: ReminderHarness>(
+pub async fn silos_looking_through_one_store_fire_a_reminder_once<H: ReminderHarness>(
     binding: H::Binding,
 ) {
     let tuning = Tuning {
@@ -865,12 +867,12 @@ pub async fn silos_looking_through_one_store_fire_a_timer_once<H: ReminderHarnes
         time(left, key, "once", adding(due, None, 1)).await;
     }
     while binding.now() + PERIOD < armed + due {
-        assert_eq!(count(left, 280).await, Ok(0), "the timer fired early");
+        assert_eq!(count(left, 280).await, Ok(0), "the reminder fired early");
         binding.sleep(PERIOD).await;
     }
     for key in 280..284 {
         let fired = eventually(&binding, || async { count(left, key).await == Ok(1) });
-        assert!(fired.await, "the timer of counter {key} did not fire");
+        assert!(fired.await, "the reminder of counter {key} did not fire");
     }
     binding.sleep(SETTLED * 2).await;
     for key in 280..284 {
@@ -887,7 +889,7 @@ pub async fn silos_looking_through_one_store_fire_a_timer_once<H: ReminderHarnes
     }
 }
 
-/// A silo that only reaches the timers' grains on others does not look: its
+/// A silo that only reaches the reminders' grains on others does not look: its
 /// clock has nothing to wake.
 pub async fn silos_that_cannot_host_the_grains_do_not_look<H: ReminderHarness>(
     binding: H::Binding,

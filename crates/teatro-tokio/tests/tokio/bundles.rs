@@ -96,13 +96,13 @@ trait LampApi {
     derive(Debug, Clone, Copy, PartialEq, Eq),
     mailbox(derive(Debug, Clone))
 )]
-trait LampTimers {
+trait LampReminders {
     #[message(name = "bundles.lamp.dim")]
     fn dim();
 }
 
 #[derive(Debug, Default, Clone, Dispatch, LocalDispatch, Interfaces)]
-#[interfaces(LampTimers)]
+#[interfaces(LampReminders)]
 struct Lamp {
     dimmed: u32,
 }
@@ -279,7 +279,7 @@ macro_rules! suite {
                 echoing: Stored<Subscribers<Chatter, ListenerApi, Echoed>, Self>,
                 quiet: TopicHosts<Quiet, Self>,
                 lamps: Stored<Lamp, Self>,
-                lamp_timers: ReminderHosts<LampApi, Self>,
+                lamp_reminders: ReminderHosts<LampApi, Self>,
                 clock: Host<teatro_silo::ClockApi<$kind>, Self>,
             }
 
@@ -299,7 +299,7 @@ macro_rules! suite {
             teatro_silo::routes!(Node {
                 SpawnApi<$task> => spawner,
                 stored LampApi as Lamp => lamps,
-                SetReminderApi<LampApi, _> => lamp_timers,
+                SetReminderApi<LampApi, _> => lamp_reminders,
                 teatro_silo::ClockApi<$kind> => clock,
                 $($routes)*
             });
@@ -323,7 +323,7 @@ macro_rules! suite {
                     echoing,
                     quiet,
                     lamps: $flavor::host_stored(&mut boot, stored(), MemoryStores),
-                    lamp_timers: $flavor::host_reminders(&mut boot, RemindersConfig::default(), teatro_silo::MemoryStores),
+                    lamp_reminders: $flavor::host_reminders(&mut boot, RemindersConfig::default(), teatro_silo::MemoryStores),
                     clock: $flavor::clock(&mut boot, teatro_silo::ClockConfig::default()),
                 }));
                 assert!(boot.start(node).is_ok(), "the binding refused a grain");
@@ -376,7 +376,7 @@ macro_rules! suite {
                     let asked = client.$request(&lamp, Dimmed).await.unwrap();
                     asked.reply().await == Ok(1)
                 };
-                assert!(eventually(dimmed).await, "the timer never reached the lamp");
+                assert!(eventually(dimmed).await, "the reminder never reached the lamp");
                 let stored = || async {
                     let key = GrainId::<StoreApi<Lamp>>::new(lamp.clone());
                     let loaded = client.$request(&key, Load::<Lamp>::new()).await.unwrap();

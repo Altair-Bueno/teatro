@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish = false
-description = "Tokio binding and timer grains for teatro silos."
+description = "Tokio binding and reminder grains for teatro silos."
 
 # Its grains, beside the binaries that split the conformance suite.
 [[test]]

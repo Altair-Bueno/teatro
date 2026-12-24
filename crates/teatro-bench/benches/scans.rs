@@ -129,7 +129,7 @@ struct Node {
     chimes: Host<ChimeApi, Self, ChimeMail>,
     chime_store: Host<StoreApi<Chime>, Self>,
     clock: Host<ClockApi<Local>, Self>,
-    timers: ReminderHosts<ChimeApi, Self>,
+    reminders: ReminderHosts<ChimeApi, Self>,
     claims: Host<KitClaimsApi, Self>,
 }
 
@@ -156,7 +156,7 @@ teatro_silo::routes!(Node {
     ChimeApi => chimes as Chime,
     StoreApi<Chime> => chime_store,
     ClockApi<Local> => clock,
-    SetReminderApi<ChimeApi, _> => timers,
+    SetReminderApi<ChimeApi, _> => reminders,
     KitClaimsApi => claims,
 });
 
@@ -186,7 +186,7 @@ where
         directory: local::pin_all(&mut boot, config(), KitDirectory::new(ME)),
     };
     let scan = ScanConfig::builder().every(Some(NEVER)).build();
-    let timers = RemindersConfig::builder().scan(scan).build();
+    let reminders = RemindersConfig::builder().scan(scan).build();
     let node: &'static Node = Box::leak(Box::new(Node {
         binding,
         config: SiloConfig::default(),
@@ -198,22 +198,22 @@ where
         chimes: local::host_virtual::<Chime, _>(&mut boot, config()),
         chime_store: local::pin_all(&mut boot, config(), Stores::<Chime>::grain(&MemoryStores)),
         clock: local::clock(&mut boot, ClockConfig::default()),
-        timers: local::host_reminders(&mut boot, timers, stores),
+        reminders: local::host_reminders(&mut boot, reminders, stores),
         claims: local::pin_all(&mut boot, config(), KitClaims::default()),
     }));
     assert!(boot.start(node).is_ok(), "the binding refused a grain");
     node
 }
 
-/// Keep the table of a grain with one timer, not due for long, for each of
+/// Keep the table of a grain with one reminder, not due for long, for each of
 /// the grains `from..to`.
 async fn fill(client: Client<Node>, from: u32, to: u32) {
-    let timer = GrainId::<SetReminderApi<ChimeApi, ChimeMail>>::new((
+    let reminder = GrainId::<SetReminderApi<ChimeApi, ChimeMail>>::new((
         GrainId::new(u32::MAX),
         ReminderName::new("chime"),
     ));
     let start = Start::new(Schedule::once(NEVER), Chime::mail(Strike { n: 1 }));
-    let armed = client.request_local(&timer, start).await.unwrap();
+    let armed = client.request_local(&reminder, start).await.unwrap();
     assert_eq!(armed.reply().await, Ok(()));
     let tables = |key| GrainId::<StoreApi<Tables>>::new(GrainId::new(key));
     let model = client.request_local(&tables(u32::MAX), Load::new()).await;

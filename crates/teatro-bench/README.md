@@ -15,7 +15,7 @@ crate: it measures.
 | `mise run bench-profile <bench> <filter> [seconds]`      | Run benchmarks under the `samply` sampling profiler                                   |
 | `mise run bench-alloc [filter]`                          | Count allocations and bytes per message with `dhat` and print a table                 |
 | `mise run bench-latency [filter]`                        | Print latency percentiles of request-reply under contention                           |
-| `mise run bench-scans`                                   | Print the time and processor time of a silo's look through the stored timers          |
+| `mise run bench-scans`                                   | Print the time and processor time of a silo's look through the stored reminders       |
 
 `filter` is a regular expression over benchmark names, as criterion takes it.
 `TEATRO_BENCH_PROFILE=quick` selects the quick profile for any command,
@@ -176,11 +176,11 @@ channels.
 
 ### `benches/timers.rs`
 
-- `timers/tokio_multi_thread/set/<n>_timers`: `n` timers of one grain
+- `timers/tokio_multi_thread/set/<n>_timers`: `n` reminders of one grain
   started one hour ahead (then stopped, outside the measured span).
 - `timers/tokio_multi_thread/set_on_as_many_targets/<n>_timers`: the same, each
-  timer for a grain of its own.
-- `timers/tokio_multi_thread/set_and_fire/<n>_timers`: `n` one-shot timers due
+  reminder for a grain of its own.
+- `timers/tokio_multi_thread/set_and_fire/<n>_timers`: `n` one-shot reminders due
   20 ms later, and the wait until all fired. The 20 ms is a floor of the result.
 
 ### `benches/cluster.rs`
@@ -331,10 +331,10 @@ the requests that would have followed it and is recorded once: the high
 percentiles of a closed loop understate what an open-loop load would see. The
 run uses jemalloc.
 
-### `mise run bench-scans`: looks for the timers of crashed silos
+### `mise run bench-scans`: looks for the reminders of crashed silos
 
 `benches/scans.rs` fills the store of the reminder grains with `scanned`
-tables of one timer each, none of them due, and reads them all `scan_looks`
+tables of one reminder each, none of them due, and reads them all `scan_looks`
 times for each page size of `scan_pages`, as a silo's `Lookout` does. The
 table gives the pages, the elapsed time, and the processor time of the
 silo's thread and of all threads of the process, for the look with the median

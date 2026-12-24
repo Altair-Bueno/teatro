@@ -48,9 +48,9 @@ pub trait Binding: 'static {
     fn sleep(&self, duration: Duration) -> Self::Sleep;
 
     /// The time since the Unix epoch, for what is kept longer than the silo
-    /// runs, such as the deadlines of timers in a store that outlives it.
+    /// runs, such as the deadlines of reminders in a store that outlives it.
     /// `None`, the default, when the binding does not know it: the silo then
-    /// refuses such timers.
+    /// refuses such reminders.
     ///
     /// It advances as [`now`](Self::now) does, from one reading of the wall
     /// clock, so that a wall clock set while the silo runs moves no deadline.
@@ -269,15 +269,15 @@ pub trait Silo: Sized + 'static {
     /// [`Client::undelivered`](crate::Client::undelivered); and every
     /// message the silo itself gives up, such as a topic item offered as
     /// often as [`delivery_attempts`](crate::SiloConfig::delivery_attempts)
-    /// allows, or a timer that its reminder grain gives up. Every silo calls
+    /// allows, or a reminder that its reminder grain gives up. Every silo calls
     /// it, one without a network too.
     ///
-    /// It hears nothing of a single firing of a timer that was lost, nor of a
-    /// lost [acknowledgement] of one. A one-shot timer fires again until it is
-    /// given up, which is told once, by the silo of its reminder grain; a
+    /// It hears nothing of a single firing of a reminder that was lost, nor of
+    /// a lost [acknowledgement] of one. A one-shot reminder fires again until
+    /// it is given up, which is told once, by the silo of its reminder grain; a
     /// periodic one goes on with its next firing, so nobody tells of the lost
     /// one. Two losses of a firing are told all the same: a frame of one that
-    /// could not be decoded, as nothing else says why the timer does not get
+    /// could not be decoded, as nothing else says why the reminder does not get
     /// through, and one that a link reports through `Client::undelivered`,
     /// which cannot tell it from another message.
     ///
@@ -387,16 +387,16 @@ pub trait Route<I: GrainInterface>: Silo {
 /// [`Host`]. `as Grain` names the grain hosted there when it implements
 /// other interfaces too, with `Interfaces`. `SetReminderApi<Api, _>` routes a
 /// field holding the [`ReminderHosts`](crate::ReminderHosts) of `Api`, whose
-/// timers hold what the silo's route of `Api` carries: it routes their
+/// reminders hold what the silo's route of `Api` carries: it routes their
 /// `SetReminderApi`, `RemindersApi` and the reminder grains' `StoreApi`, next
 /// to the silo's `ClockApi` routed on its own line. `SetReminderApi<Api>` and
-/// `SetReminderApi<Api, Mail>` route timers that deliver the requests of `Api`,
-/// or `Mail`, the same way. A [`ReminderHosts<Api, Self>`](crate::ReminderHosts) field holds what
+/// `SetReminderApi<Api, Mail>` route reminders that deliver the requests of
+/// `Api`, or `Mail`, the same way. A [`ReminderHosts<Api, Self>`](crate::ReminderHosts) field holds what
 /// `SetReminderApi<Api, _>` routes; one routed `SetReminderApi<Api>` for a
 /// grain routed `as Grain` names the requests, `ReminderHosts<Api, Self, <Api
 /// as GrainInterface>::Request>`. The macro matches `SetReminderApi` by that
-/// name, and a timer route under any other routes each through paths such as
-/// `device_timers.front`.
+/// name, and a reminder route under any other routes each through paths such as
+/// `device_reminders.front`.
 ///
 /// ```ignore
 /// routes!(Node {
@@ -404,7 +404,7 @@ pub trait Route<I: GrainInterface>: Silo {
 ///     SpawnApi<SendTask> => spawner,
 ///     DeviceApi => devices as Device,
 ///     ClockApi<Shared> => clock,
-///     SetReminderApi<DeviceApi, _> => device_timers,
+///     SetReminderApi<DeviceApi, _> => device_reminders,
 /// });
 /// routes!(impl<B: Binding> Kit<B> {
 ///     CounterApi => counters,
@@ -445,9 +445,9 @@ pub trait Route<I: GrainInterface>: Silo {
 /// grain, which decodes them. `as Grain` changes one thing for it: while the
 /// directory says that only draining silos host the grain, an attempt of
 /// private messages alone then waits here for the next host, for the response
-/// timeout at most, rather than resolve to `None` at once. The timers of such
-/// grains need nothing of it: only a silo that hosts a grain keeps and fires
-/// its timers, and one that only reaches it hands starts and stops on.
+/// timeout at most, rather than resolve to `None` at once. The reminders of
+/// such grains need nothing of it: only a silo that hosts a grain keeps and
+/// fires its reminders, and one that only reaches it hands starts and stops on.
 ///
 /// ```
 /// use teatro::system::{SpawnApi, StoreApi};
@@ -458,13 +458,13 @@ pub trait Route<I: GrainInterface>: Silo {
 /// trait LampApi {}
 ///
 /// #[teatro::interface(private)]
-/// trait LampTimers {
+/// trait LampReminders {
 ///     #[message(name = "doc.lamp.dim")]
 ///     fn dim();
 /// }
 ///
 /// #[derive(Default, teatro::LocalDispatch, teatro::Interfaces)]
-/// #[interfaces(LampTimers)]
+/// #[interfaces(LampReminders)]
 /// struct Lamp;
 ///
 /// impl teatro::Grain for Lamp {
@@ -523,13 +523,13 @@ pub trait Route<I: GrainInterface>: Silo {
 /// trait LampApi {}
 ///
 /// #[teatro::interface(private)]
-/// trait LampTimers {
+/// trait LampReminders {
 ///     #[message(name = "doc.lamp.dim")]
 ///     fn dim();
 /// }
 ///
 /// #[derive(Default, teatro::LocalDispatch, teatro::Interfaces)]
-/// #[interfaces(LampTimers)]
+/// #[interfaces(LampReminders)]
 /// struct Lamp;
 ///
 /// impl teatro::Grain for Lamp {
@@ -591,13 +591,13 @@ pub trait Route<I: GrainInterface>: Silo {
 /// trait LampApi {}
 ///
 /// #[teatro::interface(private)]
-/// trait LampTimers {
+/// trait LampReminders {
 ///     #[message(name = "doc.lamp.dim")]
 ///     fn dim();
 /// }
 ///
 /// #[derive(Default, Clone, teatro::LocalDispatch, teatro::Interfaces)]
-/// #[interfaces(LampTimers)]
+/// #[interfaces(LampReminders)]
 /// struct Lamp;
 ///
 /// impl teatro::Grain for Lamp {

@@ -268,8 +268,8 @@ pub trait SensorApi {
     /// The last reading published, if any.
     #[query]
     fn get_reading() -> Option<Reading>;
-    /// Timer tick: measure, and publish the temperature if it changed. Not
-    /// `#[silo_only]`, so that the timer sending it can be stored.
+    /// Reminder tick: measure, and publish the temperature if it changed. Not
+    /// `#[silo_only]`, so that the reminder sending it can be stored.
     fn sample();
 }
 

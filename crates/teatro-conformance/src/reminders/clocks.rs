@@ -218,7 +218,7 @@ type HeldTower<B> = (
 fn held_tower<B, P, G, C>(
     binding: B,
     retry: Duration,
-    timers: &RemindersConfig,
+    reminders: &RemindersConfig,
     stores: P,
 ) -> HeldTower<B>
 where
@@ -240,7 +240,7 @@ where
         until: None,
     };
     let clock = local::pin_all(&mut boot, config.host, clock);
-    let (silo, running) = tower(binding, boot, clock, timers, stores);
+    let (silo, running) = tower(binding, boot, clock, reminders, stores);
     (silo, running, keep)
 }
 
@@ -249,7 +249,7 @@ fn tower<B, P, G, C>(
     binding: B,
     mut boot: Boot<Tower<B>>,
     clock: Host<ClockApi<Local>, Tower<B>>,
-    timers: &RemindersConfig,
+    reminders: &RemindersConfig,
     stores: P,
 ) -> (&'static Tower<B>, Running<Tower<B>>)
 where
@@ -270,7 +270,7 @@ where
             KitStore::<Bell>::default(),
         ),
         clock,
-        timers: local::host_reminders(&mut boot, *timers, stores),
+        reminders: local::host_reminders(&mut boot, *reminders, stores),
     }));
     let started = boot.start(silo);
     assert!(started.is_ok(), "the binding refused a suite grain");
@@ -461,7 +461,7 @@ pub async fn clocks_still_to_hear_of_a_grain_hold_up_no_drain<H: ReminderHarness
     drop(hold);
     let drain = running.drain(DrainConfig::default());
     let drained = ended_within(&silo.binding, RESPONSE_TIMEOUT * 10, drain).await;
-    // The bell's timers end with the silo's own store.
+    // The bell's reminders end with the silo's own store.
     let forgotten = Drained {
         unwoken: 1,
         ..Drained::default()

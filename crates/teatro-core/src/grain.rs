@@ -53,7 +53,7 @@ pub trait GrainInterface: Sized + 'static {
     const NAME: &'static str;
     /// Interface version, advertised by silos during rolling deployments.
     const VERSION: u16;
-    /// Interfaces this one is generic over, so that for example the timers
+    /// Interfaces this one is generic over, so that for example the reminders
     /// of two different interfaces have different identities on the wire.
     const PARAMS: &'static [InterfaceId] = &[];
     /// Whether each pinned grain of this interface has, beside its bounded

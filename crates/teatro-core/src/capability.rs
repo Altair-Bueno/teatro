@@ -132,7 +132,7 @@ impl<I: GrainInterface> Placement<I> for SiloOnly {
     }
 }
 
-/// An interface whose implementation runs next to its users: timers, stores,
+/// An interface whose implementation runs next to its users: reminders, stores,
 /// hardware drivers, task spawners. A silo has the capability when it hosts a
 /// [`Pinned`](crate::Pinned) grain implementing it.
 pub trait Capability: GrainInterface<Placement = SiloOnly> {}

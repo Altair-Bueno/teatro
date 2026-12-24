@@ -24,13 +24,13 @@ use crate::config::FiringConfig;
 use crate::config::Pacing;
 
 /// The reminder grain of one grain of interface `I`, delivering requests
-/// `Q`: it keeps every timer of that grain, which [`ReminderFront`] hands it
-/// from whichever silo, so that a timer is one timer across the cluster.
+/// `Q`: it keeps every reminder of that grain, which [`ReminderFront`] hands it
+/// from whichever silo, so that a reminder is one reminder across the cluster.
 ///
 /// A reminder grain is keyed by its grain's key and placed where that grain
 /// may live too, though not always on the same silo: wherever the directory
 /// says, first on the silo that asks for it. So its silo hosts `I`, and knows
-/// the messages its timers deliver.
+/// the messages its reminders deliver.
 #[teatro::interface(
     name = "_teatro.reminders",
     version = 1,
@@ -53,21 +53,21 @@ pub trait RemindersApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Re
     fn fired(_: Fired);
 }
 
-/// The reminder grain did not keep the timer: the silo's clock wakes as
+/// The reminder grain did not keep the reminder: the silo's clock wakes as
 /// many grains as it may, or the request came encoded and this silo cannot
 /// decode it. Also, in a store that outlives the silo, a start on a silo
 /// whose binding does not know the time since the Unix epoch, or of a
-/// request its codec cannot encode. The grain keeps the timers it had.
+/// request its codec cannot encode. The grain keeps the reminders it had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct NotArmed;
 
-/// Start or replace the timer `name`: deliver `request` to the reminder
+/// Start or replace the reminder `name`: deliver `request` to the reminder
 /// grain's grain on `schedule`, later deliveries spaced as `pacing` says.
-/// A reminder grain on the silo that started the timer takes it as it is;
+/// A reminder grain on the silo that started the reminder takes it as it is;
 /// one on another silo takes it as an [`ArmEncoded`].
 pub struct Arm<Q> {
-    /// The timer.
+    /// The reminder.
     pub name: ReminderName,
     /// When to deliver the message.
     pub schedule: Schedule,
@@ -106,7 +106,7 @@ impl<Q: 'static> Message for Arm<Q> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ArmEncoded {
-    /// The timer.
+    /// The reminder.
     pub name: ReminderName,
     /// When to deliver the message.
     pub schedule: Schedule,
@@ -129,11 +129,11 @@ impl Message for ArmEncoded {
     type Reply = Result<(), NotArmed>;
 }
 
-/// Stop the timer `name`, if it is running.
+/// Stop the reminder `name`, if it is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Disarm {
-    /// The timer.
+    /// The reminder.
     pub name: ReminderName,
 }
 
@@ -142,8 +142,8 @@ impl Message for Disarm {
     type Reply = ();
 }
 
-/// Deliver the timers that are due: what the silo's clock sends a reminder
-/// grain when its earliest timer comes due. It carries nothing: the grain
+/// Deliver the reminders that are due: what the silo's clock sends a reminder
+/// grain when its earliest reminder comes due. It carries nothing: the grain
 /// looks at its own table, so a `Due` with nothing due, sent twice, late or
 /// by another silo's clock, delivers nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,9 +168,9 @@ pub(crate) fn is_fired(header: &Header) -> bool {
         && header.message == Fingerprint::message::<Fired>()
 }
 
-/// The message a timer delivers, whichever it is, as the call whose outcome
-/// is [`Fired`]. Nothing sends it: the timer's grain takes the request the
-/// timer was started with.
+/// The message a reminder delivers, whichever it is, as the call whose outcome
+/// is [`Fired`]. Nothing sends it: the reminder's grain takes the request the
+/// reminder was started with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Delivery;
 
@@ -179,27 +179,27 @@ impl Message for Delivery {
     type Reply = Acknowledgement;
 }
 
-/// One firing of a timer: what travels with it, and comes back in its
+/// One firing of a reminder: what travels with it, and comes back in its
 /// [`Fired`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Firing {
-    /// The timer.
+    /// The reminder.
     pub name: ReminderName,
-    /// Which start of the timer it belongs to, as the reminder grain
+    /// Which start of the reminder it belongs to, as the reminder grain
     /// numbered it.
     pub armed: u64,
     /// The firing, numbered by the reminder grain as it sent it.
     pub number: u64,
 }
 
-/// The outcome of a timer's firing, which comes back to the reminder grain
-/// that sent it: what became of it at the timer's grain, whatever its turn
+/// The outcome of a reminder's firing, which comes back to the reminder grain
+/// that sent it: what became of it at the reminder's grain, whatever its turn
 /// replied.
 ///
-/// A `Fired` of an earlier start of the timer, or of a timer that is gone,
-/// changes nothing, so one that comes late, twice, or after the timer was
-/// stopped or started again is harmless.
+/// A `Fired` of an earlier start of the reminder, or of a reminder that is
+/// gone, changes nothing, so one that comes late, twice, or after the reminder
+/// was stopped or started again is harmless.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fired {
     /// The firing.

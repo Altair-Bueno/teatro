@@ -97,7 +97,7 @@ pub struct Kit<B: Binding> {
     pub(crate) spawner: Host<SpawnApi<LocalTask>, Self>,
     pub(crate) counters: Host<CounterApi, Self, CounterMail>,
     pub(crate) counter_store: Host<StoreApi<Counter>, Self>,
-    pub(crate) counter_timers: ReminderHosts<CounterApi, Self>,
+    pub(crate) counter_reminders: ReminderHosts<CounterApi, Self>,
     pub(crate) clock: Host<ClockApi<Local>, Self>,
     pub(crate) workers: Host<WorkerApi, Self>,
     pub(crate) buses: Host<BusApi, Self>,
@@ -144,10 +144,10 @@ impl<B: Binding> fmt::Debug for Kit<B> {
     }
 }
 
-/// The timers that deliver a counter's mail.
+/// The reminders that deliver a counter's mail.
 pub(crate) type CounterFront = SetReminderApi<CounterApi, CounterMail>;
 
-/// The reminder grains that keep a counter's timers.
+/// The reminder grains that keep a counter's reminders.
 pub(crate) type CounterReminders = teatro_silo::RemindersApi<CounterApi, CounterMail>;
 
 /// Their state, as the store has it.
@@ -157,12 +157,12 @@ pub(crate) type CounterTables = Reminders<CounterApi, CounterMail>;
 /// retires.
 pub(crate) const REMINDER_IDLE: Duration = Duration::from_millis(100);
 
-/// The timers of the suite's cluster: their reminder grains retire after
+/// The reminders of the suite's cluster: their reminder grains retire after
 /// [`REMINDER_IDLE`], and each one's mailbox holds `mailbox` messages; a
-/// firing not delivered is delivered again five timer periods later, up to
+/// firing not delivered is delivered again five reminder periods later, up to
 /// `attempts` times, and one nothing is heard of after `ack_wait`. The silo
-/// looks for timers no clock wakes every `scan`, when given.
-pub(crate) fn kit_timers(
+/// looks for reminders no clock wakes every `scan`, when given.
+pub(crate) fn kit_reminders(
     mailbox: Capacity,
     attempts: Capacity,
     ack_wait: Duration,
@@ -319,7 +319,7 @@ teatro_silo::routes!(impl<B: Binding> Kit<B> {
     SpawnApi<LocalTask> => spawner,
     CounterApi => counters as Counter,
     StoreApi<Counter> => counter_store,
-    SetReminderApi<CounterApi, _> => counter_timers,
+    SetReminderApi<CounterApi, _> => counter_reminders,
     ClockApi<Local> => clock,
     WorkerApi => workers,
     BusApi => buses,
@@ -444,7 +444,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             spawner: local::spawner(&mut boot, spawner),
             counters: local::host_virtual::<Counter, _>(&mut boot, counters),
             counter_store: local::pin_all(&mut boot, counter_store, HeldStore::<B>::new(gate)),
-            counter_timers: ReminderHosts::nothing(),
+            counter_reminders: ReminderHosts::nothing(),
             clock: Host::nothing(),
             workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             buses: local::pin(&mut boot, HostConfig::default(), [(BUS, Bus)]),

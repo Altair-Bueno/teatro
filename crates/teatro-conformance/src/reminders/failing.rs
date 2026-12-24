@@ -1,4 +1,4 @@
-//! Timers that meet a slow directory, a failing turn or a fence.
+//! Reminders that meet a slow directory, a failing turn or a fence.
 
 use core::time::Duration;
 
@@ -48,10 +48,10 @@ use crate::reminders_held;
 use crate::time;
 use crate::tuned_cluster;
 
-/// The one-shot timers of many grains move at a drain through views of the
+/// The one-shot reminders of many grains move at a drain through views of the
 /// directory whose mailboxes hold only a few requests: each still fires
 /// once.
-pub async fn timers_of_many_grains_move_through_a_narrow_directory<H: Harness>(
+pub async fn reminders_of_many_grains_move_through_a_narrow_directory<H: Harness>(
     binding: H::Binding,
 ) {
     let tuning = Tuning {
@@ -88,18 +88,18 @@ pub async fn timers_of_many_grains_move_through_a_narrow_directory<H: Harness>(
     for key in keys {
         assert!(
             eventually(&binding, || async { count(left, key).await == Ok(1) }).await,
-            "the timer of counter {key} did not fire once: {:?}",
+            "the reminder of counter {key} did not fire once: {:?}",
             count(left, key).await
         );
     }
 }
 
 /// A stop from another silo reaches its reminder grain as a call, which
-/// the reminder grain takes at once while the grain of the timer is busy:
+/// the reminder grain takes at once while the grain of the reminder is busy:
 /// no turn of the reminder grain waits for that grain, so a busy grain
-/// fills no reminder grain's mailbox. The timer fires no more once the
+/// fills no reminder grain's mailbox. The reminder fires no more once the
 /// firing still on its way arrived.
-pub async fn stops_from_another_silo_win_while_the_timer_s_grain_is_busy<H: Harness>(
+pub async fn stops_from_another_silo_win_while_the_reminder_s_grain_is_busy<H: Harness>(
     binding: H::Binding,
 ) {
     let tuning = Tuning {
@@ -143,30 +143,36 @@ pub async fn stops_from_another_silo_win_while_the_timer_s_grain_is_busy<H: Harn
             .is_ok()
     );
     binding.sleep(REMINDER_PERIOD * 6).await;
-    let timer = GrainId::<CounterFront>::new((GrainId::new(241), ReminderName::new("beat")));
+    let reminder = GrainId::<CounterFront>::new((GrainId::new(241), ReminderName::new("beat")));
     let asked = binding.now();
-    let stopped = match right.request_local(&timer, Stop).await {
+    let stopped = match right.request_local(&reminder, Stop).await {
         Ok(awaiting) => awaiting.reply().await,
         Err(_) => Err(CallError::Refused),
     };
     assert_eq!(stopped, Ok(()), "the reminder grain did not take the stop");
     assert!(
         binding.now() < asked + plodding / 2,
-        "the stop waited for the busy grain of the timer"
+        "the stop waited for the busy grain of the reminder"
     );
     binding.sleep(plodding).await;
     binding.sleep(REMINDER_PERIOD * 5).await;
     let settled = count(left, 241).await;
     binding.sleep(REMINDER_PERIOD * 10).await;
-    assert_eq!(count(left, 241).await, settled, "the stopped timer fired");
+    assert_eq!(
+        count(left, 241).await,
+        settled,
+        "the stopped reminder fired"
+    );
 }
 
 /// A stop is taken at once while the firings of its reminder grain wait
-/// for the grain of the timers on another silo: one for room in that
+/// for the grain of the reminders on another silo: one for room in that
 /// grain's mailbox, the other for a place among the requests on their way
-/// to that silo. The stopped timer fires at most once more, and the other
+/// to that silo. The stopped reminder fires at most once more, and the other
 /// one once.
-pub async fn stops_win_while_the_timer_s_grain_is_busy_elsewhere<H: Harness>(binding: H::Binding) {
+pub async fn stops_win_while_the_reminder_s_grain_is_busy_elsewhere<H: Harness>(
+    binding: H::Binding,
+) {
     let tuning = Tuning {
         tight: Tight {
             mailbox: Capacity::ONE,
@@ -192,7 +198,7 @@ pub async fn stops_win_while_the_timer_s_grain_is_busy_elsewhere<H: Harness>(bin
     time(left, 246, "stopped", Stop).await;
     assert!(
         binding.now() < asked + plodding / 2,
-        "the stop waited for the busy grain of the timers"
+        "the stop waited for the busy grain of the reminders"
     );
     binding.sleep(plodding).await;
     let counts = || async { count(right, 246).await.unwrap_or(0) };
@@ -203,11 +209,14 @@ pub async fn stops_win_while_the_timer_s_grain_is_busy_elsewhere<H: Harness>(bin
     );
     binding.sleep(REMINDER_PERIOD * 20).await;
     let total = counts().await;
-    assert!([3, 1003].contains(&total), "a timer fired twice: {total}");
+    assert!(
+        [3, 1003].contains(&total),
+        "a reminder fired twice: {total}"
+    );
 }
 
-/// A one-shot timer whose firing its grain had no room for as often as the
-/// silo's firing attempts allow is given up: the timer is gone, its firing
+/// A one-shot reminder whose firing its grain had no room for as often as the
+/// silo's firing attempts allow is given up: the reminder is gone, its firing
 /// never arrives, and the silo's undelivered hooks hear of it as a one-way
 /// message its grain refused.
 pub async fn one_shots_given_up_are_reported<H: Harness>(binding: H::Binding) {
@@ -255,7 +264,7 @@ pub async fn one_shots_given_up_are_reported<H: Harness>(binding: H::Binding) {
     );
 }
 
-/// Arm on [`LEFT`] a one-shot timer of counter `key`, which lives there or
+/// Arm on [`LEFT`] a one-shot reminder of counter `key`, which lives there or
 /// `elsewhere`, on [`RIGHT`], delivering [`Fail`], whose turn always fails,
 /// with two attempts, and check that the reminder grain gives it up and reports
 /// it as lost, so that each attempt was a turn that failed rather than a
@@ -311,10 +320,10 @@ pub async fn firings_whose_turn_fails_elsewhere_are_delivered_again<H: Harness>(
 }
 
 /// A reminder grain whose silo drains is woken on a silo whose clock wakes
-/// as many grains as it may: its timer fires still, once, as the drained
+/// as many grains as it may: its reminder fires still, once, as the drained
 /// silo's clock, which the reminder grain does not answer while no clock
 /// keeps its deadline, tells it again that it is due.
-pub async fn timers_moved_onto_a_full_clock_still_fire<H: Harness>(binding: H::Binding) {
+pub async fn reminders_moved_onto_a_full_clock_still_fire<H: Harness>(binding: H::Binding) {
     let tuning = Tuning {
         clock: Capacity::from_const(1),
         ..Tuning::LOOSE
@@ -338,13 +347,13 @@ pub async fn timers_moved_onto_a_full_clock_still_fire<H: Harness>(binding: H::B
     binding.sleep(due).await;
     assert!(
         eventually(&binding, || async { count(left, 207).await == Ok(1) }).await,
-        "the timer moved onto a full clock never fired"
+        "the reminder moved onto a full clock never fired"
     );
     binding.sleep(due).await;
-    assert_eq!(count(left, 207).await, Ok(1), "the timer fired twice");
+    assert_eq!(count(left, 207).await, Ok(1), "the reminder fired twice");
 }
 
-/// The lease settings of the fence scenarios for timers: a short lease, so
+/// The lease settings of the fence scenarios for reminders: a short lease, so
 /// that a silo cut off from the directory is fenced within the scenario.
 pub(crate) fn short_lease() -> ClusterConfig {
     ClusterConfig::builder()
@@ -355,10 +364,10 @@ pub(crate) fn short_lease() -> ClusterConfig {
         .build()
 }
 
-/// A one-shot timer due while the silo holding its reminder grain is
+/// A one-shot reminder due while the silo holding its reminder grain is
 /// fenced fires once that silo serves again: its clock's `Due` waits out
 /// the fence and reaches the grain where it lives next.
-pub async fn timers_due_while_their_silo_is_fenced_fire_once<H: Harness>(binding: H::Binding) {
+pub async fn reminders_due_while_their_silo_is_fenced_fire_once<H: Harness>(binding: H::Binding) {
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, short_lease());
     let (left, right) = (Client::new(left), Client::new(right));
@@ -368,15 +377,15 @@ pub async fn timers_due_while_their_silo_is_fenced_fire_once<H: Harness>(binding
     binding.sleep(due).await;
     assert!(
         eventually(&binding, || async { count(left, 208).await == Ok(1) }).await,
-        "the timer due during the fence never fired"
+        "the reminder due during the fence never fired"
     );
     binding.sleep(due * 4).await;
-    assert_eq!(count(right, 208).await, Ok(1), "the timer fired twice");
+    assert_eq!(count(right, 208).await, Ok(1), "the reminder fired twice");
 }
 
-/// A periodic timer whose reminder grain's silo is fenced keeps firing
+/// A periodic reminder whose reminder grain's silo is fenced keeps firing
 /// once that silo serves again.
-pub async fn periodic_timers_keep_firing_across_a_fence<H: Harness>(binding: H::Binding) {
+pub async fn periodic_reminders_keep_firing_across_a_fence<H: Harness>(binding: H::Binding) {
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, short_lease());
     let (left, right) = (Client::new(left), Client::new(right));
@@ -401,15 +410,15 @@ pub async fn periodic_timers_keep_firing_across_a_fence<H: Harness>(binding: H::
             count(left, 209).await.is_ok_and(|n| n >= before + 5)
         })
         .await,
-        "the timer stopped firing after the fence"
+        "the reminder stopped firing after the fence"
     );
 }
 
-/// A one-shot timer due while the silo holding its retired reminder grain
+/// A one-shot reminder due while the silo holding its retired reminder grain
 /// cannot renew its lease, and stays fenced, past the response timeout
 /// fires once all the same: the clock's `Due`, given up while it waited,
 /// is sent again, and reaches the grain where it lives next.
-pub async fn timers_due_while_their_silo_stays_fenced_past_the_response_timeout_fire_once<
+pub async fn reminders_due_while_their_silo_stays_fenced_past_the_response_timeout_fire_once<
     H: Harness,
 >(
     binding: H::Binding,
@@ -425,18 +434,18 @@ pub async fn timers_due_while_their_silo_stays_fenced_past_the_response_timeout_
     assert_eq!(directory(left, Outage(false)).await, Ok(()));
     assert!(
         eventually(&binding, || async { count(left, 211).await == Ok(1) }).await,
-        "the timer whose Due was given up during the fence never fired: {:?}",
+        "the reminder whose Due was given up during the fence never fired: {:?}",
         count(left, 211).await
     );
     binding.sleep(due * 4).await;
-    assert_eq!(count(right, 211).await, Ok(1), "the timer fired twice");
+    assert_eq!(count(right, 211).await, Ok(1), "the reminder fired twice");
 }
 
-/// A timer whose reminder grain's silo is cut off from the directory for
+/// A reminder whose reminder grain's silo is cut off from the directory for
 /// good, as a silo that crashed is, fires on another silo that already runs,
-/// once that silo's claims lapsed: its looks before then find the timer, and
+/// once that silo's claims lapsed: its looks before then find the reminder, and
 /// lose nothing by not reaching it. The cut-off silo's clock cannot reach it.
-pub async fn timers_of_a_silo_cut_off_for_good_fire_elsewhere<H: Harness>(binding: H::Binding) {
+pub async fn reminders_of_a_silo_cut_off_for_good_fire_elsewhere<H: Harness>(binding: H::Binding) {
     let config = short_lease();
     let due = config.lease * 4;
     let tuning = Tuning {
@@ -454,7 +463,7 @@ pub async fn timers_of_a_silo_cut_off_for_good_fire_elsewhere<H: Harness>(bindin
     binding.sleep(due).await;
     assert!(
         eventually(&binding, || async { count(left, 210).await == Ok(1) }).await,
-        "the timer of the cut-off silo never fired: {:?}",
+        "the reminder of the cut-off silo never fired: {:?}",
         count(left, 210).await
     );
 }

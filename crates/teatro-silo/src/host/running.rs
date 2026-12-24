@@ -35,7 +35,7 @@ use crate::host::call;
 /// retired every activation, one after the other, as each may still hand
 /// something to those after it. Each tells how that went.
 pub(super) struct Waits<S: Silo> {
-    /// The grains with timers that move to other silos.
+    /// The grains with reminders that move to other silos.
     pub(super) moved: Vec<RetireHook<S>>,
     /// The requests the silo's ingress had.
     pub(super) replied: Vec<RetireHook<S>>,
@@ -100,8 +100,8 @@ pub struct Drained {
     /// messages it keeps, or had not read yet what its log holds, so that
     /// [`kept`](Self::kept) is only what is known of.
     ///
-    /// Giving up a timer's firing, the [acknowledgement] of one, or what the
-    /// clock tells a reminder grain does not set it by itself, as the timer
+    /// Giving up a reminder's firing, the [acknowledgement] of one, or what the
+    /// clock tells a reminder grain does not set it by itself, as the reminder
     /// stays in its table and fires again. Such a message still under way as
     /// the window passes does, like any other.
     ///
@@ -141,25 +141,25 @@ pub struct Drained {
     /// may not. The messages of a grain this silo [shares](Host::share) count,
     /// whichever silo they came from.
     pub unfinished: usize,
-    /// How many grains with [timers](crate::Reminders) were given up, losing
-    /// every timer of each: for a whole response timeout the directory named
+    /// How many grains with [reminders](crate::Reminders) were given up, losing
+    /// every reminder of each: for a whole response timeout the directory named
     /// no silo that could host the grain that keeps them, and their table is
     /// in a store that [ends with this silo](crate::Stores::outlives_silo). A
     /// silo without a network, which no other silo can stand in for, gives
-    /// them up at once. It counts grains, not timers.
+    /// them up at once. It counts grains, not reminders.
     ///
     /// Not counted are those whose table outlives the silo, as nothing is
     /// lost: they fire once a silo that hosts them
     /// [finds](crate::Lookout) them there. Nor are those that another silo
     /// took over without the table, which stayed in this silo's store,
-    /// although their timers are lost: a clean drain does not say that such
-    /// timers live on.
+    /// although their reminders are lost: a clean drain does not say that such
+    /// reminders live on.
     ///
     /// A drain [cut short](Self::cut_short) by its window while grains were
-    /// still being told of their timers leaves out those given up until then.
-    /// The next drain waits for the others, and counts both. Of drains that run
-    /// at once, only those that wait for the grains as the last is given up
-    /// count them.
+    /// still being told of their reminders leaves out those given up until
+    /// then. The next drain waits for the others, and counts both. Of drains
+    /// that run at once, only those that wait for the grains as the last is
+    /// given up count them.
     pub unwoken: usize,
     /// How many messages the silo's [persistent channel](crate::local::channel)
     /// still kept in its log as the drain returned, at most: a grain may have
@@ -183,7 +183,7 @@ pub struct Drained {
 impl Drained {
     /// Whether the drain did all it had to, lost no deferred turn, left no
     /// one-way message it saw [unfinished](Self::unfinished), and gave up no
-    /// timers that [end with the silo](Self::unwoken). A clean drain may still
+    /// reminders that [end with the silo](Self::unwoken). A clean drain may still
     /// have [kept](Self::kept) messages that run only once this silo starts
     /// again on its log.
     #[must_use]
@@ -265,13 +265,13 @@ impl<S: Silo> Running<S> {
     /// was lost since the drain began.
     ///
     /// Before it waits for those requests, the silo's [clock](crate::Clock)
-    /// has handed the grains with timers over to the silos that host them
+    /// has handed the grains with reminders over to the silos that host them
     /// next. The drain waits for that as long as some silo may take such a
     /// grain, and gives the grain up once every answer of the directory during
     /// a whole response timeout named none. So the last silo of a cluster
     /// drains too, while a directory that never answers holds up a drain
     /// without a window. A silo without a network gives them up at once. Those
-    /// whose timers end with the silo are reported as
+    /// whose reminders end with the silo are reported as
     /// [`unwoken`](Drained::unwoken).
     ///
     /// The drain then waits for the turns that stateless grains run for

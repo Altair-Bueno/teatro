@@ -32,7 +32,7 @@ struct Kept<T> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename = "Timer")]
-struct Timer<'a> {
+struct Reminder<'a> {
     name: ReminderName,
     due: Option<TableTime>,
     expires: Option<TableTime>,
@@ -54,7 +54,7 @@ impl<I: GrainInterface, Q> Serialize for Reminders<I, Q> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut entries: Vec<_> = self.table.entries.iter().collect();
         entries.sort_unstable_by_key(|(name, _)| name.get());
-        let timers = entries
+        let reminders = entries
             .into_iter()
             .map(|(&name, entry)| {
                 let Request::Encoded(message, payload) = &entry.request else {
@@ -62,7 +62,7 @@ impl<I: GrainInterface, Q> Serialize for Reminders<I, Q> {
                         "a silo without a network keeps requests that cannot be encoded",
                     ));
                 };
-                Ok(Timer {
+                Ok(Reminder {
                     name,
                     due: entry.due,
                     expires: entry.expires,
@@ -82,34 +82,41 @@ impl<I: GrainInterface, Q> Serialize for Reminders<I, Q> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let numbered = self.numbered;
-        Kept { timers, numbered }.serialize(serializer)
+        Kept {
+            reminders,
+            numbered,
+        }
+        .serialize(serializer)
     }
 }
 
 impl<'de, I: GrainInterface, Q> Deserialize<'de> for Reminders<I, Q> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let Kept::<Timer<'static>> { timers, numbered } = Kept::deserialize(deserializer)?;
-        let entries = timers
+        let Kept::<Reminder<'static>> {
+            reminders,
+            numbered,
+        } = Kept::deserialize(deserializer)?;
+        let entries = reminders
             .into_iter()
-            .map(|timer| {
-                let message = Fingerprint::from(timer.message);
+            .map(|reminder| {
+                let message = Fingerprint::from(reminder.message);
                 let entry = Entry {
-                    due: timer.due,
-                    expires: timer.expires,
-                    ttl: timer.ttl,
-                    period: timer.period,
-                    pacing: timer.pacing,
-                    firings: timer.firings,
-                    request: Request::Encoded(message, timer.payload.into_owned()),
-                    again: timer.again,
-                    armed: timer.armed,
-                    flight: timer.flight,
+                    due: reminder.due,
+                    expires: reminder.expires,
+                    ttl: reminder.ttl,
+                    period: reminder.period,
+                    pacing: reminder.pacing,
+                    firings: reminder.firings,
+                    request: Request::Encoded(message, reminder.payload.into_owned()),
+                    again: reminder.again,
+                    armed: reminder.armed,
+                    flight: reminder.flight,
                     counted: None,
-                    attempts: timer.attempts,
-                    ran: timer.ran,
-                    failures: timer.failures,
+                    attempts: reminder.attempts,
+                    ran: reminder.ran,
+                    failures: reminder.failures,
                 };
-                (timer.name, entry)
+                (reminder.name, entry)
             })
             .collect();
         Ok(Self {

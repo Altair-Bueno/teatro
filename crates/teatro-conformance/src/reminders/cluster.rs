@@ -1,4 +1,4 @@
-//! Timers of grains on several silos.
+//! Reminders of grains on several silos.
 
 use core::time::Duration;
 
@@ -48,10 +48,10 @@ use crate::drain_fully;
 use crate::draining_cluster;
 use crate::eventually;
 
-/// Time between deliveries of the suite's periodic timers.
+/// Time between deliveries of the suite's periodic reminders.
 pub(crate) const REMINDER_PERIOD: Duration = Duration::from_millis(10);
 
-/// Ask the timer `name` of counter `key`, on the silo of `client`, with
+/// Ask the reminder `name` of counter `key`, on the silo of `client`, with
 /// `msg`.
 pub(crate) async fn time<B, M>(client: Client<Kit<B>>, key: u32, name: &'static str, msg: M)
 where
@@ -59,15 +59,15 @@ where
     M: Message<Reply = ()>,
     CounterFront: Accepts<M>,
 {
-    let timer = GrainId::<CounterFront>::new((GrainId::new(key), ReminderName::new(name)));
-    let reply = match client.request_local(&timer, msg).await {
+    let reminder = GrainId::<CounterFront>::new((GrainId::new(key), ReminderName::new(name)));
+    let reply = match client.request_local(&reminder, msg).await {
         Ok(awaiting) => awaiting.reply().await,
         Err(_) => Err(CallError::Refused),
     };
-    assert_eq!(reply, Ok(()), "the timer grain did not answer");
+    assert_eq!(reply, Ok(()), "the reminder grain did not answer");
 }
 
-/// A timer adding `n` to its counter after `due`, then every `period`.
+/// A reminder adding `n` to its counter after `due`, then every `period`.
 pub(crate) fn adding(
     due: Duration,
     period: Option<Duration>,
@@ -76,8 +76,8 @@ pub(crate) fn adding(
     Start::new(Schedule { due, period }, Counter::mail(Add(n)))
 }
 
-/// A timer set on one silo for a grain another silo holds delivers there.
-pub async fn timers_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
+/// A reminder set on one silo for a grain another silo holds delivers there.
+pub async fn reminders_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
@@ -86,9 +86,9 @@ pub async fn timers_reach_grains_on_other_silos<H: Harness>(binding: H::Binding)
     assert_eq!(ask::<_, CounterApi, _>(right, 31, Activations).await, Ok(1));
 }
 
-/// A timer a grain started for a message only it takes follows the grain
-/// to the silo that holds it by the time the timer fires.
-pub async fn timers_follow_their_grain_to_another_silo<H: Harness>(binding: H::Binding) {
+/// A reminder a grain started for a message only it takes follows the grain
+/// to the silo that holds it by the time the reminder fires.
+pub async fn reminders_follow_their_grain_to_another_silo<H: Harness>(binding: H::Binding) {
     let idle = Duration::from_millis(20);
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, Some(idle));
     let (left, right) = (Client::new(left), Client::new(right));
@@ -100,9 +100,9 @@ pub async fn timers_follow_their_grain_to_another_silo<H: Harness>(binding: H::B
     assert!(eventually(&binding, || async { count(right, 32).await == Ok(2) }).await);
 }
 
-/// A periodic timer set on one silo keeps delivering to its grain on
+/// A periodic reminder set on one silo keeps delivering to its grain on
 /// another.
-pub async fn periodic_timers_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
+pub async fn periodic_reminders_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
@@ -121,9 +121,9 @@ pub async fn periodic_timers_reach_grains_on_other_silos<H: Harness>(binding: H:
     );
 }
 
-/// A timer stopped from any silo, the one that set it or another, delivers
+/// A reminder stopped from any silo, the one that set it or another, delivers
 /// to its grain no more, and one stopped before it is due never does.
-pub async fn stopped_timers_stay_silent_across_silos<H: Harness>(binding: H::Binding) {
+pub async fn stopped_reminders_stay_silent_across_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
@@ -144,20 +144,24 @@ pub async fn stopped_timers_stay_silent_across_silos<H: Harness>(binding: H::Bin
     binding.sleep(REMINDER_PERIOD * 10).await;
     let settled = count(right, 34).await;
     binding.sleep(REMINDER_PERIOD * 10).await;
-    assert_eq!(count(right, 34).await, settled, "the stopped timer fired");
+    assert_eq!(
+        count(right, 34).await,
+        settled,
+        "the stopped reminder fired"
+    );
     time(left, 35, "once", adding(REMINDER_PERIOD * 5, None, 1)).await;
     time(left, 35, "once", Stop).await;
     binding.sleep(REMINDER_PERIOD * 20).await;
-    assert_eq!(count(right, 35).await, Ok(0), "the stopped timer fired");
+    assert_eq!(count(right, 35).await, Ok(0), "the stopped reminder fired");
 }
 
-/// What a timer started again adds to its counter at each delivery, unlike
-/// the timer it replaces.
+/// What a reminder started again adds to its counter at each delivery, unlike
+/// the reminder it replaces.
 pub(crate) const RESTARTED: u32 = 1000;
 
 /// What counter `key`, on the silo of `client`, gains over `periods` periods
-/// of [`REMINDER_PERIOD`], once a timer started again delivered to it and the
-/// deliveries already on their way from the one it replaced landed.
+/// of [`REMINDER_PERIOD`], once a reminder started again delivered to it and
+/// the deliveries already on their way from the one it replaced landed.
 pub(crate) async fn gained<B: Binding + SpawnLocal>(
     binding: &B,
     client: Client<Kit<B>>,
@@ -169,7 +173,7 @@ pub(crate) async fn gained<B: Binding + SpawnLocal>(
             count(client, key).await.is_ok_and(|n| n >= RESTARTED)
         })
         .await,
-        "the timer started again never delivered"
+        "the reminder started again never delivered"
     );
     binding.sleep(REMINDER_PERIOD * 2).await;
     let before = count(client, key).await;
@@ -182,10 +186,10 @@ pub(crate) async fn gained<B: Binding + SpawnLocal>(
     after.unwrap_or(0).saturating_sub(before.unwrap_or(0))
 }
 
-/// A periodic timer started on one silo and started again on the other, as a
-/// grain that moved between them does, is one timer: only the second start
+/// A periodic reminder started on one silo and started again on the other, as a
+/// grain that moved between them does, is one reminder: only the second start
 /// delivers from then on, once per period.
-pub async fn a_timer_started_again_after_a_move_fires_once<H: Harness>(binding: H::Binding) {
+pub async fn a_reminder_started_again_after_a_move_fires_once<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
@@ -200,16 +204,20 @@ pub async fn a_timer_started_again_after_a_move_fires_once<H: Harness>(binding: 
     time(right, 36, "beat", beat(RESTARTED)).await;
     let periods = 10;
     let gained = gained(&binding, right, 36, periods).await;
-    assert_eq!(gained % RESTARTED, 0, "the timer started first still fires");
+    assert_eq!(
+        gained % RESTARTED,
+        0,
+        "the reminder started first still fires"
+    );
     assert!(
         gained / RESTARTED <= periods + 1,
-        "the timer fired more than once per period"
+        "the reminder fired more than once per period"
     );
 }
 
-/// A periodic timer started on one silo is stopped from the other, as by a
+/// A periodic reminder started on one silo is stopped from the other, as by a
 /// grain that moved between them, and delivers no more.
-pub async fn a_timer_stopped_from_another_silo_stops<H: Harness>(binding: H::Binding) {
+pub async fn a_reminder_stopped_from_another_silo_stops<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
@@ -230,12 +238,16 @@ pub async fn a_timer_stopped_from_another_silo_stops<H: Harness>(binding: H::Bin
     binding.sleep(REMINDER_PERIOD * 10).await;
     let settled = count(right, 37).await;
     binding.sleep(REMINDER_PERIOD * 10).await;
-    assert_eq!(count(right, 37).await, settled, "the stopped timer fired");
+    assert_eq!(
+        count(right, 37).await,
+        settled,
+        "the stopped reminder fired"
+    );
 }
 
-/// A timer started again from another silo with another period replaces
+/// A reminder started again from another silo with another period replaces
 /// the first one's schedule wherever it ran: only the new schedule delivers.
-pub async fn a_timer_started_again_replaces_the_schedule<H: Harness>(binding: H::Binding) {
+pub async fn a_reminder_started_again_replaces_the_schedule<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
@@ -259,14 +271,14 @@ pub async fn a_timer_started_again_replaces_the_schedule<H: Harness>(binding: H:
     assert_eq!(gained % RESTARTED, 0, "the first schedule still delivers");
     assert!(
         gained / RESTARTED <= periods / 4 + 1,
-        "the timer kept the first schedule's period"
+        "the reminder kept the first schedule's period"
     );
 }
 
-/// A silo that drains leaves no timer of its own behind: a timer it ran,
+/// A silo that drains leaves no reminder of its own behind: a reminder it ran,
 /// started again from the other silo, delivers only what the new start
 /// asked.
-pub async fn a_timer_started_again_after_its_silo_drained_fires_once<H: Harness>(
+pub async fn a_reminder_started_again_after_its_silo_drained_fires_once<H: Harness>(
     binding: H::Binding,
 ) {
     let (left, right, running) = draining_cluster::<H>(
@@ -292,11 +304,11 @@ pub async fn a_timer_started_again_after_its_silo_drained_fires_once<H: Harness>
     assert_eq!(
         gained % RESTARTED,
         0,
-        "the drained silo's timer still fires"
+        "the drained silo's reminder still fires"
     );
     assert!(
         gained / RESTARTED <= periods + 1,
-        "the timer fired more than once per period"
+        "the reminder fired more than once per period"
     );
 }
 
@@ -334,9 +346,9 @@ pub(crate) async fn clock_slots<B: Binding>(client: Client<Kit<B>>) -> Result<us
     }
 }
 
-/// Stop the timer `name` of counter `key`, whose firing is on its way, so that
-/// a drain waits for no host of its reminder grain. Nothing else may be armed
-/// on the silo of `client`.
+/// Stop the reminder `name` of counter `key`, whose firing is on its way, so
+/// that a drain waits for no host of its reminder grain. Nothing else may be
+/// armed on the silo of `client`.
 pub(crate) async fn disarm<B>(binding: &B, client: Client<Kit<B>>, key: u32, name: &'static str)
 where
     B: Binding + SpawnLocal,
@@ -366,10 +378,10 @@ pub(crate) async fn reminders_gone<B: Binding>(binding: &B, client: Client<Kit<B
     );
 }
 
-/// A counter's timers, stopped from the silo that started them, leave no
+/// A counter's reminders, stopped from the silo that started them, leave no
 /// reminder grain behind: neither an activation holding a claim nor a
 /// stored table.
-pub async fn stopped_timers_leave_no_grain_no_claim_no_stored_value<H: Harness>(
+pub async fn stopped_reminders_leave_no_grain_no_claim_no_stored_value<H: Harness>(
     binding: H::Binding,
 ) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
@@ -390,7 +402,7 @@ pub async fn stopped_timers_leave_no_grain_no_claim_no_stored_value<H: Harness>(
     );
     assert!(
         reminders_held(left, 40).await.is_some(),
-        "no reminder grain kept the timer"
+        "no reminder grain kept the reminder"
     );
     time(left, 41, "once", adding(REMINDER_PERIOD * 50, None, 1)).await;
     time(left, 40, "beat", Stop).await;
@@ -400,7 +412,7 @@ pub async fn stopped_timers_leave_no_grain_no_claim_no_stored_value<H: Harness>(
     }
 }
 
-/// A one-shot timer that fired leaves no reminder grain behind.
+/// A one-shot reminder that fired leaves no reminder grain behind.
 pub async fn fired_one_shots_leave_nothing<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let (left, right) = (Client::new(left), Client::new(right));

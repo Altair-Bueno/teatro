@@ -9,9 +9,9 @@
 //!   activation. The binding queues every activation to its [`Tasks`] instead,
 //!   and a single embassy task runs them all with [`drive`], which also wakes
 //!   whatever sleeps in the silo.
-//! - [`MemoryStore`] is a system grain kept in memory; timers are hosted with
-//!   [`host_reminders`](teatro_silo::local::host_reminders), and woken by the
-//!   silo's [`EmbassyClock`], on embassy's clock and channels.
+//! - [`MemoryStore`] is a system grain kept in memory; reminders are hosted
+//!   with [`host_reminders`](teatro_silo::local::host_reminders), and woken by
+//!   the silo's [`EmbassyClock`], on embassy's clock and channels.
 //!
 //! The binding shares nothing across threads: its channels and driver are
 //! reference counted with [`Rc`](alloc::rc::Rc) and use no atomics, so the
@@ -56,7 +56,7 @@
 //! Embassy's clock counts from the start of the board. An application that
 //! knows the time, from a real-time clock or a time server, gives it to the
 //! binding with [`Embassy::with_since_epoch`] before it builds the silo.
-//! Without it, a silo refuses timers whose store outlives it, such as one in
+//! Without it, a silo refuses reminders whose store outlives it, such as one in
 //! flash; those in a [`MemoryStores`] need no time of day.
 //!
 //! # Sleeping
@@ -121,7 +121,7 @@
 //! The queue of tasks to start has a capacity of its own, `T`, the second
 //! parameter of [`Embassy`]. It must hold every task handed to the binding
 //! before the driver runs: one per pinned grain and activator when the
-//! silo starts, and one more for each host of timers whose silo looks for
+//! silo starts, and one more for each host of reminders whose silo looks for
 //! those of crashed silos (see [`Lookout`](teatro_silo::Lookout)). A pinned or pooled host whose interface is not
 //! [`SiloOnly`](teatro::SiloOnly) brings one activator too, so
 //! on a silo in a cluster it counts one task more, and a [persistent
@@ -171,7 +171,7 @@ pub const TASK_CAPACITY: usize = 16;
 
 /// The clock of a silo on an [`Embassy`] binding with channels of `N` slots:
 /// the one grain of the silo that sleeps, on embassy's clock, until the
-/// deadlines of the reminder grains keeping its timers. Host it with
+/// deadlines of the reminder grains keeping its reminders. Host it with
 /// [`local::clock`](teatro_silo::local::clock), bounding how many grains it
 /// wakes with [`ClockConfig::entries`](teatro_silo::ClockConfig::entries).
 pub type EmbassyClock<const N: usize = CAPACITY> =
@@ -257,8 +257,8 @@ impl<const N: usize, const T: usize> Embassy<N, T> {
 
     /// This binding, telling that `since_epoch` passed since the Unix epoch
     /// by now, as a real-time clock or a time server said. It needs that to
-    /// keep timers in a store that outlives the silo. Clones made before keep
-    /// telling what they told.
+    /// keep reminders in a store that outlives the silo. Clones made before
+    /// keep telling what they told.
     #[must_use]
     pub fn with_since_epoch(self, since_epoch: Duration) -> Self {
         Self {

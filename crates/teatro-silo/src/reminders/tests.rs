@@ -53,7 +53,7 @@ impl Dice {
     }
 
     fn name(&mut self) -> ReminderName {
-        ReminderName::new(&alloc::format!("timer-{}", self.below(12)))
+        ReminderName::new(&alloc::format!("reminder-{}", self.below(12)))
     }
 
     fn entry(&mut self, armed: u64, now: TableTime) -> Entry<()> {
@@ -85,7 +85,7 @@ impl Dice {
     }
 }
 
-/// What the timers of these tests deliver, which any silo knows.
+/// What the reminders of these tests deliver, which any silo knows.
 fn typed(request: &Request<()>) -> Option<()> {
     matches!(request, Request::Typed(())).then_some(())
 }
@@ -119,7 +119,7 @@ fn a_table_is_encoded_in_the_order_of_its_names() {
 }
 
 /// The bytes a store keeps a table as, which a silo of another version of
-/// teatro must read: a one-shot timer with its firing on its way, and a
+/// teatro must read: a one-shot reminder with its firing on its way, and a
 /// periodic one whose flight is not kept.
 #[cfg(feature = "serde")]
 #[test]
@@ -152,7 +152,7 @@ const STORED: &[u8] = &[
     1, 8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 1, 0, 9,
 ];
 
-/// The entry of the timer `name` as a store keeps it.
+/// The entry of the reminder `name` as a store keeps it.
 #[cfg(feature = "serde")]
 fn kept(name: u64, period: Option<Duration>) -> Entry<()> {
     let firings = FiringConfig::builder()
@@ -280,7 +280,7 @@ fn a_one_shot_that_may_still_run_is_not_sent_again_before_its_ack_wait() {
     ] {
         let mut reminders = due_at_once();
         let [sent] = &reminders.fire(at(0), Duration::ZERO, true, typed).firings[..] else {
-            unreachable!("the timer is due");
+            unreachable!("the reminder is due");
         };
         let firing = sent.firing;
         reminders.fired(Fired { firing, outcome }, Some(at(1)));
@@ -301,16 +301,16 @@ fn a_firing_that_may_still_run_ends_its_one_shot_once_handled() {
     let at = |ms| TableTime::at(Duration::from_millis(ms));
     let mut reminders = due_at_once();
     let [sent] = &reminders.fire(at(0), Duration::ZERO, true, typed).firings[..] else {
-        unreachable!("the timer is due");
+        unreachable!("the reminder is due");
     };
     let firing = sent.firing;
     for outcome in [Err(CallError::NoReply), Ok(Acknowledgement::Handled)] {
         reminders.fired(Fired { firing, outcome }, Some(at(1)));
     }
-    assert!(reminders.table.entries.is_empty(), "the timer goes on");
+    assert!(reminders.table.entries.is_empty(), "the reminder goes on");
 }
 
-/// A timer set at `set`, whose message is worth `ttl` milliseconds.
+/// A reminder set at `set`, whose message is worth `ttl` milliseconds.
 fn expiring(set: u64, schedule: Schedule, ttl: u64, pacing: Pacing) -> Timed {
     let ms = Duration::from_millis;
     let now = TableTime::at(ms(set));
@@ -385,7 +385,7 @@ fn a_copy_saved_before_a_firing_does_not_give_its_number_again() {
     let sent = reminders.fire(at(1), Duration::ZERO, true, typed).firings;
     let later = saved.fire(at(2), Duration::ZERO, true, typed).firings;
     let ([sent], [later]) = (&sent[..], &later[..]) else {
-        unreachable!("the timer is due");
+        unreachable!("the reminder is due");
     };
     assert_ne!(sent.firing.number, later.firing.number);
 }
@@ -414,7 +414,7 @@ fn only_firings_lost_or_failed_make_a_one_shot_wait_longer() {
     let mut waits = alloc::vec![];
     for step in ["failed", "unsent", "silent", "unsent", "failed", "silent"] {
         let [sending] = &reminders.fire(now, Duration::ZERO, true, typed).firings[..] else {
-            unreachable!("the timer is due");
+            unreachable!("the reminder is due");
         };
         let firing = sending.firing;
         let outcome = Ok(Acknowledgement::Failed);

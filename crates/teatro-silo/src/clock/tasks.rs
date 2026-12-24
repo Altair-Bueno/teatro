@@ -219,7 +219,7 @@ duplicate::duplicate! {
 
         /// Host the silo's [`Clock`], configured by `config`: the one
         /// grain of the silo that sleeps until the deadlines of the
-        /// grains asking it, such as the reminder grains keeping timers.
+        /// grains asking it, such as the reminder grains keeping reminders.
         /// Its sleeper starts with the first deadline.
         ///
         /// The silo routes `ClockApi` of the flavor's task type through

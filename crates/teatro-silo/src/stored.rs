@@ -85,7 +85,7 @@ pub trait Stores<G: Virtual> {
     /// response timeout, but the save may still be under way. In any other
     /// store a deferred one could land after the grain's next activation
     /// loaded what was stored before it, and bring back what that
-    /// activation knows nothing of: a timer whose stop was answered `Ok`
+    /// activation knows nothing of: a reminder whose stop was answered `Ok`
     /// would fire.
     fn outlives_silo(&self) -> bool {
         true

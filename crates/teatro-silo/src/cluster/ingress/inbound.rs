@@ -239,7 +239,7 @@ macro_rules! inbound {
                 }
 
                 fn expendable(&self) -> bool {
-                    crate::timers::is_due(self.header.message)
+                    crate::reminders::is_due(self.header.message)
                 }
             }
 

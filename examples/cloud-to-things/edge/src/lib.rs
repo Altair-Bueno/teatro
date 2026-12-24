@@ -3,14 +3,15 @@
 //!
 //! - [`Device`](device::Device) (virtual, local) is placed next to its own bus
 //!   ([`DeviceApi`](api::DeviceApi) declares `NextTo<HvacBusApi>`) and asks its
-//!   context for that bus and for a timer. Only a silo whose context provides
-//!   both can host it.
+//!   context for that bus and for a reminder. Only a silo whose context
+//!   provides both can host it.
 //! - [`HvacBus`](device::HvacBus) (pinned) drives the unit over any
 //!   `embedded-hal-async` I2C bus. Hosting it is what gives the edge silo the
 //!   bus capability for that device.
 //! - [`Sensor`](sensor::Sensor) (virtual, local) samples the temperature on a
-//!   periodic timer and publishes changes on the [`Telemetry`](api::Telemetry)
-//!   topic, skipping the save of turns that changed nothing.
+//!   periodic reminder and publishes changes on the
+//!   [`Telemetry`](api::Telemetry) topic, skipping the save of turns that
+//!   changed nothing.
 //!
 //! The `cloud-to-things-edge-silo` crate runs all of them on an edge silo of a
 //! normal computer, wired to simulated units.

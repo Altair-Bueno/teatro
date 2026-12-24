@@ -1,4 +1,4 @@
-//! The wake-up of timers whose silo crashed: a pinned grain that looks
+//! The wake-up of reminders whose silo crashed: a pinned grain that looks
 //! through the store of the reminder grains for those a clock should wake,
 //! as the clock that held their deadlines may be gone.
 
@@ -58,20 +58,20 @@ use crate::context::Cx;
 use crate::crash::fatal;
 use crate::flavor::SharedRoute;
 use crate::host::Boot;
+use crate::reminders::Due;
+use crate::reminders::Reminders;
+use crate::reminders::RemindersApi;
+use crate::reminders::TableTime;
+use crate::reminders::table_now;
+use crate::reminders::undated;
 use crate::seed::Domain;
 use crate::spawner::spawn_detached;
-use crate::timers::Due;
-use crate::timers::Reminders;
-use crate::timers::RemindersApi;
-use crate::timers::TableTime;
-use crate::timers::table_now;
-use crate::timers::undated;
 
 type Api<I, Q> = RemindersApi<I, Q>;
 type Tables<I, Q> = ScanApi<Reminders<I, Q>>;
 
 /// The grain of one silo that finds the reminder grains of interface `I`
-/// whose timers are due, although no clock wakes them.
+/// whose reminders are due, although no clock wakes them.
 #[teatro::interface(
     name = "_teatro.lookout",
     version = 1,
@@ -154,10 +154,10 @@ enum Doing {
 
 /// The grain behind [`LookoutApi`]: it looks through the tables the silo's
 /// store holds of the [`Reminders`] of `I`, as the silo starts and every
-/// [`every`](ScanConfig::every), and tells each reminder grain with a timer
+/// [`every`](ScanConfig::every), and tells each reminder grain with a reminder
 /// due before the next look that it is [`Due`]. The grain is activated where
 /// it lives or may live, fires what is due, and has the clock of that silo
-/// wake it for the rest. That is how a timer goes on whose silo crashed.
+/// wake it for the rest. That is how a reminder goes on whose silo crashed.
 ///
 /// It reads page after page, and asks for one only once every reminder grain
 /// of the last answered or was given up, or [`patience`](ScanConfig::patience)
@@ -188,9 +188,9 @@ enum Doing {
 /// executor has no room for it does not start. No drain waits for it: it ends
 /// with the next time it asks, or with its executor.
 ///
-/// # How late a timer fires
+/// # How late a reminder fires
 ///
-/// A timer due while its silo is down fires as another silo, or the same one
+/// A reminder due while its silo is down fires as another silo, or the same one
 /// started again, looks. Until the directory lets go of what the crashed
 /// silo claimed, its reminder grain cannot live elsewhere, and a look in the
 /// meantime does not reach it. So it fires at most
@@ -394,7 +394,7 @@ impl<I: GrainInterface, Q: Clone + 'static> Lookout<I, Q> {
             grain = I::NAME,
             failures = self.failures,
             ?wait,
-            "a page of the timers in the store could not be read: it is asked for again"
+            "a page of the reminders in the store could not be read: it is asked for again"
         );
         self.doing = Doing::Retrying(now.saturating_add(wait));
     }
@@ -498,7 +498,7 @@ duplicate::duplicate! {
             Q: 'static,
         {
             spawn_at_boot(boot, move |silo| Box::pin(fatal(
-                "the first look for timers",
+                "the first look for reminders",
                 beginning::<S, I, Q>(silo, config),
             )));
             boot.on_drain(|silo| async move {
@@ -531,7 +531,7 @@ duplicate::duplicate! {
                     grain = I::NAME,
                     refusals,
                     ?wait,
-                    "the silo's clock cannot wake what looks for timers in the store: it is \
+                    "the silo's clock cannot wake what looks for reminders in the store: it is \
                      asked again"
                 );
                 silo.binding().sleep(wait).await;
@@ -546,7 +546,7 @@ duplicate::duplicate! {
             Q: Clone + 'static,
             store_bounds
         {
-            Box::pin(fatal("the reading of a page of timers", async move {
+            Box::pin(fatal("the reading of a page of reminders", async move {
                 let tables = GrainId::<Tables<I, Q>>::new(());
                 let page = match Client::new(silo).request_fn(&tables, scan).await {
                     Ok(reading) => reading.reply().await.ok(),
@@ -570,7 +570,7 @@ duplicate::duplicate! {
             Q: Clone + 'static,
             store_bounds
         {
-            Box::pin(fatal("the waking of timers", async move {
+            Box::pin(fatal("the waking of reminders", async move {
                 let waking = pin!(join_all(ids.into_iter().map(|id| async move {
                     if let Ok(told) = Client::new(silo).request_fn(&id, Due).await {
                         let _left_to_the_next_look = told.reply().await;

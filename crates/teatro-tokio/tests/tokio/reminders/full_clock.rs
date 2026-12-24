@@ -229,7 +229,7 @@ impl Held1 {
             spawner: shared::spawner(&mut boot, HostConfig::default()),
             ticks: shared::pin_all(&mut boot, HostConfig::default(), ticks),
             clock: shared::pin_all(&mut boot, config.host, clock),
-            timers: ReminderHosts::nothing(),
+            reminders: ReminderHosts::nothing(),
         }));
         let running = boot.start(silo);
         let running = running.expect("the binding refused a grain");

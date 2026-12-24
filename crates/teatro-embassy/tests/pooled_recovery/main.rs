@@ -1,4 +1,4 @@
-//! The conformance scenarios on recovery, with its timers and its panics,
+//! The conformance scenarios on recovery, with its reminders and its panics,
 //! on embassy, polled by a pool of futures.
 
 extern crate alloc;

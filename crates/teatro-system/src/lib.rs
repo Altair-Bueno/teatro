@@ -2,7 +2,7 @@
 //! expressed as grains.
 //!
 //! Each interface here is implemented by grains in runtime or backend
-//! crates and placed wherever a deployment wants: a timer grain on every
+//! crates and placed wherever a deployment wants: a reminder grain on every
 //! silo, a store grain backed by flash on a device. Interfaces placed
 //! [`SiloOnly`](teatro_core::SiloOnly) are capabilities: grains ask for them
 //! through [`LocalOnSilo`](teatro_core::LocalOnSilo) and only run on silos

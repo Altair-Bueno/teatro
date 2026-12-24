@@ -1,4 +1,4 @@
-//! Silos with nothing in common but NATS, for links, state and timers,
+//! Silos with nothing in common but NATS, for links, state and reminders,
 //! and either NATS or etcd for their directory.
 
 use core::time::Duration;
@@ -67,7 +67,7 @@ fn plan(shares: Shares) -> Plan {
     Plan {
         hosts: true,
         shares,
-        timers: Some(RemindersConfig::builder().scan(scan).build()),
+        reminders: Some(RemindersConfig::builder().scan(scan).build()),
         ..Plan::default()
     }
 }

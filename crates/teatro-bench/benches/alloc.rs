@@ -2,7 +2,7 @@
 //! request-reply and one-way delivery on one silo to virtual stored, pinned and
 //! stateless grains, a request-reply and one-way messages across the in-memory
 //! links of two silos, one topic publish to many subscribers, and starting,
-//! stopping and firing a timer.
+//! stopping and firing a reminder.
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
 #![expect(clippy::print_stdout, reason = "the harness prints its table")]
@@ -144,42 +144,42 @@ fn on_silo(config: &BenchConfig, rows: &mut Vec<Row>) {
     rows.push(window.row("local/stateless/request_reply"));
 }
 
-/// Start the timer `name` of pinned grain `key`, due long after the
+/// Start the reminder `name` of pinned grain `key`, due long after the
 /// benchmark ends.
-async fn start_timer(
+async fn start_reminder(
     client: teatro_silo::Client<teatro_bench::on_silo::Node>,
     key: u32,
     name: &'static str,
 ) {
-    let timer =
+    let reminder =
         GrainId::<SetReminderApi<PinnedApi>>::new((GrainId::new(key), ReminderName::new(name)));
     let start = Start::new(Schedule::once(Duration::from_secs(3600)), Poke.into());
-    let asked = client.request(&timer, start).await.unwrap();
+    let asked = client.request(&reminder, start).await.unwrap();
     assert_eq!(asked.reply().await, Ok(()));
 }
 
-/// Stop the timer `name` of pinned grain `key`.
-async fn stop_timer(
+/// Stop the reminder `name` of pinned grain `key`.
+async fn stop_reminder(
     client: teatro_silo::Client<teatro_bench::on_silo::Node>,
     key: u32,
     name: &'static str,
 ) {
-    let timer =
+    let reminder =
         GrainId::<SetReminderApi<PinnedApi>>::new((GrainId::new(key), ReminderName::new(name)));
-    let asked = client.request(&timer, Stop).await.unwrap();
+    let asked = client.request(&reminder, Stop).await.unwrap();
     assert_eq!(asked.reply().await, Ok(()));
 }
 
 fn names(count: u64) -> &'static [&'static str] {
     let names: Vec<&'static str> = (0..count)
-        .map(|n| &*Box::leak(format!("timer-{n}").into_boxed_str()))
+        .map(|n| &*Box::leak(format!("reminder-{n}").into_boxed_str()))
         .collect();
     names.leak()
 }
 
-fn timers(config: &BenchConfig, rows: &mut Vec<Row>) {
+fn reminders(config: &BenchConfig, rows: &mut Vec<Row>) {
     let (warmup, messages) = (config.allocation_warmup, config.allocation_messages);
-    // One pinned grain per timer started on a new target, and grain 0.
+    // One pinned grain per reminder started on a new target, and grain 0.
     let targets = usize::try_from(warmup + messages).unwrap() + 1;
     let rig = Rig::start(
         &BenchConfig {
@@ -196,7 +196,7 @@ fn timers(config: &BenchConfig, rows: &mut Vec<Row>) {
             next += u32::try_from(count).unwrap();
             async move {
                 for key in first..first + u32::try_from(count).unwrap() {
-                    start_timer(client, key, "first").await;
+                    start_reminder(client, key, "first").await;
                 }
             }
         })
@@ -210,7 +210,7 @@ fn timers(config: &BenchConfig, rows: &mut Vec<Row>) {
             next += u32::try_from(count).unwrap();
             async move {
                 for key in first..first + u32::try_from(count).unwrap() {
-                    stop_timer(client, key, "first").await;
+                    stop_reminder(client, key, "first").await;
                 }
             }
         })
@@ -218,11 +218,11 @@ fn timers(config: &BenchConfig, rows: &mut Vec<Row>) {
     });
     rows.push(window.row("timers/stop_the_only_one_of_a_target"));
     let window = rig.inside(async move {
-        let timer =
+        let reminder =
             GrainId::<SetReminderApi<PinnedApi>>::new((GrainId::new(0), ReminderName::new("beat")));
         let period = Duration::from_millis(1);
         let start = Start::new(Schedule::every(period), Poke.into());
-        let asked = client.request(&timer, start).await.unwrap();
+        let asked = client.request(&reminder, start).await.unwrap();
         assert_eq!(asked.reply().await, Ok(()));
         let fired = |at_least: u64| async move {
             loop {
@@ -238,7 +238,7 @@ fn timers(config: &BenchConfig, rows: &mut Vec<Row>) {
         let after_warm = ViaPinned::read(client, 0).await;
         let done = fired(after_warm + messages).await;
         let after = HeapStats::get();
-        let asked = client.request(&timer, Stop).await.unwrap();
+        let asked = client.request(&reminder, Stop).await.unwrap();
         assert_eq!(asked.reply().await, Ok(()));
         assert!(warm >= warmup);
         Window {
@@ -250,14 +250,14 @@ fn timers(config: &BenchConfig, rows: &mut Vec<Row>) {
     rows.push(window.row("timers/fire_a_periodic_timer"));
     let names = names(warmup + messages);
     let window = rig.inside(async move {
-        start_timer(client, 0, "first").await;
+        start_reminder(client, 0, "first").await;
         let mut next = 0;
         counted(warmup, messages, move |count| {
             let first = next;
             next += usize::try_from(count).unwrap();
             async move {
                 for name in &names[first..next_of(first, count)] {
-                    start_timer(client, 0, name).await;
+                    start_reminder(client, 0, name).await;
                 }
             }
         })
@@ -360,7 +360,7 @@ fn main() {
     on_silo(&config, &mut rows);
     remote(&config, &mut rows);
     topic(&config, &mut rows);
-    timers(&config, &mut rows);
+    reminders(&config, &mut rows);
     let cells: Vec<Vec<String>> = rows
         .iter()
         .filter(|row| {

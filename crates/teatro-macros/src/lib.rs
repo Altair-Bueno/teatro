@@ -58,7 +58,7 @@ mod message;
 /// with [`Interfaces`](macro@Interfaces), not through its interface.
 ///
 /// The interface gets `GrainInterface`, a hidden mailbox (with
-/// `mailbox(derive(..))` derived, such as `Clone` for timers), `Accepts` of
+/// `mailbox(derive(..))` derived, such as `Clone` for reminders), `Accepts` of
 /// every message, `DecodeRequest`, `EncodeRequest`, and `LocalServe` and
 /// `Serve` for every grain that handles them: `#[query]` messages as read
 /// turns, the rest as write turns, or every one in the turns the grain's
@@ -92,18 +92,18 @@ mod message;
 ///
 /// `#[interface(private, ..)]` declares an interface that is never
 /// addressed or routed, only implemented by a grain besides its own, such
-/// as the messages its timers deliver to it. It takes no `name`, `version`,
+/// as the messages its reminders deliver to it. It takes no `name`, `version`,
 /// `key`, `placement`, `params` or `lane`: it is named after its module and
 /// trait, its messages, unless `#[message(name = "..")]` names them, after
 /// its methods, and its key is uninhabited, so no grain id of it exists:
 ///
 /// ```compile_fail,E0308
 /// #[teatro::interface(private)]
-/// trait LampTimers {
+/// trait LampReminders {
 ///     fn dim();
 /// }
 ///
-/// let _ = teatro::GrainId::<LampTimers>::new(());
+/// let _ = teatro::GrainId::<LampReminders>::new(());
 /// ```
 ///
 /// Only the messages `#[message(name = "..")]` names are decoded from a
@@ -118,12 +118,12 @@ mod message;
 /// trait LampApi {}
 ///
 /// #[teatro::interface(private)]
-/// trait LampTimers {
+/// trait LampReminders {
 ///     fn dim();
 /// }
 ///
 /// #[derive(teatro::Interfaces)]
-/// #[interfaces(LampTimers)]
+/// #[interfaces(LampReminders)]
 /// struct Lamp;
 ///
 /// impl teatro::Grain for Lamp {
@@ -146,13 +146,13 @@ mod message;
 /// trait LampApi {}
 ///
 /// #[teatro::interface(private)]
-/// trait LampTimers {
+/// trait LampReminders {
 ///     #[message(name = "doc.lamp.dim")]
 ///     fn dim();
 /// }
 ///
 /// #[derive(teatro::Interfaces)]
-/// #[interfaces(LampTimers)]
+/// #[interfaces(LampReminders)]
 /// struct Lamp;
 ///
 /// impl teatro::Grain for Lamp {
@@ -200,18 +200,18 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
 ///
 /// ```ignore
 /// #[derive(LocalDispatch, Interfaces)]
-/// #[interfaces(LifecycleApi, DeviceTimers)]
+/// #[interfaces(LifecycleApi, DeviceReminders)]
 /// pub struct Device { /* ... */ }
 /// ```
 ///
 /// A bare `#[interfaces]` lists none: the grain implements its own
 /// interface alone, with a grain's mailbox all the same, so that the
-/// capabilities over `Interfaces`, such as setting reminders and timers,
+/// capabilities over `Interfaces`, such as setting reminders,
 /// take its messages. Such a grain, as any deriving `Interfaces`, is routed
 /// `Api => field as Grain`.
 ///
 /// `Interfaces::mail(msg)` puts a message of one of them in the grain's
-/// mailbox, as a timer the grain sets for itself holds it. A callback is not
+/// mailbox, as a reminder the grain sets for itself holds it. A callback is not
 /// among them, as only the runtime delivers it:
 ///
 /// ```compile_fail,E0277

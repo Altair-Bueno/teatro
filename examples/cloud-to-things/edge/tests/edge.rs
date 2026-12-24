@@ -201,7 +201,7 @@ fn a_sensor_publishes_a_new_temperature_and_skips_the_save_of_an_unchanged_one()
 }
 
 #[test]
-fn a_sensor_samples_on_a_timer_until_it_is_stopped() {
+fn a_sensor_samples_on_a_reminder_until_it_is_stopped() {
     let mut stage = kitchen::<Sensor>(Registers::measuring(21));
     let every = Duration::from_secs(10);
 

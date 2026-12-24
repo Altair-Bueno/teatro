@@ -123,10 +123,10 @@ pub(crate) fn decline<S: Silo>(receipt: Sink<S>, why: crate::Declined) {
 /// Trace that the message `header` describes, sent first by `origin`, was
 /// given up for `loss`, and [tell](Silo::undelivered) the silo. It hears
 /// nothing of an [attempt](Header::is_attempt), which is made again, nor of the
-/// outcome of a timer's firing, which its grain does without. Nor does it hear
-/// of a firing, a one-way message that `need` says is expendable: its reminder
-/// grain sends it again, or tells of the timer it gives up. One that could not
-/// be decoded is told of, as nobody else says so.
+/// outcome of a reminder's firing, which its grain does without. Nor does it
+/// hear of a firing, a one-way message that `need` says is expendable: its
+/// reminder grain sends it again, or tells of the reminder it gives up. One
+/// that could not be decoded is told of, as nobody else says so.
 pub(crate) fn lose<S: Silo>(
     silo: &'static S,
     header: Header,
@@ -157,7 +157,7 @@ pub(crate) fn undelivered<S: Silo>(
     let header = &given_up.header;
     let firing = header.kind == Kind::Send && need == Need::Expendable;
     if header.is_attempt()
-        || crate::timers::is_fired(header)
+        || crate::reminders::is_fired(header)
         || (firing && given_up.loss != Loss::Undecodable)
     {
         return;
@@ -190,7 +190,7 @@ pub(crate) fn need_of<S: Silo>(frame: &Frame<BufferOf<S>, PeerOf<S>>) -> Need {
         Kind::Send | Kind::Outcome | Kind::NoOutcome(_) => {
             continuation.is_some_and(|to| to.wanted == Wanted::Acknowledgement)
         }
-        Kind::Call(_) => crate::timers::is_due(header.message),
+        Kind::Call(_) => crate::reminders::is_due(header.message),
         Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved => false,
     };
     if expendable {

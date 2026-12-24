@@ -223,7 +223,7 @@ pub trait Outcome<M: Message>:
 /// reply if it ran after all, but also another [`CallError`]. Nothing arrives
 /// when a silo that holds the call or its outcome crashes, nor when the
 /// outcome itself is lost on its way to another silo. A grain that must not
-/// wait for ever sets a timer.
+/// wait for ever sets a reminder.
 pub trait LocalCallInto<I, M, J, R>
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,

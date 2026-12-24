@@ -335,7 +335,7 @@ duplicate::duplicate! {
         ///
         /// These do not go through the channel: messages that are `#[silo_only]`,
         /// interfaces placed [`SiloOnly`](teatro::SiloOnly), topic items,
-        /// firings of timers, and what [`Client::deliver`](crate::Client::deliver),
+        /// firings of reminders, and what [`Client::deliver`](crate::Client::deliver),
         /// [`Client::deliver_post`](crate::Client::deliver_post) and
         /// [`Client::deliver_mail`](crate::Client::deliver_mail) are given.
         pub fn channel<S>(boot: &mut Boot<S>, config: ReplayConfig) -> Host<ChannelApi<S>, S>

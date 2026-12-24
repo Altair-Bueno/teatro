@@ -19,7 +19,7 @@ The rules the code must follow, and how to work on it.
 
 Do not add a fourth kind, nor a variant with its own lifecycle, hosting function or engine path: no virtual grain that is never loaded or saved, no grain the engine treats specially by type, no lifecycle hook or message for one grain type only.
 
-- **System features are ordinary grains**: timers, the clock, stores, the directory, links. What one needs from the engine, every grain of its kind must get.
+- **System features are ordinary grains**: reminders, the clock, stores, the directory, links. What one needs from the engine, every grain of its kind must get.
 - **Durability comes from the store the silo picks**, not from the kind of grain. Do not build a second mechanism to move one grain type's state.
 
 ### No hardcoded settings

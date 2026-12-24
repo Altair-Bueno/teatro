@@ -214,7 +214,7 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
         M: Message,
         A: 'static,
     {
-        let stopped = self.stopped_timer::<C, M>(key);
+        let stopped = self.stopped_reminder::<C, M>(key);
         let unseen = self.unseen_reminder::<C, M>(key);
         let failed = self.script.failed();
         self.script.carried = false;
@@ -229,7 +229,7 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
             ));
         }
         if let (Some(name), Ok(_)) = (stopped, &answer) {
-            self.script.timers.forget(name);
+            self.script.reminders.forget(name);
         }
         answer
     }
@@ -262,7 +262,7 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
 
     /// The name of the grain's own reminder that message `M` to capability
     /// `C` with key `key` forgets, whatever requests it delivers.
-    fn stopped_timer<C: Capability, M: Message>(&self, key: &C::Key) -> Option<ReminderName> {
+    fn stopped_reminder<C: Capability, M: Message>(&self, key: &C::Key) -> Option<ReminderName> {
         let stops = TypeId::of::<M>() == TypeId::of::<Stop>();
         stops.then(|| self.own_reminder::<C>(key)).flatten()
     }
@@ -278,13 +278,13 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
     }
 
     /// The name of the grain's own reminder, if `key` of capability `C` is
-    /// the key of its timer.
+    /// the key of its reminder.
     fn own_reminder<C: Capability>(&self, key: &C::Key) -> Option<ReminderName> {
         let key: &dyn Any = key;
         let (grain, name) = key.downcast_ref::<(GrainId<G::Interface>, ReminderName)>()?;
-        let timer = C::NAME == SetReminderApi::<G::Interface>::NAME
+        let reminder = C::NAME == SetReminderApi::<G::Interface>::NAME
             && C::PARAMS == SetReminderApi::<G::Interface>::PARAMS;
-        (timer && *grain == self.id).then_some(*name)
+        (reminder && *grain == self.id).then_some(*name)
     }
 }
 

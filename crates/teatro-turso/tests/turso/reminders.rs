@@ -1,4 +1,5 @@
-//! Timers of grains kept in a SQLite file, read by a silo of another process.
+//! Reminders of grains kept in a SQLite file, read by a silo of another
+//! process.
 
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
@@ -33,7 +34,7 @@ use teatro_conformance::KitClaimsApi;
 use teatro_conformance::KitDirectory;
 use teatro_conformance::KitLink;
 use teatro_conformance::KitPeer;
-use teatro_conformance::timers::Elsewhere;
+use teatro_conformance::reminders::Elsewhere;
 use teatro_fixtures::Patience;
 use teatro_fixtures::Scratch;
 use teatro_fixtures::ScratchSetup;
@@ -65,7 +66,7 @@ use teatro_turso::TursoStore;
 
 type Binding = Elsewhere<TokioLocal>;
 
-/// A grain that notes when its timers strike it.
+/// A grain that notes when its reminders strike it.
 #[teatro::interface(
     name = "turso.gong",
     version = 1,
@@ -76,7 +77,7 @@ type Binding = Elsewhere<TokioLocal>;
 )]
 trait GongApi {
     fn strike(n: u8);
-    /// When, since the epoch, the timer that strikes with `n` first did.
+    /// When, since the epoch, the reminder that strikes with `n` first did.
     #[query]
     fn struck(n: u8) -> Option<Duration>;
 }
@@ -128,7 +129,7 @@ impl Cluster for Wire {
     type Peer = KitPeer;
 }
 
-/// A silo alone in its cluster, keeping the timers of gongs in SQLite.
+/// A silo alone in its cluster, keeping the reminders of gongs in SQLite.
 struct Tower {
     binding: Binding,
     config: SiloConfig,
@@ -138,7 +139,7 @@ struct Tower {
     gongs: Host<GongApi, Self, GongMail>,
     gong_store: Host<StoreApi<Gong>, Self>,
     clock: Host<ClockApi<Local>, Self>,
-    timers: ReminderHosts<GongApi, Self>,
+    reminders: ReminderHosts<GongApi, Self>,
     claims: Host<KitClaimsApi, Self>,
 }
 
@@ -165,7 +166,7 @@ teatro_silo::routes!(Tower {
     GongApi => gongs as Gong,
     StoreApi<Gong> => gong_store,
     ClockApi<Local> => clock,
-    SetReminderApi<GongApi, _> => timers,
+    SetReminderApi<GongApi, _> => reminders,
     KitClaimsApi => claims,
 });
 
@@ -180,7 +181,7 @@ const EPOCH: Duration = Duration::from_secs(1_700_000_000);
 /// set ahead by almost as much, reaches it.
 const DUE: Duration = Duration::from_secs(3600);
 
-/// How much later than a timer is due the second silo starts.
+/// How much later than a reminder is due the second silo starts.
 const BEFORE_DUE: Duration = Duration::from_secs(1);
 
 /// Run `life` in a runtime of its own, as a process does, with a silo that
@@ -202,7 +203,7 @@ fn process<T>(
         let binding = Elsewhere::new(tokio.clone(), ahead);
         tokio
             .run_until(async {
-                let path = file.path().join("timers.db");
+                let path = file.path().join("reminders.db");
                 let database = turso::Builder::new_local(path.to_str().unwrap())
                     .build()
                     .await
@@ -231,7 +232,7 @@ fn process<T>(
                     gongs: local::host_virtual::<Gong, _>(&mut boot, config()),
                     gong_store: local::pin_all(&mut boot, config(), store.grain()),
                     clock: local::clock(&mut boot, ClockConfig::default()),
-                    timers: local::host_reminders(&mut boot, RemindersConfig::default(), &store),
+                    reminders: local::host_reminders(&mut boot, RemindersConfig::default(), &store),
                     claims: local::pin_all(&mut boot, config(), KitClaims::default()),
                 }));
                 let _running = boot.start(silo).unwrap();
@@ -249,17 +250,17 @@ impl Tower {
         period: Option<Duration>,
         n: u8,
     ) {
-        let timer = GrainId::<SetReminderApi<GongApi, GongMail>>::new((
+        let reminder = GrainId::<SetReminderApi<GongApi, GongMail>>::new((
             GrainId::new(GONG),
             ReminderName::new(name),
         ));
         let start = Start::new(Schedule { due, period }, Gong::mail(Strike { n }));
         let awaiting = Client::new(self)
-            .request_local(&timer, start)
+            .request_local(&reminder, start)
             .await
             .map_err(|_| CallError::Refused)
             .unwrap();
-        assert_eq!(awaiting.reply().await, Ok(()), "the timer was refused");
+        assert_eq!(awaiting.reply().await, Ok(()), "the reminder was refused");
     }
 
     async fn struck(&'static self, n: u8) -> Option<Duration> {
@@ -276,14 +277,14 @@ impl Tower {
 /// Where the test keeps its database.
 #[fixture]
 fn file() -> Scratch {
-    Scratch::new("turso-timers", &ScratchSetup::default()).unwrap()
+    Scratch::new("turso-reminders", &ScratchSetup::default()).unwrap()
 }
 
-/// Timers kept in a file fire on a silo of another process, whose monotonic
+/// Reminders kept in a file fire on a silo of another process, whose monotonic
 /// clock has another origin, no earlier than they are due, although the first
 /// one ended without a drain and nothing touches their reminder grain.
 #[rstest]
-fn timers_in_a_file_keep_their_deadlines_in_another_process(file: Scratch) {
+fn reminders_in_a_file_keep_their_deadlines_in_another_process(file: Scratch) {
     let started = process(&file, EPOCH, DUE * 3, async |silo| {
         let started = silo.binding.since_epoch().unwrap();
         silo.start("once", DUE, None, 0).await;
@@ -301,10 +302,13 @@ fn timers_in_a_file_keep_their_deadlines_in_another_process(file: Scratch) {
                 || async { silo.struck(0).await.is_some() && silo.struck(1).await.is_some() },
             )
             .await;
-        assert!(rang, "a timer of the file did not fire");
+        assert!(rang, "a reminder of the file did not fire");
         for n in [0, 1] {
             let struck = silo.struck(n).await.unwrap();
-            assert!(struck >= started + DUE, "timer {n} fired early: {struck:?}");
+            assert!(
+                struck >= started + DUE,
+                "reminder {n} fired early: {struck:?}"
+            );
         }
     });
 }

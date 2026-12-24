@@ -43,7 +43,7 @@ use crate::host::Sink;
 
 impl<F> Delivery<F> {
     /// Send `request`, in what grains of `J` take on any silo, such
-    /// as a timer's, one way to the grain `key`, its outcome going
+    /// as a reminder's, one way to the grain `key`, its outcome going
     /// to `sink`, without waiting for the grain: into its mailbox
     /// when it lives here, or, when another silo holds it, encoded
     /// to this silo's ingress, which sends it on as it does any

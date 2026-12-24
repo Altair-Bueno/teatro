@@ -385,7 +385,7 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
                         mail
                     });
                 script.carried = true;
-                script.timers.start(name, Box::new(request));
+                script.reminders.start(name, Box::new(request));
                 Ok(())
             },
         );

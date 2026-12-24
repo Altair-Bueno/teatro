@@ -34,7 +34,7 @@ use crate::RELAPSING;
 use crate::UNCLEARABLE;
 use crate::UNREADABLE;
 use crate::UNSAVABLE;
-use crate::timers::lookouts::KitScanner;
+use crate::reminders::lookouts::KitScanner;
 
 /// Stores grains of type `G` in memory; loads of [`UNREADABLE`] and
 /// [`ALSO_UNREADABLE`] fail, the
@@ -167,7 +167,8 @@ impl<G: Virtual> Scans<G> for LastingStores {
 }
 
 /// The store of the counters' reminder grains: a [`MemoryStore`] whose saves
-/// of the timers of counter [`HELD`] wait at its [`SaveGate`], when it has one.
+/// of the reminders of counter [`HELD`] wait at its [`SaveGate`], when it has
+/// one.
 #[derive(teatro::LocalDispatch)]
 pub struct HeldTables<B: Binding> {
     pub(crate) store: MemoryStore<CounterTables>,

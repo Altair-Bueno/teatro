@@ -1,4 +1,4 @@
-//! The grain an application asks for timers, and hosting them.
+//! The grain an application asks for reminders, and hosting them.
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -60,10 +60,10 @@ where
 }
 
 /// The grain behind [`SetReminderApi`] on one silo, the way grains of interface
-/// `I` start and stop their timers: it hands each to the [`Reminders`]
+/// `I` start and stop their reminders: it hands each to the [`Reminders`]
 /// grain of the target grain, wherever the directory places it, and answers
-/// once that grain did, so a grain that started a timer and then stops it,
-/// or moved to another silo since, reaches the same timer. A start for a
+/// once that grain did, so a grain that started a reminder and then stops it,
+/// or moved to another silo since, reaches the same reminder. A start for a
 /// grain no silo can host, or that the reminder grain did not keep, or whose
 /// request this silo cannot encode for another silo holding the reminder grain,
 /// is answered with no reply.
@@ -71,25 +71,25 @@ where
 /// It takes starts and stops in read turns, side by side, so none waits
 /// until the reminder grain of another target answered. They keep no order
 /// among themselves: only a start or stop answered `Ok` comes before the
-/// later ones of its timer. A stop sent while the start is on its way may
+/// later ones of its reminder. A stop sent while the start is on its way may
 /// be taken first, as it is when the reminder grain lives on another silo,
-/// to which a start takes one step more, and the timer then stays.
+/// to which a start takes one step more, and the reminder then stays.
 ///
 /// A sender that got no reply knows no order either. It stops waiting after
 /// one response timeout, while its start may still be on its way, and may
-/// take effect after a later stop, or replace the timer of a later start.
+/// take effect after a later stop, or replace the reminder of a later start.
 /// No single response timeout bounds that: finding the reminder grain and
 /// then handing the start to its silo may take one each, and a link may
 /// deliver it later still. Nor does an `Ok` for a later start or stop settle
 /// it: the older start may still land after that one.
 ///
-/// It stays because grains reach their timers through
+/// It stays because grains reach their reminders through
 /// [`LocalSetReminder`](teatro::system::LocalSetReminder), a capability of their
 /// context that calls a grain pinned on their silo, and because a typed
 /// request crosses to a reminder grain on another silo only encoded with
 /// the starting silo's codec.
 ///
-/// One instance serves every timer of `I` on its silo: hosted by
+/// One instance serves every reminder of `I` on its silo: hosted by
 /// [`local::host_reminders`](crate::local::host_reminders) or
 /// [`shared::host_reminders`](crate::shared::host_reminders) for all keys.
 #[derive_where(Default)]
@@ -101,7 +101,7 @@ pub struct ReminderFront<I: GrainInterface, Q> {
 }
 
 impl<I: GrainInterface, Q> ReminderFront<I, Q> {
-    /// Timers configured by `config`.
+    /// Reminders configured by `config`.
     #[must_use]
     pub fn new(config: RemindersConfig) -> Self {
         Self {
@@ -110,7 +110,7 @@ impl<I: GrainInterface, Q> ReminderFront<I, Q> {
         }
     }
 
-    /// The [`Arm`] of the timer `name` that `start` starts.
+    /// The [`Arm`] of the reminder `name` that `start` starts.
     fn arm(&self, name: ReminderName, start: Start<I, Q>) -> Arm<Q> {
         Arm {
             name,
@@ -138,7 +138,7 @@ impl<I: GrainInterface, Q: 'static> Grain for ReminderFront<I, Q> {
 
 impl<I: GrainInterface, Q: 'static> Pinned for ReminderFront<I, Q> {}
 
-/// The hosts of the timers of grains of interface `I` that deliver
+/// The hosts of the reminders of grains of interface `I` that deliver
 /// requests `Q`, as returned by
 /// [`local::host_reminders`](crate::local::host_reminders) and
 /// [`shared::host_reminders`](crate::shared::host_reminders).
@@ -147,15 +147,15 @@ impl<I: GrainInterface, Q: 'static> Pinned for ReminderFront<I, Q> {}
 /// route of the silo's clock. By default `Q` is what the silo's route of `I`
 /// carries, [`Mail`](crate::Mail), as `SetReminderApi<I, _>` routes them: `ReminderHosts<LampApi,
 /// Self>` is right however the lamps are routed. A silo routing a grain `as
-/// Grain` but its timers `SetReminderApi<LampApi>`, delivering the requests of
-/// `LampApi` alone, names those: `ReminderHosts<LampApi, Self, <LampApi as
+/// Grain` but its reminders `SetReminderApi<LampApi>`, delivering the requests
+/// of `LampApi` alone, names those: `ReminderHosts<LampApi, Self, <LampApi as
 /// GrainInterface>::Request>`. So does code generic over a silo without a
 /// route of `I`.
 ///
 /// ```ignore
 /// teatro_silo::routes!(Node {
 ///     ClockApi<Local> => clock,
-///     SetReminderApi<LampApi, _> => lamp_timers,
+///     SetReminderApi<LampApi, _> => lamp_reminders,
 /// });
 /// ```
 pub struct ReminderHosts<I: GrainInterface, S: Silo, Q: 'static = crate::host::Mail<I, S>> {
@@ -166,12 +166,12 @@ pub struct ReminderHosts<I: GrainInterface, S: Silo, Q: 'static = crate::host::M
     /// The host of the grain that finds the reminder grains in their store.
     pub scanner: Host<ScanApi<Reminders<I, Q>>, S>,
     /// The host of the [`Lookout`](crate::Lookout), which wakes those whose
-    /// timers are due.
+    /// reminders are due.
     pub lookout: Host<LookoutApi<I, Q>, S>,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> ReminderHosts<I, S, Q> {
-    /// Hosts that reach no timers, for a silo that never starts any.
+    /// Hosts that reach no reminders, for a silo that never starts any.
     #[must_use]
     pub const fn nothing() -> Self {
         Self {
@@ -213,7 +213,7 @@ macro_rules! flavor {
         $spawn:ident,
         [$($lookout:tt)*]
     ) => {
-        pub(in crate::timers) mod $flavor {
+        pub(in crate::reminders) mod $flavor {
             use core::future::Future;
             use core::hash::Hash;
 
@@ -230,18 +230,18 @@ macro_rules! flavor {
             use crate::host::{Boot, ChannelsOf, Host, Sink};
             use crate::lookout::Lookout;
             use crate::stored::{Scans, StoredConfig};
-            use crate::timers::Arm;
-            use crate::timers::ArmEncoded;
-            use crate::timers::Disarm;
+            use crate::reminders::Arm;
+            use crate::reminders::ArmEncoded;
+            use crate::reminders::Disarm;
             #[cfg(doc)]
-            use crate::timers::Fired;
-            use crate::timers::NotArmed;
-            use crate::timers::Reminders;
-            use crate::timers::front::ReminderHosts;
-            use crate::timers::front::ReminderFront;
-            use crate::timers::front::encoded;
-            use crate::timers::handles::$flavor::Api;
-            use crate::timers::prelude::*;
+            use crate::reminders::Fired;
+            use crate::reminders::NotArmed;
+            use crate::reminders::Reminders;
+            use crate::reminders::front::ReminderHosts;
+            use crate::reminders::front::ReminderFront;
+            use crate::reminders::front::encoded;
+            use crate::reminders::handles::$flavor::Api;
+            use crate::reminders::prelude::*;
 
             impl<S, I, Q> teatro::$query<Start<I, Q>, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
             where
@@ -296,7 +296,7 @@ macro_rules! flavor {
                 }
             }
 
-            /// Start the timer `arm` on the reminder grain of the grain
+            /// Start the reminder `arm` on the reminder grain of the grain
             /// `key`: as it is on this silo, or encoded for the silo that
             /// holds the reminder grain, and wait until that grain kept
             /// it.
@@ -337,7 +337,7 @@ macro_rules! flavor {
                     .map_err(|NotArmed| NoReply)
             }
 
-            /// Host the timers of grains of interface `I` that deliver
+            /// Host the reminders of grains of interface `I` that deliver
             /// requests `Q`: the [`ReminderFront`] grain grains reach them
             /// through, configured by `config`, pinned for every key, and
             /// the [`Reminders`] grains keeping them, stored virtual
@@ -346,12 +346,12 @@ macro_rules! flavor {
             /// hands out for them, such as
             /// [`MemoryStores`](crate::MemoryStores).
             ///
-            /// The store decides whether timers are one per grain and name
+            /// The store decides whether reminders are one per grain and name
             /// across a cluster. With a store of each silo's own, a
             /// reminder grain next activated on another silo, after a
             /// drain, a fence, a crash or an ordinary idle retirement,
             /// starts there with an empty table: a stop taken there misses
-            /// a timer the first silo still keeps, and that timer fires. A
+            /// a reminder the first silo still keeps, and that reminder fires. A
             /// single silo is not affected. A cluster that needs every stop
             /// to win passes a store that all silos share, such as the
             /// `NatsStore` of `teatro-nats`. That is why `stores` has no
@@ -364,7 +364,7 @@ macro_rules! flavor {
             ///
             /// A store that outlives the silo also asks for a binding that
             /// tells the time since the Unix epoch, and keeps the requests
-            /// encoded: a silo without a network cannot keep timers in a
+            /// encoded: a silo without a network cannot keep reminders in a
             /// store that encodes them. See [`Reminders`].
             ///
             /// A firing defers its save as `config.reminders` allows, so a
@@ -375,7 +375,7 @@ macro_rules! flavor {
             /// reminder grain as [`Fired`]: a one-shot's firing is
             /// delivered again, as `config.firings` says, until a turn of
             /// its grain handled it, and any firing whose outcome comes
-            /// late may be delivered twice. Timers are at least once.
+            /// late may be delivered twice. Reminders are at least once.
             ///
             /// The reminder grains are woken by the silo's clock, which the
             /// silo hosts with [`clock`](super::super::super::$flavor::clock) and

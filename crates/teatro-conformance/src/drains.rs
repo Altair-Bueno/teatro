@@ -788,14 +788,14 @@ pub async fn drains_report_what_pinned_grains_send_after_they_counted<H: Harness
     }
 }
 
-/// How many timers the idle silo keeps firing.
-const TIMERS: u32 = 20;
+/// How many reminders the idle silo keeps firing.
+const REMINDERS: u32 = 20;
 
 /// A silo that hosts everything the suite does, and was used but is asked
 /// nothing as it drains, drains cleanly, although its lease is renewed and
-/// its timers fire all the while. The outcome of a firing asks again where its
-/// grain lives several times within its response timeout, or it would be given
-/// up as the grain moves.
+/// its reminders fire all the while. The outcome of a firing asks again where
+/// its grain lives several times within its response timeout, or it would be
+/// given up as the grain moves.
 pub async fn idle_silos_drain_cleanly<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder()
         .renew_every(Duration::from_millis(5))
@@ -806,7 +806,7 @@ pub async fn idle_silos_drain_cleanly<H: Harness>(binding: H::Binding) {
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(&binding, left).await;
     let first = 700;
-    for key in first..first + TIMERS {
+    for key in first..first + REMINDERS {
         let beat = Duration::from_millis(1);
         time(right, key, "beat", adding(beat, Some(beat), 1)).await;
     }
@@ -821,7 +821,7 @@ pub async fn idle_silos_drain_cleanly<H: Harness>(binding: H::Binding) {
     assert_eq!(ask::<_, PoolApi, _>(right, POOL, Count).await, Ok(1));
     assert_eq!(ask::<_, BusApi, _>(right, BUS, Sense).await, Ok(BUS * 10));
     let fired = || async { count(right, first).await.is_ok_and(|n| n > 0) };
-    assert!(eventually(&binding, fired).await, "no timer fired");
+    assert!(eventually(&binding, fired).await, "no reminder fired");
     drain_fully(&running).await;
 }
 
@@ -1548,7 +1548,7 @@ pub async fn drains_are_cut_short_by_calls_no_silo_takes<H: Harness>(binding: H:
 
 /// Drain the only silo that hosts counters while counter [`HELD`] retires
 /// for having been idle, the store holding its last save, and let that save
-/// end half a response timeout later. A periodic timer of the counter is
+/// end half a response timeout later. A periodic reminder of the counter is
 /// armed, which first fires after `due`, on what follows that activation.
 /// Returns how the drain ended, and how long it took.
 async fn drained_while_retiring<H: Harness>(
@@ -1608,7 +1608,7 @@ pub async fn drains_give_up_acknowledgements_no_silo_takes_without_waiting<H: Ha
 /// Drain the only silo that hosts counters while the reminder grain of counter
 /// [`HELD`] retires for having been idle, the store holding its last save, and
 /// let that save end once the drain withdrew the silo, and once the grain was
-/// sent what the clock tells it as a timer is due, when `told`. Its timer
+/// sent what the clock tells it as a reminder is due, when `told`. Its reminder
 /// fired once and is due again long after the drain. Returns how the drain
 /// ended, and how long it took.
 async fn drained_while_reminders_retire<H: Harness>(
@@ -1630,14 +1630,18 @@ async fn drained_while_reminders_retire<H: Harness>(
     let period = Some(RESPONSE_TIMEOUT * 100);
     time(silo, HELD, "again", adding(REMINDER_PERIOD, period, 1)).await;
     let started = <H::Binding as Binding>::Channels::recv(&mut entering).await;
-    assert_eq!(started, Some(HELD), "the timer was not saved as it started");
+    assert_eq!(
+        started,
+        Some(HELD),
+        "the reminder was not saved as it started"
+    );
     let retiring = <H::Binding as Binding>::Channels::recv(&mut entering).await;
     assert_eq!(retiring, Some(HELD), "the idle reminder grain never saved");
     let began = binding.now();
     let interface = Fingerprint::interface::<CounterReminders>();
     let telling = async {
         let withdrawn = eventually(binding, || async { !hosted(silo, interface, 0).await });
-        assert!(withdrawn.await, "the draining silo still hosts timers");
+        assert!(withdrawn.await, "the draining silo still hosts reminders");
         let reminders = GrainId::<CounterReminders>::new(HELD);
         if told {
             let due = silo.request_local(&reminders, Due).await;
@@ -1655,7 +1659,7 @@ async fn drained_while_reminders_retire<H: Harness>(
 /// What the clock tells a reminder grain that retires as the silo drains is
 /// no loss once no silo hosts that grain, although the clock hears it was
 /// refused, and the drain does not wait for a host: it takes no longer than
-/// one with the same timer whose clock had nothing to tell.
+/// one with the same reminder whose clock had nothing to tell.
 pub async fn drains_give_up_dues_no_silo_takes_without_waiting<H: Harness>(binding: H::Binding) {
     let (drained, usual) = drained_while_reminders_retire::<H>(&binding, false).await;
     assert_eq!(drained, Drained::default(), "without a due");
@@ -1731,7 +1735,7 @@ pub(super) async fn drained_while_held_retires<B: Binding + SpawnLocal>(
     (drained, binding.now().saturating_sub(started))
 }
 
-/// A frame of a timer of counter `key` that wants to hear that it fired.
+/// A frame of a reminder of counter `key` that wants to hear that it fired.
 pub(super) fn firing(key: u32) -> KitFrame {
     let mut firing = add_one(key, FrameKind::Send);
     firing.continuation = Some(Continuation {
@@ -1746,7 +1750,7 @@ pub(super) fn firing(key: u32) -> KitFrame {
 }
 
 /// A firing taken in for a retiring grain that no other silo hosts is no loss
-/// of the drain, and does not make it wait for a host: the timer fires again
+/// of the drain, and does not make it wait for a host: the reminder fires again
 /// on the grain's next silo. Nor does the acknowledgement that says so, whose
 /// reminder grain has no silo either.
 pub async fn drains_give_up_firings_no_silo_takes_without_waiting<H: Harness>(binding: H::Binding) {

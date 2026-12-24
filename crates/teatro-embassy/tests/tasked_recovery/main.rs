@@ -1,4 +1,4 @@
-//! The conformance scenarios on recovery, with its timers and its panics,
+//! The conformance scenarios on recovery, with its reminders and its panics,
 //! on a real embassy executor.
 
 extern crate alloc;

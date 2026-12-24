@@ -82,12 +82,12 @@ pub struct BenchConfig {
     /// How long a benchmark waits for idle activations to retire.
     #[builder(default = Duration::from_millis(400))]
     pub retire_wait: Duration,
-    /// How many timers are set at once, one benchmark each.
+    /// How many reminders are set at once, one benchmark each.
     #[builder(default = vec![100, 1000])]
-    pub timers: Vec<usize>,
-    /// How long after it is set a timer fires.
+    pub reminders: Vec<usize>,
+    /// How long after it is set a reminder fires.
     #[builder(default = Duration::from_millis(20))]
-    pub timer_due: Duration,
+    pub reminder_due: Duration,
     /// Worker counts of the multi-threaded runtimes the scheduling benchmarks
     /// compare, besides `workers` and the single-threaded runtime.
     #[builder(default = vec![1, 2])]
@@ -102,9 +102,9 @@ pub struct BenchConfig {
     /// How many samples the benchmarks of slow iterations take.
     #[builder(default = 20)]
     pub slow_sample_size: usize,
-    /// How far ahead the timers that must not fire are due.
+    /// How far ahead the reminders that must not fire are due.
     #[builder(default = Duration::from_secs(3600))]
-    pub timer_far: Duration,
+    pub reminder_far: Duration,
     /// How long the silos of the cross-silo benchmarks await a reply.
     #[builder(default = Duration::from_secs(5))]
     pub response_timeout: Duration,
@@ -182,7 +182,7 @@ impl BenchConfig {
             .senders(vec![8])
             .grains(vec![1, 64])
             .pipeline(vec![1, 16])
-            .timers(vec![100])
+            .reminders(vec![100])
             .payloads(vec![32, 4096])
             .allocation_messages(1000)
             .allocation_warmup(100)

@@ -221,7 +221,7 @@ impl<G: Grain, T, W> Stage<G, T, W> {
         &mut self,
         name: ReminderName,
     ) -> Turn<'_, G, T, Fired, <G::Interface as GrainInterface>::Request, W> {
-        let Some(request) = self.cx.script.timers.fire(name) else {
+        let Some(request) = self.cx.script.reminders.fire(name) else {
             fail(&[format!("no reminder {name:?} was set")])
         };
         Turn {

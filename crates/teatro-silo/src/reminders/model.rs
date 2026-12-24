@@ -1,4 +1,4 @@
-//! One timer of a reminder grain in every order of the events that can reach
+//! One reminder of a reminder grain in every order of the events that can reach
 //! it: what [`Reminders`] promises of a message that expires holds after
 //! each.
 //!
@@ -7,13 +7,13 @@
 //! at any later step, in any order, or never; at most two are still to come
 //! at once. A store that outlives the silo keeps the table when a turn has it
 //! saved, and otherwise at any time or not at all; it may refuse a save, and a
-//! new activation may go on, once, with what it kept last. The timer may be
+//! new activation may go on, once, with what it kept last. The reminder may be
 //! started again once, or stopped.
 //!
-//! What the timer is to do is worked out here from its schedule, so that the
+//! What the reminder is to do is worked out here from its schedule, so that the
 //! code is not compared with itself.
 //!
-//! Left out: a table of several timers, which
+//! Left out: a table of several reminders, which
 //! `the_kept_deadline_is_the_earliest_of_the_table` looks at, a start or stop
 //! whose save is refused, and a silo that does not know the time.
 
@@ -56,7 +56,7 @@ trait TimedApi {
 }
 
 const NAME: ReminderName = ReminderName::new("modelled");
-/// The last step of time, late enough for every timer to retry past the
+/// The last step of time, late enough for every reminder to retry past the
 /// longest time to live.
 const LAST: u64 = 9;
 const RETRY: u64 = 2;
@@ -79,7 +79,7 @@ enum Kind {
     Periodic(Pacing),
 }
 
-/// What does not change while a timer is modelled.
+/// What does not change while a reminder is modelled.
 #[derive(Debug, Clone, Copy)]
 struct Setting {
     kind: Kind,
@@ -133,12 +133,12 @@ enum End {
 /// What the table is to do next, worked out from the schedule alone.
 #[derive(Debug, Clone, Copy)]
 struct Plan {
-    /// When a periodic timer's next period is due, or by when a one-shot is
+    /// When a periodic reminder's next period is due, or by when a one-shot is
     /// to be sent, at the latest.
     next: u64,
-    /// When a periodic timer's firing that did not leave is sent again.
+    /// When a periodic reminder's firing that did not leave is sent again.
     again: Option<u64>,
-    /// When what the last firing delivers expires; a periodic timer's before
+    /// When what the last firing delivers expires; a periodic reminder's before
     /// it first fired never does.
     expires: Option<u64>,
     /// The number of the firing whose outcome is waited for, and until when.
@@ -358,16 +358,16 @@ impl World {
             Event::StartAgain => {
                 next.start();
                 next.again = true;
-                next.change = Change::Timers;
+                next.change = Change::Reminders;
             }
             Event::Stop => {
                 next.reminders.table.remove(NAME);
                 next.ended = next.ended.or(Some(End::Stopped));
                 next.again = true;
-                next.change = Change::Timers;
+                next.change = Change::Reminders;
             }
         }
-        if next.setting.outlives_silo && next.change == Change::Timers {
+        if next.setting.outlives_silo && next.change == Change::Reminders {
             if takes || next.loaded || matches!(event, Event::StartAgain | Event::Stop) {
                 next.save();
             } else {
@@ -446,7 +446,7 @@ impl World {
         self.change = fire.change;
         ensure(
             kept || fire.firings.is_empty(),
-            "a timer that is gone fired",
+            "a reminder that is gone fired",
         )?;
         ensure(kept || fire.given_up.is_empty(), "given up again")?;
         ensure(expired || fire.skipped.is_empty(), "skipped in time")?;
@@ -461,7 +461,7 @@ impl World {
             !fires || expired || !decodes || counted.is_some() || !fire.firings.is_empty(),
             "not sent although it is due and worth it",
         )?;
-        for timer in &fire.given_up {
+        for reminder in &fire.given_up {
             ensure(one_shot, "a periodic one ended")?;
             ensure(expired || spent, "given up too early")?;
             ensure(
@@ -469,11 +469,11 @@ impl World {
                 "given up while its outcome is awaited",
             )?;
             ensure(
-                timer.ran || !may_have_run,
+                reminder.ran || !may_have_run,
                 "told as refused, although it may have run",
             )?;
             ensure(
-                !timer.ran || may_have_run,
+                !reminder.ran || may_have_run,
                 "told as lost, although nothing can have run",
             )?;
             self.ended = Some(End::GivenUp);
@@ -550,9 +550,9 @@ impl World {
     /// What holds between any two events.
     fn check(&self) -> Result<(), Wrong> {
         let Some(entry) = self.entry() else {
-            return ensure(self.ended.is_some(), "a timer went without a word");
+            return ensure(self.ended.is_some(), "a reminder went without a word");
         };
-        ensure(self.ended.is_none(), "a timer that ended is kept")?;
+        ensure(self.ended.is_none(), "a reminder that ended is kept")?;
         let waits = self.plan.awaits.is_none() && self.setting.kind == Kind::OneShot;
         let Some(expires) = self.plan.expires.filter(|_| waits) else {
             return Ok(());
@@ -563,8 +563,8 @@ impl World {
         )
     }
 
-    /// Let the clock wake the timer whenever it asks, nothing else happening,
-    /// until long after it expired.
+    /// Let the clock wake the reminder whenever it asks, nothing else
+    /// happening, until long after it expired.
     fn settle(mut self) -> Result<(), Wrong> {
         for _ in 0..40 {
             let Some(wake) = self.entry().and_then(Entry::wake) else {
@@ -613,7 +613,7 @@ fn explore(setting: Setting) {
 }
 
 #[rstest]
-fn no_order_of_events_delivers_an_expired_message_or_loses_a_timer(
+fn no_order_of_events_delivers_an_expired_message_or_loses_a_reminder(
     #[values(
         Kind::OneShot,
         Kind::Periodic(Pacing::FixedRate),

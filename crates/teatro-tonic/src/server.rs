@@ -237,7 +237,7 @@ impl Listener {
     /// a task of its own, and serves the others. The peer that sent a request
     /// or an outcome is answered with `UNKNOWN`; one that sent a reply or a
     /// notice that a grain moved was answered before that was decoded. Only a
-    /// timer started with an encoded message is decoded later in a grain's
+    /// reminder started with an encoded message is decoded later in a grain's
     /// turn, where a panic ends the process.
     ///
     /// # Errors

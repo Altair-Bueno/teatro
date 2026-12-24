@@ -55,8 +55,8 @@
 //! reaches the store grain as [`NoReply`], and the store grain fails its own
 //! turn, leaving the stored row untouched.
 //!
-//! A store of this crate also keeps a silo's timers, once the silo hosts its
-//! timers over it: see [`host_reminders`](teatro_silo::local::host_reminders).
+//! A store of this crate also keeps a silo's reminders, once the silo hosts its
+//! reminders over it: see [`host_reminders`](teatro_silo::local::host_reminders).
 //!
 //! The messages of a persistent channel are kept in a database file of their
 //! own, by the [`MessageLog`] grain, which implements

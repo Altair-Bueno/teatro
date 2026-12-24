@@ -792,7 +792,7 @@ fn shared_grains_set_reminders_for_their_private_messages() {
 type PingerMail = <Pinger as Interfaces>::Mailbox;
 type PingerReminders = SetReminderApi<PingerApi, PingerMail>;
 
-/// The schedule a timer was asked for with, and the time to live of its
+/// The schedule a reminder was asked for with, and the time to live of its
 /// message.
 type Timing = (Schedule, Option<Duration>);
 

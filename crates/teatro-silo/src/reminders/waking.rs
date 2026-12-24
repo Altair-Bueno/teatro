@@ -110,7 +110,7 @@ macro_rules! flavor {
         impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
             /// Tell the silo's clock what it does not know yet of this
             /// grain's earliest deadline.
-            pub(in crate::timers) async fn $flavor<S>(&mut self, silo: &'static S, key: &I::Key) -> Result<(), NotArmed>
+            pub(in crate::reminders) async fn $flavor<S>(&mut self, silo: &'static S, key: &I::Key) -> Result<(), NotArmed>
             where
                 S: Route<crate::clock::ClockApi<$kind>> + Route<RemindersApi<I, Q>> + Route<I>,
                 I::Key: Hash,

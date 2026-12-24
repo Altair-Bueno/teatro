@@ -1,4 +1,4 @@
-//! The timers of a table, and the earliest of their deadlines.
+//! The reminders of a table, and the earliest of their deadlines.
 
 use alloc::vec::Vec;
 use core::cmp::Reverse;
@@ -42,7 +42,7 @@ impl<Q: Clone> Request<Q> {
 }
 
 impl<Q> Entry<Q> {
-    /// The timer that the start numbered `armed` sets at `now`.
+    /// The reminder that the start numbered `armed` sets at `now`.
     pub(super) fn started(
         armed: u64,
         now: TableTime,
@@ -69,7 +69,7 @@ impl<Q> Entry<Q> {
         }
     }
 
-    /// When the reminder grain is to look at this timer again: when it is
+    /// When the reminder grain is to look at this reminder again: when it is
     /// due, or when its last firing is to be delivered again, if sooner. A
     /// one-shot is also looked at when it expires, to be given up, and one
     /// whose firing is on its way waits for that alone, or to send it, once
@@ -91,13 +91,14 @@ impl<Q> Entry<Q> {
             .min()
     }
 
-    /// Whether what the timer delivers is no longer worth it at `now`.
+    /// Whether what the reminder delivers is no longer worth it at `now`.
     pub(super) fn expired(&self, now: TableTime) -> bool {
         self.expires.is_some_and(|expires| expires <= now)
     }
 
-    /// Whether the timer is to fire at `now`: a periodic timer that is due
-    /// moves on to its next deadline, and expires by the period it was due for.
+    /// Whether the reminder is to fire at `now`: a periodic reminder that is
+    /// due moves on to its next deadline, and expires by the period it was due
+    /// for.
     pub(super) fn ripe(&mut self, now: TableTime) -> bool {
         let again = self.again.take_if(|again| *again <= now).is_some();
         let Some(due) = self.due.filter(|due| *due <= now) else {
@@ -112,8 +113,8 @@ impl<Q> Entry<Q> {
         true
     }
 
-    /// Have the timer's firing delivered again after its `retry_every`, as
-    /// it could not leave at `now`: a periodic timer's only until its next
+    /// Have the reminder's firing delivered again after its `retry_every`, as
+    /// it could not leave at `now`: a periodic reminder's only until its next
     /// one is due.
     pub(super) fn unsent(&mut self, now: TableTime) {
         let again = now.after(self.firings.retry_after(0));
@@ -124,9 +125,9 @@ impl<Q> Entry<Q> {
         }
     }
 
-    /// Note that the timer's firing was lost, or its turn failed, which was
+    /// Note that the reminder's firing was lost, or its turn failed, which was
     /// known at `at`, and whether it may have `ran`: a one-shot's is delivered
-    /// again, after a longer wait each time, and a periodic timer's is not.
+    /// again, after a longer wait each time, and a periodic reminder's is not.
     pub(super) fn failed(&mut self, at: TableTime, ran: bool) {
         self.ran |= ran;
         if self.period.is_none() {
@@ -141,21 +142,21 @@ impl<Q> Entry<Q> {
         self.flight.filter(|_| self.period.is_none())
     }
 
-    /// How often the timer may fire; `None` for as often as it takes, as any
+    /// How often the reminder may fire; `None` for as often as it takes, as any
     /// periodic one.
     fn limit(&self) -> Option<usize> {
         let limit = self.firings.attempts.limit();
         limit.filter(|_| self.period.is_none())
     }
 
-    /// Whether the timer is given up once it fired often enough or its message
-    /// expired, as a one-shot with either bound is. How that is told depends
-    /// on whether a firing left.
+    /// Whether the reminder is given up once it fired often enough or its
+    /// message expired, as a one-shot with either bound is. How that is told
+    /// depends on whether a firing left.
     pub(super) fn may_be_given_up(&self) -> bool {
         self.limit().is_some() || (self.period.is_none() && self.expires.is_some())
     }
 
-    /// Whether the timer fired as often as it may.
+    /// Whether the reminder fired as often as it may.
     pub(super) fn spent(&self) -> bool {
         self.limit().is_some_and(|limit| self.attempts >= limit)
     }
@@ -175,7 +176,7 @@ impl<Q> Table<Q> {
         removed
     }
 
-    /// Change the timer `name`, if there is one, with `change`.
+    /// Change the reminder `name`, if there is one, with `change`.
     pub(super) fn change<R>(
         &mut self,
         name: ReminderName,
@@ -186,7 +187,7 @@ impl<Q> Table<Q> {
         changed
     }
 
-    /// Change every timer with `change`, removing and returning those it
+    /// Change every reminder with `change`, removing and returning those it
     /// returns `true` for.
     pub(super) fn extract(
         &mut self,
@@ -199,7 +200,7 @@ impl<Q> Table<Q> {
             .collect()
     }
 
-    /// Keep [`earliest`](Self::earliest) right after the timer `name` alone
+    /// Keep [`earliest`](Self::earliest) right after the reminder `name` alone
     /// changed, came or went.
     fn changed(&mut self, name: ReminderName) {
         let Earliest::Known(earliest) = self.earliest else {
@@ -214,8 +215,8 @@ impl<Q> Table<Q> {
         };
     }
 
-    /// When the earliest timer wakes. Of several that wake at once the last
-    /// one in the table's order is kept: the timers of one
+    /// When the earliest reminder wakes. Of several that wake at once the last
+    /// one in the table's order is kept: the reminders of one
     /// [`fire`](Reminders::fire) do, and end in that order, so that only the
     /// end of the last one has the table scanned again.
     pub(super) fn earliest(&mut self) -> Option<TableTime> {
@@ -242,7 +243,7 @@ fn next_due(pacing: Pacing, due: TableTime, now: TableTime, period: Duration) ->
     }
 }
 
-/// When the period was due that a firing at `now` stands for, of a timer due
+/// When the period was due that a firing at `now` stands for, of a reminder due
 /// since `due`: the latest of those missed, which one firing stands for at a
 /// fixed rate, or the only one there is with a fixed delay.
 fn period_due(pacing: Pacing, due: TableTime, now: TableTime, period: Duration) -> TableTime {
@@ -256,7 +257,7 @@ fn period_due(pacing: Pacing, due: TableTime, now: TableTime, period: Duration) 
 }
 
 /// The number of a start or a firing at `now`, after `last`: no earlier one
-/// of a timer of this grain had it, not even one that the grain no longer
+/// of a reminder of this grain had it, not even one that the grain no longer
 /// knows of, as it was cleared once its table was empty, or its last save
 /// never happened.
 pub(super) fn number_after(last: u64, now: TableTime) -> u64 {

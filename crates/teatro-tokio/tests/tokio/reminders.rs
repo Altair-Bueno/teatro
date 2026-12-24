@@ -1,4 +1,4 @@
-//! Timers on both bindings: periodic deliveries, replacement and stopping,
+//! Reminders on both bindings: periodic deliveries, replacement and stopping,
 //! and a client awaiting replies from a thread outside the runtime.
 
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
@@ -130,7 +130,7 @@ struct Clocks<B: Binding, K: ClockFlavor> {
     config: SiloConfig,
     spawner: Host<SpawnApi<K::Task>, Self>,
     ticks: Host<TickApi, Self>,
-    timers: ReminderHosts<TickApi, Self>,
+    reminders: ReminderHosts<TickApi, Self>,
     clock: Host<ClockApi<K>, Self>,
 }
 
@@ -203,7 +203,7 @@ impl<B: Binding, K: ClockFlavor> Route<SetReminderApi<TickApi>> for Clocks<B, K>
     }
 
     fn host(&self) -> &Host<SetReminderApi<TickApi>, Self> {
-        &self.timers.front
+        &self.reminders.front
     }
 }
 
@@ -232,13 +232,16 @@ macro_rules! route {
     };
 }
 
-route!(RemindersApi<TickApi> => timers.reminders.grains);
-route!(StoreApi<Reminders<TickApi>> => timers.reminders.store);
-route!(ScanApi<Reminders<TickApi>> => timers.scanner);
-route!(LookoutApi<TickApi> => timers.lookout);
+route!(RemindersApi<TickApi> => reminders.reminders.grains);
+route!(StoreApi<Reminders<TickApi>> => reminders.reminders.store);
+route!(ScanApi<Reminders<TickApi>> => reminders.scanner);
+route!(LookoutApi<TickApi> => reminders.lookout);
 route!(ClockApi<K> => clock);
 
-fn local_clocks(binding: TokioLocal, timers: bool) -> (&'static Clocks<TokioLocal, Local>, Seen) {
+fn local_clocks(
+    binding: TokioLocal,
+    reminders: bool,
+) -> (&'static Clocks<TokioLocal, Local>, Seen) {
     let (ticks, seen) = ticks();
     let mut boot = Boot::new();
     let silo = Box::leak(Box::new(Clocks {
@@ -247,7 +250,7 @@ fn local_clocks(binding: TokioLocal, timers: bool) -> (&'static Clocks<TokioLoca
         spawner: local::spawner(&mut boot, HostConfig::default()),
         ticks: local::pin_all(&mut boot, HostConfig::default(), ticks),
         clock: local::clock(&mut boot, ClockConfig::default()),
-        timers: if timers {
+        reminders: if reminders {
             local::host_reminders(&mut boot, RemindersConfig::default(), MemoryStores)
         } else {
             ReminderHosts::nothing()
@@ -257,13 +260,13 @@ fn local_clocks(binding: TokioLocal, timers: bool) -> (&'static Clocks<TokioLoca
     (silo, seen)
 }
 
-fn shared_clocks(binding: Tokio, timers: bool) -> (&'static Clocks<Tokio, Shared>, Seen) {
-    shared_clocks_with(binding, timers.then(RemindersConfig::default).as_ref())
+fn shared_clocks(binding: Tokio, reminders: bool) -> (&'static Clocks<Tokio, Shared>, Seen) {
+    shared_clocks_with(binding, reminders.then(RemindersConfig::default).as_ref())
 }
 
 fn shared_clocks_with<B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> + Send + Sync>(
     binding: B,
-    timers: Option<&RemindersConfig>,
+    reminders: Option<&RemindersConfig>,
 ) -> (&'static Clocks<B, Shared>, Seen) {
     let (ticks, seen) = ticks();
     let mut boot = Boot::new();
@@ -273,15 +276,15 @@ fn shared_clocks_with<B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> 
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         ticks: shared::pin_all(&mut boot, HostConfig::default(), ticks),
         clock: shared::clock(&mut boot, ClockConfig::default()),
-        timers: timers.map_or_else(ReminderHosts::nothing, |timers| {
-            shared::host_reminders(&mut boot, *timers, MemoryStores)
+        reminders: reminders.map_or_else(ReminderHosts::nothing, |reminders| {
+            shared::host_reminders(&mut boot, *reminders, MemoryStores)
         }),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
     (silo, seen)
 }
 
-fn timer(name: &'static str) -> GrainId<SetReminderApi<TickApi>> {
+fn reminder(name: &'static str) -> GrainId<SetReminderApi<TickApi>> {
     GrainId::new((GrainId::new(1), ReminderName::new(name)))
 }
 
@@ -298,12 +301,12 @@ async fn start<B: Binding, K: ClockFlavor>(
     name: &'static str,
     start: Start<TickApi>,
 ) {
-    let awaiting = client.request_local(&timer(name), start).await.unwrap();
+    let awaiting = client.request_local(&reminder(name), start).await.unwrap();
     assert_eq!(awaiting.reply().await, Ok(()));
 }
 
 async fn stop<B: Binding, K: ClockFlavor>(client: Client<Clocks<B, K>>, name: &'static str) {
-    let awaiting = client.request_local(&timer(name), Stop).await.unwrap();
+    let awaiting = client.request_local(&reminder(name), Stop).await.unwrap();
     assert_eq!(awaiting.reply().await, Ok(()));
 }
 
@@ -312,7 +315,7 @@ async fn wait(secs: f64) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn local_timers_fire_until_replaced_or_stopped() {
+async fn local_reminders_fire_until_replaced_or_stopped() {
     let (silo, mut seen) = local_clocks(TokioLocal::current().unwrap(), true);
     let client = Client::new(silo);
     silo.binding()
@@ -322,23 +325,23 @@ async fn local_timers_fire_until_replaced_or_stopped() {
             assert_eq!(seen.now(), 3);
             start(client, "beat", every(10, None)).await;
             wait(5.0).await;
-            assert_eq!(seen.now(), 3, "the replaced timer was aborted");
+            assert_eq!(seen.now(), 3, "the replaced reminder was aborted");
             wait(6.0).await;
             assert_eq!(seen.now(), 4);
             wait(20.0).await;
-            assert_eq!(seen.now(), 4, "a timer without period fires once");
+            assert_eq!(seen.now(), 4, "a reminder without period fires once");
             start(client, "beat", every(1, Some(1))).await;
             wait(2.5).await;
             assert_eq!(seen.now(), 6);
             stop(client, "beat").await;
             wait(10.0).await;
-            assert_eq!(seen.now(), 6, "the stopped timer was aborted");
+            assert_eq!(seen.now(), 6, "the stopped reminder was aborted");
         })
         .await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn shared_timers_fire_until_stopped() {
+async fn shared_reminders_fire_until_stopped() {
     let (silo, mut seen) = shared_clocks(Tokio::current().unwrap(), true);
     let client = Client::new(silo);
     start(client, "beat", every(1, Some(1))).await;
@@ -347,11 +350,11 @@ async fn shared_timers_fire_until_stopped() {
     assert_eq!(seen.now(), 4);
     stop(client, "beat").await;
     wait(10.0).await;
-    assert_eq!(seen.now(), 4, "the stopped timer was aborted");
+    assert_eq!(seen.now(), 4, "the stopped reminder was aborted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shared_timers_fire_on_a_multi_thread_runtime() {
+async fn shared_reminders_fire_on_a_multi_thread_runtime() {
     let (silo, mut seen) = shared_clocks(Tokio::current().unwrap(), true);
     let client = Client::new(silo);
     let fast = Start::new(Schedule::every(Duration::from_millis(10)), Tick.into());
@@ -366,7 +369,7 @@ async fn shared_timers_fire_on_a_multi_thread_runtime() {
     wait(0.05).await;
     let stopped = seen.now();
     wait(0.1).await;
-    assert_eq!(seen.now(), stopped, "the stopped timer was aborted");
+    assert_eq!(seen.now(), stopped, "the stopped reminder was aborted");
 }
 
 #[tokio::test(start_paused = true)]
@@ -459,8 +462,8 @@ async fn ticks_by_the_clock(pacing: Pacing) -> u32 {
         inner: Tokio::current().unwrap(),
         lag: Duration::from_secs(2),
     };
-    let timers = RemindersConfig::builder().pacing(pacing).build();
-    let (silo, mut seen) = shared_clocks_with(binding, Some(&timers));
+    let reminders = RemindersConfig::builder().pacing(pacing).build();
+    let (silo, mut seen) = shared_clocks_with(binding, Some(&reminders));
     let client = Client::new(silo);
     start(client, "beat", every(10, Some(10))).await;
     wait(35.0).await;
@@ -468,12 +471,12 @@ async fn ticks_by_the_clock(pacing: Pacing) -> u32 {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_fixed_rate_timer_does_not_drift_when_sleeps_oversleep() {
+async fn a_fixed_rate_reminder_does_not_drift_when_sleeps_oversleep() {
     assert_eq!(ticks_by_the_clock(Pacing::FixedRate).await, 3);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_fixed_delay_timer_waits_a_full_period_after_each_delivery() {
+async fn a_fixed_delay_reminder_waits_a_full_period_after_each_delivery() {
     assert_eq!(ticks_by_the_clock(Pacing::FixedDelay).await, 2);
 }
 

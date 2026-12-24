@@ -1,4 +1,4 @@
-//! The one timer that serves many waits of the ingress.
+//! The one reminder that serves many waits of the ingress.
 
 use alloc::boxed::Box;
 use core::future::Future as _;

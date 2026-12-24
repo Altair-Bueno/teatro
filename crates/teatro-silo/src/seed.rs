@@ -39,7 +39,7 @@ pub enum Domain {
     Locate,
     /// The jitter of waits between attempts.
     Pace,
-    /// When a silo looks through a store for timers that are due.
+    /// When a silo looks through a store for reminders that are due.
     Scan,
 }
 

@@ -389,7 +389,7 @@ pub struct Node {
     fixed: Host<PinnedApi, Self>,
     readers: Host<WorkerApi, Self>,
     drivers: Host<DriverApi, Self>,
-    timers: ReminderHosts<PinnedApi, Self>,
+    reminders: ReminderHosts<PinnedApi, Self>,
     clock: Host<ClockApi<Shared>, Self>,
 }
 
@@ -413,7 +413,7 @@ teatro_silo::routes!(Node {
     PinnedApi => fixed,
     WorkerApi => readers,
     DriverApi => drivers,
-    SetReminderApi<PinnedApi> => timers,
+    SetReminderApi<PinnedApi> => reminders,
     ClockApi<Shared> => clock,
 });
 
@@ -469,7 +469,7 @@ impl Rig {
             ),
             readers: shared::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             drivers: shared::host_stateless::<Driver, _>(&mut boot, HostConfig::default()),
-            timers: shared::host_reminders(&mut boot, RemindersConfig::default(), MemoryStores),
+            reminders: shared::host_reminders(&mut boot, RemindersConfig::default(), MemoryStores),
             clock: shared::clock(&mut boot, ClockConfig::default()),
         }));
         assert!(boot.start(node).is_ok(), "the binding refused a grain");

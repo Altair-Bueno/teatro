@@ -251,7 +251,7 @@ impl<F> Delivery<F> {
         let ends = until(silo, None);
         let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
         let decode = crate::cluster::decoder::<S, J, M>();
-        let expendable = crate::timers::is_due(Fingerprint::message::<M>());
+        let expendable = crate::reminders::is_due(Fingerprint::message::<M>());
         let sink = Sink::calling(sender, decode, ends, expendable);
         let terms = Terms::awaited(deadline, ends, decode, true);
         match Self::post(silo, key, msg, sink, terms).await {

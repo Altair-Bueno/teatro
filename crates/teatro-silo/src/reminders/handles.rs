@@ -20,7 +20,7 @@ macro_rules! flavor {
         $spawn:ident,
         [$($lookout:tt)*]
     ) => {
-        pub(in crate::timers) mod $flavor {
+        pub(in crate::reminders) mod $flavor {
             use core::hash::Hash;
 
             use teatro::runtime::{DecodeMail, Encode, EncodeMail, Fingerprint};
@@ -31,29 +31,29 @@ macro_rules! flavor {
             use crate::cluster::{CodecOf, encode_mail};
             use crate::context::Cx;
             use crate::host::Sink;
-            use crate::timers::Arm;
-            use crate::timers::ArmEncoded;
-            use crate::timers::Change;
-            use crate::timers::Disarm;
-            use crate::timers::Due;
-            use crate::timers::Entry;
-            use crate::timers::Fired;
-            use crate::timers::Firing;
-            use crate::timers::NotArmed;
-            use crate::timers::Reminders;
-            use crate::timers::Request;
-            use crate::timers::Sending;
-            use crate::timers::Timing;
-            use crate::timers::Waking;
-            use crate::timers::firing::expired;
-            use crate::timers::firing::table_now;
-            use crate::timers::firing::undated;
-            use crate::timers::firing::undecodable;
-            use crate::timers::prelude::*;
+            use crate::reminders::Arm;
+            use crate::reminders::ArmEncoded;
+            use crate::reminders::Change;
+            use crate::reminders::Disarm;
+            use crate::reminders::Due;
+            use crate::reminders::Entry;
+            use crate::reminders::Fired;
+            use crate::reminders::Firing;
+            use crate::reminders::NotArmed;
+            use crate::reminders::Reminders;
+            use crate::reminders::Request;
+            use crate::reminders::Sending;
+            use crate::reminders::Timing;
+            use crate::reminders::Waking;
+            use crate::reminders::firing::expired;
+            use crate::reminders::firing::table_now;
+            use crate::reminders::firing::undated;
+            use crate::reminders::firing::undecodable;
+            use crate::reminders::prelude::*;
 
-            pub(in crate::timers) type Api<I, Q> = RemindersApi<I, Q>;
+            pub(in crate::reminders) type Api<I, Q> = RemindersApi<I, Q>;
 
-            /// Put the timer `name` that delivers `request`, telling the
+            /// Put the reminder `name` that delivers `request`, telling the
             /// clock; on refusal, keep the table as it was. In a store that
             /// outlives the silo the request of a silo with a network is kept
             /// encoded, as that store holds bytes.
@@ -103,7 +103,7 @@ macro_rules! flavor {
                 }
                 let change = match told {
                     Err(NotArmed) => Change::Nothing,
-                    Ok(()) if outlives_silo => Change::Timers,
+                    Ok(()) if outlives_silo => Change::Reminders,
                     Ok(()) => Change::Deferrable,
                 };
                 cx.persist(reminders.persistence(change));
@@ -138,9 +138,9 @@ macro_rules! flavor {
                 crate::delivery::Delivery::<$kind>::send_into::<I, S>(silo, key.clone(), request, sink, (until, deadline, fresh)).await
             }
 
-            /// Tell the silo of the one-shot timer `timer` of the grain `key`,
+            /// Tell the silo of the one-shot reminder `reminder` of the grain `key`,
             /// given up: as refused only if none of its firings can have run.
-            fn give_up<S, I, Q>(silo: &'static S, key: &I::Key, timer: Entry<Q>)
+            fn give_up<S, I, Q>(silo: &'static S, key: &I::Key, reminder: Entry<Q>)
             where
                 S: Route<I, Implements: EncodeMail<CodecOf<S>>>,
                 I: GrainInterface,
@@ -148,7 +148,7 @@ macro_rules! flavor {
             {
                 use crate::cluster::Loss;
 
-                let message = match timer.request {
+                let message = match reminder.request {
                     Request::Typed(request) => {
                         let mail = Implemented::<I, S>::from(request);
                         silo.network().and_then(|network| {
@@ -158,7 +158,7 @@ macro_rules! flavor {
                     }
                     Request::Encoded(message, _) => Some(message),
                 };
-                let loss = if timer.ran { Loss::Lost } else { Loss::Refused };
+                let loss = if reminder.ran { Loss::Lost } else { Loss::Refused };
                 let interface = Fingerprint::interface::<I>();
                 let to = (interface, I::VERSION, message.unwrap_or(interface));
                 crate::delivery::report(silo, to, loss, Some((I::NAME, key)));
@@ -267,8 +267,8 @@ macro_rules! flavor {
                             }
                             opened
                         });
-                    for timer in given_up {
-                        give_up::<S, I, Q>(silo, &key, timer);
+                    for reminder in given_up {
+                        give_up::<S, I, Q>(silo, &key, reminder);
                     }
                     for name in skipped {
                         expired::<I>(&key, name);

@@ -1,4 +1,4 @@
-//! The edge grain that samples a unit's temperature: a periodic timer, a
+//! The edge grain that samples a unit's temperature: a periodic reminder, a
 //! topic publisher, and write turns that skip their save.
 
 use core::future::Future;

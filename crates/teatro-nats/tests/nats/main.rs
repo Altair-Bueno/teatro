@@ -27,12 +27,12 @@ mod link;
 mod local;
 mod members;
 mod presence;
+mod reminders;
 mod senders;
 mod server;
 mod sessions;
 mod silo;
 mod store;
 mod tally;
-mod timers;
 #[cfg(feature = "tracing")]
 mod told;
