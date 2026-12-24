@@ -347,7 +347,8 @@ pub async fn messages_let_through_to_another_silo_leave_within_one_response_time
 }
 
 /// The messages that a silo offers to a full grain, more at a time than the
-/// ingress of its silo holds, arrive once each when the grain has room.
+/// ingress of its silo holds, arrive once each when the grain has room, those
+/// too that were set aside until their leave ended, and offered again.
 pub async fn offers_past_the_limit_of_an_ingress_arrive_once<H: Harness>(binding: H::Binding) {
     const SENT: u32 = 5;
     let mut full = Full::new::<H>(&binding, Role::Remote, holding_one(3)).await;
@@ -356,6 +357,13 @@ pub async fn offers_past_the_limit_of_an_ingress_arrive_once<H: Harness>(binding
     let releasing = async {
         // One comes first, and three are offered.
         read(&binding, &mut full.seen, 4).await;
+        let one_holds_the_place = eventually(&binding, || async {
+            let call = add_one(IDLE, Kind::Call(901));
+            right.receive_local(LEFT, call).await == Err(Declined::Busy)
+        });
+        assert!(one_holds_the_place.await, "they took no place");
+        // Each is offered again.
+        read(&binding, &mut full.seen, 3).await;
         drop(full.release);
     };
     let (sent, ()) = join(sending, releasing).await;
