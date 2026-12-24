@@ -204,19 +204,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// it may.
     pub(super) fn remember(&mut self, key: I::Key, peer: PeerOf<S>, since: Duration) {
         if let Capacity::Bounded(most) = self.locating.locations
-            && self.remembered >= most.get()
+            && self.slots.remembered() >= most.get()
         {
-            let evicted = self
-                .slots
-                .iter()
-                .find(|(_, slot)| matches!(slot, Slot::Elsewhere { .. }))
-                .map(|(key, _)| key.clone());
-            if let Some(evicted) = evicted {
-                self.slots.remove(&evicted);
-                self.remembered -= 1;
-            }
+            self.slots.forget_one();
         }
-        self.remembered += 1;
         self.slots.insert(key, Slot::Elsewhere { peer, since });
     }
 }

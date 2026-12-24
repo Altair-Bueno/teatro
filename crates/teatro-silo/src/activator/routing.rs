@@ -89,14 +89,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 let claim = active.claim;
                 self.prepare(silo, key, claim, Some(active.lineage()), vec![reply])
             }
-            Some(Slot::Elsewhere { .. }) => {
-                self.remembered = self.remembered.saturating_sub(1);
-                self.place(silo, key, reply, (None, None))
-            }
             Some(Slot::Pending {
                 previous, claim, ..
             }) => self.place(silo, key, reply, (previous, claim)),
-            None => self.place(silo, key, reply, (None, None)),
+            Some(Slot::Elsewhere { .. }) | None => self.place(silo, key, reply, (None, None)),
         }
     }
 
@@ -148,10 +144,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                     late = waited;
                 }
             }
-            Some(Slot::Elsewhere { .. }) => {
-                self.remembered = self.remembered.saturating_sub(1);
-            }
-            Some(Slot::Active(_)) | None => {}
+            Some(Slot::Active(_) | Slot::Elsewhere { .. }) | None => {}
         }
         parked.push(reply);
         let question = Question::Lookup(self.number());
@@ -251,11 +244,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 claim,
                 ..
             }) => (parked, (previous, claim)),
-            Some(Slot::Elsewhere { .. }) => {
-                self.remembered = self.remembered.saturating_sub(1);
-                (Vec::new(), (None, None))
-            }
-            Some(Slot::Active(_)) | None => (Vec::new(), (None, None)),
+            Some(Slot::Active(_) | Slot::Elsewhere { .. }) | None => (Vec::new(), (None, None)),
         };
         Self::park(&mut parked, reply, most);
         let question = self.look_up(silo, &key, parked, held);

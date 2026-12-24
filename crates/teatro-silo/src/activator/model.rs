@@ -755,6 +755,10 @@ impl World {
         if self.held_up > 0 {
             return Some("a draining silo refused a sender for a grain it does not run");
         }
+        let slots = &self.activator.slots;
+        if slots.remembered() != slots.values().filter(|slot| slot.is_elsewhere()).count() {
+            return Some("the remembered locations are miscounted");
+        }
         None
     }
 

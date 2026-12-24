@@ -734,7 +734,7 @@ impl Overlap {
         if !quiet {
             return None;
         }
-        let settled = self.activator.slots.values().all(is_elsewhere);
+        let settled = self.activator.slots.values().all(Slot::is_elsewhere);
         if held || !self.senders.is_empty() || !settled {
             return Some("a message or a slot waits for nothing");
         }
@@ -835,10 +835,6 @@ impl Mail {
             Self::Settled(_) => (5, None),
         }
     }
-}
-
-const fn is_elsewhere(slot: &Slot<ModelApi, Node, u32>) -> bool {
-    matches!(slot, Slot::Elsewhere { .. })
 }
 
 /// A sender's question, with a message that may cross to another silo.

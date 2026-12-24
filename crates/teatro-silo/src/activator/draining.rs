@@ -217,7 +217,6 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Some(_) | None => return,
         };
         self.slots.remove(&key);
-        self.remembered = self.remembered.saturating_sub(1);
         if !is_me(silo, &peer) {
             self.remember(key, peer, since);
         }
@@ -237,7 +236,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         self.lapse = Some(lapse);
         let deadline = Self::deadline(silo, lapse);
         let draining = self.stage.draining();
-        self.slots.retain(|_, slot| match slot {
+        self.slots.retain(|slot| match slot {
             Slot::Active(active) => {
                 active.fence(deadline);
                 for reply in active.waiting.drain(..) {
@@ -261,7 +260,6 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
             Slot::Elsewhere { .. } => false,
         });
-        self.remembered = 0;
     }
 
     pub(super) fn evict(&mut self, Evict { key, peer }: Evict<I, S>) {
@@ -271,7 +269,6 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         );
         if held {
             self.slots.remove(&key);
-            self.remembered = self.remembered.saturating_sub(1);
         }
     }
 }

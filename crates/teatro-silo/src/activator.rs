@@ -4,7 +4,6 @@ use core::fmt;
 use core::hash::Hash;
 use core::time::Duration;
 
-use hashbrown::HashMap;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
@@ -121,6 +120,7 @@ mod messages;
 pub(crate) mod model;
 mod routing;
 mod settling;
+mod slots;
 mod starting;
 mod turn;
 
@@ -137,6 +137,7 @@ pub use messages::Resolve;
 pub use messages::Retired;
 pub use messages::Settled;
 pub use messages::Settlement;
+use slots::Slots;
 
 /// The activator of interface `I` on silo `S`: the pinned grain that owns
 /// the silo's activations of `I`, starting them on demand and telling
@@ -316,6 +317,12 @@ enum Slot<I: GrainInterface, S: Silo, Q: 'static> {
     Elsewhere { peer: PeerOf<S>, since: Duration },
 }
 
+impl<I: GrainInterface, S: Silo, Q: 'static> Slot<I, S, Q> {
+    const fn is_elsewhere(&self) -> bool {
+        matches!(self, Self::Elsewhere { .. })
+    }
+}
+
 /// A sender that asked where its message goes.
 struct Asking<I: GrainInterface, S: Silo, Q: 'static> {
     reply: Resolver<I, S, Q>,
@@ -373,13 +380,12 @@ impl Stage {
 /// `F` through the silo's spawner grain.
 #[derive(LocalDispatch, Dispatch)]
 pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInterface>::Request> {
-    slots: HashMap<I::Key, Slot<I, S, Q>>,
+    slots: Slots<I, S, Q>,
     activate: Activate<I, S, F, Q>,
     allows: Allows<I, S>,
     mode: Mode,
     mailbox: Capacity,
     locating: Locating,
-    remembered: usize,
     generations: u64,
     /// The number of the last question to the directory.
     questions: u64,
@@ -422,7 +428,7 @@ impl<I: GrainInterface, S: Silo, F, Q: 'static> fmt::Debug for Activator<I, S, F
         f.debug_struct("Activator")
             .field("interface", &I::NAME)
             .field("known", &self.slots.len())
-            .field("remembered", &self.remembered)
+            .field("remembered", &self.slots.remembered())
             .field("draining", &self.stage.draining())
             .finish_non_exhaustive()
     }
@@ -460,13 +466,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         (fences, starting): (StandingReceiver<S>, Asker<S>),
     ) -> Self {
         Self {
-            slots: HashMap::new(),
+            slots: Slots::new(),
             activate,
             allows,
             mode,
             mailbox,
             locating,
-            remembered: 0,
             generations: 0,
             questions: 0,
             claimed: None,
