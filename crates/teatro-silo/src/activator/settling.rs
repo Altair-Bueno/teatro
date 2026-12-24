@@ -69,7 +69,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         else {
             return Plan::Done;
         };
-        if self.draining && !elsewhere {
+        if self.stage.draining() && !elsewhere {
             let answer = (answered, settlement);
             return self.settle_draining(silo, key, parked, (previous, claim), answer);
         }

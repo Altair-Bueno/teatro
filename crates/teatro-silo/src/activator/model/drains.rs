@@ -778,8 +778,7 @@ impl Overlap {
             .collect();
         let activator = &self.activator;
         let kept = (
-            activator.draining,
-            activator.overdue,
+            activator.stage,
             activator.runs(),
             activator
                 .drains

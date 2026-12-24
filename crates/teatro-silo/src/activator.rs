@@ -344,6 +344,31 @@ struct Seed<I: GrainInterface, S: Silo, Q: 'static> {
     previous: Option<Predecessor<S>>,
 }
 
+/// How far the drains of the silo got, as the activator heard. A drain retires
+/// the activations of virtual grains alone, so an activator goes either to
+/// `Leaving` or to `Draining`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    /// None began.
+    Serving,
+    /// One began, for an activator of stateless grains: those of peers go to
+    /// other silos.
+    Leaving,
+    /// One began, for an activator of virtual grains: it starts none.
+    Draining,
+    /// The window of a drain passed while no other one waited here, and none
+    /// began since: senders to grains still retiring are dropped, until the
+    /// silo is fenced, and wait from then on.
+    Overdue,
+}
+
+impl Stage {
+    /// Whether a drain retires the activations.
+    const fn draining(self) -> bool {
+        matches!(self, Self::Draining | Self::Overdue)
+    }
+}
+
 /// The grain behind [`ActivatorApi`], starting activations as tasks of type
 /// `F` through the silo's spawner grain.
 #[derive(LocalDispatch, Dispatch)]
@@ -360,14 +385,7 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     questions: u64,
     /// The highest number the activator ever asked to claim a grain under.
     claimed: Option<ClaimNumber>,
-    draining: bool,
-    /// Whether the silo began to drain, for an activator of stateless
-    /// grains, which no drain retires: those of peers go to other silos.
-    leaving: bool,
-    /// Whether the window of a drain passed while no other one waited here,
-    /// and none began since: senders to grains still retiring are dropped,
-    /// until the silo is fenced, and wait from then on.
-    overdue: bool,
+    stage: Stage,
     /// The drains that wait and when their windows pass, held until every
     /// activation ended and its claim's release reached the directory, and
     /// no sender waits for the directory to say where a grain lives.
@@ -405,7 +423,7 @@ impl<I: GrainInterface, S: Silo, F, Q: 'static> fmt::Debug for Activator<I, S, F
             .field("interface", &I::NAME)
             .field("known", &self.slots.len())
             .field("remembered", &self.remembered)
-            .field("draining", &self.draining)
+            .field("draining", &self.stage.draining())
             .finish_non_exhaustive()
     }
 }
@@ -452,9 +470,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             generations: 0,
             questions: 0,
             claimed: None,
-            draining: false,
-            leaving: false,
-            overdue: false,
+            stage: Stage::Serving,
             drains: Vec::new(),
             handing: Vec::new(),
             asking: Vec::new(),
@@ -479,7 +495,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         match standing {
             Standing::Fenced(lapse) => self.fence(silo, lapse),
             Standing::Renewed => self.lapse = None,
-            Standing::Leaving => self.leaving = true,
+            Standing::Leaving => self.stage = Stage::Leaving,
         }
     }
 

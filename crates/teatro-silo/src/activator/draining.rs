@@ -18,6 +18,7 @@ use super::Plan;
 use super::Relocated;
 use super::Retired;
 use super::Slot;
+use super::Stage;
 use super::directory::is_me;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
@@ -30,8 +31,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// start no more. That goes for a fenced one too while the directory is
     /// asked about its grain.
     pub(super) fn drain(&mut self, Drain { done, until }: Drain<S>) {
-        self.draining = true;
-        self.overdue = false;
+        self.stage = Stage::Draining;
         for slot in self.slots.values() {
             if let Slot::Active(active)
             | Slot::Pending {
@@ -146,7 +146,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         }
         self.forget_gone();
         if self.drains.is_empty() {
-            self.overdue = true;
+            self.stage = Stage::Overdue;
             for slot in self.slots.values_mut() {
                 let waiting = match slot {
                     Slot::Active(active) => {
@@ -236,7 +236,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let lapse = self.lapse.map_or(lapse, |before| before.min(lapse));
         self.lapse = Some(lapse);
         let deadline = Self::deadline(silo, lapse);
-        let draining = self.draining;
+        let draining = self.stage.draining();
         self.slots.retain(|_, slot| match slot {
             Slot::Active(active) => {
                 active.fence(deadline);

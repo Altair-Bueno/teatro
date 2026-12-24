@@ -18,6 +18,7 @@ use super::Question;
 use super::Resolve;
 use super::Settlement;
 use super::Slot;
+use super::Stage;
 use super::directory::is_me;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
@@ -42,10 +43,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         }: Resolve<I, S, Q>,
     ) -> Plan<I, S, Q> {
         let reply = Asking { reply, expendable };
-        if self.draining {
+        if self.stage.draining() {
             return self.redirect(silo, key, reply, (fresh, crosses));
         }
-        if self.leaving && self.local(silo, &key) {
+        if self.stage == Stage::Leaving && self.local(silo, &key) {
             return match foreign {
                 Some(until) if silo.network().is_some() => self.send_away(silo, key, reply, until),
                 Some(_) | None => self.prepare(silo, key, None, None, vec![reply]),
@@ -206,7 +207,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let patience = silo.config().response_timeout;
         let ttl = self.locating.ttl;
         let most = self.mailbox;
-        let overdue = self.overdue;
+        let overdue = self.stage == Stage::Overdue;
         match self.slots.get_mut(&key) {
             Some(
                 Slot::Active(_)

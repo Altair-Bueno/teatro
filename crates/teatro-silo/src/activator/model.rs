@@ -348,7 +348,7 @@ impl World {
         match plan {
             Plan::Done => {}
             Plan::Claim(_, claim) => {
-                self.late += usize::from(self.activator.draining);
+                self.late += usize::from(self.activator.stage.draining());
                 self.requests.push(Request::Claim(claim));
             }
             Plan::Locate(_, question) => self.requests.push(Request::Lookup(question)),
@@ -452,7 +452,7 @@ impl World {
                 let settlement = match self.holder {
                     Some((THIS, _)) => Settlement::Placed,
                     Some((other, _)) => Settlement::Held(other),
-                    None if self.activator.draining => Settlement::Draining,
+                    None if self.activator.stage.draining() => Settlement::Draining,
                     None => Settlement::Nowhere,
                 };
                 self.answers.push((question, settlement));
@@ -506,7 +506,7 @@ impl World {
         let (reply, answer) = Wires::channel(Capacity::ONE);
         self.senders.push(Sender {
             answer,
-            draining: self.activator.draining,
+            draining: self.activator.stage.draining(),
             fenced: self.fenced,
         });
         let resolve = Resolve {
@@ -617,7 +617,7 @@ impl World {
                 Some(Resolved::Fenced(_)) => {
                     self.misled += usize::from(!sender.fenced);
                     let here = !self.running.is_empty() || !self.ended.is_empty();
-                    self.held_up += usize::from(self.activator.draining && !here);
+                    self.held_up += usize::from(self.activator.stage.draining() && !here);
                 }
                 Some(_) => {}
                 None => self.dropped += usize::from(sender.draining),
@@ -641,7 +641,7 @@ impl World {
         let mut events = Vec::new();
         if left.asks > 0 {
             events.push(Event::Asks { crosses: false });
-            if self.activator.draining {
+            if self.activator.stage.draining() {
                 events.push(Event::Asks { crosses: true });
             }
         }
@@ -665,7 +665,7 @@ impl World {
             }
         }
         for it in self.running.iter().filter(|it| it.after.is_none()) {
-            let open = it.inbox.is_some() && !it.fenced && !self.activator.draining;
+            let open = it.inbox.is_some() && !it.fenced && !self.activator.stage.draining();
             if !open {
                 events.push(Event::Ends(it.generation));
             } else if left.closes > 0 {
@@ -804,7 +804,7 @@ impl World {
         ) {
             return Some("a slot waits for nothing");
         }
-        if self.activator.draining && !self.activator.drains.is_empty() {
+        if self.activator.stage.draining() && !self.activator.drains.is_empty() {
             return Some("the drain never ends");
         }
         self.wrong()
@@ -906,7 +906,7 @@ impl World {
                 (silo, number)
             }),
             flags: [
-                self.activator.draining,
+                self.activator.stage.draining(),
                 !self.activator.drains.is_empty(),
                 self.fenced,
                 self.lapsed,
