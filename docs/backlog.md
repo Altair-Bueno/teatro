@@ -62,11 +62,8 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 - **43. An allocator passed to the silo.** Parked until `allocator_ext` is stable, since today it would pay off only on embedded targets and platforms should behave alike. **Waits:** a stable `allocator_ext`.
 
 - **190. The generated documentation is hard to find one's way in.** Reported by the owner. What `cargo doc` shows is to follow the documentation guide of the `effective-rust` skill and to read like that of tokio:
-  - **`teatro` shows more than a grain needs.** It re-exports all of teatro-core at its root, beside the macros, and teatro-system as `system`. Find out what a basic grain needs and put that first.
-  - **Crates put everything in their root module.** teatro-silo re-exports about 190 names there, teatro-system 90, teatro-router 60 and teatro-core 45, with hardly a public module between them. Items are to be grouped in modules by what they are for.
-  - **Not every public item may belong to the API.** Go through them all: make private what nobody outside needs, and hide what only macros or other crates of teatro need.
-  - **What the macros generate clutters the page of a grain.** Hide or make private what its author does not use.
-  - **The texts are long, repeat each other and leave out what matters.** Each module explains how its items are used together, with an example, such as one on grains that shows each kind of grain. An item says in a few lines what it is, and refers to its module for the rest.
+  - **Items still in root modules.** Parts of teatro-silo and all of teatro-nats are to be grouped in modules by what they are for, and the old names that other roots keep hidden are to go.
+  - **The texts are long, repeat each other and leave out what matters.** Those of `teatro`, teatro-core, teatro-system, teatro-router, teatro-silo and teatro-nats are left. Each module explains how its items are used together, with an example, such as one on grains that shows each kind of grain. An item says in a few lines what it is, and refers to its module for the rest.
 
   The design, with its pieces, is [design/public-docs.md](design/public-docs.md).
 
