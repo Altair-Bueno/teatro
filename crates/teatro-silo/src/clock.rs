@@ -104,10 +104,10 @@
 //! A draining silo's clock tells every grain it holds, whose state
 //! [outlives the silo](crate::store::Stores::outlives_silo), that it is due.
 //! Each is activated where it lives next and gives its deadline to that silo's
-//! clock. A grain asking the draining clock from then on is told at once. The
-//! drain waits until no grain is being told, a later drain also for those an
-//! earlier one left, or until its window passed. Without a window it waits for
-//! as long as the clock takes no message.
+//! clock. Such a grain that asks the draining clock from then on is told at
+//! once. The drain waits until no grain is being told, a later drain also for
+//! those an earlier one left, or until its window passed. Without a window it
+//! waits for as long as the clock takes no message.
 //!
 //! The clock goes on telling such a grain for as long as some silo may take it:
 //! one with no room, one that is fenced, or one that a silent directory might

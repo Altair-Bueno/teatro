@@ -212,9 +212,11 @@
 //! another silo hosts them. Their reminders are lost: set them again. It may
 //! count grains that lost nothing: after a one-shot ran whose acknowledgement
 //! had not come back, a stop that another silo took, or a last reminder that
-//! ended while the clock had no room to hear of it. A drain cut short, or one
-//! of several at once, may count too few. Reminders whose table outlives the
-//! silo are not counted, as a [lookout](crate::reminder::Lookout) finds them.
+//! ended while the clock had no room to hear of it. A drain cut short before it
+//! heard the count leaves the grains to the next one, which counts them. Of
+//! several drains at once, some may count none and be clean, so look at the
+//! `unwoken` of all of them. Reminders whose table outlives the silo are not
+//! counted, as a [lookout](crate::reminder::Lookout) finds them.
 //!
 //! ## Kept messages
 //!
