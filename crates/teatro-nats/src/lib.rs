@@ -1,66 +1,181 @@
-//! Grain state, a message log, topics, a directory and silo links for teatro,
-//! on NATS.
+//! Grain state, message logs, topics, a directory and silo links for teatro, on
+//! NATS.
 //!
-//! The parts are independent, and share nothing but the
-//! [`async_nats::Client`] a deployment connects, with whatever credentials
-//! and TLS its servers ask for.
+//! Pick this crate when your silos can all reach a NATS server: a cluster may
+//! run on NATS alone. The parts are independent. Each works on the
+//! [`async_nats::Client`] you connect, with the credentials and TLS your
+//! servers ask for, or on its `JetStream` context.
 //!
-//! They work on any binding whose silo runs inside a Tokio runtime, which
+//! | You want to | Open |
+//! |-------------|------|
+//! | keep the state of virtual grains in a bucket | [`store`] |
+//! | let silos find which of them holds a grain | [`directory`] |
+//! | let silos send each other frames | [`link`] |
+//! | keep one-way messages of a channel until they are handled | [`log`] |
+//!
+//! `JetStream` must be on for all but [`link`]. The store, the log and the
+//! directory need nats-server 2.14 or later.
+//!
+//! # A silo
+//!
+//! This silo joins a cluster on one NATS server, hosts a counter whose state
+//! is in a bucket, and leaves when it is interrupted. Start it several times,
+//! and the silos share the counters.
+//!
+//! ```no_run
+//! use async_nats::jetstream;
+//! use bytes::Bytes;
+//! use serde::{Deserialize, Serialize};
+//! use teatro::grain::{Grain, Handle, Virtual};
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::Anywhere;
+//! use teatro::system::directory::DirectoryApi;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro_nats::directory::{DirectoryConfig, NatsDirectory};
+//! use teatro_nats::link::{LinkConfig, NatsLink, NatsListener, Peer};
+//! use teatro_nats::store::{NatsStore, StoreConfig};
+//! use teatro_postcard::Postcard;
+//! use teatro_silo::binding::SendTask;
+//! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
+//! use teatro_silo::lifecycle::{Boot, DrainConfig};
+//! use teatro_silo::silo::{Silo, SiloConfig};
+//! use teatro_silo::{Cluster, ClusterConfig, Joining, Network, shared};
+//! use teatro_tokio::Tokio;
+//! use tokio::sync::oneshot;
+//!
+//! #[teatro::interface(
+//!     name = "doc.counter",
+//!     version = 1,
+//!     key = u32,
+//!     placement = Anywhere,
+//!     derive(Serialize, Deserialize),
+//! )]
+//! trait CounterApi {
+//!     fn add(n: u32) -> u32;
+//! }
+//!
+//! #[derive(Default, Clone, Serialize, Deserialize, teatro::Dispatch)]
+//! struct Counter(u32);
+//!
+//! impl Grain for Counter {
+//!     type Interface = CounterApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Virtual for Counter {}
+//!
+//! impl<C: Send> Handle<Add, C> for Counter {
+//!     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
+//!         self.0 += add.n;
+//!         Ok(self.0)
+//!     }
+//! }
+//!
+//! // How the silos of this cluster talk to each other.
+//! enum Lan {}
+//!
+//! impl Cluster for Lan {
+//!     type Codec = Postcard;
+//!     type Buffer = Bytes;
+//!     type Peer = Peer;
+//! }
+//!
+//! struct Node {
+//!     binding: Tokio,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<SendTask>, Self>,
+//!     counters: Stored<Counter, Self>,
+//!     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
+//!     network: Network<Self>,
+//! }
+//!
+//! impl Silo for Node {
+//!     type Binding = Tokio;
+//!     type Cluster = Lan;
+//!
+//!     fn binding(&self) -> &Tokio {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//!
+//!     fn network(&self) -> Option<&Network<Self>> {
+//!         Some(&self.network)
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<SendTask> => spawner,
+//!     stored CounterApi = Counter => counters,
+//!     DirectoryApi<Bytes, Peer> => directory,
+//! });
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     // Drawn once for this start of this silo.
+//!     let seed = teatro_tokio::seed()?;
+//!     let nats = async_nats::connect("nats://localhost").await?;
+//!     let js = jetstream::new(nats.clone());
+//!     let binding = Tokio::new(tokio::runtime::Handle::current());
+//!
+//!     let link = LinkConfig::default();
+//!     let listener = NatsListener::bind(nats.clone(), &link, seed).await?;
+//!     let me = listener.me().clone();
+//!     let store = NatsStore::open(&js, &binding, Postcard, &StoreConfig::default()).await?;
+//!     let cluster = ClusterConfig::default();
+//!     let settings = DirectoryConfig::default();
+//!     let directory =
+//!         NatsDirectory::open(js, &me, &binding, Postcard, seed, &cluster, &settings).await?;
+//!     let upkeep = directory.upkeep();
+//!
+//!     let mut boot: Boot<Node> = Boot::new();
+//!     let host = HostConfig::default;
+//!     let links = shared::pin_all(&mut boot, host(), NatsLink::new(nats, me.clone(), &link));
+//!     let directory = shared::pin_all(&mut boot, host(), directory);
+//!     let joining = Joining {
+//!         me,
+//!         codec: Postcard,
+//!         seed,
+//!         config: cluster,
+//!         links,
+//!         directory: directory.share().ok_or("the directory is not shared")?,
+//!     };
+//!     let network = shared::network(&mut boot, joining);
+//!     let silo: &'static Node = Box::leak(Box::new(Node {
+//!         binding,
+//!         config: SiloConfig::default(),
+//!         spawner: shared::spawner(&mut boot, host()),
+//!         counters: shared::host_stored(&mut boot, StoredConfig::default(), store),
+//!         directory,
+//!         network,
+//!     }));
+//!     let running = boot.start(silo)?;
+//!     tokio::spawn(upkeep.run(silo));
+//!     let (stop, stopped) = oneshot::channel::<()>();
+//!     let serving = tokio::spawn(listener.serve(silo, async {
+//!         let _ = stopped.await;
+//!     }));
+//!
+//!     tokio::signal::ctrl_c().await?;
+//!     let drained = running.drain(DrainConfig::default()).await;
+//!     if !drained.is_clean() {
+//!         eprintln!("the drain was not clean: {drained:?}");
+//!     }
+//!     // Serve until the grains are gone: their last turns may await replies.
+//!     let _ = stop.send(());
+//!     serving.await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! It works on any binding whose silo runs inside a Tokio runtime, which
 //! [`async_nats`] needs.
 //!
-//! # Grain state
+//! # Features
 //!
-//! A [`NatsStore`] keeps grains in a `JetStream` key-value bucket that all
-//! silos share. It hands out one store grain per stored type, which the silo
-//! pins for all keys. It needs nats-server 2.14 or later, on every server
-//! that keeps the bucket: older ones may lose grains. A silo that must find
-//! stored grains without knowing their keys also pins
-//! [`NatsStore::scanner`], the [`ScanApi`](teatro::system::ScanApi) grain of
-//! one type.
-//!
-//! # Message log
-//!
-//! A [`NatsLog`] keeps the messages of a silo's persistent channel in a
-//! `JetStream` stream until they are settled, so that they outlive the silo.
-//! Every silo has a stream of its own. It needs nats-server 2.14 or later, on
-//! every server that keeps the stream.
-//!
-//! # Topics
-//!
-//! A [`TopicStream`] keeps the items of topics in a `JetStream` stream that
-//! all silos share, so that an item outlives the silo that published it and
-//! reaches each subscriber at least once. Before a silo boots it opens each
-//! topic with its types of subscriber, hosts it beside the stores of the
-//! subscribers, and once started hands items out with [`HandOut::serve`], or
-//! [`HandOut::serve_local`]. Grains publish and subscribe as with the topics of
-//! [`teatro_silo`]. [`TopicStream`] says what is promised and what an operator
-//! has to do. It needs nats-server 2.14 or later.
-//!
-//! # Directory
-//!
-//! A [`NatsDirectory`] tells which silo holds each grain, so a cluster may
-//! run on NATS alone. Its silo pins it, hands it to
-//! [`Joining::directory`](teatro_silo::Joining) and runs its [`Upkeep`] once
-//! started. A silo that also runs its [`Publisher`] takes its turn at telling
-//! grains which silos join and leave. A silo shutting down drains, which
-//! ends its session once its grains are gone. It needs nats-server 2.14 or
-//! later, on every server that keeps the directory: older ones may lose
-//! claims.
-//!
-//! # Links
-//!
-//! A silo binds a [`NatsListener`] first, which tells its own address as a
-//! [`Peer`], pins a [`NatsLink`] as its links, and once started serves
-//! frames with [`NatsListener::serve`], or [`NatsListener::serve_local`] when
-//! its grains stay on one thread. Silos need no address of their own:
-//! each only dials the NATS server. Frames travel over core NATS, without
-//! `JetStream`, on subjects naming both their receiver and their sender,
-//! which NATS permissions can tie to the user of each silo, as
-//! [`LinkConfig::name`] says. Everything a frame says besides its payload is
-//! in the headers of its message, `Teatro-Interface` and so on, and its trace
-//! in the standard `traceparent`; the body is the encoded message or reply
-//! alone. The answer to a frame has no body, only the header
-//! `Teatro-Receipt`.
+//! - `tracing`: logs through the `tracing` crate.
 
 #![expect(
     clippy::redundant_pub_crate,

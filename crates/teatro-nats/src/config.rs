@@ -17,16 +17,7 @@ pub struct LinkConfig {
     pub prefix: Cow<'static, str>,
     /// The name the silo goes by in the subjects of its links, `silo` by
     /// default: one subject token, with no dots, wildcards or white space.
-    ///
-    /// NATS does not tell a silo who published a frame, so frames name
-    /// their sender in their subject, `{prefix}.{to}.*.{from}.*`. A
-    /// deployment that gives each silo a NATS user of its own, allowed to
-    /// publish only on `{prefix}.*.*.{name}.*` and to subscribe only to
-    /// `{prefix}.{name}.>`, keeps any silo from sending frames as another
-    /// or reading another's frames. Each user also needs to subscribe to
-    /// its inbox, `_INBOX.>` unless the client says otherwise, and to
-    /// answer requests, which `allow_responses` permits. Silos sharing a
-    /// name can send as each other.
+    /// [Permissions](crate::link#permissions) rest on it.
     #[builder(into, default = Cow::Borrowed("silo"))]
     pub name: Cow<'static, str>,
     /// The largest message the silo sends, in bytes of headers and body
@@ -135,25 +126,22 @@ pub struct DirectoryConfig {
     #[builder(default = Duration::from_secs(5))]
     pub request_timeout: Duration,
     /// How much longer than the silo's lease and renewal period its session
-    /// lasts. A silo out of reach of NATS fences when its lease ends; the
-    /// margin must leave its grains time to finish the turns they are in,
-    /// and exceed how far apart the clocks of the NATS servers are. For as long
-    /// as the margin runs the session is neither renewed nor replaced, as
-    /// [`NatsDirectory`](crate::directory::NatsDirectory) says, so a longer one keeps a
-    /// silo fenced for longer after NATS was out of reach.
+    /// lasts, 15 s by default. A silo out of reach of NATS fences when its
+    /// lease ends; the margin must leave its grains time to finish their
+    /// turns, and exceed how far apart the clocks of the NATS servers are. A
+    /// longer one keeps a fenced silo out for longer, as
+    /// [sessions](crate::directory#sessions) tells.
     #[builder(default = Duration::from_secs(15))]
     pub ttl_margin: Duration,
     /// How long after a renewal of the session the next ones count on it
     /// instead of renewing it again. The session lasts this much longer.
     #[builder(default = Duration::from_secs(1))]
     pub coalesce: Duration,
-    /// How much later than [`NatsDirectory::open`](crate::directory::NatsDirectory::open)
-    /// a silo may start, on top of [`coalesce`](Self::coalesce), and claim
-    /// grains before its first renewal is confirmed. Until then its session
-    /// lasts this much longer, as the silo counts its own lease from when it
-    /// starts. A silo that dies before its first confirmed renewal keeps
-    /// others from its grains for this much longer too. One that takes longer
-    /// to start claims nothing until that renewal.
+    /// How much later than
+    /// [`NatsDirectory::open`](crate::directory::NatsDirectory::open) a silo
+    /// may start, on top of [`coalesce`](Self::coalesce), and still claim
+    /// grains before its first renewal, 15 s by default. See [opening and
+    /// running](crate::directory#opening-and-running).
     #[builder(default = Duration::from_secs(15))]
     pub start_allowance: Duration,
     /// How long after the servers refused a write, as another one to the
@@ -230,13 +218,8 @@ pub struct LogConfig {
     #[builder(into, default = Cow::Owned(format!("teatro.log.{stream}")))]
     pub prefix: Cow<'static, str>,
     /// How many NATS servers keep a copy of the stream, when it is created. One
-    /// that exists keeps the number it has.
-    ///
-    /// By default nats-server syncs its files only every two minutes, so a loss
-    /// of power at the only server, or at most of them at once, takes confirmed
-    /// entries with it. Set `sync_interval: always` in the servers' `jetstream`
-    /// block. A log opened after such a loss needs
-    /// [`renew_identity`](crate::log::NatsLog::renew_identity).
+    /// that exists keeps the number it has. What a loss of power can take
+    /// is told under [durability](crate::log#durability).
     #[builder(default = 1)]
     pub replicas: usize,
     /// How long one request to the servers may take before the turn fails:

@@ -32,6 +32,8 @@ use crate::timer::Timer;
 const EXPIRED: &str = "Nats-Marker-Reason";
 
 /// Why the stream of a directory could not be opened.
+///
+/// See [servers and limits](crate::directory#servers-and-limits).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum DirectoryError {

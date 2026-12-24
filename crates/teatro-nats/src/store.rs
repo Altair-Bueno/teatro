@@ -1,3 +1,174 @@
+//! Grain state, kept in a `JetStream` key-value bucket.
+//!
+//! A [`NatsStore`] is one bucket that all silos open. It hands each silo one
+//! [`StoreGrain`] for each stored type, and a [`ScanGrain`] where stored grains
+//! have to be found. A grain's saved state follows it to whichever silo
+//! activates it next: after a drain, a fence, a crash or an idle retirement
+//! alike.
+//!
+//! What any store must do is told in
+//! [`teatro::system::store`]. This page says what NATS makes different.
+//!
+//! # Opening a bucket
+//!
+//! [`NatsStore::open`] creates the bucket that [`StoreConfig::bucket`] names,
+//! if it is missing. Hand the store to `host_stored`, as the
+//! [silo of the crate page](crate#a-silo) does.
+//!
+//! ```no_run
+//! # use async_nats::jetstream::Context;
+//! # use teatro_nats::store::{BucketError, NatsStore, StoreConfig};
+//! # use teatro_postcard::Postcard;
+//! # use teatro_tokio::Tokio;
+//! async fn open(js: &Context, binding: &Tokio) -> Result<NatsStore<Postcard>, BucketError> {
+//!     let settings = StoreConfig::builder().bucket("shop-grains").replicas(3).build();
+//!     NatsStore::open(js, binding, Postcard, &settings).await
+//! }
+//! ```
+//!
+//! An existing bucket keeps its own settings, and
+//! [`replicas`](StoreConfig::replicas) is not applied to it. It is refused if
+//! its entries expire, or if it does not allow message TTLs, without which the
+//! marker of a cleared grain could not expire. Buckets made by hand, or by a
+//! version of this crate that let markers stand for good, may lack them. Allow
+//! them on the stream of the bucket, which is named `KV_` and the bucket:
+//! `nats stream edit KV_teatro-grains --allow-msg-ttl`, or
+//! [`update_stream`](async_nats::jetstream::Context::update_stream) with
+//! `allow_message_ttl` set. They cannot be disallowed again. Markers already in
+//! the bucket stay until their grain is saved again, or `nats kv compact`
+//! removes them. Nothing else of a bucket made by hand is checked, such as its
+//! storage or its size limits.
+//!
+//! # Finding stored grains
+//!
+//! To find grains without knowing their keys, pin
+//! [`NatsStore::scanner`] next to the store grain, and ask it one
+//! [`Scan`] for each page.
+//!
+//! ```no_run
+//! # use core::num::NonZeroUsize;
+//! # use serde::{Deserialize, Serialize};
+//! # use teatro::grain::{Grain, GrainId, Virtual};
+//! # use teatro::messaging::NoReply;
+//! # use teatro::placement::Anywhere;
+//! # use teatro::system::spawn::SpawnApi;
+//! # use teatro::system::store::{Scan, ScanApi};
+//! # use teatro_nats::store::{NatsStore, ScanGrain};
+//! # use teatro_postcard::Postcard;
+//! # use teatro_silo::binding::SendTask;
+//! # use teatro_silo::host::{Host, HostConfig};
+//! # use teatro_silo::lifecycle::Boot;
+//! # use teatro_silo::silo::{Client, Silo, SiloConfig};
+//! # use teatro_silo::{Standalone, shared};
+//! # use teatro_tokio::Tokio;
+//! # #[teatro::interface(name = "doc.counter", version = 1, key = u32, placement = Anywhere)]
+//! # trait CounterApi {}
+//! # #[derive(Default, Clone, Serialize, Deserialize, teatro::Dispatch)]
+//! # struct Counter(u32);
+//! # impl Grain for Counter {
+//! #     type Interface = CounterApi;
+//! #     type Error = NoReply;
+//! # }
+//! # impl Virtual for Counter {}
+//! # struct Node {
+//! #     binding: Tokio,
+//! #     config: SiloConfig,
+//! #     spawner: Host<SpawnApi<SendTask>, Self>,
+//! #     found: Host<ScanApi<Counter>, Self>,
+//! # }
+//! # impl Silo for Node {
+//! #     type Binding = Tokio;
+//! #     type Cluster = Standalone;
+//! #     fn binding(&self) -> &Tokio {
+//! #         &self.binding
+//! #     }
+//! #     fn config(&self) -> &SiloConfig {
+//! #         &self.config
+//! #     }
+//! # }
+//! # teatro_silo::routes!(Node {
+//! #     SpawnApi<SendTask> => spawner,
+//! #     ScanApi<Counter> => found,
+//! # });
+//! // Where the silo is built, with `ScanApi<Counter> => found` in its routes.
+//! fn scanner(boot: &mut Boot<Node>, store: &NatsStore<Postcard>) -> Host<ScanApi<Counter>, Node> {
+//!     let grain: ScanGrain<Counter, Postcard> = store.scanner();
+//!     shared::pin_all(boot, HostConfig::default(), grain)
+//! }
+//!
+//! async fn busy(client: Client<Node>) -> Result<(), Box<dyn std::error::Error>> {
+//!     let scanner = GrainId::<ScanApi<Counter>>::new(());
+//!     let mut cursor = None;
+//!     loop {
+//!         let scan = Scan::new(NonZeroUsize::MIN.saturating_add(99), |counter: &Counter| {
+//!             counter.0 > 10
+//!         });
+//!         let asked = client.request(&scanner, scan.after(cursor)).await;
+//!         let page = asked.map_err(|undelivered| undelivered.error())?.reply().await?;
+//!         println!("{:?}", page.ids);
+//!         cursor = page.next;
+//!         if cursor.is_none() {
+//!             return Ok(());
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! A page reads the entries of the bucket in the order they were written,
+//! through a consumer of its own, which it removes again. What the replica of
+//! the consumer does not have yet, it asks the leader for, entry by entry, so
+//! that no confirmed save is passed over. A turn dropped half way leaves the
+//! consumer behind for [`StoreConfig::scan_inactive_threshold`]. Markers of
+//! cleared grains count towards the limit of a page.
+//!
+//! A scan ends with the last entry written before its first page. A replica
+//! that lags, or a bucket made with a longer history, shows older values too. A
+//! page fails its turn when `JetStream` fails it, or after
+//! [`StoreConfig::scan_timeout`].
+//!
+//! # Entries and tags
+//!
+//! Every grain type shares the bucket. An entry is named after the fingerprint
+//! of the grain's interface, which leaves out the version, and its key,
+//! encoded with the codec and written in hex.
+//!
+//! The [`ETag`] of a grain is the revision of its
+//! entry. Revisions grow across the whole bucket and are never used twice, so a
+//! tag never matches a grain cleared and saved again. A cleared grain leaves a
+//! marker, which the server removes after [`StoreConfig::marker_ttl`]; nothing
+//! is left of the grain then.
+//!
+//! A save or a clear told of a [`Conflict`]
+//! may have met its own write: one that was stored although its answer said
+//! otherwise is sent again, and refused.
+//!
+//! # Failures and cost
+//!
+//! Grains are read from the leader of the bucket. Reads of NATS buckets usually
+//! go to any replica and may miss the latest write, which a grain moving to
+//! another silo must not. So every load asks the leader, and every save waits
+//! until the servers confirm it. One [`StoreGrain`] serves many grains of its
+//! type at once.
+//!
+//! A turn that `JetStream` fails, or does not answer within the timeout of its
+//! context, gets no reply. A write that timed out may still have happened.
+//!
+//! A saved grain is as durable as the NATS servers are configured to make it.
+//! By default they confirm a write before flushing it, which they do every two
+//! minutes. So saves confirmed since then may be lost when the machine of a
+//! lone server fails, or those of several replicas at once. Keep replicas on
+//! machines that do not fail together, and set the servers' `sync_interval` to
+//! `always` where that is not enough; it makes writes much slower.
+//!
+//! # Servers
+//!
+//! `JetStream` must be on, and every server that keeps the bucket must be
+//! nats-server 2.14 or later. Older ones may lose saves they confirmed: some
+//! 2.11 releases erase a grain that is saved anew as its marker expires, and
+//! replicas may expire markers each on its own and then refuse later writes.
+//! Only the server the client is connected to is checked, as it does not tell
+//! the version of the others.
+
 use alloc::sync::Arc;
 use core::fmt;
 use core::future::Future;
@@ -59,6 +230,8 @@ use crate::trace;
 use crate::wire::encode;
 
 /// Why the bucket of a [`NatsStore`] could not be opened.
+///
+/// See [opening a bucket](crate::store#opening-a-bucket).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum BucketError {
@@ -68,8 +241,8 @@ pub enum BucketError {
     /// grains.
     Expiring,
     /// A bucket of that name exists that does not allow message TTLs, so
-    /// the marker of a cleared grain could not expire. [`NatsStore::open`]
-    /// says how to change that.
+    /// the marker of a cleared grain could not expire. [Opening a
+    /// bucket](crate::store#opening-a-bucket) says how to allow them.
     LastingMarkers,
     /// The client is connected to a nats-server older than 2.14, which may
     /// lose saved grains where the marker of a cleared one expires.
@@ -97,7 +270,9 @@ impl core::error::Error for BucketError {
 }
 
 /// Why a store turn failed. The runtime reports it to the caller as
-/// [`NoReply`](teatro::NoReply).
+/// [`NoReply`](teatro::messaging::NoReply).
+///
+/// See [failures and cost](crate::store#failures-and-cost).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum StoreError {
@@ -182,41 +357,12 @@ struct Shared<D> {
     timer: Timer,
 }
 
-/// Grain state in a `JetStream` key-value bucket, handing out the store
-/// grains of a silo. Silos opening the same bucket share it, so a grain
-/// whose silo died is activated on another one with the state it saved.
-/// Cloning the store is cheap.
+/// Grain state in a `JetStream` key-value bucket, shared by the silos that
+/// open it. It hands out the store grains of a silo, and cloning it is cheap.
 ///
-/// Silos that open the same bucket all see its entries, so a grain's state
-/// follows it to whichever silo activates it next: after a drain, a fence, a
-/// crash or an idle retirement alike.
-///
-/// Every grain type shares the bucket. A grain's entry is named after the
-/// fingerprint of its interface, which leaves out the version, and its key,
-/// encoded with the codec and written in hex. Reading values written by an
-/// earlier version of the grain is the codec's job.
-///
-/// A save or a clear told of a [`Conflict`] may have met its own write: one
-/// that was stored although its answer said otherwise is sent again, and
-/// refused.
-///
-/// The [`ETag`] of a grain is the revision of its entry. Revisions grow
-/// across the whole bucket and are never used twice, so a tag never matches
-/// a grain cleared and saved again. A cleared grain leaves a marker in the
-/// bucket, which the server removes after
-/// [`StoreConfig::marker_ttl`]; nothing is left of the grain then.
-///
-/// Grains are read from the bucket's leader. Reads of NATS buckets usually
-/// go to any replica and may miss the latest write, which a grain moving to
-/// another silo must not.
-///
-/// A saved grain is as durable as the NATS servers are configured to make
-/// it. By default they confirm a write before flushing it, which they do
-/// every two minutes, so saves confirmed since may be lost when the machine
-/// of a lone server fails, or those of several replicas at once. Keep
-/// replicas on machines that do not fail together, and set the servers'
-/// `sync_interval` to `always` where that is not enough; it makes writes
-/// much slower.
+/// See [opening a bucket](crate::store#opening-a-bucket) for how to use it,
+/// and [failures and cost](crate::store#failures-and-cost) for what a saved
+/// grain survives.
 #[derive_where(Clone)]
 pub struct NatsStore<D> {
     shared: Arc<Shared<D>>,
@@ -235,22 +381,7 @@ impl<D> NatsStore<D> {
     /// and encode them and their keys with `codec`. The store waits on the
     /// clock of `binding`, the one its silo runs on.
     ///
-    /// A bucket created by hand, or by a version of this crate that let
-    /// markers stand for good, may not allow message TTLs, and is refused.
-    /// Allow them on its stream, named `KV_` and the bucket, and it opens
-    /// with the grains it holds: `nats stream edit KV_teatro-grains
-    /// --allow-msg-ttl`, or
-    /// [`update_stream`](async_nats::jetstream::Context::update_stream) with
-    /// `allow_message_ttl` set. They cannot be disallowed again. Markers
-    /// already in the bucket stay until their grain is saved again, or
-    /// `nats kv compact` removes them.
-    ///
-    /// Every nats-server that keeps the bucket must be 2.14 or later. Older
-    /// ones may lose saves they confirmed: some 2.11 releases erase a grain
-    /// that is saved anew as its marker expires, and replicas may expire
-    /// markers each on its own and then refuse later writes. Only the server
-    /// the client is connected to is checked, as it does not tell the
-    /// version of the others.
+    /// See [opening a bucket](crate::store#opening-a-bucket).
     ///
     /// # Errors
     ///
@@ -353,6 +484,8 @@ impl<G: Virtual, D> teatro_silo::Stores<G> for NatsStore<D> {
 
 /// The [`StoreApi<G>`] grain of a [`NatsStore`]: one pinned instance per
 /// silo serves every grain of type `G`, several at once.
+///
+/// See [failures and cost](crate::store#failures-and-cost).
 #[derive(LocalDispatch, Dispatch)]
 #[dispatch(reads)]
 pub struct StoreGrain<G, D> {
@@ -380,20 +513,7 @@ type KeyOf<G> = <<G as Grain>::Interface as GrainInterface>::Key;
 /// The [`ScanApi<G>`] grain of a [`NatsStore`]: it finds the grains of type
 /// `G` that the store grain of [`NatsStore::grain`] saved, in pages.
 ///
-/// A page reads the entries of the bucket in the order they were written,
-/// through a consumer of its own, which it removes again. What the consumer's
-/// replica does not have yet, it asks the bucket's leader for, entry by
-/// entry, so that no confirmed save is passed over. A turn dropped
-/// half way leaves one behind for
-/// [`StoreConfig::scan_inactive_threshold`]. Markers of cleared grains count
-/// towards the limit of a page. An entry the codec cannot read is left out
-/// and traced as an error.
-///
-/// A scan ends with the last entry written before its first page, so a grain
-/// saved while it runs is left out if it was not read yet. A grain may be
-/// found more than once, as [`Scan`] says: a replica that lags, or a bucket
-/// made with a longer history, shows older values too. A page fails its turn
-/// when `JetStream` fails it, or after [`StoreConfig::scan_timeout`].
+/// See [finding stored grains](crate::store#finding-stored-grains).
 #[derive(LocalDispatch, Dispatch)]
 #[dispatch(reads)]
 pub struct ScanGrain<G, D> {

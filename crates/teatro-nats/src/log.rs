@@ -1,4 +1,224 @@
 //! The log of a persistent channel, in a `JetStream` stream of its own.
+//!
+//! A [`NatsLog`] keeps the messages of a silo's persistent channel until they
+//! are settled, so that they outlive the silo. It needs `JetStream`, and
+//! nats-server 2.14 or later on every server that keeps the stream.
+//!
+//! What any log must do is told in [`teatro::system::log`]. This page says
+//! what NATS makes different.
+//!
+//! # Keeping a channel
+//!
+//! Every silo needs a stream of its own, which it opens under the same name
+//! each time it starts: [`LogConfig::stream`] has no default. The [`Seed`] has
+//! to be another random one each time a log is opened: it tells who owns the
+//! stream, and two logs with one seed may take each other's writes for their
+//! own.
+//!
+//! A stream that exists is used as it is, unless a setting of it would break a
+//! promise of the log: then [`NatsLog::open`] fails with
+//! [`LogError::Unsuitable`], which names the setting.
+//!
+//! A silo pins the log and a [`channel`](teatro_silo::shared::channel), and
+//! routes the interfaces whose one-way messages are to outlive it `through`
+//! the channel. It also joins a network, as with any cluster:
+//!
+//! ```
+//! use async_nats::jetstream;
+//! use serde::{Deserialize, Serialize};
+//! use teatro::grain::{Grain, Handle, Virtual};
+//! use teatro::messaging::NoReply;
+//! use teatro::persistence::Settled;
+//! use teatro::placement::Anywhere;
+//! use teatro::system::log::LogApi;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro_nats::log::{LogConfig, NatsLog};
+//! use teatro_nats::store::{NatsStore, StoreConfig};
+//! use teatro_postcard::Postcard;
+//! use teatro_silo::binding::SendTask;
+//! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
+//! use teatro_silo::lifecycle::Boot;
+//! use teatro_silo::seed::Seed;
+//! use teatro_silo::silo::{Silo, SiloConfig};
+//! use teatro_silo::{ChannelApi, Cluster, Network, ReplayConfig, shared};
+//! use teatro_tokio::Tokio;
+//!
+//! #[teatro::interface(
+//!     name = "doc.order",
+//!     version = 1,
+//!     key = u64,
+//!     placement = Anywhere,
+//!     derive(Clone, Serialize, Deserialize),
+//! )]
+//! trait OrderApi {
+//!     #[message(name = "doc.order.add")]
+//!     fn add(item: u32);
+//! }
+//!
+//! #[derive(Default, Clone, Serialize, Deserialize, teatro::Dispatch)]
+//! struct Order {
+//!     items: Vec<u32>,
+//!     // Saved with the items, so that a message handed over again adds nothing.
+//!     settled: Settled,
+//! }
+//!
+//! impl Grain for Order {
+//!     type Interface = OrderApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Virtual for Order {
+//!     fn settled(&mut self) -> Option<&mut Settled> {
+//!         Some(&mut self.settled)
+//!     }
+//! }
+//!
+//! impl<C: Send> Handle<Add, C> for Order {
+//!     async fn handle(&mut self, Add { item }: Add, _: &mut C) -> Result<(), NoReply> {
+//!         self.items.push(item);
+//!         Ok(())
+//!     }
+//! }
+//!
+//! enum Shops {}
+//!
+//! impl Cluster for Shops {
+//!     type Codec = Postcard;
+//!     type Buffer = Vec<u8>;
+//!     type Peer = u64;
+//! }
+//!
+//! struct Shop {
+//!     binding: Tokio,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<SendTask>, Self>,
+//!     orders: Stored<Order, Self>,
+//!     outbox: Host<ChannelApi<Self>, Self>,
+//!     log: Host<LogApi, Self>,
+//!     network: Network<Self>,
+//! }
+//!
+//! impl Silo for Shop {
+//!     type Binding = Tokio;
+//!     type Cluster = Shops;
+//!
+//!     fn binding(&self) -> &Tokio {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//!
+//!     fn network(&self) -> Option<&Network<Self>> {
+//!         Some(&self.network)
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Shop {
+//!     SpawnApi<SendTask> => spawner,
+//!     through outbox: stored OrderApi = Order => orders,
+//!     LogApi => log,
+//! });
+//!
+//! async fn shop(
+//!     binding: Tokio,
+//!     seed: Seed,
+//!     name: &str,
+//!     boot: &mut Boot<Shop>,
+//!     network: Network<Shop>,
+//! ) -> Result<Shop, async_nats::Error> {
+//!     let config = HostConfig::default;
+//!     let nats = jetstream::new(async_nats::connect("nats://localhost").await?);
+//!     let store = NatsStore::open(&nats, &binding, Postcard, &StoreConfig::default()).await?;
+//!     // Such as `shop-log-1`, with the number of the silo.
+//!     let log = LogConfig::builder().stream(format!("shop-log-{name}")).build();
+//!     let log = NatsLog::open(&nats, &binding, &log, seed).await?;
+//!     Ok(Shop {
+//!         binding,
+//!         config: SiloConfig::default(),
+//!         spawner: shared::spawner(boot, config()),
+//!         orders: shared::host_stored(boot, StoredConfig::default(), store),
+//!         outbox: shared::channel(boot, ReplayConfig::default()),
+//!         log: shared::pin_all(boot, config(), log),
+//!         network,
+//!     })
+//! }
+//! ```
+//!
+//! # Durability
+//!
+//! An [`Append`] is answered once the leader of the stream and most of its
+//! replicas have stored it. That survives the end of the silo and of any
+//! nats-server process. But nats-server syncs its files only every two minutes
+//! by default. So a loss of power can take confirmed entries with it, and turn
+//! positions back, if it hits the only server of a stream, or most replicas at
+//! once. Set `sync_interval: always` in the servers' `jetstream` block, or have
+//! replicas that do not lose power together ([`LogConfig::replicas`]).
+//!
+//! A log that runs while its stream loses entries notices it at its next
+//! write, and draws a new identity, so that its channel starts over with what
+//! is left. One that is opened afterwards cannot tell, and needs
+//! [`renew_identity`](NatsLog::renew_identity). An entry forgotten shortly before
+//! may come back and be handed over again, and one whose sender heard that it
+//! was not stored may turn up.
+//!
+//! # Writes without an answer
+//!
+//! When the connection drops, a server dies or the leader of the stream
+//! changes, a write may be stored or not, or still be on its way. The turn
+//! fails, and the next one first stores a *mark* in the stream, a message that
+//! says who owns it. Every write expects a certain last message of the stream
+//! and the last mark to be the log's own, so once another mark is stored,
+//! whatever was sent before it is refused if it arrives. Only a stream that
+//! loses entries or is made anew can still take one: its sender heard that it
+//! was refused, and it may run all the same. A turn tries for
+//! [`LogConfig::settle_for`] to store the mark.
+//!
+//! # One silo per stream
+//!
+//! If a second silo opens the stream, the last one to do so has it. The other
+//! one cannot append while the mark of the new one is the last, and its
+//! [`Identify`] fails with [`LogError::TakenOver`]. It learns so by its next
+//! [`Append`], and may read and forget entries until then. The silo that took
+//! over runs the entries it found, also those of another cluster that shares
+//! the stream by mistake, and some of them may run in both silos. If the stream
+//! also loses entries or is created anew, before or after the second silo opens
+//! it, either may take or delete messages of the other one.
+//!
+//! After such a loss a log may also fail with [`LogError::TakenOver`] though
+//! none was opened since: where the stream was turned back past the mark that
+//! this log replaced as it opened, where a server still answers for the stream
+//! as it was, or where a late mark of a log opened before was stored after all.
+//! It does so until it is opened again.
+//!
+//! # Limits
+//!
+//! An [`Append`] is one atomic batch. nats-server takes 1,000 messages in one
+//! by default; a larger one fails as a whole and stores nothing. The channel
+//! sends at most `ReplayConfig::append_entries` messages in one, 1,000 by
+//! default as well. Keep that no higher than the servers' limit,
+//! `max_batch_size` in the `limits` of their `jetstream` block. A message with
+//! its headers may be as large as `max_payload` of the servers, 1 MB by
+//! default.
+//!
+//! The log holds the position and size of every entry in memory, but not the
+//! entry, and lists the stream once as it opens.
+//!
+//! # For operators
+//!
+//! Each entry is a message on `{prefix}.entry.{interface}.k{key}`, both in
+//! hexadecimal, and its sequence in the stream is the position. The body is
+//! the encoded message alone; the headers `Teatro-Message` and `Teatro-Expires`
+//! say what it is and when it expires. `{prefix}.mark` holds the last mark.
+//!
+//! [`Read`] shows the entries of a line, and [`ForgetEntries`] with the
+//! position of one as both ends of its range deletes it. While a silo runs the
+//! channel, delete with `Client::delete_entry` of teatro-silo, so that the
+//! channel knows of it.
+//!
+//! A stream restored from a backup, or copied, needs
+//! [`renew_identity`](NatsLog::renew_identity) before a silo uses it.
 
 mod entry;
 mod fence;
@@ -84,6 +304,9 @@ const SIZE: &str = "Nats-Msg-Size";
 const EXPECTED_SUBJECT: &str = "Nats-Expected-Last-Subject-Sequence-Subject";
 
 /// Why a [`NatsLog`] could not be opened, or failed a turn.
+///
+/// See [writes without an answer](crate::log#writes-without-an-answer) and
+/// [one silo per stream](crate::log#one-silo-per-stream).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum LogError {
@@ -227,216 +450,12 @@ async fn within<T>(
     }
 }
 
-/// The [`LogApi`] grain on NATS: a [`Pinned`] grain that keeps the messages of
-/// a persistent channel in a `JetStream` stream until they are settled. A silo
-/// hosts it once, serving the key `()`.
+/// The [`LogApi`] grain on NATS: it keeps the messages of a persistent
+/// channel in a `JetStream` stream until they are settled, so that they
+/// outlive the silo. A silo pins one, serving the key `()`.
 ///
-/// Every silo needs a stream of its own, which it opens under the same name
-/// each time it starts: [`LogConfig::stream`] has no default. The [`Seed`] has
-/// to be another random one each time a log is opened: it tells who owns the
-/// stream, and two logs with one seed may take each other's writes for their
-/// own.
-///
-/// A silo pins the log and a [`channel`](teatro_silo::shared::channel), and
-/// routes the interfaces whose one-way messages are to outlive it `through`
-/// the channel. It also joins a network, as with any cluster:
-///
-/// ```
-/// use async_nats::jetstream;
-/// use serde::{Deserialize, Serialize};
-/// use teatro::grain::{Grain, Handle, Virtual};
-/// use teatro::messaging::NoReply;
-/// use teatro::persistence::Settled;
-/// use teatro::placement::Anywhere;
-/// use teatro::system::log::LogApi;
-/// use teatro::system::spawn::SpawnApi;
-/// use teatro_nats::log::{LogConfig, NatsLog};
-/// use teatro_nats::store::{NatsStore, StoreConfig};
-/// use teatro_postcard::Postcard;
-/// use teatro_silo::binding::SendTask;
-/// use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
-/// use teatro_silo::seed::Seed;
-/// use teatro_silo::{
-///     Boot, ChannelApi, Cluster, Network, ReplayConfig, Silo, SiloConfig, shared,
-/// };
-/// use teatro_tokio::Tokio;
-///
-/// #[teatro::interface(
-///     name = "doc.order",
-///     version = 1,
-///     key = u64,
-///     placement = Anywhere,
-///     derive(Clone, Serialize, Deserialize),
-/// )]
-/// trait OrderApi {
-///     #[message(name = "doc.order.add")]
-///     fn add(item: u32);
-/// }
-///
-/// #[derive(Default, Clone, Serialize, Deserialize, teatro::Dispatch)]
-/// struct Order {
-///     items: Vec<u32>,
-///     // Saved with the items, so that a message handed over again adds nothing.
-///     settled: Settled,
-/// }
-///
-/// impl Grain for Order {
-///     type Interface = OrderApi;
-///     type Error = NoReply;
-/// }
-///
-/// impl Virtual for Order {
-///     fn settled(&mut self) -> Option<&mut Settled> {
-///         Some(&mut self.settled)
-///     }
-/// }
-///
-/// impl<C: Send> Handle<Add, C> for Order {
-///     async fn handle(&mut self, Add { item }: Add, _: &mut C) -> Result<(), NoReply> {
-///         self.items.push(item);
-///         Ok(())
-///     }
-/// }
-///
-/// enum Shops {}
-///
-/// impl Cluster for Shops {
-///     type Codec = Postcard;
-///     type Buffer = Vec<u8>;
-///     type Peer = u64;
-/// }
-///
-/// struct Shop {
-///     binding: Tokio,
-///     config: SiloConfig,
-///     spawner: Host<SpawnApi<SendTask>, Self>,
-///     orders: Stored<Order, Self>,
-///     outbox: Host<ChannelApi<Self>, Self>,
-///     log: Host<LogApi, Self>,
-///     network: Network<Self>,
-/// }
-///
-/// impl Silo for Shop {
-///     type Binding = Tokio;
-///     type Cluster = Shops;
-///
-///     fn binding(&self) -> &Tokio {
-///         &self.binding
-///     }
-///
-///     fn config(&self) -> &SiloConfig {
-///         &self.config
-///     }
-///
-///     fn network(&self) -> Option<&Network<Self>> {
-///         Some(&self.network)
-///     }
-/// }
-///
-/// teatro_silo::routes!(Shop {
-///     SpawnApi<SendTask> => spawner,
-///     through outbox: stored OrderApi = Order => orders,
-///     LogApi => log,
-/// });
-///
-/// async fn shop(
-///     binding: Tokio,
-///     seed: Seed,
-///     name: &str,
-///     boot: &mut Boot<Shop>,
-///     network: Network<Shop>,
-/// ) -> Result<Shop, async_nats::Error> {
-///     let config = HostConfig::default;
-///     let nats = jetstream::new(async_nats::connect("nats://localhost").await?);
-///     let store = NatsStore::open(&nats, &binding, Postcard, &StoreConfig::default()).await?;
-///     // Such as `shop-log-1`, with the number of the silo.
-///     let log = LogConfig::builder().stream(format!("shop-log-{name}")).build();
-///     let log = NatsLog::open(&nats, &binding, &log, seed).await?;
-///     Ok(Shop {
-///         binding,
-///         config: SiloConfig::default(),
-///         spawner: shared::spawner(boot, config()),
-///         orders: shared::host_stored(boot, StoredConfig::default(), store),
-///         outbox: shared::channel(boot, ReplayConfig::default()),
-///         log: shared::pin_all(boot, config(), log),
-///         network,
-///     })
-/// }
-/// ```
-///
-/// # Durability
-///
-/// An [`Append`] is answered once the leader of the stream and most of its
-/// replicas have stored it. That survives the end of the silo and of any
-/// nats-server process. But nats-server syncs its files only every two minutes
-/// by default. So a loss of power can take confirmed entries with it, and turn
-/// positions back, if it hits the only server of a stream, or most replicas at
-/// once. Set `sync_interval: always` in the servers' `jetstream` block, or have
-/// replicas that do not lose power together ([`LogConfig::replicas`]).
-///
-/// A log that runs while its stream loses entries notices it at its next
-/// write, and draws a new identity, so that its channel starts over with what
-/// is left. One that is opened afterwards cannot tell, and needs
-/// [`renew_identity`](Self::renew_identity). An entry forgotten shortly before
-/// may come back and be handed over again, and one whose sender heard that it
-/// was not stored may turn up.
-///
-/// # Writes without an answer
-///
-/// When the connection drops, a server dies or the leader of the stream
-/// changes, a write may be stored or not, or still be on its way. The turn
-/// fails, and the next one first stores a *mark* in the stream, a message that
-/// says who owns it. Every write expects a certain last message of the stream
-/// and the last mark to be the log's own, so once another mark is stored,
-/// whatever was sent before it is refused if it arrives. Only a stream that
-/// loses entries or is made anew can still take one: its sender heard that it
-/// was refused, and it may run all the same. A turn tries for
-/// [`LogConfig::settle_for`] to store the mark.
-///
-/// # One silo per stream
-///
-/// If a second silo opens the stream, the last one to do so has it. The other
-/// one cannot append while the mark of the new one is the last, and its
-/// [`Identify`] fails with [`LogError::TakenOver`]. It learns so by its next
-/// [`Append`], and may read and forget entries until then. The silo that took
-/// over runs the entries it found, also those of another cluster that shares
-/// the stream by mistake, and some of them may run in both silos. If the stream
-/// also loses entries or is created anew, before or after the second silo opens
-/// it, either may take or delete messages of the other one.
-///
-/// After such a loss a log may also fail with [`LogError::TakenOver`] though
-/// none was opened since: where the stream was turned back past the mark that
-/// this log replaced as it opened, where a server still answers for the stream
-/// as it was, or where a late mark of a log opened before was stored after all.
-/// It does so until it is opened again.
-///
-/// # Limits
-///
-/// An [`Append`] is one atomic batch. nats-server takes 1,000 messages in one
-/// by default; a larger one fails as a whole and stores nothing. The channel
-/// sends at most `ReplayConfig::append_entries` messages in one, 1,000 by
-/// default as well. Keep that no higher than the servers' limit,
-/// `max_batch_size` in the `limits` of their `jetstream` block. A message with
-/// its headers may be as large as `max_payload` of the servers, 1 MB by
-/// default.
-///
-/// The log holds the position and size of every entry in memory, but not the
-/// entry, and lists the stream once as it opens.
-///
-/// # For operators
-///
-/// Each entry is a message on `{prefix}.entry.{interface}.k{key}`, both in
-/// hexadecimal, and its sequence in the stream is the position. The body is
-/// the encoded message alone; the headers `Teatro-Message` and `Teatro-Expires`
-/// say what it is and when it expires. `{prefix}.mark` holds the last mark.
-///
-/// [`Read`] shows the entries of a line, and [`ForgetEntries`] with the
-/// position of one as both ends of its range deletes it. While a silo runs the
-/// channel, delete with `Client::delete_entry` of teatro-silo, so that the
-/// channel knows of it.
-///
-/// A stream restored from a backup, or copied, needs
-/// [`renew_identity`](Self::renew_identity) before a silo uses it.
+/// Every silo needs a stream of its own, see
+/// [keeping a channel](crate::log#keeping-a-channel).
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct NatsLog {
     jetstream: JetStream,

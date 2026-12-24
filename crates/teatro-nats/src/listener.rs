@@ -28,6 +28,8 @@ use crate::wire::Receipt;
 use crate::wire::named;
 
 /// Why a silo could not listen for its peers.
+///
+/// See [listening and sending](crate::link#listening-and-sending).
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ListenError {
@@ -59,20 +61,12 @@ impl core::error::Error for ListenError {
     }
 }
 
-/// The end of a silo's links where frames from its peers arrive,
-/// subscribed but not yet serving: its address is known, so that the silo's
-/// links and directory entries can name it before the silo starts. Frames
-/// that arrive earlier wait until it serves.
+/// The end of a silo's links where frames from its peers arrive, subscribed
+/// but not yet serving. Its address is known, so that the silo's links and
+/// directory entries can name it before the silo starts.
 ///
-/// Serving, it reads every frame as it arrives, so that those waiting for
-/// room in a full grain hold up no others, and holds each until the silo
-/// [took it](teatro_silo::Client::receive). The listener sets no limit on
-/// them, as the silo does, for every link alike:
-/// [`ClusterConfig::ingress_requests`](teatro_silo::ClusterConfig::ingress_requests)
-/// says how many requests it holds for its peers and what becomes of others,
-/// and what bounds those that wait. What the silo did not read yet counts for
-/// [`ClusterConfig::ingress_mailbox`](teatro_silo::ClusterConfig::ingress_mailbox).
-/// Each such wait ends at the frame's deadline or the response timeout.
+/// See [holding frames back](crate::link#holding-frames-back) for what bounds
+/// the frames it holds.
 pub struct NatsListener {
     nats: Nats,
     frames: Subscriber,
@@ -120,9 +114,11 @@ impl NatsListener {
 
     /// Hand frames from peers to `silo` until `shutdown` resolves or the
     /// NATS client closes. Once it resolves, peers find nobody listening,
-    /// and the frames that already arrived are still handed over. Resolve it
-    /// after [draining](teatro_silo::Running::drain) the silo, whose last
-    /// turns may still await replies.
+    /// and the frames that already arrived are still handed over.
+    ///
+    /// See [listening and sending](crate::link#listening-and-sending).
+    ///
+    /// # Panics
     ///
     /// A panic while it runs ends the process, as one in a grain does.
     pub async fn serve<S>(self, silo: &'static S, shutdown: impl Future<Output = ()> + Send)
@@ -137,6 +133,8 @@ impl NatsListener {
 
     /// [`serve`](Self::serve), for a silo keeping its grains on the current
     /// thread.
+    ///
+    /// # Panics
     ///
     /// A panic while it runs ends the process here too.
     pub async fn serve_local<S>(self, silo: &'static S, shutdown: impl Future<Output = ()>)

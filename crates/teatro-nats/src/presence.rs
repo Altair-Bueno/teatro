@@ -169,34 +169,12 @@ pub(crate) async fn forget(ledger: &Ledger) -> Result<(), async_nats::Error> {
     Ok(())
 }
 
-/// One silo's turn at publishing silo presence on the [`Silos`] topic, from
+/// Tells a cluster's grains which silos join and leave, over the topic
+/// [`Silos`]. Silos that run one take turns.
+///
+/// From
 /// [`NatsDirectory::publisher`](crate::directory::NatsDirectory::publisher).
-///
-/// Every silo of the cluster may run one, but only one publishes at a time;
-/// the others stand by and take over once its session ends. The directory
-/// remembers of every silo what was announced, so changes that happen while
-/// no silo publishes are announced by the next one that does. So is the
-/// leaving of every silo whose joining a subscriber may have heard of,
-/// whatever became of the silo that published it. A silo that joined and left
-/// while no silo published may be announced as both or not at all.
-///
-/// An event counts as published once the topic replied to it. Until then the
-/// publishing silo tries again every
-/// [`retry_every`](crate::directory::DirectoryConfig::retry_every), holding back the
-/// events after it. An event may be published more than once, but always
-/// under the same [`Presence::revision`], so subscribers drop the repeats.
-///
-/// A silo left when its session ended, not when it stopped answering: at
-/// once if it finished [draining](teatro_silo::Running::drain) or another
-/// one took its name, otherwise when the session expires. One whose session
-/// lapsed while it kept running leaves and joins again.
-///
-/// Nothing can be written while the stream has no leader, though its servers
-/// may be up. No further change is announced until it has one again. A silo
-/// that finishes draining meanwhile tries to end its session for up to a
-/// [`lease`](teatro_silo::ClusterConfig::lease), and only if no try succeeds
-/// is it told to have left when the session expires. Silos that keep running
-/// cannot renew their lease either, and fence once it ends.
+/// See [telling grains who joined](crate::directory#telling-grains-who-joined).
 pub struct Publisher<P, C> {
     ledger: Ledger,
     me: Bytes,

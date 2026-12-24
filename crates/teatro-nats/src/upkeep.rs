@@ -13,9 +13,11 @@ use crate::ledger::signature;
 use crate::presence::forget;
 use crate::trace;
 
-/// The background work of a [`NatsDirectory`](crate::directory::NatsDirectory), for
-/// one silo of the cluster or more to run once started: in turns with the
-/// others, it removes from the stream what ended sessions left.
+/// The background work of a
+/// [`NatsDirectory`](crate::directory::NatsDirectory), which removes what
+/// ended sessions left in the stream.
+///
+/// See [opening and running](crate::directory#opening-and-running).
 pub struct Upkeep {
     ledger: Ledger,
     sweep_every: Duration,

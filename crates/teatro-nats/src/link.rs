@@ -1,3 +1,98 @@
+//! Links between silos, over core NATS.
+//!
+//! The silos of a cluster need no address of their own: each only dials the
+//! NATS server. A silo binds a [`NatsListener`], which tells its [`Peer`]
+//! address, pins a [`NatsLink`] as its links, and serves the listener once it
+//! started.
+//!
+//! What any link must do is told in [`teatro::system::link`]. This page says
+//! what NATS makes different.
+//!
+//! # Listening and sending
+//!
+//! Bind before the silo starts, so that the directory and the links can name
+//! it. Frames that arrive earlier wait until it serves.
+//!
+//! ```no_run
+//! # use async_nats::Client;
+//! # use teatro_nats::link::{LinkConfig, ListenError, NatsLink, NatsListener};
+//! # use teatro_silo::seed::Seed;
+//! async fn links(nats: Client, seed: Seed) -> Result<(NatsListener, NatsLink), ListenError> {
+//!     let settings = LinkConfig::builder().prefix("shop.link").name("till-1").build();
+//!     let listener = NatsListener::bind(nats.clone(), &settings, seed).await?;
+//!     let link = NatsLink::new(nats, listener.me().clone(), &settings);
+//!     Ok((listener, link))
+//! }
+//! ```
+//!
+//! Pin the link, and name it in the
+//! [`Joining`](teatro_silo::Joining) of the silo. Once the silo started, spawn
+//! [`NatsListener::serve`], or [`NatsListener::serve_local`] when its grains
+//! stay on one thread, as the [silo of the crate page](crate#a-silo) does.
+//! Resolve its shutdown after
+//! [draining](teatro_silo::lifecycle::Running::drain) the silo, whose last
+//! turns may still await replies. Silos hosting grains on any thread and those
+//! keeping them on one reach each other.
+//!
+//! # What becomes of a frame
+//!
+//! Every frame is a NATS request, which the peer answers once it took the
+//! frame: once the mailbox of the grain the frame is for holds it. A task
+//! awaits that answer, and the turn that sent it ends as soon as the task
+//! started. Nothing is stored on the way: `JetStream` is not used.
+//!
+//! - A frame is refused before it leaves while the silo is not connected to
+//!   NATS, when it is larger than [`LinkConfig::max_message`], and when no task
+//!   can be started to send it.
+//! - When nobody listens for a peer, it stopped or lost NATS. A call learns it
+//!   has no reply, a one-way message is looked up and delivered again, and the
+//!   silo forgets that the grain lived there.
+//! - A peer that does not answer in time may still have taken the frame. So the
+//!   frame is reported lost and not sent again, and the silo forgets that the
+//!   grain lived there.
+//!
+//! A silo that restarts listens on new subjects, so nobody answers frames
+//! meant for its earlier run.
+//!
+//! # Holding frames back
+//!
+//! The listener reads every frame as it arrives, so that frames waiting for
+//! room in a full grain hold up no others, and holds each until the silo
+//! [took it](teatro_silo::silo::Client::receive). It sets no limit of its own,
+//! as the silo does, for every link alike:
+//! [`ClusterConfig::ingress_requests`](teatro_silo::ClusterConfig::ingress_requests)
+//! says how many requests it holds for its peers and what becomes of others,
+//! and what bounds those that wait. What the silo did not read yet counts for
+//! [`ClusterConfig::ingress_mailbox`](teatro_silo::ClusterConfig::ingress_mailbox).
+//! Each such wait ends at the frame's deadline or the response timeout. If the
+//! listener falls behind all the same, the NATS client drops what its buffer
+//! cannot hold, and the senders take those frames for lost.
+//!
+//! # Permissions
+//!
+//! NATS does not tell a silo who published a frame, so frames name their
+//! receiver and sender in their subject, `{prefix}.{to}.*.{from}.*`. Give each
+//! silo a NATS user of its own, allowed to publish only on
+//! `{prefix}.*.*.{name}.*` and to subscribe only to `{prefix}.{name}.>`, where
+//! `name` is its [`LinkConfig::name`]. That keeps a silo from sending frames as
+//! another and from reading another's frames. Each user also needs to subscribe
+//! to its inbox, `_INBOX.>` unless the client says otherwise, and to answer
+//! requests, which `allow_responses` permits. Silos sharing a name can send as
+//! each other. Clusters sharing NATS servers need a [`LinkConfig::prefix`]
+//! each.
+//!
+//! Frames are not encrypted by teatro: connect the client with TLS.
+//!
+//! # Reading frames
+//!
+//! Everything a frame says besides its payload is in the headers of its
+//! message, `Teatro-Interface` and so on, and its trace in the standard
+//! `traceparent`. The body is the encoded message or reply alone. The answer
+//! to a frame has no body, only the header `Teatro-Receipt`. A frame with a
+//! header that is not understood, or given twice, is not taken. A trace that
+//! does not parse is only left out, and headers with unknown names are
+//! ignored.
+
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
@@ -38,24 +133,10 @@ pub use crate::wire::Peer;
 use crate::wire::Receipt;
 
 /// The links of a silo to its peers over NATS: one pinned grain serving
-/// every peer.
+/// every peer. It answers [`Transmit`] as soon as the frame is on its way, and
+/// tells the silo later how it fared.
 ///
-/// Every frame is a NATS request, which the peer answers once it took the
-/// frame: once the mailbox of the grain the frame is for holds it. A task
-/// awaits that answer, and [`Transmit`] is answered as soon as the task
-/// started. Frames are refused while the silo is not connected to NATS,
-/// and when they are [too large](LinkConfig::max_message). The task tells the
-/// silo how the frame fared.
-///
-/// When nobody listens for a peer, it stopped or lost NATS: a call learns it
-/// has no reply, a one-way message is looked up and delivered again, and the
-/// silo forgets that the grain lived there. A peer that does not answer in
-/// time may still have taken the frame, so that one is reported lost and not
-/// sent again, and the silo forgets that the grain lived there too.
-///
-/// It serves silos hosting grains on any thread, pinned with
-/// [`shared`](teatro_silo::shared), and silos keeping them on one, pinned
-/// with [`local`](teatro_silo::local); both kinds reach each other.
+/// See [what becomes of a frame](crate::link#what-becomes-of-a-frame).
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct NatsLink {
     nats: Nats,

@@ -18,12 +18,11 @@ use crate::headers::single;
 
 /// Address of a silo reached over NATS: the name it goes by and the random
 /// number it drew when it started, which together name the subjects it
-/// listens on. A silo that restarts listens on others, so nobody answers
-/// frames meant for its earlier run.
+/// listens on.
 ///
 /// A frame travels on `{prefix}.{to}.{incarnation}.{from}.{incarnation}`,
-/// naming its receiver and its sender, with incarnations in 16 hexadecimal
-/// digits; the receiver takes the sender from the subject.
+/// with incarnations in 16 hexadecimal digits. See
+/// [permissions](crate::link#permissions).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Peer {
     /// The name the silo goes by in the subjects of its links, from

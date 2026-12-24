@@ -1,3 +1,219 @@
+//! The directory of a cluster, kept in a `JetStream` stream.
+//!
+//! A [`NatsDirectory`] tells which silo holds each grain. Each silo opens one,
+//! pins it and hands it to
+//! [`Joining::directory`](teatro_silo::Joining), as the
+//! [silo of the crate page](crate#a-silo) does.
+//!
+//! What any directory must do is told in [`teatro::system::directory`]. This
+//! page says what NATS makes different.
+//!
+//! # Opening and running
+//!
+//! Open the directory before the silo starts, and take the handles that run
+//! next to it: [`NatsDirectory::upkeep`], and [`NatsDirectory::publisher`] if
+//! grains are to hear of silos.
+//!
+//! ```no_run
+//! # use async_nats::jetstream::Context;
+//! # use teatro_nats::directory::{DirectoryConfig, DirectoryError, NatsDirectory};
+//! # use teatro_nats::link::Peer;
+//! # use teatro_postcard::Postcard;
+//! # use teatro_silo::ClusterConfig;
+//! # use teatro_silo::seed::Seed;
+//! # use teatro_tokio::Tokio;
+//! async fn open(
+//!     js: Context,
+//!     me: &Peer,
+//!     binding: &Tokio,
+//!     seed: Seed,
+//! ) -> Result<NatsDirectory<Peer, Postcard>, DirectoryError> {
+//!     let cluster = ClusterConfig::builder().name("shop-1").build();
+//!     let settings = DirectoryConfig::builder()
+//!         .stream("shop-directory")
+//!         .prefix("shop.directory")
+//!         .replicas(3)
+//!         .build();
+//!     NatsDirectory::open(js, me, binding, Postcard, seed, &cluster, &settings).await
+//! }
+//! ```
+//!
+//! Start the silo soon after. Its session begins as the directory is opened,
+//! its own lease only when it starts. If it starts more than
+//! [`start_allowance`](DirectoryConfig::start_allowance) and
+//! [`coalesce`](DirectoryConfig::coalesce) later, 16 seconds by default, calls
+//! to grains it would have to claim fail until its first renewal is confirmed.
+//! If by then the session is too old to be renewed, they fail until it is over.
+//! A silo that dies before that renewal keeps others from its grains for the
+//! allowance longer than one that dies later.
+//!
+//! ## A directory that does not open
+//!
+//! A cluster that just created the stream, or lost the server leading it,
+//! fails for a moment: try again with another seed, since the session drawn
+//! from this one may have been used up. A session that was begun is ended, if
+//! NATS can be reached. Dropping the future of [`NatsDirectory::open`] instead
+//! ends nothing, and the session it may have begun lasts until it expires. One
+//! that took the silo's name and could not end its session keeps a former run
+//! of the silo [`Superseded`] until that
+//! session expires, unless the directory is opened again.
+//!
+//! ## Upkeep
+//!
+//! The [`Upkeep`] removes what ended sessions left in the stream. Spawn
+//! [`Upkeep::run`] once the silo started. Silos take turns at it, so run it on
+//! as many as you like, and on at least one.
+//!
+//! # Telling grains who joined
+//!
+//! A [`Publisher`] sends each silo that joins or leaves to the topic
+//! [`Silos`](teatro::system::directory::Silos). Spawn
+//! [`Publisher::publish`] next to the silo once it started, or
+//! [`Publisher::publish_local`] when its grains stay on one thread. The silo
+//! routes `TopicApi<Silos<Peer>>`, to a topic it hosts or one of another silo.
+//!
+//! ```no_run
+//! # use bytes::Bytes;
+//! # use teatro::system::directory::Silos;
+//! # use teatro::system::spawn::SpawnApi;
+//! # use teatro::system::topic::TopicApi;
+//! # use teatro_nats::directory::Publisher;
+//! # use teatro_nats::link::Peer;
+//! # use teatro_postcard::Postcard;
+//! # use teatro_silo::binding::SendTask;
+//! # use teatro_silo::host::Host;
+//! # use teatro_silo::silo::{Client, Silo, SiloConfig};
+//! # use teatro_silo::{Cluster, Network};
+//! # use teatro_tokio::Tokio;
+//! # enum Lan {}
+//! # impl Cluster for Lan {
+//! #     type Codec = Postcard;
+//! #     type Buffer = Bytes;
+//! #     type Peer = Peer;
+//! # }
+//! # struct Node {
+//! #     binding: Tokio,
+//! #     config: SiloConfig,
+//! #     spawner: Host<SpawnApi<SendTask>, Self>,
+//! #     feed: Host<TopicApi<Silos<Peer>>, Self>,
+//! #     network: Network<Self>,
+//! # }
+//! # impl Silo for Node {
+//! #     type Binding = Tokio;
+//! #     type Cluster = Lan;
+//! #     fn binding(&self) -> &Tokio {
+//! #         &self.binding
+//! #     }
+//! #     fn config(&self) -> &SiloConfig {
+//! #         &self.config
+//! #     }
+//! #     fn network(&self) -> Option<&Network<Self>> {
+//! #         Some(&self.network)
+//! #     }
+//! # }
+//! # teatro_silo::routes!(Node {
+//! #     SpawnApi<SendTask> => spawner,
+//! #     TopicApi<Silos<Peer>> => feed,
+//! # });
+//! fn announce(publisher: Publisher<Peer, Postcard>, silo: &'static Node) {
+//!     tokio::spawn(publisher.publish(Client::new(silo)));
+//! }
+//! ```
+//!
+//! Every silo may run a publisher, but only one publishes at a time; the others
+//! stand by and take over once its session ends. The directory remembers what
+//! was announced of every silo, so the next publisher announces what changed
+//! while none ran. So is the leaving of every silo whose joining a subscriber
+//! may have heard of. A silo that joined and left while none ran may be
+//! announced as both or not at all.
+//!
+//! An event counts as published once the topic replied to it. Until then the
+//! publisher tries again every [`retry_every`](DirectoryConfig::retry_every),
+//! holding back the events after it. So an event may be published more than
+//! once: [presence](teatro::system::directory#presence) says how a subscriber
+//! drops repeats.
+//!
+//! A silo left when its session ended, not when it stopped answering: at once
+//! if it finished [draining](teatro_silo::lifecycle::Running::drain) or
+//! another one took its name, otherwise when the session expires. One whose
+//! session lapsed while it kept running leaves and joins again.
+//!
+//! # Sessions
+//!
+//! A silo runs a *session*, a record that expires unless renewed, which every
+//! renewal of the silo does. Each claim is a record naming the session that
+//! holds the grain, and counts for as long as that session lasts. A record is
+//! written only if it is still what the writer believes, so of several silos
+//! claiming a grain one wins.
+//!
+//! A session lasts longer than the silo's own lease by
+//! [`ttl_margin`](DirectoryConfig::ttl_margin), so a silo cut off from NATS
+//! stops its activations before another silo may claim them. By default it
+//! lasts 56 seconds after its last renewal, and so do the claims of a silo that
+//! died.
+//!
+//! What a renewal does depends on how long ago, by the silo's clock, the last
+//! one was sent that NATS confirmed in time:
+//!
+//! - Within [`coalesce`](DirectoryConfig::coalesce) it writes nothing.
+//! - Until the silo's lease, a renewal period and `coalesce` have passed, 41
+//!   seconds by default, it renews the session.
+//! - After that it gets no reply, for as long as `ttl_margin`. NATS may erase
+//!   what it confirms just as the session expires, and turns that still run
+//!   count on the session. So a silo that could not renew in time, even if NATS
+//!   came back a little before, stays fenced until the first renewal after the
+//!   margin.
+//! - Then it ends the session, whatever NATS still holds of it, and starts
+//!   another.
+//!
+//! A session that ended cannot be renewed. The next renewal starts another,
+//! with another [term](teatro::system::directory#terms), so the silo fences.
+//! Until the new one stands, claims fail, and advertisements and withdrawals
+//! get no reply. A silo without a
+//! [name](teatro_silo::ClusterConfig::name) is never
+//! [superseded](teatro::system::directory#a-later-run-of-the-same-name).
+//!
+//! # What survives a failure
+//!
+//! The guarantees rest on NATS keeping what it confirmed. By default its
+//! servers confirm writes before flushing them to disk, so machines failing
+//! together may lose claims, and a grain may run on two silos until its state
+//! conflicts at the next save. A silo whose own session went back in time
+//! notices, and fences. Keep three replicas on machines that do not fail
+//! together, and set the servers' `sync_interval` to `always` where that is not
+//! enough.
+//!
+//! Sessions expire by the clocks of the NATS servers, also while those are
+//! down: silos fence when NATS stays away for longer than their lease. The
+//! margin must exceed how far apart the clocks of the servers are.
+//!
+//! A silo checks that its own session still stands, after claiming, with the
+//! server leading the stream. One that was just deposed may answer from the
+//! past; the silo then fences when its next renewal fails. Lookups may be
+//! answered by any server, so they can be a moment behind. A message sent to
+//! the wrong silo for it is passed on by that silo.
+//!
+//! Nothing can be written while the stream has no leader, though its servers
+//! may be up. A silo that finishes draining meanwhile tries to end its session
+//! for up to a [`lease`](teatro_silo::ClusterConfig::lease), and only if no try
+//! succeeds is it told to have left when the session expires. Silos that keep
+//! running cannot renew their session either, and fence once their lease ends.
+//!
+//! # Servers and limits
+//!
+//! `JetStream` must be on, and every server that keeps the directory must be
+//! nats-server 2.14 or later. Older ones may lose what they confirmed: some
+//! 2.11 releases erase a claim made as the mark of a released one expires, so
+//! that two silos hold the grain, and replicas may expire marks each on its own
+//! and then refuse later writes. Only the server the client is connected to is
+//! checked, as it does not tell the version of the others.
+//!
+//! Lookups fail for an interface that more silos advertise than NATS hands out
+//! records at once, which is 1024 in version 2.14.
+//!
+//! A claim costs a write and then a check of the session with the leader of
+//! the stream, and a renewal after `coalesce` costs a write.
+
 use alloc::collections::BTreeMap;
 use alloc::collections::BTreeSet;
 use core::fmt;
@@ -226,72 +442,10 @@ impl Ages {
 /// A silo's view of a cluster directory kept in a `JetStream` stream: the
 /// pinned grain behind [`DirectoryApi`].
 ///
-/// The silo runs a *session*, a record that expires unless renewed, which
-/// every [`Renew`] of the silo does. Each claim is a record naming the
-/// session that holds the grain, and counts for as long as that session
-/// lasts. All records are written only if they are still what the writer
-/// believes, so of several silos claiming a grain one wins.
-///
-/// A session that ended cannot be renewed. Its silo starts another one
-/// with the next renewal, which answers another [`Term`] from then on, so the
-/// silo fences at once; until then claims fail, and advertisements and
-/// withdrawals get no reply, as only a renewal starts a session. Claims of the
-/// old session are void, even for the silo that made them. A session outlives
-/// the silo's own lease by a margin, so a silo cut off from NATS fences its
-/// activations before another silo may claim them.
-///
-/// What a renewal does depends on how long ago, by the silo's clock, the last
-/// one was sent that NATS confirmed in time:
-///
-/// - Within [`coalesce`](DirectoryConfig::coalesce) it writes nothing.
-/// - Until the silo's lease, a renewal period and `coalesce` have passed, 41
-///   seconds by default, it renews the session.
-/// - After that it gets no reply, for as long as
-///   [`ttl_margin`](DirectoryConfig::ttl_margin). NATS may erase what it
-///   confirms just as the session expires, and turns that still run count on
-///   the session. So a silo that could not renew in time, even if NATS came
-///   back a little before, stays fenced until the first renewal after the
-///   margin.
-/// - Then it ends the session, whatever NATS still holds of it, and starts
-///   another.
-///
-/// The session a directory is opened with lasts longer, by
-/// [`start_allowance`](DirectoryConfig::start_allowance), until the silo's
-/// first renewal is confirmed, as [`open`](Self::open) says.
-///
-/// While a later run of the silo's name has a session, renewals answer
-/// [`Superseded`] and start none; the silo comes back once that session ended.
-/// A silo without a name is never superseded.
-///
-/// A silo that finished draining ends its session, instead of letting it
-/// expire, and its directory refuses claims and advertisements from then
-/// on. A silo that runs a [`Publisher`] tells the cluster's grains which
-/// silos join and leave.
-///
-/// Every nats-server that keeps the directory must be 2.14 or later, as
-/// [`open`](Self::open) says.
-///
-/// # Guarantees
-///
-/// They rest on NATS keeping what it confirmed. By default its servers
-/// confirm writes before flushing them to disk, so machines failing together
-/// may lose claims, and a grain may run on two silos until its state
-/// conflicts at the next save. A silo whose own session went back in time
-/// notices, and fences. Keep three replicas on machines that do not fail
-/// together, and set the servers' `sync_interval` to `always` where that is
-/// not enough.
-///
-/// Sessions expire by the clocks of the NATS servers, also while those are
-/// down: silos fence when NATS stays away for longer than their lease.
-///
-/// A silo checks that its own session still stands, after claiming, with the
-/// server leading the stream. One that was just deposed may answer from the
-/// past; the silo then fences when its next renewal fails.
-///
-/// Lookups may be answered by any server, so they can be a moment behind. A
-/// message sent to the wrong silo for it is passed on by that silo. They
-/// fail for an interface more silos advertise than NATS hands out records
-/// at once, which is 1024 in version 2.14.
+/// The silo runs a session, which its claims hang from. See
+/// [sessions](crate::directory#sessions) for when claims are void, and
+/// [what survives a failure](crate::directory#what-survives-a-failure) for
+/// what a grain may see twice.
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct NatsDirectory<P, C> {
     ledger: Ledger,
@@ -367,40 +521,20 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     /// Open the directory kept in `jetstream` as silo `me`, creating its
     /// stream if missing, and start the silo's session. The directory waits on
     /// the clock of `binding`, the one its silo runs on. The silo's `seed`
-    /// draws the ids of its sessions, one after the other, and spreads
-    /// lookups among the silos advertising a grain: two silos from one seed
-    /// draw the same sessions, and the second fails to start.
+    /// draws the ids of its sessions and spreads lookups among silos: two
+    /// silos from one seed draw the same sessions, and the second fails to
+    /// start.
     ///
-    /// Start the silo soon after: its session begins here, its own lease only
-    /// when it starts. If it starts more than
-    /// [`start_allowance`](DirectoryConfig::start_allowance) and
-    /// [`coalesce`](DirectoryConfig::coalesce) later, 16 seconds by default,
-    /// calls to grains it would have to claim fail until its first renewal is
-    /// confirmed. If by then the session is too old to be renewed, as
-    /// [`NatsDirectory`] says, they fail until it is over. A silo that dies
-    /// before that renewal keeps others from its grains for the allowance
-    /// longer than one that dies later.
-    ///
-    /// Every nats-server that keeps the stream must be 2.14 or later. Older
-    /// ones may lose what they confirmed: some 2.11 releases erase a claim
-    /// made as the mark of a released one expires, so that two silos hold
-    /// the grain, and replicas may expire marks each on its own and then
-    /// refuse later writes. Only the server the client is connected to is
-    /// checked, as it does not tell the version of the others.
+    /// Start the silo soon after, see
+    /// [opening and running](crate::directory#opening-and-running).
     ///
     /// # Errors
     ///
     /// When `me` cannot be encoded, when the client's server is older than
     /// 2.14, or when `JetStream` cannot be reached, has no suitable stream or
-    /// refuses to create it. A cluster that just created
-    /// the stream, or lost the server leading it, fails for a moment: try
-    /// again with another seed, since the session drawn from this one may have
-    /// been used up. A session that was begun is ended, if NATS can be reached.
-    /// Dropping the future instead ends nothing, and the session it may have
-    /// begun lasts until it expires. One that took the silo's name and could
-    /// not end its session keeps a former run of the silo
-    /// [`Superseded`] until that session expires, unless the directory is
-    /// opened again.
+    /// refuses to create it. See [a directory that does not
+    /// open](crate::directory#a-directory-that-does-not-open) for when to try
+    /// again.
     pub async fn open<B>(
         jetstream: JetStream,
         me: &P,
@@ -469,7 +603,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     }
 
     /// The silo's turn at publishing silo presence on the
-    /// [`Silos`](teatro::system::Silos) topic, shared with every other silo
+    /// [`Silos`](teatro::system::directory::Silos) topic, shared with every other silo
     /// of the cluster running one.
     #[must_use]
     pub fn publisher(&self) -> Publisher<P, C>
