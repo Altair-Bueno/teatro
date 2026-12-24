@@ -75,15 +75,14 @@ macro_rules! grain {
             use crate::cluster::ingress::membership::{Membership, alarmed, steer};
             use crate::cluster::ingress::prelude::*;
             use crate::cluster::ingress::receipts::{call_of, decline, lose, need_of, outcome_frame, route_for, took, turn_of};
-            use crate::cluster::ingress::relay::{Keeping, Kept};
-            use crate::cluster::ingress::relay::$flavor::{answer_frame, relay, send_frame};
+            use crate::cluster::ingress::relay::{Keeping, Kept, Relay, answer_frame};
             use crate::cluster::ingress::requests::Requests;
             use crate::cluster::{Answer, Callee, GivenBack, Joining, Loss, Network, Queues};
             use crate::config::HostConfig;
             use crate::delivery;
             use crate::delivery::Delivery;
             use crate::delivery::{Times, Turn};
-            use crate::host::{Boot, Drained, Hold, Hooks, Owed, Sink};
+            use crate::host::{Boot, Drained, Hold, Hooks, Host, Owed, Sink};
             use crate::crash::fatal;
             use crate::spawner::{Refused, try_spawn_detached};
 
@@ -318,7 +317,7 @@ macro_rules! grain {
                                 Some(inbound) => Ok(inbound(silo, from, frame, receipt, attempt, passage)),
                                 None if matches!(header.kind, Kind::Call(_)) && !attempt.again() => Err(receipt),
                                 None => {
-                                    let relaying = relay(silo, from, frame, receipt, attempt, held.clone());
+                                    let relaying = Relay::<$kind, S>::relay(silo, from, frame, receipt, attempt, held.clone());
                                     Ok(start(silo, relaying))
                                 }
                             };
@@ -348,7 +347,7 @@ macro_rules! grain {
                                 }
                                 (Kind::Call(id), _) => {
                                     let refusal = answer_frame::<S>(header, id, Err(error));
-                                    let answering = send_frame(silo, origin, refusal, Sink::owing(Owed::to(held, need)));
+                                    let answering = Relay::<$kind, S>::send_frame(silo, origin, refusal, Sink::owing(Owed::to(held, need)));
                                     return try_spawn_detached(silo, answering).err();
                                 }
                                 (Kind::Send, Some(continuation)) => {
@@ -504,7 +503,7 @@ macro_rules! grain {
                                 return None;
                             }
                             let none = answer_frame::<S>(frame.header, call.id, Err(loss.into()));
-                            return Some(send_frame(silo, origin, none, Sink::owing(Owed::to(held, need))));
+                            return Some(Relay::<$kind, S>::send_frame(silo, origin, none, Sink::owing(Owed::to(held, need))));
                         }
                     }
                     None
@@ -572,7 +571,7 @@ macro_rules! grain {
                                 }
                             }
                             teatro::system::IngressApiRequest::Respond(Respond { to, frame }) => {
-                                Some(send_frame(silo, to, frame, sink))
+                                Some(Relay::<$kind, S>::send_frame(silo, to, frame, sink))
                             }
                             teatro::system::IngressApiRequest::Allow(word) => {
                                 let allowing = self.allow(silo, &mut keeping, word);

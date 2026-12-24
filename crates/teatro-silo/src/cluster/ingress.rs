@@ -4,6 +4,7 @@
 
 use core::time::Duration;
 
+use relay::Sending;
 use teatro::system::DirectoryApi;
 use teatro::system::Frame;
 use teatro::system::Header;
@@ -16,6 +17,8 @@ use crate::binding::Silo;
 use crate::delivery::Times;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
+use crate::flavor::Flavor;
+use crate::flavor::Makes;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -56,9 +59,7 @@ macro_rules! each_flavor {
                 crate::host::Done<S>: Send,
                 crate::host::Stop<S>: Send,
                 crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-                Envelope<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
                 crate::host::Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-                Envelope<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
                 crate::host::Mailbox<crate::cluster::CallsApi<S>, S>: Send,
                 Envelope<crate::cluster::CallsApi<S>, S>: Send,
             ]
@@ -66,7 +67,6 @@ macro_rules! each_flavor {
             [
                 I::Key: Send,
                 crate::host::Mail<I, S>: Send,
-                Envelope<I, S, crate::host::Mail<I, S>>: Send,
                 Envelope<crate::ActivatorApi<I, S, crate::host::Mail<I, S>>, S>: Send,
                 crate::host::Mailbox<I, S, crate::host::Mail<I, S>>: Send,
                 crate::host::Mailbox<crate::ActivatorApi<I, S, crate::host::Mail<I, S>>, S>: Send,
@@ -78,12 +78,8 @@ macro_rules! each_flavor {
                 crate::host::Inbox<crate::cluster::CallsApi<S>, S>: Send,
                 crate::host::Asks<S>: Send,
                 crate::host::Inbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-                crate::host::Mailbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-                Host<crate::cluster::CallsApi<S>, S>: Sync,
-                Host<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Sync,
                 Calls<S>: Send + Sync,
                 <crate::cluster::CallsApi<S> as GrainInterface>::Request: Send,
-                crate::host::ReplyReceiver<S>: Send,
             ]
         );
     };
@@ -99,21 +95,34 @@ mod prelude {
     pub(super) use crate::cluster::PeerOf;
     pub(super) use crate::host::ChannelsOf;
     pub(super) use crate::host::Envelope;
-    pub(super) use crate::host::Host;
 }
 
-/// A flavour that carries what the ingress of a silo reads, and what it sends
-/// on: to the directory, the calls grain and the links.
+/// A flavour that carries what a frame passes through on its way: what the
+/// calls grain, the links and the ingress of a silo read.
+trait Admits<S: Silo>:
+    Flavor + Crosses<S> + Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>
+{
+}
+
+impl<F, S: Silo> Admits<S> for F where
+    F: Flavor
+        + Crosses<S>
+        + Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>
+{
+}
+
+/// A flavour in which the ingress of a silo runs: it [carries](Admits) frames,
+/// also in tasks of their own, and what the directory reads.
 trait Joins<S: Silo>:
-    Crosses<S>
-    + Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>
+    Admits<S>
+    + Makes<Sending<S>>
     + Carries<Envelope<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>
 {
 }
 
 impl<F, S: Silo> Joins<S> for F where
-    F: Crosses<S>
-        + Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>
+    F: Admits<S>
+        + Makes<Sending<S>>
         + Carries<Envelope<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>
 {
 }

@@ -27,7 +27,7 @@ macro_rules! inbound {
             use crate::cluster::ingress::prelude::*;
             use crate::cluster::ingress::{Attempt, Passage};
             use crate::cluster::ingress::receipts::{answers_for, decline, give_up, need_of, outcome_frame, respond, route_for, took, turn_until};
-            use crate::cluster::ingress::relay::$flavor::{answer_frame, forward, keep_again, overdue, rest, send_frame, transmit_to};
+            use crate::cluster::ingress::relay::{Relay, answer_frame, rest};
             use crate::cluster::{CodecOf, Encoded, Loss};
             use crate::delivery;
             use crate::delivery::Delivery;
@@ -60,7 +60,7 @@ macro_rules! inbound {
             {
                 Box::pin(async move {
                     if times.over(silo.binding().now()) {
-                        return overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
+                        return Relay::<$kind, S>::overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
                     }
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
@@ -104,7 +104,7 @@ macro_rules! inbound {
                     };
                     let (sink, wait, loss) = match refusal {
                         Refusal::Remote(holder, at, (_, sink)) => {
-                            match transmit_to::<I, S>(silo, (holder, at), frame.clone(), times, &mut turn).await {
+                            match Relay::<$kind, S>::transmit_to::<I>(silo, (holder, at), frame.clone(), times, &mut turn).await {
                                 Handed::Taken => return sink.release(),
                                 Handed::Unconfirmed => {
                                     return give_up(silo, (header, &origin), (need, Loss::Lost), sink, receipt);
@@ -128,7 +128,7 @@ macro_rules! inbound {
                     };
                     sink.release();
                     let drained = kept.drained();
-                    keep_again(silo, Retry { from: peer, frame, wait, loss, drained }, times, passage.held, turn).await;
+                    Relay::<$kind, S>::keep_again(silo, Retry { from: peer, frame, wait, loss, drained }, times, passage.held, turn).await;
                 })
             }
 
@@ -219,7 +219,7 @@ macro_rules! inbound {
                     let frame = answer_frame::<S>(header, id, reply);
                     let answer = (peer, frame, owed);
                     let sent = try_spawn_with(silo, answer, |(peer, frame, owed)| {
-                        send_frame(silo, peer, frame, Sink::owing(owed))
+                        Relay::<$kind, S>::send_frame(silo, peer, frame, Sink::owing(owed))
                     });
                     if let Err((peer, frame, owed)) = sent {
                         respond(silo, peer, frame, owed);
@@ -289,7 +289,7 @@ macro_rules! inbound {
             {
                 Box::pin(async move {
                     if times.over(silo.binding().now()) {
-                        return overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
+                        return Relay::<$kind, S>::overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
                     }
                     let (header, need, until) = (frame.header, need_of::<S>(&frame), delivery::until(silo, times.leaves_by()));
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
@@ -334,7 +334,7 @@ macro_rules! inbound {
                         drop(matches!(refusal, Refusal::Remote(..)).then(|| entering.take()));
                         (key, value) = match refusal {
                             Refusal::Remote(holder, at, (request, sink)) if attempt.again() => {
-                                match transmit_to::<I, S>(silo, (holder, at.clone()), frame.clone(), times, &mut None).await {
+                                match Relay::<$kind, S>::transmit_to::<I>(silo, (holder, at.clone()), frame.clone(), times, &mut None).await {
                                     Handed::Taken => {
                                         sink.release();
                                         return took(receipt);
@@ -357,7 +357,7 @@ macro_rules! inbound {
                             }
                             Refusal::Remote(holder, at, (_, sink)) => {
                                 let receipt = answers_for(receipt);
-                                if let Err(loss) = forward::<I, S>(silo, origin.clone(), (holder, at), frame, times).await {
+                                if let Err(loss) = Relay::<$kind, S>::forward::<I>(silo, origin.clone(), (holder, at), frame, times).await {
                                     return give_up(silo, (header, &origin), (need, loss), sink, receipt);
                                 }
                                 sink.release();
@@ -538,7 +538,7 @@ macro_rules! inbound {
             {
                 Box::pin(async move {
                     if rest(silo, attempt, times.leaves_by()).await.is_err() {
-                        return overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
+                        return Relay::<$kind, S>::overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
                     }
                     times.stamp(silo.binding().now(), &mut frame.header);
                     inbound::<I, S>(silo, peer, frame, receipt, (attempt, times), passage).await;
@@ -571,7 +571,7 @@ macro_rules! inbound {
                 let arrived = silo.binding().now();
                 Box::pin(async move {
                     if times.over(silo.binding().now()) {
-                        return overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
+                        return Relay::<$kind, S>::overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
                     }
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or(peer);
@@ -596,7 +596,7 @@ macro_rules! inbound {
                         Offered::Elsewhere(holder) => {
                             let empty = BufferOf::<S>::from(Vec::new());
                             let notice = Frame::moved(header, frame.key, empty, holder);
-                            let _spawner_full = spawn_detached(silo, send_frame(silo, origin, notice, Sink::nobody()));
+                            let _spawner_full = spawn_detached(silo, Relay::<$kind, S>::send_frame(silo, origin, notice, Sink::nobody()));
                             None
                         }
                         Offered::Unknown => None,
