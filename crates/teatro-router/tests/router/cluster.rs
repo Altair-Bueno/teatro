@@ -2,10 +2,6 @@
 //! the other member as calls of the border silo, under a call id the
 //! border's calls grain minted.
 
-#![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
-
-extern crate alloc;
-
 use alloc::sync::Arc;
 use core::convert::Infallible;
 use core::future::Future;

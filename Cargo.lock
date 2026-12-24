@@ -746,6 +746,7 @@ dependencies = [
  "teatro-postcard",
  "teatro-router",
  "teatro-router-certificate",
+ "teatro-router-tonic",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
@@ -783,6 +784,7 @@ dependencies = [
  "teatro-postcard",
  "teatro-router",
  "teatro-router-certificate",
+ "teatro-router-tonic",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
@@ -4206,15 +4208,13 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
- "sha2",
  "teatro",
  "teatro-conformance",
- "teatro-fixtures",
  "teatro-postcard",
  "teatro-router-certificate",
  "teatro-router-fixtures",
- "teatro-router-http",
  "teatro-router-token",
+ "teatro-router-tonic",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
@@ -4291,6 +4291,25 @@ dependencies = [
  "teatro-router",
  "teatro-router-fixtures",
  "teatro-silo",
+]
+
+[[package]]
+name = "teatro-router-tonic"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "serde",
+ "sha2",
+ "teatro",
+ "teatro-fixtures",
+ "teatro-router",
+ "teatro-router-certificate",
+ "teatro-router-fixtures",
+ "teatro-router-http",
+ "teatro-silo",
+ "teatro-tokio",
+ "teatro-tonic",
+ "tokio",
 ]
 
 [[package]]

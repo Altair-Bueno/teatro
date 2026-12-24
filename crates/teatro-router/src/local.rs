@@ -446,7 +446,8 @@ where
 /// [`AuthenticateApi<B>`](AuthenticateApi) and the
 /// [`AuthorizeApi<B>`](AuthorizeApi) to grains of its own.
 ///
-/// Serve it with a border binding, such as `tonic::serve_local`.
+/// Serve it with a border binding, such as `serve_local` of the crate
+/// `teatro-router-tonic`.
 pub fn pin_border<B: 'static, S>(
     boot: &mut Boot<S>,
     hosted: HostConfig,

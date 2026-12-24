@@ -23,7 +23,6 @@ use tokio::sync::oneshot;
 
 use crate::border::border;
 use crate::border::breaking;
-use crate::border::until_seen;
 use crate::plugs::Known;
 use crate::plugs::Permitting;
 use crate::plugs::alice;
@@ -36,6 +35,7 @@ use crate::silo::call;
 use crate::silo::recv;
 use crate::silo::replied;
 use crate::silo::start;
+use crate::silo::until_seen;
 
 const DRAINING: Answer = Answer::Refused(Refusal::Draining);
 

@@ -1,6 +1,10 @@
 //! The gRPC border binding, over real connections: silos outside the domain
 //! reach counters inside it with the links silos use among themselves.
 
+#![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
+
+extern crate alloc;
+
 use alloc::sync::Arc;
 use core::pin::pin;
 use core::time::Duration;
@@ -18,8 +22,13 @@ use teatro_router::Answer;
 use teatro_router::AuthenticateApi;
 use teatro_router::Refusal;
 use teatro_router::RouterConfig;
-use teatro_router::tonic::serve;
 use teatro_router_certificate::CertificateAuthenticator;
+use teatro_router_fixtures::far::Authority;
+use teatro_router_fixtures::far::DEADLINE;
+use teatro_router_fixtures::far::Outsider;
+use teatro_router_fixtures::far::authority;
+use teatro_router_fixtures::far::certified;
+use teatro_router_fixtures::far::settings;
 use teatro_router_fixtures::peers;
 use teatro_router_fixtures::peers::EIGHT;
 use teatro_router_fixtures::peers::SEVEN;
@@ -28,7 +37,19 @@ use teatro_router_fixtures::peers::certificate;
 use teatro_router_fixtures::peers::change;
 use teatro_router_fixtures::peers::known;
 use teatro_router_fixtures::peers::verified;
+use teatro_router_fixtures::plugs::Challenging;
+use teatro_router_fixtures::silo::Add;
 use teatro_router_fixtures::silo::Edge;
+use teatro_router_fixtures::silo::Get;
+use teatro_router_fixtures::silo::Hold;
+use teatro_router_fixtures::silo::Plant;
+use teatro_router_fixtures::silo::Started;
+use teatro_router_fixtures::silo::call;
+use teatro_router_fixtures::silo::frame;
+use teatro_router_fixtures::silo::recv;
+use teatro_router_fixtures::silo::start;
+use teatro_router_fixtures::silo::until_seen;
+use teatro_router_tonic::serve;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::DrainConfig;
@@ -41,24 +62,6 @@ use teatro_tonic::Peer;
 use teatro_tonic::ServeError;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-
-use crate::border::until_seen;
-use crate::far::Authority;
-use crate::far::DEADLINE;
-use crate::far::Outsider;
-use crate::far::authority;
-use crate::far::certified;
-use crate::far::settings;
-use crate::plugs::Challenging;
-use crate::silo::Add;
-use crate::silo::Get;
-use crate::silo::Hold;
-use crate::silo::Plant;
-use crate::silo::Started;
-use crate::silo::call;
-use crate::silo::frame;
-use crate::silo::recv;
-use crate::silo::start;
 
 /// Where a silo outside says it is reached: nowhere.
 const NOWHERE: &str = "https://outside.test:1";
@@ -140,7 +143,7 @@ fn linked<M: teatro::Message + serde::Serialize>(
 fn no_token_names_the_session_of_a_certificate() {
     let leaf = certificate(SEVEN);
     let by_token = teatro_router_http::session_of(&leaf);
-    let session = teatro_router::tonic::session_of(&leaf);
+    let session = teatro_router_tonic::session_of(&leaf);
     assert_ne!(session.0.len(), by_token.0.len());
 }
 

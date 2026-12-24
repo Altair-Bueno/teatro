@@ -58,6 +58,7 @@ use crate::silo::replied;
 use crate::silo::start;
 use crate::silo::start_breaking;
 use crate::silo::start_with;
+use crate::silo::until_seen;
 
 /// A border authenticating from the token table and letting the subject's
 /// grants decide.
@@ -98,23 +99,6 @@ fn crowded(places: usize) -> RouterConfig {
 
 pub(crate) fn refused(refusal: Refusal) -> Answer {
     Answer::Refused(refusal)
-}
-
-/// Wait until the counters saw `name`, and hand back what they saw.
-pub(crate) async fn until_seen(border: &mut Started, name: &str) -> Vec<(u32, &'static str)> {
-    let mut seen = Vec::new();
-    for _ in 0..1000 {
-        seen.extend(border.seen());
-        if seen.iter().any(|(_, seen)| *seen == name) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(1)).await;
-    }
-    assert!(
-        seen.iter().any(|(_, seen)| *seen == name),
-        "the counters never saw {name}: {seen:?}"
-    );
-    seen
 }
 
 #[tokio::test(start_paused = true)]

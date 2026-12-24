@@ -40,8 +40,9 @@
 //!   and the reply goes back only on the session's channel for that frame.
 //!   Replies, outcomes, continuations, notices that a grain moved and the peer
 //!   a frame names are never taken from outside. A border binding whose peers
-//!   may wait for an outcome, as the gRPC one of the `tonic` feature, keeps the
-//!   continuation to itself and hands the message over as a call.
+//!   may wait for an outcome, as the gRPC one of the crate
+//!   `teatro-router-tonic`, keeps the continuation to itself and hands the
+//!   message over as a call.
 //! - **Replay.** Keeping third parties from replaying a peer's frames is up to
 //!   the transport or its border binding, the only ones that can authenticate a
 //!   frame. The router refuses credentials that come without that protection:
@@ -134,12 +135,16 @@
 //!   [`PermitExported`] permits whatever is exported to whom it lists, where a
 //!   system in front already decided.
 //!
-//! # Features
+//! # Protocols
 //!
-//! On by default:
+//! What knows a protocol is a crate of its own:
 //!
-//! - `tonic`: a gRPC border binding for silos outside the domain that use the
-//!   links of `teatro-tonic`, known by their client certificates.
+//! - `teatro-router-tonic`: a gRPC border binding for silos outside the domain
+//!   that use the links of `teatro-tonic`, known by their client certificates.
+//! - `teatro-router-http`: an HTTP front-end that terminates bearer tokens.
+//! - `teatro-router-certificate`: the authentication plug for client
+//!   certificates.
+//! - `teatro-router-token`: the authentication plug for JSON Web Tokens.
 #![no_std]
 #![expect(
     clippy::redundant_pub_crate,
@@ -158,8 +163,6 @@ mod local;
 mod routes;
 mod rules;
 mod session;
-#[cfg(feature = "tonic")]
-pub mod tonic;
 
 pub use attributes::AttributeTable;
 pub use attributes::AttributesApi;

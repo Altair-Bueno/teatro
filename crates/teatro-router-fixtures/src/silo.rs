@@ -646,6 +646,23 @@ impl Started {
     }
 }
 
+/// Wait until the counters saw `name`, and hand back what they saw.
+pub async fn until_seen(border: &mut Started, name: &str) -> Vec<(u32, &'static str)> {
+    let mut seen = Vec::new();
+    for _ in 0..1000 {
+        seen.extend(border.seen());
+        if seen.iter().any(|(_, seen)| *seen == name) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        seen.iter().any(|(_, seen)| *seen == name),
+        "the counters never saw {name}: {seen:?}"
+    );
+    seen
+}
+
 /// The answer on `answered`, or `None` once its sender is gone.
 pub async fn recv(mut answered: <TokioChannels as Channels>::Receiver<Answer>) -> Option<Answer> {
     TokioChannels::recv(&mut answered).await

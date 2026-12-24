@@ -1,0 +1,29 @@
+[package]
+name = "teatro-router-tonic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "The gRPC border binding of teatro-router, for silos outside the domain."
+
+[dependencies]
+teatro = { workspace = true }
+teatro-silo = { workspace = true }
+teatro-router = { workspace = true }
+teatro-tonic = { workspace = true, features = ["tls"] }
+bytes = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+teatro-fixtures = { workspace = true }
+teatro-router-certificate = { workspace = true }
+teatro-router-fixtures = { workspace = true }
+teatro-router-http = { workspace = true }
+teatro-tokio = { workspace = true }
+serde = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true
