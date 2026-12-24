@@ -26,6 +26,7 @@ mod frames;
 mod gate;
 mod link;
 mod local;
+mod log;
 mod members;
 mod presence;
 mod reminders;
