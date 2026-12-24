@@ -1,0 +1,21 @@
+[package]
+name = "stocks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+teatro = { workspace = true }
+teatro-silo = { workspace = true }
+teatro-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+xxhash-rust = { workspace = true, features = ["xxh64"] }
+
+[dev-dependencies]
+teatro-test = { workspace = true }
+
+[lints]
+workspace = true
