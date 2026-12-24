@@ -16,6 +16,7 @@ use crate::activation::Key;
 use crate::activation::Of;
 use crate::activation::activators::Activates;
 use crate::activation::activators::activated;
+use crate::activation::in_span;
 use crate::activation::turns::Turn;
 use crate::activation::turns::Turns;
 use crate::activator::Mode;
@@ -122,11 +123,9 @@ async fn run_stateless<F, G, S>(
         return;
     }
     let grain = fatal_call(Of::<G>::NAME, G::default);
-    turn!(
-        silo,
-        envelope,
+    in_span(silo, envelope, |envelope| {
         Turns::<F, G, S>::query(silo, &grain, envelope)
-    )
+    })
     .await;
 }
 

@@ -25,6 +25,7 @@ use crate::activation::activators::activated;
 use crate::activation::ending::Ending;
 use crate::activation::fence::Fenceable;
 use crate::activation::fence::Fencing;
+use crate::activation::in_span;
 use crate::activation::persist::Storage;
 use crate::activation::persist::Unsaved;
 use crate::activation::stored_turns::StoredTurns;
@@ -352,9 +353,7 @@ where
                     held = write.map(|((), envelope)| envelope);
                     continue;
                 }
-                let turn = turn!(
-                    silo,
-                    envelope,
+                let turn = in_span(silo, envelope, |envelope| {
                     StoredTurns::<F, G, S>::write_turn(
                         silo,
                         &id,
@@ -362,9 +361,9 @@ where
                         tag,
                         &mut unsaved,
                         &mut fence,
-                        envelope
+                        envelope,
                     )
-                );
+                });
                 match turn.await {
                     Some(kept) => (grain, tag) = kept,
                     None => break unsaved.lost(),

@@ -26,6 +26,7 @@ use teatro::runtime::Access;
 use crate::activation::Of;
 use crate::activation::fence::Fenced;
 use crate::activation::fence::Source;
+use crate::activation::in_span;
 use crate::binding::Silo;
 use crate::context::Cx;
 use crate::context::Responder;
@@ -85,8 +86,13 @@ where
         R: 'static,
         W: Source<Of<G>, S, R>,
     {
-        let lone =
-            pin!(ticketed(ticket, turn!(silo, first, Self::query(silo, grain, first))).fuse());
+        let lone = pin!(
+            ticketed(
+                ticket,
+                in_span(silo, first, |first| Self::query(silo, grain, first))
+            )
+            .fuse()
+        );
         let mut running = Reads { lone, joined: None };
         loop {
             let next = poll_fn(|cx| {
@@ -119,7 +125,9 @@ where
                         running.finish(source).await;
                         return Some((ticket, envelope));
                     } else {
-                        let read = turn!(silo, envelope, Self::query(silo, grain, envelope));
+                        let read = in_span(silo, envelope, |envelope| {
+                            Self::query(silo, grain, envelope)
+                        });
                         running.push(ticketed(ticket, read));
                     }
                 }

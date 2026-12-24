@@ -1,25 +1,36 @@
 //! Activation loops and the functions that register grains while a silo is
 //! built, for grains on the current thread and for `Send` ones.
 
+use core::future::Future;
+
 use teatro::GrainInterface;
+
+use crate::binding::Silo;
+use crate::host::Envelope;
 
 /// The message every activation handles first, when its grain asks to.
 const ACTIVATED: &str = <teatro::Activated as teatro::Message>::NAME;
 
-/// `$future`, the turn on `$silo` of the request in `$envelope`, within its
+/// The turn that `run` makes of the request in `envelope` on `silo`, within its
 /// span.
-macro_rules! turn {
-    ($silo:expr, $envelope:ident, $future:expr) => {{
-        #[cfg(feature = "tracing")]
-        let (span, $envelope) = {
-            let mut envelope = $envelope;
-            (envelope.turn($silo), envelope)
-        };
-        let turn = $future;
-        #[cfg(feature = "tracing")]
-        let turn = tracing::Instrument::instrument(turn, span);
-        turn
-    }};
+#[cfg(feature = "tracing")]
+fn in_span<I: GrainInterface, S: Silo, R, T: Future>(
+    silo: &S,
+    mut envelope: Envelope<I, S, R>,
+    run: impl FnOnce(Envelope<I, S, R>) -> T,
+) -> tracing::instrument::Instrumented<T> {
+    let span = envelope.turn(silo);
+    tracing::Instrument::instrument(run(envelope), span)
+}
+
+/// The turn that `run` makes of the request in `envelope`, which has no span.
+#[cfg(not(feature = "tracing"))]
+fn in_span<I: GrainInterface, S: Silo, R, T: Future>(
+    _: &S,
+    envelope: Envelope<I, S, R>,
+    run: impl FnOnce(Envelope<I, S, R>) -> T,
+) -> T {
+    run(envelope)
 }
 
 type Key<G> = <<G as teatro::Grain>::Interface as GrainInterface>::Key;

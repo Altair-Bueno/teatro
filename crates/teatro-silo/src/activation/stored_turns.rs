@@ -18,6 +18,7 @@ use teatro::system::Unrunnable;
 use crate::activation::Key;
 use crate::activation::Of;
 use crate::activation::fence::Fencing;
+use crate::activation::in_span;
 use crate::activation::persist::Storage;
 use crate::activation::persist::Unsaved;
 use crate::activation::persist::restore;
@@ -237,11 +238,9 @@ where
                 .caused(entry.message);
             let at = (attempt.channel, position);
             progress.unsaved = Some(position);
-            let asked = turn!(
-                silo,
-                envelope,
+            let asked = in_span(silo, envelope, |envelope| {
                 Self::entry_turn(silo, &mut kept.0, at, envelope)
-            )
+            })
             .await;
             ran = Some(position);
             waiting = true;

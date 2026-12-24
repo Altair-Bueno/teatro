@@ -27,6 +27,7 @@ use teatro::system::Unrunnable;
 use crate::activation::ACTIVATED;
 use crate::activation::Key;
 use crate::activation::Of;
+use crate::activation::in_span;
 use crate::activation::turns::Turn;
 use crate::activation::turns::Turns;
 use crate::backlog::Backlog;
@@ -193,11 +194,9 @@ async fn run_pinned<F, G, S>(
                 Turns::<F, G, S>::read_batch(silo, &grain, (ticket, envelope), &mut backlog).await;
             continue;
         }
-        let mut turn = pin!(turn!(
-            silo,
-            envelope,
+        let mut turn = pin!(in_span(silo, envelope, |envelope| {
             Turns::<F, G, S>::unstored(silo, &mut grain, envelope)
-        ));
+        }));
         let _outcome_is_the_callers = poll_fn(|cx| {
             backlog.hear(cx);
             turn.as_mut().poll(cx)
@@ -285,29 +284,23 @@ where
         && let Some(request) = fatal_call(Of::<G>::NAME, F::activated)
     {
         let first = Envelope::request(key, request, Some(ACTIVATED));
-        let started = turn!(
-            silo,
-            first,
+        let started = in_span(silo, first, |first| {
             Turns::<F, G, S>::unstored(silo, &mut grain, first)
-        );
+        });
         if !started.await {
             refuse(silo, envelope);
             return None;
         }
     }
     if F::access(&envelope.request) == Access::Read {
-        turn!(
-            silo,
-            envelope,
+        in_span(silo, envelope, |envelope| {
             Turns::<F, G, S>::query(silo, &grain, envelope)
-        )
+        })
         .await;
     } else {
-        let _outcome_is_the_callers = turn!(
-            silo,
-            envelope,
+        let _outcome_is_the_callers = in_span(silo, envelope, |envelope| {
             Turns::<F, G, S>::unstored(silo, &mut grain, envelope)
-        )
+        })
         .await;
     }
     Some(grain)
