@@ -5,11 +5,13 @@
 use core::time::Duration;
 
 use teatro::system::Frame;
+use teatro::system::Header;
 
 use super::BufferOf;
 use super::Loss;
 use super::PeerOf;
 use crate::binding::Silo;
+use crate::delivery::Times;
 use crate::held_back::HeldBack;
 use crate::host::Hold;
 use crate::host::Sink;
@@ -145,10 +147,17 @@ pub(crate) struct Passage<S: Silo> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Attempt {
     /// A link read the frame, or this silo sent it to itself.
-    First,
+    First {
+        /// How long a message may wait in all, on the silo's clock, once it
+        /// waited for the ingress.
+        until: Option<Duration>,
+    },
     /// A link read the frame, whose kind the silo's grains that keep running
     /// through a drain take from peers [no more](crate::host::Shut).
-    Shut,
+    Shut {
+        /// As for the [`First`](Self::First).
+        until: Option<Duration>,
+    },
     /// This silo [retries](teatro::system::Retry) the frame, which its
     /// first peer refused or never received.
     Again {
@@ -177,10 +186,25 @@ impl Attempt {
         matches!(self, Self::Again { .. } | Self::Allowed { .. })
     }
 
+    /// Until when this silo holds the frame with `header`, sent first by
+    /// `origin`. A message that waited for the ingress is given up once it
+    /// waited as long as one that did not, but does not expire then: its header
+    /// says nothing of it. A call is given up in time for its caller.
+    fn times<S: Silo>(self, silo: &'static S, header: &Header, origin: &PeerOf<S>) -> Times {
+        let times = Times::of(silo, header, origin, self.again());
+        match self {
+            Self::First { until } | Self::Shut { until } if times.ends.is_none() => Times {
+                gives_up: until,
+                ..times
+            },
+            _ => times,
+        }
+    }
+
     /// What is known of why no silo took the frame yet.
     const fn held_back(self) -> HeldBack {
         match self {
-            Self::First | Self::Shut => HeldBack::known(false, Loss::Refused),
+            Self::First { .. } | Self::Shut { .. } => HeldBack::known(false, Loss::Refused),
             Self::Again { loss, drained, .. } | Self::Allowed { loss, drained, .. } => {
                 HeldBack::known(drained, loss)
             }

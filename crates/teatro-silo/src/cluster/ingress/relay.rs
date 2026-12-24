@@ -163,7 +163,7 @@ macro_rules! relay {
             {
                 let handed = transmit(silo, holder.clone(), frame, times, turn).await;
                 if handed == Handed::Unconfirmed {
-                    delivery::evict::<I, S>(silo, at, holder, times.gives_up).await;
+                    delivery::evict::<I, S>(silo, at, holder, times.ends.and(times.gives_up)).await;
                 }
                 handed
             }
@@ -252,7 +252,7 @@ macro_rules! relay {
                     let mut kept = attempt.held_back();
                     let times = Times::of(silo, &header, &origin, true);
                     let mut turn = turn_of(silo, (&header, frame.id), &origin);
-                    match relay_once(silo, from.clone(), frame.clone(), Some(&mut kept), &mut turn).await {
+                    match relay_once(silo, from.clone(), frame.clone(), attempt, Some(&mut kept), &mut turn).await {
                         Ok(()) => Ok(()),
                         Err((loss, false)) => Err(loss),
                         Err((loss, true)) => {
@@ -335,7 +335,7 @@ macro_rules! relay {
                 $($bounds)*
             {
                 if !attempt.again() {
-                    let relayed = relay_once(silo, from, frame, None, &mut None).await;
+                    let relayed = relay_once(silo, from, frame, attempt, None, &mut None).await;
                     return relayed.map_err(|(loss, _)| loss);
                 }
                 let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
@@ -345,7 +345,7 @@ macro_rules! relay {
                 let mut kept = attempt.held_back();
                 loop {
                     times.stamp(silo.binding().now(), &mut frame.header);
-                    let relayed = relay_once(silo, from.clone(), frame.clone(), Some(&mut kept), &mut None).await;
+                    let relayed = relay_once(silo, from.clone(), frame.clone(), attempt, Some(&mut kept), &mut None).await;
                     match relayed {
                         Ok(()) => return Ok(()),
                         Err((loss, false)) => return Err(loss),
@@ -371,6 +371,7 @@ macro_rules! relay {
                 silo: &'static S,
                 from: PeerOf<S>,
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
+                attempt: Attempt,
                 kept: Option<&mut HeldBack>,
                 turn: &mut Option<Turn<S>>,
             ) -> Result<(), (Loss, bool)>
@@ -386,7 +387,7 @@ macro_rules! relay {
                 else {
                     return Ok(());
                 };
-                let times = Times::of(silo, &header, &origin, kept.is_some());
+                let times = attempt.times(silo, &header, &origin);
                 frame.peer = Some(origin);
                 let locate = Locate::new(header.interface, header.version, frame.key.clone());
                 let asked = ask_directory_by(silo, locate, times.gives_up).await;

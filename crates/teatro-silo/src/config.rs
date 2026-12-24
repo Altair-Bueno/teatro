@@ -543,8 +543,8 @@ pub struct ClusterConfig {
     /// At the limit, a call is refused at once, an offered one too, and its
     /// caller hears [`CallError::Refused`](teatro::CallError::Refused). A
     /// one-way message or an outcome waits until fewer are held, in the order
-    /// it came, for as long as it would have waited for its grain: its sender
-    /// does not hear before that it arrived, so the
+    /// it came, for as long as it would have waited for its grain, both waits
+    /// together: its sender does not hear before that it arrived, so the
     /// [`in_flight`](Self::in_flight) and [`offers`](Self::offers) of every
     /// peer bound how many messages wait. Outcomes are bounded only by the
     /// calls whose outcome a grain here waits for. Replies count for nothing

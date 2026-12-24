@@ -3,10 +3,13 @@
 //! wait, and lets every reply pass.
 
 use alloc::boxed::Box;
+use core::pin::pin;
 use core::time::Duration;
 
+use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::join_all;
+use futures_util::future::select;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
@@ -19,12 +22,14 @@ use teatro_silo::SpawnLocal;
 use super::Full;
 use super::IDLE;
 use super::Sender;
+use super::comes;
 use super::decided;
 use super::offering;
 use super::outcome;
 use super::reaches_link;
 use super::read;
 use super::sends::sends;
+use super::told;
 use crate::CLAIMED;
 use crate::CounterApi;
 use crate::HELD;
@@ -239,6 +244,106 @@ pub async fn sends_past_the_limit_of_an_ingress_end_with_their_time<H: Harness>(
     drop(full.release);
     assert_eq!(in_time(&binding, "the last one", again).await, Ok(()));
     assert_eq!(count(right, IDLE).await, Ok(1), "one that ended arrived");
+}
+
+/// A message set aside while the ingress of its silo holds as many as it may
+/// waits no longer than one that is not: what is left of the response timeout
+/// is all it has once it is let through, to a full grain or to one that waits
+/// for its claim.
+pub async fn messages_let_through_by_an_ingress_wait_one_response_timeout_in_all<H: Harness>(
+    binding: H::Binding,
+) {
+    let full = Full::new::<H>(&binding, Role::Remote, holding_one(1)).await;
+    waits_out_the_timeout(&binding, full.right, || outcome(HELD)).await;
+    let (entered, _entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (_release, released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let claims = SaveGate {
+        entered,
+        release: released,
+    };
+    let (left, right, _running) = steered_cluster::<H>(
+        binding.clone(),
+        (Role::Remote, Role::Host),
+        None,
+        holding_one(1),
+        Tuning::LOOSE,
+        (None, (None, None), None, Some(claims), None),
+    );
+    let right = Client::new(right);
+    advertised(&binding, Client::new(left)).await;
+    assert_eq!(count(right, IDLE).await, Ok(0));
+    waits_out_the_timeout(&binding, right, || add_one(CLAIMED, Kind::Send)).await;
+}
+
+/// Hand `silo` two frames for a grain that takes none, the second of which
+/// waits until the first expires, and is let through then. It is declined one
+/// response timeout after it came.
+async fn waits_out_the_timeout<B: Binding + SpawnLocal>(
+    binding: &B,
+    silo: Client<Kit<B>>,
+    frame: impl Fn() -> KitFrame,
+) {
+    let mut expiring = frame();
+    expiring.header.ttl = Some(RESPONSE_TIMEOUT * 3 / 4);
+    let mut holds = Box::pin(silo.receive_local(LEFT, expiring));
+    assert!(once(&mut holds).await.is_pending());
+    let started = binding.now();
+    let second = async {
+        let told = silo.receive_local(LEFT, frame()).await;
+        (told, binding.now().saturating_sub(started))
+    };
+    let (first, (second, waited)) = in_time(binding, "their time", join(holds, second)).await;
+    assert_eq!(first, Err(Declined::Busy));
+    assert_eq!(second, Err(Declined::Busy));
+    assert!(
+        waited >= RESPONSE_TIMEOUT && waited < RESPONSE_TIMEOUT * 3 / 2,
+        "it was declined after {waited:?}"
+    );
+}
+
+/// A message set aside by the ingress of a silo that sends it on, whether the
+/// silo hosts such grains or not, is given up one response timeout after it
+/// came when it cannot leave.
+pub async fn messages_let_through_to_another_silo_leave_within_one_response_timeout<H: Harness>(
+    binding: H::Binding,
+) {
+    let (own, sent_on) = (172, 173);
+    for role in [Role::Host, Role::Remote] {
+        let (gate, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+        let config = ClusterConfig {
+            in_flight: Capacity::ONE,
+            ..holding_one(1)
+        };
+        let ((left, mut right, _third), _running) = watched_holding::<H>(
+            binding.clone(),
+            role,
+            config,
+            Tuning::LOOSE,
+            (None, None, None, None),
+            Some(Holding::Abreast(gate)),
+        );
+        let left = Client::new(left);
+        claim_as(left, RIGHT, own).await;
+        claim_as(left, RIGHT, sent_on).await;
+        let mut first = pin!(sends(left, own, 1));
+        let reaching = Box::pin(reaches_link(&binding, &mut held));
+        let Either::Right((leaving, _)) = select(first.as_mut(), reaching).await else {
+            unreachable!("the message left before its link took it");
+        };
+        let mut expiring = add_one(sent_on, Kind::Send);
+        expiring.header.ttl = Some(RESPONSE_TIMEOUT * 3 / 4);
+        let expiring = left.receive_local(THIRD, expiring);
+        assert_eq!(in_time(&binding, "sending on", expiring).await, Ok(()));
+        let mut aside = Box::pin(left.receive_local(THIRD, add_one(sent_on, Kind::Send)));
+        assert!(waits(&binding, &mut aside).await, "it had a place");
+        binding.sleep(RESPONSE_TIMEOUT * 3 / 2).await;
+        assert_eq!(in_time(&binding, "the message", aside).await, Ok(()));
+        decided(&leaving, true);
+        told::<H::Binding>(comes(&binding, &mut right).await, Ok(()));
+        let late = <H::Binding as Binding>::Channels::recv(&mut held);
+        let late = ended_within(&binding, SETTLE, late).await;
+        assert!(late.is_none(), "it left late from a silo that is {role:?}");
+    }
 }
 
 /// The messages that a silo offers to a full grain, more at a time than the

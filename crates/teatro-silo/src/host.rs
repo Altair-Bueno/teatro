@@ -689,6 +689,12 @@ impl<I: GrainInterface, S: Silo, R> Envelope<I, S, R> {
         self
     }
 
+    /// The request, which expires at `deadline`.
+    pub(crate) fn expiring(mut self, deadline: Duration) -> Self {
+        self.term = Term::At(deadline);
+        self
+    }
+
     /// When this request expires, if it does.
     pub(crate) const fn deadline(&self) -> Option<Duration> {
         match self.term {

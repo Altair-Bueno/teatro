@@ -540,11 +540,12 @@ macro_rules! grain {
                     }))
                     .await
                     {
+                        let until = envelope.deadline();
                         let Envelope { request, sink, .. } = envelope;
                         let answering = match request {
                             teatro::system::IngressApiRequest::Receive(Receive { from, frame }) => {
                                 let shut = passage.entering.is_some() && sink.awaited().is_some() && requests.shuts_out(frame.header.kind);
-                                let attempt = if shut { Attempt::Shut } else { Attempt::First };
+                                let attempt = if shut { Attempt::Shut { until } } else { Attempt::First { until } };
                                 let receiving = self.receive(silo, from, frame, sink, attempt, passage);
                                 beside(&mut responding, receiving).await
                             }

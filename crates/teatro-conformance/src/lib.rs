@@ -15727,6 +15727,8 @@ macro_rules! conformance_tests {
             requests_sent_on_count_until_they_left,
             outcomes_past_the_limit_of_an_ingress_hold_up_no_request,
             sends_past_the_limit_of_an_ingress_end_with_their_time,
+            messages_let_through_by_an_ingress_wait_one_response_timeout_in_all,
+            messages_let_through_to_another_silo_leave_within_one_response_timeout,
             offers_past_the_limit_of_an_ingress_arrive_once,
             drains_lose_nothing_past_the_limit_of_an_ingress,
             messages_past_the_limit_of_an_ingress_leave_with_its_drain,

@@ -156,7 +156,8 @@ impl<S: Silo> Line<S> {
     /// The next of those set aside, once there is a place for it, which takes
     /// none once the silo is `shut` to its kind: it is then on its way to be
     /// declined, or to a grain that the drain does not keep. Declines those
-    /// that are over.
+    /// that are over. The envelope keeps when it is declined, as the wait for
+    /// its grain ends then too.
     pub(super) fn poll_next(
         &mut self,
         silo: &'static S,
@@ -179,12 +180,12 @@ impl<S: Silo> Line<S> {
             }
             Some(_) | None => None,
         };
-        let Aside { held, times, .. } = self.aside.pop_front()?;
+        let Aside { held, times, ends } = self.aside.pop_front()?;
         let (mut envelope, passage) = held;
         if let IngressApiRequest::Receive(receive) = &mut envelope.request {
             times.stamp(silo.binding().now(), &mut receive.frame.header);
         }
-        Some((envelope.counted(counted), passage))
+        Some((envelope.expiring(ends).counted(counted), passage))
     }
 
     /// Decline those that are over, and ring again for the first of the others.

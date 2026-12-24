@@ -62,7 +62,7 @@ macro_rules! inbound {
                     let times = Times::of(silo, &header, &origin, true);
                     let until = match attempt {
                         Attempt::Allowed { until, .. } => Some(until),
-                        Attempt::First | Attempt::Shut | Attempt::Again { .. } => times.waits_until(),
+                        Attempt::First { .. } | Attempt::Shut { .. } | Attempt::Again { .. } => times.waits_until(),
                     };
                     let mut kept = attempt.held_back();
                     let sink = sink_of::<S>(silo, &frame, &origin, passage.held.clone());
@@ -277,7 +277,7 @@ macro_rules! inbound {
                 Box::pin(async move {
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
-                    let times = Times::of(silo, &header, &origin, attempt.again());
+                    let times = attempt.times(silo, &header, &origin);
                     let deadline = times.deadline;
                     let sink = sink_of::<S>(silo, &frame, &origin, passage.held.clone());
                     let mut entering = passage.entering;
@@ -519,7 +519,7 @@ macro_rules! inbound {
                 Box::pin(async move {
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
-                    let times = Times::of(silo, &header, &origin, attempt.again());
+                    let times = attempt.times(silo, &header, &origin);
                     if let Err(loss) = rest(silo, attempt, times.leaves_by()).await {
                         let continuation = frame.continuation.filter(|_| header.kind == Kind::Send);
                         return abandon(silo, header, origin, continuation, loss, (receipt, passage.held)).await;
@@ -611,8 +611,8 @@ macro_rules! inbound {
                     return start(silo, attempted::<I, S>(silo, peer, frame, receipt, passage));
                 }
                 let deliver = match attempt {
-                    Attempt::First => inbound::<I, S>,
-                    Attempt::Shut => shut_out::<I, S>,
+                    Attempt::First { .. } => inbound::<I, S>,
+                    Attempt::Shut { .. } => shut_out::<I, S>,
                     Attempt::Again { .. } => again::<I, S>,
                     Attempt::Allowed { .. } => allowed::<I, S>,
                 };
