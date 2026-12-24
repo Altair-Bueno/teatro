@@ -1038,15 +1038,10 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
 
 /// The handle of a silo that started.
 fn started<B: Binding>(running: Result<Running<Depot<B>>, NotStarted>) -> Running<Depot<B>> {
-    assert!(
-        running.is_ok(),
-        "the silo did not start: {:?}",
-        running.err()
-    );
-    let Ok(running) = running else {
-        unreachable!("asserted above");
-    };
-    running
+    match running {
+        Ok(running) => running,
+        Err(error) => unreachable!("the silo did not start: {error:?}"),
+    }
 }
 
 /// What comes next on `receiver`, whose sender the test holds.
