@@ -1,4 +1,44 @@
-//! The secret every id a silo draws derives from.
+//! Give each silo the secret that its ids derive from.
+//!
+//! Silos in a cluster need ids that no other silo draws. They all derive from
+//! one [`Seed`], which your program draws once at each start, before it binds a
+//! listener or opens a directory. A silo without a network takes none.
+//!
+//! # Drawing a seed
+//!
+//! - On an operating system, call `teatro_tokio::seed()`. If it fails, do not
+//!   start the silo: nothing falls back to a weaker source.
+//! - On a board, read sixteen bytes from the hardware random number generator:
+//!
+//! ```
+//! use teatro_silo::seed::Seed;
+//!
+//! fn seed(mut fill: impl FnMut(&mut [u8])) -> Seed {
+//!     let mut key = [0; 16];
+//!     fill(&mut key);
+//!     Seed::from_bytes(key)
+//! }
+//! ```
+//!
+//! For several silos in one process, draw one seed and give each silo a
+//! [`child`](Seed::child) of it.
+//!
+//! # What a seed must keep to
+//!
+//! **Every start of every silo needs a seed of its own.** Two silos with one
+//! seed have the same incarnation and draw the same ids. A board that boots
+//! from a cloned image, or has a weak generator, repeats its seed. Nothing can
+//! tell; only the source can prevent it.
+//!
+//! Whoever knows a seed can predict its ids, so keep it secret. Its
+//! [`Debug`](core::fmt::Debug) shows none of its bytes, and it has no
+//! [`Default`].
+//!
+//! # What derives from it
+//!
+//! The incarnation of the silo, its directory session, and the draws that
+//! spread its lookups and retries. Each has a [`Domain`], so that values drawn
+//! for one tell nothing about those of another.
 
 use core::fmt;
 use core::hash::Hasher as _;
@@ -7,22 +47,11 @@ use siphasher::sip::SipHasher24;
 use siphasher::sip128::Hasher128 as _;
 use siphasher::sip128::SipHasher24 as SipHasher128;
 
-/// The secret a silo derives its ids from: its incarnation, its directory
-/// session, and the draws that spread its lookups and retries.
+/// The secret a silo derives its ids from.
 ///
-/// The application draws it once, before it binds a listener or opens a
-/// directory, from a source of randomness it trusts: the operating
-/// system's, as `teatro_tokio::seed` does, or the hardware random number
-/// generator of a board, through [`Seed::from_bytes`]. A failed draw fails
-/// the start; nothing falls back to a weaker source.
-///
-/// Every start of every silo needs a seed of its own: two silos with one
-/// seed have the same incarnation and draw the same ids, and a board that
-/// boots from a cloned image or a weak generator repeats its seed. Nothing
-/// can tell; only the source can prevent it.
-///
-/// It has no [`Default`], and its [`Debug`](fmt::Debug) shows none of its
-/// bytes.
+/// Every start of every silo needs one of its own, from a source of randomness
+/// you trust: see [what a seed must keep
+/// to](crate::seed#what-a-seed-must-keep-to).
 #[derive(Clone, Copy)]
 pub struct Seed([u8; 16]);
 
