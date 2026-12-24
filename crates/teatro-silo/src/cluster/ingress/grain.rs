@@ -317,25 +317,14 @@ macro_rules! grain {
                             let declining = receipt.awaited();
                             // `Ok` says whether the task that now owns the receipt was
                             // started; `Err` hands it back where nothing serves the frame.
-                            let started =
-                                match (self.inbound.get(&header.interface), header.kind) {
-                                    (Some(inbound), _) => Ok(inbound(silo, from, frame, receipt, attempt, passage)),
-                                    (None, Kind::Send | Kind::Outcome | Kind::NoOutcome(_)) => {
-                                        let relaying = relay(silo, from, frame, receipt, attempt, held.clone());
-                                        Ok(start(silo, relaying))
-                                    }
-                                    (None, Kind::Call(_)) if attempt.again() => {
-                                        let relaying = relay(silo, from, frame, receipt, attempt, held.clone());
-                                        Ok(start(silo, relaying))
-                                    }
-                                    (
-                                        None,
-                                        Kind::Call(_)
-                                        | Kind::Reply(_)
-                                        | Kind::NoReply(..)
-                                        | Kind::Moved,
-                                    ) => Err(receipt),
-                                };
+                            let started = match self.inbound.get(&header.interface) {
+                                Some(inbound) => Ok(inbound(silo, from, frame, receipt, attempt, passage)),
+                                None if matches!(header.kind, Kind::Call(_)) && !attempt.again() => Err(receipt),
+                                None => {
+                                    let relaying = relay(silo, from, frame, receipt, attempt, held.clone());
+                                    Ok(start(silo, relaying))
+                                }
+                            };
                             let unserved = match started {
                                 Ok(true) => return None,
                                 Ok(false) => None,
