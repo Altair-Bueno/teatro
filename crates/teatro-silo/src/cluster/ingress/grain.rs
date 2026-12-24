@@ -71,7 +71,7 @@ macro_rules! grain {
             use super::Ingress;
             use crate::binding::{Binding as _, Capacity, Channels as _, Route, Silo, $spawn};
             use crate::cluster::ingress::{Attempt, Passage};
-            use crate::cluster::ingress::inbound::$flavor::start;
+            use crate::cluster::ingress::inbound::start;
             use crate::cluster::ingress::membership::{Membership, alarmed, steer};
             use crate::cluster::ingress::prelude::*;
             use crate::cluster::ingress::receipts::{call_of, decline, lose, need_of, outcome_frame, route_for, took, turn_of};
@@ -318,7 +318,7 @@ macro_rules! grain {
                                 None if matches!(header.kind, Kind::Call(_)) && !attempt.again() => Err(receipt),
                                 None => {
                                     let relaying = Relay::<$kind, S>::relay(silo, from, frame, receipt, attempt, held.clone());
-                                    Ok(start(silo, relaying))
+                                    Ok(start::<$kind, S>(silo, relaying))
                                 }
                             };
                             let unserved = match started {

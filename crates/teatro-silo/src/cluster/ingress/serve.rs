@@ -179,7 +179,7 @@ macro_rules! serve {
 
             use super::{Served, Serves, held};
             use crate::binding::{Route, Silo, $spawn};
-            use crate::cluster::ingress::inbound::$flavor::received;
+            use crate::cluster::ingress::inbound::received;
             use crate::cluster::ingress::prelude::*;
             use crate::cluster::CodecOf;
             use crate::host::Boot;
@@ -219,7 +219,7 @@ macro_rules! serve {
                 boot.serve(Served {
                     interface: Fingerprint::interface::<I>(),
                     version: I::VERSION,
-                    inbound: received::<I, S>,
+                    inbound: received::<$kind, I, S>,
                     eligibility,
                 });
                 boot.route(routing);
