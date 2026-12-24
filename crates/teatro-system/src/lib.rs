@@ -43,6 +43,7 @@
 //! - [`store`], to keep the state of virtual grains, and to scan it.
 //! - [`directory`], to say which silo holds each grain.
 //! - [`link`], to carry frames between silos.
+//! - [`grain_link`], to carry frames to grains by their names.
 //! - [`log`], to keep the messages of persistent channels.
 //! - [`spawn`], to run tasks on a silo's executor.
 //! - [`blocking`], to run work that holds its thread.
@@ -61,6 +62,7 @@ mod call_error;
 pub mod directory;
 #[cfg(feature = "serde")]
 mod fingerprint;
+pub mod grain_link;
 pub mod link;
 pub mod log;
 pub mod reminder;
@@ -122,6 +124,14 @@ pub use directory::Silos;
 pub use directory::Superseded;
 #[doc(hidden)]
 pub use directory::Term;
+#[doc(hidden)]
+pub use grain_link::Address;
+#[doc(hidden)]
+pub use grain_link::Cease;
+#[doc(hidden)]
+pub use grain_link::GrainLinkApi;
+#[doc(hidden)]
+pub use grain_link::Listen;
 #[doc(hidden)]
 pub use link::Aftermath;
 #[doc(hidden)]

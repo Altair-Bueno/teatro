@@ -422,6 +422,7 @@ use crate::binding::Flavor;
 use crate::channel::Through;
 use crate::cluster::Cluster;
 use crate::cluster::CodecOf;
+use crate::cluster::GrainLinks;
 use crate::cluster::Network;
 use crate::cluster::PeerOf;
 use crate::cluster::Undeliverable;
@@ -572,6 +573,14 @@ pub trait Route<I: GrainInterface>: Silo {
     fn channel(&self) -> Option<Through<'_, I, Self>> {
         None
     }
+
+    /// The host of the link that finds grains of `I` by their names, by default
+    /// none: they are then found through the directory. See
+    /// [`cluster`](crate::cluster#finding-grains-by-name). The answer is the
+    /// same for as long as the silo runs.
+    fn grain_link(&self) -> Option<&GrainLinks<Self>> {
+        None
+    }
 }
 
 /// Implements [`Route`] for each interface a silo serves, one line per field.
@@ -588,6 +597,7 @@ pub trait Route<I: GrainInterface>: Silo {
 /// | `sourced T => field`                    | the [`SourcedHosts`](crate::topic::SourcedHosts) of `T` |
 /// | `SetReminderApi<Api, _> => field`       | the [`ReminderHosts<Api, Self>`](crate::ReminderHosts) |
 /// | `through ch: ` before a line of the first four forms | what that form says                   |
+/// | `over link: ` before those, or before `through` | what that form says                        |
 ///
 /// - A field may be a path, such as `lamps.grains` for one host of a bundle.
 /// - `stored` also routes `StoreApi<Grain>`. `topic` routes the publisher,
@@ -596,6 +606,8 @@ pub trait Route<I: GrainInterface>: Silo {
 ///   channel](crate::local::channel) whose `Host<ChannelApi<Self>, Self>` the
 ///   field `ch` holds: they are stored before the sender hears that they were
 ///   taken. The channel needs no route of its own.
+/// - `over` makes the field `link` the interface's
+///   [`Route::grain_link`](crate::silo::Route::grain_link).
 /// - `SetReminderApi<Api, _>` routes `SetReminderApi`, `RemindersApi`, and the
 ///   store, scanner and lookout of the reminders. The silo's `ClockApi` needs a
 ///   line of its own. These reminders hold what the silo's route of `Api`
@@ -605,17 +617,17 @@ pub trait Route<I: GrainInterface>: Silo {
 ///   <Api as GrainInterface>::Request>`.
 /// - The macro knows `SetReminderApi` by that name only. Under another name,
 ///   route each part by its path, such as `device_reminders.front`.
-/// - `stored`, `topic`, `sourced` and `through` are read as such only where a
-///   line would otherwise have two types side by side.
+/// - `stored`, `topic`, `sourced`, `through` and `over` are read as such only
+///   where a line would otherwise have two types side by side.
 ///
 /// For a silo with generics, write `impl<B: Binding> Kit<B> { .. }` in place of
 /// `Node { .. }`.
 #[macro_export]
 macro_rules! routes {
-    (@each [$($generics:tt)*] $silo:ty; $(,)?) => {};
-    (@each [$($generics:tt)*] $silo:ty; SetReminderApi<$target:ty, _> => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+    (@each [$($generics:tt)*] $silo:ty; [] [] $(,)?) => {};
+    (@each [$($generics:tt)*] $silo:ty; [] [] SetReminderApi<$target:ty, _> => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         $crate::routes!(
-            @each [$($generics)*] $silo;
+            @each [$($generics)*] $silo; [] []
             $crate::reexport::SetReminderApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . front,
             $crate::RemindersApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . reminders . grains,
             $crate::reexport::StoreApi<$crate::Reminders<$target, <$silo as $crate::Route<$target>>::Mail>> => $field $(. $part)* . reminders . store,
@@ -624,9 +636,9 @@ macro_rules! routes {
             $($($rest)*)?
         );
     };
-    (@each [$($generics:tt)*] $silo:ty; SetReminderApi<$target:ty $(, $mail:ty)?> => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+    (@each [$($generics:tt)*] $silo:ty; [] [] SetReminderApi<$target:ty $(, $mail:ty)?> => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         $crate::routes!(
-            @each [$($generics)*] $silo;
+            @each [$($generics)*] $silo; [] []
             $crate::reexport::SetReminderApi<$target $(, $mail)?> => $field $(. $part)* . front,
             $crate::RemindersApi<$target $(, $mail)?> => $field $(. $part)* . reminders . grains,
             $crate::reexport::StoreApi<$crate::Reminders<$target $(, $mail)?>> => $field $(. $part)* . reminders . store,
@@ -635,39 +647,21 @@ macro_rules! routes {
             $($($rest)*)?
         );
     };
-    (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(. $part:ident)* as $grain:ty $(, $($rest:tt)*)?) => {
-        $crate::routes!(@route [$($generics)*] $silo; [] $interface => $field $(. $part)* as $grain);
-        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    (@each [$($generics:tt)*] $silo:ty; [] [] over $link:ident $(. $at:ident)*: $($rest:tt)*) => {
+        $crate::routes!(@each [$($generics)*] $silo; [$link $(. $at)*] [] $($rest)*);
     };
-    (@each [$($generics:tt)*] $silo:ty; $interface:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
-        $crate::routes!(@route [$($generics)*] $silo; [] $interface => $field $(. $part)*);
-        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    (@each [$($generics:tt)*] $silo:ty; [$($link:tt)*] [] through $channel:ident $(. $of:ident)*: $($rest:tt)*) => {
+        $crate::routes!(@each [$($generics)*] $silo; [$($link)*] [$channel $(. $of)*] $($rest)*);
     };
-    (@each [$($generics:tt)*] $silo:ty; through $channel:ident $(. $of:ident)*: $interface:ty => $field:ident $(. $part:ident)* as $grain:ty $(, $($rest:tt)*)?) => {
-        $crate::routes!(@route [$($generics)*] $silo; [$channel $(. $of)*] $interface => $field $(. $part)* as $grain);
-        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    (@each [$($generics:tt)*] $silo:ty; [$($link:tt)*] [$($channel:tt)*] $interface:ty => $field:ident $(. $part:ident)* as $grain:ty $(, $($rest:tt)*)?) => {
+        $crate::routes!(@route [$($generics)*] $silo; [$($link)*] [$($channel)*] $interface => $field $(. $part)* as $grain);
+        $crate::routes!(@each [$($generics)*] $silo; [] [] $($($rest)*)?);
     };
-    (@each [$($generics:tt)*] $silo:ty; through $channel:ident $(. $of:ident)*: $interface:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
-        $crate::routes!(@route [$($generics)*] $silo; [$channel $(. $of)*] $interface => $field $(. $part)*);
-        $crate::routes!(@each [$($generics)*] $silo; $($($rest)*)?);
+    (@each [$($generics:tt)*] $silo:ty; [$($link:tt)*] [$($channel:tt)*] $interface:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+        $crate::routes!(@route [$($generics)*] $silo; [$($link)*] [$($channel)*] $interface => $field $(. $part)*);
+        $crate::routes!(@each [$($generics)*] $silo; [] [] $($($rest)*)?);
     };
-    (@each [$($generics:tt)*] $silo:ty; through $channel:ident $(. $of:ident)*: stored $interface:ty = $grain:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
-        $crate::routes!(
-            @each [$($generics)*] $silo;
-            through $channel $(. $of)*: $interface => $field $(. $part)* . grains,
-            $crate::reexport::StoreApi<$grain> => $field $(. $part)* . store,
-            $($($rest)*)?
-        );
-    };
-    (@each [$($generics:tt)*] $silo:ty; through $channel:ident $(. $of:ident)*: stored $interface:ty as $grain:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
-        $crate::routes!(
-            @each [$($generics)*] $silo;
-            through $channel $(. $of)*: $interface => $field $(. $part)* . grains as $grain,
-            $crate::reexport::StoreApi<$grain> => $field $(. $part)* . store,
-            $($($rest)*)?
-        );
-    };
-    (@route [$($generics:tt)*] $silo:ty; [$($channel:ident $(. $of:ident)*)?] $interface:ty => $field:ident $(. $part:ident)* as $grain:ty) => {
+    (@route [$($generics:tt)*] $silo:ty; [$($link:ident $(. $at:ident)*)?] [$($channel:ident $(. $of:ident)*)?] $interface:ty => $field:ident $(. $part:ident)* as $grain:ty) => {
         impl<$($generics)*> $crate::Route<$interface> for $silo {
             type Mail = <$grain as $crate::reexport::Interfaces>::Mailbox;
             type Implements = <$grain as $crate::reexport::Interfaces>::Implements;
@@ -684,13 +678,18 @@ macro_rules! routes {
                 &self.$field $(. $part)*
             }
             $(
+                fn grain_link(&self) -> ::core::option::Option<&$crate::cluster::GrainLinks<Self>> {
+                    ::core::option::Option::Some($crate::cluster::over::<$interface, _>(&self.$link $(. $at)*))
+                }
+            )?
+            $(
                 fn channel(&self) -> ::core::option::Option<$crate::Through<'_, $interface, Self>> {
                     ::core::option::Option::Some(self.$channel $(. $of)*.through())
                 }
             )?
         }
     };
-    (@route [$($generics:tt)*] $silo:ty; [$($channel:ident $(. $of:ident)*)?] $interface:ty => $field:ident $(. $part:ident)*) => {
+    (@route [$($generics:tt)*] $silo:ty; [$($link:ident $(. $at:ident)*)?] [$($channel:ident $(. $of:ident)*)?] $interface:ty => $field:ident $(. $part:ident)*) => {
         impl<$($generics)*> $crate::Route<$interface> for $silo {
             type Mail = <$interface as $crate::reexport::GrainInterface>::Request;
             type Implements = $crate::reexport::Also<$interface, ::core::convert::Infallible>;
@@ -714,31 +713,36 @@ macro_rules! routes {
                 &self.$field $(. $part)*
             }
             $(
+                fn grain_link(&self) -> ::core::option::Option<&$crate::cluster::GrainLinks<Self>> {
+                    ::core::option::Option::Some($crate::cluster::over::<$interface, _>(&self.$link $(. $at)*))
+                }
+            )?
+            $(
                 fn channel(&self) -> ::core::option::Option<$crate::Through<'_, $interface, Self>> {
                     ::core::option::Option::Some(self.$channel $(. $of)*.through())
                 }
             )?
         }
     };
-    (@each [$($generics:tt)*] $silo:ty; stored $interface:ty = $grain:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+    (@each [$($generics:tt)*] $silo:ty; [$($link:tt)*] [$($channel:tt)*] stored $interface:ty = $grain:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         $crate::routes!(
-            @each [$($generics)*] $silo;
+            @each [$($generics)*] $silo; [$($link)*] [$($channel)*]
             $interface => $field $(. $part)* . grains,
             $crate::reexport::StoreApi<$grain> => $field $(. $part)* . store,
             $($($rest)*)?
         );
     };
-    (@each [$($generics:tt)*] $silo:ty; stored $interface:ty as $grain:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+    (@each [$($generics:tt)*] $silo:ty; [$($link:tt)*] [$($channel:tt)*] stored $interface:ty as $grain:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         $crate::routes!(
-            @each [$($generics)*] $silo;
+            @each [$($generics)*] $silo; [$($link)*] [$($channel)*]
             $interface => $field $(. $part)* . grains as $grain,
             $crate::reexport::StoreApi<$grain> => $field $(. $part)* . store,
             $($($rest)*)?
         );
     };
-    (@each [$($generics:tt)*] $silo:ty; topic $topic:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+    (@each [$($generics:tt)*] $silo:ty; [] [] topic $topic:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         $crate::routes!(
-            @each [$($generics)*] $silo;
+            @each [$($generics)*] $silo; [] []
             $crate::reexport::TopicApi<$topic> => $field $(. $part)* . publisher,
             $crate::reexport::StreamApi<$topic> => $field $(. $part)* . streams . grains,
             $crate::reexport::StoreApi<$crate::Stream<$topic>> => $field $(. $part)* . streams . store,
@@ -746,30 +750,200 @@ macro_rules! routes {
             $($($rest)*)?
         );
     };
-    (@each [$($generics:tt)*] $silo:ty; sourced $topic:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+    (@each [$($generics:tt)*] $silo:ty; [] [] sourced $topic:ty => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         $crate::routes!(
-            @each [$($generics)*] $silo;
+            @each [$($generics)*] $silo; [] []
             $crate::reexport::TopicApi<$topic> => $field $(. $part)* . publisher,
             $($($rest)*)?
         );
     };
     (impl<$($param:ident $(: $bound:path)?),* $(,)?> $silo:ty { $($routes:tt)* }) => {
-        $crate::routes!(@each [$($param $(: $bound)?),*] $silo; $($routes)*);
+        $crate::routes!(@each [$($param $(: $bound)?),*] $silo; [] [] $($routes)*);
     };
     ($silo:ty { $($routes:tt)* }) => {
-        $crate::routes!(@each [] $silo; $($routes)*);
+        $crate::routes!(@each [] $silo; [] [] $($routes)*);
     };
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::activator::model::node;
+    use core::convert::Infallible;
+    use core::ptr;
+    use core::time::Duration;
+
+    use teatro::GrainInterface;
+    use teatro::runtime::Also;
+
+    use super::Route;
+    use super::Silo;
+    use super::SiloConfig;
+    use crate::channel::ChannelApi;
+    use crate::cluster::GrainLinks;
+    use crate::cluster::Standalone;
+    use crate::host::Host;
+    use crate::host::Mail;
+    use crate::host::Stored;
+    use crate::still::Still;
+
+    macro_rules! interfaces {
+        ($($name:literal $api:ident $(of $grain:ident)?;)*) => {$(
+            #[teatro::interface(name = $name, version = 1, key = u8, placement = teatro::Anywhere)]
+            trait $api {}
+
+            $(
+                #[derive(Default, Clone, teatro::LocalDispatch, teatro::Interfaces)]
+                #[interfaces]
+                struct $grain;
+
+                impl teatro::Grain for $grain {
+                    type Interface = $api;
+                    type Error = teatro::NoReply;
+                }
+
+                impl teatro::Virtual for $grain {}
+            )?
+        )*};
+    }
+
+    interfaces! {
+        "test.plain" PlainApi;
+        "test.named" NamedApi of Named;
+        "test.kept" KeptApi of Kept;
+        "test.both" BothApi of Both;
+        "test.channelled" ChannelledApi;
+        "test.word" WordApi;
+        "test.hand" HandApi;
+    }
+
+    #[expect(non_camel_case_types, reason = "a type named as the prefix is")]
+    type over = WordApi;
+
+    struct Links {
+        by_name: GrainLinks<Node>,
+    }
+
+    struct Node {
+        config: SiloConfig,
+        links: Links,
+        outbox: Host<ChannelApi<Self>, Self>,
+        plain: Host<PlainApi, Self>,
+        named: Host<NamedApi, Self, Mail<NamedApi, Self>>,
+        kept: Stored<Kept, Self>,
+        both: Stored<Both, Self>,
+        channelled: Host<ChannelledApi, Self>,
+        word: Host<WordApi, Self>,
+        hand: Host<HandApi, Self>,
+    }
+
+    impl Silo for Node {
+        type Binding = Still;
+        type Flavor = crate::binding::Local;
+        type Cluster = Standalone;
+
+        fn binding(&self) -> &Still {
+            &Still(Duration::ZERO)
+        }
+
+        fn config(&self) -> &SiloConfig {
+            &self.config
+        }
+    }
+
+    crate::routes!(Node {
+        over links.by_name: PlainApi => plain,
+        over links.by_name: NamedApi => named as Named,
+        over links.by_name: stored KeptApi = Kept => kept,
+        over links.by_name: through outbox: stored BothApi as Both => both,
+        through outbox: ChannelledApi => channelled,
+        over => word,
+    });
+
+    impl Route<HandApi> for Node {
+        type Mail = <HandApi as GrainInterface>::Request;
+        type Implements = Also<HandApi, Infallible>;
+
+        fn mail(request: Also<Self::Mail, Infallible>) -> Self::Mail {
+            match request {
+                Also::Here(request) => request,
+                Also::There(never) => match never {},
+            }
+        }
+
+        fn unmail(mail: Self::Mail) -> Also<Self::Mail, Infallible> {
+            Also::Here(mail)
+        }
+
+        fn host(&self) -> &Host<HandApi, Self> {
+            &self.hand
+        }
+
+        fn grain_link(&self) -> Option<&GrainLinks<Self>> {
+            Some(&self.links.by_name)
+        }
+    }
+
+    fn node() -> Node {
+        Node {
+            config: SiloConfig::default(),
+            links: Links {
+                by_name: Host::nothing(),
+            },
+            outbox: Host::nothing(),
+            plain: Host::nothing(),
+            named: Host::nothing(),
+            kept: Stored {
+                grains: Host::nothing(),
+                store: Host::nothing(),
+            },
+            both: Stored {
+                grains: Host::nothing(),
+                store: Host::nothing(),
+            },
+            channelled: Host::nothing(),
+            word: Host::nothing(),
+            hand: Host::nothing(),
+        }
+    }
+
+    /// Whether `node` routes `I` over its grain link, and through its channel.
+    fn routed<I: GrainInterface>(node: &Node) -> (bool, bool)
+    where
+        Node: Route<I>,
+    {
+        let link = Route::<I>::grain_link(node);
+        assert!(link.is_none_or(|link| ptr::eq(link, &raw const node.links.by_name)));
+        (link.is_some(), Route::<I>::channel(node).is_some())
+    }
+
+    #[test]
+    fn a_route_over_a_grain_link_answers_its_host() {
+        let node = node();
+        assert_eq!(routed::<PlainApi>(&node), (true, false));
+        assert_eq!(routed::<NamedApi>(&node), (true, false));
+        assert_eq!(routed::<KeptApi>(&node), (true, false));
+        assert_eq!(routed::<HandApi>(&node), (true, false));
+    }
+
+    #[test]
+    fn a_route_can_have_a_grain_link_and_a_channel() {
+        assert_eq!(routed::<BothApi>(&node()), (true, true));
+    }
+
+    #[test]
+    fn other_routes_have_no_grain_link() {
+        let node = node();
+        assert_eq!(routed::<ChannelledApi>(&node), (false, true));
+        assert_eq!(routed::<WordApi>(&node), (false, false));
+        assert_eq!(
+            routed::<teatro::system::StoreApi<Kept>>(&node),
+            (false, false)
+        );
+    }
 
     /// A silo in a cluster names its codec once, for its network.
     #[test]
     fn a_silo_keeps_messages_in_the_codec_of_its_network() {
-        let silo = node();
+        let silo = crate::activator::model::node();
         assert!(silo.codec().is_some());
         assert_eq!(silo.codec(), silo.network().map(|network| &network.codec));
     }

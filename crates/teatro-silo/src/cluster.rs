@@ -188,6 +188,16 @@
 //! that silo until it asks the directory again. Where it knows several silos,
 //! the others go on getting the messages.
 //!
+//! # Finding grains by name
+//!
+//! Over a transport where receivers subscribe to names, a message can go to
+//! whichever silo listens for its grain, without asking the directory first.
+//! Choose that per interface, by returning the host of such a link from
+//! [`Route::grain_link`](crate::silo::Route::grain_link), when these lookups
+//! were measured to cost too much, as with many grains that each get few
+//! messages. The silo still needs its directory and its links. What it costs is
+//! on the page of [`grain_link`](teatro::system::grain_link#what-choosing-one-costs).
+//!
 //! # Messages between silos
 //!
 //! For a grain on another silo, the `Ok` of a one-way message says that the
@@ -308,6 +318,7 @@ use teatro::Anywhere;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NextTo;
+use teatro::Remote;
 use teatro::SameAs;
 use teatro::SiloOnly;
 use teatro::Worker;
@@ -318,6 +329,7 @@ use teatro::runtime::Encode;
 use teatro::runtime::EncodeMail;
 use teatro::runtime::Fingerprint;
 use teatro::system::DirectoryApi;
+use teatro::system::GrainLinkApi;
 use teatro::system::IngressApi;
 use teatro::system::LinkApi;
 pub(crate) use teatro::system::Loss;
@@ -641,6 +653,34 @@ pub type PeerOf<S> = <<S as Silo>::Cluster as Cluster>::Peer;
 /// The host of a silo's links to its peers.
 #[doc(hidden)]
 pub type Links<S> = Host<LinkApi<BufferOf<S>, PeerOf<S>>, S>;
+
+/// The host of a silo's link that [finds grains by
+/// name](crate::cluster#finding-grains-by-name).
+pub type GrainLinks<S> = Host<GrainLinkApi<BufferOf<S>, PeerOf<S>>, S>;
+
+/// `link`, for messages for grains of `I`. Grains that never leave their silo
+/// have none:
+///
+/// ```compile_fail,E0277
+/// use teatro_silo::cluster::{GrainLinks, over};
+/// use teatro_silo::silo::Silo;
+///
+/// #[teatro::interface(name = "doc.order", version = 1, key = u8, placement = teatro::placement::SiloOnly)]
+/// trait OrderApi {}
+///
+/// fn orders<S: Silo>(link: &GrainLinks<S>) -> &GrainLinks<S> {
+///     over::<OrderApi, S>(link)
+/// }
+/// ```
+#[doc(hidden)]
+#[must_use]
+pub const fn over<I, S>(link: &GrainLinks<S>) -> &GrainLinks<S>
+where
+    I: GrainInterface<Placement: Remote>,
+    S: Silo,
+{
+    link
+}
 
 /// The host of a silo's view of the directory.
 #[doc(hidden)]
