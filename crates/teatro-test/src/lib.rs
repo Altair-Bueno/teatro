@@ -20,8 +20,8 @@
 //! renaming one, or the module of a private interface, leaves silos of
 //! another version unable to recognise it, and changing the type, order or
 //! number of a field leaves them reading other bytes. Nothing fails until
-//! the versions meet. [`WireCatalog`] and [`Encodings`] write both as text
-//! that a snapshot of the [`insta`](https://insta.rs) crate keeps in the
+//! the versions meet. [`wire::WireCatalog`] and [`wire::Encodings`] write both
+//! as text that a snapshot of the [`insta`](https://insta.rs) crate keeps in the
 //! repository, so that the change fails a test with a readable diff:
 //!
 //! ```ignore
@@ -62,15 +62,12 @@ mod context;
 mod expect;
 mod host;
 mod script;
-mod snapshot;
 mod stage;
-mod wire;
+pub mod wire;
 
 pub use context::StageCx;
 pub use script::Effect;
 pub use script::Kind;
-pub use snapshot::Encodings;
-pub use snapshot::WireCatalog;
 pub use stage::Drive;
 pub use stage::Fired;
 pub use stage::Local;
@@ -79,9 +76,3 @@ pub use stage::Shared;
 pub use stage::Slot;
 pub use stage::Stage;
 pub use stage::Turn;
-pub use wire::Carries;
-pub use wire::CarriesMail;
-pub use wire::CarriesRequest;
-pub use wire::CodecCheck;
-pub use wire::CodecPlacement;
-pub use wire::Unchecked;

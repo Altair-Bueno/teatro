@@ -12,7 +12,7 @@ use teatro_core::runtime::Fingerprint;
 use teatro_core::runtime::MessageInfo;
 use teatro_core::runtime::Reach;
 
-use crate::wire::CodecCheck;
+use super::CodecCheck;
 
 /// The wire identity of a set of interfaces, as text a snapshot file keeps:
 /// each interface with its fingerprint and version, and each of its messages

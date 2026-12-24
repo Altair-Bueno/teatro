@@ -1,3 +1,6 @@
+//! What a grain stores and sends: pinned in snapshots, and passed through a
+//! codec on a stage.
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -22,6 +25,11 @@ use teatro_core::runtime::EncodeMail;
 use teatro_core::runtime::EncodeRequest;
 use teatro_core::runtime::Fingerprint;
 use teatro_system::DEFAULT_FRAME_LIMIT;
+
+mod snapshot;
+
+pub use snapshot::Encodings;
+pub use snapshot::WireCatalog;
 
 /// A stage that passes what its grain sends and receives as it is: the
 /// default.
@@ -83,6 +91,7 @@ fn undecodable(what: &str, name: &str, error: &dyn fmt::Debug) -> String {
 
 /// How a stage passes values of type `T` between silos: unchanged when
 /// [`Unchecked`], through the codec of a [`CodecCheck`].
+#[doc(hidden)]
 pub trait Carries<T> {
     /// `value` as the receiving silo reads it, or `value` itself and why it
     /// cannot cross; `what` says what it is in the failure.
@@ -114,6 +123,7 @@ where
 /// How a stage passes the mail of grain `G` that a silo stores encoded,
 /// such as a reminder's: unchanged when [`Unchecked`], through the codec of
 /// a [`CodecCheck`] unless it holds a message no silo decodes from a frame.
+#[doc(hidden)]
 pub trait CarriesMail<G: Interfaces> {
     /// `mail` as the silo reads it back, or `mail` itself and why it cannot
     /// be stored, naming its message as frames do.
@@ -158,6 +168,7 @@ where
 /// message `M` that a caller on another silo may send, and takes back the
 /// reply: unchanged when [`Unchecked`], through the codec of a
 /// [`CodecCheck`] as the placement of `I` says.
+#[doc(hidden)]
 pub trait CarriesRequest<I: GrainInterface, M: Message> {
     /// `request` as the grain's silo decodes it, and whether it crossed a
     /// silo; or `request` itself and why it cannot.
@@ -213,6 +224,7 @@ where
 /// grain of interface `I` placed as `Self`, and its reply: nothing for
 /// [`SiloOnly`] capabilities, which no other silo reaches; for the rest,
 /// that `D` encodes the interface's requests, its key and the reply.
+#[doc(hidden)]
 pub trait CodecPlacement<D, I: GrainInterface, M: Message> {
     /// As [`CarriesRequest::carry_request`].
     ///

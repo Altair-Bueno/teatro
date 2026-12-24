@@ -7,9 +7,9 @@ use teatro::Anywhere;
 use teatro::GrainInterface;
 use teatro::InterfaceId;
 use teatro_postcard::Postcard;
-use teatro_test::CodecCheck;
-use teatro_test::Encodings;
-use teatro_test::WireCatalog;
+use teatro_test::wire::CodecCheck;
+use teatro_test::wire::Encodings;
+use teatro_test::wire::WireCatalog;
 
 #[teatro::interface(
     name = "test.snapshot.lamp",

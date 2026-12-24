@@ -42,9 +42,9 @@ use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
 use teatro::system::TopicApi;
 use teatro_postcard::Postcard;
-use teatro_test::CodecCheck;
-use teatro_test::Encodings;
-use teatro_test::WireCatalog;
+use teatro_test::wire::CodecCheck;
+use teatro_test::wire::Encodings;
+use teatro_test::wire::WireCatalog;
 
 #[test]
 fn the_interfaces_keep_their_fingerprints() {

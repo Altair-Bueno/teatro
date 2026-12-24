@@ -45,9 +45,9 @@ use teatro_silo::FiringConfig;
 use teatro_silo::NotArmed;
 use teatro_silo::Pacing;
 use teatro_silo::RemindersApi;
-use teatro_test::CodecCheck;
-use teatro_test::Encodings;
-use teatro_test::WireCatalog;
+use teatro_test::wire::CodecCheck;
+use teatro_test::wire::Encodings;
+use teatro_test::wire::WireCatalog;
 
 enum Chatter {}
 

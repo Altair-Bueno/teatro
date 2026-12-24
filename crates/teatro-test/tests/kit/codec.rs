@@ -26,8 +26,8 @@ use teatro::system::SetReminder;
 use teatro::system::SetReminderApi;
 use teatro::system::Start;
 use teatro_postcard::Postcard;
-use teatro_test::CodecCheck;
 use teatro_test::Stage;
+use teatro_test::wire::CodecCheck;
 
 /// Serialises, but never deserialises.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

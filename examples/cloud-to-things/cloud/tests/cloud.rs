@@ -39,8 +39,8 @@ use teatro::Persistence;
 use teatro::system::Publish;
 use teatro::system::TopicApi;
 use teatro_postcard::Postcard;
-use teatro_test::CodecCheck;
 use teatro_test::Stage;
+use teatro_test::wire::CodecCheck;
 
 const NOW: Timestamp = Timestamp(Duration::from_mins(29_425_000));
 
