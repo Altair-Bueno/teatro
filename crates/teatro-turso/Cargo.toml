@@ -12,7 +12,7 @@ publish = false
 tracing = ["dep:tracing"]
 
 [dependencies]
-teatro = { workspace = true, features = ["macros"] }
+teatro = { workspace = true }
 teatro-silo = { workspace = true }
 bon = { workspace = true }
 derive-where = { workspace = true }

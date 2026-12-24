@@ -8,7 +8,7 @@ authors.workspace = true
 publish = false
 
 [dependencies]
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
 
 [lints]

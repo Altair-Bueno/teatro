@@ -12,7 +12,7 @@ description = "The test suite every binding of teatro runs to show it hosts grai
 tracing = ["dep:tracing", "teatro-silo/tracing"]
 
 [dependencies]
-teatro = { workspace = true, features = ["macros"] }
+teatro = { workspace = true }
 teatro-silo = { workspace = true }
 bon = { workspace = true }
 derive-where = { workspace = true }

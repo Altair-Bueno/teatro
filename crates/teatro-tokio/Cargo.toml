@@ -14,14 +14,14 @@ name = "grains"
 path = "tests/tokio/main.rs"
 
 [dependencies]
-teatro = { workspace = true, features = ["macros"] }
+teatro = { workspace = true }
 teatro-silo = { workspace = true }
 derive-where = { workspace = true }
 getrandom = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["serde"] }
 teatro-fixtures = { workspace = true }
 teatro-conformance = { workspace = true, features = ["tracing"] }
 teatro-postcard = { workspace = true }

@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 cloud-to-things-api = { path = "../api" }
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive", "alloc"] }
 
 [dev-dependencies]

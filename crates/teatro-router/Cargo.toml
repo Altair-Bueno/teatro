@@ -9,7 +9,7 @@ publish = false
 description = "The border router of a teatro domain: sessions for untrusted peers, default deny, and pluggable authentication and authorisation."
 
 [dependencies]
-teatro = { workspace = true, features = ["macros"] }
+teatro = { workspace = true }
 teatro-silo = { workspace = true }
 derive-where = { workspace = true }
 bon = { workspace = true }
@@ -18,7 +18,7 @@ futures-util = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["serde"] }
 teatro-conformance = { workspace = true }
 teatro-tokio = { workspace = true }
 teatro-router-certificate = { workspace = true }

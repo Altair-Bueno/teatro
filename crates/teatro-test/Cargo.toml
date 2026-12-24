@@ -22,6 +22,6 @@ workspace = true
 insta = { workspace = true }
 pollster = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["serde"] }
 teatro-postcard = { workspace = true }
 teatro-silo = { workspace = true, features = ["serde"] }

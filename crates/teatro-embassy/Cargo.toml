@@ -14,7 +14,7 @@ name = "binding"
 path = "tests/embassy/main.rs"
 
 [dependencies]
-teatro = { workspace = true, features = ["macros"] }
+teatro = { workspace = true }
 teatro-silo = { workspace = true }
 derive-where = { workspace = true }
 embassy-sync = { workspace = true }

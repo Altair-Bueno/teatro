@@ -12,7 +12,7 @@ bon = { workspace = true, features = ["std"] }
 cloud-to-things-api = { path = "../api" }
 cloud-to-things-cloud = { path = "../cloud" }
 cloud-to-things-runtime = { path = "../runtime" }
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["serde"] }
 teatro-etcd = { workspace = true }
 teatro-postcard = { workspace = true }
 teatro-router = { workspace = true }

@@ -13,7 +13,7 @@ tls = ["etcd-client/tls"]
 tracing = ["dep:tracing"]
 
 [dependencies]
-teatro = { workspace = true, features = ["macros"] }
+teatro = { workspace = true }
 teatro-silo = { workspace = true }
 bon = { workspace = true }
 duplicate = { workspace = true }
@@ -28,7 +28,7 @@ tracing = { workspace = true, optional = true }
 insta = { workspace = true }
 rstest = { workspace = true }
 teatro-fixtures = { workspace = true }
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["serde"] }
 teatro-test = { workspace = true }
 teatro-conformance = { workspace = true }
 teatro-postcard = { workspace = true }

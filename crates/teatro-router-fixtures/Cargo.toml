@@ -9,7 +9,7 @@ publish = false
 description = "The border silo, plugs and peers that the tests of teatro-router and its protocol crates share."
 
 [dependencies]
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["serde"] }
 teatro-postcard = { workspace = true }
 teatro-router = { workspace = true }
 teatro-silo = { workspace = true }

@@ -11,7 +11,7 @@ publish = false
 cloud-to-things-api = { path = "../api" }
 cloud-to-things-edge = { path = "../edge" }
 cloud-to-things-runtime = { path = "../runtime" }
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["serde"] }
 teatro-postcard = { workspace = true }
 teatro-router = { workspace = true }
 teatro-router-certificate = { workspace = true }

@@ -13,7 +13,7 @@ autobenches = false
 bench = false
 
 [dependencies]
-teatro = { workspace = true, features = ["macros", "serde"] }
+teatro = { workspace = true, features = ["serde"] }
 teatro-conformance = { workspace = true }
 teatro-postcard = { workspace = true }
 teatro-silo = { workspace = true }
