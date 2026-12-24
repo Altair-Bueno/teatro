@@ -1,315 +1,405 @@
 //! Starting the activator of an interface and telling it of its silo, and
 //! reaching grains that other silos host.
 
-macro_rules! activators {
-    (
-        $doc:literal,
-        $flavor:ident,
-        $dispatch:ident,
-        $spawn:ident :: $method:ident,
-        $task:ty,
-        $kind:ty,
-        [$($extra:tt)*],
-        [$($activated:tt)*],
-        [$($stored:tt)*],
-        [$($interface:tt)*],
-        [$($handback:tt)*]
-    ) => {
-        pub(in crate::activation) mod $flavor {
-            use alloc::boxed::Box;
-            use alloc::vec::Vec;
-            use core::hash::Hash;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::future::ready;
+use core::hash::Hash;
+use core::marker::PhantomData;
 
-            use teatro::runtime::{Decode, Encode, Fingerprint};
-            use teatro::{Anywhere, NextTo, Worker};
+use teatro::Anywhere;
+use teatro::GrainInterface;
+use teatro::NextTo;
+use teatro::Worker;
+use teatro::runtime::Decode;
+use teatro::runtime::Fingerprint;
+use teatro::system::SpawnApi;
 
-            use crate::activation::pinned_task;
-            use crate::activation::prelude::*;
-            use crate::activator::Mode;
-            use crate::backlog::Backlog;
-            use crate::binding::{Capacity, Route, Silo, $spawn};
-            use crate::cluster::{CodecOf, Seeks, Serves};
-            use crate::config::{Deferral, HostConfig, Locating};
-            use crate::delivery;
-            use crate::delivery::Delivery;
-            use crate::host::{Activate, Boot, Lineage, Places};
-            use crate::placement::Placed;
-            use crate::spawner::{Refused, spawn_detached};
+use crate::activation::pinned::PinnedLoop;
+use crate::activation::pinned_task;
+use crate::activator::Activator;
+use crate::activator::ActivatorApi;
+use crate::activator::Fence;
+use crate::activator::Mode;
+use crate::activator::Relocated;
+use crate::attempt::CarriesAway;
+use crate::backlog::Backlog;
+use crate::binding::Binding;
+use crate::binding::Capacity;
+use crate::binding::Channels as _;
+use crate::binding::Route;
+use crate::binding::SendChannels;
+use crate::binding::SendTask;
+use crate::binding::Silo;
+use crate::cluster::BufferOf;
+use crate::cluster::CodecOf;
+use crate::cluster::Handover;
+use crate::cluster::PeerOf;
+use crate::cluster::Seeks;
+use crate::cluster::Serves;
+use crate::config::Deferral;
+use crate::config::HostConfig;
+use crate::config::Locating;
+use crate::delivery;
+use crate::delivery::Delivery;
+use crate::flavor::Carries;
+use crate::flavor::Flavor;
+use crate::flavor::Job;
+use crate::flavor::Makes;
+use crate::flavor::Shared;
+use crate::flavor::Spawns;
+use crate::host::Activate;
+use crate::host::Asker;
+use crate::host::Boot;
+use crate::host::ChannelsOf;
+use crate::host::Envelope;
+use crate::host::Host;
+use crate::host::Inbox;
+use crate::host::Lineage;
+use crate::host::Mail;
+use crate::host::Mailbox;
+use crate::host::Places;
+use crate::host::Standing;
+use crate::host::StandingSender;
+use crate::placement::Placed;
+use crate::spawner::Refused;
+use crate::spawner::spawn_detached;
 
-            fn placed<G, S>() -> Places<Of<G>, S>
-            where
-                G: teatro::Grain,
-                S: Silo,
-                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
-            {
-                Places {
-                    allows: <<Of<G> as GrainInterface>::Placement as Placed<S, Of<G>>>::allows,
-                    eligible: <<Of<G> as GrainInterface>::Placement as Placed<S, Of<G>>>::eligible,
-                }
-            }
+/// What the activator of `I` on silo `S` reads.
+type Asked<I, S> = ActivatorApi<I, S, Mail<I, S>>;
 
-            /// Start an activator of `I` once the silo is shared, and hand
-            /// back where it is reached, and where it hears of the silo's
-            /// lease and of what its activations lost. One that only finds
-            /// grains on other silos is not started on a silo without a
-            /// network, whose hosts never ask it.
-            fn start_activator<I, S>(
-                boot: &mut Boot<S>,
-                activate: Activate<I, S, $task, Mail<I, S>>,
-                places: Places<I, S>,
-                mode: Mode,
-                config: &HostConfig,
-            ) -> (
-                crate::host::Mailbox<crate::ActivatorApi<I, S, Mail<I, S>>, S>,
-                (crate::host::StandingSender<S>, Asker<S>),
-            )
-            where
-                I: GrainInterface<Key: Hash>,
-                S: Route<I> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
-                $($interface)*
-            {
-                let (fencing, fences) = ChannelsOf::<S>::channel(Capacity::Unbounded);
-                let (asker, asks) = boot.activator_asks();
-                let (starting, started) = (mode == Mode::PerRequest)
-                    .then(|| ChannelsOf::<S>::channel(Capacity::Unbounded))
-                    .unzip();
-                let activator = Activator::new(
-                    activate,
-                    places.allows,
-                    mode,
-                    config.mailbox,
-                    Locating::of(config),
-                    (fences, asker.clone(), starting),
-                );
-                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
-                let backlog = Backlog::new(inbox, asks, config.activator).hearing(started);
-                boot.defer(move |silo| {
-                    if mode == Mode::Remote && silo.network().is_none() {
-                        return Ok(());
-                    }
-                    let running = pinned_task::<$kind, Activator<I, S, $task, Mail<I, S>>, S>(silo, I::NAME, activator, backlog);
-                    silo.binding().$method(running).map_err(|_task| Refused)
-                });
-                match mode {
-                    Mode::PerKey => boot.on_fence(fence::<I, S>),
-                    Mode::PerRequest => {
-                        let leaving = fencing.clone();
-                        boot.on_drain(move |_| {
-                            let _told_before_or_gone =
-                                ChannelsOf::<S>::try_send(&leaving, crate::host::Standing::Leaving);
-                            core::future::ready(())
-                        });
-                    }
-                    Mode::Remote => {}
-                }
-                boot.reach(Fingerprint::interface::<I>(), relocate::<I, S>);
-                (mailbox, (fencing, asker))
-            }
+/// Where the activator of `I` is reached, and where it hears of the silo's
+/// lease and of what its activations lost.
+type Started<I, S> = (Mailbox<Asked<I, S>, S>, (StandingSender<S>, Asker<S>));
 
-            /// Start an activator of `I` once the silo is shared, and build
-            /// the host that reaches it.
-            fn activator_host<I, S>(
-                boot: &mut Boot<S>,
-                activate: Activate<I, S, $task, Mail<I, S>>,
-                places: Places<I, S>,
-                mode: Mode,
-                config: &HostConfig,
-                handover: Option<crate::cluster::Handover<I, S, Mail<I, S>>>,
-            ) -> Host<I, S, Mail<I, S>>
-            where
-                I: GrainInterface<Key: Hash>,
-                S: Route<I> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
-                $($interface)*
-            {
-                let (mailbox, tellers) = start_activator::<I, S>(boot, activate, places, mode, config);
-                let lifetime = (config.idle, Deferral::of(config));
-                Host::activated(mailbox, tellers, places, handover, lifetime, mode == Mode::PerRequest)
-            }
+/// What makes the task of an activation of a grain of `I`.
+type Activating<F, I, S> = Activate<I, S, <F as Flavor>::Boxed<()>, Mail<I, S>>;
 
-            /// Tell the activator of `I` that `from` found that the grain
-            /// with the encoded key `key` lives on `peer`, from a task of the
-            /// silo's spawner, without waiting. A peer wrote the key, so that
-            /// task decodes it too: a codec that panics there costs the
-            /// notice, not the silo its ingress.
-            fn relocate<I, S>(
-                silo: &'static S,
-                from: crate::PeerOf<S>,
-                key: crate::BufferOf<S>,
-                peer: crate::PeerOf<S>,
-            ) -> bool
-            where
-                I: GrainInterface<Key: Hash>,
-                S: Route<I> + Route<SpawnApi<$task>>,
-                CodecOf<S>: Decode<I::Key>,
-                $($interface)*
-            {
-                let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
-                    return false;
-                };
-                let telling: $task = Box::pin(async move {
-                    let decoded = silo
-                        .network()
-                        .and_then(|network| network.codec.decode(key.as_ref()).ok());
-                    let Some(key) = decoded else {
-                        return;
-                    };
-                    let until = delivery::until(silo, None);
-                    let relocated = crate::activator::Relocated::<I, S> { key, peer, from };
-                    let _activator_gone = Delivery::<$kind>::offer(silo, activator, until, relocated, |msg| {
-                        Envelope::internal((), msg.into())
-                    })
-                    .await;
-                });
-                spawn_detached(silo, telling)
-            }
-
-            /// Tell the activator of `I` how the silo's lease stands: it
-            /// reads it before its next turn, and is woken for one unless
-            /// its mailbox already holds the message that starts it.
-            fn fence<I, S>(silo: &'static S, standing: crate::host::Standing)
-            where
-                I: GrainInterface<Key: Hash>,
-                S: Route<I> + Route<SpawnApi<$task>>,
-                $($interface)*
-            {
-                let host = Route::<I>::host(silo);
-                let (Some(fencing), Some(activator)) = (host.fencing(), host.activator()) else {
-                    return;
-                };
-                let _activator_gone = ChannelsOf::<S>::try_send(fencing, standing);
-                let wake = Envelope::internal((), crate::activator::Fence.into());
-                let _busy_or_gone = ChannelsOf::<S>::try_send(activator, wake);
-            }
-
-            /// Start the activator of `G`'s interface once the silo is
-            /// shared, serve it to other silos once the silo joins a
-            /// cluster, and build the host that reaches it.
-            pub(in crate::activation) fn activated<G, S>(
-                boot: &mut Boot<S>,
-                activate: Activate<Of<G>, S, $task, Mail<Of<G>, S>>,
-                mode: Mode,
-                config: &HostConfig,
-            ) -> Host<Of<G>, S, Mail<Of<G>, S>>
-            where
-                G: teatro::Grain,
-                S: Route<Of<G>>,
-                S: Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
-                Key<G>: Hash + Send,
-                CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
-                $($extra)*
-                $($activated)*
-            {
-                <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::activated(boot);
-                let handover = <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::handover();
-                activator_host::<Of<G>, S>(boot, activate, placed::<G, S>(), mode, config, handover)
-            }
-
-            /// An activation of a grain this silo never runs.
-            fn never<I: GrainInterface, S: Route<I>>(
-                _: &'static S,
-                _: I::Key,
-                _: Inbox<I, S, Mail<I, S>>,
-                _: Lineage<S>,
-            ) -> $task {
-                Box::pin(async {})
-            }
-
-            /// Where a silo that never runs grains of `I` may run them.
-            fn nowhere<I: GrainInterface, S: Silo>() -> Places<I, S> {
-                Places { allows: |_, _| false, eligible: |_, _, _| Vec::new() }
-            }
-
-            /// Reach grains of `I` that other silos host: the silo runs
-            /// none of them, serves none to other silos, and sends every
-            /// message to the silo the directory names. Without a network,
-            /// messages to them are handed back undelivered.
-            pub fn host_remote<I, S>(boot: &mut Boot<S>, config: HostConfig) -> Host<I, S, Mail<I, S>>
-            where
-                I: GrainInterface<Key: Hash>,
-                S: Route<I> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
-                $($interface)*
-                $($handback)*
-            {
-                boot.route(crate::attempt::$flavor::carried_away::<I, S>);
-                activator_host::<I, S>(boot, never::<I, S>, nowhere::<I, S>(), Mode::Remote, &config, None)
-            }
-
-            /// Start an activator that finds grains of `I` on other silos and
-            /// runs none, for a host that pins others.
-            fn finder<I, S>(
-                boot: &mut Boot<S>,
-                config: &HostConfig,
-            ) -> crate::host::Mailbox<crate::ActivatorApi<I, S, Mail<I, S>>, S>
-            where
-                I: GrainInterface<Key: Hash>,
-                S: Route<I> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
-                $($interface)*
-            {
-                start_activator::<I, S>(boot, never::<I, S>, nowhere::<I, S>(), Mode::Remote, config).0
-            }
-
-            impl<S, I> Seeks<S, I, $task> for Anywhere
-            where
-                Self: Serves<S, I, $task>,
-                I: GrainInterface<Key: Hash>,
-                S: Route<I, Mail = <I as GrainInterface>::Request> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
-                $($interface)*
-            {
-                fn elsewhere(
-                    boot: &mut Boot<S>,
-                    config: &HostConfig,
-                ) -> Option<crate::host::Mailbox<crate::ActivatorApi<I, S>, S>> {
-                    Some(finder::<I, S>(boot, config))
-                }
-            }
-
-            impl<S, I> Seeks<S, I, $task> for Worker
-            where
-                Self: Serves<S, I, $task>,
-                I: GrainInterface<Key: Hash>,
-                S: Route<I, Mail = <I as GrainInterface>::Request> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
-                $($interface)*
-            {
-                fn elsewhere(
-                    boot: &mut Boot<S>,
-                    config: &HostConfig,
-                ) -> Option<crate::host::Mailbox<crate::ActivatorApi<I, S>, S>> {
-                    Some(finder::<I, S>(boot, config))
-                }
-            }
-
-            impl<S, I, C> Seeks<S, I, $task> for NextTo<C>
-            where
-                Self: Serves<S, I, $task>,
-                I: GrainInterface<Key: Hash>,
-                S: Route<I, Mail = <I as GrainInterface>::Request> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
-                $($interface)*
-            {
-                fn elsewhere(
-                    boot: &mut Boot<S>,
-                    config: &HostConfig,
-                ) -> Option<crate::host::Mailbox<crate::ActivatorApi<I, S>, S>> {
-                    Some(finder::<I, S>(boot, config))
-                }
-            }
-        }
-    };
+/// Tells the activator of `I` that `from` found that the grain with the
+/// encoded key `key` lives on `peer`. A peer wrote the key, so this task
+/// decodes it too: a codec that panics there costs the notice, not the silo
+/// its ingress.
+pub(in crate::activation) struct Relocation<I: GrainInterface, S: Route<I>> {
+    silo: &'static S,
+    activator: Mailbox<Asked<I, S>, S>,
+    from: PeerOf<S>,
+    key: BufferOf<S>,
+    peer: PeerOf<S>,
 }
 
-each_flavor!(activators);
+impl<F, I, S> Job<F> for Relocation<I, S>
+where
+    F: Flavor + Carries<Envelope<Asked<I, S>, S>, ChannelsOf<S>>,
+    I: GrainInterface,
+    S: Route<I>,
+    CodecOf<S>: Decode<I::Key>,
+{
+    type Output = ();
+
+    async fn run(self) {
+        let Self {
+            silo,
+            activator,
+            from,
+            key,
+            peer,
+        } = self;
+        let decoded = silo
+            .network()
+            .and_then(|network| network.codec.decode(key.as_ref()).ok());
+        let Some(key) = decoded else {
+            return;
+        };
+        let until = delivery::until(silo, None);
+        let relocated = Relocated::<I, S> { key, peer, from };
+        let _activator_gone = Delivery::<F>::offer(silo, activator, until, relocated, |msg| {
+            Envelope::internal((), msg.into())
+        })
+        .await;
+    }
+}
+
+impl<I, S> Makes<Relocation<I, S>> for Shared
+where
+    I: GrainInterface<Key: Send>,
+    S: Route<I, Binding: Binding<Sleep: Send, Channels: SendChannels>> + Sync,
+    CodecOf<S>: Decode<I::Key>,
+    Mailbox<Asked<I, S>, S>: Send,
+    Envelope<Asked<I, S>, S>: Send,
+{
+    fn task(task: Relocation<I, S>) -> SendTask {
+        Box::pin(Job::<Self>::run(task))
+    }
+}
+
+/// An activation of a grain this silo never runs.
+pub(in crate::activation) struct Never;
+
+impl<F> Job<F> for Never {
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        ready(())
+    }
+}
+
+impl Makes<Never> for Shared {
+    fn task(task: Never) -> SendTask {
+        Box::pin(Job::<Self>::run(task))
+    }
+}
+
+/// A flavour that runs the activator of `I` on silo `S`, and the tasks that
+/// come with it.
+pub(in crate::activation) trait Activates<I: GrainInterface, S: Route<I>>:
+    Spawns<S::Binding>
+    + Makes<PinnedLoop<Activator<I, S, <Self as Flavor>::Boxed<()>, Mail<I, S>>, S>>
+    + Makes<Relocation<I, S>>
+    + Makes<Never>
+{
+}
+
+impl<F, I: GrainInterface, S: Route<I>> Activates<I, S> for F where
+    F: Spawns<S::Binding>
+        + Makes<PinnedLoop<Activator<I, S, <F as Flavor>::Boxed<()>, Mail<I, S>>, S>>
+        + Makes<Relocation<I, S>>
+        + Makes<Never>
+{
+}
+
+/// The activators of `I` on silos `S`, whose tasks are those of flavour `F`.
+struct Activators<F, I, S>(PhantomData<(F, I, S)>);
+
+impl<F, I, S> Activators<F, I, S>
+where
+    F: Activates<I, S>,
+    I: GrainInterface<Key: Hash>,
+    S: Route<I> + Route<SpawnApi<F::Boxed<()>>>,
+{
+    /// Start an activator once the silo is shared. One that only finds grains
+    /// on other silos is not started on a silo without a network, whose hosts
+    /// never ask it.
+    fn start(
+        boot: &mut Boot<S>,
+        activate: Activating<F, I, S>,
+        places: Places<I, S>,
+        mode: Mode,
+        config: &HostConfig,
+    ) -> Started<I, S> {
+        let (fencing, fences) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+        let (asker, asks) = boot.activator_asks();
+        let (starting, started) = (mode == Mode::PerRequest)
+            .then(|| ChannelsOf::<S>::channel(Capacity::Unbounded))
+            .unzip();
+        let activator = Activator::new(
+            activate,
+            places.allows,
+            mode,
+            config.mailbox,
+            Locating::of(config),
+            (fences, asker.clone(), starting),
+        );
+        let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
+        let backlog = Backlog::new(inbox, asks, config.activator).hearing(started);
+        boot.defer(move |silo| {
+            if mode == Mode::Remote && silo.network().is_none() {
+                return Ok(());
+            }
+            let running = pinned_task::<F, _, S>(silo, I::NAME, activator, backlog);
+            F::spawn(silo.binding(), running).map_err(|_task| Refused)
+        });
+        match mode {
+            Mode::PerKey => boot.on_fence(Self::fence),
+            Mode::PerRequest => {
+                let leaving = fencing.clone();
+                boot.on_drain(move |_| {
+                    let _told_before_or_gone =
+                        ChannelsOf::<S>::try_send(&leaving, Standing::Leaving);
+                    ready(())
+                });
+            }
+            Mode::Remote => {}
+        }
+        boot.reach(Fingerprint::interface::<I>(), Self::relocate);
+        (mailbox, (fencing, asker))
+    }
+
+    /// Start an activator once the silo is shared, and build the host that
+    /// reaches it.
+    fn host(
+        boot: &mut Boot<S>,
+        activate: Activating<F, I, S>,
+        places: Places<I, S>,
+        mode: Mode,
+        config: &HostConfig,
+        handover: Option<Handover<I, S, Mail<I, S>>>,
+    ) -> Host<I, S, Mail<I, S>> {
+        let (mailbox, tellers) = Self::start(boot, activate, places, mode, config);
+        let lifetime = (config.idle, Deferral::of(config));
+        Host::activated(
+            mailbox,
+            tellers,
+            places,
+            handover,
+            lifetime,
+            mode == Mode::PerRequest,
+        )
+    }
+
+    /// Have a task of the silo's spawner tell the activator of a
+    /// [`Relocation`], without waiting.
+    fn relocate(silo: &'static S, from: PeerOf<S>, key: BufferOf<S>, peer: PeerOf<S>) -> bool {
+        let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
+            return false;
+        };
+        let telling = F::task(Relocation {
+            silo,
+            activator,
+            from,
+            key,
+            peer,
+        });
+        spawn_detached(silo, telling)
+    }
+
+    /// Tell the activator how the silo's lease stands: it reads it before its
+    /// next turn, and is woken for one unless its mailbox already holds the
+    /// message that starts it.
+    fn fence(silo: &'static S, standing: Standing) {
+        let host = Route::<I>::host(silo);
+        let (Some(fencing), Some(activator)) = (host.fencing(), host.activator()) else {
+            return;
+        };
+        let _activator_gone = ChannelsOf::<S>::try_send(fencing, standing);
+        let wake = Envelope::internal((), Fence.into());
+        let _busy_or_gone = ChannelsOf::<S>::try_send(activator, wake);
+    }
+
+    fn never(_: &'static S, _: I::Key, _: Inbox<I, S, Mail<I, S>>, _: Lineage<S>) -> F::Boxed<()> {
+        F::task(Never)
+    }
+}
+
+/// Start the activator of `I` once the silo is shared, serve it to other
+/// silos once the silo joins a cluster, and build the host that reaches it.
+pub(in crate::activation) fn activated<F, I, S>(
+    boot: &mut Boot<S>,
+    activate: Activating<F, I, S>,
+    mode: Mode,
+    config: &HostConfig,
+) -> Host<I, S, Mail<I, S>>
+where
+    F: Activates<I, S>,
+    I: GrainInterface<Key: Hash, Placement: Placed<S, I> + Serves<S, I, F>>,
+    S: Route<I> + Route<SpawnApi<F::Boxed<()>>>,
+{
+    <I::Placement as Serves<S, I, F>>::activated(boot);
+    let places = Places {
+        allows: <I::Placement as Placed<S, I>>::allows,
+        eligible: <I::Placement as Placed<S, I>>::eligible,
+    };
+    let handover = <I::Placement as Serves<S, I, F>>::handover();
+    Activators::<F, I, S>::host(boot, activate, places, mode, config, handover)
+}
+
+/// Where a silo that never runs grains of `I` may run them.
+fn nowhere<I: GrainInterface, S: Silo>() -> Places<I, S> {
+    Places {
+        allows: |_, _| false,
+        eligible: |_, _, _| Vec::new(),
+    }
+}
+
+/// An interface whose grains on other silos flavour `F` reaches from silo
+/// `S`, as [`shared::host_remote`](crate::shared::host_remote) and
+/// [`local::host_remote`](crate::local::host_remote) do: the bound that lets
+/// code generic over the interface or the silo call them.
+///
+/// Every interface is one whose key is [`Hash`] and crosses silos with the
+/// codec of `S`, which also routes the [`SpawnApi`] of `F` and whose binding
+/// runs the tasks of `F`. For [`Shared`](crate::Shared), what the silo holds
+/// for the interface must be `Send` too. There is nothing to implement.
+pub trait HostRemote<S: Route<Self>, F: Flavor>: GrainInterface {
+    /// Reach the grains of this interface that other silos host.
+    fn host_remote(boot: &mut Boot<S>, config: HostConfig) -> Host<Self, S, Mail<Self, S>>;
+}
+
+impl<F, I, S> HostRemote<S, F> for I
+where
+    F: Activates<I, S> + CarriesAway<I, S>,
+    I: GrainInterface<Key: Hash>,
+    S: Route<I> + Route<SpawnApi<F::Boxed<()>>>,
+{
+    fn host_remote(boot: &mut Boot<S>, config: HostConfig) -> Host<I, S, Mail<I, S>> {
+        boot.route(F::carried_away);
+        let never = Activators::<F, I, S>::never;
+        Activators::<F, I, S>::host(boot, never, nowhere(), Mode::Remote, &config, None)
+    }
+}
+
+/// A placement that has a silo look for pinned grains on others, all of them in
+/// the one way its implementation of [`Seeks`] tells.
+trait Roams {}
+
+impl Roams for Anywhere {}
+impl Roams for Worker {}
+impl<C> Roams for NextTo<C> {}
+
+impl<F, I, P, S> Seeks<S, I, F> for P
+where
+    F: Activates<I, S>,
+    I: GrainInterface<Key: Hash>,
+    P: Roams + Serves<S, I, F>,
+    S: Route<I, Mail = <I as GrainInterface>::Request> + Route<SpawnApi<F::Boxed<()>>>,
+{
+    fn elsewhere(
+        boot: &mut Boot<S>,
+        config: &HostConfig,
+    ) -> Option<Mailbox<ActivatorApi<I, S>, S>> {
+        let never = Activators::<F, I, S>::never;
+        let (finder, _) =
+            Activators::<F, I, S>::start(boot, never, nowhere(), Mode::Remote, config);
+        Some(finder)
+    }
+}
+
+pub(super) mod shared {
+    use super::HostRemote;
+    use crate::binding::Route;
+    use crate::config::HostConfig;
+    use crate::flavor::Shared;
+    use crate::host::Boot;
+    use crate::host::Host;
+    use crate::host::Mail;
+
+    /// Reach grains of `I` that other silos host: the silo runs none of them,
+    /// serves none to other silos, and sends every message to the silo the
+    /// directory names. Without a network, messages to them are handed back
+    /// undelivered.
+    pub fn host_remote<I: HostRemote<S, Shared>, S: Route<I>>(
+        boot: &mut Boot<S>,
+        config: HostConfig,
+    ) -> Host<I, S, Mail<I, S>> {
+        I::host_remote(boot, config)
+    }
+}
+
+pub(super) mod local {
+    use super::HostRemote;
+    use crate::binding::Route;
+    use crate::config::HostConfig;
+    use crate::flavor::Local;
+    use crate::host::Boot;
+    use crate::host::Host;
+    use crate::host::Mail;
+
+    /// [`shared::host_remote`](crate::shared::host_remote), on a silo whose
+    /// tasks stay on the current thread.
+    pub fn host_remote<I: HostRemote<S, Local>, S: Route<I>>(
+        boot: &mut Boot<S>,
+        config: HostConfig,
+    ) -> Host<I, S, Mail<I, S>> {
+        I::host_remote(boot, config)
+    }
+}

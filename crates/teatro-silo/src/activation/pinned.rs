@@ -334,7 +334,7 @@ impl<F, G, S> Pins<S, F> for G
 where
     F: Spawns<S::Binding> + Makes<PinnedLoop<G, S>>,
     G: Pinned,
-    <Of<G> as GrainInterface>::Placement: Seeks<S, Of<G>, F::Boxed<()>>,
+    <Of<G> as GrainInterface>::Placement: Seeks<S, Of<G>, F>,
     Key<G>: Hash,
     S: Silo,
 {
@@ -376,11 +376,11 @@ impl<F, G, S> PinsAll<S, F> for G
 where
     F: Spawns<S::Binding> + Makes<PinnedLoop<G, S>>,
     G: Pinned,
-    <Of<G> as GrainInterface>::Placement: Serves<S, Of<G>, F::Boxed<()>>,
+    <Of<G> as GrainInterface>::Placement: Serves<S, Of<G>, F>,
     S: Silo,
 {
     fn pin_all(self, boot: &mut Boot<S>, config: HostConfig, name: &'static str) -> Host<Of<G>, S> {
-        <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, F::Boxed<()>>>::pinned(boot);
+        <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, F>>::pinned(boot);
         let (mailbox, lane, backlog) = Backlog::open(config.mailbox, boot.asks());
         spawn_at_boot::<F, S>(boot, move |silo| {
             pinned_task::<F, G, S>(silo, name, self, backlog)
@@ -412,7 +412,7 @@ impl<F, G, S> Pools<S, F> for G
 where
     F: Spawns<S::Binding> + Makes<PoolLoop<G, S>>,
     G: Pinned,
-    <Of<G> as GrainInterface>::Placement: Seeks<S, Of<G>, F::Boxed<()>>,
+    <Of<G> as GrainInterface>::Placement: Seeks<S, Of<G>, F>,
     Key<G>: Hash,
     S: Silo,
 {
@@ -447,16 +447,14 @@ fn host_keys<F, G, S, T>(
 where
     F: Spawns<S::Binding>,
     G: Grain,
-    <Of<G> as GrainInterface>::Placement: Seeks<S, Of<G>, F::Boxed<()>>,
+    <Of<G> as GrainInterface>::Placement: Seeks<S, Of<G>, F>,
     Key<G>: Hash,
     S: Silo,
     T: 'static,
 {
-    <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, F::Boxed<()>>>::pinned(boot);
+    <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, F>>::pinned(boot);
     let elsewhere =
-        <<Of<G> as GrainInterface>::Placement as Seeks<S, Of<G>, F::Boxed<()>>>::elsewhere(
-            boot, elsewhere,
-        );
+        <<Of<G> as GrainInterface>::Placement as Seeks<S, Of<G>, F>>::elsewhere(boot, elsewhere);
     let mut mailboxes = HashMap::new();
     let mut lanes = Lanes::default();
     for (key, beside) in keys {

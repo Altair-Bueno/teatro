@@ -11,7 +11,6 @@ macro_rules! virtual_grain {
         [$($extra:tt)*],
         [$($activated:tt)*],
         [$($stored:tt)*],
-        [$($interface:tt)*],
         [$($handback:tt)*]
     ) => {
         pub(in crate::activation) mod $flavor {
@@ -26,7 +25,7 @@ macro_rules! virtual_grain {
             use teatro::{GrainId, Virtual};
 
             use crate::activation::ACTIVATED;
-            use crate::activation::activators::$flavor::activated;
+            use crate::activation::activators::activated;
             use crate::activation::ending::Ending;
             use crate::activation::fence::{Fenceable, Fencing};
             use crate::activation::persist::{Storage, Unsaved};
@@ -368,7 +367,7 @@ macro_rules! virtual_grain {
                     + Route<StoreApi<G>>
                     + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
-                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $kind>,
                 Key<G>: Hash + Send,
                 GrainId<Of<G>>: Hash,
                 CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
@@ -378,7 +377,7 @@ macro_rules! virtual_grain {
                 $($handback)*
             {
                 boot.route(settles::<G, S>);
-                let host = activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config);
+                let host = activated::<$kind, Of<G>, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config);
                 boot.on_retire(Ending::<$kind, Of<G>, S>::drain);
                 host
             }
@@ -406,7 +405,7 @@ macro_rules! virtual_grain {
                     + Route<StoreApi<G>>
                     + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
-                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $kind>,
                 Key<G>: Hash + Send,
                 GrainId<Of<G>>: Hash,
                 CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,

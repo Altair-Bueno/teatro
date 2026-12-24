@@ -41,7 +41,6 @@ macro_rules! each_flavor {
             [],
             [],
             [],
-            [],
             []
         );
 
@@ -116,45 +115,6 @@ macro_rules! each_flavor {
                 <S::Binding as Binding>::Sleep: Send,
                 crate::host::ReplySender<S>: Send,
                 crate::host::ReplyReceiver<S>: Send,
-                crate::host::Asks<S>: Send,
-                Mail<I, S>: Send,
-                Envelope<I, S, Mail<I, S>>: Send,
-                crate::host::Resolution<I, S, Mail<I, S>>: Send,
-                Inbox<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,
-                Inbox<I, S, Mail<I, S>>: Send,
-                Activator<I, S, crate::binding::SendTask, Mail<I, S>>: Send + Sync,
-                Done<S>: Send,
-                Stop<S>: Send,
-                crate::host::Stopper<S>: Send,
-                Finished<S>: Send,
-                crate::host::DeadlineSender<S>: Send,
-                crate::host::DeadlineReceiver<S>: Send,
-                I::Key: Send,
-                crate::host::StandingReceiver<S>: Send,
-                crate::host::Resolver<I, S, Mail<I, S>>: Send,
-                crate::host::Mailbox<I, S, Mail<I, S>>: Send,
-                Ask<S>: Send,
-                Asker<S>: Send,
-                crate::Offer<I, S, Mail<I, S>>: Send,
-                <ChannelsOf<S> as Channels>::Receiver<Parked<I, S, Mail<I, S>>>: Send,
-                Envelope<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
-                Envelope<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
-                crate::host::Mailbox<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
-                crate::host::Mailbox<crate::ActivatorApi<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>, S>: Send,
-                crate::host::Resolution<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
-                crate::host::Resolver<SpawnApi<crate::binding::SendTask>, S, Mail<SpawnApi<crate::binding::SendTask>, S>>: Send,
-                <crate::ActivatorApi<I, S, Mail<I, S>> as GrainInterface>::Request: Send,
-                crate::host::Mailbox<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send + Sync,
-                ChannelsOf<S>: crate::binding::SendChannels,
-                Envelope<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,
-                Envelope<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-                crate::host::Mailbox<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-            ],
-            [
-                S: Sync,
-                <S::Binding as Binding>::Sleep: Send,
-                crate::host::ReplySender<S>: Send,
-                crate::host::ReplyReceiver<S>: Send,
                 crate::host::Mailbox<crate::cluster::CallsApi<S>, S>: Send,
                 Envelope<crate::cluster::CallsApi<S>, S>: Send,
                 crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
@@ -199,6 +159,7 @@ mod stored_turns;
 mod turns;
 mod virtual_grain;
 
+pub use self::activators::HostRemote;
 pub use self::pinned::Pins;
 pub use self::pinned::PinsAll;
 pub use self::pinned::Pools;
@@ -215,7 +176,6 @@ macro_rules! flavor {
         [$($extra:tt)*],
         [$($activated:tt)*],
         [$($stored:tt)*],
-        [$($interface:tt)*],
         [$($handback:tt)*]
     ) => {
         #[doc = $doc]

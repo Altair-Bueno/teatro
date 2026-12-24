@@ -242,6 +242,7 @@ mod topic;
 pub mod trace;
 mod tuple;
 
+pub use activation::HostRemote;
 pub use activation::Pins;
 pub use activation::PinsAll;
 pub use activation::Pools;

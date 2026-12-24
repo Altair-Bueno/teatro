@@ -25,7 +25,6 @@ macro_rules! stateless {
         [$($extra:tt)*],
         [$($activated:tt)*],
         [$($stored:tt)*],
-        [$($interface:tt)*],
         [$($handback:tt)*]
     ) => {
         pub(in crate::activation) mod $flavor {
@@ -37,7 +36,7 @@ macro_rules! stateless {
             use teatro::system::Unrunnable;
 
             use super::Ending;
-            use crate::activation::activators::$flavor::activated;
+            use crate::activation::activators::activated;
             use crate::activation::prelude::*;
             use crate::activation::turns::{Turn, Turns};
             #[cfg(doc)]
@@ -115,14 +114,14 @@ macro_rules! stateless {
                 S: Route<Of<G>, Mail = G::Mailbox>
                     + Route<SpawnApi<$task>>,
                 S::Binding: $spawn,
-                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $task>,
+                <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, $kind>,
                 Key<G>: Hash + Send,
                 CodecOf<S>: Encode<Key<G>> + Decode<Key<G>>,
                 $($extra)*
                 $($activated)*
             {
                 boot.route(crate::attempt::unsettled::<Of<G>, S>);
-                activated::<G, S>(
+                activated::<$kind, Of<G>, S>(
                     boot,
                     activate_stateless::<G, S>,
                     Mode::PerRequest,

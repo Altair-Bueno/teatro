@@ -30,8 +30,9 @@ pub(crate) struct Served<S: Silo> {
     pub(crate) eligibility: Eligibility<S>,
 }
 
-/// How a silo `S` whose tasks are `F` serves the grains of interface `I`
-/// it hosts, which `Self` places, to the other silos of its cluster.
+/// How a silo `S` of flavour `F`, which is [`Local`](crate::Local) or
+/// [`Shared`](crate::Shared), serves the grains of interface `I` it hosts,
+/// which `Self` places, to the other silos of its cluster.
 ///
 /// Hosting a grain serves it once the silo joins a cluster: requests for it
 /// from other silos are decoded with the silo's codec and delivered, and
@@ -71,18 +72,66 @@ impl<S: Silo, I: GrainInterface, F> Serves<S, I, F> for SiloOnly {
     }
 }
 
-/// How a silo `S` whose tasks are `F` that pins or pools some grains of
-/// interface `I`, which `Self` places, reaches those of other keys.
+/// How a silo `S` of flavour `F`, which is [`Local`](crate::Local) or
+/// [`Shared`](crate::Shared), reaches grains of interface `I`, which `Self`
+/// places, when it pins or pools those of other keys.
 ///
 /// They may be pinned on other silos, so a placement that lets a grain live on
-/// another silo has the silo ask the directory where they are, as
-/// [`host_remote`](crate::shared::host_remote) does, and asks that the silo
+/// another silo, as [`Anywhere`](teatro::Anywhere), [`Worker`](teatro::Worker)
+/// and [`NextTo`](teatro::NextTo) do, has the silo ask the directory where they
+/// are, as [`host_remote`](crate::shared::host_remote) does, and asks that the silo
 /// routes `I` with its own requests as [mail](Route::Mail), as every silo
 /// routing what [`pin`](crate::shared::pin) returns does. Grains placed
 /// [`SiloOnly`] are looked for nowhere else, and nothing is asked.
 ///
 /// A placement of one's own that lets grains live on another silo implements
-/// this by delegating to `<Anywhere as Seeks<S, I, F>>::elsewhere`.
+/// this by delegating to that of [`Anywhere`](teatro::Anywhere):
+///
+/// ```
+/// use teatro::{Anywhere, GrainInterface};
+/// use teatro_silo::{ActivatorApi, Boot, HostConfig, Mailbox, Seeks, Serves, Silo};
+///
+/// /// Places grains on silos below ground.
+/// struct Cellar;
+///
+/// # use teatro::runtime::Fingerprint;
+/// # use teatro_silo::{BufferOf, Mail, Route};
+/// # impl<S: Silo, I: GrainInterface, F> Serves<S, I, F> for Cellar
+/// # where
+/// #     Anywhere: Serves<S, I, F>,
+/// # {
+/// #     fn activated(boot: &mut Boot<S>) {
+/// #         <Anywhere as Serves<S, I, F>>::activated(boot);
+/// #     }
+/// #     fn pinned(boot: &mut Boot<S>) {
+/// #         <Anywhere as Serves<S, I, F>>::pinned(boot);
+/// #     }
+/// #     fn handover() -> Option<
+/// #         fn(
+/// #             &'static S,
+/// #             &I::Key,
+/// #             Mail<I, S>,
+/// #         ) -> (Mail<I, S>, Option<(Fingerprint, BufferOf<S>, BufferOf<S>)>),
+/// #     >
+/// #     where
+/// #         S: Route<I>,
+/// #     {
+/// #         <Anywhere as Serves<S, I, F>>::handover()
+/// #     }
+/// # }
+/// impl<S: Silo, I: GrainInterface, F> Seeks<S, I, F> for Cellar
+/// where
+///     Self: Serves<S, I, F>,
+///     Anywhere: Seeks<S, I, F>,
+/// {
+///     fn elsewhere(
+///         boot: &mut Boot<S>,
+///         config: &HostConfig,
+///     ) -> Option<Mailbox<ActivatorApi<I, S>, S>> {
+///         <Anywhere as Seeks<S, I, F>>::elsewhere(boot, config)
+///     }
+/// }
+/// ```
 pub trait Seeks<S: Silo, I: GrainInterface, F>: Serves<S, I, F> {
     /// Start what finds the grains of `I` that other silos pin, once the silo
     /// is shared, as `config` says; `None` when they never live on another
@@ -176,7 +225,7 @@ macro_rules! serve {
                 boot.route(routing);
             }
 
-            impl<S, I> Serves<S, I, $task> for Anywhere
+            impl<S, I> Serves<S, I, $kind> for Anywhere
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
                 S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
@@ -198,7 +247,7 @@ macro_rules! serve {
                 }
             }
 
-            impl<S, I> Serves<S, I, $task> for Worker
+            impl<S, I> Serves<S, I, $kind> for Worker
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
                 S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
@@ -220,7 +269,7 @@ macro_rules! serve {
                 }
             }
 
-            impl<S, I, C> Serves<S, I, $task> for NextTo<C>
+            impl<S, I, C> Serves<S, I, $kind> for NextTo<C>
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
                 S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
@@ -242,7 +291,7 @@ macro_rules! serve {
                 }
             }
 
-            impl<S, I, J> Serves<S, I, $task> for SameAs<J>
+            impl<S, I, J> Serves<S, I, $kind> for SameAs<J>
             where
                 I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
                 S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,

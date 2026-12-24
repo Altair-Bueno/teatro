@@ -26,6 +26,7 @@ use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Route;
 use crate::binding::Silo;
+use crate::channel::Routed;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
 use crate::cluster::PeerOf;
@@ -42,6 +43,13 @@ use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::host::Sink;
 use crate::host::Target;
+
+/// A flavour in which a silo `S` that runs no grains of `J` carries what its
+/// persistent channel holds for them to the silo where each lives.
+pub(crate) trait CarriesAway<J: GrainInterface, S: Silo> {
+    /// The [`Routing`](crate::channel::Routing) of `J` on such a silo.
+    fn carried_away(silo: &'static S) -> Result<Option<Routed<S>>, NotStarted>;
+}
 
 /// The request of an [`Entry`](teatro::system::Entry).
 pub(crate) enum Work<R> {
@@ -190,15 +198,12 @@ where
 
 /// The route of `J` through the silo's persistent channel, if it has one,
 /// whose attempts `carry` hands over.
-fn routed_by<J, S>(
-    silo: &'static S,
-    carry: crate::channel::Carry<S>,
-) -> Option<crate::channel::Routed<S>>
+fn routed_by<J, S>(silo: &'static S, carry: crate::channel::Carry<S>) -> Option<Routed<S>>
 where
     J: GrainInterface,
     S: Route<J>,
 {
-    Route::<J>::channel(silo).map(|_| crate::channel::Routed {
+    Route::<J>::channel(silo).map(|_| Routed {
         interface: Fingerprint::interface::<J>(),
         name: J::NAME,
         version: J::VERSION,
@@ -208,9 +213,7 @@ where
 
 /// Refuse to start a silo that sends to grains of `J` through a persistent
 /// channel, as it hosts one that keeps nothing of what it settled.
-pub(crate) fn unsettled<J, S>(
-    silo: &'static S,
-) -> Result<Option<crate::channel::Routed<S>>, NotStarted>
+pub(crate) fn unsettled<J, S>(silo: &'static S) -> Result<Option<Routed<S>>, NotStarted>
 where
     J: GrainInterface,
     S: Route<J>,
@@ -232,7 +235,6 @@ macro_rules! attempts {
             use teatro::system::SpawnApi;
 
             use super::*;
-            use crate::channel::Routed;
             use crate::cluster::routed;
             use crate::delivery::Need;
             use crate::delivery::Patience;
@@ -493,8 +495,7 @@ macro_rules! attempts {
                 }))
             }
 
-            /// [`carried`], for a silo that runs no grains of `J`.
-            pub(crate) fn carried_away<J, S>(silo: &'static S) -> Result<Option<Routed<S>>, NotStarted>
+            impl<J, S> CarriesAway<J, S> for $kind
             where
                 J: GrainInterface<Key: Hash>,
                 S: Route<J> + Route<SpawnApi<$task>>,
@@ -502,9 +503,11 @@ macro_rules! attempts {
                 $($offer)*
                 $($remote)*
             {
-                Ok(routed_by::<J, S>(silo, |silo, key, attempt, answer| {
-                    carry_with::<J, S, _>(silo, &key, attempt, answer, hand_away::<J, S, _>)
-                }))
+                fn carried_away(silo: &'static S) -> Result<Option<Routed<S>>, NotStarted> {
+                    Ok(routed_by::<J, S>(silo, |silo, key, attempt, answer| {
+                        carry_with::<J, S, _>(silo, &key, attempt, answer, hand_away::<J, S, _>)
+                    }))
+                }
             }
         }
 
