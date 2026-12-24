@@ -14,6 +14,11 @@
 //! [`TopicHosts`] holds, and each type of subscriber takes a `stored` route of
 //! its own. The silo also hosts a [spawner](teatro::system::spawn::SpawnApi).
 //!
+//! [`subscriber`](TopicBuilder::subscriber) takes a topic only if its key is
+//! [`Hash`](core::hash::Hash), its item is [`Clone`] and the silo's codec
+//! encodes both. With [`shared::topic`], what the topic and the silo hold must
+//! also be `Send` and `Sync`.
+//!
 //! ```
 //! # use teatro::LocalDispatch;
 //! # use teatro::grain::{Grain, LocalHandle, Virtual};
@@ -380,6 +385,7 @@ impl<'b, T: Topic, S: Silo, F: Flavor, P, H> TopicBuilder<'b, T, S, F, P, H> {
 ///
 /// Every [`Topic`] is one whose [`Publisher`] and stores `F` pins on `S`, and
 /// whose [`Stream`]s it hosts there. There is nothing to implement.
+#[doc(hidden)]
 pub trait HostsTopic<S: Silo, F: Flavor, P>: Topic + Sized {
     /// Host the publisher and the streams of the topic.
     fn topic(boot: &mut Boot<S>, config: TopicConfig, stores: P)

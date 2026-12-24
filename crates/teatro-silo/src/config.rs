@@ -139,9 +139,9 @@ pub enum Pacing {
 /// How a reminder grain delivers the firings of one reminder and repeats them.
 /// A reminder takes the settings of the silo that starts it and keeps them
 /// wherever its reminder grain lives. Firings are at least once: see
-/// [delivery](crate::reminder#delivery). A firing whose link broke, so that
-/// nobody can tell whether it arrived, counts as failed at once and is sent
-/// again after `retry_every`, so a second turn may run beside the first.
+/// [delivery](crate::reminder#delivery). A firing of which nobody can tell
+/// whether it arrived may still run, so it is sent again only once `ack_wait`
+/// passed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, bon::Builder)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FiringConfig {
@@ -165,8 +165,9 @@ pub struct FiringConfig {
     /// How often a one-shot is delivered before it is given up and reported;
     /// default unbounded. A full mailbox counts, a message the silo cannot
     /// decode does not, and a firing with no outcome in time counts although
-    /// it may still arrive. A store that outlives the silo counts each before
-    /// it leaves, at the price of a save, as it does for a one-shot with a TTL.
+    /// it may still arrive. For a one-shot with a limit or a TTL, a store that
+    /// outlives the silo counts each firing before it leaves, at the price of a
+    /// save.
     #[builder(default = Capacity::Unbounded)]
     pub attempts: Capacity,
 }

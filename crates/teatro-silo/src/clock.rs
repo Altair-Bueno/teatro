@@ -1,8 +1,7 @@
 //! The silo's clock: what wakes a grain at a deadline, also after it retired.
 //!
-//! A silo hosts one clock if any of its grains has
-//! [reminders](crate::reminder), and nothing else is needed from the
-//! application.
+//! A silo whose grains have [reminders](crate::reminder) hosts one clock,
+//! besides their reminder hosts and a spawner.
 //!
 //! # Host the clock
 //!

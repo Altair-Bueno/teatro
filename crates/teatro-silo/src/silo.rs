@@ -309,15 +309,19 @@
 //! A message waits while the grain's mailbox is full, until the response
 //! timeout or the message's time to live. A call gets that timeout once, for
 //! this wait and its reply together. A message is handed back [`Undelivered`]
-//! only when:
+//! when, for example:
 //!
 //! - no grain serves it here,
 //! - its placement forbids it,
 //! - no activation could be started for it,
-//! - its mailbox stayed full, or
+//! - its mailbox stayed full,
 //! - each activation it was offered to had ended before it arrived, as often as
 //!   [`resolve_attempts`](SiloConfig::resolve_attempts) allows or until its
-//!   deadline.
+//!   deadline,
+//! - the silo holding the grain stayed unreachable, fenced or draining until
+//!   the time ran out, or
+//! - a link never confirmed taking it, and it may then still arrive, which
+//!   [`Undelivered::error`](teatro::messaging::Undelivered::error) tells.
 //!
 //! A message to a virtual grain first asks for the grain's activation and then
 //! waits for room in its mailbox, so a busy activation slows only its own

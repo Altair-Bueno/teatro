@@ -8,7 +8,7 @@
 //! | Source                       | State lasts                       | Moves with the grain   |
 //! | ---------------------------- | --------------------------------- | ---------------------- |
 //! | [`MemoryStores`]             | until the silo ends               | no                     |
-//! | `TursoStore` of teatro-turso | as long as its database file      | no                     |
+//! | `TursoStore` of teatro-turso | as long as its database           | to silos that read the same rows |
 //! | `NatsStore` of teatro-nats   | as long as the key-value bucket   | to silos that share it |
 //!
 //! To write a store of your own, for flash or another database, see
@@ -71,8 +71,8 @@
 //! A source says with [`Stores::outlives_silo`] whether what it saved is still
 //! there once the silo ended. `true` is the default. With `false`, as
 //! [`MemoryStores`] answers, a reminder grain
-//! [defers the save of a start](crate::reminder#when-the-table-is-saved). Other
-//! grains are saved before they answer all the same.
+//! [defers the save of a start](crate::reminder#when-the-table-is-saved). It
+//! changes nothing about when other grains are saved.
 //!
 //! Answer `false` only if both hold:
 //!

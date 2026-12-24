@@ -190,10 +190,13 @@
 //!
 //! - A one-shot stays in the table until a turn of its grain handled it. A
 //!   firing that could not leave is sent again after `retry_every`. One that
-//!   was lost or whose turn failed is too, doubling up to `retry_max`. It is
-//!   given up after `attempts`, if limited, or once the message expired. While
-//!   a firing is on its way its outcome decides: the reminder is given up only
-//!   if that is a failure or `ack_wait` passed. The silo then hears it through
+//!   certainly did not run, or whose turn failed, is sent again too, after a
+//!   wait that doubles up to `retry_max`. One whose outcome did not come within
+//!   `ack_wait`, as when nobody can tell whether it arrived, counts as lost
+//!   then and is sent again, although it may still run. It is given up after
+//!   `attempts`, if limited, or once the message expired. While a firing is on
+//!   its way its outcome decides: the reminder is given up only if that is a
+//!   failure or `ack_wait` passed. The silo then hears it through
 //!   [`Silo::undelivered`](crate::silo::Silo::undelivered), as
 //!   [`Refused`](crate::Loss::Refused) if no firing can have run, else as
 //!   [`Lost`](crate::Loss::Lost). It is reported before the table is saved
@@ -227,9 +230,10 @@
 //!
 //! # When the table is saved
 //!
-//! The reminder grain saves its whole table before it answers a start, stop or
-//! end, and before it sends a counted firing: in a store that outlives the
-//! silo, a one-shot with an `attempts` limit or a TTL.
+//! The reminder grain saves its whole table before it answers a stop or the end
+//! of a one-shot. In a store that outlives the silo it also saves before it
+//! answers a start, and before it sends a firing of a one-shot with an
+//! `attempts` limit or a TTL.
 //!
 //! In a store that ends with the silo, a start defers its save. A save the
 //! store then refuses or does not answer loses the reminders started since the
@@ -251,15 +255,21 @@
 //! It lives on silos where the target grain may live too. A silo that only
 //! reaches the grain, with [`host_remote`](crate::local::host_remote), starts and
 //! stops its reminders but never holds them. A start for a grain no silo can
-//! host is answered with no reply.
+//! host is answered with no reply. By default a silo that starts a reminder
+//! claims its reminder grain for itself, if it may host it and no silo holds it
+//! yet, rather than asking the directory where to place it
+//! ([`prefer_own_silo`](crate::host::HostConfig::prefer_own_silo)).
 //!
 //! # Drains and crashes
 //!
 //! At a drain, [the silo's clock](crate::clock#drain) tells each reminder grain
 //! it wakes that it is due, on the silo where it lives next. With a shared
 //! store the reminders go on there, a firing that fell due during the move late
-//! by at most the move. With a store per silo they are lost, and counted in
-//! [`Drained::unwoken`](crate::lifecycle::Drained::unwoken). A silo whose clock
+//! by at most the move. With a store per silo they are lost: the next silo's
+//! reminder grain starts with an empty table, and the drain does not count
+//! them, so it may still be clean.
+//! [`Drained::unwoken`](crate::lifecycle::Drained::unwoken) counts only the
+//! grains that no silo could take. A silo whose clock
 //! is full, or that lacks the time since the Unix epoch, leaves the grain
 //! unanswered, so the draining silo asks again. A fenced silo's clock waits out
 //! the fence.

@@ -6,9 +6,10 @@
 //! sets up the subscriber.
 //!
 //! A turn whose sender awaits the reply has the sender's span as parent. A
-//! one-way message's sender is linked as *follows from*, not as parent, since a
-//! subscriber keeps parents open. With the `opentelemetry` feature spans are
-//! also linked across silos: see [`trace::opentelemetry`](crate::trace::opentelemetry).
+//! one-way message's sender is not the turn's `tracing` parent, since a
+//! subscriber keeps parents open; the turn *follows from* it. With the
+//! `opentelemetry` feature spans are also linked across silos: see
+//! [`trace::opentelemetry`](crate::trace::opentelemetry).
 
 use core::any::type_name;
 use core::fmt;

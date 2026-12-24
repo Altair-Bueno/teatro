@@ -191,10 +191,11 @@
 //! new frame.
 //!
 //! A message to a grain whose silo cannot be reached, is fenced or is draining
-//! waits and is tried again, until its deadline or the response timeout, and
-//! is then given up. A sender cannot count on its messages arriving in the
-//! order it sent them. A one-way message that must take effect goes through a
-//! persistent channel.
+//! waits and is tried again, until its deadline, or the response timeout if it
+//! has none, and is then given up. It is given up sooner once the directory
+//! names no silo for the grain, unless a drain is the reason. A sender cannot
+//! count on its messages arriving in the order it sent them. A one-way message
+//! that must take effect goes through a persistent channel.
 //!
 //! # Leaving
 //!

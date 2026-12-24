@@ -10,7 +10,8 @@
 //! A silo hosts one channel at most, with [`shared::channel`]
 //! or [`local::channel`]. It also routes
 //! [`LogApi`](teatro::system::log::LogApi) to a log, which decides what the
-//! messages survive; `MessageLog` of teatro-turso keeps them in a database.
+//! messages survive. `MessageLog` of teatro-turso keeps them in a database,
+//! and `NatsLog` of teatro-nats in a JetStream stream.
 //! `through` in [`routes!`](crate::routes) sends the one-way messages for an
 //! interface through the channel.
 //!
@@ -159,11 +160,13 @@
 //! # What the sender hears
 //!
 //! `Ok` says that the log stored the message, not that the grain ran it. The
-//! channel stores together the messages that are waiting together. A send that
-//! fails as refused is not stored and never runs, as when the channel had no
-//! room or the sender's time ran out before the message went to the log. A
-//! send that fails as lost may be stored, and then runs. When the log did not
-//! answer, the channel stores nothing more until the log says what it holds.
+//! channel has its log store the messages that wait together, one request at a
+//! time, within [`ReplayConfig::append_entries`] and
+//! [`ReplayConfig::append_bytes`]. A send that fails as refused is not stored
+//! and never runs, as when the channel had no room or the sender's time ran out
+//! before the message went to the log. A send that fails as lost may be stored,
+//! and then runs. When the log fails at a request or does not answer it, the
+//! channel asks which log it is, and while it asks, it stores nothing.
 //!
 //! # When a message runs
 //!

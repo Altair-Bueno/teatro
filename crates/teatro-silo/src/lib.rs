@@ -125,7 +125,7 @@
 //! | run reminders                                              | [`reminder`]                  |
 //! | publish to subscribers                                     | [`topic`]                     |
 //! | keep messages through a crash                              | [`channel`]                   |
-//! | set the clock that reminders and channels wait on          | [`clock`]                     |
+//! | set the clock that reminders wait on                       | [`clock`]                     |
 //! | join silos into a cluster                                  | [`cluster`]                   |
 //! | write a binding for another executor                       | [`binding`]                   |
 //! | give a silo in a cluster its secret                        | [`seed`]                      |

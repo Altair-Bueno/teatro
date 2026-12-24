@@ -7,8 +7,9 @@
 //!
 //! A binding gives a silo its channels, its time and its tasks:
 //!
-//! 1. Implement [`Channels`] for the executor's channels. Any multi-producer,
-//!    single-consumer channel whose senders can wait for room will do.
+//! 1. Implement [`Channels`] for the executor's channels: multi-producer,
+//!    single-consumer ones, whose senders can wait for room and reserve it, and
+//!    whose receiver can refuse further values.
 //! 2. Implement [`Binding`]: a monotonic clock and a sleep.
 //! 3. Implement [`SpawnLocal`] to host grains with [`local`](crate::local), and
 //!    [`Spawn`] to host them with [`shared`](crate::shared). `shared` also
@@ -299,5 +300,4 @@ pub trait SendChannels: Channels {
     ) -> impl Future<Output = Option<Self::Permit<'_, T>>> + Send;
 }
 
-#[doc(hidden)]
 pub use crate::crash::Fatal;
