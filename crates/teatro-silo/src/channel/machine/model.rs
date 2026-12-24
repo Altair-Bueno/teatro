@@ -37,6 +37,7 @@ use teatro::system::Waiting;
 use super::Deletion;
 use super::Machine;
 use super::Order;
+use super::State;
 use super::Step;
 use super::Stored;
 use super::Ticket;
@@ -605,7 +606,9 @@ impl World {
             assert!(self.sent[number].gone, "it is stored");
             return;
         };
-        assert_eq!(position, at, "{number} is elsewhere");
+        // Until the channel hears of another log, it means the one before.
+        let known = self.machine.channel == Some(self.log.channel);
+        assert!(!known || position == at, "{number} is elsewhere");
         let expired = entry.expires;
         let expired = expired.is_some_and(|expires| expires <= self.wall());
         let era = self.era();
@@ -790,7 +793,10 @@ impl World {
                 let line = line(number.map_or(0, |number| self.sent[number].grain));
                 let hasty = self.maybe(|left| &mut left.hasty);
                 let until = self.now + if hasty { SECOND } else { 100 * SECOND };
-                let known = self.machine.is_open() && self.machine.newest >= Some(position);
+                let mut deleting = self.machine.deleting.iter();
+                let joins = deleting.any(|it| it.is(&line, position));
+                let serving = matches!(self.machine.state, State::Serving);
+                let known = joins || (serving && self.machine.newest >= Some(position));
                 self.deletes.push(Delete {
                     era: self.era(),
                     position,
@@ -819,13 +825,6 @@ impl World {
                 self.left.replaced -= 1;
                 self.replace();
                 self.renamed = true;
-                // What the log before answered may still arrive.
-                for pending in &mut self.pending {
-                    if pending.open && !matches!(pending.request, Request::Attempt(..)) {
-                        pending.open = false;
-                        pending.reply = (!pending.told).then_some(Reply::Failed);
-                    }
-                }
             }
             Event::Watch => {
                 self.left.watches -= 1;
@@ -840,21 +839,32 @@ impl World {
     }
 
     /// The log is another now: an empty one, or a copy, with or without what it
-    /// was asked to store last.
+    /// was asked to store last, or one with the same messages the other way
+    /// round, so that they are at positions that others had.
     fn replace(&mut self) {
         self.logs += 1;
         let before = mem::replace(&mut self.log, Log::new(self.logs));
-        let copied = self.choices.pick(3);
-        if copied > 0 {
+        let copied = self.choices.pick(4);
+        if copied == 1 || copied == 2 {
             self.log.next = before.next;
         }
-        for (position, entry) in before.entries {
+        let mut entries: Vec<_> = before.entries.into_iter().collect();
+        if copied == 3 {
+            entries.reverse();
+        }
+        for (position, entry) in entries {
             let number = number(&entry);
             let sent = &mut self.sent[number];
             if copied == 0 || (copied == 1 && self.storing.contains(&number)) {
                 sent.gone = true;
                 continue;
             }
+            let position = if copied == 3 {
+                self.log.next += 1;
+                self.log.next - 1
+            } else {
+                position
+            };
             sent.at = Some((self.log.channel, position));
             sent.deleted = None;
             self.log.entries.insert(position, entry);
@@ -906,16 +916,28 @@ impl World {
                 Reply::Failed
             }
             Request::Identify(_) => {
-                self.renamed = false;
-                let reply = Reply::Identity(Identity {
+                let renamed = mem::take(&mut self.renamed);
+                // It hears the requests in the order they were sent in. Those
+                // before this one came to nothing if it was another log by
+                // then, and what it has not stored by now, it never will.
+                for before in &mut self.pending[..at] {
+                    let over = match before.request {
+                        Request::Attempt(..) => false,
+                        Request::Identify(_) | Request::Append(..) => true,
+                        Request::List(..)
+                        | Request::Read(..)
+                        | Request::Forget(..)
+                        | Request::Find(_) => renamed,
+                    };
+                    if before.open && over {
+                        before.open = false;
+                        before.reply = (!before.told).then_some(Reply::Failed);
+                    }
+                }
+                Reply::Identity(Identity {
                     channel: log.channel,
                     newest: log.next.checked_sub(1),
-                });
-                // What it has not stored by now, it never will.
-                for pending in &mut self.pending {
-                    pending.open &= !matches!(pending.request, Request::Append(..));
-                }
-                reply
+                })
             }
             Request::List(_, lines) => {
                 assert_eq!(lines.limit, NonZeroUsize::MIN);
@@ -1642,6 +1664,98 @@ fn a_log_that_fails_a_request_is_asked_once_which_it_is(
         }
     }
     assert_eq!(questions(&steps(&mut machine)).len(), times);
+}
+
+/// Two grains have a message stored. The first one's is attempted, and the
+/// read of the other's fails, so that the log is asked which it is.
+fn doubted() -> (Machine<usize, ()>, Ticket, u64) {
+    let now = Duration::ZERO;
+    let mut machine = machine(config(1), 0);
+    open(&mut machine, 1);
+    let (first, entry) = store_one(&mut machine);
+    machine.read(first, Some(vec![entry]), Some(EPOCH), now);
+    let Some(Step::Do(Order::Attempt(attempt, _))) = steps(&mut machine).pop() else {
+        panic!("it is not attempted");
+    };
+    let message = Unsettled {
+        line: line(1),
+        message: fingerprint(1),
+        payload: Vec::new(),
+        expires: None,
+    };
+    machine.send(message, SECOND, 1);
+    let (batch, _) = append(&steps(&mut machine)).expect("one waits");
+    machine.appended(batch, Stored::From(1), now);
+    let Some(Step::Do(Order::Read(second, _))) = steps(&mut machine).pop() else {
+        panic!("it is not read");
+    };
+    machine.read(second, None, Some(EPOCH), now);
+    let asked = steps(&mut machine);
+    let [Step::Do(Order::Identify(question))] = asked[..] else {
+        panic!("{asked:?}");
+    };
+    (machine, attempt, question)
+}
+
+/// Another log would serve again from the moment it was asked, and may have
+/// other messages at the same positions.
+#[test]
+fn a_log_is_sent_nothing_until_it_said_which_it_is() {
+    let (mut machine, attempt, question) = doubted();
+    let progress = Progress {
+        settled: Some(0),
+        ..Progress::default()
+    };
+    let ran = [(0, fingerprint(0))];
+    machine.attempted(&attempt, &ran, Some(&progress), Duration::ZERO);
+    // By then the other line is due to be read again.
+    let now = 2 * SECOND;
+    assert_eq!(steps_at(&mut machine, now), []);
+    assert_eq!(machine.wake_at(), None);
+
+    machine.identified(question, Some(identity(1, Some(1))), now);
+    let asked = steps_at(&mut machine, now);
+    let forgets =
+        |step: &Step<_, _>| matches!(step, Step::Do(Order::Forget(it, _)) if it.line == line(0));
+    let reads =
+        |step: &Step<_, _>| matches!(step, Step::Do(Order::Read(it, _)) if it.line == line(1));
+    assert!(asked.iter().any(forgets), "{asked:?}");
+    assert!(asked.iter().any(reads), "{asked:?}");
+}
+
+#[test]
+fn nothing_is_deleted_until_the_log_said_which_it_is() {
+    let now = Duration::ZERO;
+    let (mut machine, _, question) = doubted();
+    machine.delete(line(0), 0, SECOND, ());
+    let refused = Step::Deleted((), Err(Loss::Refused));
+    assert_eq!(steps(&mut machine), [refused]);
+    machine.identified(question, Some(identity(1, Some(1))), now);
+    machine.delete(line(0), 0, SECOND, ());
+    let asked = steps(&mut machine);
+    let found = |step: &Step<_, _>| matches!(step, Step::Do(Order::Find(_)));
+    assert!(asked.iter().any(found), "{asked:?}");
+}
+
+/// Whoever asks for a deletion that is under way hears what comes of it.
+#[test]
+fn a_deletion_under_way_is_joined_while_the_log_is_in_doubt() {
+    let now = Duration::ZERO;
+    let mut machine = machine(config(1), 0);
+    open(&mut machine, 1);
+    let (ticket, entry) = store_one(&mut machine);
+    machine.delete(line(0), 0, SECOND, ());
+    let Some(Step::Do(Order::Find(deletion))) = steps(&mut machine).pop() else {
+        panic!("it is not looked for");
+    };
+    machine.found(deletion, Some(&[entry]), now);
+    machine.read(ticket, None, Some(EPOCH), now);
+    assert_eq!(questions(&steps(&mut machine)).len(), 1);
+    machine.delete(line(0), 0, 2 * SECOND, ());
+    assert_eq!(steps(&mut machine), []);
+    let lost = Step::Deleted((), Err(Loss::Lost));
+    assert_eq!(steps_at(&mut machine, SECOND), [lost]);
+    assert_eq!(machine.wake_at(), Some(2 * SECOND));
 }
 
 /// The log fails every read and says each time that it is the same.

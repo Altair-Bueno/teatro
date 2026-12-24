@@ -37,14 +37,16 @@ use teatro_core::runtime::Fingerprint;
 ///   grains settled would be given out again, and those messages dropped.
 ///
 ///   It may get a new one while a channel uses it, with or without entries. It
-///   then has to fail everything else until it was asked [`Identify`]: the
-///   channel asks again after a request that failed or had no answer, so one
-///   that has nothing to do does not notice. Then it goes on with what this log
-///   has: whoever waited for an [`Append`] hears that its
-///   message may be [lost](crate::Loss::Lost), as a copy may hold it. Entries of
-///   the log before that this one lacks are gone, and as the channel no longer
-///   has them it can only trace an error. Those a grain settled before the log
-///   was copied, and that the copy still holds, run once more.
+///   then has to fail everything else until it was asked [`Identify`], also
+///   what was sent to the log before and is still to be done. The channel asks
+///   again after a request that failed or had no answer, so one that has
+///   nothing to do does not notice, and sends nothing else until it has the
+///   answer, as its positions may be those of other messages here. Then it
+///   goes on with what this log has: whoever waited for an [`Append`] hears
+///   that its message may be [lost](crate::Loss::Lost), as a copy may hold it.
+///   Entries of the log before that this one lacks are gone, and as the channel
+///   no longer has them it can only trace an error. Those a grain settled
+///   before the log was copied, and that the copy still holds, run once more.
 ///
 /// A turn may fail, or never be answered. Then nothing is known:
 ///

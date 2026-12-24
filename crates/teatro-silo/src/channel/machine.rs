@@ -163,7 +163,7 @@ enum State {
     Serving,
     /// The log failed at something: it asks again which log it is, as it may
     /// be another. If it was to store a batch, the newest position tells
-    /// whether it did.
+    /// whether it did. Nothing else is sent to it meanwhile.
     InDoubt,
 }
 
@@ -301,17 +301,18 @@ impl<S, D> Machine<S, D> {
 
     /// Delete the entry of `line` at `position`. The `asker` hears of it once
     /// the log forgot it, or at `until`, though it is deleted after that all
-    /// the same. All who ask meanwhile hear the same. Nothing is done while the
-    /// lines of the log are not all read, nor for a position that it is not
-    /// known to have given out: an entry may be there that nobody finds yet.
+    /// the same. All who ask meanwhile hear the same. Otherwise nothing is done
+    /// while the lines of the log are not all read or it is asked which it is,
+    /// nor for a position that it is not known to have given out: an entry may
+    /// be there that nobody finds yet.
     pub(crate) fn delete(&mut self, line: Line, position: u64, until: Duration, asker: D) {
-        if !self.is_open() || self.newest.is_none_or(|newest| position > newest) {
-            let refused = Err(Loss::Refused);
-            return self.steps.push_back(Step::Deleted(asker, refused));
-        }
         let mut deleting = self.deleting.iter_mut();
         if let Some(deleting) = deleting.find(|it| it.is(&line, position)) {
             return deleting.askers.push((until, asker));
+        }
+        if !self.is_serving() || self.newest.is_none_or(|newest| position > newest) {
+            let refused = Err(Loss::Refused);
+            return self.steps.push_back(Step::Deleted(asker, refused));
         }
         self.deleting.push(Deleting {
             line: line.clone(),
@@ -374,7 +375,7 @@ impl<S, D> Machine<S, D> {
             Question::Due(at) => Some(at),
             Question::None | Question::Asked(_) => None,
         };
-        let schedule = self.schedule.wake_at().filter(|_| self.is_open());
+        let schedule = self.schedule.wake_at().filter(|_| self.is_serving());
         let sender = self.ends.first().map(|&(until, _)| until);
         let askers = self.deleting.iter().flat_map(|it| &it.askers);
         let asker = askers.map(|&(until, _)| until).min();
@@ -653,6 +654,13 @@ impl<S, D> Machine<S, D> {
         matches!(self.state, State::Serving | State::InDoubt)
     }
 
+    /// Whether the log may be sent anything but a question. While it is asked
+    /// which it is, it may be another, which serves from then on and has other
+    /// entries at the positions known here.
+    const fn is_serving(&self) -> bool {
+        matches!(self.state, State::Serving)
+    }
+
     const fn number(&mut self) -> u64 {
         let number = self.next;
         self.next += 1;
@@ -819,7 +827,7 @@ impl<S, D> Machine<S, D> {
 
     /// What the schedule has due.
     fn work(&mut self, now: Duration) -> Option<Step<S, D>> {
-        if !self.is_open() {
+        if !self.is_serving() {
             return None;
         }
         let step = self.schedule.next(now)?;

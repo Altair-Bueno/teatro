@@ -101,10 +101,11 @@ impl<S: Silo> Client<S> {
     ///
     /// [`CallError::Refused`] when nothing was deleted: this silo routes `J`
     /// through no persistent channel, or the channel had no room for the
-    /// request, has not read yet what its log holds, got no answer from the
-    /// log, or knows of no message as new as `position`. Another error when it
-    /// was not known in time what the log did: the message may be gone or not,
-    /// and asking again is safe.
+    /// request, has not read yet what its log holds, waits for the log to say
+    /// which it is after it failed at something, got no answer from the log, or
+    /// knows of no message as new as `position`. Another error when it was not
+    /// known in time what the log did: the message may be gone or not, and
+    /// asking again is safe.
     pub fn delete_entry_local<J>(
         &self,
         to: &GrainId<J>,

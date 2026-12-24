@@ -777,10 +777,13 @@ pub struct ReplayConfig {
     /// fails when its grain just moved to another silo, so a long wait delays
     /// the messages of every grain that moves.
     ///
-    /// The channel also asks its log which it is when the log fails to read or
-    /// to forget entries, and stores nothing until that is answered. While the
-    /// log goes on failing so but says that it is the same, it is asked again
-    /// after this long at the earliest.
+    /// The channel also asks its log which it is when the log fails at a
+    /// request or does not answer it, and sends it nothing else until that is
+    /// answered. Meanwhile no message is stored or deleted, and those it did
+    /// not read yet wait for their attempt. While the log goes on failing but
+    /// says that it is the same, it is asked again after this long at the
+    /// earliest, unless an [`Append`](teatro::system::Append) had no answer:
+    /// then it is asked at once.
     #[builder(default = Duration::from_millis(100))]
     pub retry_every: Duration,
     /// The longest such wait, which is also how often an entry that its grain
