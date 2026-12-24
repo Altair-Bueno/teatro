@@ -10,6 +10,7 @@ use core::num::NonZeroU64;
 use core::num::NonZeroU128;
 use core::time::Duration;
 
+use futures_util::FutureExt as _;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::trace::InMemorySpanExporter;
 use opentelemetry_sdk::trace::SdkTracerProvider;
@@ -66,6 +67,7 @@ use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
+use teatro_silo::NotStarted;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
@@ -209,6 +211,7 @@ fn member(
     hosts: bool,
     shared: Option<&'static Pool>,
     peers: Vec<(KitPeer, Frames)>,
+    spawns: bool,
 ) -> (&'static Pool, Boot<Pool>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
@@ -239,7 +242,11 @@ fn member(
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
             .build(),
-        spawner: shared::spawner(&mut boot, config()),
+        spawner: if spawns {
+            shared::spawner(&mut boot, config())
+        } else {
+            Host::nothing()
+        },
         tallies,
         store,
         claims,
@@ -269,8 +276,8 @@ fn pool(left_hosts: bool, right_hosts: bool) -> (Client<Pool>, Client<Pool>) {
     let (to_left, left_frames) = TokioChannels::channel(Capacity::Unbounded);
     let (to_right, right_frames) = TokioChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
-    let (left, left_boot) = member(binding.clone(), LEFT, left_hosts, None, peers());
-    let (right, right_boot) = member(binding, RIGHT, right_hosts, Some(left), peers());
+    let (left, left_boot) = member(binding.clone(), LEFT, left_hosts, None, peers(), true);
+    let (right, right_boot) = member(binding, RIGHT, right_hosts, Some(left), peers(), true);
     let _left_running = left_boot.start(left).unwrap();
     let _right_running = right_boot.start(right).unwrap();
     read(left, left_frames);
@@ -384,7 +391,7 @@ async fn replies_carry_the_trace_context_of_their_call() {
     });
     let binding = Tokio::new(tokio::runtime::Handle::current());
     let (to_left, mut left_frames) = TokioChannels::channel(Capacity::Unbounded);
-    let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)]);
+    let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)], true);
     let _running = boot.start(silo).unwrap();
     let mut buf = [0; 16];
     let written = Encode::<u32>::encode(&Postcard, &7, &mut buf).unwrap();
@@ -443,7 +450,7 @@ async fn send_grains_have_one_activation_across_silos() {
 async fn calls_with_silo_only_messages_from_other_silos_are_refused() {
     let binding = Tokio::new(tokio::runtime::Handle::current());
     let (to_left, mut left_frames) = TokioChannels::channel(Capacity::Unbounded);
-    let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)]);
+    let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)], true);
     let _running = boot.start(silo).unwrap();
     let mut buf = [0; 16];
     let written = Encode::<u32>::encode(&Postcard, &7, &mut buf).unwrap();
@@ -553,4 +560,19 @@ async fn turns_on_other_silos_continue_the_trace_of_their_message() {
     assert_eq!(turn.span_context.trace_id(), sent.span_context.trace_id());
     assert_eq!(turn.parent_span_id, sent.span_context.span_id());
     provider.shutdown().unwrap();
+}
+
+/// A silo of `Send` grains needs a spawner to join a cluster too.
+#[tokio::test]
+async fn a_send_silo_in_a_cluster_needs_a_spawner() {
+    let binding = Tokio::new(tokio::runtime::Handle::current());
+    let (silo, boot) = member(binding.clone(), LEFT, true, None, Vec::new(), false);
+    assert_eq!(boot.start(silo).err(), Some(NotStarted::NoSpawner));
+    let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, Vec::new());
+    let claims = GrainId::<KitClaimsApi>::new(LEFT);
+    let asked = Client::new(silo).request(&claims, locate).now_or_never();
+    assert!(matches!(asked, Some(Err(_))), "a grain started");
+
+    let (silo, boot) = member(binding, LEFT, true, None, Vec::new(), true);
+    assert!(boot.start(silo).is_ok());
 }

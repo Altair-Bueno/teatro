@@ -374,7 +374,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
     }
 
     /// The mailbox of the pinned grain `key`.
-    fn mailbox(&self, silo: &'static S, key: &I::Key) -> Option<&Mailbox<I, S, R>> {
+    pub(crate) fn mailbox(&self, silo: &'static S, key: &I::Key) -> Option<&Mailbox<I, S, R>> {
         match self.target(silo, key) {
             Target::Refused | Target::Activator(_) => None,
             Target::Grain(mailbox) => Some(mailbox),

@@ -37,7 +37,7 @@ pub struct Boot<S: Silo> {
     retiring: Vec<RetireHook<S>>,
     waits: Waits<S>,
     hooks: Hooks<S>,
-    join: Option<Join<S>>,
+    join: Option<(Spawns<S>, Join<S>)>,
     routing: Vec<Routing<S>>,
     channels: Vec<Channel<S>>,
 }
@@ -62,6 +62,9 @@ pub(crate) struct Hooks<S: Silo> {
     pub(crate) fences: Vec<Fence<S>>,
     pub(crate) served: Vec<Served<S>>,
 }
+
+/// Whether the silo hosts a spawner of its network's flavour.
+pub(super) type Spawns<S> = fn(&'static S) -> bool;
 
 /// Starts the silo's network once every host registered its hooks.
 pub(super) type Join<S> = Box<dyn FnOnce(&'static S, Hooks<S>) -> Result<(), Refused>>;
@@ -180,12 +183,14 @@ impl<S: Silo> Boot<S> {
         }
     }
 
-    /// Start the silo's network with `join`, after every grain started.
+    /// Start the silo's network with `join`, after every grain started. The
+    /// silo does not start unless `spawns` finds a spawner on it.
     pub(crate) fn join(
         &mut self,
+        spawns: Spawns<S>,
         join: impl FnOnce(&'static S, Hooks<S>) -> Result<(), Refused> + 'static,
     ) {
-        self.join = Some(Box::new(join));
+        self.join = Some((spawns, Box::new(join)));
     }
 
     /// Ask `routing`, as the silo starts, how the attempts of one interface
@@ -397,15 +402,20 @@ impl<S: Silo> Boot<S> {
     ///
     /// [`NotStarted::Refused`] when the binding could not take one of their
     /// tasks; the grains started before it keep running. Any other
-    /// [`NotStarted`] says what a [persistent channel](crate::local::channel)
-    /// of the silo lacks, and then nothing was started.
+    /// [`NotStarted`] says what the silo lacks to join its cluster, such as a
+    /// [spawner](NotStarted::NoSpawner), or to have its
+    /// [persistent channel](crate::local::channel), and then nothing was
+    /// started.
     pub fn start(self, silo: &'static S) -> Result<Running<S>, NotStarted> {
+        if self.join.as_ref().is_some_and(|(spawns, _)| !spawns(silo)) {
+            return Err(NotStarted::NoSpawner);
+        }
         let routed = self.routed(silo)?;
         for start in self.starts {
             start(silo)?;
         }
         let fences = self.hooks.fences.clone();
-        if let Some(join) = self.join {
+        if let Some((_, join)) = self.join {
             join(silo, self.hooks)?;
         }
         if let Some(channel) = self.channels.into_iter().next() {
@@ -446,6 +456,13 @@ pub enum NotStarted {
     NoNetwork,
     /// The silo hosts a second persistent channel, though it has one log.
     SecondChannel,
+    /// The silo joins a cluster but hosts no [spawner](teatro::system::SpawnApi),
+    /// which runs the tasks that bring its grains what other silos told of.
+    /// Host one with [`local::spawner`](crate::local::spawner) or
+    /// [`shared::spawner`](crate::shared::spawner), of the flavour of its
+    /// [`network`](crate::local::network). A silo without a network needs
+    /// none to start.
+    NoSpawner,
 }
 
 impl From<Refused> for NotStarted {
@@ -464,6 +481,10 @@ impl fmt::Display for NotStarted {
             ),
             Self::NoNetwork => f.write_str("a persistent channel needs a network"),
             Self::SecondChannel => f.write_str("a silo has one persistent channel at most"),
+            Self::NoSpawner => f.write_str(
+                "a silo in a cluster needs a spawner: host one with local::spawner or \
+                 shared::spawner",
+            ),
         }
     }
 }

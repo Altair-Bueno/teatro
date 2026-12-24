@@ -630,7 +630,8 @@ macro_rules! conformance_tests {
         $crate::conformance_tests!(@elsewhere $harness;
             silos_pinning_a_grain_reach_those_pinned_elsewhere,
             outcomes_reach_grains_pinned_elsewhere,
-            outcomes_leave_a_silo_without_a_spawner,
+            outcomes_leave_a_silo_whose_spawner_is_gone,
+            silos_in_a_cluster_need_a_spawner,
             reminders_reach_grains_pinned_elsewhere,
             items_reach_grains_pinned_elsewhere,
             grains_nobody_pins_are_refused_alike,

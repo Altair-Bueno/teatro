@@ -76,6 +76,7 @@ use teatro_silo::LocalTask;
 use teatro_silo::Loss;
 use teatro_silo::MemoryStores;
 use teatro_silo::Network;
+use teatro_silo::NotStarted;
 use teatro_silo::PoolConfig;
 use teatro_silo::ReminderHosts;
 use teatro_silo::RemindersConfig;
@@ -737,6 +738,8 @@ enum Spawning<B: Binding> {
     Held(SpawnGate<B>),
     /// The silo has none.
     Nowhere,
+    /// Its mailbox and lane are closed, so it takes no task.
+    Gone,
 }
 
 /// A silo of a [`Yard`].
@@ -836,6 +839,33 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         keys: &'static [u32],
         astray: Option<KitPeer>,
     ) -> Site<B> {
+        let (silo, running) = self.join(me, keys, astray);
+        let running = started(running);
+        self.first.get_or_insert(silo);
+        let at = self.frames.iter().position(|(peer, _)| *peer == me);
+        let Some((_, frames)) = at.map(|at| self.frames.remove(at)) else {
+            unreachable!("no silo starts twice");
+        };
+        read(silo, frames);
+        let (last, mut taken) = B::Channels::channel(Capacity::ONE);
+        let telling: LocalTask = Box::pin(async move {
+            let _test_gone = B::Channels::try_send(&last, ());
+        });
+        let _executor_gone = silo.binding().offer_local(telling).await;
+        heard(&self.binding, &mut taken).await;
+        Site {
+            client: Client::new(silo),
+            running,
+        }
+    }
+
+    /// [Build](Self::build) the silo `me` as a member of the cluster.
+    fn join(
+        &mut self,
+        me: KitPeer,
+        keys: &'static [u32],
+        astray: Option<KitPeer>,
+    ) -> (&'static Depot<B>, Result<Running<Depot<B>>, NotStarted>) {
         let mut boot = Boot::new();
         let config = ClusterConfig::builder()
             .fenced_retry(RETRY)
@@ -864,23 +894,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             directory: local::pin_all(&mut boot, HostConfig::default(), signpost),
         };
         let network = local::network(&mut boot, joining);
-        let (silo, running) = self.build(boot, me, keys, claims, Some(network));
-        self.first.get_or_insert(silo);
-        let at = self.frames.iter().position(|(peer, _)| *peer == me);
-        let Some((_, frames)) = at.map(|at| self.frames.remove(at)) else {
-            unreachable!("no silo starts twice");
-        };
-        read(silo, frames);
-        let (last, mut taken) = B::Channels::channel(Capacity::ONE);
-        let telling: LocalTask = Box::pin(async move {
-            let _test_gone = B::Channels::try_send(&last, ());
-        });
-        let _executor_gone = silo.binding().offer_local(telling).await;
-        heard(&self.binding, &mut taken).await;
-        Site {
-            client: Client::new(silo),
-            running,
-        }
+        self.build(boot, me, keys, claims, Some(network))
     }
 
     /// Start the silo `me`, which reaches others through `network`.
@@ -891,7 +905,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         keys: &'static [u32],
         claims: Host<KitClaimsApi, Depot<B>>,
         network: Option<Network<Depot<B>>>,
-    ) -> (&'static Depot<B>, Running<Depot<B>>) {
+    ) -> (&'static Depot<B>, Result<Running<Depot<B>>, NotStarted>) {
         let config = HostConfig::default;
         let pool = PoolConfig::builder().members(MEMBERS).build();
         let (shelves, bins) = if keys.is_empty() {
@@ -921,6 +935,9 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
                     local::pin_all(&mut boot, tight, HeldSpawner::new(Some(gate)))
                 }
                 Spawning::Nowhere => Host::nothing(),
+                // Its loop is never started, as the boot it was hosted on
+                // is dropped.
+                Spawning::Gone => local::spawner(&mut Boot::new(), config()),
             },
             clock: local::clock(&mut boot, ClockConfig::default()),
             shelves,
@@ -950,12 +967,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             lost: self.tells.2.clone(),
             busy: self.busy.0.clone(),
         }));
-        let started = boot.start(silo);
-        assert!(started.is_ok(), "the binding refused a grain");
-        let Ok(running) = started else {
-            unreachable!("asserted above");
-        };
-        (silo, running)
+        (silo, boot.start(silo))
     }
 
     /// Wait until the directory answers `located` for the shelf and the bin
@@ -1022,6 +1034,19 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             }
         }
     }
+}
+
+/// The handle of a silo that started.
+fn started<B: Binding>(running: Result<Running<Depot<B>>, NotStarted>) -> Running<Depot<B>> {
+    assert!(
+        running.is_ok(),
+        "the silo did not start: {:?}",
+        running.err()
+    );
+    let Ok(running) = running else {
+        unreachable!("asserted above");
+    };
+    running
 }
 
 /// What comes next on `receiver`, whose sender the test holds.
@@ -1195,11 +1220,30 @@ pub async fn outcomes_reach_grains_pinned_elsewhere<H: Harness>(binding: H::Bind
     assert!(yard.is_quiet());
 }
 
-/// The outcome of a call that a grain of a silo without a spawner answered
-/// reaches a grain of another silo, of an interface the first hosts none of.
-pub async fn outcomes_leave_a_silo_without_a_spawner<H: Harness>(binding: H::Binding) {
+/// A silo that joins a cluster without a spawner does not start, and nothing
+/// of it does; one with a spawner starts.
+pub async fn silos_in_a_cluster_need_a_spawner<H: Harness>(binding: H::Binding) {
     let mut yard = Yard::new::<H>(binding);
     yard.spawning = Spawning::Nowhere;
+    let (silo, running) = yard.join(ONE, &[HERE], None);
+    assert_eq!(running.err(), Some(NotStarted::NoSpawner));
+    let client = Client::new(silo);
+    let shelf = GrainId::<ShelfApi>::new(HERE);
+    let called = client.request_local(&shelf, Stow(7)).now_or_never();
+    let refused = called.map(|called| called.err().map(|undelivered| undelivered.error()));
+    assert_eq!(refused, Some(Some(CallError::Refused)), "a grain started");
+
+    let site = yard.start(ONE, &[HERE], None).await;
+    for hosting in BOTH {
+        assert_eq!(site.call(hosting, HERE, 7).await, Learnt::Told(Ok(7)));
+    }
+}
+
+/// The outcome of a call that a grain of a silo whose spawner is gone answered
+/// reaches a grain of another silo, of an interface the first hosts none of.
+pub async fn outcomes_leave_a_silo_whose_spawner_is_gone<H: Harness>(binding: H::Binding) {
+    let mut yard = Yard::new::<H>(binding);
+    yard.spawning = Spawning::Gone;
     let one = yard.start(ONE, &[HERE], None).await;
     yard.kiosks = Kiosks::Here;
     let two = yard.start(TWO, &[THERE], None).await;
@@ -1291,7 +1335,7 @@ pub async fn lone_silos_refuse_grains_they_do_not_pin_at_once<H: Harness>(bindin
     let (silo, running) = yard.build(Boot::new(), ONE, &[HERE], Host::nothing(), None);
     let site = Site {
         client: Client::new(silo),
-        running,
+        running: started(running),
     };
     for hosting in BOTH {
         assert_eq!(site.call(hosting, HERE, 7).await, Learnt::Told(Ok(7)));

@@ -114,10 +114,12 @@ type Deliver<S, M, K, R, F> = fn(
 /// While the spawner's mailbox is full, the outcome goes at once to a pinned
 /// or pooled grain here with room in its mailbox. For any other grain the
 /// task goes into the spawner's [lane](GrainInterface::LANE). When that
-/// refuses it too, as when the silo hosts no spawner, the outcome goes encoded
-/// to the silo's own ingress, which delivers it here or sends it on as it does
-/// any frame. When nothing took it, the silo [hears](Silo::undelivered) of it,
-/// unless it is but an [acknowledgement](Wanted::Acknowledgement).
+/// refuses it too, as when the spawner is gone or the binding bounds the lane,
+/// the outcome goes encoded to the ingress of a silo in a cluster, which
+/// delivers it here or sends it on as it does any frame. When nothing took it,
+/// as on a silo without a network that hosts no spawner either, the silo
+/// [hears](Silo::undelivered) of it, unless it is but an
+/// [acknowledgement](Wanted::Acknowledgement).
 ///
 /// A call crossing to another silo carries it encoded, and the callee's silo
 /// sends the outcome to `reply_to` itself; when the callee is here but

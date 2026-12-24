@@ -93,6 +93,13 @@ macro_rules! grain {
             /// placement lets it live on another silo is served to other
             /// silos, as [`Serves`](crate::cluster::Serves) tells, whichever order the silo hosts
             /// them and joins in.
+            ///
+            /// The silo must host a spawner of this flavour, before or after
+            /// it joins, or it does not [start](Boot::start):
+            /// [`NotStarted::NoSpawner`](crate::NotStarted::NoSpawner). One of
+            /// the application's own, pinned as
+            /// [`SpawnApi`](teatro::system::SpawnApi), counts, as does the
+            /// [share](crate::Host::share) of another silo's.
             pub fn network<S>(boot: &mut Boot<S>, joining: Joining<S>) -> Network<S>
             where
                 S: Route<SpawnApi<$task>>,
@@ -124,7 +131,12 @@ macro_rules! grain {
                 let shutting = crate::cluster::ingress::requests::shutting(boot);
                 boot.on_fence(alarmed::<S>);
                 let (lease, renew_every, limit) = (config.lease, config.renew_every, config.ingress_requests);
-                boot.join(move |silo, hooks| {
+                // What the directory says of a grain reaches its activator in a
+                // task, which only the silo's spawner runs.
+                let spawns = |silo: &'static S| {
+                    Route::<SpawnApi<$task>>::host(silo).mailbox(silo, &()).is_some()
+                };
+                boot.join(spawns, move |silo, hooks| {
                     crate::cluster::ingress::membership::warn_of_short_timeout(silo, renew_every);
                     let Hooks { reached, fences, served } = hooks;
                     let membership = Membership {

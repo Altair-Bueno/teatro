@@ -719,7 +719,8 @@ pub(crate) fn calls<S: Silo>(silo: &'static S) -> Option<&'static Host<CallsApi<
 
 /// What a silo needs to join a cluster, given to
 /// [`local::network`](crate::local::network) or
-/// [`shared::network`](crate::shared::network).
+/// [`shared::network`](crate::shared::network). The silo also needs a
+/// [spawner](teatro::system::SpawnApi) of that flavour to start.
 pub struct Joining<S: Silo> {
     /// The address of this silo among its peers.
     pub me: PeerOf<S>,

@@ -305,13 +305,13 @@ pub trait Silo: Sized + 'static {
     /// When a [`call_into`](teatro::CallInto) is answered on this silo, its
     /// outcome is not given up for want of room for a task to carry it: it
     /// waits, however many do, until the binding has room. Only on a binding
-    /// that bounds its unbounded channels, such as embassy's, or on a silo that
-    /// hosts no [spawner](teatro::system::SpawnApi), may it come here for that
-    /// reason: when neither a pinned grain here nor the silo's own ingress
-    /// takes it either. An outcome for a grain on another silo, on its way
-    /// there or back from it, may also come here while neither the binding nor
-    /// the spawner's mailbox has room, as the silo's ingress needs a task of
-    /// its own for it.
+    /// that bounds its unbounded channels, such as embassy's, or on a silo
+    /// without a network that hosts no [spawner](teatro::system::SpawnApi),
+    /// may it come here for that reason: when neither a pinned grain here nor
+    /// the ingress of a silo in a cluster takes it either. An outcome for a
+    /// grain on another silo, on its way there or back from it, may also come
+    /// here while neither the binding nor the spawner's mailbox has room, as
+    /// the silo's ingress needs a task of its own for it.
     ///
     /// By default, it does nothing.
     fn undelivered(&'static self, lost: &Undeliverable<PeerOf<Self>>) {
