@@ -42,16 +42,16 @@ use teatro_silo::Local;
 use teatro_silo::LookoutApi;
 use teatro_silo::MemoryStores;
 use teatro_silo::Pacing;
+use teatro_silo::ReminderHosts;
 use teatro_silo::Reminders;
 use teatro_silo::RemindersApi;
+use teatro_silo::RemindersConfig;
 use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Spawn;
-use teatro_silo::TimerHosts;
-use teatro_silo::TimersConfig;
 use teatro_silo::local;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
@@ -130,7 +130,7 @@ struct Clocks<B: Binding, K: ClockFlavor> {
     config: SiloConfig,
     spawner: Host<SpawnApi<K::Task>, Self>,
     ticks: Host<TickApi, Self>,
-    timers: TimerHosts<TickApi, Self>,
+    timers: ReminderHosts<TickApi, Self>,
     clock: Host<ClockApi<K>, Self>,
 }
 
@@ -248,9 +248,9 @@ fn local_clocks(binding: TokioLocal, timers: bool) -> (&'static Clocks<TokioLoca
         ticks: local::pin_all(&mut boot, HostConfig::default(), ticks),
         clock: local::clock(&mut boot, ClockConfig::default()),
         timers: if timers {
-            local::host_timers(&mut boot, TimersConfig::default(), MemoryStores)
+            local::host_reminders(&mut boot, RemindersConfig::default(), MemoryStores)
         } else {
-            TimerHosts::nothing()
+            ReminderHosts::nothing()
         },
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
@@ -258,12 +258,12 @@ fn local_clocks(binding: TokioLocal, timers: bool) -> (&'static Clocks<TokioLoca
 }
 
 fn shared_clocks(binding: Tokio, timers: bool) -> (&'static Clocks<Tokio, Shared>, Seen) {
-    shared_clocks_with(binding, timers.then(TimersConfig::default).as_ref())
+    shared_clocks_with(binding, timers.then(RemindersConfig::default).as_ref())
 }
 
 fn shared_clocks_with<B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> + Send + Sync>(
     binding: B,
-    timers: Option<&TimersConfig>,
+    timers: Option<&RemindersConfig>,
 ) -> (&'static Clocks<B, Shared>, Seen) {
     let (ticks, seen) = ticks();
     let mut boot = Boot::new();
@@ -273,8 +273,8 @@ fn shared_clocks_with<B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> 
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         ticks: shared::pin_all(&mut boot, HostConfig::default(), ticks),
         clock: shared::clock(&mut boot, ClockConfig::default()),
-        timers: timers.map_or_else(TimerHosts::nothing, |timers| {
-            shared::host_timers(&mut boot, *timers, MemoryStores)
+        timers: timers.map_or_else(ReminderHosts::nothing, |timers| {
+            shared::host_reminders(&mut boot, *timers, MemoryStores)
         }),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
@@ -459,7 +459,7 @@ async fn ticks_by_the_clock(pacing: Pacing) -> u32 {
         inner: Tokio::current().unwrap(),
         lag: Duration::from_secs(2),
     };
-    let timers = TimersConfig::builder().pacing(pacing).build();
+    let timers = RemindersConfig::builder().pacing(pacing).build();
     let (silo, mut seen) = shared_clocks_with(binding, Some(&timers));
     let client = Client::new(silo);
     start(client, "beat", every(10, Some(10))).await;
@@ -479,5 +479,5 @@ async fn a_fixed_delay_timer_waits_a_full_period_after_each_delivery() {
 
 #[tokio::test(start_paused = true)]
 async fn fixed_rate_is_the_default_pacing() {
-    assert_eq!(TimersConfig::default().pacing, Pacing::FixedRate);
+    assert_eq!(RemindersConfig::default().pacing, Pacing::FixedRate);
 }

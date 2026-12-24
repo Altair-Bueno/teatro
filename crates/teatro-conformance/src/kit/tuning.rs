@@ -23,12 +23,12 @@ use teatro_silo::Joining;
 use teatro_silo::LocalTask;
 use teatro_silo::MemoryStore;
 use teatro_silo::MemoryStores;
+use teatro_silo::ReminderHosts;
 use teatro_silo::Silo as _;
 use teatro_silo::SiloConfig;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
-use teatro_silo::TimerHosts;
 use teatro_silo::local;
 
 use crate::BUS;
@@ -398,7 +398,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         tuning: Tuning,
         shared: Option<&'static Self>,
         tables: Option<SaveGate<B>>,
-    ) -> TimerHosts<CounterApi, Self> {
+    ) -> ReminderHosts<CounterApi, Self> {
         let mut config = kit_timers(
             tuning.reminders,
             tuning.firing_attempts,
@@ -406,12 +406,12 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             tuning.scan,
         );
         if tuning.per_silo_stores {
-            return local::host_timers(boot, config, MemoryStores);
+            return local::host_reminders(boot, config, MemoryStores);
         }
         if tables.is_some() {
             config.reminders.defer_for = Some(RESPONSE_TIMEOUT * 100);
         }
-        let mut timers = local::host_timers(boot, config, LastingStores);
+        let mut timers = local::host_reminders(boot, config, LastingStores);
         if let Some(gate) = tables {
             let held = HeldTables {
                 store: MemoryStore::default(),

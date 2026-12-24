@@ -1,8 +1,8 @@
 //! Timers of grains, made of ordinary grains.
 //!
-//! - [`Timers`] serves [`SetReminderApi`] on every silo: grains start and stop
-//!   their timers through it, and it hands each start or stop to the reminder
-//!   grain of the target grain.
+//! - [`ReminderFront`] serves [`SetReminderApi`] on every silo: grains start
+//!   and stop their timers through it, and it hands each start or stop to the
+//!   reminder grain of the target grain.
 //! - [`Reminders`] is the stored virtual grain behind [`RemindersApi`], one per
 //!   target grain, placed wherever the directory says: its state is the table
 //!   of every timer of its grain, whichever silo started it.
@@ -179,8 +179,8 @@ mod waking;
 
 pub(crate) use firing::table_now;
 pub(crate) use firing::undated;
-pub use front::TimerHosts;
-pub use front::Timers;
+pub use front::ReminderFront;
+pub use front::ReminderHosts;
 pub(crate) use instant::TableTime;
 pub use messages::Arm;
 pub use messages::ArmEncoded;
@@ -195,11 +195,11 @@ pub(crate) use messages::is_due;
 pub(crate) use messages::is_fired;
 
 pub(crate) mod local {
-    pub use super::front::local::host_timers;
+    pub use super::front::local::host_reminders;
 }
 
 pub(crate) mod shared {
-    pub use super::front::shared::host_timers;
+    pub use super::front::shared::host_reminders;
 }
 
 /// What a timer delivers: the request as its silo started it, or the
@@ -488,8 +488,8 @@ enum Told {
 /// store that encodes its grains keeps the same, through the `serde`
 /// feature, of requests kept encoded alone.
 ///
-/// Hosted with [`local::host_timers`](crate::local::host_timers) or
-/// [`shared::host_timers`](crate::shared::host_timers).
+/// Hosted with [`local::host_reminders`](crate::local::host_reminders) or
+/// [`shared::host_reminders`](crate::shared::host_reminders).
 #[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct Reminders<I: GrainInterface, Q = <I as GrainInterface>::Request> {

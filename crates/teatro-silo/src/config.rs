@@ -137,7 +137,7 @@ pub enum Pacing {
 
 /// How a reminder grain delivers the firings of one timer, and when it tries
 /// again. A timer started on a silo takes the settings of that silo's
-/// [`TimersConfig::firings`], and keeps them wherever its reminder grain
+/// [`RemindersConfig::firings`], and keeps them wherever its reminder grain
 /// lives.
 ///
 /// A firing counts as delivered once a turn of the timer's grain handled
@@ -235,11 +235,11 @@ impl Default for FiringConfig {
     }
 }
 
-/// Settings of the timer grains: the [`Timers`](crate::Timers) grain each
+/// Settings of the timer grains: the [`ReminderFront`](crate::ReminderFront) grain each
 /// silo pins, the [`Reminders`](crate::Reminders) grains keeping the
 /// timers of each target grain, and their store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
-pub struct TimersConfig {
+pub struct RemindersConfig {
     /// How periodic timers started on this silo space their deliveries.
     #[builder(default = Pacing::FixedRate)]
     pub pacing: Pacing,
@@ -247,7 +247,7 @@ pub struct TimersConfig {
     /// delivered again.
     #[builder(default = FiringConfig::builder().build())]
     pub firings: FiringConfig,
-    /// Settings of the host of the [`Timers`](crate::Timers) grain.
+    /// Settings of the host of the [`ReminderFront`](crate::ReminderFront) grain.
     #[builder(default = HostConfig::builder().build())]
     pub front: HostConfig,
     /// Settings of the host of the reminder grains. A reminder grain idle
@@ -349,7 +349,7 @@ impl Default for ScanConfig {
     }
 }
 
-impl Default for TimersConfig {
+impl Default for RemindersConfig {
     fn default() -> Self {
         Self::builder().build()
     }

@@ -33,13 +33,13 @@ use teatro_silo::ClockConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::MemoryStores;
+use teatro_silo::ReminderHosts;
+use teatro_silo::RemindersConfig;
 use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
-use teatro_silo::TimerHosts;
-use teatro_silo::TimersConfig;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioChannels;
@@ -91,7 +91,7 @@ struct Node {
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
     ticks: Host<TickApi, Self>,
-    timers: TimerHosts<TickApi, Self>,
+    timers: ReminderHosts<TickApi, Self>,
     clock: Host<ClockApi<Shared>, Self>,
 }
 
@@ -179,7 +179,7 @@ fn timers(criterion: &mut Criterion, config: &BenchConfig) {
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         ticks: shared::pin_all(&mut boot, HostConfig::default(), Ticks { sink }),
-        timers: shared::host_timers(&mut boot, TimersConfig::default(), MemoryStores),
+        timers: shared::host_reminders(&mut boot, RemindersConfig::default(), MemoryStores),
         clock: shared::clock(&mut boot, ClockConfig::default()),
     }));
     assert!(boot.start(node).is_ok(), "the binding refused a grain");

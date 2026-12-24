@@ -37,7 +37,9 @@ use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::Network;
 use teatro_silo::Publisher;
+use teatro_silo::ReminderHosts;
 use teatro_silo::Reminders;
+use teatro_silo::RemindersConfig;
 use teatro_silo::Route;
 use teatro_silo::Running;
 use teatro_silo::ScanConfig;
@@ -47,8 +49,6 @@ use teatro_silo::SiloConfig;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
-use teatro_silo::TimerHosts;
-use teatro_silo::TimersConfig;
 use teatro_silo::Undeliverable;
 use teatro_silo::local;
 
@@ -97,7 +97,7 @@ pub struct Kit<B: Binding> {
     pub(crate) spawner: Host<SpawnApi<LocalTask>, Self>,
     pub(crate) counters: Host<CounterApi, Self, CounterMail>,
     pub(crate) counter_store: Host<StoreApi<Counter>, Self>,
-    pub(crate) counter_timers: TimerHosts<CounterApi, Self>,
+    pub(crate) counter_timers: ReminderHosts<CounterApi, Self>,
     pub(crate) clock: Host<ClockApi<Local>, Self>,
     pub(crate) workers: Host<WorkerApi, Self>,
     pub(crate) buses: Host<BusApi, Self>,
@@ -167,7 +167,7 @@ pub(crate) fn kit_timers(
     attempts: Capacity,
     ack_wait: Duration,
     scan: Option<Duration>,
-) -> TimersConfig {
+) -> RemindersConfig {
     let reminders = HostConfig::builder()
         .idle(Some(REMINDER_IDLE))
         .mailbox(mailbox)
@@ -177,7 +177,7 @@ pub(crate) fn kit_timers(
         .attempts(attempts)
         .ack_wait(ack_wait)
         .build();
-    TimersConfig::builder()
+    RemindersConfig::builder()
         .reminders(reminders)
         .firings(firings)
         .scan(ScanConfig::builder().every(scan).build())
@@ -444,7 +444,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             spawner: local::spawner(&mut boot, spawner),
             counters: local::host_virtual::<Counter, _>(&mut boot, counters),
             counter_store: local::pin_all(&mut boot, counter_store, HeldStore::<B>::new(gate)),
-            counter_timers: TimerHosts::nothing(),
+            counter_timers: ReminderHosts::nothing(),
             clock: Host::nothing(),
             workers: local::host_stateless::<Reader, _>(&mut boot, HostConfig::default()),
             buses: local::pin(&mut boot, HostConfig::default(), [(BUS, Bus)]),

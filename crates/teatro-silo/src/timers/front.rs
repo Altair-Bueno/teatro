@@ -24,7 +24,7 @@ use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::CodecOf;
 use crate::cluster::encode_mail;
-use crate::config::TimersConfig;
+use crate::config::RemindersConfig;
 use crate::host::Host;
 use crate::host::Implemented;
 use crate::lookout::LookoutApi;
@@ -90,20 +90,20 @@ where
 /// the starting silo's codec.
 ///
 /// One instance serves every timer of `I` on its silo: hosted by
-/// [`local::host_timers`](crate::local::host_timers) or
-/// [`shared::host_timers`](crate::shared::host_timers) for all keys.
+/// [`local::host_reminders`](crate::local::host_reminders) or
+/// [`shared::host_reminders`](crate::shared::host_reminders) for all keys.
 #[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
 #[dispatch(reads)]
-pub struct Timers<I: GrainInterface, Q> {
-    config: TimersConfig,
+pub struct ReminderFront<I: GrainInterface, Q> {
+    config: RemindersConfig,
     requests: PhantomData<fn() -> (I, Q)>,
 }
 
-impl<I: GrainInterface, Q> Timers<I, Q> {
+impl<I: GrainInterface, Q> ReminderFront<I, Q> {
     /// Timers configured by `config`.
     #[must_use]
-    pub fn new(config: TimersConfig) -> Self {
+    pub fn new(config: RemindersConfig) -> Self {
         Self {
             config,
             requests: PhantomData,
@@ -123,32 +123,32 @@ impl<I: GrainInterface, Q> Timers<I, Q> {
     }
 }
 
-impl<I: GrainInterface, Q> fmt::Debug for Timers<I, Q> {
+impl<I: GrainInterface, Q> fmt::Debug for ReminderFront<I, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Timers")
+        f.debug_struct("ReminderFront")
             .field("config", &self.config)
             .finish()
     }
 }
 
-impl<I: GrainInterface, Q: 'static> Grain for Timers<I, Q> {
+impl<I: GrainInterface, Q: 'static> Grain for ReminderFront<I, Q> {
     type Interface = SetReminderApi<I, Q>;
     type Error = NoReply;
 }
 
-impl<I: GrainInterface, Q: 'static> Pinned for Timers<I, Q> {}
+impl<I: GrainInterface, Q: 'static> Pinned for ReminderFront<I, Q> {}
 
 /// The hosts of the timers of grains of interface `I` that deliver
 /// requests `Q`, as returned by
-/// [`local::host_timers`](crate::local::host_timers) and
-/// [`shared::host_timers`](crate::shared::host_timers).
+/// [`local::host_reminders`](crate::local::host_reminders) and
+/// [`shared::host_reminders`](crate::shared::host_reminders).
 ///
 /// A silo holds one as a field and routes its hosts in one line, next to the
 /// route of the silo's clock. By default `Q` is what the silo's route of `I`
-/// carries, [`Mail`](crate::Mail), as `SetReminderApi<I, _>` routes them: `TimerHosts<LampApi,
+/// carries, [`Mail`](crate::Mail), as `SetReminderApi<I, _>` routes them: `ReminderHosts<LampApi,
 /// Self>` is right however the lamps are routed. A silo routing a grain `as
 /// Grain` but its timers `SetReminderApi<LampApi>`, delivering the requests of
-/// `LampApi` alone, names those: `TimerHosts<LampApi, Self, <LampApi as
+/// `LampApi` alone, names those: `ReminderHosts<LampApi, Self, <LampApi as
 /// GrainInterface>::Request>`. So does code generic over a silo without a
 /// route of `I`.
 ///
@@ -158,7 +158,7 @@ impl<I: GrainInterface, Q: 'static> Pinned for Timers<I, Q> {}
 ///     SetReminderApi<LampApi, _> => lamp_timers,
 /// });
 /// ```
-pub struct TimerHosts<I: GrainInterface, S: Silo, Q: 'static = crate::host::Mail<I, S>> {
+pub struct ReminderHosts<I: GrainInterface, S: Silo, Q: 'static = crate::host::Mail<I, S>> {
     /// The host of [`SetReminderApi`].
     pub front: Host<SetReminderApi<I, Q>, S>,
     /// The hosts of [`RemindersApi`] and of its store.
@@ -170,7 +170,7 @@ pub struct TimerHosts<I: GrainInterface, S: Silo, Q: 'static = crate::host::Mail
     pub lookout: Host<LookoutApi<I, Q>, S>,
 }
 
-impl<I: GrainInterface, S: Silo, Q: 'static> TimerHosts<I, S, Q> {
+impl<I: GrainInterface, S: Silo, Q: 'static> ReminderHosts<I, S, Q> {
     /// Hosts that reach no timers, for a silo that never starts any.
     #[must_use]
     pub const fn nothing() -> Self {
@@ -186,9 +186,9 @@ impl<I: GrainInterface, S: Silo, Q: 'static> TimerHosts<I, S, Q> {
     }
 }
 
-impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for TimerHosts<I, S, Q> {
+impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for ReminderHosts<I, S, Q> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TimerHosts")
+        f.debug_struct("ReminderHosts")
             .field("front", &self.front)
             .field("reminders", &self.reminders)
             .field("scanner", &self.scanner)
@@ -224,7 +224,7 @@ macro_rules! flavor {
             use crate::activation::$flavor::{HostVirtual, PinAll, host_stored};
             use crate::binding::{Capacity, Channels as _};
             use crate::cluster::CodecOf;
-            use crate::config::TimersConfig;
+            use crate::config::RemindersConfig;
             use crate::context::{Awaiting, Cx};
             use crate::delivery::Refusal;
             use crate::host::{Boot, ChannelsOf, Host, Sink};
@@ -237,13 +237,13 @@ macro_rules! flavor {
             use crate::timers::Fired;
             use crate::timers::NotArmed;
             use crate::timers::Reminders;
-            use crate::timers::front::TimerHosts;
-            use crate::timers::front::Timers;
+            use crate::timers::front::ReminderHosts;
+            use crate::timers::front::ReminderFront;
             use crate::timers::front::encoded;
             use crate::timers::handles::$flavor::Api;
             use crate::timers::prelude::*;
 
-            impl<S, I, Q> teatro::$query<Start<I, Q>, Cx<S, SetReminderApi<I, Q>>> for Timers<I, Q>
+            impl<S, I, Q> teatro::$query<Start<I, Q>, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
             where
                 S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
                 I: GrainInterface<Key: Hash>,
@@ -266,7 +266,7 @@ macro_rules! flavor {
                 }
             }
 
-            impl<S, I, Q> teatro::$query<Stop, Cx<S, SetReminderApi<I, Q>>> for Timers<I, Q>
+            impl<S, I, Q> teatro::$query<Stop, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
             where
                 S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
                 I: GrainInterface<Key: Hash>,
@@ -338,7 +338,7 @@ macro_rules! flavor {
             }
 
             /// Host the timers of grains of interface `I` that deliver
-            /// requests `Q`: the [`Timers`] grain grains reach them
+            /// requests `Q`: the [`ReminderFront`] grain grains reach them
             /// through, configured by `config`, pinned for every key, and
             /// the [`Reminders`] grains keeping them, stored virtual
             /// grains activated on demand on a silo where their grain may
@@ -382,11 +382,11 @@ macro_rules! flavor {
             /// routes as `ClockApi`. The silo routes [`SetReminderApi`],
             /// [`RemindersApi`] and its [`StoreApi`] through the hosts
             /// returned, in one line of [`routes!`](crate::routes).
-            pub fn host_timers<I, S, Q, P>(
+            pub fn host_reminders<I, S, Q, P>(
                 boot: &mut Boot<S>,
-                config: TimersConfig,
+                config: RemindersConfig,
                 stores: P,
-            ) -> TimerHosts<I, S, Q>
+            ) -> ReminderHosts<I, S, Q>
             where
                 I: GrainInterface,
                 S: Silo
@@ -395,7 +395,7 @@ macro_rules! flavor {
                 S::Binding: crate::binding::$spawn,
                 $($lookout)*
                 Q: Clone + 'static,
-                Timers<I, Q>: PinAll<S, Interface = SetReminderApi<I, Q>>,
+                ReminderFront<I, Q>: PinAll<S, Interface = SetReminderApi<I, Q>>,
                 Reminders<I, Q>: HostVirtual<S, Interface = Api<I, Q>, Mail = crate::host::Mail<Api<I, Q>, S>>,
                 Lookout<I, Q>: PinAll<S, Interface = LookoutApi<I, Q>>,
                 P: Scans<
@@ -404,7 +404,7 @@ macro_rules! flavor {
                     Scanner: PinAll<S, Interface = ScanApi<Reminders<I, Q>>>,
                 >,
             {
-                let front = Timers::<I, Q>::new(config).hosted(boot, config.front);
+                let front = ReminderFront::<I, Q>::new(config).hosted(boot, config.front);
                 let stored = StoredConfig { grains: config.reminders, store: config.store };
                 let lookout = Lookout::new(config.scan).filter(|_| stores.outlives_silo());
                 let (scanner, lookout) = lookout.map_or_else(
@@ -417,7 +417,7 @@ macro_rules! flavor {
                     },
                 );
                 let reminders = host_stored::<Reminders<I, Q>, S, P>(boot, stored, stores);
-                TimerHosts { front, reminders, scanner, lookout }
+                ReminderHosts { front, reminders, scanner, lookout }
             }
         }
     };

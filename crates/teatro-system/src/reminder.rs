@@ -80,7 +80,8 @@ impl Schedule {
 
 /// The timers that keep the reminders of grain `G`, which hold its own
 /// mailbox.
-type TimersOf<G> = SetReminderApi<<G as teatro_core::Grain>::Interface, <G as Interfaces>::Mailbox>;
+type RemindersOf<G> =
+    SetReminderApi<<G as teatro_core::Grain>::Interface, <G as Interfaces>::Mailbox>;
 
 /// The timer start of grain `G`.
 type StartOf<G> = Start<<G as teatro_core::Grain>::Interface, <G as Interfaces>::Mailbox>;
@@ -130,8 +131,8 @@ type StartOf<G> = Start<<G as teatro_core::Grain>::Interface, <G as Interfaces>:
 /// Every context that reaches the timers of `G`'s mailbox has it.
 pub trait LocalSetReminder<G: Interfaces>:
     Activation<Interface = G::Interface>
-    + LocalOnSilo<TimersOf<G>, StartOf<G>>
-    + LocalOnSilo<TimersOf<G>, Stop>
+    + LocalOnSilo<RemindersOf<G>, StartOf<G>>
+    + LocalOnSilo<RemindersOf<G>, Stop>
 {
     /// Deliver `msg` to this grain on `schedule`, replacing any reminder of
     /// this grain with the same name.
@@ -152,7 +153,7 @@ pub trait LocalSetReminder<G: Interfaces>:
     {
         let timer = (self.id().clone(), name);
         let start = StartOf::<G>::new(schedule, G::mail(msg)).with_ttl(M::TTL);
-        async move { LocalOnSilo::<TimersOf<G>, _>::call_on_silo(self, &timer, start).await }
+        async move { LocalOnSilo::<RemindersOf<G>, _>::call_on_silo(self, &timer, start).await }
     }
 
     /// Forget the reminder of this grain called `name`, if there is one.
@@ -162,7 +163,7 @@ pub trait LocalSetReminder<G: Interfaces>:
     /// reply, may be kept after it: see [`Stop`].
     fn forget(&mut self, name: ReminderName) -> impl Future<Output = Result<(), CallError>> {
         let timer = (self.id().clone(), name);
-        async move { LocalOnSilo::<TimersOf<G>, _>::call_on_silo(self, &timer, Stop).await }
+        async move { LocalOnSilo::<RemindersOf<G>, _>::call_on_silo(self, &timer, Stop).await }
     }
 }
 
@@ -170,16 +171,16 @@ impl<G, C> LocalSetReminder<G> for C
 where
     G: Interfaces,
     C: Activation<Interface = G::Interface>
-        + LocalOnSilo<TimersOf<G>, StartOf<G>>
-        + LocalOnSilo<TimersOf<G>, Stop>,
+        + LocalOnSilo<RemindersOf<G>, StartOf<G>>
+        + LocalOnSilo<RemindersOf<G>, Stop>,
 {
 }
 
 /// [`LocalSetReminder`] for work-stealing executors.
 pub trait SetReminder<G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key: Send>>>:
     Activation<Interface = G::Interface>
-    + OnSilo<TimersOf<G>, StartOf<G>>
-    + OnSilo<TimersOf<G>, Stop>
+    + OnSilo<RemindersOf<G>, StartOf<G>>
+    + OnSilo<RemindersOf<G>, Stop>
     + Send
 {
     /// Deliver `msg` to this grain on `schedule`, replacing any reminder of
@@ -201,7 +202,7 @@ pub trait SetReminder<G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key
     {
         let timer = (self.id().clone(), name);
         let start = StartOf::<G>::new(schedule, G::mail(msg)).with_ttl(M::TTL);
-        async move { OnSilo::<TimersOf<G>, _>::call_on_silo(self, &timer, start).await }
+        async move { OnSilo::<RemindersOf<G>, _>::call_on_silo(self, &timer, start).await }
     }
 
     /// Forget the reminder of this grain called `name`, if there is one.
@@ -211,7 +212,7 @@ pub trait SetReminder<G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key
     /// reply, may be kept after it: see [`Stop`].
     fn forget(&mut self, name: ReminderName) -> impl Future<Output = Result<(), CallError>> + Send {
         let timer = (self.id().clone(), name);
-        async move { OnSilo::<TimersOf<G>, _>::call_on_silo(self, &timer, Stop).await }
+        async move { OnSilo::<RemindersOf<G>, _>::call_on_silo(self, &timer, Stop).await }
     }
 }
 
@@ -219,8 +220,8 @@ impl<G, C> SetReminder<G> for C
 where
     G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key: Send>>,
     C: Activation<Interface = G::Interface>
-        + OnSilo<TimersOf<G>, StartOf<G>>
-        + OnSilo<TimersOf<G>, Stop>
+        + OnSilo<RemindersOf<G>, StartOf<G>>
+        + OnSilo<RemindersOf<G>, Stop>
         + Send,
 {
 }

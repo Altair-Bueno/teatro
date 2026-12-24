@@ -209,7 +209,7 @@ macro_rules! silo {
     ) => {
         $crate::silo!(
             @fields $head
-            [$($hosts)* $field: $crate::reexports::teatro_silo::TimerHosts<
+            [$($hosts)* $field: $crate::reexports::teatro_silo::ReminderHosts<
                 $target,
                 Self,
                 <$target as $crate::reexports::teatro::GrainInterface>::Request,
@@ -224,7 +224,7 @@ macro_rules! silo {
     ) => {
         $crate::silo!(
             @fields $head
-            [$($hosts)* $field: $crate::reexports::teatro_silo::TimerHosts<$target, Self>,]
+            [$($hosts)* $field: $crate::reexports::teatro_silo::ReminderHosts<$target, Self>,]
             [$($routes)* SetReminderApi<$target, _> => $field,]
             $($($rest)*)?
         );

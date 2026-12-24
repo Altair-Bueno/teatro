@@ -1,4 +1,4 @@
-//! Scenarios for the timers of a binding: the [`Timers`](teatro_silo::Timers) and
+//! Scenarios for the timers of a binding: the [`ReminderFront`](teatro_silo::ReminderFront) and
 //! [`Reminders`] grains and the silo's [`Clock`](teatro_silo::Clock), on its channels
 //! and its clock.
 //!
@@ -85,8 +85,10 @@ use teatro_silo::Loss;
 use teatro_silo::MemoryStore;
 use teatro_silo::MemoryStores;
 use teatro_silo::Missed;
+use teatro_silo::ReminderHosts;
 use teatro_silo::Reminders;
 use teatro_silo::RemindersApi;
+use teatro_silo::RemindersConfig;
 use teatro_silo::Running;
 use teatro_silo::ScanConfig;
 use teatro_silo::Scans;
@@ -97,8 +99,6 @@ use teatro_silo::Slots;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Standalone;
 use teatro_silo::Stores;
-use teatro_silo::TimerHosts;
-use teatro_silo::TimersConfig;
 use teatro_silo::Told;
 use teatro_silo::Undeliverable;
 use teatro_silo::Wake;
@@ -658,7 +658,7 @@ pub struct Tower<B: Binding> {
     bells: Host<BellApi, Self, BellMail>,
     store: Host<StoreApi<Bell>, Self>,
     clock: Host<ClockApi<Local>, Self>,
-    timers: TimerHosts<BellApi, Self>,
+    timers: ReminderHosts<BellApi, Self>,
     /// Where the test hears of the silo, when it asked.
     ears: Option<Ears<B>>,
 }
@@ -776,7 +776,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
     fn start_with(
         binding: B,
         idle: Option<Duration>,
-        timers: &TimersConfig,
+        timers: &RemindersConfig,
         clock: ClockConfig,
     ) -> &'static Self {
         let bells = HostConfig::builder().idle(idle).build();
@@ -795,7 +795,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
     fn start_full(
         binding: B,
         mailbox: Capacity,
-        timers: &TimersConfig,
+        timers: &RemindersConfig,
         clock: ClockConfig,
         silo: SiloConfig,
     ) -> &'static Self {
@@ -808,7 +808,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
     /// through that store's saves.
     fn start_lossy(
         binding: B,
-        timers: &TimersConfig,
+        timers: &RemindersConfig,
         outlives_silo: bool,
     ) -> (&'static Self, Refuse<B>) {
         LossyStores::<B>::hosted(outlives_silo, |stores| {
@@ -818,7 +818,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
 
     /// A tower whose reminder grains keep their tables in what `stores`
     /// hands out.
-    fn start_storing<P, G, C>(binding: B, timers: &TimersConfig, stores: P) -> &'static Self
+    fn start_storing<P, G, C>(binding: B, timers: &RemindersConfig, stores: P) -> &'static Self
     where
         P: Stores<BellReminders, Grain = G> + Scans<BellReminders, Scanner = C>,
         G: local::PinAll<Self, Interface = StoreApi<BellReminders>>,
@@ -832,7 +832,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
     fn assembled<P, G, C>(
         binding: B,
         bells: HostConfig,
-        timers: &TimersConfig,
+        timers: &RemindersConfig,
         clock: ClockConfig,
         config: SiloConfig,
         stores: P,
@@ -849,7 +849,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
     fn draining<P, G, C>(
         binding: B,
         bells: HostConfig,
-        timers: &TimersConfig,
+        timers: &RemindersConfig,
         clock: ClockConfig,
         config: SiloConfig,
         stores: P,
@@ -867,7 +867,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
     fn hearing<P, G, C>(
         binding: B,
         hosts: Hosts,
-        timers: &TimersConfig,
+        timers: &RemindersConfig,
         clock: ClockConfig,
         config: SiloConfig,
         stores: P,
@@ -891,7 +891,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
                 KitStore::<Bell>::default(),
             ),
             clock: local::clock(&mut boot, clock),
-            timers: local::host_timers(&mut boot, *timers, stores),
+            timers: local::host_reminders(&mut boot, *timers, stores),
         }));
         let started = boot.start(silo);
         assert!(started.is_ok(), "the binding refused a suite grain");
@@ -1367,9 +1367,9 @@ pub async fn periodic_firings_write_nothing_to_the_store<H: TimerHarness>(bindin
 
 /// The default timers of a silo that never looks through its store, so that
 /// its clock wakes only the reminder grains of the scenario.
-fn unscanned() -> TimersConfig {
+fn unscanned() -> RemindersConfig {
     let scan = ScanConfig::builder().every(None).build();
-    TimersConfig::builder().scan(scan).build()
+    RemindersConfig::builder().scan(scan).build()
 }
 
 /// Period of the timers whose reminder grains idle out between firings.
@@ -1377,7 +1377,7 @@ const SLOW: Duration = Duration::from_millis(400);
 
 /// The default timers, their reminder grains idling out well within
 /// [`SLOW`].
-fn idling_timers() -> TimersConfig {
+fn idling_timers() -> RemindersConfig {
     let mut timers = unscanned();
     timers.reminders.idle = Some(PERIOD * 3);
     timers
@@ -1473,7 +1473,7 @@ const RETRIED: Duration = Duration::from_millis(2_500);
 
 /// A tower whose bells' mailboxes hold one request, and whose senders wait
 /// [`BUSY_RESPONSE`] for room, with the timers `timers`.
-fn busy_tower<B: Binding + SpawnLocal>(binding: B, timers: &TimersConfig) -> &'static Tower<B> {
+fn busy_tower<B: Binding + SpawnLocal>(binding: B, timers: &RemindersConfig) -> &'static Tower<B> {
     let clock = ClockConfig::default();
     Tower::start_full(binding, Capacity::ONE, timers, clock, busy_config())
 }
@@ -1548,13 +1548,13 @@ pub async fn periodic_timers_of_a_busy_grain_catch_up_once<H: TimerHarness>(bind
 /// Timers whose firings are delivered again [`PERIOD`] after one was not,
 /// and are given up after `attempts`, waiting `ack_wait` to hear whether a
 /// firing was delivered.
-fn firing_timers(attempts: Capacity, ack_wait: Duration) -> TimersConfig {
+fn firing_timers(attempts: Capacity, ack_wait: Duration) -> RemindersConfig {
     let firings = FiringConfig::builder()
         .retry_every(PERIOD)
         .attempts(attempts)
         .ack_wait(ack_wait)
         .build();
-    TimersConfig {
+    RemindersConfig {
         firings,
         ..unscanned()
     }

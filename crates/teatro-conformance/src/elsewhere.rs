@@ -77,6 +77,8 @@ use teatro_silo::Loss;
 use teatro_silo::MemoryStores;
 use teatro_silo::Network;
 use teatro_silo::PoolConfig;
+use teatro_silo::ReminderHosts;
+use teatro_silo::RemindersConfig;
 use teatro_silo::Running;
 use teatro_silo::Seed;
 use teatro_silo::Silo;
@@ -85,8 +87,6 @@ use teatro_silo::SpawnLocal;
 use teatro_silo::Stored;
 use teatro_silo::StoredConfig;
 use teatro_silo::Subscribers;
-use teatro_silo::TimerHosts;
-use teatro_silo::TimersConfig;
 use teatro_silo::TopicConfig;
 use teatro_silo::TopicHosts;
 use teatro_silo::Undeliverable;
@@ -586,8 +586,8 @@ pub struct Depot<B: Binding> {
     bins: Host<BinApi, Self>,
     safes: Host<SafeApi, Self>,
     kiosks: Host<KioskApi, Self>,
-    shelf_timers: TimerHosts<ShelfApi, Self>,
-    bin_timers: TimerHosts<BinApi, Self>,
+    shelf_timers: ReminderHosts<ShelfApi, Self>,
+    bin_timers: ReminderHosts<BinApi, Self>,
     ticks: TopicHosts<Ticks, Self>,
     shelf_listeners: Listening<Self, ShelfApi>,
     bin_listeners: Listening<Self, BinApi>,
@@ -931,8 +931,12 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
                 Kiosks::Elsewhere => local::host_remote(&mut boot, config()),
                 Kiosks::Here => local::host_stateless::<Kiosk, _>(&mut boot, config()),
             },
-            shelf_timers: local::host_timers(&mut boot, TimersConfig::default(), MemoryStores),
-            bin_timers: local::host_timers(&mut boot, TimersConfig::default(), MemoryStores),
+            shelf_timers: local::host_reminders(
+                &mut boot,
+                RemindersConfig::default(),
+                MemoryStores,
+            ),
+            bin_timers: local::host_reminders(&mut boot, RemindersConfig::default(), MemoryStores),
             ticks,
             shelf_listeners,
             bin_listeners,

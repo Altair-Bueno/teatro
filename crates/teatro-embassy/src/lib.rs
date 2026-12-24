@@ -10,8 +10,8 @@
 //!   and a single embassy task runs them all with [`drive`], which also wakes
 //!   whatever sleeps in the silo.
 //! - [`MemoryStore`] is a system grain kept in memory; timers are hosted with
-//!   [`host_timers`](teatro_silo::local::host_timers), and woken by the silo's
-//!   [`EmbassyClock`], on embassy's clock and channels.
+//!   [`host_reminders`](teatro_silo::local::host_reminders), and woken by the
+//!   silo's [`EmbassyClock`], on embassy's clock and channels.
 //!
 //! The binding shares nothing across threads: its channels and driver are
 //! reference counted with [`Rc`](alloc::rc::Rc) and use no atomics, so the

@@ -34,12 +34,12 @@ use teatro_silo::ClockFlavor;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::HostConfig;
+use teatro_silo::ReminderHosts;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::SiloConfig;
 use teatro_silo::Slots;
-use teatro_silo::TimerHosts;
 use teatro_silo::Told;
 use teatro_silo::Wake;
 use teatro_silo::WakeAt;
@@ -229,7 +229,7 @@ impl Held1 {
             spawner: shared::spawner(&mut boot, HostConfig::default()),
             ticks: shared::pin_all(&mut boot, HostConfig::default(), ticks),
             clock: shared::pin_all(&mut boot, config.host, clock),
-            timers: TimerHosts::nothing(),
+            timers: ReminderHosts::nothing(),
         }));
         let running = boot.start(silo);
         let running = running.expect("the binding refused a grain");

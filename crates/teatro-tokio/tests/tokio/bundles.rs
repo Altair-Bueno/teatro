@@ -157,8 +157,8 @@ macro_rules! suite {
             use teatro_silo::Stored;
             use teatro_silo::StoredConfig;
             use teatro_silo::Subscribers;
-            use teatro_silo::TimerHosts;
-            use teatro_silo::TimersConfig;
+            use teatro_silo::ReminderHosts;
+            use teatro_silo::RemindersConfig;
             use teatro_silo::TopicConfig;
             use teatro_silo::TopicHosts;
             use teatro_silo::$flavor;
@@ -279,7 +279,7 @@ macro_rules! suite {
                 echoing: Stored<Subscribers<Chatter, ListenerApi, Echoed>, Self>,
                 quiet: TopicHosts<Quiet, Self>,
                 lamps: Stored<Lamp, Self>,
-                lamp_timers: TimerHosts<LampApi, Self>,
+                lamp_timers: ReminderHosts<LampApi, Self>,
                 clock: Host<teatro_silo::ClockApi<$kind>, Self>,
             }
 
@@ -323,7 +323,7 @@ macro_rules! suite {
                     echoing,
                     quiet,
                     lamps: $flavor::host_stored(&mut boot, stored(), MemoryStores),
-                    lamp_timers: $flavor::host_timers(&mut boot, TimersConfig::default(), teatro_silo::MemoryStores),
+                    lamp_timers: $flavor::host_reminders(&mut boot, RemindersConfig::default(), teatro_silo::MemoryStores),
                     clock: $flavor::clock(&mut boot, teatro_silo::ClockConfig::default()),
                 }));
                 assert!(boot.start(node).is_ok(), "the binding refused a grain");

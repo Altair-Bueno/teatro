@@ -258,7 +258,7 @@ macro_rules! flavor {
             pub use crate::channel::$flavor::channel;
             pub use crate::clock::$flavor::clock;
             pub use crate::cluster::$flavor::network;
-            pub use crate::timers::$flavor::host_timers;
+            pub use crate::timers::$flavor::host_reminders;
             pub use crate::topic::$flavor::topic;
         }
     };

@@ -22,8 +22,8 @@ use teatro::system::Schedule;
 use teatro_nats::DirectoryConfig;
 use teatro_nats::Peer;
 use teatro_silo::ClusterConfig;
+use teatro_silo::RemindersConfig;
 use teatro_silo::ScanConfig;
-use teatro_silo::TimersConfig;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
@@ -67,7 +67,7 @@ fn plan(shares: Shares) -> Plan {
     Plan {
         hosts: true,
         shares,
-        timers: Some(TimersConfig::builder().scan(scan).build()),
+        timers: Some(RemindersConfig::builder().scan(scan).build()),
         ..Plan::default()
     }
 }

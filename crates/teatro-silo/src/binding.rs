@@ -386,16 +386,16 @@ pub trait Route<I: GrainInterface>: Silo {
 /// Implements [`Route`] for a silo, one interface per field that holds its
 /// [`Host`]. `as Grain` names the grain hosted there when it implements
 /// other interfaces too, with `Interfaces`. `SetReminderApi<Api, _>` routes a
-/// field holding the [`TimerHosts`](crate::TimerHosts) of `Api`, whose
+/// field holding the [`ReminderHosts`](crate::ReminderHosts) of `Api`, whose
 /// timers hold what the silo's route of `Api` carries: it routes their
 /// `SetReminderApi`, `RemindersApi` and the reminder grains' `StoreApi`, next
 /// to the silo's `ClockApi` routed on its own line. `SetReminderApi<Api>` and
 /// `SetReminderApi<Api, Mail>` route timers that deliver the requests of `Api`,
-/// or `Mail`, the same way. A [`TimerHosts<Api, Self>`](crate::TimerHosts) field holds what
+/// or `Mail`, the same way. A [`ReminderHosts<Api, Self>`](crate::ReminderHosts) field holds what
 /// `SetReminderApi<Api, _>` routes; one routed `SetReminderApi<Api>` for a
-/// grain routed `as Grain` names the requests, `TimerHosts<Api, Self, <Api as
-/// GrainInterface>::Request>`. The macro matches `SetReminderApi` by that name,
-/// and a timer route under any other routes each through paths such as
+/// grain routed `as Grain` names the requests, `ReminderHosts<Api, Self, <Api
+/// as GrainInterface>::Request>`. The macro matches `SetReminderApi` by that
+/// name, and a timer route under any other routes each through paths such as
 /// `device_timers.front`.
 ///
 /// ```ignore

@@ -52,6 +52,7 @@ use teatro_silo::LocalTask;
 use teatro_silo::Look;
 use teatro_silo::LookoutApi;
 use teatro_silo::RemindersApi;
+use teatro_silo::RemindersConfig;
 use teatro_silo::Route;
 use teatro_silo::Running;
 use teatro_silo::ScanConfig;
@@ -59,7 +60,6 @@ use teatro_silo::Scans;
 use teatro_silo::SiloConfig;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Stores;
-use teatro_silo::TimersConfig;
 use teatro_silo::Told;
 use teatro_silo::WakeAt;
 
@@ -282,13 +282,13 @@ impl<B: Binding> Scans<BellReminders> for LeftBehind<B> {
 
 /// Timers that look every `every`, two tables at a time, and ask again
 /// [`PERIOD`] after a page failed.
-pub(super) fn looking(every: Duration) -> TimersConfig {
+pub(super) fn looking(every: Duration) -> RemindersConfig {
     let scan = ScanConfig::builder()
         .every(Some(every))
         .page(TWO)
         .retry_every(PERIOD)
         .build();
-    TimersConfig::builder().scan(scan).build()
+    RemindersConfig::builder().scan(scan).build()
 }
 
 const TWO: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
@@ -322,7 +322,7 @@ const NEAR: Duration = SETTLED;
 
 fn tower<B: Binding + SpawnLocal>(
     binding: B,
-    timers: &TimersConfig,
+    timers: &RemindersConfig,
     clock: ClockConfig,
     stores: LeftBehind<B>,
 ) -> (&'static Tower<B>, Running<Tower<B>>) {
@@ -590,7 +590,7 @@ type Crammed<B> = (
 /// once its task runs.
 fn crammed<B: Binding + SpawnLocal>(
     binding: B,
-    timers: &TimersConfig,
+    timers: &RemindersConfig,
     clock: ClockConfig,
     stores: LeftBehind<Withheld<B>>,
 ) -> Crammed<B> {

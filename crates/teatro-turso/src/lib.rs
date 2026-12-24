@@ -56,7 +56,7 @@
 //! turn, leaving the stored row untouched.
 //!
 //! A store of this crate also keeps a silo's timers, once the silo hosts its
-//! timers over it: see [`host_timers`](teatro_silo::local::host_timers).
+//! timers over it: see [`host_reminders`](teatro_silo::local::host_reminders).
 //!
 //! The messages of a persistent channel are kept in a database file of their
 //! own, by the [`MessageLog`] grain, which implements

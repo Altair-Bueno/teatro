@@ -51,10 +51,10 @@ use teatro_silo::Joining;
 use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::Network;
+use teatro_silo::ReminderHosts;
+use teatro_silo::RemindersConfig;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
-use teatro_silo::TimerHosts;
-use teatro_silo::TimersConfig;
 use teatro_silo::local;
 use teatro_tokio::TokioLocal;
 use teatro_turso::Database;
@@ -138,7 +138,7 @@ struct Tower {
     gongs: Host<GongApi, Self, GongMail>,
     gong_store: Host<StoreApi<Gong>, Self>,
     clock: Host<ClockApi<Local>, Self>,
-    timers: TimerHosts<GongApi, Self>,
+    timers: ReminderHosts<GongApi, Self>,
     claims: Host<KitClaimsApi, Self>,
 }
 
@@ -231,7 +231,7 @@ fn process<T>(
                     gongs: local::host_virtual::<Gong, _>(&mut boot, config()),
                     gong_store: local::pin_all(&mut boot, config(), store.grain()),
                     clock: local::clock(&mut boot, ClockConfig::default()),
-                    timers: local::host_timers(&mut boot, TimersConfig::default(), &store),
+                    timers: local::host_reminders(&mut boot, RemindersConfig::default(), &store),
                     claims: local::pin_all(&mut boot, config(), KitClaims::default()),
                 }));
                 let _running = boot.start(silo).unwrap();

@@ -25,7 +25,8 @@ use crate::config::Pacing;
 #[derive(Serialize, Deserialize)]
 #[serde(rename = "Reminders")]
 struct Kept<T> {
-    timers: Vec<T>,
+    #[serde(rename = "timers")]
+    reminders: Vec<T>,
     numbered: u64,
 }
 

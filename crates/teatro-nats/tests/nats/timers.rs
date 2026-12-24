@@ -10,8 +10,8 @@ use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::SetReminderApi;
 use teatro::system::Start;
+use teatro_silo::RemindersConfig;
 use teatro_silo::ScanConfig;
-use teatro_silo::TimersConfig;
 use tokio::sync::oneshot;
 
 use crate::server::Server;
@@ -37,7 +37,7 @@ fn plan() -> Plan {
     Plan {
         hosts: true,
         shares: Shares::Nats(1),
-        timers: Some(TimersConfig::builder().scan(scan).build()),
+        timers: Some(RemindersConfig::builder().scan(scan).build()),
         ..Plan::default()
     }
 }

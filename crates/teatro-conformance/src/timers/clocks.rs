@@ -36,12 +36,12 @@ use teatro_silo::HostConfig;
 use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::MemoryStores;
+use teatro_silo::RemindersConfig;
 use teatro_silo::Running;
 use teatro_silo::Scans;
 use teatro_silo::Slots;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Stores;
-use teatro_silo::TimersConfig;
 use teatro_silo::Told;
 use teatro_silo::Wake;
 use teatro_silo::WakeAt;
@@ -218,7 +218,7 @@ type HeldTower<B> = (
 fn held_tower<B, P, G, C>(
     binding: B,
     retry: Duration,
-    timers: &TimersConfig,
+    timers: &RemindersConfig,
     stores: P,
 ) -> HeldTower<B>
 where
@@ -249,7 +249,7 @@ fn tower<B, P, G, C>(
     binding: B,
     mut boot: Boot<Tower<B>>,
     clock: Host<ClockApi<Local>, Tower<B>>,
-    timers: &TimersConfig,
+    timers: &RemindersConfig,
     stores: P,
 ) -> (&'static Tower<B>, Running<Tower<B>>)
 where
@@ -270,7 +270,7 @@ where
             KitStore::<Bell>::default(),
         ),
         clock,
-        timers: local::host_timers(&mut boot, *timers, stores),
+        timers: local::host_reminders(&mut boot, *timers, stores),
     }));
     let started = boot.start(silo);
     assert!(started.is_ok(), "the binding refused a suite grain");

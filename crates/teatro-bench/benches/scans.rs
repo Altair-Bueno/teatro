@@ -61,14 +61,14 @@ use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::MemoryStores;
 use teatro_silo::Network;
+use teatro_silo::ReminderHosts;
 use teatro_silo::Reminders;
+use teatro_silo::RemindersConfig;
 use teatro_silo::ScanConfig;
 use teatro_silo::Scans;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Stores;
-use teatro_silo::TimerHosts;
-use teatro_silo::TimersConfig;
 use teatro_silo::local;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioLocal;
@@ -129,7 +129,7 @@ struct Node {
     chimes: Host<ChimeApi, Self, ChimeMail>,
     chime_store: Host<StoreApi<Chime>, Self>,
     clock: Host<ClockApi<Local>, Self>,
-    timers: TimerHosts<ChimeApi, Self>,
+    timers: ReminderHosts<ChimeApi, Self>,
     claims: Host<KitClaimsApi, Self>,
 }
 
@@ -186,7 +186,7 @@ where
         directory: local::pin_all(&mut boot, config(), KitDirectory::new(ME)),
     };
     let scan = ScanConfig::builder().every(Some(NEVER)).build();
-    let timers = TimersConfig::builder().scan(scan).build();
+    let timers = RemindersConfig::builder().scan(scan).build();
     let node: &'static Node = Box::leak(Box::new(Node {
         binding,
         config: SiloConfig::default(),
@@ -198,7 +198,7 @@ where
         chimes: local::host_virtual::<Chime, _>(&mut boot, config()),
         chime_store: local::pin_all(&mut boot, config(), Stores::<Chime>::grain(&MemoryStores)),
         clock: local::clock(&mut boot, ClockConfig::default()),
-        timers: local::host_timers(&mut boot, timers, stores),
+        timers: local::host_reminders(&mut boot, timers, stores),
         claims: local::pin_all(&mut boot, config(), KitClaims::default()),
     }));
     assert!(boot.start(node).is_ok(), "the binding refused a grain");

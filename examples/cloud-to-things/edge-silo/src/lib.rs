@@ -61,9 +61,9 @@ use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::Network;
 use teatro_silo::Publisher;
+use teatro_silo::RemindersConfig;
 use teatro_silo::Running;
 use teatro_silo::StoredConfig;
-use teatro_silo::TimersConfig;
 use teatro_silo::Undeliverable;
 use teatro_silo::local;
 use teatro_tokio::TokioChannels;
@@ -286,9 +286,9 @@ fn assemble(
         buses: local::pin(boot, config(), buses),
         devices: local::host_stored(boot, bundle(), &store),
         device_settings: local::pin_all(boot, config(), ConfiguredDevices(devices)),
-        device_timers: local::host_timers(boot, TimersConfig::default(), &store),
+        device_timers: local::host_reminders(boot, RemindersConfig::default(), &store),
         sensors: local::host_stored(boot, bundle(), &store),
-        sensor_timers: local::host_timers(boot, TimersConfig::default(), &store),
+        sensor_timers: local::host_reminders(boot, RemindersConfig::default(), &store),
         clock: local::clock(boot, ClockConfig::default()),
         telemetry: local::pin_all(boot, config(), Publisher::default()),
         telemetry_streams: local::host_remote(boot, grains()),

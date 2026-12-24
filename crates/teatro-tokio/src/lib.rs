@@ -32,7 +32,7 @@
 //! paused time moves as well; `with_since_epoch` gives another time.
 //!
 //! Timers, hosted with
-//! [`host_timers`](teatro_silo::local::host_timers), are woken by the silo's
+//! [`host_reminders`](teatro_silo::local::host_reminders), are woken by the silo's
 //! [`TokioClock`], which sleeps on tokio's timer, and [`MemoryStore`] keeps
 //! grains in memory. Silos on either binding host the
 //! [`Spawner`](teatro_silo::Spawner) grain, through which activations and

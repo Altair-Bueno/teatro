@@ -53,11 +53,11 @@ use teatro_silo::Joining;
 use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::Network;
+use teatro_silo::ReminderHosts;
+use teatro_silo::RemindersConfig;
 use teatro_silo::Running;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
-use teatro_silo::TimerHosts;
-use teatro_silo::TimersConfig;
 use teatro_silo::local;
 use teatro_tokio::TokioLocal;
 use tokio::sync::oneshot;
@@ -163,7 +163,7 @@ struct Edge {
     tallies: Host<TallyApi, Self, TallyMail>,
     store: Host<StoreApi<Tally>, Self>,
     clock: Host<ClockApi<Local>, Self>,
-    timers: TimerHosts<TallyApi, Self>,
+    timers: ReminderHosts<TallyApi, Self>,
     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
     feed: Host<TopicApi<Silos<Peer>>, Self>,
     network: Option<Network<Self>>,
@@ -249,7 +249,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     .unwrap();
     let mut boot = Boot::new();
     let config = HostConfig::default;
-    let timers = local::host_timers(&mut boot, TimersConfig::default(), &store);
+    let timers = local::host_reminders(&mut boot, RemindersConfig::default(), &store);
     let tallies = if holder.is_none() {
         local::host_virtual::<Tally, _>(&mut boot, config())
     } else {

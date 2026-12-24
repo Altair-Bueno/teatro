@@ -53,13 +53,13 @@ use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
+use teatro_silo::ReminderHosts;
+use teatro_silo::RemindersConfig;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
-use teatro_silo::TimerHosts;
-use teatro_silo::TimersConfig;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
@@ -116,7 +116,7 @@ pub(crate) struct Node {
     store: Host<StoreApi<Tally>, Self>,
     registry: Host<RegistryApi, Self>,
     clock: Host<ClockApi<Shared>, Self>,
-    timers: TimerHosts<TallyApi, Self>,
+    timers: ReminderHosts<TallyApi, Self>,
     links: Host<LinkApi<Bytes, Peer>, Self>,
     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
     feed: Host<TopicApi<Silos<Peer>>, Self>,
@@ -189,7 +189,7 @@ pub(crate) struct Plan {
     /// Hosts the gate, shut until sent on, with a mailbox of one message.
     pub(crate) gate: Option<oneshot::Receiver<()>>,
     /// Hosts the timers of tallies, with their tables in a store in NATS.
-    pub(crate) timers: Option<TimersConfig>,
+    pub(crate) timers: Option<RemindersConfig>,
 }
 
 /// What the silos of a cluster share besides NATS links.
@@ -373,8 +373,8 @@ async fn tables(
     nats: &async_nats::Client,
     among: &Shares,
     shared: Option<&'static Node>,
-    timers: Option<&TimersConfig>,
-) -> (Host<StoreApi<Tally>, Node>, TimerHosts<TallyApi, Node>) {
+    timers: Option<&RemindersConfig>,
+) -> (Host<StoreApi<Tally>, Node>, ReminderHosts<TallyApi, Node>) {
     let replicas = among.replicas();
     let kept = if replicas.is_some() || timers.is_some() {
         Some(open_store(nats, replicas.unwrap_or(1)).await)
@@ -393,8 +393,8 @@ async fn tables(
     };
     let timers = timers
         .zip(kept)
-        .map_or_else(TimerHosts::nothing, |(timers, kept)| {
-            shared::host_timers(boot, *timers, &kept)
+        .map_or_else(ReminderHosts::nothing, |(timers, kept)| {
+            shared::host_reminders(boot, *timers, &kept)
         });
     (store, timers)
 }

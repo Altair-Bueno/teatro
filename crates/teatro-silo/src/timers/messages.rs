@@ -19,13 +19,13 @@ use teatro::system::ReminderName;
 use teatro::system::Schedule;
 
 #[cfg(doc)]
-use super::Timers;
+use super::ReminderFront;
 use crate::config::FiringConfig;
 use crate::config::Pacing;
 
 /// The reminder grain of one grain of interface `I`, delivering requests
-/// `Q`: it keeps every timer of that grain, which [`Timers`] hands it from
-/// whichever silo, so that a timer is one timer across the cluster.
+/// `Q`: it keeps every timer of that grain, which [`ReminderFront`] hands it
+/// from whichever silo, so that a timer is one timer across the cluster.
 ///
 /// A reminder grain is keyed by its grain's key and placed where that grain
 /// may live too, though not always on the same silo: wherever the directory
