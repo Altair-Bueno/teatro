@@ -1662,19 +1662,33 @@ fn lines_that_cannot_be_read_hold_up_no_append_and_ask_with_pauses() {
         machine.send(message, now + SECOND, grain);
         let mut stored = false;
         while let Some(step) = machine.next(now) {
-            match step {
-                Step::Do(Order::Identify(question)) => {
+            let order = match step {
+                Step::Do(order) => order,
+                Step::Answer(of, answer) => {
+                    assert_eq!((of, answer), (grain, Ok(())));
+                    continue;
+                }
+                Step::Deleted(..)
+                | Step::Replaced(_)
+                | Step::Lost { .. }
+                | Step::Settled(_)
+                | Step::Over(_) => panic!("{step:?}"),
+            };
+            match order {
+                Order::Identify(question) => {
                     asked.push(now);
                     let newest = u64::from(number).checked_sub(1);
                     let newest = if stored { Some(number.into()) } else { newest };
                     machine.identified(question, Some(identity(1, newest)), now);
                 }
-                Step::Do(Order::Append(batch, _)) => {
+                Order::Append(batch, _) => {
                     machine.appended(batch, Stored::From(number.into()), now);
                     stored = true;
                 }
-                Step::Do(Order::Read(ticket, _)) => machine.read(ticket, None, Some(EPOCH), now),
-                other => assert_eq!(other, Step::Answer(grain, Ok(()))),
+                Order::Read(ticket, _) => machine.read(ticket, None, Some(EPOCH), now),
+                Order::List(..) | Order::Forget(..) | Order::Attempt(..) | Order::Find(_) => {
+                    panic!("{order:?}")
+                }
             }
         }
         assert!(stored, "{number} waits");
