@@ -6,7 +6,6 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
-use core::marker::PhantomData;
 use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
@@ -358,42 +357,23 @@ impl Makes<TellingAll<Self>> for Shared {
     }
 }
 
-/// The turns of a clock of flavour `F` on silo `S` that start tasks.
-struct Turns<F, S>(PhantomData<(F, S)>);
-
-impl<F, S> Turns<F, S>
-where
-    S: Route<ClockApi<F>>,
-    F: Posts<S> + Makes<Sleeper<F, S>> + Makes<Telling<F, S>> + Makes<UntilEnded<ChannelsOf<S>>>,
+/// A flavour whose clock on silo `S` starts tasks.
+trait Starts<S: Route<ClockApi<Self>>>:
+    Posts<S> + Makes<Sleeper<Self, S>> + Makes<Telling<Self, S>> + Makes<UntilEnded<ChannelsOf<S>>>
 {
-    /// The task that tells the grain of `wake`.
-    fn telling(
-        silo: &'static S,
-        asking: Asking,
-        wake: Box<F::Wake>,
-        retry: Duration,
-    ) -> F::Boxed<()> {
-        F::task(Telling {
-            silo,
-            asking,
-            wake,
-            retry,
-        })
-    }
-
     /// Start the [`Sleeper`] of the silo's clock; `false` when the spawner did
     /// not take it. It is the clock's own loop, so that a panic in it ends the
     /// process, as one in a turn does.
     fn start_sleeper(
         silo: &'static S,
-        steered: <ChannelsOf<S> as Channels>::Receiver<Steer<F>>,
+        steered: <ChannelsOf<S> as Channels>::Receiver<Steer<Self>>,
         alive: <ChannelsOf<S> as Channels>::Sender<()>,
         retry: Duration,
     ) -> bool
     where
-        S: Route<SpawnApi<F::Boxed<()>>>,
+        S: Route<SpawnApi<Self::Boxed<()>>>,
     {
-        let sleeper = F::task(Sleeper {
+        let sleeper = Self::task(Sleeper {
             silo,
             steered,
             alive,
@@ -401,56 +381,11 @@ where
         });
         spawn_detached(silo, sleeper)
     }
+}
 
-    fn flush(clock: &mut Clock<F, ChannelsOf<S>>, flush: Flush<F>, silo: &'static S) {
-        let retry = clock.retry;
-        let (wakes, ended) = clock.flush();
-        let due = wakes
-            .into_iter()
-            .map(|(asking, wake)| Self::telling(silo, asking, wake, retry))
-            .collect();
-        let sleeper = ended.map(|ended| F::task(UntilEnded::<ChannelsOf<S>>(ended)));
-        (flush.hand_over)(Flushed { due, sleeper });
-    }
-
-    fn missed(clock: &mut Clock<F, ChannelsOf<S>>, Missed { wake }: Missed<F>, silo: &'static S)
-    where
-        S: Route<SpawnApi<F::Boxed<()>>>,
-    {
-        let retry = clock.retry;
-        if clock.missed(silo.binding().now(), &*wake) {
-            clock.poke(|steered, alive| Self::start_sleeper(silo, steered, alive, retry));
-        }
-    }
-
-    fn wake_at(
-        clock: &mut Clock<F, ChannelsOf<S>>,
-        wake: WakeAt<F>,
-        silo: &'static S,
-    ) -> Result<(), ClockFull>
-    where
-        S: Route<SpawnApi<F::Boxed<()>>>,
-    {
-        let retry = clock.retry;
-        if clock.flushed {
-            return clock.wake_flushed(wake, |asking, wake| {
-                spawn_detached(silo, Self::telling(silo, asking, wake, retry))
-            });
-        }
-        clock.wake_at(wake, |steered, alive| {
-            Self::start_sleeper(silo, steered, alive, retry)
-        })
-    }
-
-    fn tick(clock: &mut Clock<F, ChannelsOf<S>>, silo: &'static S)
-    where
-        S: Route<SpawnApi<F::Boxed<()>>>,
-    {
-        let retry = clock.retry;
-        clock.tick(silo.binding().now(), |steered, alive| {
-            Self::start_sleeper(silo, steered, alive, retry)
-        });
-    }
+impl<F, S: Route<ClockApi<F>>> Starts<S> for F where
+    F: Posts<S> + Makes<Sleeper<F, S>> + Makes<Telling<F, S>> + Makes<UntilEnded<ChannelsOf<S>>>
+{
 }
 
 /// A flavour whose clock a drain of silo `S` flushes.
@@ -657,220 +592,130 @@ pub(crate) mod local {
     }
 }
 
-impl<S> LocalHandle<Flush<Local>, Cx<S, ClockApi<Local>>> for Clock<Local, ChannelsOf<S>>
-where
-    S: Route<ClockApi<Local>>,
-{
-    fn handle(
-        &mut self,
-        flush: Flush<Local>,
-        cx: &mut Cx<S, ClockApi<Local>>,
-    ) -> impl Future<Output = Result<(), NoReply>> {
-        Turns::<Local, S>::flush(self, flush, cx.silo());
-        ready(Ok(()))
+/// How a clock on silo `S` answers `M`, within its turn. Every message of
+/// [`ClockApi`] is one of these.
+trait Takes<M: Message, S> {
+    fn take(&mut self, msg: M, silo: &'static S) -> M::Reply;
+}
+
+impl<F: Starts<S>, S: Route<ClockApi<F>>> Takes<Flush<F>, S> for Clock<F, ChannelsOf<S>> {
+    fn take(&mut self, flush: Flush<F>, silo: &'static S) {
+        let retry = self.retry;
+        let (wakes, ended) = self.flush();
+        let due = wakes
+            .into_iter()
+            .map(|(asking, wake)| {
+                F::task(Telling {
+                    silo,
+                    asking,
+                    wake,
+                    retry,
+                })
+            })
+            .collect();
+        let sleeper = ended.map(|ended| F::task(UntilEnded::<ChannelsOf<S>>(ended)));
+        (flush.hand_over)(Flushed { due, sleeper });
     }
 }
 
-impl<S> Handle<Flush<Shared>, Cx<S, ClockApi<Shared>>> for Clock<Shared, ChannelsOf<S>>
-where
-    S: SharedClock,
-{
-    fn handle(
-        &mut self,
-        flush: Flush<Shared>,
-        cx: &mut Cx<S, ClockApi<Shared>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        Turns::<Shared, S>::flush(self, flush, cx.silo());
-        ready(Ok(()))
-    }
-}
-
-impl<S> LocalHandle<Ended<Local>, Cx<S, ClockApi<Local>>> for Clock<Local, ChannelsOf<S>>
-where
-    S: Route<ClockApi<Local>>,
-{
-    fn handle(
-        &mut self,
-        ended: Ended<Local>,
-        _: &mut Cx<S, ClockApi<Local>>,
-    ) -> impl Future<Output = Result<(), NoReply>> {
+impl<F: ClockFlavor, S: Silo> Takes<Ended<F>, S> for Clock<F, ChannelsOf<S>> {
+    fn take(&mut self, ended: Ended<F>, _: &'static S) {
         self.ended(&ended);
-        ready(Ok(()))
     }
 }
 
-impl<S> Handle<Ended<Shared>, Cx<S, ClockApi<Shared>>> for Clock<Shared, ChannelsOf<S>>
-where
-    S: SharedClock,
-{
-    fn handle(
-        &mut self,
-        ended: Ended<Shared>,
-        _: &mut Cx<S, ClockApi<Shared>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.ended(&ended);
-        ready(Ok(()))
-    }
-}
-
-impl<S> LocalHandle<Settle<Local>, Cx<S, ClockApi<Local>>> for Clock<Local, ChannelsOf<S>>
-where
-    S: Route<ClockApi<Local>>,
-{
-    fn handle(
-        &mut self,
-        Settle { told }: Settle<Local>,
-        _: &mut Cx<S, ClockApi<Local>>,
-    ) -> impl Future<Output = Result<(), NoReply>> {
+impl<F: ClockFlavor, S: Silo> Takes<Settle<F>, S> for Clock<F, ChannelsOf<S>> {
+    fn take(&mut self, Settle { told }: Settle<F>, _: &'static S) {
         self.settle_for(told);
-        ready(Ok(()))
     }
 }
 
-impl<S> Handle<Settle<Shared>, Cx<S, ClockApi<Shared>>> for Clock<Shared, ChannelsOf<S>>
+impl<F, S> Takes<Missed<F>, S> for Clock<F, ChannelsOf<S>>
 where
-    S: SharedClock,
+    F: Starts<S>,
+    S: Route<ClockApi<F>> + Route<SpawnApi<F::Boxed<()>>>,
 {
-    fn handle(
-        &mut self,
-        Settle { told }: Settle<Shared>,
-        _: &mut Cx<S, ClockApi<Shared>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.settle_for(told);
-        ready(Ok(()))
+    fn take(&mut self, Missed { wake }: Missed<F>, silo: &'static S) {
+        let retry = self.retry;
+        if self.missed(silo.binding().now(), &*wake) {
+            self.poke(|steered, alive| F::start_sleeper(silo, steered, alive, retry));
+        }
     }
 }
 
-impl<S> LocalHandle<Missed<Local>, Cx<S, ClockApi<Local>>> for Clock<Local, ChannelsOf<S>>
+impl<F, S> Takes<WakeAt<F>, S> for Clock<F, ChannelsOf<S>>
 where
-    S: Route<ClockApi<Local>> + Route<SpawnApi<LocalTask>>,
+    F: Starts<S>,
+    S: Route<ClockApi<F>> + Route<SpawnApi<F::Boxed<()>>>,
 {
-    fn handle(
-        &mut self,
-        missed: Missed<Local>,
-        cx: &mut Cx<S, ClockApi<Local>>,
-    ) -> impl Future<Output = Result<(), NoReply>> {
-        Turns::<Local, S>::missed(self, missed, cx.silo());
-        ready(Ok(()))
+    fn take(&mut self, wake: WakeAt<F>, silo: &'static S) -> Result<(), ClockFull> {
+        let retry = self.retry;
+        if self.flushed {
+            return self.wake_flushed(wake, |asking, wake| {
+                let telling = F::task(Telling {
+                    silo,
+                    asking,
+                    wake,
+                    retry,
+                });
+                spawn_detached(silo, telling)
+            });
+        }
+        self.wake_at(wake, |steered, alive| {
+            F::start_sleeper(silo, steered, alive, retry)
+        })
     }
 }
 
-impl<S> Handle<Missed<Shared>, Cx<S, ClockApi<Shared>>> for Clock<Shared, ChannelsOf<S>>
+impl<F, S> Takes<Tick, S> for Clock<F, ChannelsOf<S>>
 where
-    S: SharedClock + Route<SpawnApi<SendTask>>,
+    F: Starts<S>,
+    S: Route<ClockApi<F>> + Route<SpawnApi<F::Boxed<()>>>,
 {
-    fn handle(
-        &mut self,
-        missed: Missed<Shared>,
-        cx: &mut Cx<S, ClockApi<Shared>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        Turns::<Shared, S>::missed(self, missed, cx.silo());
-        ready(Ok(()))
+    fn take(&mut self, Tick: Tick, silo: &'static S) {
+        let retry = self.retry;
+        self.tick(silo.binding().now(), |steered, alive| {
+            F::start_sleeper(silo, steered, alive, retry)
+        });
     }
 }
 
-impl<S> LocalHandle<WakeAt<Local>, Cx<S, ClockApi<Local>>> for Clock<Local, ChannelsOf<S>>
-where
-    S: Route<ClockApi<Local>> + Route<SpawnApi<LocalTask>>,
-{
-    fn handle(
-        &mut self,
-        wake: WakeAt<Local>,
-        cx: &mut Cx<S, ClockApi<Local>>,
-    ) -> impl Future<Output = Result<Result<(), ClockFull>, NoReply>> {
-        ready(Ok(Turns::<Local, S>::wake_at(self, wake, cx.silo())))
+impl<F: ClockFlavor, S: Silo> Takes<Slots, S> for Clock<F, ChannelsOf<S>> {
+    fn take(&mut self, Slots: Slots, _: &'static S) -> usize {
+        self.index.len()
     }
 }
 
-impl<S> Handle<WakeAt<Shared>, Cx<S, ClockApi<Shared>>> for Clock<Shared, ChannelsOf<S>>
-where
-    S: SharedClock + Route<SpawnApi<SendTask>>,
-{
-    fn handle(
-        &mut self,
-        wake: WakeAt<Shared>,
-        cx: &mut Cx<S, ClockApi<Shared>>,
-    ) -> impl Future<Output = Result<Result<(), ClockFull>, NoReply>> + Send {
-        ready(Ok(Turns::<Shared, S>::wake_at(self, wake, cx.silo())))
+impl<F: ClockFlavor, S: Silo> Takes<Sleeping, S> for Clock<F, ChannelsOf<S>> {
+    fn take(&mut self, Sleeping: Sleeping, _: &'static S) -> bool {
+        self.sleeping()
     }
 }
 
-impl<S> LocalHandle<Tick, Cx<S, ClockApi<Local>>> for Clock<Local, ChannelsOf<S>>
-where
-    S: Route<ClockApi<Local>> + Route<SpawnApi<LocalTask>>,
-{
-    fn handle(
-        &mut self,
-        Tick: Tick,
-        cx: &mut Cx<S, ClockApi<Local>>,
-    ) -> impl Future<Output = Result<(), NoReply>> {
-        Turns::<Local, S>::tick(self, cx.silo());
-        ready(Ok(()))
-    }
-}
-
-impl<S> Handle<Tick, Cx<S, ClockApi<Shared>>> for Clock<Shared, ChannelsOf<S>>
-where
-    S: SharedClock + Route<SpawnApi<SendTask>>,
-{
-    fn handle(
-        &mut self,
-        Tick: Tick,
-        cx: &mut Cx<S, ClockApi<Shared>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        Turns::<Shared, S>::tick(self, cx.silo());
-        ready(Ok(()))
-    }
-}
-
-impl<S> LocalHandle<Slots, Cx<S, ClockApi<Local>>> for Clock<Local, ChannelsOf<S>>
+impl<S, M: Message> LocalHandle<M, Cx<S, ClockApi<Local>>> for Clock<Local, ChannelsOf<S>>
 where
     S: Route<ClockApi<Local>>,
+    Self: Takes<M, S>,
 {
     fn handle(
         &mut self,
-        Slots: Slots,
-        _: &mut Cx<S, ClockApi<Local>>,
-    ) -> impl Future<Output = Result<usize, NoReply>> {
-        ready(Ok(self.index.len()))
+        msg: M,
+        cx: &mut Cx<S, ClockApi<Local>>,
+    ) -> impl Future<Output = Result<M::Reply, NoReply>> {
+        ready(Ok(self.take(msg, cx.silo())))
     }
 }
 
-impl<S> Handle<Slots, Cx<S, ClockApi<Shared>>> for Clock<Shared, ChannelsOf<S>>
+impl<S, M: Message<Reply: Send>> Handle<M, Cx<S, ClockApi<Shared>>> for Clock<Shared, ChannelsOf<S>>
 where
     S: SharedClock,
+    Self: Takes<M, S>,
 {
     fn handle(
         &mut self,
-        Slots: Slots,
-        _: &mut Cx<S, ClockApi<Shared>>,
-    ) -> impl Future<Output = Result<usize, NoReply>> + Send {
-        ready(Ok(self.index.len()))
-    }
-}
-
-impl<S> LocalHandle<Sleeping, Cx<S, ClockApi<Local>>> for Clock<Local, ChannelsOf<S>>
-where
-    S: Route<ClockApi<Local>>,
-{
-    fn handle(
-        &mut self,
-        Sleeping: Sleeping,
-        _: &mut Cx<S, ClockApi<Local>>,
-    ) -> impl Future<Output = Result<bool, NoReply>> {
-        ready(Ok(self.sleeping()))
-    }
-}
-
-impl<S> Handle<Sleeping, Cx<S, ClockApi<Shared>>> for Clock<Shared, ChannelsOf<S>>
-where
-    S: SharedClock,
-{
-    fn handle(
-        &mut self,
-        Sleeping: Sleeping,
-        _: &mut Cx<S, ClockApi<Shared>>,
-    ) -> impl Future<Output = Result<bool, NoReply>> + Send {
-        ready(Ok(self.sleeping()))
+        msg: M,
+        cx: &mut Cx<S, ClockApi<Shared>>,
+    ) -> impl Future<Output = Result<M::Reply, NoReply>> + Send {
+        ready(Ok(self.take(msg, cx.silo())))
     }
 }
