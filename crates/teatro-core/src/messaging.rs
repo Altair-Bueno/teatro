@@ -1,4 +1,203 @@
-//! Calls between grains, and how they fail.
+//! Messages between grains: how to send them, and what a failure means.
+//!
+//! A grain sends through its context, and code outside any grain through a
+//! client. Each trait of this module is one way to send:
+//!
+//! | You want                         | Use                                                            |
+//! | -------------------------------- | -------------------------------------------------------------- |
+//! | to tell a grain something        | [`send`](#sending-one-way) of [`LocalMessenger`]               |
+//! | to wait for its reply            | [`call`](#waiting-for-a-reply) of [`LocalCaller`]              |
+//! | its reply as a message, later on | [`call_into`](#getting-the-outcome-later) of [`LocalCallInto`] |
+//!
+//! Name the interface and the message in the bound on the context, such as
+//! `C: LocalMessenger<LampApi, Switch>`. [`Messenger`], [`Caller`] and
+//! [`CallInto`] are the same with `Send` futures, for an executor of several
+//! threads. To ask a grain that serves only its own silo, such as a bus, see
+//! [capabilities](crate::placement#capabilities).
+//!
+//! # Sending one way
+//!
+//! `send` returns once teatro has taken charge of the message: `Ok` means that
+//! it reached the mailbox of its grain, was taken by the link, the connection
+//! to another silo, or is kept by a
+//! [persistent channel](crate::persistence#persistent-channels). It does not
+//! mean that it was handled, and the sender does not hear if that fails. If the
+//! message is lost before its turn, the silo hears of it in `Silo::undelivered`
+//! of teatro-silo, unless a crash took it or a drain was cut short while it
+//! still waited to be sent again.
+//!
+//! ```
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::{Grain, Virtual};
+//! # use teatro::placement::Anywhere;
+//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! # pub trait LampApi {
+//! #     fn switch(on: bool);
+//! # }
+//! # #[teatro::interface(name = "doc.button", version = 1, key = u8, placement = Anywhere)]
+//! # pub trait ButtonApi {
+//! #     fn press();
+//! # }
+//! # impl Grain for Button { type Interface = ButtonApi; type Error = NoReply; }
+//! # impl Virtual for Button {}
+//! use teatro::grain::{GrainId, LocalHandle};
+//! use teatro::messaging::{LocalMessenger, NoReply};
+//!
+//! #[derive(Default, LocalDispatch)]
+//! pub struct Button {
+//!     on: bool,
+//! }
+//!
+//! impl<C: LocalMessenger<LampApi, Switch>> LocalHandle<Press, C> for Button {
+//!     async fn handle(&mut self, _: Press, cx: &mut C) -> Result<(), NoReply> {
+//!         let on = !self.on;
+//!         cx.send(&GrainId::new(1), Switch { on })
+//!             .await
+//!             .map_err(|_undelivered| NoReply)?;
+//!         self.on = on;
+//!         Ok(())
+//!     }
+//! }
+//! ```
+//!
+//! # Waiting for a reply
+//!
+//! `call` gives a future of the reply once teatro has taken charge of the
+//! message. Await it in the same turn, or drop it to ignore the reply. The
+//! reply leaves once the turn of the other grain is over and its state is
+//! saved, unless that turn [chose otherwise](crate::persistence). The page of
+//! [stateless grains](crate::grain#stateless-grains) has an example.
+//!
+//! Wait in stateless grains and in clients, not in a write turn of a virtual or
+//! pinned grain. A write turn holds its grain until it ends, so:
+//!
+//! - Every other message to the grain waits as well.
+//! - A call that comes back to the grain cannot be let in. Both wait until the
+//!   response timeout, and the caller hears [`CallError::NoReply`].
+//!
+//! The response timeout is `SiloConfig::response_timeout` of teatro-silo, 30
+//! seconds by default. It runs from when the call was made, so its wait for
+//! room in a full mailbox counts.
+//!
+//! # Getting the outcome later
+//!
+//! With `call_into` the outcome of a call arrives as a message of its own, at
+//! the grain you name. No turn waits for it. The call goes on when its caller
+//! is deactivated or moves, so it suits a device that takes hours to answer.
+//!
+//! Declare the message in the interface that gets it, with `#[outcome(..)]`,
+//! and implement [`Outcome`] and [`From`] for it. It has two arguments: a
+//! context, which you attach to the call to recognise its outcome, and the
+//! result.
+//!
+//! ```
+//! # use teatro::LocalDispatch;
+//! # use teatro::interface;
+//! # use teatro::placement::Anywhere;
+//! # #[interface(name = "doc.meter", version = 1, key = u8, placement = Anywhere)]
+//! # pub trait MeterApi {
+//! #     #[query]
+//! #     fn power() -> u32;
+//! # }
+//! # impl Grain for Panel { type Interface = PanelApi; type Error = NoReply; }
+//! # impl Virtual for Panel {}
+//! use teatro::grain::{Activation, Grain, GrainId, LocalHandle, Virtual};
+//! use teatro::messaging::{CallError, LocalCallInto, NoReply, Outcome};
+//!
+//! #[interface(name = "doc.panel", version = 1, key = u8, placement = Anywhere)]
+//! pub trait PanelApi {
+//!     fn refresh(meter: u8);
+//!     // The outcome of the call `Power`, whose reply is a `u32`.
+//!     #[outcome(Power)]
+//!     fn measured(meter: u8, watts: Result<u32, CallError>);
+//! }
+//!
+//! // What the caller attaches to recognise the outcome: the key of the meter.
+//! impl Outcome<Power> for Measured {
+//!     type Context = u8;
+//! }
+//!
+//! impl From<(u8, Result<u32, CallError>)> for Measured {
+//!     fn from((meter, watts): (u8, Result<u32, CallError>)) -> Self {
+//!         Self { meter, watts }
+//!     }
+//! }
+//!
+//! #[derive(Default, LocalDispatch)]
+//! pub struct Panel {
+//!     last: Option<(u8, u32)>,
+//! }
+//!
+//! impl<C> LocalHandle<Refresh, C> for Panel
+//! where
+//!     C: Activation<Interface = PanelApi> + LocalCallInto<MeterApi, Power, PanelApi, Measured>,
+//! {
+//!     async fn handle(&mut self, Refresh { meter }: Refresh, cx: &mut C) -> Result<(), NoReply> {
+//!         let me = cx.id().clone();
+//!         cx.call_into(&GrainId::new(meter), Power, &me, meter)
+//!             .await
+//!             .map_err(|_undelivered| NoReply)
+//!     }
+//! }
+//!
+//! impl<C> LocalHandle<Measured, C> for Panel {
+//!     async fn handle(&mut self, outcome: Measured, _: &mut C) -> Result<(), NoReply> {
+//!         let Measured { meter, watts } = outcome;
+//!         if let Ok(watts) = watts {
+//!             self.last = Some((meter, watts));
+//!         }
+//!         Ok(())
+//!     }
+//! }
+//! ```
+//!
+//! Do not count on exactly one outcome:
+//!
+//! - **None** arrives if a silo that holds the call or its outcome crashes, if
+//!   the outcome is lost on its way to another silo, or if the grain that waits
+//!   for it cannot take it in time, as when its mailbox stays full. A grain
+//!   that must not wait for ever sets a reminder.
+//! - **Two** can arrive if a connection broke. The first is
+//!   [`CallError::NoReply`], as the silo cannot tell whether the call reached
+//!   its grain. The second has the same context, and says what became of it:
+//!   its reply, or another [`CallError`].
+//!
+//! # What a failure means
+//!
+//! You learn whether a message may have run, and not why it failed.
+//! `Silo::undelivered` tells the silo why a one-way message was lost.
+//!
+//! | You get                | It ran                                | What to do                              |
+//! | ---------------------- | ------------------------------------- | --------------------------------------- |
+//! | [`CallError::Refused`] | no, nor will it                       | send it again if it still matters       |
+//! | [`CallError::NoReply`] | perhaps                               | send it again only if twice is harmless |
+//! | [`Undelivered`]        | see its [`error`](Undelivered::error) | the same; it holds the message          |
+//!
+//! [`Undelivered`] can come at once, or after a wait: for room at the grain,
+//! for a silo to host it during a drain, or for the link to another silo to
+//! answer. Each wait lasts up to the response timeout, and the turn that sends
+//! waits with it. With `call` its error is [`CallError::Refused`]. With `send`
+//! and `call_into` it can be [`CallError::NoReply`]: the link to another silo
+//! never said whether it took the message, and may still deliver it.
+//!
+//! A message that must take effect once although it is sent twice needs an id
+//! of your own, by which its receiver recognises it.
+//!
+//! The answer is the same wherever the grain lives, but it is the word of the
+//! silo that hosts it. A silo outside your cluster may claim that it refused a
+//! call which ran.
+//!
+//! In a handler, turn a failed call into the failure of the turn: `?` makes a
+//! [`NoReply`] of a [`CallError`]. It is never passed on as `Refused`, since
+//! the turn that made the call did run.
+//!
+//! # Clients
+//!
+//! Code outside any grain, such as an HTTP handler, calls grains through a
+//! client, `teatro_silo::Client`. Such a context has the messaging traits but
+//! not [`Activation`](crate::grain::Activation). A client has no address, so
+//! nothing can be sent to it: to get messages pushed, host a grain and
+//! subscribe it to a topic.
 
 use core::error::Error;
 use core::fmt;
@@ -11,12 +210,11 @@ use crate::grain::Message;
 use crate::grain::Receives;
 use crate::placement::Remote;
 
-/// A message the framework could not take responsibility for, handed back to
-/// its sender so it can be retried or published elsewhere without cloning.
+/// A message that teatro could not take charge of, handed back to its sender.
 ///
-/// Why it was not delivered is the framework's concern and is reported
-/// through the runtime's own diagnostics, not to business code, which learns
-/// only [whether it may still run](Self::error).
+/// Send it again or put it elsewhere, without a clone. [`error`](Self::error)
+/// says whether it may have run; why it came back is in the diagnostics of the
+/// silo. See [what a failure means](crate::messaging#what-a-failure-means).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Undelivered<M> {
     message: M,
@@ -24,27 +222,26 @@ pub struct Undelivered<M> {
 }
 
 impl<M> Undelivered<M> {
-    /// Hand `message` back to its sender, `error` telling whether it may
-    /// have run.
+    /// Hand `message` back to its sender. `error` says whether it may have run.
     pub const fn new(message: M, error: CallError) -> Self {
         Self { message, error }
     }
 
-    /// The undelivered message.
+    /// The message that came back.
     pub const fn message(&self) -> &M {
         &self.message
     }
 
-    /// Whether the message may have run, and nothing about why it came back:
-    /// [`CallError::Refused`] when it certainly never did and never will, so
-    /// that sending it again cannot run it twice, and
-    /// [`CallError::NoReply`] when nobody can tell, as for a one-way message
-    /// whose link to another silo never confirmed taking it.
+    /// Whether the message may have run.
+    ///
+    /// [`CallError::Refused`] means that it did not and never will.
+    /// [`CallError::NoReply`] means that nobody can tell, as when the link to
+    /// another silo never said whether it took a one-way message.
     pub const fn error(&self) -> CallError {
         self.error
     }
 
-    /// Take the undelivered message back.
+    /// Take the message back.
     pub fn into_message(self) -> M {
         self.message
     }
@@ -58,12 +255,12 @@ impl<M> fmt::Display for Undelivered<M> {
 
 impl<M: fmt::Debug> Error for Undelivered<M> {}
 
-/// A call that got no reply: the target turn failed, the reply could not
-/// travel back, or nobody knows whether the turn ran.
+/// The error of a turn that failed because a call it needed did.
 ///
-/// It is also what a turn fails with when a call it depended on did, for
-/// whatever reason: that turn did start, so whoever called it must not take
-/// it for [refused](CallError::Refused).
+/// It fits [`Grain::Error`](crate::grain::Grain::Error) when callers need no
+/// more, and `?` makes one of a [`CallError`]. It does not say whether the call
+/// was refused: the turn itself ran, so its caller must not take it for
+/// [refused](CallError::Refused).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NoReply;
 
@@ -88,34 +285,19 @@ impl From<NoReply> for CallError {
     }
 }
 
-/// Why a call has no reply: whether it may have run decides whether its
-/// caller can make it again without running it twice.
+/// Why a call has no reply: whether it may have run.
 ///
-/// Both cases mean the same wherever the grain lives, whichever silos the
-/// call passed through. A call its own silo cannot take comes back as
-/// [`Undelivered`], with its message: at once, or, when the grain has no
-/// room, once it waited for some until its deadline or the silo's response
-/// timeout. One that was taken and given up later, or that already left for
-/// a grain on another silo, is reported here, without it.
-///
-/// The runtime makes a call again only if the attempt before it certainly
-/// never ran, so whoever gives one up knows which of the two it is. A caller
-/// that stops waiting at the response timeout knows nothing, and hears
-/// [`NoReply`](CallError::NoReply) even if the call is refused after that.
-///
-/// Whoever hosts the grain is believed: a silo outside the cluster may claim
-/// that it refused a call which ran, and have its caller make it again.
+/// This decides whether you can make the call again without running it twice.
+/// See [what a failure means](crate::messaging#what-a-failure-means).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CallError {
-    /// No turn of the call ever started, and none will, so making the call
-    /// again cannot run it twice. The grain had no room for it, no silo
-    /// could be found to host it, or the call expired before its turn, for
-    /// example.
+    /// The call never ran and never will, so it is safe to make it again. For
+    /// example, its grain had no room, no silo could host it, or it expired
+    /// before its turn.
     Refused,
-    /// The call got no reply, and may have run: its turn failed, its reply
-    /// was lost or late, or nobody can tell whether it reached its grain.
-    /// In doubt it is always this one. Only a message that may be handled
-    /// twice is safe to send again.
+    /// The call may have run. Its turn failed, its reply was lost or late, or
+    /// nobody can tell whether it reached its grain. In doubt it is this one.
+    /// Make the call again only if it may run twice.
     NoReply,
 }
 
@@ -130,21 +312,20 @@ impl fmt::Display for CallError {
 
 impl Error for CallError {}
 
-/// Capability: send message `M` one way to grains of interface `I`.
+/// Context: send message `M` to grains of interface `I`, without a reply.
 ///
-/// `Ok` means the framework took responsibility for the message: it reached
-/// the target or a durable queue holds it. The envelope carries no reply-to
-/// address. Whether `M` is moved, sent to another thread or encoded depends
-/// on the transport behind the context, which adds its own bounds on `M`.
+/// See [sending one way](crate::messaging#sending-one-way). [`Messenger`] is
+/// the same with `Send` futures.
 pub trait LocalMessenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {
-    /// Hand `msg` to the framework.
+    /// Send `msg`. `Ok` means that teatro has taken charge of it, not that it
+    /// was handled.
     fn send(&mut self, to: &GrainId<I>, msg: M)
     -> impl Future<Output = Result<(), Undelivered<M>>>;
 }
 
-/// [`LocalMessenger`] for work-stealing executors.
+/// [`LocalMessenger`] with `Send` futures, for an executor of several threads.
 pub trait Messenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {
-    /// Hand `msg` to the framework.
+    /// Send `msg`, as [`LocalMessenger::send`].
     fn send(
         &mut self,
         to: &GrainId<I>,
@@ -152,28 +333,18 @@ pub trait Messenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Messag
     ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send;
 }
 
-/// Capability: send message `M` to grains of interface `I` and receive its
-/// reply.
+/// Context: send message `M` to grains of interface `I` and get its reply.
 ///
-/// `call` resolves once the framework took responsibility for the message.
-/// Awaiting the returned [`Pending`](LocalCaller::Pending) waits for the
-/// reply inside the current turn; dropping it ignores the reply. A reply is
-/// only sent once the target turn has been saved, and a reply that does not
-/// arrive within the runtime's response timeout, which runs from when the
-/// call was made, becomes [`CallError::NoReply`].
-///
-/// A call handed back as [`Undelivered`] never left and never runs, and
-/// neither does one whose reply resolves to [`CallError::Refused`], as when
-/// a grain on another silo had no room for it: both are safe to make again.
-///
-/// Awaiting replies belongs in stateless grains and clients. A stateful grain
-/// that awaits a call which cycles back to it waits for the whole timeout;
-/// see the crate documentation on call cycles, and prefer [`LocalCallInto`].
+/// Wait for it in stateless grains and clients only: see
+/// [waiting for a reply](crate::messaging#waiting-for-a-reply). [`Caller`] is
+/// the same with `Send` futures.
 pub trait LocalCaller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {
-    /// Future resolving to the reply.
+    /// The future of the reply. It gives [`CallError::NoReply`] if none arrived
+    /// by the response timeout. Drop it to ignore the reply.
     type Pending: Future<Output = Result<M::Reply, CallError>>;
 
-    /// Hand `msg` to the framework with a reply-to address.
+    /// Send `msg`, and get a future of its reply once teatro has taken charge
+    /// of it.
     fn call(
         &mut self,
         to: &GrainId<I>,
@@ -181,12 +352,12 @@ pub trait LocalCaller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Mess
     ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>>;
 }
 
-/// [`LocalCaller`] for work-stealing executors.
+/// [`LocalCaller`] with `Send` futures, for an executor of several threads.
 pub trait Caller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {
-    /// Future resolving to the reply.
+    /// The future of the reply, as [`LocalCaller::Pending`].
     type Pending: Future<Output = Result<M::Reply, CallError>> + Send;
 
-    /// Hand `msg` to the framework with a reply-to address.
+    /// Send `msg` and get a future of its reply, as [`LocalCaller::call`].
     fn call(
         &mut self,
         to: &GrainId<I>,
@@ -194,38 +365,27 @@ pub trait Caller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> 
     ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>> + Send;
 }
 
-/// A message that carries the outcome of a call of message `M`, together
-/// with the context its caller attached, so it can be handled later in a turn
-/// of its own.
+/// A message that carries the outcome of a call of message `M`.
 ///
-/// Built with `From` from the context and the outcome. On the wire the two
-/// travel separately, each in its own encoding, so the message itself needs
-/// no encoding.
+/// `#[outcome(M)]` in an interface declares one. It is built with `From`, from
+/// the context its caller attached and the result. The two cross silos apart,
+/// so the message itself needs no encoding. See
+/// [getting the outcome later](crate::messaging#getting-the-outcome-later).
 pub trait Outcome<M: Message>:
     Message + From<(Self::Context, Result<M::Reply, CallError>)>
 {
-    /// What the caller attaches to the call to recognise its outcome, such as
-    /// the id of the grain it asked.
+    /// What the caller attaches to recognise the outcome, such as the key of
+    /// the grain it asked.
     type Context;
 }
 
-/// Capability: call grains of interface `I` with message `M` and receive the
-/// outcome later, as message `R`, at a grain of interface `J`.
+/// Context: call grains of interface `I` with message `M`, and get the outcome
+/// as message `R` at a grain of interface `J`.
 ///
-/// Nothing waits inside the caller's turn, so the call survives the caller
-/// being deactivated or moved, and suits durable queues where a reply may
-/// take hours. Failure arrives too, as `R` built from the [`CallError`] with
-/// the same context: a call that could not be taken at all comes back as
-/// [`Undelivered`] instead, and one taken and given up later arrives as
-/// [`CallError::Refused`] when it certainly never ran.
-///
-/// Once the silo cannot tell whether the call reached its grain, as when a
-/// connection broke, `R` arrives as [`CallError::NoReply`]. What became of
-/// the call may still follow as a second `R`, with the same context: its
-/// reply if it ran after all, but also another [`CallError`]. Nothing arrives
-/// when a silo that holds the call or its outcome crashes, nor when the
-/// outcome itself is lost on its way to another silo. A grain that must not
-/// wait for ever sets a reminder.
+/// No turn waits for it. A failure arrives as well, but sometimes nothing
+/// does, and after [`CallError::NoReply`] a second outcome can follow: see
+/// [getting the outcome later](crate::messaging#getting-the-outcome-later).
+/// [`CallInto`] is the same with `Send` futures.
 pub trait LocalCallInto<I, M, J, R>
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
@@ -233,8 +393,10 @@ where
     J: Receives<R> + GrainInterface<Placement: Remote>,
     R: Outcome<M>,
 {
-    /// Hand `msg` to the framework; its outcome will arrive at `reply_to`
-    /// together with `context`.
+    /// Send `msg` to `to`. Its outcome goes to `reply_to`, with `context`. If
+    /// teatro cannot take charge of the call it comes back as [`Undelivered`]:
+    /// an outcome then follows only if the [error](Undelivered::error) is
+    /// [`CallError::NoReply`], and perhaps not even then.
     fn call_into(
         &mut self,
         to: &GrainId<I>,
@@ -244,7 +406,7 @@ where
     ) -> impl Future<Output = Result<(), Undelivered<M>>>;
 }
 
-/// [`LocalCallInto`] for work-stealing executors.
+/// [`LocalCallInto`] with `Send` futures, for an executor of several threads.
 pub trait CallInto<I, M, J, R>
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
@@ -252,8 +414,8 @@ where
     J: Receives<R> + GrainInterface<Placement: Remote>,
     R: Outcome<M>,
 {
-    /// Hand `msg` to the framework; its outcome will arrive at `reply_to`
-    /// together with `context`.
+    /// Send `msg` to `to`, and its outcome to `reply_to`, as
+    /// [`LocalCallInto::call_into`].
     fn call_into(
         &mut self,
         to: &GrainId<I>,
