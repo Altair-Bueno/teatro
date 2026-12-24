@@ -14,8 +14,10 @@
 //! - the end of a drain's window ([`Overdue`](super::Overdue)), and what an
 //!   activation that ended hands on, which are in [`drains`];
 //! - what other silos tell of the grain ([`Evict`](super::Evict),
-//!   [`Relocated`](super::Relocated));
-//! - keys that may not run here, stateless grains, and more grains than one.
+//!   [`Relocated`](super::Relocated)), and keys that may not run here, which
+//!   are in [`sets`] for grains that are not virtual;
+//! - stateless and pooled grains, which are in [`sets`], and more grains than
+//!   one.
 
 extern crate std;
 
@@ -69,6 +71,7 @@ use crate::host::Stop;
 use crate::still::Still;
 
 mod drains;
+mod sets;
 
 #[teatro::interface(
     name = "model.grain",
@@ -939,6 +942,7 @@ const fn told(settlement: &Settlement<u8>) -> u8 {
         Settlement::Nowhere => 3,
         Settlement::Draining => 4,
         Settlement::Failed => 5,
+        Settlement::Among(_) => 6,
     }
 }
 
@@ -997,7 +1001,7 @@ impl Request {
 }
 
 /// `events`, one to a line.
-fn listed(events: &[Event]) -> String {
+fn listed<E: core::fmt::Debug>(events: &[E]) -> String {
     let lines: Vec<_> = events.iter().map(|it| format!("\n  {it:?}")).collect();
     lines.concat()
 }

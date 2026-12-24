@@ -45,6 +45,7 @@ mod settling;
 mod slots;
 mod starting;
 mod turn;
+mod whereabouts;
 
 pub use messages::Drain;
 pub use messages::Evict;
@@ -60,6 +61,8 @@ pub use messages::Retired;
 pub use messages::Settled;
 pub use messages::Settlement;
 use slots::Slots;
+use whereabouts::Choices;
+use whereabouts::Whereabouts;
 
 /// The activator of interface `I` on silo `S`: the pinned grain that owns
 /// the silo's activations of `I`, starting them on demand and telling
@@ -75,7 +78,11 @@ use slots::Slots;
 /// where grains live. Before it starts the first activation of a virtual
 /// grain it claims the grain in the directory, and releases it once the
 /// activation ends; when another silo holds the grain, or the grain cannot
-/// live here, it sends senders to that silo and remembers it.
+/// live here, it sends senders to that silo and remembers it. When several
+/// silos serve a grain that any of them may, it remembers them all and draws
+/// the silo of each message anew, without asking the directory again. A silo
+/// that refuses a message or drains is left out until the directory names it
+/// again.
 #[teatro::interface(
     name = "_teatro.activator",
     version = 1,
@@ -234,9 +241,13 @@ enum Slot<I: GrainInterface, S: Silo, Q: 'static> {
         claim: Option<ClaimNumber>,
         sought: Option<Duration>,
     },
-    /// The silo `peer` holds the grain, as learnt from the directory at
-    /// `since`, or from the silo then remembered to hold it.
-    Elsewhere { peer: PeerOf<S>, since: Duration },
+    /// The silos `at` serve the grain, as learnt from the directory at
+    /// `since`, or, of a grain that one silo serves, from the silo then
+    /// remembered to do so.
+    Elsewhere {
+        at: Whereabouts<PeerOf<S>>,
+        since: Duration,
+    },
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> Slot<I, S, Q> {
@@ -308,6 +319,7 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     mode: Mode,
     mailbox: Capacity,
     locating: Locating,
+    choices: Choices,
     generations: u64,
     /// The number of the last question to the directory.
     questions: u64,
@@ -396,6 +408,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             mode,
             mailbox,
             locating,
+            choices: Choices::new(),
             generations: 0,
             questions: 0,
             claimed: None,

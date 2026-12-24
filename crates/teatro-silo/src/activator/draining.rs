@@ -19,10 +19,12 @@ use super::Relocated;
 use super::Retired;
 use super::Slot;
 use super::Stage;
+use super::Whereabouts;
 use super::directory::is_me;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
+use crate::cluster::PeerOf;
 use crate::host::ChannelsOf;
 use crate::host::Stopper;
 
@@ -213,12 +215,20 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         // Only the holder is believed, and for no longer than what this silo
         // learnt itself: the holder may only remember where the grain is.
         let since = match self.slots.get(&key) {
-            Some(Slot::Elsewhere { peer: at, since }) if *at == from => *since,
+            Some(Slot::Elsewhere {
+                at: Whereabouts::One(at),
+                since,
+            }) if *at == from => *since,
+            // It tells of one silo, not of all that serve the grain.
+            Some(Slot::Elsewhere {
+                at: Whereabouts::Among(_),
+                ..
+            }) => return self.leave_out(&key, &from),
             Some(_) | None => return,
         };
         self.slots.remove(&key);
         if !is_me(silo, &peer) {
-            self.remember(key, peer, since);
+            self.remember(key, Whereabouts::One(peer), since);
         }
     }
 
@@ -263,12 +273,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     }
 
     pub(super) fn evict(&mut self, Evict { key, peer }: Evict<I, S>) {
-        let held = matches!(
-            self.slots.get(&key),
-            Some(Slot::Elsewhere { peer: at, .. }) if *at == peer
-        );
-        if held {
-            self.slots.remove(&key);
+        self.leave_out(&key, &peer);
+    }
+
+    /// Send no more messages for `key` to `peer`, until the directory names it
+    /// again: any other silo remembered to serve the grain still gets them.
+    fn leave_out(&mut self, key: &I::Key, peer: &PeerOf<S>) {
+        if let Some(Slot::Elsewhere { at, .. }) = self.slots.get_mut(key)
+            && at.leave_out(peer)
+        {
+            self.slots.remove(key);
         }
     }
 }

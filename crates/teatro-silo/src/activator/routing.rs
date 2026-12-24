@@ -19,6 +19,7 @@ use super::Resolve;
 use super::Settlement;
 use super::Slot;
 use super::Stage;
+use super::Whereabouts;
 use super::directory::is_me;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
@@ -68,10 +69,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 parked.push(reply);
                 return Plan::Done;
             }
-            Some(Slot::Elsewhere { peer, since })
+            Some(Slot::Elsewhere { at, since })
                 if !fresh && ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
             {
-                reply.answer(Resolved::Remote(peer.clone()));
+                self.choices.send(silo, at, &reply);
                 return Plan::Done;
             }
             Some(_) | None => {}
@@ -118,13 +119,13 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let ttl = self.locating.ttl;
         let (mut parked, mut late) = (Vec::new(), Vec::new());
         match self.slots.get_mut(&key) {
-            Some(Slot::Elsewhere { peer, since })
+            Some(Slot::Elsewhere { at, since })
                 if ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
             {
-                if is_me(silo, peer) {
+                if matches!(at, Whereabouts::One(peer) if is_me(silo, peer)) {
                     return self.prepare(silo, key, None, None, vec![reply]);
                 }
-                reply.answer(Resolved::Remote(peer.clone()));
+                self.choices.send(silo, at, &reply);
                 return Plan::Done;
             }
             Some(Slot::Pending {
@@ -171,12 +172,13 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         if matches!(settlement, Settlement::Nowhere | Settlement::Draining)
             && let Some(network) = silo.network()
         {
-            self.remember(key.clone(), network.me.clone(), silo.binding().now());
+            let here = Whereabouts::One(network.me.clone());
+            self.remember(key.clone(), here, silo.binding().now());
         }
         Plan::StartEach(key, parked)
     }
 
-    /// While the silo drains: answer `reply` with the silo known to hold
+    /// While the silo drains: answer `reply` with a silo known to serve
     /// `key`, with the mailbox kept for the messages of an activation still
     /// retiring when its message `crosses` to another silo, or park it with
     /// that activation, or with a question to the directory; or else ask
@@ -229,10 +231,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 Self::park(parked, reply, most);
                 return Plan::Done;
             }
-            Some(Slot::Elsewhere { peer, since })
+            Some(Slot::Elsewhere { at, since })
                 if !fresh && ttl.is_none_or(|ttl| now < since.saturating_add(ttl)) =>
             {
-                reply.answer(Resolved::Remote(peer.clone()));
+                self.choices.send(silo, at, &reply);
                 return Plan::Done;
             }
             Some(_) | None => {}

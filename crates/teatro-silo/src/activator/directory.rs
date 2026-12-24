@@ -91,15 +91,12 @@ pub(super) fn located<S: Silo>(
     question: Question,
     outcome: Result<Reply, NoReply>,
 ) -> Settlement<PeerOf<S>> {
-    let (Question::Claim(ClaimNumber(number))
-    | Question::Lookup(number)
-    | Question::Handed(number)) = question;
-    let located = outcome.and_then(downcast::<Located<PeerOf<S>>>);
-    match located.map(|located| found(silo, located, (number, &[]), &[])) {
-        Ok(Found::At(peer)) if is_me(silo, &peer) => Settlement::Placed,
-        Ok(Found::At(peer)) => Settlement::Held(peer),
-        Ok(Found::Draining) => Settlement::Draining,
-        Ok(Found::Nowhere) => Settlement::Nowhere,
+    match outcome.and_then(downcast::<Located<PeerOf<S>>>) {
+        Ok(Located::At(peer)) if is_me(silo, &peer) => Settlement::Placed,
+        Ok(Located::At(peer)) => Settlement::Held(peer),
+        Ok(Located::Among(peers)) => Settlement::Among(peers),
+        Ok(Located::Draining) => Settlement::Draining,
+        Ok(Located::Nowhere) => Settlement::Nowhere,
         Err(NoReply) => Settlement::Failed,
     }
 }

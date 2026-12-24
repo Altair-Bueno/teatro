@@ -16,10 +16,11 @@ use super::Question;
 use super::Settled;
 use super::Settlement;
 use super::Slot;
+use super::Whereabouts;
+use super::directory::is_me;
 use crate::binding::Binding as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
-use crate::host::Resolved;
 
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q> {
     /// Act on the directory's answer about `key`, if it answers what the slot
@@ -44,7 +45,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             question: answered,
         }: Settled<I, S>,
     ) -> Plan<I, S, Q> {
-        let elsewhere = matches!(settlement, Settlement::Held(_));
+        let held = matches!(settlement, Settlement::Held(_));
         let covered = match self.slots.get(&key) {
             Some(Slot::Pending { question, .. }) if *question == answered => None,
             Some(Slot::Pending { claim, .. } | Slot::Active(Active { claim, .. })) => Some(*claim),
@@ -52,7 +53,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         };
         if let Some(covered) = covered {
             return match answered {
-                Question::Claim(claim) if !elsewhere && covered < Some(claim) => {
+                Question::Claim(claim) if !held && covered < Some(claim) => {
                     Plan::Release(key, claim)
                 }
                 Question::Claim(_) | Question::Lookup(_) | Question::Handed(_) => Plan::Done,
@@ -69,6 +70,11 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         else {
             return Plan::Done;
         };
+        let settlement = match settlement {
+            Settlement::Among(peers) => self.others(silo, &key, peers, sought.is_some()),
+            settlement => settlement,
+        };
+        let elsewhere = matches!(settlement, Settlement::Held(_) | Settlement::Among(_));
         if self.stage.draining() && !elsewhere {
             let answer = (answered, settlement);
             return self.settle_draining(silo, key, parked, (previous, claim), answer);
@@ -109,27 +115,55 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 self.leave(key, (previous, claim))
             }
             Settlement::Held(peer) => {
-                for reply in &parked {
-                    reply.answer(Resolved::Remote(peer.clone()));
-                }
-                self.held(silo, key, peer, (previous, claim))
+                let at = Whereabouts::One(peer);
+                self.held(silo, key, at, &parked, (previous, claim))
+            }
+            Settlement::Among(peers) => {
+                let at = Whereabouts::Among(peers);
+                self.held(silo, key, at, &parked, (previous, claim))
             }
         }
     }
 
-    /// The silo `peer` holds `key`: remember it, unless `previous` is still
-    /// ending here. The claims up to `claim` are released even when `peer`
-    /// was named in answer to the last of them: an earlier one, served after
-    /// it, may stand.
+    /// What an answer that `peers` serve `key` means here. When this silo is
+    /// one of them and may run the grain, the grain's place is here, unless the
+    /// silo drains, whose stateless grains it `leaves` to others; and so it is
+    /// when no other silo is named. Otherwise the others serve it.
+    fn others(
+        &self,
+        silo: &'static S,
+        key: &I::Key,
+        mut peers: Vec<PeerOf<S>>,
+        leaves: bool,
+    ) -> Settlement<PeerOf<S>> {
+        let named = peers.len();
+        peers.retain(|peer| !is_me(silo, peer));
+        let runs =
+            peers.len() < named && !leaves && !self.stage.draining() && self.on_silo(silo, key);
+        if runs || peers.is_empty() {
+            Settlement::Placed
+        } else {
+            Settlement::Among(peers)
+        }
+    }
+
+    /// The silos `at` serve `key`: send the messages of `parked` there, and
+    /// remember them, unless `previous` is still ending here. The claims up to
+    /// `claim` are released even when the answer to the last of them named
+    /// another silo: an earlier one, served after it, may stand.
     fn held(
         &mut self,
         silo: &'static S,
         key: I::Key,
-        peer: PeerOf<S>,
+        at: Whereabouts<PeerOf<S>>,
+        parked: &[Asking<I, S, Q>],
         (previous, claim): Held<I, S, Q>,
     ) -> Plan<I, S, Q> {
+        for reply in parked {
+            self.choices.send(silo, &at, reply);
+        }
         if previous.is_none() {
-            self.remember(key.clone(), peer, silo.binding().now());
+            self.remember(key.clone(), at, silo.binding().now());
         }
         self.leave(key, (previous, claim))
     }

@@ -1,5 +1,6 @@
 //! What an [`ActivatorApi`](super::ActivatorApi) is told and asked.
 
+use alloc::vec::Vec;
 use core::fmt;
 use core::hash::Hash;
 use core::time::Duration;
@@ -19,7 +20,8 @@ use crate::host::Stop;
 use crate::host::Stopper;
 
 /// Send `reply` where messages to `key` go: the mailbox of its activation,
-/// started if there is none or its mailbox closed, or the silo holding it;
+/// started if there is none or its mailbox closed, or the silo holding it, or
+/// one drawn for the message among the silos that serve it;
 /// or, while the silo is fenced, how long until its claims lapse, as it
 /// claims nothing then. While the silo drains, `reply` gets the mailbox
 /// that takes messages in for an activation still retiring, when its
@@ -202,6 +204,9 @@ pub enum Settlement<P> {
     Placed,
     /// The silo `P` holds the grain, or the directory chose it.
     Held(P),
+    /// Each of these silos serves the grain, and any of them may take a
+    /// message for it. There is at least one, and this silo may be among them.
+    Among(Vec<P>),
     /// The directory named no silo that may host the grain.
     Nowhere,
     /// The directory named no silo that may host the grain, but one that
@@ -238,22 +243,24 @@ pub struct Settled<I: GrainInterface, S: Silo> {
 }
 
 /// The link to `peer` refused a message to `key`, or never confirmed taking
-/// it: forget that `peer` holds it.
+/// it: send there no more what is for `key`, until the directory names `peer`
+/// again. Other silos remembered to serve the grain stay remembered.
 #[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.evict", reply = ())]
 pub struct Evict<I: GrainInterface, S: Silo> {
     /// The grain.
     pub key: I::Key,
-    /// The silo it was thought to live on.
+    /// The silo thought to serve it.
     pub peer: PeerOf<S>,
 }
 
 /// Silo `from` found that `peer` holds `key`: remember it, when this silo
 /// knows `key` to live on `from`, and forget where it lives when `peer` is
 /// this silo. The new location is trusted no longer than the one it
-/// replaces. A notice from any other silo is ignored, as is one for a
-/// grain that runs or is being placed here.
+/// replaces. When this silo knows several silos to serve `key`, only `from`
+/// is forgotten: it tells nothing of the others. A notice from any other silo
+/// is ignored, as is one for a grain that runs or is being placed here.
 #[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.relocated", reply = ())]

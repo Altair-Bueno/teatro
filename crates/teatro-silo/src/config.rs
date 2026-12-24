@@ -575,6 +575,20 @@ impl Default for ClusterConfig {
 }
 
 /// Settings of a pool of grains of one interface on a silo.
+///
+/// A silo that pools a key serves its own messages to it, even while its pool
+/// is full. Any other silo draws one of the silos that pool the key for each
+/// message, at random. It asks the directory for them once, and then again
+/// after [`location_ttl`](Self::location_ttl), so a silo that starts to pool
+/// the key gets messages of the others within that time. One that refuses a
+/// message, or may not have got it, is drawn no more until the directory is
+/// asked again.
+///
+/// The draw knows nothing of how busy each silo is, and the
+/// [`mailbox`](Self::mailbox) is unbounded by default, so it never says that
+/// it is full: messages queue where they were drawn to, while another silo may
+/// have idle members. A bound is what makes messages pass on: one that finds
+/// the mailbox full waits, and is then drawn anew.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct PoolConfig {
     /// How many grains may serve each key at once, each one request at a
@@ -590,12 +604,15 @@ pub struct PoolConfig {
     /// activator already took wait beyond it, without a bound.
     #[builder(default = Capacity::Unbounded)]
     pub activator: Capacity,
-    /// How many keys pooled on other silos the silo remembers the location
-    /// of, as [`HostConfig::locations`].
+    /// For how many keys pooled on other silos the silo remembers which silos
+    /// pool them, as [`HostConfig::locations`]. All silos of a key count as
+    /// one.
     #[builder(default = Capacity::Unbounded)]
     pub locations: Capacity,
-    /// How long such a location is trusted before the directory is asked
-    /// again, as [`HostConfig::location_ttl`].
+    /// How long the silos of a key are remembered before the directory is asked
+    /// again, as [`HostConfig::location_ttl`]. With `None`, a silo that starts
+    /// to pool a key may go unnoticed for as long as the others take its
+    /// messages.
     #[builder(required, default = Some(Duration::from_secs(30)))]
     pub location_ttl: Option<Duration>,
 }
@@ -652,12 +669,15 @@ pub struct HostConfig {
     #[builder(required, default = None)]
     pub defer_for: Option<Duration>,
     /// How many grains living on other silos the interface's activator
-    /// remembers the location of.
+    /// remembers the location of. A stateless grain counts once, however many
+    /// silos may run it.
     #[builder(default = Capacity::Unbounded)]
     pub locations: Capacity,
     /// How long a remembered location is trusted before the directory is
     /// asked again; `None` trusts it until a link refuses a message there,
-    /// or a message there may never have arrived.
+    /// or a message there may never have arrived. Of a stateless grain the
+    /// silos that may run it are remembered together, one drawn for each
+    /// message, and only the silo concerned is left out then.
     ///
     /// It also bounds how long callers go on asking a silo that hangs: once
     /// this long passed since the directory let its claims go, which is

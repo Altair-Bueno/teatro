@@ -17,6 +17,7 @@ use super::Plan;
 use super::Predecessor;
 use super::Seed;
 use super::Slot;
+use super::Whereabouts;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
@@ -199,15 +200,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         claim.map(|claim| (key, claim))
     }
 
-    /// Remember that `peer` holds `key`, as the directory told at `since`,
-    /// forgetting another location when the activator remembers as many as
-    /// it may.
-    pub(super) fn remember(&mut self, key: I::Key, peer: PeerOf<S>, since: Duration) {
+    /// Remember the silos `at` that serve `key`, as the directory told at
+    /// `since`, forgetting where another key is served when the activator
+    /// remembers that of as many keys as it may.
+    pub(super) fn remember(&mut self, key: I::Key, at: Whereabouts<PeerOf<S>>, since: Duration) {
         if let Capacity::Bounded(most) = self.locating.locations
             && self.slots.remembered() >= most.get()
         {
             self.slots.forget_one();
         }
-        self.slots.insert(key, Slot::Elsewhere { peer, since });
+        self.slots.insert(key, Slot::Elsewhere { at, since });
     }
 }
