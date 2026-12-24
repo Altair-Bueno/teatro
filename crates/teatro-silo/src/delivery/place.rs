@@ -30,12 +30,28 @@ use crate::host::Target;
 pub(crate) struct Place<S: Silo> {
     silo: &'static S,
     berth: Option<Berth<PeerOf<S>>>,
-    grant: Option<ReplyReceiver<S>>,
-    /// Whether the grant only turns the place, which a request holds until
-    /// then, into one of an outcome.
-    turns: bool,
-    /// Whether what held it comes back to the silo as well.
-    returned: bool,
+    state: State<S>,
+}
+
+/// How far a [`Place`] is.
+enum State<S: Silo> {
+    /// Asked for, and held once it is granted.
+    Asked(ReplyReceiver<S>),
+    /// Held for a request, and an outcome's once that is granted.
+    Turning(ReplyReceiver<S>),
+    /// Held. `returned` tells whether what holds it comes back to the silo
+    /// as well.
+    Held { returned: bool },
+}
+
+impl<S: Silo> State<S> {
+    /// Where the grant it waits for arrives, if it waits for one.
+    const fn grant(&mut self) -> Option<&mut ReplyReceiver<S>> {
+        match self {
+            Self::Asked(grant) | Self::Turning(grant) => Some(grant),
+            Self::Held { .. } => None,
+        }
+    }
 }
 
 impl<S: Silo> Place<S> {
@@ -52,9 +68,7 @@ impl<S: Silo> Place<S> {
         Self {
             silo,
             berth: Some(berth),
-            grant: None,
-            turns: false,
-            returned,
+            state: State::Held { returned },
         }
     }
 
@@ -71,16 +85,20 @@ impl<S: Silo> Drop for Place<S> {
         let Some(mut berth) = self.berth.take() else {
             return;
         };
-        if let Some(grant) = self.grant.as_mut() {
+        let granted = self.state.grant().is_some_and(|grant| {
             ChannelsOf::<S>::close(grant);
-            let granted = ChannelsOf::<S>::try_recv(grant).is_some();
-            if self.turns {
+            ChannelsOf::<S>::try_recv(grant).is_some()
+        });
+        let returned = match self.state {
+            State::Asked(_) if !granted => return,
+            State::Asked(_) => false,
+            State::Turning(_) => {
                 berth.outcome = granted;
-            } else if !granted {
-                return;
+                false
             }
-        }
-        give_back(self.silo, berth, self.returned);
+            State::Held { returned } => returned,
+        };
+        give_back(self.silo, berth, returned);
     }
 }
 
@@ -118,9 +136,7 @@ impl<F> Delivery<F> {
         let place = Place {
             silo,
             berth,
-            grant: Some(granted),
-            turns: false,
-            returned: false,
+            state: State::Asked(granted),
         };
         Self::to_pinned(
             silo,
@@ -160,9 +176,11 @@ impl<F> Delivery<F> {
         let mut place = Place {
             silo,
             berth,
-            grant: Some(granted),
-            turns: !offered,
-            returned: false,
+            state: if offered {
+                State::Asked(granted)
+            } else {
+                State::Turning(granted)
+            },
         };
         let mailbox = calls::<S>(silo).and_then(|host| match host.target(silo, &()) {
             Target::Grain(mailbox) => Some(mailbox.clone()),
@@ -184,11 +202,11 @@ impl<F> Delivery<F> {
             |msg| Envelope::internal((), msg.into()),
         )
         .await;
-        let Some(grant) = place.grant.as_mut() else {
+        let Some(grant) = place.state.grant() else {
             return place;
         };
         if ChannelsOf::<S>::recv(grant).await.is_some() {
-            place.grant = None;
+            place.state = State::Held { returned: false };
             place.berth = place.berth.take().map(|berth| Berth {
                 outcome: true,
                 ..berth
@@ -206,12 +224,12 @@ impl<F> Delivery<F> {
     {
         let wait = until.saturating_sub(silo.binding().now());
         let timeout = silo.binding().sleep(wait);
-        let grant = place.grant.as_mut()?;
+        let grant = place.state.grant()?;
         match select(ChannelsOf::<S>::recv(grant), pin!(timeout)).await {
             Either::Left((Some(Ok(_)), _)) => {}
             Either::Left((Some(Err(_)) | None, _)) | Either::Right(((), _)) => return None,
         }
-        place.grant = None;
+        place.state = State::Held { returned: false };
         Some(place)
     }
 }
