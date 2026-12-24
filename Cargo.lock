@@ -4186,6 +4186,7 @@ dependencies = [
  "teatro-etcd",
  "teatro-fixtures",
  "teatro-postcard",
+ "teatro-router",
  "teatro-silo",
  "teatro-test",
  "teatro-tokio",

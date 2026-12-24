@@ -1,4 +1,4 @@
-//! Grain state, a directory and silo links for teatro, on NATS.
+//! Grain state, a message log, a directory and silo links for teatro, on NATS.
 //!
 //! The parts are independent, and share nothing but the
 //! [`async_nats::Client`] a deployment connects, with whatever credentials
@@ -16,6 +16,13 @@
 //! stored grains without knowing their keys also pins
 //! [`NatsStore::scanner`], the [`ScanApi`](teatro::system::ScanApi) grain of
 //! one type.
+//!
+//! # Message log
+//!
+//! A [`NatsLog`] keeps the messages of a silo's persistent channel in a
+//! `JetStream` stream until they are settled, so that they outlive the silo.
+//! Every silo has a stream of its own. It needs nats-server 2.14 or later, on
+//! every server that keeps the stream.
 //!
 //! # Directory
 //!
@@ -58,6 +65,7 @@ mod headers;
 mod ledger;
 mod link;
 mod listener;
+mod log;
 mod presence;
 mod server;
 mod store;
@@ -68,12 +76,15 @@ mod wire;
 
 pub use config::DirectoryConfig;
 pub use config::LinkConfig;
+pub use config::LogConfig;
 pub use config::StoreConfig;
 pub use directory::NatsDirectory;
 pub use ledger::DirectoryError;
 pub use link::NatsLink;
 pub use listener::ListenError;
 pub use listener::NatsListener;
+pub use log::LogError;
+pub use log::NatsLog;
 pub use presence::Publisher;
 pub use store::BucketError;
 pub use store::NatsStore;

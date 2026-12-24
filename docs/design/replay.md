@@ -1,6 +1,6 @@
 # Replay after a crash
 
-A silo whose user plugs in a persistent channel runs, once it starts again, every one-way message it accepted and did not confirm. **The channel is built, and its tests run it over a log in memory and over teatro-turso's in a file.** What was decided and rejected is under "Replay" in [decisions.md](../decisions.md).
+A silo whose user plugs in a persistent channel runs, once it starts again, every one-way message it accepted and did not confirm. **The channel is built, and its tests run it over a log in memory, over teatro-turso's in a file and over teatro-nats's in a JetStream stream.** What was decided and rejected is under "Replay" in [decisions.md](../decisions.md).
 
 The case it is for: large amounts of data that need no answer, in a homogeneous cluster whose silos all stop because the database of their grains failed. The operator mends it and starts the silos again, and they run what was pending. Where another silo takes grains over after a crash, nobody plugs a channel in, and nothing changes.
 
@@ -8,7 +8,7 @@ The case it is for: large amounts of data that need no answer, in a homogeneous 
 
 ## How it works
 
-1. The user routes an interface through a **persistent channel**: a pinned system grain, as stores and links are. It keeps its messages in a log, a grain that implements `LogApi` of teatro-system; teatro-turso has one, `MessageLog`. The log belongs to one silo and outlives it.
+1. The user routes an interface through a **persistent channel**: a pinned system grain, as stores and links are. It keeps its messages in a log, a grain that implements `LogApi` of teatro-system; teatro-turso has one in a file, `MessageLog`, and teatro-nats one in a JetStream stream, `NatsLog`. The log belongs to one silo and outlives it.
 2. A `send` to that interface encodes the message with the cluster's codec, as for another silo, and hands it to the channel, even for a grain at home. Once stored, it is an **entry** with a position, and the sender hears `Ok`.
 3. The channel hands the entries of each grain to the engine in the order of their positions, as **attempts**. An attempt carries the oldest entry of one grain and those behind it that are waiting already, up to a number and a size that the user sets, wherever the grain lives. A grain has one attempt of a channel at a time.
 4. The grain runs them one after the other, saves, and its silo answers **up to which position they are settled**. The channel forgets those, and starts the grain's next attempt. If the attempt did not get to its end, or no answer came in time, what is left is tried again after a growing pause, **one entry at a time until every entry the failed attempt carried is settled, expired or deleted**. So an entry that fails makes those before it run again once at most, and a batch too large for a link crosses in parts.

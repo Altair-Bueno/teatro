@@ -1,0 +1,16 @@
+---
+source: crates/teatro-nats/src/log/entry.rs
+expression: "(subject(\"teatro.log.shop\", &line),\nsorted(&write(Fingerprint::from(7), Some(Duration::new(1, 5)))),\nsorted(&write_mark(&mark)),)"
+---
+(
+    "teatro.log.shop.entry.0000000000000abc.k6b6579",
+    {
+        "Teatro-Expires": "1000000005",
+        "Teatro-Message": "0000000000000007",
+    },
+    {
+        "Teatro-Channel": "abababababababababababababababab",
+        "Teatro-Newest": "12",
+        "Teatro-Owner": "00000000000000cd",
+    },
+)

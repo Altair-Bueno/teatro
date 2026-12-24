@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish = false
-description = "Grain state, a directory and silo links for teatro, on NATS."
+description = "Grain state, a message log, a directory and silo links for teatro, on NATS."
 
 [features]
 tracing = ["dep:tracing"]
@@ -42,6 +42,7 @@ teatro-fixtures = { workspace = true }
 teatro-test = { workspace = true }
 teatro-etcd = { workspace = true }
 teatro-postcard = { workspace = true }
+teatro-router = { workspace = true }
 teatro-tokio = { workspace = true }
 etcd-client = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }

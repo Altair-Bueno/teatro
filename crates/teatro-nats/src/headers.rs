@@ -29,7 +29,7 @@ use crate::wire::Peer;
 
 const INTERFACE: &str = "Teatro-Interface";
 const VERSION: &str = "Teatro-Version";
-const MESSAGE: &str = "Teatro-Message";
+pub(crate) const MESSAGE: &str = "Teatro-Message";
 const KIND: &str = "Teatro-Kind";
 const KEY: &str = "Teatro-Key";
 /// The correlation id of a call, or of the answer to one.
@@ -244,7 +244,7 @@ pub(crate) fn single<'h>(
 }
 
 /// What `parse` makes of the header `name`, if there is one.
-fn optional<T>(
+pub(crate) fn optional<T>(
     headers: &HeaderMap,
     name: &'static str,
     parse: impl FnOnce(&str) -> Option<T>,
@@ -255,7 +255,7 @@ fn optional<T>(
 }
 
 /// What `parse` makes of the header `name`, which must be there.
-fn required<T>(
+pub(crate) fn required<T>(
     headers: &HeaderMap,
     name: &'static str,
     parse: impl FnOnce(&str) -> Option<T>,
@@ -263,11 +263,11 @@ fn required<T>(
     optional(headers, name, parse)?.ok_or(Unreadable)
 }
 
-fn hex(fingerprint: Fingerprint) -> String {
+pub(crate) fn hex(fingerprint: Fingerprint) -> String {
     format!("{:016x}", fingerprint.get())
 }
 
-fn fingerprint(text: &str) -> Option<Fingerprint> {
+pub(crate) fn fingerprint(text: &str) -> Option<Fingerprint> {
     digits(text).map(Fingerprint::from)
 }
 
@@ -278,7 +278,7 @@ pub(crate) fn digits(text: &str) -> Option<u64> {
 }
 
 /// The number `text` writes in decimal, without a sign.
-fn decimal<T: FromStr>(text: &str) -> Option<T> {
+pub(crate) fn decimal<T: FromStr>(text: &str) -> Option<T> {
     let unsigned = text.bytes().all(|b| b.is_ascii_digit());
     text.parse().ok().filter(|_| unsigned)
 }

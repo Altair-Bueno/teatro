@@ -1,4 +1,6 @@
 use alloc::borrow::Cow;
+use alloc::format;
+use core::num::NonZeroUsize;
 use core::time::Duration;
 
 /// Settings of a silo's NATS links.
@@ -208,4 +210,44 @@ impl Default for DirectoryConfig {
     fn default() -> Self {
         Self::builder().build()
     }
+}
+
+/// Settings of a [`NatsLog`](crate::NatsLog).
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+pub struct LogConfig {
+    /// Name of the stream holding the log, which is created if missing. It
+    /// has no default, as every silo needs a stream of its own that no other
+    /// one opens, under the same name each time it starts.
+    #[builder(into)]
+    pub stream: Cow<'static, str>,
+    /// What the subjects of the stream start with, `teatro.log.{stream}` by
+    /// default. Those of two streams must not overlap.
+    #[builder(into, default = Cow::Owned(format!("teatro.log.{stream}")))]
+    pub prefix: Cow<'static, str>,
+    /// How many NATS servers keep a copy of the stream, when it is created.
+    #[builder(default = 1)]
+    pub replicas: usize,
+    /// How long one request to the servers may take before the turn fails:
+    /// all of an [`Append`](teatro::system::Append), and each message of a
+    /// [`Read`](teatro::system::Read). It is also how long NATS may pause
+    /// while it lists what the stream holds.
+    #[builder(default = Duration::from_secs(5))]
+    pub request_timeout: Duration,
+    /// How long a turn tries to find out what became of a write that got no
+    /// answer, before it fails and the next turn goes on trying. Longer than
+    /// it takes the servers to elect another leader, turns outlast that.
+    #[builder(default = Duration::from_secs(15))]
+    pub settle_for: Duration,
+    /// How long it pauses between two tries.
+    #[builder(default = Duration::from_millis(20))]
+    pub settle_every: Duration,
+    /// How many messages of a [`Read`](teatro::system::Read) are asked for at
+    /// the same time.
+    #[builder(default = NonZeroUsize::MIN.saturating_add(15))]
+    pub concurrent_reads: NonZeroUsize,
+    /// Longest encoded key of a grain whose messages the log takes. Keys are
+    /// part of NATS subjects, at two characters a byte, and servers bound
+    /// those.
+    #[builder(default = 256)]
+    pub max_key_len: usize,
 }
