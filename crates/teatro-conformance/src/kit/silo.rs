@@ -36,6 +36,7 @@ use teatro_silo::HostConfig;
 use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::Network;
+use teatro_silo::NotStarted;
 use teatro_silo::Publisher;
 use teatro_silo::ReminderHosts;
 use teatro_silo::Reminders;
@@ -475,12 +476,15 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             lost: None,
             ear,
         }));
-        let started = boot.start(silo);
-        assert!(started.is_ok(), "the binding refused a suite grain");
-        let Ok(running) = started else {
-            unreachable!("asserted above");
-        };
-        (silo, running)
+        (silo, started(boot.start(silo)))
+    }
+}
+
+/// The handle of a silo that started.
+pub(crate) fn started<S: Silo>(started: Result<Running<S>, NotStarted>) -> Running<S> {
+    match started {
+        Ok(running) => running,
+        Err(error) => unreachable!("the silo did not start: {error:?}"),
     }
 }
 

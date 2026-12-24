@@ -145,6 +145,7 @@ use super::hosted;
 use super::leased_cluster;
 use super::reply;
 use super::spawn_gate;
+use super::started;
 use super::steered_cluster;
 use super::tick;
 use super::time;
@@ -529,11 +530,7 @@ impl<B: Binding + SpawnLocal> Port<B> {
             store: local::pin_all(&mut boot, config(), MemoryStore::default()),
             shore,
         }));
-        let started = boot.start(silo);
-        assert!(started.is_ok(), "the binding refused a grain");
-        let Ok(running) = started else {
-            unreachable!("asserted above");
-        };
+        let running = started(boot.start(silo));
         let (telling, begun) = B::Channels::channel(Capacity::Unbounded);
         Self {
             client: Client::new(silo),

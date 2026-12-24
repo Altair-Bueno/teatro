@@ -111,6 +111,7 @@ use super::executor::Shuttable;
 use super::executor::Shutting;
 use super::fenced_config;
 use super::read_pair;
+use super::started;
 use super::write_pair;
 
 /// What a turn does besides noting its number.
@@ -904,11 +905,7 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
                 paused: pausing.clone(),
             }));
             first.get_or_insert(silo);
-            let started = boot.start(silo);
-            assert!(started.is_ok(), "the binding refused a grain");
-            let Ok(running) = started else {
-                unreachable!("asserted above");
-            };
+            let running = started(boot.start(silo));
             if let Some(frames) = frames.next() {
                 read::<B, _>(silo, frames, |_| false);
             }

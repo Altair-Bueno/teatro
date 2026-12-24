@@ -77,6 +77,7 @@ use crate::counter_key;
 use crate::directory;
 use crate::eventually;
 use crate::kit::wire::KitWire as _;
+use crate::started;
 
 /// A grain pooled on one silo, and one pinned there, answer callers on a
 /// silo that reaches them remotely.
@@ -214,11 +215,7 @@ pub(crate) fn watched_holding<H: Harness>(
         hold,
     };
     let (left, boot) = Kit::member(binding, LEFT, role, None, None, &joint, gates);
-    let started = boot.start(left);
-    assert!(started.is_ok(), "the binding refused a suite grain");
-    let Ok(running) = started else {
-        unreachable!("asserted above");
-    };
+    let running = started(boot.start(left));
     Kit::read(left, left_frames, None);
     ((left, right_frames, third_frames), running)
 }

@@ -64,6 +64,7 @@ use super::unscanned;
 use crate::KitStore;
 use crate::RESPONSE_TIMEOUT;
 use crate::ended_within;
+use crate::started;
 
 type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
 type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
@@ -272,12 +273,7 @@ where
         clock,
         reminders: local::host_reminders(&mut boot, *reminders, stores),
     }));
-    let started = boot.start(silo);
-    assert!(started.is_ok(), "the binding refused a suite grain");
-    let Ok(running) = started else {
-        unreachable!("asserted above");
-    };
-    (silo, running)
+    (silo, started(boot.start(silo)))
 }
 
 /// Fill the mailbox of a clock that asks again after `retry` until its

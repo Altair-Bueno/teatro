@@ -115,6 +115,7 @@ use super::RESPONSE_TIMEOUT;
 use super::Role;
 use super::Tap;
 use super::ended_within;
+use super::started;
 
 pub mod clocks;
 pub use clocks::clocks_still_to_hear_of_a_grain_hold_up_no_drain;
@@ -904,12 +905,7 @@ impl<B: Binding + SpawnLocal> Tower<B> {
             clock: local::clock(&mut boot, clock),
             reminders: local::host_reminders(&mut boot, *reminders, stores),
         }));
-        let started = boot.start(silo);
-        assert!(started.is_ok(), "the binding refused a suite grain");
-        let Ok(running) = started else {
-            unreachable!("asserted above");
-        };
-        (silo, running)
+        (silo, started(boot.start(silo)))
     }
 }
 

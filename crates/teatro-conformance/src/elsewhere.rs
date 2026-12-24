@@ -112,6 +112,7 @@ use super::counter_key;
 use super::ended_within;
 use super::read_pair;
 use super::spawn_gate;
+use super::started;
 use super::write_pair;
 
 /// Suite message `kit.elsewhere.stow`: tell the test, and answer the item.
@@ -1033,14 +1034,6 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
                 }
             }
         }
-    }
-}
-
-/// The handle of a silo that started.
-fn started<B: Binding>(running: Result<Running<Depot<B>>, NotStarted>) -> Running<Depot<B>> {
-    match running {
-        Ok(running) => running,
-        Err(error) => unreachable!("the silo did not start: {error:?}"),
     }
 }
 

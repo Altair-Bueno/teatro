@@ -61,6 +61,7 @@ use crate::Wires;
 use crate::count;
 use crate::counter_key;
 use crate::directory;
+use crate::started;
 
 /// The counter that counts the frames the suite's silos dropped for
 /// having been forwarded too often.
@@ -307,11 +308,7 @@ pub(crate) fn linked_cluster<H: Harness>(
         left_boot.start(l).is_ok(),
         "the binding refused a suite grain"
     );
-    let started = right_boot.start(r);
-    assert!(started.is_ok(), "the binding refused a suite grain");
-    let Ok(running) = started else {
-        unreachable!("asserted above");
-    };
+    let running = started(right_boot.start(r));
     Kit::read(l, left_frames, None);
     Kit::read(r, right_frames, steer);
     ((l, r, running), wires)
@@ -390,11 +387,7 @@ pub(crate) fn gated_lone_silo<H: Harness>(
     let (right, right_boot) = Kit::member(binding.clone(), RIGHT, host, None, None, &joint, gates);
     let ungated = (None, None, None, None, None);
     let (silo, boot) = Kit::member(binding, LEFT, host, None, Some(right), &joint, ungated);
-    let started = right_boot.start(right);
-    assert!(started.is_ok(), "the binding refused a suite grain");
-    let Ok(running) = started else {
-        unreachable!("asserted above");
-    };
+    let running = started(right_boot.start(right));
     Kit::read(right, right_frames, steer);
     let late = Late { silo, boot, frames };
     (Client::new(right), running, late)
