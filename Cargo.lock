@@ -4375,6 +4375,7 @@ dependencies = [
  "derive-where",
  "insta",
  "serde",
+ "teatro",
  "teatro-core",
  "teatro-macros",
  "xxhash-rust",

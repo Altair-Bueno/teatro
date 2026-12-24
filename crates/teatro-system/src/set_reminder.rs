@@ -11,45 +11,14 @@ use teatro_core::SiloOnly;
 use crate::reminder::ReminderName;
 use crate::reminder::Schedule;
 
-/// Reminders that deliver requests `Q` to grains of interface `I`: the
-/// interface's own requests, or what a grain that implements other
-/// interfaces too takes, such as a message of an interface only it knows.
+/// Reminders that deliver requests `Q` to grains of interface `I`, keyed by the
+/// target grain and a name.
 ///
-/// One reminder is keyed by its target grain and a name: the grain behind this
-/// interface on each silo hands every start and stop to the reminder grain of
-/// the target grain, a stored virtual grain placed wherever the directory says,
-/// first on the silo that asks. While that reminder grain is active, a grain
-/// that moved to another silo since it started a reminder replaces or stops
-/// that same reminder, and a reminder started again under its name replaces it
-/// wherever it ran. Every message a reminder delivers can cross silos: grains set reminders through [`LocalSetReminder`](crate::LocalSetReminder)
-/// and [`SetReminder`](crate::SetReminder), which accept only messages their
-/// interface decodes from a frame.
-///
-/// Only a start or stop answered `Ok` comes before the later ones of its
-/// reminder. One still on its way, or that got no reply, may take effect after
-/// them, even some response timeouts later and although they were answered
-/// `Ok`: see [`Stop`].
-///
-/// Each delivery goes where the grain is, as a one-way message from its
-/// reminder grain: to its activation on that silo, or, encoded, to the silo
-/// that holds it; when no silo holds the grain, it is activated where the
-/// directory places it.
-///
-/// A start is answered `Ok` once the reminder is kept, whether or not a silo
-/// can hold the target grain. While none can, each firing fails to leave and
-/// is tried again.
-///
-/// Reminders live where the silo's store for reminder grains keeps them. With a
-/// store of each silo's own, such as a memory store, the reminders a silo keeps
-/// end when it drains, is fenced, crashes or stops; nothing starts them again
-/// until the grain does. A store that outlives the silo keeps them with
-/// deadlines in time since the Unix epoch, so a silo that knows that time
-/// reads them as they were set, and one with a network keeps only messages
-/// its codec encodes. After their silo crashed or restarted, a silo that
-/// looks through that store finds them, and they fire late rather than never,
-/// unless their message [expired](Start::ttl) meanwhile: a one-shot reminder is
-/// then given up, which its silo reports, and a periodic one goes on with its
-/// next period.
+/// `Q` is the interface's own requests, or what a grain with several
+/// interfaces takes. Grains do not call this: they use
+/// [`LocalSetReminder`](crate::reminder::LocalSetReminder) or
+/// [`SetReminder`](crate::reminder::SetReminder). See
+/// [where reminders are kept](crate::reminder#where-they-are-kept).
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.set_reminder",
@@ -116,11 +85,8 @@ impl<I: GrainInterface, Q: 'static> Message for Start<I, Q> {
 
 /// Stop the reminder, if it is running.
 ///
-/// A stop can overtake a start sent just before it, one way or without
-/// waiting for its reply, and the reminder then runs on: wait until the start
-/// is answered `Ok`, then stop. A start that got no reply is not settled by
-/// a stop answered `Ok`: it may still land after the stop, so stop such a
-/// reminder again if it still fires.
+/// A stop can overtake a start sent just before it: see
+/// [stopping](crate::reminder#stopping).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stop;
 

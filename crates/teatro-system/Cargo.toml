@@ -19,6 +19,8 @@ xxhash-rust = { workspace = true, features = ["const_xxh64"] }
 
 [dev-dependencies]
 insta = { workspace = true }
+# The examples of the documentation are written against `teatro`.
+teatro = { workspace = true }
 
 [lints]
 workspace = true
