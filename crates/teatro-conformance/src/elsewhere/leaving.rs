@@ -65,7 +65,7 @@ async fn learn<B: Binding + SpawnLocal + Clone>(
 
 /// Keep the grain `key` of `site` busy, with every member of its pool;
 /// dropping what comes back lets it go.
-async fn occupy<B: Binding + SpawnLocal + Clone>(
+pub(super) async fn occupy<B: Binding + SpawnLocal + Clone>(
     yard: &mut Yard<B>,
     site: &Site<B>,
     hosting: Hosting,

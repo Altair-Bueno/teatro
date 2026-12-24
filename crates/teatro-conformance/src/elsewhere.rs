@@ -721,6 +721,7 @@ macro_rules! on {
 }
 
 pub mod leaving;
+pub mod pools;
 
 /// What the silos of a [`Yard`] do with stateless grains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -764,6 +765,13 @@ struct Yard<B: Binding> {
     forwards: u8,
     /// How long the next silos keep where a shelf or a bin lives.
     located_for: Option<Duration>,
+    /// How many messages each key of the next silos' pools queues.
+    mailbox: Capacity,
+    /// How long the next silos wait for a message or its reply.
+    patience: Duration,
+    /// What the next silo to join reaches the named silos by, in place of
+    /// their wires.
+    taps: Vec<(KitPeer, KitFrames<B>)>,
     tells: (Sender<B, Turn>, Sender<B, Question>, Sender<B, Loss>),
     /// Where a grain that is [occupied](Occupy) hands what lets it go.
     busy: (Sender<B, Relief<B>>, Receiver<B, Relief<B>>),
@@ -794,6 +802,9 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             spawning: Spawning::Free,
             forwards: 2,
             located_for: HostConfig::default().location_ttl,
+            mailbox: Capacity::Unbounded,
+            patience: PATIENCE,
+            taps: Vec::new(),
             tells: (ran, asks, lost),
             busy: B::Channels::channel(Capacity::Unbounded),
             turns,
@@ -882,7 +893,13 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
                 let claims = KitClaims::new(config.renew_every);
                 local::pin_all(&mut boot, HostConfig::default(), claims)
             });
-        let link = KitLink::<B>::new(me, self.wires.clone());
+        let mut wires = self.wires.clone();
+        for (peer, tap) in mem::take(&mut self.taps) {
+            for wire in wires.iter_mut().filter(|(at, _)| *at == peer) {
+                wire.1 = tap.clone();
+            }
+        }
+        let link = KitLink::<B>::new(me, wires);
         let signpost = Signpost::<B> {
             me,
             directory: KitDirectory::new(me),
@@ -917,6 +934,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         };
         let pool = PoolConfig {
             location_ttl: self.located_for,
+            mailbox: self.mailbox,
             ..PoolConfig::builder().members(MEMBERS).build()
         };
         let (shelves, bins) = if keys.is_empty() {
@@ -938,7 +956,9 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         let silo: &'static Depot<B> = Box::leak(Box::new(Depot {
             me,
             binding: self.binding.clone(),
-            config: SiloConfig::builder().response_timeout(PATIENCE).build(),
+            config: SiloConfig::builder()
+                .response_timeout(self.patience)
+                .build(),
             spawner: match mem::replace(&mut self.spawning, Spawning::Free) {
                 Spawning::Free => local::spawner(&mut boot, config()),
                 Spawning::Held(gate) => {
@@ -956,7 +976,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             safes: local::pin(&mut boot, config(), keys.iter().map(|key| (*key, Safe))),
             kiosks: match self.kiosks {
                 Kiosks::Nowhere => Host::nothing(),
-                Kiosks::Elsewhere => local::host_remote(&mut boot, config()),
+                Kiosks::Elsewhere => local::host_remote(&mut boot, found),
                 Kiosks::Here => local::host_stateless::<Kiosk, _>(&mut boot, config()),
             },
             shelf_reminders: local::host_reminders(

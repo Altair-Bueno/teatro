@@ -39,6 +39,7 @@ use teatro::system::Claimed;
 use teatro::system::Eligible;
 use teatro::system::Hosting;
 use teatro::system::Located;
+use teatro::system::Sharing;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro_silo::Binding;
@@ -111,14 +112,39 @@ pub trait DirectoryMember {
     fn leave(&mut self) -> impl Future<Output = Result<(), NoReply>>;
 
     /// Ask [`Advertise`](teatro::system::Advertise) for `eligible` grains
-    /// of `interface` at `version`, as `hosting`.
+    /// of `interface` at `version`, as `hosting`, saying `sharing`.
+    fn advertise_sharing(
+        &mut self,
+        interface: Fingerprint,
+        version: u16,
+        eligible: Eligible<Vec<u8>>,
+        hosting: Hosting,
+        sharing: Sharing,
+    ) -> impl Future<Output = Result<(), NoReply>>;
+
+    /// [Advertise](Self::advertise_sharing) as a silo does grains that one
+    /// silo at a time serves ([`Sharing::One`]).
     fn advertise(
         &mut self,
         interface: Fingerprint,
         version: u16,
         eligible: Eligible<Vec<u8>>,
         hosting: Hosting,
-    ) -> impl Future<Output = Result<(), NoReply>>;
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.advertise_sharing(interface, version, eligible, hosting, Sharing::One)
+    }
+
+    /// [Advertise](Self::advertise_sharing) as a silo does grains that each
+    /// of several serves by itself ([`Sharing::Each`]).
+    fn advertise_each(
+        &mut self,
+        interface: Fingerprint,
+        version: u16,
+        eligible: Eligible<Vec<u8>>,
+        hosting: Hosting,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.advertise_sharing(interface, version, eligible, hosting, Sharing::Each)
+    }
 
     /// Ask [`Claim`](teatro::system::Claim) for grain `key` of `interface`,
     /// as the silo's claim `number`.
@@ -799,6 +825,156 @@ macro_rules! directory_scenarios {
             superseded_silos_are_told_until_the_later_run_left,
             claims_outlive_the_last_renewal,
             silos_with_an_identity_already_present_are_refused
+        );
+    };
+}
+
+/// Whether `located` names exactly `silos`, each once, in any order.
+fn assert_among<P: fmt::Debug + PartialEq>(located: &Result<Located<P>, NoReply>, silos: &[P]) {
+    let among = matches!(
+        located,
+        Ok(Located::Among(named))
+            if named.len() == silos.len() && silos.iter().all(|silo| named.contains(silo))
+    );
+    assert!(among, "{located:?} is not the set of {silos:?}");
+}
+
+/// Every silo that advertises a key as [`Sharing::Each`] is named, each once,
+/// also one that advertises both the key and any key.
+///
+/// Fails when a directory draws one of them, names a silo once for each of
+/// its advertisements, or keeps only those of one kind.
+pub async fn lookups_name_every_silo_that_serves_a_key_by_itself<H: DirectoryHarness>(
+    mut cluster: H,
+) {
+    let mut left = cluster.open(1).await;
+    let mut right = cluster.open(2).await;
+    let mut third = cluster.open(3).await;
+    let key = || Eligible::Key(b"k".to_vec());
+    for (silo, eligible) in [
+        (&mut left, Eligible::AnyKey),
+        (&mut left, key()),
+        (&mut right, key()),
+        (&mut third, Eligible::AnyKey),
+    ] {
+        let advertised = silo.advertise_each(tallies(), 1, eligible, Hosting::Open);
+        assert_eq!(advertised.await, Ok(()));
+    }
+    let all = [left.peer(), right.peer(), third.peer()];
+    assert_among(&left.locate(tallies(), 1, b"k").await, &all);
+    let any = [left.peer(), third.peer()];
+    assert_among(&left.locate(tallies(), 1, b"other").await, &any);
+    assert_eq!(
+        left.locate(meters(), 1, b"k").await,
+        Ok(Located::Nowhere),
+        "an advertisement of one interface served another"
+    );
+}
+
+/// A silo that drains or withdraws is no longer in the set, nor is one that
+/// left, and a set of which all drain is told as draining.
+///
+/// Fails when a directory keeps any of these in the set, or answers an empty
+/// set instead of [`Located::Draining`] or [`Located::Nowhere`].
+pub async fn silos_that_stop_serving_a_key_leave_its_set<H: DirectoryHarness>(mut cluster: H) {
+    let mut left = cluster.open(1).await;
+    let mut right = cluster.open(2).await;
+    let both = [left.peer(), right.peer()];
+    let only = [left.peer()];
+    for silo in [&mut left, &mut right] {
+        let advertised = silo.advertise_each(tallies(), 1, Eligible::AnyKey, Hosting::Open);
+        assert_eq!(advertised.await, Ok(()));
+    }
+    for stopping in [Hosting::Draining, Hosting::Withdrawn] {
+        assert_among(&left.locate(tallies(), 1, b"k").await, &both);
+        let stopped = right.advertise_each(tallies(), 1, Eligible::AnyKey, stopping);
+        assert_eq!(stopped.await, Ok(()));
+        assert_among(&left.locate(tallies(), 1, b"k").await, &only);
+        let back = right.advertise_each(tallies(), 1, Eligible::AnyKey, Hosting::Open);
+        assert_eq!(back.await, Ok(()));
+    }
+    assert_eq!(right.leave().await, Ok(()));
+    assert_among(&left.locate(tallies(), 1, b"k").await, &only);
+    let draining = left.advertise_each(tallies(), 1, Eligible::AnyKey, Hosting::Draining);
+    assert_eq!(draining.await, Ok(()));
+    assert_eq!(
+        left.locate(tallies(), 1, b"k").await,
+        Ok(Located::Draining),
+        "a set of draining silos"
+    );
+    let withdrawn = left.advertise_each(tallies(), 1, Eligible::AnyKey, Hosting::Withdrawn);
+    assert_eq!(withdrawn.await, Ok(()));
+    assert_eq!(
+        left.locate(tallies(), 1, b"k").await,
+        Ok(Located::Nowhere),
+        "an empty set"
+    );
+}
+
+/// Advertisers that disagree on the sharing give one of them, and so does a
+/// claim, whatever they advertise.
+///
+/// Fails when a directory answers a set as long as any silo, or every silo
+/// but the last, says [`Sharing::Each`], or names the advertisers of a claimed
+/// grain rather than its holder.
+pub async fn lookups_name_one_silo_where_not_each_may_serve<H: DirectoryHarness>(mut cluster: H) {
+    let mut left = cluster.open(1).await;
+    let mut right = cluster.open(2).await;
+    let advertised = left.advertise_each(tallies(), 1, Eligible::AnyKey, Hosting::Open);
+    assert_eq!(advertised.await, Ok(()));
+    let advertised = right.advertise(tallies(), 1, Eligible::AnyKey, Hosting::Open);
+    assert_eq!(advertised.await, Ok(()));
+    let either = [Ok(Located::At(left.peer())), Ok(Located::At(right.peer()))];
+    let located = left.locate(tallies(), 1, b"k").await;
+    assert!(either.contains(&located), "{located:?} is not one of them");
+
+    let agreed = right.advertise_each(tallies(), 1, Eligible::AnyKey, Hosting::Open);
+    assert_eq!(agreed.await, Ok(()));
+    let both = [left.peer(), right.peer()];
+    assert_among(&left.locate(tallies(), 1, b"k").await, &both);
+    assert_eq!(right.claim(tallies(), b"k", FIRST).await, Ok(Ok(())));
+    assert_eq!(
+        left.locate(tallies(), 1, b"k").await,
+        Ok(Located::At(right.peer()))
+    );
+    assert_eq!(right.release(tallies(), b"k", FIRST).await, Ok(()));
+    assert_among(&left.locate(tallies(), 1, b"k").await, &both);
+}
+
+/// The set holds the silos that advertise the caller's version or above, or
+/// the older ones when none does, and only those say whether it is a set.
+///
+/// Fails when a directory puts older silos into a set with newer ones, answers
+/// nobody when all are older, or lets the sharing of silos it does not choose
+/// decide.
+pub async fn sets_of_silos_prefer_current_versions<H: DirectoryHarness>(mut cluster: H) {
+    let mut left = cluster.open(1).await;
+    let mut right = cluster.open(2).await;
+    let mut third = cluster.open(3).await;
+    for (silo, version) in [(&mut left, 2), (&mut right, 1), (&mut third, 2)] {
+        let advertised = silo.advertise_each(tallies(), version, Eligible::AnyKey, Hosting::Open);
+        assert_eq!(advertised.await, Ok(()));
+    }
+    let all = [left.peer(), right.peer(), third.peer()];
+    let newer = [left.peer(), third.peer()];
+    assert_among(&left.locate(tallies(), 1, b"k").await, &all);
+    assert_among(&left.locate(tallies(), 2, b"k").await, &newer);
+    assert_among(&left.locate(tallies(), 3, b"k").await, &all);
+    let older = right.advertise(tallies(), 1, Eligible::AnyKey, Hosting::Open);
+    assert_eq!(older.await, Ok(()));
+    assert_among(&left.locate(tallies(), 2, b"k").await, &newer);
+}
+
+/// Expands `$tests!` with the scenarios of [`directory`](crate::directory)
+/// about silos that each serve a key, for a backend to wrap each in a test.
+#[macro_export]
+macro_rules! directory_sharing_scenarios {
+    ($tests:ident) => {
+        $tests!(
+            lookups_name_every_silo_that_serves_a_key_by_itself,
+            silos_that_stop_serving_a_key_leave_its_set,
+            lookups_name_one_silo_where_not_each_may_serve,
+            sets_of_silos_prefer_current_versions
         );
     };
 }
