@@ -1,4 +1,71 @@
-//! What the hosting functions take and return.
+//! Host grains on a silo, and set how much they queue, keep and wait.
+//!
+//! Each hosting function takes the [`Boot`](crate::lifecycle::Boot) of the silo
+//! and returns what a field of the silo holds: a [`Host`], or a [`Stored`] for
+//! a grain with its store. The functions are in [`local`](crate::local), for
+//! grains that stay on one thread, and in [`shared`](crate::shared), for grains
+//! that may move between threads. Both modules have the same ones. A program
+//! that hosts one grain of each kind is on the page of
+//! [`grain`](teatro::grain#hosting-them).
+//!
+//! # Choosing the function
+//!
+//! | To host                                       | Call                                                                                   |
+//! | --------------------------------------------- | -------------------------------------------------------------------------------------- |
+//! | a virtual grain and its store                 | [`host_stored`](crate::shared::host_stored)                                            |
+//! | a virtual grain whose store you host yourself | [`host_virtual`](crate::shared::host_virtual)                                          |
+//! | a stateless grain                             | [`host_stateless`](crate::shared::host_stateless)                                      |
+//! | a pinned grain for each of some keys          | [`pin`](crate::shared::pin)                                                            |
+//! | one pinned grain for every key                | [`pin_all`](crate::shared::pin_all)                                                    |
+//! | several equal pinned grains for each key      | [`pool`](crate::shared::pool)                                                          |
+//! | what starts the grains of the silo            | [`spawner`](crate::shared::spawner)                                                    |
+//! | no grain, but reach those of other silos      | [`host_remote`](crate::shared::host_remote)                                            |
+//! | reminders and the clock they need             | [`host_reminders`](crate::shared::host_reminders), [`clock`](crate::shared::clock)     |
+//! | a topic                                       | [`topic`](crate::shared::topic)                                                        |
+//! | a persistent channel                          | [`channel`](crate::shared::channel)                                                    |
+//! | the silo's part in a cluster                  | [`network`](crate::shared::network)                                                    |
+//!
+//! A silo with virtual or stateless grains, or in a cluster, needs a spawner.
+//!
+//! In a cluster, a silo also serves the grains it hosts to other silos, as far
+//! as their [placement](teatro::placement) allows.
+//!
+//! # Setting limits
+//!
+//! By default mailboxes have no bound, and an activation
+//! stays until the silo stops. Set a [`HostConfig`] to change that. These
+//! activations end after ten minutes without a message, queue up to 100
+//! messages, and save [deferred](teatro::persistence#deferring-saves) turns
+//! after 20 of them or one second:
+//!
+//! ```
+//! use core::time::Duration;
+//! use teatro_silo::host::{Capacity, HostConfig, StoredConfig};
+//!
+//! let grains = HostConfig::builder()
+//!     .idle(Some(Duration::from_secs(600)))
+//!     .mailbox(Capacity::from_const(100))
+//!     .defer_turns(Capacity::from_const(20))
+//!     .defer_for(Some(Duration::from_secs(1)))
+//!     .build();
+//! let config = StoredConfig::builder().grains(grains).build();
+//! # assert_eq!(config.store, HostConfig::default());
+//! ```
+//!
+//! - While a mailbox is full, senders [wait](crate::silo#delivery). They do not
+//!   fail at once.
+//! - With neither `defer_turns` nor `defer_for`, a deferred turn is saved like
+//!   any other.
+//! - A pool takes a [`PoolConfig`], where you must say how many `members` may
+//!   serve each key at once.
+//! - What holds for the whole silo, such as the response timeout, is in
+//!   [`SiloConfig`](crate::silo::SiloConfig).
+//!
+//! # Sharing a pinned grain between silos
+//!
+//! [`Host::share`] gives another silo of the same type and process the host of
+//! a pinned grain, such as a store that all of them use. The other silo hands
+//! back messages to keys the grain does not serve, and does not advertise it.
 
 pub(crate) mod boot;
 mod channels;
