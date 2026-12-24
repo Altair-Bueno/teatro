@@ -1,54 +1,108 @@
-//! Run one grain's turns against a scripted context.
+//! Test one grain without a silo.
 //!
 //! A [`Stage`] holds a grain and runs one turn per message. Before a turn
 //! runs, the test says what the grain is expected to ask of its context, in
-//! order, and what each request gets back; anything else fails the test.
+//! order, and what each request gets back. An expected request that never
+//! comes fails the test, and so does an unexpected one, unless a catch-all or
+//! a hosted grain answers it.
 //!
-//! ```ignore
-//! let mut stage = Stage::<Installation>::new(InstallationId(1));
+//! # A first test
+//!
+//! This lamp rings a chime when it is switched on:
+//!
+//! ```
+//! use teatro::LocalDispatch;
+//! use teatro::grain::Grain;
+//! use teatro::grain::GrainId;
+//! use teatro::grain::LocalHandle;
+//! use teatro::grain::LocalQuery;
+//! use teatro::grain::Virtual;
+//! use teatro::interface;
+//! use teatro::messaging::LocalMessenger;
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::Anywhere;
+//! use teatro_test::Stage;
+//!
+//! #[interface(name = "doc.chime", version = 1, key = u8, placement = Anywhere, derive(Debug, PartialEq))]
+//! trait ChimeApi {
+//!     fn ring();
+//! }
+//!
+//! #[interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere, derive(Debug, PartialEq))]
+//! trait LampApi {
+//!     fn switch(on: bool);
+//!     #[query]
+//!     fn lit() -> bool;
+//! }
+//!
+//! #[derive(Default, LocalDispatch)]
+//! struct Lamp(bool);
+//!
+//! impl Grain for Lamp {
+//!     type Interface = LampApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Virtual for Lamp {}
+//!
+//! impl<C: LocalMessenger<ChimeApi, Ring>> LocalHandle<Switch, C> for Lamp {
+//!     async fn handle(&mut self, Switch { on }: Switch, cx: &mut C) -> Result<(), NoReply> {
+//!         if on {
+//!             cx.send(&GrainId::new(7), Ring).await.map_err(|_| NoReply)?;
+//!         }
+//!         self.0 = on;
+//!         Ok(())
+//!     }
+//! }
+//!
+//! impl<C> LocalQuery<Lit, C> for Lamp {
+//!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
+//!         Ok(self.0)
+//!     }
+//! }
+//!
+//! // A stage for the lamp with key 1, never stored before.
+//! let mut stage = Stage::<Lamp>::new(1);
+//!
+//! // One turn: the message, what the grain asks for, how the turn ends.
 //! stage
-//!     .on(SetDevicePower { device: DeviceId(9), power: Power::On })
-//!     .sends(&GrainId::<DeviceApi>::new(DeviceId(9)), SetPower { power: Power::On })
+//!     .on(Switch { on: true })
+//!     .sends(&GrainId::<ChimeApi>::new(7), Ring)
 //!     .replies(())
 //!     .run();
+//!
+//! // What the grain holds now, and a read turn.
+//! assert!(stage.grain().0);
+//! stage.on(Lit).replies(true).only_reads().run();
 //! ```
 //!
-//! # Pinning the wire
+//! A turn that ends in an error is not by itself a test failure: check it with
+//! [`fails`](Turn::fails) or [`replies`](Turn::replies), or read the [`Ran`]
+//! that [`run`](Turn::run) hands back.
 //!
-//! A message is known on the wire by the hash of its name and an interface
-//! by the hash of its name and of the interfaces it is generic over, so
-//! renaming one, or the module of a private interface, leaves silos of
-//! another version unable to recognise it, and changing the type, order or
-//! number of a field leaves them reading other bytes. Nothing fails until
-//! the versions meet. [`wire::WireCatalog`] and [`wire::Encodings`] write both
-//! as text that a snapshot of the [`insta`](https://insta.rs) crate keeps in the
-//! repository, so that the change fails a test with a readable diff:
+//! # Where to look
 //!
-//! ```ignore
-//! #[test]
-//! fn the_wire_keeps_its_identity() {
-//!     insta::assert_snapshot!(
-//!         WireCatalog::new()
-//!             .interface::<InstallationApi>()
-//!             .interface::<DeviceApi>()
-//!             .render()
-//!     );
-//! }
+//! - What the grain sends, calls and subscribes to, and how it saves: the
+//!   methods of [`Turn`].
+//! - A catch-all for requests the test does not care about:
+//!   [`accepts`](Turn::accepts).
+//! - Capabilities answered by a real grain: [`Stage::hosts`].
+//! - Time and reminders: [`Stage::clock`] and [`Stage::fire`].
+//! - What the grain stores and sends as bytes: [`wire`].
 //!
-//! #[test]
-//! fn the_wire_keeps_its_encoding() {
-//!     let encodings = Encodings::new(CodecCheck::builder().codec(Postcard).build())
-//!         .sample("set power", &SetPower { power: Power::On });
-//!     insta::assert_snapshot!(encodings.render());
-//! }
-//! ```
+//! # Limits
 //!
-//! The crate that runs them needs `insta` as a dev-dependency. The first run
-//! writes `*.snap.new` files; `cargo insta review` accepts them, or
-//! `INSTA_UPDATE=always cargo test` writes the snapshots outright, and the
-//! `.snap` files are committed. A deliberate change is accepted the same
-//! way, in the commit that makes it. With `CI` set, or `INSTA_UPDATE=no`, a
-//! missing or changed snapshot only fails the test.
+//! - [`run`](Turn::run) polls the turn once. A grain that waits for something
+//!   the stage does not answer, such as a database, needs
+//!   [`run_async`](Turn::run_async).
+//! - A grain hosted with [`Stage::hosts`] must be `Send`, runs with `()` as its
+//!   context and must finish each turn in one poll.
+//! - What a test compares exactly, such as a message in [`sends`](Turn::sends)
+//!   or a reply in [`replies`](Turn::replies), must be `PartialEq + Debug +
+//!   Send`. [`sends_where`](Turn::sends_where) takes a test of the message
+//!   instead.
+//! - A helper generic over the grain or the message has to repeat the bounds of
+//!   the methods it calls, which are long.
 
 #![no_std]
 #![expect(

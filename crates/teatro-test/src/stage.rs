@@ -66,59 +66,10 @@ impl<G: Grain> Stage<G> {
 }
 
 impl<G: Grain, T> Stage<G, T> {
-    /// Pass everything the grain sends or receives that could cross a silo
-    /// through the codec of `check`, as a cluster would: the messages and
-    /// keys it sends and the replies it gets to grains other silos may host,
-    /// what its reminders store, and the messages of its own interface it
-    /// takes with [`on`](Self::on) and its replies to them. A turn fails,
-    /// naming the type, when one cannot be encoded, does not fit
-    /// [`frame_limit`](CodecCheck::frame_limit) or does not decode back;
-    /// what the grain and the turn's expectations see is the decoded copy.
-    /// A turn also fails when anything but
-    /// [`sets_reminder`](Turn::sets_reminder) answers one of its reminders,
-    /// as nothing else sees the reminder's message.
-    ///
-    /// `#[silo_only]` messages, [`SiloOnly`](teatro_core::SiloOnly)
-    /// capabilities and the grain's interface when it is one, and turns
-    /// run with [`deliver`](Self::deliver) or
-    /// [`fire`](Self::fire) are never checked. The turns that check require
-    /// the codec to encode what they check, as a silo's context does.
-    ///
-    /// ```
-    /// use serde::{Deserialize, Serialize};
-    /// use teatro_postcard::Postcard;
-    /// use teatro_test::Stage;
-    /// use teatro_test::wire::CodecCheck;
-    ///
-    /// #[teatro::interface(
-    ///     name = "doc.lamp",
-    ///     version = 1,
-    ///     key = u8,
-    ///     placement = teatro::Anywhere,
-    ///     derive(Debug, PartialEq, Serialize, Deserialize),
-    /// )]
-    /// trait LampApi {
-    ///     fn switch(on: bool) -> bool;
-    /// }
-    ///
-    /// #[derive(Default, teatro::LocalDispatch)]
-    /// struct Lamp(bool);
-    ///
-    /// impl teatro::Grain for Lamp {
-    ///     type Interface = LampApi;
-    ///     type Error = teatro::NoReply;
-    /// }
-    ///
-    /// impl<C> teatro::LocalHandle<Switch, C> for Lamp {
-    ///     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<bool, teatro::NoReply> {
-    ///         Ok(core::mem::replace(&mut self.0, on))
-    ///     }
-    /// }
-    ///
-    /// let mut stage = Stage::<Lamp>::new(1)
-    ///     .codec_check(CodecCheck::builder().codec(Postcard).frame_limit(16).build());
-    /// stage.on(Switch { on: true }).replies(false).run();
-    /// ```
+    /// Pass what the grain sends and receives between silos through the codec
+    /// of `check`, as a cluster would, and fail a turn whose value cannot
+    /// cross. What is checked, and what is not, is in
+    /// [checking on a stage](crate::wire#checking-on-a-stage).
     #[must_use]
     pub fn codec_check<D>(self, check: CodecCheck<D>) -> Stage<G, T, CodecCheck<D>> {
         Stage {

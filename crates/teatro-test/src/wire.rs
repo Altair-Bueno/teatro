@@ -1,5 +1,102 @@
-//! What a grain stores and sends: pinned in snapshots, and passed through a
-//! codec on a stage.
+//! Pin what a grain stores and sends, and check that it survives a codec.
+//!
+//! A message is known on the wire by the hash of its name, and an interface by
+//! the hash of its name and of the interfaces it is generic over. The name of
+//! a private interface includes its module. Renaming one leaves silos of
+//! another version unable to recognise it. Changing the type, order or number
+//! of a field leaves them reading other bytes. The build of one version still
+//! succeeds: the fault shows only when two versions meet.
+//!
+//! # Pinning the wire
+//!
+//! [`WireCatalog`] writes the names and fingerprints as text, and
+//! [`Encodings`] the bytes of sample values. Keep both in snapshots of the
+//! [`insta`](https://insta.rs) crate, so that a change fails a test with a
+//! readable diff. Sample every message, reply and stored value with a value
+//! that sets each field to something different.
+//!
+//! ```no_run
+//! # use serde::{Deserialize, Serialize};
+//! # use teatro::interface;
+//! # use teatro::placement::Anywhere;
+//! use teatro_postcard::Postcard;
+//! use teatro_test::wire::{CodecCheck, Encodings, WireCatalog};
+//! # #[interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere, derive(Serialize, Deserialize))]
+//! # trait LampApi {
+//! #     fn switch(on: bool);
+//! # }
+//!
+//! // In a `#[test]` of the crate that owns the interfaces.
+//! insta::assert_snapshot!(WireCatalog::new().interface::<LampApi>().render());
+//!
+//! let check = CodecCheck::builder().codec(Postcard).build();
+//! let encodings = Encodings::new(check).sample("switch on", &Switch { on: true });
+//! insta::assert_snapshot!(encodings.render());
+//! ```
+//!
+//! The crate that runs this needs `insta` as a dev-dependency. The first run
+//! writes `*.snap.new` files. `cargo insta review` accepts them, or
+//! `INSTA_UPDATE=always cargo test` writes the snapshots outright. Commit the
+//! `.snap` files, and accept a deliberate change in the commit that makes it.
+//! With `CI` set, or `INSTA_UPDATE=no`, a missing or changed snapshot only
+//! fails the test.
+//!
+//! # Checking on a stage
+//!
+//! [`Stage::codec_check`](crate::Stage::codec_check) passes what the grain
+//! sends and receives between silos through a codec, as a cluster would:
+//!
+//! - the messages, keys and subscriptions it sends, and the replies it gets, to
+//!   and from grains other silos may host;
+//! - the messages of its own interface it takes with [`on`](crate::Stage::on),
+//!   and its replies to them;
+//! - what its reminders store.
+//!
+//! The turn fails, naming what it was, when one cannot be encoded, does not
+//! fit [`frame_limit`](CodecCheck::frame_limit) or does not decode back. The
+//! grain and the expectations of the turn see the decoded copy.
+//!
+//! Not checked: the state of the grain that a silo saves, `#[silo_only]`
+//! messages, calls to [`SiloOnly`] capabilities, the
+//! interface of the grain when it is one, and the message and reply of a turn
+//! run with [`deliver`](crate::Stage::deliver) or
+//! [`fire`](crate::Stage::fire).
+//!
+//! Only [`sets_reminder`](crate::Turn::sets_reminder) sees the message of a
+//! reminder, so a turn fails when anything else answers one. The codec must
+//! encode what is checked, or the test does not compile.
+//!
+//! ```
+//! # use serde::{Deserialize, Serialize};
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::Grain;
+//! # use teatro::grain::LocalHandle;
+//! # use teatro::interface;
+//! # use teatro::messaging::NoReply;
+//! # use teatro::placement::Anywhere;
+//! use teatro_postcard::Postcard;
+//! use teatro_test::Stage;
+//! use teatro_test::wire::CodecCheck;
+//! # #[interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere, derive(Debug, PartialEq, Serialize, Deserialize))]
+//! # trait LampApi {
+//! #     fn switch(on: bool) -> bool;
+//! # }
+//! # #[derive(Default, LocalDispatch)]
+//! # struct Lamp(bool);
+//! # impl Grain for Lamp {
+//! #     type Interface = LampApi;
+//! #     type Error = NoReply;
+//! # }
+//! # impl<C> LocalHandle<Switch, C> for Lamp {
+//! #     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<bool, NoReply> {
+//! #         Ok(core::mem::replace(&mut self.0, on))
+//! #     }
+//! # }
+//!
+//! let mut stage = Stage::<Lamp>::new(1)
+//!     .codec_check(CodecCheck::builder().codec(Postcard).frame_limit(16).build());
+//! stage.on(Switch { on: true }).replies(false).run();
+//! ```
 
 use alloc::format;
 use alloc::string::String;
@@ -32,21 +129,18 @@ pub use snapshot::Encodings;
 pub use snapshot::WireCatalog;
 
 /// A stage that passes what its grain sends and receives as it is: the
-/// default.
+/// default, with no codec.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unchecked;
 
-/// Settings of a stage that passes everything its grain sends or receives
-/// that could cross a silo through a codec, as a cluster would, and fails
-/// the turn when a value cannot be encoded, does not fit the frame limit,
-/// or cannot be decoded back. Set with
-/// [`Stage::codec_check`](crate::Stage::codec_check).
+/// The codec and frame limit a stage checks with, and [`Encodings`] encodes
+/// with. See [checking on a stage](crate::wire#checking-on-a-stage).
 #[derive(Debug, Clone, bon::Builder)]
 pub struct CodecCheck<D> {
     /// The codec the cluster encodes with.
     pub codec: D,
-    /// The largest encoded key, message or reply, as the cluster's frame
-    /// limit.
+    /// The largest encoded value in bytes: the frame limit of the cluster,
+    /// [`DEFAULT_FRAME_LIMIT`] unless set.
     #[builder(default = DEFAULT_FRAME_LIMIT)]
     pub frame_limit: usize,
 }

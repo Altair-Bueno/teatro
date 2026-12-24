@@ -14,26 +14,22 @@ use teatro_core::runtime::Reach;
 
 use super::CodecCheck;
 
-/// The wire identity of a set of interfaces, as text a snapshot file keeps:
-/// each interface with its fingerprint and version, and each of its messages
-/// with its fingerprint, its kind and its name. A rename of an interface or
-/// a message, or a change of what a message is, changes the text.
+/// The wire identity of a set of interfaces, as text a snapshot keeps: each
+/// interface with its version and fingerprint, and each of its messages with
+/// its fingerprint, kind and name, sorted by name. See
+/// [pinning the wire](crate::wire#pinning-the-wire).
 ///
-/// Interfaces and messages are listed sorted by name, so the text does not
-/// change with the order they are declared or registered in.
+/// ```no_run
+/// # use teatro::interface;
+/// # use teatro::placement::Anywhere;
+/// use teatro_test::wire::WireCatalog;
+/// # #[interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+/// # trait LampApi {
+/// #     fn switch(on: bool);
+/// # }
 ///
-/// ```ignore
-/// let wire = WireCatalog::new()
-///     .interface::<InstallationApi>()
-///     .interface::<DeviceApi>()
-///     .render();
-/// insta::assert_snapshot!(wire);
+/// insta::assert_snapshot!(WireCatalog::new().interface::<LampApi>().render());
 /// ```
-///
-/// A test that fails prints the difference. Whoever means the change runs
-/// `cargo insta review`, or the tests with `INSTA_UPDATE=always`, and
-/// commits the snapshot file; CI sets `CI` or `INSTA_UPDATE=no`, and then a
-/// missing or changed snapshot only fails.
 #[derive(Debug, Clone, Default)]
 pub struct WireCatalog {
     interfaces: Vec<Listed>,
@@ -133,28 +129,23 @@ fn kind(message: &MessageInfo) -> &'static str {
     }
 }
 
-/// The bytes a codec writes for sample values, as text a snapshot file
-/// keeps: one line per sample, its label and its encoding in hex.
+/// The bytes a codec writes for sample values, as text a snapshot keeps: one
+/// line per sample, its label and its encoding in hex. A sample that cannot be
+/// encoded within the frame limit shows why instead. See
+/// [pinning the wire](crate::wire#pinning-the-wire).
 ///
-/// A fingerprint is a hash of names only; a change of a field's type, order
-/// or number changes the bytes that follow it and nothing else, so a silo
-/// running the other version decodes something else or fails. Sample
-/// every message and reply a silo sends with a value that sets every field
-/// to something different.
+/// A codec that writes field names, such as JSON, shows a renamed field. A
+/// positional codec, such as postcard, does not.
 ///
-/// ```ignore
-/// let encodings = Encodings::new(CodecCheck::builder().codec(Postcard).build())
-///     .sample("set power on", &SetDevicePower { device: DeviceId(9), power: Power::On })
-///     .sample("power", &Some(Power::Off));
-/// insta::assert_snapshot!(encodings.render());
 /// ```
+/// use teatro_postcard::Postcard;
+/// use teatro_test::wire::CodecCheck;
+/// use teatro_test::wire::Encodings;
 ///
-/// The bytes of a sample that cannot be encoded within the frame limit are
-/// replaced by why, so the snapshot shows it.
-///
-/// Codecs that write field names, such as JSON, see a renamed field in the
-/// text; a positional codec, as postcard is, does not, so a field renamed
-/// where the types stay put is no wire change for it.
+/// let check = CodecCheck::builder().codec(Postcard).build();
+/// let encodings = Encodings::new(check).sample("on", &true);
+/// assert_eq!(encodings.render(), "on: 01\n");
+/// ```
 #[derive(Debug, Clone)]
 pub struct Encodings<D> {
     check: CodecCheck<D>,
