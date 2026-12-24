@@ -1,6 +1,5 @@
 //! Delivery to a grain of this silo.
 
-use core::future::Future;
 use core::hash::Hash;
 use core::time::Duration;
 
@@ -10,11 +9,10 @@ use teatro::GrainInterface;
 use crate::activator::ActivatorApi;
 use crate::activator::Evict;
 use crate::activator::Resolve;
-use crate::binding::Binding;
+use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Route;
-use crate::binding::SendChannels;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
 use crate::cluster::Reach;
@@ -25,18 +23,13 @@ use crate::delivery::times::Patience;
 use crate::delivery::times::Whereabouts;
 use crate::delivery::times::until;
 use crate::delivery::times::wait_out;
-use crate::flavor::Local;
 use crate::flavor::Reaches;
-use crate::flavor::Shared;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
 use crate::host::Mailbox;
-use crate::host::ReplySender;
-use crate::host::Resolution;
 use crate::host::Resolved;
-use crate::host::Resolver;
 use crate::host::Target;
 use crate::host::recv_until;
 
@@ -428,57 +421,7 @@ impl<F> Delivery<F> {
             })
             .await;
     }
-}
 
-impl Delivery<Local> {
-    /// [`deliver_told`](Self::deliver_told), as a future whose `Send`-ness is
-    /// declared rather than inferred, for callers that build it outside the
-    /// async block awaiting it.
-    pub(crate) fn forward_to<J, S, T>(
-        silo: &'static S,
-        key: J::Key,
-        value: T,
-        need: Need,
-        wrap: impl FnOnce(J::Key, T) -> Envelope<J, S> + 'static,
-    ) -> impl Future<Output = Result<(), Refusal<J, S, T>>>
-    where
-        J: GrainInterface<Key: Hash>,
-        S: Route<J>,
-        T: 'static,
-    {
-        Self::deliver_told(silo, key, value, need, wrap)
-    }
-}
-
-impl Delivery<Shared> {
-    /// [`forward_to`](Delivery::<Local>::forward_to), for a task that may move
-    /// between threads.
-    pub(crate) fn forward_to<J, S, T>(
-        silo: &'static S,
-        key: J::Key,
-        value: T,
-        need: Need,
-        wrap: impl FnOnce(J::Key, T) -> Envelope<J, S> + Send + 'static,
-    ) -> impl Future<Output = Result<(), Refusal<J, S, T>>> + Send
-    where
-        J: GrainInterface<Key: Hash + Send>,
-        S: Route<J> + Sync,
-        T: Send + 'static,
-        ChannelsOf<S>: SendChannels,
-        Envelope<J, S, Mail<J, S>>: Send,
-        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Mailbox<J, S, Mail<J, S>>: Send,
-        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-        <S::Binding as Binding>::Sleep: Send,
-        ReplySender<S>: Send,
-    {
-        Self::deliver_told(silo, key, value, need, wrap)
-    }
-}
-
-impl<F> Delivery<F> {
     /// [`deliver`](Self::deliver), telling why `value` came back, and waiting
     /// for a host as `need` says.
     pub(crate) async fn deliver_told<J, S, T>(

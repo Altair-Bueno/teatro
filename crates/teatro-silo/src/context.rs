@@ -12,6 +12,7 @@ use core::time::Duration;
 pub use awaiting::Awaiting;
 pub use awaiting::LocalPending;
 pub use awaiting::SendPending;
+pub(crate) use awaiting::ask;
 use derive_where::derive_where;
 pub use frames::Declined;
 pub(crate) use frames::receipt_for_drop_and_decline;

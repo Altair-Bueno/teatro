@@ -132,7 +132,8 @@ async fn timed_out<S: Silo>(silo: &'static S, until: Duration) -> bool {
     asked && ChannelsOf::<S>::recv(&mut answered).await.is_some()
 }
 
-pub(super) async fn ask<S: Silo, T: 'static, M>(
+/// The reply to a call, once `awaiting` delivered it.
+pub(crate) async fn ask<S: Silo, T: 'static, M>(
     awaiting: impl Future<Output = Result<Awaiting<S, T>, Undelivered<M>>>,
 ) -> Result<T, CallError> {
     match awaiting.await {

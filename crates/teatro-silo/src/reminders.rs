@@ -38,127 +38,6 @@ use crate::config::Pacing;
 #[cfg(doc)]
 use crate::host::Host;
 
-/// Hands `$stamp` the parameters of each flavor, once for `local` and once
-/// for `shared`: the children of this module stamp out their flavors with it.
-macro_rules! each_flavor {
-    ($stamp:ident) => {
-        $stamp!(
-            local,
-            LocalHandle,
-            LocalQuery,
-            crate::binding::LocalTask,
-            crate::clock::Local,
-            request_local,
-            send_local,
-            [],
-            [],
-            [],
-            [],
-            SpawnLocal,
-            []
-        );
-
-        $stamp!(
-            shared,
-            Handle,
-            Query,
-            crate::binding::SendTask,
-            crate::clock::Shared,
-            request,
-            send_shared,
-            [+ Send],
-            [
-                S: crate::SharedRoute<ClockApi<crate::clock::Shared>>,
-                J::Key: Send + Sync,
-                <S::Binding as crate::binding::Binding>::Sleep: Send,
-                <S::Binding as crate::binding::Binding>::Channels: crate::binding::SendChannels,
-                crate::host::Envelope<J, S, crate::host::Mail<J, S>>: Send,
-                crate::host::Envelope<crate::ActivatorApi<J, S, crate::host::Mail<J, S>>, S>: Send,
-                crate::host::Mailbox<J, S, crate::host::Mail<J, S>>: Send,
-                crate::host::Mailbox<crate::ActivatorApi<J, S, crate::host::Mail<J, S>>, S>: Send,
-                crate::host::Resolution<J, S, crate::host::Mail<J, S>>: Send,
-                crate::host::Resolver<J, S, crate::host::Mail<J, S>>: Send,
-                crate::host::ReplySender<S>: Send,
-                crate::host::ReplyReceiver<S>: Send,
-                crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
-                crate::host::Envelope<crate::CallsApi<S>, S>: Send,
-                crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-                crate::host::Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-            ],
-            [
-                S: Sync,
-                I::Key: Send + Sync,
-                Q: Send + Sync,
-                Implemented<I, S>: Send,
-                <S::Binding as crate::binding::Binding>::Sleep: Send,
-                <S::Binding as crate::binding::Binding>::Channels: crate::binding::SendChannels,
-                crate::host::Envelope<I, S, crate::host::Mail<I, S>>: Send,
-                crate::host::Envelope<crate::ActivatorApi<I, S, crate::host::Mail<I, S>>, S>: Send,
-                crate::host::Mailbox<I, S, crate::host::Mail<I, S>>: Send,
-                crate::host::Mailbox<crate::ActivatorApi<I, S, crate::host::Mail<I, S>>, S>: Send,
-                crate::host::Resolution<I, S, crate::host::Mail<I, S>>: Send,
-                crate::host::Resolver<I, S, crate::host::Mail<I, S>>: Send,
-                crate::host::ReplySender<S>: Send,
-                crate::host::ReplyReceiver<S>: Send,
-                crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
-                crate::host::Envelope<crate::CallsApi<S>, S>: Send,
-                crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-                crate::host::Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-                crate::host::Envelope<ClockApi<crate::clock::Shared>, S>: Send,
-                crate::host::Envelope<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
-                crate::host::Envelope<crate::ActivatorApi<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>, S>: Send,
-                crate::host::Mailbox<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
-                crate::host::Mailbox<crate::ActivatorApi<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>, S>: Send,
-                crate::host::Resolution<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
-                crate::host::Resolver<ClockApi<crate::clock::Shared>, S, crate::host::Mail<ClockApi<crate::clock::Shared>, S>>: Send,
-                crate::host::Mailbox<ClockApi<crate::clock::Shared>, S>: Send,
-                crate::host::Envelope<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
-                crate::host::Envelope<crate::ActivatorApi<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>, S>: Send,
-                crate::host::Mailbox<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
-                crate::host::Mailbox<crate::ActivatorApi<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>, S>: Send,
-                crate::host::Resolution<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
-                crate::host::Resolver<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
-            ],
-            [
-                S: Sync,
-                I::Key: Send + Sync,
-                Q: Send,
-                <S::Binding as crate::binding::Binding>::Sleep: Send,
-                <S::Binding as crate::binding::Binding>::Channels: crate::binding::SendChannels,
-                crate::host::Envelope<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
-                crate::host::Envelope<crate::ActivatorApi<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>, S>: Send,
-                crate::host::Mailbox<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
-                crate::host::Mailbox<crate::ActivatorApi<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>, S>: Send,
-                crate::host::Resolution<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
-                crate::host::Resolver<RemindersApi<I, Q>, S, crate::host::Mail<RemindersApi<I, Q>, S>>: Send,
-                crate::host::ReplySender<S>: Send,
-                crate::host::ReplyReceiver<S>: Send,
-                crate::host::Mailbox<crate::CallsApi<S>, S>: Send,
-                crate::host::Envelope<crate::CallsApi<S>, S>: Send,
-                crate::host::Mailbox<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-                crate::host::Envelope<teatro::system::LinkApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
-            ],
-            Spawn,
-            [S: crate::flavor::SharedRoute<LookoutApi<I, Q>>,]
-        );
-    };
-}
-
-/// What the lists of `each_flavor` name, for the flavor modules of the
-/// children.
-mod prelude {
-    pub(super) use teatro::GrainInterface;
-    pub(super) use teatro::system::SetReminderApi;
-
-    pub(super) use super::Delivery;
-    pub(super) use super::RemindersApi;
-    pub(super) use crate::binding::Route;
-    pub(super) use crate::binding::Silo;
-    pub(super) use crate::clock::ClockApi;
-    pub(super) use crate::host::Implemented;
-    pub(super) use crate::lookout::LookoutApi;
-}
-
 /// A [`Reminders`] grain as a store that encodes its grains keeps it: the
 /// reminders of its table by name, so that the same table has the same bytes,
 /// and the last number it gave. Neither is what the activation told the
@@ -586,6 +465,7 @@ enum Change {
 
 /// How the silo's clock tells the reminder grain of interface `J` and key
 /// `key` that it is due.
+#[derive_where(Clone)]
 struct Waking<S: 'static, J: GrainInterface> {
     silo: &'static S,
     key: J::Key,

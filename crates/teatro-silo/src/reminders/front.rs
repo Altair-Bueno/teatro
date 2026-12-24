@@ -1,34 +1,73 @@
 //! The grain an application asks for reminders, and hosting them.
 
 use core::fmt;
+use core::future::Future;
+use core::hash::Hash;
 use core::marker::PhantomData;
 
 use derive_where::derive_where;
+use teatro::Activation as _;
 use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::LocalDispatch;
+use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
+use teatro::runtime::Decode;
+use teatro::runtime::Encode;
 use teatro::runtime::EncodeMail;
+use teatro::runtime::Mailboxes;
 use teatro::system::ReminderName;
 use teatro::system::ScanApi;
 use teatro::system::SetReminderApi;
 use teatro::system::Start;
+use teatro::system::Stop;
+use teatro::system::StoreApi;
 
 use super::Arm;
 use super::ArmEncoded;
+use super::Disarm;
+use super::NotArmed;
 use super::Reminders;
 use super::RemindersApi;
+use crate::activation::PinsAll;
+use crate::binding::Capacity;
+use crate::binding::Channels as _;
 use crate::binding::Route;
 use crate::binding::Silo;
+use crate::binding::Spawn;
+use crate::binding::SpawnLocal;
+use crate::cluster::Cluster;
 use crate::cluster::CodecOf;
 use crate::cluster::encode_mail;
 use crate::config::RemindersConfig;
+use crate::config::ScanConfig;
+use crate::context::Awaiting;
+use crate::context::Cx;
+use crate::context::ask;
+use crate::delivery::Delivery;
+use crate::delivery::Need;
+use crate::delivery::Refusal;
+use crate::flavor::Crosses;
+use crate::flavor::Flavor;
+use crate::flavor::Local;
+use crate::flavor::Reaches;
+use crate::flavor::Shared;
+use crate::flavor::SharedRoute;
+use crate::host::Boot;
+use crate::host::ChannelsOf;
+use crate::host::Envelope;
 use crate::host::Host;
 use crate::host::Implemented;
+use crate::host::Mail;
+use crate::host::Sink;
+use crate::lookout::Lookout;
 use crate::lookout::LookoutApi;
+use crate::stored::Scans;
 use crate::stored::Stored;
+use crate::stored::StoredConfig;
 
 /// [`Arm`] with its request encoded for the silo that holds the reminder
 /// grain; `None` when this silo cannot encode it.
@@ -158,7 +197,7 @@ impl<I: GrainInterface, Q: 'static> Pinned for ReminderFront<I, Q> {}
 ///     SetReminderApi<LampApi, _> => lamp_reminders,
 /// });
 /// ```
-pub struct ReminderHosts<I: GrainInterface, S: Silo, Q: 'static = crate::host::Mail<I, S>> {
+pub struct ReminderHosts<I: GrainInterface, S: Silo, Q: 'static = Mail<I, S>> {
     /// The host of [`SetReminderApi`].
     pub front: Host<SetReminderApi<I, Q>, S>,
     /// The hosts of [`RemindersApi`] and of its store.
@@ -197,230 +236,330 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for ReminderHosts<I, S, 
     }
 }
 
-macro_rules! flavor {
-    (
-        $flavor:ident,
-        $handle:ident,
-        $query:ident,
-        $task:ty,
-        $kind:ty,
-        $request:ident,
-        $outcome:ident,
-        [$($send:tt)*],
-        [$($wake:tt)*],
-        [$($reminders:tt)*],
-        [$($front:tt)*],
-        $spawn:ident,
-        [$($lookout:tt)*]
-    ) => {
-        pub(in crate::reminders) mod $flavor {
-            use core::future::Future;
-            use core::hash::Hash;
-
-            use teatro::runtime::EncodeMail;
-            use teatro::system::{ScanApi, Start, Stop, StoreApi};
-            use teatro::{Activation as _, NoReply};
-
-            use crate::activation::$flavor::{HostVirtual, PinAll, host_stored};
-            use crate::binding::{Capacity, Channels as _};
-            use crate::cluster::CodecOf;
-            use crate::config::RemindersConfig;
-            use crate::context::{Awaiting, Cx};
-            use crate::delivery::Refusal;
-            use crate::host::{Boot, ChannelsOf, Host, Sink};
-            use crate::lookout::Lookout;
-            use crate::stored::{Scans, StoredConfig};
-            use crate::reminders::Arm;
-            use crate::reminders::ArmEncoded;
-            use crate::reminders::Disarm;
-            #[cfg(doc)]
-            use crate::reminders::Fired;
-            use crate::reminders::NotArmed;
-            use crate::reminders::Reminders;
-            use crate::reminders::front::ReminderHosts;
-            use crate::reminders::front::ReminderFront;
-            use crate::reminders::front::encoded;
-            use crate::reminders::handles::$flavor::Api;
-            use crate::reminders::prelude::*;
-
-            impl<S, I, Q> teatro::$query<Start<I, Q>, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
-            where
-                S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
-                I: GrainInterface<Key: Hash>,
-                Q: 'static,
-                CodecOf<S>: teatro::runtime::Encode<I::Key>
-                    + teatro::runtime::Encode<ArmEncoded>
-                    + teatro::runtime::Encode<Disarm>
-                    + teatro::runtime::Decode<Result<(), NotArmed>>
-                    + teatro::runtime::Decode<()>,
-                Implemented<I, S>: From<Q>,
-                $($front)*
-            {
-                fn query(
-                    &self,
-                    start: Start<I, Q>,
-                    cx: &mut Cx<S, SetReminderApi<I, Q>>,
-                ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                    let (target, name) = cx.id().key().clone();
-                    arm::<S, I, Q>(cx.silo(), target.key().clone(), self.arm(name, start))
-                }
-            }
-
-            impl<S, I, Q> teatro::$query<Stop, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
-            where
-                S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
-                I: GrainInterface<Key: Hash>,
-                Q: 'static,
-                CodecOf<S>: teatro::runtime::Encode<I::Key>
-                    + teatro::runtime::Encode<ArmEncoded>
-                    + teatro::runtime::Encode<Disarm>
-                    + teatro::runtime::Decode<Result<(), NotArmed>>
-                    + teatro::runtime::Decode<()>,
-                Implemented<I, S>: From<Q>,
-                $($front)*
-            {
-                fn query(
-                    &self,
-                    Stop: Stop,
-                    cx: &mut Cx<S, SetReminderApi<I, Q>>,
-                ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                    let (target, name) = cx.id().key().clone();
-                    let disarm = Disarm { name };
-                    let called = crate::delivery::Delivery::<$kind>::call::<S, Api<I, Q>, Disarm>(
-                        cx.silo(),
-                        None,
-                        target.key().clone(),
-                        disarm,
-                    );
-                    async move { Ok(called.await.map_err(|_undelivered| NoReply)?.reply().await?) }
-                }
-            }
-
-            /// Start the reminder `arm` on the reminder grain of the grain
-            /// `key`: as it is on this silo, or encoded for the silo that
-            /// holds the reminder grain, and wait until that grain kept
-            /// it.
-            pub(crate) async fn arm<S, I, Q>(silo: &'static S, key: I::Key, arm: Arm<Q>) -> Result<(), NoReply>
-            where
-                S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
-                I: GrainInterface<Key: Hash>,
-                Q: 'static,
-                CodecOf<S>: teatro::runtime::Encode<I::Key>
-                    + teatro::runtime::Encode<ArmEncoded>
-                    + teatro::runtime::Decode<Result<(), NotArmed>>,
-                Implemented<I, S>: From<Q>,
-                $($front)*
-            {
-                let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
-                let forwarded = crate::delivery::Delivery::<$kind>::forward_to::<Api<I, Q>, S, _>(
-                    silo,
-                    key,
-                    (arm, Sink::awaiting(sender)),
-                    crate::delivery::Need::Needed,
-                    |key, (arm, sink)| crate::host::Envelope::message(key, arm, sink, None),
-                )
-                .await;
-                let (key, arm) = match forwarded {
-                    Ok(()) => {
-                        let kept = Awaiting::<S, Result<(), NotArmed>>::new(silo, receiver).reply().await;
-                        return kept?.map_err(|NotArmed| NoReply);
-                    }
-                    Err(Refusal::Refused(_) | Refusal::Full(_) | Refusal::Ended(_) | Refusal::Fenced(..)) => return Err(NoReply),
-                    Err(Refusal::Remote(_, key, (arm, _sink))) => (key, arm),
-                };
-                let encoded = encoded::<S, I, Q>(silo, arm).ok_or(NoReply)?;
-                crate::delivery::Delivery::<$kind>::call::<S, Api<I, Q>, ArmEncoded>(silo, None, key, encoded)
-                    .await
-                    .map_err(|_undelivered| NoReply)?
-                    .reply()
-                    .await?
-                    .map_err(|NotArmed| NoReply)
-            }
-
-            /// Host the reminders of grains of interface `I` that deliver
-            /// requests `Q`: the [`ReminderFront`] grain grains reach them
-            /// through, configured by `config`, pinned for every key, and
-            /// the [`Reminders`] grains keeping them, stored virtual
-            /// grains activated on demand on a silo where their grain may
-            /// live too, first on this one if it hosts `I`, together with the store `stores`
-            /// hands out for them, such as
-            /// [`MemoryStores`](crate::MemoryStores).
-            ///
-            /// The store decides whether reminders are one per grain and name
-            /// across a cluster. With a store of each silo's own, a
-            /// reminder grain next activated on another silo, after a
-            /// drain, a fence, a crash or an ordinary idle retirement,
-            /// starts there with an empty table: a stop taken there misses
-            /// a reminder the first silo still keeps, and that reminder fires. A
-            /// single silo is not affected. A cluster that needs every stop
-            /// to win passes a store that all silos share, such as the
-            /// `NatsStore` of `teatro-nats`. That is why `stores` has no
-            /// default: the silo decides whether stops and firings follow a
-            /// reminder grain to another silo.
-            ///
-            /// A start is saved before it is answered if `stores` hands out
-            /// a store that outlives the silo, and otherwise deferred like
-            /// a firing: see [its source](crate::Stores::outlives_silo) and [`Reminders`].
-            ///
-            /// A store that outlives the silo also asks for a binding that
-            /// tells the time since the Unix epoch, and keeps the requests
-            /// encoded: a silo without a network cannot keep reminders in a
-            /// store that encodes them. See [`Reminders`].
-            ///
-            /// A firing defers its save as `config.reminders` allows, so a
-            /// reminder grain saves once as it retires rather than at every
-            /// firing. With a durable store, a crash before that save makes
-            /// the firings since the last save repeat once after the reload.
-            /// Firings are one-way messages whose outcome comes back to the
-            /// reminder grain as [`Fired`]: a one-shot's firing is
-            /// delivered again, as `config.firings` says, until a turn of
-            /// its grain handled it, and any firing whose outcome comes
-            /// late may be delivered twice. Reminders are at least once.
-            ///
-            /// The reminder grains are woken by the silo's clock, which the
-            /// silo hosts with [`clock`](super::super::super::$flavor::clock) and
-            /// routes as `ClockApi`. The silo routes [`SetReminderApi`],
-            /// [`RemindersApi`] and its [`StoreApi`] through the hosts
-            /// returned, in one line of [`routes!`](crate::routes).
-            pub fn host_reminders<I, S, Q, P>(
-                boot: &mut Boot<S>,
-                config: RemindersConfig,
-                stores: P,
-            ) -> ReminderHosts<I, S, Q>
-            where
-                I: GrainInterface,
-                S: Silo
-                    + Route<Api<I, Q>, Mail = <Api<I, Q> as GrainInterface>::Request>
-                    + Route<LookoutApi<I, Q>>,
-                S::Binding: crate::binding::$spawn,
-                $($lookout)*
-                Q: Clone + 'static,
-                ReminderFront<I, Q>: PinAll<S, Interface = SetReminderApi<I, Q>>,
-                Reminders<I, Q>: HostVirtual<S, Interface = Api<I, Q>, Mail = crate::host::Mail<Api<I, Q>, S>>,
-                Lookout<I, Q>: PinAll<S, Interface = LookoutApi<I, Q>>,
-                P: Scans<
-                    Reminders<I, Q>,
-                    Grain: PinAll<S, Interface = StoreApi<Reminders<I, Q>>>,
-                    Scanner: PinAll<S, Interface = ScanApi<Reminders<I, Q>>>,
-                >,
-            {
-                let front = ReminderFront::<I, Q>::new(config).hosted(boot, config.front);
-                let stored = StoredConfig { grains: config.reminders, store: config.store };
-                let lookout = Lookout::new(config.scan).filter(|_| stores.outlives_silo());
-                let (scanner, lookout) = lookout.map_or_else(
-                    || (Host::nothing(), Host::nothing()),
-                    |lookout| {
-                        let scanner = stores.scanner().hosted(boot, config.store);
-                        let lookout = lookout.hosted(boot, config.scan.host);
-                        crate::lookout::$flavor::begin::<S, I, Q>(boot, config.scan);
-                        (scanner, lookout)
-                    },
-                );
-                let reminders = host_stored::<Reminders<I, Q>, S, P>(boot, stored, stores);
-                ReminderHosts { front, reminders, scanner, lookout }
-            }
-        }
-    };
+/// A silo whose grains reach the reminders of `I` that deliver requests `Q`,
+/// on whichever silo keeps them.
+trait Starts<I: GrainInterface, Q: 'static>:
+    Silo<
+        Cluster: Cluster<
+            Codec: Encode<I::Key>
+                       + Encode<ArmEncoded>
+                       + Encode<Disarm>
+                       + Decode<Result<(), NotArmed>>
+                       + Decode<()>,
+        >,
+    > + Route<I, Implements: EncodeMail<CodecOf<Self>> + Mailboxes<Mail: From<Q>>>
+    + Route<RemindersApi<I, Q>>
+{
 }
 
-each_flavor!(flavor);
+impl<I: GrainInterface, Q: 'static, S> Starts<I, Q> for S where
+    S: Silo<
+            Cluster: Cluster<
+                Codec: Encode<I::Key>
+                           + Encode<ArmEncoded>
+                           + Encode<Disarm>
+                           + Decode<Result<(), NotArmed>>
+                           + Decode<()>,
+            >,
+        > + Route<I, Implements: EncodeMail<CodecOf<S>> + Mailboxes<Mail: From<Q>>>
+        + Route<RemindersApi<I, Q>>
+{
+}
+
+/// How the [`ReminderFront`] of `I` and requests `Q` on silos `S` reaches the
+/// reminder grains, in futures that stay on the current thread when `F` is
+/// [`Local`], or may move between threads when it is [`Shared`].
+struct Reaching<F, S, I, Q>(PhantomData<(F, S, I, Q)>);
+
+impl<F, S, I, Q> Reaching<F, S, I, Q>
+where
+    F: Reaches<RemindersApi<I, Q>, S, Mail<RemindersApi<I, Q>, S>> + Crosses<S>,
+    S: Starts<I, Q>,
+    I: GrainInterface<Key: Hash>,
+    Q: 'static,
+{
+    /// Start the reminder `arm` on the reminder grain of the grain `key`: as
+    /// it is on this silo, or encoded for the silo that holds the reminder
+    /// grain, and wait until that grain kept it.
+    async fn arm(silo: &'static S, key: I::Key, arm: Arm<Q>) -> Result<(), NoReply> {
+        let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let forwarded = Delivery::<F>::deliver_told::<RemindersApi<I, Q>, S, _>(
+            silo,
+            key,
+            (arm, Sink::awaiting(sender)),
+            Need::Needed,
+            |key, (arm, sink)| Envelope::message(key, arm, sink, None),
+        )
+        .await;
+        let (key, arm) = match forwarded {
+            Ok(()) => {
+                let kept = Awaiting::<S, Result<(), NotArmed>>::new(silo, receiver);
+                return kept.reply().await?.map_err(|NotArmed| NoReply);
+            }
+            Err(
+                Refusal::Refused(_) | Refusal::Full(_) | Refusal::Ended(_) | Refusal::Fenced(..),
+            ) => return Err(NoReply),
+            Err(Refusal::Remote(_, key, (arm, _sink))) => (key, arm),
+        };
+        let encoded = encoded::<S, I, Q>(silo, arm).ok_or(NoReply)?;
+        let kept =
+            Delivery::<F>::call::<S, RemindersApi<I, Q>, ArmEncoded>(silo, None, key, encoded);
+        ask(kept).await?.map_err(|NotArmed| NoReply)
+    }
+
+    /// Start the reminder that `cx` names as `start` says.
+    fn start(
+        front: &ReminderFront<I, Q>,
+        start: Start<I, Q>,
+        cx: &Cx<S, SetReminderApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + use<F, S, I, Q> {
+        let (target, name) = cx.id().key().clone();
+        Self::arm(cx.silo(), target.key().clone(), front.arm(name, start))
+    }
+
+    /// Stop the reminder that `cx` names.
+    fn stop(
+        cx: &Cx<S, SetReminderApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + use<F, S, I, Q> {
+        let (target, name) = cx.id().key().clone();
+        let called = Delivery::<F>::call::<S, RemindersApi<I, Q>, Disarm>(
+            cx.silo(),
+            None,
+            target.key().clone(),
+            Disarm { name },
+        );
+        async move { Ok(ask(called).await?) }
+    }
+}
+
+impl<S, I, Q> LocalQuery<Start<I, Q>, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
+where
+    S: Starts<I, Q>,
+    I: GrainInterface<Key: Hash>,
+    Q: 'static,
+{
+    fn query(
+        &self,
+        start: Start<I, Q>,
+        cx: &mut Cx<S, SetReminderApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        Reaching::<Local, S, I, Q>::start(self, start, cx)
+    }
+}
+
+impl<S, I, Q> LocalQuery<Stop, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
+where
+    S: Starts<I, Q>,
+    I: GrainInterface<Key: Hash>,
+    Q: 'static,
+{
+    fn query(
+        &self,
+        Stop: Stop,
+        cx: &mut Cx<S, SetReminderApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        Reaching::<Local, S, I, Q>::stop(cx)
+    }
+}
+
+impl<S, I, Q> Query<Start<I, Q>, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
+where
+    S: Starts<I, Q> + SharedRoute<RemindersApi<I, Q>>,
+    I: GrainInterface<Key: Hash + Send + Sync>,
+    Q: Send + 'static,
+{
+    fn query(
+        &self,
+        start: Start<I, Q>,
+        cx: &mut Cx<S, SetReminderApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        Reaching::<Shared, S, I, Q>::start(self, start, cx)
+    }
+}
+
+impl<S, I, Q> Query<Stop, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
+where
+    S: Starts<I, Q> + SharedRoute<RemindersApi<I, Q>>,
+    I: GrainInterface<Key: Hash + Send + Sync>,
+    Q: Send + 'static,
+{
+    fn query(
+        &self,
+        Stop: Stop,
+        cx: &mut Cx<S, SetReminderApi<I, Q>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        Reaching::<Shared, S, I, Q>::stop(cx)
+    }
+}
+
+/// Host the reminders of `I` as `host_reminders` of flavour `F` does, with the
+/// `begin` and `host_stored` of that flavour.
+fn host<F, I, S, Q, P>(
+    boot: &mut Boot<S>,
+    config: &RemindersConfig,
+    stores: P,
+    begin: fn(&mut Boot<S>, ScanConfig),
+    host_stored: HostStored<I, S, Q, P>,
+) -> ReminderHosts<I, S, Q>
+where
+    F: Flavor,
+    I: GrainInterface,
+    S: Silo,
+    Q: Clone + 'static,
+    ReminderFront<I, Q>: PinsAll<S, F> + Pinned<Interface = SetReminderApi<I, Q>>,
+    Lookout<I, Q>: PinsAll<S, F> + Pinned<Interface = LookoutApi<I, Q>>,
+    P: Scans<
+            Reminders<I, Q>,
+            Scanner: PinsAll<S, F> + Pinned<Interface = ScanApi<Reminders<I, Q>>>,
+        >,
+{
+    let front = ReminderFront::<I, Q>::new(*config).pin_all(
+        boot,
+        config.front,
+        SetReminderApi::<I, Q>::NAME,
+    );
+    let lookout = Lookout::new(config.scan).filter(|_| stores.outlives_silo());
+    let (scanner, lookout) = lookout.map_or_else(
+        || (Host::nothing(), Host::nothing()),
+        |lookout| {
+            let name = ScanApi::<Reminders<I, Q>>::NAME;
+            let scanner = stores.scanner().pin_all(boot, config.store, name);
+            let name = LookoutApi::<I, Q>::NAME;
+            let lookout = lookout.pin_all(boot, config.scan.host, name);
+            begin(boot, config.scan);
+            (scanner, lookout)
+        },
+    );
+    let tables = StoredConfig {
+        grains: config.reminders,
+        store: config.store,
+    };
+    let reminders = host_stored(boot, tables, stores);
+    ReminderHosts {
+        front,
+        reminders,
+        scanner,
+        lookout,
+    }
+}
+
+/// Hosts the [`Reminders`] of `I`, and their store, from the stores `P`.
+type HostStored<I, S, Q, P> =
+    fn(
+        &mut Boot<S>,
+        StoredConfig,
+        P,
+    ) -> Stored<Reminders<I, Q>, S, <RemindersApi<I, Q> as GrainInterface>::Request>;
+
+pub(super) mod shared {
+    use super::*;
+    use crate::activation::shared::HostVirtual;
+    use crate::activation::shared::PinAll;
+    use crate::activation::shared::host_stored;
+    use crate::lookout::shared::begin;
+    #[cfg(doc)]
+    use crate::reminders::Fired;
+
+    /// Host the reminders of grains of interface `I` that deliver
+    /// requests `Q`: the [`ReminderFront`] grain grains reach them
+    /// through, configured by `config`, pinned for every key, and
+    /// the [`Reminders`] grains keeping them, stored virtual
+    /// grains activated on demand on a silo where their grain may
+    /// live too, first on this one if it hosts `I`, together with the store
+    /// `stores` hands out for them, such as
+    /// [`MemoryStores`](crate::MemoryStores).
+    ///
+    /// The store decides whether reminders are one per grain and name
+    /// across a cluster. With a store of each silo's own, a
+    /// reminder grain next activated on another silo, after a
+    /// drain, a fence, a crash or an ordinary idle retirement,
+    /// starts there with an empty table: a stop taken there misses
+    /// a reminder the first silo still keeps, and that reminder fires. A
+    /// single silo is not affected. A cluster that needs every stop
+    /// to win passes a store that all silos share, such as the
+    /// `NatsStore` of `teatro-nats`. That is why `stores` has no
+    /// default: the silo decides whether stops and firings follow a
+    /// reminder grain to another silo.
+    ///
+    /// A start is saved before it is answered if `stores` hands out
+    /// a store that outlives the silo, and otherwise deferred like
+    /// a firing: see [its source](crate::Stores::outlives_silo) and [`Reminders`].
+    ///
+    /// A store that outlives the silo also asks for a binding that
+    /// tells the time since the Unix epoch, and keeps the requests
+    /// encoded: a silo without a network cannot keep reminders in a
+    /// store that encodes them. See [`Reminders`].
+    ///
+    /// A firing defers its save as `config.reminders` allows, so a
+    /// reminder grain saves once as it retires rather than at every
+    /// firing. With a durable store, a crash before that save makes
+    /// the firings since the last save repeat once after the reload.
+    /// Firings are one-way messages whose outcome comes back to the
+    /// reminder grain as [`Fired`]: a one-shot's firing is
+    /// delivered again, as `config.firings` says, until a turn of
+    /// its grain handled it, and any firing whose outcome comes
+    /// late may be delivered twice. Reminders are at least once.
+    ///
+    /// The reminder grains are woken by the silo's clock, which the
+    /// silo hosts with [`clock`](crate::shared::clock) and
+    /// routes as `ClockApi`. The silo routes [`SetReminderApi`],
+    /// [`RemindersApi`] and its [`StoreApi`] through the hosts
+    /// returned, in one line of [`routes!`](crate::routes).
+    pub fn host_reminders<I, S, Q, P>(
+        boot: &mut Boot<S>,
+        config: RemindersConfig,
+        stores: P,
+    ) -> ReminderHosts<I, S, Q>
+    where
+        I: GrainInterface,
+        S: Route<RemindersApi<I, Q>, Mail = <RemindersApi<I, Q> as GrainInterface>::Request>
+            + SharedRoute<LookoutApi<I, Q>>,
+        S::Binding: Spawn,
+        Q: Clone + 'static,
+        ReminderFront<I, Q>: PinAll<S, Interface = SetReminderApi<I, Q>>,
+        Reminders<I, Q>:
+            HostVirtual<S, Interface = RemindersApi<I, Q>, Mail = Mail<RemindersApi<I, Q>, S>>,
+        Lookout<I, Q>: PinAll<S, Interface = LookoutApi<I, Q>>,
+        P: Scans<
+                Reminders<I, Q>,
+                Grain: PinAll<S, Interface = StoreApi<Reminders<I, Q>>>,
+                Scanner: PinAll<S, Interface = ScanApi<Reminders<I, Q>>>,
+            >,
+    {
+        host::<Shared, I, S, Q, P>(boot, &config, stores, begin::<S, I, Q>, host_stored)
+    }
+}
+
+pub(super) mod local {
+    use super::*;
+    use crate::activation::local::HostVirtual;
+    use crate::activation::local::PinAll;
+    use crate::activation::local::host_stored;
+    use crate::lookout::local::begin;
+
+    /// [`shared::host_reminders`](crate::shared::host_reminders), for grains
+    /// that stay on the current thread.
+    pub fn host_reminders<I, S, Q, P>(
+        boot: &mut Boot<S>,
+        config: RemindersConfig,
+        stores: P,
+    ) -> ReminderHosts<I, S, Q>
+    where
+        I: GrainInterface,
+        S: Route<RemindersApi<I, Q>, Mail = <RemindersApi<I, Q> as GrainInterface>::Request>
+            + Route<LookoutApi<I, Q>>,
+        S::Binding: SpawnLocal,
+        Q: Clone + 'static,
+        ReminderFront<I, Q>: PinAll<S, Interface = SetReminderApi<I, Q>>,
+        Reminders<I, Q>:
+            HostVirtual<S, Interface = RemindersApi<I, Q>, Mail = Mail<RemindersApi<I, Q>, S>>,
+        Lookout<I, Q>: PinAll<S, Interface = LookoutApi<I, Q>>,
+        P: Scans<
+                Reminders<I, Q>,
+                Grain: PinAll<S, Interface = StoreApi<Reminders<I, Q>>>,
+                Scanner: PinAll<S, Interface = ScanApi<Reminders<I, Q>>>,
+            >,
+    {
+        host::<Local, I, S, Q, P>(boot, &config, stores, begin::<S, I, Q>, host_stored)
+    }
+}
