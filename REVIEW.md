@@ -27,6 +27,7 @@ Look for what the tools cannot see:
 - **Every kind of silo.** Follow the change on a silo that only calls the grain and never hosts it, one that may host it but has not advertised yet or prefers not to, one that is draining or fenced itself, and one without a network.
 - **The true reason.** Whoever hears of a loss acts on its reason, so a fence, a drain, a full mailbox and an unknown fate must not be reported as one another. When the reason is uncertain, the report must be the cautious one. One flag must not serve both how long to wait and why a message was lost, or a loss names an earlier cause.
 - **Frames are input.** Whatever a peer says about itself or a third silo may be forged; check it against the link or the directory.
+- **Metadata in the body.** A link puts what teatro says about a message in the transport's own headers, properties or typed fields, never in an envelope of its own around the payload.
 - **Room peers can fill.** An inbox made to survive a full mailbox must not be one that peers can fill, or their load drops the silo's own replies and reports.
 - **Dropped fields.** When a field leaves a stored record or a frame, ask what silos of the older version still read and write there.
 - **Declared dangers.** A field or setting through which someone declares a danger, such as a transport that allows replay, must be read by something that acts on it.
