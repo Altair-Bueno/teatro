@@ -19,6 +19,7 @@ use core::time::Duration;
 
 use hashbrown::HashMap;
 use rstest::rstest;
+use teatro::system::IngressApi;
 use teatro::system::IngressApiRequest;
 use teatro::system::Kind;
 use teatro::system::Receive;
@@ -43,6 +44,7 @@ use crate::host::ReplyReceiver;
 use crate::host::Sink;
 
 type Wires = ChannelsOf<Node>;
+type Queued = Envelope<IngressApi<Vec<u8>, u8>, Node>;
 
 const PEER: u8 = 2;
 
@@ -109,6 +111,10 @@ enum Event {
     Received(u8),
     /// Its task ends, or never starts, and tells nobody.
     Dropped(u8),
+    /// The same as [`Received`](Self::Received), on another thread, after the
+    /// ingress looked at what waits for a place and before it lets in what it
+    /// read next.
+    Crosses(u8, Sort),
     /// A second passes.
     Ticks,
     /// A drain has the silo take no more through a door.
@@ -129,6 +135,7 @@ struct Budget {
     offers: u8,
     outcomes: u8,
     passing: u8,
+    crossing: u8,
     ticks: u8,
     shuts: u8,
     retires: u8,
@@ -143,6 +150,7 @@ impl Budget {
             Event::Comes(Sort::Offer) => &mut self.offers,
             Event::Comes(Sort::Outcome) => &mut self.outcomes,
             Event::Comes(Sort::Reply | Sort::Own) => &mut self.passing,
+            Event::Crosses(..) => &mut self.crossing,
             Event::Ticks => &mut self.ticks,
             Event::Shuts(_) => &mut self.shuts,
             Event::Received(_) | Event::Dropped(_) => return None,
@@ -245,6 +253,10 @@ impl World {
         for (id, live) in &self.live {
             if live.taken.is_some() {
                 events.extend([Event::Received(*id), Event::Dropped(*id)]);
+                if left.crossing > 0 {
+                    let counted = Sort::ALL.into_iter().filter(|sort| sort.door().is_some());
+                    events.extend(counted.map(|sort| Event::Crosses(*id, sort)));
+                }
             }
         }
         events
@@ -253,13 +265,30 @@ impl World {
     /// A request of `sort` reaches the inbox. Tells whether it is still there
     /// once the ingress ran, or is refused.
     fn comes(&mut self, sort: Sort) -> (u8, bool) {
+        let (envelope, came) = self.sent(sort);
+        let sent = Wires::try_send(&self.ends.link, envelope).is_ok();
+        self.check(sent, "the inbox is full");
+        came
+    }
+
+    /// A request of `sort` that the ingress read, and lets in now.
+    fn crosses(&mut self, sort: Sort) -> (u8, bool) {
+        let (envelope, came) = self.sent(sort);
+        let silo = self.silos[usize::from(self.now)];
+        let passage = self.requests.hold(silo, &envelope);
+        if let Some(held) = self.requests.admit(silo, (envelope, passage)) {
+            self.taken(held, &mut [None; 2]);
+        }
+        came
+    }
+
+    /// A request of `sort`, and whether it stays or is refused.
+    fn sent(&mut self, sort: Sort) -> (Queued, (u8, bool)) {
         let id = self.came;
         self.came += 1;
         let (receipt, told) = Wires::channel(Capacity::ONE);
         let receive = sort.receive(id);
         let queued = Envelope::new((), receive.into(), Sink::awaiting(receipt), None);
-        let sent = Wires::try_send(&self.ends.link, queued).is_ok();
-        self.check(sent, "the inbox is full");
         let full = sort
             .door()
             .is_some_and(|door| self.waits(door) || self.placed(door) == self.budget.limit);
@@ -270,7 +299,7 @@ impl World {
             told,
         };
         self.live.insert(id, live);
-        (id, !full || sort != Sort::Call)
+        (queued, (id, !full || sort != Sort::Call))
     }
 
     fn drains(&mut self, at: impl FnOnce(&Ends) -> &crate::host::Stopper<Node>, waits: Vec<u8>) {
@@ -287,17 +316,11 @@ impl World {
         let mut came = None;
         match event {
             Event::Comes(sort) => came = Some(self.comes(sort)),
-            Event::Received(id) | Event::Dropped(id) => {
-                let taken = self.live.remove(&id).and_then(|live| live.taken);
-                if let Some(((envelope, passage), _)) = taken
-                    && matches!(event, Event::Received(_))
-                {
-                    took(envelope.sink);
-                    drop(passage);
-                }
-                for drain in &mut self.drains {
-                    drain.waits.retain(|wait| *wait != id);
-                }
+            Event::Received(id) => self.leaves(id, true),
+            Event::Dropped(id) => self.leaves(id, false),
+            Event::Crosses(id, sort) => {
+                self.leaves(id, true);
+                came = Some(self.crosses(sort));
             }
             Event::Ticks => self.now += 1,
             Event::Shuts(door) => {
@@ -315,7 +338,7 @@ impl World {
                 self.drains(|ends| &ends.retire, waits);
             }
         }
-        self.run(event == Event::Ticks);
+        self.run(matches!(event, Event::Ticks | Event::Crosses(..)));
         self.look();
         if let Some((id, stays)) = came {
             let there = self.live.contains_key(&id);
@@ -323,43 +346,64 @@ impl World {
         }
     }
 
+    /// The request `id` that was taken is gone, and its sender hears so if it
+    /// was `received`.
+    fn leaves(&mut self, id: u8, received: bool) {
+        let taken = self.live.remove(&id).and_then(|live| live.taken);
+        if let Some(((envelope, passage), _)) = taken
+            && received
+        {
+            took(envelope.sink);
+            drop(passage);
+        }
+        for drain in &mut self.drains {
+            drain.waits.retain(|wait| *wait != id);
+        }
+    }
+
     /// Poll the ingress until it waits, as its task does once it is woken, or
-    /// because time `passed`, which wakes nobody here.
-    fn run(&mut self, passed: bool) {
+    /// `anyway`: as time passed, which wakes nobody here, or as it was not
+    /// done.
+    fn run(&mut self, anyway: bool) {
         let waker = self.waker.clone();
         let cx = &mut Context::from_waker(&waker);
         let silo = self.silos[usize::from(self.now)];
         let mut last = [None; 2];
-        let mut runs = Wires::try_recv(&mut self.woken).is_some() || passed;
+        let mut runs = Wires::try_recv(&mut self.woken).is_some() || anyway;
         while runs {
             let Poll::Ready(next) = self.requests.poll_next(silo, cx) else {
                 runs = Wires::try_recv(&mut self.woken).is_some();
                 continue;
             };
-            let Some((envelope, passage)) = next else {
+            let Some(held) = next else {
                 return self.check(false, "the ingress ended");
             };
-            let IngressApiRequest::Receive(receive) = &envelope.request else {
-                return self.check(false, "something else came");
-            };
-            let id = receive.frame.key.first().copied().unwrap_or_default();
-            let Some(live) = self.live.get_mut(&id) else {
-                return self.check(false, "one came that was answered");
-            };
-            let sort = live.sort;
-            let over = live.taken.is_some() || self.now >= live.ends;
-            let shut = sort.shut_by().is_some_and(|door| self.shut[door]);
-            live.taken = Some(((envelope, passage), sort.door().is_some() && !shut));
-            self.check(!over, "one came twice, or after its time");
-            if let Some(door) = sort.shut_by() {
-                self.check(last[door] < Some(id), "one overtook another");
-                last[door] = Some(id);
-                let overtaken = self.live.iter().any(|(other, live)| {
-                    let waits = live.taken.is_none() && live.ends > self.now;
-                    *other < id && waits && live.sort.shut_by() == Some(door)
-                });
-                self.check(!overtaken, "one left another behind");
-            }
+            self.taken(held, &mut last);
+        }
+    }
+
+    /// The ingress handed out `held`, after the `last` through each door.
+    fn taken(&mut self, held: Held<Node>, last: &mut [Option<u8>; 2]) {
+        let IngressApiRequest::Receive(receive) = &held.0.request else {
+            return self.check(false, "something else came");
+        };
+        let id = receive.frame.key.first().copied().unwrap_or_default();
+        let Some(live) = self.live.get_mut(&id) else {
+            return self.check(false, "one came that was answered");
+        };
+        let sort = live.sort;
+        let over = live.taken.is_some() || self.now >= live.ends;
+        let shut = sort.shut_by().is_some_and(|door| self.shut[door]);
+        live.taken = Some((held, sort.door().is_some() && !shut));
+        self.check(!over, "one came twice, or after its time");
+        if let Some(door) = sort.shut_by() {
+            self.check(last[door] < Some(id), "one overtook another");
+            last[door] = Some(id);
+            let overtaken = self.live.iter().any(|(other, live)| {
+                let waits = live.taken.is_none() && live.ends > self.now;
+                *other < id && waits && live.sort.shut_by() == Some(door)
+            });
+            self.check(!overtaken, "one left another behind");
         }
     }
 
@@ -518,6 +562,8 @@ impl Explorer {
 #[case::doors_shut_in_time(Budget { limit: 1, sends: 1, offers: 2, ticks: 2, shuts: 2, ..Budget::default() })]
 #[case::retiring(Budget { limit: 1, sends: 1, offers: 1, passing: 1, ticks: 1, retires: 2, ..Budget::default() })]
 #[case::shut_and_retiring(Budget { limit: 1, sends: 2, outcomes: 1, ticks: 1, shuts: 1, retires: 1, ..Budget::default() })]
+#[case::crossing(Budget { limit: 1, calls: 1, sends: 1, offers: 1, outcomes: 1, crossing: 2, ticks: 1, ..Budget::default() })]
+#[case::crossing_at_two_places(Budget { limit: 2, sends: 3, outcomes: 1, crossing: 2, ..Budget::default() })]
 fn every_order_keeps_the_limit_and_the_drains_right(#[case] budget: Budget) {
     let silos = (0..=budget.ticks)
         .map(|now| node_at(NOW + Duration::from_secs(now.into())))

@@ -131,7 +131,8 @@ impl<S: Silo> Line<S> {
     }
 
     /// A place for a request that just came, unless others wait for one or
-    /// none is counted.
+    /// none is counted. A place may have come back since the ingress looked at
+    /// those that wait, on another thread.
     pub(super) fn place(&mut self) -> Result<Option<Counted<S>>, AtLimit> {
         if !self.aside.is_empty() {
             return Err(AtLimit);
