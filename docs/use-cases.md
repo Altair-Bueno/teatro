@@ -155,7 +155,7 @@ These numbers decide what may be checked per message.
 - Frames carry no sender. Every hosted grain that may live elsewhere is served to every peer (`Serves`, cluster.rs:59).
 - A connected peer controls three header-adjacent fields that the ingress trusts, all checked by reading:
   - `Frame::peer`: the answer to a `Call` goes to `frame.peer` when it is set, else to the sender (ingress.rs:489, 494), so replies can be aimed at a third silo.
-  - `Kind::Moved`: it is accepted from any sender, and the named holder goes into the relocation cache (ingress.rs:1068–1072). Narrowed on 2026-12-21: a notice now counts only when it comes from the silo this one knows to hold the grain. The tonic and NATS links still take the sender's name from the message body, so this closes fully only once links bind it to an authenticated session.
+  - `Kind::Moved`: it is accepted from any sender, and the named holder goes into the relocation cache (ingress.rs:1068–1072). Narrowed on 2026-12-21: a notice now counts only when it comes from the silo this one knows to hold the grain. The tonic link still takes the sender's name from the message body, so there this closes fully only once it is bound to an authenticated session. On NATS the subject names the sender, and the server's permissions can bind that to a user.
   - `continuation`, and `Kind::Outcome` frames: they make the receiver deliver an outcome to whichever grain and outcome message they name, provided the grain's interface decodes that outcome (ingress.rs:495, 517–523, 1052–1053). That is a forged reply into a waiting `CallInto`.
 - Not checked: whether the calls grain matches `Reply(id)` against the peer it called.
 

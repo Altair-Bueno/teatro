@@ -43,6 +43,7 @@ use teatro_silo::pace::Pace;
 use teatro_silo::pick_advertiser;
 
 use crate::config::DirectoryConfig;
+use crate::headers::nanos;
 use crate::ledger::DirectoryError;
 use crate::ledger::Ledger;
 use crate::ledger::Outdated;
@@ -332,11 +333,6 @@ impl<P: 'static, C: 'static> Grain for NatsDirectory<P, C> {
 }
 
 impl<P: 'static, C: 'static> Pinned for NatsDirectory<P, C> {}
-
-/// `time` in nanoseconds, for a mix of the seed.
-fn nanos(time: Duration) -> u64 {
-    u64::try_from(time.as_nanos()).unwrap_or(u64::MAX)
-}
 
 fn unconfirmed(error: async_nats::Error) -> NoReply {
     trace::cluster("answering a directory request", error);

@@ -1,28 +1,19 @@
 use core::time::Duration;
 use std::time::Instant;
 
+use async_nats::HeaderMap;
 use async_nats::Request;
 use async_nats::RequestErrorKind;
-use bytes::Bytes;
 use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::future::join_all;
 use rstest::rstest;
-use serde::Serialize;
-use teatro::Accepts;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
-use teatro::runtime::Encode as _;
-use teatro::runtime::Fingerprint;
-use teatro::runtime::Postcard;
-use teatro::system::Frame;
-use teatro::system::Header;
-use teatro::system::Kind;
 use teatro::system::Loss;
 use teatro::system::Undeliverable;
-use teatro_nats::Parcel;
 use teatro_nats::Peer;
 use teatro_silo::Capacity;
 use teatro_silo::Client;
@@ -33,6 +24,10 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
 
+use crate::frames::body;
+use crate::frames::headers;
+use crate::frames::receipt;
+use crate::frames::subject;
 use crate::gate::GateApi;
 use crate::gate::Pass;
 use crate::server::Server;
@@ -42,7 +37,6 @@ use crate::silo::Plan;
 use crate::silo::RESPONSE_TIMEOUT;
 use crate::silo::ask;
 use crate::silo::cluster;
-use crate::silo::encoded;
 use crate::silo::eventually;
 use crate::silo::start;
 use crate::tally::Bump;
@@ -277,12 +271,14 @@ async fn idle_grain_answers(server: &Server) {
     };
     let subject = subject(&right.me, &sender);
     let millis = u64::try_from(BUSY.as_millis()).unwrap();
-    let nap = offered::<TallyApi, Nap>(sender, &Nap { millis });
+    let headers = offered::<TallyApi, Nap>();
+    let nap = body(&Nap { millis });
     let spy = server.connect().await;
     let inbox = spy.new_inbox();
     let mut receipts = spy.subscribe(inbox.clone()).await.unwrap();
     for _ in 0..HELD {
-        spy.publish_with_reply(subject.clone(), inbox.clone(), nap.clone())
+        let (subject, inbox) = (subject.clone(), inbox.clone());
+        spy.publish_with_reply_and_headers(subject, inbox, headers.clone(), nap.clone())
             .await
             .unwrap();
     }
@@ -296,51 +292,19 @@ async fn idle_grain_answers(server: &Server) {
     assert_eq!(ask(left.client, 1, bump).await, Err(CallError::Refused));
     spy.flush().await.unwrap();
     let mut taken = 0;
-    while let Some(receipt) = receipts.next().now_or_never() {
-        assert_eq!(receipt.unwrap().payload.as_ref(), b"accepted");
+    while let Some(answer) = receipts.next().now_or_never() {
+        assert_eq!(receipt(&answer.unwrap()), Some("accepted"));
         taken += 1;
     }
     assert!(taken <= 3, "a turn and a mailbox of two took {taken}");
 }
 
-/// The subject of what `from` sends to `to`.
-fn subject(to: &Peer, from: &Peer) -> String {
-    format!(
-        "teatro.link.{}.{:016x}.{}.{:016x}",
-        to.name, to.incarnation, from.name, from.incarnation
-    )
-}
-
-/// The one-way message `msg` for grain 1 of `I`, as `from` offers it: with
-/// leave to wait for room as long as a tally may stay [`BUSY`].
-fn offered<I, M>(from: Peer, msg: &M) -> Bytes
-where
-    I: GrainInterface + Accepts<M>,
-    M: Message + Serialize,
-{
-    let header = Header {
-        interface: Fingerprint::interface::<I>(),
-        version: 1,
-        message: Fingerprint::message::<M>(),
-        kind: Kind::Send,
-        ttl: None,
-        waits: None,
-        leave: Some(BUSY),
-        hops: 0,
-        trace: None,
-    };
-    let mut buf = [0; 128];
-    let written = Postcard.encode(msg, &mut buf).unwrap();
-    let frame = Frame {
-        header,
-        key: encoded(1),
-        payload: Bytes::copy_from_slice(&buf[..written]),
-        continuation: None,
-        peer: None,
-        id: None,
-    };
-    let written = Postcard.encode(&Parcel { from, frame }, &mut buf).unwrap();
-    Bytes::copy_from_slice(&buf[..written])
+/// The headers of a one-way `M` for grain 1 of `I`, with leave to wait for
+/// room as long as a tally may stay [`BUSY`].
+fn offered<I: GrainInterface, M: Message>() -> HeaderMap {
+    let mut headers = headers::<I, M>("send", 1);
+    headers.insert("Teatro-Leave", BUSY.as_nanos().to_string());
+    headers
 }
 
 /// A silo that stops listening does so at once, even while a full grain
@@ -373,10 +337,13 @@ async fn stop_while_holding(server: &Server) {
         incarnation: 1,
     };
     let subject = subject(&right.me, &sender);
-    let pass = offered::<GateApi, _>(sender, &Pass);
+    let pass = offered::<GateApi, Pass>();
     let spy = server.connect().await;
-    let send = |payload: Bytes, patience: Duration| {
-        let request = Request::new().payload(payload).timeout(Some(patience));
+    let send = |headers: HeaderMap, patience: Duration| {
+        let request = Request::new()
+            .headers(headers)
+            .payload(body(&Pass))
+            .timeout(Some(patience));
         spy.send_request(subject.clone(), request)
     };
 
@@ -384,19 +351,19 @@ async fn stop_while_holding(server: &Server) {
     // is accepted only once the first has left the mailbox for its turn.
     for _ in 0..2 {
         let taken = send(pass.clone(), BUSY).await.unwrap();
-        assert_eq!(taken.payload.as_ref(), b"accepted");
+        assert_eq!(receipt(&taken), Some("accepted"));
     }
     let inbox = spy.new_inbox();
-    let mut receipt = spy.subscribe(inbox.clone()).await.unwrap();
-    spy.publish_with_reply(subject.clone(), inbox, pass)
+    let mut answers = spy.subscribe(inbox.clone()).await.unwrap();
+    spy.publish_with_reply_and_headers(subject.clone(), inbox, pass, body(&Pass))
         .await
         .unwrap();
     // The server has `held` before this probe, and so the right silo reads
     // it first.
     spy.flush().await.unwrap();
-    let probe = |patience| send(Bytes::from_static(b"probe"), patience);
+    let probe = |patience| send(HeaderMap::new(), patience);
     let listening = probe(BUSY).await.unwrap();
-    assert_eq!(listening.payload.as_ref(), b"unreadable");
+    assert_eq!(receipt(&listening), Some("unreadable"));
 
     right.hang_up();
     // A silo that listens but no longer reads answers nothing.
@@ -408,13 +375,13 @@ async fn stop_while_holding(server: &Server) {
     let unsubscribed = async { while !gone().await {} };
     let unsubscribed = tokio::time::timeout(Duration::from_secs(10), unsubscribed).await;
     assert!(unsubscribed.is_ok(), "the silo still listens");
-    // Whatever the server delivered to `receipt` before this flush is in.
+    // Whatever the server delivered to `answers` before this flush is in.
     spy.flush().await.unwrap();
-    let early = receipt.next().now_or_never();
-    let early = early.map(|message| message.map(|message| message.payload));
-    assert_eq!(early, None, "the gate was full");
+    let early = answers.next().now_or_never();
+    assert!(early.is_none(), "the gate was full: {early:?}");
 
     open.send(()).unwrap();
-    assert_eq!(receipt.next().await.unwrap().payload.as_ref(), b"accepted");
+    let late = answers.next().await.unwrap();
+    assert_eq!(receipt(&late), Some("accepted"));
     right.served().await;
 }

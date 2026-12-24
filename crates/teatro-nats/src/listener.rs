@@ -10,7 +10,6 @@ use futures_util::StreamExt as _;
 use futures_util::future;
 use futures_util::future::Either;
 use futures_util::stream;
-use teatro::runtime::Decode;
 use teatro::system::Frame;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
@@ -22,7 +21,8 @@ use teatro_silo::Silo;
 use teatro_silo::fatal;
 
 use crate::config::LinkConfig;
-use crate::wire::Parcel;
+use crate::headers;
+use crate::headers::Unreadable;
 use crate::wire::Peer;
 use crate::wire::Receipt;
 use crate::wire::named;
@@ -73,14 +73,13 @@ impl core::error::Error for ListenError {
 /// and what bounds those that wait. What the silo did not read yet counts for
 /// [`ClusterConfig::ingress_mailbox`](teatro_silo::ClusterConfig::ingress_mailbox).
 /// Each such wait ends at the frame's deadline or the response timeout.
-pub struct NatsListener<D> {
+pub struct NatsListener {
     nats: Nats,
     frames: Subscriber,
     me: Peer,
-    codec: D,
 }
 
-impl<D> fmt::Debug for NatsListener<D> {
+impl fmt::Debug for NatsListener {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NatsListener")
             .field("me", &self.me)
@@ -88,22 +87,16 @@ impl<D> fmt::Debug for NatsListener<D> {
     }
 }
 
-impl<D: Decode<Parcel>> NatsListener<D> {
+impl NatsListener {
     /// Listen on `nats` as the silo named in `settings`, in the incarnation
-    /// `seed` fixes, reading frames with `codec`. The name and incarnation
-    /// are the silo's whole address, so every silo and every start of one
-    /// needs a seed of its own.
+    /// `seed` fixes. The name and incarnation are the silo's whole address,
+    /// so every silo and every start of one needs a seed of its own.
     ///
     /// # Errors
     ///
     /// When the name is not one subject token, or the NATS client cannot
     /// subscribe.
-    pub async fn bind(
-        nats: Nats,
-        codec: D,
-        settings: &LinkConfig,
-        seed: Seed,
-    ) -> Result<Self, ListenError> {
+    pub async fn bind(nats: Nats, settings: &LinkConfig, seed: Seed) -> Result<Self, ListenError> {
         if !named(&settings.name) {
             return Err(ListenError::Name);
         }
@@ -116,12 +109,7 @@ impl<D: Decode<Parcel>> NatsListener<D> {
             .await
             .map_err(ListenError::Subscribe)?;
         nats.flush().await.map_err(ListenError::Flush)?;
-        Ok(Self {
-            nats,
-            frames,
-            me,
-            codec,
-        })
+        Ok(Self { nats, frames, me })
     }
 
     /// The address of this silo, as its peers reach it.
@@ -136,11 +124,9 @@ impl<D: Decode<Parcel>> NatsListener<D> {
     /// after [draining](teatro_silo::Running::drain) the silo, whose last
     /// turns may still await replies.
     ///
-    /// A panic while it runs, such as of the codec, ends the process, as one
-    /// in a grain does.
+    /// A panic while it runs ends the process, as one in a grain does.
     pub async fn serve<S>(self, silo: &'static S, shutdown: impl Future<Output = ()> + Send)
     where
-        D: Send + Sync,
         S: SharedSilo + Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
         self.run(shutdown, |from, frame| {
@@ -171,14 +157,9 @@ impl<D: Decode<Parcel>> NatsListener<D> {
     ) where
         F: Future<Output = Result<(), Declined>>,
     {
-        let Self {
-            nats,
-            frames,
-            codec,
-            ..
-        } = self;
+        let Self { nats, frames, .. } = self;
         let taking = arriving(frames, shutdown)
-            .for_each_concurrent(None, |message| take(&nats, &codec, &receive, message));
+            .for_each_concurrent(None, |message| take(&nats, &receive, message));
         fatal("the NATS listener", taking).await;
     }
 }
@@ -203,27 +184,26 @@ fn arriving(frames: Subscriber, shutdown: impl Future<Output = ()>) -> impl Stre
 
 /// Hand the frame of `message` to `receive`, from the sender its subject
 /// names, and answer how that went.
-async fn take<F>(
-    nats: &Nats,
-    codec: &impl Decode<Parcel>,
-    receive: &impl Fn(Peer, Frame<Bytes, Peer>) -> F,
-    message: Message,
-) where
+async fn take<F>(nats: &Nats, receive: &impl Fn(Peer, Frame<Bytes, Peer>) -> F, message: Message)
+where
     F: Future<Output = Result<(), Declined>>,
 {
-    let sender = Peer::sender(&message.subject);
-    let receipt = match codec.decode(&message.payload) {
-        Err(_unreadable) => Receipt::Unreadable,
-        Ok(Parcel { from, .. }) if sender.as_ref() != Some(&from) => Receipt::Refused,
-        Ok(Parcel { from, frame }) => match receive(from, frame).await {
-            Ok(()) => Receipt::Accepted,
-            Err(Declined::Busy) => Receipt::Busy,
-            Err(Declined::Full) => Receipt::Full,
-            Err(Declined::Fenced(lapse_in)) => Receipt::Fenced(lapse_in),
-            Err(Declined::Unknown) => Receipt::Unknown,
+    let read = |headers: Option<_>| headers::read(&headers.ok_or(Unreadable)?, message.payload);
+    let receipt = match Peer::sender(&message.subject) {
+        None => Receipt::Refused,
+        Some(from) => match read(message.headers) {
+            Err(Unreadable) => Receipt::Unreadable,
+            Ok(frame) => match receive(from, frame).await {
+                Ok(()) => Receipt::Accepted,
+                Err(Declined::Busy) => Receipt::Busy,
+                Err(Declined::Full) => Receipt::Full,
+                Err(Declined::Fenced(lapse_in)) => Receipt::Fenced(lapse_in),
+                Err(Declined::Unknown) => Receipt::Unknown,
+            },
         },
     };
     if let Some(sender) = message.reply {
-        let _client_closed = nats.publish(sender, receipt.into()).await;
+        let answer = nats.publish_with_headers(sender, receipt.into(), Bytes::new());
+        let _client_closed = answer.await;
     }
 }

@@ -7,7 +7,6 @@ use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface as _;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::Postcard;
 use teatro::system::Claim;
 use teatro::system::ClaimNumber;
 use teatro::system::Frame;
@@ -387,12 +386,12 @@ async fn listeners_take_their_incarnation_from_their_seed(#[future(awt)] nats: O
     let Some(server) = nats else { return };
     let link = LinkConfig::default();
     let seed = teatro_tokio::seed().unwrap();
-    let one = NatsListener::bind(server.connect().await, Postcard, &link, seed)
+    let one = NatsListener::bind(server.connect().await, &link, seed)
         .await
         .unwrap();
     assert_eq!(one.me().incarnation, seed.mix(Domain::Incarnation, &[]));
     let other = teatro_tokio::seed().unwrap();
-    let other = NatsListener::bind(server.connect().await, Postcard, &link, other)
+    let other = NatsListener::bind(server.connect().await, &link, other)
         .await
         .unwrap();
     assert_ne!(one.me().incarnation, other.me().incarnation);

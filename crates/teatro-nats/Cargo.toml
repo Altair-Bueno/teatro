@@ -23,10 +23,11 @@ async-nats = { workspace = true, features = [
   "server_2_12",
   "server_2_14",
 ] }
+base64 = { workspace = true, features = ["alloc"] }
 bon = { workspace = true }
 derive-where = { workspace = true }
 duplicate = { workspace = true }
-bytes = { workspace = true, features = ["std", "serde"] }
+bytes = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["std"] }
 hex = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive", "std"] }

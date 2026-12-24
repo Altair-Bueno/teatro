@@ -5,11 +5,16 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-use bytes::Bytes;
+use async_nats::HeaderMap;
+use async_nats::header::HeaderName;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::runtime::Encode;
-use teatro::system::Frame;
+
+use crate::headers::digits;
+use crate::headers::duration;
+use crate::headers::nanos;
+use crate::headers::single;
 
 /// Address of a silo reached over NATS: the name it goes by and the random
 /// number it drew when it started, which together name the subjects it
@@ -49,12 +54,26 @@ impl Peer {
     pub(crate) fn sender(subject: &str) -> Option<Self> {
         let (rest, incarnation) = subject.rsplit_once('.')?;
         let (_, name) = rest.rsplit_once('.')?;
-        if incarnation.len() != 16 || !named(name) {
-            return None;
-        }
-        Some(Self {
+        Self::from_parts(name, incarnation)
+    }
+
+    /// This silo as headers name it, `{name}.{incarnation}` as in subjects;
+    /// `None` when its name is not one subject token.
+    pub(crate) fn token(&self) -> Option<String> {
+        named(&self.name).then(|| format!("{}.{:016x}", self.name, self.incarnation))
+    }
+
+    /// The silo that `token` names as [`token`](Self::token) does.
+    pub(crate) fn from_token(token: &str) -> Option<Self> {
+        let (name, incarnation) = token.rsplit_once('.')?;
+        Self::from_parts(name, incarnation)
+    }
+
+    fn from_parts(name: &str, incarnation: &str) -> Option<Self> {
+        let incarnation = digits(incarnation)?;
+        named(name).then(|| Self {
             name: Cow::Owned(name.to_owned()),
-            incarnation: u64::from_str_radix(incarnation, 16).ok()?,
+            incarnation,
         })
     }
 }
@@ -68,18 +87,8 @@ pub(crate) fn named(name: &str) -> bool {
             .any(|c| matches!(c, '.' | '*' | '>') || c.is_whitespace())
 }
 
-/// What one NATS message between silos carries, written with the codec of
-/// the links. All silos of a cluster must write it alike.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Parcel {
-    /// The silo that sent it, which must be the one its subject names:
-    /// silos refuse parcels naming another.
-    pub from: Peer,
-    /// The frame.
-    pub frame: Frame<Bytes, Peer>,
-}
-
-/// What a silo answers a [`Parcel`] with.
+/// What a silo answers a frame with, in the header `Teatro-Receipt` of a
+/// message without a body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Receipt {
     /// It took the frame: the mailbox of the grain it is for holds it, or
@@ -95,50 +104,53 @@ pub(crate) enum Receipt {
     Fenced(Duration),
     /// It cannot tell whether it took the frame.
     Unknown,
-    /// It could not read the parcel.
+    /// It could not read the headers of the frame.
     Unreadable,
-    /// The parcel named a sender other than its subject.
+    /// The subject of the frame names no sender.
     Refused,
 }
 
+/// The header a [`Receipt`] travels in.
+const RECEIPT: &str = "Teatro-Receipt";
+
 /// How a fenced silo's receipt starts, before the nanoseconds until its
 /// claims lapse.
-const FENCED: &[u8] = b"fenced:";
+const FENCED: &str = "fenced:";
 
-impl From<Receipt> for Bytes {
+impl From<Receipt> for HeaderMap {
     fn from(receipt: Receipt) -> Self {
-        match receipt {
-            Receipt::Accepted => Self::from_static(b"accepted"),
-            Receipt::Busy => Self::from_static(b"busy"),
-            Receipt::Full => Self::from_static(b"full"),
-            Receipt::Fenced(lapse_in) => {
-                let mut fenced = FENCED.to_vec();
-                fenced.extend_from_slice(lapse_in.as_nanos().to_string().as_bytes());
-                Self::from(fenced)
-            }
-            Receipt::Unknown => Self::from_static(b"unknown"),
-            Receipt::Unreadable => Self::from_static(b"unreadable"),
-            Receipt::Refused => Self::from_static(b"refused"),
-        }
+        let word = match receipt {
+            Receipt::Accepted => "accepted",
+            Receipt::Busy => "busy",
+            Receipt::Full => "full",
+            Receipt::Fenced(lapse_in) => &format!("{FENCED}{}", nanos(lapse_in)),
+            Receipt::Unknown => "unknown",
+            Receipt::Unreadable => "unreadable",
+            Receipt::Refused => "refused",
+        };
+        let mut headers = Self::new();
+        headers.insert(HeaderName::from_static(RECEIPT), word);
+        headers
     }
 }
 
-impl From<&[u8]> for Receipt {
-    /// Answers of later versions read as [`Unreadable`](Self::Unreadable):
-    /// the frame did not get through.
-    fn from(bytes: &[u8]) -> Self {
-        match bytes {
-            b"accepted" => Self::Accepted,
-            b"busy" => Self::Busy,
-            b"full" => Self::Full,
-            b"refused" => Self::Refused,
-            b"unknown" => Self::Unknown,
-            _ => bytes
+impl From<Option<&HeaderMap>> for Receipt {
+    /// An answer without a receipt, or with one of a later version, reads as
+    /// [`Unreadable`](Self::Unreadable): nobody can tell what became of the
+    /// frame.
+    fn from(headers: Option<&HeaderMap>) -> Self {
+        let word = headers.and_then(|headers| single(headers, RECEIPT).ok().flatten());
+        match word {
+            Some("accepted") => Self::Accepted,
+            Some("busy") => Self::Busy,
+            Some("full") => Self::Full,
+            Some("refused") => Self::Refused,
+            Some("unknown") => Self::Unknown,
+            Some(word) => word
                 .strip_prefix(FENCED)
-                .and_then(|nanos| core::str::from_utf8(nanos).ok()?.parse().ok())
-                .map_or(Self::Unreadable, |nanos| {
-                    Self::Fenced(Duration::from_nanos(nanos))
-                }),
+                .and_then(duration)
+                .map_or(Self::Unreadable, Self::Fenced),
+            None => Self::Unreadable,
         }
     }
 }
@@ -158,75 +170,39 @@ pub(crate) fn encode<T>(
 mod tests {
     use core::time::Duration;
 
-    use bytes::Bytes;
-    use teatro::runtime::Decode as _;
-    use teatro::runtime::Fingerprint;
+    use async_nats::HeaderMap;
+    use rstest::rstest;
     use teatro::runtime::Postcard;
-    use teatro::system::Frame;
-    use teatro::system::Header;
-    use teatro::system::Kind;
 
-    use super::Parcel;
     use super::Peer;
     use super::Receipt;
     use super::encode;
     use super::named;
     use crate::LinkConfig;
+    use crate::golden::written;
+
+    const RECEIPTS: [Receipt; 7] = [
+        Receipt::Accepted,
+        Receipt::Busy,
+        Receipt::Full,
+        Receipt::Fenced(Duration::new(2, 7)),
+        Receipt::Unknown,
+        Receipt::Unreadable,
+        Receipt::Refused,
+    ];
 
     #[test]
     fn receipts_read_back_as_written() {
-        let receipts = [
-            Receipt::Accepted,
-            Receipt::Busy,
-            Receipt::Full,
-            Receipt::Fenced(Duration::from_nanos(1_234_567_890)),
-            Receipt::Unknown,
-            Receipt::Unreadable,
-            Receipt::Refused,
-        ];
-        for receipt in receipts {
-            let bytes = Bytes::from(receipt);
-            assert_eq!(Receipt::from(bytes.as_ref()), receipt);
-        }
-    }
-
-    #[test]
-    fn parcels_keep_how_long_their_caller_waits() {
-        for waits in [None, Some(Duration::new(3, 7))] {
-            let parcel = Parcel {
-                from: Peer {
-                    name: "left".into(),
-                    incarnation: 1,
-                },
-                frame: Frame {
-                    header: Header {
-                        interface: Fingerprint::from(1),
-                        version: 2,
-                        message: Fingerprint::from(3),
-                        kind: Kind::Call(4),
-                        ttl: Some(Duration::from_secs(5)),
-                        waits,
-                        leave: waits.map(|waits| waits / 2),
-                        hops: 0,
-                        trace: None,
-                    },
-                    key: Bytes::from_static(b"key"),
-                    payload: Bytes::from_static(b"payload"),
-                    continuation: None,
-                    peer: None,
-                    id: None,
-                },
-            };
-            let written = encode(&Postcard, &parcel, 16, 1024).unwrap();
-            let read: Parcel = Postcard.decode(&written).unwrap();
-            assert_eq!(read, parcel);
+        for receipt in RECEIPTS {
+            let headers = HeaderMap::from(receipt);
+            assert_eq!(Receipt::from(Some(&headers)), receipt);
         }
     }
 
     /// A silo listens on its inbox, and a sender names itself in the
     /// subject. A silo that writes another subject than its peer listens on
     /// finds no responders and takes the peer for gone; one that reads the
-    /// sender from another place refuses every parcel.
+    /// sender from another place refuses every frame.
     #[test]
     fn subjects_keep_their_layout() {
         let to = Peer {
@@ -244,26 +220,14 @@ mod tests {
         insta::assert_snapshot!(format!("frame: {subject}\ninbox: {}", to.inbox(&prefix)));
     }
 
-    /// What a silo answers a parcel with. A sender that does not know an
-    /// answer reads it as unreadable, and cannot tell whether its frame
-    /// arrived.
+    /// What a silo answers a frame with, in a message without a body. A sender
+    /// that does not know an answer reads it as unreadable, and cannot tell
+    /// whether its frame arrived.
     #[test]
-    fn receipts_keep_their_bytes() {
-        let receipts = [
-            Receipt::Accepted,
-            Receipt::Busy,
-            Receipt::Full,
-            Receipt::Fenced(Duration::new(2, 7)),
-            Receipt::Unknown,
-            Receipt::Unreadable,
-            Receipt::Refused,
-        ];
-        let lines: Vec<String> = receipts
+    fn receipts_keep_their_header() {
+        let lines: Vec<String> = RECEIPTS
             .into_iter()
-            .map(|receipt| {
-                let bytes = Bytes::from(receipt);
-                format!("{receipt:?}: {}\n", String::from_utf8_lossy(&bytes))
-            })
+            .map(|receipt| written(&format!("{receipt:?}"), &receipt.into(), &[]))
             .collect();
 
         insta::assert_snapshot!(lines.concat());
@@ -289,6 +253,8 @@ mod tests {
             "teatro.link.right.0000000000000002.left.2",
             "teatro.link.right.0000000000000002.*.0000000000000002",
             "teatro.link.right.0000000000000002.left.zzzzzzzzzzzzzzzz",
+            "teatro.link.right.0000000000000002.left.+000000000000002",
+            "teatro.link.right.0000000000000002.left.000000000000000A",
             "0000000000000002",
         ] {
             assert_eq!(Peer::sender(subject), None, "{subject}");
@@ -304,9 +270,31 @@ mod tests {
     }
 
     #[test]
-    fn receipts_of_later_versions_read_as_unreadable() {
-        for bytes in [&b"fenced:soon"[..], b"fenced:", b"moved"] {
-            assert_eq!(Receipt::from(bytes), Receipt::Unreadable);
+    fn answers_without_headers_read_as_unreadable() {
+        assert_eq!(Receipt::from(None), Receipt::Unreadable);
+    }
+
+    #[rstest]
+    #[case::missing(&[])]
+    #[case::no_number(&["fenced:soon"])]
+    #[case::no_time(&["fenced:"])]
+    #[case::signed(&["fenced:+1"])]
+    #[case::later(&["moved"])]
+    #[case::twice(&["accepted", "accepted"])]
+    fn receipts_that_are_none_read_as_unreadable(#[case] values: &[&str]) {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            headers.append("Teatro-Receipt", *value);
         }
+        assert_eq!(Receipt::from(Some(&headers)), Receipt::Unreadable);
+    }
+
+    #[test]
+    fn long_fences_saturate() {
+        let headers = HeaderMap::from(Receipt::Fenced(Duration::MAX));
+        assert_eq!(
+            Receipt::from(Some(&headers)),
+            Receipt::Fenced(Duration::from_nanos(u64::MAX))
+        );
     }
 }

@@ -22,6 +22,7 @@ mod crashes;
 mod directory;
 mod etcd;
 mod failover;
+mod frames;
 mod gate;
 mod link;
 mod local;

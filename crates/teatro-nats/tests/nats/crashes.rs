@@ -23,11 +23,13 @@ use teatro_nats::DirectoryConfig;
 use teatro_nats::LinkConfig;
 use teatro_nats::NatsDirectory;
 use teatro_nats::NatsListener;
+use teatro_nats::Peer;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
+use teatro_silo::Network;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
@@ -35,11 +37,16 @@ use teatro_silo::shared;
 use teatro_tokio::Tokio;
 use tokio::task::LocalSet;
 
+use crate::frames::body;
+use crate::frames::headers;
+use crate::frames::subject;
 use crate::server::connect;
 use crate::silo::OverNats;
+use crate::tally::Read;
+use crate::tally::TallyApi;
 
-/// What the codecs here panic with.
-const PANIC: &str = "a codec panicked on purpose";
+/// What the codec and the silo here panic with.
+const PANIC: &str = "panicked on purpose";
 
 /// How long a child process may take, on a busy machine.
 const WITHIN: Duration = Duration::from_secs(60);
@@ -73,6 +80,9 @@ struct Bare {
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
     feed: Host<TopicApi<Silos<u8>>, Self>,
+    /// Whether it panics when asked for its part in a cluster, as it is by
+    /// its start and by each frame that arrives.
+    panics: bool,
 }
 
 impl Silo for Bare {
@@ -86,6 +96,11 @@ impl Silo for Bare {
     fn config(&self) -> &SiloConfig {
         &self.config
     }
+
+    fn network(&self) -> Option<&Network<Self>> {
+        assert!(!self.panics, "{PANIC}");
+        None
+    }
 }
 
 teatro_silo::routes!(Bare {
@@ -93,29 +108,38 @@ teatro_silo::routes!(Bare {
     TopicApi<Silos<u8>> => feed,
 });
 
-fn bare() -> &'static Bare {
+/// A silo that has started, unless it `panics` and so cannot.
+fn bare(panics: bool) -> &'static Bare {
     let mut boot = Boot::new();
     let silo: &'static Bare = Box::leak(Box::new(Bare {
         binding: Tokio::current().unwrap(),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         feed: shared::host_remote::<TopicApi<Silos<u8>>, _>(&mut boot, HostConfig::default()),
+        panics,
     }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
+    assert!(
+        panics || boot.start(silo).is_ok(),
+        "the binding refused a grain"
+    );
     silo
 }
 
-/// Listen with a codec that panics, and send the listener a frame.
+/// Listen for a silo that panics, and send the listener a frame.
 async fn serve(nats: async_nats::Client) {
     let link = LinkConfig::default();
     let seed = teatro_tokio::seed().unwrap();
-    let listener = NatsListener::bind(nats.clone(), Panics, &link, seed)
+    let listener = NatsListener::bind(nats.clone(), &link, seed).await.unwrap();
+    let from = Peer {
+        name: "from".into(),
+        incarnation: 1,
+    };
+    let subject = subject(listener.me(), &from);
+    let serving = tokio::spawn(listener.serve(bare(true), pending()));
+    let headers = headers::<TallyApi, Read>("send", 1);
+    nats.publish_with_headers(subject, headers, body(&Read {}))
         .await
         .unwrap();
-    let me = listener.me();
-    let frames = format!("{}.{}.{:016x}.from.0", link.prefix, me.name, me.incarnation);
-    let serving = tokio::spawn(listener.serve(bare(), pending()));
-    nats.publish(frames, "a frame".into()).await.unwrap();
     let ended = serving.await;
     tell(format_args!("went on {ended:?}"));
 }
@@ -135,7 +159,7 @@ async fn publish(nats: async_nats::Client, local: bool) {
     .await
     .unwrap();
     let publisher = directory.publisher();
-    let client = Client::new(bare());
+    let client = Client::new(bare(false));
     let ended = if local {
         let tasks = LocalSet::new();
         let publishing = tasks.spawn_local(publisher.publish_local(client));
@@ -147,7 +171,7 @@ async fn publish(nats: async_nats::Client, local: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_codec_that_panics_outside_of_a_grain_ends_the_process() {
+async fn a_panic_outside_of_a_grain_ends_the_process() {
     if let Some(part) = part() {
         let (part, address) = part.split_once(' ').unwrap();
         let nats = connect(address).await;
@@ -160,7 +184,7 @@ async fn a_codec_that_panics_outside_of_a_grain_ends_the_process() {
     }
     let path = concat!(
         module_path!(),
-        "::a_codec_that_panics_outside_of_a_grain_ends_the_process"
+        "::a_panic_outside_of_a_grain_ends_the_process"
     );
     let mut wrong = Vec::new();
     let parts = [

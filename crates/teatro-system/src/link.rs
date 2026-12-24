@@ -229,11 +229,13 @@ pub struct OneWayId {
 /// byte buffer: a `Vec<u8>`, a fixed-capacity buffer, shared bytes. `P` is
 /// the address of a peer silo.
 ///
-/// With the `serde` feature, a link writes the whole frame with its codec,
-/// so the byte layout is the codec's. Keys and contexts are encoded once by
-/// the caller and read back elsewhere, so a cluster agrees on one encoding
-/// for them even when links use different codecs. The payload stays one
-/// contiguous encoding, so it can be signed later.
+/// A link writes the payload as the body of its transport's message, and the
+/// rest as metadata of that message, by the names and types the transport
+/// has. One whose transport has no metadata can write the whole frame with a
+/// codec instead, given the `serde` feature. Keys and contexts are encoded
+/// once by the caller and read back elsewhere, so a cluster agrees on one
+/// encoding for them whatever its links do. The payload stays one contiguous
+/// encoding, so it can be signed later.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Frame<B, P> {

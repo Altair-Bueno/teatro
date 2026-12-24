@@ -37,7 +37,11 @@
 //! each only dials the NATS server. Frames travel over core NATS, without
 //! `JetStream`, on subjects naming both their receiver and their sender,
 //! which NATS permissions can tie to the user of each silo, as
-//! [`LinkConfig::name`] says.
+//! [`LinkConfig::name`] says. Everything a frame says besides its payload is
+//! in the headers of its message, `Teatro-Interface` and so on, and its trace
+//! in the standard `traceparent`; the body is the encoded message or reply
+//! alone. The answer to a frame has no body, only the header
+//! `Teatro-Receipt`.
 
 #![expect(
     clippy::redundant_pub_crate,
@@ -50,6 +54,7 @@ mod config;
 mod directory;
 #[cfg(test)]
 mod golden;
+mod headers;
 mod ledger;
 mod link;
 mod listener;
@@ -76,5 +81,4 @@ pub use store::ScanGrain;
 pub use store::StoreError;
 pub use store::StoreGrain;
 pub use upkeep::Upkeep;
-pub use wire::Parcel;
 pub use wire::Peer;

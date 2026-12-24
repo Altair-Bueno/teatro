@@ -235,7 +235,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         .build();
     let nats = server.connect().await;
     let link = LinkConfig::default();
-    let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::seed().unwrap())
+    let listener = NatsListener::bind(nats.clone(), &link, teatro_tokio::seed().unwrap())
         .await
         .unwrap();
     let me = listener.me().clone();
@@ -274,11 +274,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
         codec: Postcard,
         seed: teatro_tokio::seed().unwrap(),
         config: cluster,
-        links: local::pin_all(
-            &mut boot,
-            config(),
-            NatsLink::new(nats, me.clone(), Postcard, &link),
-        ),
+        links: local::pin_all(&mut boot, config(), NatsLink::new(nats, me.clone(), &link)),
         directory,
     };
     let (seen, feed) = Feed::new();

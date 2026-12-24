@@ -1,0 +1,25 @@
+---
+source: crates/teatro-nats/src/wire.rs
+expression: lines.concat()
+---
+Accepted
+  Teatro-Receipt: accepted
+  (empty)
+Busy
+  Teatro-Receipt: busy
+  (empty)
+Full
+  Teatro-Receipt: full
+  (empty)
+Fenced(2.000000007s)
+  Teatro-Receipt: fenced:2000000007
+  (empty)
+Unknown
+  Teatro-Receipt: unknown
+  (empty)
+Unreadable
+  Teatro-Receipt: unreadable
+  (empty)
+Refused
+  Teatro-Receipt: refused
+  (empty)

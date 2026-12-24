@@ -10,7 +10,6 @@ use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::runtime::Decodes;
-use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::Postcard;
 use teatro::system::Advertise;
@@ -84,6 +83,7 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 use crate::directory::Registry;
 use crate::directory::RegistryApi;
 use crate::directory::View;
+use crate::frames::body;
 use crate::gate::Gate;
 use crate::gate::GateApi;
 use crate::presence::Watcher;
@@ -486,7 +486,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         gate: shut,
         reminders,
     } = plan;
-    let listener = NatsListener::bind(nats.clone(), Postcard, &link, teatro_tokio::seed().unwrap())
+    let listener = NatsListener::bind(nats.clone(), &link, teatro_tokio::seed().unwrap())
         .await
         .unwrap();
     let me = listener.me().clone();
@@ -499,7 +499,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let links = shared::pin_all(
         &mut boot,
         config(),
-        NatsLink::new(nats.clone(), me.clone(), Postcard, &link),
+        NatsLink::new(nats.clone(), me.clone(), &link),
     );
     let link_host = links.share().unwrap();
     let in_memory = matches!(shares, Shares::Memory);
@@ -584,9 +584,7 @@ pub(crate) async fn eventually<F: Future<Output = bool>>(check: impl FnMut() -> 
 }
 
 pub(crate) fn encoded(key: u32) -> Bytes {
-    let mut buf = [0; 8];
-    let written = Postcard.encode(&key, &mut buf).unwrap();
-    Bytes::copy_from_slice(&buf[..written])
+    body(&key)
 }
 
 /// Whether the registry learnt in time of a silo hosting `I`.

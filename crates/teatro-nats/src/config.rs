@@ -22,8 +22,11 @@ pub struct LinkConfig {
     /// name can send as each other.
     #[builder(into, default = Cow::Borrowed("silo"))]
     pub name: Cow<'static, str>,
-    /// The largest message the silo sends, in bytes: at most the
-    /// `max_payload` of the NATS servers, 1 MiB unless configured.
+    /// The largest message the silo sends, in bytes of headers and body
+    /// together, as NATS servers count them: at most their `max_payload`,
+    /// 1 MiB unless configured. A frame that is larger is refused before it
+    /// leaves. Keys, and the contexts callers attach to calls, travel in
+    /// headers, where they take a third more than their encoding.
     #[builder(default = 1_048_576)]
     pub max_message: usize,
     /// How long a peer may take to answer a frame, beyond how long the
@@ -31,10 +34,6 @@ pub struct LinkConfig {
     /// the sending silo's response timeout when it has none.
     #[builder(default = Duration::from_secs(5))]
     pub timeout: Duration,
-    /// Size of the first buffer a frame is encoded into, doubled until the
-    /// frame fits or reaches `max_message`.
-    #[builder(default = 256)]
-    pub initial_buffer_len: usize,
 }
 
 impl Default for LinkConfig {

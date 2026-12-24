@@ -5,37 +5,34 @@
 use core::time::Duration;
 
 use async_nats::Event;
+use async_nats::HeaderMap;
 use async_nats::Request;
 use async_nats::ServerError;
-use bytes::Bytes;
+use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use rstest::rstest;
-use teatro::GrainInterface as _;
-use teatro::runtime::Encode as _;
-use teatro::runtime::Fingerprint;
-use teatro::runtime::Postcard;
-use teatro::system::Frame;
-use teatro::system::Header;
-use teatro::system::Kind;
 use teatro_fixtures::NatsSetup;
 use teatro_fixtures::Scratch;
 use teatro_fixtures::ScratchSetup;
 use teatro_nats::LinkConfig;
 use teatro_nats::ListenError;
 use teatro_nats::NatsListener;
-use teatro_nats::Parcel;
 use teatro_nats::Peer;
 use teatro_silo::Seed;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::unbounded_channel;
 
+use crate::frames::body;
+use crate::frames::headers;
+use crate::frames::receipt;
+use crate::frames::subject;
+use crate::frames::token;
 use crate::server::Server;
 use crate::server::nats;
 use crate::silo::Plan;
 use crate::silo::RESPONSE_TIMEOUT;
 use crate::silo::Started;
 use crate::silo::ask;
-use crate::silo::encoded;
 use crate::silo::start;
 use crate::tally::Bump;
 use crate::tally::Read;
@@ -53,14 +50,6 @@ fn mallory() -> Peer {
         name: MALLORY.into(),
         incarnation: 77,
     }
-}
-
-/// The subject a frame from `from` to `to` travels on.
-fn subject(to: &Peer, from: &Peer) -> String {
-    format!(
-        "teatro.link.{}.{:016x}.{}.{:016x}",
-        to.name, to.incarnation, from.name, from.incarnation
-    )
 }
 
 /// The subjects of every frame to `to`.
@@ -148,50 +137,22 @@ async fn violated(told: &mut UnboundedReceiver<ServerError>, operation: &str) ->
     .unwrap_or(false)
 }
 
-/// The frame of a one-way bump of tally `key` by one.
-fn bump_frame(key: u32) -> Frame<Bytes, Peer> {
-    let mut buf = [0; 64];
-    let written = Postcard
-        .encode(&Bump { by: 1, failures: 0 }, &mut buf)
-        .unwrap();
-    Frame {
-        header: Header {
-            interface: Fingerprint::interface::<TallyApi>(),
-            version: TallyApi::VERSION,
-            message: Fingerprint::message::<Bump>(),
-            kind: Kind::Send,
-            ttl: None,
-            waits: None,
-            leave: None,
-            hops: 0,
-            trace: None,
-        },
-        key: encoded(key),
-        payload: Bytes::copy_from_slice(&buf[..written]),
-        continuation: None,
-        peer: None,
-        id: None,
-    }
+/// Send a one-way bump of tally `key` by one with `nats` on `subject`: the
+/// receipt, if one came.
+async fn bump(nats: &async_nats::Client, subject: String, key: u32) -> Option<String> {
+    let headers = headers::<TallyApi, Bump>("send", key);
+    send(nats, subject, headers).await
 }
 
-/// Send `frame` with `nats` to `to`, on the subject of frames from `sender`,
-/// in a parcel naming `from`; the receipt, if one came.
-async fn send(
-    nats: &async_nats::Client,
-    to: &Peer,
-    sender: &Peer,
-    from: Peer,
-    frame: Frame<Bytes, Peer>,
-) -> Option<Bytes> {
-    let mut buf = [0; 256];
-    let written = Postcard.encode(&Parcel { from, frame }, &mut buf).unwrap();
+/// Send a frame with `headers` that carries a bump by one with `nats` on
+/// `subject`: the receipt, if one came.
+async fn send(nats: &async_nats::Client, subject: String, headers: HeaderMap) -> Option<String> {
     let request = Request::new()
-        .payload(Bytes::copy_from_slice(&buf[..written]))
+        .headers(headers)
+        .payload(body(&Bump { by: 1, failures: 0 }))
         .timeout(Some(RECEIPT));
-    nats.send_request(subject(to, sender), request)
-        .await
-        .ok()
-        .map(|answer| answer.payload)
+    let answer = nats.send_request(subject, request).await.ok()?;
+    receipt(&answer).map(str::to_owned)
 }
 
 /// A silo named `right` hosting tallies and another named `left`, both of
@@ -218,48 +179,47 @@ async fn pair(server: &Server) -> (Started, Started) {
     (left, right)
 }
 
-/// A frame whose parcel names a sender other than its subject is refused
-/// by the silo receiving it, for when the server lets it through.
+/// A frame is taken from the sender its subject names, so one whose subject
+/// names none is refused, whatever it says.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn frames_naming_a_sender_other_than_their_subject_are_refused(
-    #[future(awt)] nats: Option<Server>,
-) {
+async fn frames_whose_subject_names_no_sender_are_refused(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let (left, right) = pair(&server).await;
     let hostile = server.connect().await;
-    let receipt = send(
-        &hostile,
-        &right.me,
-        &mallory(),
-        left.me.clone(),
-        bump_frame(9),
-    )
-    .await;
-    assert_eq!(receipt.as_deref(), Some(&b"refused"[..]));
+    let inbox = format!("teatro.link.{}", token(&right.me));
+    for sender in [
+        format!("{}.7", left.me.name),
+        format!("{}.{:016X}", left.me.name, u64::MAX),
+    ] {
+        let receipt = bump(&hostile, format!("{inbox}.{sender}"), 9).await;
+        assert_eq!(receipt.as_deref(), Some("refused"), "{sender}");
+    }
     assert_eq!(ask(right.client, 9, Read {}).await, Ok((0, 0)));
 }
 
-/// A notice that a grain moved, sent as the silo holding it on a subject
-/// naming another sender, is refused: calls still go to the holder.
+/// A notice that a grain moved, from a silo that does not hold it, changes
+/// nothing, though its receiver takes it: calls still go to the holder. The
+/// silo it names listens and never answers: with nobody there, a call sent
+/// to it would find its way back to the holder, and the test would pass.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn moved_notices_spoofed_as_the_holder_are_refused(#[future(awt)] nats: Option<Server>) {
+async fn moved_notices_of_others_than_the_holder_are_ignored(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
-    let (left, right) = pair(&server).await;
-    assert_eq!(
-        ask(left.client, 5, Bump { by: 1, failures: 0 }).await,
-        Ok(1)
-    );
+    let (left, _right) = pair(&server).await;
+    let one = Bump { by: 1, failures: 0 };
+    assert_eq!(ask(left.client, 5, one.clone()).await, Ok(1));
     let hostile = server.connect().await;
-    let bump = bump_frame(5);
-    let notice = Frame::moved(bump.header, bump.key, Bytes::new(), mallory());
-    let receipt = send(&hostile, &left.me, &mallory(), right.me.clone(), notice).await;
-    assert_eq!(receipt.as_deref(), Some(&b"refused"[..]));
-    assert_eq!(
-        ask(left.client, 5, Bump { by: 1, failures: 0 }).await,
-        Ok(2)
-    );
+    let mallory = mallory();
+    let mut inbox = hostile.subscribe(listening(&mallory)).await.unwrap();
+    hostile.flush().await.unwrap();
+    let mut notice = headers::<TallyApi, Bump>("moved", 5);
+    notice.insert("Teatro-Peer", token(&mallory));
+    let receipt = send(&hostile, subject(&left.me, &mallory), notice).await;
+    assert_eq!(receipt.as_deref(), Some("accepted"));
+    assert_eq!(ask(left.client, 5, one).await, Ok(2));
+    hostile.flush().await.unwrap();
+    assert!(inbox.next().now_or_never().is_none());
 }
 
 /// A user cannot publish frames on the subject of another silo's frames:
@@ -271,21 +231,14 @@ async fn users_cannot_send_as_another_silo() {
     };
     let (left, right) = pair(&server).await;
     let (hostile, mut told) = log_in(&server).await;
-    let receipt = send(
-        &hostile,
-        &right.me,
-        &left.me,
-        left.me.clone(),
-        bump_frame(9),
-    )
-    .await;
+    let receipt = bump(&hostile, subject(&right.me, &left.me), 9).await;
     assert_eq!(receipt, None, "a frame sent as LEFT was answered");
     assert!(
         violated(&mut told, "Publish").await,
         "the server did not refuse the frame"
     );
-    let receipt = send(&hostile, &right.me, &mallory(), mallory(), bump_frame(9)).await;
-    assert_eq!(receipt.as_deref(), Some(&b"accepted"[..]));
+    let receipt = bump(&hostile, subject(&right.me, &mallory()), 9).await;
+    assert_eq!(receipt.as_deref(), Some("accepted"));
     assert_eq!(ask(right.client, 9, Read {}).await, Ok((1, 0)));
 }
 
@@ -323,7 +276,7 @@ async fn names_that_are_not_one_subject_token_are_refused(#[future(awt)] nats: O
     for name in ["", "edge.7", "edge-*", ">", "edge 7"] {
         let settings = LinkConfig::builder().name(name).build();
         let seed = Seed::from_bytes([1; 16]);
-        let bound = NatsListener::bind(server.connect().await, Postcard, &settings, seed).await;
+        let bound = NatsListener::bind(server.connect().await, &settings, seed).await;
         assert!(
             matches!(bound, Err(ListenError::Name)),
             "{name:?}: {bound:?}"
