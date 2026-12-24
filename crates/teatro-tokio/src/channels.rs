@@ -11,15 +11,13 @@ use tokio::sync::mpsc::Permit;
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::mpsc::Sender;
 
-/// [`Channels`] over tokio's bounded multi-producer, single-consumer
-/// channels.
+/// The [`Channels`] of [`Tokio`](crate::Tokio) and
+/// [`TokioLocal`](crate::TokioLocal): tokio's bounded `mpsc` channels.
 ///
-/// They need no tokio runtime, so they carry messages for any executor and
-/// thread. Every channel is bounded, so that every reservation holds a real
-/// permit: [`Capacity::Unbounded`] is a channel of [`MAX_BOUNDED`] values,
-/// as are larger bounded capacities, which tokio cannot represent. Tokio
-/// allocates a channel's slots as values arrive, so a large capacity costs
-/// nothing until it is used.
+/// They need no tokio runtime, so they work on any executor and thread.
+/// [`Capacity::Unbounded`], and a bounded capacity above [`MAX_BOUNDED`], is a
+/// channel of [`MAX_BOUNDED`] values. Tokio allocates slots as values arrive,
+/// so a large capacity costs nothing until it is used.
 #[derive_where(Debug)]
 #[derive_where(skip_inner)]
 pub struct TokioChannels(());

@@ -1,42 +1,187 @@
-//! Tokio binding for teatro silos.
+//! Run a teatro silo on tokio.
 //!
-//! Two bindings share tokio's channels and timers and differ in how they
-//! spawn activations:
+//! A silo takes its channels, timers and tasks from a binding. Use this crate
+//! when your program runs on tokio; on a microcontroller, use
+//! `teatro-embassy`.
 //!
-//! - [`Tokio`] spawns on a runtime through its [`Handle`], from any thread, for
-//!   grains implementing [`Dispatch`](teatro::runtime::Dispatch), hosted with
-//!   [`shared`](teatro_silo::shared).
-//! - [`TokioLocal`] spawns on a [`LocalSet`] it owns, for grains implementing
-//!   [`LocalDispatch`](teatro::runtime::LocalDispatch), hosted with
-//!   [`local`](teatro_silo::local). Activations run while the set is driven
-//!   with [`TokioLocal::run_until`].
+//! # A first grain
 //!
-//! [`TokioLocal`] does not use [`tokio::task::spawn_local`], which panics
-//! outside a [`LocalSet`]: spawning on the owned set works from any context,
-//! and the set being `!Send` keeps the binding out of
-//! [`shared`](teatro_silo::shared) silos at compile time.
+//! A lamp that is switched and asked whether it is lit. The silo hosts it,
+//! keeps its state in memory, is called, and is drained before `main` ends.
 //!
-//! One silo can also run on both kinds of executor: with a binding that wraps
-//! [`Tokio`] and implements [`SpawnLocal`] with [`tokio::task::spawn_local`],
-//! started inside a [`LocalSet`] on a thread of its own, grains pinned or
-//! pooled with [`local`](teatro_silo::local) and placed
-//! [`SiloOnly`](teatro::SiloOnly) run on that thread, and the others on the
-//! runtime. The test `two_executors` of this crate shows how, and the limits.
+//! ```
+//! use teatro::LocalDispatch;
+//! use teatro::grain::Grain;
+//! use teatro::grain::GrainId;
+//! use teatro::grain::LocalHandle;
+//! use teatro::grain::LocalQuery;
+//! use teatro::grain::Virtual;
+//! use teatro::interface;
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::Anywhere;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro_silo::Boot;
+//! use teatro_silo::Client;
+//! use teatro_silo::DrainConfig;
+//! use teatro_silo::Host;
+//! use teatro_silo::HostConfig;
+//! use teatro_silo::LocalTask;
+//! use teatro_silo::MemoryStores;
+//! use teatro_silo::Silo;
+//! use teatro_silo::SiloConfig;
+//! use teatro_silo::Standalone;
+//! use teatro_silo::Stored;
+//! use teatro_silo::StoredConfig;
+//! use teatro_silo::local;
+//! use teatro_tokio::TokioLocal;
+//!
+//! // What a caller may ask of a lamp. `key = u8` numbers the lamps.
+//! #[interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! pub trait LampApi {
+//!     fn switch(on: bool);
+//!     #[query]
+//!     fn lit() -> bool;
+//! }
+//!
+//! // The grain: its state, and what it does with each message.
+//! #[derive(Clone, Default, LocalDispatch)]
+//! pub struct Lamp(bool);
+//!
+//! impl Grain for Lamp {
+//!     type Interface = LampApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Virtual for Lamp {}
+//!
+//! impl<C> LocalHandle<Switch, C> for Lamp {
+//!     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
+//!         self.0 = on;
+//!         Ok(())
+//!     }
+//! }
+//!
+//! impl<C> LocalQuery<Lit, C> for Lamp {
+//!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
+//!         Ok(self.0)
+//!     }
+//! }
+//!
+//! // The silo: the grains it hosts, one field each.
+//! struct Node {
+//!     binding: TokioLocal,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<LocalTask>, Self>,
+//!     lamps: Stored<Lamp, Self>,
+//! }
+//!
+//! impl Silo for Node {
+//!     type Binding = TokioLocal;
+//!     type Cluster = Standalone;
+//!
+//!     fn binding(&self) -> &TokioLocal {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<LocalTask> => spawner,
+//!     stored LampApi = Lamp => lamps,
+//! });
+//!
+//! #[tokio::main(flavor = "current_thread")]
+//! async fn main() -> Result<(), Box<dyn core::error::Error>> {
+//!     let binding = TokioLocal::current()?;
+//!     let mut boot = Boot::new();
+//!     let node: &'static Node = Box::leak(Box::new(Node {
+//!         spawner: local::spawner(&mut boot, HostConfig::default()),
+//!         lamps: local::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
+//!         config: SiloConfig::default(),
+//!         binding: binding.clone(),
+//!     }));
+//!
+//!     // The grains run while the binding is driven.
+//!     binding
+//!         .run_until(async {
+//!             let running = boot.start(node)?;
+//!             let client = Client::new(node);
+//!             let lamp = GrainId::<LampApi>::new(1);
+//!
+//!             client
+//!                 .request_local(&lamp, Switch { on: true })
+//!                 .await
+//!                 .map_err(|undelivered| undelivered.error())?
+//!                 .reply()
+//!                 .await?;
+//!             let lit = client
+//!                 .request_local(&lamp, Lit)
+//!                 .await
+//!                 .map_err(|undelivered| undelivered.error())?
+//!                 .reply()
+//!                 .await?;
+//!             assert!(lit);
+//!
+//!             assert!(running.drain(DrainConfig::default()).await.is_clean());
+//!             Ok(())
+//!         })
+//!         .await
+//! }
+//! ```
+//!
+//! # The pieces
+//!
+//! - The silo is a struct that implements [`Silo`](teatro_silo::Silo) and names
+//!   its binding. It lives for the whole program, so leak it.
+//! - A field holds each host, and [`routes!`](teatro_silo::routes) says which
+//!   field serves which interface.
+//! - The silo also hosts the [`Spawner`](teatro_silo::Spawner), through which
+//!   activations and timers reach tokio.
+//! - [`Boot::start`](teatro_silo::Boot::start) starts it, a
+//!   [`Client`](teatro_silo::Client) calls it from outside, and
+//!   [`Running::drain`](teatro_silo::Running::drain) ends it. Await the drain
+//!   where you build it: its future is not `Send`.
+//! - [`MemoryStores`] loses the state with the process. A store of another
+//!   crate keeps it.
+//!
+//! # One thread or many
+//!
+//! - [`TokioLocal`] runs grains on one thread, on a [`LocalSet`] it owns. They
+//!   implement [`LocalDispatch`](teatro::runtime::LocalDispatch), their state
+//!   need not be `Send`, and [`local`](teatro_silo::local) hosts them.
+//!   Activations run while the set is driven with [`TokioLocal::run_until`].
+//! - [`Tokio`] runs grains on any thread of a runtime. They implement
+//!   [`Dispatch`](teatro::runtime::Dispatch) and
+//!   [`shared`](teatro_silo::shared) hosts them.
 //!
 //! Neither binding owns a runtime: build one with `#[tokio::main]` or
-//! [`tokio::runtime::Builder`], with its timer enabled, and hand its
-//! [`Handle`] to the binding.
+//! [`tokio::runtime::Builder`], with its timer enabled.
 //!
-//! Both read the system's clock once, as they are built, and tell the time
-//! since the Unix epoch from there on by tokio's clock, which a runtime with
-//! paused time moves as well; `with_since_epoch` gives another time.
+//! One silo can use both, for grains that must stay on one thread. Write a
+//! binding that wraps [`Tokio`] and implements [`SpawnLocal`] with
+//! [`tokio::task::spawn_local`], and start it inside a [`LocalSet`] on a
+//! thread of its own. Only pinned and pooled grains placed
+//! [`SiloOnly`](teatro::placement::SiloOnly) can run on that thread, and they
+//! are hosted with [`local`](teatro_silo::local). The test `two_executors` of
+//! this crate shows how, and the other limits.
+//!
+//! # Time and reminders
+//!
+//! Both bindings read the system's clock once, as they are built. From there
+//! on they tell the time since the Unix epoch by tokio's clock, which a
+//! runtime with paused time moves too. `with_since_epoch` gives another time.
 //!
 //! Reminders, hosted with
-//! [`host_reminders`](teatro_silo::local::host_reminders), are woken by the silo's
-//! [`TokioClock`], which sleeps on tokio's timer, and [`MemoryStore`] keeps
-//! grains in memory. Silos on either binding host the
-//! [`Spawner`](teatro_silo::Spawner) grain, through which activations and
-//! the clock's sleeper reach the binding's executor.
+//! [`host_reminders`](teatro_silo::local::host_reminders), are woken by the
+//! silo's [`TokioClock`].
+//!
+//! # More than one silo
+//!
+//! A silo that joins a cluster needs a [`seed`], a transport such as
+//! `teatro-tonic` and a directory.
 
 extern crate alloc;
 
@@ -64,10 +209,11 @@ use tokio::task::LocalSet;
 use tokio::time::Instant;
 use tokio::time::Sleep;
 
-/// A [`Seed`](teatro_silo::Seed) of sixteen bytes from the operating
-/// system's random source, for the listener, the directory and the
-/// [`Joining`](teatro_silo::Joining) of one start of one silo. Draw it
-/// before anything else starts, and draw another for every silo and every
+/// Draw a [`Seed`](teatro_silo::Seed) of sixteen random bytes from the
+/// operating system, for the listener, the directory and the
+/// [`Joining`](teatro_silo::Joining) of one start of one silo.
+///
+/// Draw it before anything else starts, and another for every silo and every
 /// start.
 ///
 /// # Errors
@@ -80,11 +226,12 @@ pub fn seed() -> Result<teatro_silo::Seed, getrandom::Error> {
     Ok(teatro_silo::Seed::from_bytes(key))
 }
 
-/// The clock of a silo on either binding: the one grain of the silo that
-/// sleeps, on tokio's timer, until the deadlines of the reminder grains
-/// keeping its reminders. `K` is [`Local`](teatro_silo::Local) for a silo on
-/// [`TokioLocal`], hosted with [`local::clock`](teatro_silo::local::clock),
-/// and [`Shared`](teatro_silo::Shared) for one on [`Tokio`], hosted with
+/// The clock grain of a silo: it sleeps on tokio's timer until the next
+/// reminder is due.
+///
+/// `K` is [`Local`](teatro_silo::Local) for a silo on [`TokioLocal`], hosted
+/// with [`local::clock`](teatro_silo::local::clock), and
+/// [`Shared`](teatro_silo::Shared) for one on [`Tokio`], hosted with
 /// [`shared::clock`](teatro_silo::shared::clock).
 pub type TokioClock<K = teatro_silo::Local> = teatro_silo::Clock<K, TokioChannels>;
 
