@@ -1,4 +1,93 @@
-//! Running a silo on another executor.
+//! Run silos on an executor of your own.
+//!
+//! You need this page to write a binding. To run a silo on tokio or embassy,
+//! take the one of teatro-tokio or teatro-embassy.
+//!
+//! # Writing a binding
+//!
+//! A binding gives a silo its channels, its time and its tasks:
+//!
+//! 1. Implement [`Channels`] for the executor's channels. Any multi-producer,
+//!    single-consumer channel whose senders can wait for room will do.
+//! 2. Implement [`Binding`]: a monotonic clock and a sleep.
+//! 3. Implement [`SpawnLocal`] to host grains with [`local`](crate::local), and
+//!    [`Spawn`] to host them with [`shared`](crate::shared). `shared` also
+//!    needs [`SendChannels`].
+//!
+//! A silo names the binding as its [`Silo::Binding`](crate::silo::Silo::Binding),
+//! and hosts a [`Spawner`], which hands tasks to it.
+//!
+//! This one changes how another binding spawns: it reports each task on a
+//! channel and passes all else on.
+//!
+//! ```
+//! use core::time::Duration;
+//! use teatro_silo::binding::{Binding, LocalTask, SpawnLocal};
+//!
+//! struct Counted<B> {
+//!     inner: B,
+//!     tasks: std::sync::mpsc::Sender<()>,
+//! }
+//!
+//! impl<B: Binding> Binding for Counted<B> {
+//!     type Channels = B::Channels;
+//!     type Sleep = B::Sleep;
+//!
+//!     fn now(&self) -> Duration {
+//!         self.inner.now()
+//!     }
+//!
+//!     fn sleep(&self, duration: Duration) -> B::Sleep {
+//!         self.inner.sleep(duration)
+//!     }
+//!
+//!     fn sleep_until(&self, until: Duration) -> B::Sleep {
+//!         self.inner.sleep_until(until)
+//!     }
+//!
+//!     fn since_epoch(&self) -> Option<Duration> {
+//!         self.inner.since_epoch()
+//!     }
+//! }
+//!
+//! impl<B: SpawnLocal> SpawnLocal for Counted<B> {
+//!     fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
+//!         self.inner.spawn_local(task)?;
+//!         let _ = self.tasks.send(());
+//!         Ok(())
+//!     }
+//!
+//!     async fn offer_local(&self, task: LocalTask) -> Result<(), LocalTask> {
+//!         self.inner.offer_local(task).await?;
+//!         let _ = self.tasks.send(());
+//!         Ok(())
+//!     }
+//! }
+//! ```
+//!
+//! # What a binding must keep to
+//!
+//! - **Locks:** none are needed. A silo shares no mutable state outside grains,
+//!   and channels are its only means of synchronisation.
+//! - **Threads:** `now` and `sleep` may be called from any thread that awaits a
+//!   reply, also from one outside the executor.
+//! - **Room in channels:** a channel may queue fewer values than asked for, but
+//!   one asked for up to three holds as many as asked, and one asked for more
+//!   holds at least three. The silo's clock relies on it.
+//! - **Room for tasks:** `offer_local` and `offer` wait while the executor is
+//!   full. That room must come without any running task having to end, as the
+//!   running tasks may wait for the one offered. A binding that queues tasks
+//!   frees its queue as the executor picks them up. One that runs a fixed
+//!   number of tasks at once runs a [`LocalDriver`] in one of them, which has
+//!   no such limit.
+//! - **Wall clock:** return `None` from `since_epoch` if the binding does not
+//!   know the time. The silo then refuses reminders in a store that outlives
+//!   it. It also refuses messages with a time to live that go through a
+//!   persistent channel.
+//! - **Panics:** a panic in any grain [ends the
+//!   process](crate::lifecycle#when-a-grain-panics). Run a loop of your own
+//!   that the silo cannot do without under [`fatal`], so that a panic in it
+//!   does so too.
 
 use alloc::boxed::Box;
 use core::fmt;
