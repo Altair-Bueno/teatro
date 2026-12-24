@@ -1,9 +1,11 @@
-//! The [`Serde`] codec for teatro: frames, keys and stored grains in a format
-//! that serde has a serializer and a deserializer for, see
-//! [what a format has to do](crate#what-a-format-has-to-do).
+//! The [`Serde`] codec: the messages, keys and stored grains of teatro in any
+//! format that serde has a serializer and a deserializer for.
 //!
-//! A protocol is a choice of the user, so teatro re-exports no codec: add this
-//! crate next to `teatro`, and name a [`Serde`] where a codec is asked for.
+//! teatro re-exports no codec. Add this crate next to `teatro`, and name a
+//! [`Serde`] where a codec is asked for, such as a cluster's `Codec` or a
+//! store that writes bytes. Pick it for a format you already use, one that
+//! writes field names such as JSON, or one that limits how deeply a value
+//! nests. `teatro-postcard` is smaller, and `no_std`; this crate needs `std`.
 //!
 //! # Plugging in a format
 //!
@@ -13,8 +15,8 @@
 //! ```
 //! use std::io::Write;
 //!
-//! use teatro_core::runtime::Decode as _;
-//! use teatro_core::runtime::Encode as _;
+//! use teatro::wire::Decode as _;
+//! use teatro::wire::Encode as _;
 //! use teatro_serde::Serde;
 //!
 //! /// The codec's type, for where one has to be named.
@@ -40,6 +42,9 @@
 //! itself does not fit, since each function must work for a buffer of any
 //! lifetime.
 //!
+//! [`ToSerializer`] and [`ToDeserializer`] are the bounds on those two
+//! functions, and [`Error`] says which side of the codec failed.
+//!
 //! # What a format has to do
 //!
 //! - **Serializers.** Those that serde drives through `&mut S` and that write
@@ -51,8 +56,24 @@
 //!   then.
 //! - **Leftover bytes** after the value are ignored, as teatro-postcard does.
 //! - **Depth.** How deeply a value may nest is up to the format: `serde_json`
-//!   stops at 128 levels by default. The rustdoc of `Postcard`, in
-//!   teatro-postcard, says why that matters.
+//!   stops at 128 levels by default. A format without a limit can overflow the
+//!   stack on a type that contains itself, which aborts the process.
+//!
+//! # Reading values of another version
+//!
+//! A silo of another version reads your messages during a rolling deployment,
+//! and a newer build reads what an older one stored. teatro promises nothing
+//! about either: it is up to the format and the types.
+//!
+//! - In a format that writes field names, such as JSON, serde's rules apply. An
+//!   unknown field is ignored unless the type says `deny_unknown_fields`. A
+//!   missing field fails, unless it is an `Option` or has `default`.
+//! - A format that writes no names reads fields by position, as `rmp-serde`
+//!   does with its default settings. Removing, reordering or retyping a field
+//!   can then give a wrong value without an error.
+//!
+//! `WireCatalog` and `Encodings` of `teatro-test` turn a change of the bytes
+//! into a failing snapshot test.
 
 use core::fmt;
 use std::io::Write;
@@ -67,8 +88,8 @@ use teatro_core::runtime::Encode;
 
 /// A function that makes a serializer writing to an output of lifetime `'a`.
 ///
-/// It is implemented for every function of that shape, and nobody needs to
-/// implement it. Generic code names it to bound a [`Serde`].
+/// Every function of that shape implements it. Generic code names it to bound
+/// a [`Serde`].
 pub trait ToSerializer<'a> {
     /// Why the serializer fails.
     type Error;
@@ -100,8 +121,8 @@ where
 
 /// A function that makes a deserializer reading bytes of lifetime `'a`.
 ///
-/// It is implemented for every function of that shape, and nobody needs to
-/// implement it. Generic code names it to bound a [`Serde`].
+/// Every function of that shape implements it. Generic code names it to bound
+/// a [`Serde`].
 pub trait ToDeserializer<'a> {
     /// Why the deserializer fails.
     type Error;
@@ -162,7 +183,8 @@ where
 /// Encodes with the serializer that `S` makes and decodes with the
 /// deserializer that `D` makes.
 ///
-/// The [crate docs](crate) show how to make one and name its type.
+/// The [crate docs](crate#plugging-in-a-format) show how to make one and name
+/// its type.
 #[derive(Clone, Copy)]
 pub struct Serde<S, D> {
     serializer: S,

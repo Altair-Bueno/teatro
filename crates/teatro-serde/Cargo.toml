@@ -17,6 +17,7 @@ rmp-serde = { workspace = true }
 rstest = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
+teatro = { workspace = true }
 teatro-system = { workspace = true, features = ["serde"] }
 
 [lints]
