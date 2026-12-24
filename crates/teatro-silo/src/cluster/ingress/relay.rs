@@ -297,9 +297,10 @@ macro_rules! relay {
             }
 
             /// Give up on `frame`, whose `times` are [over](Times::over) as its
-            /// task gets to run, and which reached no grain: a peer that waits
-            /// on `receipt` hears so and tells whoever waits, or else this silo
-            /// [does](abandon). What was offered gives its turn back.
+            /// task gets to run, or would be before it is [tried again](rest), and
+            /// which reached no grain: a peer that waits on `receipt` hears so and
+            /// tells whoever waits, or else this silo [does](abandon). What was
+            /// offered gives its turn back.
             pub(in crate::cluster::ingress) async fn overdue<S>(
                 silo: &'static S,
                 from: PeerOf<S>,

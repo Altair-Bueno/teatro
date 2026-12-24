@@ -27,7 +27,7 @@ macro_rules! inbound {
             use crate::cluster::ingress::prelude::*;
             use crate::cluster::ingress::{Attempt, Passage};
             use crate::cluster::ingress::receipts::{answers_for, decline, give_up, need_of, outcome_frame, respond, route_for, took, turn_until};
-            use crate::cluster::ingress::relay::$flavor::{abandon, answer_frame, forward, keep_again, overdue, rest, send_frame, transmit_to};
+            use crate::cluster::ingress::relay::$flavor::{answer_frame, forward, keep_again, overdue, rest, send_frame, transmit_to};
             use crate::cluster::{CodecOf, Encoded, Loss};
             use crate::delivery;
             use crate::delivery::Delivery;
@@ -537,12 +537,8 @@ macro_rules! inbound {
                 $($inbound)*
             {
                 Box::pin(async move {
-                    let header = frame.header;
-                    let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
-                    if let Err(loss) = rest(silo, attempt, times.leaves_by()).await {
-                        let need = need_of::<S>(&frame);
-                        let continuation = frame.continuation.filter(|_| header.kind == Kind::Send);
-                        return abandon(silo, header, origin, continuation, (need, loss), (receipt, passage.held)).await;
+                    if rest(silo, attempt, times.leaves_by()).await.is_err() {
+                        return overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
                     }
                     times.stamp(silo.binding().now(), &mut frame.header);
                     inbound::<I, S>(silo, peer, frame, receipt, (attempt, times), passage).await;
