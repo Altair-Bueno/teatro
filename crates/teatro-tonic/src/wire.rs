@@ -1,5 +1,3 @@
-use core::num::NonZeroU64;
-use core::num::NonZeroU128;
 use core::time::Duration;
 
 use bytes::Bytes;
@@ -12,6 +10,7 @@ use teatro::system::Kind;
 use teatro::system::TraceContext;
 use teatro::system::Wanted;
 use tonic::Code;
+use tonic::Request;
 use tonic::Status;
 use tonic::metadata::MetadataMap;
 use tonic::metadata::MetadataValue;
@@ -58,6 +57,55 @@ pub(crate) fn full() -> Status {
 /// Whether `status` is the answer of a silo whose grain has no room.
 pub(crate) fn is_full(status: &Status) -> bool {
     status.code() == Code::ResourceExhausted && status.metadata().contains_key(FULL)
+}
+
+/// The metadata key of a request that carries the trace context of its frame,
+/// by the name and in the form of W3C Trace Context, where proxies and
+/// tracers look for it.
+const TRACEPARENT: &str = "traceparent";
+
+/// The request that brings `frame` from the silo `from` to the incarnation
+/// `to` of its peer.
+pub(crate) fn request(frame: Frame<Bytes, Peer>, from: Peer, to: u64) -> Request<proto::Delivery> {
+    let trace = frame.header.trace;
+    let mut request = Request::new(proto::Delivery {
+        frame: Some(self::frame(frame)),
+        from: Some(from.into()),
+        to,
+    });
+    if let Some(trace) = trace
+        && let Ok(trace) = MetadataValue::try_from(trace.to_string())
+    {
+        request.metadata_mut().insert(TRACEPARENT, trace);
+    }
+    request
+}
+
+/// What a [`request`] brought, for its server to check.
+pub(crate) struct Opened {
+    /// The silo that says it sent the frame, if it named itself.
+    pub(crate) from: Option<Peer>,
+    /// The incarnation the frame is meant for.
+    pub(crate) to: u64,
+    /// The frame with its trace context, or why it cannot be read.
+    pub(crate) frame: Result<Frame<Bytes, Peer>, Status>,
+}
+
+/// What `request` brings. A `traceparent` that is none reads as no trace: it
+/// is no reason to refuse a frame.
+pub(crate) fn open(request: Request<proto::Delivery>) -> Opened {
+    let trace = request
+        .metadata()
+        .get(TRACEPARENT)
+        .and_then(|trace| trace.to_str().ok()?.parse().ok());
+    let proto::Delivery { frame, from, to } = request.into_inner();
+    Opened {
+        from: from.map(Peer::from),
+        to,
+        frame: frame
+            .ok_or_else(|| Status::invalid_argument("no frame"))
+            .and_then(|frame| unframe(frame, trace)),
+    }
 }
 
 /// Address of a silo reached over gRPC: the URI its server answers at, and
@@ -146,7 +194,8 @@ fn version(version: u32) -> Result<u16, Status> {
     u16::try_from(version).map_err(|_| Status::invalid_argument("version out of range"))
 }
 
-/// `frame` as it crosses the wire.
+/// `frame` as a message holds it, without its trace context: a [`request`]
+/// carries that beside it, and an answer leaves it out.
 pub(crate) fn frame(frame: Frame<Bytes, Peer>) -> proto::Frame {
     let Frame {
         header,
@@ -178,34 +227,12 @@ pub(crate) fn frame(frame: Frame<Bytes, Peer>) -> proto::Frame {
             acknowledge: continuation.wanted == Wanted::Acknowledgement,
         }),
         peer: peer.map(proto::Peer::from),
-        trace: header.trace.map(proto::TraceContext::from),
         refused: refused(header.kind),
     }
 }
 
-impl From<TraceContext> for proto::TraceContext {
-    fn from(TraceContext { trace, span, flags }: TraceContext) -> Self {
-        Self {
-            trace: Bytes::copy_from_slice(&trace.get().to_be_bytes()),
-            span: span.get(),
-            flags: flags.into(),
-        }
-    }
-}
-
-/// The trace context `context` carried across the wire. One that W3C Trace
-/// Context does not allow reads as none: it is no reason to refuse a frame.
-fn traced(context: &proto::TraceContext) -> Option<TraceContext> {
-    let trace = <[u8; 16]>::try_from(context.trace.as_ref()).ok()?;
-    Some(TraceContext {
-        trace: NonZeroU128::new(u128::from_be_bytes(trace))?,
-        span: NonZeroU64::new(context.span)?,
-        flags: context.flags.try_into().ok()?,
-    })
-}
-
-/// The frame `frame` carried across the wire.
-pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status> {
+/// The frame `frame` carried across the wire, sent from `trace`.
+fn unframe(frame: proto::Frame, trace: Option<TraceContext>) -> Result<Frame<Bytes, Peer>, Status> {
     let continuation = frame
         .continuation
         .map(|continuation| {
@@ -234,7 +261,7 @@ pub(crate) fn unframe(frame: proto::Frame) -> Result<Frame<Bytes, Peer>, Status>
             leave: frame.leave_nanos.map(Duration::from_nanos),
             hops: u8::try_from(frame.hops)
                 .map_err(|_| Status::invalid_argument("hops out of range"))?,
-            trace: frame.trace.as_ref().and_then(traced),
+            trace,
         },
         key: frame.key,
         payload: frame.payload,
@@ -317,6 +344,8 @@ mod tests {
     use teatro::system::Kind;
     use teatro::system::TraceContext;
     use teatro::system::Wanted;
+    use tonic::Request;
+    use tonic::metadata::MetadataValue;
 
     use super::Peer;
     use super::answer_to;
@@ -325,6 +354,8 @@ mod tests {
     use super::full;
     use super::is_full;
     use super::lapse;
+    use super::open;
+    use super::request;
     use super::unframe;
     use crate::proto;
     use crate::proto::link_client::LinkClient;
@@ -448,13 +479,26 @@ mod tests {
     /// so old and new silos could not reach each other.
     #[test]
     fn deliveries_keep_their_encoding() {
-        let delivery = proto::Delivery {
-            frame: Some(frame(bare_frame(Kind::Send))),
-            from: Some(me().into()),
-            to: 0x1112_1314_1516_1718,
-        };
+        let delivery = request(bare_frame(Kind::Send), me(), 0x1112_1314_1516_1718).into_inner();
 
         insta::assert_snapshot!(encodings([("delivery".to_owned(), delivery)]));
+    }
+
+    /// The metadata of a `Deliver`: the trace context of its frame, if it has
+    /// one. Proxies and tracers find it by this name and in this form only,
+    /// and a silo that reads another takes the frame for one without a trace.
+    #[test]
+    fn requests_keep_their_metadata() {
+        let samples = [
+            ("traced", full_frame(Kind::Send)),
+            ("bare", bare_frame(Kind::Send)),
+        ]
+        .map(|(label, frame)| {
+            let metadata = request(frame, me(), 1).metadata().clone().into_headers();
+            format!("{label}: {metadata:?}\n")
+        });
+
+        insta::assert_snapshot!(samples.concat());
     }
 
     /// The answer to a `Deliver` the peer took. Only a border writes a
@@ -528,8 +572,12 @@ mod tests {
     }
 
     fn across_the_wire(sent: Frame<Bytes, Peer>) -> Frame<Bytes, Peer> {
-        let bytes = frame(sent).encode_to_vec();
-        unframe(proto::Frame::decode(bytes.as_slice()).unwrap()).unwrap()
+        let (metadata, extensions, delivery) = request(sent, me(), 1).into_parts();
+        let bytes = delivery.encode_to_vec();
+        let delivery = proto::Delivery::decode(bytes.as_slice()).unwrap();
+        open(Request::from_parts(metadata, extensions, delivery))
+            .frame
+            .unwrap()
     }
 
     #[test]
@@ -601,7 +649,7 @@ mod tests {
                 refused: false,
                 ..frame(sent(kind, None))
             };
-            assert_eq!(unframe(silent).unwrap().header.kind, read);
+            assert_eq!(unframe(silent, None).unwrap().header.kind, read);
         }
     }
 
@@ -655,25 +703,48 @@ mod tests {
         let contexts =
             contexts.map(|(trace, span, flags)| Some(TraceContext { trace, span, flags }));
         for trace in contexts.into_iter().chain([None]) {
-            let sent = Frame {
-                header: Header {
-                    interface: Fingerprint::from(1),
-                    version: 1,
-                    message: Fingerprint::from(2),
-                    kind: Kind::Send,
-                    ttl: None,
-                    waits: None,
-                    leave: None,
-                    hops: 0,
-                    trace,
-                },
-                key: Bytes::new(),
-                payload: Bytes::new(),
-                continuation: None,
-                peer: None,
-                id: None,
-            };
-            assert_eq!(unframe(frame(sent.clone())).unwrap(), sent);
+            let mut sent = sent(Kind::Send, None);
+            sent.header.trace = trace;
+            assert_eq!(across_the_wire(sent.clone()), sent);
+        }
+    }
+
+    #[test]
+    fn a_traceparent_that_is_none_costs_a_frame_only_its_trace() {
+        let traced = full_frame(Kind::Call(9));
+        let mut untraced = traced.clone();
+        untraced.header.trace = None;
+        for written in [
+            "".as_bytes(),
+            b"short",
+            b"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-0g",
+            b"00-00000000000000000000000000000000-0000000000000000-00",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-é".as_bytes(),
+            b"\xff",
+        ] {
+            let mut request = request(traced.clone(), me(), 1);
+            let written = MetadataValue::try_from(written).unwrap();
+            request
+                .metadata_mut()
+                .insert("traceparent", written.clone());
+            assert_eq!(open(request).frame.unwrap(), untraced, "{written:?}");
+        }
+    }
+
+    /// The peer's answer has no trace: the reply and the outcome have that of
+    /// the frame they answer.
+    #[test]
+    fn answers_have_the_trace_of_the_frame_they_answer() {
+        for (kind, answered) in [
+            (Kind::Call(9), Kind::Reply(9)),
+            (Kind::Call(9), Kind::NoReply(9, CallError::NoReply)),
+            (Kind::Send, Kind::Outcome),
+            (Kind::Send, Kind::NoOutcome(CallError::NoReply)),
+        ] {
+            let sent = full_frame(kind);
+            let answer = answer_to(&sent, frame(bare_frame(answered)), &me()).unwrap();
+            assert!(answer.header.trace.is_some());
+            assert_eq!(answer.header.trace, sent.header.trace, "{answered:?}");
         }
     }
 

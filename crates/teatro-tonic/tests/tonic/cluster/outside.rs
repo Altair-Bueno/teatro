@@ -20,6 +20,7 @@ use rcgen::CertificateParams;
 use rcgen::KeyPair;
 use teatro::system::ClaimNumber;
 use teatro::system::Hosting;
+use teatro::system::TraceContext;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_tonic::ClientCertificates;
@@ -44,6 +45,7 @@ use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tonic::Code;
 use tonic::codegen::http;
+use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 
 use super::Advertise;
@@ -117,6 +119,9 @@ use proto::link_client::LinkClient;
 
 /// How long a test waits for what must happen, before it fails.
 const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A trace context as W3C Trace Context writes it.
+const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01";
 
 /// What a border's handler answers.
 type Verdict = Result<Option<Frame<Bytes, Peer>>, NotTaken>;
@@ -404,7 +409,7 @@ async fn malformed_and_extreme_frames_are_answered_and_the_next_is_served() {
     none.frame = None;
     let refused = peer.deliver(none).await.unwrap_err();
     assert_eq!(refused.code(), Code::InvalidArgument);
-    let extreme: [(&str, Change); 8] = [
+    let extreme: [(&str, Change); 7] = [
         ("the longest time", |frame| frame.ttl_nanos = Some(u64::MAX)),
         ("no time", |frame| frame.ttl_nanos = Some(0)),
         ("no key", |frame| frame.key = Bytes::new()),
@@ -412,13 +417,6 @@ async fn malformed_and_extreme_frames_are_answered_and_the_next_is_served() {
         ("no payload", |frame| frame.payload = Bytes::new()),
         ("the last hop and id", |frame| {
             (frame.hops, frame.correlation) = (255, u64::MAX);
-        }),
-        ("a trace no standard allows", |frame| {
-            frame.trace = Some(proto::TraceContext {
-                trace: Bytes::from_static(b"short"),
-                span: 0,
-                flags: u32::MAX,
-            });
         }),
         ("an empty continuation and peer", |frame| {
             frame.continuation = Some(proto::Continuation::default());
@@ -434,6 +432,56 @@ async fn malformed_and_extreme_frames_are_answered_and_the_next_is_served() {
         });
         assert!(answered.is_ok(), "{what}: {answered:?}");
     }
+}
+
+/// The trace context of a frame is `traceparent` metadata of its request, as
+/// any gRPC client may send it. One that is none costs the frame nothing else,
+/// and the answer brings none back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_border_reads_the_trace_of_a_frame_from_its_metadata() {
+    let mut border = Border::start(OutsideConfig::default());
+    let mut peer = client(&border.me, &border.peer("peer.test"));
+    let valid = TRACEPARENT.parse::<TraceContext>().unwrap();
+    for (written, read) in [
+        (Some(TRACEPARENT.as_bytes()), Some(valid)),
+        (None, None),
+        (Some(b"short".as_slice()), None),
+        (Some("00-é".as_bytes()), None),
+    ] {
+        let mut sent = tonic::Request::new(bump(&border.me, 3));
+        if let Some(written) = written {
+            let written = MetadataValue::try_from(written).unwrap();
+            sent.metadata_mut().insert("traceparent", written);
+        }
+        let (answered, ()) = tokio::join!(peer.deliver(sent), async {
+            let mut asked = border.next().await;
+            assert_eq!(asked.outside.frame.header.trace, read, "{written:?}");
+            // The handler may answer with a trace all the same.
+            asked.outside.frame.header.trace = Some(valid);
+            asked.reply(5);
+        });
+        let answered = answered.unwrap();
+        assert!(!answered.metadata().contains_key("traceparent"));
+        assert_eq!(answered.into_inner().reply.unwrap().payload, encoded(5));
+    }
+}
+
+/// A silo's link sends the trace context of a frame along, and still has it
+/// when it hands back a frame that was not taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn links_send_the_trace_of_a_frame_and_keep_it() {
+    let mut border = Border::start(OutsideConfig::default());
+    let settings = border.peer("outside.test");
+    let (silo, mut losses) = outsider(&border.me, &settings, ClusterConfig::default()).await;
+    let trace = Some(TRACEPARENT.parse::<TraceContext>().unwrap());
+    let mut frame = bump_frame(1);
+    frame.header.trace = trace;
+    transmit(silo, &border.me, frame).await;
+    let asked = border.next().await;
+    assert_eq!(asked.outside.frame.header.trace, trace);
+    asked.answer(Err(NotTaken::Unknown));
+    let lost = timeout(PATIENCE, losses.recv()).await.unwrap().unwrap();
+    assert_eq!((lost.loss, lost.header.trace), (Loss::Lost, trace));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

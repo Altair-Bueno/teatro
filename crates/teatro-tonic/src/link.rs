@@ -38,7 +38,6 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use tonic::Code;
 use tonic::ConnectError;
-use tonic::Request;
 use tonic::Status;
 use tonic::body::Body;
 use tonic::codegen::http::Response;
@@ -47,7 +46,6 @@ use tonic::transport::Endpoint;
 use tower::util::MapResponse;
 
 use crate::config::TonicConfig;
-use crate::proto::Delivery;
 use crate::proto::link_client::LinkClient;
 use crate::wire;
 use crate::wire::Peer;
@@ -155,6 +153,10 @@ struct Reach {
 /// silo outside must therefore call a border itself: a call that another
 /// silo of its cluster sent on to the border may run, and its caller hears,
 /// when the answer arrives, that it has no reply.
+///
+/// The [trace context](teatro::system::TraceContext) of a frame travels as
+/// `traceparent` metadata of its request, where proxies and tracers look for
+/// it.
 ///
 /// It serves silos hosting grains on any thread, pinned with
 /// [`shared`](teatro_silo::shared), and silos keeping them on one, pinned
@@ -324,11 +326,7 @@ impl Departure {
         let kept = frame.clone();
         let own = me.clone();
         let sent_on = kept.peer.as_ref().is_some_and(|origin| *origin != me);
-        let mut request = Request::new(Delivery {
-            frame: Some(wire::frame(frame)),
-            from: Some(me.into()),
-            to: to.incarnation,
-        });
+        let mut request = wire::request(frame, me, to.incarnation);
         // The outcome comes with the answer, whenever the grain made it, which
         // may be after the time to live that the frame carries.
         let limit = if header.kind == Kind::Send && kept.continuation.is_some() {

@@ -46,7 +46,8 @@ message Frame {
   bytes payload = 9;
   Continuation continuation = 10;
   Peer peer = 11;
-  TraceContext trace = 12;
+  reserved 12;
+  reserved "trace";
   // Of KIND_NO_REPLY and KIND_NO_OUTCOME: the call certainly never ran, and
   // never will. Without it, nobody can tell.
   bool refused = 13;
@@ -59,12 +60,8 @@ message Frame {
   optional uint64 leave_nanos = 15;
 }
 
-message TraceContext {
-  bytes trace = 1;
-  fixed64 span = 2;
-  uint32 flags = 3;
-}
-
+// The trace context of the frame, if it has one, is `traceparent` metadata of
+// the request, as W3C Trace Context writes it.
 message Delivery {
   Frame frame = 1;
   Peer from = 2;

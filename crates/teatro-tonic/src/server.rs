@@ -69,6 +69,7 @@ use crate::proto::Delivery;
 use crate::proto::link_server::Link;
 use crate::proto::link_server::LinkServer;
 use crate::wire;
+use crate::wire::Opened;
 use crate::wire::Peer;
 
 /// Why a silo's server stopped.
@@ -487,17 +488,16 @@ struct Gate {
 fn open(request: Request<Delivery>, gate: Gate) -> Result<(Peer, Frame<Bytes, Peer>), Status> {
     #[cfg(feature = "tls")]
     let certificates = request.peer_certs();
-    let Delivery { frame, from, to } = request.into_inner();
+    let Opened { from, to, frame } = wire::open(request);
     if to != gate.incarnation {
         return Err(Status::failed_precondition("the silo restarted"));
     }
-    let from = Peer::from(from.ok_or_else(|| Status::invalid_argument("no sender"))?);
+    let from = from.ok_or_else(|| Status::invalid_argument("no sender"))?;
     #[cfg(feature = "tls")]
     if gate.certified {
         certified(certificates.as_deref().map(Vec::as_slice), &from)?;
     }
-    let frame = frame.ok_or_else(|| Status::invalid_argument("no frame"))?;
-    Ok((from, wire::unframe(frame)?))
+    Ok((from, frame?))
 }
 
 /// Whether the first of the client's `certificates` is valid for the host
@@ -604,6 +604,11 @@ where
 mod tests {
     use core::time::Duration;
 
+    use bytes::Bytes;
+    use teatro::runtime::Fingerprint;
+    use teatro::system::Frame;
+    use teatro::system::Header;
+    use teatro::system::Kind;
     use teatro_silo::Declined;
     use tonic::Request;
     use tonic::Status;
@@ -614,6 +619,8 @@ mod tests {
     #[cfg(feature = "tls")]
     use crate::NotTaken;
     use crate::proto::Delivery;
+    use crate::wire;
+    use crate::wire::Peer;
 
     /// What a peer reads of a refusal: its code, and its metadata.
     fn read(status: &Status) -> String {
@@ -651,6 +658,44 @@ mod tests {
             .collect();
 
         insta::assert_snapshot!(refusals.concat());
+    }
+
+    /// The gate lets a frame through as its sender wrote it, the trace context
+    /// in the metadata of its request included.
+    #[test]
+    fn frames_pass_the_gate_whole() {
+        let gate = Gate {
+            incarnation: 5,
+            #[cfg(feature = "tls")]
+            certified: false,
+        };
+        let from = Peer {
+            endpoint: "http://peer.test:1".to_owned(),
+            incarnation: 1,
+        };
+        let sent = Frame {
+            header: Header {
+                interface: Fingerprint::from(1),
+                version: 2,
+                message: Fingerprint::from(3),
+                kind: Kind::Call(4),
+                ttl: None,
+                waits: None,
+                leave: None,
+                hops: 0,
+                trace: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01"
+                    .parse()
+                    .ok(),
+            },
+            key: Bytes::from_static(b"key"),
+            payload: Bytes::from_static(b"payload"),
+            continuation: None,
+            peer: None,
+            id: None,
+        };
+        assert!(sent.header.trace.is_some());
+        let request = wire::request(sent.clone(), from.clone(), gate.incarnation);
+        assert_eq!(open(request, gate).unwrap(), (from, sent));
     }
 
     /// What a border answers a silo outside its cluster, which tells from the

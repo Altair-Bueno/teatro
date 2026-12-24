@@ -193,9 +193,7 @@ where
             .filter(|chain| !chain.is_empty())
             .map(ClientCertificates)
             .ok_or_else(|| Status::unauthenticated("no client certificate"))?;
-        let Delivery { frame, .. } = request.into_inner();
-        let frame = frame.ok_or_else(|| Status::invalid_argument("no frame"))?;
-        let frame = wire::unframe(frame)?;
+        let frame = wire::open(request).frame?;
         let reply = self.0(Outside {
             frame,
             certificates,

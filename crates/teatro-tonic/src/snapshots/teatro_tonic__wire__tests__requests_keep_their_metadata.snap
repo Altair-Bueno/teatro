@@ -1,0 +1,6 @@
+---
+source: crates/teatro-tonic/src/wire.rs
+expression: samples.concat()
+---
+traced: {"traceparent": "00-0102030405060708090a0b0c0d0e0f10-1112131415161718-01"}
+bare: {}
