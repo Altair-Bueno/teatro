@@ -231,19 +231,6 @@ impl NatsCluster {
     /// If no server leads `stream` within `setup.ready_within`, or the
     /// server does not start again in that time.
     pub async fn crash_leader(&mut self, stream: &str, pause: Duration) {
-        let (_, index) = self.kill_leader(stream).await;
-        tokio::time::sleep(pause).await;
-        self.start_again(index).await;
-    }
-
-    /// Kill the server leading `stream`, and leave it down: its name, and
-    /// the index to give [`start_again`](Self::start_again).
-    ///
-    /// # Panics
-    ///
-    /// If no server leads `stream` within `setup.ready_within`, or the
-    /// server could not be killed.
-    pub async fn kill_leader(&mut self, stream: &str) -> (String, usize) {
         let leader = self.leader(stream).await;
         let index = self
             .members
@@ -258,17 +245,7 @@ impl NatsCluster {
             .kill()
             .await
             .unwrap_or_else(|error| panic!("{leader} could not be killed: {error}"));
-        (leader, index)
-    }
-
-    /// Start server `index`, killed before, again on its data, and wait
-    /// until it listens.
-    ///
-    /// # Panics
-    ///
-    /// If the cluster has no server `index`, or it does not listen within
-    /// `setup.ready_within`.
-    pub async fn start_again(&mut self, index: usize) {
+        tokio::time::sleep(pause).await;
         let routes: Vec<u16> = self
             .members
             .iter()
