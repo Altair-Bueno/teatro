@@ -1134,14 +1134,14 @@ impl<B: Binding + SpawnLocal> Site<B> {
         reply
     }
 
-    /// Have [`THIRD`] hold the ledger [`KEY`].
-    async fn lend(&self) {
+    /// Have [`THIRD`] hold the ledger `key`.
+    async fn lend(&self, key: u32) {
         let ledger = Fingerprint::interface::<LedgerApi>();
-        let claim = Claim::new(ledger, KEY.to_le_bytes().to_vec(), ClaimNumber(1));
+        let claim = Claim::new(ledger, key.to_le_bytes().to_vec(), ClaimNumber(1));
         assert_eq!(self.directory(claim).await, Ok(()));
     }
 
-    /// Have [`THIRD`] give up what [`lend`](Self::lend) gave it.
+    /// Have [`THIRD`] give up what [`lend`](Self::lend) gave it of [`KEY`].
     async fn reclaim(&self) {
         let release = Release {
             interface: Fingerprint::interface::<LedgerApi>(),
@@ -1586,6 +1586,39 @@ pub async fn entries_saved_late_are_not_claimed_as_settled<H: Harness>(binding: 
         .await;
 }
 
+/// Nor are entries answered as settled whose save the store was asked for in
+/// time, but took only after the claims of their silo lapsed.
+pub async fn entries_whose_save_is_answered_late_are_not_claimed_as_settled<H: Harness>(
+    binding: H::Binding,
+) {
+    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
+    site.lend(OTHER).await;
+    reading.order([Order::Wait]);
+    let entries = || attempt([enter(1, How::Save), enter(2, How::Save)]);
+    let fencing = async {
+        reading
+            .expect([Event::Loaded, Event::Ran(1), Event::Waiting])
+            .await;
+        site.running.fencer().fence_within(Duration::ZERO);
+        // The activator tells where this grain lives only after it told the
+        // other one of the fence.
+        site.post(OTHER, 1, How::Save).await;
+        assert_eq!(reading.told().await.header.kind, Kind::Send);
+        reading.order([Order::Take]);
+    };
+    let (progress, ()) = join(site.attempt(entries()), fencing).await;
+    assert_eq!(progress, Some(unsaved(None, 1)));
+    reading.expect([Event::Saved(alloc::vec![1])]).await;
+    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+    reading
+        .expect([
+            Event::Loaded,
+            Event::Ran(2),
+            Event::Saved(alloc::vec![1, 2]),
+        ])
+        .await;
+}
+
 /// An attempt that ran for as long as it may ends before its next entry, and
 /// says how far it got. What is settled already takes none of its time.
 pub async fn attempts_end_at_their_limit<H: Harness>(binding: H::Binding) {
@@ -1687,6 +1720,40 @@ pub async fn attempts_at_a_drain_are_not_run_elsewhere<H: Harness>(binding: H::B
     );
     assert_eq!(right.numbers(KEY).await, Some(alloc::vec![2]));
     assert!(reading.is_quiet());
+}
+
+/// A drain hands on both what waited behind a refused save and what arrived
+/// for the grain only once the drain had asked it to retire.
+pub async fn messages_before_and_after_a_drain_outlast_a_refused_save<H: Harness>(
+    binding: H::Binding,
+) {
+    let (mut reading, [left, right]) = Reading::open::<H, 2>(binding, [LEFT, RIGHT], Terms::PLAIN);
+    left.post(OTHER, 1, How::Save).await;
+    while !matches!(reading.next(OTHER).await, Event::Saved(_)) {}
+    left.post(KEY, 1, How::Pause).await;
+    let relief = reading.pausing().await;
+    left.post(KEY, 2, How::Save).await;
+    let refusing = async {
+        // The other grain is loaded again once it retired, which the activator
+        // asks of both in the same turn.
+        loop {
+            left.post(OTHER, 2, How::Save).await;
+            if reading.next(OTHER).await == Event::Loaded {
+                break;
+            }
+            while !matches!(reading.next(OTHER).await, Event::Saved(_)) {}
+        }
+        while !matches!(reading.next(OTHER).await, Event::Saved(_)) {}
+        left.post(KEY, 3, How::Save).await;
+        reading.order([Order::Refuse]);
+        drop(relief);
+    };
+    let draining = left.running.drain(DrainConfig::default());
+    let (drained, ()) = join(draining, refusing).await;
+    assert_eq!(drained, Drained::default());
+    let mut numbers = right.numbers(KEY).await.unwrap_or_default();
+    numbers.sort_unstable();
+    assert_eq!(numbers, [2, 3]);
 }
 
 /// A drain that comes while an entry runs ends the attempt before the next
@@ -2209,7 +2276,7 @@ pub async fn attempts_from_elsewhere_that_waited_too_long_run_nothing<H: Harness
 pub async fn attempts_nobody_serves_are_not_reported<H: Harness>(binding: H::Binding) {
     let (mut reading, [left, right]) =
         Reading::open::<H, 2>(binding.clone(), [LEFT, RIGHT], Terms::PLAIN);
-    left.lend().await;
+    left.lend(KEY).await;
     let asked = binding.now();
     let declining = reading.taking(async |frame| {
         let mut frame = frame.clone();
@@ -2237,7 +2304,7 @@ pub async fn attempts_from_a_former_holder_run<H: Harness>(binding: H::Binding) 
     ];
     for (entry, progress) in cases {
         let (mut reading, site) = Reading::alone::<H>(binding.clone(), Terms::PLAIN);
-        site.lend().await;
+        site.lend(KEY).await;
         site.post(KEY, 1, How::Save).await;
         assert_eq!(reading.told().await.header.kind, Kind::Send);
         site.reclaim().await;
@@ -2255,7 +2322,7 @@ pub async fn attempts_without_an_answer_look_for_their_grain<H: Harness>(binding
     };
     for taken in [Err(Declined::Busy), Ok(())] {
         let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
-        site.lend().await;
+        site.lend(KEY).await;
         let entries = attempt([enter(1, How::Save)]);
         let taking = reading.taking(async |_| taken);
         let (progress, _) = join(site.attempt(entries.clone()), taking).await;
