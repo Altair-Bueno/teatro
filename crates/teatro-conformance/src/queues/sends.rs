@@ -15,6 +15,8 @@ use teatro::CallError;
 use teatro::GrainId;
 use teatro::LocalCallInto;
 use teatro::runtime::Fingerprint;
+use teatro::system::Fate;
+use teatro::system::OneWayId;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
@@ -78,6 +80,8 @@ use crate::directory;
 use crate::disarm;
 use crate::drains::lets_go;
 use crate::eventually;
+use crate::executor::Shuttable;
+use crate::executor::Shutting;
 use crate::hosted;
 use crate::once;
 use crate::refusals::in_time;
@@ -460,6 +464,51 @@ pub async fn offered_sends_that_come_back_keep_their_end<H: Harness>(binding: H:
     assert!(stays_quiet(&binding, &mut right).await, "it left again");
     assert_eq!(count(left, REFUSED).await, Ok(1));
     assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
+}
+
+/// A one-way message that is offered to a full grain, and whose task gets to
+/// run only once the message expired, does not leave and is reported once. It
+/// gives its turn back: another that the grain gives back later is offered, and
+/// no drain waits for it.
+pub async fn offers_overdue_in_the_spawner_give_their_turn_back<H: Harness>(binding: H::Binding) {
+    let key = 172;
+    let (binding, mut open, mut turned_away) = Shutting::new(binding);
+    let ((left, mut right, _third), running) = watched_draining::<Shuttable<H>>(
+        binding.clone(),
+        Role::Host,
+        offering(1),
+        Tuning::LOOSE,
+        (None, None, None, None, None),
+    );
+    let left = Client::new(left);
+    claim_as(left, RIGHT, key).await;
+    let mut first = add_one(key, Kind::Send);
+    first.header.ttl = Some(RESPONSE_TIMEOUT);
+    first.id = Some(OneWayId {
+        id: u64::MAX,
+        until: Duration::MAX,
+    });
+    binding.shut();
+    left.settle_local(RIGHT, first, Fate::Full, Duration::ZERO)
+        .await;
+    let away = <H::Binding as Binding>::Channels::recv(&mut turned_away);
+    let away = in_time(&binding, "handing over the task of the offer", away).await;
+    assert!(away.is_some(), "the binding is gone");
+    binding.sleep(RESPONSE_TIMEOUT).await;
+    let reopened = <H::Binding as Binding>::Channels::try_recv(&mut open);
+    assert!(reopened.is_some(), "the executor was open");
+    let reported = eventually(&binding, || async { count(left, REFUSED).await == Ok(1) });
+    assert!(reported.await, "nobody heard that it expired");
+    assert!(stays_quiet(&binding, &mut right).await, "it left");
+
+    assert!(sends(left, key, 2).await);
+    told::<Shutting<H::Binding>>(comes(&binding, &mut right).await, Err(Declined::Full));
+    let offer = comes(&binding, &mut right).await;
+    assert_eq!(offered::<Shutting<H::Binding>>(&offer), 2_u32.to_le_bytes());
+    told::<Shutting<H::Binding>>(offer, Ok(()));
+    assert_eq!(count(left, REFUSED).await, Ok(1), "it was reported twice");
+    let drained = in_time(&binding, "the drain", running.drain(DrainConfig::default())).await;
+    assert!(!drained.cut_short, "the drain waited for it: {drained:?}");
 }
 
 /// A one-way message that waited for a place, left, and comes back from a full

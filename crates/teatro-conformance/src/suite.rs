@@ -418,6 +418,7 @@ macro_rules! conformance_tests {
             waiting_sends_follow_a_grain_a_fenced_silo_lost,
             sends_waiting_for_a_full_grain_follow_it_home_from_a_drained_silo,
             waiting_sends_wait_for_room_at_home_too,
+            offers_overdue_in_the_spawner_give_their_turn_back,
             drains_wait_for_sends_to_a_full_grain,
             drains_give_up_firings_that_wait_for_a_full_grain,
             sends_whose_receipt_is_late_are_reported_once,
