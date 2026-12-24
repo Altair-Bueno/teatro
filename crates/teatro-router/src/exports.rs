@@ -106,21 +106,21 @@ pub enum Answer {
 pub enum Refusal {
     /// The session's credentials were refused, no authentication plug
     /// answered, or the border binding does not keep third parties from
-    /// [replaying](crate::Credentials::replay_protected) the peer's frames.
+    /// [replaying](crate::authenticate::Credentials::replay_protected) the peer's frames.
     Unauthenticated,
     /// The session's subject may not do this, the message is not exported,
     /// or no authorisation plug answered.
     Denied,
     /// The subject may do this only after a person confirms. Either this
     /// caller did not wait for that: the authorisation plug answered
-    /// [`Decision::Challenge`](crate::Decision::Challenge). Or it
-    /// [did](crate::Inbound::interactive), and the border stopped waiting, or
+    /// [`Decision::Challenge`](crate::authorize::Decision::Challenge). Or it
+    /// [did](crate::front::Inbound::interactive), and the border stopped waiting, or
     /// did not begin to: the session closed, its credentials expired, it had to
     /// authenticate again or took a refresh, or the silo drains. The message
     /// did not run, and a person may still be looking at a prompt about it.
     Challenged,
     /// The session closed, as when its credentials expired without a
-    /// refresh. Or it has to [authenticate again](crate::reauthenticate) and
+    /// refresh. Or it has to [authenticate again](crate::border::reauthenticate) and
     /// the frame brought no credentials.
     Closed,
     /// A capacity of the router was reached.
@@ -259,9 +259,9 @@ where
 }
 
 /// `key` of a grain of `J` in `codec`, as frames name it, in at most
-/// `size.limit` bytes: what [`Routes::key`](crate::Routes::key), a
-/// [`KeyRule::OneOf`](crate::KeyRule::OneOf) and an attribute that a
-/// [`KeyRule::EqualsAttribute`](crate::KeyRule::EqualsAttribute) compares with a
+/// `size.limit` bytes: what [`Routes::key`](crate::beyond::Routes::key), a
+/// [`KeyRule::OneOf`](crate::authorize::KeyRule::OneOf) and an attribute that a
+/// [`KeyRule::EqualsAttribute`](crate::authorize::KeyRule::EqualsAttribute) compares with a
 /// key are to be given. `codec` is the one of the border's exports, or, for a
 /// route, of the silo's cluster.
 ///
@@ -368,7 +368,7 @@ where
 ///
 /// ```
 /// use teatro_postcard::Postcard;
-/// use teatro_router::Exports;
+/// use teatro_router::border::Exports;
 /// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
 /// use teatro_tokio::Tokio;
 ///
@@ -407,7 +407,7 @@ where
 ///
 /// ```compile_fail,E0080
 /// use teatro_postcard::Postcard;
-/// use teatro_router::Exports;
+/// use teatro_router::border::Exports;
 /// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
 /// use teatro_tokio::Tokio;
 ///
@@ -446,7 +446,7 @@ where
 ///
 /// ```compile_fail,E0080
 /// use teatro_postcard::Postcard;
-/// use teatro_router::Exports;
+/// use teatro_router::border::Exports;
 /// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
 /// use teatro_tokio::Tokio;
 ///
@@ -543,8 +543,8 @@ impl<S: Silo> Exports<S> {
     /// Also let peers publish on the streams of topic `T`, with stream keys
     /// and items in `codec`: for a silo outside whose own
     /// [`Publisher`](teatro_silo::Publisher) of `T` reaches the streams through
-    /// this border. [`Grant::publish`](crate::Grant::publish) lets a peer do
-    /// it, and its [`KeyRule`](crate::KeyRule) ties the peer to streams of its
+    /// this border. [`Grant::publish`](crate::authorize::Grant::publish) lets a peer do
+    /// it, and its [`KeyRule`](crate::authorize::KeyRule) ties the peer to streams of its
     /// own.
     ///
     /// It takes [`Publish`] to a stream one way, and nothing else a stream
@@ -566,7 +566,7 @@ impl<S: Silo> Exports<S> {
     /// ```compile_fail,E0080
     /// use teatro_postcard::Postcard;
     /// use teatro::system::{Silos, StreamApi};
-    /// use teatro_router::Exports;
+    /// use teatro_router::border::Exports;
     /// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
     /// use teatro_tokio::Tokio;
     ///

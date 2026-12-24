@@ -58,10 +58,10 @@ use crate::identity::Identity;
 /// the table from before. Told in the other order, a session may authenticate
 /// by the old table in between. When the second step is forgotten or fails, a
 /// session goes by the old table for up to
-/// [`RouterConfig::reauthenticate_every`](crate::RouterConfig::reauthenticate_every).
+/// [`RouterConfig::reauthenticate_every`](crate::border::RouterConfig::reauthenticate_every).
 /// A border silo that was left out keeps its own table, and lets the peer in.
 ///
-/// A [`LocalBorder`](crate::LocalBorder) has no sessions to authenticate again:
+/// A [`LocalBorder`](crate::local::LocalBorder) has no sessions to authenticate again:
 /// it goes by the new table from the next frame on.
 ///
 /// The table lives as long as the silo, and is saved nowhere: the operator's
@@ -83,9 +83,9 @@ impl<B> AttributeTable<B> {
 
     /// Also give the peer `identity` a value `value` of the attribute `name`,
     /// besides those it has. A value that a
-    /// [`KeyRule::EqualsAttribute`](crate::KeyRule::EqualsAttribute) compares
+    /// [`KeyRule::EqualsAttribute`](crate::authorize::KeyRule::EqualsAttribute) compares
     /// with a key must be encoded in the codec of the border's exports, as
-    /// [`encoded_key`](crate::encoded_key) does.
+    /// [`encoded_key`](crate::border::encoded_key) does.
     #[must_use]
     pub fn attribute(
         mut self,
@@ -104,7 +104,7 @@ impl<B> AttributeTable<B> {
     /// Also refuse the peer `identity`, whatever attributes it has and however
     /// long its credentials are good. A peer that the table merely does not
     /// list has no attributes and may still do what a
-    /// [`Rule`](crate::Rule) grants to everybody.
+    /// [`Rule`](crate::authorize::Rule) grants to everybody.
     #[must_use]
     pub fn revoke(mut self, identity: impl Into<Vec<u8>>) -> Self {
         self.revoked.insert(Identity(identity.into()));

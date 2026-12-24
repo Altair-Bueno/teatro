@@ -51,7 +51,7 @@ struct Known<P> {
 /// Which grains live beyond a silo's own domain, and at which peers: those of
 /// an interface under one key, or under every key. The operator's
 /// configuration, held by a [`RouteTable`] for its silo's
-/// [`Beyond`](crate::Beyond).
+/// [`Beyond`](crate::beyond::Beyond).
 ///
 /// A route needs at least one peer. Several are borders of one domain, any of
 /// which reaches the grain.
@@ -94,7 +94,7 @@ impl<P> Routes<P> {
 
     /// Also find the grain of `J` under `key` at `peer`, or at one of
     /// `others`. The key is encoded in the codec of the silo's cluster, as
-    /// [`encoded_key`](crate::encoded_key) does.
+    /// [`encoded_key`](crate::border::encoded_key) does.
     #[must_use]
     pub fn key<J: GrainInterface<Placement: Remote>>(
         mut self,
@@ -128,7 +128,7 @@ impl<P> Routes<P> {
     }
 }
 
-/// The [`Routes`] of one silo, which its [`Beyond`](crate::Beyond) asks for
+/// The [`Routes`] of one silo, which its [`Beyond`](crate::beyond::Beyond) asks for
 /// each grain it is asked about. A [`RouteTable`] serves it.
 ///
 /// Only the silo's own code reaches it, so no peer changes or reads a route.
@@ -187,7 +187,7 @@ impl<P: Send + 'static> Message for FindRoute<P> {
 }
 
 /// The grain that holds a silo's [`Routes`]: pin one next to every
-/// [`Beyond`](crate::Beyond), with the routes the silo starts with.
+/// [`Beyond`](crate::beyond::Beyond), with the routes the silo starts with.
 ///
 /// The table lives as long as the silo, and is saved nowhere: the operator's
 /// code gives the current one as it starts a silo.

@@ -14,7 +14,7 @@ use crate::authorize::Grant;
 /// of its crate or system.
 ///
 /// ```
-/// use teatro_router::Scheme;
+/// use teatro_router::authenticate::Scheme;
 ///
 /// /// The unique name a D-Bus message bus gave the sender, such as `:1.42`,
 /// /// in UTF-8.
@@ -81,7 +81,7 @@ pub struct Credentials {
     /// not for its early data (0-RTT).
     ///
     /// The router refuses frames and refreshes with `false` as
-    /// [unauthenticated](crate::Refusal::Unauthenticated), and leaves an open
+    /// [unauthenticated](crate::front::Refusal::Unauthenticated), and leaves an open
     /// session under the same key as it is. A binding whose transport does
     /// not protect them has to do it itself, as with a window of counters it
     /// checks once it authenticated the frame, or cannot be a border. A
@@ -112,7 +112,7 @@ impl Credentials {
 /// Who a peer is, as opaque bytes: a SPIFFE ID, a certificate fingerprint,
 /// the `sub` claim of a token. The core only compares, hashes and clones
 /// it, and bounds its length with
-/// [`RouterConfig::max_identity_len`](crate::RouterConfig::max_identity_len).
+/// [`RouterConfig::max_identity_len`](crate::border::RouterConfig::max_identity_len).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Identity(pub Vec<u8>);
 
@@ -121,7 +121,7 @@ pub struct Identity(pub Vec<u8>);
 /// authorisation plug, and a [`KeyRule::EqualsAttribute`] compares a key
 /// with them.
 ///
-/// [`KeyRule::EqualsAttribute`]: crate::KeyRule::EqualsAttribute
+/// [`KeyRule::EqualsAttribute`]: crate::authorize::KeyRule::EqualsAttribute
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Attributes(pub Vec<(Vec<u8>, Vec<u8>)>);
 
@@ -154,7 +154,7 @@ pub struct Subject {
     /// opened, plus [`RouterConfig::refresh_grace`], unless the peer
     /// refreshes it first.
     ///
-    /// [`RouterConfig::refresh_grace`]: crate::RouterConfig::refresh_grace
+    /// [`RouterConfig::refresh_grace`]: crate::border::RouterConfig::refresh_grace
     pub renew_after: Option<Duration>,
 }
 
@@ -165,8 +165,8 @@ pub struct Refused;
 
 /// Establishes who a peer is from the [`Credentials`] its border binding
 /// hands over: once per session, once per refresh, and again whenever a session
-/// [has to](crate::RouterConfig::reauthenticate_every), never per message. A
-/// [`LocalBorder`](crate::LocalBorder) has no sessions and asks about every
+/// [has to](crate::border::RouterConfig::reauthenticate_every), never per message. A
+/// [`LocalBorder`](crate::local::LocalBorder) has no sessions and asks about every
 /// frame.
 ///
 /// What it answers then decides whether a peer goes on: its new attributes
@@ -180,9 +180,9 @@ pub struct Refused;
 /// the application's own, such as one asking an external identity provider.
 ///
 /// A plug has to bound its own work. The router stops waiting after
-/// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout), or
+/// [`RouterConfig::plug_timeout`](crate::border::RouterConfig::plug_timeout), or
 /// sooner when the session closes or
-/// [yields](crate::RouterConfig::authenticating_yields_after), but nothing
+/// [yields](crate::border::RouterConfig::authenticating_yields_after), but nothing
 /// tells the plug: a query it already took runs to its end, and one still in
 /// its mailbox runs when its turn comes, for an answer nobody reads. As a
 /// pinned grain runs its queries alongside each other, more of them may be
@@ -195,7 +195,7 @@ pub struct Refused;
 /// [cut short](teatro_silo::Drained::cut_short): by its window, or, without
 /// one, once nothing it waits for finished for a response timeout.
 ///
-/// [`RouterConfig::authenticating_per_shard`]: crate::RouterConfig::authenticating_per_shard
+/// [`RouterConfig::authenticating_per_shard`]: crate::border::RouterConfig::authenticating_per_shard
 #[teatro::interface(
     name = "teatro.router.authenticate",
     version = 1,

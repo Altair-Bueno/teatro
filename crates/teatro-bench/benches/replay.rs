@@ -35,7 +35,7 @@ use teatro_conformance::KitLink;
 use teatro_fixtures::Scratch;
 use teatro_fixtures::ScratchSetup;
 use teatro_postcard::Postcard;
-use teatro_router::Alone;
+use teatro_router::beyond::Alone;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::ChannelApi;

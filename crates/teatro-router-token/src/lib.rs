@@ -34,15 +34,15 @@ use teatro::LocalQuery;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::runtime::Encode;
-use teatro_router::Attributes;
-use teatro_router::Authenticate;
-use teatro_router::AuthenticateApi;
-use teatro_router::Credentials;
-use teatro_router::Grant;
-use teatro_router::Identity;
-use teatro_router::Refused;
-use teatro_router::Scheme;
-use teatro_router::Subject;
+use teatro_router::authenticate::Attributes;
+use teatro_router::authenticate::Authenticate;
+use teatro_router::authenticate::AuthenticateApi;
+use teatro_router::authenticate::Credentials;
+use teatro_router::authenticate::Identity;
+use teatro_router::authenticate::Refused;
+use teatro_router::authenticate::Scheme;
+use teatro_router::authenticate::Subject;
+use teatro_router::authorize::Grant;
 use teatro_silo::FrameSize;
 use teatro_silo::encode_growing;
 
@@ -93,7 +93,7 @@ impl fmt::Debug for ClaimAttribute {
 impl ClaimAttribute {
     /// Claim `claim`, read as a `T` and encoded in `codec`, becomes
     /// attribute `attribute`: what a
-    /// [`KeyRule::EqualsAttribute`](teatro_router::KeyRule::EqualsAttribute)
+    /// [`KeyRule::EqualsAttribute`](teatro_router::authorize::KeyRule::EqualsAttribute)
     /// needs
     /// when `T` is the key of an interface and `codec` the one its exports
     /// use. A claim that is not a `T` gives no attribute.
@@ -215,7 +215,7 @@ pub struct TokenAuthenticatorConfig {
 /// token's signature with the keys of its config, checks its `iss`, `aud`,
 /// `exp` and `nbf`, the last two against the silo's clock, and maps its
 /// claims to the subject: the identity, attributes, and the grants of its
-/// scopes, which [`GrantsFromSubject`](teatro_router::GrantsFromSubject) then
+/// scopes, which [`GrantsFromSubject`](teatro_router::authorize::GrantsFromSubject) then
 /// enforces. The subject's [`renew_after`](Subject::renew_after) is the
 /// time left until `exp`, plus the leeway.
 ///
@@ -236,7 +236,7 @@ pub struct TokenAuthenticatorConfig {
 /// or its subject, and refuses it then. It leaves the rest to
 /// [`subject`](Self::subject). The list belongs in a grain that the plug asks,
 /// which the operator's code changes. Then
-/// [`reauthenticate`](teatro_router::reauthenticate) has the open sessions ask the plug
+/// [`reauthenticate`](teatro_router::border::reauthenticate) has the open sessions ask the plug
 /// again.
 #[derive_where(Debug)]
 #[derive(LocalDispatch, Dispatch)]

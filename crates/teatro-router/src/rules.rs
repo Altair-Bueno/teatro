@@ -58,13 +58,13 @@ pub struct RulePolicyConfig {
 ///
 /// The rules are fixed as it is pinned. What a peer may do changes with its
 /// attributes, which the authentication plug gives anew when the peer
-/// [authenticates again](crate::reauthenticate), as the
+/// [authenticates again](crate::border::reauthenticate), as the
 /// `CertificateAuthenticator` of `teatro-router-certificate` does from a table
 /// that the operator's code replaces. Rules that have to change while the
 /// border runs need a policy of the application's own.
 ///
 /// It does not read the subject's own [`grants`](Subject::grants), which
-/// [`GrantsFromSubject`](crate::GrantsFromSubject) enforces.
+/// [`GrantsFromSubject`](crate::authorize::GrantsFromSubject) enforces.
 ///
 /// ```ignore
 /// let own = || KeyRule::EqualsAttribute(b"device".to_vec());

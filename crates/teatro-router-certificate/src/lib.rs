@@ -2,7 +2,7 @@
 //! [`teatro-router`](teatro_router) for peers that present a client
 //! certificate: [`CertificateAuthenticator`].
 //!
-//! It asks the [`AttributeTable`](teatro_router::AttributeTable) of
+//! It asks the [`AttributeTable`](teatro_router::authorize::AttributeTable) of
 //! `teatro-router` what the border's operator knows about each peer. Pin both,
 //! and route [`AuthenticateApi`] to the authenticator and [`AttributesApi`] to
 //! the table.
@@ -26,19 +26,19 @@ use teatro::LocalDispatch;
 use teatro::LocalQuery;
 use teatro::Pinned;
 use teatro::Query;
-use teatro_router::Attributes;
-use teatro_router::AttributesApi;
-use teatro_router::Authenticate;
-use teatro_router::AuthenticateApi;
-use teatro_router::Credentials;
-use teatro_router::FindAttributes;
-use teatro_router::FrontName;
-use teatro_router::Identity;
-use teatro_router::Reach;
-use teatro_router::Refused;
-use teatro_router::Scheme;
-use teatro_router::Subject;
-use teatro_router::Vouched;
+use teatro_router::authenticate::Attributes;
+use teatro_router::authenticate::Authenticate;
+use teatro_router::authenticate::AuthenticateApi;
+use teatro_router::authenticate::Credentials;
+use teatro_router::authenticate::FrontName;
+use teatro_router::authenticate::Identity;
+use teatro_router::authenticate::Refused;
+use teatro_router::authenticate::Scheme;
+use teatro_router::authenticate::Subject;
+use teatro_router::authenticate::Vouched;
+use teatro_router::authorize::AttributesApi;
+use teatro_router::authorize::FindAttributes;
+use teatro_router::front::Reach;
 use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::Route;
@@ -84,11 +84,11 @@ pub struct CertificateAuthenticatorConfig {
 /// under those roots decides who a peer is.
 ///
 /// The certificate grants nothing: the subject has the attributes that the
-/// border's [`AttributeTable`](teatro_router::AttributeTable) lists for its
-/// identity, and a policy such as [`RulePolicy`](teatro_router::RulePolicy)
+/// border's [`AttributeTable`](teatro_router::authorize::AttributeTable) lists for its
+/// identity, and a policy such as [`RulePolicy`](teatro_router::authorize::RulePolicy)
 /// decides what it may do. A peer that the table revokes is refused, and so is
 /// every peer while the table gives no answer. The table is asked each time, so
-/// [replacing](teatro_router::AttributeTable#changing-it-while-the-border-runs)
+/// [replacing](teatro_router::authorize::AttributeTable#changing-it-while-the-border-runs)
 /// it cuts a peer off, or changes what it may do. The subject's
 /// [`renew_after`](Subject::renew_after) is the time left until the
 /// certificate's `notAfter`. An expired one is refused.
@@ -130,7 +130,7 @@ impl<B> CertificateAuthenticator<B> {
     }
 
     /// The subject `credentials` establish at `now`, the time since the
-    /// Unix epoch, before the [`AttributeTable`](teatro_router::AttributeTable)
+    /// Unix epoch, before the [`AttributeTable`](teatro_router::authorize::AttributeTable)
     /// was asked: without
     /// attributes, and also when it is revoked.
     ///

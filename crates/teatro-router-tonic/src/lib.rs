@@ -21,23 +21,23 @@ use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::Wanted;
-use teatro_router::Answer;
-use teatro_router::Arrived;
-use teatro_router::AuthenticateApi;
-use teatro_router::AuthorizeApi;
-use teatro_router::ChannelsOf;
-use teatro_router::Credentials;
-use teatro_router::Inbound;
-use teatro_router::LocalBorderApi;
-use teatro_router::OutsideFrame;
-use teatro_router::Reach;
-use teatro_router::Refusal;
-use teatro_router::RouterConfig;
-use teatro_router::Scheme;
-use teatro_router::SessionKey;
-use teatro_router::SessionsApi;
-use teatro_router::Vouched;
-use teatro_router::shard_of;
+use teatro_router::authenticate::AuthenticateApi;
+use teatro_router::authenticate::Credentials;
+use teatro_router::authenticate::Scheme;
+use teatro_router::authenticate::Vouched;
+use teatro_router::authorize::AuthorizeApi;
+use teatro_router::border::RouterConfig;
+use teatro_router::border::SessionsApi;
+use teatro_router::front::Answer;
+use teatro_router::front::ChannelsOf;
+use teatro_router::front::Inbound;
+use teatro_router::front::OutsideFrame;
+use teatro_router::front::Reach;
+use teatro_router::front::Refusal;
+use teatro_router::front::SessionKey;
+use teatro_router::front::shard_of;
+use teatro_router::local::Arrived;
+use teatro_router::local::LocalBorderApi;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
@@ -76,7 +76,7 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// the border opens no connection to a peer, whatever address the peer names.
 /// So does the outcome of a [`call_into`](teatro::LocalCallInto): the router
 /// takes such a message as a call, for which it needs a grant to
-/// [call](teatro_router::Grant::call), and never learns where the outcome goes.
+/// [call](teatro_router::authorize::Grant::call), and never learns where the outcome goes.
 ///
 /// A silo outside has to call the border itself: a call another silo sent on
 /// for it may run, but its reply finds no way back, and its caller hears that
@@ -98,7 +98,7 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// not close with any of them: it ends once it was idle for
 /// [`RouterConfig::session_idle`], when the certificate expires, or when the
 /// plug refuses it as the session has to
-/// [authenticate again](teatro_router::reauthenticate), also over connections that stay
+/// [authenticate again](teatro_router::border::reauthenticate), also over connections that stay
 /// open. A peer that
 /// renews its certificate gets another session as it connects with the new one,
 /// and calls it made under the old one are still answered.
@@ -162,7 +162,7 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// [Drain](teatro_silo::Running::drain) the border silo while this still
 /// serves, then resolve `shutdown`: the server ends once it wrote the answers
 /// it owes, or [`OutsideConfig::shutdown_grace`] later, if a peer does not read
-/// them. See [`pin_sessions`](teatro_router::pin_sessions).
+/// them. See [`pin_sessions`](teatro_router::border::pin_sessions).
 ///
 /// # Errors
 ///
@@ -185,7 +185,7 @@ where
 }
 
 /// [`serve`], for a border silo that keeps its grains on one thread, and hands
-/// each frame to its [`LocalBorder`](teatro_router::LocalBorder) instead of a session.
+/// each frame to its [`LocalBorder`](teatro_router::local::LocalBorder) instead of a session.
 ///
 /// The plugs of the border `B` say who may be let in this way. `listener`
 /// verifies the certificates as for [`serve`], the plug gets them as
@@ -193,7 +193,7 @@ where
 /// thread of the silo.
 ///
 /// `config` bounds the requests of one connection, and
-/// [`LocalBorderConfig::open_frames`](teatro_router::LocalBorderConfig::open_frames)
+/// [`LocalBorderConfig::open_frames`](teatro_router::local::LocalBorderConfig::open_frames)
 /// those of all together. Stop as with [`serve`]: drain the silo while this
 /// still serves, then resolve `shutdown`.
 ///
@@ -215,7 +215,7 @@ where
         .await
 }
 
-/// Hand a frame to the silo's [`LocalBorder`](teatro_router::LocalBorder), wait for
+/// Hand a frame to the silo's [`LocalBorder`](teatro_router::local::LocalBorder), wait for
 /// what becomes of it, and say so.
 async fn handle_local<B: 'static, S>(
     silo: &'static S,
@@ -421,8 +421,8 @@ mod tests {
     use teatro::system::Header;
     use teatro::system::Kind;
     use teatro::system::Wanted;
-    use teatro_router::Answer;
-    use teatro_router::Refusal;
+    use teatro_router::front::Answer;
+    use teatro_router::front::Refusal;
 
     use super::NotTaken;
     use super::Waits;

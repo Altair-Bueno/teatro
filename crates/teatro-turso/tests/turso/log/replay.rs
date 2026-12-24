@@ -56,7 +56,7 @@ use teatro_fixtures::part;
 use teatro_fixtures::rerun;
 use teatro_fixtures::tell;
 use teatro_postcard::Postcard;
-use teatro_router::Alone;
+use teatro_router::beyond::Alone;
 use teatro_silo::Awaiting;
 use teatro_silo::Boot;
 use teatro_silo::ChannelApi;

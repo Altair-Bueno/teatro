@@ -11,16 +11,16 @@ use core::task::Waker;
 use core::time::Duration;
 
 use teatro::Message as _;
-use teatro_router::Answer;
-use teatro_router::Credentials;
-use teatro_router::Decision;
-use teatro_router::KeyRule;
-use teatro_router::Reauthenticate;
-use teatro_router::Refusal;
-use teatro_router::Refused;
-use teatro_router::RouterConfig;
-use teatro_router::Subject;
-use teatro_router::reauthenticate;
+use teatro_router::authenticate::Credentials;
+use teatro_router::authenticate::Refused;
+use teatro_router::authenticate::Subject;
+use teatro_router::authorize::Decision;
+use teatro_router::authorize::KeyRule;
+use teatro_router::border::Reauthenticate;
+use teatro_router::border::RouterConfig;
+use teatro_router::border::reauthenticate;
+use teatro_router::front::Answer;
+use teatro_router::front::Refusal;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::DrainConfig;
@@ -161,7 +161,7 @@ impl Bus {
     }
 }
 
-fn add(key: u32) -> teatro_router::OutsideFrame {
+fn add(key: u32) -> teatro_router::front::OutsideFrame {
     call(key, &Add { n: 1 })
 }
 

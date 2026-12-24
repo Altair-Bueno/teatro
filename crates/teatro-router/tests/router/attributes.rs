@@ -1,8 +1,8 @@
 //! What a border's table of attributes lists.
 
-use teatro_router::AttributeTable;
-use teatro_router::Attributes;
-use teatro_router::Identity;
+use teatro_router::authenticate::Attributes;
+use teatro_router::authenticate::Identity;
+use teatro_router::authorize::AttributeTable;
 use teatro_router_fixtures::peers::EIGHT;
 use teatro_router_fixtures::peers::SEVEN;
 use teatro_router_fixtures::peers::STRANGER;

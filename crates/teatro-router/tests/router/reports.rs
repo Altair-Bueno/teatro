@@ -16,12 +16,12 @@ use core::task::Poll;
 use core::task::Waker;
 use core::time::Duration;
 
-use teatro_router::Answer;
-use teatro_router::Decision;
-use teatro_router::Refusal;
-use teatro_router::Refused;
-use teatro_router::RouterConfig;
-use teatro_router::Subject;
+use teatro_router::authenticate::Refused;
+use teatro_router::authenticate::Subject;
+use teatro_router::authorize::Decision;
+use teatro_router::border::RouterConfig;
+use teatro_router::front::Answer;
+use teatro_router::front::Refusal;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::DrainConfig;

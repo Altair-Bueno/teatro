@@ -1,3 +1,5 @@
+//! What a peer may do.
+
 use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::future::Future;
@@ -21,12 +23,19 @@ use teatro::system::Publish;
 use teatro::system::StreamApi;
 use teatro::system::Topic;
 
-use crate::Refusal;
+pub use crate::attributes::AttributeTable;
+pub use crate::attributes::AttributesApi;
+pub use crate::attributes::FindAttributes;
+pub use crate::attributes::ReplaceAttributes;
+use crate::exports::Refusal;
 use crate::identity::Attributes;
 use crate::identity::Identity;
 use crate::identity::Scheme;
 use crate::identity::Subject;
 use crate::identity::Vouched;
+pub use crate::rules::Rule;
+pub use crate::rules::RulePolicy;
+pub use crate::rules::RulePolicyConfig;
 
 /// What a peer asks to do with a grain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,7 +79,7 @@ pub struct Resource {
     /// The message.
     pub message: Fingerprint,
     /// The name of the interface, its
-    /// [`GrainInterface::NAME`](teatro::GrainInterface::NAME). For a published
+    /// [`GrainInterface::NAME`]. For a published
     /// topic it is the topic's [`NAMESPACE`](Topic::NAMESPACE), which the
     /// border exports it by, and not that of its streams.
     pub interface_name: &'static str,
@@ -92,11 +101,11 @@ pub struct Context {
     /// Who vouched for what it presented.
     pub vouched: Vouched,
     /// How many times the session's subject was replaced, by a refresh or by
-    /// [authenticating again](crate::reauthenticate).
+    /// [authenticating again](crate::border::reauthenticate).
     pub epoch: u64,
     /// Whether the plug may ask a person to confirm this message, whose
     /// caller waits for that, for up to
-    /// [`RouterConfig::person_timeout`](crate::RouterConfig::person_timeout).
+    /// [`RouterConfig::person_timeout`](crate::border::RouterConfig::person_timeout).
     /// Only a question with a [key](Resource::key) says so: one without
     /// stands for many messages, so a plug that needs a person answers it
     /// with [`Decision::AskEach`], and is asked again with the key.
@@ -109,7 +118,7 @@ pub struct Context {
 ///
 /// Keys are compared as their encoding in the codec of the border's
 /// exports, so a value meant to match one, such as an attribute, must be
-/// encoded in that codec too, as [`encoded_key`](crate::encoded_key) does.
+/// encoded in that codec too, as [`encoded_key`](crate::border::encoded_key) does.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeyRule {
     /// Every key.
@@ -146,7 +155,7 @@ impl KeyRule {
 /// The core first asks about a message type, with no
 /// [key](Resource::key), and keeps the answer for as long as the session
 /// keeps its subject: a refresh drops it, and so does
-/// [authenticating again](crate::reauthenticate). Only
+/// [authenticating again](crate::border::reauthenticate). Only
 /// [`AskEach`](Self::AskEach) has the core ask about each message, with its
 /// key. An answer to such a question covers that one message and is not kept.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -160,7 +169,7 @@ pub enum Decision {
     Permit(KeyRule),
     /// Ask about each message, with its key. A plug that would otherwise
     /// prompt a person at both questions answers the first one with this.
-    /// Up to [`RouterConfig::decision_backlog`](crate::RouterConfig::decision_backlog)
+    /// Up to [`RouterConfig::decision_backlog`](crate::border::RouterConfig::decision_backlog)
     /// messages of a session wait for such answers, and those beyond it are
     /// refused as [busy](Refusal::Busy). In answer to a question with a key,
     /// this denies.
@@ -228,7 +237,7 @@ impl Grant {
     }
 
     /// Allow publishing on the streams of topic `T` whose keys `keys` covers,
-    /// as [`Exports::publish`](crate::Exports::publish) exports it.
+    /// as [`Exports::publish`](crate::border::Exports::publish) exports it.
     #[must_use]
     pub fn publish<T: Topic>(keys: KeyRule) -> Self {
         Self::of::<StreamApi<T>, Publish<T>>(Action::Send, keys)
@@ -256,16 +265,16 @@ impl Grant {
 /// action, with no key, and keeps the answer for the session, as [`Decision`]
 /// tells; the [`KeyRule`] of a permit is then checked by the core on every
 /// message. When a plug does not answer within
-/// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout), the
+/// [`RouterConfig::plug_timeout`](crate::border::RouterConfig::plug_timeout), the
 /// messages that waited are refused as [`Refusal::Denied`], but that is not
-/// kept: the next one asks again. A [`LocalBorder`](crate::LocalBorder) has no
+/// kept: the next one asks again. A [`LocalBorder`](crate::local::LocalBorder) has no
 /// sessions: it asks about every frame, with its key.
 ///
 /// # Asking a person
 ///
 /// A plug may ask a person to confirm a message, but only when
 /// [`Context::interactive`] says that the caller waits for that. It then has
-/// [`RouterConfig::person_timeout`](crate::RouterConfig::person_timeout) to
+/// [`RouterConfig::person_timeout`](crate::border::RouterConfig::person_timeout) to
 /// answer. When a person is needed and the caller does not wait, it answers
 /// [`Decision::Challenge`]. No person is asked twice about one message: when
 /// the router stops waiting, as below, it refuses such a message as
@@ -273,16 +282,16 @@ impl Grant {
 /// anew, which is another message. How often a peer may bother a person is for
 /// the plug to bound: the router bounds only how many messages of a session
 /// wait at once, by
-/// [`RouterConfig::decision_backlog`](crate::RouterConfig::decision_backlog).
+/// [`RouterConfig::decision_backlog`](crate::border::RouterConfig::decision_backlog).
 /// One beyond that is refused as [`Refusal::Busy`], and nobody is asked.
 ///
 /// # When nobody waits any more
 ///
 /// The router also stops waiting when the session closes, or when a refresh or
-/// [authenticating again](crate::reauthenticate) drops its decisions, and then
+/// [authenticating again](crate::border::reauthenticate) drops its decisions, and then
 /// asks again about what no person was asked about. Nothing tells the plug that
 /// nobody waits any more: it has to bound its own work, as an
-/// [`AuthenticateApi`](crate::AuthenticateApi) does. A query it already took
+/// [`AuthenticateApi`](crate::authenticate::AuthenticateApi) does. A query it already took
 /// runs to its end. A
 /// [drain](teatro_silo::Running::drain) of the border silo waits for such a
 /// query too. One that does not end has the drain
@@ -293,7 +302,7 @@ impl Grant {
 /// its silo drains, for instance with
 /// [`Boot::on_drain`](teatro_silo::Boot::on_drain). The router gives up a
 /// message that waits for a person
-/// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout) after the
+/// [`RouterConfig::plug_timeout`](crate::border::RouterConfig::plug_timeout) after the
 /// drain began, but the drain goes on waiting for the prompt.
 #[teatro::interface(
     name = "teatro.router.authorize",

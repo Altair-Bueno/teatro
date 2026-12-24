@@ -65,7 +65,7 @@ use crate::identity::Vouched;
 ///
 /// The router does not compare the credentials of a later frame with those the
 /// session was opened with: it takes whoever sends under the key for the peer
-/// it authenticated. So a key has to cover [who vouched](crate::Credentials::vouched)
+/// it authenticated. So a key has to cover [who vouched](crate::authenticate::Credentials::vouched)
 /// and for whom. **Two peers behind one front must never share a key**, such as
 /// one named after the link to a bus or a proxy that several of them go
 /// through.
@@ -390,7 +390,10 @@ impl<S: Border<B>, B: 'static> Drop for Admitted<S, B> {
 /// routes:
 ///
 /// ```
-/// # use teatro_router::{AuthenticateApi, AuthorizeApi, Border, SessionsApi};
+/// # use teatro_router::authenticate::AuthenticateApi;
+/// # use teatro_router::authorize::AuthorizeApi;
+/// # use teatro_router::border::SessionsApi;
+/// # use teatro_router::front::Border;
 /// # use teatro_silo::{Host, Silo, SiloConfig, Standalone, routes};
 /// # use teatro_tokio::{Tokio, TokioChannels};
 /// struct Plant;
@@ -422,7 +425,10 @@ impl<S: Border<B>, B: 'static> Drop for Admitted<S, B> {
 /// With no authorisation plug but that of another border, it does not:
 ///
 /// ```compile_fail,E0277
-/// # use teatro_router::{AuthenticateApi, AuthorizeApi, Border, SessionsApi};
+/// # use teatro_router::authenticate::AuthenticateApi;
+/// # use teatro_router::authorize::AuthorizeApi;
+/// # use teatro_router::border::SessionsApi;
+/// # use teatro_router::front::Border;
 /// # use teatro_silo::{Host, Silo, SiloConfig, Standalone, routes};
 /// # use teatro_tokio::{Tokio, TokioChannels};
 /// struct Plant;
@@ -912,7 +918,7 @@ impl<S: Silo, B: 'static> Sessions<S, B> {
 /// `0..config.session_shards`, proxying what `exports` lists, for the silo's
 /// route of [`SessionsApi<_, B>`](SessionsApi).
 ///
-/// Do not export to a peer what this domain [routes](crate::Beyond) back to
+/// Do not export to a peer what this domain [routes](crate::beyond::Beyond) back to
 /// that peer. Each message is sent anew from here, with new hops and a new time
 /// to live, so between two borders that do it goes round for ever, and nobody
 /// hears that it is lost.

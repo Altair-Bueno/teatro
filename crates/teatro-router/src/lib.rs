@@ -13,7 +13,7 @@
 //! The router keeps a session for each peer. A border binding, such as the
 //! HTTP front-end of the crate `teatro-router-http`, hands each frame it reads
 //! to the session with the [`Credentials`] the peer presented, saying who
-//! already [vouched](Vouched) for them. Then, unless the border is a
+//! already [vouched](authenticate::Vouched) for them. Then, unless the border is a
 //! [`LocalBorder`], which has no sessions and asks both plugs about every
 //! frame:
 //!
@@ -26,10 +26,10 @@
 //!   plug is asked the first time a session uses a message, and its
 //!   [`Decision`] is kept for the session; the [`KeyRule`] of a permit is
 //!   checked by the router on every message. A plug may instead have itself
-//!   asked about [each message](Decision::AskEach), and may
-//!   [challenge](Decision::Challenge) what a person has to confirm first.
-//!   Credentials that carry their own authorisation, such as the scopes of a
-//!   token, decide through [`GrantsFromSubject`].
+//!   asked about [each message](authorize::Decision::AskEach), and may
+//!   [challenge](authorize::Decision::Challenge) what a person has to confirm
+//!   first. Credentials that carry their own authorisation, such as the scopes
+//!   of a token, decide through [`GrantsFromSubject`].
 //! - **Default deny.** A message is proxied only if the border [`Exports`] it,
 //!   and a plug permits it for its key. No answer from a plug within
 //!   [`RouterConfig::plug_timeout`], or [`RouterConfig::person_timeout`] when
@@ -78,8 +78,8 @@
 //! A silo may have several borders, such as one for devices that certificates
 //! name and one for operators with tokens. A marker type of the application's
 //! names each: it is the `B` of [`AuthenticateApi<B>`], [`AuthorizeApi<B>`]
-//! and [`SessionsApi<K, B>`](SessionsApi), or of
-//! [`LocalBorderApi<K, B>`](LocalBorderApi), and what starts or serves a border
+//! and [`SessionsApi<K, B>`](border::SessionsApi), or of
+//! [`LocalBorderApi<K, B>`](local::LocalBorderApi), and what starts or serves a border
 //! takes it. A silo that has one border names it too. See [`Border`].
 //!
 //! Apart between the borders of a silo are the plugs, the sessions with their
@@ -106,7 +106,7 @@
 //!   they let in.
 //!
 //! Each silo's routes are in its [`RouteTable`], which its operator's code
-//! replaces while the silo runs: see [`Beyond`](Beyond#changing-routes).
+//! replaces while the silo runs: see [`Beyond`](beyond::Beyond#changing-routes).
 //!
 //! Neither writes into the other's directory, so an edge can claim, fence or
 //! forge nothing in the cloud. In return, the cloud has to be able to dial the
@@ -145,6 +145,38 @@
 //! - `teatro-router-certificate`: the authentication plug for client
 //!   certificates.
 //! - `teatro-router-token`: the authentication plug for JSON Web Tokens.
+//!
+//! [`AttributeTable`]: authorize::AttributeTable
+//! [`AuthenticateApi`]: authenticate::AuthenticateApi
+//! [`AuthenticateApi<B>`]: authenticate::AuthenticateApi
+//! [`Attributes`]: authenticate::Attributes
+//! [`AuthorizeApi`]: authorize::AuthorizeApi
+//! [`AuthorizeApi<B>`]: authorize::AuthorizeApi
+//! [`Beyond`]: beyond::Beyond
+//! [`Border`]: front::Border
+//! [`Credentials`]: authenticate::Credentials
+//! [`Credentials::replay_protected`]: authenticate::Credentials::replay_protected
+//! [`Decision`]: authorize::Decision
+//! [`Exports`]: border::Exports
+//! [`Exports::publish`]: border::Exports::publish
+//! [`Grant`]: authorize::Grant
+//! [`GrantsFromSubject`]: authorize::GrantsFromSubject
+//! [`Identity`]: authenticate::Identity
+//! [`KeyRule`]: authorize::KeyRule
+//! [`LocalBorder`]: local::LocalBorder
+//! [`PermitExported`]: authorize::PermitExported
+//! [`RouteTable`]: beyond::RouteTable
+//! [`RouterConfig::authenticating_per_shard`]: border::RouterConfig::authenticating_per_shard
+//! [`RouterConfig::person_timeout`]: border::RouterConfig::person_timeout
+//! [`RouterConfig::plug_timeout`]: border::RouterConfig::plug_timeout
+//! [`RouterConfig::reauthenticate_every`]: border::RouterConfig::reauthenticate_every
+//! [`RouterConfig::refresh_grace`]: border::RouterConfig::refresh_grace
+//! [`RulePolicy`]: authorize::RulePolicy
+//! [`Scheme`]: authenticate::Scheme
+//! [`Subject`]: authenticate::Subject
+//! [`Subject::renew_after`]: authenticate::Subject::renew_after
+//! [`pin_sessions`]: border::pin_sessions
+//! [`reauthenticate`]: border::reauthenticate
 #![no_std]
 #![expect(
     clippy::redundant_pub_crate,
@@ -153,75 +185,17 @@
 
 extern crate alloc;
 
+pub mod authenticate;
+pub mod authorize;
+pub mod beyond;
+pub mod border;
+pub mod front;
+pub mod local;
+
 mod attributes;
-mod authorize;
-mod beyond;
 mod config;
 mod exports;
 mod identity;
-mod local;
 mod routes;
 mod rules;
 mod session;
-
-pub use attributes::AttributeTable;
-pub use attributes::AttributesApi;
-pub use attributes::FindAttributes;
-pub use attributes::ReplaceAttributes;
-pub use authorize::Action;
-pub use authorize::AuthorizeApi;
-pub use authorize::Context;
-pub use authorize::Decide;
-pub use authorize::Decision;
-pub use authorize::Grant;
-pub use authorize::GrantsFromSubject;
-pub use authorize::KeyRule;
-pub use authorize::PermitExported;
-pub use authorize::Resource;
-pub use beyond::Alone;
-pub use beyond::Beyond;
-pub use config::RouterConfig;
-pub use exports::Answer;
-pub use exports::ChannelsOf;
-pub use exports::Exported;
-pub use exports::Exports;
-pub use exports::Reach;
-pub use exports::Refusal;
-pub use exports::encoded_key;
-pub use identity::Attributes;
-pub use identity::Authenticate;
-pub use identity::AuthenticateApi;
-pub use identity::Credentials;
-pub use identity::FrontName;
-pub use identity::Identity;
-pub use identity::Refused;
-pub use identity::Scheme;
-pub use identity::Subject;
-pub use identity::Vouched;
-pub use local::Arrived;
-pub use local::LocalBorder;
-pub use local::LocalBorderApi;
-pub use local::LocalBorderConfig;
-pub use local::LocalExports;
-pub use local::pin_border;
-pub use routes::FindRoute;
-pub use routes::ReplaceRoutes;
-pub use routes::RouteTable;
-pub use routes::Routes;
-pub use routes::RoutesApi;
-pub use rules::Rule;
-pub use rules::RulePolicy;
-pub use rules::RulePolicyConfig;
-pub use session::Border;
-pub use session::Close;
-pub use session::Inbound;
-pub use session::OutsideFrame;
-pub use session::Reauthenticate;
-pub use session::Refresh;
-pub use session::Report;
-pub use session::Reported;
-pub use session::SessionKey;
-pub use session::SessionsApi;
-pub use session::pin_sessions;
-pub use session::reauthenticate;
-pub use session::shard_of;

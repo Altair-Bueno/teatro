@@ -5,19 +5,19 @@ use core::pin::pin;
 use core::time::Duration;
 
 use teatro::Message as _;
-use teatro_router::Answer;
-use teatro_router::Credentials;
-use teatro_router::Decision;
-use teatro_router::Grant;
-use teatro_router::GrantsFromSubject;
-use teatro_router::Identity;
-use teatro_router::KeyRule;
-use teatro_router::Reauthenticate;
-use teatro_router::Refusal;
-use teatro_router::Refused;
-use teatro_router::RouterConfig;
-use teatro_router::Subject;
-use teatro_router::reauthenticate;
+use teatro_router::authenticate::Credentials;
+use teatro_router::authenticate::Identity;
+use teatro_router::authenticate::Refused;
+use teatro_router::authenticate::Subject;
+use teatro_router::authorize::Decision;
+use teatro_router::authorize::Grant;
+use teatro_router::authorize::GrantsFromSubject;
+use teatro_router::authorize::KeyRule;
+use teatro_router::border::Reauthenticate;
+use teatro_router::border::RouterConfig;
+use teatro_router::border::reauthenticate;
+use teatro_router::front::Answer;
+use teatro_router::front::Refusal;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::DrainConfig;
@@ -72,11 +72,11 @@ fn bob() -> Subject {
     }
 }
 
-fn get() -> teatro_router::OutsideFrame {
+fn get() -> teatro_router::front::OutsideFrame {
     call(7, &Get)
 }
 
-fn add() -> teatro_router::OutsideFrame {
+fn add() -> teatro_router::front::OutsideFrame {
     call(7, &Add { n: 1 })
 }
 
@@ -127,7 +127,7 @@ impl Peers {
     }
 
     /// Post `frame` for `session` with its token.
-    async fn post(&self, session: &str, frame: teatro_router::OutsideFrame) -> Answered {
+    async fn post(&self, session: &str, frame: teatro_router::front::OutsideFrame) -> Answered {
         self.border.post(session, Some(session), frame).await
     }
 

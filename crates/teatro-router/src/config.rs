@@ -10,7 +10,7 @@ use teatro_silo::FrameSize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct RouterConfig {
     /// How many session shards the border silo pins, keyed `0..n`. A
-    /// session goes to the shard [`shard_of`](crate::shard_of) its key.
+    /// session goes to the shard [`shard_of`](crate::front::shard_of) its key.
     #[builder(default = NonZeroU16::MIN.saturating_add(3))]
     pub session_shards: NonZeroU16,
     /// Authenticated sessions one shard keeps. One that closed or expired
@@ -71,7 +71,7 @@ pub struct RouterConfig {
     /// Frames of one session held while the authorisation plug decides: those
     /// of one message type while it decides about the type, and those of all
     /// types that each wait for a decision about them alone, as
-    /// [`Decision::AskEach`](crate::Decision::AskEach) asks, also when a
+    /// [`Decision::AskEach`](crate::authorize::Decision::AskEach) asks, also when a
     /// person is asked about them. Beyond it,
     /// they are refused as busy. By default as
     /// many as [`admission_backlog`](Self::admission_backlog), for the same
@@ -90,9 +90,9 @@ pub struct RouterConfig {
     pub plug_timeout: Duration,
     /// How long the authorisation plug may take to answer a question that it
     /// may ask a person about, as
-    /// [`Context::interactive`](crate::Context::interactive) says. After
-    /// that the message is refused as [denied](crate::Refusal::Denied), or as
-    /// [challenged](crate::Refusal::Challenged) if the credentials of the
+    /// [`Context::interactive`](crate::authorize::Context::interactive) says. After
+    /// that the message is refused as [denied](crate::front::Refusal::Denied), or as
+    /// [challenged](crate::front::Refusal::Challenged) if the credentials of the
     /// session expired meanwhile. That they expired does not end the wait by
     /// itself: the router finds it out when the answer or another message
     /// comes.
@@ -104,7 +104,7 @@ pub struct RouterConfig {
     #[builder(default = Duration::from_secs(30))]
     pub person_timeout: Duration,
     /// How long a session stays open after its subject's
-    /// [`renew_after`](crate::Subject::renew_after) passed without a
+    /// [`renew_after`](crate::authenticate::Subject::renew_after) passed without a
     /// refresh. Then it closes: messages it admitted are still answered,
     /// new ones are refused. A session that has to
     /// [authenticate again](Self::reauthenticate_every) meanwhile closes at
@@ -119,7 +119,7 @@ pub struct RouterConfig {
     ///
     /// So a peer whose rights an operator took away, in what the plugs of
     /// this silo read, keeps them no longer than this, even when nobody
-    /// calls [`reauthenticate`](crate::reauthenticate) or that fails: no
+    /// calls [`reauthenticate`](crate::border::reauthenticate) or that fails: no
     /// frame that reaches its shard later is admitted by what a plug said
     /// before. A frame that came sooner, and waits for the authorisation
     /// plug, is still admitted by its answer if no later frame has the
@@ -130,8 +130,8 @@ pub struct RouterConfig {
     /// the authentication plug per session and period, and one to the
     /// authorisation plug for each message type the session uses, both only
     /// while it sends. A plug that answers
-    /// [`Decision::AskEach`](crate::Decision::AskEach) is asked about each
-    /// message anyway. With `None` only [`reauthenticate`](crate::reauthenticate)
+    /// [`Decision::AskEach`](crate::authorize::Decision::AskEach) is asked about each
+    /// message anyway. With `None` only [`reauthenticate`](crate::border::reauthenticate)
     /// and the end of the credentials cut a peer off that keeps sending.
     ///
     /// Set it well above what both plugs take to answer. Below that, a
@@ -155,4 +155,27 @@ impl Default for RouterConfig {
     fn default() -> Self {
         Self::builder().build()
     }
+}
+
+/// Settings of a [`LocalBorder`](crate::local::LocalBorder).
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+pub struct LocalBorderConfig {
+    /// Frames of all peers together that were taken and are not answered yet.
+    /// Beyond it, they are refused as busy. A frame holds its place while the
+    /// two plugs are asked, each for at most
+    /// [`plug_timeout`](Self::plug_timeout), and while the message is proxied,
+    /// which the silo's
+    /// [`response_timeout`](teatro_silo::SiloConfig::response_timeout) ends.
+    /// So its place comes back.
+    #[builder(default = Capacity::from_const(256))]
+    pub open_frames: Capacity,
+    /// How long the authentication plug, and then the authorisation plug, may
+    /// take to answer about one frame, as
+    /// [`RouterConfig::plug_timeout`](crate::border::RouterConfig::plug_timeout).
+    #[builder(default = Duration::from_secs(5))]
+    pub plug_timeout: Duration,
+    /// How large an encoded reply may be, and the size of the first buffer
+    /// tried for it. A longer reply is answered as no reply.
+    #[builder(default = FrameSize { first: 256, limit: DEFAULT_FRAME_LIMIT })]
+    pub reply_size: FrameSize,
 }

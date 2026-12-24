@@ -1,3 +1,5 @@
+//! Reaching grains of another domain.
+
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
@@ -39,17 +41,20 @@ use teatro_silo::Seed;
 use teatro_silo::Silo;
 
 use crate::exports::Reach;
-use crate::routes::FindRoute;
-use crate::routes::RoutesApi;
+pub use crate::routes::FindRoute;
+pub use crate::routes::ReplaceRoutes;
+pub use crate::routes::RouteTable;
+pub use crate::routes::Routes;
+pub use crate::routes::RoutesApi;
 
 /// A directory with routes beyond the domain: grains that the silo's
-/// [`Routes`](crate::Routes) name live at the peers they say, and everything
+/// [`Routes`] name live at the peers they say, and everything
 /// else is up to the domain's own directory `D`.
 ///
 /// It is how two domains reach each other without sharing a directory. Each
 /// silo pins one in place of `D`, and next to it a
-/// [`RouteTable`](crate::RouteTable), which its routes make
-/// [`RoutesApi`](crate::RoutesApi) reach. The routes name the borders of the
+/// [`RouteTable`], which its routes make
+/// [`RoutesApi`] reach. The routes name the borders of the
 /// other domain: a cloud its edges, each for the keys of its devices, and an
 /// edge the borders of its cloud. The peers join nothing and advertise nothing.
 /// Nothing a peer sends changes a route, so none can claim, fence or forge a
@@ -66,7 +71,7 @@ use crate::routes::RoutesApi;
 /// # Changing routes
 ///
 /// The table is asked for each lookup and claim, and the operator's code
-/// replaces it with [`ReplaceRoutes`](crate::ReplaceRoutes), sent to each silo
+/// replaces it with [`ReplaceRoutes`], sent to each silo
 /// of the domain. When the table gives no answer, neither does this grain, as a
 /// directory that is out of reach: asking `D` could activate a routed grain
 /// here.

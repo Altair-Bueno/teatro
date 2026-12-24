@@ -28,18 +28,18 @@ use teatro::GrainId;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
-use teatro_router::Answer;
-use teatro_router::ChannelsOf;
-use teatro_router::Credentials;
-use teatro_router::Exports;
-use teatro_router::Inbound;
-use teatro_router::Reach;
-use teatro_router::Refresh;
-use teatro_router::Refusal;
-use teatro_router::RouterConfig;
-use teatro_router::SessionKey;
-use teatro_router::SessionsApi;
-use teatro_router::shard_of;
+use teatro_router::authenticate::Credentials;
+use teatro_router::border::Exports;
+use teatro_router::border::RouterConfig;
+use teatro_router::border::SessionsApi;
+use teatro_router::front::Answer;
+use teatro_router::front::ChannelsOf;
+use teatro_router::front::Inbound;
+use teatro_router::front::Reach;
+use teatro_router::front::Refresh;
+use teatro_router::front::Refusal;
+use teatro_router::front::SessionKey;
+use teatro_router::front::shard_of;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Silo;
@@ -110,7 +110,7 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// ends once the requests that the sessions took before they heard of it
 /// have their answers. The server still has to write those, and the `503` of
 /// requests refused since, which may come just after the drain ended. See
-/// [`pin_sessions`](teatro_router::pin_sessions).
+/// [`pin_sessions`](teatro_router::border::pin_sessions).
 ///
 /// Two endpoints, both `POST`, with the body the message's payload in the
 /// codec of `exports`:
@@ -137,7 +137,7 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// token grants. To take that away before the token expires, have the
 /// authentication plug refuse the token, as the `TokenAuthenticator` of
 /// `teatro-router-token` tells, and call
-/// [`reauthenticate`](teatro_router::reauthenticate).
+/// [`reauthenticate`](teatro_router::border::reauthenticate).
 ///
 /// A replaced token is served, with the narrower grants, only until its
 /// session has to authenticate again, at the latest after

@@ -1,3 +1,5 @@
+//! A border on one thread.
+
 use alloc::boxed::Box;
 use core::convert::Infallible;
 use core::fmt;
@@ -19,7 +21,6 @@ use teatro::Remote;
 use teatro::runtime::Crosses;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
-use teatro::system::DEFAULT_FRAME_LIMIT;
 use teatro_silo::Awaits;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
@@ -39,6 +40,7 @@ use crate::authorize::AuthorizeApi;
 use crate::authorize::Context;
 use crate::authorize::Decide;
 use crate::authorize::Resource;
+pub use crate::config::LocalBorderConfig;
 use crate::exports::Answer;
 use crate::exports::ChannelsOf;
 use crate::exports::Refusal;
@@ -56,10 +58,10 @@ use crate::session::within;
 /// The future of one proxied message, on the silo's own thread.
 type Proxied = Pin<Box<dyn Future<Output = Answer>>>;
 
-/// Proxies one exported message, as in [`Exports`](crate::Exports).
+/// Proxies one exported message, as in [`Exports`](crate::border::Exports).
 type Proxy<S> = Box<dyn Fn(&'static S, &[u8], &[u8], FrameSize) -> Proxied>;
 
-/// [`Exports`](crate::Exports) of a silo that keeps its grains on one thread,
+/// [`Exports`](crate::border::Exports) of a silo that keeps its grains on one thread,
 /// for its [`LocalBorder`].
 ///
 /// The same messages can be exported, but for topics, and teatro's own
@@ -141,29 +143,6 @@ impl<S: Silo> LocalExports<S> {
     }
 }
 
-/// Settings of a [`LocalBorder`].
-#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
-pub struct LocalBorderConfig {
-    /// Frames of all peers together that were taken and are not answered yet.
-    /// Beyond it, they are refused as busy. A frame holds its place while the
-    /// two plugs are asked, each for at most
-    /// [`plug_timeout`](Self::plug_timeout), and while the message is proxied,
-    /// which the silo's
-    /// [`response_timeout`](teatro_silo::SiloConfig::response_timeout) ends.
-    /// So its place comes back.
-    #[builder(default = Capacity::from_const(256))]
-    pub open_frames: Capacity,
-    /// How long the authentication plug, and then the authorisation plug, may
-    /// take to answer about one frame, as
-    /// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout).
-    #[builder(default = Duration::from_secs(5))]
-    pub plug_timeout: Duration,
-    /// How large an encoded reply may be, and the size of the first buffer
-    /// tried for it. A longer reply is answered as no reply.
-    #[builder(default = FrameSize { first: 256, limit: DEFAULT_FRAME_LIMIT })]
-    pub reply_size: FrameSize,
-}
-
 /// The border of a silo that keeps its grains on one thread: [`LocalBorder`]
 /// serves it. `K` is the channels of the silo's binding, and `B` names the
 /// border. Only the border bindings of the silo itself reach it.
@@ -212,7 +191,7 @@ impl<K: Channels> Message for Arrived<K> {
 /// [`AuthenticateApi<B>`](AuthenticateApi) says who a peer is, and the
 /// [`AuthorizeApi<B>`](AuthorizeApi) what it may do. It has no rule of its own
 /// by which it lets anybody in. Unlike the
-/// [`Sessions`](crate::pin_sessions), it keeps nothing between two frames, so
+/// [`Sessions`](crate::border::pin_sessions), it keeps nothing between two frames, so
 /// it asks both about every frame it takes: two calls on the silo each time.
 ///
 /// For each frame, in this order, it
@@ -234,12 +213,12 @@ impl<K: Channels> Message for Arrived<K> {
 /// A refusal by the authentication plug, its failure, or no answer within
 /// [`plug_timeout`](LocalBorderConfig::plug_timeout) refuses the frame as
 /// unauthenticated, and so does a subject whose
-/// [`renew_after`](crate::Subject::renew_after) is zero. From the authorisation plug,
-/// only a [`Decision::Permit`](crate::Decision::Permit) whose rule admits the
+/// [`renew_after`](crate::authenticate::Subject::renew_after) is zero. From the authorisation plug,
+/// only a [`Decision::Permit`](crate::authorize::Decision::Permit) whose rule admits the
 /// key lets the message through. A
-/// [`Decision::Challenge`](crate::Decision::Challenge) refuses it as
+/// [`Decision::Challenge`](crate::authorize::Decision::Challenge) refuses it as
 /// challenged. Every other answer, a failure, and no answer in time refuse it
-/// as denied, [`Decision::AskEach`](crate::Decision::AskEach) included, as the
+/// as denied, [`Decision::AskEach`](crate::authorize::Decision::AskEach) included, as the
 /// question has a key already. The [`Context::epoch`] is zero, and
 /// [`Context::interactive`] is false: no person is asked about a frame.
 ///
