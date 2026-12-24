@@ -70,7 +70,8 @@ Work runs without anyone waiting for the owner. Each role hands on only its resu
 
 **The coordinator** starts a lead for the next item whenever the limits below allow it: faults that lose or repeat messages first, then what other items wait for, then the rest. Two leads never work on the same files. It reads reports, not diffs, and looks into the code only when a lead stops or two reports disagree. It decides what a lead hands up, as [docs/vision.md](docs/vision.md) says, and starts something else meanwhile. It commits only documents and agent files itself, to `sweep`: it mends no code, not even a broken `sweep`.
 
-- It starts a lead with a name, such as `lead-36`, and with the decisions already taken, and gives each piece of work the files it alone may touch.
+- It starts each lead without a `name`, puts the item in the description and keeps the agent's id in the state file, to write to it later. Claude Code 2.1.358 gives a named agent the five-minute cache whatever its file asks for, and blocks it until each agent it starts has finished, even with `run_in_background`.
+- It gives a lead the decisions already taken and the files that it alone may touch, and never a second item.
 - It asks the owner before a decision about how the system behaves when something fails, and before it uses the whole machine again after a pause, since the owner may be using it.
 - It changes a rule in the agent files, for the agents that start afterwards, instead of sending it to everyone.
 - It keeps the state of the loop in an untracked file under `.claude/notes-archive/`, brought up to date at each landing, so that a new session can take over at any time.
@@ -79,7 +80,7 @@ Work runs without anyone waiting for the owner. Each role hands on only its resu
 **Review.** Lints and tests find what they can first: the builder runs clippy and the tests it touches before a review starts. Then:
 
 1. The reviewer reads the diff against [REVIEW.md](REVIEW.md), without the builder's report.
-2. On `FIX`, the builder mends the findings, or the lead rejects one with a reason, and the same reviewer reads what changed.
+2. On `FIX`, a new builder mends the findings, or the first one if a few lines are enough, or the lead rejects one with a reason. The same reviewer reads what changed.
 3. After two rounds with real faults left, the lead stops and the coordinator decides: another design, a smaller item, or none.
 4. On `LAND`, `mise run land` checks that the reviewed commit is the one landing and puts it on `sweep`. Faults of wording alone are no `FIX`: the reviewer gives the text, and what changes only documents and comments as it asked lands without another look.
 
@@ -92,6 +93,8 @@ It changes no behaviour and overrules nothing in [docs/decisions.md](docs/decisi
 
 **Verifying.** Nobody runs a check that `verify` runs anyway, except on what they touch: failing late costs less than checking twice. The coordinator starts `mise run verify` whenever `sweep` is ahead of `master` and none is running. When it fails, `master` stays, and the lead whose change broke it mends it in a new branch or reverts it; until then only that mend matters for `sweep`.
 
+**Measuring.** When a landing changed the path of messages, the coordinator runs `mise run bench-compare` for the calls it touched once `verify` has passed, before the next builds start. A slowdown that a second run confirms becomes a backlog item at once, while it is still clear which change caused it.
+
 A kind of fault that reviews find twice becomes a line in REVIEW.md, or better, a lint. A question that had to be settled from the vision, and that other work will meet too, is recorded in [docs/decisions.md](docs/decisions.md); if it changes what a review must look for, it also goes into REVIEW.md.
 
 **Limits**, set by the disk, 16 GB of memory and 10 cores:
@@ -99,6 +102,7 @@ A kind of fault that reviews find twice becomes a line in REVIEW.md, or better, 
 - as many leads as there are open items whose files no running work touches, each ending with its item. Usage may run out, as long as it was spent on the work: no agent is started only to fill a gap;
 - no build with less than 10 GB of disk free as `df` counts it, since one takes 4 to 6 GB. System Settings shows more, as it adds what macOS would delete for room, which a build cannot count on. When it runs short, clean the worktrees of finished work first;
 - cargo runs through [mr-boxington](https://mr-boxington.jdx.dev), as `mise.toml` sets up: every worktree shares its cache, and all builds share its pool of cores, so nobody passes job or thread counts of their own. Its limits are set per machine: `mbx settings set gc.max_total_size 50GiB`, `gc.min_free_size 10GiB`, `scheduler.tests false` (test runs waited for cores longer than they ran), `learned_incremental false`, and `share_workspace_root true`, without which it mixes up macro crates of different worktrees (E0463);
+- in the first hour, and whenever work seems slow, the coordinator looks at what builds wait for, which their output says: a program that takes most of the memory to compile lets only one build run at a time, and is split first. No more builders start than can compile at once;
 - the whole suite runs only in `mise run verify`, and benchmarks only with nothing else running;
 - every agent is started with its model named: Sonnet for builders and reviewers, Opus for changes to concurrency, leases, claims, fences, drains, replay or delivery and for their first review, and after a Sonnet builder failed twice at the same thing;
 - nobody polls a running agent or job, or repeats its work: whoever waits ends its turn and is woken. Every message wakes an agent that then reads its whole context again, so it is sent only to someone who must act.
