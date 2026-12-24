@@ -354,7 +354,7 @@ route!(
     SessionsApi<TokioChannels, Plant> => sessions,
 );
 
-/// What a [`Breaking`] codec panics on.
+/// What a codec that panics does so on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Breaks {
     /// Decoding a key.
