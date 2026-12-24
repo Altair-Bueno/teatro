@@ -329,7 +329,7 @@ macro_rules! relay {
             /// silo is done with it, and whoever made a call, or the grain
             /// `continuation` names, that no reply comes and whether the call may
             /// have run, which drains wait for through `held`.
-            pub(in crate::cluster::ingress) async fn abandon<S>(
+            async fn abandon<S>(
                 silo: &'static S,
                 header: Header,
                 origin: PeerOf<S>,
