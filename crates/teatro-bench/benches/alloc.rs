@@ -16,9 +16,9 @@ use dhat::Profiler;
 use teatro::GrainId;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminderApi;
 use teatro::system::Start;
 use teatro::system::Stop;
-use teatro::system::TimerApi;
 use teatro_bench::BenchConfig;
 use teatro_bench::links::Bump;
 use teatro_bench::links::Links;
@@ -151,7 +151,8 @@ async fn start_timer(
     key: u32,
     name: &'static str,
 ) {
-    let timer = GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(key), ReminderName::new(name)));
+    let timer =
+        GrainId::<SetReminderApi<PinnedApi>>::new((GrainId::new(key), ReminderName::new(name)));
     let start = Start::new(Schedule::once(Duration::from_secs(3600)), Poke.into());
     let asked = client.request(&timer, start).await.unwrap();
     assert_eq!(asked.reply().await, Ok(()));
@@ -163,7 +164,8 @@ async fn stop_timer(
     key: u32,
     name: &'static str,
 ) {
-    let timer = GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(key), ReminderName::new(name)));
+    let timer =
+        GrainId::<SetReminderApi<PinnedApi>>::new((GrainId::new(key), ReminderName::new(name)));
     let asked = client.request(&timer, Stop).await.unwrap();
     assert_eq!(asked.reply().await, Ok(()));
 }
@@ -217,7 +219,7 @@ fn timers(config: &BenchConfig, rows: &mut Vec<Row>) {
     rows.push(window.row("timers/stop_the_only_one_of_a_target"));
     let window = rig.inside(async move {
         let timer =
-            GrainId::<TimerApi<PinnedApi>>::new((GrainId::new(0), ReminderName::new("beat")));
+            GrainId::<SetReminderApi<PinnedApi>>::new((GrainId::new(0), ReminderName::new("beat")));
         let period = Duration::from_millis(1);
         let start = Start::new(Schedule::every(period), Poke.into());
         let asked = client.request(&timer, start).await.unwrap();

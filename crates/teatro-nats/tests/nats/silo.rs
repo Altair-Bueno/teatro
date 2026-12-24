@@ -155,7 +155,7 @@ teatro_silo::routes!(Node {
     StoreApi<Tally> => store,
     RegistryApi => registry,
     ClockApi<Shared> => clock,
-    TimerApi<TallyApi, _> => timers,
+    SetReminderApi<TallyApi, _> => timers,
     LinkApi<Bytes, Peer> => links,
     DirectoryApi<Bytes, Peer> => directory,
     TopicApi<Silos<Peer>> => feed,

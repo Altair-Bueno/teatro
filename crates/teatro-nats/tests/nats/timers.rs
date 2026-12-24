@@ -8,8 +8,8 @@ use teatro::GrainId;
 use teatro::Interfaces as _;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminderApi;
 use teatro::system::Start;
-use teatro::system::TimerApi;
 use teatro_silo::ScanConfig;
 use teatro_silo::TimersConfig;
 use tokio::sync::oneshot;
@@ -60,7 +60,7 @@ fn doomed(
     runtime.block_on(async {
         let silo = Box::pin(start_on(connect(nats).await, plan())).await;
         for key in keys {
-            let timer = GrainId::<TimerApi<TallyApi, TallyMail>>::new((
+            let timer = GrainId::<SetReminderApi<TallyApi, TallyMail>>::new((
                 GrainId::new(*key),
                 ReminderName::new("late"),
             ));
@@ -158,7 +158,7 @@ async fn a_running_silo_fires_its_timers_after_nats_was_down(#[future(awt)] nats
         (ONCE, Schedule::once(PERIOD)),
         (PACED, Schedule::every(PERIOD)),
     ] {
-        let timer = GrainId::<TimerApi<TallyApi, TallyMail>>::new((
+        let timer = GrainId::<SetReminderApi<TallyApi, TallyMail>>::new((
             GrainId::new(key),
             ReminderName::new("late"),
         ));

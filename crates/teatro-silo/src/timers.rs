@@ -1,8 +1,8 @@
 //! Timers of grains, made of ordinary grains.
 //!
-//! - [`Timers`] serves [`TimerApi`] on every silo: grains start and stop their
-//!   timers through it, and it hands each start or stop to the reminder grain
-//!   of the target grain.
+//! - [`Timers`] serves [`SetReminderApi`] on every silo: grains start and stop
+//!   their timers through it, and it hands each start or stop to the reminder
+//!   grain of the target grain.
 //! - [`Reminders`] is the stored virtual grain behind [`RemindersApi`], one per
 //!   target grain, placed wherever the directory says: its state is the table
 //!   of every timer of its grain, whichever silo started it.
@@ -28,7 +28,7 @@ use teatro::runtime::Fingerprint;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 #[cfg(doc)]
-use teatro::system::TimerApi;
+use teatro::system::SetReminderApi;
 
 #[cfg(doc)]
 use crate::binding::Silo;
@@ -147,7 +147,7 @@ macro_rules! each_flavor {
 /// children.
 mod prelude {
     pub(super) use teatro::GrainInterface;
-    pub(super) use teatro::system::TimerApi;
+    pub(super) use teatro::system::SetReminderApi;
 
     pub(super) use super::Delivery;
     pub(super) use super::RemindersApi;

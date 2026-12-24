@@ -50,10 +50,10 @@ use teatro::runtime::Fingerprint;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::SetReminder;
+use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
-use teatro::system::TimerApi;
 use teatro::testing::Local;
 use teatro::testing::Slot;
 use teatro::testing::Stage;
@@ -790,7 +790,7 @@ fn shared_grains_set_reminders_for_their_private_messages() {
 }
 
 type PingerMail = <Pinger as Interfaces>::Mailbox;
-type PingerReminders = TimerApi<PingerApi, PingerMail>;
+type PingerReminders = SetReminderApi<PingerApi, PingerMail>;
 
 /// The schedule a timer was asked for with, and the time to live of its
 /// message.

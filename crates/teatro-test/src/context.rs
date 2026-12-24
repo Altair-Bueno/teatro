@@ -39,11 +39,11 @@ use teatro_core::runtime::Crosses;
 use teatro_system::Delivery;
 use teatro_system::LocalSubscriptions;
 use teatro_system::ReminderName;
+use teatro_system::SetReminderApi;
 use teatro_system::Start;
 use teatro_system::Stop;
 use teatro_system::Subscribe;
 use teatro_system::Subscriptions;
-use teatro_system::TimerApi;
 use teatro_system::Topic;
 use teatro_system::Unsubscribe;
 
@@ -282,8 +282,8 @@ impl<G: Grain, T, W> StageCx<G, T, W> {
     fn own_reminder<C: Capability>(&self, key: &C::Key) -> Option<ReminderName> {
         let key: &dyn Any = key;
         let (grain, name) = key.downcast_ref::<(GrainId<G::Interface>, ReminderName)>()?;
-        let timer = C::NAME == TimerApi::<G::Interface>::NAME
-            && C::PARAMS == TimerApi::<G::Interface>::PARAMS;
+        let timer = C::NAME == SetReminderApi::<G::Interface>::NAME
+            && C::PARAMS == SetReminderApi::<G::Interface>::PARAMS;
         (timer && *grain == self.id).then_some(*name)
     }
 }

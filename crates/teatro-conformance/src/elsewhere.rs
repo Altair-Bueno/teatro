@@ -48,6 +48,7 @@ use teatro::system::Release;
 use teatro::system::ReminderName;
 use teatro::system::Renew;
 use teatro::system::Schedule;
+use teatro::system::SetReminderApi;
 use teatro::system::Spawn;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
@@ -55,7 +56,6 @@ use teatro::system::Subscribe;
 use teatro::system::SubscribersApi;
 use teatro::system::Superseded;
 use teatro::system::Term;
-use teatro::system::TimerApi;
 use teatro::system::TopicApi;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
@@ -647,8 +647,8 @@ teatro_silo::routes!(impl<B: Binding> Depot<B> {
     BinApi => bins,
     SafeApi => safes,
     KioskApi => kiosks,
-    TimerApi<ShelfApi, _> => shelf_timers,
-    TimerApi<BinApi, _> => bin_timers,
+    SetReminderApi<ShelfApi, _> => shelf_timers,
+    SetReminderApi<BinApi, _> => bin_timers,
     topic Ticks => ticks,
     stored SubscribersApi<Ticks, ShelfApi, Arrived> = Subscribers<Ticks, ShelfApi, Arrived>
         => shelf_listeners,
@@ -1111,7 +1111,7 @@ impl<B: Binding + SpawnLocal> Site<B> {
                 [Pooled] [BinApi];
             ]
             if hosting == Hosting::kind {
-                let timer = GrainId::<TimerApi<Api>>::new((GrainId::new(key), ReminderName::new("stow")));
+                let timer = GrainId::<SetReminderApi<Api>>::new((GrainId::new(key), ReminderName::new("stow")));
                 let start = Start::new(Schedule::once(Duration::from_millis(1)), Stow(item).into());
                 self.asks(&timer, start).await;
             }

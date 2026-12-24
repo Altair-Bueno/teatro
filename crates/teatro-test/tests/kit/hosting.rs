@@ -24,8 +24,8 @@ use teatro::Virtual;
 use teatro::system::LocalSetReminder;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminderApi;
 use teatro::system::Stop;
-use teatro::system::TimerApi;
 use teatro_test::Stage;
 
 #[teatro::interface(
@@ -131,7 +131,7 @@ impl<C: LocalSetReminder<Self>> LocalHandle<Arm, C> for Room {
 }
 
 /// The timers that deliver a room's mail.
-type RoomTimer = TimerApi<RoomApi, <Room as Interfaces>::Mailbox>;
+type RoomTimer = SetReminderApi<RoomApi, <Room as Interfaces>::Mailbox>;
 
 impl<C: LocalSetReminder<Self>> LocalHandle<Disarm, C> for Room {
     async fn handle(&mut self, Disarm: Disarm, cx: &mut C) -> Result<(), CallError> {
@@ -360,13 +360,13 @@ fn a_reminder_set_under_another_name_fails_the_turn() {
 }
 
 #[test]
-#[should_panic(expected = "unexpected on-silo call of `_teatro.timer.start`")]
+#[should_panic(expected = "unexpected on-silo call of `_teatro.set_reminder.start`")]
 fn a_reminder_no_turn_expects_fails_the_turn() {
     Stage::<Room>::new(1).on(Remind).run();
 }
 
 #[test]
-#[should_panic(expected = "unexpected on-silo call of `_teatro.timer.stop`")]
+#[should_panic(expected = "unexpected on-silo call of `_teatro.set_reminder.stop`")]
 fn a_forgetting_no_turn_expects_fails_the_turn() {
     Stage::<Room>::new(1).on(Unremind).run();
 }

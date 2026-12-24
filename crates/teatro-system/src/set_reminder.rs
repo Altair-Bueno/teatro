@@ -16,13 +16,12 @@ use crate::reminder::Schedule;
 /// interfaces too takes, such as a message of an interface only it knows.
 ///
 /// One timer is keyed by its target grain and a name: the grain behind this
-/// interface on each silo hands every start and stop to the reminder grain
-/// that keeps the timers of the target grain, a stored virtual grain placed
-/// wherever the directory says, first on the silo that asks. While that
-/// reminder grain is active, a grain that moved to another silo since it
-/// started a timer replaces or stops that same timer, and a timer started
-/// again under its name replaces it wherever it ran. Every message a timer
-/// delivers can cross silos: grains set reminders through [`LocalSetReminder`](crate::LocalSetReminder)
+/// interface on each silo hands every start and stop to the reminder grain of
+/// the target grain, a stored virtual grain placed wherever the directory says,
+/// first on the silo that asks. While that reminder grain is active, a grain
+/// that moved to another silo since it started a timer replaces or stops that
+/// same timer, and a timer started again under its name replaces it wherever it
+/// ran. Every message a timer delivers can cross silos: grains set reminders through [`LocalSetReminder`](crate::LocalSetReminder)
 /// and [`SetReminder`](crate::SetReminder), which accept only messages their
 /// interface decodes from a frame.
 ///
@@ -53,13 +52,13 @@ use crate::reminder::Schedule;
 /// next period.
 #[teatro_macros::interface(
     crate = ::teatro_core,
-    name = "_teatro.timer",
+    name = "_teatro.set_reminder",
     version = 1,
     key = (GrainId<I>, ReminderName),
     placement = SiloOnly,
     params = &[InterfaceId::of::<I>()],
 )]
-pub trait TimerApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Request> {
+pub trait SetReminderApi<I: GrainInterface, Q: 'static = <I as GrainInterface>::Request> {
     #[accepts]
     #[silo_only]
     fn start(_: Start<I, Q>);
@@ -111,7 +110,7 @@ impl<I: GrainInterface, Q> fmt::Debug for Start<I, Q> {
 }
 
 impl<I: GrainInterface, Q: 'static> Message for Start<I, Q> {
-    const NAME: &'static str = "_teatro.timer.start";
+    const NAME: &'static str = "_teatro.set_reminder.start";
     type Reply = ();
 }
 
@@ -126,6 +125,6 @@ impl<I: GrainInterface, Q: 'static> Message for Start<I, Q> {
 pub struct Stop;
 
 impl Message for Stop {
-    const NAME: &'static str = "_teatro.timer.stop";
+    const NAME: &'static str = "_teatro.set_reminder.stop";
     type Reply = ();
 }

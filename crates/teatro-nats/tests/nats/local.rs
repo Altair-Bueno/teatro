@@ -191,7 +191,7 @@ teatro_silo::routes!(Edge {
     TallyApi => tallies as Tally,
     StoreApi<Tally> => store,
     ClockApi<Local> => clock,
-    TimerApi<TallyApi, _> => timers,
+    SetReminderApi<TallyApi, _> => timers,
     DirectoryApi<Bytes, Peer> => directory,
     TopicApi<Silos<Peer>> => feed,
 });

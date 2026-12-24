@@ -205,7 +205,7 @@ where
 macro_rules! silo {
     (
         @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
-        $field:ident: TimerApi<$target:ty> $(, $($rest:tt)*)?
+        $field:ident: SetReminderApi<$target:ty> $(, $($rest:tt)*)?
     ) => {
         $crate::silo!(
             @fields $head
@@ -214,18 +214,18 @@ macro_rules! silo {
                 Self,
                 <$target as $crate::reexports::teatro::GrainInterface>::Request,
             >,]
-            [$($routes)* TimerApi<$target> => $field,]
+            [$($routes)* SetReminderApi<$target> => $field,]
             $($($rest)*)?
         );
     };
     (
         @fields $head:tt [$($hosts:tt)*] [$($routes:tt)*]
-        $field:ident: TimerApi<$target:ty, _> $(, $($rest:tt)*)?
+        $field:ident: SetReminderApi<$target:ty, _> $(, $($rest:tt)*)?
     ) => {
         $crate::silo!(
             @fields $head
             [$($hosts)* $field: $crate::reexports::teatro_silo::TimerHosts<$target, Self>,]
-            [$($routes)* TimerApi<$target, _> => $field,]
+            [$($routes)* SetReminderApi<$target, _> => $field,]
             $($($rest)*)?
         );
     };

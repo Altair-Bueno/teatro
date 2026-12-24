@@ -315,8 +315,8 @@ where
 /// Only messages that may cross silos can be exported: `#[silo_only]` messages
 /// and capabilities never can.
 ///
-/// That leaves out `TimerApi`: a peer has a timer started inside the domain
-/// by calling a message of the grain whose turn starts it. Do not export
+/// That leaves out `SetReminderApi`: a peer has a timer started inside the
+/// domain by calling a message of the grain whose turn starts it. Do not export
 /// `ArmEncoded` of `RemindersApi` instead: it names the message it delivers by
 /// fingerprint, so it lets a peer send the grain messages that are not
 /// exported.

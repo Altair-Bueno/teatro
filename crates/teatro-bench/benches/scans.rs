@@ -33,10 +33,10 @@ use teatro::system::Save;
 use teatro::system::Scan;
 use teatro::system::ScanApi;
 use teatro::system::Schedule;
+use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::StoreApi;
-use teatro::system::TimerApi;
 use teatro_bench::BenchConfig;
 use teatro_bench::report::table;
 use teatro_conformance::KitClaims;
@@ -156,7 +156,7 @@ teatro_silo::routes!(Node {
     ChimeApi => chimes as Chime,
     StoreApi<Chime> => chime_store,
     ClockApi<Local> => clock,
-    TimerApi<ChimeApi, _> => timers,
+    SetReminderApi<ChimeApi, _> => timers,
     KitClaimsApi => claims,
 });
 
@@ -208,7 +208,7 @@ where
 /// Keep the table of a grain with one timer, not due for long, for each of
 /// the grains `from..to`.
 async fn fill(client: Client<Node>, from: u32, to: u32) {
-    let timer = GrainId::<TimerApi<ChimeApi, ChimeMail>>::new((
+    let timer = GrainId::<SetReminderApi<ChimeApi, ChimeMail>>::new((
         GrainId::new(u32::MAX),
         ReminderName::new("chime"),
     ));

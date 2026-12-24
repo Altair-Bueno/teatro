@@ -57,11 +57,11 @@ use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::ScanApi;
 use teatro::system::Schedule;
+use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
 use teatro::system::StoreApi;
-use teatro::system::TimerApi;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
@@ -739,7 +739,7 @@ teatro_silo::routes!(impl<B: Binding> Tower<B> {
     BellApi => bells as Bell,
     StoreApi<Bell> => store,
     ClockApi<Local> => clock,
-    TimerApi<BellApi, _> => timers,
+    SetReminderApi<BellApi, _> => timers,
 });
 
 /// Time between deliveries of the periodic timers.
@@ -906,7 +906,7 @@ impl<B: Binding> Tower<B> {
     async fn timer<M>(&'static self, bell: u32, name: &'static str, msg: M)
     where
         M: Message<Reply = ()>,
-        TimerApi<BellApi, BellMail>: Accepts<M>,
+        SetReminderApi<BellApi, BellMail>: Accepts<M>,
     {
         let reply = self.try_timer(bell, name, msg).await;
         assert_eq!(reply, Ok(()), "the timer grain did not answer");
@@ -920,9 +920,9 @@ impl<B: Binding> Tower<B> {
     ) -> Result<(), CallError>
     where
         M: Message<Reply = ()>,
-        TimerApi<BellApi, BellMail>: Accepts<M>,
+        SetReminderApi<BellApi, BellMail>: Accepts<M>,
     {
-        let timer = GrainId::<TimerApi<BellApi, BellMail>>::new((
+        let timer = GrainId::<SetReminderApi<BellApi, BellMail>>::new((
             GrainId::new(bell),
             ReminderName::new(name),
         ));
@@ -1823,8 +1823,10 @@ pub async fn starts_do_not_wait_for_saves_of_other_grains<H: TimerHarness>(bindi
     let stores = GatedStores::<H::Binding> { held };
     let silo = Tower::start_storing(binding, &unscanned(), stores);
     let far = || Start::new(Schedule::once(SETTLED * 100), Bell::mail(Strike { n: 1 }));
-    let timer =
-        GrainId::<TimerApi<BellApi, BellMail>>::new((GrainId::new(HELD), ReminderName::new("far")));
+    let timer = GrainId::<SetReminderApi<BellApi, BellMail>>::new((
+        GrainId::new(HELD),
+        ReminderName::new("far"),
+    ));
     let Ok(waiting) = Client::new(silo).request_local(&timer, far()).await else {
         unreachable!("the timer grain's mailbox is unbounded");
     };

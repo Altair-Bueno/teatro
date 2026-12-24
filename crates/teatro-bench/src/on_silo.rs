@@ -413,7 +413,7 @@ teatro_silo::routes!(Node {
     PinnedApi => fixed,
     WorkerApi => readers,
     DriverApi => drivers,
-    TimerApi<PinnedApi> => timers,
+    SetReminderApi<PinnedApi> => timers,
     ClockApi<Shared> => clock,
 });
 

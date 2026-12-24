@@ -19,10 +19,10 @@ use teatro::Handle;
 use teatro::Pinned;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
-use teatro::system::TimerApi;
 use teatro_bench::BenchConfig;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
@@ -111,7 +111,7 @@ impl Silo for Node {
 teatro_silo::routes!(Node {
     SpawnApi<SendTask> => spawner,
     TickApi => ticks,
-    TimerApi<TickApi, _> => timers,
+    SetReminderApi<TickApi, _> => timers,
     ClockApi<Shared> => clock,
 });
 
@@ -121,23 +121,27 @@ fn names(count: usize) -> Vec<&'static str> {
         .collect()
 }
 
-fn timer(target: u32, name: &'static str) -> GrainId<TimerApi<TickApi>> {
+fn timer(target: u32, name: &'static str) -> GrainId<SetReminderApi<TickApi>> {
     GrainId::new((GrainId::new(target), ReminderName::new(name)))
 }
 
 /// The timers `names` of one target.
-fn of_one_target(names: &[&'static str]) -> Vec<GrainId<TimerApi<TickApi>>> {
+fn of_one_target(names: &[&'static str]) -> Vec<GrainId<SetReminderApi<TickApi>>> {
     names.iter().map(|&name| timer(1, name)).collect()
 }
 
 /// One timer of each of `count` targets.
-fn of_many_targets(count: usize) -> Vec<GrainId<TimerApi<TickApi>>> {
+fn of_many_targets(count: usize) -> Vec<GrainId<SetReminderApi<TickApi>>> {
     (0..u32::try_from(count).unwrap())
         .map(|target| timer(target, "timer"))
         .collect()
 }
 
-async fn start_all(client: Client<Node>, timers: &[GrainId<TimerApi<TickApi>>], due: Duration) {
+async fn start_all(
+    client: Client<Node>,
+    timers: &[GrainId<SetReminderApi<TickApi>>],
+    due: Duration,
+) {
     let mut asking = Vec::with_capacity(timers.len());
     for timer in timers {
         let start = Start::new(Schedule::once(due), Tick.into());
@@ -148,7 +152,7 @@ async fn start_all(client: Client<Node>, timers: &[GrainId<TimerApi<TickApi>>], 
     }
 }
 
-async fn stop_all(client: Client<Node>, timers: &[GrainId<TimerApi<TickApi>>]) {
+async fn stop_all(client: Client<Node>, timers: &[GrainId<SetReminderApi<TickApi>>]) {
     for timer in timers {
         let asked = client.request(timer, Stop).await.unwrap();
         assert_eq!(asked.reply().await, Ok(()));

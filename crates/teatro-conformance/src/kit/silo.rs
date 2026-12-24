@@ -13,11 +13,11 @@ use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::system::DirectoryApi;
+use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
-use teatro::system::TimerApi;
 use teatro::system::TopicApi;
 #[cfg(feature = "tracing")]
 use teatro::system::TraceContext;
@@ -145,7 +145,7 @@ impl<B: Binding> fmt::Debug for Kit<B> {
 }
 
 /// The timers that deliver a counter's mail.
-pub(crate) type CounterTimers = TimerApi<CounterApi, CounterMail>;
+pub(crate) type CounterTimers = SetReminderApi<CounterApi, CounterMail>;
 
 /// The reminder grains that keep a counter's timers.
 pub(crate) type CounterReminders = teatro_silo::RemindersApi<CounterApi, CounterMail>;
@@ -319,7 +319,7 @@ teatro_silo::routes!(impl<B: Binding> Kit<B> {
     SpawnApi<LocalTask> => spawner,
     CounterApi => counters as Counter,
     StoreApi<Counter> => counter_store,
-    TimerApi<CounterApi, _> => counter_timers,
+    SetReminderApi<CounterApi, _> => counter_timers,
     ClockApi<Local> => clock,
     WorkerApi => workers,
     BusApi => buses,

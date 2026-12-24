@@ -13,8 +13,8 @@ use teatro::Pinned;
 use teatro::runtime::EncodeMail;
 use teatro::system::ReminderName;
 use teatro::system::ScanApi;
+use teatro::system::SetReminderApi;
 use teatro::system::Start;
-use teatro::system::TimerApi;
 
 use super::Arm;
 use super::ArmEncoded;
@@ -59,7 +59,7 @@ where
     })
 }
 
-/// The grain behind [`TimerApi`] on one silo, the way grains of interface
+/// The grain behind [`SetReminderApi`] on one silo, the way grains of interface
 /// `I` start and stop their timers: it hands each to the [`Reminders`]
 /// grain of the target grain, wherever the directory places it, and answers
 /// once that grain did, so a grain that started a timer and then stops it,
@@ -132,7 +132,7 @@ impl<I: GrainInterface, Q> fmt::Debug for Timers<I, Q> {
 }
 
 impl<I: GrainInterface, Q: 'static> Grain for Timers<I, Q> {
-    type Interface = TimerApi<I, Q>;
+    type Interface = SetReminderApi<I, Q>;
     type Error = NoReply;
 }
 
@@ -145,9 +145,9 @@ impl<I: GrainInterface, Q: 'static> Pinned for Timers<I, Q> {}
 ///
 /// A silo holds one as a field and routes its hosts in one line, next to the
 /// route of the silo's clock. By default `Q` is what the silo's route of `I`
-/// carries, [`Mail`](crate::Mail), as `TimerApi<I, _>` routes them: `TimerHosts<LampApi,
+/// carries, [`Mail`](crate::Mail), as `SetReminderApi<I, _>` routes them: `TimerHosts<LampApi,
 /// Self>` is right however the lamps are routed. A silo routing a grain `as
-/// Grain` but its timers `TimerApi<LampApi>`, delivering the requests of
+/// Grain` but its timers `SetReminderApi<LampApi>`, delivering the requests of
 /// `LampApi` alone, names those: `TimerHosts<LampApi, Self, <LampApi as
 /// GrainInterface>::Request>`. So does code generic over a silo without a
 /// route of `I`.
@@ -155,12 +155,12 @@ impl<I: GrainInterface, Q: 'static> Pinned for Timers<I, Q> {}
 /// ```ignore
 /// teatro_silo::routes!(Node {
 ///     ClockApi<Local> => clock,
-///     TimerApi<LampApi, _> => lamp_timers,
+///     SetReminderApi<LampApi, _> => lamp_timers,
 /// });
 /// ```
 pub struct TimerHosts<I: GrainInterface, S: Silo, Q: 'static = crate::host::Mail<I, S>> {
-    /// The host of [`TimerApi`].
-    pub front: Host<TimerApi<I, Q>, S>,
+    /// The host of [`SetReminderApi`].
+    pub front: Host<SetReminderApi<I, Q>, S>,
     /// The hosts of [`RemindersApi`] and of its store.
     pub reminders: Stored<Reminders<I, Q>, S, <RemindersApi<I, Q> as GrainInterface>::Request>,
     /// The host of the grain that finds the reminder grains in their store.
@@ -243,7 +243,7 @@ macro_rules! flavor {
             use crate::timers::handles::$flavor::Api;
             use crate::timers::prelude::*;
 
-            impl<S, I, Q> teatro::$query<Start<I, Q>, Cx<S, TimerApi<I, Q>>> for Timers<I, Q>
+            impl<S, I, Q> teatro::$query<Start<I, Q>, Cx<S, SetReminderApi<I, Q>>> for Timers<I, Q>
             where
                 S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
                 I: GrainInterface<Key: Hash>,
@@ -259,14 +259,14 @@ macro_rules! flavor {
                 fn query(
                     &self,
                     start: Start<I, Q>,
-                    cx: &mut Cx<S, TimerApi<I, Q>>,
+                    cx: &mut Cx<S, SetReminderApi<I, Q>>,
                 ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
                     let (target, name) = cx.id().key().clone();
                     arm::<S, I, Q>(cx.silo(), target.key().clone(), self.arm(name, start))
                 }
             }
 
-            impl<S, I, Q> teatro::$query<Stop, Cx<S, TimerApi<I, Q>>> for Timers<I, Q>
+            impl<S, I, Q> teatro::$query<Stop, Cx<S, SetReminderApi<I, Q>>> for Timers<I, Q>
             where
                 S: Route<I, Implements: EncodeMail<CodecOf<S>>> + Route<Api<I, Q>>,
                 I: GrainInterface<Key: Hash>,
@@ -282,7 +282,7 @@ macro_rules! flavor {
                 fn query(
                     &self,
                     Stop: Stop,
-                    cx: &mut Cx<S, TimerApi<I, Q>>,
+                    cx: &mut Cx<S, SetReminderApi<I, Q>>,
                 ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
                     let (target, name) = cx.id().key().clone();
                     let disarm = Disarm { name };
@@ -379,7 +379,7 @@ macro_rules! flavor {
             ///
             /// The reminder grains are woken by the silo's clock, which the
             /// silo hosts with [`clock`](super::super::super::$flavor::clock) and
-            /// routes as `ClockApi`. The silo routes [`TimerApi`],
+            /// routes as `ClockApi`. The silo routes [`SetReminderApi`],
             /// [`RemindersApi`] and its [`StoreApi`] through the hosts
             /// returned, in one line of [`routes!`](crate::routes).
             pub fn host_timers<I, S, Q, P>(
@@ -395,7 +395,7 @@ macro_rules! flavor {
                 S::Binding: crate::binding::$spawn,
                 $($lookout)*
                 Q: Clone + 'static,
-                Timers<I, Q>: PinAll<S, Interface = TimerApi<I, Q>>,
+                Timers<I, Q>: PinAll<S, Interface = SetReminderApi<I, Q>>,
                 Reminders<I, Q>: HostVirtual<S, Interface = Api<I, Q>, Mail = crate::host::Mail<Api<I, Q>, S>>,
                 Lookout<I, Q>: PinAll<S, Interface = LookoutApi<I, Q>>,
                 P: Scans<

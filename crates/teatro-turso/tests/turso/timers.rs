@@ -24,10 +24,10 @@ use teatro::Virtual;
 use teatro::runtime::Postcard;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::StoreApi;
-use teatro::system::TimerApi;
 use teatro_conformance::KitClaims;
 use teatro_conformance::KitClaimsApi;
 use teatro_conformance::KitDirectory;
@@ -165,7 +165,7 @@ teatro_silo::routes!(Tower {
     GongApi => gongs as Gong,
     StoreApi<Gong> => gong_store,
     ClockApi<Local> => clock,
-    TimerApi<GongApi, _> => timers,
+    SetReminderApi<GongApi, _> => timers,
     KitClaimsApi => claims,
 });
 
@@ -249,7 +249,7 @@ impl Tower {
         period: Option<Duration>,
         n: u8,
     ) {
-        let timer = GrainId::<TimerApi<GongApi, GongMail>>::new((
+        let timer = GrainId::<SetReminderApi<GongApi, GongMail>>::new((
             GrainId::new(GONG),
             ReminderName::new(name),
         ));

@@ -13,9 +13,9 @@ use teatro_core::runtime::Embed;
 use teatro_core::runtime::Pick;
 use xxhash_rust::const_xxh64::xxh64;
 
-use crate::timer::Start;
-use crate::timer::Stop;
-use crate::timer::TimerApi;
+use crate::set_reminder::SetReminderApi;
+use crate::set_reminder::Start;
+use crate::set_reminder::Stop;
 
 /// The name of a reminder, unique per grain: a 64-bit hash of its text,
 /// computed at compile time, so it is fixed-size and can be stored and read
@@ -80,7 +80,7 @@ impl Schedule {
 
 /// The timers that keep the reminders of grain `G`, which hold its own
 /// mailbox.
-type TimersOf<G> = TimerApi<<G as teatro_core::Grain>::Interface, <G as Interfaces>::Mailbox>;
+type TimersOf<G> = SetReminderApi<<G as teatro_core::Grain>::Interface, <G as Interfaces>::Mailbox>;
 
 /// The timer start of grain `G`.
 type StartOf<G> = Start<<G as teatro_core::Grain>::Interface, <G as Interfaces>::Mailbox>;
@@ -89,12 +89,12 @@ type StartOf<G> = Start<<G as teatro_core::Grain>::Interface, <G as Interfaces>:
 /// interfaces, including those of interfaces only `G` implements, which no
 /// other grain can send, and forget such reminders.
 ///
-/// A reminder is kept by the [`TimerApi`] grains of the silo, over the store
-/// it chose for them. **Whether reminders are durable is that choice**: with
-/// a store of the silo's own, such as a memory store, its reminders end with
-/// it when it drains, is fenced, crashes or stops, and nothing sets them
+/// A reminder is kept by the [`SetReminderApi`] grains of the silo, over the
+/// store it chose for them. **Whether reminders are durable is that choice**:
+/// with a store of the silo's own, such as a memory store, its reminders end
+/// with it when it drains, is fenced, crashes or stops, and nothing sets them
 /// again until the grain does. A store that outlives the silo keeps them;
-/// see [`TimerApi`] for what a silo keeps and who finds it.
+/// see [`SetReminderApi`] for what a silo keeps and who finds it.
 ///
 /// The message of a one-shot reminder is sent until a turn of the grain
 /// handled it, the silo's limit of attempts, if it sets one, is reached, or

@@ -385,17 +385,17 @@ pub trait Route<I: GrainInterface>: Silo {
 
 /// Implements [`Route`] for a silo, one interface per field that holds its
 /// [`Host`]. `as Grain` names the grain hosted there when it implements
-/// other interfaces too, with `Interfaces`. `TimerApi<Api, _>` routes a
+/// other interfaces too, with `Interfaces`. `SetReminderApi<Api, _>` routes a
 /// field holding the [`TimerHosts`](crate::TimerHosts) of `Api`, whose
 /// timers hold what the silo's route of `Api` carries: it routes their
-/// `TimerApi`, `RemindersApi` and the reminder grains' `StoreApi`, next to the
-/// silo's `ClockApi` routed on its own line. `TimerApi<Api>` and `TimerApi<Api,
-/// Mail>` route timers that deliver the requests of `Api`, or `Mail`, the
-/// same way. A [`TimerHosts<Api, Self>`](crate::TimerHosts) field holds what
-/// `TimerApi<Api, _>` routes; one routed `TimerApi<Api>` for a grain routed
-/// `as Grain` names the requests, `TimerHosts<Api, Self, <Api as
-/// GrainInterface>::Request>`. The macro matches `TimerApi` by that name, and a
-/// timer route under any other routes each through paths such as
+/// `SetReminderApi`, `RemindersApi` and the reminder grains' `StoreApi`, next
+/// to the silo's `ClockApi` routed on its own line. `SetReminderApi<Api>` and
+/// `SetReminderApi<Api, Mail>` route timers that deliver the requests of `Api`,
+/// or `Mail`, the same way. A [`TimerHosts<Api, Self>`](crate::TimerHosts) field holds what
+/// `SetReminderApi<Api, _>` routes; one routed `SetReminderApi<Api>` for a
+/// grain routed `as Grain` names the requests, `TimerHosts<Api, Self, <Api as
+/// GrainInterface>::Request>`. The macro matches `SetReminderApi` by that name,
+/// and a timer route under any other routes each through paths such as
 /// `device_timers.front`.
 ///
 /// ```ignore
@@ -404,7 +404,7 @@ pub trait Route<I: GrainInterface>: Silo {
 ///     SpawnApi<SendTask> => spawner,
 ///     DeviceApi => devices as Device,
 ///     ClockApi<Shared> => clock,
-///     TimerApi<DeviceApi, _> => device_timers,
+///     SetReminderApi<DeviceApi, _> => device_timers,
 /// });
 /// routes!(impl<B: Binding> Kit<B> {
 ///     CounterApi => counters,
@@ -645,10 +645,10 @@ pub trait Route<I: GrainInterface>: Silo {
 #[macro_export]
 macro_rules! routes {
     (@each [$($generics:tt)*] $silo:ty; $(,)?) => {};
-    (@each [$($generics:tt)*] $silo:ty; TimerApi<$target:ty, _> => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+    (@each [$($generics:tt)*] $silo:ty; SetReminderApi<$target:ty, _> => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         $crate::routes!(
             @each [$($generics)*] $silo;
-            $crate::reexport::TimerApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . front,
+            $crate::reexport::SetReminderApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . front,
             $crate::RemindersApi<$target, <$silo as $crate::Route<$target>>::Mail> => $field $(. $part)* . reminders . grains,
             $crate::reexport::StoreApi<$crate::Reminders<$target, <$silo as $crate::Route<$target>>::Mail>> => $field $(. $part)* . reminders . store,
             $crate::reexport::ScanApi<$crate::Reminders<$target, <$silo as $crate::Route<$target>>::Mail>> => $field $(. $part)* . scanner,
@@ -656,10 +656,10 @@ macro_rules! routes {
             $($($rest)*)?
         );
     };
-    (@each [$($generics:tt)*] $silo:ty; TimerApi<$target:ty $(, $mail:ty)?> => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
+    (@each [$($generics:tt)*] $silo:ty; SetReminderApi<$target:ty $(, $mail:ty)?> => $field:ident $(. $part:ident)* $(, $($rest:tt)*)?) => {
         $crate::routes!(
             @each [$($generics)*] $silo;
-            $crate::reexport::TimerApi<$target $(, $mail)?> => $field $(. $part)* . front,
+            $crate::reexport::SetReminderApi<$target $(, $mail)?> => $field $(. $part)* . front,
             $crate::RemindersApi<$target $(, $mail)?> => $field $(. $part)* . reminders . grains,
             $crate::reexport::StoreApi<$crate::Reminders<$target $(, $mail)?>> => $field $(. $part)* . reminders . store,
             $crate::reexport::ScanApi<$crate::Reminders<$target $(, $mail)?>> => $field $(. $part)* . scanner,

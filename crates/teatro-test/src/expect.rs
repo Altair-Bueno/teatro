@@ -22,9 +22,9 @@ use teatro_core::Undelivered;
 use teatro_system::Delivery;
 use teatro_system::ReminderName;
 use teatro_system::Schedule;
+use teatro_system::SetReminderApi;
 use teatro_system::Start;
 use teatro_system::Stop;
-use teatro_system::TimerApi;
 use teatro_system::Topic;
 
 use crate::context::CallAnswer;
@@ -363,12 +363,13 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         let wire = self.cx().wire.clone();
         let description = format!(
             "{} {name:?} on {schedule:?}",
-            on_silo_effect::<TimerApi<G::Interface, G::Mailbox>, Start<G::Interface, G::Mailbox>>(
-                &key
-            )
+            on_silo_effect::<
+                SetReminderApi<G::Interface, G::Mailbox>,
+                Start<G::Interface, G::Mailbox>,
+            >(&key)
         );
         self.cx().script.expect_with_script::<CalledOnSilo<
-            TimerApi<G::Interface, G::Mailbox>,
+            SetReminderApi<G::Interface, G::Mailbox>,
             Start<G::Interface, G::Mailbox>,
         >, OnSiloAnswer<Start<G::Interface, G::Mailbox>>>(
             description,
@@ -402,11 +403,11 @@ impl<G: Grain, T, M: Message, Req, W> Turn<'_, G, T, M, Req, W> {
         let key = (self.stage.grain_id().clone(), name);
         let description = format!(
             "{} {name:?}",
-            on_silo_effect::<TimerApi<G::Interface, G::Mailbox>, Stop>(&key)
+            on_silo_effect::<SetReminderApi<G::Interface, G::Mailbox>, Stop>(&key)
         );
         self.cx()
             .script
-            .expect::<CalledOnSilo<TimerApi<G::Interface, G::Mailbox>, Stop>, OnSiloAnswer<Stop>>(
+            .expect::<CalledOnSilo<SetReminderApi<G::Interface, G::Mailbox>, Stop>, OnSiloAnswer<Stop>>(
                 description,
                 move |(reminder, _, PhantomData)| equal("the reminder", reminder, &key),
                 |_| Ok(()),

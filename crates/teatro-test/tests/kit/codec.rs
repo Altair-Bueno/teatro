@@ -24,8 +24,8 @@ use teatro::runtime::Postcard;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::SetReminder;
+use teatro::system::SetReminderApi;
 use teatro::system::Start;
-use teatro::system::TimerApi;
 use teatro_test::CodecCheck;
 use teatro_test::Stage;
 
@@ -278,7 +278,7 @@ fn a_reminder_a_catch_all_accepts_fails_the_turn() {
 #[test]
 #[should_panic(expected = "the codec check cannot see the message of reminder")]
 fn a_reminder_expected_as_a_call_on_the_silo_fails_the_turn() {
-    type CrierTimer = TimerApi<CrierApi, <Crier as Interfaces>::Mailbox>;
+    type CrierTimer = SetReminderApi<CrierApi, <Crier as Interfaces>::Mailbox>;
     type CrierStart = Start<CrierApi, <Crier as Interfaces>::Mailbox>;
     crier()
         .on(Remember)

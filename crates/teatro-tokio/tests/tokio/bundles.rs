@@ -299,7 +299,7 @@ macro_rules! suite {
             teatro_silo::routes!(Node {
                 SpawnApi<$task> => spawner,
                 stored LampApi as Lamp => lamps,
-                TimerApi<LampApi, _> => lamp_timers,
+                SetReminderApi<LampApi, _> => lamp_timers,
                 teatro_silo::ClockApi<$kind> => clock,
                 $($routes)*
             });

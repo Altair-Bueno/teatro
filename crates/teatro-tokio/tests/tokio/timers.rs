@@ -25,11 +25,11 @@ use teatro::runtime::Also;
 use teatro::system::ReminderName;
 use teatro::system::ScanApi;
 use teatro::system::Schedule;
+use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
 use teatro::system::StoreApi;
-use teatro::system::TimerApi;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Client;
@@ -187,9 +187,9 @@ impl<B: Binding, K: ClockFlavor> Route<TickApi> for Clocks<B, K> {
     }
 }
 
-impl<B: Binding, K: ClockFlavor> Route<TimerApi<TickApi>> for Clocks<B, K> {
-    type Mail = <TimerApi<TickApi> as GrainInterface>::Request;
-    type Implements = Also<TimerApi<TickApi>, Infallible>;
+impl<B: Binding, K: ClockFlavor> Route<SetReminderApi<TickApi>> for Clocks<B, K> {
+    type Mail = <SetReminderApi<TickApi> as GrainInterface>::Request;
+    type Implements = Also<SetReminderApi<TickApi>, Infallible>;
 
     fn mail(request: Also<Self::Mail, Infallible>) -> Self::Mail {
         match request {
@@ -202,7 +202,7 @@ impl<B: Binding, K: ClockFlavor> Route<TimerApi<TickApi>> for Clocks<B, K> {
         Also::Here(mail)
     }
 
-    fn host(&self) -> &Host<TimerApi<TickApi>, Self> {
+    fn host(&self) -> &Host<SetReminderApi<TickApi>, Self> {
         &self.timers.front
     }
 }
@@ -281,7 +281,7 @@ fn shared_clocks_with<B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> 
     (silo, seen)
 }
 
-fn timer(name: &'static str) -> GrainId<TimerApi<TickApi>> {
+fn timer(name: &'static str) -> GrainId<SetReminderApi<TickApi>> {
     GrainId::new((GrainId::new(1), ReminderName::new(name)))
 }
 

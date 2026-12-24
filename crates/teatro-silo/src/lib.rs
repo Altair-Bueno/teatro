@@ -224,9 +224,9 @@ pub mod reexport {
     pub use teatro::Interfaces;
     pub use teatro::runtime::Also;
     pub use teatro::system::ScanApi;
+    pub use teatro::system::SetReminderApi;
     pub use teatro::system::StoreApi;
     pub use teatro::system::StreamApi;
-    pub use teatro::system::TimerApi;
     pub use teatro::system::TopicApi;
 }
 mod schedule;
