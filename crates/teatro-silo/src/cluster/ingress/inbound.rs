@@ -41,7 +41,7 @@ use super::relay::Relay;
 use super::relay::answer_frame;
 use super::relay::rest;
 use crate::ActivatorApi;
-use crate::attempt::Attempted;
+use crate::attempt::Attempts;
 use crate::attempt::Offered;
 use crate::binding::Binding;
 use crate::binding::Route;
@@ -63,7 +63,6 @@ use crate::delivery::Refusal;
 use crate::delivery::Times;
 use crate::flavor::Flavor;
 use crate::flavor::Job;
-use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
@@ -88,60 +87,6 @@ use crate::host::Sink;
 use crate::host::Stop;
 use crate::spawner::spawn_detached;
 use crate::spawner::try_spawn_with;
-
-/// A flavour that hands the attempts of persistent channels to the grains of
-/// `I` on silos `S`.
-// Goes once `attempt` writes `offer` once.
-pub(crate) trait Offers<I: GrainInterface, S: Route<I>>: Flavor {
-    /// `attempt`'s `offer` of this flavour.
-    fn offer(
-        silo: &'static S,
-        key: I::Key,
-        attempted: Attempted<Mail<I, S>>,
-        asker: Option<PeerOf<S>>,
-        patience: Patience,
-    ) -> impl Future<Output = Offered<S>>;
-}
-
-impl<I, S> Offers<I, S> for Local
-where
-    I: GrainInterface<Key: Hash>,
-    S: Route<I>,
-{
-    fn offer(
-        silo: &'static S,
-        key: I::Key,
-        attempted: Attempted<Mail<I, S>>,
-        asker: Option<PeerOf<S>>,
-        patience: Patience,
-    ) -> impl Future<Output = Offered<S>> {
-        crate::attempt::local::offer::<I, S>(silo, key, attempted, asker, patience)
-    }
-}
-
-impl<I, S> Offers<I, S> for Shared
-where
-    I: GrainInterface<Key: Hash + Send>,
-    S: Route<I>,
-    ChannelsOf<S>: SendChannels,
-    Mail<I, S>: Send,
-    Mailbox<I, S, Mail<I, S>>: Send,
-    Mailbox<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
-    Envelope<I, S, Mail<I, S>>: Send,
-    Envelope<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
-    Resolution<I, S, Mail<I, S>>: Send,
-    Resolver<I, S, Mail<I, S>>: Send,
-{
-    fn offer(
-        silo: &'static S,
-        key: I::Key,
-        attempted: Attempted<Mail<I, S>>,
-        asker: Option<PeerOf<S>>,
-        patience: Patience,
-    ) -> impl Future<Output = Offered<S>> {
-        crate::attempt::shared::offer::<I, S>(silo, key, attempted, asker, patience)
-    }
-}
 
 /// A frame on its way to its grain, and which attempt at that this is.
 struct Arrival<S: Silo> {
@@ -184,7 +129,7 @@ where
 
 impl<F, I, S> Job<F> for Offering<I, S>
 where
-    F: Joins<S> + Offers<I, S>,
+    F: Joins<S> + Reaches<I, S, Mail<I, S>>,
     I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
     S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
     CodecOf<S>: Decode<I::Key>,
@@ -674,7 +619,7 @@ where
     /// for a fence to lapse or for a silo that hosts the grain.
     async fn attempted(arrival: Arrival<S>, arrived: Duration)
     where
-        F: Offers<I, S>,
+        F: Reaches<I, S, Mail<I, S>>,
     {
         let Arrival {
             silo,
@@ -705,7 +650,7 @@ where
             return give_up(silo, (header, &origin), why, sink, receipt);
         };
         let asker = Some(origin.clone());
-        let offered = F::offer(silo, key, decoded, asker, Patience::Refuse).await;
+        let offered = Attempts::<F, I, S>::offer(silo, key, decoded, asker, Patience::Refuse).await;
         took(receipt);
         let progress = match offered {
             Offered::Queued(answer) => crate::attempt::answered::<S>(answer).await,
