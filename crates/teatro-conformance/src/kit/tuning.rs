@@ -389,8 +389,6 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         (silo, boot)
     }
 
-    /// The pool and the pinned grain other silos reach: hosted here as
-    /// `role` says, or reached on another silo.
     /// The counters' timers: their reminder grains keep their tables in the
     /// store of `shared` when given, or in one that holds their saves at
     /// `tables`, those of firings deferred until they retire, unless `tuning`
@@ -427,6 +425,8 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         timers
     }
 
+    /// The pool and the pinned grain other silos reach: hosted here as
+    /// `role` says, or reached on another silo.
     fn lent(boot: &mut Boot<Self>, role: Role) -> (Host<LendingApi, Self>, Host<KeeperApi, Self>) {
         let config = HostConfig::default;
         match role {
