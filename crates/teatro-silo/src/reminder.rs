@@ -184,7 +184,7 @@
 //!
 //! Firings are **at least once**, and firings of different reminders keep no
 //! order. A firing is a one-way message whose outcome comes back to the
-//! reminder grain. [`FiringConfig`](crate::reminder::FiringConfig) sets how it is repeated.
+//! reminder grain. [`FiringConfig`] sets how it is repeated.
 //! The reminder grain never waits for the target grain or for room in its
 //! mailbox.
 //!
@@ -202,8 +202,7 @@
 //!   nothing while a firing is on its way. A firing that could not leave is
 //!   sent again after `retry_every`, until the next period is due. One that was
 //!   lost or failed is not repeated. One whose fate nobody knows holds later
-//!   firings back for `ack_wait`. [`Pacing`](crate::reminder::Pacing) spaces
-//!   the deliveries.
+//!   firings back for `ack_wait`. [`Pacing`] spaces the deliveries.
 //! - A grain on the same silo whose mailbox is full whenever the reminder grain
 //!   looks may wait long. Its firing is not dropped unless `attempts` or the
 //!   message's TTL says so. On another silo, a firing that finds no room for a
@@ -267,7 +266,7 @@
 //!
 //! No clock wakes a reminder grain whose silo crashed or stays cut off from the
 //! directory, or one that no silo could host for a whole response timeout
-//! during a drain. With a shared store, the [`Lookout`](crate::reminder::Lookout) finds it.
+//! during a drain. With a shared store, the [`Lookout`] finds it.
 //! A silo that cannot host the grain never looks.
 //!
 //! # How late a reminder fires

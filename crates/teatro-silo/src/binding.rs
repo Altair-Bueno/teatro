@@ -14,7 +14,7 @@
 //!    [`Spawn`] to host them with [`shared`](crate::shared). `shared` also
 //!    needs [`SendChannels`].
 //!
-//! A silo names the binding as its [`Silo::Binding`](crate::silo::Silo::Binding),
+//! A silo names the binding as its [`Silo::Binding`],
 //! and hosts a [`Spawner`], which hands tasks to it.
 //!
 //! This one changes how another binding spawns: it reports each task on a

@@ -6,8 +6,8 @@
 //!
 //! # Host the clock
 //!
-//! Host it with [`local::clock`](crate::local::clock) or
-//! [`shared::clock`](crate::shared::clock), and route
+//! Host it with [`local::clock`] or
+//! [`shared::clock`], and route
 //! [`ClockApi<Local>`](crate::clock::ClockApi) or `ClockApi<Shared>`, after the
 //! flavour of the silo's grains.
 //!
@@ -96,7 +96,7 @@
 //!
 //! [`ClockConfig::entries`](crate::clock::ClockConfig::entries) bounds the grains
 //! it wakes, unbounded by default. A deadline beyond it is refused with
-//! [`ClockFull`](crate::clock::ClockFull), as is one that finds no sleeper running
+//! [`ClockFull`], as is one that finds no sleeper running
 //! and no room in the silo's spawner to start one. A reminder lookout of a
 //! store that outlives the silo takes an entry too.
 //!

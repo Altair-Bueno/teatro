@@ -2,13 +2,13 @@
 //! subscribed to it.
 //!
 //! This is the cluster's own topic backend, made of ordinary grains, with or
-//! without a network. What a [`Topic`](teatro::system::topic::Topic) is and how
+//! without a network. What a [`Topic`] is and how
 //! a grain subscribes are on [`teatro::system::topic`].
 //!
 //! # Host a topic
 //!
-//! [`shared::topic`](crate::shared::topic) or
-//! [`local::topic`](crate::local::topic) hosts a topic, with one call of
+//! [`shared::topic`] or
+//! [`local::topic`] hosts a topic, with one call of
 //! [`subscriber`](TopicBuilder::subscriber) for each type of grain that
 //! subscribes to it. In [`routes!`](crate::routes), `topic` routes what
 //! [`TopicHosts`] holds, and each type of subscriber takes a `stored` route of
@@ -290,8 +290,8 @@ impl<T: Topic, S: Silo> fmt::Debug for TopicHosts<T, S> {
 }
 
 /// A topic whose publisher and streams are hosted, learning its types of
-/// subscriber: see [`shared::topic`](crate::shared::topic) and
-/// [`local::topic`](crate::local::topic).
+/// subscriber: see [`shared::topic`] and
+/// [`local::topic`].
 ///
 /// Each [`subscriber`](Self::subscriber) hosts one type, with a store from
 /// the topic's `P`, and [`finish`](Self::finish) hosts the fanout. `H` holds

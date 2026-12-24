@@ -4,8 +4,8 @@
 //! A silo without a network uses [`Standalone`]. A
 //! [persistent channel](crate::channel) needs a network, even on a silo that
 //! is alone. A silo in a cluster names the types its frames carry in
-//! [`Cluster`], and joins with [`shared::network`](crate::shared::network) or
-//! [`local::network`](crate::local::network). Two things connect it to the
+//! [`Cluster`], and joins with [`shared::network`] or
+//! [`local::network`]. Two things connect it to the
 //! others, and other crates of teatro provide them: links, which carry frames
 //! between silos, and a directory, which says which silos there are and which
 //! one holds each grain.
@@ -13,7 +13,7 @@
 //! # Join a cluster
 //!
 //! The silo declares its [`Network`] and returns it from
-//! [`Silo::network`](crate::silo::Silo::network). It also hosts a
+//! [`Silo::network`]. It also hosts a
 //! [spawner](teatro::system::spawn::SpawnApi), or it does not start:
 //! [`NotStarted::NoSpawner`](crate::lifecycle::NotStarted::NoSpawner). Every
 //! start of a silo needs a fresh [`Seed`](crate::seed::Seed). The codec must
@@ -810,8 +810,8 @@ where
 }
 
 /// A silo's part in its cluster: who it is, how it encodes, and the grains
-/// that reach its peers. Built by [`local::network`](crate::local::network)
-/// or [`shared::network`](crate::shared::network) and returned by
+/// that reach its peers. Built by [`local::network`]
+/// or [`shared::network`] and returned by
 /// [`Silo::network`]. See [join a cluster](crate::cluster#join-a-cluster).
 pub struct Network<S: Silo> {
     pub(crate) me: PeerOf<S>,
@@ -940,8 +940,8 @@ pub(crate) fn calls<S: Silo>(silo: &'static S) -> Option<&'static Host<CallsApi<
 }
 
 /// What a silo needs to join a cluster, given to
-/// [`local::network`](crate::local::network) or
-/// [`shared::network`](crate::shared::network). The silo also needs a
+/// [`local::network`] or
+/// [`shared::network`]. The silo also needs a
 /// [spawner](teatro::system::spawn::SpawnApi) of that flavour to start. See
 /// [join a cluster](crate::cluster#join-a-cluster).
 pub struct Joining<S: Silo> {

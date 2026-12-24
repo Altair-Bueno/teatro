@@ -7,8 +7,8 @@
 //!
 //! # Host a channel
 //!
-//! A silo hosts one channel at most, with [`shared::channel`](crate::shared::channel)
-//! or [`local::channel`](crate::local::channel). It also routes
+//! A silo hosts one channel at most, with [`shared::channel`]
+//! or [`local::channel`]. It also routes
 //! [`LogApi`](teatro::system::log::LogApi) to a log, which decides what the
 //! messages survive; `MessageLog` of teatro-turso keeps them in a database.
 //! `through` in [`routes!`](crate::routes) sends the one-way messages for an
@@ -199,7 +199,7 @@
 //! Some messages fail however often they are tried, such as one the grain's
 //! silo cannot decode or one too large for a frame to it. Such a message is
 //! held, with those behind it for the same grain. It is tried again at the
-//! longest pause, and [`Silo::undelivered`](crate::silo::Silo::undelivered)
+//! longest pause, and [`Silo::undelivered`]
 //! hears of it as [`Loss::Held`](teatro::system::link::Loss::Held), once while the
 //! silo runs. Deploy a version that can run it, or delete it with
 //! [`Client::delete_entry`](crate::silo::Client::delete_entry). An attempt sent

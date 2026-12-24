@@ -1,6 +1,6 @@
 //! Host grains on a silo, and set how much they queue, keep and wait.
 //!
-//! Each hosting function takes the [`Boot`](crate::lifecycle::Boot) of the silo
+//! Each hosting function takes the [`Boot`] of the silo
 //! and returns what a field of the silo holds: a [`Host`], or a [`Stored`] for
 //! a grain with its store. The functions are in [`local`](crate::local), for
 //! grains that stay on one thread, and in [`shared`](crate::shared), for grains

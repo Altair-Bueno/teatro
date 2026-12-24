@@ -139,8 +139,8 @@
 //! - `opentelemetry`: the spans of different silos form one trace. Turns on
 //!   `tracing`, and needs `std`, so not for a microcontroller.
 //! - `serde`: the messages of reminders, the states of the grains this crate
-//!   brings, and values such as [`Capacity`](crate::host::Capacity) implement
-//!   `Serialize` and `Deserialize`.
+//!   brings, and values such as [`Capacity`] implement `Serialize` and
+//!   `Deserialize`.
 
 #![no_std]
 #![expect(
