@@ -66,13 +66,6 @@ impl Seen {
     }
 }
 
-/// Random values for a mark that needs new ones.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct Drawn {
-    pub(super) channel: ChannelId,
-    pub(super) owner: Owner,
-}
-
 /// A mark to write, only if the stream is still as it was seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Proposal {
@@ -134,7 +127,7 @@ pub(super) struct Fence {
     last: u64,
     /// The sequence of the log's own last mark; 0 while it is opening.
     mark: u64,
-    /// The owner of the mark that this log replaced as it opened.
+    /// The last other owner this log saw as it opened, whose mark it replaced.
     replaced: Option<Owner>,
     newest: Option<u64>,
     doubt: Doubt,
@@ -143,11 +136,11 @@ pub(super) struct Fence {
 
 impl Fence {
     /// Nothing is known of the stream yet.
-    pub(super) const fn new(drawn: Drawn) -> Self {
+    pub(super) const fn new(owner: Owner, channel: ChannelId) -> Self {
         Self {
-            owner: drawn.owner,
-            channel: drawn.channel,
-            told: drawn.channel,
+            owner,
+            channel,
+            told: channel,
             last: 0,
             mark: 0,
             replaced: None,
@@ -231,12 +224,13 @@ impl Fence {
     }
 
     /// The mark to write for a stream that is as `seen`, and has the append in
-    /// doubt where it is [`awaited`](Self::awaited) or not.
+    /// doubt where it is [`awaited`](Self::awaited) or not. It says `drawn` if
+    /// the log needs another identity.
     pub(super) fn propose(
         &mut self,
         seen: Seen,
         appended: bool,
-        drawn: Drawn,
+        drawn: ChannelId,
     ) -> Result<Proposal, Refusal> {
         if self.taken_over {
             return Err(Refusal::TakenOver);
@@ -244,48 +238,46 @@ impl Fence {
         let opening = self.mark == 0;
         let (last, last_mark) = (seen.last(), seen.last_mark());
         let replaces = seen.mark.map(|(at, mark)| (at, mark.owner));
-        // Only a log that is not known to be from before this one can have
-        // been opened after it.
-        let earlier =
-            replaces.is_none_or(|(_, owner)| owner == self.owner || Some(owner) == self.replaced);
         // The servers lost what they had confirmed, or the stream is another
         // one. If one of them is only behind, the mark proposed here expects
         // an older one than the last, and is refused.
-        let unmarked = last_mark < self.mark && earlier;
-        let shrunk = last < self.last || unmarked;
-        let kept = seen.mark.map(|(_, mark)| mark).filter(|_| !shrunk);
-        if !opening && kept.is_some_and(|mark| mark.owner != self.owner) {
-            if last_mark < self.mark {
+        let shrunk = last < self.last || last_mark < self.mark;
+        let owner = replaces.map(|(_, owner)| owner);
+        if let Some(other) = owner.filter(|&owner| owner != self.owner) {
+            // Only a log that is not known to be from before this one can have
+            // been opened after it, also on a stream that was made anew.
+            let earlier = self.replaced == Some(other);
+            if opening {
+                self.replaced = Some(other);
+            } else if !earlier && last_mark < self.mark {
                 return Err(Refusal::Stale);
+            } else if !earlier || !shrunk {
+                self.taken_over = true;
+                return Err(Refusal::TakenOver);
             }
-            self.taken_over = true;
-            return Err(Refusal::TakenOver);
         }
         let newest = seen.newest();
-        let known = kept.is_some_and(|mark| mark.channel == self.channel);
-        // An older mark of its own never gives a running log its identity: it
-        // may be from before the stream lost entries.
-        let mut channel = kept
-            .filter(|_| opening || known)
-            .map_or(drawn.channel, |mark| mark.channel);
-        let found = if opening || !known {
-            Found::Other
+        let kept = seen.mark.filter(|_| !shrunk).map(|(_, mark)| mark.channel);
+        let (channel, found) = if opening {
+            (kept.unwrap_or(drawn), Found::Other)
+        } else if kept != Some(self.channel) {
+            // An older mark of its own never gives a running log its identity:
+            // it may be from before the stream lost entries.
+            (drawn, Found::Other)
         } else if newest == self.newest {
-            Found::Known
+            (self.channel, Found::Known)
         } else if appended {
-            Found::Appended(self.last.saturating_add(1))
+            (self.channel, Found::Appended(self.last.saturating_add(1)))
         } else {
             // Under the same identity, the channel would take a newer position
-            // as proof that its append was stored.
-            if matches!(self.doubt, Doubt::Append(_)) {
-                channel = drawn.channel;
-            }
-            Found::Other
+            // as proof that its append was stored, be it the one in doubt or
+            // the next one.
+            (drawn, Found::Other)
         };
         Ok(Proposal {
             mark: Mark {
                 channel,
-                owner: if opening { drawn.owner } else { self.owner },
+                owner: self.owner,
                 newest,
             },
             last,
@@ -301,15 +293,11 @@ impl Fence {
             return None;
         }
         let Mark {
-            channel,
-            owner,
-            newest,
+            channel, newest, ..
         } = proposal.mark;
         if self.mark == 0 {
             self.told = channel;
-            self.replaced = proposal.replaces.map(|(_, owner)| owner);
         }
-        self.owner = owner;
         self.channel = channel;
         self.last = at;
         self.mark = at;

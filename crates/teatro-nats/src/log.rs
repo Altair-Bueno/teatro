@@ -62,7 +62,6 @@ use teatro_silo::Binding;
 use teatro_silo::Domain;
 use teatro_silo::Seed;
 
-use self::fence::Drawn;
 use self::fence::Fence;
 use self::fence::Found;
 use self::fence::Owner;
@@ -376,7 +375,9 @@ async fn within<T>(
 /// fails, and the next one first stores a *mark* in the stream, a message that
 /// says who owns it. Every write expects a certain last message of the stream
 /// and the last mark to be the log's own, so once another mark is stored,
-/// whatever was sent before it is refused if it arrives. A turn tries for
+/// whatever was sent before it is refused if it arrives. Only a stream that
+/// loses entries or is made anew can still take one: its sender heard that it
+/// was refused, and it may run all the same. A turn tries for
 /// [`LogConfig::settle_for`] to store the mark.
 ///
 /// # One silo per stream
@@ -389,6 +390,11 @@ async fn within<T>(
 /// the stream by mistake, and some of them may run in both silos. If the stream
 /// also loses entries or is created anew, before or after the second silo opens
 /// it, either may take or delete messages of the other one.
+///
+/// After such a loss a log may also fail with [`LogError::TakenOver`] though
+/// none was opened since: where the stream was turned back past the mark that
+/// this log replaced as it opened, or where a server still answers for the
+/// stream as it was. It does so until it is opened again.
 ///
 /// # Limits
 ///
@@ -489,12 +495,14 @@ impl NatsLog {
             Ok(stream)
         })
         .await?;
+        let last = stream.cached_info().state.last_sequence;
+        let owner = Owner(seed.mix(Domain::Session, &[last, 0, 2]));
         let mut log = Self {
             jetstream: jetstream.clone(),
             stream,
             settings: config.clone(),
             timer,
-            fence: Fence::new(drawn(&seed, 0, 0)),
+            fence: Fence::new(owner, drawn(&seed, last, 0)),
             seed,
             draws: 1,
             index: Index::default(),
@@ -514,12 +522,12 @@ impl NatsLog {
     /// identity: call it until it succeeds.
     pub async fn renew_identity(&mut self) -> Result<ChannelId, LogError> {
         self.fence.doubt();
-        let channel = self.drawn(self.fence.mark()).channel;
+        let channel = self.drawn(self.fence.mark());
         self.settle(Some(channel)).await?;
         Ok(self.fence.tell().channel)
     }
 
-    fn drawn(&mut self, last: u64) -> Drawn {
+    fn drawn(&mut self, last: u64) -> ChannelId {
         self.draws = self.draws.saturating_add(1);
         drawn(&self.seed, last, self.draws)
     }
@@ -951,16 +959,13 @@ fn subjects(config: &LogConfig) -> String {
     format!("{}.>", config.prefix)
 }
 
-fn drawn(seed: &Seed, last: u64, draws: u64) -> Drawn {
+fn drawn(seed: &Seed, last: u64, draws: u64) -> ChannelId {
     let draw = |part| seed.mix(Domain::Session, &[last, draws, part]);
     let mut channel = [0; 16];
     let (high, low) = channel.split_at_mut(8);
     high.copy_from_slice(&draw(0).to_be_bytes());
     low.copy_from_slice(&draw(1).to_be_bytes());
-    Drawn {
-        channel: ChannelId::from_bytes(channel),
-        owner: Owner(draw(2)),
-    }
+    ChannelId::from_bytes(channel)
 }
 
 #[cfg(test)]
