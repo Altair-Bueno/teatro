@@ -23,19 +23,6 @@ How one router takes its peers' identities, and the decisions about them, from d
 ## Changes to the contracts
 
 ```rust
-pub struct Credentials {
-    pub scheme: Scheme,
-    pub presented: Vec<u8>,
-    pub vouched: Vouched,
-    pub replay_protected: bool,
-}
-
-pub enum Vouched {
-    Nobody,
-    Transport,
-    Front(FrontName),
-}
-
 pub enum Decision {
     Deny,
     Challenge,
@@ -44,10 +31,10 @@ pub enum Decision {
 }
 ```
 
-1. **`Scheme` is an open name.** The crate of an integration defines its own, and how `presented` is written, so the router names none.
-2. **`Vouched` replaces `transport_verified`.** A binding reports a front only once it verified that the request came through it, by a client certificate of the front, a secret header or the connection to the broker or bus itself. It drops what looks like that front's headers from every other request. A plug accepts a scheme only from the fronts it is configured to trust.
+1. Built: `Scheme` is an open name. The router names only `BEARER` and `CERTIFICATE`, which a binding and a plug from different crates have to agree on; see its rustdoc.
+2. Built: `Vouched` says who vouched for a peer, see its rustdoc for the duty of a binding. A plug that relies on a front accepts it only if it is configured to trust it.
 3. Built: each border has plugs, exports and sessions of its own, see the crate rustdoc.
-4. **`Resource` also carries the wire names** of the interface and the message, which `Exports` has. Policies outside teatro are written in names.
+4. Built: `Resource` also carries the wire names, for policies written outside teatro.
 5. **`AskEach` replaces `Cache` and `RouterConfig::per_message_decisions`.** The router first asks about a message type without a key, and today asks again for each message when the answer was `Cache::Ask`. A plug that prompts a person at both would prompt twice. With `AskEach` it answers the first question without asking anybody, and `Permit` then holds for the session, or for the one message when a key was given. `AskEach` in answer to a question with a key denies.
 6. **`Inbound` says whether the caller waits for a person**, and `Context` hands that to the plug. Such a question has a time limit of its own in `RouterConfig`. A plug that needs a person when the caller does not wait answers `Challenge`, which reaches the peer as a refusal of its own.
 7. **A message that waits for a person is never asked about again.** When its session closes, authenticates again or drains past the limit, it is refused with that same refusal, since asking again would prompt again.
@@ -58,12 +45,10 @@ pub enum Decision {
 
 | Source                                                | Plug                         |
 | ----------------------------------------------------- | ---------------------------- |
-| a system in front already decided (D-Bus, broker ACL) | `PermitExported`, proposed   |
+| a system in front already decided (D-Bus, broker ACL) | `PermitExported`             |
 | the credential                                        | `GrantsFromSubject`          |
 | rules of the border over attributes                   | `RulePolicy`                 |
 | an authority that is asked                            | one per authority, as polkit |
-
-`PermitExported` permits what the border exports to the identities it lists, or to every authenticated peer if told so. Nothing chooses it by default, so default deny stays.
 
 ## The integrations
 
@@ -83,7 +68,7 @@ To find out before the integration that needs it: whether CloudFront removes for
 
 Test first, each step with hostile scenarios that fail before it.
 
-1. **The contracts**, with fake plugs and bindings that stand for a bus, STS and a broker. Done when a plug refuses an identity vouched for by the wrong front, and one message prompts once.
+1. **The contracts**, with fake plugs and bindings that stand for a bus, STS and a broker. Points 1 to 4 are built. Done when one message prompts once.
 2. **`LocalBorder` asks the plugs.** Done when the edge of the `cloud-to-things` example runs on them, and a plug without an answer refuses.
 3. **The crates**: `teatro-router-certificate`, `teatro-router-token`, `teatro-router-http` and `teatro-router-tonic` leave `teatro-router`, which keeps no features. `AttributeTable` stays, as nothing in it is about certificates. `teatro-postcard` leaves `teatro-core`.
 4. **The integrations**, each in a crate of its own once an application needs it.
