@@ -4068,6 +4068,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "teatro",
  "teatro-silo",
+ "teatro-test",
  "teatro-tokio",
  "tokio",
  "tracing",

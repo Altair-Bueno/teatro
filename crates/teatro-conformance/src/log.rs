@@ -39,7 +39,7 @@ use teatro::system::LogApi;
 use teatro::system::Logged;
 use teatro::system::Read;
 use teatro::system::Unsettled;
-use teatro::testing::Slot;
+use teatro_test::Slot;
 
 /// Expand to a test of every scenario of [`log`](crate::log).
 ///
