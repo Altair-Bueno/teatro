@@ -317,10 +317,10 @@ where
 /// [`shared::pin`](crate::shared::pin) and [`local::pin`](crate::local::pin)
 /// do: the bound that lets code generic over the grain or the silo call them.
 ///
-/// Every [`Pinned`] grain is one whose requests `F` dispatches and whose
-/// placement [`Seeks`] other keys, on a silo whose binding runs the tasks of
-/// `F`. For [`Shared`](crate::Shared), what the grain and the silo hold must
-/// be `Send` too. There is nothing to implement.
+/// Every [`Pinned`] grain is one whose requests `F` dispatches, whose key is
+/// [`Hash`] and whose placement [`Seeks`] other keys, on a silo whose binding
+/// runs the tasks of `F`. For [`Shared`](crate::Shared), what the grain and
+/// the silo hold must be `Send` too. There is nothing to implement.
 pub trait Pins<S: Silo, F: Flavor>: Pinned {
     /// Host `grains`, each for the key beside it.
     fn pin(
@@ -360,8 +360,8 @@ where
 /// [`shared::pin_all`](crate::shared::pin_all) and
 /// [`local::pin_all`](crate::local::pin_all) do.
 ///
-/// It asks what [`Pins`] does, but of the placement only that it [`Serves`]
-/// the grain. There is nothing to implement.
+/// It asks what [`Pins`] does, but nothing of the key's hash, and of the
+/// placement only that it [`Serves`] the grain. There is nothing to implement.
 pub trait PinsAll<S: Silo, F: Flavor>: Pinned + Sized {
     /// Host the grain for every key, called `name` if it panics.
     fn pin_all(
