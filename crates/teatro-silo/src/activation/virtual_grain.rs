@@ -33,7 +33,7 @@ macro_rules! virtual_grain {
             use crate::activation::persist::{Storage, Unsaved};
             use crate::activation::pinned::$flavor::PinAll;
             use crate::activation::prelude::*;
-            use crate::activation::stored_turns::$flavor::{attempt_turn, write_turn};
+            use crate::activation::stored_turns::StoredTurns;
             use crate::activation::turns::Turns;
             use crate::activator::Mode;
             use crate::binding::{Route, Silo, $spawn};
@@ -258,7 +258,7 @@ macro_rules! virtual_grain {
                     if let Some(attempt) = envelope.take_attempt() {
                         let kept = (grain, tag);
                         let ending = (&mut fence, || retiring.asked(&mut inbox, &mut closed));
-                        let attempting = attempt_turn(silo, &id, kept, &mut unsaved, ending, attempt, envelope);
+                        let attempting = StoredTurns::<$kind, G, S>::attempt_turn(silo, &id, kept, &mut unsaved, ending, attempt, envelope);
                         let (ran, kept) = Box::pin(attempting).await;
                         served |= ran;
                         match kept {
@@ -281,7 +281,7 @@ macro_rules! virtual_grain {
                     let turn = turn!(
                         silo,
                         envelope,
-                        write_turn(silo, &id, grain, tag, &mut unsaved, &mut fence, envelope)
+                        StoredTurns::<$kind, G, S>::write_turn(silo, &id, grain, tag, &mut unsaved, &mut fence, envelope)
                     );
                     match turn.await {
                         Some(kept) => (grain, tag) = kept,
