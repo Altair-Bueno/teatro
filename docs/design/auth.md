@@ -27,8 +27,8 @@ How one router takes its peers' identities, and the decisions about them, from d
 3. Built: each border has plugs, exports and sessions of its own, see the crate rustdoc.
 4. Built: `Resource` also carries the wire names, for policies written outside teatro.
 5. Built: a plug that answers `Decision::AskEach` is asked once about each message, see the rustdoc of `Decision`.
-6. **`Inbound` says whether the caller waits for a person**, and `Context` hands that to the plug. Such a question has a time limit of its own in `RouterConfig`. A plug that needs a person when the caller does not wait answers `Challenge`, which is built.
-7. **A message that waits for a person is never asked about again.** When its session closes, authenticates again or drains past the limit, it is refused with that same refusal, since asking again would prompt again.
+6. Built: `Inbound::interactive` says that the caller waits for a person, and `Context::interactive` tells the plug that it may ask one, see "Asking a person" in the rustdoc of `AuthorizeApi`.
+7. Built: a message that a person is asked about is never asked about again, see `Refusal::Challenged`.
 
 Built: `LocalBorder` asks the same two plugs about every frame, always with the key, see its rustdoc.
 
@@ -43,7 +43,7 @@ Built: `LocalBorder` asks the same two plugs about every frame, always with the 
 
 ## The integrations
 
-- **D-Bus.** Each export appears as an interface and member, with the grain's key in the object path. The session is the sender's unique name, which the [bus itself sets](https://dbus.freedesktop.org/doc/dbus-specification.html), and closes when that name leaves the bus. The plug asks the bus for the user and group ids: the user id is the identity, and the bus name an attribute for polkit. The polkit plug has a table from messages to action ids and denies what is not in it. `ALLOW_INTERACTIVE_AUTHORIZATION` says that the caller waits, and `Challenge` becomes `InteractiveAuthorizationRequired`. It cancels its check at the time limit, as nothing tells it that nobody waits any more.
+- **D-Bus.** Each export appears as an interface and member, with the grain's key in the object path. The session is the sender's unique name, which the [bus itself sets](https://dbus.freedesktop.org/doc/dbus-specification.html), and closes when that name leaves the bus. The plug asks the bus for the user and group ids: the user id is the identity, and the bus name an attribute for polkit. The polkit plug has a table from messages to action ids and denies what is not in it. `ALLOW_INTERACTIVE_AUTHORIZATION` says that the caller waits, and `Challenge` becomes `InteractiveAuthorizationRequired`. It cancels its check at the time limit, as nothing tells it that nobody waits any more, and when its silo drains, or the drain waits for the person.
 - **AWS IAM.** The client signs a request for `GetCallerIdentity` and sends it as its credential, as [Vault](https://developer.hashicorp.com/vault/docs/auth/aws) does. The plug sends it to an STS endpoint from its own config, never to one the client names, and only if it asks for that action and nothing else, with a signed header that names this border. It then looks up the groups and gives them as attributes. A role has no groups, so rules match its ARN. The signed request is as good as a bearer token until it expires, so it only travels over TLS.
 - **Tokens and certificates.** `TokenAuthenticator` and `CertificateAuthenticator` stay. The HTTP border also takes a client certificate, from TLS or from the [`Client-Cert`](https://www.rfc-editor.org/rfc/rfc9440.html) header of a front. A border takes one scheme; peers with either get a border each.
 - **MQTT.** Topics have the form `teatro/<user>/<interface>/<message>/<key>`, and the broker's ACL lets each user write below its own name only, as [`%u`](https://mosquitto.org/man/mosquitto-conf-5.html) does in the ACLs of one common broker. The session is keyed by the user in the topic. Unlike on a link between silos, the border takes nothing it decides by from user properties. It drops retained messages, which would repeat old commands with each subscription, and sends replies only to topics below the user's own name. It acknowledges once a grain took the message.
@@ -59,7 +59,7 @@ To find out before the integration that needs it: whether CloudFront removes for
 
 Test first, each step with hostile scenarios that fail before it.
 
-1. **The contracts**, with fake plugs and bindings that stand for a bus, STS and a broker. Points 1 to 5 are built. Done when one message prompts once.
+1. Built: the contracts, points 1 to 7.
 2. Built: `LocalBorder` asks the plugs.
 3. **The crates**: `teatro-router-certificate`, `teatro-router-token`, `teatro-router-http` and `teatro-router-tonic` leave `teatro-router`, which keeps no features. `AttributeTable` stays, as nothing in it is about certificates.
 4. **The integrations**, each in a crate of its own once an application needs it.

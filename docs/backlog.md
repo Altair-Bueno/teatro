@@ -23,8 +23,8 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 - **95. Attestation and registry plugs.** Lane 9 of [design/router.md](design/router.md). **Waits:** a policy that has to refuse a peer without evidence.
 - **96. Provenance.** The signed origin of relayed or stored frames: lane 10 of [design/router.md](design/router.md). **Waits:** frames that reach a domain through a relay or a store it does not trust.
 - **97. Migration across a boundary.** Lane 11 of [design/router.md](design/router.md). **Waits:** a grain that has to move between domains.
-- **174. The plugs serve only tokens and certificates, and `LocalBorder` skips them.** Wanted by the owner: contracts that D-Bus with polkit, AWS IAM and MQTT brokers can feed too, asked by every border. Steps 1 and 2 of [design/auth.md](design/auth.md).
-- **175. Protocols are features of teatro-router.** Wanted by the owner: each in a crate of its own, four in all, step 3 of [design/auth.md](design/auth.md). After item 174, which changes the same files.
+- **175. Protocols are features of teatro-router.** Wanted by the owner: each in a crate of its own, four in all, step 3 of [design/auth.md](design/auth.md).
+- **178. A person has no longer than `SiloConfig::response_timeout` to confirm a message.** The border asks the authorisation plug with a call, and every call ends then, after 30 seconds by default, so a longer `RouterConfig::person_timeout` counts for nothing unless all calls of the silo may take that long. **Waits:** an integration whose people need longer than the calls of its silo may take.
 - **114. A refused peer cannot tell why a border refused it.** "Not allowed" and "busy" both reach the caller as `CallError::Refused`, which says only that the message never ran. Telling them apart takes a new name in `CallError`, `Loss` and `Fate`. **Waits:** a caller that acts differently on the two.
 
 ## Clusters and directories

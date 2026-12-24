@@ -506,14 +506,37 @@ impl Started {
         frame: OutsideFrame,
         answer: <TokioChannels as Channels>::Sender<Answer>,
     ) {
-        let session = SessionKey(session.as_bytes().to_vec());
-        let shard = shard_of(&session, self.silo.router.session_shards);
-        let inbound = Inbound::<TokioChannels> {
-            session,
+        let inbound = Inbound {
+            session: SessionKey(session.as_bytes().to_vec()),
             credentials,
             frame,
+            interactive: false,
             answer,
         };
+        self.deliver(inbound).await;
+    }
+
+    /// [`post`](Self::post), by a caller that waits for a person.
+    pub(crate) async fn post_waiting(
+        &self,
+        session: &str,
+        token: &str,
+        frame: OutsideFrame,
+    ) -> <TokioChannels as Channels>::Receiver<Answer> {
+        let (answer, answered) = TokioChannels::channel(Capacity::ONE);
+        let inbound = Inbound {
+            session: SessionKey(session.as_bytes().to_vec()),
+            credentials: Some(Credentials::bearer(token.as_bytes().to_vec())),
+            frame,
+            interactive: true,
+            answer,
+        };
+        self.deliver(inbound).await;
+        answered
+    }
+
+    async fn deliver(&self, inbound: Inbound<TokioChannels>) {
+        let shard = shard_of(&inbound.session, self.silo.router.session_shards);
         let posted = Client::new(self.silo)
             .post(
                 &GrainId::<SessionsApi<TokioChannels, Plant>>::new(shard),

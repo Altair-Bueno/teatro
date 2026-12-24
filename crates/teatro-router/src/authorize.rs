@@ -94,6 +94,13 @@ pub struct Context {
     /// How many times the session's subject was replaced, by a refresh or by
     /// [authenticating again](crate::reauthenticate).
     pub epoch: u64,
+    /// Whether the plug may ask a person to confirm this message, whose
+    /// caller waits for that, for up to
+    /// [`RouterConfig::person_timeout`](crate::RouterConfig::person_timeout).
+    /// Only a question with a [key](Resource::key) says so: one without
+    /// stands for many messages, so a plug that needs a person answers it
+    /// with [`Decision::AskEach`], and is asked again with the key.
+    pub interactive: bool,
 }
 
 /// Which keys a permit covers, evaluated by the core on every message
@@ -254,16 +261,39 @@ impl Grant {
 /// kept: the next one asks again. A [`LocalBorder`](crate::LocalBorder) has no
 /// sessions: it asks about every frame, with its key.
 ///
+/// # Asking a person
+///
+/// A plug may ask a person to confirm a message, but only when
+/// [`Context::interactive`] says that the caller waits for that. It then has
+/// [`RouterConfig::person_timeout`](crate::RouterConfig::person_timeout) to
+/// answer. When a person is needed and the caller does not wait, it answers
+/// [`Decision::Challenge`]. No person is asked twice about one message: when
+/// the router stops waiting, as below, it refuses such a message as
+/// [`Refusal::Challenged`] and never asks about it again. The peer may send it
+/// anew, which is another message. How often a peer may bother a person is for
+/// the plug to bound: the router bounds only how many messages of a session
+/// wait at once, by
+/// [`RouterConfig::decision_backlog`](crate::RouterConfig::decision_backlog).
+///
+/// # When nobody waits any more
+///
 /// The router also stops waiting when the session closes, or when a refresh or
-/// [authenticating again](crate::reauthenticate) drops its decisions, and asks
-/// again. Nothing tells the plug that nobody waits any
-/// more: it has to bound its own work, as an
+/// [authenticating again](crate::reauthenticate) drops its decisions, and then
+/// asks again about what no person was asked about. Nothing tells the plug that
+/// nobody waits any more: it has to bound its own work, as an
 /// [`AuthenticateApi`](crate::AuthenticateApi) does. A query it already took
 /// runs to its end. A
 /// [drain](teatro_silo::Running::drain) of the border silo waits for such a
 /// query too. One that does not end has the drain
 /// [cut short](teatro_silo::Drained::cut_short): by its window, or, without
 /// one, once nothing it waits for finished for a response timeout.
+///
+/// So a plug that asks people also has to end its prompts, or bound them, once
+/// its silo drains, for instance with
+/// [`Boot::on_drain`](teatro_silo::Boot::on_drain). The router gives up a
+/// message that waits for a person
+/// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout) after the
+/// drain began, but the drain goes on waiting for the prompt.
 #[teatro::interface(
     name = "teatro.router.authorize",
     version = 1,

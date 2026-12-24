@@ -303,3 +303,30 @@ impl<C: Send> Query<Decide, C> for Permitting {
         async move { Ok(answered.await.unwrap_or(Decision::Deny)) }
     }
 }
+
+/// What [`Polkit`] was asked, and where the test answers.
+pub(crate) type Check = (Decide, oneshot::Sender<Decision>);
+
+/// An authoriser that stands for a bus with polkit: the test is the policy,
+/// and the person it asks.
+#[derive(Dispatch)]
+pub(crate) struct Polkit(pub mpsc::UnboundedSender<Check>);
+
+impl Grain for Polkit {
+    type Interface = AuthorizeApi<Plant>;
+    type Error = Infallible;
+}
+
+impl Pinned for Polkit {}
+
+impl<C: Send> Query<Decide, C> for Polkit {
+    fn query(
+        &self,
+        msg: Decide,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+        let (answer, answered) = oneshot::channel();
+        let _test_gone = self.0.send((msg, answer));
+        async move { Ok(answered.await.unwrap_or(Decision::Deny)) }
+    }
+}

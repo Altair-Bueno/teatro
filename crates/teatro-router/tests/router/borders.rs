@@ -320,6 +320,7 @@ where
         session,
         credentials,
         frame,
+        interactive: false,
         answer,
     };
     let to = GrainId::<SessionsApi<TokioChannels, K>>::new(shard);

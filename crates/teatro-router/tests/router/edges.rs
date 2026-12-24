@@ -1765,6 +1765,7 @@ async fn an_edge_asks_about_each_frame_with_its_key_and_wire_names() {
                     scheme: Scheme::CERTIFICATE,
                     vouched: Vouched::Transport,
                     epoch: 0,
+                    interactive: false,
                 }
             );
             answer.send(decision).unwrap();
@@ -1822,6 +1823,7 @@ async fn an_edge_tells_the_authoriser_how_the_peer_proved_who_it_is() {
                 scheme: Scheme::BEARER,
                 vouched: Vouched::Nobody,
                 epoch: 0,
+                interactive: false,
             }
         );
         answer.send(Decision::Deny).unwrap();

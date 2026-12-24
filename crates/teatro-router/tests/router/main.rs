@@ -18,6 +18,8 @@ mod edges;
 mod far;
 mod grpc;
 mod http;
+mod person;
+mod person_model;
 mod plugs;
 mod reports;
 mod revoke;

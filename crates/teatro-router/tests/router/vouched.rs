@@ -416,6 +416,7 @@ async fn a_policy_reads_the_names_of_a_call_a_send_and_a_published_topic() {
             session: session.clone(),
             credentials: Some(by_bus()),
             frame,
+            interactive: false,
             answer,
         };
         let to = GrainId::<SessionsApi<TokioChannels, Plant>>::new(shard);

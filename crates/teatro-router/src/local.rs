@@ -240,7 +240,8 @@ impl<K: Channels> Message for Arrived<K> {
 /// [`Decision::Challenge`](crate::Decision::Challenge) refuses it as
 /// challenged. Every other answer, a failure, and no answer in time refuse it
 /// as denied, [`Decision::AskEach`](crate::Decision::AskEach) included, as the
-/// question has a key already. The [`Context::epoch`] is zero.
+/// question has a key already. The [`Context::epoch`] is zero, and
+/// [`Context::interactive`] is false: no person is asked about a frame.
 ///
 /// So what a plug takes back, as when a peer is revoked, holds from the next
 /// frame on. A frame whose plugs were asked before may still be let in. The
@@ -343,6 +344,7 @@ impl<S: Silo, B: 'static> LocalBorder<S, B> {
             scheme: credentials.scheme,
             vouched: credentials.vouched.clone(),
             epoch: 0,
+            interactive: false,
         };
         let authenticate = Authenticate { credentials };
         let subject = self

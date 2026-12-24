@@ -312,6 +312,7 @@ where
         session,
         credentials: Some(Credentials::bearer(token)),
         frame,
+        interactive: false,
         answer,
     };
     if silo.tell(to, inbound).await.is_err() {

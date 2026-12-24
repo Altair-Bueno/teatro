@@ -275,6 +275,7 @@ where
         session,
         credentials: Some(presented(&certificates)),
         frame: outside(frame, waits),
+        interactive: false,
         answer,
     };
     let answer = if silo.tell(to, inbound).await.is_ok() {

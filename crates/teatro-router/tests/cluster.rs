@@ -330,6 +330,7 @@ async fn bumped_from_outside(border: &'static Node) -> Option<Answer> {
         session,
         credentials: Some(Credentials::bearer(b"token".to_vec())),
         frame,
+        interactive: false,
         answer,
     };
     let posted = Client::new(border)

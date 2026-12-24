@@ -144,6 +144,16 @@ pub struct Inbound<K: Channels> {
     pub credentials: Option<Credentials>,
     /// The frame.
     pub frame: OutsideFrame,
+    /// Whether the caller waits while a person is asked to confirm the
+    /// message, as a D-Bus caller says with
+    /// `ALLOW_INTERACTIVE_AUTHORIZATION`. The authorisation plug hears it in
+    /// [`Context::interactive`] when it is asked about this message alone, and
+    /// then has [`RouterConfig::person_timeout`] to answer.
+    ///
+    /// Such a message is asked about once. Whatever has the others asked about
+    /// again, such as a [`Refresh`] or [`reauthenticate`], has this one refused
+    /// as [`Refusal::Challenged`], and so does the end of its session.
+    pub interactive: bool,
     /// Where its answer goes.
     pub answer: K::Sender<Answer>,
 }
@@ -153,6 +163,7 @@ impl<K: Channels> fmt::Debug for Inbound<K> {
         f.debug_struct("Inbound")
             .field("session", &self.session)
             .field("frame", &self.frame)
+            .field("interactive", &self.interactive)
             .finish_non_exhaustive()
     }
 }
@@ -165,7 +176,8 @@ impl<K: Channels> Message for Inbound<K> {
 /// Replace the subject of an open session with the one `credentials`
 /// establish, which must have the same identity. Its decisions are
 /// dropped, so narrower grants take effect for every frame admitted after
-/// the answer, [`Answer::Taken`], comes back. A refused refresh leaves the
+/// the answer, [`Answer::Taken`], comes back. Messages that a person is being
+/// [asked about](Inbound::interactive) are refused then. A refused refresh leaves the
 /// session as it was. A session asks the plug one thing at a time: it refuses
 /// a refresh as busy while another one is under way, or while it
 /// [authenticates again](reauthenticate).
@@ -277,8 +289,12 @@ enum Finding<K: Channels> {
     Settled { session: SessionKey, call: u64 },
     /// The answer to a settled message left.
     Answered,
-    /// The silo drains, until this sender is dropped.
-    Draining(K::Sender<Infallible>),
+    /// The silo drains, until this sender is dropped. Messages that a person
+    /// has to confirm wait until `until`, on the binding's clock.
+    Draining {
+        until: Duration,
+        waiting: K::Sender<Infallible>,
+    },
 }
 
 /// Takes the report of one task to the shard that spawned it.
@@ -454,6 +470,8 @@ impl<S, B: 'static> Border<B> for S where
 /// A frame held until its session can admit it.
 struct Held<K: Channels> {
     frame: OutsideFrame,
+    /// Whether the caller waits for a person.
+    interactive: bool,
     answer: K::Sender<Answer>,
 }
 
@@ -476,7 +494,9 @@ enum Known<K: Channels> {
     Decided(Decision),
 }
 
-/// A frame waiting for a decision about it alone.
+/// A frame waiting for a decision about it alone. If it is
+/// [interactive](Held::interactive), a person may be deciding: it is never
+/// asked about again, as that would prompt twice.
 struct Alone<K: Channels> {
     used: Use,
     held: Held<K>,
@@ -647,14 +667,25 @@ impl<K: Channels> Session<K> {
 
     /// Hold the frames that wait for a decision until the session
     /// authenticated again, as the decision is about the subject from before.
+    /// Those that a person is asked about are refused.
     fn hold_undecided(&mut self) {
         let mut held = self.undecided();
         held.append(&mut self.held);
         self.held = held;
     }
 
-    /// Drop every decision, and hand back the frames that waited for one.
+    /// Refuse the frames that a person is asked about.
+    fn refuse_prompted(&mut self) {
+        let prompted = self.asking.extract_if(|_, alone| alone.held.interactive);
+        for (_, alone) in prompted {
+            alone.held.answer(Answer::Refused(Refusal::Challenged));
+        }
+    }
+
+    /// Drop every decision, refuse the frames that a person is asked about,
+    /// and hand back the others that waited for one.
     fn undecided(&mut self) -> Vec<Held<K>> {
+        self.refuse_prompted();
         let mut waiting = Vec::new();
         for (_, known) in self.decisions.drain() {
             if let Known::Asking { held, .. } = known {
@@ -687,7 +718,9 @@ impl<K: Channels> Session<K> {
         }
     }
 
-    /// Refuse every frame the session holds, and its refresh.
+    /// Refuse every frame the session holds, and its refresh, with `refusal`,
+    /// but for the frames that a person is asked about: those are
+    /// [`Refusal::Challenged`].
     fn refuse_held(&mut self, refusal: Refusal) {
         self.credentials = None;
         let held = core::mem::take(&mut self.held);
@@ -703,11 +736,13 @@ impl<K: Channels> Session<K> {
         }
     }
 
-    fn context(&self) -> Context {
+    /// What a plug hears about the session, and whether it may ask a person.
+    fn context(&self, interactive: bool) -> Context {
         Context {
             scheme: self.scheme,
             vouched: self.vouched.clone(),
             epoch: self.epoch,
+            interactive,
         }
     }
 }
@@ -715,6 +750,15 @@ impl<K: Channels> Session<K> {
 /// Whether `capacity` has room beside `used` entries.
 fn room(capacity: Capacity, used: usize) -> bool {
     capacity.limit().is_none_or(|limit| used < limit)
+}
+
+/// What a shard knows of the drains of its silo.
+struct Draining<K: Channels> {
+    /// When the messages that a person has to confirm are given up, on the
+    /// binding's clock: as the first drain said.
+    until: Duration,
+    /// The drains that wait until the shard owes no answer.
+    waiting: Vec<K::Sender<Infallible>>,
 }
 
 /// One shard of a border's sessions: the pinned grain behind one key of
@@ -739,6 +783,10 @@ fn room(capacity: Capacity, used: usize) -> bool {
 /// session that yields or closes, or the decisions a refresh drops. The
 /// query the plug took runs on: see [`AuthenticateApi`] and
 /// [`AuthorizeApi`].
+///
+/// A frame that a person is asked about is never asked about again: what
+/// would do that to another frame has it refused, and so has a drain, some time
+/// after it began.
 ///
 /// A session that has to authenticate again does so with the newest
 /// credentials it was brought, which the shard keeps only while something of
@@ -775,9 +823,8 @@ struct Sessions<S: Silo, B: 'static> {
     /// Messages admitted whose answer did not leave yet, also of sessions
     /// that closed meanwhile.
     answering: usize,
-    /// Once the silo drains, the drains that wait until the shard owes no
-    /// answer.
-    draining: Option<Vec<<ChannelsOf<S> as Channels>::Sender<Infallible>>>,
+    /// Once the silo drains.
+    draining: Option<Draining<ChannelsOf<S>>>,
     /// When the shard next drops idle and closed sessions, on the binding's
     /// clock.
     sweep: Duration,
@@ -871,11 +918,16 @@ impl<S: Silo, B: 'static> Sessions<S, B> {
 /// A [drain](teatro_silo::Running::drain) of the silo waits until the shards
 /// answered everything they took before they heard of it: messages they
 /// admitted, frames that wait for a plug, which are still proxied if it lets
-/// them, also those of a session that authenticates again, and refreshes. A
-/// drain with a window may give up sooner, and then
-/// says so. From the moment a shard hears of the drain, it refuses all else as
-/// [`Refusal::Draining`], also of open sessions and also what waited in its
-/// mailbox. It never goes back, even when the drain's future is dropped.
+/// them, also those of a session that authenticates again, and refreshes.
+/// Only messages that a person is [asked about](Inbound::interactive) are given
+/// up sooner, as [`Refusal::Challenged`]: [`RouterConfig::plug_timeout`] after
+/// the first drain began. If the future of that one was dropped, the next drain
+/// sees to it, that long after it began itself at the latest. After a shard
+/// heard of the drain, no person is asked about anything more. A drain with a
+/// window may give up sooner, and then says so. From the moment a shard hears
+/// of the drain, it refuses all else as [`Refusal::Draining`], also of open
+/// sessions and also what waited in its mailbox. It never goes back, even when
+/// the drain's future is dropped.
 ///
 /// The drain also waits for the queries that the plugs still run, as for
 /// those of any pinned grain, also when nobody awaits them any more. One that
@@ -884,8 +936,8 @@ impl<S: Silo, B: 'static> Sessions<S, B> {
 /// response timeout.
 ///
 /// Nothing holds a drain up for ever. The shards wait for the answer of a plug
-/// for [`RouterConfig::plug_timeout`]. A message proxied to a grain
-/// gets the silo's
+/// for [`RouterConfig::plug_timeout`], also when a person is asked. A message
+/// proxied to a grain gets the silo's
 /// [`response_timeout`](teatro_silo::SiloConfig::response_timeout) once, for
 /// everything from finding the grain to its reply, on this silo or another.
 ///
@@ -933,7 +985,7 @@ where
     boot.on_drain(move |silo| {
         let drained: Vec<_> = reports
             .iter()
-            .map(|(key, reports)| drain::<S, B>(silo, *key, reports))
+            .map(|(key, reports)| drain::<S, B>(silo, *key, reports, config.plug_timeout))
             .collect();
         async move {
             join_all(drained).await;
@@ -972,8 +1024,10 @@ where
 /// Messages admitted before run on and are answered, as after any close. The
 /// frames that wait for a plug are asked about again, with the newest
 /// credentials that their session was brought by a frame or by a refresh that
-/// extends it. Sessions being authenticated for the first time are asked about
-/// again too, whoever they are from.
+/// extends it, but for those that a person is
+/// [asked about](Inbound::interactive): they are refused as
+/// [`Refusal::Challenged`]. Sessions being authenticated for the first time are
+/// asked about again too, whoever they are from.
 ///
 /// The peers of [`Reauthenticate::Everyone`] all have the plug asked as they
 /// send their next frame. One too slow for that closes sessions.
@@ -1000,21 +1054,33 @@ where
 }
 
 /// Tell the shard `key` that the silo drains, through its channel for
-/// `reports`, and wait until it owes no answer, or is gone.
+/// `reports`, and wait until it owes no answer, or is gone. Messages that a
+/// person has to confirm wait for no longer than `patience`.
 fn drain<S: Border<B>, B: 'static>(
     silo: &'static S,
     key: u16,
     reports: &<ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>,
+    patience: Duration,
 ) -> impl Future<Output = ()> + use<S, B> {
-    let (owing, mut owed) = ChannelsOf::<S>::channel(Capacity::ONE);
-    let _shard_gone = ChannelsOf::<S>::try_send(reports, Report(Finding::Draining(owing)));
+    let (waiting, mut owed) = ChannelsOf::<S>::channel(Capacity::ONE);
+    let until = silo.binding().now().saturating_add(patience);
+    let draining = Finding::Draining { until, waiting };
+    let _shard_gone = ChannelsOf::<S>::try_send(reports, Report(draining));
     async move {
         // Again and again, as a wake-up is lost when the mailbox holds only
-        // expired messages, and nobody posts one for a task that panicked.
+        // expired messages, and nobody posts one for a task that panicked. And
+        // at `until`, which only a turn notices.
         let waking = async {
             loop {
                 let _shard_busy = silo.tell(GrainId::new(key), Reported).await;
-                silo.binding().sleep(silo.config().response_timeout).await;
+                let every = silo.config().response_timeout;
+                let left = until.saturating_sub(silo.binding().now());
+                let next = if left.is_zero() {
+                    every
+                } else {
+                    left.min(every)
+                };
+                silo.binding().sleep(next).await;
             }
         };
         select(ChannelsOf::<S>::recv(&mut owed), pin!(waking)).await;
@@ -1102,18 +1168,36 @@ where
                 Finding::Answered => {
                     self.shard.answering = self.shard.answering.saturating_sub(1);
                 }
-                Finding::Draining(drain) => {
-                    self.shard.draining.get_or_insert_default().push(drain);
+                Finding::Draining { until, waiting } => {
+                    let first = || Draining {
+                        until,
+                        waiting: Vec::new(),
+                    };
+                    let draining = self.shard.draining.get_or_insert_with(first);
+                    draining.waiting.push(waiting);
                 }
             }
         }
     }
 
-    /// Let the drains go that wait for the shard, if it owes no answer.
+    /// Give up what a person did not confirm in the time a drain has for that,
+    /// and let the drains go that wait for the shard, if it owes no answer.
     fn release(&mut self) {
-        let waited_for = |drains: &Vec<_>| !drains.is_empty();
-        if self.shard.draining.as_ref().is_some_and(waited_for) && !self.shard.owes() {
-            self.shard.draining = Some(Vec::new());
+        let Some(draining) = &self.shard.draining else {
+            return;
+        };
+        let waited_for = !draining.waiting.is_empty();
+        if self.now >= draining.until {
+            for session in self.shard.open.values_mut() {
+                session.refuse_prompted();
+                session.forget();
+            }
+        }
+        if waited_for
+            && !self.shard.owes()
+            && let Some(draining) = &mut self.shard.draining
+        {
+            draining.waiting.clear();
         }
     }
 
@@ -1190,9 +1274,14 @@ where
             session,
             credentials,
             frame,
+            interactive,
             answer,
         } = msg;
-        let held = Held { frame, answer };
+        let held = Held {
+            frame,
+            interactive,
+            answer,
+        };
         if self.kept(&session) {
             return held.answer(Answer::Refused(Refusal::Closed));
         }
@@ -1591,6 +1680,8 @@ where
             return held.answer(Answer::Refused(Refusal::Denied));
         };
         let backlog = self.shard.config.decision_backlog;
+        let pending = self.shard.config.pending_per_session;
+        let draining = self.shard.draining.is_some();
         let ticket = self.shard.mint();
         let Some(session) = self.shard.open.get_mut(key) else {
             return held.answer(Answer::Refused(Refusal::Closed));
@@ -1612,6 +1703,15 @@ where
                 }
             }
             Some(Known::Decided(Decision::AskEach)) => {
+                let interactive = held.interactive;
+                if interactive && draining {
+                    return held.answer(Answer::Refused(Refusal::Challenged));
+                }
+                // Nobody confirms a message that is then refused for want of
+                // room.
+                if interactive && !room(pending, session.pending.len()) {
+                    return held.answer(Answer::Refused(Refusal::Busy));
+                }
                 if !room(backlog, session.asking.len()) {
                     return held.answer(Answer::Refused(Refusal::Busy));
                 }
@@ -1627,7 +1727,7 @@ where
                     subject: session.subject.clone(),
                     resource: asked,
                     action,
-                    context: session.context(),
+                    context: session.context(interactive),
                 };
                 self.decide(left, key.clone(), ticket, question);
             }
@@ -1649,7 +1749,9 @@ where
                     subject: session.subject.clone(),
                     resource: resource(None),
                     action,
-                    context: session.context(),
+                    // It stands for many messages, not all of them of callers
+                    // that wait for a person.
+                    context: session.context(false),
                 };
                 self.decide(left, key.clone(), ticket, question);
             }
@@ -1666,7 +1768,12 @@ where
         question: Decide,
     ) {
         let (silo, reporter) = (self.silo, self.reporter());
-        let timeout = self.shard.config.plug_timeout;
+        let config = self.shard.config;
+        let timeout = if question.context.interactive {
+            config.person_timeout
+        } else {
+            config.plug_timeout
+        };
         let key = session.clone();
         let task = async move {
             let asked = silo.ask(GrainId::<AuthorizeApi<B>>::new(()), question);
@@ -1744,7 +1851,7 @@ where
         }
         session.pending.insert(call);
         self.shard.answering += 1;
-        let Held { frame, answer } = held;
+        let Held { frame, answer, .. } = held;
         let admitted = Admitted(Some(Unanswered {
             reporter: self.reporter(),
             session: key.clone(),

@@ -65,7 +65,8 @@ pub struct RouterConfig {
     /// Frames of one session held while the authorisation plug decides: those
     /// of one message type while it decides about the type, and those of all
     /// types that each wait for a decision about them alone, as
-    /// [`Decision::AskEach`](crate::Decision::AskEach) asks. Beyond it,
+    /// [`Decision::AskEach`](crate::Decision::AskEach) asks, also when a
+    /// person is asked about them. Beyond it,
     /// they are refused as busy. By default as
     /// many as [`admission_backlog`](Self::admission_backlog), for the same
     /// reason.
@@ -76,9 +77,22 @@ pub struct RouterConfig {
     #[builder(default = 256)]
     pub max_identity_len: usize,
     /// How long a plug may take to answer. One that takes longer, or
-    /// answers no reply, has refused.
+    /// answers no reply, has refused. Only a question that a person may be
+    /// asked about has [longer](Self::person_timeout). Once the silo
+    /// drains, that ends after this time at the latest, too.
     #[builder(default = Duration::from_secs(5))]
     pub plug_timeout: Duration,
+    /// How long the authorisation plug may take to answer a question that it
+    /// may ask a person about, as
+    /// [`Context::interactive`](crate::Context::interactive) says. After
+    /// that the message is refused as [denied](crate::Refusal::Denied).
+    ///
+    /// The silo's
+    /// [`response_timeout`](teatro_silo::SiloConfig::response_timeout), 30
+    /// seconds by default too, ends that question as it does any call, so a
+    /// longer limit counts only if that is raised as well.
+    #[builder(default = Duration::from_secs(30))]
+    pub person_timeout: Duration,
     /// How long a session stays open after its subject's
     /// [`renew_after`](crate::Subject::renew_after) passed without a
     /// refresh. Then it closes: messages it admitted are still answered,
@@ -97,7 +111,12 @@ pub struct RouterConfig {
     /// this silo read, keeps them no longer than this, even when nobody
     /// calls [`reauthenticate`](crate::reauthenticate) or that fails: no
     /// frame that reaches its shard later is admitted by what a plug said
-    /// before. That is why it is on by default. The cost is one question to
+    /// before. A frame that came sooner, and waits for the authorisation
+    /// plug, is still admitted by its answer if no later frame has the
+    /// session authenticate again first: up to
+    /// [`plug_timeout`](Self::plug_timeout) later for each question, and up to
+    /// [`person_timeout`](Self::person_timeout) later when a person is asked.
+    /// That is why it is on by default. The cost is one question to
     /// the authentication plug per session and period, and one to the
     /// authorisation plug for each message type the session uses, both only
     /// while it sends. A plug that answers
