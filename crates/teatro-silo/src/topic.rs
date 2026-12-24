@@ -82,14 +82,13 @@ use teatro::system::SubscribersApi;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 
+use crate::activation::HostsVirtual;
 use crate::activation::PinsAll;
-use crate::binding::LocalTask;
-use crate::binding::SendTask;
+use crate::activation::stored;
 use crate::binding::Silo;
 use crate::config::HostConfig;
 use crate::flavor::Flavor;
-use crate::flavor::Local;
-use crate::flavor::Shared;
+use crate::flavor::FlavorTask;
 use crate::host::Boot;
 use crate::host::Host;
 use crate::stored::Stored;
@@ -179,45 +178,54 @@ impl<T: Topic, S: Silo, F, P, H> fmt::Debug for TopicBuilder<'_, T, S, F, P, H> 
     }
 }
 
-/// The builder of a topic whose `H` is followed by the hosts `X`.
-type With<'b, T, S, K, P, H, X> = TopicBuilder<'b, T, S, K, P, <H as Append<X>>::Appended>;
+/// The builder of a topic whose `H` is followed by the hosts of the
+/// subscribers of interface `J` that receive items as message `R`.
+type With<'b, T, S, K, P, H, J, R> =
+    TopicBuilder<'b, T, S, K, P, <H as Append<HostsOf<T, S, K, J, R>>>::Appended>;
 
-impl<'b, T: Topic, S: Silo, K, P, H> TopicBuilder<'b, T, S, K, P, H> {
-    /// Let the fanout know the subscribers of interface `J` that receive
-    /// items as message `R`, which `hosts` serve.
-    fn hosting<F, J, R, X>(self, hosts: X) -> With<'b, T, S, K, P, H, X>
+/// The hosts of the subscribers of interface `J` to topic `T`, and of their
+/// store.
+type HostsOf<T, S, K, J, R> = Stored<
+    Subscribers<T, J, R>,
+    S,
+    <Subscribers<T, J, R> as HostsVirtual<S, <K as FlavorTask>::Flavor>>::Mail,
+>;
+
+impl<'b, T: Topic, S: Silo, K: FlavorTask, P, H> TopicBuilder<'b, T, S, K, P, H> {
+    /// Host the subscribers of interface `J` that receive items as message
+    /// `R`, and let the fanout know them.
+    pub fn subscriber<J, R>(self, config: StoredConfig) -> With<'b, T, S, K, P, H, J, R>
     where
-        F: Flavor<Boxed<()> = K>,
         J: Receives<R>,
         R: Delivery<T>,
-        Subscribers<T, J, R>: Forwards<T, S, F>,
-        H: Append<X>,
+        Subscribers<T, J, R>: Forwards<T, S, K::Flavor>
+            + HostsVirtual<S, K::Flavor, Interface = SubscribersApi<T, J, R>>,
+        P: Stores<
+                Subscribers<T, J, R>,
+                Grain: PinsAll<S, K::Flavor, Interface = StoreApi<Subscribers<T, J, R>>>,
+            >,
+        H: Append<HostsOf<T, S, K, J, R>>,
     {
-        let Self {
-            boot,
-            stores,
-            fanout,
-            publisher,
-            streams,
-            config,
-            subscribers,
-        } = self;
+        let hosts =
+            stored::<K::Flavor, Subscribers<T, J, R>, S, &P>(self.boot, config, &self.stores);
         TopicBuilder {
-            boot,
-            stores,
-            fanout: fanout.know::<F, J, R>(),
-            publisher,
-            streams,
-            config,
-            subscribers: subscribers.append(hosts),
+            boot: self.boot,
+            stores: self.stores,
+            fanout: self.fanout.knowing::<J, R>(),
+            publisher: self.publisher,
+            streams: self.streams,
+            config: self.config,
+            subscribers: self.subscribers.append(hosts),
         }
     }
 
-    /// Host the fanout in flavour `F`, and return every host.
-    fn finish_in<F>(self) -> H::Prepended
+    /// Host the fanout, which knows every type of subscriber added, and
+    /// return the hosts of the topic followed by those of each type of
+    /// subscriber, in the order they were added: the hosts of the topic
+    /// alone without subscribers, a pair with one type, and so on.
+    pub fn finish(self) -> H::Prepended
     where
-        F: Flavor,
-        Fanout<T, S, K>: PinsAll<S, F, Interface = FanoutApi<T>>,
+        Fanout<T, S, K>: PinsAll<S, K::Flavor, Interface = FanoutApi<T>>,
         H: Prepend<TopicHosts<T, S>>,
     {
         let topic = TopicHosts {
@@ -231,212 +239,95 @@ impl<'b, T: Topic, S: Silo, K, P, H> TopicBuilder<'b, T, S, K, P, H> {
     }
 }
 
+/// A topic that flavour `F` hosts on silo `S` with the stores `P` hands out,
+/// as [`shared::topic`](crate::shared::topic) and
+/// [`local::topic`](crate::local::topic) do: the bound that lets code generic
+/// over the topic or the silo call them.
+///
+/// Every [`Topic`] is one whose [`Publisher`] and stores `F` pins on `S`, and
+/// whose [`Stream`]s it hosts there. There is nothing to implement.
+pub trait HostsTopic<S: Silo, F: Flavor, P>: Topic + Sized {
+    /// Host the publisher and the streams of the topic.
+    fn topic(
+        boot: &mut Boot<S>,
+        config: TopicConfig,
+        stores: P,
+    ) -> TopicBuilder<'_, Self, S, F::Boxed<()>, P>;
+}
+
+impl<T, S, F, P> HostsTopic<S, F, P> for T
+where
+    T: Topic,
+    S: Silo,
+    F: Flavor,
+    Publisher<T>: PinsAll<S, F, Interface = TopicApi<T>>,
+    Stream<T>: HostsVirtual<
+            S,
+            F,
+            Interface = StreamApi<T>,
+            Mail = <StreamApi<T> as GrainInterface>::Request,
+        >,
+    P: Stores<Stream<T>, Grain: PinsAll<S, F, Interface = StoreApi<Stream<T>>>>,
+{
+    fn topic(
+        boot: &mut Boot<S>,
+        config: TopicConfig,
+        stores: P,
+    ) -> TopicBuilder<'_, T, S, F::Boxed<()>, P> {
+        TopicBuilder {
+            publisher: Publisher::default().pin_all(boot, config.publisher, <TopicApi<T>>::NAME),
+            streams: stored::<F, Stream<T>, S, &P>(boot, config.streams, &stores),
+            boot,
+            stores,
+            fanout: Fanout::default(),
+            config: config.fanout,
+            subscribers: (),
+        }
+    }
+}
+
 pub(crate) mod shared {
-    use super::Append;
     use super::Boot;
-    use super::Delivery;
-    use super::Fanout;
-    use super::FanoutApi;
-    use super::Forwards;
-    use super::GrainInterface;
-    use super::Prepend;
-    use super::Publisher;
-    use super::Receives;
-    use super::SendTask;
-    use super::Shared;
+    use super::HostsTopic;
     use super::Silo;
-    use super::StoreApi;
-    use super::Stored;
-    use super::StoredConfig;
-    use super::Stores;
-    use super::Stream;
-    use super::StreamApi;
-    use super::Subscribers;
-    use super::SubscribersApi;
-    use super::Topic;
-    use super::TopicApi;
     use super::TopicBuilder;
     use super::TopicConfig;
-    use super::TopicHosts;
-    use super::With;
     pub use super::hand_out::shared::hand_out;
     pub use super::sourced::shared::sourced;
-    use crate::activation::shared::HostVirtual;
-    use crate::activation::shared::PinAll;
-    use crate::activation::shared::host_stored;
-
-    /// The hosts of the subscribers of interface `J` to topic `T`, and of
-    /// their store.
-    type HostsOf<T, S, J, R> =
-        Stored<Subscribers<T, J, R>, S, <Subscribers<T, J, R> as HostVirtual<S>>::Mail>;
+    use crate::binding::SendTask;
+    use crate::flavor::Shared;
 
     /// Host the publisher and the streams of topic `T`, storing the streams
     /// and the subscribers added later in the grains `stores` hands out. Add
     /// each type of subscriber with [`subscriber`](TopicBuilder::subscriber),
     /// then [`finish`](TopicBuilder::finish) to host the fanout.
-    pub fn topic<T, S, P>(
+    pub fn topic<T: HostsTopic<S, Shared, P>, S: Silo, P>(
         boot: &mut Boot<S>,
         config: TopicConfig,
         stores: P,
-    ) -> TopicBuilder<'_, T, S, SendTask, P>
-    where
-        T: Topic,
-        S: Silo,
-        Publisher<T>: PinAll<S, Interface = TopicApi<T>>,
-        Stream<T>: HostVirtual<
-                S,
-                Interface = StreamApi<T>,
-                Mail = <StreamApi<T> as GrainInterface>::Request,
-            >,
-        P: Stores<Stream<T>, Grain: PinAll<S, Interface = StoreApi<Stream<T>>>>,
-    {
-        TopicBuilder {
-            publisher: Publisher::default().hosted(boot, config.publisher),
-            streams: host_stored::<Stream<T>, S, &P>(boot, config.streams, &stores),
-            boot,
-            stores,
-            fanout: Fanout::default(),
-            config: config.fanout,
-            subscribers: (),
-        }
-    }
-
-    impl<'b, T: Topic, S: Silo, P, H> TopicBuilder<'b, T, S, SendTask, P, H> {
-        /// Host the subscribers of interface `J` that receive items as
-        /// message `R`, and let the fanout know them.
-        pub fn subscriber<J, R>(
-            self,
-            config: StoredConfig,
-        ) -> With<'b, T, S, SendTask, P, H, HostsOf<T, S, J, R>>
-        where
-            J: Receives<R>,
-            R: Delivery<T>,
-            Subscribers<T, J, R>:
-                Forwards<T, S, Shared> + HostVirtual<S, Interface = SubscribersApi<T, J, R>>,
-            P: Stores<
-                    Subscribers<T, J, R>,
-                    Grain: PinAll<S, Interface = StoreApi<Subscribers<T, J, R>>>,
-                >,
-            H: Append<HostsOf<T, S, J, R>>,
-        {
-            let hosts = host_stored::<Subscribers<T, J, R>, S, &P>(self.boot, config, &self.stores);
-            self.hosting::<Shared, J, R, _>(hosts)
-        }
-
-        /// Host the fanout, which knows every type of subscriber added, and
-        /// return the hosts of the topic followed by those of each type of
-        /// subscriber, in the order they were added: the hosts of the topic
-        /// alone without subscribers, a pair with one type, and so on.
-        pub fn finish(self) -> <H as Prepend<TopicHosts<T, S>>>::Prepended
-        where
-            Fanout<T, S, SendTask>: PinAll<S, Interface = FanoutApi<T>>,
-            H: Prepend<TopicHosts<T, S>>,
-        {
-            self.finish_in::<Shared>()
-        }
+    ) -> TopicBuilder<'_, T, S, SendTask, P> {
+        T::topic(boot, config, stores)
     }
 }
 
 pub(crate) mod local {
-    use super::Append;
     use super::Boot;
-    use super::Delivery;
-    use super::Fanout;
-    use super::FanoutApi;
-    use super::Forwards;
-    use super::GrainInterface;
-    use super::Local;
-    use super::LocalTask;
-    use super::Prepend;
-    use super::Publisher;
-    use super::Receives;
+    use super::HostsTopic;
     use super::Silo;
-    use super::StoreApi;
-    use super::Stored;
-    use super::StoredConfig;
-    use super::Stores;
-    use super::Stream;
-    use super::StreamApi;
-    use super::Subscribers;
-    use super::SubscribersApi;
-    use super::Topic;
-    use super::TopicApi;
     use super::TopicBuilder;
     use super::TopicConfig;
-    use super::TopicHosts;
-    use super::With;
     pub use super::hand_out::local::hand_out;
     pub use super::sourced::local::sourced;
-    use crate::activation::local::HostVirtual;
-    use crate::activation::local::PinAll;
-    use crate::activation::local::host_stored;
-
-    /// The hosts of the subscribers of interface `J` to topic `T`, and of
-    /// their store.
-    type HostsOf<T, S, J, R> =
-        Stored<Subscribers<T, J, R>, S, <Subscribers<T, J, R> as HostVirtual<S>>::Mail>;
+    use crate::binding::LocalTask;
+    use crate::flavor::Local;
 
     /// [`shared::topic`](crate::shared::topic), for a topic whose grains stay
     /// on the current thread.
-    pub fn topic<T, S, P>(
+    pub fn topic<T: HostsTopic<S, Local, P>, S: Silo, P>(
         boot: &mut Boot<S>,
         config: TopicConfig,
         stores: P,
-    ) -> TopicBuilder<'_, T, S, LocalTask, P>
-    where
-        T: Topic,
-        S: Silo,
-        Publisher<T>: PinAll<S, Interface = TopicApi<T>>,
-        Stream<T>: HostVirtual<
-                S,
-                Interface = StreamApi<T>,
-                Mail = <StreamApi<T> as GrainInterface>::Request,
-            >,
-        P: Stores<Stream<T>, Grain: PinAll<S, Interface = StoreApi<Stream<T>>>>,
-    {
-        TopicBuilder {
-            publisher: Publisher::default().hosted(boot, config.publisher),
-            streams: host_stored::<Stream<T>, S, &P>(boot, config.streams, &stores),
-            boot,
-            stores,
-            fanout: Fanout::default(),
-            config: config.fanout,
-            subscribers: (),
-        }
-    }
-
-    impl<'b, T: Topic, S: Silo, P, H> TopicBuilder<'b, T, S, LocalTask, P, H> {
-        /// Host the subscribers of interface `J` that receive items as
-        /// message `R`, and let the fanout know them.
-        pub fn subscriber<J, R>(
-            self,
-            config: StoredConfig,
-        ) -> With<'b, T, S, LocalTask, P, H, HostsOf<T, S, J, R>>
-        where
-            J: Receives<R>,
-            R: Delivery<T>,
-            Subscribers<T, J, R>:
-                Forwards<T, S, Local> + HostVirtual<S, Interface = SubscribersApi<T, J, R>>,
-            P: Stores<
-                    Subscribers<T, J, R>,
-                    Grain: PinAll<S, Interface = StoreApi<Subscribers<T, J, R>>>,
-                >,
-            H: Append<HostsOf<T, S, J, R>>,
-        {
-            let hosts = host_stored::<Subscribers<T, J, R>, S, &P>(self.boot, config, &self.stores);
-            self.hosting::<Local, J, R, _>(hosts)
-        }
-
-        /// Host the fanout, which knows every type of subscriber added, and
-        /// return the hosts of the topic followed by those of each type of
-        /// subscriber, in the order they were added: the hosts of the topic
-        /// alone without subscribers, a pair with one type, and so on.
-        pub fn finish(self) -> <H as Prepend<TopicHosts<T, S>>>::Prepended
-        where
-            Fanout<T, S, LocalTask>: PinAll<S, Interface = FanoutApi<T>>,
-            H: Prepend<TopicHosts<T, S>>,
-        {
-            self.finish_in::<Local>()
-        }
+    ) -> TopicBuilder<'_, T, S, LocalTask, P> {
+        T::topic(boot, config, stores)
     }
 }

@@ -53,6 +53,7 @@ pub use self::pinned::Pools;
 pub(crate) use self::pinned::pinned_task;
 pub use self::stateless::HostsStateless;
 pub use self::virtual_grain::HostsVirtual;
+pub(crate) use self::virtual_grain::stored;
 
 /// Hosting grains that implement
 /// [`LocalDispatch`](teatro::runtime::LocalDispatch), on the current thread.

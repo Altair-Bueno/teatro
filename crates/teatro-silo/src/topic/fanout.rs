@@ -60,6 +60,7 @@ use crate::flavor;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Flavor;
+use crate::flavor::FlavorTask;
 use crate::flavor::Job;
 use crate::flavor::Local;
 use crate::flavor::Makes;
@@ -317,18 +318,19 @@ impl<S: SharedSilo, T: Topic> Makes<HandingOver<S, T>> for Shared {
     }
 }
 
-impl<T: Topic, S: Silo, K> Fanout<T, S, K> {
-    /// [`knowing`](Fanout::knowing), for the flavour `F` whose tasks are `K`.
-    pub(super) fn know<F, J, R>(mut self) -> Self
+impl<T: Topic, S: Silo, K: FlavorTask> Fanout<T, S, K> {
+    /// Also know the subscribers of interface `J` that receive items as
+    /// message `R`.
+    #[must_use]
+    pub fn knowing<J, R>(mut self) -> Self
     where
-        F: Flavor<Boxed<()> = K>,
         J: Receives<R>,
         R: Delivery<T>,
-        Subscribers<T, J, R>: Forwards<T, S, F>,
+        Subscribers<T, J, R>: Forwards<T, S, K::Flavor>,
     {
         self.types.insert(
             SubscriberType::of::<T, J, R>().interface,
-            <Subscribers<T, J, R> as Forwards<T, S, F>>::forward,
+            <Subscribers<T, J, R> as Forwards<T, S, K::Flavor>>::forward,
         );
         self
     }
@@ -387,34 +389,6 @@ impl<T: Topic, S: Silo, K> Fanout<T, S, K> {
             });
             F::pass_on(silo, to, handing).await;
         }
-    }
-}
-
-impl<T: Topic, S: Silo> Fanout<T, S, LocalTask> {
-    /// Also know the subscribers of interface `J` that receive items as
-    /// message `R`.
-    #[must_use]
-    pub fn knowing<J, R>(self) -> Self
-    where
-        J: Receives<R>,
-        R: Delivery<T>,
-        Subscribers<T, J, R>: Forwards<T, S, Local>,
-    {
-        self.know::<Local, J, R>()
-    }
-}
-
-impl<T: Topic, S: Silo> Fanout<T, S, SendTask> {
-    /// Also know the subscribers of interface `J` that receive items as
-    /// message `R`.
-    #[must_use]
-    pub fn knowing<J, R>(self) -> Self
-    where
-        J: Receives<R>,
-        R: Delivery<T>,
-        Subscribers<T, J, R>: Forwards<T, S, Shared>,
-    {
-        self.know::<Shared, J, R>()
     }
 }
 

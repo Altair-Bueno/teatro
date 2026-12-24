@@ -30,6 +30,7 @@ use crate::activation::fence::Fencing;
 use crate::activation::in_span;
 use crate::activation::persist::Storage;
 use crate::activation::persist::Unsaved;
+use crate::activation::pinned::PinsAll;
 use crate::activation::stored_turns::StoredTurns;
 use crate::activation::turns::Turns;
 use crate::activator::Mode;
@@ -477,10 +478,16 @@ where
 /// the [`SpawnApi`] of `F` and whose binding runs the tasks of `F`. For
 /// [`Shared`](crate::Shared), what the grain and the silo hold must be `Send`
 /// too. There is nothing to implement.
-pub trait HostsVirtual<S: Route<Of<Self>>, F: Flavor>: Virtual {
+pub trait HostsVirtual<S: Silo, F: Flavor>: Sized {
+    /// The interface of the grain.
+    type Interface: GrainInterface;
+
+    /// What the silo's route of the grain's interface carries.
+    type Mail: 'static;
+
     /// Host activations of the grain.
     fn host_virtual(boot: &mut Boot<S>, config: HostConfig)
-    -> Host<Of<Self>, S, Mail<Of<Self>, S>>;
+    -> Host<Self::Interface, S, Self::Mail>;
 }
 
 impl<F, G, S> HostsVirtual<S, F> for G
@@ -496,6 +503,9 @@ where
     Key<G>: Hash,
     S: Route<Of<G>> + Route<StoreApi<G>> + Route<SpawnApi<F::Boxed<()>>>,
 {
+    type Interface = Of<G>;
+    type Mail = Mail<Of<G>, S>;
+
     fn host_virtual(boot: &mut Boot<S>, config: HostConfig) -> Host<Of<G>, S, Mail<Of<G>, S>> {
         boot.route(settles::<G, S>);
         let activate = |silo, key, inbox, lineage| {
@@ -512,9 +522,28 @@ where
     }
 }
 
+/// [`shared::host_stored`](crate::shared::host_stored) and
+/// [`local::host_stored`](crate::local::host_stored), for flavour `F`.
+pub(crate) fn stored<F, G, S, P>(
+    boot: &mut Boot<S>,
+    config: StoredConfig,
+    stores: P,
+) -> Stored<G, S, G::Mail>
+where
+    F: Flavor,
+    G: Virtual + HostsVirtual<S, F, Interface = Of<G>>,
+    S: Silo,
+    P: Stores<G, Grain: PinsAll<S, F, Interface = StoreApi<G>>>,
+{
+    let grains = G::host_virtual(boot, config.grains).stored(stores.outlives_silo());
+    let store = stores
+        .grain()
+        .pin_all(boot, config.store, <StoreApi<G>>::NAME);
+    Stored { grains, store }
+}
+
 pub(super) mod shared {
     use super::*;
-    use crate::activation::pinned::shared::PinAll;
     #[cfg(doc)]
     use crate::cluster::shared::network;
 
@@ -545,34 +574,18 @@ pub(super) mod shared {
     /// The silo's route of `G`'s interface carries `G`'s mailbox: a grain
     /// deriving `Interfaces` is routed `as Grain`, so that the silo decodes
     /// every message the grain stores for itself.
-    pub fn host_virtual<G: HostsVirtual<S, Shared>, S: Route<Of<G>>>(
+    pub fn host_virtual<G: HostsVirtual<S, Shared>, S: Silo>(
         boot: &mut Boot<S>,
         config: HostConfig,
-    ) -> Host<Of<G>, S, Mail<Of<G>, S>> {
+    ) -> Host<G::Interface, S, G::Mail> {
         G::host_virtual(boot, config)
     }
 
     /// A virtual grain that [`host_virtual`] can host on silo `S`: the bound
     /// that lets code generic over the grain host it.
-    pub trait HostVirtual<S: Silo>: Sized {
-        /// The interface of the grain.
-        type Interface: GrainInterface;
+    pub trait HostVirtual<S: Silo>: HostsVirtual<S, Shared> {}
 
-        /// What the silo's route of the grain's interface carries.
-        type Mail: 'static;
-
-        /// See [`host_virtual`].
-        fn host(boot: &mut Boot<S>, config: HostConfig) -> Host<Self::Interface, S, Self::Mail>;
-    }
-
-    impl<G: HostsVirtual<S, Shared>, S: Route<Of<G>>> HostVirtual<S> for G {
-        type Interface = Of<G>;
-        type Mail = Mail<Of<G>, S>;
-
-        fn host(boot: &mut Boot<S>, config: HostConfig) -> Host<Of<G>, S, Mail<Of<G>, S>> {
-            host_virtual::<G, S>(boot, config)
-        }
-    }
+    impl<G: HostsVirtual<S, Shared>, S: Silo> HostVirtual<S> for G {}
 
     /// Host virtual grains of type `G`, as [`host_virtual`] does, together
     /// with their store: the grain `stores` hands out for `G`, pinned to
@@ -593,51 +606,32 @@ pub(super) mod shared {
         stores: P,
     ) -> Stored<G, S, G::Mail>
     where
-        G: Virtual + HostVirtual<S, Interface = Of<G>>,
+        G: Virtual + HostsVirtual<S, Shared, Interface = Of<G>>,
         S: Silo,
-        P: Stores<G, Grain: PinAll<S, Interface = StoreApi<G>>>,
+        P: Stores<G, Grain: PinsAll<S, Shared, Interface = StoreApi<G>>>,
     {
-        let grains = G::host(boot, config.grains).stored(stores.outlives_silo());
-        let store = stores.grain().hosted(boot, config.store);
-        Stored { grains, store }
+        stored::<Shared, G, S, P>(boot, config, stores)
     }
 }
 
 pub(super) mod local {
     use super::*;
-    use crate::activation::pinned::local::PinAll;
     use crate::flavor::Local;
 
     /// [`shared::host_virtual`](crate::shared::host_virtual), for grains that
     /// stay on the current thread.
-    pub fn host_virtual<G: HostsVirtual<S, Local>, S: Route<Of<G>>>(
+    pub fn host_virtual<G: HostsVirtual<S, Local>, S: Silo>(
         boot: &mut Boot<S>,
         config: HostConfig,
-    ) -> Host<Of<G>, S, Mail<Of<G>, S>> {
+    ) -> Host<G::Interface, S, G::Mail> {
         G::host_virtual(boot, config)
     }
 
     /// A virtual grain that [`host_virtual`] can host on silo `S`: the bound
     /// that lets code generic over the grain host it.
-    pub trait HostVirtual<S: Silo>: Sized {
-        /// The interface of the grain.
-        type Interface: GrainInterface;
+    pub trait HostVirtual<S: Silo>: HostsVirtual<S, Local> {}
 
-        /// What the silo's route of the grain's interface carries.
-        type Mail: 'static;
-
-        /// See [`host_virtual`].
-        fn host(boot: &mut Boot<S>, config: HostConfig) -> Host<Self::Interface, S, Self::Mail>;
-    }
-
-    impl<G: HostsVirtual<S, Local>, S: Route<Of<G>>> HostVirtual<S> for G {
-        type Interface = Of<G>;
-        type Mail = Mail<Of<G>, S>;
-
-        fn host(boot: &mut Boot<S>, config: HostConfig) -> Host<Of<G>, S, Mail<Of<G>, S>> {
-            host_virtual::<G, S>(boot, config)
-        }
-    }
+    impl<G: HostsVirtual<S, Local>, S: Silo> HostVirtual<S> for G {}
 
     /// [`shared::host_stored`](crate::shared::host_stored), for grains that
     /// stay on the current thread.
@@ -647,12 +641,10 @@ pub(super) mod local {
         stores: P,
     ) -> Stored<G, S, G::Mail>
     where
-        G: Virtual + HostVirtual<S, Interface = Of<G>>,
+        G: Virtual + HostsVirtual<S, Local, Interface = Of<G>>,
         S: Silo,
-        P: Stores<G, Grain: PinAll<S, Interface = StoreApi<G>>>,
+        P: Stores<G, Grain: PinsAll<S, Local, Interface = StoreApi<G>>>,
     {
-        let grains = G::host(boot, config.grains).stored(stores.outlives_silo());
-        let store = stores.grain().hosted(boot, config.store);
-        Stored { grains, store }
+        stored::<Local, G, S, P>(boot, config, stores)
     }
 }

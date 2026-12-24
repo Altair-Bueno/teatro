@@ -441,6 +441,7 @@ pub use driver::LocalDriver;
 pub use driver::LocalTasks;
 #[doc(hidden)]
 pub use flavor::Flavor;
+pub use flavor::FlavorTask;
 pub use flavor::SharedRoute;
 pub use flavor::SharedSilo;
 pub use growing::encode_growing;
@@ -581,6 +582,7 @@ pub use topic::Forwards;
 pub use topic::HandedOut;
 #[doc(hidden)]
 pub use topic::HandsOut;
+pub use topic::HostsTopic;
 pub use topic::Publisher;
 #[doc(hidden)]
 pub use topic::Reaches;

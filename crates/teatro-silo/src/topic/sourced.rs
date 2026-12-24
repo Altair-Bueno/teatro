@@ -16,9 +16,13 @@ use teatro::system::TopicApi;
 use super::Sourced;
 use super::Subscribers;
 use super::offer::addressee;
+use crate::activation::HostsVirtual;
+use crate::activation::PinsAll;
+use crate::activation::stored;
 use crate::binding::Silo;
 use crate::cluster::Loss;
 use crate::delivery::report;
+use crate::flavor::Flavor;
 use crate::flavor::Local;
 use crate::flavor::Shared;
 use crate::host::Boot;
@@ -101,8 +105,18 @@ impl<T: Topic, S: Silo, F, P, H> fmt::Debug for SourcedBuilder<'_, T, S, F, P, H
     }
 }
 
-/// The builder of a topic whose `H` is followed by the hosts `X`.
-type With<'b, T, S, F, P, H, X> = SourcedBuilder<'b, T, S, F, P, <H as Append<X>>::Appended>;
+/// The builder of a topic whose `H` is followed by the hosts of the
+/// subscribers of interface `J` that receive items as message `R`.
+type With<'b, T, S, F, P, H, J, R> =
+    SourcedBuilder<'b, T, S, F, P, <H as Append<HostsOf<T, S, F, J, R>>>::Appended>;
+
+/// The hosts of the subscribers of interface `J` to topic `T`, and of their
+/// store.
+type HostsOf<T, S, F, J, R> = Stored<
+    Subscribers<T, J, R, Sourced>,
+    S,
+    <Subscribers<T, J, R, Sourced> as HostsVirtual<S, F>>::Mail,
+>;
 
 impl<'b, T: Topic, S: Silo, F, P> SourcedBuilder<'b, T, S, F, P> {
     /// A topic without subscribers yet, published to through `publisher`.
@@ -118,32 +132,31 @@ impl<'b, T: Topic, S: Silo, F, P> SourcedBuilder<'b, T, S, F, P> {
 }
 
 impl<'b, T: Topic, S: Silo, F, P, H> SourcedBuilder<'b, T, S, F, P, H> {
-    /// Add `hosts`, which serve the subscribers of interface `J` that receive
-    /// items as message `R`. The silo does not start if their store ends with
-    /// it.
-    fn hosting<J, R, X>(self, hosts: X) -> With<'b, T, S, F, P, H, X>
+    /// Host the subscribers of interface `J` that receive items as message
+    /// `R`. The silo does not start if their store ends with it.
+    pub fn subscriber<J, R>(self, config: StoredConfig) -> With<'b, T, S, F, P, H, J, R>
     where
+        F: Flavor,
         J: Receives<R>,
         R: Delivery<T>,
-        P: Stores<Subscribers<T, J, R, Sourced>>,
-        H: Append<X>,
+        Subscribers<T, J, R, Sourced>: HostsVirtual<S, F, Interface = SubscribersApi<T, J, R>>,
+        P: Stores<
+                Subscribers<T, J, R, Sourced>,
+                Grain: PinsAll<S, F, Interface = StoreApi<Subscribers<T, J, R, Sourced>>>,
+            >,
+        H: Append<HostsOf<T, S, F, J, R>>,
     {
-        let Self {
-            boot,
-            stores,
-            publisher,
-            subscribers,
-            flavor,
-        } = self;
-        if !stores.outlives_silo() {
-            boot.store_ends(J::NAME);
+        let hosts =
+            stored::<F, Subscribers<T, J, R, Sourced>, S, &P>(self.boot, config, &self.stores);
+        if !self.stores.outlives_silo() {
+            self.boot.store_ends(J::NAME);
         }
         SourcedBuilder {
-            boot,
-            stores,
-            publisher,
-            subscribers: subscribers.append(hosts),
-            flavor,
+            boot: self.boot,
+            stores: self.stores,
+            publisher: self.publisher,
+            subscribers: self.subscribers.append(hosts),
+            flavor: self.flavor,
         }
     }
 
@@ -161,35 +174,13 @@ impl<'b, T: Topic, S: Silo, F, P, H> SourcedBuilder<'b, T, S, F, P, H> {
 }
 
 pub(super) mod shared {
-    use super::Append;
     use super::Boot;
-    use super::Delivery;
     use super::Host;
-    use super::Receives;
     use super::Shared;
     use super::Silo;
-    use super::Sourced;
     use super::SourcedBuilder;
-    use super::StoreApi;
-    use super::Stored;
-    use super::StoredConfig;
-    use super::Stores;
-    use super::Subscribers;
-    use super::SubscribersApi;
     use super::Topic;
     use super::TopicApi;
-    use super::With;
-    use crate::activation::shared::HostVirtual;
-    use crate::activation::shared::PinAll;
-    use crate::activation::shared::host_stored;
-
-    /// The hosts of the subscribers of interface `J` to topic `T`, and of
-    /// their store.
-    type HostsOf<T, S, J, R> = Stored<
-        Subscribers<T, J, R, Sourced>,
-        S,
-        <Subscribers<T, J, R, Sourced> as HostVirtual<S>>::Mail,
-    >;
 
     /// Host the subscribers of topic `T`, whose items a source outside the
     /// cluster keeps, such as a stream of NATS, in the grains `stores` hands
@@ -223,7 +214,7 @@ pub(super) mod shared {
     /// the items but not who hears them: a list that is lost, or that the
     /// silo holding the grain does not see, has its items forgotten with
     /// nobody having heard them. So a silo whose store
-    /// [ends with it](Stores::outlives_silo) does not start:
+    /// [ends with it](crate::Stores::outlives_silo) does not start:
     /// [`NotStarted::StoreEnds`](crate::NotStarted::StoreEnds). A store in a
     /// file that one silo alone reads outlives that silo and cannot be told
     /// apart: such a silo starts, and loses items once a grain moves.
@@ -249,64 +240,16 @@ pub(super) mod shared {
     {
         SourcedBuilder::new(boot, publisher, stores)
     }
-
-    impl<'b, T: Topic, S: Silo, P, H> SourcedBuilder<'b, T, S, Shared, P, H> {
-        /// Host the subscribers of interface `J` that receive items as
-        /// message `R`.
-        pub fn subscriber<J, R>(
-            self,
-            config: StoredConfig,
-        ) -> With<'b, T, S, Shared, P, H, HostsOf<T, S, J, R>>
-        where
-            J: Receives<R>,
-            R: Delivery<T>,
-            Subscribers<T, J, R, Sourced>: HostVirtual<S, Interface = SubscribersApi<T, J, R>>,
-            P: Stores<
-                    Subscribers<T, J, R, Sourced>,
-                    Grain: PinAll<S, Interface = StoreApi<Subscribers<T, J, R, Sourced>>>,
-                >,
-            H: Append<HostsOf<T, S, J, R>>,
-        {
-            let hosts = host_stored::<Subscribers<T, J, R, Sourced>, S, &P>(
-                self.boot,
-                config,
-                &self.stores,
-            );
-            self.hosting::<J, R, _>(hosts)
-        }
-    }
 }
 
 pub(super) mod local {
-    use super::Append;
     use super::Boot;
-    use super::Delivery;
     use super::Host;
     use super::Local;
-    use super::Receives;
     use super::Silo;
-    use super::Sourced;
     use super::SourcedBuilder;
-    use super::StoreApi;
-    use super::Stored;
-    use super::StoredConfig;
-    use super::Stores;
-    use super::Subscribers;
-    use super::SubscribersApi;
     use super::Topic;
     use super::TopicApi;
-    use super::With;
-    use crate::activation::local::HostVirtual;
-    use crate::activation::local::PinAll;
-    use crate::activation::local::host_stored;
-
-    /// The hosts of the subscribers of interface `J` to topic `T`, and of
-    /// their store.
-    type HostsOf<T, S, J, R> = Stored<
-        Subscribers<T, J, R, Sourced>,
-        S,
-        <Subscribers<T, J, R, Sourced> as HostVirtual<S>>::Mail,
-    >;
 
     /// [`shared::sourced`](crate::shared::sourced), for a topic whose grains
     /// stay on the current thread.
@@ -320,31 +263,5 @@ pub(super) mod local {
         S: Silo,
     {
         SourcedBuilder::new(boot, publisher, stores)
-    }
-
-    impl<'b, T: Topic, S: Silo, P, H> SourcedBuilder<'b, T, S, Local, P, H> {
-        /// Host the subscribers of interface `J` that receive items as
-        /// message `R`.
-        pub fn subscriber<J, R>(
-            self,
-            config: StoredConfig,
-        ) -> With<'b, T, S, Local, P, H, HostsOf<T, S, J, R>>
-        where
-            J: Receives<R>,
-            R: Delivery<T>,
-            Subscribers<T, J, R, Sourced>: HostVirtual<S, Interface = SubscribersApi<T, J, R>>,
-            P: Stores<
-                    Subscribers<T, J, R, Sourced>,
-                    Grain: PinAll<S, Interface = StoreApi<Subscribers<T, J, R, Sourced>>>,
-                >,
-            H: Append<HostsOf<T, S, J, R>>,
-        {
-            let hosts = host_stored::<Subscribers<T, J, R, Sourced>, S, &P>(
-                self.boot,
-                config,
-                &self.stores,
-            );
-            self.hosting::<J, R, _>(hosts)
-        }
     }
 }
