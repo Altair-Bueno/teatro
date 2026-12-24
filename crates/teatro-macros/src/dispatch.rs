@@ -118,6 +118,7 @@ fn adapters(input: &DeriveInput, flavor: Flavor, parts: &Parts<'_>) -> TokenStre
         predicates.push(parse_quote!(Self: #query<#message, #cx> #send));
         let (impl_generics, _, bounds) = generics.split_for_impl();
         quote! {
+            #[doc(hidden)]
             impl #impl_generics #handle<#message, #cx> for #grain #params #bounds {
                 fn handle(
                     &mut self,
@@ -186,6 +187,7 @@ pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream>
     let (impl_generics, params, bounds) = generics.split_for_impl();
     let grain = &input.ident;
     Ok(quote! {
+        #[doc(hidden)]
         impl #impl_generics #krate::Interfaces for #grain #params #bounds {
             type Mailbox = #mailbox;
             type Implements = #implements;
@@ -280,7 +282,10 @@ impl<'a> Parts<'a> {
         let (_, params, _) = input.generics.split_for_impl();
         let grain = &input.ident;
         Self {
-            head: quote!(impl #impl_generics #dispatch<#cx, #responder> for #grain #params #bounds),
+            head: quote! {
+                #[doc(hidden)]
+                impl #impl_generics #dispatch<#cx, #responder> for #grain #params #bounds
+            },
             error: quote!(<Self as #krate::Grain>::Error),
             runtime,
             send,

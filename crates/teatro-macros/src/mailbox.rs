@@ -98,6 +98,7 @@ pub(crate) fn decode_request(
                 predicates.push(parse_quote!(#codec: #runtime::Decode<#message>));
                 named.push(message);
                 decodes.push(quote! {
+                    #[doc(hidden)]
                     impl #impl_generics #runtime::Decodes<#message> for #interface #bounds {}
                 });
                 requests.push(quote! {
@@ -140,6 +141,7 @@ pub(crate) fn decode_request(
     let (decoding_generics, _, decoding_bounds) = decoding.split_for_impl();
 
     quote! {
+        #[doc(hidden)]
         impl #decoding_generics #runtime::DecodeRequest<#codec> for #interface #decoding_bounds {
             fn decode_request(
                 codec: &#codec,
@@ -214,6 +216,7 @@ pub(crate) fn encode_request(
     };
     let (encoding_generics, _, encoding_bounds) = encoding.split_for_impl();
     quote! {
+        #[doc(hidden)]
         impl #encoding_generics #runtime::EncodeRequest<#codec> for #interface #encoding_bounds {
             fn encode_request(
                 codec: &#codec,

@@ -497,6 +497,7 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
     Ok(quote! {
         #marker
 
+        #[doc(hidden)]
         impl #impl_generics ::core::fmt::Debug for #interface #bounds {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 f.write_str(#marker_name)
@@ -552,6 +553,7 @@ fn catalog(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
         }
     });
     quote! {
+        #[doc(hidden)]
         impl #impl_generics #runtime::Catalog for #interface #bounds {
             const MESSAGES: &'static [#runtime::MessageInfo] = &[#(#each),*];
         }
@@ -579,6 +581,7 @@ fn accepts(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
                 quote!(#krate::Accepts)
             };
             quote! {
+                #[doc(hidden)]
                 impl #impl_generics ::core::convert::From<#message> for #request #params #bounds {
                     fn from(msg: #message) -> Self {
                         Self::#ident(msg)
@@ -617,6 +620,7 @@ fn holds(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
             )
         };
         quote! {
+            #[doc(hidden)]
             impl #impl_generics #runtime::Holds<#message> for #request #params #bounds {
                 fn holds(&self) -> bool {
                     #holds
@@ -849,6 +853,7 @@ fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor, turns: Turns) -> 
     };
 
     quote! {
+        #[doc(hidden)]
         impl #impl_generics #serve<#grain, #cx, #responder, #mode> for #interface #bounds {
             fn access(request: &Self::Request) -> #runtime::Access {
                 match #scrutinee {
