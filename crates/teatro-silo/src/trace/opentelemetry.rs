@@ -1,13 +1,20 @@
-//! Linking the spans of silos through OpenTelemetry: what the
-//! `opentelemetry` feature makes of [`Silo::trace_context`] and
-//! [`Silo::continue_trace`].
+//! Linking the spans of silos through OpenTelemetry, as the `opentelemetry`
+//! feature makes of
+//! [`Silo::trace_context`](crate::silo::Silo::trace_context) and
+//! [`Silo::continue_trace`](crate::silo::Silo::continue_trace). The
+//! application sets up the exporter and a subscriber with a
+//! `tracing_opentelemetry` layer; without it nothing is linked.
 //!
-//! The application sets up the exporter and the subscriber, with a
-//! [`tracing_opentelemetry`] layer. Without that layer, spans have no
-//! OpenTelemetry identity and nothing is linked.
+//! ```
+//! use opentelemetry::trace::TracerProvider as _;
+//! use opentelemetry_sdk::trace::SdkTracerProvider;
+//! use tracing_subscriber::layer::SubscriberExt as _;
 //!
-//! [`Silo::trace_context`]: crate::Silo::trace_context
-//! [`Silo::continue_trace`]: crate::Silo::continue_trace
+//! let provider = SdkTracerProvider::builder().build(); // Add an exporter.
+//! let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("silo"));
+//! tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))?;
+//! # Ok::<(), Box<dyn core::error::Error>>(())
+//! ```
 
 use core::num::NonZeroU64;
 use core::num::NonZeroU128;
@@ -23,9 +30,8 @@ use teatro::system::TraceContext;
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
-/// The trace `span` is part of, for messages to carry. `None` when the span
-/// has no OpenTelemetry identity, because it is disabled or no
-/// [`tracing_opentelemetry`] layer sees it.
+/// The trace `span` is part of, for messages to carry. `None` when the span is
+/// disabled or no `tracing_opentelemetry` layer sees it.
 #[must_use]
 pub fn context(span: &Span) -> Option<TraceContext> {
     let context = span.context();
@@ -37,8 +43,8 @@ pub fn context(span: &Span) -> Option<TraceContext> {
     })
 }
 
-/// Make `span` a child of `sender`, so that messages nobody waits for show in
-/// the trace of whoever sent them.
+/// Makes `span` a child of `sender`, so that messages nobody waits for show in
+/// the sender's trace.
 pub fn adopt(span: &Span, sender: TraceContext) {
     let sender = SpanContext::new(
         TraceId::from(sender.trace.get()),

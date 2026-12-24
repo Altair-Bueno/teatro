@@ -1,5 +1,14 @@
-//! What the engine's spans and events share: their targets, and how the
-//! span of a turn descends from what caused it.
+//! What the engine's spans and events share.
+//!
+//! With the `tracing` feature the engine records a span at debug level for each
+//! turn and warns of failed turns and lost messages, under the targets
+//! `teatro::message`, `teatro::grain` and `teatro::cluster`. The application
+//! sets up the subscriber.
+//!
+//! A turn whose sender awaits the reply has the sender's span as parent. A
+//! one-way message's sender is linked as *follows from*, not as parent, since a
+//! subscriber keeps parents open. With the `opentelemetry` feature spans are
+//! also linked across silos: see [`trace::opentelemetry`](crate::trace::opentelemetry).
 
 use core::any::type_name;
 use core::fmt;
