@@ -95,7 +95,7 @@ impl<F> Delivery<F> {
                 waits_until,
                 turn.is_some(),
                 true,
-                false,
+                (false, None),
                 (patience, need),
                 &mut kept,
                 |key, (msg, sink)| Envelope::message(key, msg, sink, terms.deadline).into_mailbox(),

@@ -40,10 +40,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             fresh,
             crosses,
             foreign,
+            from,
             expendable,
         }: Resolve<I, S, Q>,
     ) -> Plan<I, S, Q> {
-        let reply = Asking { reply, expendable };
+        let reply = Asking {
+            reply,
+            from,
+            expendable,
+        };
         if self.stage.draining() {
             return self.redirect(silo, key, reply, (fresh, crosses));
         }

@@ -40,6 +40,8 @@ use super::receipts::turn_until;
 use super::relay::Relay;
 use super::relay::answer_frame;
 use super::relay::rest;
+use super::requests::is_peer;
+use super::requests::may_send_on;
 use crate::ActivatorApi;
 use crate::attempt::Attempts;
 use crate::attempt::Offered;
@@ -334,6 +336,7 @@ where
             };
             #[cfg(feature = "tracing")]
             let cause = Self::cause(&header, &origin);
+            let from = Some(&peer).filter(|peer| is_peer(silo, peer));
             let delivered = Delivery::<F>::deliver_to::<I, S, _, _>(
                 silo,
                 crate::cluster::routed::<I, S>,
@@ -342,7 +345,7 @@ where
                 until,
                 true,
                 true,
-                false,
+                (false, from),
                 (Patience::Refuse, need),
                 &mut kept,
                 move |key, (request, sink)| {
@@ -457,11 +460,13 @@ where
             let Some((mut key, request)) = Self::decoded(silo, &arrival.frame) else {
                 return terms.lost(silo, Loss::Undecodable, sink, arrival.receipt);
             };
+            let from = Some(&arrival.peer).filter(|peer| is_peer(silo, peer));
             let mut fresh = terms.header.hops > 0 || attempt.again();
             let (mut kept, mut value) = (attempt.held_back(), (request, sink));
             loop {
                 let to = (key, value);
-                let delivered = Self::deliver(silo, to, &terms, times, fresh, &mut kept).await;
+                let asked = (fresh, from);
+                let delivered = Self::deliver(silo, to, &terms, times, asked, &mut kept).await;
                 let Err(refusal) = delivered else {
                     return took(arrival.receipt);
                 };
@@ -539,13 +544,14 @@ where
 
     /// Offer the request to the grain `key`, as `terms` and `times` say: where
     /// this silo remembers the grain, or where the directory says it lives if
-    /// `fresh`. `kept` learns what holds it back.
+    /// `fresh`, but not where it came `from` if another silo serves the grain.
+    /// `kept` learns what holds it back.
     fn deliver(
         silo: &'static S,
         (key, value): (I::Key, Asked<Mail<I, S>, S>),
         terms: &Terms<S>,
         times: Times,
-        fresh: bool,
+        (fresh, from): (bool, Option<&PeerOf<S>>),
         kept: &mut HeldBack,
     ) -> impl Future<Output = Result<(), Undelivered<I, S, Mail<I, S>>>>
     where
@@ -561,7 +567,7 @@ where
             times.waits_until(),
             fresh,
             matches!(terms.header.kind, Kind::Send | Kind::Call(_)),
-            !fresh && super::requests::may_send_on(silo, &terms.origin),
+            (!fresh && may_send_on(silo, &terms.origin), from),
             (terms.patience, terms.pressing),
             kept,
             move |key, (request, sink)| {

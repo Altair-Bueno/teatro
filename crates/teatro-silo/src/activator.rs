@@ -259,6 +259,8 @@ impl<I: GrainInterface, S: Silo, Q: 'static> Slot<I, S, Q> {
 /// A sender that asked where its message goes.
 struct Asking<I: GrainInterface, S: Silo, Q: 'static> {
     reply: Resolver<I, S, Q>,
+    /// The silo its message came from, as in [`Resolve`].
+    from: Option<PeerOf<S>>,
     /// Whether giving its message up is no loss, as in [`Resolve`].
     expendable: bool,
 }

@@ -83,7 +83,7 @@ impl<F> Delivery<F> {
             Some(until),
             fresh,
             crosses,
-            false,
+            (false, None),
             (Patience::Hasty, need),
             &mut HeldBack::default(),
             |key, (request, sink)| {
@@ -207,6 +207,13 @@ impl<F> Delivery<F> {
     /// [expendable](Sink::expendable) one is given up as soon as the
     /// directory answered that no silo can host the grain. Tells when
     /// it was given up, if it was and is not expendable.
+    ///
+    /// Nothing tells any more which silo sent `envelope` here, so a one-way
+    /// message may be drawn back to that one. It arrives there as this silo's
+    /// own, not forwarded yet, so that silo does not take it for one that may
+    /// have run there: it runs the message, declines it, after which it is
+    /// tried again here, or sends it on as any other, which counts as its
+    /// first forward and leaves this silo out while another serves the grain.
     async fn hand_on<J, S>(
         silo: &'static S,
         key: J::Key,
@@ -234,7 +241,7 @@ impl<F> Delivery<F> {
                 Some(until),
                 true,
                 true,
-                false,
+                (false, None),
                 (Patience::Wait, need),
                 &mut kept,
                 |_, envelope| envelope,

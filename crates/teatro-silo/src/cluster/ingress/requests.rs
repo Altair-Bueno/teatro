@@ -188,7 +188,7 @@ pub(super) fn may_send_on<S: Silo>(silo: &'static S, origin: &PeerOf<S>) -> bool
 }
 
 /// Whether `from` is another silo.
-fn is_peer<S: Silo>(silo: &'static S, from: &PeerOf<S>) -> bool {
+pub(super) fn is_peer<S: Silo>(silo: &'static S, from: &PeerOf<S>) -> bool {
     silo.network().is_some_and(|network| network.me != *from)
 }
 

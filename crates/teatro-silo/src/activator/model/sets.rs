@@ -13,8 +13,10 @@
 //!   many are remembered;
 //! - keys that cannot be encoded;
 //! - the drain of a silo that hosts the grain as a virtual one, which a set may
-//!   reach while silos change from one kind to the other;
-//! - which silo a message came from.
+//!   reach while silos change from one kind to the other: the model of drains
+//!   has it, and [messages that
+//!   wait](messages_do_not_go_back_while_another_silo_serves_the_grain) show
+//!   how they are drawn then.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -43,6 +45,7 @@ use super::node;
 use crate::activator::Activator;
 use crate::activator::Allows;
 use crate::activator::Decide as _;
+use crate::activator::Drain;
 use crate::activator::Evict;
 use crate::activator::Mode;
 use crate::activator::Plan;
@@ -104,7 +107,7 @@ fn activator(mode: Mode, allows: bool, locations: Capacity) -> Hired {
         |_, _, _, _| (),
         allows,
         mode,
-        Capacity::ONE,
+        Capacity::Unbounded,
         locating,
         (standings, asker, None),
     )
@@ -150,7 +153,7 @@ enum Event {
     /// A sender asks for the grain: a peer, or this silo.
     Asks {
         fresh: bool,
-        foreign: bool,
+        from: Option<u8>,
     },
     /// The directory answers a question.
     Answers(Question, Answer),
@@ -210,12 +213,20 @@ impl Known {
             Self::Among(peers) => peers.contains(&peer),
         }
     }
+
+    /// Whether a message that came `from` a silo may go `to` another, or back
+    /// to it when no other is known.
+    fn takes(&self, (from, to): (Option<u8>, u8)) -> bool {
+        let back = from == Some(to);
+        self.names(to) && (!back || self.clone().without(to) == Self::Nothing)
+    }
 }
 
 /// What the senders heard in one event.
 #[derive(Default)]
 struct Heard {
-    sent_to: Vec<u8>,
+    /// Where each message came from, and where it went.
+    sent_to: Vec<(Option<u8>, u8)>,
     fenced: usize,
     asked_again: usize,
     /// Those with an activation here.
@@ -230,9 +241,15 @@ impl Heard {
 }
 
 /// What tells two worlds apart: what the silo knows, whether that is old,
-/// whether a question waits, for how many senders and whether for too long,
+/// whether a question waits, for messages from where and whether for too long,
 /// how many older ones may still be answered, and the rest of the world.
-type State = ((Known, bool), (bool, usize, bool), usize, Stands, Budget);
+type State = (
+    (Known, bool),
+    (bool, Vec<Option<u8>>, bool),
+    usize,
+    Stands,
+    Budget,
+);
 
 /// How the silo stands with its lease and its drain.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -252,7 +269,8 @@ struct World {
     overdue: bool,
     /// Those the directory did not answer yet.
     questions: Vec<Question>,
-    senders: Vec<Resolution<ModelApi, Node, u32>>,
+    /// Those that wait, and the silos their messages came from.
+    senders: Vec<(Option<u8>, Resolution<ModelApi, Node, u32>)>,
     stands: Stands,
     left: Budget,
 }
@@ -282,11 +300,18 @@ impl World {
         let older = self.questions.iter().filter(|it| self.asked != Some(**it));
         (
             (self.known.clone(), self.aged),
-            (self.asked.is_some(), self.senders.len(), self.overdue),
+            (self.asked.is_some(), self.waiting(), self.overdue),
             older.count(),
             self.stands,
             self.left,
         )
+    }
+
+    /// Where the messages came from that wait, in order.
+    fn waiting(&self) -> Vec<Option<u8>> {
+        let mut from: Vec<_> = self.senders.iter().map(|(from, _)| *from).collect();
+        from.sort_unstable();
+        from
     }
 
     fn events(&self) -> Vec<Event> {
@@ -295,18 +320,12 @@ impl World {
             events.extend(Answer::all().map(|answer| Event::Answers(*question, answer)));
         }
         if self.left.asks > 0 {
-            for fresh in [false, true] {
-                events.push(Event::Asks {
-                    fresh,
-                    foreign: true,
-                });
-            }
-            if self.hires == Hires::Here {
-                events.push(Event::Asks {
-                    fresh: false,
-                    foreign: false,
-                });
-            }
+            let from = [None, Some(OTHER), Some(THIRD), Some(STRANGER)];
+            events.extend(from.map(|from| Event::Asks { fresh: false, from }));
+            events.push(Event::Asks {
+                fresh: true,
+                from: Some(OTHER),
+            });
         }
         if self.left.delays > 0 {
             if self.asked.is_some() && !self.overdue {
@@ -360,11 +379,11 @@ impl World {
         }
         let cx = &mut Context::from_waker(Waker::noop());
         let mut closed = 0;
-        self.senders.retain_mut(|sender| {
+        self.senders.retain_mut(|(from, sender)| {
             match Wires::poll_recv(sender, cx) {
                 Poll::Pending => return true,
                 Poll::Ready(None) => closed += 1,
-                Poll::Ready(Some(Resolved::Remote(peer))) => heard.sent_to.push(peer),
+                Poll::Ready(Some(Resolved::Remote(to))) => heard.sent_to.push((*from, to)),
                 Poll::Ready(Some(Resolved::Fenced(_))) => heard.fenced += 1,
                 Poll::Ready(Some(_)) => heard.asked_again += 1,
             }
@@ -383,9 +402,9 @@ impl World {
 
     fn step(&mut self, event: Event) -> Result<(), &'static str> {
         match event {
-            Event::Asks { fresh, foreign } => {
+            Event::Asks { fresh, from } => {
                 self.left.asks -= 1;
-                self.ask(fresh, foreign)?;
+                self.ask(fresh, from)?;
             }
             Event::Answers(question, answer) => self.answer(question, answer)?,
             Event::TimesOut | Event::Ages => {
@@ -465,29 +484,38 @@ impl World {
         }
     }
 
-    fn ask(&mut self, fresh: bool, foreign: bool) -> Result<(), &'static str> {
+    /// A sender asks for a message that came `from` another silo, or was sent
+    /// here.
+    fn send(&mut self, fresh: bool, from: Option<u8>) -> Result<Heard, &'static str> {
         let (reply, answer) = Wires::channel(Capacity::ONE);
-        self.senders.push(answer);
-        let known = self.known.clone();
-        let (waiting, overdue) = (self.asked.is_some(), self.overdue);
-        let questions = self.questions.len();
+        self.senders.push((from, answer));
         let resolve = Resolve {
             key: GRAIN,
             reply,
             fresh,
             crosses: true,
-            foreign: foreign.then_some(NOW * 2),
+            foreign: from.map(|_| NOW * 2),
+            from,
             expendable: false,
         };
         let plan = self.activator.decide(self.silo, resolve);
-        let heard = self.hear(Some(plan))?;
+        self.hear(Some(plan))
+    }
+
+    fn ask(&mut self, fresh: bool, from: Option<u8>) -> Result<(), &'static str> {
+        let known = self.known.clone();
+        let (waiting, overdue) = (self.asked.is_some(), self.overdue);
+        let questions = self.questions.len();
+        let heard = self.send(fresh, from)?;
         let asked = self.questions.len() > questions;
-        let here = self.hires == Hires::Here && !(self.stands.leaving && foreign);
+        let here = self.hires == Hires::Here && !(self.stands.leaving && from.is_some());
         let leaves = self.hires == Hires::Here && self.stands.leaving;
         if self.stands.fenced && !leaves {
             // Only what the directory answered since the fence is known.
             let told = heard.fenced == 1
-                || !fresh && !self.aged && matches!(&heard.sent_to[..], [to] if known.names(*to));
+                || !fresh
+                    && !self.aged
+                    && matches!(&heard.sent_to[..], [sent] if known.takes(*sent));
             return (told && !asked).then_some(()).ok_or("a fenced silo asked");
         }
         if here {
@@ -501,10 +529,10 @@ impl World {
                 .then_some(())
                 .ok_or("the last silo did not run a grain"),
             Known::One(_) | Known::Among(_) if trusted => {
-                let sent = matches!(&heard.sent_to[..], [to] if known.names(*to));
-                (sent && !asked)
-                    .then_some(())
-                    .ok_or("a message went to no silo remembered to serve its grain")
+                let sent = matches!(&heard.sent_to[..], [sent] if known.takes(*sent));
+                (sent && !asked).then_some(()).ok_or(
+                    "a message went to no silo remembered to serve its grain, or back for no reason",
+                )
             }
             _ if waiting && !overdue => (heard.total() == 0 && !asked)
                 .then_some(())
@@ -553,10 +581,12 @@ impl World {
                 .then_some(())
                 .ok_or("a sender heard the wrong thing of a grain no other silo serves");
         }
-        let known = heard.sent_to.iter().all(|to| self.known.names(*to));
+        let known = heard.sent_to.iter().all(|sent| self.known.takes(*sent));
         (known && heard.sent_to.len() == waiting)
             .then_some(())
-            .ok_or("a waiting message went to no silo that the directory named")
+            .ok_or(
+                "a waiting message went to no silo that the directory named, or back for no reason",
+            )
     }
 
     /// What holds no matter what happened last.
@@ -586,7 +616,9 @@ impl World {
                 if !self.questions.contains(question) {
                     return Some("a message waits for no question");
                 }
-                (Known::Nothing, Some((*question, parked.len())))
+                let mut from: Vec<_> = parked.iter().map(|asking| asking.from).collect();
+                from.sort_unstable();
+                (Known::Nothing, Some((*question, from)))
             }
             Some(Slot::Active(_)) => return Some("an activation is remembered"),
             None => (Known::Nothing, None),
@@ -594,11 +626,12 @@ impl World {
         if known != self.known {
             return Some("other silos are remembered than should be");
         }
-        if waiting.map(|(question, _)| question) != self.asked {
+        let (question, parked) = waiting.unzip();
+        if question != self.asked {
             return Some("another question counts than the last");
         }
-        let parked = waiting.map_or(0, |(_, parked)| parked);
-        (parked != self.senders.len()).then_some("a sender is lost")
+        (parked.unwrap_or_default() != self.waiting())
+            .then_some("a sender is lost, or where its message came from")
     }
 }
 
@@ -660,9 +693,11 @@ fn every_order_remembers_what_the_directory_named_less_what_left(
     assert_eq!(explored, Ok(()));
 }
 
-/// Where `count` messages go that wait for the directory together, and `count`
-/// more that come after it named three silos.
-fn drawn(count: usize) -> [Vec<u8>; 2] {
+/// Where the messages that came `from` these silos go that wait for the
+/// directory together, and where as many more go that come after it named
+/// `peers`. The silo pools none of the interface or, if it `drains`, drains
+/// as the host of a virtual grain.
+fn drawn(drains: bool, peers: &'static [u8], from: &[Option<u8>]) -> [Vec<(Option<u8>, u8)>; 2] {
     let silo = node();
     let budget = Budget {
         asks: 0,
@@ -671,40 +706,71 @@ fn drawn(count: usize) -> [Vec<u8>; 2] {
         leases: 0,
     };
     let mut world = World::new(silo, Hires::Elsewhere, budget);
-    let ask = |world: &mut World| {
-        let (reply, answer) = Wires::channel(Capacity::ONE);
-        world.senders.push(answer);
-        let resolve = Resolve {
-            key: GRAIN,
-            reply,
-            fresh: false,
-            crosses: true,
-            foreign: None,
-            expendable: false,
-        };
-        let plan = world.activator.decide(silo, resolve);
-        world.hear(Some(plan)).unwrap().sent_to
-    };
-    let early: Vec<_> = (0..count).flat_map(|_| ask(&mut world)).collect();
-    assert_eq!(early, Vec::<u8>::new());
+    let (done, _finished) = Wires::channel(Capacity::ONE);
+    if drains {
+        world.activator = activator(Mode::PerKey, true, Capacity::Unbounded);
+        let drain = Drain { done, until: None };
+        assert!(matches!(world.activator.decide(silo, drain), Plan::Done));
+    }
+    for from in from {
+        assert_eq!(world.send(false, *from).unwrap().total(), 0);
+    }
     let settled = Settled {
         key: GRAIN,
-        settlement: located(silo, Answer::Among(&[THIS, OTHER, THIRD, STRANGER]).reply()),
+        settlement: located(silo, Answer::Among(peers).reply()),
         question: world.asked.unwrap(),
     };
     let plan = world.activator.decide(silo, settled);
     let waited = world.hear(Some(plan)).unwrap().sent_to;
-    let later = (0..count).flat_map(|_| ask(&mut world)).collect();
+    let mut later = Vec::new();
+    for from in from {
+        later.extend(world.send(false, *from).unwrap().sent_to);
+    }
     [waited, later]
+}
+
+/// Messages that waited together leave out each its own sender, and so do
+/// later ones, sent where the silo remembers.
+#[rstest]
+fn messages_do_not_go_back_while_another_silo_serves_the_grain(
+    #[values(false, true)] drains: bool,
+) {
+    let from = [None, Some(OTHER), Some(THIRD)].repeat(32);
+    for sent in drawn(drains, &[THIS, OTHER, THIRD, STRANGER], &from) {
+        assert_eq!(sent.len(), from.len());
+        let mut ways: Vec<_> = sent;
+        ways.sort_unstable();
+        ways.dedup();
+        assert_eq!(
+            ways,
+            [
+                (None, OTHER),
+                (None, THIRD),
+                (None, STRANGER),
+                (Some(OTHER), THIRD),
+                (Some(OTHER), STRANGER),
+                (Some(THIRD), OTHER),
+                (Some(THIRD), STRANGER),
+            ]
+        );
+    }
+}
+
+#[rstest]
+fn messages_go_back_when_no_other_silo_serves_the_grain(#[values(false, true)] drains: bool) {
+    let from = [Some(OTHER); 4];
+    for sent in drawn(drains, &[THIS, OTHER], &from) {
+        assert_eq!(sent, [(Some(OTHER), OTHER); 4]);
+    }
 }
 
 /// Messages that waited are drawn one by one, as later ones are.
 #[test]
 fn every_silo_that_serves_the_grain_gets_messages() {
-    for sent in drawn(64) {
+    for sent in drawn(false, &[THIS, OTHER, THIRD, STRANGER], &[None; 64]) {
         assert_eq!(sent.len(), 64);
         let mut each = HashMap::new();
-        for to in sent {
+        for (_, to) in sent {
             *each.entry(to).or_insert(0) += 1;
         }
         let mut silos: Vec<u8> = each.keys().copied().collect();
@@ -715,7 +781,8 @@ fn every_silo_that_serves_the_grain_gets_messages() {
 
 #[test]
 fn one_seed_draws_the_same_silos_again() {
-    assert_eq!(drawn(16), drawn(16));
+    let draw = || drawn(false, &[THIS, OTHER, THIRD, STRANGER], &[None; 16]);
+    assert_eq!(draw(), draw());
 }
 
 /// Remembering a set for a second key forgets that of the first when only one
@@ -732,6 +799,7 @@ fn a_set_counts_as_one_location() {
             fresh: false,
             crosses: true,
             foreign: None,
+            from: None,
             expendable: false,
         };
         let Plan::Locate(_, question) = activator.decide(silo, resolve) else {
@@ -769,6 +837,7 @@ fn virtual_grains_named_with_other_silos_are_claimed(
         fresh: false,
         crosses: true,
         foreign: None,
+        from: None,
         expendable: false,
     };
     let Plan::Locate(_, question) = activator.decide(silo, resolve) else {

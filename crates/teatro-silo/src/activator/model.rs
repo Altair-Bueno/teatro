@@ -518,6 +518,7 @@ impl World {
             fresh,
             crosses,
             foreign: None,
+            from: None,
             expendable: false,
         };
         let plan = self.activator.decide(self.silo, resolve);
@@ -1190,6 +1191,7 @@ fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
         fresh: false,
         crosses: false,
         foreign: None,
+        from: None,
         expendable: false,
     };
     let Plan::Start(seed, active, _) = world.activator.decide(world.silo, resolve) else {
@@ -1246,6 +1248,7 @@ fn sent(
         fresh: false,
         crosses: true,
         foreign,
+        from: None,
         expendable: false,
     };
     (activator.decide(silo, resolve), answer)

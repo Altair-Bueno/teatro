@@ -287,7 +287,7 @@ where
                     activator.clone(),
                     key.clone(),
                     delivery::until(silo, None),
-                    (fresh, false, false),
+                    (fresh, false, false, asker.clone()),
                     Need::Needed,
                 );
                 match resolved.await {
@@ -342,7 +342,7 @@ where
                 None,
                 fresh,
                 false,
-                false,
+                (false, asker.as_ref()),
                 (patience, Need::Needed),
                 &mut HeldBack::default(),
                 |key, (request, attempted, sink)| {

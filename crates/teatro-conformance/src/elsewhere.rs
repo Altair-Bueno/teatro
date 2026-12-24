@@ -31,6 +31,7 @@ use teatro::Pinned;
 use teatro::Receives;
 use teatro::SiloOnly;
 use teatro::Stateless;
+use teatro::Virtual;
 use teatro::Worker;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
@@ -52,6 +53,7 @@ use teatro::system::SetReminderApi;
 use teatro::system::Spawn;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
+use teatro::system::StoreApi;
 use teatro::system::Subscribe;
 use teatro::system::SubscribersApi;
 use teatro::system::Superseded;
@@ -74,6 +76,7 @@ use teatro_silo::Joining;
 use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::Loss;
+use teatro_silo::MemoryStore;
 use teatro_silo::MemoryStores;
 use teatro_silo::Network;
 use teatro_silo::NotStarted;
@@ -588,6 +591,8 @@ pub struct Depot<B: Binding> {
     bins: Host<BinApi, Self>,
     safes: Host<SafeApi, Self>,
     kiosks: Host<KioskApi, Self>,
+    stalls: Host<StallApi, Self>,
+    stall_store: Host<StoreApi<Stall>, Self>,
     shelf_reminders: ReminderHosts<ShelfApi, Self>,
     bin_reminders: ReminderHosts<BinApi, Self>,
     ticks: TopicHosts<Ticks, Self>,
@@ -649,6 +654,8 @@ teatro_silo::routes!(impl<B: Binding> Depot<B> {
     BinApi => bins,
     SafeApi => safes,
     KioskApi => kiosks,
+    StallApi => stalls,
+    StoreApi<Stall> => stall_store,
     SetReminderApi<ShelfApi, _> => shelf_reminders,
     SetReminderApi<BinApi, _> => bin_reminders,
     topic Ticks => ticks,
@@ -720,8 +727,12 @@ macro_rules! on {
     };
 }
 
+pub mod changing;
 pub mod leaving;
 pub mod pools;
+
+use changing::Stall;
+use changing::StallApi;
 
 /// What the silos of a [`Yard`] do with stateless grains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,6 +742,8 @@ enum Kiosks {
     /// Reach those of other silos.
     Elsewhere,
     Here,
+    /// Host them as virtual ones, as after an update.
+    Virtual,
 }
 
 /// The spawner of a silo of a [`Yard`].
@@ -953,6 +966,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
                 .subscriber::<ShelfApi, Arrived>(StoredConfig::default())
                 .subscriber::<BinApi, Arrived>(StoredConfig::default())
                 .finish();
+        let virtual_kiosks = self.kiosks == Kiosks::Virtual;
         let silo: &'static Depot<B> = Box::leak(Box::new(Depot {
             me,
             binding: self.binding.clone(),
@@ -975,9 +989,19 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             bins,
             safes: local::pin(&mut boot, config(), keys.iter().map(|key| (*key, Safe))),
             kiosks: match self.kiosks {
-                Kiosks::Nowhere => Host::nothing(),
+                Kiosks::Nowhere | Kiosks::Virtual => Host::nothing(),
                 Kiosks::Elsewhere => local::host_remote(&mut boot, found),
                 Kiosks::Here => local::host_stateless::<Kiosk, _>(&mut boot, config()),
+            },
+            stalls: if virtual_kiosks {
+                local::host_virtual::<Stall, _>(&mut boot, config())
+            } else {
+                Host::nothing()
+            },
+            stall_store: if virtual_kiosks {
+                local::pin_all(&mut boot, config(), MemoryStore::default())
+            } else {
+                Host::nothing()
             },
             shelf_reminders: local::host_reminders(
                 &mut boot,

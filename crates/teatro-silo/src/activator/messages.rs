@@ -21,16 +21,16 @@ use crate::host::Stopper;
 
 /// Send `reply` where messages to `key` go: the mailbox of its activation,
 /// started if there is none or its mailbox closed, or the silo holding it, or
-/// one drawn for the message among the silos that serve it;
-/// or, while the silo is fenced, how long until its claims lapse, as it
-/// claims nothing then. While the silo drains, `reply` gets the mailbox
-/// that takes messages in for an activation still retiring, when its
-/// message can cross to another silo, or else waits for that activation to
-/// end; it waits for the directory to say where the grain lives, and is
-/// told to ask again while no other silo may host it. It is also told so
-/// while the only silos that may have hosted the grain are other ones that
-/// drain. `reply` is dropped unanswered when the message can go nowhere, as
-/// on a drained standalone silo, or when the directory names no silo that
+/// one drawn for the message among the silos that serve it, which is the silo
+/// it came from only if no other does; or, while the silo is fenced, how long
+/// until its claims lapse, as it claims nothing then. While the silo drains,
+/// `reply` gets the mailbox that takes messages in for an activation still
+/// retiring, when its message can cross to another silo, or else waits for
+/// that activation to end; it waits for the directory to say where the grain
+/// lives, and is told to ask again while no other silo may host it. It is also
+/// told so while the only silos that may have hosted the grain are other ones
+/// that drain. `reply` is dropped unanswered when the message can go nowhere,
+/// as on a drained standalone silo, or when the directory names no silo that
 /// may host the grain, nor one that drains, or does not answer: a sender
 /// told of a drain before keeps asking even then, until its message's
 /// deadline, and any other fails at once.
@@ -56,6 +56,9 @@ pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface
     /// it can wait: one for a stateless grain goes to another silo that hosts
     /// it once this silo drains. Until then this changes nothing.
     pub foreign: Option<Duration>,
+    /// The silo that sent the message here, if a peer did, whether or not it
+    /// was the first to send it.
+    pub from: Option<PeerOf<S>>,
     /// Whether giving the message up is no loss, so that no drain hears of its
     /// sender when it is dropped.
     pub expendable: bool,
@@ -68,6 +71,7 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
             .field("fresh", &self.fresh)
             .field("crosses", &self.crosses)
             .field("foreign", &self.foreign)
+            .field("from", &self.from)
             .field("expendable", &self.expendable)
             .finish_non_exhaustive()
     }

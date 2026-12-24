@@ -1,7 +1,9 @@
 //! Two drains that overlap and one activation that ends meanwhile, in every
 //! order of their steps: what is lost between the beginning of a drain and
 //! its last look is in the report of that drain, and nothing else is. An
-//! [expendable](Sink::expendable) message given up is no loss.
+//! [expendable](Sink::expendable) message given up is no loss. The directory
+//! names another silo or a set of them, and a message goes back to the silo it
+//! [came from](Traits::from) only when that is the whole set.
 //!
 //! The [`Activator`], its [`Backlog`] and what a drain [looks](look) at are
 //! the real ones. The steps of the task of the activation, of a drain and of
@@ -91,8 +93,9 @@ enum Event {
     Looks(usize),
     /// A message for the grain asks where to go.
     Asks,
-    /// The directory answers the activator that another silo holds the grain.
-    Answers,
+    /// The directory answers the activator that this one of [`NAMED`] holds or
+    /// serves the grain.
+    Answers(usize),
     /// The activator takes its next message.
     Turn,
     Ends(End),
@@ -116,8 +119,8 @@ enum Mail {
     Retired(Retired<ModelApi, Node, u32>),
     /// The message of this number asks where to go.
     Resolve(u32),
-    /// The directory answered this question.
-    Settled(Question),
+    /// The directory answered this question with this one of [`NAMED`].
+    Settled(Question, usize),
 }
 
 /// How far a drain is.
@@ -185,8 +188,9 @@ struct Overlap {
     drops: u8,
     /// How many ask in all.
     asked_for: u32,
-    /// The messages whose loss is none.
-    expendable: &'static [u32],
+    messages: Traits,
+    /// Which of [`NAMED`] the activator heard of last.
+    named: Option<usize>,
     /// What became of each message, by its number.
     delivered: Vec<u32>,
     given_up: Vec<u32>,
@@ -209,6 +213,35 @@ type Answer = <Wires as Channels>::Receiver<Resolved<ModelApi, Node, u32>>;
 /// The message the activation never ran.
 const LEFTOVER: u32 = 100;
 
+const THIRD: u8 = 3;
+
+/// The silos that the directory may name: the holder, or those that serve the
+/// grain.
+const NAMED: [&[u8]; 3] = [&[OTHER], &[THIRD], &[OTHER, THIRD]];
+
+/// What tells the messages of a case apart.
+#[derive(Clone, Copy)]
+struct Traits {
+    /// Those whose loss is none.
+    expendable: &'static [u32],
+    /// Those that cannot cross as requests, so that they wait for the
+    /// activation to end.
+    waiting: &'static [u32],
+    /// The silos that the messages came from, by their number, if peers sent
+    /// them.
+    from: [Option<u8>; 2],
+    /// How many of [`NAMED`] the directory may answer.
+    answers: usize,
+}
+
+impl Traits {
+    /// The silo that `message` came from, if a peer sent it.
+    fn came_from(&self, message: u32) -> Option<u8> {
+        let at = usize::try_from(message).ok()?;
+        *self.from.get(at)?
+    }
+}
+
 fn once<T>(future: impl Future<Output = T>) -> Poll<T> {
     pin!(future).poll(&mut Context::from_waker(Waker::noop()))
 }
@@ -224,7 +257,7 @@ impl Overlap {
         silo: &'static Node,
         windows: [Option<Duration>; 2],
         (asks, drops): (u32, u8),
-        expendable: &'static [u32],
+        messages: Traits,
     ) -> Self {
         let (fences, standings) = Wires::channel(Capacity::Unbounded);
         let (asker, questions) = Wires::channel(Capacity::Unbounded);
@@ -243,7 +276,8 @@ impl Overlap {
             (standings, asker.clone(), None),
         );
         let (reply, _answer) = Wires::channel(Capacity::ONE);
-        let Plan::Claim(_, claim) = activator.decide(silo, resolve(reply, false, false)) else {
+        let Plan::Claim(_, claim) = activator.decide(silo, resolve(reply, None, false, false))
+        else {
             unreachable!("nothing is known of the grain");
         };
         let settled = Settled {
@@ -289,7 +323,8 @@ impl Overlap {
             asks,
             drops,
             asked_for: asks,
-            expendable,
+            messages,
+            named: None,
             delivered: Vec::new(),
             given_up: Vec::new(),
             lost: None,
@@ -309,7 +344,7 @@ impl Overlap {
     /// Give a message up, and return when, if it is a loss to tell of.
     fn give_up(&mut self, message: u32) -> Option<Duration> {
         self.given_up.push(message);
-        if self.expendable.contains(&message) {
+        if self.messages.expendable.contains(&message) {
             return None;
         }
         self.lost = Some(self.now);
@@ -338,14 +373,19 @@ impl Overlap {
             Mail::Resolve(message) => {
                 let (reply, answer) = Wires::channel(Capacity::ONE);
                 self.senders.push((message, answer));
-                let expendable = self.expendable.contains(&message);
-                let resolve = resolve(reply, true, expendable);
+                let expendable = self.messages.expendable.contains(&message);
+                let crosses = !self.messages.waiting.contains(&message);
+                let resolve = resolve(reply, self.messages.came_from(message), crosses, expendable);
                 self.activator.decide(self.silo, resolve)
             }
-            Mail::Settled(question) => {
+            Mail::Settled(question, named) => {
+                self.named = Some(named);
                 let settled = Settled {
                     key: GRAIN,
-                    settlement: Settlement::Held(OTHER),
+                    settlement: match NAMED[named] {
+                        [holder] if *holder == OTHER => Settlement::Held(OTHER),
+                        silos => Settlement::Among(silos.to_vec()),
+                    },
                     question,
                 };
                 self.activator.decide(self.silo, settled)
@@ -382,13 +422,21 @@ impl Overlap {
             match Wires::poll_recv(&mut answer, cx) {
                 Poll::Pending => self.senders.push((message, answer)),
                 Poll::Ready(Some(Resolved::OnSilo(parking, _))) => {
-                    let sink = if self.expendable.contains(&message) {
+                    let sink = if self.messages.expendable.contains(&message) {
                         Sink::nobody()
                     } else {
                         Sink::ignore()
                     };
                     let envelope = Envelope::new(GRAIN, message, sink, None);
                     let _taken = Wires::try_send(&parking, envelope);
+                }
+                Poll::Ready(Some(Resolved::Remote(to))) => {
+                    let silos = self.named.map_or(&[][..], |named| NAMED[named]);
+                    let back = self.messages.came_from(message) == Some(to);
+                    if !silos.contains(&to) || back && silos.len() > 1 {
+                        self.wrong = Some("a message went to no silo named, or back for no reason");
+                    }
+                    self.delivered.push(message);
                 }
                 Poll::Ready(Some(_)) => self.delivered.push(message),
                 Poll::Ready(None) => {
@@ -606,7 +654,11 @@ impl Overlap {
                 self.asks -= 1;
                 self.mail.push_back(Mail::Resolve(self.asks));
             }
-            Event::Answers => self.mail.extend(self.asked.pop_front().map(Mail::Settled)),
+            Event::Answers(named) => {
+                let question = self.asked.pop_front();
+                let settled = question.map(|question| Mail::Settled(question, named));
+                self.mail.extend(settled);
+            }
             Event::Turn => self.turn(),
             Event::Ends(end) => self.end(end),
             Event::Goes { gives_up } => self.go(gives_up),
@@ -637,6 +689,28 @@ impl Overlap {
             .offered
             .as_ref()
             .map_or(0, tokio::sync::mpsc::Receiver::len)
+    }
+
+    /// Where the messages came from that the activator keeps, in order.
+    fn kept(&self) -> Vec<Option<u8>> {
+        let kept = match self.activator.slots.get(&GRAIN) {
+            Some(Slot::Active(active)) => &active.waiting[..],
+            Some(Slot::Pending { parked, .. }) => &parked[..],
+            Some(Slot::Elsewhere { .. }) | None => &[],
+        };
+        let mut from: Vec<_> = kept.iter().map(|asking| asking.from).collect();
+        from.sort_unstable();
+        from
+    }
+
+    /// Where those came from that have yet to hear where to go, in order.
+    fn heard(&self) -> Vec<Option<u8>> {
+        let waiting = self.senders.iter();
+        let mut from: Vec<_> = waiting
+            .map(|(message, _)| self.messages.came_from(*message))
+            .collect();
+        from.sort_unstable();
+        from
     }
 
     /// What may happen next.
@@ -686,7 +760,7 @@ impl Overlap {
             events.push(Event::Asks);
         }
         if !self.asked.is_empty() {
-            events.push(Event::Answers);
+            events.extend((0..self.messages.answers).map(Event::Answers));
         }
         if !self.mail.is_empty() {
             events.push(Event::Turn);
@@ -718,6 +792,9 @@ impl Overlap {
     fn wrong(&mut self, quiet: bool) -> Option<&'static str> {
         if self.wrong.is_some() {
             return self.wrong;
+        }
+        if self.kept() != self.heard() {
+            return Some("a sender is lost, or where its message came from");
         }
         let twice = |message| self.given_up.contains(message);
         if self.delivered.iter().any(twice) {
@@ -818,28 +895,30 @@ impl Overlap {
                 .collect::<Vec<_>>(),
             open,
             self.asked.len(),
-            slot,
+            (slot, self.named),
         );
         format!("{drains:?}{mail:?}{kept:?}{task:?}{left:?}")
     }
 }
 
 impl Mail {
-    const fn kind(&self) -> (u8, Option<Duration>) {
+    const fn kind(&self) -> (usize, Option<Duration>) {
         match self {
             Self::Drain(drain) => (0, drain.until),
             Self::Overdue(overdue) => (1, Some(overdue.until)),
             Self::Handing(_) => (2, None),
             Self::Retired(_) => (3, None),
             Self::Resolve(_) => (4, None),
-            Self::Settled(_) => (5, None),
+            Self::Settled(_, named) => (5 + *named, None),
         }
     }
 }
 
-/// A sender's question, with a message that may cross to another silo.
+/// A sender's question, with a message that came `from` a peer or was sent
+/// here, and that may cross to another silo if it `crosses`.
 fn resolve(
     reply: <Wires as Channels>::Sender<Resolved<ModelApi, Node, u32>>,
+    from: Option<u8>,
     crosses: bool,
     expendable: bool,
 ) -> Resolve<ModelApi, Node, u32> {
@@ -849,6 +928,7 @@ fn resolve(
         fresh: false,
         crosses,
         foreign: None,
+        from,
         expendable,
     }
 }
@@ -872,11 +952,41 @@ fn overlapping_drains_tell_of_every_loss_in_their_span(
     #[case] left: (u32, u8),
     #[case] expendable: &'static [u32],
 ) {
+    let messages = Traits {
+        expendable,
+        waiting: &[],
+        from: [None; 2],
+        answers: 1,
+    };
+    explore(windows, left, messages);
+}
+
+/// Messages that cannot cross as requests wait for the activation to end, and
+/// then for the directory together with those that came after it ended.
+#[rstest]
+#[case::that_both_wait([Some(OTHER), Some(THIRD)], &[0, 1])]
+#[case::of_which_one_waits([Some(OTHER), Some(THIRD)], &[1])]
+#[case::of_which_one_was_sent_here([None, Some(OTHER)], &[0, 1])]
+fn messages_for_a_retiring_activation_do_not_go_back(
+    #[case] from: [Option<u8>; 2],
+    #[case] waiting: &'static [u32],
+) {
+    let messages = Traits {
+        expendable: &[],
+        waiting,
+        from,
+        answers: NAMED.len(),
+    };
+    explore([None; 2], (2, 0), messages);
+}
+
+/// Run every order of the events, checking after each.
+fn explore(windows: [Option<Duration>; 2], left: (u32, u8), messages: Traits) {
     let silo = node();
     let mut seen = HashSet::new();
     let mut orders = alloc::vec![Vec::new()];
     while let Some(order) = orders.pop() {
-        let mut world = Overlap::new(silo, windows, left, expendable);
+        let mut world = Overlap::new(silo, windows, left, messages);
         for event in &order {
             world.step(*event);
         }

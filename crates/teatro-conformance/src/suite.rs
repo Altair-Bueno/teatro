@@ -693,6 +693,10 @@ macro_rules! conformance_tests {
             silos_use_their_own_pool_even_when_it_is_full,
             drains_of_one_silo_serving_a_grain_lose_no_message,
             messages_sent_on_go_to_another_silo_than_their_sender,
+            one_way_messages_sent_on_do_not_go_back_to_a_silo_that_drains,
+            one_way_messages_sent_on_go_where_their_grain_is_virtual,
+            one_way_messages_sent_on_to_a_retiring_grain_run_once,
+            one_way_messages_handed_back_to_a_silo_that_drains_run_once,
         );
         $crate::conformance_tests!(@open $harness;
             calls_are_answered_only_to_their_sender =>

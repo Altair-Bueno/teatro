@@ -36,14 +36,14 @@ use crate::host::recv_until;
 impl<F> Delivery<F> {
     /// The mailbox of the activation of `key`, as its activator
     /// answers before `until`, asked as [`Resolve`] says with
-    /// `fresh` and `crosses`, with `until` when `foreign`, and as
-    /// `need` says.
+    /// `fresh` and `crosses`, with `until` when `foreign`, with the
+    /// silo it came `from`, and as `need` says.
     pub(crate) async fn resolve<J, S, R>(
         silo: &'static S,
         activator: Mailbox<ActivatorApi<J, S, R>, S>,
         key: J::Key,
         until: Duration,
-        (fresh, crosses, foreign): (bool, bool, bool),
+        (fresh, crosses, foreign, from): (bool, bool, bool, Option<PeerOf<S>>),
         need: Need,
     ) -> Option<Resolved<J, S, R>>
     where
@@ -64,6 +64,7 @@ impl<F> Delivery<F> {
                     fresh,
                     crosses,
                     foreign,
+                    from,
                     expendable,
                 }
                 .into(),
@@ -97,7 +98,7 @@ impl<F> Delivery<F> {
                 activator.clone(),
                 key.clone(),
                 asked,
-                (false, false, false),
+                (false, false, false, None),
                 Need::Expendable,
             );
             match asking.await {
@@ -193,7 +194,9 @@ impl<F> Delivery<F> {
     /// end, and comes back with where the grain lives next. One that is
     /// `foreign`, sent here by a peer for a stateless grain, comes back
     /// with another silo that hosts the grain once this silo drains,
-    /// when the directory names one. One that is not
+    /// when the directory names one. One that came `from` another silo
+    /// comes back with that one only when no other serves the grain.
+    /// One that is not
     /// [needed](Need::Expendable) waits for no host once the directory
     /// answered that none can be.
     #[expect(
@@ -208,7 +211,7 @@ impl<F> Delivery<F> {
         deadline: Option<Duration>,
         mut fresh: bool,
         crosses: bool,
-        foreign: bool,
+        (foreign, from): (bool, Option<&PeerOf<S>>),
         (patience, need): (Patience, Need),
         kept: &mut HeldBack,
         wrap: impl FnOnce(J::Key, T) -> Envelope<J, S, R>,
@@ -258,7 +261,7 @@ impl<F> Delivery<F> {
                 activator.clone(),
                 key.clone(),
                 until,
-                (fresh, crosses, foreign),
+                (fresh, crosses, foreign, from.cloned()),
                 need,
             )
             .await;
@@ -347,7 +350,7 @@ impl<F> Delivery<F> {
             deadline,
             false,
             false,
-            false,
+            (false, None),
             (Patience::Wait, Need::Needed),
             &mut HeldBack::default(),
             move |key, value| wrap(key, value).into_mailbox(),
@@ -384,7 +387,7 @@ impl<F> Delivery<F> {
             deadline,
             false,
             false,
-            false,
+            (false, None),
             (Patience::Wait, Need::Needed),
             &mut HeldBack::default(),
             |key, request| Envelope::<J, S, Mail<J, S>>::request(key, request, None),
@@ -444,7 +447,7 @@ impl<F> Delivery<F> {
             None,
             false,
             false,
-            false,
+            (false, None),
             (Patience::Wait, need),
             &mut HeldBack::default(),
             move |key, value| wrap(key, value).into_mailbox(),
