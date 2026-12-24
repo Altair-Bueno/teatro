@@ -456,6 +456,13 @@ where
     S: Route<ClockApi<F>>,
     F: Drains<S>,
 {
+    // Activations may still run then, and ask the clock for deadlines.
+    if until.is_some_and(|until| silo.binding().now() >= until) {
+        return Drained {
+            cut_short: true,
+            ..Drained::default()
+        };
+    }
     let (tells, mut heard) = ChannelsOf::<S>::channel::<Result<Reply, CallError>>(Capacity::ONE);
     let settle = Settle::<F> {
         told: F::counts(tells),
@@ -539,9 +546,9 @@ pub(crate) mod shared {
     /// task of their own, which a drain cut short by its window leaves
     /// running, telling them again for as long as the drained silo runs:
     /// a later drain waits for them, and one still unanswered when the
-    /// silo stops is lost. A grain whose state stays in the drained silo's own
-    /// store, such as a reminder grain on [`MemoryStores`](crate::MemoryStores), forgets its deadlines on
-    /// the next silo.
+    /// silo stops is lost. A grain whose state ends with the drained silo, such
+    /// as a reminder grain on [`MemoryStores`](crate::MemoryStores), is not
+    /// handed over: the drain counts it as [`unwoken`](Drained::unwoken).
     pub fn clock<S>(boot: &mut Boot<S>, config: ClockConfig) -> Host<ClockApi<Shared>, S>
     where
         S: Silo + Route<ClockApi<Shared>> + Route<SpawnApi<SendTask>>,
