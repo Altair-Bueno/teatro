@@ -7,11 +7,8 @@ use etcd_client::ConnectOptions;
 
 /// Where the directory finds etcd and how it keeps the silo's lease there.
 ///
-/// The etcd lease outlives the silo's own lease from
-/// [`ClusterConfig::lease`](teatro_silo::ClusterConfig::lease) by
-/// [`renew_every`](teatro_silo::ClusterConfig::renew_every) plus
-/// `ttl_margin`, so a silo cut off from etcd fences its activations before
-/// etcd drops its claims and another silo takes them.
+/// The [crate page](crate#time-settings) tells what the times cost and how
+/// they limit each other.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct EtcdConfig {
     /// etcd endpoints, such as `http://etcd.teatro.svc:2379`, or
@@ -26,132 +23,66 @@ pub struct EtcdConfig {
     /// default.
     #[builder(into, default = String::from("default"))]
     pub cluster: String,
-    /// User and password the directory authenticates to etcd with; none by
-    /// default. It logs in again when etcd refuses its token, because it
-    /// expired or the member restarted.
+    /// User and password for etcd; none by default. The directory logs in
+    /// again when etcd refuses its token.
     pub credentials: Option<Credentials>,
     /// TLS for `https://` endpoints; none by default.
     #[cfg(feature = "tls")]
     pub tls: Option<EtcdTls>,
-    /// How long opening a TCP connection to an etcd endpoint may take, and
-    /// then again how long the TLS handshake on it may take, before a
-    /// request that waits for it fails with
-    /// [`Error::Etcd`](crate::Error::Etcd) and the connection is given up.
-    /// With TLS, connecting may so take twice this long. Looking up the
-    /// endpoint's name does not count; only
-    /// [`request_timeout`](Self::request_timeout) limits how long a request
-    /// waits for that. A single request reaches this timeout only when
-    /// `request_timeout`, which includes the connecting, does not run out
-    /// first. But a connect outlives the request that began it and gave up:
-    /// a later request goes on with it, and may then fail before either time
-    /// has passed for that request. The request after that connects anew.
-    /// With several endpoints, a request that would fail this way is sent to
-    /// another one instead, as [`request_timeout`](Self::request_timeout)
-    /// says.
+    /// How long opening a TCP connection to an endpoint may take, and then
+    /// again the TLS handshake on it; 2 s by default. Looking up the name
+    /// does not count.
+    ///
+    /// [`request_timeout`](Self::request_timeout) includes the connecting
+    /// and may run out first. A connect goes on after its request gave up,
+    /// so a later request may fail with it before this time passed.
     #[builder(default = Duration::from_secs(2))]
     pub connect_timeout: Duration,
-    /// How long one etcd request may take, on the clock of the silo's
-    /// binding, before the directory gives up on it: a method then fails
-    /// with [`Error::Timeout`](crate::Error::Timeout), and a message gets no
-    /// reply. A request that has to connect first does so within this time.
-    ///
-    /// Watches, and only they, require a member that has a leader, so one cut
-    /// off from most of its cluster refuses to open them and ends those it
-    /// has. Opening is then tried on another endpoint. Other requests wait
-    /// for a leader, as during an election, until this timeout.
-    ///
-    /// With several endpoints, this limits all tries of a request together.
-    /// One that was never sent, because connecting failed, is tried again,
-    /// whatever it is, a limited number of times. One that was sent but got
-    /// no answer may have been carried out, and is tried again only when
-    /// doing it twice, or late, does no harm: lookups, renewals of the lease
-    /// and of advertisements etcd still holds, opening watches, taking
-    /// or giving up the lease as the silo joins or leaves, and revoking that
-    /// of an earlier incarnation of the same name. The last harms one that
-    /// still runs: a late copy lapses it once more. When none has
-    /// answered for this time divided by one more than the number of
-    /// endpoints, 1.25 seconds with three, such a request also goes to the
-    /// next endpoint, over a new connection, and the first answer counts. So
-    /// that share must suffice to connect to an endpoint and hear from it.
-    ///
-    /// Claims, releases, and advertisements that are new or withdrawn are
-    /// not sent twice. One that meets a member that hangs fails although
-    /// another would have answered.
+    /// How long one etcd request may take, all its tries together, on the
+    /// clock of the silo's binding; 5 s by default. A method then fails with
+    /// [`Error::Timeout`](crate::Error::Timeout), and a message gets no
+    /// reply. See [several endpoints](crate#with-several-endpoints) for what
+    /// is tried again.
     #[builder(default = Duration::from_secs(5))]
     pub request_timeout: Duration,
-    /// How long a connection to etcd on which requests or watches are open
-    /// may be quiet before the directory sends an HTTP/2 PING over it. When
-    /// no answer comes within
-    /// [`keep_alive_timeout`](Self::keep_alive_timeout), it gives the
-    /// connection up: what was open on it fails, and the next request
-    /// connects anew. A watch may be quiet for as long as it likes while
-    /// etcd answers the PINGs.
+    /// How long a connection with requests or watches open may be quiet
+    /// before the directory sends an HTTP/2 PING over it; 5 s by default.
     ///
-    /// This must be no shorter than the `--grpc-keepalive-min-time` etcd
-    /// runs with, whose default is 5 seconds too: etcd closes connections
-    /// that ping it more often than that a few times in a row.
-    ///
-    /// A connection that hangs under an open watch, such as that of
-    /// [`LeaseWatch`](crate::LeaseWatch), is given up after this interval
-    /// and `keep_alive_timeout`, 7 seconds by default. Other requests go over
-    /// connections of their own, which carry no watch: there only a request
-    /// finds out, usually one of the silo's next renewal.
-    ///
-    /// For a silo that met such a connection to renew before its lease ends,
-    /// its [`lease`](teatro_silo::ClusterConfig::lease) must be longer than
-    /// twice [`renew_every`](teatro_silo::ClusterConfig::renew_every), this
-    /// interval and `keep_alive_timeout` together, 27 seconds by default,
-    /// with room to connect. Count `renew_every` three times if a renewal
-    /// may end before the PING is due: it asks etcd for the lease and the
-    /// presence key at once, and gives up after
-    /// [`request_timeout`](Self::request_timeout). A silo with a much
-    /// shorter lease needs an etcd with a shorter
-    /// `--grpc-keepalive-min-time`, and a shorter interval here.
-    ///
-    /// Watches have connections of their own, apart from those of other
-    /// requests. With several endpoints, the directory keeps both to each,
-    /// and each request goes out on any of them. When they all hang at once, as
-    /// when a firewall forgets them, renewals still get through over new
-    /// connections, as [`request_timeout`](Self::request_timeout) says, so
-    /// they do not wait for the PINGs. What is not sent twice, such as a
-    /// claim, may fail until the PINGs found out about each connection.
+    /// Do not set it below the `--grpc-keepalive-min-time` of etcd (5 s by
+    /// default), or etcd closes the connection. Watches have connections of
+    /// their own: one that hangs is given up after this and
+    /// [`keep_alive_timeout`](Self::keep_alive_timeout). Other requests find
+    /// out only when they are sent, or by the PING while they are open.
     #[builder(default = Duration::from_secs(5))]
     pub keep_alive_interval: Duration,
-    /// How long etcd may take to answer a PING before the directory gives
-    /// the connection up; see
-    /// [`keep_alive_interval`](Self::keep_alive_interval). It has to cover
-    /// the slowest round trip to an etcd that still counts as alive.
+    /// How long etcd may take to answer a PING before the directory gives the
+    /// connection up; 2 s by default. It has to cover the slowest round trip
+    /// to an etcd that still counts as alive.
     #[builder(default = Duration::from_secs(2))]
     pub keep_alive_timeout: Duration,
     /// How much longer than the silo's lease and renewal period the etcd
-    /// lease lasts. The silo fences once its lease went unconfirmed for
-    /// that lease, even while a renewal hangs, and etcd counts the lease
-    /// from when it kept it alive, later still; the margin covers the
-    /// silo's and etcd's clocks running apart.
+    /// lease lasts; 10 s by default. It covers the clocks of the silo and of
+    /// etcd running apart.
     #[builder(default = Duration::from_secs(10))]
     pub ttl_margin: Duration,
-    /// How long the watches of the silo's lease and of silo presence wait
-    /// before trying again when etcd failed them, how long the publishing
-    /// silo waits before publishing a presence event again that its topic
-    /// did not take, and how often a silo standing by to publish presence
-    /// checks for the publishing silo's place. Each further failure in a row
-    /// doubles the wait before trying again, up to
+    /// How long the directory waits before it tries again, after etcd failed
+    /// a watch or a topic did not take a presence event; also how often a
+    /// standby publisher looks for the leader. 1 s by default. Each further
+    /// failure in a row doubles the wait, up to
     /// [`retry_max`](Self::retry_max).
     #[builder(default = Duration::from_secs(1))]
     pub retry_every: Duration,
-    /// The longest the watches and the publishing silo wait before trying
-    /// again.
+    /// The longest wait before trying again; 30 s by default.
     #[builder(default = Duration::from_secs(30))]
     pub retry_max: Duration,
-    /// Whether the waits before trying again are stretched by a random share
-    /// of themselves, so silos that failed together do not retry together.
-    /// The first wait then lasts between [`retry_every`](Self::retry_every),
-    /// the shortest wait, and twice that.
+    /// Whether each wait is stretched by a random share of itself, so silos
+    /// that failed together do not retry together; yes by default. The first
+    /// wait then lasts between [`retry_every`](Self::retry_every) and twice
+    /// that.
     #[builder(default = true)]
     pub retry_jitter: bool,
-    /// How many times connecting tries to take the silo's lease and
-    /// presence key, each try with a lease of its own, before it gives
-    /// up; at least once.
+    /// How many times [connecting](crate::EtcdDirectory::connect) tries to
+    /// take the lease and presence key; 3 by default, at least once.
     #[builder(default = 3)]
     pub connect_attempts: u32,
 }

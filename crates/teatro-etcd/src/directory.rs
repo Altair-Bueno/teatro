@@ -513,37 +513,14 @@ enum Phase {
 /// A silo's view of a cluster directory kept in etcd: the pinned grain
 /// behind [`DirectoryApi`].
 ///
-/// The silo holds one etcd lease, granted on [`connect`](Self::connect)
-/// and kept alive by every [`Renew`] of the silo, and revoked by its
-/// [`Leave`], as the silo finished draining; the directory refuses the silo
-/// from then on. Claims, advertisements and the
-/// silo's presence key hang from it, so etcd drops them once the silo is
-/// gone. A renewal is confirmed only after etcd kept the lease alive, and
-/// the lease outlives the silo's own by a margin, so a silo cut off from
-/// etcd fences its activations before another silo may claim them.
+/// Make one with [`connect`](Self::connect) and hand it to
+/// [`Joining::directory`](teatro_silo::Joining). The
+/// [crate page](crate) shows how, and what it keeps in etcd. The silo's
+/// [`Leave`], sent when it finished draining, revokes its lease; the
+/// directory refuses the silo from then on.
 ///
-/// A lease that ended while etcd stayed reachable, revoked by an operator
-/// or lost with etcd's data, is granted again by the next renewal. Until
-/// then claims fail, as etcd refuses keys under a lease it does not know, and
-/// advertisements and withdrawals get no reply: only a renewal starts the new
-/// lease. The presence key went with the lease, and the renewal writes
-/// another one with a number of its own, from which every renewal takes the
-/// [`Term`] it answers, so the silo fences with the first answer that reaches
-/// it. This holds too when a renewal was granted the lease but failed to write
-/// the key: the next one finds the key missing.
-///
-/// An etcd restored from a backup is no lapse: the lease, the presence key and
-/// with it the term come back as they were, and the silo does not notice that
-/// claims made since the backup are gone.
-///
-/// While another silo holds the presence key under a lease of its own, as the
-/// next run of a silo with the same name does, renewals answer [`Superseded`]
-/// and end the lease of this one. So a former run that goes on fences with its
-/// next renewal, and stays fenced for as long as the later one keeps its
-/// lease. Once that ended, the former one may come back, as after any lapse.
-///
-/// Peers of type `P` are written with the codec `C`; keys of type `B`
-/// are the cluster's encoded grain keys.
+/// Peers of type `P` are written with the codec `C`; keys of type `B` are the
+/// cluster's encoded grain keys.
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
 #[dispatch(reads(Renew, Advertise<B>))]
 pub struct EtcdDirectory<B, P, C> {
@@ -575,39 +552,28 @@ impl<B, P, C> fmt::Debug for EtcdDirectory<B, P, C> {
 }
 
 impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
-    /// Connect to etcd as silo `me`, take a lease whose id etcd picks, and
-    /// announce the silo's presence under it, unless another silo holds
-    /// that presence. The directory waits on the clock of `binding`, the
-    /// one its silo runs on. The silo's `seed` spreads lookups among the
-    /// silos advertising a grain.
+    /// Connect to etcd as silo `me`, take a lease and announce the silo under
+    /// it.
     ///
-    /// The presence key is named after the silo's
-    /// [`name`](teatro_silo::ClusterConfig::name), or its address when it
-    /// has none. With a name that an earlier incarnation of the silo, at
-    /// another address, still holds, that incarnation's lease is revoked
-    /// first, dropping its claims and advertisements. A presence held under
-    /// a lease of another silo with the same address, as one started from
-    /// the same seed has, is never shared: connecting fails with
-    /// [`Error::Held`].
+    /// The directory waits on the clock of `binding`, the one its silo runs
+    /// on. `seed` spreads lookups among the silos advertising a grain.
     ///
-    /// Connecting tries up to
-    /// [`connect_attempts`](EtcdConfig::connect_attempts) times, each with
-    /// a lease of its own, and remembers the leases it was granted: a try
-    /// whose answer was lost after etcd wrote the presence key leaves the
-    /// key under one of them, and the next try keeps that lease as the
-    /// silo's own. Leases it does not keep are revoked as far as etcd
-    /// answers. A caller that calls `connect` again after it failed is
-    /// another connect, which knows none of those leases: until a presence
-    /// key an earlier call wrote expires with its lease, the new call is
-    /// refused with [`Error::Held`].
+    /// The silo is announced under its
+    /// [`name`](teatro_silo::ClusterConfig::name), or its address when it has
+    /// none. The lease of an earlier silo with this name at another address
+    /// is revoked first. It tries up to
+    /// [`connect_attempts`](EtcdConfig::connect_attempts) times. When it
+    /// failed, a second call may be refused with [`Error::Held`] until what
+    /// the first one wrote expires.
     ///
     /// # Errors
     ///
     /// Fails if `me` cannot be encoded within the cluster's frame limit, if
     /// etcd cannot be reached or refuses the lease on every try, or with
-    /// [`Error::Held`] when another silo holds the presence. When reading or
-    /// revoking the earlier presence failed, that error is returned in place
-    /// of [`Error::Held`], even if another silo holds the name.
+    /// [`Error::Held`] when another silo holds the name, or the address: one
+    /// started from the same seed does. When reading or revoking the earlier
+    /// silo's presence failed, that error is returned in place of
+    /// [`Error::Held`].
     pub async fn connect<T>(
         me: &P,
         binding: &T,
@@ -1305,31 +1271,11 @@ impl LeaseWatch {
     }
 }
 
-/// One silo's turn at publishing silo presence on the [`Silos`] topic,
-/// from [`EtcdDirectory::publisher`].
+/// One silo's turn at publishing silo presence on the [`Silos`] topic, from
+/// [`EtcdDirectory::publisher`].
 ///
-/// Every silo of the cluster may run one, but only the one holding the
-/// cluster's presence leader key, on its lease, publishes; the others
-/// stand by and take over once that lease goes. The publishing silo keeps
-/// the revision of the last event it published in etcd, and its successor
-/// resumes from there, so no event is lost on the way. The first silo to
-/// publish in a cluster starts by announcing every silo already
-/// registered.
-///
-/// An event counts as published once the topic replied to it. Until then
-/// the publishing silo tries again every
-/// [`retry_every`](crate::EtcdConfig::retry_every), holding back the
-/// events after it. An event is published again when the topic took it but
-/// its reply did not arrive in time, or when its publisher could not record
-/// it; every copy carries the same [`Presence::revision`], so subscribers
-/// drop the repeats.
-///
-/// When etcd compacted its history past the last published event, the
-/// events in between are gone: the publishing silo announces every silo
-/// registered now again and resumes after that. A silo that joined in the
-/// compacted range is announced then; one that left in it is never
-/// announced as gone. Silos announced before carry the same revision as
-/// the first time, so subscribers drop them as repeats.
+/// Every silo may run one; one of them publishes at a time. See
+/// [who joined and left](crate#who-joined-and-left).
 pub struct Publisher<P, C> {
     lease: Lease,
     keys: Keys,
