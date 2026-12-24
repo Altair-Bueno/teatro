@@ -25,6 +25,7 @@ use teatro::system::Sharing;
 use teatro_silo::Capacity;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use super::cluster::RegistryApi;
@@ -318,13 +319,31 @@ fn answers(ids: Range<u32>) -> Vec<Learnt> {
     ids.map(|id| Learnt::Told(Ok(id))).collect()
 }
 
-/// Drain `host` while its grain runs turn 0 for `caller`, which meanwhile
-/// posts messages 1 to 4 and makes calls 5 to 8: every call runs, and every
-/// message is taken.
-async fn drain_under_load(host: &Site, turns: &mut Turns, caller: Caller, hosting: Hosting) {
+/// Have the grain [`KEY`] of `host`, the only silo that hosts it so far, run
+/// turn 0 for `caller`, and return that turn and the call. The caller's silo
+/// remembers that `host` serves the grain, and no silo that joins later.
+async fn occupy(
+    host: &Site,
+    turns: &mut Turns,
+    caller: Caller,
+    hosting: Hosting,
+) -> (Turn, JoinHandle<Learnt>) {
     let held = tokio::spawn(caller.call(hosting, KEY, 0));
     let first = turns.next().await;
     assert_eq!(first.at, host.me);
+    (first, held)
+}
+
+/// Drain `host` while its grain runs turn 0 for `caller`, as [`occupy`] left
+/// it. The caller meanwhile posts messages 1 to 4 and makes calls 5 to 8:
+/// every call runs, and every message is taken.
+async fn drain_under_load(
+    host: &Site,
+    turns: &mut Turns,
+    caller: Caller,
+    hosting: Hosting,
+    (first, held): (Turn, JoinHandle<Learnt>),
+) {
     let drain = host.running.drain(DrainConfig::default());
     let load = async {
         first.pass();
@@ -346,9 +365,10 @@ async fn drain_under_load(host: &Site, turns: &mut Turns, caller: Caller, hostin
 async fn callers_of_workers_move_on_from_a_silo_that_stopped() {
     let hired = Hosting::Hired;
     let mut pair = Pair::start(hosts(hired), hired).await;
-    let mut next = hosts(hired).join(&pair.host);
     let caller = pair.other.caller;
-    drain_under_load(&pair.host, &mut pair.turns, caller, hired).await;
+    let busy = occupy(&pair.host, &mut pair.turns, caller, hired).await;
+    let mut next = hosts(hired).join(&pair.host);
+    drain_under_load(&pair.host, &mut pair.turns, caller, hired, busy).await;
     pair.turns.pass(9).await;
     assert_eq!(pair.turns.numbers(), (0..9).collect::<Vec<_>>());
     pair.host.server.stop().await;
@@ -372,9 +392,10 @@ async fn callers_of_workers_move_on_from_a_silo_that_stopped() {
 async fn callers_of_workers_move_on_from_a_drained_silo() {
     let hired = Hosting::Hired;
     let mut pair = Pair::start(hosts(hired), hired).await;
-    let next = hosts(hired).join(&pair.host);
     let caller = pair.other.caller;
-    drain_under_load(&pair.host, &mut pair.turns, caller, hired).await;
+    let busy = occupy(&pair.host, &mut pair.turns, caller, hired).await;
+    let next = hosts(hired).join(&pair.host);
+    drain_under_load(&pair.host, &mut pair.turns, caller, hired, busy).await;
     pair.turns.pass(9).await;
     assert_eq!(pair.turns.numbers(), (0..9).collect::<Vec<_>>());
     let learnt = pair.turns.passing(caller.call(hired, KEY, 9)).await;
@@ -392,7 +413,8 @@ async fn senders_to_a_pinned_grain_hear_of_all_a_drain_costs() {
     let kept = Hosting::Kept;
     let mut pair = Pair::start(hosts(kept), kept).await;
     let caller = pair.other.caller;
-    drain_under_load(&pair.host, &mut pair.turns, caller, kept).await;
+    let busy = occupy(&pair.host, &mut pair.turns, caller, kept).await;
+    drain_under_load(&pair.host, &mut pair.turns, caller, kept, busy).await;
     let mut refused = 0;
     while pair.turns.began.len() + refused < 9 {
         tokio::select! {
