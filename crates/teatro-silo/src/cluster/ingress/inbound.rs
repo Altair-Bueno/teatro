@@ -574,11 +574,9 @@ macro_rules! inbound {
             {
                 let arrived = silo.binding().now();
                 Box::pin(async move {
-                    let started = silo.binding().now();
-                    if times.over(started) {
+                    if times.over(silo.binding().now()) {
                         return overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
                     }
-                    let waited = started.saturating_sub(arrived);
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or(peer);
                     let need = need_of::<S>(&frame);
@@ -586,11 +584,8 @@ macro_rules! inbound {
                     let receipt = answers_for(receipt);
                     let decoded = silo.network().and_then(|network| {
                         let key = network.codec.decode(frame.key.as_ref()).ok()?;
-                        let mut attempt = teatro::system::Attempt::from_bytes(frame.payload.as_ref())?;
-                        for ttl in attempt.entries.iter_mut().filter_map(|entry| entry.ttl.as_mut()) {
-                            *ttl = ttl.saturating_sub(waited);
-                        }
-                        Some((key, crate::attempt::decode::<I, S, _>(silo, &attempt)))
+                        let attempt = teatro::system::Attempt::from_bytes(frame.payload.as_ref())?;
+                        Some((key, crate::attempt::decode::<I, S, _>(silo, &attempt, arrived)))
                     });
                     let Some((key, decoded)) = decoded else {
                         return give_up(silo, (header, &origin), (need, Loss::Undecodable), sink, receipt);

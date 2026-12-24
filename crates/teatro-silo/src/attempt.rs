@@ -153,16 +153,19 @@ fn oversized<B>(attempt: &Attempt<B>) -> Option<Progress> {
     })
 }
 
-/// Decode `attempt` into what grains of `J` take on this silo. It may begin
-/// for its limit and a response timeout from now: whoever keeps the messages
-/// hands them over again by then.
-pub(crate) fn decode<J, S, B>(silo: &'static S, attempt: &Attempt<B>) -> Attempted<Mail<J, S>>
+/// Decode `attempt`, which this silo got at `arrived`, into what grains of `J`
+/// take here. It may begin for its limit and a response timeout from then:
+/// whoever keeps the messages hands them over again by the end of that.
+pub(crate) fn decode<J, S, B>(
+    silo: &'static S,
+    attempt: &Attempt<B>,
+    arrived: Duration,
+) -> Attempted<Mail<J, S>>
 where
     B: AsRef<[u8]>,
     J: GrainInterface,
     S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
 {
-    let now = silo.binding().now();
     let entries = attempt.entries.iter().map(|entry| {
         let decoded = silo.network().and_then(|network| {
             S::Implements::decode_mail(&network.codec, entry.message, entry.payload.as_ref()).ok()
@@ -170,14 +173,14 @@ where
         Decoded {
             position: entry.position,
             message: S::Implements::message_name(entry.message),
-            deadline: entry.ttl.map(|ttl| now.saturating_add(ttl)),
+            deadline: entry.ttl.map(|ttl| arrived.saturating_add(ttl)),
             work: decoded.map_or(Work::Undecodable, |decoded| Work::Here(S::mail(decoded))),
         }
     });
     Attempted {
         channel: attempt.channel,
         limit: attempt.limit,
-        deadline: now
+        deadline: arrived
             .saturating_add(attempt.limit)
             .saturating_add(silo.config().response_timeout),
         first: attempt.entries.first().map_or(0, |entry| entry.position),
@@ -360,7 +363,7 @@ macro_rules! attempts {
                 $($remote)*
             {
                 let asked = silo.binding().now();
-                let attempted = decode::<J, S, _>(silo, &attempt);
+                let attempted = decode::<J, S, _>(silo, &attempt, asked);
                 let holder = match offer::<J, S>(silo, key.clone(), attempted, None, Patience::Wait).await {
                     Offered::Queued(answer) => {
                         // The grain has its own copy of the messages.
