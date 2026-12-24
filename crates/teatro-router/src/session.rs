@@ -267,11 +267,11 @@ enum Finding<K: Channels> {
         subject: Option<Subject>,
     },
     /// The authorisation plug decided request `ticket` of `session`:
-    /// [`Decision::Deny`] when it did not answer.
+    /// `None` when it did not answer.
     Decided {
         session: SessionKey,
         ticket: u64,
-        decision: Decision,
+        decision: Option<Decision>,
     },
     /// The message `session` admitted as `call` needs its place no more.
     Settled { session: SessionKey, call: u64 },
@@ -1670,10 +1670,7 @@ where
         let key = session.clone();
         let task = async move {
             let asked = silo.ask(GrainId::<AuthorizeApi<B>>::new(()), question);
-            let decision = within(silo, timeout, asked)
-                .await
-                .and_then(Result::ok)
-                .unwrap_or(Decision::Deny);
+            let decision = within(silo, timeout, asked).await.and_then(Result::ok);
             let finding = Finding::Decided {
                 session,
                 ticket,
@@ -1683,16 +1680,21 @@ where
             reporter.wake().await;
         };
         if !self.spawn_asking(left, task) {
-            self.decided(&key, ticket, Decision::Deny);
+            self.decided(&key, ticket, None);
         }
     }
 
-    fn decided(&mut self, key: &SessionKey, ticket: u64, decision: Decision) {
+    /// Act on the plug's answer to question `ticket` of the session `key`.
+    /// Without one, what waited for it is refused, and nothing is kept: the
+    /// next message of that type asks again.
+    fn decided(&mut self, key: &SessionKey, ticket: u64, decision: Option<Decision>) {
         let Some(session) = self.live(key) else {
             return;
         };
         if let Some(Alone { used, held, .. }) = session.asking.remove(&ticket) {
-            let verdict = decision.admit(&held.frame.key, &session.subject.attributes);
+            let verdict = decision.map_or(Err(Refusal::Denied), |decision| {
+                decision.admit(&held.frame.key, &session.subject.attributes)
+            });
             return self.apply(key, used, verdict, held);
         }
         let Some(used) = session
@@ -1705,11 +1707,16 @@ where
         else {
             return;
         };
-        let Some(Known::Asking { held, .. }) =
-            session.decisions.insert(used, Known::Decided(decision))
-        else {
+        let Some(Known::Asking { held, .. }) = session.decisions.remove(&used) else {
             return;
         };
+        let Some(decision) = decision else {
+            for held in held {
+                held.answer(Answer::Refused(Refusal::Denied));
+            }
+            return;
+        };
+        session.decisions.insert(used, Known::Decided(decision));
         for held in held {
             self.admit(key, held);
         }

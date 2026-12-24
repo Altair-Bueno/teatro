@@ -25,9 +25,11 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::FrameSize;
 use teatro_silo::HostConfig;
+use teatro_silo::SiloConfig;
 use teatro_silo::shared;
 use teatro_tokio::TokioChannels;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use crate::plugs::Asked;
 use crate::plugs::Challenging;
@@ -1014,6 +1016,91 @@ async fn an_authoriser_that_never_answers_denies() {
     assert_eq!(
         border.submit("a", Some("alice"), call(7, &Get)).await,
         Some(refused(Refusal::Denied))
+    );
+    assert_eq!(border.seen(), []);
+}
+
+/// The next question, which fails the test when it does not come.
+async fn asked(questions: &mut mpsc::UnboundedReceiver<Question>) -> Question {
+    // The paused clock would otherwise wait for ever.
+    let soon = tokio::time::timeout(Duration::from_hours(1), questions.recv());
+    soon.await.unwrap().unwrap()
+}
+
+/// The time limit of the plug comes first, or that of every call of the silo.
+#[tokio::test(start_paused = true)]
+async fn a_plug_that_did_not_answer_is_asked_again() {
+    let call_limit = SiloConfig::default().response_timeout;
+    for (plug_timeout, ended) in [
+        (Duration::from_secs(1), Duration::from_secs(1)),
+        (call_limit * 2, call_limit),
+    ] {
+        let router = RouterConfig::builder().plug_timeout(plug_timeout).build();
+        let (mut border, mut questions) = every(router);
+        let posted = Instant::now();
+        let first = border.post("s", Some("alice"), call(7, &Get)).await;
+        let (_, late) = asked(&mut questions).await;
+        let second = border.post("s", Some("alice"), call(8, &Get)).await;
+        assert_eq!(recv(first).await, Some(refused(Refusal::Denied)));
+        assert_eq!(recv(second).await, Some(refused(Refusal::Denied)));
+        assert_eq!(posted.elapsed().as_secs(), ended.as_secs());
+
+        let third = border.post("s", Some("alice"), call(7, &Get)).await;
+        let (key, answer) = asked(&mut questions).await;
+        assert_eq!(key, None);
+        assert!(late.send(Decision::Deny).is_ok());
+        assert!(answer.send(Decision::Permit(KeyRule::Any)).is_ok());
+        assert_eq!(recv(third).await, Some(replied(&0_u32)));
+        assert_eq!(
+            border.submit("s", None, call(7, &Get)).await,
+            Some(replied(&0_u32))
+        );
+        assert!(
+            questions.try_recv().is_err(),
+            "a kept answer was asked for again"
+        );
+        assert_eq!(border.seen(), [(7, Get::NAME); 2]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plug_that_could_not_be_asked_is_asked_later() {
+    let (mut border, mut questions) = every(RouterConfig::default());
+    let opened = border.post("s", Some("alice"), call(7, &Get)).await;
+    let (_, answer) = asked(&mut questions).await;
+    assert!(answer.send(Decision::Permit(KeyRule::Any)).is_ok());
+    assert_eq!(recv(opened).await, Some(replied(&0_u32)));
+    let add = || call(7, &Add { n: 1 });
+    border.refuse_tasks();
+    for _ in 0..2 {
+        assert_eq!(
+            border.submit("s", None, add()).await,
+            Some(refused(Refusal::Denied))
+        );
+    }
+    border.take_tasks();
+    let served = border.post("s", None, add()).await;
+    let (key, answer) = asked(&mut questions).await;
+    assert_eq!(key, None);
+    assert!(answer.send(Decision::Permit(KeyRule::Any)).is_ok());
+    assert_eq!(recv(served).await, Some(replied(&1_u32)));
+    assert_eq!(border.seen(), [(7, Get::NAME), (7, Add::NAME)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_denial_of_a_message_type_is_kept() {
+    let (mut border, mut questions) = every(RouterConfig::default());
+    let first = border.post("s", Some("alice"), call(7, &Get)).await;
+    let (_, answer) = asked(&mut questions).await;
+    assert!(answer.send(Decision::Deny).is_ok());
+    assert_eq!(recv(first).await, Some(refused(Refusal::Denied)));
+    assert_eq!(
+        border.submit("s", None, call(8, &Get)).await,
+        Some(refused(Refusal::Denied))
+    );
+    assert!(
+        questions.try_recv().is_err(),
+        "a denial was asked for again"
     );
     assert_eq!(border.seen(), []);
 }

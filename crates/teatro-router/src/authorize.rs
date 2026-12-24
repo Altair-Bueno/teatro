@@ -248,10 +248,11 @@ impl Grant {
 /// The core asks lazily, the first time a session uses a message for an
 /// action, with no key, and keeps the answer for the session, as [`Decision`]
 /// tells; the [`KeyRule`] of a permit is then checked by the core on every
-/// message. A plug that does not answer within
-/// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout) has
-/// denied. A [`LocalBorder`](crate::LocalBorder) has no sessions: it asks about
-/// every frame, with its key.
+/// message. When a plug does not answer within
+/// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout), the
+/// messages that waited are refused as [`Refusal::Denied`], but that is not
+/// kept: the next one asks again. A [`LocalBorder`](crate::LocalBorder) has no
+/// sessions: it asks about every frame, with its key.
 ///
 /// The router also stops waiting when the session closes, or when a refresh or
 /// [authenticating again](crate::reauthenticate) drops its decisions, and asks

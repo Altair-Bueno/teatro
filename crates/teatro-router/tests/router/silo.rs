@@ -208,6 +208,8 @@ impl Wait {
 pub(crate) struct Timed {
     tokio: Tokio,
     still: Option<mpsc::UnboundedSender<Wait>>,
+    /// Takes tasks while there is room here.
+    room: mpsc::Sender<()>,
 }
 
 impl Timed {
@@ -216,6 +218,7 @@ impl Timed {
         Self {
             tokio: Tokio::new(Runtime::current()),
             still: None,
+            room: mpsc::channel(1).0,
         }
     }
 }
@@ -257,6 +260,9 @@ impl Binding for Timed {
 
 impl Spawn for Timed {
     fn spawn(&self, task: SendTask) -> Result<(), SendTask> {
+        if self.room.capacity() == 0 {
+            return Err(task);
+        }
         Spawn::spawn(&self.tokio, task)
     }
 
@@ -432,9 +438,21 @@ pub(crate) struct Started {
     pub(crate) gate: mpsc::UnboundedSender<u32>,
     /// What the border exports.
     pub(crate) exports: Arc<Exports<Edge>>,
+    /// Whether the binding takes tasks: not while there is something here.
+    full: mpsc::Receiver<()>,
 }
 
 impl Started {
+    /// Have the binding take no task, until [`take_tasks`](Self::take_tasks).
+    pub(crate) fn refuse_tasks(&self) {
+        assert!(self.silo.binding.room.try_send(()).is_ok());
+    }
+
+    /// Have the binding take tasks again.
+    pub(crate) fn take_tasks(&mut self) {
+        assert!(self.full.try_recv().is_ok());
+    }
+
     /// What reached a counter since last asked.
     pub(crate) fn seen(&mut self) -> Vec<Seen> {
         let mut seen = Vec::new();
@@ -721,6 +739,7 @@ fn start_on(
 ) -> Started {
     let (seen, seen_rx) = mpsc::unbounded_channel();
     let (gate, gate_rx) = mpsc::unbounded_channel();
+    let (room, full) = mpsc::channel(1);
     let mut boot = Boot::new();
     let counters = Counters::new(seen, gate_rx);
     let exports = Arc::new(exports);
@@ -729,6 +748,7 @@ fn start_on(
         binding: Timed {
             tokio: Tokio::new(Runtime::current()),
             still: hosting.still,
+            room,
         },
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
@@ -746,6 +766,7 @@ fn start_on(
         seen: seen_rx,
         gate,
         exports,
+        full,
     }
 }
 
