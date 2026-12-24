@@ -135,6 +135,8 @@ impl Grain {
         let run = Run {
             task: 0,
             underway: None,
+            part_of: None,
+            sharing: None,
             ends: self.ends.clone(),
         };
         let mut envelope = Envelope::internal((), run.into());

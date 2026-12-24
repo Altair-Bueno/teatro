@@ -1,10 +1,13 @@
-//! The tasks that carry outcomes against the spawner, the executor and the
-//! drains, in every order of a few events: how each outcome ends, and which of
-//! them a drain waits for, holds after each.
+//! The tasks that carry outcomes, or offer items of a topic, against the
+//! spawner, the executor and the drains, in every order of a few events: how
+//! each ends, and which of them a drain waits for, holds after each. An item
+//! may be shared out: its task starts others, and ends after them.
 //!
 //! The [`Host`], the [`Backlog`] and the [`Underway`] are the real ones. The
 //! turn of the spawner is written out here: it takes a task, offers it to the
-//! executor, and takes no other until that has room or is gone.
+//! executor, and takes no other until that has room or is gone. So is the
+//! task that shares an item out: it hands others on while the mailbox has room,
+//! runs itself those it has none for, and ends once all of them did.
 //!
 //! Left out:
 //!
@@ -42,6 +45,7 @@ use crate::binding::Channels;
 use crate::host::Ask;
 use crate::host::Asker;
 use crate::host::ChannelsOf;
+use crate::host::Done;
 use crate::host::Envelope;
 use crate::host::Finished;
 use crate::host::Host;
@@ -66,11 +70,22 @@ trait LaneApi {
     fn run(_: Run);
 }
 
-/// A task: one that carries an outcome, or another.
+/// A task: one that carries an outcome or offers an item, or another.
 struct Run {
     task: usize,
     underway: Option<Underway<Node>>,
+    /// Held for the task that started this one.
+    part_of: Option<Done<Node>>,
+    sharing: Option<Sharing>,
     ends: <Wires as Channels>::Sender<usize>,
+}
+
+/// What a task that shares an item out has left.
+struct Sharing {
+    /// How many tasks it did not hand on yet.
+    others: usize,
+    told: Done<Node>,
+    ended: Finished<Node>,
 }
 
 impl Message for Run {
@@ -94,12 +109,17 @@ enum Event {
     Outcome,
     /// A grain starts a task that carries none.
     Spawns,
+    /// A grain starts a task that shares an item out.
+    Shares,
+    /// The task at this place among those that run, which shares an item out,
+    /// hands another on, or runs it itself when there is no room.
+    HandsOn(usize),
     /// The spawner, whose turn is free, takes the next task.
     Takes,
     /// The executor has room for the task it is offered.
     Runs,
-    /// The task at this place among those that run ends, its outcome taken or
-    /// given up.
+    /// The task at this place among those that run ends, its outcome or item
+    /// taken or given up.
     Ends { at: usize, left: bool },
     /// A drain asks to hear of the tasks that carry outcomes.
     Drains,
@@ -122,6 +142,9 @@ struct Budget {
     lane: Option<usize>,
     outcomes: usize,
     spawns: usize,
+    shares: usize,
+    /// How many tasks each that shares an item out starts.
+    others: usize,
     drains: usize,
     looks: usize,
     stops: bool,
@@ -158,6 +181,8 @@ struct World {
     news: bool,
     built: usize,
     outcomes: Vec<usize>,
+    /// The tasks that another started, each with that one.
+    parts: Vec<(usize, usize)>,
     lost: Vec<usize>,
     ended: Vec<usize>,
     left: Vec<usize>,
@@ -211,6 +236,7 @@ impl World {
             news: false,
             built: 0,
             outcomes: Vec::new(),
+            parts: Vec::new(),
             lost: Vec::new(),
             ended: Vec::new(),
             left: Vec::new(),
@@ -240,6 +266,8 @@ impl World {
             let run = Run {
                 task,
                 underway: Some(underway),
+                part_of: None,
+                sharing: None,
                 ends,
             };
             Envelope::internal(key, run.into()).outlasted_by(ended)
@@ -264,6 +292,8 @@ impl World {
             let run = Run {
                 task,
                 underway: None,
+                part_of: None,
+                sharing: None,
                 ends,
             };
             Envelope::internal(key, run.into())
@@ -271,6 +301,73 @@ impl World {
         if sent.is_ok() {
             self.ways[MAILBOX].push_back(task);
         }
+    }
+
+    fn has_room(&self) -> bool {
+        matches!(Wires::room(&self.mailbox), Some(1..))
+    }
+
+    /// Hand the spawner a task that offers an item, for which its mailbox has
+    /// room.
+    fn offers(&mut self, part_of: Option<Done<Node>>, sharing: Option<Sharing>) -> usize {
+        let task = self.built;
+        self.built += 1;
+        self.outcomes.push(task);
+        let (silo, ends) = (self.silo, self.ends.0.clone());
+        let sent =
+            self.host
+                .try_deliver(silo, (), (part_of, sharing), |key, (part_of, sharing)| {
+                    let (underway, ended) = Underway::new(silo, Wanted::Reply);
+                    let run = Run {
+                        task,
+                        underway: Some(underway),
+                        part_of,
+                        sharing,
+                        ends,
+                    };
+                    Envelope::internal(key, run.into()).outlasted_by(ended)
+                });
+        if sent.is_ok() {
+            self.ways[MAILBOX].push_back(task);
+        } else {
+            self.wrong = Some("the mailbox had room and took no task");
+        }
+        task
+    }
+
+    fn shares(&mut self) {
+        let (told, ended) = Wires::channel(Capacity::ONE);
+        let others = self.budget.others;
+        self.offers(
+            None,
+            Some(Sharing {
+                others,
+                told,
+                ended,
+            }),
+        );
+    }
+
+    fn hands_on(&mut self, at: usize) {
+        let room = self.has_room();
+        let run = &mut self.running[at];
+        let from = run.task;
+        let Some(sharing) = &mut run.sharing else {
+            return;
+        };
+        sharing.others -= 1;
+        if room {
+            let told = sharing.told.clone();
+            let task = self.offers(Some(told), None);
+            self.parts.push((task, from));
+        }
+    }
+
+    /// Whether the task `run` has nothing to wait for.
+    fn may_end(&self, run: &Run) -> bool {
+        let ended = |(task, from): &(usize, usize)| *from != run.task || self.ended.contains(task);
+        let handed_on = run.sharing.as_ref().is_none_or(|it| it.others == 0);
+        handed_on && self.parts.iter().all(ended)
     }
 
     fn takes(&mut self) {
@@ -357,14 +454,29 @@ impl World {
                 self.budget.spawns -= 1;
                 self.spawns();
             }
+            Event::Shares => {
+                self.budget.shares -= 1;
+                self.shares();
+            }
+            Event::HandsOn(at) => self.hands_on(at),
             Event::Takes => self.takes(),
             Event::Runs => self.runs(),
             Event::Ends { at, left } => {
                 let mut run = self.running.remove(at);
+                if let Some(Sharing {
+                    told, mut ended, ..
+                }) = run.sharing.take()
+                {
+                    drop(told);
+                    if !over(&mut ended) {
+                        self.wrong = Some("a task did not hear that those it started ended");
+                    }
+                }
                 if let Some(underway) = run.underway.take_if(|_| left) {
                     underway.left();
                     self.left.push(run.task);
                 }
+                drop(run.part_of.take());
                 self.news = true;
             }
             Event::Drains => {
@@ -408,7 +520,16 @@ impl World {
         if self.budget.spawns > 0 {
             events.push(Event::Spawns);
         }
+        if self.budget.shares > 0 && self.has_room() {
+            events.push(Event::Shares);
+        }
         for (at, run) in self.running.iter().enumerate() {
+            if run.sharing.as_ref().is_some_and(|it| it.others > 0) {
+                events.push(Event::HandsOn(at));
+            }
+            if !self.may_end(run) {
+                continue;
+            }
             events.push(Event::Ends { at, left: true });
             if run.underway.is_some() {
                 events.push(Event::Ends { at, left: false });
@@ -463,6 +584,13 @@ impl World {
             if over && !ended(&drain.asked) {
                 return Some("a drain did not wait for a task from before it asked");
             }
+            // What the executor drops as it goes is told as given up.
+            let left_behind = |(task, from): &(usize, usize)| {
+                drain.asked.contains(from) && !self.ended.contains(task)
+            };
+            if over && !self.gone && self.parts.iter().any(left_behind) {
+                return Some("a drain did not wait for a task that one it waited for started");
+            }
             let heard = drain.heard.as_deref();
             if !over && !self.news && heard.is_some_and(ended) {
                 return Some("a drain waits for tasks that came after it");
@@ -505,12 +633,19 @@ impl World {
             .ended
             .iter()
             .any(|task| self.outcomes.contains(task) && !self.left.contains(task));
-        let running: Vec<_> = self.running.iter().map(|run| run.task).collect();
+        let others = |run: &Run| run.sharing.as_ref().map(|it| it.others);
+        let running: Vec<_> = self
+            .running
+            .iter()
+            .map(|run| (run.task, others(run)))
+            .collect();
+        let open = |(task, _): &&(usize, usize)| under_way.contains(task);
+        let parts: Vec<_> = self.parts.iter().filter(open).collect();
         let offered = self.offered.as_ref().map(|(_, run)| run.task);
         let budget = &self.budget;
         let world = (&self.ways, self.passed, running, offered, self.built);
         let rest = (under_way, self.news, self.gone, gave_up);
-        format!("{drains:?}{spawner:?}{world:?}{rest:?}{budget:?}")
+        format!("{drains:?}{spawner:?}{world:?}{parts:?}{rest:?}{budget:?}")
     }
 }
 
@@ -529,6 +664,15 @@ impl World {
 })]
 #[case::the_executor_and_the_spawner_go(Budget {
     mailbox: 1, outcomes: 3, drains: 1, looks: 1, stops: true, ..Budget::default()
+})]
+#[case::an_item_shared_out(Budget {
+    mailbox: 1, shares: 1, others: 3, drains: 1, looks: 1, ..Budget::default()
+})]
+#[case::an_item_shared_out_beside_an_outcome(Budget {
+    mailbox: 1, outcomes: 1, shares: 1, others: 2, drains: 2, ..Budget::default()
+})]
+#[case::an_item_shared_out_as_the_executor_goes(Budget {
+    mailbox: 1, shares: 1, others: 2, drains: 1, looks: 1, stops: true, ..Budget::default()
 })]
 fn every_outcome_ends_once_and_drains_wait_for_it(#[case] budget: Budget) {
     let silo = node();
