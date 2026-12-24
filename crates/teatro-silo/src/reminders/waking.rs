@@ -72,7 +72,7 @@ where
     }
 
     fn missed(waking: Waking<S, J>, retry: Duration) -> impl Future<Output = ()> {
-        clock::local::missed(waking.silo, Self::wake(waking), retry)
+        clock::missed::<Self, S>(waking.silo, Self::wake(waking), retry)
     }
 }
 
@@ -86,7 +86,7 @@ where
     }
 
     fn missed(waking: Waking<S, J>, retry: Duration) -> impl Future<Output = ()> {
-        clock::shared::missed(waking.silo, Self::wake(waking), retry)
+        clock::missed::<Self, S>(waking.silo, Self::wake(waking), retry)
     }
 }
 

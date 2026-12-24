@@ -28,6 +28,7 @@ use self::messages::Steer;
 pub use self::messages::Tick;
 pub use self::messages::WakeAt;
 pub(crate) use self::tasks::local;
+pub(crate) use self::tasks::missed;
 pub(crate) use self::tasks::shared;
 use crate::binding::Capacity;
 use crate::config::HostConfig;

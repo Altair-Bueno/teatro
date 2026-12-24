@@ -472,6 +472,12 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
         self.settle();
     }
 
+    /// Tell `told` how a drain settled, once it did.
+    pub(super) fn settle_for(&mut self, told: Box<T::Settled>) {
+        self.settling.push(told);
+        self.settle();
+    }
+
     /// Tell the drains that wait how many grains were lost, once no other is
     /// left, and let those go when a drain heard.
     pub(super) fn settle(&mut self) {

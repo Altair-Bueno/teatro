@@ -640,7 +640,7 @@ duplicate::duplicate! {
                     return;
                 }
                 let wake: Box<<kind as ClockFlavor>::Wake> = Box::new(Self::new(silo));
-                crate::clock::flavor::missed(silo, wake, retry).await;
+                crate::clock::missed::<kind, _>(silo, wake, retry).await;
             })
         }
 
