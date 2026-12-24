@@ -798,8 +798,10 @@ impl World {
                 let serving = matches!(self.machine.state, State::Serving);
                 let known = joins || (serving && self.machine.newest >= Some(position));
                 let era = self.era();
-                // Another log may have another message there by now.
-                let mut deletes = self.deletes.iter();
+                // Another log may have another message there by now. One that
+                // was refused is not under way.
+                let refused = Some(Err(Loss::Refused));
+                let mut deletes = self.deletes.iter().filter(|it| it.answer != refused);
                 let first = deletes.find(|it| joins && it.era == era && it.position == position);
                 let number = first.map_or(number, |first| first.number);
                 self.deletes.push(Delete {
@@ -1418,6 +1420,33 @@ fn a_deletion_is_joined_after_its_position_went_to_another_message() {
     let answers = world.deletes.iter().map(|delete| delete.answer);
     assert!(answers.eq([Some(Ok(true)); 2]));
     world.finish();
+}
+
+/// The first request came before there was anything at the position.
+#[test]
+fn a_deletion_is_joined_after_one_of_its_position_was_refused() {
+    let choices = Choices::Script {
+        taken: Vec::new(),
+        at: 0,
+    };
+    let budget = Budget {
+        sends: 1,
+        deletes: 3,
+        opened: true,
+        ..Budget::default()
+    };
+    let mut world = World::new(choices, budget);
+    let stored = [Event::Send(0), Event::Do(0), Event::Tell(0)];
+    // The read of the message is pending as well.
+    let found = [Event::Do(1), Event::Tell(1)];
+    world.play(Event::Delete);
+    for event in stored.into_iter().chain([Event::Delete; 2]).chain(found) {
+        world.play(event);
+    }
+    world.finish();
+    let answers = world.deletes.iter().map(|delete| delete.answer);
+    let deleted = Some(Ok(true));
+    assert!(answers.eq([Some(Err(Loss::Refused)), deleted, deleted]));
 }
 
 /// Everything the channel wants done at the start.
