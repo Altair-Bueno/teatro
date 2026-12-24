@@ -97,7 +97,8 @@ pub enum LogError {
     /// what the log needs.
     OldServer,
     /// Another log was opened on the stream since, by another silo with the
-    /// same settings or by this one. This log does not write again.
+    /// same settings or by this one. This log does not
+    /// write while the mark of the other one is the last.
     TakenOver,
     /// The stream is no longer the one the channel knows, which has to ask
     /// for the [`Identity`] before anything else.
@@ -381,13 +382,13 @@ async fn within<T>(
 /// # One silo per stream
 ///
 /// If a second silo opens the stream, the last one to do so has it. The other
-/// one cannot append from then on, and its [`Identify`] fails with
-/// [`LogError::TakenOver`]. It learns so by its next [`Append`], and may read
-/// and forget entries until then. The silo that took over runs the entries it
-/// found, also those of another cluster that shares the stream by mistake, and
-/// some of them may run in both silos. If the stream also loses entries or is
-/// created anew, before or after the second silo opens it, either may take or
-/// delete messages of the other one.
+/// one cannot append while the mark of the new one is the last, and its
+/// [`Identify`] fails with [`LogError::TakenOver`]. It learns so by its next
+/// [`Append`], and may read and forget entries until then. The silo that took
+/// over runs the entries it found, also those of another cluster that shares
+/// the stream by mistake, and some of them may run in both silos. If the stream
+/// also loses entries or is created anew, before or after the second silo opens
+/// it, either may take or delete messages of the other one.
 ///
 /// # Limits
 ///
@@ -548,13 +549,14 @@ impl NatsLog {
             let timer = self.timer.clone();
             let left = deadline.saturating_sub(timer.now());
             let limit = left.min(self.settings.request_timeout);
+            // A try that the deadline cuts short says nothing of its own.
+            if limit == self.settings.request_timeout {
+                outranked = false;
+            }
             match within(&timer, limit, self.mark(renewed, &mut outranked)).await {
                 Ok(()) => {}
                 Err(error) if error.is_final() => return Err(error),
-                Err(_) if outranked && timer.now() >= deadline => {
-                    self.fence.give_up();
-                    return Err(LogError::TakenOver);
-                }
+                Err(_) if outranked && timer.now() >= deadline => return Err(LogError::TakenOver),
                 Err(error) if timer.now() >= deadline => return Err(error),
                 Err(_) => timer.sleep(self.settings.settle_every).await,
             }
@@ -826,8 +828,8 @@ impl NatsLog {
         // nothing of that, so the batch may be sent again under the same id.
         let limit = self.settings.request_timeout;
         let deadline = self.timer.now().saturating_add(self.settings.settle_for);
-        let send = || within(&self.timer, limit, self.send(&batched));
-        let at = decided(&self.timer, deadline, self.settings.settle_every, send).await?;
+        let attempt = || within(&self.timer, limit, self.send(&batched));
+        let at = decided(&self.timer, deadline, self.settings.settle_every, attempt).await?;
         let first = self.fence.appended(at).ok_or_else(misplaced)?;
         let sent = mem::take(&mut self.sent);
         self.enter(first, sent);

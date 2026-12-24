@@ -583,8 +583,8 @@ fn a_log_whose_mark_is_gone_gets_another_identity(#[case] older: bool) {
     assert_ne!(fence.tell().channel, told.channel);
 }
 
-/// The mark that a log replaced is no sign of a takeover. If a server is only
-/// behind, the stream refuses what is proposed over it.
+/// A mark of the log that this one replaced is no sign of a takeover. If a
+/// server is only behind, the stream refuses what is proposed over it.
 #[test]
 fn the_mark_a_log_replaced_does_not_oust_it() {
     let mut stream = Stream::default();
@@ -602,7 +602,7 @@ fn the_mark_a_log_replaced_does_not_oust_it() {
 /// The stream lost the mark of a log before another one was opened on it and
 /// wrote more than there had been. Or a server is so far behind.
 #[test]
-fn an_older_mark_of_a_third_log_ousts_one_that_gives_up() {
+fn an_older_mark_of_a_third_log_is_no_proof_of_a_takeover() {
     let mut stream = Stream::default();
     opened(&mut stream, 1);
     let before = stream.seen();
@@ -612,11 +612,7 @@ fn an_older_mark_of_a_third_log_ousts_one_that_gives_up() {
     let seen = Seen { last: 9, ..before };
     let refused = fence.propose(seen, false, drawn(4));
     assert_eq!(refused, Err(Refusal::Stale));
-    let mut patient = fence.clone();
-    assert!(patient.propose(stream.seen(), false, drawn(5)).is_ok());
-    fence.give_up();
-    let refused = fence.propose(stream.seen(), false, drawn(5));
-    assert_eq!(refused, Err(Refusal::TakenOver));
+    assert!(fence.propose(stream.seen(), false, drawn(5)).is_ok());
 }
 
 /// The channel would take positions of a new identity for those of the old

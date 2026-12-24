@@ -110,8 +110,7 @@ pub(super) enum Refusal {
     TakenOver,
     /// The last mark is another log's, but older than the own one. Either the
     /// server is behind, or the stream lost the own mark before the other log
-    /// was opened on it: ask again, and [`give_up`](Fence::give_up) if that
-    /// does not change.
+    /// was opened on it: ask again.
     Stale,
 }
 
@@ -135,8 +134,8 @@ pub(super) struct Fence {
     last: u64,
     /// The sequence of the log's own last mark; 0 while it is opening.
     mark: u64,
-    /// The mark that this log replaced as it opened.
-    replaced: Option<(u64, Owner)>,
+    /// The owner of the mark that this log replaced as it opened.
+    replaced: Option<Owner>,
     newest: Option<u64>,
     doubt: Doubt,
     taken_over: bool,
@@ -168,11 +167,6 @@ impl Fence {
         if !self.in_doubt() {
             self.doubt = Doubt::Other;
         }
-    }
-
-    /// The stream is left to the log whose mark is the last one.
-    pub(super) const fn give_up(&mut self) {
-        self.taken_over = true;
     }
 
     /// The sequence of the log's last mark, which the next append has to
@@ -250,11 +244,14 @@ impl Fence {
         let opening = self.mark == 0;
         let (last, last_mark) = (seen.last(), seen.last_mark());
         let replaces = seen.mark.map(|(at, mark)| (at, mark.owner));
-        let others = replaces.is_some_and(|(_, owner)| owner != self.owner);
+        // Only a log that is not known to be from before this one can have
+        // been opened after it.
+        let earlier =
+            replaces.is_none_or(|(_, owner)| owner == self.owner || Some(owner) == self.replaced);
         // The servers lost what they had confirmed, or the stream is another
         // one. If one of them is only behind, the mark proposed here expects
         // an older one than the last, and is refused.
-        let unmarked = last_mark < self.mark && (!others || replaces == self.replaced);
+        let unmarked = last_mark < self.mark && earlier;
         let shrunk = last < self.last || unmarked;
         let kept = seen.mark.map(|(_, mark)| mark).filter(|_| !shrunk);
         if !opening && kept.is_some_and(|mark| mark.owner != self.owner) {
@@ -310,7 +307,7 @@ impl Fence {
         } = proposal.mark;
         if self.mark == 0 {
             self.told = channel;
-            self.replaced = proposal.replaces;
+            self.replaced = proposal.replaces.map(|(_, owner)| owner);
         }
         self.owner = owner;
         self.channel = channel;
