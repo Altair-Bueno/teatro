@@ -10,7 +10,7 @@ eval "patches=($usage_patches)"
 fail() { echo "STOPPED: $*" >&2; exit 2; }
 
 [ -z "$(git status --porcelain --untracked-files=no)" ] || fail "commit your changes first"
-nextest=(cargo nextest run --all-features -E "$usage_filter")
+nextest=(cargo nextest run --profile prove --all-features -E "$usage_filter")
 for package in "${packages[@]}"; do nextest+=(-p "$package"); done
 
 logs=target/prove
@@ -36,7 +36,7 @@ for patch in "${patches[@]}"; do
     missed=1
   else
     failing="$(sed -nE 's/^ +(FAIL|TIMEOUT|SIG[A-Z]+|ABORT) +\[[^]]*\] +(\([^)]*\) +)?//p' "$log" | sort -u)"
-    echo "NOTICED  $name: $(echo "$failing" | wc -l | tr -d ' ') tests, such as $(echo "$failing" | head -n 1)"
+    echo "NOTICED  $name: by $(echo "$failing" | head -n 1)"
   fi
   restore
 done
