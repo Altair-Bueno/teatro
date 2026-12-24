@@ -581,12 +581,6 @@ pub(super) mod shared {
         G::host_virtual(boot, config)
     }
 
-    /// A virtual grain that [`host_virtual`] can host on silo `S`: the bound
-    /// that lets code generic over the grain host it.
-    pub trait HostVirtual<S: Silo>: HostsVirtual<S, Shared> {}
-
-    impl<G: HostsVirtual<S, Shared>, S: Silo> HostVirtual<S> for G {}
-
     /// Host virtual grains of type `G`, as [`host_virtual`] does, together
     /// with their store: the grain `stores` hands out for `G`, pinned to
     /// serve the [`StoreApi<G>`] of every key.
@@ -626,12 +620,6 @@ pub(super) mod local {
     ) -> Host<G::Interface, S, G::Mail> {
         G::host_virtual(boot, config)
     }
-
-    /// A virtual grain that [`host_virtual`] can host on silo `S`: the bound
-    /// that lets code generic over the grain host it.
-    pub trait HostVirtual<S: Silo>: HostsVirtual<S, Local> {}
-
-    impl<G: HostsVirtual<S, Local>, S: Silo> HostVirtual<S> for G {}
 
     /// [`shared::host_stored`](crate::shared::host_stored), for grains that
     /// stay on the current thread.

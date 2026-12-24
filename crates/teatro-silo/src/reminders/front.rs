@@ -32,6 +32,7 @@ use super::Disarm;
 use super::NotArmed;
 use super::Reminders;
 use super::RemindersApi;
+use crate::activation::HostsVirtual;
 use crate::activation::PinsAll;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
@@ -451,7 +452,6 @@ type HostStored<I, S, Q, P> =
 
 pub(super) mod shared {
     use super::*;
-    use crate::activation::shared::HostVirtual;
     use crate::activation::shared::PinAll;
     use crate::activation::shared::host_stored;
     #[cfg(doc)]
@@ -514,8 +514,12 @@ pub(super) mod shared {
         S::Binding: Spawn,
         Q: Clone + 'static,
         ReminderFront<I, Q>: PinAll<S, Interface = SetReminderApi<I, Q>>,
-        Reminders<I, Q>:
-            HostVirtual<S, Interface = RemindersApi<I, Q>, Mail = Mail<RemindersApi<I, Q>, S>>,
+        Reminders<I, Q>: HostsVirtual<
+                S,
+                Shared,
+                Interface = RemindersApi<I, Q>,
+                Mail = Mail<RemindersApi<I, Q>, S>,
+            >,
         Lookout<I, Q>: PinAll<S, Interface = LookoutApi<I, Q>>,
         P: Scans<
                 Reminders<I, Q>,
@@ -529,7 +533,6 @@ pub(super) mod shared {
 
 pub(super) mod local {
     use super::*;
-    use crate::activation::local::HostVirtual;
     use crate::activation::local::PinAll;
     use crate::activation::local::host_stored;
 
@@ -547,8 +550,12 @@ pub(super) mod local {
         S::Binding: SpawnLocal,
         Q: Clone + 'static,
         ReminderFront<I, Q>: PinAll<S, Interface = SetReminderApi<I, Q>>,
-        Reminders<I, Q>:
-            HostVirtual<S, Interface = RemindersApi<I, Q>, Mail = Mail<RemindersApi<I, Q>, S>>,
+        Reminders<I, Q>: HostsVirtual<
+                S,
+                Local,
+                Interface = RemindersApi<I, Q>,
+                Mail = Mail<RemindersApi<I, Q>, S>,
+            >,
         Lookout<I, Q>: PinAll<S, Interface = LookoutApi<I, Q>>,
         P: Scans<
                 Reminders<I, Q>,

@@ -65,7 +65,6 @@ pub mod local {
     pub use crate::activation::pinned::local::pool;
     pub use crate::activation::pinned::local::spawner;
     pub use crate::activation::stateless::local::host_stateless;
-    pub use crate::activation::virtual_grain::local::HostVirtual;
     pub use crate::activation::virtual_grain::local::host_stored;
     pub use crate::activation::virtual_grain::local::host_virtual;
     pub use crate::channel::local::channel;
@@ -87,7 +86,6 @@ pub mod shared {
     pub use crate::activation::pinned::shared::pool;
     pub use crate::activation::pinned::shared::spawner;
     pub use crate::activation::stateless::shared::host_stateless;
-    pub use crate::activation::virtual_grain::shared::HostVirtual;
     pub use crate::activation::virtual_grain::shared::host_stored;
     pub use crate::activation::virtual_grain::shared::host_virtual;
     pub use crate::channel::shared::channel;
