@@ -1,6 +1,8 @@
+use core::error::Error;
 use core::fmt;
 use core::num::NonZeroU64;
 use core::num::NonZeroU128;
+use core::str::FromStr;
 use core::time::Duration;
 
 use derive_where::derive_where;
@@ -98,7 +100,9 @@ impl Header {
 
 /// A span of a distributed trace, as W3C Trace Context identifies it.
 ///
-/// It displays as the `traceparent` of that standard.
+/// It displays as the `traceparent` header of that standard, and parses from
+/// it. A header of a later version is read by the fields that version `00`
+/// has, and displays as version `00`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TraceContext {
@@ -119,6 +123,49 @@ impl fmt::Display for TraceContext {
         )
     }
 }
+
+impl FromStr for TraceContext {
+    type Err = ParseTraceContextError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        traceparent(text).ok_or(ParseTraceContextError(()))
+    }
+}
+
+/// The context a `traceparent` identifies, if `text` is one.
+fn traceparent(text: &str) -> Option<TraceContext> {
+    // The fields of version 00, which a later version starts with too.
+    let (known, rest) = text.split_at_checked(55)?;
+    let mut fields = known.split('-');
+    let mut field = |digits| {
+        let field = fields.next().filter(|field| {
+            field.len() == digits
+                && field
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })?;
+        u128::from_str_radix(field, 16).ok()
+    };
+    let version = field(2)?;
+    // These lengths and their separators add up to all of `known`.
+    let trace = NonZeroU128::new(field(32)?)?;
+    let span = NonZeroU64::new(u64::try_from(field(16)?).ok()?)?;
+    let flags = u8::try_from(field(2)?).ok()?;
+    let ends = rest.is_empty() || (version != 0 && rest.starts_with('-'));
+    (version != 0xff && ends).then_some(TraceContext { trace, span, flags })
+}
+
+/// A text that is no `traceparent` of W3C Trace Context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParseTraceContextError(());
+
+impl fmt::Display for ParseTraceContextError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not a W3C traceparent")
+    }
+}
+
+impl Error for ParseTraceContextError {}
 
 /// Where the outcome of a call goes when nobody awaits it: message `message`
 /// of the grain `key` of `interface`, with the caller's encoded `context`.
@@ -798,6 +845,9 @@ impl<B: 'static, P: 'static> Message for Receive<B, P> {
 
 #[cfg(test)]
 mod tests {
+    use alloc::string::ToString as _;
+    use core::num::NonZeroU64;
+    use core::num::NonZeroU128;
     use core::time::Duration;
 
     use teatro_core::CallError;
@@ -811,7 +861,9 @@ mod tests {
     use super::Kind;
     use super::Loss;
     use super::OneWayId;
+    use super::ParseTraceContextError;
     use super::Receive;
+    use super::TraceContext;
     use super::Undeliverable;
     use super::Wanted;
 
@@ -819,6 +871,108 @@ mod tests {
     const PEER: u8 = 2;
     const ORIGIN: u8 = 3;
     const EMPTY: &[u8] = &[];
+
+    /// A header much like the example of the standard.
+    const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01";
+
+    fn context(trace: u128, span: u64, flags: u8) -> Option<TraceContext> {
+        Some(TraceContext {
+            trace: NonZeroU128::new(trace)?,
+            span: NonZeroU64::new(span)?,
+            flags,
+        })
+    }
+
+    #[test]
+    fn a_traceparent_reads_back_as_the_context_that_wrote_it() {
+        for written in [
+            context(1, 1, 0),
+            context(u128::MAX, u64::MAX, u8::MAX),
+            context(0x0123_4567_89ab_cdef, 0xfedc_ba98, 0xa5),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert_eq!(written.to_string().parse(), Ok(written), "{written}");
+        }
+        assert_eq!(
+            TRACEPARENT.parse().ok(),
+            context(
+                0x4bf9_2f35_77b3_4da6_a3ce_929d_0e0e_4736,
+                0x00f0_67aa_0be9_02b7,
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn a_later_version_is_read_by_the_fields_of_version_00() {
+        let expected = TRACEPARENT.parse::<TraceContext>();
+        assert!(expected.is_ok());
+        for text in [
+            "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01",
+            "fe-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01",
+            "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01-",
+            "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01-what-the-future-holds",
+            "cc-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01-é",
+        ] {
+            assert_eq!(text.parse(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn other_texts_are_no_traceparent() {
+        // Each but the first few differs from the valid header in one way.
+        for text in [
+            "",
+            "00",
+            "traceparent",
+            // Lengths.
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-1",
+            "0-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-001",
+            "00-4bf92f3577b34da6a3ce929d0e0e473-600f067aa0be902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b70-1",
+            // Version 00 has nothing behind its flags.
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01-",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01-00",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-010",
+            // A later version goes on only with `-`.
+            "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-010",
+            "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01.",
+            "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-0",
+            // No such version.
+            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01",
+            // Zero is no trace and no span.
+            "00-00000000000000000000000000000000-00f067aa0be902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+            // Lowercase hexadecimal digits only.
+            "0A-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01",
+            "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0be902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BE902B7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-0A",
+            "+1-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01",
+            "00-+bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-+0f067aa0be902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-+1",
+            "00-4bf92f3577b34da6a3ce929d0e0e473g-00f067aa0be902b7-01",
+            // Separators.
+            "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7_01",
+            " 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01",
+            // 55 bytes, with a character of two of them.
+            "00-4bf92f3577b34da6a3ce929d0e0e47é-00f067aa0be902b7-01",
+            "é-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-01",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-é",
+            // A character of two bytes across the 55th.
+            "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-0é",
+        ] {
+            assert_eq!(
+                text.parse::<TraceContext>(),
+                Err(ParseTraceContextError(())),
+                "{text:?}"
+            );
+        }
+    }
 
     fn header(kind: Kind, ttl: Option<Duration>) -> Header {
         Header {

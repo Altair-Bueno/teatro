@@ -70,6 +70,7 @@ pub use link::Kind;
 pub use link::LinkApi;
 pub use link::Loss;
 pub use link::OneWayId;
+pub use link::ParseTraceContextError;
 pub use link::Receive;
 pub use link::Refused;
 pub use link::Respond;
