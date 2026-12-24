@@ -79,6 +79,7 @@ use super::CounterApi;
 use super::CounterReminders;
 use super::Ear;
 use super::FENCE_MARGIN;
+use super::Gated;
 use super::Get;
 use super::HELD;
 use super::Hang;
@@ -1490,7 +1491,7 @@ pub(super) const SAVING_LATER: Tuning = Tuning {
 
 /// A gate for the saves of a silo, and what [`drained_while_held_retires`]
 /// takes of it.
-pub(super) fn holding_saves<B: Binding>() -> (SaveGate<B>, (Receiver<B, u32>, Release<B>)) {
+pub(super) fn holding_saves<B: Binding>() -> (SaveGate<B>, Gated<B>) {
     let (entered, entering) = B::Channels::channel(Capacity::Unbounded);
     let (release, released) = B::Channels::channel(Capacity::Unbounded);
     let saves = SaveGate {
@@ -1507,7 +1508,7 @@ pub(super) async fn drained_while_held_retires<B: Binding + SpawnLocal>(
     binding: &B,
     silo: Client<Kit<B>>,
     running: &Running<Kit<B>>,
-    (mut entering, release): (Receiver<B, u32>, Release<B>),
+    (mut entering, release): Gated<B>,
     send: impl AsyncFnOnce(),
 ) -> (Drained, Duration) {
     let noted = ask::<_, CounterApi, _>(silo, HELD, Note { n: 1 }).await;
