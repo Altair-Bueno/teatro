@@ -300,9 +300,10 @@ pub trait Silo: Sized + 'static {
     /// that bounds its unbounded channels, such as embassy's, or on a silo that
     /// hosts no [spawner](teatro::system::SpawnApi), may it come here for that
     /// reason: when neither a pinned grain here nor the silo's own ingress
-    /// takes it either. An outcome that left for another silo and came back
-    /// may come here while neither the binding nor the spawner's mailbox has
-    /// room.
+    /// takes it either. An outcome for a grain on another silo, on its way
+    /// there or back from it, may also come here while neither the binding nor
+    /// the spawner's mailbox has room, as the silo's ingress needs a task of
+    /// its own for it.
     ///
     /// By default, it does nothing.
     fn undelivered(&'static self, lost: &Undeliverable<PeerOf<Self>>) {
