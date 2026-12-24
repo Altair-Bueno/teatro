@@ -1,5 +1,4 @@
-//! Scenarios for silos that start on a binding that runs only a few tasks, on
-//! a [`Rationed`] one.
+//! Scenarios for silos that start on a binding that runs only a few tasks.
 
 use alloc::boxed::Box;
 use core::fmt;
