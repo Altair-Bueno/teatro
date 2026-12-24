@@ -26,7 +26,7 @@ macro_rules! stored_turns {
             use teatro::{ChannelId, GrainId, Persistence, Virtual};
 
             use crate::activation::fence::Fencing;
-            use crate::activation::persist::$flavor::{Unsaved, flush, restore, save, wipe};
+            use crate::activation::persist::{Storage, Unsaved, restore};
             use crate::activation::prelude::*;
             use crate::activation::turns::{Turn, Turns};
             use crate::attempt::{Attempted, Work, held};
@@ -73,7 +73,7 @@ macro_rules! stored_turns {
                         sink.complete(reply);
                         return Some((grain, expected));
                     }
-                    Persistence::Clear => wipe::<G, S>(silo, id, grain, expected).await,
+                    Persistence::Clear => Storage::<$kind, G, S>::wipe(silo, id, grain, expected).await,
                     Persistence::Defer if deferral.defers() && !fence.heard() => {
                         sink.complete(reply);
                         unsaved.turns = unsaved.turns.saturating_add(1);
@@ -83,11 +83,11 @@ macro_rules! stored_turns {
                                 .map(|within| silo.binding().now().saturating_add(within));
                         }
                         if deferral.turns.limit().is_some_and(|turns| unsaved.turns >= turns) {
-                            return flush::<G, S>(silo, id, grain, expected, unsaved, fence).await;
+                            return Storage::<$kind, G, S>::flush(silo, id, grain, expected, unsaved, fence).await;
                         }
                         return Some((grain, expected));
                     }
-                    Persistence::Save | Persistence::Defer => save::<G, S>(silo, id, grain, expected)
+                    Persistence::Save | Persistence::Defer => Storage::<$kind, G, S>::save(silo, id, grain, expected)
                         .await
                         .map(|(grain, tag)| (grain, Some(tag))),
                 };
@@ -139,7 +139,7 @@ macro_rules! stored_turns {
             /// Save `grain`, or clear it when `asked` to, with the position
             /// of the entry that ran last, `ran`, and those before it, which
             /// `progress` then tells, unless the silo's claims lapsed by the
-            /// time the store answered. Returns as [`flush`] does.
+            /// time the store answered. Returns as [`flush`](Storage::flush) does.
             async fn settle<G, S>(
                 silo: &'static S,
                 id: &GrainId<Of<G>>,
@@ -157,9 +157,9 @@ macro_rules! stored_turns {
                 $($stored)*
             {
                 let kept = if asked == Persistence::Clear {
-                    wipe::<G, S>(silo, id, grain, expected).await?
+                    Storage::<$kind, G, S>::wipe(silo, id, grain, expected).await?
                 } else {
-                    let (grain, tag) = save::<G, S>(silo, id, grain, expected).await?;
+                    let (grain, tag) = Storage::<$kind, G, S>::save(silo, id, grain, expected).await?;
                     (grain, Some(tag))
                 };
                 let late = fence.claims_lapsed(silo);

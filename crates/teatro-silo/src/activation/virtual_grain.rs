@@ -32,7 +32,7 @@ macro_rules! virtual_grain {
             use crate::activation::activators::$flavor::activated;
             use crate::activation::ending::$flavor::{drain, end, retire, unserved};
             use crate::activation::fence::{Fenceable, Fencing};
-            use crate::activation::persist::$flavor::{Unsaved, flush, load, save_deferred};
+            use crate::activation::persist::{Storage, Unsaved};
             use crate::activation::pinned::$flavor::PinAll;
             use crate::activation::prelude::*;
             use crate::activation::stored_turns::$flavor::{attempt_turn, write_turn};
@@ -201,7 +201,7 @@ macro_rules! virtual_grain {
                 let mut fence = Fencing::<S>::new(fence);
                 follow::<S>(after).await;
                 let id = GrainId::<Of<G>>::new(key.clone());
-                let Some((mut grain, mut tag)) = load::<G, S>(silo, &id).await else {
+                let Some((mut grain, mut tag)) = Storage::<$kind, G, S>::load(silo, &id).await else {
                     let nothing = unserved::<Of<G>, S>(silo, &key, inbox, None, false, false).await;
                     return end::<Of<G>, S>(silo, key, done, generation, nothing, false).await;
                 };
@@ -244,7 +244,7 @@ macro_rules! virtual_grain {
                     };
                     let mut envelope = match next {
                         Next::Request(envelope) => envelope,
-                        Next::Flush => match flush::<G, S>(silo, &id, grain, tag, &mut unsaved, &mut fence).await {
+                        Next::Flush => match Storage::<$kind, G, S>::flush(silo, &id, grain, tag, &mut unsaved, &mut fence).await {
                             Some((saved, new_tag)) => {
                                 grain = saved;
                                 tag = new_tag;
@@ -254,7 +254,7 @@ macro_rules! virtual_grain {
                         },
                         Next::Fenced if !fence.lapsed(silo) => continue,
                         Next::Ended | Next::Fenced => {
-                            break save_deferred::<G, S>(silo, &id, grain, tag, unsaved, &mut fence).await;
+                            break Storage::<$kind, G, S>::save_deferred(silo, &id, grain, tag, unsaved, &mut fence).await;
                         }
                     };
                     if let Some(attempt) = envelope.take_attempt() {

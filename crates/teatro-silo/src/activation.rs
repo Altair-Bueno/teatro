@@ -1,5 +1,6 @@
 //! Activation loops and the functions that register grains while a silo is
-//! built, stamped out for the local and the `Send` dispatch traits.
+//! built, most of them stamped out for the local and the `Send` dispatch
+//! traits.
 
 use teatro::GrainInterface;
 
@@ -26,7 +27,8 @@ type Key<G> = <<G as teatro::Grain>::Interface as GrainInterface>::Key;
 type Of<G> = <G as teatro::Grain>::Interface;
 
 /// Hands `$stamp` the parameters of each flavor, once for `local` and once
-/// for `shared`: the children of this module stamp out their flavors with it.
+/// for `shared`: the children of this module that are written per flavor are
+/// stamped out with it.
 macro_rules! each_flavor {
     ($stamp:ident) => {
         $stamp!(
