@@ -1023,7 +1023,7 @@ fn drain<S: Border<B>, B: 'static>(
 
 /// Whether `ask` finished within `timeout` on `silo`'s binding, and what it
 /// returned.
-async fn within<S: Silo, F: Future>(
+pub(crate) async fn within<S: Silo, F: Future>(
     silo: &'static S,
     timeout: Duration,
     ask: F,

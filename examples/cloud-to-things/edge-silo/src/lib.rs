@@ -2,8 +2,10 @@
 //!
 //! It is a domain of its own, no member of its cloud's cluster and with no
 //! login to its etcd. It publishes the telemetry of its devices through the
-//! cloud's borders, and lets the cloud, known by its certificate, call their
-//! [`DeviceApi`] and [`SensorApi`] grains through a border of its own.
+//! cloud's borders, and lets the cloud call their [`DeviceApi`] and
+//! [`SensorApi`] grains through a border of its own. That border has the plugs
+//! any border has: the cloud is known by its certificate, and nobody else is
+//! permitted anything.
 
 extern crate alloc;
 
@@ -40,10 +42,16 @@ use teatro::system::StreamApi;
 use teatro::system::TopicApi;
 use teatro_postcard::Postcard;
 use teatro_router::Alone;
+use teatro_router::AttributeTable;
+use teatro_router::AttributesApi;
+use teatro_router::AuthenticateApi;
+use teatro_router::AuthorizeApi;
 use teatro_router::Beyond;
+use teatro_router::CertificateAuthenticator;
 use teatro_router::LocalBorderApi;
 use teatro_router::LocalBorderConfig;
 use teatro_router::LocalExports;
+use teatro_router::PermitExported;
 use teatro_router::RouteTable;
 use teatro_router::Routes;
 use teatro_router::RoutesApi;
@@ -102,10 +110,18 @@ silo! {
         clock: ClockApi<Local>,
         telemetry: TopicApi<Telemetry>,
         telemetry_streams: StreamApi<Telemetry>,
-        border: LocalBorderApi<TokioChannels>,
+        authenticate: AuthenticateApi<CloudCallers>,
+        authorize: AuthorizeApi<CloudCallers>,
+        attributes: AttributesApi<CloudCallers>,
+        border: LocalBorderApi<TokioChannels, CloudCallers>,
         table: RoutesApi<Peer>,
     }
 }
+
+/// Names the one border of an edge silo, the one its cloud calls it through,
+/// in the plugs of [`Edge`].
+#[derive(Debug)]
+pub struct CloudCallers;
 
 /// The border an edge silo serves its cloud at, and the cloud's.
 #[derive(Debug)]
@@ -268,7 +284,9 @@ fn assemble(
     let routes = peers.next().map_or_else(Routes::new, |first| {
         Routes::new().every::<StreamApi<Telemetry>>(first, peers)
     });
-    let border = LocalBorderConfig::builder().peers([CLOUD_IDENTITY]).build();
+    let border = LocalBorderConfig::builder().build();
+    // Nothing is known about a peer besides its certificate.
+    let known = AttributeTable::<CloudCallers>::new();
     // What the cloud's own grains and shell ask of a device, and nothing else.
     let exports = LocalExports::new()
         .call::<DeviceApi, GetPower, _>(Postcard)
@@ -292,6 +310,9 @@ fn assemble(
         clock: local::clock(boot, ClockConfig::default()),
         telemetry: local::pin_all(boot, config(), Publisher::default()),
         telemetry_streams: local::host_remote(boot, grains()),
+        authenticate: local::pin_all(boot, config(), CertificateAuthenticator::default()),
+        authorize: local::pin_all(boot, config(), PermitExported::to([CLOUD_IDENTITY])),
+        attributes: local::pin_all(boot, config(), known),
         border: pin_border(boot, config(), border, exports),
         table: local::pin_all(boot, config(), RouteTable::new(routes)),
     }));

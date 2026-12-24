@@ -29,6 +29,7 @@ pub mod wire;
 
 #[doc(hidden)]
 pub mod reexports {
+    pub use cloud_to_things_api::Timestamp;
     pub use teatro;
     pub use teatro_silo;
     pub use teatro_tonic;
@@ -40,7 +41,10 @@ use core::fmt;
 use core::hash::Hash;
 use core::net::Ipv4Addr;
 use core::net::SocketAddr;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
+use cloud_to_things_api::Timestamp;
 use teatro::Accepts;
 use teatro::CallError;
 use teatro::GrainId;
@@ -194,6 +198,13 @@ where
         .await
 }
 
+/// The time since the Unix epoch, as this host tells it.
+#[must_use]
+pub fn wall_clock() -> Timestamp {
+    let since_the_epoch = SystemTime::now().duration_since(UNIX_EPOCH);
+    Timestamp(since_the_epoch.unwrap_or_default())
+}
+
 /// Declares a silo: its struct, with one host per interface besides its
 /// `binding`, `config` and `network`, and the routes to those hosts.
 /// `as Grain` after an interface names the grain hosted there when it
@@ -201,6 +212,9 @@ where
 /// of interface `I` with its store, or `stored I as G` one that implements
 /// other interfaces too, and `topic T` the publisher, streams and fanout of a
 /// topic, each in one field of the silo.
+///
+/// The silo tells the time by [`wall_clock`], for the grains that need it,
+/// such as the ones that read the dates of a certificate.
 #[macro_export]
 macro_rules! silo {
     (
@@ -336,6 +350,14 @@ macro_rules! silo {
                 lost: &$crate::reexports::teatro_silo::Undeliverable<$crate::reexports::teatro_tonic::Peer>,
             ) {
                 let _nobody_listens = self.undelivered.send(lost.clone());
+            }
+        }
+
+        impl $crate::reexports::teatro::Clock for $name {
+            type Instant = $crate::reexports::Timestamp;
+
+            fn now(&self) -> $crate::reexports::Timestamp {
+                $crate::wall_clock()
             }
         }
 

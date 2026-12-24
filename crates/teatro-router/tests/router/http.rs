@@ -54,7 +54,7 @@ const SECRET: &[u8] = b"a key only the issuer and the border know";
 const ISSUER: &str = "https://issuer.test";
 const AUDIENCE: &str = "teatro-border";
 
-fn authenticator(leeway: Duration) -> TokenAuthenticator<Plant> {
+pub(crate) fn authenticator(leeway: Duration) -> TokenAuthenticator<Plant> {
     let own = || KeyRule::EqualsAttribute(b"device".to_vec());
     let grants = GrantTable::new()
         .scope("counter:add", Grant::call::<CounterApi, Add>(own()))
@@ -120,7 +120,7 @@ fn signed(claims: &Value, secret: &[u8]) -> String {
     jsonwebtoken::encode(&header, claims, &EncodingKey::from_secret(secret).unwrap()).unwrap()
 }
 
-fn token(sub: &str, scope: &str, exp: u64) -> String {
+pub(crate) fn token(sub: &str, scope: &str, exp: u64) -> String {
     signed(&claims(sub, scope, exp), SECRET)
 }
 

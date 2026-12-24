@@ -165,7 +165,9 @@ pub struct Refused;
 
 /// Establishes who a peer is from the [`Credentials`] its border binding
 /// hands over: once per session, once per refresh, and again whenever a session
-/// [has to](crate::RouterConfig::reauthenticate_every), never per message.
+/// [has to](crate::RouterConfig::reauthenticate_every), never per message. A
+/// [`LocalBorder`](crate::LocalBorder) has no sessions and asks about every
+/// frame.
 ///
 /// What it answers then decides whether a peer goes on: its new attributes
 /// and grants replace the old ones, and a peer it refuses is cut off. So a

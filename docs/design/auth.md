@@ -30,7 +30,7 @@ How one router takes its peers' identities, and the decisions about them, from d
 6. **`Inbound` says whether the caller waits for a person**, and `Context` hands that to the plug. Such a question has a time limit of its own in `RouterConfig`. A plug that needs a person when the caller does not wait answers `Challenge`, which is built.
 7. **A message that waits for a person is never asked about again.** When its session closes, authenticates again or drains past the limit, it is refused with that same refusal, since asking again would prompt again.
 
-`LocalBorder` receives `Credentials` instead of a certificate, and asks the same two plugs about every frame, always with the key. No answer is a refusal. `LocalBorderConfig::peers` goes. That costs up to two more calls on the silo per frame, and the edge needs a clock that tells the time since the Unix epoch if its plug reads the dates of certificates.
+Built: `LocalBorder` asks the same two plugs about every frame, always with the key, see its rustdoc.
 
 ## Where a decision comes from
 
@@ -60,6 +60,6 @@ To find out before the integration that needs it: whether CloudFront removes for
 Test first, each step with hostile scenarios that fail before it.
 
 1. **The contracts**, with fake plugs and bindings that stand for a bus, STS and a broker. Points 1 to 5 are built. Done when one message prompts once.
-2. **`LocalBorder` asks the plugs.** Done when the edge of the `cloud-to-things` example runs on them, and a plug without an answer refuses.
+2. Built: `LocalBorder` asks the plugs.
 3. **The crates**: `teatro-router-certificate`, `teatro-router-token`, `teatro-router-http` and `teatro-router-tonic` leave `teatro-router`, which keeps no features. `AttributeTable` stays, as nothing in it is about certificates.
 4. **The integrations**, each in a crate of its own once an application needs it.

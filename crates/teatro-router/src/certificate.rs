@@ -13,10 +13,15 @@ use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::Query;
 use teatro_silo::Cx;
+use teatro_silo::Route;
+use teatro_silo::Silo;
 use x509_parser::asn1_rs::Sequence;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::certificate::X509CertificateParser;
@@ -38,6 +43,7 @@ use crate::identity::Refused;
 use crate::identity::Scheme;
 use crate::identity::Subject;
 use crate::identity::Vouched;
+use crate::local::called;
 
 /// What is known about each peer besides its identity: a certificate says
 /// who a peer is, and the border's operator what it is, or that it is let in
@@ -76,10 +82,13 @@ use crate::identity::Vouched;
 /// [`RouterConfig::reauthenticate_every`](crate::RouterConfig::reauthenticate_every).
 /// A border silo that was left out keeps its own table, and lets the peer in.
 ///
+/// A [`LocalBorder`](crate::LocalBorder) has no sessions to authenticate again:
+/// it goes by the new table from the next frame on.
+///
 /// The table lives as long as the silo, and is saved nowhere: the operator's
 /// code gives the current one as it starts a silo.
 #[derive_where(Debug, Clone, Default, PartialEq, Eq)]
-#[derive(Dispatch)]
+#[derive(LocalDispatch, Dispatch)]
 pub struct AttributeTable<B> {
     attributes: HashMap<Identity, Attributes>,
     revoked: HashSet<Identity>,
@@ -197,6 +206,27 @@ impl<B: 'static, C: Send> Query<FindAttributes, C> for AttributeTable<B> {
     }
 }
 
+impl<B: 'static, C> LocalHandle<ReplaceAttributes<B>, C> for AttributeTable<B> {
+    fn handle(
+        &mut self,
+        msg: ReplaceAttributes<B>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        *self = msg.table;
+        ready(Ok(()))
+    }
+}
+
+impl<B: 'static, C> LocalQuery<FindAttributes, C> for AttributeTable<B> {
+    fn query(
+        &self,
+        msg: FindAttributes,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<Attributes>, Infallible>> {
+        ready(Ok(self.attributes(&msg.identity)))
+    }
+}
+
 /// Settings of a [`CertificateAuthenticator`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, bon::Builder)]
 pub struct CertificateAuthenticatorConfig {
@@ -250,7 +280,7 @@ pub struct CertificateAuthenticatorConfig {
 /// clock is ahead of the silo's, a certificate issued moments ago may be
 /// refused until the silo's clock catches up.
 #[derive_where(Debug, Clone, Default, PartialEq, Eq)]
-#[derive(Dispatch)]
+#[derive(LocalDispatch, Dispatch)]
 pub struct CertificateAuthenticator<B> {
     config: CertificateAuthenticatorConfig,
     border: PhantomData<fn() -> B>,
@@ -330,6 +360,27 @@ where
     }
 }
 
+impl<S, B: 'static> LocalQuery<Authenticate, Cx<S, AuthenticateApi<B>>>
+    for CertificateAuthenticator<B>
+where
+    S: Silo + Route<AttributesApi<B>> + Clock<Instant: Into<Duration>>,
+{
+    async fn query(
+        &self,
+        msg: Authenticate,
+        cx: &mut Cx<S, AuthenticateApi<B>>,
+    ) -> Result<Result<Subject, Refused>, Infallible> {
+        let silo = cx.silo();
+        let subject = match self.subject(&msg.credentials, Clock::now(silo).into()) {
+            Ok(subject) => subject,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        let find = sought(&subject);
+        let found = called::<S, AttributesApi<B>, _>(silo, find).await;
+        Ok(with_attributes(subject, found.flatten()))
+    }
+}
+
 /// `subject` with the attributes that the table of `silo` lists for it, unless
 /// it is revoked or the table gives no answer.
 async fn listed<S, B: 'static>(
@@ -340,20 +391,25 @@ where
     S: Reach<AttributesApi<B>, FindAttributes>,
 {
     let subject = subject?;
-    let find = FindAttributes {
-        identity: subject.identity.clone(),
-    };
-    let attributes = silo.ask(GrainId::<AttributesApi<B>>::new(()), find).await;
-    Ok(Subject {
-        attributes: attributes.ok().flatten().ok_or(Refused)?,
-        ..subject
-    })
+    let find = sought(&subject);
+    let found = silo.ask(GrainId::<AttributesApi<B>>::new(()), find).await;
+    with_attributes(subject, found.ok().flatten())
 }
 
-/// Who the peer is whose own certificate, which its transport verified, is
-/// the first of `chain`, by the rules of [`CertificateAuthenticator`].
-pub(crate) fn named(chain: &[u8]) -> Result<Identity, Refused> {
-    identity(&leaf(chain)?)
+/// What to ask the table about `subject`.
+fn sought(subject: &Subject) -> FindAttributes {
+    FindAttributes {
+        identity: subject.identity.clone(),
+    }
+}
+
+/// `subject` with the attributes the table `found` for it, refused when the
+/// table gave none, as for a revoked peer.
+fn with_attributes(subject: Subject, found: Option<Attributes>) -> Result<Subject, Refused> {
+    Ok(Subject {
+        attributes: found.ok_or(Refused)?,
+        ..subject
+    })
 }
 
 /// The first certificate of `chain`. The others are not read, but anything

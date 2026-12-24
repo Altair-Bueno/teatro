@@ -29,6 +29,7 @@ use teatro::GrainInterface;
 use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Outcome;
@@ -60,18 +61,27 @@ use teatro_router::Arrived;
 use teatro_router::AttributeTable;
 use teatro_router::Attributes;
 use teatro_router::AttributesApi;
+use teatro_router::Authenticate;
 use teatro_router::AuthenticateApi;
 use teatro_router::AuthorizeApi;
 use teatro_router::Beyond;
 use teatro_router::CertificateAuthenticator;
+use teatro_router::Context;
+use teatro_router::Credentials;
+use teatro_router::Decide;
+use teatro_router::Decision;
 use teatro_router::Exports;
+use teatro_router::FrontName;
 use teatro_router::Grant;
 use teatro_router::KeyRule;
 use teatro_router::LocalBorderApi;
 use teatro_router::LocalBorderConfig;
 use teatro_router::LocalExports;
 use teatro_router::OutsideFrame;
+use teatro_router::PermitExported;
 use teatro_router::Refusal;
+use teatro_router::Refused;
+use teatro_router::ReplaceAttributes;
 use teatro_router::ReplaceRoutes;
 use teatro_router::RouteTable;
 use teatro_router::RouterConfig;
@@ -80,7 +90,10 @@ use teatro_router::RoutesApi;
 use teatro_router::Rule;
 use teatro_router::RulePolicy;
 use teatro_router::RulePolicyConfig;
+use teatro_router::Scheme;
 use teatro_router::SessionsApi;
+use teatro_router::Subject;
+use teatro_router::Vouched;
 use teatro_router::pin_border;
 use teatro_router::pin_sessions;
 use teatro_router::tonic::serve;
@@ -123,17 +136,23 @@ use teatro_tonic::TonicLink;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::certificates::EIGHT;
 use crate::certificates::SEVEN;
 use crate::certificates::STRANGER;
 use crate::certificates::certificate;
+use crate::certificates::verified;
 use crate::far::Authority;
 use crate::far::DEADLINE;
 use crate::far::Grpc;
 use crate::far::authority;
 use crate::far::certified;
 use crate::far::settings;
+use crate::http::authenticator;
+use crate::http::token;
+use crate::plugs::subject;
+use crate::silo::EPOCH;
 use crate::silo::Plant;
 use crate::silo::continuation;
 use crate::silo::encoded;
@@ -342,7 +361,11 @@ struct Edge {
     depots: Host<DepotApi, Self>,
     publisher: Host<TopicApi<Reports>, Self>,
     streams: Host<StreamApi<Reports>, Self>,
-    border: Host<LocalBorderApi<TokioChannels>, Self>,
+    border: Host<LocalBorderApi<TokioChannels, Plant>, Self>,
+    authenticate: Host<AuthenticateApi<Plant>, Self>,
+    authorize: Host<AuthorizeApi<Plant>, Self>,
+    attributes: Host<AttributesApi<Plant>, Self>,
+    started: Instant,
     table: Host<RoutesApi<Peer>, Self>,
     lost: mpsc::UnboundedSender<Undeliverable<Peer>>,
     network: Network<Self>,
@@ -376,9 +399,81 @@ teatro_silo::routes!(Edge {
     DepotApi => depots,
     TopicApi<Reports> => publisher,
     StreamApi<Reports> => streams,
-    LocalBorderApi<TokioChannels> => border,
+    LocalBorderApi<TokioChannels, Plant> => border,
+    AuthenticateApi<Plant> => authenticate,
+    AuthorizeApi<Plant> => authorize,
+    AttributesApi<Plant> => attributes,
     RoutesApi<Peer> => table,
 });
+
+/// The test certificates are dated from [`EPOCH`].
+impl Clock for Edge {
+    type Instant = Duration;
+
+    fn now(&self) -> Duration {
+        EPOCH + self.started.elapsed()
+    }
+}
+
+/// The plugs of an edge's border.
+type Plugs = (
+    Host<AuthenticateApi<Plant>, Edge>,
+    Host<AuthorizeApi<Plant>, Edge>,
+);
+
+fn by_certificate(boot: &mut Boot<Edge>) -> Host<AuthenticateApi<Plant>, Edge> {
+    let plug = CertificateAuthenticator::default();
+    local::pin_all(boot, HostConfig::default(), plug)
+}
+
+fn permitting_the_cloud(boot: &mut Boot<Edge>) -> Host<AuthorizeApi<Plant>, Edge> {
+    local::pin_all(boot, HostConfig::default(), PermitExported::to([CLOUD]))
+}
+
+/// Lets the cloud in, by its certificate, and nobody else.
+fn cloud_only(boot: &mut Boot<Edge>) -> Plugs {
+    (by_certificate(boot), permitting_the_cloud(boot))
+}
+
+/// An authentication plug whose answers the test gives, if it ever does. One
+/// whose sender the test drops fails.
+#[derive(LocalDispatch)]
+struct AskedWho(mpsc::UnboundedSender<oneshot::Sender<Result<Subject, Refused>>>);
+
+impl Grain for AskedWho {
+    type Interface = AuthenticateApi<Plant>;
+    type Error = NoReply;
+}
+
+impl Pinned for AskedWho {}
+
+impl<C> LocalQuery<Authenticate, C> for AskedWho {
+    async fn query(&self, _: Authenticate, _: &mut C) -> Result<Result<Subject, Refused>, NoReply> {
+        let (answer, answered) = oneshot::channel();
+        let _test_gone = self.0.send(answer);
+        answered.await.map_err(|_| NoReply)
+    }
+}
+
+/// An authorisation plug, as [`AskedWho`], which also hands over what it was
+/// asked.
+#[derive(LocalDispatch)]
+struct AskedWhat(mpsc::UnboundedSender<(Decide, oneshot::Sender<Decision>)>);
+
+impl Grain for AskedWhat {
+    type Interface = AuthorizeApi<Plant>;
+    type Error = NoReply;
+}
+
+impl Pinned for AskedWhat {}
+
+impl<C> LocalQuery<Decide, C> for AskedWhat {
+    async fn query(&self, msg: Decide, _: &mut C) -> Result<Decision, NoReply> {
+        let (answer, answered) = oneshot::channel();
+        let _test_gone = self.0.send((msg, answer));
+        answered.await.map_err(|_| NoReply)
+    }
+}
 
 /// A silo's socket, bound before its peers have to name it.
 struct Socket {
@@ -464,10 +559,26 @@ impl StartedEdge {
     /// which finds depots and streams at `cloud`.
     fn start_with(
         binding: &TokioLocal,
-        Socket { listener, settings }: Socket,
+        socket: Socket,
         name: u32,
         open_frames: Capacity,
         (cloud, wired): (&Peer, Wired),
+    ) -> Self {
+        let border = LocalBorderConfig::builder()
+            .open_frames(open_frames)
+            .build();
+        let hosted = (cloud, wired);
+        Self::start_guarded(binding, (socket, name), border, hosted, cloud_only)
+    }
+
+    /// [`start_with`](Self::start_with), whose border has `border` for its
+    /// settings and asks `plugs`.
+    fn start_guarded(
+        binding: &TokioLocal,
+        (Socket { listener, settings }, name): (Socket, u32),
+        border: LocalBorderConfig,
+        (cloud, wired): (&Peer, Wired),
+        plugs: impl FnOnce(&mut Boot<Edge>) -> Plugs,
     ) -> Self {
         let mut boot = Boot::new();
         let config = HostConfig::default;
@@ -495,10 +606,7 @@ impl StartedEdge {
             .call::<DeviceApi, Hold, _>(Postcard)
             .send::<DeviceApi, Set, _>(Postcard)
             .send::<DeviceApi, Nudge, _>(Postcard);
-        let border = LocalBorderConfig::builder()
-            .peers([CLOUD])
-            .open_frames(open_frames)
-            .build();
+        let (authenticate, authorize) = plugs(&mut boot);
         let devices = Devices {
             name,
             telling,
@@ -517,6 +625,10 @@ impl StartedEdge {
             publisher: local::pin_all(&mut boot, config(), Publisher::<Reports>::default()),
             streams: local::host_remote(&mut boot, config()),
             border: pin_border(&mut boot, config(), border, exports),
+            authenticate,
+            authorize,
+            attributes: local::pin_all(&mut boot, config(), AttributeTable::new()),
+            started: Instant::now(),
             table: local::pin_all(&mut boot, config(), RouteTable::new(routes)),
             lost,
             network: local::network(&mut boot, joining),
@@ -541,28 +653,17 @@ impl StartedEdge {
         }
     }
 
-    /// Hand `frame` to the border, as a peer with `certificate`, and hear
+    /// Hand `frame` to the border, as a peer with `credentials`, and hear
     /// what became of it.
-    async fn submit(&self, certificate: Vec<u8>, frame: OutsideFrame) -> Option<Answer> {
-        recv(self.arrive(certificate, frame).await).await
+    async fn submit(&self, credentials: Credentials, frame: OutsideFrame) -> Option<Answer> {
+        recv(arrive(self.silo, credentials, frame).await).await
     }
 
-    /// Hand `frame` to the border, and hand back where its answer comes.
-    async fn arrive(
-        &self,
-        certificate: Vec<u8>,
-        frame: OutsideFrame,
-    ) -> <TokioChannels as teatro_silo::Channels>::Receiver<Answer> {
-        let (answer, answered) = TokioChannels::channel(Capacity::ONE);
-        let arrived = Arrived::<TokioChannels> {
-            certificate,
-            frame,
-            answer,
-        };
-        let border = GrainId::<LocalBorderApi<TokioChannels>>::new(());
-        let posted = Client::new(self.silo).post_local(&border, arrived).await;
-        assert!(posted.is_ok());
-        answered
+    /// Have the border's authenticator know its peers by `table`.
+    async fn knowing(&self, table: AttributeTable<Plant>) {
+        let to = GrainId::<AttributesApi<Plant>>::new(());
+        let replaced = Client::new(self.silo).request_local(&to, ReplaceAttributes { table });
+        assert_eq!(replaced.await.ok().unwrap().reply().await, Ok(()));
     }
 
     /// Call a grain of `J` with `msg`, as a grain of the edge would.
@@ -579,6 +680,25 @@ impl StartedEdge {
             Err(_undelivered) => Err(CallError::Refused),
         }
     }
+}
+
+/// Hand `frame` to the border of `silo`, and hand back where its answer
+/// comes.
+async fn arrive(
+    silo: &'static Edge,
+    credentials: Credentials,
+    frame: OutsideFrame,
+) -> <TokioChannels as teatro_silo::Channels>::Receiver<Answer> {
+    let (answer, answered) = TokioChannels::channel(Capacity::ONE);
+    let arrived = Arrived::<TokioChannels> {
+        credentials,
+        frame,
+        answer,
+    };
+    let border = GrainId::<LocalBorderApi<TokioChannels, Plant>>::new(());
+    let posted = Client::new(silo).post_local(&border, arrived).await;
+    assert!(posted.is_ok());
+    answered
 }
 
 /// Every depot of the cloud.
@@ -1194,9 +1314,10 @@ async fn a_call_finds_the_border_that_answers_beside_one_that_does_not() {
         .await;
 }
 
-/// Its certificate is of the same authority, but the edge does not list it.
+/// Its certificate is of the same authority, but the edge permits only its
+/// cloud.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_edge_refuses_a_certificate_it_does_not_list() {
+async fn an_edge_refuses_a_peer_its_authoriser_does_not_permit() {
     let binding = TokioLocal::current().unwrap();
     let trusted = authority();
     let (stranger, edge) = (
@@ -1246,11 +1367,10 @@ async fn malformed_certificates_and_frames_do_an_edge_no_harm() {
     together(async |_cloud: StartedCloud, mut edge: StartedEdge| {
         let set = || asking(Kind::Call(1), &Set { target: 1 });
         let known = certificate(CLOUD);
-        let refused = |refusal| Some(Answer::Refused(refusal));
         let half = known[..known.len() / 2].to_vec();
         for unreadable in [Vec::new(), vec![0x30], vec![255; 64], half] {
-            let answer = edge.submit(unreadable, set()).await;
-            assert_eq!(answer, refused(Refusal::Unauthenticated));
+            let answer = edge.submit(verified(unreadable), set()).await;
+            assert_eq!(answer, Some(refused(Refusal::Unauthenticated)));
         }
         let changes: [(Change, Refusal); 12] = [
             (
@@ -1290,10 +1410,12 @@ async fn malformed_certificates_and_frames_do_an_edge_no_harm() {
         for (change, refusal) in changes {
             let mut frame = set();
             change(&mut frame);
-            assert_eq!(edge.submit(known.clone(), frame).await, refused(refusal));
+            let answer = edge.submit(verified(known.clone()), frame).await;
+            assert_eq!(answer, Some(refused(refusal)));
         }
         assert_eq!(already(&mut edge.told), []);
-        assert_eq!(edge.submit(known, set()).await, Some(replied(&70_u32)));
+        let answer = edge.submit(verified(known), set()).await;
+        assert_eq!(answer, Some(replied(&70_u32)));
     })
     .await;
 }
@@ -1309,12 +1431,12 @@ async fn a_one_way_message_an_edge_took_expires_behind_a_turn() {
             let mut edge = StartedEdge::start(&binding, edge, 70, ROOM, &address);
             let known = certificate(CLOUD);
             let asked = asking(Kind::Call(1), &Hold);
-            let held = edge.arrive(known.clone(), asked).await;
+            let held = arrive(edge.silo, verified(known.clone()), asked).await;
             assert_eq!(next(&mut edge.told).await, Told::Holding(7));
             let nudge = asking(Kind::Send, &Nudge { target: 1 });
             let set = asking(Kind::Send, &Set { target: 2 });
             for frame in [nudge, set] {
-                let answer = edge.submit(known.clone(), frame).await;
+                let answer = edge.submit(verified(known.clone()), frame).await;
                 assert_eq!(answer, Some(Answer::Taken));
             }
             tokio::time::advance(Nudge::TTL.unwrap() * 2).await;
@@ -1393,6 +1515,392 @@ async fn a_draining_edge_answers_what_it_took_and_leaves_the_rest_to_another() {
             drained.served.stop().await;
         }))
         .await;
+}
+
+/// How long an edge of these tests waits for a plug.
+const PLUG: Duration = Duration::from_secs(1);
+
+fn refused(refusal: Refusal) -> Answer {
+    Answer::Refused(refusal)
+}
+
+/// The call that sets device 7, which the cloud's edge exports.
+fn setting() -> OutsideFrame {
+    asking(Kind::Call(1), &Set { target: 1 })
+}
+
+/// The call that wipes device 7, which no edge exports.
+fn wiping() -> OutsideFrame {
+    asking(Kind::Call(1), &Wipe)
+}
+
+fn cloud_peer() -> Credentials {
+    verified(certificate(CLOUD))
+}
+
+/// A subject by the name of the cloud, which a plug may answer with.
+fn cloud_subject(renew_after: Option<Duration>) -> Subject {
+    subject(CLOUD, 7, Vec::new(), renew_after)
+}
+
+/// Run `scenario` with an edge whose border asks `plugs`. No peer reaches it:
+/// the test is its border binding.
+fn guarded(
+    open_frames: Capacity,
+    plugs: impl FnOnce(&mut Boot<Edge>) -> Plugs,
+    scenario: impl AsyncFnOnce(StartedEdge),
+) -> Pin<Box<impl Future<Output = ()>>> {
+    Box::pin(async move {
+        let binding = TokioLocal::current().unwrap();
+        let socket = Socket::bind(&authority(), SEVEN);
+        let nowhere = socket.address();
+        let border = LocalBorderConfig::builder()
+            .open_frames(open_frames)
+            .plug_timeout(PLUG)
+            .build();
+        let started = &binding;
+        let run = Box::pin(async move {
+            let hosted = (&nowhere, Wired::Here);
+            let edge = StartedEdge::start_guarded(started, (socket, 70), border, hosted, plugs);
+            scenario(edge).await;
+        });
+        binding.run_until(run).await;
+    })
+}
+
+/// The place it held comes back, or the second frame would find none.
+#[tokio::test(start_paused = true)]
+async fn an_edge_gives_up_on_an_authentication_plug_that_never_answers() {
+    let (who, mut asked) = mpsc::unbounded_channel();
+    let plugs = |boot: &mut Boot<Edge>| {
+        let who = local::pin_all(boot, HostConfig::default(), AskedWho(who));
+        (who, permitting_the_cloud(boot))
+    };
+    guarded(Capacity::ONE, plugs, async |edge: StartedEdge| {
+        let mut unanswered = Vec::new();
+        for _ in 0..2 {
+            let since = Instant::now();
+            let answer = edge.submit(cloud_peer(), setting()).await;
+            assert_eq!(answer, Some(refused(Refusal::Unauthenticated)));
+            assert!(since.elapsed() >= PLUG && since.elapsed() < DEADLINE);
+            unanswered.push(next(&mut asked).await);
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edge_gives_up_on_an_authorisation_plug_that_never_answers() {
+    let (what, mut asked) = mpsc::unbounded_channel();
+    let plugs = |boot: &mut Boot<Edge>| {
+        let what = local::pin_all(boot, HostConfig::default(), AskedWhat(what));
+        (by_certificate(boot), what)
+    };
+    guarded(Capacity::ONE, plugs, async |mut edge: StartedEdge| {
+        let mut unanswered = Vec::new();
+        for _ in 0..2 {
+            let since = Instant::now();
+            let answer = edge.submit(cloud_peer(), setting()).await;
+            assert_eq!(answer, Some(refused(Refusal::Denied)));
+            assert!(since.elapsed() >= PLUG && since.elapsed() < DEADLINE);
+            unanswered.push(next(&mut asked).await);
+        }
+        assert_eq!(already(&mut edge.told), []);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edge_refuses_when_a_plug_fails() {
+    let (who, mut asked_who) = mpsc::unbounded_channel();
+    let (what, mut asked_what) = mpsc::unbounded_channel();
+    let plugs = |boot: &mut Boot<Edge>| {
+        (
+            local::pin_all(boot, HostConfig::default(), AskedWho(who)),
+            local::pin_all(boot, HostConfig::default(), AskedWhat(what)),
+        )
+    };
+    guarded(ROOM, plugs, async |mut edge: StartedEdge| {
+        let answered = arrive(edge.silo, cloud_peer(), setting()).await;
+        drop(next(&mut asked_who).await);
+        assert_eq!(
+            recv(answered).await,
+            Some(refused(Refusal::Unauthenticated))
+        );
+
+        let answered = arrive(edge.silo, cloud_peer(), setting()).await;
+        let who = next(&mut asked_who).await;
+        who.send(Ok(cloud_subject(None))).unwrap();
+        drop(next(&mut asked_what).await);
+        assert_eq!(recv(answered).await, Some(refused(Refusal::Denied)));
+        assert_eq!(already(&mut edge.told), []);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edge_asks_no_plug_about_a_frame_it_never_takes() {
+    let (who, mut asked) = mpsc::unbounded_channel();
+    let plugs = |boot: &mut Boot<Edge>| {
+        let who = local::pin_all(boot, HostConfig::default(), AskedWho(who));
+        (who, permitting_the_cloud(boot))
+    };
+    guarded(ROOM, plugs, async |edge: StartedEdge| {
+        let replayable = Credentials {
+            replay_protected: false,
+            ..cloud_peer()
+        };
+        let answer = edge.submit(replayable, setting()).await;
+        assert_eq!(answer, Some(refused(Refusal::Unauthenticated)));
+        let reply = asking(Kind::Reply(1), &Set { target: 1 });
+        let answer = edge.submit(cloud_peer(), reply).await;
+        assert_eq!(answer, Some(refused(Refusal::NotAccepted)));
+        assert!(asked.try_recv().is_err());
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edge_refuses_credentials_its_authenticator_does_not_trust() {
+    guarded(ROOM, cloud_only, async |mut edge: StartedEdge| {
+        let front = Vouched::Front(FrontName(b"proxy".to_vec()));
+        let untrusted = [
+            Credentials {
+                vouched: Vouched::Nobody,
+                ..cloud_peer()
+            },
+            Credentials {
+                vouched: front,
+                ..cloud_peer()
+            },
+            Credentials {
+                scheme: Scheme::BEARER,
+                ..cloud_peer()
+            },
+        ];
+        for credentials in untrusted {
+            let answer = edge.submit(credentials, setting()).await;
+            assert_eq!(answer, Some(refused(Refusal::Unauthenticated)));
+        }
+        assert_eq!(already(&mut edge.told), []);
+        let answer = edge.submit(cloud_peer(), setting()).await;
+        assert_eq!(answer, Some(replied(&70_u32)));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edge_refuses_a_key_the_rule_of_a_peer_does_not_admit() {
+    let plugs = |boot: &mut Boot<Edge>| {
+        let own = KeyRule::EqualsAttribute(b"device".to_vec());
+        let rule = Rule {
+            attributes: Attributes::default(),
+            grants: vec![Grant::call::<DeviceApi, Set>(own)],
+        };
+        let rules = RulePolicyConfig::builder().rules(vec![rule]).build();
+        let policy = RulePolicy::new(rules);
+        let policy = local::pin_all(boot, HostConfig::default(), policy);
+        (by_certificate(boot), policy)
+    };
+    guarded(ROOM, plugs, async |mut edge: StartedEdge| {
+        let known = AttributeTable::new().attribute(CLOUD, "device", encoded(&7_u32));
+        edge.knowing(known).await;
+        let answer = edge.submit(cloud_peer(), setting()).await;
+        assert_eq!(answer, Some(replied(&70_u32)));
+        assert_eq!(next(&mut edge.told).await, Told::Set(7, 1));
+        let others = OutsideFrame {
+            key: encoded(&8_u32),
+            ..setting()
+        };
+        let answer = edge.submit(cloud_peer(), others).await;
+        assert_eq!(answer, Some(refused(Refusal::Denied)));
+        assert_eq!(already(&mut edge.told), []);
+    })
+    .await;
+}
+
+/// A border that keeps nothing between two frames asks about each with its
+/// key, so it cannot go by an answer that leaves that open.
+#[tokio::test(start_paused = true)]
+async fn an_edge_asks_about_each_frame_with_its_key_and_wire_names() {
+    let (what, mut asked) = mpsc::unbounded_channel();
+    let plugs = |boot: &mut Boot<Edge>| {
+        let what = local::pin_all(boot, HostConfig::default(), AskedWhat(what));
+        (by_certificate(boot), what)
+    };
+    guarded(ROOM, plugs, async |mut edge: StartedEdge| {
+        let decisions = [
+            (Decision::AskEach, Refusal::Denied),
+            (Decision::Challenge, Refusal::Challenged),
+            (Decision::Deny, Refusal::Denied),
+            (
+                Decision::Permit(KeyRule::EqualsAttribute(b"device".to_vec())),
+                Refusal::Denied,
+            ),
+        ];
+        for (decision, refusal) in decisions {
+            let answered = arrive(edge.silo, cloud_peer(), setting()).await;
+            let (question, answer) = next(&mut asked).await;
+            assert_eq!(question.resource.key, Some(encoded(&7_u32)));
+            assert_eq!(question.resource.interface_name, DeviceApi::NAME);
+            assert_eq!(question.resource.message_name, <Set as Message>::NAME);
+            assert_eq!(question.resource.version, DeviceApi::VERSION);
+            assert_eq!(
+                question.context,
+                Context {
+                    scheme: Scheme::CERTIFICATE,
+                    vouched: Vouched::Transport,
+                    epoch: 0,
+                }
+            );
+            answer.send(decision).unwrap();
+            assert_eq!(recv(answered).await, Some(refused(refusal)));
+        }
+        assert_eq!(already(&mut edge.told), []);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edge_refuses_a_subject_with_no_time_left() {
+    let (who, mut asked) = mpsc::unbounded_channel();
+    let plugs = |boot: &mut Boot<Edge>| {
+        let who = local::pin_all(boot, HostConfig::default(), AskedWho(who));
+        (who, permitting_the_cloud(boot))
+    };
+    guarded(ROOM, plugs, async |mut edge: StartedEdge| {
+        let answered = arrive(edge.silo, cloud_peer(), setting()).await;
+        let answer = next(&mut asked).await;
+        answer
+            .send(Ok(cloud_subject(Some(Duration::ZERO))))
+            .unwrap();
+        assert_eq!(
+            recv(answered).await,
+            Some(refused(Refusal::Unauthenticated))
+        );
+        assert_eq!(already(&mut edge.told), []);
+    })
+    .await;
+}
+
+/// Whether the message is exported is for those who are let in to learn.
+#[tokio::test(start_paused = true)]
+async fn an_edge_tells_a_peer_it_does_not_let_in_nothing_about_its_exports() {
+    guarded(ROOM, cloud_only, async |edge: StartedEdge| {
+        for frame in [setting(), wiping()] {
+            let stranger = verified(certificate(STRANGER));
+            let answer = edge.submit(stranger, frame).await;
+            assert_eq!(answer, Some(refused(Refusal::Denied)));
+        }
+        edge.knowing(AttributeTable::new().revoke(CLOUD)).await;
+        for frame in [setting(), wiping()] {
+            let answer = edge.submit(cloud_peer(), frame).await;
+            assert_eq!(answer, Some(refused(Refusal::Unauthenticated)));
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_revoked_on_an_edge_is_refused_from_the_next_frame_on() {
+    guarded(ROOM, cloud_only, async |edge: StartedEdge| {
+        let answer = edge.submit(cloud_peer(), setting()).await;
+        assert_eq!(answer, Some(replied(&70_u32)));
+        edge.knowing(AttributeTable::new().revoke(CLOUD)).await;
+        let answer = edge.submit(cloud_peer(), setting()).await;
+        assert_eq!(answer, Some(refused(Refusal::Unauthenticated)));
+        edge.knowing(AttributeTable::new()).await;
+        let answer = edge.submit(cloud_peer(), setting()).await;
+        assert_eq!(answer, Some(replied(&70_u32)));
+    })
+    .await;
+}
+
+/// TLS reads the dates as a connection opens. The edge reads them for every
+/// frame.
+#[tokio::test(start_paused = true)]
+async fn an_edge_refuses_a_certificate_that_expired_on_an_open_connection() {
+    guarded(ROOM, cloud_only, async |edge: StartedEdge| {
+        let connection = cloud_peer();
+        let answer = edge.submit(connection.clone(), setting()).await;
+        assert_eq!(answer, Some(replied(&70_u32)));
+        // It is good for an hour.
+        tokio::time::advance(Duration::from_hours(2)).await;
+        let answer = edge.submit(connection, setting()).await;
+        assert_eq!(answer, Some(refused(Refusal::Unauthenticated)));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_that_waits_for_a_plug_holds_its_place() {
+    let (who, mut asked) = mpsc::unbounded_channel();
+    let plugs = |boot: &mut Boot<Edge>| {
+        let who = local::pin_all(boot, HostConfig::default(), AskedWho(who));
+        (who, permitting_the_cloud(boot))
+    };
+    guarded(Capacity::ONE, plugs, async |edge: StartedEdge| {
+        let first = arrive(edge.silo, cloud_peer(), setting()).await;
+        let answer = next(&mut asked).await;
+        let second = edge.submit(cloud_peer(), setting()).await;
+        assert_eq!(second, Some(refused(Refusal::Busy)));
+        assert!(asked.try_recv().is_err());
+        answer.send(Ok(cloud_subject(None))).unwrap();
+        assert_eq!(recv(first).await, Some(replied(&70_u32)));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_drain_waits_for_a_frame_whose_plug_is_asked() {
+    let (who, mut asked) = mpsc::unbounded_channel();
+    let plugs = |boot: &mut Boot<Edge>| {
+        let who = local::pin_all(boot, HostConfig::default(), AskedWho(who));
+        (who, permitting_the_cloud(boot))
+    };
+    guarded(ROOM, plugs, async |edge: StartedEdge| {
+        let silo = edge.silo;
+        let first = arrive(silo, cloud_peer(), setting()).await;
+        let answer = next(&mut asked).await;
+        let mut drain = pin!(edge.running.drain(DrainConfig::default()));
+        let later = async { recv(arrive(silo, cloud_peer(), setting()).await).await };
+        tokio::select! {
+            biased;
+            _drained = &mut drain => panic!("the drain left a frame unanswered"),
+            later = later => assert_eq!(later, Some(refused(Refusal::Draining))),
+        }
+        assert!(asked.try_recv().is_err());
+        answer.send(Ok(cloud_subject(None))).unwrap();
+        let (report, first) = tokio::join!(drain, recv(first));
+        assert_eq!(first, Some(replied(&70_u32)));
+        assert!(report.is_clean(), "{report:?}");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_edge_authenticates_a_bearer_token_by_the_plug_for_those() {
+    let plugs = |boot: &mut Boot<Edge>| {
+        let by_token = authenticator(Duration::ZERO);
+        let by_token = local::pin_all(boot, HostConfig::default(), by_token);
+        let everyone = PermitExported::to_every_authenticated_peer();
+        let everyone = local::pin_all(boot, HostConfig::default(), everyone);
+        (by_token, everyone)
+    };
+    guarded(ROOM, plugs, async |edge: StartedEdge| {
+        let bearer = |token: String| Credentials {
+            scheme: Scheme::BEARER,
+            presented: token.into_bytes(),
+            ..cloud_peer()
+        };
+        let good = bearer(token("alice", "", 3600));
+        let answer = edge.submit(good, setting()).await;
+        assert_eq!(answer, Some(replied(&70_u32)));
+        let expired = bearer(token("alice", "", 0));
+        let answer = edge.submit(expired, setting()).await;
+        assert_eq!(answer, Some(refused(Refusal::Unauthenticated)));
+    })
+    .await;
 }
 
 /// All streams share the name of their interface, so a front-end that goes by

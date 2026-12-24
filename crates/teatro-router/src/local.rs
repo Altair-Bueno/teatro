@@ -1,14 +1,15 @@
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
 use core::future::Future;
 use core::future::ready;
 use core::hash::Hash;
+use core::marker::PhantomData;
 use core::pin::Pin;
+use core::time::Duration;
 
-use hashbrown::HashSet;
 use teatro::Grain;
+use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::LocalQuery;
 use teatro::Message;
@@ -34,7 +35,10 @@ use teatro_silo::SpawnLocal;
 use teatro_silo::local;
 
 use crate::authorize::Action;
-use crate::certificate::named;
+use crate::authorize::AuthorizeApi;
+use crate::authorize::Context;
+use crate::authorize::Decide;
+use crate::authorize::Resource;
 use crate::exports::Answer;
 use crate::exports::ChannelsOf;
 use crate::exports::Refusal;
@@ -43,8 +47,11 @@ use crate::exports::decoded;
 use crate::exports::failed;
 use crate::exports::replied;
 use crate::exports::taken;
-use crate::identity::Identity;
+use crate::identity::Authenticate;
+use crate::identity::AuthenticateApi;
+use crate::identity::Credentials;
 use crate::session::OutsideFrame;
+use crate::session::within;
 
 /// The future of one proxied message, on the silo's own thread.
 type Proxied = Pin<Box<dyn Future<Output = Answer>>>;
@@ -137,19 +144,20 @@ impl<S: Silo> LocalExports<S> {
 /// Settings of a [`LocalBorder`].
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct LocalBorderConfig {
-    /// Who may send: the identities that the peers' certificates give, as
-    /// [`CertificateAuthenticator`](crate::CertificateAuthenticator) reads
-    /// them. Each may do all that is exported.
-    #[builder(with = |peers: impl IntoIterator<Item: Into<Vec<u8>>>| {
-        peers.into_iter().map(|peer| Identity(peer.into())).collect()
-    })]
-    pub peers: HashSet<Identity>,
     /// Frames of all peers together that were taken and are not answered yet.
-    /// Beyond it, they are refused as busy. Each ends by the silo's
-    /// [`response_timeout`](teatro_silo::SiloConfig::response_timeout), so its
-    /// place comes back.
+    /// Beyond it, they are refused as busy. A frame holds its place while the
+    /// two plugs are asked, each for at most
+    /// [`plug_timeout`](Self::plug_timeout), and while the message is proxied,
+    /// which the silo's
+    /// [`response_timeout`](teatro_silo::SiloConfig::response_timeout) ends.
+    /// So its place comes back.
     #[builder(default = Capacity::from_const(256))]
     pub open_frames: Capacity,
+    /// How long the authentication plug, and then the authorisation plug, may
+    /// take to answer about one frame, as
+    /// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout).
+    #[builder(default = Duration::from_secs(5))]
+    pub plug_timeout: Duration,
     /// How large an encoded reply may be, and the size of the first buffer
     /// tried for it. A longer reply is answered as no reply.
     #[builder(default = FrameSize { first: 256, limit: DEFAULT_FRAME_LIMIT })]
@@ -157,15 +165,15 @@ pub struct LocalBorderConfig {
 }
 
 /// The border of a silo that keeps its grains on one thread: [`LocalBorder`]
-/// serves it. `K` is the channels of the silo's binding. Only the border
-/// bindings of the silo itself reach it.
+/// serves it. `K` is the channels of the silo's binding, and `B` names the
+/// border. Only the border bindings of the silo itself reach it.
 #[teatro::interface(
     name = "teatro.router.local",
     version = 1,
     key = (),
     placement = teatro::SiloOnly,
 )]
-pub trait LocalBorderApi<K: Channels> {
+pub trait LocalBorderApi<K: Channels, B: 'static> {
     #[accepts]
     #[silo_only]
     #[query]
@@ -175,10 +183,10 @@ pub trait LocalBorderApi<K: Channels> {
 /// A frame from a peer outside the domain. What became of it comes back on
 /// `answer`, once.
 pub struct Arrived<K: Channels> {
-    /// The peer's own certificate in DER, which the transport verified, with
-    /// the proof that the peer holds its key.
-    pub certificate: Vec<u8>,
-    /// The frame, which no third party can have replayed.
+    /// What the peer presented as the border binding read it, and who vouches
+    /// for it, for the authentication plug.
+    pub credentials: Credentials,
+    /// The frame.
     pub frame: OutsideFrame,
     /// Where its answer goes.
     pub answer: K::Sender<Answer>,
@@ -198,21 +206,54 @@ impl<K: Channels> Message for Arrived<K> {
 }
 
 /// The border of a silo that keeps its grains on one thread, such as an edge
-/// that its cloud calls. [`pin_border`] pins it.
+/// that its cloud calls, for the border named `B`. [`pin_border`] pins it.
 ///
-/// It is much less than [`Sessions`](crate::pin_sessions): a peer whose
-/// certificate gives one of the configured identities may do all that is
-/// exported, and any other peer nothing. There are no plugs, no key rules and
-/// no bound per peer.
+/// It asks the two plugs of `B` that any border asks: the
+/// [`AuthenticateApi<B>`](AuthenticateApi) says who a peer is, and the
+/// [`AuthorizeApi<B>`](AuthorizeApi) what it may do. It has no rule of its own
+/// by which it lets anybody in. Unlike the
+/// [`Sessions`](crate::pin_sessions), it keeps nothing between two frames, so
+/// it asks both about every frame it takes: two calls on the silo each time.
 ///
-/// **Let only a domain in that this silo trusts**, as an edge trusts its cloud:
+/// For each frame, in this order, it
+///
+/// 1. refuses it as [`Refusal::Draining`] once the silo drains;
+/// 2. refuses credentials that are not [replay
+///    protected](Credentials::replay_protected) as unauthenticated;
+/// 3. refuses a kind of frame that is never taken from outside;
+/// 4. reserves one of the [`open_frames`](LocalBorderConfig::open_frames), or
+///    refuses it as busy;
+/// 5. asks the authentication plug;
+/// 6. refuses what is not exported as denied, so that a peer that is not let in
+///    learns nothing about the exports;
+/// 7. asks the authorisation plug, with the key and the wire names;
+/// 8. proxies the message.
+///
+/// A refusal by the authentication plug, its failure, or no answer within
+/// [`plug_timeout`](LocalBorderConfig::plug_timeout) refuses the frame as
+/// unauthenticated, and so does a subject whose
+/// [`renew_after`](crate::Subject::renew_after) is zero. From the authorisation plug,
+/// only a [`Decision::Permit`](crate::Decision::Permit) whose rule admits the
+/// key lets the message through. A
+/// [`Decision::Challenge`](crate::Decision::Challenge) refuses it as
+/// challenged. Every other answer, a failure, and no answer in time refuse it
+/// as denied, [`Decision::AskEach`](crate::Decision::AskEach) included, as the
+/// question has a key already. The [`Context::epoch`] is zero.
+///
+/// So what a plug takes back, as when a peer is revoked, holds from the next
+/// frame on. A frame whose plugs were asked before may still be let in. The
+/// dates of a certificate that a
+/// [`CertificateAuthenticator`](crate::CertificateAuthenticator) reads are
+/// read for every frame, also on a connection that stays open.
+///
+/// There is no bound per peer. **Let only a domain in that this silo trusts**,
+/// as an edge trusts its cloud:
 ///
 /// - What a peer sends is decoded in a turn of this grain, and a panic there
 ///   ends the process: see [`LocalExports`].
 /// - One peer can take every place of
-///   [`open_frames`](LocalBorderConfig::open_frames).
-/// - The dates of a certificate are checked by TLS alone, as a connection
-///   opens. One that expires is still good on a connection that stays open.
+///   [`open_frames`](LocalBorderConfig::open_frames), also one that the plugs
+///   go on to refuse.
 ///
 /// Like the sessions, it takes only calls and one-way messages, calls or sends
 /// each as a client of the silo, and never follows the peer a frame names.
@@ -223,18 +264,19 @@ impl<K: Channels> Message for Arrived<K> {
 /// as lost then. So no message goes round between two domains whose routes
 /// point at each other. In a domain of several silos, though, a message already
 /// queued at a virtual grain follows that grain if this silo is fenced and
-/// another takes the grain over.
+/// another takes the grain over. Nor does it ask a plug on another silo: the
+/// plugs have to be on this one, or every frame is refused.
 ///
 /// # Draining
 ///
 /// From the moment a [drain](teatro_silo::Running::drain) of the silo begins,
 /// it refuses every new frame as [`Refusal::Draining`], and never goes back,
 /// even when the drain's future is dropped. The drain waits for the frames
-/// taken before, as for what any pinned grain runs. A virtual grain that
-/// retires meanwhile takes no more messages, so a message on its way to one
-/// fails at its timeout.
+/// taken before, their plugs included, as for what any pinned grain runs. A
+/// virtual grain that retires meanwhile takes no more messages, so a message
+/// on its way to one, or one still waiting for a plug, fails at its timeout.
 #[derive(teatro::LocalDispatch)]
-pub struct LocalBorder<S: Silo> {
+pub struct LocalBorder<S: Silo, B: 'static> {
     config: LocalBorderConfig,
     exports: LocalExports<S>,
     /// A frame holds room for one value here while it is open.
@@ -246,9 +288,10 @@ pub struct LocalBorder<S: Silo> {
         <ChannelsOf<S> as Channels>::Receiver<Infallible>,
         <ChannelsOf<S> as Channels>::Receiver<()>,
     ),
+    border: PhantomData<fn() -> B>,
 }
 
-impl<S: Silo> fmt::Debug for LocalBorder<S> {
+impl<S: Silo, B: 'static> fmt::Debug for LocalBorder<S, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalBorder")
             .field("config", &self.config)
@@ -258,73 +301,147 @@ impl<S: Silo> fmt::Debug for LocalBorder<S> {
     }
 }
 
-impl<S: Silo> Grain for LocalBorder<S> {
-    type Interface = LocalBorderApi<ChannelsOf<S>>;
+impl<S: Silo, B: 'static> Grain for LocalBorder<S, B> {
+    type Interface = LocalBorderApi<ChannelsOf<S>, B>;
     type Error = Infallible;
 }
 
-impl<S: Silo> Pinned for LocalBorder<S> {}
+impl<S: Silo, B: 'static> Pinned for LocalBorder<S, B> {}
 
-impl<S: Silo> LocalBorder<S> {
+impl<S: Silo, B: 'static> LocalBorder<S, B> {
     fn drains(&self) -> bool {
         ChannelsOf::<S>::room(&self.draining).is_none_or(|room| room == 0)
     }
 
-    /// Proxy `frame` for the peer with `certificate`, or refuse it.
-    async fn answer(&self, silo: &'static S, certificate: &[u8], frame: OutsideFrame) -> Answer {
-        if !named(certificate).is_ok_and(|peer| self.config.peers.contains(&peer)) {
-            return Answer::Refused(Refusal::Unauthenticated);
-        }
+    /// Proxy `frame` for the peer with `credentials`, or say why not.
+    async fn answer(
+        &self,
+        silo: &'static S,
+        credentials: Credentials,
+        frame: OutsideFrame,
+    ) -> Result<Answer, Refusal>
+    where
+        S: Route<AuthenticateApi<B>> + Route<AuthorizeApi<B>>,
+    {
         if self.drains() {
-            return Answer::Refused(Refusal::Draining);
+            return Err(Refusal::Draining);
+        }
+        if !credentials.replay_protected {
+            return Err(Refusal::Unauthenticated);
         }
         let header = frame.header;
-        let Some(action) = Action::asked(header.kind, frame.continuation.is_some()) else {
-            return Answer::Refused(Refusal::NotAccepted);
+        let action =
+            Action::asked(header.kind, frame.continuation.is_some()).ok_or(Refusal::NotAccepted)?;
+        let _place = ChannelsOf::<S>::try_reserve(&self.places).ok_or(Refusal::Busy)?;
+        let context = Context {
+            scheme: credentials.scheme,
+            vouched: credentials.vouched.clone(),
+            epoch: 0,
         };
+        let authenticate = Authenticate { credentials };
+        let subject = self
+            .ask::<AuthenticateApi<B>, _>(silo, authenticate)
+            .await
+            .and_then(Result::ok)
+            .filter(|subject| subject.renew_after != Some(Duration::ZERO))
+            .ok_or(Refusal::Unauthenticated)?;
         let used = (header.interface, header.message, action);
-        let Some(proxy) = self.exports.0.get(used) else {
-            return Answer::Refused(Refusal::Denied);
+        let (Some(proxy), Some((interface_name, message_name))) =
+            (self.exports.0.get(used), self.exports.0.names_of(used))
+        else {
+            return Err(Refusal::Denied);
         };
-        let Some(_place) = ChannelsOf::<S>::try_reserve(&self.places) else {
-            return Answer::Refused(Refusal::Busy);
+        let attributes = subject.attributes.clone();
+        let question = Decide {
+            subject,
+            resource: Resource {
+                interface: header.interface,
+                version: header.version,
+                message: header.message,
+                interface_name,
+                message_name,
+                key: Some(frame.key.clone()),
+            },
+            action,
+            context,
         };
+        self.ask::<AuthorizeApi<B>, _>(silo, question)
+            .await
+            .ok_or(Refusal::Denied)?
+            .admit(&frame.key, &attributes)?;
         let proxied = proxy(silo, &frame.key, &frame.payload, self.config.reply_size);
         drop(frame);
-        proxied.await
+        Ok(proxied.await)
+    }
+
+    /// What the plug `J` of this silo answers to `question`: `None` when it
+    /// gives no answer within
+    /// [`plug_timeout`](LocalBorderConfig::plug_timeout).
+    async fn ask<J, M>(&self, silo: &'static S, question: M) -> Option<M::Reply>
+    where
+        S: Route<J>,
+        J: Receives<M> + GrainInterface<Key = (), Placement: Awaits<S, J, M>>,
+        M: Message<Reply: Send>,
+    {
+        within(
+            silo,
+            self.config.plug_timeout,
+            called::<S, J, M>(silo, question),
+        )
+        .await
+        .flatten()
     }
 }
 
-impl<S: Silo> LocalQuery<Arrived<ChannelsOf<S>>, Cx<S, LocalBorderApi<ChannelsOf<S>>>>
-    for LocalBorder<S>
+/// What the grain `J` of this silo, which keeps its grains on one thread,
+/// answers to `question`, or `None` when it gives no answer.
+pub(crate) async fn called<S, J, M>(silo: &'static S, question: M) -> Option<M::Reply>
+where
+    S: Silo + Route<J>,
+    J: Receives<M> + GrainInterface<Key = (), Placement: Awaits<S, J, M>>,
+    M: Message<Reply: Send>,
+{
+    let to = GrainId::<J>::new(());
+    let taken = Client::new(silo).deliver_call_local(&to, question).await;
+    taken.ok()?.reply().await.ok()
+}
+
+impl<S, B: 'static> LocalQuery<Arrived<ChannelsOf<S>>, Cx<S, LocalBorderApi<ChannelsOf<S>, B>>>
+    for LocalBorder<S, B>
+where
+    S: Silo + Route<AuthenticateApi<B>> + Route<AuthorizeApi<B>>,
 {
     async fn query(
         &self,
         Arrived {
-            certificate,
+            credentials,
             frame,
             answer,
         }: Arrived<ChannelsOf<S>>,
-        cx: &mut Cx<S, LocalBorderApi<ChannelsOf<S>>>,
+        cx: &mut Cx<S, LocalBorderApi<ChannelsOf<S>, B>>,
     ) -> Result<(), Infallible> {
-        let answered = self.answer(cx.silo(), &certificate, frame).await;
+        let answered = self.answer(cx.silo(), credentials, frame).await;
+        let answered = answered.unwrap_or_else(Answer::Refused);
         let _peer_gone = ChannelsOf::<S>::try_send(&answer, answered);
         Ok(())
     }
 }
 
-/// Pin the [`LocalBorder`] of a silo, which lets the peers that `config` lists
-/// do what `exports` lists, and have it hear of the silo's drains.
+/// Pin the [`LocalBorder`] of the border `B` of a silo, which asks the plugs of
+/// `B` about each frame, lets through what `exports` lists, and hears of the
+/// silo's drains. The silo routes the
+/// [`AuthenticateApi<B>`](AuthenticateApi) and the
+/// [`AuthorizeApi<B>`](AuthorizeApi) to grains of its own.
 ///
 /// Serve it with a border binding, such as `tonic::serve_local`.
-pub fn pin_border<S>(
+pub fn pin_border<B: 'static, S>(
     boot: &mut Boot<S>,
     hosted: HostConfig,
     config: LocalBorderConfig,
     exports: LocalExports<S>,
-) -> Host<LocalBorderApi<ChannelsOf<S>>, S>
+) -> Host<LocalBorderApi<ChannelsOf<S>, B>, S>
 where
-    S: Silo<Binding: SpawnLocal>,
+    S: Silo<Binding: SpawnLocal> + Route<AuthenticateApi<B>> + Route<AuthorizeApi<B>>,
 {
     let (places, held) = ChannelsOf::<S>::channel(config.open_frames);
     let (draining, heard) = ChannelsOf::<S>::channel(Capacity::ONE);
@@ -339,6 +456,7 @@ where
         places,
         draining,
         _kept: (held, heard),
+        border: PhantomData,
     };
     local::pin_all(boot, hosted, border)
 }

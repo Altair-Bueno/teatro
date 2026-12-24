@@ -19,6 +19,8 @@ use serde_json::Value;
 use teatro::Clock;
 use teatro::Dispatch;
 use teatro::Grain;
+use teatro::LocalDispatch;
+use teatro::LocalQuery;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::runtime::Encode;
@@ -227,7 +229,7 @@ pub struct TokenAuthenticatorConfig {
 /// [`reauthenticate`](crate::reauthenticate) has the open sessions ask the plug
 /// again.
 #[derive_where(Debug)]
-#[derive(Dispatch)]
+#[derive(LocalDispatch, Dispatch)]
 pub struct TokenAuthenticator<B> {
     config: TokenAuthenticatorConfig,
     border: PhantomData<fn() -> B>,
@@ -320,6 +322,19 @@ impl<B> TokenAuthenticator<B> {
             revision: seconds("iat").map_or(0, |iat| iat.as_secs()),
             renew_after: Some(good_until.saturating_sub(now)),
         })
+    }
+}
+
+impl<B: 'static, C> LocalQuery<Authenticate, C> for TokenAuthenticator<B>
+where
+    C: Clock<Instant: Into<Duration>>,
+{
+    fn query(
+        &self,
+        msg: Authenticate,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> {
+        ready(Ok(self.subject(&msg.credentials, cx.now().into())))
     }
 }
 

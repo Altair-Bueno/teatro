@@ -146,7 +146,7 @@ cloud silo ends an edge's session with its certificate. Silos read them as they
 start: to renew them, run `provision` again and restart. It keeps the authority
 and every certificate it is not told to renew: `--renew-cloud` renews the
 cloud's, for `--cloud-host`, and `--edge NAME=HOST` that edge's, whether or not
-it has one. An edge checks the cloud's dates only as a connection opens.
+it has one. An edge reads the dates of the cloud's certificate for every frame, so a connection left open does not outlast it.
 
 Whoever has the authority's key, `.data/certificates/ca.key`, decides who
 anybody is. `provision` puts every key into that one directory, readable by you

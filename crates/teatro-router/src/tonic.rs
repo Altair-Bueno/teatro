@@ -19,10 +19,9 @@ use teatro::system::Kind;
 use teatro::system::Wanted;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
-#[cfg(feature = "certificate")]
 use teatro_silo::Client;
-#[cfg(feature = "certificate")]
 use teatro_silo::Route;
+use teatro_tonic::ClientCertificates;
 use teatro_tonic::Listener;
 use teatro_tonic::NotTaken;
 use teatro_tonic::Outside;
@@ -30,17 +29,17 @@ use teatro_tonic::OutsideConfig;
 use teatro_tonic::Peer;
 use teatro_tonic::ServeError;
 
+use crate::authorize::AuthorizeApi;
 use crate::config::RouterConfig;
 use crate::exports::Answer;
 use crate::exports::ChannelsOf;
 use crate::exports::Reach;
 use crate::exports::Refusal;
+use crate::identity::AuthenticateApi;
 use crate::identity::Credentials;
 use crate::identity::Scheme;
 use crate::identity::Vouched;
-#[cfg(feature = "certificate")]
 use crate::local::Arrived;
-#[cfg(feature = "certificate")]
 use crate::local::LocalBorderApi;
 use crate::session::Inbound;
 use crate::session::OutsideFrame;
@@ -185,9 +184,9 @@ where
 /// [`serve`], for a border silo that keeps its grains on one thread, and hands
 /// each frame to its [`LocalBorder`](crate::LocalBorder) instead of a session.
 ///
-/// That grain says who may be let in this way, and which certificates it
-/// knows. `listener` verifies them as for [`serve`], and the peer's silo hears
-/// the same answers. The returned future reads the frames, and stays on the
+/// The plugs of the border `B` say who may be let in this way. `listener`
+/// verifies the certificates as for [`serve`], the plug gets them as
+/// [there](serve#who-a-peer-is), and the peer's silo hears the same answers. The returned future reads the frames, and stays on the
 /// thread of the silo.
 ///
 /// `config` bounds the requests of one connection, and
@@ -198,17 +197,16 @@ where
 /// # Errors
 ///
 /// As [`serve`].
-#[cfg(feature = "certificate")]
-pub async fn serve_local<S>(
+pub async fn serve_local<B: 'static, S>(
     listener: Listener,
     silo: &'static S,
     config: OutsideConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError>
 where
-    S: Route<LocalBorderApi<ChannelsOf<S>>>,
+    S: Route<LocalBorderApi<ChannelsOf<S>, B>> + Route<AuthenticateApi<B>> + Route<AuthorizeApi<B>>,
 {
-    let handler = move |outside| handle_local(silo, outside);
+    let handler = move |outside| handle_local::<B, S>(silo, outside);
     listener
         .serve_outside_local(handler, config, shutdown)
         .await
@@ -216,8 +214,7 @@ where
 
 /// Hand a frame to the silo's [`LocalBorder`](crate::LocalBorder), wait for
 /// what becomes of it, and say so.
-#[cfg(feature = "certificate")]
-async fn handle_local<S>(
+async fn handle_local<B: 'static, S>(
     silo: &'static S,
     Outside {
         frame,
@@ -225,23 +222,33 @@ async fn handle_local<S>(
     }: Outside,
 ) -> Result<Option<Frame<Bytes, Peer>>, NotTaken>
 where
-    S: Route<LocalBorderApi<ChannelsOf<S>>>,
+    S: Route<LocalBorderApi<ChannelsOf<S>, B>>,
 {
     let header = frame.header;
     let waits = Waits::of(&frame);
     let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
     let arrived = Arrived {
-        certificate: certificates.leaf().to_vec(),
+        credentials: presented(&certificates),
         frame: outside(frame, waits),
         answer,
     };
-    let border = GrainId::new(());
+    let border = GrainId::<LocalBorderApi<ChannelsOf<S>, B>>::new(());
     let answer = if Client::new(silo).post_local(&border, arrived).await.is_ok() {
         ChannelsOf::<S>::recv(&mut answered).await
     } else {
         Some(Answer::Refused(Refusal::Busy))
     };
     verdict(header, waits, answer)
+}
+
+/// What the plug hears of a peer with `certificates`, which TLS verified.
+fn presented(certificates: &ClientCertificates) -> Credentials {
+    Credentials {
+        scheme: Scheme::CERTIFICATE,
+        presented: certificates.chain().flatten().copied().collect(),
+        vouched: Vouched::Transport,
+        replay_protected: true,
+    }
 }
 
 /// Hand a frame to its session, wait for what becomes of it, and say so.
@@ -266,12 +273,7 @@ where
     let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
     let inbound = Inbound {
         session,
-        credentials: Some(Credentials {
-            scheme: Scheme::CERTIFICATE,
-            presented: certificates.chain().flatten().copied().collect(),
-            vouched: Vouched::Transport,
-            replay_protected: true,
-        }),
+        credentials: Some(presented(&certificates)),
         frame: outside(frame, waits),
         answer,
     };

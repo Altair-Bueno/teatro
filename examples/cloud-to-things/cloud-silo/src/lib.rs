@@ -28,8 +28,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
 use cloud_to_things_api::Attend;
@@ -45,7 +43,6 @@ use cloud_to_things_api::SensorApi;
 use cloud_to_things_api::SupportApi;
 use cloud_to_things_api::Telemetry;
 use cloud_to_things_api::TemperatureRead;
-use cloud_to_things_api::Timestamp;
 use cloud_to_things_cloud::climate::Climate;
 use cloud_to_things_cloud::installation::Gateway;
 use cloud_to_things_cloud::installation::Installation;
@@ -61,7 +58,6 @@ use cloud_to_things_runtime::fleet::FleetApi;
 use cloud_to_things_runtime::fleet::SiloSeen;
 use cloud_to_things_runtime::fleet::Watch;
 use cloud_to_things_runtime::silo;
-use teatro::Clock;
 use teatro::GrainId;
 use teatro::system::DEFAULT_FRAME_LIMIT;
 use teatro::system::Silos;
@@ -161,18 +157,6 @@ silo! {
         sessions: SessionsApi<TokioChannels, Publishers>,
         attributes: AttributesApi<Publishers>,
         table: RoutesApi<Peer>,
-    }
-}
-
-impl Clock for Cloud {
-    type Instant = Timestamp;
-
-    fn now(&self) -> Timestamp {
-        Timestamp(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default(),
-        )
     }
 }
 

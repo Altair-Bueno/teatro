@@ -13,7 +13,8 @@
 //! The router keeps a session for each peer. A border binding, such as the
 //! HTTP front-end of the `http` feature, hands each frame it reads to the
 //! session with the [`Credentials`] the peer presented, saying who already
-//! [vouched](Vouched) for them. Then:
+//! [vouched](Vouched) for them. Then, unless the border is a [`LocalBorder`],
+//! which has no sessions and asks both plugs about every frame:
 //!
 //! - **Authentication** turns the credentials into a [`Subject`]: an opaque
 //!   [`Identity`], [`Attributes`], and the [`Grant`]s the credential carries,
@@ -54,9 +55,8 @@
 //!   silo. Once that returned, the peer's sessions admit nothing before the
 //!   plug accepted their credentials again, with the rights the peer has now.
 //!   [`RouterConfig::reauthenticate_every`] does the same in time when nobody
-//!   calls it. None of this reaches a `LocalBorder`: it has no sessions, and
-//!   the peers it lets in are fixed as it is pinned, so cutting one off there
-//!   takes a restart of the silo.
+//!   calls it. A [`LocalBorder`] needs neither: it asks about every frame, so
+//!   what the plugs read holds there from the next frame on.
 //! - **Draining.** A drain of the border silo waits for the answers to what the
 //!   sessions took before they heard of it. From then on they refuse new
 //!   messages: see [`pin_sessions`].
@@ -76,7 +76,8 @@
 //! A silo may have several borders, such as one for devices that certificates
 //! name and one for operators with tokens. A marker type of the application's
 //! names each: it is the `B` of [`AuthenticateApi<B>`], [`AuthorizeApi<B>`]
-//! and [`SessionsApi<K, B>`](SessionsApi), and what starts or serves a border
+//! and [`SessionsApi<K, B>`](SessionsApi), or of
+//! [`LocalBorderApi<K, B>`](LocalBorderApi), and what starts or serves a border
 //! takes it. A silo that has one border names it too. See [`Border`].
 //!
 //! Apart between the borders of a silo are the plugs, the sessions with their
@@ -98,8 +99,9 @@
 //!   publishes on a topic of the cloud where [`Exports::publish`] lets it.
 //! - **The cloud calls the edge** through a border of the edge. In a [`Beyond`]
 //!   of their own, the cloud's silos name it for the keys of the edge's
-//!   devices. An edge that keeps its grains on one thread has a `LocalBorder`
-//!   for that (feature `certificate`), which trusts whom it lets in.
+//!   devices. An edge that keeps its grains on one thread has a [`LocalBorder`]
+//!   for that, which asks the same plugs as any border and trusts the domain
+//!   they let in.
 //!
 //! Each silo's routes are in its [`RouteTable`], which its operator's code
 //! replaces while the silo runs: see [`Beyond`](Beyond#changing-routes).
@@ -133,9 +135,8 @@
 //!
 //! All are on by default.
 //!
-//! - `certificate`: `CertificateAuthenticator` and `LocalBorder`, which read
-//!   the identity of a verified client certificate with the `x509-parser`
-//!   crate.
+//! - `certificate`: `CertificateAuthenticator`, which reads the identity of a
+//!   verified client certificate with the `x509-parser` crate.
 //! - `token`: `TokenAuthenticator`, which verifies JSON Web Tokens with the
 //!   `jsonwebtoken` crate and maps their claims to attributes and grants.
 //! - `http`: an HTTP front-end on `axum` that terminates bearer tokens.
@@ -158,7 +159,6 @@ mod exports;
 #[cfg(feature = "http")]
 pub mod http;
 mod identity;
-#[cfg(feature = "certificate")]
 mod local;
 mod routes;
 mod rules;
@@ -210,17 +210,11 @@ pub use identity::Refused;
 pub use identity::Scheme;
 pub use identity::Subject;
 pub use identity::Vouched;
-#[cfg(feature = "certificate")]
 pub use local::Arrived;
-#[cfg(feature = "certificate")]
 pub use local::LocalBorder;
-#[cfg(feature = "certificate")]
 pub use local::LocalBorderApi;
-#[cfg(feature = "certificate")]
 pub use local::LocalBorderConfig;
-#[cfg(feature = "certificate")]
 pub use local::LocalExports;
-#[cfg(feature = "certificate")]
 pub use local::pin_border;
 pub use routes::FindRoute;
 pub use routes::ReplaceRoutes;
