@@ -31,6 +31,7 @@ use crate::cluster::CodecOf;
 use crate::cluster::PeerOf;
 use crate::cluster::encode;
 use crate::context::Client;
+use crate::context::downcast;
 use crate::flavor::SharedRoute;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -125,11 +126,7 @@ pub(crate) enum Offered<S: Silo> {
 /// activation ended first.
 pub(crate) async fn answered<S: Silo>(mut answer: ReplyReceiver<S>) -> Option<Progress> {
     let answer = ChannelsOf::<S>::recv(&mut answer).await?.ok()?;
-    answer
-        .0
-        .downcast::<Progress>()
-        .ok()
-        .map(|progress| *progress)
+    downcast::<Progress>(answer).ok()
 }
 
 /// What a grain answers that can never run the entry at `position`, for

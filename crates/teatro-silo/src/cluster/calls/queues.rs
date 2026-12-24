@@ -674,20 +674,14 @@ impl<S: Silo> Calls<S> {
         };
         let (to, order, until) = (kept.to.clone(), kept.order, kept.until);
         let ends = self.queues.leave(now, until);
-        let pending = call
-            .origin
-            .is_none()
-            .then(|| self.pending.get_mut(&call.id));
-        if let Some(pending) = pending {
-            let waited_for =
-                pending.filter(|pending| ChannelsOf::<S>::room(&pending.reply).is_some());
-            let Some(pending) = waited_for else {
+        if call.origin.is_none() {
+            let pending = self.pending.get(&call.id);
+            if pending.is_none_or(|pending| ChannelsOf::<S>::room(&pending.reply).is_none()) {
                 self.pending.remove(&call.id);
                 self.queues.kept.remove(&call);
                 self.queues.end(call, false);
                 return true;
-            };
-            pending.waiting = false;
+            }
         }
         let word = Allow::Leave {
             call: call.clone(),
@@ -695,15 +689,13 @@ impl<S: Silo> Calls<S> {
             offered,
         };
         if !self.queues.tell(word) {
-            if let Some(pending) = self
-                .pending
-                .get_mut(&call.id)
-                .filter(|_| call.origin.is_none())
-            {
-                pending.waiting = true;
-            }
             self.queues.stuck = true;
             return false;
+        }
+        if call.origin.is_none()
+            && let Some(pending) = self.pending.get_mut(&call.id)
+        {
+            pending.waiting = false;
         }
         self.queues.kept.remove(&call);
         if offered {

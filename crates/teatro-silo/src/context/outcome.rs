@@ -255,13 +255,7 @@ where
     F: Future<Output = ()> + 'static,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
-    Box::new(IntoReply::<S, M, K, R, F> {
-        reply_to,
-        context,
-        task,
-        reply: EncodeReply::acknowledged(),
-        message: PhantomData,
-    })
+    reply_into::<S, M, K, R, F>(reply_to, context, task, EncodeReply::acknowledged())
 }
 
 /// The frame carrying the outcome of a call to grain `reply_to` of `K`, which
