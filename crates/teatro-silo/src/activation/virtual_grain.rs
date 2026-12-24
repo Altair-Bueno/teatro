@@ -199,6 +199,9 @@ where
     }
 }
 
+/// A request for a virtual grain `G`.
+type Asked<G, S> = Envelope<Of<G>, S, Mail<Of<G>, S>>;
+
 /// What the task of an activation works on, in one place that its steps
 /// borrow.
 struct Live<F, G: Grain, S: Route<Of<G>>> {
@@ -207,9 +210,9 @@ struct Live<F, G: Grain, S: Route<Of<G>>> {
     /// it, and the activation must end.
     kept: Option<(G, Option<ETag>)>,
     /// What the grain asked to handle before any other request.
-    first: Option<Envelope<Of<G>, S, Mail<Of<G>, S>>>,
+    first: Option<Asked<G, S>>,
     /// The write that ended a batch of reads.
-    held: Option<Envelope<Of<G>, S, Mail<Of<G>, S>>>,
+    held: Option<Asked<G, S>>,
     inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
     /// Whether `inbox` takes no more.
     closed: bool,

@@ -81,7 +81,7 @@ pub(super) const fn warn_of_short_timeout<S: Silo>(_: &S, _: Duration) {}
 
 /// An interface a silo serves, its version, and which of its keys the silo
 /// may host.
-type Advert<S> = (Fingerprint, u16, Eligibility<S>);
+pub(super) type Advert<S> = (Fingerprint, u16, Eligibility<S>);
 
 /// How one of a silo's advertisements stands in the directory.
 #[derive(Debug, Clone, Copy, Default)]

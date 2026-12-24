@@ -2,7 +2,6 @@
 
 use alloc::boxed::Box;
 use core::any::Any;
-use core::future::Future;
 use core::hash::Hash;
 use core::hash::Hasher;
 use core::time::Duration;

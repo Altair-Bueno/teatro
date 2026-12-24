@@ -38,7 +38,7 @@ use crate::host::Stop;
 pub(super) type Held<S> = (Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, Passage<S>);
 
 /// Where links, or the silo itself, queue what its ingress takes in.
-type Incoming<S> = Inbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
+pub(super) type Incoming<S> = Inbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
 
 /// Requests on their way through the silo's ingress, and the drains that wait
 /// for them.

@@ -666,7 +666,8 @@ where
         flush: Flush<Local>,
         cx: &mut Cx<S, ClockApi<Local>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        ready(Ok(Turns::<Local, S>::flush(self, flush, cx.silo())))
+        Turns::<Local, S>::flush(self, flush, cx.silo());
+        ready(Ok(()))
     }
 }
 
@@ -679,7 +680,8 @@ where
         flush: Flush<Shared>,
         cx: &mut Cx<S, ClockApi<Shared>>,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        ready(Ok(Turns::<Shared, S>::flush(self, flush, cx.silo())))
+        Turns::<Shared, S>::flush(self, flush, cx.silo());
+        ready(Ok(()))
     }
 }
 
@@ -692,7 +694,8 @@ where
         ended: Ended<Local>,
         _: &mut Cx<S, ClockApi<Local>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        ready(Ok(self.ended(&ended)))
+        self.ended(&ended);
+        ready(Ok(()))
     }
 }
 
@@ -705,7 +708,8 @@ where
         ended: Ended<Shared>,
         _: &mut Cx<S, ClockApi<Shared>>,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        ready(Ok(self.ended(&ended)))
+        self.ended(&ended);
+        ready(Ok(()))
     }
 }
 
@@ -718,7 +722,8 @@ where
         Settle { told }: Settle<Local>,
         _: &mut Cx<S, ClockApi<Local>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        ready(Ok(self.settle_for(told)))
+        self.settle_for(told);
+        ready(Ok(()))
     }
 }
 
@@ -731,7 +736,8 @@ where
         Settle { told }: Settle<Shared>,
         _: &mut Cx<S, ClockApi<Shared>>,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        ready(Ok(self.settle_for(told)))
+        self.settle_for(told);
+        ready(Ok(()))
     }
 }
 
@@ -744,7 +750,8 @@ where
         missed: Missed<Local>,
         cx: &mut Cx<S, ClockApi<Local>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        ready(Ok(Turns::<Local, S>::missed(self, missed, cx.silo())))
+        Turns::<Local, S>::missed(self, missed, cx.silo());
+        ready(Ok(()))
     }
 }
 
@@ -757,7 +764,8 @@ where
         missed: Missed<Shared>,
         cx: &mut Cx<S, ClockApi<Shared>>,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        ready(Ok(Turns::<Shared, S>::missed(self, missed, cx.silo())))
+        Turns::<Shared, S>::missed(self, missed, cx.silo());
+        ready(Ok(()))
     }
 }
 
@@ -796,7 +804,8 @@ where
         Tick: Tick,
         cx: &mut Cx<S, ClockApi<Local>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        ready(Ok(Turns::<Local, S>::tick(self, cx.silo())))
+        Turns::<Local, S>::tick(self, cx.silo());
+        ready(Ok(()))
     }
 }
 
@@ -809,7 +818,8 @@ where
         Tick: Tick,
         cx: &mut Cx<S, ClockApi<Shared>>,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        ready(Ok(Turns::<Shared, S>::tick(self, cx.silo())))
+        Turns::<Shared, S>::tick(self, cx.silo());
+        ready(Ok(()))
     }
 }
 

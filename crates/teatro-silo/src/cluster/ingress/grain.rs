@@ -21,8 +21,10 @@ use teatro::Pinned;
 use teatro::runtime::Fingerprint;
 use teatro::system::Allow;
 use teatro::system::CallId;
+use teatro::system::Continuation;
 use teatro::system::DirectoryApi;
 use teatro::system::Frame;
+use teatro::system::Header;
 use teatro::system::IngressApi;
 use teatro::system::IngressApiRequest;
 use teatro::system::Kind;
@@ -37,6 +39,7 @@ use super::Inbound;
 use super::Joins;
 use super::Passage;
 use super::inbound::start;
+use super::membership::Advert;
 use super::membership::Membership;
 use super::membership::alarmed;
 use super::membership::steer;
@@ -54,6 +57,7 @@ use super::relay::Kept;
 use super::relay::Relay;
 use super::relay::Relaying;
 use super::relay::answer_frame;
+use super::requests::Incoming;
 use super::requests::Requests;
 use super::requests::shutting;
 use crate::PinsAll;
@@ -72,14 +76,18 @@ use crate::cluster::Calls;
 use crate::cluster::CallsApi;
 use crate::cluster::GivenBack;
 use crate::cluster::Joining;
+use crate::cluster::Landing;
 use crate::cluster::Loss;
 use crate::cluster::Network;
 use crate::cluster::PeerOf;
 use crate::cluster::Queues;
+use crate::cluster::Served;
+use crate::config::ClusterConfig;
 use crate::config::HostConfig;
 use crate::crash::fatal;
 use crate::delivery;
 use crate::delivery::Delivery;
+use crate::delivery::Need;
 use crate::delivery::Times;
 use crate::delivery::Turn;
 use crate::flavor::Flavor;
@@ -91,6 +99,7 @@ use crate::flavor::Spawns;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::DeadlineReceiver;
+use crate::host::DeadlineSender;
 use crate::host::Done;
 use crate::host::Drained;
 use crate::host::Envelope;
@@ -131,6 +140,29 @@ impl<S: Silo, F> fmt::Debug for Ingress<S, F> {
     }
 }
 
+impl<S: Silo, F> Ingress<S, F> {
+    /// The ingress of the hosts that `served` and `reached` name, and what the
+    /// silo advertises of them.
+    fn open(
+        served: Vec<Served<S>>,
+        reached: Vec<(Fingerprint, Relocate<S>)>,
+    ) -> (Vec<Advert<S>>, Self) {
+        let adverts = served
+            .iter()
+            .map(|served| (served.interface, served.version, served.eligibility))
+            .collect();
+        let ingress = Self {
+            inbound: served
+                .into_iter()
+                .map(|served| (served.interface, served.inbound))
+                .collect(),
+            reached: reached.into_iter().collect(),
+            tasks: PhantomData,
+        };
+        (adverts, ingress)
+    }
+}
+
 impl<S: Silo, F: 'static> Grain for Ingress<S, F> {
     type Interface = IngressApi<BufferOf<S>, PeerOf<S>>;
     type Error = core::convert::Infallible;
@@ -141,6 +173,11 @@ impl<S: Silo, F: 'static> Pinned for Ingress<S, F> {}
 /// What [`shared::network`](crate::shared::network) and
 /// [`local::network`](crate::local::network) ask of what a silo joins a cluster
 /// with: the one bound that lets code generic over the silo call them.
+///
+/// Every [`Joining`] is one on a silo that routes the
+/// [`SpawnApi`](teatro::system::SpawnApi) of `F` and whose binding runs the
+/// tasks of `F`. For [`Shared`](crate::Shared), what the silo holds to serve
+/// other silos must be `Send` too. There is nothing to implement.
 pub trait Connects<S: Silo, F: Flavor>: Sized {
     /// See [`shared::network`](crate::shared::network).
     fn connect(self, boot: &mut Boot<S>) -> Network<S>;
@@ -165,37 +202,17 @@ where
             links,
             directory,
         } = self;
-        let (landing, places, freed) = crate::cluster::Landing::open(Capacity::Unbounded);
-        let (allow, allowed) = ChannelsOf::<S>::channel(Capacity::Unbounded);
-        let queues = Queues::new(
-            me.clone(),
-            config.offers,
-            config.refusal_margin,
-            allow,
-            landing.turns(),
-            freed,
-        );
-        let calls = Calls::<S>::new(
-            config.pending_calls.limit(),
-            config.in_flight.limit(),
-            places,
-            queues,
-        )
-        .pin_all(
-            boot,
-            HostConfig::builder().mailbox(config.calls_mailbox).build(),
-            <CallsApi<S> as GrainInterface>::NAME,
-        );
+        let (calls, landing, allowed) = answering::<F, S>(boot, &me, &config);
         let (mailbox, inbox) = ChannelsOf::<S>::channel(config.ingress_mailbox);
         let (aside, own) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         let (overflow, overflowed) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         let ingress = Host::pinned(HashMap::new(), Some(mailbox));
         let (withdraw, withdrawn) = ChannelsOf::<S>::channel(Capacity::ONE);
-        let (leave, left) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let (depart, left) = ChannelsOf::<S>::channel(Capacity::ONE);
         let (window, windows) = ChannelsOf::<S>::channel(Capacity::ONE);
         let (alarm, alarms) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         let (outlasted, outlasting) = ChannelsOf::<S>::channel(Capacity::Unbounded);
-        let (begin, began) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+        let (announce, began) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         let (serving, serves) = ChannelsOf::<S>::channel(Capacity::ONE);
         let (retire, retired) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         let shutting = shutting(boot);
@@ -216,19 +233,8 @@ where
                 fences,
                 served,
             } = hooks;
-            let adverts = served
-                .iter()
-                .map(|served| (served.interface, served.version, served.eligibility))
-                .collect();
+            let (adverts, ingress) = Ingress::open(served, reached);
             let membership = Membership::<F, S>::new(adverts, lease, renew_every);
-            let grain = Ingress {
-                inbound: served
-                    .into_iter()
-                    .map(|served| (served.interface, served.inbound))
-                    .collect(),
-                reached: reached.into_iter().collect(),
-                tasks: PhantomData,
-            };
             let requests = Requests::new(
                 [inbox, own, overflowed, allowed],
                 (began, serves),
@@ -239,7 +245,7 @@ where
             let ingress = F::task(Running {
                 silo,
                 desk: Desk {
-                    ingress: grain,
+                    ingress,
                     flavor: PhantomData::<F>,
                 },
                 requests,
@@ -255,40 +261,7 @@ where
             });
             F::spawn(silo.binding(), renewing).map_err(|_task| Refused)
         });
-        boot.on_drain(move |_| steer::<S>(withdraw.clone()));
-        let landed_retire = retire.clone();
-        boot.on_replied(move |silo, until: Option<Duration>| {
-            let (told, lost) = ChannelsOf::<S>::channel(Capacity::ONE);
-            let _ingress_gone = ChannelsOf::<S>::try_send(&begin, told);
-            let replied = replied(silo, retire.clone(), lost, until);
-            async move {
-                let cut_short = !replied.await;
-                Drained {
-                    cut_short,
-                    ..Drained::default()
-                }
-            }
-        });
-        boot.on_landed(move |silo, until: Option<Duration>| {
-            let retire = landed_retire.clone();
-            async move {
-                let cut_short = !Desk::<F, S>::landed(silo, retire, until).await;
-                Drained {
-                    cut_short,
-                    ..Drained::default()
-                }
-            }
-        });
-        boot.on_left(move |_, until: Option<Duration>| {
-            if let Some(until) = until {
-                let _membership_gone = ChannelsOf::<S>::try_send(&window, until);
-            }
-            let left = steer::<S>(leave.clone());
-            async move {
-                left.await;
-                Drained::default()
-            }
-        });
+        Desk::<F, S>::hook(boot, announce, window, (withdraw, depart), retire);
         Network {
             me,
             codec,
@@ -310,6 +283,43 @@ where
             overflow,
         }
     }
+}
+
+/// Start the silo's calls grain on the silo `me` as `config` says. Returns its
+/// host, where the links tell it what landed, and where the ingress hears what
+/// it [allows](Allow).
+fn answering<F, S>(
+    boot: &mut Boot<S>,
+    me: &PeerOf<S>,
+    config: &ClusterConfig,
+) -> (Host<CallsApi<S>, S>, Landing<S>, Incoming<S>)
+where
+    F: Flavor,
+    S: Silo,
+    Calls<S>: PinsAll<S, F> + Grain<Interface = CallsApi<S>>,
+{
+    let (landing, places, freed) = Landing::open(Capacity::Unbounded);
+    let (allow, allowed) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+    let queues = Queues::new(
+        me.clone(),
+        config.offers,
+        config.refusal_margin,
+        allow,
+        landing.turns(),
+        freed,
+    );
+    let calls = Calls::<S>::new(
+        config.pending_calls.limit(),
+        config.in_flight.limit(),
+        places,
+        queues,
+    )
+    .pin_all(
+        boot,
+        HostConfig::builder().mailbox(config.calls_mailbox).build(),
+        <CallsApi<S> as GrainInterface>::NAME,
+    );
+    (calls, landing, allowed)
 }
 
 /// The task of the silo's ingress grain.
@@ -369,7 +379,7 @@ duplicate! {
     [
         job; [Running]; [Renewing];
     ]
-    impl<S> Makes<job<Shared, S>> for Shared
+    impl<S> Makes<job<Self, S>> for Shared
     where
         S: Silo + Sync + Route<SpawnApi<SendTask>>,
         S::Binding: Spawn,
@@ -382,14 +392,12 @@ duplicate! {
         Done<S>: Send,
         Stop<S>: Send,
         Envelope<CallsApi<S>, S>: Send,
-        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Mailbox<CallsApi<S>, S>: Send,
         Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Mailbox<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Inbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
     {
-        fn task(task: job<Shared, S>) -> SendTask {
+        fn task(task: job<Self, S>) -> SendTask {
             Box::pin(Job::<Self>::run(task))
         }
     }
@@ -406,6 +414,52 @@ where
     F: Joins<S> + Spawns<S::Binding> + Makes<Relaying<S>>,
     S: Silo + Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
 {
+    /// Have the drains of the silo wait for its ingress, which hears of one on
+    /// `announce` and `retire`, and for the renewal of its lease, which hears
+    /// of it on `withdraw`, `window` and `depart`.
+    fn hook(
+        boot: &mut Boot<S>,
+        announce: Stopper<S>,
+        window: DeadlineSender<S>,
+        (withdraw, depart): (Stopper<S>, Stopper<S>),
+        retire: Stopper<S>,
+    ) {
+        boot.on_drain(move |_| steer::<S>(withdraw.clone()));
+        let landed_retire = retire.clone();
+        boot.on_replied(move |silo, until: Option<Duration>| {
+            let (told, lost) = ChannelsOf::<S>::channel(Capacity::ONE);
+            let _ingress_gone = ChannelsOf::<S>::try_send(&announce, told);
+            let replied = replied(silo, retire.clone(), lost, until);
+            async move {
+                let cut_short = !replied.await;
+                Drained {
+                    cut_short,
+                    ..Drained::default()
+                }
+            }
+        });
+        boot.on_landed(move |silo, until: Option<Duration>| {
+            let retire = landed_retire.clone();
+            async move {
+                let cut_short = !Self::landed(silo, retire, until).await;
+                Drained {
+                    cut_short,
+                    ..Drained::default()
+                }
+            }
+        });
+        boot.on_left(move |_, until: Option<Duration>| {
+            if let Some(until) = until {
+                let _membership_gone = ChannelsOf::<S>::try_send(&window, until);
+            }
+            let left = steer::<S>(depart.clone());
+            async move {
+                left.await;
+                Drained::default()
+            }
+        });
+    }
+
     /// File, deliver or refuse one frame from `from`, or one this
     /// silo retries, as `attempt` says, and tell `receipt` whether
     /// the silo took it. A request it cannot take from a peer is
@@ -477,45 +531,8 @@ where
                 if let Some(receipt) = unserved {
                     took(receipt);
                 }
-                match (header.kind, continuation) {
-                    (Kind::Call(id), _)
-                        if silo.network().is_some_and(|network| network.me == origin) =>
-                    {
-                        Self::file(
-                            silo,
-                            Answer {
-                                id,
-                                reply: Err(error),
-                            },
-                        )
-                        .await;
-                    }
-                    (Kind::Call(id), _) => {
-                        let refusal = answer_frame::<S>(header, id, Err(error));
-                        let answering = Relay::<F, S>::send_frame(
-                            silo,
-                            origin,
-                            refusal,
-                            Sink::owing(Owed::to(held, need)),
-                        );
-                        return try_spawn_detached(silo, answering).err();
-                    }
-                    (Kind::Send, Some(continuation)) => {
-                        let none = outcome_frame::<S>(continuation, Err(error), header.trace);
-                        let _ingress_full =
-                            route_for(silo, none, Sink::owing(Owed::to(held, need)));
-                    }
-                    (
-                        Kind::Send
-                        | Kind::Reply(_)
-                        | Kind::NoReply(..)
-                        | Kind::Outcome
-                        | Kind::NoOutcome(_)
-                        | Kind::Moved,
-                        _,
-                    ) => {}
-                }
-                return None;
+                let owed = (held, need);
+                return Self::unserved(silo, (header, origin), continuation, error, owed).await;
             }
             Kind::Moved => {
                 let reached = self.ingress.reached.get(&frame.header.interface);
@@ -528,6 +545,55 @@ where
         };
         took(receipt);
         Self::file(silo, answer).await;
+        None
+    }
+
+    /// Tell whoever waits for the outcome of the frame that `header` describes
+    /// and `origin` sent that there is none but `error`. Hands back what
+    /// [`receive`](Self::receive) does. The silo's drains wait for it through
+    /// `held`.
+    async fn unserved(
+        silo: &'static S,
+        (header, origin): (Header, PeerOf<S>),
+        continuation: Option<Continuation<BufferOf<S>>>,
+        error: CallError,
+        (held, need): (Hold<S>, Need),
+    ) -> Option<F::Boxed<()>> {
+        match (header.kind, continuation) {
+            (Kind::Call(id), _) if silo.network().is_some_and(|network| network.me == origin) => {
+                Self::file(
+                    silo,
+                    Answer {
+                        id,
+                        reply: Err(error),
+                    },
+                )
+                .await;
+            }
+            (Kind::Call(id), _) => {
+                let refusal = answer_frame::<S>(header, id, Err(error));
+                let answering = Relay::<F, S>::send_frame(
+                    silo,
+                    origin,
+                    refusal,
+                    Sink::owing(Owed::to(held, need)),
+                );
+                return try_spawn_detached(silo, answering).err();
+            }
+            (Kind::Send, Some(continuation)) => {
+                let none = outcome_frame::<S>(continuation, Err(error), header.trace);
+                let _ingress_full = route_for(silo, none, Sink::owing(Owed::to(held, need)));
+            }
+            (
+                Kind::Send
+                | Kind::Reply(_)
+                | Kind::NoReply(..)
+                | Kind::Outcome
+                | Kind::NoOutcome(_)
+                | Kind::Moved,
+                _,
+            ) => {}
+        }
         None
     }
 
@@ -880,7 +946,7 @@ async fn beside<T: Future<Output = ()> + Unpin, W: Future>(
     .await
 }
 
-/// Serving interfaces and joining a cluster, for this flavor.
+/// Joining a cluster, for this flavor.
 pub(super) mod local {
     use super::Boot;
     use super::Connects;
@@ -898,7 +964,7 @@ pub(super) mod local {
     }
 }
 
-/// Serving interfaces and joining a cluster, for this flavor.
+/// Joining a cluster, for this flavor.
 pub(super) mod shared {
     use super::Boot;
     use super::Connects;

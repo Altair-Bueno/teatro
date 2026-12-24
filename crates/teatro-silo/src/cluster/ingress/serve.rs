@@ -58,6 +58,10 @@ pub(crate) struct Served<S: Silo> {
 /// grain live on another silo therefore asks the codec to decode the key
 /// and every message of `I` that may cross silos; [`SiloOnly`] serves
 /// nothing, and asks nothing of the codec.
+///
+/// [`Anywhere`](teatro::Anywhere), [`Worker`](teatro::Worker),
+/// [`NextTo`](teatro::NextTo) and [`SameAs`](teatro::SameAs) all serve in the
+/// same way.
 pub trait Serves<S: Silo, I: GrainInterface, F> {
     /// Serve the grains of `I` an activator hosts, advertising those the
     /// placement lets the silo hold.
