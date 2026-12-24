@@ -387,6 +387,8 @@ async fn settle<S: Silo>(
 
 /// How many entries `channel` keeps. The drain is cut short when it does not
 /// say so within the response timeout, or did not read all of its log yet.
+/// Not counted are entries still waiting to be stored, whose sender did not
+/// hear `Ok` yet.
 async fn kept<S: Silo>(silo: &'static S, channel: Mailbox<ChannelApi<S>, S>) -> Drained {
     let unknown = Kept {
         entries: 0,

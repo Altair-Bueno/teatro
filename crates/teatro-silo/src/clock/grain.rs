@@ -426,6 +426,14 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
 
     /// Tell the drains that wait how many grains were lost, once no other is
     /// left, and let those go when a drain heard.
+    ///
+    /// A drain whose window passed before that counts none of those given up
+    /// until then; the next one waits for the others and counts both. Of
+    /// drains at once, only those that wait as the last is given up count
+    /// them. Grains whose state outlives the silo are not counted, as nothing
+    /// is lost. Nor are those another silo took over without the reminder
+    /// table, which stayed in this silo's store, although their reminders are
+    /// lost.
     pub(super) fn settle(&mut self) {
         if self.index.len() > self.lost {
             return;

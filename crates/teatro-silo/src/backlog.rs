@@ -581,6 +581,19 @@ impl<S: Silo> Glance<S> {
 /// It counts the activations that lost the turns they deferred since `first`,
 /// which an activator is asked as the drain is first polled, and one at least
 /// when the last did so since the drain `began`.
+///
+/// What is unfinished came after the drain counted what it waits for, or the
+/// drain was cut short. A stateless grain counts from when its activation
+/// started, whatever message it waits for, and the messages of a grain this
+/// silo shares count, whichever silo they came from. One accepted after the
+/// look is not counted: only this silo's own grains can still send it, and
+/// so a pinned grain that always has a message on its way to itself never
+/// lets a drain end cleanly.
+///
+/// Turns lost as the drain begins, before its future first runs, may count as
+/// one activation, however many there were. Drains that run at once each tell
+/// of all that was lost while they ran, whichever of them caused it. One whose
+/// window passed may count too few, but is cut short anyway.
 pub(crate) async fn look<S: Silo>(
     silo: &'static S,
     asked: Asker<S>,

@@ -1,5 +1,12 @@
 //! A panic of a grain ends the process, on every binding, as does one of a
 //! loop the silo cannot live without.
+//!
+//! Such loops are the listener, the upkeep and the presence publisher of
+//! teatro-nats, and the lease watch and the presence publisher of
+//! teatro-etcd. A panic in [`Silo::undelivered`](crate::Silo::undelivered), or
+//! in a wake-up the silo's clock hands on while the silo drains, ends the
+//! process too. The last message of the process names what panicked. A future
+//! dropped halfway through a turn did not panic.
 
 use core::future::Future;
 use core::pin::Pin;

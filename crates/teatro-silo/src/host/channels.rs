@@ -122,6 +122,13 @@ pub enum Ask<S: Silo> {
     /// gave up a message of a grain at this instant on the binding's clock.
     /// It says so before it lets go of what the drains wait for, so that their
     /// [`Look`](Self::Look), which comes after, tells them.
+    ///
+    /// That is a message for a virtual grain, one way or a call, whatever its
+    /// deadline: one taken in for a retiring grain or left in its queue that
+    /// no other silo took in time, as when none hosts the grain, or whose link
+    /// never told whether it did, or one queued for a grain that could not be
+    /// loaded or whose `Activated` turn failed. A task that carried the
+    /// outcome of a call gave one up when no grain here took it in time.
     GaveUp(Duration),
     /// What an activation tells its activator, not a drain, before the drains
     /// stop waiting for it: it ends without saving the turns it deferred, lost

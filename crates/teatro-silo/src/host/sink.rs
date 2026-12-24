@@ -423,6 +423,9 @@ impl<S: Silo> Sink<S> {
     /// Whether giving the request up is no loss, as whoever sent it sends it
     /// again, or does without: a firing, the outcome of one, a
     /// [`Due`](crate::reminders::Due), or what the engine sends for its own sake.
+    /// So giving one up does not cut a drain short, unless it is still under
+    /// way as the window passes. A firing is given up as soon as no silo can
+    /// host its grain, and stays in its table to fire again.
     pub(crate) fn expendable(&self) -> bool {
         match &self.outcome {
             None => true,

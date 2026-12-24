@@ -56,6 +56,14 @@ where
     /// activation may have loaded it without the turn. Once the silo
     /// was fenced, a turn is not deferred but saved, as its later
     /// save might come after that.
+    ///
+    /// A silo that did not learn of its fence in time saves as ever. A store
+    /// that checks the entity tag refuses that late save once the next
+    /// activation saved and has not cleared the grain since. A late save
+    /// before that is taken, and the next activation reads what it had loaded
+    /// until its own save or clear conflicts, which fails that turn and
+    /// reloads the grain.
+    ///
     /// Returns the grain and its tag, `None` once cleared, or
     /// `None` when the grain could not be saved or cleared and the
     /// activation must end.

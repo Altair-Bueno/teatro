@@ -34,25 +34,55 @@ use crate::host::call;
 /// What a drain that may take until the instant given waits for once it
 /// retired every activation, one after the other, as each may still hand
 /// something to those after it. Each tells how that went.
+///
+/// The activations retire first, beside the futures of
+/// [`Boot::on_drain`]. All the waits share the end of the drain's window.
+/// Without one each has a limit of its own, the response timeout, and when
+/// the requests of [`replied`](Self::replied) took all of it, the drain
+/// leaves out what pinned grains have queued, [`settled`](Self::settled) and
+/// [`landed`](Self::landed), and is cut short; it leaves out `landed` too when
+/// the waits before it were cut short.
+///
+/// Each drain asks everything anew: a further one waits for the same
+/// activations, those still handing on what they never ran included, and
+/// for what pinned and stateless grains have by then. Dropping the future of
+/// a drain leaves the activations retiring and the lease not ended, and
+/// gives nothing up.
 pub(super) struct Waits<S: Silo> {
     /// The grains with reminders that move to other silos.
     pub(super) moved: Vec<RetireHook<S>>,
-    /// The requests the silo's ingress had.
+    /// The requests from other silos that the silo's ingress had by the time
+    /// the activations ended, and the silo's own that a peer refused or never
+    /// received: each is handed on or answered, and its reply taken by the
+    /// link, those of reads, failures and outcomes, and those of pinned and
+    /// stateless grains, included, as a drain should lose none. A reply of any
+    /// grain lost since the drain began, as a link refused it or the spawner
+    /// or the ingress had no room for it, cuts the drain short.
     pub(super) replied: Vec<RetireHook<S>>,
     /// What activators have queued, and the turns of stateless grains they
-    /// started.
+    /// started: the first that the drain waits for of what grains accepted,
+    /// each of the three counted as the drain gets to it, not what comes
+    /// later.
     pub(super) activators: Vec<Asker<S>>,
-    /// What the other pinned grains have queued.
+    /// What the other pinned grains have queued, waited for after the
+    /// [activators](Self::activators), and then the tasks that carry the
+    /// outcomes of calls answered on this silo, those of the last turns
+    /// included.
     pub(super) pinned: Vec<Asker<S>>,
     /// What pinned grains go on with that is in no mailbox.
     pub(super) settled: Vec<RetireHook<S>>,
     /// The one-way requests and outcomes on their way to other silos.
     pub(super) landed: Vec<RetireHook<S>>,
     /// Where the silo's ingress hears that it takes something from peers no
-    /// more, to hold the end given until what it took of that left.
+    /// more, to hold the end given until what it took of that left. Requests
+    /// are shut before the waits for pinned grains, outcomes just before the
+    /// drain returns.
     pub(super) shutters: Vec<(Shut, Stopper<S>)>,
     /// The end of the silo's lease, as it then holds nothing the cluster
-    /// must know about.
+    /// must know about. The lease is renewed until here, while activations
+    /// retire, replies leave and pinned grains catch up. A silo that let its
+    /// lease lapse, as activations outlasted a window, is not left by a
+    /// later drain either.
     pub(super) left: Vec<RetireHook<S>>,
     /// What is still to be told once all that is over.
     pub(super) drained: Vec<RetireHook<S>>,

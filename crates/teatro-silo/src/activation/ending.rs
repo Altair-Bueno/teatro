@@ -124,7 +124,10 @@ where
     /// Hand the messages queued in `inbox` for the grain `key`,
     /// while its activation retired from a draining silo, on to the
     /// grain's next activation, one after the other, so that they
-    /// reach it in the order they were sent. Each may wait for a
+    /// reach it in the order they were sent, though one sent once
+    /// the activation ended may overtake them. Among them are
+    /// those of the grain's own last turns to itself. Asking where
+    /// the grain lives claims nothing. Each may wait for a
     /// host until `window`, the end of the drains' windows, or the
     /// response timeout after the one before it left, whichever
     /// comes first; once one waited that long, the others are given
@@ -173,7 +176,8 @@ where
     /// beside them what the activator kept for the grain as the silo
     /// drained. Drains wait until each was handed on or given up, and
     /// the activator heard of the latter, those that begin meanwhile
-    /// too.
+    /// too. The `leftovers` are handed on whatever the windows of the
+    /// drains.
     pub(super) async fn end(
         silo: &'static S,
         key: I::Key,
