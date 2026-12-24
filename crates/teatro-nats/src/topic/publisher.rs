@@ -49,25 +49,7 @@ const PUBLISHING: &str = "publishing an item";
 /// `JetStream` stream: one pinned instance per silo serves every key, and
 /// publishes several items at once.
 ///
-/// It answers once the stream confirmed the item, which is then as safe as
-/// the stream: a server that keeps the only copy may still lose it in a
-/// crash. The stream also confirms an item that no consumer wants, and drops
-/// it: there was nobody to hear it.
-///
-/// Until the stream answers, the grain sends the item again every
-/// [`resend_every`](NatsTopicConfig::resend_every), and no longer listens for
-/// the answer to the attempt before. It does so for as long as
-/// [`resend_for`](NatsTopicConfig::resend_for) allows, counted from the start
-/// of the turn. That may be longer than its caller waits, who then hears
-/// `NoReply` while the grain goes on: the item is still stored, or reported as
-/// given up, unless the silo stops first. All attempts carry the same id, by
-/// which the server knows an item it has stored already. A server that
-/// restarted may have forgotten the ids of items that were done with, so
-/// subscribers may hear such an item twice.
-///
-/// An item given up fails the turn, and is reported to
-/// [`Silo::undelivered`]. With [`Loss::Lost`] the stream may still have
-/// stored it.
+/// See [publishing](crate::topic#publishing).
 #[derive(LocalDispatch, Dispatch)]
 pub struct NatsTopic<T, C> {
     jetstream: JetStream,

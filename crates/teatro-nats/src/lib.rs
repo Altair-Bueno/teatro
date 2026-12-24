@@ -12,9 +12,10 @@
 //! | let silos find which of them holds a grain | [`directory`] |
 //! | let silos send each other frames | [`link`] |
 //! | keep one-way messages of a channel until they are handled | [`log`] |
+//! | keep the items of topics until their subscribers heard them | [`topic`] |
 //!
-//! `JetStream` must be on for all but [`link`]. The store, the log and the
-//! directory need nats-server 2.14 or later.
+//! `JetStream` must be on for all but [`link`]. The store, the log, the
+//! directory and the topics need nats-server 2.14 or later.
 //!
 //! # A silo
 //!

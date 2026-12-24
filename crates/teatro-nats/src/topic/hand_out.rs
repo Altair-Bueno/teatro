@@ -127,27 +127,8 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
     /// Hand the items of the topic to their subscribers through `silo` until
     /// `shutdown` resolves.
     ///
-    /// Each type of subscriber is served on its own, and each item too, so a
-    /// slow item holds up others only by the place it takes, as
-    /// [`at_once`](NatsTopicConfig::at_once) and
-    /// [`max_ack_pending`](NatsTopicConfig::max_ack_pending) say. While NATS is
-    /// out of reach this waits for it, and does not end.
-    ///
-    /// Resolve `shutdown` before [draining](teatro_silo::Running::drain) the
-    /// silo, and drain it once this returned: subscribers are reached through
-    /// the silo. No new items are asked for then, those that arrived and were
-    /// not begun go back to the servers, for other silos to have at once, and
-    /// this returns when the subscribers of all items that were begun answered
-    /// or were given up, which without a limit on
-    /// [attempts](teatro_silo::SiloConfig::delivery_attempts) may take for
-    /// ever. An item that does not get back, because NATS is out of reach or
-    /// it was still on its way here, comes to another silo after
-    /// [`ack_wait`](NatsTopicConfig::ack_wait).
-    ///
-    /// Dropping it instead hands the items it was working on out again, on a
-    /// silo that still serves.
-    ///
-    /// A panic while it runs ends the process, as one in a grain does.
+    /// Resolve `shutdown` before draining the silo, and drain it once this
+    /// returned. See [handing items out](crate::topic#handing-items-out).
     pub async fn serve<S>(self, silo: &'static S, shutdown: impl Future<Output = ()> + Send)
     where
         S: SharedSilo,
