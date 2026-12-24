@@ -1,0 +1,8 @@
+---
+source: crates/teatro-nats/src/topic/wire.rs
+expression: "lines.join(\"\\n\")"
+---
+teatro.topic.5921472bdcef9e70.k046c656674
+teatro.topic.5921472bdcef9e70.*
+teatro.topic.057cb029739e32d3.k
+teatro.topic.057cb029739e32d3.*

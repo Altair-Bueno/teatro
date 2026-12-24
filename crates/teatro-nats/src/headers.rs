@@ -27,8 +27,8 @@ use teatro::system::Wanted;
 
 use crate::wire::Peer;
 
-const INTERFACE: &str = "Teatro-Interface";
-const VERSION: &str = "Teatro-Version";
+pub(crate) const INTERFACE: &str = "Teatro-Interface";
+pub(crate) const VERSION: &str = "Teatro-Version";
 pub(crate) const MESSAGE: &str = "Teatro-Message";
 const KIND: &str = "Teatro-Kind";
 const KEY: &str = "Teatro-Key";
@@ -43,7 +43,7 @@ const LEAVE: &str = "Teatro-Leave";
 const HOPS: &str = "Teatro-Hops";
 const PEER: &str = "Teatro-Peer";
 /// The span the frame was sent from, by the name W3C Trace Context gives it.
-const TRACE: &str = "traceparent";
+pub(crate) const TRACE: &str = "traceparent";
 const CONTINUATION_INTERFACE: &str = "Teatro-Continuation-Interface";
 const CONTINUATION_VERSION: &str = "Teatro-Continuation-Version";
 const CONTINUATION_KEY: &str = "Teatro-Continuation-Key";

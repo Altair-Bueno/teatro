@@ -28,13 +28,18 @@ pub(crate) fn outdated(jetstream: &JetStream) -> bool {
     client.try_server_info().is_some() && !client.is_server_compatible(2, 14, 0)
 }
 
-/// Whether a write was refused because another one to its subject was still
-/// undecided, code 10164, which async-nats tells apart only by the source of
-/// its errors. The server that refused it did not store it.
-fn undecided(error: &(dyn Error + 'static)) -> bool {
+/// The code of the server's answer behind `error`, which async-nats keeps
+/// among its sources; `None` when no server answered.
+pub(crate) fn code(error: &(dyn Error + 'static)) -> Option<ErrorCode> {
     iter::successors(Some(error), |&error| error.source())
-        .filter_map(<dyn Error>::downcast_ref::<jetstream::Error>)
-        .any(|error| error.error_code() == ErrorCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT)
+        .find_map(<dyn Error>::downcast_ref::<jetstream::Error>)
+        .map(jetstream::Error::error_code)
+}
+
+/// Whether a write was refused because another one to its subject was still
+/// undecided, code 10164. The server that refused it did not store it.
+fn undecided(error: &(dyn Error + 'static)) -> bool {
+    code(error) == Some(ErrorCode::STREAM_WRONG_LAST_SEQUENCE_CONSTANT)
 }
 
 /// Do `write`, and again after a pause of `every` while it is refused as
