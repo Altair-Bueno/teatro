@@ -85,11 +85,14 @@ use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Delist;
 use teatro::system::Delivery;
+use teatro::system::DirectoryApi;
 use teatro::system::Enlist;
+use teatro::system::IngressApi;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
@@ -99,6 +102,7 @@ use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::Unsubscribe;
 
+use crate::activation::PinsAll;
 use crate::binding::Binding as _;
 use crate::binding::LocalTask;
 use crate::binding::Route;
@@ -108,21 +112,37 @@ use crate::cluster::Awaits;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
 use crate::cluster::Loss;
+use crate::cluster::PeerOf;
 use crate::cluster::Sends;
 use crate::cluster::encode;
 use crate::config::HostConfig;
 use crate::config::SiloConfig;
 use crate::context::Awaiting;
 use crate::context::Cx;
+use crate::delivery::Delivery as Sending;
 use crate::delivery::report;
+use crate::delivery::until;
+use crate::flavor;
+use crate::flavor::Carries;
+use crate::flavor::Crosses;
+use crate::flavor::Flavor;
+use crate::flavor::Job;
+use crate::flavor::Local;
+use crate::flavor::Makes;
+use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::flavor::SharedSilo;
 use crate::host::Boot;
+use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Host;
+use crate::host::Mail;
 use crate::pace::Pace;
 use crate::stored::Stored;
 use crate::stored::StoredConfig;
+use crate::stored::Stores;
+use crate::tuple::Append;
+use crate::tuple::Prepend;
 
 /// The types of subscriber one stream of topic `T` has: the state of the
 /// virtual grain behind [`StreamApi`].
@@ -464,699 +484,1111 @@ impl<T: Topic, S: Silo, F, P, H> fmt::Debug for TopicBuilder<'_, T, S, F, P, H> 
     }
 }
 
-macro_rules! flavor {
-    (
-        $flavor:ident,
-        $handle:ident,
-        $query:ident,
-        $messenger:ident,
-        $caller:ident,
-        $on_silo:ident,
-        $subscriptions:ident,
-        $task:ty,
-        $kind:ty,
-        [$($send:tt)*],
-        [$($common:tt)*],
-        [$($frames:tt)*],
-        [$($forward:tt)*],
-        [$($deliver:tt)*],
-        [$($subscriber:tt)*],
-        [$($spawn:tt)*],
-        [$($spawning:tt)*],
-        [$($sharing:tt)*]
-    ) => {
-        impl<T: Topic, S: Silo> Fanout<T, S, $task> {
-            /// Also know the subscribers of interface `J` that receive items
-            /// as message `R`.
-            #[must_use]
-            pub fn knowing<J, R>(mut self) -> Self
-            where
-                S: Route<SubscribersApi<T, J, R>>,
-                T::Key: Hash,
-                T::Item: Clone,
-                J: Receives<R>,
-                R: Delivery<T>,
-                Anywhere: Awaits<S, SubscribersApi<T, J, R>, Publish<T>>,
-                CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
-                $($common)*
-                $($forward)*
-            {
-                self.types.insert(
-                    SubscriberType::of::<T, J, R>().interface,
-                    |silo, stream, item| {
-                        #[cfg(feature = "tracing")]
-                        let span = crate::trace::detached::<SubscribersApi<T, J, R>, S>(
-                            silo,
-                            &stream,
-                            <Publish<T> as Message>::NAME,
-                        );
-                        let spreading = async move {
-                            let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream);
-                            let to = addressee::<SubscribersApi<T, J, R>, Publish<T>>();
-                            $flavor::insist(silo, to, || {
-                                let key = subscribers.key().clone();
-                                let deadline = crate::delivery::until(silo, None);
-                                let asked = crate::delivery::Delivery::<$kind>::attempt::<S, SubscribersApi<T, J, R>, _>(
-                                    silo,
-                                    Some(deadline),
-                                    key,
-                                    Publish(item.clone()),
-                                );
-                                async move { confirmed(asked.await.map_err(|(_item, loss)| loss)?).await }
-                            })
-                            .await;
-                        };
-                        #[cfg(feature = "tracing")]
-                        let spreading = tracing::Instrument::instrument(spreading, span);
-                        Box::pin(spreading)
-                    },
-                );
-                self
+/// A flavour `F` whose tasks the spawner of a silo `S` takes.
+trait Starts<S: Silo>: Flavor {
+    /// Hand `task` to the silo's spawner, waiting `timeout` for room in its
+    /// mailbox, or without limit when `None`. Hands `task` back when there is
+    /// none.
+    fn spawn(
+        silo: &'static S,
+        timeout: Option<Duration>,
+        task: Self::Boxed<()>,
+    ) -> impl Future<Output = Result<(), Self::Boxed<()>>>;
+
+    /// Hand `task`, which passes an item on to the grain of `to`, to the
+    /// silo's spawner, and report the item lost to it when there is no room.
+    fn pass_on(silo: &'static S, to: Addressee, task: Self::Boxed<()>) -> impl Future<Output = ()> {
+        let spawned = Self::spawn(silo, silo.config().spawn_timeout, task);
+        async move {
+            if spawned.await.is_err() {
+                report(silo, to, Loss::Refused, None);
             }
         }
-
-        impl<T, S> $query<Publish<T>, Cx<S, TopicApi<T>>> for Publisher<T>
-        where
-            T: Topic,
-            S: Silo,
-            Cx<S, TopicApi<T>>: $messenger<StreamApi<T>, Publish<T>>,
-            $($common)*
-        {
-            async fn query(
-                &self,
-                request: Publish<T>,
-                cx: &mut Cx<S, TopicApi<T>>,
-            ) -> Result<(), NoReply> {
-                let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
-                if $messenger::send(cx, &stream, request).await.is_err() {
-                    return Err(NoReply);
-                }
-                Ok(())
-            }
-        }
-
-        impl<T, S> $handle<Enlist, Cx<S, StreamApi<T>>> for Stream<T>
-        where
-            T: Topic,
-            S: Silo,
-            Cx<S, StreamApi<T>>: $on_silo<FanoutApi<T>, Spread<T>> + $on_silo<FanoutApi<T>, Reaches>,
-            $($common)*
-        {
-            async fn handle(
-                &mut self,
-                Enlist(subscribers): Enlist,
-                cx: &mut Cx<S, StreamApi<T>>,
-            ) -> Result<(), NoReply> {
-                let stream = cx.id().key().clone();
-                let reached = $on_silo::<FanoutApi<T>, Reaches>::call_on_silo(
-                    cx,
-                    &stream,
-                    Reaches(subscribers),
-                )
-                .await?;
-                if !reached {
-                    return Err(NoReply);
-                }
-                self.enlist(subscribers);
-                Ok(())
-            }
-        }
-
-        impl<T, S> $handle<Delist, Cx<S, StreamApi<T>>> for Stream<T>
-        where
-            T: Topic,
-            S: Silo,
-            $($common)*
-        {
-            fn handle(
-                &mut self,
-                Delist(subscribers): Delist,
-                _: &mut Cx<S, StreamApi<T>>,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                self.delist(subscribers);
-                ready(Ok(()))
-            }
-        }
-
-        impl<T, S> $query<Publish<T>, Cx<S, StreamApi<T>>> for Stream<T>
-        where
-            T: Topic,
-            S: Silo,
-            Cx<S, StreamApi<T>>: $on_silo<FanoutApi<T>, Spread<T>> + $on_silo<FanoutApi<T>, Reaches>,
-            $($common)*
-        {
-            async fn query(
-                &self,
-                Publish(item): Publish<T>,
-                cx: &mut Cx<S, StreamApi<T>>,
-            ) -> Result<(), NoReply> {
-                if self.types.is_empty() {
-                    return Ok(());
-                }
-                let stream = cx.id().key().clone();
-                let spread = Spread {
-                    item,
-                    types: self.types.clone(),
-                };
-                let _fanout_gone =
-                    $on_silo::<FanoutApi<T>, Spread<T>>::call_on_silo(cx, &stream, spread).await;
-                Ok(())
-            }
-        }
-
-        impl<T, S> $query<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, $task>
-        where
-            T: Topic<Item: Clone>,
-            S: Route<SpawnApi<$task>>,
-            CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
-            $($common)*
-            $($frames)*
-            $($spawn)*
-        {
-            fn query(
-                &self,
-                Reaches(subscribers): Reaches,
-                cx: &mut Cx<S, FanoutApi<T>>,
-            ) -> impl Future<Output = Result<bool, NoReply>> $($send)* {
-                let reached = cx.silo().network().is_some()
-                    || self.types.contains_key(&subscribers.interface);
-                ready(Ok(reached))
-            }
-        }
-
-        impl<T, S> $query<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, $task>
-        where
-            T: Topic<Item: Clone>,
-            S: Route<SpawnApi<$task>>,
-            CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
-            $($common)*
-            $($frames)*
-            $($spawn)*
-        {
-            async fn query(
-                &self,
-                Spread { item, types }: Spread<T>,
-                cx: &mut Cx<S, FanoutApi<T>>,
-            ) -> Result<(), NoReply> {
-                let silo = cx.silo();
-                let stream = cx.id().key().clone();
-                let publishing = |to: SubscriberType| (to.interface, to.version, Fingerprint::message::<Publish<T>>());
-                let mut unknown = Vec::new();
-                for subscribers in types {
-                    match self.types.get(&subscribers.interface) {
-                        Some(forward) => {
-                            let forwarding = forward(silo, stream.clone(), item.clone());
-                            if $flavor::spawn(silo, silo.config().spawn_timeout, forwarding).await.is_err() {
-                                report(silo, publishing(subscribers), Loss::Refused, None);
-                            }
-                        }
-                        None => unknown.push(subscribers),
-                    }
-                }
-                if unknown.is_empty() {
-                    return Ok(());
-                }
-                let Some((key, payload)) = encoded(silo, &stream, &Publish(item)) else {
-                    for subscribers in unknown {
-                        report(silo, publishing(subscribers), Loss::Undecodable, None);
-                    }
-                    return Ok(());
-                };
-                for subscribers in unknown {
-                    let handing = $flavor::hand_over::<S, Publish<T>>(silo, subscribers, key.clone(), payload.clone());
-                    #[cfg(feature = "tracing")]
-                    let handing = tracing::Instrument::instrument(
-                        handing,
-                        crate::trace::detached_to(silo, subscribers.interface, &stream, <Publish<T> as Message>::NAME),
-                    );
-                    let handing: $task = Box::pin(handing);
-                    if $flavor::spawn(silo, silo.config().spawn_timeout, handing).await.is_err() {
-                        report(silo, publishing(subscribers), Loss::Refused, None);
-                    }
-                }
-                Ok(())
-            }
-        }
-
-        impl<T, S, J, M> $handle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
-            for Subscribers<T, J, M>
-        where
-            T: Topic<Item: Clone>,
-            S: Route<J> + Route<SpawnApi<$task>>,
-            J: Receives<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>>,
-            M: Delivery<T> + Message<Reply: Send>,
-            Cx<S, SubscribersApi<T, J, M>>: $caller<StreamApi<T>, Enlist>,
-            $($common)*
-            $($deliver)*
-            $($spawn)*
-        {
-            async fn handle(
-                &mut self,
-                Subscribe { subscriber, context }: Subscribe<J::Key, M::Context>,
-                cx: &mut Cx<S, SubscribersApi<T, J, M>>,
-            ) -> Result<(), NoReply> {
-                let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
-                let enlist = Enlist(SubscriberType::of::<T, J, M>());
-                $caller::call(cx, &stream, enlist)
-                    .await
-                    .map_err(|_| NoReply)?
-                    .await?;
-                self.subscribe(subscriber, context);
-                Ok(())
-            }
-        }
-
-        impl<T, S, J, M> $handle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
-            for Subscribers<T, J, M>
-        where
-            T: Topic<Item: Clone>,
-            S: Route<J> + Route<SpawnApi<$task>>,
-            J: Receives<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>>,
-            M: Delivery<T> + Message<Reply: Send>,
-            Cx<S, SubscribersApi<T, J, M>>: $caller<StreamApi<T>, Enlist>,
-            $($common)*
-            $($deliver)*
-            $($spawn)*
-        {
-            fn handle(
-                &mut self,
-                Unsubscribe { subscriber }: Unsubscribe<J::Key>,
-                _: &mut Cx<S, SubscribersApi<T, J, M>>,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                self.unsubscribe(&subscriber);
-                ready(Ok(()))
-            }
-        }
-
-        impl<T, S, J, M> $query<Publish<T>, Cx<S, SubscribersApi<T, J, M>>> for Subscribers<T, J, M>
-        where
-            T: Topic<Item: Clone>,
-            S: Route<J> + Route<SpawnApi<$task>>,
-            J: Receives<M> + GrainInterface<Key: Hash, Placement: Remote + Sends<S, J, M> + Awaits<S, J, M>>,
-            M: Delivery<T> + Message<Reply: Send>,
-            Cx<S, SubscribersApi<T, J, M>>: $caller<StreamApi<T>, Enlist>,
-            $($common)*
-            $($deliver)*
-            $($spawn)*
-        {
-            fn query(
-                &self,
-                Publish(item): Publish<T>,
-                cx: &mut Cx<S, SubscribersApi<T, J, M>>,
-            ) -> impl Future<Output = Result<(), NoReply>> $($send)* {
-                let silo = cx.silo();
-                let per_task = silo.config().deliveries_per_task.limit().unwrap_or(usize::MAX);
-                #[cfg(feature = "tracing")]
-                let key = cx.id().key().clone();
-                let deliver = move |subscribers: Vec<(J::Key, M::Context)>, item: T::Item| -> $task {
-                    let deliveries = async move {
-                        let item = &item;
-                        let deliver_one = |(subscriber, context): (J::Key, M::Context)| {
-                            let subscriber = GrainId::<J>::new(subscriber);
-                            #[cfg(feature = "tracing")]
-                            let span = crate::trace::detached::<J, S>(silo, subscriber.key(), M::NAME);
-                            let delivering = $flavor::insist(silo, addressee::<J, M>(), move || {
-                                let delivery = M::from((context.clone(), item.clone()));
-                                let key = subscriber.key().clone();
-                                let asked = crate::delivery::Delivery::<$kind>::attempt::<S, J, _>(silo, None, key, delivery);
-                                async move { confirmed(asked.await.map_err(|(_item, loss)| loss)?).await }
-                            });
-                            #[cfg(feature = "tracing")]
-                            let delivering = tracing::Instrument::instrument(delivering, span);
-                            delivering
-                        };
-                        match <[_; 1]>::try_from(subscribers) {
-                            Ok([subscriber]) => Box::pin(deliver_one(subscriber)).await,
-                            Err(subscribers) => {
-                                stream::iter(subscribers)
-                                    .for_each_concurrent(None, deliver_one)
-                                    .await;
-                            }
-                        }
-                    };
-                    #[cfg(feature = "tracing")]
-                    let deliveries = tracing::Instrument::instrument(
-                        deliveries,
-                        crate::trace::detached::<SubscribersApi<T, J, M>, S>(silo, &key, M::NAME),
-                    );
-                    Box::pin(deliveries)
-                };
-                let mut chunks = self
-                    .subscribers
-                    .chunks(per_task)
-                    .map(|subscribers| deliver(subscribers.to_vec(), item.clone()));
-                let first = chunks.next();
-                let others: Vec<$task> = chunks.collect();
-                let deadline = crate::delivery::until(silo, cx.deadline());
-                async move {
-                    let Some(first) = first else {
-                        return Ok(());
-                    };
-                    let task = if others.is_empty() {
-                        first
-                    } else {
-                        $flavor::share_out(silo, first, others)
-                    };
-                    let left = deadline.saturating_sub(silo.binding().now());
-                    if left.is_zero() {
-                        return Err(NoReply);
-                    }
-                    let patience = silo.config().spawn_timeout.map_or(left, |wait| wait.min(left));
-                    $flavor::spawn(silo, Some(patience), task).await.map_err(|_spawner_full| NoReply)
-                }
-            }
-        }
-
-        impl<S, I, T, J, R> $subscriptions<T, J, R> for Cx<S, I>
-        where
-            S: Silo,
-            I: GrainInterface,
-            T: Topic,
-            J: Receives<R> + GrainInterface<Placement: Remote>,
-            R: Delivery<T>,
-            Self: $caller<SubscribersApi<T, J, R>, Subscribe<J::Key, R::Context>>
-                + $caller<SubscribersApi<T, J, R>, Unsubscribe<J::Key>>,
-            $($subscriber)*
-        {
-            fn subscribe(
-                &mut self,
-                stream: &T::Key,
-                subscriber: &GrainId<J>,
-                context: R::Context,
-            ) -> impl Future<Output = Result<(), Undelivered<R::Context>>> $($send)* {
-                let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream.clone());
-                let subscribe = Subscribe {
-                    subscriber: subscriber.key().clone(),
-                    context: context.clone(),
-                };
-                async move {
-                    let subscribed = match $caller::call(self, &subscribers, subscribe).await {
-                        Ok(pending) => pending.await,
-                        Err(undelivered) => Err(undelivered.error()),
-                    };
-                    subscribed.map_err(|error| Undelivered::new(context, error))
-                }
-            }
-
-            fn unsubscribe(
-                &mut self,
-                stream: &T::Key,
-                subscriber: &GrainId<J>,
-            ) -> impl Future<Output = Result<(), Undelivered<()>>> $($send)* {
-                let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream.clone());
-                let unsubscribe = Unsubscribe {
-                    subscriber: subscriber.key().clone(),
-                };
-                async move {
-                    let unsubscribed = match $caller::call(self, &subscribers, unsubscribe).await {
-                        Ok(pending) => pending.await,
-                        Err(undelivered) => Err(undelivered.error()),
-                    };
-                    unsubscribed.map_err(|error| Undelivered::new((), error))
-                }
-            }
-        }
-
-        pub(crate) mod $flavor {
-            use core::hash::Hash;
-
-            use teatro::GrainInterface;
-            use teatro::Receives;
-            use teatro::runtime::Encode;
-            use teatro::system::Delivery;
-            use teatro::system::Publish;
-            use teatro::system::StoreApi;
-            use teatro::system::StreamApi;
-            use teatro::system::SubscribersApi;
-            use teatro::system::Topic;
-            use teatro::Anywhere;
-
-            use super::Fanout;
-            use super::Publisher;
-            use super::Stream;
-            use super::Subscribers;
-            use super::TopicBuilder;
-            use super::TopicConfig;
-            use super::TopicHosts;
-            use crate::activation::$flavor::{HostVirtual, PinAll, host_stored};
-            use crate::binding::Route;
-            use crate::binding::Silo;
-            use crate::cluster::Awaits;
-            use crate::cluster::CodecOf;
-            use crate::host::Boot;
-            use crate::stored::{Stored, StoredConfig, Stores};
-            use crate::tuple::{Append, Prepend};
-            use super::*;
-
-            /// The task that runs `first` and hands `others` to the silo's
-            /// spawner, running itself those the spawner does not take in
-            /// time, all at once: none of them waits for another.
-            pub(crate) fn share_out<S>(silo: &'static S, first: $task, others: Vec<$task>) -> $task
-            where
-                S: Route<SpawnApi<$task>>,
-                $($sharing)*
-            {
-                let sharing = join_all(others.into_iter().map(|task| async move {
-                    let timeout = silo.config().spawn_timeout;
-                    if let Err(task) = spawn(silo, timeout, task).await {
-                        task.await;
-                    }
-                }));
-                Box::pin(async move {
-                    join(first, sharing).await;
-                })
-            }
-
-            /// Hand `task` to the silo's spawner, waiting `timeout` for
-            /// room in its mailbox, or without limit when `None`. Hands
-            /// `task` back when there is none.
-            pub(crate) fn spawn<S, F>(
-                silo: &'static S,
-                timeout: Option<Duration>,
-                task: F,
-            ) -> impl Future<Output = Result<(), F>> $($send)*
-            where
-                S: Route<SpawnApi<F>>,
-                F: Future<Output = ()> + 'static,
-                $($spawning)*
-            {
-                let spawner = Route::<SpawnApi<F>>::host(silo).mailbox(silo, &()).cloned();
-                async move {
-                    let Some(spawner) = spawner else {
-                        return Err(task);
-                    };
-                    crate::delivery::Delivery::<$kind>::offer_for(silo, spawner, timeout, task, |task| {
-                        Envelope::internal((), Run(task).into()).into_mailbox()
-                    })
-                    .await
-                }
-            }
-
-            /// Hand message `M`, encoded as `payload`, to the subscribers of
-            /// type `subscribers` of the stream encoded as `key`, which this
-            /// silo does not know, on the silo the directory names for
-            /// them: a request whose reply confirms it, offered as often as
-            /// the silo's delivery attempts allow.
-            pub(crate) fn hand_over<S, M>(
-                silo: &'static S,
-                subscribers: SubscriberType,
-                key: BufferOf<S>,
-                payload: BufferOf<S>,
-            ) -> impl Future<Output = ()> $($send)*
-            where
-                S: Silo,
-                M: Message,
-                $($frames)*
-            {
-                let to = (subscribers.interface, subscribers.version);
-                let missed = (subscribers.interface, subscribers.version, Fingerprint::message::<M>());
-                insist(silo, missed, move || {
-                    let called = crate::delivery::Delivery::<$kind>::call_unrouted::<S, M>(silo, to, key.clone(), payload.clone());
-                    async move { confirmed(called.await?).await }
-                })
-            }
-
-            /// Offer an item to the grain of `to` with `offer` until it is
-            /// taken or the silo's delivery attempts run out, then give it
-            /// up.
-            pub(crate) async fn insist<S, F>(silo: &'static S, to: Addressee, offer: impl FnMut() -> F)
-            where
-                S: Silo,
-                F: Future<Output = Result<(), Loss>>,
-            {
-                let now = silo.binding().now().as_nanos();
-                let now = u64::try_from(now).unwrap_or(u64::MAX);
-                let seed = silo.network().map_or(0, |network| {
-                    network.seed.mix(crate::seed::Domain::Pace, &[now])
-                });
-                let sleep = |wait| silo.binding().sleep(wait);
-                if let Err(loss) = retry(silo.config(), seed, sleep, offer).await {
-                    report(silo, to, loss, None);
-                }
-            }
-
-            /// Host the publisher and the streams of topic `T`, storing
-            /// the streams and the subscribers added later in the grains
-            /// `stores` hands out. Add each type of subscriber with
-            /// [`subscriber`](TopicBuilder::subscriber), then
-            /// [`finish`](TopicBuilder::finish) to host the fanout.
-            pub fn topic<T, S, P>(
-                boot: &mut Boot<S>,
-                config: TopicConfig,
-                stores: P,
-            ) -> TopicBuilder<'_, T, S, $task, P>
-            where
-                T: Topic,
-                S: Silo,
-                Publisher<T>: PinAll<S, Interface = TopicApi<T>>,
-                Stream<T>: HostVirtual<S, Interface = StreamApi<T>, Mail = <StreamApi<T> as GrainInterface>::Request>,
-                P: Stores<Stream<T>, Grain: PinAll<S, Interface = StoreApi<Stream<T>>>>,
-            {
-                let publisher = <Publisher<T> as PinAll<S>>::hosted(Publisher::default(), boot, config.publisher);
-                let streams = host_stored::<Stream<T>, S, &P>(boot, config.streams, &stores);
-                TopicBuilder {
-                    boot,
-                    stores,
-                    fanout: Fanout::default(),
-                    publisher,
-                    streams,
-                    config: config.fanout,
-                    subscribers: (),
-                }
-            }
-
-            impl<'b, T: Topic, S: Silo, P, H> TopicBuilder<'b, T, S, $task, P, H> {
-                /// Host the subscribers of interface `J` that receive items
-                /// as message `R`, and let the fanout know them.
-                pub fn subscriber<J, R>(
-                    self,
-                    config: StoredConfig,
-                ) -> TopicBuilder<
-                    'b,
-                    T,
-                    S,
-                    $task,
-                    P,
-                    <H as Append<Stored<Subscribers<T, J, R>, S, <Subscribers<T, J, R> as HostVirtual<S>>::Mail>>>::Appended,
-                >
-                where
-                    S: Route<SubscribersApi<T, J, R>>,
-                    T::Key: Hash,
-                    T::Item: Clone,
-                    J: Receives<R>,
-                    R: Delivery<T>,
-                    Anywhere: Awaits<S, SubscribersApi<T, J, R>, Publish<T>>,
-                    CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
-                    Subscribers<T, J, R>: HostVirtual<S, Interface = SubscribersApi<T, J, R>>,
-                    P: Stores<Subscribers<T, J, R>, Grain: PinAll<S, Interface = StoreApi<Subscribers<T, J, R>>>>,
-                    H: Append<Stored<Subscribers<T, J, R>, S, <Subscribers<T, J, R> as HostVirtual<S>>::Mail>>,
-                    $($common)*
-                    $($forward)*
-                {
-                    let Self { boot, stores, fanout, publisher, streams, config: fanout_config, subscribers } = self;
-                    let hosts = host_stored::<Subscribers<T, J, R>, S, &P>(boot, config, &stores);
-                    TopicBuilder {
-                        boot,
-                        stores,
-                        fanout: fanout.knowing::<J, R>(),
-                        publisher,
-                        streams,
-                        config: fanout_config,
-                        subscribers: subscribers.append(hosts),
-                    }
-                }
-
-                /// Host the fanout, which knows every type of subscriber
-                /// added, and return the hosts of the topic followed by
-                /// those of each type of subscriber, in the order they were
-                /// added: the hosts of the topic alone without subscribers,
-                /// a pair with one type, and so on.
-                pub fn finish(self) -> <H as Prepend<TopicHosts<T, S>>>::Prepended
-                where
-                    Fanout<T, S, $task>: PinAll<S, Interface = FanoutApi<T>>,
-                    H: Prepend<TopicHosts<T, S>>,
-                {
-                    let topic = TopicHosts {
-                        fanout: <Fanout<T, S, $task> as PinAll<S>>::hosted(self.fanout, self.boot, self.config),
-                        publisher: self.publisher,
-                        streams: self.streams,
-                    };
-                    self.subscribers.prepend(topic)
-                }
-            }
-        }
-    };
+    }
 }
 
-flavor!(
-    local,
-    LocalHandle,
-    LocalQuery,
-    LocalMessenger,
-    LocalCaller,
-    LocalOnSilo,
-    LocalSubscriptions,
-    LocalTask,
-    crate::flavor::Local,
-    [],
-    [],
-    [],
-    [],
-    [],
-    [],
-    [],
-    [],
-    []
-);
+/// What the spawner of `S` reads, for tasks of flavour `F`.
+type Spawning<F, S> =
+    Envelope<SpawnApi<<F as Flavor>::Boxed<()>>, S, Mail<SpawnApi<<F as Flavor>::Boxed<()>>, S>>;
 
-flavor!(
-    shared,
-    Handle,
-    Query,
-    Messenger,
-    Caller,
-    OnSilo,
-    Subscriptions,
-    SendTask,
-    crate::flavor::Shared,
-    [+ Send],
-    [
-        S: Sync,
-        T::Key: Send + Sync,
-        T::Item: Send,
-    ],
-    [
-        S: SharedSilo,
-    ],
-    [
-        S: SharedRoute<SubscribersApi<T, J, R>>,
-        T::Item: Sync,
-    ],
-    [
-        S: SharedRoute<J>,
-        T::Item: Sync,
-        J::Key: Send + Sync,
-        M: Send,
-        M::Context: Send + Sync,
-    ],
-    [
-        S: Sync,
-        T::Key: Send + Sync,
-        J::Key: Send,
-        R::Context: Send,
-        Self: Send,
-    ],
-    [
-        S: SharedRoute<SpawnApi<SendTask>>,
-    ],
-    [
-        S: SharedRoute<SpawnApi<F>>,
-        F: Send,
-    ],
-    [
-        S: SharedRoute<SpawnApi<SendTask>>,
-    ]
-);
+impl<F, S> Starts<S> for F
+where
+    F: Flavor + Carries<Spawning<F, S>, ChannelsOf<S>>,
+    S: Route<SpawnApi<F::Boxed<()>>>,
+{
+    fn spawn(
+        silo: &'static S,
+        timeout: Option<Duration>,
+        task: F::Boxed<()>,
+    ) -> impl Future<Output = Result<(), F::Boxed<()>>> {
+        let spawner = Route::<SpawnApi<F::Boxed<()>>>::host(silo)
+            .mailbox(silo, &())
+            .cloned();
+        async move {
+            let Some(spawner) = spawner else {
+                return Err(task);
+            };
+            Sending::<F>::offer_for(silo, spawner, timeout, task, |task| {
+                Envelope::internal((), Run(task).into()).into_mailbox()
+            })
+            .await
+        }
+    }
+}
+
+/// Offer an item to the grain of `to` with `offer` until it is taken or the
+/// silo's delivery attempts run out, then give it up.
+async fn insist<S, W>(silo: &'static S, to: Addressee, offer: impl FnMut() -> W)
+where
+    S: Silo,
+    W: Future<Output = Result<(), Loss>>,
+{
+    let now = silo.binding().now().as_nanos();
+    let now = u64::try_from(now).unwrap_or(u64::MAX);
+    let seed = silo.network().map_or(0, |network| {
+        network.seed.mix(crate::seed::Domain::Pace, &[now])
+    });
+    let sleep = |wait| silo.binding().sleep(wait);
+    if let Err(loss) = retry(silo.config(), seed, sleep, offer).await {
+        report(silo, to, loss, None);
+    }
+}
+
+/// The reply to `call`, once made and answered.
+async fn replied<M, R, P>(
+    call: impl Future<Output = Result<P, Undelivered<M>>>,
+) -> Result<R, CallError>
+where
+    P: Future<Output = Result<R, CallError>>,
+{
+    match call.await {
+        Ok(pending) => pending.await,
+        Err(undelivered) => Err(undelivered.error()),
+    }
+}
+
+impl<T, S> LocalQuery<Publish<T>, Cx<S, TopicApi<T>>> for Publisher<T>
+where
+    T: Topic,
+    S: Silo,
+    Cx<S, TopicApi<T>>: LocalMessenger<StreamApi<T>, Publish<T>>,
+{
+    async fn query(&self, request: Publish<T>, cx: &mut Cx<S, TopicApi<T>>) -> Result<(), NoReply> {
+        let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
+        let sent = LocalMessenger::send(cx, &stream, request).await;
+        sent.map_err(|_undelivered| NoReply)
+    }
+}
+
+impl<T, S> Query<Publish<T>, Cx<S, TopicApi<T>>> for Publisher<T>
+where
+    T: Topic<Key: Send + Sync, Item: Send>,
+    S: Silo + Sync,
+    Cx<S, TopicApi<T>>: Messenger<StreamApi<T>, Publish<T>>,
+{
+    async fn query(&self, request: Publish<T>, cx: &mut Cx<S, TopicApi<T>>) -> Result<(), NoReply> {
+        let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
+        let sent = Messenger::send(cx, &stream, request).await;
+        sent.map_err(|_undelivered| NoReply)
+    }
+}
+
+impl<T: Topic> Stream<T> {
+    /// Enlist `subscribers` if the fanout said that items `reached` them.
+    fn enlist_reached(
+        &mut self,
+        subscribers: SubscriberType,
+        reached: Result<bool, CallError>,
+    ) -> Result<(), NoReply> {
+        if !reached? {
+            return Err(NoReply);
+        }
+        self.enlist(subscribers);
+        Ok(())
+    }
+
+    /// What the fanout is asked for `item`: nothing without subscribers.
+    fn spread(&self, item: T::Item) -> Option<Spread<T>> {
+        (!self.types.is_empty()).then(|| Spread {
+            item,
+            types: self.types.clone(),
+        })
+    }
+}
+
+impl<T, S> LocalHandle<Enlist, Cx<S, StreamApi<T>>> for Stream<T>
+where
+    T: Topic,
+    S: Silo,
+    Cx<S, StreamApi<T>>: LocalOnSilo<FanoutApi<T>, Reaches>,
+{
+    async fn handle(
+        &mut self,
+        Enlist(subscribers): Enlist,
+        cx: &mut Cx<S, StreamApi<T>>,
+    ) -> Result<(), NoReply> {
+        let stream = cx.id().key().clone();
+        let reached = LocalOnSilo::call_on_silo(cx, &stream, Reaches(subscribers)).await;
+        self.enlist_reached(subscribers, reached)
+    }
+}
+
+impl<T, S> Handle<Enlist, Cx<S, StreamApi<T>>> for Stream<T>
+where
+    T: Topic<Key: Send + Sync>,
+    S: Silo + Sync,
+    Cx<S, StreamApi<T>>: OnSilo<FanoutApi<T>, Reaches>,
+{
+    async fn handle(
+        &mut self,
+        Enlist(subscribers): Enlist,
+        cx: &mut Cx<S, StreamApi<T>>,
+    ) -> Result<(), NoReply> {
+        let stream = cx.id().key().clone();
+        let reached = OnSilo::call_on_silo(cx, &stream, Reaches(subscribers)).await;
+        self.enlist_reached(subscribers, reached)
+    }
+}
+
+impl<T: Topic, S: Silo> LocalHandle<Delist, Cx<S, StreamApi<T>>> for Stream<T> {
+    fn handle(
+        &mut self,
+        Delist(subscribers): Delist,
+        _: &mut Cx<S, StreamApi<T>>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.delist(subscribers);
+        ready(Ok(()))
+    }
+}
+
+impl<T: Topic, S: Silo> Handle<Delist, Cx<S, StreamApi<T>>> for Stream<T> {
+    fn handle(
+        &mut self,
+        Delist(subscribers): Delist,
+        _: &mut Cx<S, StreamApi<T>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.delist(subscribers);
+        ready(Ok(()))
+    }
+}
+
+impl<T, S> LocalQuery<Publish<T>, Cx<S, StreamApi<T>>> for Stream<T>
+where
+    T: Topic,
+    S: Silo,
+    Cx<S, StreamApi<T>>: LocalOnSilo<FanoutApi<T>, Spread<T>>,
+{
+    async fn query(
+        &self,
+        Publish(item): Publish<T>,
+        cx: &mut Cx<S, StreamApi<T>>,
+    ) -> Result<(), NoReply> {
+        if let Some(spread) = self.spread(item) {
+            let stream = cx.id().key().clone();
+            let _fanout_gone = LocalOnSilo::call_on_silo(cx, &stream, spread).await;
+        }
+        Ok(())
+    }
+}
+
+impl<T, S> Query<Publish<T>, Cx<S, StreamApi<T>>> for Stream<T>
+where
+    T: Topic<Key: Send + Sync, Item: Send>,
+    S: Silo + Sync,
+    Cx<S, StreamApi<T>>: OnSilo<FanoutApi<T>, Spread<T>>,
+{
+    async fn query(
+        &self,
+        Publish(item): Publish<T>,
+        cx: &mut Cx<S, StreamApi<T>>,
+    ) -> Result<(), NoReply> {
+        if let Some(spread) = self.spread(item) {
+            let stream = cx.id().key().clone();
+            let _fanout_gone = OnSilo::call_on_silo(cx, &stream, spread).await;
+        }
+        Ok(())
+    }
+}
+
+/// The task offering `item` to `subscribers`, the grain of a stream for one
+/// type of subscriber this silo knows.
+struct Forwarding<S: Silo, T: Topic, J: Receives<R>, R: Delivery<T>> {
+    silo: &'static S,
+    subscribers: GrainId<SubscribersApi<T, J, R>>,
+    item: T::Item,
+}
+
+impl<F, S, T, J, R> Job<F> for Forwarding<S, T, J, R>
+where
+    F: Crosses<S> + flavor::Reaches<SubscribersApi<T, J, R>, S, Mail<SubscribersApi<T, J, R>, S>>,
+    S: Route<SubscribersApi<T, J, R>>,
+    T: Topic<Key: Hash, Item: Clone>,
+    J: Receives<R>,
+    R: Delivery<T>,
+    Anywhere: Awaits<S, SubscribersApi<T, J, R>, Publish<T>>,
+    CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+{
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        let Self {
+            silo,
+            subscribers,
+            item,
+        } = self;
+        #[cfg(feature = "tracing")]
+        let span = crate::trace::detached::<SubscribersApi<T, J, R>, S>(
+            silo,
+            subscribers.key(),
+            <Publish<T> as Message>::NAME,
+        );
+        let forwarding = async move {
+            let to = addressee::<SubscribersApi<T, J, R>, Publish<T>>();
+            insist(silo, to, || {
+                let key = subscribers.key().clone();
+                let deadline = Some(until(silo, None));
+                let item = Publish(item.clone());
+                let asked = Sending::<F>::attempt::<S, SubscribersApi<T, J, R>, _>(
+                    silo, deadline, key, item,
+                );
+                async move { confirmed(asked.await.map_err(|(_item, loss)| loss)?).await }
+            })
+            .await;
+        };
+        #[cfg(feature = "tracing")]
+        let forwarding = tracing::Instrument::instrument(forwarding, span);
+        forwarding
+    }
+}
+
+impl<S, T, J, R> Makes<Forwarding<S, T, J, R>> for Shared
+where
+    S: SharedRoute<SubscribersApi<T, J, R>>,
+    T: Topic<Key: Hash + Send + Sync, Item: Clone + Send + Sync>,
+    J: Receives<R>,
+    R: Delivery<T>,
+    Anywhere: Awaits<S, SubscribersApi<T, J, R>, Publish<T>>,
+    CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+{
+    fn task(job: Forwarding<S, T, J, R>) -> SendTask {
+        Box::pin(Job::<Self>::run(job))
+    }
+}
+
+/// The grain of a stream for one type of subscriber, which the [`Fanout`] of
+/// a silo `S` passes the items of topic `T` on to in tasks of flavour `F`:
+/// what [`Fanout::knowing`] and [`TopicBuilder::subscriber`] ask of a type.
+///
+/// Every [`Subscribers`] grain whose interface `S` routes is one, when the
+/// key of the topic is [`Hash`], its item is [`Clone`] and the codec of the
+/// silo encodes both. For [`Shared`](crate::Shared), what the topic and the
+/// silo hold must be `Send` too. There is nothing to implement.
+pub trait Forwards<T: Topic, S: Silo, F: Flavor> {
+    /// The task offering `item` of `stream` to the grain of that stream.
+    fn forward(silo: &'static S, stream: T::Key, item: T::Item) -> F::Boxed<()>;
+}
+
+impl<F, S, T, J, R> Forwards<T, S, F> for Subscribers<T, J, R>
+where
+    F: Makes<Forwarding<S, T, J, R>>,
+    S: Silo,
+    T: Topic,
+    J: Receives<R>,
+    R: Delivery<T>,
+{
+    fn forward(silo: &'static S, stream: T::Key, item: T::Item) -> F::Boxed<()> {
+        F::task(Forwarding {
+            silo,
+            subscribers: GrainId::new(stream),
+            item,
+        })
+    }
+}
+
+/// The task handing `item` to the grain `to` of the stream encoded as `key`,
+/// for a type of subscriber this silo does not know, on the silo the
+/// directory names for it: a request whose reply confirms it, offered as
+/// often as the silo's delivery attempts allow.
+struct HandingOver<S: Silo, T> {
+    silo: &'static S,
+    to: Addressee,
+    key: BufferOf<S>,
+    item: BufferOf<S>,
+    topic: PhantomData<fn() -> T>,
+    #[cfg(feature = "tracing")]
+    span: tracing::Span,
+}
+
+impl<F, S, T> Job<F> for HandingOver<S, T>
+where
+    F: Crosses<S>
+        + 'static
+        + Carries<Envelope<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>
+        + Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>,
+    S: Silo,
+    T: Topic,
+{
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        let Self {
+            silo,
+            to,
+            key,
+            item,
+            #[cfg(feature = "tracing")]
+            span,
+            ..
+        } = self;
+        let (interface, version, _) = to;
+        let handing = insist(silo, to, move || {
+            let called = Sending::<F>::call_unrouted::<S, Publish<T>>(
+                silo,
+                (interface, version),
+                key.clone(),
+                item.clone(),
+            );
+            async move { confirmed(called.await?).await }
+        });
+        #[cfg(feature = "tracing")]
+        let handing = tracing::Instrument::instrument(handing, span);
+        handing
+    }
+}
+
+impl<S: SharedSilo, T: Topic> Makes<HandingOver<S, T>> for Shared {
+    fn task(job: HandingOver<S, T>) -> SendTask {
+        Box::pin(Job::<Self>::run(job))
+    }
+}
+
+impl<T: Topic, S: Silo, K> Fanout<T, S, K> {
+    /// [`knowing`](Fanout::knowing), for the flavour `F` whose tasks are `K`.
+    fn know<F, J, R>(mut self) -> Self
+    where
+        F: Flavor<Boxed<()> = K>,
+        J: Receives<R>,
+        R: Delivery<T>,
+        Subscribers<T, J, R>: Forwards<T, S, F>,
+    {
+        self.types.insert(
+            SubscriberType::of::<T, J, R>().interface,
+            <Subscribers<T, J, R> as Forwards<T, S, F>>::forward,
+        );
+        self
+    }
+
+    /// Whether items get from `silo` to `subscribers`.
+    fn reaches(&self, silo: &'static S, subscribers: SubscriberType) -> bool {
+        silo.network().is_some() || self.types.contains_key(&subscribers.interface)
+    }
+
+    /// Start a task for each type in `spread`, passing its item on to the
+    /// subscribers of `stream`.
+    async fn spread<F>(&self, silo: &'static S, stream: T::Key, Spread { item, types }: Spread<T>)
+    where
+        F: Flavor<Boxed<()> = K> + Starts<S> + Makes<HandingOver<S, T>>,
+        T::Item: Clone,
+        CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+    {
+        let publishing = |to: SubscriberType| {
+            let publish = Fingerprint::message::<Publish<T>>();
+            (to.interface, to.version, publish)
+        };
+        let mut unknown = Vec::new();
+        for subscribers in types {
+            match self.types.get(&subscribers.interface) {
+                Some(forward) => {
+                    let forwarding = forward(silo, stream.clone(), item.clone());
+                    F::pass_on(silo, publishing(subscribers), forwarding).await;
+                }
+                None => unknown.push(subscribers),
+            }
+        }
+        if unknown.is_empty() {
+            return;
+        }
+        let Some((key, item)) = encoded(silo, &stream, &Publish(item)) else {
+            for subscribers in unknown {
+                report(silo, publishing(subscribers), Loss::Undecodable, None);
+            }
+            return;
+        };
+        for subscribers in unknown {
+            let to = publishing(subscribers);
+            let handing = F::task(HandingOver {
+                silo,
+                to,
+                key: key.clone(),
+                item: item.clone(),
+                topic: PhantomData,
+                #[cfg(feature = "tracing")]
+                span: crate::trace::detached_to(
+                    silo,
+                    subscribers.interface,
+                    &stream,
+                    <Publish<T> as Message>::NAME,
+                ),
+            });
+            F::pass_on(silo, to, handing).await;
+        }
+    }
+}
+
+impl<T: Topic, S: Silo> Fanout<T, S, LocalTask> {
+    /// Also know the subscribers of interface `J` that receive items as
+    /// message `R`.
+    #[must_use]
+    pub fn knowing<J, R>(self) -> Self
+    where
+        J: Receives<R>,
+        R: Delivery<T>,
+        Subscribers<T, J, R>: Forwards<T, S, Local>,
+    {
+        self.know::<Local, J, R>()
+    }
+}
+
+impl<T: Topic, S: Silo> Fanout<T, S, SendTask> {
+    /// Also know the subscribers of interface `J` that receive items as
+    /// message `R`.
+    #[must_use]
+    pub fn knowing<J, R>(self) -> Self
+    where
+        J: Receives<R>,
+        R: Delivery<T>,
+        Subscribers<T, J, R>: Forwards<T, S, Shared>,
+    {
+        self.know::<Shared, J, R>()
+    }
+}
+
+impl<T: Topic, S: Silo> LocalQuery<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, LocalTask> {
+    fn query(
+        &self,
+        Reaches(subscribers): Reaches,
+        cx: &mut Cx<S, FanoutApi<T>>,
+    ) -> impl Future<Output = Result<bool, NoReply>> {
+        ready(Ok(self.reaches(cx.silo(), subscribers)))
+    }
+}
+
+impl<T: Topic, S: Silo> Query<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, SendTask> {
+    fn query(
+        &self,
+        Reaches(subscribers): Reaches,
+        cx: &mut Cx<S, FanoutApi<T>>,
+    ) -> impl Future<Output = Result<bool, NoReply>> + Send {
+        ready(Ok(self.reaches(cx.silo(), subscribers)))
+    }
+}
+
+impl<T, S> LocalQuery<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, LocalTask>
+where
+    T: Topic<Item: Clone>,
+    S: Route<SpawnApi<LocalTask>>,
+    CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+{
+    async fn query(&self, spread: Spread<T>, cx: &mut Cx<S, FanoutApi<T>>) -> Result<(), NoReply> {
+        let stream = cx.id().key().clone();
+        self.spread::<Local>(cx.silo(), stream, spread).await;
+        Ok(())
+    }
+}
+
+impl<T, S> Query<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, SendTask>
+where
+    T: Topic<Key: Send + Sync, Item: Clone + Send>,
+    S: SharedRoute<SpawnApi<SendTask>>,
+    CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+{
+    async fn query(&self, spread: Spread<T>, cx: &mut Cx<S, FanoutApi<T>>) -> Result<(), NoReply> {
+        let stream = cx.id().key().clone();
+        self.spread::<Shared>(cx.silo(), stream, spread).await;
+        Ok(())
+    }
+}
+
+/// The task sending `item` as message `M` to each of `subscribers`, all at
+/// once.
+struct Delivering<S: Silo, T: Topic, J: GrainInterface, M: Delivery<T>> {
+    silo: &'static S,
+    subscribers: Vec<(J::Key, M::Context)>,
+    item: T::Item,
+    #[cfg(feature = "tracing")]
+    span: tracing::Span,
+}
+
+impl<F, S, T, J, M> Job<F> for Delivering<S, T, J, M>
+where
+    F: Crosses<S> + flavor::Reaches<J, S, Mail<J, S>>,
+    S: Route<J>,
+    T: Topic<Item: Clone>,
+    J: Receives<M> + GrainInterface<Key: Hash, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
+    M: Delivery<T> + Message<Reply: Send>,
+{
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        let Self {
+            silo,
+            subscribers,
+            item,
+            #[cfg(feature = "tracing")]
+            span,
+        } = self;
+        let deliveries = async move {
+            let item = &item;
+            let deliver_one = |(subscriber, context): (J::Key, M::Context)| {
+                let subscriber = GrainId::<J>::new(subscriber);
+                #[cfg(feature = "tracing")]
+                let span = crate::trace::detached::<J, S>(silo, subscriber.key(), M::NAME);
+                let delivering = insist(silo, addressee::<J, M>(), move || {
+                    let delivery = M::from((context.clone(), item.clone()));
+                    let key = subscriber.key().clone();
+                    let asked = Sending::<F>::attempt::<S, J, _>(silo, None, key, delivery);
+                    async move { confirmed(asked.await.map_err(|(_item, loss)| loss)?).await }
+                });
+                #[cfg(feature = "tracing")]
+                let delivering = tracing::Instrument::instrument(delivering, span);
+                delivering
+            };
+            match <[_; 1]>::try_from(subscribers) {
+                Ok([subscriber]) => Box::pin(deliver_one(subscriber)).await,
+                Err(subscribers) => {
+                    stream::iter(subscribers)
+                        .for_each_concurrent(None, deliver_one)
+                        .await;
+                }
+            }
+        };
+        #[cfg(feature = "tracing")]
+        let deliveries = tracing::Instrument::instrument(deliveries, span);
+        deliveries
+    }
+}
+
+impl<S, T, J, M> Makes<Delivering<S, T, J, M>> for Shared
+where
+    S: SharedRoute<J>,
+    T: Topic<Item: Clone + Send + Sync>,
+    J: Receives<M>
+        + GrainInterface<Key: Hash + Send + Sync, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
+    M: Delivery<T, Context: Send + Sync> + Message<Reply: Send> + Send,
+{
+    fn task(job: Delivering<S, T, J, M>) -> SendTask {
+        Box::pin(Job::<Self>::run(job))
+    }
+}
+
+/// The task that runs `first` and hands `others` to the silo's spawner,
+/// running itself those the spawner does not take in time, all at once: none
+/// of them waits for another.
+struct SharingOut<F: Flavor, S: Silo> {
+    silo: &'static S,
+    first: F::Boxed<()>,
+    others: Vec<F::Boxed<()>>,
+}
+
+impl<F: Starts<S>, S: Silo> Job<F> for SharingOut<F, S> {
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        let Self {
+            silo,
+            first,
+            others,
+        } = self;
+        let sharing = join_all(others.into_iter().map(|task| async move {
+            let timeout = silo.config().spawn_timeout;
+            if let Err(task) = F::spawn(silo, timeout, task).await {
+                task.await;
+            }
+        }));
+        async move {
+            join(first, sharing).await;
+        }
+    }
+}
+
+impl<S: SharedRoute<SpawnApi<SendTask>>> Makes<SharingOut<Self, S>> for Shared {
+    fn task(job: SharingOut<Self, S>) -> SendTask {
+        Box::pin(Job::<Self>::run(job))
+    }
+}
+
+impl<T: Topic, J: Receives<M>, M: Delivery<T>> Subscribers<T, J, M> {
+    /// Hand `item`, for every subscriber, to one task.
+    fn publish<F, S>(
+        &self,
+        item: &T::Item,
+        cx: &Cx<S, SubscribersApi<T, J, M>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + use<F, S, T, J, M>
+    where
+        F: Starts<S> + Makes<Delivering<S, T, J, M>> + Makes<SharingOut<F, S>>,
+        S: Silo,
+        T::Item: Clone,
+    {
+        let silo = cx.silo();
+        let per_task = silo.config().deliveries_per_task.limit();
+        let mut tasks =
+            self.subscribers
+                .chunks(per_task.unwrap_or(usize::MAX))
+                .map(|subscribers| {
+                    F::task(Delivering {
+                        silo,
+                        subscribers: subscribers.to_vec(),
+                        item: item.clone(),
+                        #[cfg(feature = "tracing")]
+                        span: crate::trace::detached::<SubscribersApi<T, J, M>, S>(
+                            silo,
+                            cx.id().key(),
+                            M::NAME,
+                        ),
+                    })
+                });
+        let first = tasks.next();
+        let others: Vec<F::Boxed<()>> = tasks.collect();
+        let deadline = until(silo, cx.deadline());
+        async move {
+            let Some(first) = first else {
+                return Ok(());
+            };
+            let task = if others.is_empty() {
+                first
+            } else {
+                F::task(SharingOut {
+                    silo,
+                    first,
+                    others,
+                })
+            };
+            let left = deadline.saturating_sub(silo.binding().now());
+            if left.is_zero() {
+                return Err(NoReply);
+            }
+            let patience = silo
+                .config()
+                .spawn_timeout
+                .map_or(left, |wait| wait.min(left));
+            let spawned = F::spawn(silo, Some(patience), task).await;
+            spawned.map_err(|_spawner_full| NoReply)
+        }
+    }
+}
+
+impl<T, S, J, M> LocalHandle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M>
+where
+    T: Topic,
+    S: Silo,
+    J: Receives<M>,
+    M: Delivery<T>,
+    Cx<S, SubscribersApi<T, J, M>>: LocalCaller<StreamApi<T>, Enlist>,
+{
+    async fn handle(
+        &mut self,
+        Subscribe {
+            subscriber,
+            context,
+        }: Subscribe<J::Key, M::Context>,
+        cx: &mut Cx<S, SubscribersApi<T, J, M>>,
+    ) -> Result<(), NoReply> {
+        let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
+        let enlist = Enlist(SubscriberType::of::<T, J, M>());
+        replied(LocalCaller::call(cx, &stream, enlist)).await?;
+        self.subscribe(subscriber, context);
+        Ok(())
+    }
+}
+
+impl<T, S, J, M> Handle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M>
+where
+    T: Topic<Key: Send + Sync>,
+    S: Silo + Sync,
+    J: Receives<M> + GrainInterface<Key: Send>,
+    M: Delivery<T, Context: Send>,
+    Cx<S, SubscribersApi<T, J, M>>: Caller<StreamApi<T>, Enlist>,
+{
+    async fn handle(
+        &mut self,
+        Subscribe {
+            subscriber,
+            context,
+        }: Subscribe<J::Key, M::Context>,
+        cx: &mut Cx<S, SubscribersApi<T, J, M>>,
+    ) -> Result<(), NoReply> {
+        let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
+        let enlist = Enlist(SubscriberType::of::<T, J, M>());
+        replied(Caller::call(cx, &stream, enlist)).await?;
+        self.subscribe(subscriber, context);
+        Ok(())
+    }
+}
+
+impl<T, S, J, M> LocalHandle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M>
+where
+    T: Topic,
+    S: Silo,
+    J: Receives<M>,
+    M: Delivery<T>,
+{
+    fn handle(
+        &mut self,
+        Unsubscribe { subscriber }: Unsubscribe<J::Key>,
+        _: &mut Cx<S, SubscribersApi<T, J, M>>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.unsubscribe(&subscriber);
+        ready(Ok(()))
+    }
+}
+
+impl<T, S, J, M> Handle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
+    for Subscribers<T, J, M>
+where
+    T: Topic,
+    S: Silo,
+    J: Receives<M> + GrainInterface<Key: Send>,
+    M: Delivery<T, Context: Send>,
+{
+    fn handle(
+        &mut self,
+        Unsubscribe { subscriber }: Unsubscribe<J::Key>,
+        _: &mut Cx<S, SubscribersApi<T, J, M>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.unsubscribe(&subscriber);
+        ready(Ok(()))
+    }
+}
+
+impl<T, S, J, M> LocalQuery<Publish<T>, Cx<S, SubscribersApi<T, J, M>>> for Subscribers<T, J, M>
+where
+    T: Topic<Item: Clone>,
+    S: Route<SpawnApi<LocalTask>>,
+    J: Receives<M>,
+    M: Delivery<T>,
+    Local: Makes<Delivering<S, T, J, M>>,
+{
+    fn query(
+        &self,
+        Publish(item): Publish<T>,
+        cx: &mut Cx<S, SubscribersApi<T, J, M>>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        self.publish::<Local, S>(&item, cx)
+    }
+}
+
+impl<T, S, J, M> Query<Publish<T>, Cx<S, SubscribersApi<T, J, M>>> for Subscribers<T, J, M>
+where
+    T: Topic<Item: Clone>,
+    S: SharedRoute<SpawnApi<SendTask>>,
+    J: Receives<M> + GrainInterface<Key: Send + Sync>,
+    M: Delivery<T, Context: Send + Sync>,
+    Shared: Makes<Delivering<S, T, J, M>>,
+{
+    fn query(
+        &self,
+        Publish(item): Publish<T>,
+        cx: &mut Cx<S, SubscribersApi<T, J, M>>,
+    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        self.publish::<Shared, S>(&item, cx)
+    }
+}
+
+impl<S, I, T, J, R> LocalSubscriptions<T, J, R> for Cx<S, I>
+where
+    S: Silo,
+    I: GrainInterface,
+    T: Topic,
+    J: Receives<R> + GrainInterface<Placement: Remote>,
+    R: Delivery<T>,
+    Self: LocalCaller<SubscribersApi<T, J, R>, Subscribe<J::Key, R::Context>>
+        + LocalCaller<SubscribersApi<T, J, R>, Unsubscribe<J::Key>>,
+{
+    fn subscribe(
+        &mut self,
+        stream: &T::Key,
+        subscriber: &GrainId<J>,
+        context: R::Context,
+    ) -> impl Future<Output = Result<(), Undelivered<R::Context>>> {
+        let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream.clone());
+        let subscribe = Subscribe {
+            subscriber: subscriber.key().clone(),
+            context: context.clone(),
+        };
+        async move {
+            let outcome = replied(LocalCaller::call(self, &subscribers, subscribe)).await;
+            outcome.map_err(|error| Undelivered::new(context, error))
+        }
+    }
+
+    fn unsubscribe(
+        &mut self,
+        stream: &T::Key,
+        subscriber: &GrainId<J>,
+    ) -> impl Future<Output = Result<(), Undelivered<()>>> {
+        let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream.clone());
+        let unsubscribe = Unsubscribe {
+            subscriber: subscriber.key().clone(),
+        };
+        async move {
+            let outcome = replied(LocalCaller::call(self, &subscribers, unsubscribe)).await;
+            outcome.map_err(|error| Undelivered::new((), error))
+        }
+    }
+}
+
+impl<S, I, T, J, R> Subscriptions<T, J, R> for Cx<S, I>
+where
+    S: Silo + Sync,
+    I: GrainInterface,
+    T: Topic<Key: Send + Sync>,
+    J: Receives<R> + GrainInterface<Key: Send, Placement: Remote>,
+    R: Delivery<T, Context: Send>,
+    Self: Send
+        + Caller<SubscribersApi<T, J, R>, Subscribe<J::Key, R::Context>>
+        + Caller<SubscribersApi<T, J, R>, Unsubscribe<J::Key>>,
+{
+    fn subscribe(
+        &mut self,
+        stream: &T::Key,
+        subscriber: &GrainId<J>,
+        context: R::Context,
+    ) -> impl Future<Output = Result<(), Undelivered<R::Context>>> + Send {
+        let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream.clone());
+        let subscribe = Subscribe {
+            subscriber: subscriber.key().clone(),
+            context: context.clone(),
+        };
+        async move {
+            let outcome = replied(Caller::call(self, &subscribers, subscribe)).await;
+            outcome.map_err(|error| Undelivered::new(context, error))
+        }
+    }
+
+    fn unsubscribe(
+        &mut self,
+        stream: &T::Key,
+        subscriber: &GrainId<J>,
+    ) -> impl Future<Output = Result<(), Undelivered<()>>> + Send {
+        let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream.clone());
+        let unsubscribe = Unsubscribe {
+            subscriber: subscriber.key().clone(),
+        };
+        async move {
+            let outcome = replied(Caller::call(self, &subscribers, unsubscribe)).await;
+            outcome.map_err(|error| Undelivered::new((), error))
+        }
+    }
+}
+
+/// The builder of a topic whose `H` is followed by the hosts `X`.
+type With<'b, T, S, K, P, H, X> = TopicBuilder<'b, T, S, K, P, <H as Append<X>>::Appended>;
+
+impl<'b, T: Topic, S: Silo, K, P, H> TopicBuilder<'b, T, S, K, P, H> {
+    /// Let the fanout know the subscribers of interface `J` that receive
+    /// items as message `R`, which `hosts` serve.
+    fn hosting<F, J, R, X>(self, hosts: X) -> With<'b, T, S, K, P, H, X>
+    where
+        F: Flavor<Boxed<()> = K>,
+        J: Receives<R>,
+        R: Delivery<T>,
+        Subscribers<T, J, R>: Forwards<T, S, F>,
+        H: Append<X>,
+    {
+        let Self {
+            boot,
+            stores,
+            fanout,
+            publisher,
+            streams,
+            config,
+            subscribers,
+        } = self;
+        TopicBuilder {
+            boot,
+            stores,
+            fanout: fanout.know::<F, J, R>(),
+            publisher,
+            streams,
+            config,
+            subscribers: subscribers.append(hosts),
+        }
+    }
+
+    /// Host the fanout in flavour `F`, and return every host.
+    fn finish_in<F>(self) -> H::Prepended
+    where
+        F: Flavor,
+        Fanout<T, S, K>: PinsAll<S, F, Interface = FanoutApi<T>>,
+        H: Prepend<TopicHosts<T, S>>,
+    {
+        let topic = TopicHosts {
+            fanout: self
+                .fanout
+                .pin_all(self.boot, self.config, <FanoutApi<T>>::NAME),
+            publisher: self.publisher,
+            streams: self.streams,
+        };
+        self.subscribers.prepend(topic)
+    }
+}
+
+pub(crate) mod shared {
+    use super::*;
+    use crate::activation::shared::HostVirtual;
+    use crate::activation::shared::PinAll;
+    use crate::activation::shared::host_stored;
+
+    /// The hosts of the subscribers of interface `J` to topic `T`, and of
+    /// their store.
+    type HostsOf<T, S, J, R> =
+        Stored<Subscribers<T, J, R>, S, <Subscribers<T, J, R> as HostVirtual<S>>::Mail>;
+
+    /// Host the publisher and the streams of topic `T`, storing the streams
+    /// and the subscribers added later in the grains `stores` hands out. Add
+    /// each type of subscriber with [`subscriber`](TopicBuilder::subscriber),
+    /// then [`finish`](TopicBuilder::finish) to host the fanout.
+    pub fn topic<T, S, P>(
+        boot: &mut Boot<S>,
+        config: TopicConfig,
+        stores: P,
+    ) -> TopicBuilder<'_, T, S, SendTask, P>
+    where
+        T: Topic,
+        S: Silo,
+        Publisher<T>: PinAll<S, Interface = TopicApi<T>>,
+        Stream<T>: HostVirtual<
+                S,
+                Interface = StreamApi<T>,
+                Mail = <StreamApi<T> as GrainInterface>::Request,
+            >,
+        P: Stores<Stream<T>, Grain: PinAll<S, Interface = StoreApi<Stream<T>>>>,
+    {
+        TopicBuilder {
+            publisher: Publisher::default().hosted(boot, config.publisher),
+            streams: host_stored::<Stream<T>, S, &P>(boot, config.streams, &stores),
+            boot,
+            stores,
+            fanout: Fanout::default(),
+            config: config.fanout,
+            subscribers: (),
+        }
+    }
+
+    impl<'b, T: Topic, S: Silo, P, H> TopicBuilder<'b, T, S, SendTask, P, H> {
+        /// Host the subscribers of interface `J` that receive items as
+        /// message `R`, and let the fanout know them.
+        pub fn subscriber<J, R>(
+            self,
+            config: StoredConfig,
+        ) -> With<'b, T, S, SendTask, P, H, HostsOf<T, S, J, R>>
+        where
+            J: Receives<R>,
+            R: Delivery<T>,
+            Subscribers<T, J, R>:
+                Forwards<T, S, Shared> + HostVirtual<S, Interface = SubscribersApi<T, J, R>>,
+            P: Stores<
+                    Subscribers<T, J, R>,
+                    Grain: PinAll<S, Interface = StoreApi<Subscribers<T, J, R>>>,
+                >,
+            H: Append<HostsOf<T, S, J, R>>,
+        {
+            let hosts = host_stored::<Subscribers<T, J, R>, S, &P>(self.boot, config, &self.stores);
+            self.hosting::<Shared, J, R, _>(hosts)
+        }
+
+        /// Host the fanout, which knows every type of subscriber added, and
+        /// return the hosts of the topic followed by those of each type of
+        /// subscriber, in the order they were added: the hosts of the topic
+        /// alone without subscribers, a pair with one type, and so on.
+        pub fn finish(self) -> <H as Prepend<TopicHosts<T, S>>>::Prepended
+        where
+            Fanout<T, S, SendTask>: PinAll<S, Interface = FanoutApi<T>>,
+            H: Prepend<TopicHosts<T, S>>,
+        {
+            self.finish_in::<Shared>()
+        }
+    }
+}
+
+pub(crate) mod local {
+    use super::*;
+    use crate::activation::local::HostVirtual;
+    use crate::activation::local::PinAll;
+    use crate::activation::local::host_stored;
+
+    /// The hosts of the subscribers of interface `J` to topic `T`, and of
+    /// their store.
+    type HostsOf<T, S, J, R> =
+        Stored<Subscribers<T, J, R>, S, <Subscribers<T, J, R> as HostVirtual<S>>::Mail>;
+
+    /// [`shared::topic`](crate::shared::topic), for a topic whose grains stay
+    /// on the current thread.
+    pub fn topic<T, S, P>(
+        boot: &mut Boot<S>,
+        config: TopicConfig,
+        stores: P,
+    ) -> TopicBuilder<'_, T, S, LocalTask, P>
+    where
+        T: Topic,
+        S: Silo,
+        Publisher<T>: PinAll<S, Interface = TopicApi<T>>,
+        Stream<T>: HostVirtual<
+                S,
+                Interface = StreamApi<T>,
+                Mail = <StreamApi<T> as GrainInterface>::Request,
+            >,
+        P: Stores<Stream<T>, Grain: PinAll<S, Interface = StoreApi<Stream<T>>>>,
+    {
+        TopicBuilder {
+            publisher: Publisher::default().hosted(boot, config.publisher),
+            streams: host_stored::<Stream<T>, S, &P>(boot, config.streams, &stores),
+            boot,
+            stores,
+            fanout: Fanout::default(),
+            config: config.fanout,
+            subscribers: (),
+        }
+    }
+
+    impl<'b, T: Topic, S: Silo, P, H> TopicBuilder<'b, T, S, LocalTask, P, H> {
+        /// Host the subscribers of interface `J` that receive items as
+        /// message `R`, and let the fanout know them.
+        pub fn subscriber<J, R>(
+            self,
+            config: StoredConfig,
+        ) -> With<'b, T, S, LocalTask, P, H, HostsOf<T, S, J, R>>
+        where
+            J: Receives<R>,
+            R: Delivery<T>,
+            Subscribers<T, J, R>:
+                Forwards<T, S, Local> + HostVirtual<S, Interface = SubscribersApi<T, J, R>>,
+            P: Stores<
+                    Subscribers<T, J, R>,
+                    Grain: PinAll<S, Interface = StoreApi<Subscribers<T, J, R>>>,
+                >,
+            H: Append<HostsOf<T, S, J, R>>,
+        {
+            let hosts = host_stored::<Subscribers<T, J, R>, S, &P>(self.boot, config, &self.stores);
+            self.hosting::<Local, J, R, _>(hosts)
+        }
+
+        /// Host the fanout, which knows every type of subscriber added, and
+        /// return the hosts of the topic followed by those of each type of
+        /// subscriber, in the order they were added: the hosts of the topic
+        /// alone without subscribers, a pair with one type, and so on.
+        pub fn finish(self) -> <H as Prepend<TopicHosts<T, S>>>::Prepended
+        where
+            Fanout<T, S, LocalTask>: PinAll<S, Interface = FanoutApi<T>>,
+            H: Prepend<TopicHosts<T, S>>,
+        {
+            self.finish_in::<Local>()
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

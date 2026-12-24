@@ -426,6 +426,7 @@ pub use stored::Stores;
 pub use teatro::runtime::activated;
 pub use topic::Fanout;
 pub use topic::FanoutApi;
+pub use topic::Forwards;
 pub use topic::Publisher;
 pub use topic::Reaches;
 pub use topic::Spread;
