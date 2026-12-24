@@ -256,7 +256,6 @@ use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::Release;
 use teatro::system::Renew;
-use teatro::system::Sharing;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro_silo::Binding;
@@ -860,7 +859,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         let session = self.session.running_mut()?;
         let subject = subject(&self.ledger, session.id);
         let drains = advert.hosting == Hosting::Draining;
-        let value = advertised(advert.version, session.id, drains, &self.me);
+        let value = advertised(advert.version, session.id, drains, advert.sharing, &self.me);
         if session.adverts.get(&subject) != Some(&value) {
             let found = self.ledger.read(&subject).await.map_err(unconfirmed)?;
             self.ledger
@@ -1014,14 +1013,21 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         let advertisers = offers
             .iter()
             .filter(|&&(_, session, ..)| lives(session))
-            .map(|&(version, _, hosting, peer)| (version, hosting, Sharing::One, peer));
+            .map(|&(version, _, hosting, sharing, peer)| (version, hosting, sharing, peer));
         let inputs = [locate.interface.get(), nanos(self.ledger.now())];
         let draw = self.seed.mix_bytes(Domain::Locate, &inputs, &locate.key);
         match pick_advertiser(advertisers, locate.version, draw) {
             Located::At(peer) => self.decode(peer).map(Located::At),
             Located::Among(peers) => {
-                let peers: Result<_, _> = peers.into_iter().map(|peer| self.decode(peer)).collect();
-                peers.map(Located::Among)
+                let silos: Vec<P> = peers
+                    .into_iter()
+                    .filter_map(|peer| self.decode(peer).ok())
+                    .collect();
+                if silos.is_empty() {
+                    Err(NoReply)
+                } else {
+                    Ok(Located::Among(silos))
+                }
             }
             Located::Draining => Ok(Located::Draining),
             Located::Nowhere => Ok(Located::Nowhere),
@@ -1262,23 +1268,26 @@ mod tests {
     async fn advertisements_keep_their_records(#[future(awt)] nats: Option<Nats>) {
         let Some(server) = nats else { return };
         let mut directory = directory(&server).await;
-        let advert = |eligible, hosting| Advertise {
+        let advert = |eligible, hosting, sharing| Advertise {
             interface: Fingerprint::from(0xab),
             version: 0x0102,
             eligible,
             hosting,
-            sharing: Sharing::One,
+            sharing,
         };
         let keyed = Eligible::Key(Bytes::from_static(b"\xff\x00"));
-        for eligible in [Eligible::AnyKey, keyed.clone()] {
-            let advert = advert(eligible, Hosting::Open);
+        for (eligible, sharing) in [
+            (Eligible::AnyKey, Sharing::Each),
+            (keyed.clone(), Sharing::One),
+        ] {
+            let advert = advert(eligible, Hosting::Open, sharing);
             assert_eq!(directory.advertise(advert).await, Ok(()));
         }
         let advertised = kept(&server, &directory, "advert").await;
-        let drain = advert(Eligible::AnyKey, Hosting::Draining);
+        let drain = advert(Eligible::AnyKey, Hosting::Draining, Sharing::Each);
         assert_eq!(directory.advertise(drain).await, Ok(()));
         let draining = kept(&server, &directory, "advert").await;
-        let withdraw = advert(keyed, Hosting::Withdrawn);
+        let withdraw = advert(keyed, Hosting::Withdrawn, Sharing::One);
         assert_eq!(directory.advertise(withdraw).await, Ok(()));
         let withdrawn = kept(&server, &directory, "advert").await;
 

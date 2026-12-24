@@ -5,7 +5,7 @@ expression: "format!(\"advertised\\n{advertised}one draining\\n{draining}the oth
 advertised
 teatro.directory.advert.00000000000000ab.<session>.any
   Nats-Expected-Last-Subject-Sequence: 0
-  0102<session>0001
+  0102<session>0201
 teatro.directory.advert.00000000000000ab.<session>.kff00
   Nats-Expected-Last-Subject-Sequence: 0
   0102<session>0001
@@ -15,11 +15,11 @@ teatro.directory.advert.00000000000000ab.<session>.kff00
   0102<session>0001
 teatro.directory.advert.00000000000000ab.<session>.any
   Nats-Expected-Last-Subject-Sequence: <revision>
-  0102<session>0101
+  0102<session>0301
 the other withdrawn
 teatro.directory.advert.00000000000000ab.<session>.any
   Nats-Expected-Last-Subject-Sequence: <revision>
-  0102<session>0101
+  0102<session>0301
 teatro.directory.advert.00000000000000ab.<session>.kff00
   KV-Operation: PURGE
   Nats-TTL: 60

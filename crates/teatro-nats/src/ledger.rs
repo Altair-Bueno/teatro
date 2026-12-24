@@ -20,6 +20,7 @@ use futures_util::future::Either;
 use futures_util::future::select;
 use teatro::system::ClaimNumber;
 use teatro::system::Hosting;
+use teatro::system::Sharing;
 
 use crate::config::DirectoryConfig;
 use crate::server::OPERATION;
@@ -107,25 +108,49 @@ pub(crate) fn signature(value: &[u8]) -> Option<(SessionId, &[u8])> {
 }
 
 /// What an advertisement says: the version it is made at, the session that
-/// made it, whether its silo drains, and the address of that silo.
-pub(crate) fn advertised(version: u16, session: SessionId, drains: bool, peer: &[u8]) -> Bytes {
+/// made it, its state and the address of its silo.
+///
+/// The state is one byte: 0 when the silo takes the grain and 1 when it
+/// drains, plus 2 when [`Sharing::Each`].
+pub(crate) fn advertised(
+    version: u16,
+    session: SessionId,
+    drains: bool,
+    sharing: Sharing,
+    peer: &[u8],
+) -> Bytes {
     let mut value = version.to_be_bytes().to_vec();
     value.extend_from_slice(&session.0.to_be_bytes());
-    value.push(u8::from(drains));
+    value.push(match (drains, sharing) {
+        (false, Sharing::One) => 0,
+        (true, Sharing::One) => 1,
+        (false, Sharing::Each) => 2,
+        (true, Sharing::Each) => 3,
+    });
     value.extend_from_slice(peer);
     value.into()
 }
 
-/// The version, session, state and address an [`advertised`] value carries.
-pub(crate) fn advert_of(value: &[u8]) -> Option<(u16, SessionId, Hosting, &[u8])> {
+/// The version, session, hosting, sharing and address an [`advertised`] value
+/// carries, unless its state byte is none of those it writes.
+pub(crate) fn advert_of(value: &[u8]) -> Option<(u16, SessionId, Hosting, Sharing, &[u8])> {
     let (version, rest) = value.split_first_chunk::<2>()?;
     let (session, rest) = signature(rest)?;
-    let (hosting, peer) = match rest.split_first()? {
-        (0, peer) => (Hosting::Open, peer),
-        (1, peer) => (Hosting::Draining, peer),
+    let (&state, peer) = rest.split_first()?;
+    let (hosting, sharing) = match state {
+        0 => (Hosting::Open, Sharing::One),
+        1 => (Hosting::Draining, Sharing::One),
+        2 => (Hosting::Open, Sharing::Each),
+        3 => (Hosting::Draining, Sharing::Each),
         _ => return None,
     };
-    Some((u16::from_be_bytes(*version), session, hosting, peer))
+    Some((
+        u16::from_be_bytes(*version),
+        session,
+        hosting,
+        sharing,
+        peer,
+    ))
 }
 
 /// What a claim says: the session that made it, its number and the address
@@ -516,6 +541,7 @@ mod tests {
     use rstest::rstest;
     use teatro::system::ClaimNumber;
     use teatro::system::Hosting;
+    use teatro::system::Sharing;
     use teatro_fixtures::Nats;
     use teatro_fixtures::nats;
     use teatro_tokio::Tokio;
@@ -563,15 +589,26 @@ mod tests {
         assert_eq!(signature(&value).map(|(session, _)| session), Some(session));
     }
 
+    /// The bytes are what silos of other versions wrote and read, where 0 and
+    /// 1 are all that was written before advertisements said how they share.
     #[test]
-    fn advertisements_read_back_what_was_advertised() {
-        let session = SessionId(u64::MAX - 1);
-        for (drains, hosting) in [(false, Hosting::Open), (true, Hosting::Draining)] {
-            let value = advertised(3, session, drains, b"\0silo");
-            let read = advert_of(&value);
-            assert_eq!(read, Some((3, session, hosting, &b"\0silo"[..])));
+    fn advertisements_keep_their_encoding() {
+        let session = SessionId(0x0304_0506_0708_090a);
+        for (state, hosting, sharing) in [
+            (0, Hosting::Open, Sharing::One),
+            (1, Hosting::Draining, Sharing::One),
+            (2, Hosting::Open, Sharing::Each),
+            (3, Hosting::Draining, Sharing::Each),
+        ] {
+            let mut value = vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, state];
+            value.extend_from_slice(b"\0silo");
+            let drains = hosting == Hosting::Draining;
+            let written = advertised(0x0102, session, drains, sharing, b"\0silo");
+            assert_eq!(written, value, "{hosting:?} {sharing:?}");
+            let read = Some((0x0102, session, hosting, sharing, &b"\0silo"[..]));
+            assert_eq!(advert_of(&value), read, "{state}");
         }
-        assert_eq!(advert_of(b"12session.\x02silo"), None);
+        assert_eq!(advert_of(b"12session.\x04silo"), None);
     }
 
     #[test]

@@ -777,3 +777,160 @@ async fn clusters_remember_claims_after_losing_a_server(#[future(awt)] nats_clus
     }
     assert_eq!(seen, Ok(Err(Claimed(LEFT))));
 }
+
+/// Advertise any key, or `eligible`, served by this silo as `sharing` says.
+async fn share(
+    member: &mut Member,
+    eligible: Eligible<Bytes>,
+    hosting: Hosting,
+    sharing: Sharing,
+) -> Result<(), NoReply> {
+    member
+        .ask(Advertise {
+            interface: interface(),
+            version: 1,
+            eligible,
+            hosting,
+            sharing,
+        })
+        .await
+}
+
+/// The silos a lookup of `key` names all together, by incarnation.
+async fn among(member: &mut Member, key: &[u8]) -> Vec<Peer> {
+    match member.locate(1, key).await {
+        Ok(Located::Among(mut silos)) => {
+            silos.sort_by_key(|silo| silo.incarnation);
+            silos
+        }
+        found => panic!("expected a set: {found:?}"),
+    }
+}
+
+/// Two silos whose sessions outlast a test.
+async fn lasting_pair(server: &Server) -> (Member, Member) {
+    (
+        join(server.connect().await, LEFT, &lasting()).await,
+        join(server.connect().await, RIGHT, &lasting()).await,
+    )
+}
+
+#[rstest]
+#[tokio::test]
+async fn silos_that_share_a_grain_are_all_named_until_they_stop(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let (mut left, mut right) = lasting_pair(&server).await;
+    for member in [&mut left, &mut right] {
+        let shared = share(member, Eligible::AnyKey, Hosting::Open, Sharing::Each);
+        assert_eq!(shared.await, Ok(()));
+    }
+    assert_eq!(among(&mut left, b"k").await, [LEFT, RIGHT]);
+    for hosting in [Hosting::Draining, Hosting::Withdrawn] {
+        let shared = share(&mut right, Eligible::AnyKey, hosting, Sharing::Each);
+        assert_eq!(shared.await, Ok(()));
+        assert_eq!(among(&mut left, b"k").await, [LEFT], "{hosting:?}");
+        let shared = share(&mut right, Eligible::AnyKey, Hosting::Open, Sharing::Each);
+        assert_eq!(shared.await, Ok(()));
+        assert_eq!(among(&mut left, b"k").await, [LEFT, RIGHT]);
+    }
+    assert_eq!(right.ask(Leave).await, Ok(()));
+    assert_eq!(among(&mut left, b"k").await, [LEFT]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn silos_that_advertise_again_change_how_they_share(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let mut left = join(server.connect().await, LEFT, &lasting()).await;
+    for (sharing, found) in [
+        (Sharing::One, Located::At(LEFT)),
+        (Sharing::Each, Located::Among(vec![LEFT])),
+        (Sharing::One, Located::At(LEFT)),
+    ] {
+        let shared = share(&mut left, Eligible::AnyKey, Hosting::Open, sharing);
+        assert_eq!(shared.await, Ok(()));
+        assert_eq!(left.locate(1, b"k").await, Ok(found), "{sharing:?}");
+    }
+}
+
+/// A silo that advertises a key both by itself and as any other is named once.
+#[rstest]
+#[tokio::test]
+async fn silos_that_share_a_key_twice_are_named_once(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let mut left = join(server.connect().await, LEFT, &lasting()).await;
+    let key = Eligible::Key(Bytes::from_static(b"k"));
+    for eligible in [Eligible::AnyKey, key] {
+        let shared = share(&mut left, eligible, Hosting::Open, Sharing::Each);
+        assert_eq!(shared.await, Ok(()));
+    }
+    assert_eq!(among(&mut left, b"k").await, [LEFT]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn silos_that_disagree_on_sharing_are_drawn_from(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let (mut left, mut right) = lasting_pair(&server).await;
+    for (member, sharing) in [(&mut left, Sharing::Each), (&mut right, Sharing::One)] {
+        let shared = share(member, Eligible::AnyKey, Hosting::Open, sharing);
+        assert_eq!(shared.await, Ok(()));
+    }
+    let found = left.locate(1, b"k").await;
+    assert!(
+        matches!(&found, Ok(Located::At(silo)) if [LEFT, RIGHT].contains(silo)),
+        "{found:?}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn holders_are_named_over_silos_that_share(#[future(awt)] nats: Option<Server>) {
+    let Some(server) = nats else { return };
+    let (mut left, mut right) = lasting_pair(&server).await;
+    for member in [&mut left, &mut right] {
+        let shared = share(member, Eligible::AnyKey, Hosting::Open, Sharing::Each);
+        assert_eq!(shared.await, Ok(()));
+    }
+    assert_eq!(left.claim(b"k").await, Ok(Ok(())));
+    assert_eq!(right.locate(1, b"k").await, Ok(Located::At(LEFT)));
+    assert_eq!(among(&mut right, b"other").await, [LEFT, RIGHT]);
+}
+
+/// A silo whose address cannot be read, as after a change of its encoding, is
+/// left out of the set rather than failing the lookup for the others.
+#[rstest]
+#[tokio::test]
+async fn silos_with_unreadable_addresses_are_left_out_of_the_set(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let mut left = join(server.connect().await, LEFT, &lasting()).await;
+    let shared = share(&mut left, Eligible::AnyKey, Hosting::Open, Sharing::Each);
+    assert_eq!(shared.await, Ok(()));
+    let ledger = ledger(&server).await;
+    let advert = "teatro.directory.advert.0000000000000007.*.any";
+    let own = ledger
+        .get_last_raw_message_by_subject(advert)
+        .await
+        .unwrap();
+    // The same version, session and state, with an address nothing decodes.
+    let mut unreadable = own.payload.get(..11).unwrap().to_vec();
+    unreadable.extend_from_slice(&[0xff; 12]);
+    let other = "teatro.directory.advert.0000000000000007.0000000000000000.any";
+    let stored = jetstream::new(server.connect().await)
+        .publish(other, unreadable.into())
+        .await;
+    stored.unwrap().await.unwrap();
+    assert_eq!(among(&mut left, b"k").await, [LEFT]);
+    let withdrawn = share(
+        &mut left,
+        Eligible::AnyKey,
+        Hosting::Withdrawn,
+        Sharing::Each,
+    );
+    assert_eq!(withdrawn.await, Ok(()));
+    assert_eq!(left.locate(1, b"k").await, Err(NoReply));
+}
