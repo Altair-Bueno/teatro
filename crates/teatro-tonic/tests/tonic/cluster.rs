@@ -86,6 +86,7 @@ use teatro_silo::Publisher;
 use teatro_silo::Route;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
+use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Stream;
@@ -881,13 +882,13 @@ fn build_as(
         (
             shared::host_virtual::<Tally, _>(&mut boot, tally_host),
             shared::host_virtual::<Subscribers<Chatter, TallyApi, Heard>, _>(&mut boot, config()),
-            Fanout::<Chatter, Node, SendTask>::default().knowing::<TallyApi, Heard>(),
+            Fanout::<Chatter, Node, Shared>::default().knowing::<TallyApi, Heard>(),
         )
     } else {
         (
             shared::host_remote::<TallyApi, _>(&mut boot, tally_host),
             shared::host_remote(&mut boot, config()),
-            Fanout::<Chatter, Node, SendTask>::default(),
+            Fanout::<Chatter, Node, Shared>::default(),
         )
     };
     let joining = Joining {

@@ -196,21 +196,6 @@ pub trait Flavor: Sized + 'static {
     type Boxed<T: 'static>: Future<Output = T> + Unpin + 'static;
 }
 
-/// A task the silo hands to its binding, [`LocalTask`] or [`SendTask`], which
-/// tells the [`Flavor`] of the silo that runs it.
-pub trait FlavorTask: Sized + 'static {
-    /// The flavour whose tasks these are.
-    type Flavor: Flavor<Boxed<()> = Self>;
-}
-
-impl FlavorTask for LocalTask {
-    type Flavor = Local;
-}
-
-impl FlavorTask for SendTask {
-    type Flavor = Shared;
-}
-
 /// How a [`Clock`](crate::clock::Clock) runs: the [task](Flavor::Boxed) its sleeper runs to tell
 /// a grain it is due, and the [`Wake`] it keeps for that grain.
 pub trait ClockFlavor: Flavor {

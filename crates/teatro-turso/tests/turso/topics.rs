@@ -43,6 +43,7 @@ use teatro_silo::HostConfig;
 use teatro_silo::Publisher;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
+use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
@@ -218,7 +219,7 @@ async fn lone(path: &str) -> (&'static Lone, Running<Lone>) {
         chatter_fanout: shared::pin_all(
             &mut boot,
             config(),
-            Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
+            Fanout::<Chatter, Lone, Shared>::default().knowing::<ListenerApi, Heard>(),
         ),
         chatter_subscribers: shared::host_virtual::<Subscribers<Chatter, ListenerApi, Heard>, _>(
             &mut boot,

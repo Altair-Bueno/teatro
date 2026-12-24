@@ -61,6 +61,7 @@ use teatro_silo::Joining;
 use teatro_silo::Network;
 use teatro_silo::Publisher;
 use teatro_silo::SendTask;
+use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Stream;
@@ -362,17 +363,17 @@ impl ChatterHosts {
         let (listeners, fanout, subscribers) = match role {
             Role::Whole | Role::Listening => (
                 shared::host_virtual::<Listener, _>(boot, config()),
-                Fanout::<Chatter, Pool, SendTask>::default().knowing::<ListenerApi, Heard>(),
+                Fanout::<Chatter, Pool, Shared>::default().knowing::<ListenerApi, Heard>(),
                 shared::host_virtual::<Subscribers<Chatter, ListenerApi, Heard>, _>(boot, config()),
             ),
             Role::Relaying => (
                 shared::host_remote(boot, config()),
-                Fanout::<Chatter, Pool, SendTask>::default().knowing::<ListenerApi, Heard>(),
+                Fanout::<Chatter, Pool, Shared>::default().knowing::<ListenerApi, Heard>(),
                 shared::host_remote(boot, config()),
             ),
             Role::Streaming => (
                 shared::host_remote(boot, config()),
-                Fanout::<Chatter, Pool, SendTask>::default(),
+                Fanout::<Chatter, Pool, Shared>::default(),
                 shared::host_remote(boot, config()),
             ),
         };
@@ -470,7 +471,7 @@ fn member(
         peer_fanout: shared::pin_all(
             &mut boot,
             config(),
-            Fanout::<Peers, Pool, SendTask>::default().knowing::<ListenerApi, Seen>(),
+            Fanout::<Peers, Pool, Shared>::default().knowing::<ListenerApi, Seen>(),
         ),
         peer_subscribers: shared::host_virtual::<Subscribers<Peers, ListenerApi, Seen>, _>(
             &mut boot,

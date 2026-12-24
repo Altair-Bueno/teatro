@@ -441,7 +441,6 @@ pub use driver::LocalDriver;
 pub use driver::LocalTasks;
 #[doc(hidden)]
 pub use flavor::Flavor;
-pub use flavor::FlavorTask;
 pub use flavor::SharedRoute;
 pub use flavor::SharedSilo;
 pub use growing::encode_growing;

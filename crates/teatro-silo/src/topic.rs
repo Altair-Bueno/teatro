@@ -88,7 +88,6 @@ use crate::activation::stored;
 use crate::binding::Silo;
 use crate::config::HostConfig;
 use crate::flavor::Flavor;
-use crate::flavor::FlavorTask;
 use crate::host::Boot;
 use crate::host::Host;
 use crate::stored::Stored;
@@ -160,7 +159,7 @@ impl<T: Topic, S: Silo> fmt::Debug for TopicHosts<T, S> {
 ///     .finish();
 /// ```
 #[must_use = "the fanout is only hosted by `finish`"]
-pub struct TopicBuilder<'b, T: Topic, S: Silo, F, P, H = ()> {
+pub struct TopicBuilder<'b, T: Topic, S: Silo, F: Flavor, P, H = ()> {
     boot: &'b mut Boot<S>,
     stores: P,
     fanout: Fanout<T, S, F>,
@@ -170,7 +169,7 @@ pub struct TopicBuilder<'b, T: Topic, S: Silo, F, P, H = ()> {
     subscribers: H,
 }
 
-impl<T: Topic, S: Silo, F, P, H> fmt::Debug for TopicBuilder<'_, T, S, F, P, H> {
+impl<T: Topic, S: Silo, F: Flavor, P, H> fmt::Debug for TopicBuilder<'_, T, S, F, P, H> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TopicBuilder")
             .field("fanout", &self.fanout)
@@ -180,34 +179,30 @@ impl<T: Topic, S: Silo, F, P, H> fmt::Debug for TopicBuilder<'_, T, S, F, P, H> 
 
 /// The builder of a topic whose `H` is followed by the hosts of the
 /// subscribers of interface `J` that receive items as message `R`.
-type With<'b, T, S, K, P, H, J, R> =
-    TopicBuilder<'b, T, S, K, P, <H as Append<HostsOf<T, S, K, J, R>>>::Appended>;
+type With<'b, T, S, F, P, H, J, R> =
+    TopicBuilder<'b, T, S, F, P, <H as Append<HostsOf<T, S, F, J, R>>>::Appended>;
 
 /// The hosts of the subscribers of interface `J` to topic `T`, and of their
 /// store.
-type HostsOf<T, S, K, J, R> = Stored<
-    Subscribers<T, J, R>,
-    S,
-    <Subscribers<T, J, R> as HostsVirtual<S, <K as FlavorTask>::Flavor>>::Mail,
->;
+type HostsOf<T, S, F, J, R> =
+    Stored<Subscribers<T, J, R>, S, <Subscribers<T, J, R> as HostsVirtual<S, F>>::Mail>;
 
-impl<'b, T: Topic, S: Silo, K: FlavorTask, P, H> TopicBuilder<'b, T, S, K, P, H> {
+impl<'b, T: Topic, S: Silo, F: Flavor, P, H> TopicBuilder<'b, T, S, F, P, H> {
     /// Host the subscribers of interface `J` that receive items as message
     /// `R`, and let the fanout know them.
-    pub fn subscriber<J, R>(self, config: StoredConfig) -> With<'b, T, S, K, P, H, J, R>
+    pub fn subscriber<J, R>(self, config: StoredConfig) -> With<'b, T, S, F, P, H, J, R>
     where
         J: Receives<R>,
         R: Delivery<T>,
-        Subscribers<T, J, R>: Forwards<T, S, K::Flavor>
-            + HostsVirtual<S, K::Flavor, Interface = SubscribersApi<T, J, R>>,
+        Subscribers<T, J, R>:
+            Forwards<T, S, F> + HostsVirtual<S, F, Interface = SubscribersApi<T, J, R>>,
         P: Stores<
                 Subscribers<T, J, R>,
-                Grain: PinsAll<S, K::Flavor, Interface = StoreApi<Subscribers<T, J, R>>>,
+                Grain: PinsAll<S, F, Interface = StoreApi<Subscribers<T, J, R>>>,
             >,
-        H: Append<HostsOf<T, S, K, J, R>>,
+        H: Append<HostsOf<T, S, F, J, R>>,
     {
-        let hosts =
-            stored::<K::Flavor, Subscribers<T, J, R>, S, &P>(self.boot, config, &self.stores);
+        let hosts = stored::<F, Subscribers<T, J, R>, S, &P>(self.boot, config, &self.stores);
         TopicBuilder {
             boot: self.boot,
             stores: self.stores,
@@ -225,7 +220,7 @@ impl<'b, T: Topic, S: Silo, K: FlavorTask, P, H> TopicBuilder<'b, T, S, K, P, H>
     /// alone without subscribers, a pair with one type, and so on.
     pub fn finish(self) -> H::Prepended
     where
-        Fanout<T, S, K>: PinsAll<S, K::Flavor, Interface = FanoutApi<T>>,
+        Fanout<T, S, F>: PinsAll<S, F, Interface = FanoutApi<T>>,
         H: Prepend<TopicHosts<T, S>>,
     {
         let topic = TopicHosts {
@@ -248,11 +243,8 @@ impl<'b, T: Topic, S: Silo, K: FlavorTask, P, H> TopicBuilder<'b, T, S, K, P, H>
 /// whose [`Stream`]s it hosts there. There is nothing to implement.
 pub trait HostsTopic<S: Silo, F: Flavor, P>: Topic + Sized {
     /// Host the publisher and the streams of the topic.
-    fn topic(
-        boot: &mut Boot<S>,
-        config: TopicConfig,
-        stores: P,
-    ) -> TopicBuilder<'_, Self, S, F::Boxed<()>, P>;
+    fn topic(boot: &mut Boot<S>, config: TopicConfig, stores: P)
+    -> TopicBuilder<'_, Self, S, F, P>;
 }
 
 impl<T, S, F, P> HostsTopic<S, F, P> for T
@@ -269,11 +261,7 @@ where
         >,
     P: Stores<Stream<T>, Grain: PinsAll<S, F, Interface = StoreApi<Stream<T>>>>,
 {
-    fn topic(
-        boot: &mut Boot<S>,
-        config: TopicConfig,
-        stores: P,
-    ) -> TopicBuilder<'_, T, S, F::Boxed<()>, P> {
+    fn topic(boot: &mut Boot<S>, config: TopicConfig, stores: P) -> TopicBuilder<'_, T, S, F, P> {
         TopicBuilder {
             publisher: Publisher::default().pin_all(boot, config.publisher, <TopicApi<T>>::NAME),
             streams: stored::<F, Stream<T>, S, &P>(boot, config.streams, &stores),
@@ -294,7 +282,6 @@ pub(crate) mod shared {
     use super::TopicConfig;
     pub use super::hand_out::shared::hand_out;
     pub use super::sourced::shared::sourced;
-    use crate::binding::SendTask;
     use crate::flavor::Shared;
 
     /// Host the publisher and the streams of topic `T`, storing the streams
@@ -305,7 +292,7 @@ pub(crate) mod shared {
         boot: &mut Boot<S>,
         config: TopicConfig,
         stores: P,
-    ) -> TopicBuilder<'_, T, S, SendTask, P> {
+    ) -> TopicBuilder<'_, T, S, Shared, P> {
         T::topic(boot, config, stores)
     }
 }
@@ -318,7 +305,6 @@ pub(crate) mod local {
     use super::TopicConfig;
     pub use super::hand_out::local::hand_out;
     pub use super::sourced::local::sourced;
-    use crate::binding::LocalTask;
     use crate::flavor::Local;
 
     /// [`shared::topic`](crate::shared::topic), for a topic whose grains stay
@@ -327,7 +313,7 @@ pub(crate) mod local {
         boot: &mut Boot<S>,
         config: TopicConfig,
         stores: P,
-    ) -> TopicBuilder<'_, T, S, LocalTask, P> {
+    ) -> TopicBuilder<'_, T, S, Local, P> {
         T::topic(boot, config, stores)
     }
 }

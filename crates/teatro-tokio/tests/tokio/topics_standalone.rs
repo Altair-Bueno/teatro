@@ -50,6 +50,7 @@ use teatro_silo::Publisher;
 use teatro_silo::Refused;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
+use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Spawn;
@@ -234,14 +235,14 @@ fn keep<I: GrainInterface>(
 fn lone(before: Option<&'static Lone>) -> &'static Lone {
     lone_with(
         before,
-        Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
+        Fanout::<Chatter, Lone, Shared>::default().knowing::<ListenerApi, Heard>(),
     )
 }
 
 /// [`lone`], whose fanout is `fanout`.
 fn lone_with(
     before: Option<&'static Lone>,
-    fanout: Fanout<Chatter, Lone, SendTask>,
+    fanout: Fanout<Chatter, Lone, Shared>,
 ) -> &'static Lone {
     let per_task = SiloConfig::default().deliveries_per_task;
     lone_spawning(
@@ -258,7 +259,7 @@ fn lone_with(
 /// `spawn_timeout` for the spawner to take a task.
 fn lone_spawning(
     before: Option<&'static Lone>,
-    fanout: Fanout<Chatter, Lone, SendTask>,
+    fanout: Fanout<Chatter, Lone, Shared>,
     spawner: HostConfig,
     per_task: Capacity,
     spawn_timeout: Option<Duration>,
@@ -271,7 +272,7 @@ fn lone_spawning(
 /// [`lone_spawning`], whose spawner grain `spawner` hosts.
 fn lone_hosting(
     before: Option<&'static Lone>,
-    fanout: Fanout<Chatter, Lone, SendTask>,
+    fanout: Fanout<Chatter, Lone, Shared>,
     per_task: Capacity,
     spawn_timeout: Option<Duration>,
     spawner: impl FnOnce(&mut Boot<Lone>) -> Host<SpawnApi<SendTask>, Lone>,
@@ -285,7 +286,7 @@ fn lone_hosting(
 /// [`lone_hosting`], which tells `given_up` why it gave each message up.
 fn lone_reporting(
     before: Option<&'static Lone>,
-    fanout: Fanout<Chatter, Lone, SendTask>,
+    fanout: Fanout<Chatter, Lone, Shared>,
     per_task: Capacity,
     spawn_timeout: Option<Duration>,
     spawner: impl FnOnce(&mut Boot<Lone>) -> Host<SpawnApi<SendTask>, Lone>,
@@ -446,7 +447,7 @@ async fn a_full_spawner_delays_deliveries_to_subscribers_but_loses_none() {
     const ROOM: usize = 1;
     let silo = lone_spawning(
         None,
-        Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
+        Fanout::<Chatter, Lone, Shared>::default().knowing::<ListenerApi, Heard>(),
         HostConfig::builder()
             .mailbox(Capacity::from_const(ROOM))
             .build(),
@@ -506,7 +507,7 @@ fn lone_gated(
     let (gate, held) = TokioChannels::channel(Capacity::Unbounded);
     let silo = lone_hosting(
         None,
-        Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
+        Fanout::<Chatter, Lone, Shared>::default().knowing::<ListenerApi, Heard>(),
         Capacity::from_const(1),
         spawn_timeout,
         |boot| {
@@ -577,7 +578,7 @@ async fn a_fanout_without_a_spawn_timeout_waits_for_a_full_spawner_without_limit
 async fn subscribers_split_across_tasks_still_hear_every_item() {
     let silo = lone_spawning(
         None,
-        Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
+        Fanout::<Chatter, Lone, Shared>::default().knowing::<ListenerApi, Heard>(),
         HostConfig::default(),
         Capacity::from_const(3),
         SiloConfig::default().spawn_timeout,
@@ -614,7 +615,7 @@ fn lone_source() -> (
     let config = SiloConfig::default();
     let (silo, running) = lone_reporting(
         None,
-        Fanout::<Chatter, Lone, SendTask>::default().knowing::<ListenerApi, Heard>(),
+        Fanout::<Chatter, Lone, Shared>::default().knowing::<ListenerApi, Heard>(),
         config.deliveries_per_task,
         config.spawn_timeout,
         |boot| shared::spawner(boot, HostConfig::default()),

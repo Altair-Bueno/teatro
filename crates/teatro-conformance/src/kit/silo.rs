@@ -240,7 +240,7 @@ impl<B: Binding + SpawnLocal> TickHosts<B> {
     /// The tick grains of silo `me` in a cluster laid out as `layout` says.
     pub(crate) fn laid_out(boot: &mut Boot<Kit<B>>, me: KitPeer, layout: TickLayout) -> Self {
         let config = HostConfig::default;
-        let fanout = Fanout::<Ticks, Kit<B>, LocalTask>::default();
+        let fanout = Fanout::<Ticks, Kit<B>, Local>::default();
         let unknown = match layout {
             TickLayout::Everywhere | TickLayout::SubscribersRight => false,
             TickLayout::SubscribersUnknownLeft => me == LEFT,

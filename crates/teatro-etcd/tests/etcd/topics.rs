@@ -62,6 +62,7 @@ use teatro_silo::Network;
 use teatro_silo::Publisher;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
+use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Stream;
@@ -328,7 +329,7 @@ fn member(
         peer_fanout: shared::pin_all(
             &mut boot,
             config(),
-            Fanout::<Peers, Pool, SendTask>::default().knowing::<WatcherApi, Seen>(),
+            Fanout::<Peers, Pool, Shared>::default().knowing::<WatcherApi, Seen>(),
         ),
         peer_subscribers: shared::host_virtual::<Subscribers<Peers, WatcherApi, Seen>, _>(
             &mut boot,

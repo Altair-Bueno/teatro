@@ -60,7 +60,6 @@ use crate::flavor;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Flavor;
-use crate::flavor::FlavorTask;
 use crate::flavor::Job;
 use crate::flavor::Local;
 use crate::flavor::Makes;
@@ -115,9 +114,10 @@ pub struct Reaches(pub(super) SubscriberType);
 
 /// Builds the task handing an item of a stream to the subscribers of one
 /// type.
-type Forward<T, S, F> = fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) -> F;
+type Forward<T, S, F> =
+    fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) -> <F as Flavor>::Boxed<()>;
 
-/// The grain behind [`FanoutApi`], passing items on in tasks of type `F`.
+/// The grain behind [`FanoutApi`], passing items on in tasks of flavour `F`.
 /// Pin one on each silo, serving every key, that knows every type of
 /// subscriber the silo hosts or reaches.
 ///
@@ -128,11 +128,11 @@ type Forward<T, S, F> = fn(&'static S, <T as Topic>::Key, <T as Topic>::Item) ->
 /// nowhere.
 #[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
-pub struct Fanout<T: Topic, S: Silo, F> {
+pub struct Fanout<T: Topic, S: Silo, F: Flavor> {
     types: HashMap<Fingerprint, Forward<T, S, F>>,
 }
 
-impl<T: Topic, S: Silo, F> fmt::Debug for Fanout<T, S, F> {
+impl<T: Topic, S: Silo, F: Flavor> fmt::Debug for Fanout<T, S, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Fanout")
             .field("types", &self.types.len())
@@ -140,12 +140,12 @@ impl<T: Topic, S: Silo, F> fmt::Debug for Fanout<T, S, F> {
     }
 }
 
-impl<T: Topic, S: Silo, F: 'static> Grain for Fanout<T, S, F> {
+impl<T: Topic, S: Silo, F: Flavor> Grain for Fanout<T, S, F> {
     type Interface = FanoutApi<T>;
     type Error = NoReply;
 }
 
-impl<T: Topic, S: Silo, F: 'static> Pinned for Fanout<T, S, F> {}
+impl<T: Topic, S: Silo, F: Flavor> Pinned for Fanout<T, S, F> {}
 
 /// Stream `key` and `item`, encoded for the subscribers of types this silo
 /// does not know; `None` when the silo has no network or cannot encode them.
@@ -318,7 +318,7 @@ impl<S: SharedSilo, T: Topic> Makes<HandingOver<S, T>> for Shared {
     }
 }
 
-impl<T: Topic, S: Silo, K: FlavorTask> Fanout<T, S, K> {
+impl<T: Topic, S: Silo, F: Flavor> Fanout<T, S, F> {
     /// Also know the subscribers of interface `J` that receive items as
     /// message `R`.
     #[must_use]
@@ -326,11 +326,11 @@ impl<T: Topic, S: Silo, K: FlavorTask> Fanout<T, S, K> {
     where
         J: Receives<R>,
         R: Delivery<T>,
-        Subscribers<T, J, R>: Forwards<T, S, K::Flavor>,
+        Subscribers<T, J, R>: Forwards<T, S, F>,
     {
         self.types.insert(
             SubscriberType::of::<T, J, R>().interface,
-            <Subscribers<T, J, R> as Forwards<T, S, K::Flavor>>::forward,
+            <Subscribers<T, J, R> as Forwards<T, S, F>>::forward,
         );
         self
     }
@@ -342,9 +342,9 @@ impl<T: Topic, S: Silo, K: FlavorTask> Fanout<T, S, K> {
 
     /// Start a task for each type in `spread`, passing its item on to the
     /// subscribers of `stream`.
-    async fn spread<F>(&self, silo: &'static S, stream: T::Key, Spread { item, types }: Spread<T>)
+    async fn spread(&self, silo: &'static S, stream: T::Key, Spread { item, types }: Spread<T>)
     where
-        F: Flavor<Boxed<()> = K> + Starts<S> + Makes<HandingOver<S, T>>,
+        F: Starts<S> + Makes<HandingOver<S, T>>,
         T::Item: Clone,
         CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
     {
@@ -392,7 +392,7 @@ impl<T: Topic, S: Silo, K: FlavorTask> Fanout<T, S, K> {
     }
 }
 
-impl<T: Topic, S: Silo> LocalQuery<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, LocalTask> {
+impl<T: Topic, S: Silo> LocalQuery<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, Local> {
     fn query(
         &self,
         Reaches(subscribers): Reaches,
@@ -402,7 +402,7 @@ impl<T: Topic, S: Silo> LocalQuery<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S
     }
 }
 
-impl<T: Topic, S: Silo> Query<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, SendTask> {
+impl<T: Topic, S: Silo> Query<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, Shared> {
     fn query(
         &self,
         Reaches(subscribers): Reaches,
@@ -412,7 +412,7 @@ impl<T: Topic, S: Silo> Query<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, Sen
     }
 }
 
-impl<T, S> LocalQuery<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, LocalTask>
+impl<T, S> LocalQuery<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, Local>
 where
     T: Topic<Item: Clone>,
     S: Route<SpawnApi<LocalTask>>,
@@ -420,12 +420,12 @@ where
 {
     async fn query(&self, spread: Spread<T>, cx: &mut Cx<S, FanoutApi<T>>) -> Result<(), NoReply> {
         let stream = cx.id().key().clone();
-        self.spread::<Local>(cx.silo(), stream, spread).await;
+        self.spread(cx.silo(), stream, spread).await;
         Ok(())
     }
 }
 
-impl<T, S> Query<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, SendTask>
+impl<T, S> Query<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, Shared>
 where
     T: Topic<Key: Send + Sync, Item: Clone + Send>,
     S: SharedRoute<SpawnApi<SendTask>>,
@@ -433,7 +433,7 @@ where
 {
     async fn query(&self, spread: Spread<T>, cx: &mut Cx<S, FanoutApi<T>>) -> Result<(), NoReply> {
         let stream = cx.id().key().clone();
-        self.spread::<Shared>(cx.silo(), stream, spread).await;
+        self.spread(cx.silo(), stream, spread).await;
         Ok(())
     }
 }
