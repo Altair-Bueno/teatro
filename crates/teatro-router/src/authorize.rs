@@ -21,6 +21,7 @@ use teatro::system::Publish;
 use teatro::system::StreamApi;
 use teatro::system::Topic;
 
+use crate::Refusal;
 use crate::identity::Attributes;
 use crate::identity::Identity;
 use crate::identity::Scheme;
@@ -133,36 +134,34 @@ impl KeyRule {
     }
 }
 
-/// How long the core may keep a [`Decision`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Cache {
-    /// For as long as the session keeps its subject: a refresh drops it, and
-    /// so does [authenticating again](crate::reauthenticate).
-    Session,
-    /// Not at all: the plug is asked about every message, with its key.
-    /// The core accepts this only when
-    /// [`RouterConfig::per_message_decisions`](crate::RouterConfig::per_message_decisions)
-    /// allows it, and denies otherwise.
-    Ask,
-}
-
 /// What the authorisation plug decided.
+///
+/// The core first asks about a message type, with no
+/// [key](Resource::key), and keeps the answer for as long as the session
+/// keeps its subject: a refresh drops it, and so does
+/// [authenticating again](crate::reauthenticate). Only
+/// [`AskEach`](Self::AskEach) has the core ask about each message, with its
+/// key. An answer to such a question covers that one message and is not kept.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Decision {
-    /// Refuse.
+    /// Refuse, as [`Refusal::Denied`].
     Deny,
-    /// Allow the action on the keys `keys` covers.
-    Permit {
-        /// The keys allowed.
-        keys: KeyRule,
-        /// How long the core may keep the decision.
-        cache: Cache,
-    },
+    /// Allow only after a person confirms, which this caller does not wait
+    /// for: refuse, as [`Refusal::Challenged`].
+    Challenge,
+    /// Allow the action on the keys this covers.
+    Permit(KeyRule),
+    /// Ask about each message, with its key. A plug that would otherwise
+    /// prompt a person at both questions answers the first one with this.
+    /// Up to [`RouterConfig::decision_backlog`](crate::RouterConfig::decision_backlog)
+    /// messages of a session wait for such answers, and those beyond it are
+    /// refused as [busy](Refusal::Busy). In answer to a question with a key,
+    /// this denies.
+    AskEach,
 }
 
 impl Decision {
-    /// What `grants` allow together of `action` on `resource`, for the
-    /// session, or [`Deny`](Self::Deny) when none covers it.
+    /// What `grants` allow together of `action` on `resource`, or [`Deny`](Self::Deny) when none covers it.
     pub(crate) fn granted<'a>(
         grants: impl IntoIterator<Item = &'a Grant>,
         resource: &Resource,
@@ -178,9 +177,16 @@ impl Decision {
             1 => rules.swap_remove(0),
             _ => KeyRule::AnyOf(rules),
         };
-        Self::Permit {
-            keys,
-            cache: Cache::Session,
+        Self::Permit(keys)
+    }
+
+    /// Whether this answer admits the message with the encoded `key` of a
+    /// subject with `attributes`.
+    pub(crate) fn admit(&self, key: &[u8], attributes: &Attributes) -> Result<(), Refusal> {
+        match self {
+            Self::Permit(rule) if rule.admits(key, attributes) => Ok(()),
+            Self::Permit(_) | Self::Deny | Self::AskEach => Err(Refusal::Denied),
+            Self::Challenge => Err(Refusal::Challenged),
         }
     }
 }
@@ -240,9 +246,9 @@ impl Grant {
 /// Decides whether a session's subject may act on a resource.
 ///
 /// The core asks lazily, the first time a session uses a message for an
-/// action, with no key, and keeps the answer for the session as its
-/// [`Cache`] allows; the [`KeyRule`] of a permit is then checked by the core
-/// on every message. A plug that does not answer within
+/// action, with no key, and keeps the answer for the session, as [`Decision`]
+/// tells; the [`KeyRule`] of a permit is then checked by the core on every
+/// message. A plug that does not answer within
 /// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout) has
 /// denied.
 ///
@@ -380,10 +386,7 @@ impl<B> PermitExported<B> {
             Permitted::EveryAuthenticatedPeer => true,
         };
         if permitted {
-            Decision::Permit {
-                keys: KeyRule::Any,
-                cache: Cache::Session,
-            }
+            Decision::Permit(KeyRule::Any)
         } else {
             Decision::Deny
         }

@@ -6,7 +6,6 @@ use core::time::Duration;
 
 use teatro::Message as _;
 use teatro_router::Answer;
-use teatro_router::Cache;
 use teatro_router::Credentials;
 use teatro_router::Decision;
 use teatro_router::Grant;
@@ -485,10 +484,7 @@ fn deciding() -> (Peers, mpsc::UnboundedReceiver<oneshot::Sender<Decision>>) {
 }
 
 fn permit() -> Decision {
-    Decision::Permit {
-        keys: KeyRule::Any,
-        cache: Cache::Session,
-    }
+    Decision::Permit(KeyRule::Any)
 }
 
 /// No frame has to come after it: the one that waits brought credentials.
@@ -559,10 +555,7 @@ async fn next_decision(
 /// credentials are good no more.
 #[tokio::test(start_paused = true)]
 async fn a_session_goes_on_with_what_its_refresh_brought() {
-    let own = || Decision::Permit {
-        keys: KeyRule::EqualsAttribute(b"device".to_vec()),
-        cache: Cache::Session,
-    };
+    let own = || Decision::Permit(KeyRule::EqualsAttribute(b"device".to_vec()));
     let moved = || subject("alice", 8, Vec::new(), None);
     let cases = [
         (Ok(alice()), moved(), refused(Refusal::Denied)),
@@ -639,11 +632,7 @@ async fn credentials_are_forgotten_once_nothing_waits() {
 async fn a_frame_decided_alone_authenticates_again() {
     let (asked, questions) = mpsc::unbounded_channel();
     let (decide, mut decisions) = mpsc::unbounded_channel();
-    let config = RouterConfig {
-        per_message_decisions: true,
-        ..router()
-    };
-    let border = start(config, |boot| {
+    let border = start(router(), |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), Steered(asked)),
             shared::pin_all(boot, HostConfig::default(), PerKey(decide)),

@@ -15,11 +15,14 @@ use teatro::system::Loss;
 use teatro::system::Wanted;
 use teatro_fixtures::eventually;
 use teatro_router::Answer;
+use teatro_router::CertificateAuthenticator;
 use teatro_router::Refusal;
 use teatro_router::RouterConfig;
 use teatro_router::tonic::serve;
 use teatro_silo::Capacity;
 use teatro_silo::DrainConfig;
+use teatro_silo::HostConfig;
+use teatro_silo::shared;
 use teatro_tonic::Listener;
 use teatro_tonic::OutsideConfig;
 use teatro_tonic::Peer;
@@ -42,6 +45,7 @@ use crate::far::Outsider;
 use crate::far::authority;
 use crate::far::certified;
 use crate::far::settings;
+use crate::plugs::Challenging;
 use crate::silo::Add;
 use crate::silo::Get;
 use crate::silo::Hold;
@@ -50,6 +54,7 @@ use crate::silo::Started;
 use crate::silo::call;
 use crate::silo::frame;
 use crate::silo::recv;
+use crate::silo::start;
 
 /// Where a silo outside says it is reached: nowhere.
 const NOWHERE: &str = "https://outside.test:1";
@@ -69,7 +74,11 @@ impl Gate {
     }
 
     fn trusting(trusted: Arc<Authority>, router: RouterConfig) -> Self {
-        let border = border(router);
+        Self::serving(trusted, router, border(router))
+    }
+
+    /// Listen in front of `border`, trusting `trusted`.
+    fn serving(trusted: Arc<Authority>, router: RouterConfig, border: Started) -> Self {
         let listener =
             Listener::bind(&settings(&trusted, None), teatro_tokio::seed().unwrap()).unwrap();
         let me = listener.me().clone();
@@ -168,6 +177,31 @@ async fn a_key_outside_its_rule_is_refused_and_the_caller_hears_it_soon() {
     let soon = tokio::time::timeout(DEADLINE / 2, refused).await;
     assert!(soon.is_ok(), "they heard only at their timeout");
     assert_eq!(gate.border.seen(), []);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_challenged_peer_hears_that_its_message_was_refused() {
+    let router = RouterConfig::default();
+    for keyed in [false, true] {
+        let border = start(router, |boot| {
+            (
+                shared::pin_all(
+                    boot,
+                    HostConfig::default(),
+                    CertificateAuthenticator::default(),
+                ),
+                shared::pin_all(boot, HostConfig::default(), Challenging { keyed }),
+            )
+        });
+        let mut gate = Gate::serving(Arc::new(authority()), router, border);
+        let mut seven = gate.outsider(SEVEN);
+        assert_eq!(seven.call(7, Get).await, Err(CallError::Refused));
+        seven
+            .transmit(&gate.me, linked(7, Kind::Send, &Add { n: 1 }))
+            .await;
+        assert_eq!(seven.lost().await.loss, Loss::Refused);
+        assert_eq!(gate.border.seen(), []);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

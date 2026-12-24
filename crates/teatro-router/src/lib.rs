@@ -23,9 +23,11 @@
 //! - **Authorisation** decides what the subject may do. The [`AuthorizeApi`]
 //!   plug is asked the first time a session uses a message, and its
 //!   [`Decision`] is kept for the session; the [`KeyRule`] of a permit is
-//!   checked by the router on every message. Credentials that carry their own
-//!   authorisation, such as the scopes of a token, decide through
-//!   [`GrantsFromSubject`].
+//!   checked by the router on every message. A plug may instead have itself
+//!   asked about [each message](Decision::AskEach), and may
+//!   [challenge](Decision::Challenge) what a person has to confirm first.
+//!   Credentials that carry their own authorisation, such as the scopes of a
+//!   token, decide through [`GrantsFromSubject`].
 //! - **Default deny.** A message is proxied only if the border [`Exports`] it,
 //!   and a plug permits it for its key. No answer from a plug within
 //!   [`RouterConfig::plug_timeout`] is a refusal. This cannot be configured
@@ -168,7 +170,6 @@ pub mod tonic;
 
 pub use authorize::Action;
 pub use authorize::AuthorizeApi;
-pub use authorize::Cache;
 pub use authorize::Context;
 pub use authorize::Decide;
 pub use authorize::Decision;

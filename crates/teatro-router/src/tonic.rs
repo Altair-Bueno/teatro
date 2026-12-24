@@ -399,6 +399,7 @@ const fn word(refusal: Refusal) -> &'static str {
         Refusal::Busy => "busy",
         Refusal::Unauthenticated => "unauthenticated",
         Refusal::Denied => "denied",
+        Refusal::Challenged => "challenged",
         Refusal::Closed => "closed",
         Refusal::NotAccepted => "not accepted",
         Refusal::Malformed => "malformed",
@@ -416,8 +417,32 @@ mod tests {
     use teatro::system::Wanted;
 
     use super::Answer;
+    use super::NotTaken;
+    use super::Refusal;
     use super::Waits;
     use super::verdict;
+
+    /// The word the peer is told, which is none that says the silo took the
+    /// message.
+    #[test]
+    fn a_challenge_reaches_a_peer_as_a_word_of_its_own() {
+        let header = Header {
+            interface: Fingerprint::from(1),
+            version: 1,
+            message: Fingerprint::from(2),
+            kind: Kind::Send,
+            ttl: None,
+            waits: None,
+            leave: None,
+            hops: 0,
+            trace: None,
+        };
+        let answer = Some(Answer::Refused(Refusal::Challenged));
+        let Err(NotTaken::Refused(word)) = verdict(header, Waits::Reply(9), answer) else {
+            unreachable!("a challenge refuses");
+        };
+        assert_eq!(word, "challenged");
+    }
 
     /// The silo behind the border replies as to any call, but a peer that
     /// asked only whether its message was handled is told just that.

@@ -8,7 +8,6 @@ use core::time::Duration;
 
 use teatro::Message as _;
 use teatro_router::Answer;
-use teatro_router::Cache;
 use teatro_router::Decision;
 use teatro_router::KeyRule;
 use teatro_router::Refusal;
@@ -101,10 +100,7 @@ async fn a_drain_waits_for_a_frame_being_decided_and_serves_it() {
     let decision = asking.may.recv().await.unwrap();
     let mut drain = pin!(asking.border.running.drain(DrainConfig::default()));
     waits(&mut drain).await;
-    let permit = Decision::Permit {
-        keys: KeyRule::Any,
-        cache: Cache::Session,
-    };
+    let permit = Decision::Permit(KeyRule::Any);
     assert!(decision.send(permit).is_ok());
     assert!(drain.await.is_clean());
     assert_eq!(recv(held).await, Some(replied(&1_u32)));

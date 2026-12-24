@@ -111,6 +111,11 @@ pub enum Refusal {
     /// The session's subject may not do this, the message is not exported,
     /// or no authorisation plug answered.
     Denied,
+    /// The subject may do this only after a person confirms, which this
+    /// caller did not wait for: the authorisation plug answered
+    /// [`Decision::Challenge`](crate::Decision::Challenge). The message did
+    /// not run.
+    Challenged,
     /// The session closed, as when its credentials expired without a
     /// refresh. Or it has to [authenticate again](crate::reauthenticate) and
     /// the frame brought no credentials.

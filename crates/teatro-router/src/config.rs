@@ -62,8 +62,11 @@ pub struct RouterConfig {
     /// that starts more than this at once on a new session has some refused.
     #[builder(default = Capacity::from_const(64))]
     pub admission_backlog: Capacity,
-    /// Frames of one session held while the authorisation plug decides
-    /// about one message. Beyond it, they are refused as busy. By default as
+    /// Frames of one session held while the authorisation plug decides: those
+    /// of one message type while it decides about the type, and those of all
+    /// types that each wait for a decision about them alone, as
+    /// [`Decision::AskEach`](crate::Decision::AskEach) asks. Beyond it,
+    /// they are refused as busy. By default as
     /// many as [`admission_backlog`](Self::admission_backlog), for the same
     /// reason.
     #[builder(default = Capacity::from_const(64))]
@@ -96,8 +99,10 @@ pub struct RouterConfig {
     /// frame that reaches its shard later is admitted by what a plug said
     /// before. That is why it is on by default. The cost is one question to
     /// the authentication plug per session and period, and one to the
-    /// authorisation plug for each message the session uses, both only while
-    /// it sends. With `None` only [`reauthenticate`](crate::reauthenticate)
+    /// authorisation plug for each message type the session uses, both only
+    /// while it sends. A plug that answers
+    /// [`Decision::AskEach`](crate::Decision::AskEach) is asked about each
+    /// message anyway. With `None` only [`reauthenticate`](crate::reauthenticate)
     /// and the end of the credentials cut a peer off that keeps sending.
     ///
     /// Set it well above what both plugs take to answer. Below that, a
@@ -110,10 +115,6 @@ pub struct RouterConfig {
     /// first turn after the period passed.
     #[builder(default = Duration::from_mins(5))]
     pub session_idle: Duration,
-    /// Whether a plug may answer [`Cache::Ask`](crate::Cache::Ask) and be
-    /// asked about every message. When `false`, such an answer denies.
-    #[builder(default = false)]
-    pub per_message_decisions: bool,
     /// How large an encoded reply of a proxied call may be, and the size of
     /// the first buffer tried for it. A longer reply is answered as no
     /// reply.

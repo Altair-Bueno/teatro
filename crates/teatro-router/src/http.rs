@@ -146,6 +146,7 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// |---|---|
 /// | `400 Bad Request` | the key is not hexadecimal, or the key or payload does not decode |
 /// | `401 Unauthorized` | no bearer token, a token refused, or a session that closed, as when its token expired or was replaced |
+/// | `401 Unauthorized` with `error="insufficient_user_authentication"` in `WWW-Authenticate` | the token may do this only after a person confirms ([RFC 9470](https://www.rfc-editor.org/rfc/rfc9470)); the same token is challenged again while its session keeps that answer |
 /// | `403 Forbidden` | the message is not exported, or the token does not grant it for this key |
 /// | `425 Too Early` | the request came in TLS early data, as its `Early-Data` header says |
 /// | `502 Bad Gateway` | the message may have run: the turn of a call failed, the response timeout passed, or nobody knows whether the message, a one-way one included, reached the grain |
@@ -208,12 +209,23 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
+/// The answer of RFC 9470 to a token whose user has to sign in anew.
+fn challenged() -> Response {
+    let step_up = r#"Bearer error="insufficient_user_authentication""#;
+    (
+        StatusCode::UNAUTHORIZED,
+        [(header::WWW_AUTHENTICATE, HeaderValue::from_static(step_up))],
+    )
+        .into_response()
+}
+
 fn status(answer: Option<Answer>) -> Response {
     match answer {
         Some(Answer::Replied(reply)) => (StatusCode::OK, reply).into_response(),
         Some(Answer::Taken) => StatusCode::ACCEPTED.into_response(),
         Some(Answer::NoReply) => StatusCode::BAD_GATEWAY.into_response(),
         Some(Answer::Refused(Refusal::Unauthenticated | Refusal::Closed)) => unauthorized(),
+        Some(Answer::Refused(Refusal::Challenged)) => challenged(),
         Some(Answer::Refused(Refusal::Denied | Refusal::NotAccepted)) => {
             StatusCode::FORBIDDEN.into_response()
         }

@@ -22,21 +22,12 @@ How one router takes its peers' identities, and the decisions about them, from d
 
 ## Changes to the contracts
 
-```rust
-pub enum Decision {
-    Deny,
-    Challenge,
-    Permit(KeyRule),
-    AskEach,
-}
-```
-
 1. Built: `Scheme` is an open name. The router names only `BEARER` and `CERTIFICATE`, which a binding and a plug from different crates have to agree on; see its rustdoc.
 2. Built: `Vouched` says who vouched for a peer, see its rustdoc for the duty of a binding. A plug that relies on a front accepts it only if it is configured to trust it.
 3. Built: each border has plugs, exports and sessions of its own, see the crate rustdoc.
 4. Built: `Resource` also carries the wire names, for policies written outside teatro.
-5. **`AskEach` replaces `Cache` and `RouterConfig::per_message_decisions`.** The router first asks about a message type without a key, and today asks again for each message when the answer was `Cache::Ask`. A plug that prompts a person at both would prompt twice. With `AskEach` it answers the first question without asking anybody, and `Permit` then holds for the session, or for the one message when a key was given. `AskEach` in answer to a question with a key denies.
-6. **`Inbound` says whether the caller waits for a person**, and `Context` hands that to the plug. Such a question has a time limit of its own in `RouterConfig`. A plug that needs a person when the caller does not wait answers `Challenge`, which reaches the peer as a refusal of its own.
+5. Built: a plug that answers `Decision::AskEach` is asked once about each message, see the rustdoc of `Decision`.
+6. **`Inbound` says whether the caller waits for a person**, and `Context` hands that to the plug. Such a question has a time limit of its own in `RouterConfig`. A plug that needs a person when the caller does not wait answers `Challenge`, which is built.
 7. **A message that waits for a person is never asked about again.** When its session closes, authenticates again or drains past the limit, it is refused with that same refusal, since asking again would prompt again.
 
 `LocalBorder` receives `Credentials` instead of a certificate, and asks the same two plugs about every frame, always with the key. No answer is a refusal. `LocalBorderConfig::peers` goes. That costs up to two more calls on the silo per frame, and the edge needs a clock that tells the time since the Unix epoch if its plug reads the dates of certificates.
@@ -68,7 +59,7 @@ To find out before the integration that needs it: whether CloudFront removes for
 
 Test first, each step with hostile scenarios that fail before it.
 
-1. **The contracts**, with fake plugs and bindings that stand for a bus, STS and a broker. Points 1 to 4 are built. Done when one message prompts once.
+1. **The contracts**, with fake plugs and bindings that stand for a bus, STS and a broker. Points 1 to 5 are built. Done when one message prompts once.
 2. **`LocalBorder` asks the plugs.** Done when the edge of the `cloud-to-things` example runs on them, and a plug without an answer refuses.
 3. **The crates**: `teatro-router-certificate`, `teatro-router-token`, `teatro-router-http` and `teatro-router-tonic` leave `teatro-router`, which keeps no features. `AttributeTable` stays, as nothing in it is about certificates.
 4. **The integrations**, each in a crate of its own once an application needs it.

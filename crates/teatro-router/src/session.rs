@@ -40,7 +40,6 @@ use teatro_silo::shared;
 
 use crate::authorize::Action;
 use crate::authorize::AuthorizeApi;
-use crate::authorize::Cache;
 use crate::authorize::Context;
 use crate::authorize::Decide;
 use crate::authorize::Decision;
@@ -475,8 +474,6 @@ enum Known<K: Channels> {
     },
     /// The plug's answer, kept for the session.
     Decided(Decision),
-    /// The plug is asked about every message.
-    PerMessage,
 }
 
 /// A frame waiting for a decision about it alone.
@@ -1593,10 +1590,7 @@ where
         let Some((interface_name, message_name)) = self.shard.exports.names_of(used) else {
             return held.answer(Answer::Refused(Refusal::Denied));
         };
-        let (backlog, per_message) = (
-            self.shard.config.decision_backlog,
-            self.shard.config.per_message_decisions,
-        );
+        let backlog = self.shard.config.decision_backlog;
         let ticket = self.shard.mint();
         let Some(session) = self.shard.open.get_mut(key) else {
             return held.answer(Answer::Refused(Refusal::Closed));
@@ -1610,10 +1604,6 @@ where
             key,
         };
         match session.decisions.get_mut(&used) {
-            Some(Known::Decided(decision)) => {
-                let decision = decision.clone();
-                self.apply(key, used, &decision, held);
-            }
             Some(Known::Asking { held: waiting, .. }) => {
                 if room(backlog, waiting.len()) {
                     waiting.push(held);
@@ -1621,7 +1611,7 @@ where
                     held.answer(Answer::Refused(Refusal::Busy));
                 }
             }
-            Some(Known::PerMessage) if per_message => {
+            Some(Known::Decided(Decision::AskEach)) => {
                 if !room(backlog, session.asking.len()) {
                     return held.answer(Answer::Refused(Refusal::Busy));
                 }
@@ -1641,7 +1631,10 @@ where
                 };
                 self.decide(left, key.clone(), ticket, question);
             }
-            Some(Known::PerMessage) => held.answer(Answer::Refused(Refusal::Denied)),
+            Some(Known::Decided(decision)) => {
+                let verdict = decision.admit(&held.frame.key, &session.subject.attributes);
+                self.apply(key, used, verdict, held);
+            }
             None => {
                 let (task, left) = ChannelsOf::<S>::channel(Capacity::ONE);
                 session.decisions.insert(
@@ -1695,37 +1688,26 @@ where
     }
 
     fn decided(&mut self, key: &SessionKey, ticket: u64, decision: Decision) {
-        let per_message = self.shard.config.per_message_decisions;
         let Some(session) = self.live(key) else {
             return;
         };
         if let Some(Alone { used, held, .. }) = session.asking.remove(&ticket) {
-            return self.apply(key, used, &decision, held);
+            let verdict = decision.admit(&held.frame.key, &session.subject.attributes);
+            return self.apply(key, used, verdict, held);
         }
         let Some(used) = session
             .decisions
             .iter()
             .find_map(|(used, known)| match known {
                 Known::Asking { ticket: asked, .. } if *asked == ticket => Some(*used),
-                Known::Asking { .. } | Known::Decided(_) | Known::PerMessage => None,
+                Known::Asking { .. } | Known::Decided(_) => None,
             })
         else {
             return;
         };
-        let known = match &decision {
-            Decision::Permit {
-                cache: Cache::Ask, ..
-            } if per_message => Known::PerMessage,
-            Decision::Permit {
-                cache: Cache::Ask, ..
-            } => Known::Decided(Decision::Deny),
-            Decision::Deny
-            | Decision::Permit {
-                cache: Cache::Session,
-                ..
-            } => Known::Decided(decision),
-        };
-        let Some(Known::Asking { held, .. }) = session.decisions.insert(used, known) else {
+        let Some(Known::Asking { held, .. }) =
+            session.decisions.insert(used, Known::Decided(decision))
+        else {
             return;
         };
         for held in held {
@@ -1733,13 +1715,12 @@ where
         }
     }
 
-    /// Proxy `held` if `decision` lets the session's subject reach its key,
-    /// or refuse it.
+    /// Proxy `held` if `verdict` admits it, or refuse it.
     fn apply(
         &mut self,
         key: &SessionKey,
         used: Use,
-        decision: &Decision,
+        verdict: Result<(), Refusal>,
         held: Held<ChannelsOf<S>>,
     ) {
         let pending = self.shard.config.pending_per_session;
@@ -1748,14 +1729,8 @@ where
         let Some(session) = self.shard.open.get_mut(key) else {
             return held.answer(Answer::Refused(Refusal::Closed));
         };
-        let permitted = match decision {
-            Decision::Deny => false,
-            Decision::Permit { keys, .. } => {
-                keys.admits(&held.frame.key, &session.subject.attributes)
-            }
-        };
-        if !permitted {
-            return held.answer(Answer::Refused(Refusal::Denied));
+        if let Err(refusal) = verdict {
+            return held.answer(Answer::Refused(refusal));
         }
         if !room(pending, session.pending.len()) {
             return held.answer(Answer::Refused(Refusal::Busy));

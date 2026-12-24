@@ -14,7 +14,6 @@ use teatro_router::Attributes;
 use teatro_router::Authenticate;
 use teatro_router::AuthenticateApi;
 use teatro_router::AuthorizeApi;
-use teatro_router::Cache;
 use teatro_router::Decide;
 use teatro_router::Decision;
 use teatro_router::Grant;
@@ -147,31 +146,56 @@ pub(crate) fn table() -> Table {
     ]))
 }
 
-/// An authoriser that permits calls of counter 7 only, and asks to be asked
-/// about every message.
-#[derive(Debug, Dispatch)]
-pub(crate) struct PerMessage;
+/// A question to [`Every`]: the key it is about, and where the test answers.
+pub(crate) type Question = (Option<Vec<u8>>, oneshot::Sender<Decision>);
 
-impl Grain for PerMessage {
+/// An authoriser that hands every question to the test, which answers it.
+#[derive(Dispatch)]
+pub(crate) struct Every(pub mpsc::UnboundedSender<Question>);
+
+impl Grain for Every {
     type Interface = AuthorizeApi<Plant>;
     type Error = Infallible;
 }
 
-impl Pinned for PerMessage {}
+impl Pinned for Every {}
 
-impl<C: Send> Query<Decide, C> for PerMessage {
+impl<C: Send> Query<Decide, C> for Every {
     fn query(
         &self,
         msg: Decide,
         _: &mut C,
     ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
-        let seven = encoded(&7_u32);
-        let decision = match msg.resource.key {
-            Some(key) if key != seven => Decision::Deny,
-            Some(_) | None => Decision::Permit {
-                keys: KeyRule::OneOf(vec![seven]),
-                cache: Cache::Ask,
-            },
+        let (answer, answered) = oneshot::channel();
+        let _test_gone = self.0.send((msg.resource.key, answer));
+        async move { Ok(answered.await.unwrap_or(Decision::Deny)) }
+    }
+}
+
+/// An authoriser that answers [`Decision::Challenge`]: at once, or only once
+/// it is asked about one message.
+#[derive(Debug, Dispatch)]
+pub(crate) struct Challenging {
+    pub keyed: bool,
+}
+
+impl Grain for Challenging {
+    type Interface = AuthorizeApi<Plant>;
+    type Error = Infallible;
+}
+
+impl Pinned for Challenging {}
+
+impl<C: Send> Query<Decide, C> for Challenging {
+    fn query(
+        &self,
+        msg: Decide,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+        let decision = if self.keyed && msg.resource.key.is_none() {
+            Decision::AskEach
+        } else {
+            Decision::Challenge
         };
         core::future::ready(Ok(decision))
     }
@@ -199,10 +223,7 @@ impl<C: Send> Query<Decide, C> for PerKey {
         if msg.resource.key.is_some() {
             let _test_gone = self.0.send(answer);
         } else {
-            let _asker_gone = answer.send(Decision::Permit {
-                keys: KeyRule::Any,
-                cache: Cache::Ask,
-            });
+            let _asker_gone = answer.send(Decision::AskEach);
         }
         async move { Ok(answered.await.unwrap_or(Decision::Deny)) }
     }
@@ -277,10 +298,7 @@ impl<C: Send> Query<Decide, C> for Permitting {
         if msg.resource.message == call(7, &Add { n: 1 }).header.message {
             let _test_gone = self.0.send(answer);
         } else {
-            let _asker_gone = answer.send(Decision::Permit {
-                keys: KeyRule::Any,
-                cache: Cache::Session,
-            });
+            let _asker_gone = answer.send(Decision::Permit(KeyRule::Any));
         }
         async move { Ok(answered.await.unwrap_or(Decision::Deny)) }
     }

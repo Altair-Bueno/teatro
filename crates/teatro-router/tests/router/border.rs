@@ -15,7 +15,9 @@ use teatro::system::Kind;
 use teatro_postcard::Postcard;
 use teatro_router::Answer;
 use teatro_router::Credentials;
+use teatro_router::Decision;
 use teatro_router::GrantsFromSubject;
+use teatro_router::KeyRule;
 use teatro_router::Refusal;
 use teatro_router::RouterConfig;
 use teatro_router::encoded_key;
@@ -28,11 +30,13 @@ use teatro_tokio::TokioChannels;
 use tokio::sync::mpsc;
 
 use crate::plugs::Asked;
+use crate::plugs::Challenging;
+use crate::plugs::Every;
 use crate::plugs::Known;
 use crate::plugs::Mute;
 use crate::plugs::PerKey;
-use crate::plugs::PerMessage;
 use crate::plugs::Permitting;
+use crate::plugs::Question;
 use crate::plugs::Steered;
 use crate::plugs::alice;
 use crate::plugs::table;
@@ -540,33 +544,150 @@ async fn a_replayable_refresh_leaves_the_session_as_it_was() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn answers_asked_per_message_need_the_setting() {
-    let plugs = |boot: &mut _| {
+/// A border whose authoriser the test answers for.
+fn every(router: RouterConfig) -> (Started, mpsc::UnboundedReceiver<Question>) {
+    let (asked, questions) = mpsc::unbounded_channel();
+    let border = start(router, |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), table()),
-            shared::pin_all(boot, HostConfig::default(), PerMessage),
+            shared::pin_all(boot, HostConfig::default(), Every(asked)),
         )
-    };
-    let mut cached = start(RouterConfig::default(), plugs);
+    });
+    (border, questions)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plug_that_asks_each_is_asked_once_about_each_message() {
+    let (mut border, mut questions) = every(RouterConfig::default());
+    let first = border.post("s", Some("alice"), call(7, &Get)).await;
+    let (key, about_the_type) = questions.recv().await.unwrap();
+    assert_eq!(key, None);
+    let second = border.post("s", Some("alice"), call(7, &Get)).await;
+    let third = border.post("s", Some("alice"), call(8, &Get)).await;
+    assert!(about_the_type.send(Decision::AskEach).is_ok());
+    let (seven, eight) = (encoded(&7_u32), encoded(&8_u32));
+    let mut keys = Vec::new();
+    for _ in 0..3 {
+        let (key, answer) = questions.recv().await.unwrap();
+        let decision = if key.as_ref() == Some(&eight) {
+            Decision::Deny
+        } else {
+            Decision::Permit(KeyRule::Any)
+        };
+        assert!(answer.send(decision).is_ok());
+        keys.push(key);
+    }
+    keys.sort();
+    let each = [Some(seven.clone()), Some(seven.clone()), Some(eight)];
+    assert_eq!(keys, each);
+    assert_eq!(recv(first).await, Some(replied(&0_u32)));
+    assert_eq!(recv(second).await, Some(replied(&0_u32)));
+    assert_eq!(recv(third).await, Some(refused(Refusal::Denied)));
+
+    let next = border.post("s", Some("alice"), call(7, &Get)).await;
+    let (key, answer) = questions.recv().await.unwrap();
+    assert_eq!(key, Some(seven));
+    assert!(answer.send(Decision::Permit(KeyRule::Any)).is_ok());
+    assert_eq!(recv(next).await, Some(replied(&0_u32)));
+    assert!(
+        questions.try_recv().is_err(),
+        "a message was asked about twice"
+    );
+    assert_eq!(border.seen(), [(7, Get::NAME); 3]);
+}
+
+/// Nothing of an answer about one message is kept: each case asks again.
+#[tokio::test(start_paused = true)]
+async fn an_answer_about_one_message_that_admits_nothing_refuses_it() {
+    let (mut border, mut questions) = every(RouterConfig::default());
+    let first = border.post("s", Some("alice"), call(7, &Get)).await;
+    let (_, about_the_type) = questions.recv().await.unwrap();
+    assert!(about_the_type.send(Decision::AskEach).is_ok());
+    let (_, answer) = questions.recv().await.unwrap();
+    assert!(answer.send(Decision::Deny).is_ok());
+    assert_eq!(recv(first).await, Some(refused(Refusal::Denied)));
+    let others = KeyRule::OneOf(vec![encoded(&8_u32)]);
+    for (decision, refusal) in [
+        (Decision::AskEach, Refusal::Denied),
+        (Decision::Challenge, Refusal::Challenged),
+        (Decision::Permit(others), Refusal::Denied),
+    ] {
+        let answered = border.post("s", Some("alice"), call(7, &Get)).await;
+        let (key, answer) = questions.recv().await.unwrap();
+        assert_eq!(key, Some(encoded(&7_u32)));
+        assert!(answer.send(decision).is_ok());
+        assert_eq!(recv(answered).await, Some(refused(refusal)));
+    }
+    let unanswered = border.post("s", Some("alice"), call(7, &Get)).await;
+    let _held = questions.recv().await.unwrap();
+    assert_eq!(recv(unanswered).await, Some(refused(Refusal::Denied)));
+    assert_eq!(border.seen(), []);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_challenge_of_a_message_type_is_kept_until_the_subject_is_replaced() {
+    let (mut border, mut questions) = every(RouterConfig::default());
+    let first = border.post("s", Some("alice"), call(7, &Get)).await;
+    let (_, answer) = questions.recv().await.unwrap();
+    assert!(answer.send(Decision::Challenge).is_ok());
+    assert_eq!(recv(first).await, Some(refused(Refusal::Challenged)));
     assert_eq!(
-        cached.submit("a", Some("alice"), call(7, &Get)).await,
-        Some(refused(Refusal::Denied))
+        border.submit("s", Some("alice"), call(8, &Get)).await,
+        Some(refused(Refusal::Challenged))
     );
-    assert_eq!(cached.seen(), []);
-    let mut asked = start(
-        RouterConfig::builder().per_message_decisions(true).build(),
-        plugs,
+    assert!(
+        questions.try_recv().is_err(),
+        "a kept answer was asked again"
     );
+    assert_eq!(border.refresh("s", "alice").await, Some(Answer::Taken));
+    let after = border.post("s", Some("alice"), call(7, &Get)).await;
+    let (key, answer) = questions.recv().await.unwrap();
+    assert_eq!(key, None);
+    assert!(answer.send(Decision::Permit(KeyRule::Any)).is_ok());
+    assert_eq!(recv(after).await, Some(replied(&0_u32)));
+    assert_eq!(border.seen(), [(7, Get::NAME)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_challenge_reaches_the_peer_with_and_without_a_key() {
+    for keyed in [false, true] {
+        let mut border = start(RouterConfig::default(), |boot| {
+            (
+                shared::pin_all(boot, HostConfig::default(), table()),
+                shared::pin_all(boot, HostConfig::default(), Challenging { keyed }),
+            )
+        });
+        assert_eq!(
+            border.submit("s", Some("alice"), call(7, &Get)).await,
+            Some(refused(Refusal::Challenged)),
+            "keyed: {keyed}"
+        );
+        assert_eq!(border.seen(), []);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn frames_beyond_the_decision_backlog_of_one_message_each_are_busy() {
+    let router = RouterConfig::builder()
+        .decision_backlog(Capacity::ONE)
+        .build();
+    let (mut border, mut questions) = every(router);
+    let first = border.post("s", Some("alice"), call(7, &Get)).await;
+    let (_, about_the_type) = questions.recv().await.unwrap();
+    assert!(about_the_type.send(Decision::AskEach).is_ok());
+    let (_, answer) = questions.recv().await.unwrap();
     assert_eq!(
-        asked.submit("a", Some("alice"), call(7, &Get)).await,
-        Some(replied(&0_u32))
+        border.submit("s", Some("alice"), call(8, &Get)).await,
+        Some(refused(Refusal::Busy))
     );
-    assert_eq!(
-        asked.submit("a", Some("alice"), call(8, &Get)).await,
-        Some(refused(Refusal::Denied))
-    );
-    assert_eq!(asked.seen(), [(7, Get::NAME)]);
+    assert!(answer.send(Decision::Permit(KeyRule::Any)).is_ok());
+    assert_eq!(recv(first).await, Some(replied(&0_u32)));
+    let next = border.post("s", Some("alice"), call(8, &Get)).await;
+    let (key, answer) = questions.recv().await.unwrap();
+    assert_eq!(key, Some(encoded(&8_u32)));
+    assert!(answer.send(Decision::Deny).is_ok());
+    assert_eq!(recv(next).await, Some(refused(Refusal::Denied)));
+    assert_eq!(border.seen(), [(7, Get::NAME)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1146,8 +1267,7 @@ async fn a_session_that_closes_ends_the_decision_it_asks() {
 #[tokio::test(start_paused = true)]
 async fn a_session_that_closes_ends_the_decision_about_a_message() {
     let (asked, mut questions) = mpsc::unbounded_channel();
-    let router = RouterConfig::builder().per_message_decisions(true).build();
-    let border = start(router, |boot| {
+    let border = start(RouterConfig::default(), |boot| {
         (
             shared::pin_all(boot, HostConfig::default(), table()),
             shared::pin_all(boot, HostConfig::default(), PerKey(asked)),

@@ -27,7 +27,6 @@ use teatro_router::Answer;
 use teatro_router::Authenticate;
 use teatro_router::AuthenticateApi;
 use teatro_router::AuthorizeApi;
-use teatro_router::Cache;
 use teatro_router::Context;
 use teatro_router::Credentials;
 use teatro_router::Decide;
@@ -170,10 +169,7 @@ impl<C: Send> Query<Decide, C> for Watching {
         _: &mut C,
     ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
         let _test_gone = self.0.send(msg.context);
-        ready(Ok(Decision::Permit {
-            keys: KeyRule::Any,
-            cache: Cache::Session,
-        }))
+        ready(Ok(Decision::Permit(KeyRule::Any)))
     }
 }
 
@@ -303,10 +299,7 @@ impl<C: Send> Query<Decide, C> for ByNames {
             ("test.notes", "_teatro.topic.publish", Action::Send),
         ];
         let decision = if listed.contains(&asked) {
-            Decision::Permit {
-                keys: KeyRule::Any,
-                cache: Cache::Session,
-            }
+            Decision::Permit(KeyRule::Any)
         } else {
             Decision::Deny
         };

@@ -39,6 +39,7 @@ use teatro_silo::HostConfig;
 use teatro_silo::shared;
 use tower::ServiceExt as _;
 
+use crate::plugs::Challenging;
 use crate::silo::Add;
 use crate::silo::CounterApi;
 use crate::silo::EPOCH;
@@ -209,6 +210,45 @@ async fn requests_without_a_valid_token_are_refused() {
         [],
         "a request without a valid token reached a counter"
     );
+}
+
+/// RFC 9470: the client has to sign its user in anew, which is not what a
+/// client without a token it could use is told.
+#[tokio::test(start_paused = true)]
+async fn a_challenged_request_asks_for_a_stronger_authentication() {
+    let router = RouterConfig::default();
+    for keyed in [false, true] {
+        let started = start_with(router, HostConfig::default(), |boot| {
+            (
+                shared::pin_all(boot, HostConfig::default(), authenticator(Duration::ZERO)),
+                shared::pin_all(boot, HostConfig::default(), Challenging { keyed }),
+            )
+        });
+        let http = front::<Plant, _>(
+            started.silo,
+            router,
+            Arc::clone(&started.exports),
+            HttpConfig::default(),
+        );
+        let alice = token("alice", "counter:read", 600);
+        for (token, status, challenge) in [
+            (
+                Some(alice.as_str()),
+                StatusCode::UNAUTHORIZED,
+                r#"Bearer error="insufficient_user_authentication""#,
+            ),
+            (None, StatusCode::UNAUTHORIZED, "Bearer"),
+        ] {
+            let asked = request("call", 7, &Get, token, None);
+            let response = http.clone().oneshot(asked).await.unwrap();
+            assert_eq!(response.status(), status, "keyed: {keyed}");
+            assert_eq!(
+                response.headers().get("www-authenticate"),
+                Some(&HeaderValue::from_static(challenge)),
+                "keyed: {keyed}"
+            );
+        }
+    }
 }
 
 /// A client may send a call answered `503` again; one answered `502` may
