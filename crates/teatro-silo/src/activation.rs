@@ -164,6 +164,7 @@ pub use self::pinned::Pins;
 pub use self::pinned::PinsAll;
 pub use self::pinned::Pools;
 pub(crate) use self::pinned::pinned_task;
+pub use self::stateless::HostsStateless;
 
 macro_rules! flavor {
     (
