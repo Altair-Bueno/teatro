@@ -1,9 +1,9 @@
 //! Items that a source outside the cluster keeps, handed out by a silo.
 //!
-//! Each scenario plays the source: it reads what either silo published, hands
-//! it out as a silo taking from the source would, and sees what that silo
-//! would tell the source. An item it did not hear [`HandedOut::Done`] for is
-//! one the source keeps.
+//! Each scenario plays the source: it hands items out as a silo taking them
+//! from the source would, and sees what that silo would tell the source. Some
+//! publish the item first and read it from the source. An item it did not hear
+//! [`HandedOut::Done`] for is one the source keeps.
 
 use core::future::Future;
 use core::pin::pin;
@@ -12,6 +12,7 @@ use core::time::Duration;
 use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::select;
+use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface as _;
 use teatro::runtime::Fingerprint;
@@ -130,24 +131,23 @@ async fn listen<B: Binding + SpawnLocal>(client: Client<Kit<B>>, counter: u32, s
     );
 }
 
-/// A stream whose subscribers are kept on [`RIGHT`], which [`FAR`] listens
-/// to.
-async fn kept_on_right<B: Binding + SpawnLocal>(
-    left: Client<Kit<B>>,
-    right: Client<Kit<B>>,
-) -> u32 {
-    for stream in 60..90 {
-        listen(right, FAR, stream).await;
-        let subscribers = Locate::new(
-            Fingerprint::interface::<TickCounters>(),
-            TickCounters::VERSION,
-            counter_key(stream),
-        );
-        if directory(left, subscribers).await == Ok(Located::At(RIGHT)) {
-            return stream;
-        }
-    }
-    unreachable!("no stream keeps its subscribers on the silo that subscribed");
+/// Have [`FAR`] listen to [`STREAM`] first, so that its subscribers are kept
+/// on [`RIGHT`].
+async fn kept_on_right<B: Binding + SpawnLocal>(left: Client<Kit<B>>, right: Client<Kit<B>>) {
+    listen(right, FAR, STREAM).await;
+    assert_eq!(subscribers_at(left).await, Ok(Located::At(RIGHT)));
+}
+
+/// Where the directory has the grain keeping the subscribers of [`STREAM`].
+async fn subscribers_at<B: Binding + SpawnLocal>(
+    client: Client<Kit<B>>,
+) -> Result<Located<KitPeer>, CallError> {
+    let subscribers = Locate::new(
+        Fingerprint::interface::<TickCounters>(),
+        TickCounters::VERSION,
+        counter_key(STREAM),
+    );
+    directory(client, subscribers).await
 }
 
 /// Run `scenario` while the frames of the silos holding them are passed on,
@@ -215,7 +215,7 @@ pub async fn sourced_items_are_done_once_every_subscriber_answered<H: Harness>(
         unreachable!("done before the held back subscriber answered");
     };
     assert!(heard, "the others did not hear the item");
-    let early = ended_within(&binding, SETTLED, handing.as_mut()).await;
+    let early = ended_within(&binding, RESPONSE_TIMEOUT, handing.as_mut()).await;
     assert_eq!(early, None, "done although a subscriber did not answer");
 
     let (done, opened) = join(
@@ -254,14 +254,14 @@ pub async fn sourced_items_of_a_silo_that_crashes_reach_every_subscriber<H: Harn
     let scenario = async {
         let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
         advertised(&binding, left).await;
-        let stream = kept_on_right(left, right).await;
-        listen(left, NEAR, stream).await;
-        listen(left, RELUCTANT, stream).await;
-        tick(left, stream, 4).await;
-        assert_eq!(kept::<H::Binding>(&mut cluster.items), Some((stream, 4)));
+        kept_on_right(left, right).await;
+        listen(left, NEAR, STREAM).await;
+        listen(left, RELUCTANT, STREAM).await;
+        tick(left, STREAM, 4).await;
+        assert_eq!(kept::<H::Binding>(&mut cluster.items), Some((STREAM, 4)));
 
         {
-            let handing = pin!(hand_out(cluster.right, stream, 4));
+            let handing = pin!(hand_out(cluster.right, STREAM, 4));
             let others = pin!(eventually(&binding, || async {
                 (count(left, NEAR).await, count(right, FAR).await) == (Ok(4), Ok(4))
             }));
@@ -275,7 +275,7 @@ pub async fn sourced_items_of_a_silo_that_crashes_reach_every_subscriber<H: Harn
         assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
 
         let (done, opened) = join(
-            done_in_the_end(&binding, cluster.left, stream, 4),
+            done_in_the_end(&binding, cluster.left, STREAM, 4),
             ask::<_, CounterApi, _>(left, RELUCTANT, Add(OPENED)),
         )
         .await;
@@ -291,6 +291,82 @@ pub async fn sourced_items_of_a_silo_that_crashes_reach_every_subscriber<H: Harn
         );
     };
     cutting::<H::Binding>(decisions, cuts, scenario).await;
+}
+
+/// The silo of a subscriber crashes while an item is handed out: the item is
+/// not done while that subscriber is out of reach, and once the lease of its
+/// silo ended, it hears the item on another. The one that had it does not hear
+/// it again.
+///
+/// The crash is played by losing every frame between the silos from then on
+/// and ending the lease.
+///
+/// Breaks when a subscriber out of reach is given up despite
+/// [`delivery_attempts`](teatro_silo::SiloConfig), when the item is done
+/// without it, or when its attempts are offered to the others too.
+pub async fn sourced_items_wait_for_a_subscriber_whose_silo_crashes<H: Harness>(
+    binding: H::Binding,
+) {
+    let (hold, decisions) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (cut, cuts) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let holds = (
+        Some(Holding::InTurn(hold.clone(), true)),
+        Some(Holding::InTurn(hold, true)),
+    );
+    let mut cluster = sourced_cluster::<H>(binding.clone(), PATIENT, holds);
+    let scenario = async {
+        let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+        advertised(&binding, left).await;
+        listen(left, NEAR, STREAM).await;
+        listen(right, FAR, STREAM).await;
+
+        let lost = <H::Binding as Binding>::Channels::try_send(&cut, true);
+        assert!(lost.is_ok(), "the links stopped holding frames");
+        let mut handing = pin!(hand_out(cluster.left, STREAM, 4));
+        let early = ended_within(&binding, RESPONSE_TIMEOUT * 2, handing.as_mut()).await;
+        assert_eq!(early, None, "done although a subscriber is out of reach");
+        assert_eq!(count(left, NEAR).await, Ok(4));
+
+        assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
+        assert_eq!(handing.await, HandedOut::Done);
+        assert_eq!(count(left, NEAR).await, Ok(4));
+        assert_eq!(count(left, FAR).await, Ok(4));
+        assert_eq!(given_up_sends::<H::Binding>(&mut cluster.reports), 0);
+    };
+    cutting::<H::Binding>(decisions, cuts, scenario).await;
+}
+
+/// The silo of a subscriber drains while an item is handed out to it, busy:
+/// the drain is clean, the item is done, every subscriber heard it once and
+/// nothing is reported.
+///
+/// Breaks when a drain loses an item on its way to a subscriber, has it heard
+/// twice or has it reported.
+pub async fn sourced_items_are_done_while_a_subscribers_silo_drains<H: Harness>(
+    binding: H::Binding,
+) {
+    let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
+    let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+    advertised(&binding, left).await;
+    listen(left, NEAR, STREAM).await;
+    listen(right, FAR, STREAM).await;
+    let busy = Busy {
+        duration: RESPONSE_TIMEOUT / 2,
+    };
+    let posted = right
+        .post_local(&GrainId::<CounterApi>::new(FAR), busy)
+        .await;
+    assert!(posted.is_ok(), "the message was refused");
+
+    let (done, ()) = join(
+        hand_out(cluster.left, STREAM, 4),
+        drain_fully(&cluster.running),
+    )
+    .await;
+    assert_eq!(done, HandedOut::Done);
+    assert_eq!(count(left, NEAR).await, Ok(4));
+    assert_eq!(count(left, FAR).await, Ok(4));
+    assert_eq!(given_up_sends::<H::Binding>(&mut cluster.reports), 0);
 }
 
 /// The silo keeping the subscribers of a stream is out of reach: the item is
@@ -310,14 +386,14 @@ pub async fn sourced_items_wait_for_the_silo_keeping_their_subscribers<H: Harnes
     let scenario = async {
         let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
         advertised(&binding, left).await;
-        let stream = kept_on_right(left, right).await;
-        listen(left, NEAR, stream).await;
-        tick(left, stream, 4).await;
-        assert_eq!(kept::<H::Binding>(&mut cluster.items), Some((stream, 4)));
+        kept_on_right(left, right).await;
+        listen(left, NEAR, STREAM).await;
+        tick(left, STREAM, 4).await;
+        assert_eq!(kept::<H::Binding>(&mut cluster.items), Some((STREAM, 4)));
 
         let lost = <H::Binding as Binding>::Channels::try_send(&cut, true);
         assert!(lost.is_ok(), "the link stopped holding frames");
-        assert_eq!(hand_out(cluster.left, stream, 4).await, HandedOut::Again);
+        assert_eq!(hand_out(cluster.left, STREAM, 4).await, HandedOut::Again);
         let reported = <H::Binding as Binding>::Channels::try_recv(&mut cluster.reports);
         assert!(reported.is_none(), "reported {reported:?}");
         assert_eq!(count(left, NEAR).await, Ok(0));
@@ -327,7 +403,7 @@ pub async fn sourced_items_wait_for_the_silo_keeping_their_subscribers<H: Harnes
         let _drained = cluster.running.drain(DrainConfig::default()).await;
         let mended = <H::Binding as Binding>::Channels::try_send(&cut, false);
         assert!(mended.is_ok(), "the link stopped holding frames");
-        assert!(done_in_the_end(&binding, cluster.left, stream, 4).await);
+        assert!(done_in_the_end(&binding, cluster.left, STREAM, 4).await);
         assert_eq!(count(left, NEAR).await, Ok(4));
         assert_eq!(count(left, FAR).await, Ok(4));
     };
@@ -407,17 +483,17 @@ pub async fn sourced_items_wait_out_a_fence_on_their_subscribers_silo<H: Harness
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
     let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
     advertised(&binding, left).await;
-    let stream = kept_on_right(left, right).await;
-    listen(left, NEAR, stream).await;
+    kept_on_right(left, right).await;
+    listen(left, NEAR, STREAM).await;
 
     let window = RESPONSE_TIMEOUT * 2;
     cluster.running.fencer().fence_within(window);
-    assert_eq!(hand_out(cluster.left, stream, 4).await, HandedOut::Again);
+    assert_eq!(hand_out(cluster.left, STREAM, 4).await, HandedOut::Again);
     assert_eq!(given_up_sends::<H::Binding>(&mut cluster.reports), 0);
     assert_eq!(count(left, NEAR).await, Ok(0));
 
     binding.sleep(window).await;
-    assert!(done_in_the_end(&binding, cluster.left, stream, 4).await);
+    assert!(done_in_the_end(&binding, cluster.left, STREAM, 4).await);
     assert_eq!(count(left, NEAR).await, Ok(4));
     assert_eq!(count(left, FAR).await, Ok(4));
     assert_eq!(given_up_sends::<H::Binding>(&mut cluster.reports), 0);
@@ -455,8 +531,7 @@ pub async fn sourced_items_are_done_despite_a_mute_subscriber<H: Harness>(bindin
 /// hears an item holds nobody up, itself included.
 ///
 /// Breaks when the grain keeping the subscribers is busy while the item is
-/// handed out, so that the subscriber waits for it, or when publishing waits
-/// for the items handed out.
+/// handed out, so that the subscriber waits for it.
 pub async fn sourced_subscribers_may_use_the_topic_as_they_hear<H: Harness>(binding: H::Binding) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
     let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
@@ -509,33 +584,38 @@ pub async fn sourced_items_without_subscribers_are_done<H: Harness>(binding: H::
 /// stops keeps the subscribers of the stream, so the next item is handed out
 /// once another silo claimed the grain keeping them.
 ///
-/// Breaks when an item that is done is still on its way, so that the drain
-/// finds it or a subscriber hears it again, or when the silos that stay lose
-/// the subscribers.
+/// Breaks when an item is done before its subscribers heard it, when one that
+/// is done is still on its way, so that the drain finds it or a subscriber
+/// hears it again, when the silos that stay lose the subscribers, or when
+/// handing out needs a stream grain that heard of them.
 pub async fn sourced_items_survive_a_clean_stop_once<H: Harness>(binding: H::Binding) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), PATIENT, (None, None));
     let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
     advertised(&binding, left).await;
-    let stream = kept_on_right(left, right).await;
-    listen(left, NEAR, stream).await;
-    listen(left, RELUCTANT, stream).await;
+    kept_on_right(left, right).await;
+    listen(left, NEAR, STREAM).await;
+    listen(left, RELUCTANT, STREAM).await;
 
     let (done, opened) = join(
-        hand_out(cluster.right, stream, 4),
+        hand_out(cluster.right, STREAM, 4),
         ask::<_, CounterApi, _>(left, RELUCTANT, Add(OPENED)),
     )
     .await;
     assert!(opened.is_ok(), "{opened:?}");
     assert_eq!(done, HandedOut::Done);
+    assert_eq!(count(left, RELUCTANT).await, Ok(OPENED + 4));
+    assert_eq!(count(left, NEAR).await, Ok(4));
+    assert_eq!(count(right, FAR).await, Ok(4));
     drain_fully(&cluster.running).await;
 
-    assert!(done_in_the_end(&binding, cluster.left, stream, 2).await);
+    assert!(done_in_the_end(&binding, cluster.left, STREAM, 2).await);
     binding.sleep(SETTLED).await;
     assert_eq!(count(left, NEAR).await, Ok(6));
     assert_eq!(count(left, FAR).await, Ok(6));
     assert_eq!(count(left, RELUCTANT).await, Ok(OPENED + 6));
     let reported = <H::Binding as Binding>::Channels::try_recv(&mut cluster.reports);
     assert!(reported.is_none(), "reported {reported:?}");
+    assert_eq!(subscribers_at(left).await, Ok(Located::At(LEFT)));
 }
 
 /// A silo whose store ends with it does not start with the hosts of an
@@ -560,28 +640,4 @@ pub async fn sourced_topics_need_a_store_that_outlives_the_silo<H: Harness>(bind
         ),
         "the silo started, or for another reason did not"
     );
-}
-
-/// Subscriptions outlast the move of the grain keeping them to another silo,
-/// with no stream grain anywhere to tell the silos of their type.
-///
-/// Breaks when the subscribers are kept by their silo, or when handing out
-/// needs a stream grain that heard of them.
-pub async fn sourced_subscriptions_move_with_their_grain<H: Harness>(binding: H::Binding) {
-    let cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
-    let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
-    advertised(&binding, left).await;
-    let stream = kept_on_right(left, right).await;
-    listen(left, NEAR, stream).await;
-    drain_fully(&cluster.running).await;
-
-    assert!(done_in_the_end(&binding, cluster.left, stream, 4).await);
-    assert_eq!(count(left, NEAR).await, Ok(4));
-    assert_eq!(count(left, FAR).await, Ok(4));
-    let subscribers = Locate::new(
-        Fingerprint::interface::<TickCounters>(),
-        TickCounters::VERSION,
-        counter_key(stream),
-    );
-    assert_eq!(directory(left, subscribers).await, Ok(Located::At(LEFT)));
 }
