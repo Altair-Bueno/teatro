@@ -8,6 +8,7 @@ members = [
   "examples/hashing",
   "examples/hello-world",
   "examples/shopping-cart",
+  "examples/stock-reservations",
 ]
 # It has a workspace of its own.
 exclude = ["examples/embassy"]

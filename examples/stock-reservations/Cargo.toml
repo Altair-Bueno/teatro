@@ -1,0 +1,29 @@
+[package]
+name = "stock-reservations"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+bytes = { workspace = true, features = ["std"] }
+clap = { workspace = true, features = ["derive", "std", "help", "usage", "error-context"] }
+serde = { workspace = true, features = ["derive", "std"] }
+teatro = { workspace = true, features = ["serde"] }
+# A persistent channel needs a network, even for a silo that is alone: links
+# (teatro-tonic, never used here) and a directory (teatro-router's `Alone`).
+teatro-postcard = { workspace = true }
+teatro-router = { workspace = true }
+teatro-silo = { workspace = true }
+teatro-tokio = { workspace = true }
+teatro-tonic = { workspace = true }
+teatro-turso = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+teatro-test = { workspace = true }
+
+[lints]
+workspace = true
