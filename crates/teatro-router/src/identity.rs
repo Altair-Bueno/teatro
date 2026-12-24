@@ -3,15 +3,13 @@ use core::time::Duration;
 
 use crate::authorize::Grant;
 
-/// How a peer proved who it is, as its border binding saw it: a name that the
-/// binding and the authentication plug agree on, which says how
-/// [`Credentials::presented`] is written.
+/// How a peer proved who it is: a name that a [front](crate::front) and the
+/// authentication plug agree on, which says how [`Credentials::presented`] is
+/// written.
 ///
-/// The router names the two that a binding and a plug from different crates
-/// have to agree on. The crate of an integration defines its own, as a `const`,
-/// and documents how `presented` is written for it. Two crates that chose the
-/// same name would take each other's credentials, so a name starts with that
-/// of its crate or system.
+/// The crate of an integration defines its own, as a `const`, and documents the
+/// format. Start the name with that of the crate or system, so two crates do
+/// not take each other's credentials.
 ///
 /// ```
 /// use teatro_router::authenticate::Scheme;
@@ -35,20 +33,14 @@ impl Scheme {
 }
 
 /// The name of a system in front of a border, such as a message bus, a broker
-/// or a proxy that terminates TLS. The operator gives it to the binding in its
-/// configuration and to the plugs that trust it; the router only compares it.
+/// or a proxy that terminates TLS. The operator gives it to the front and to
+/// the plugs that trust it. The router only compares it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FrontName(pub Vec<u8>);
 
 /// Who checked, before the router saw the request, that the peer holds what it
-/// presented: what tells a plug whether to believe it.
-///
-/// Only the border binding says it, and it must not say more than it checked.
-/// It reports a [front](Self::Front) only once it verified that this request
-/// came through that front, as by the front's own certificate or a socket only
-/// the front can write to. From every other request it drops whatever looks
-/// like that front's headers or fields: a peer that reaches the border on
-/// another path can write them itself.
+/// presented. Only the front says it: see
+/// [what a front vouches for](crate::authenticate#what-a-front-vouches-for).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Vouched {
     /// Nobody: the authentication plug verifies `presented` itself, as it
@@ -62,42 +54,40 @@ pub enum Vouched {
     Front(FrontName),
 }
 
-/// What a border binding hands over about a peer: what it presented, and
-/// who already vouches for it. The authentication plug adds only what nobody
-/// did yet.
+/// What a front hands over about a peer: what it presented, and who already
+/// vouches for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Credentials {
     /// How the peer proved who it is.
     pub scheme: Scheme,
-    /// What it presented, as the binding read it, written as its
-    /// [`Scheme`] says.
+    /// What it presented, as the front read it, written as its [`Scheme`]
+    /// says.
     pub presented: Vec<u8>,
     /// Who already verified `presented`. Nobody did for a bearer token read
     /// from a request.
     pub vouched: Vouched,
-    /// Whether no third party can replay the peer's frames: `true` only if
-    /// the binding guarantees that a frame somebody recorded and sends again
-    /// never reaches the router, as TLS does within one connection, though
-    /// not for its early data (0-RTT).
+    /// Whether no third party can replay the peer's frames. `true` only if
+    /// the front guarantees that a recorded frame sent again never reaches the
+    /// router, as TLS does within one connection, though not for its early
+    /// data (0-RTT).
     ///
-    /// The router refuses frames and refreshes with `false` as
-    /// [unauthenticated](crate::front::Refusal::Unauthenticated), and leaves an open
-    /// session under the same key as it is. A binding whose transport does
-    /// not protect them has to do it itself, as with a window of counters it
-    /// checks once it authenticated the frame, or cannot be a border. A
-    /// message the peer itself sends twice is two messages all the same.
+    /// The router refuses `false` as
+    /// [unauthenticated](crate::front::Refusal::Unauthenticated) and leaves an
+    /// open session under that key as it is. A front whose transport does not
+    /// protect frames has to, as with a window of counters checked after it
+    /// authenticated the frame. A message the peer itself sends twice is two
+    /// messages.
     pub replay_protected: bool,
 }
 
 impl Credentials {
     /// A bearer token read from a request that came over TLS: nobody vouches
-    /// for it, and the transport keeps third parties from replaying the
-    /// request within one connection.
+    /// for it, and it counts as replay protected.
     ///
-    /// Not for one read over plain HTTP, nor for one from TLS early data:
-    /// whatever terminates TLS must refuse early data, or mark such requests
-    /// with an `Early-Data` header for the binding to refuse, as the HTTP
-    /// front-end does.
+    /// Never for one read over plain HTTP, nor from TLS early data. Whatever
+    /// terminates TLS must refuse early data, or mark such requests with an
+    /// `Early-Data` header for the front to refuse, as `teatro-router-http`
+    /// does.
     #[must_use]
     pub const fn bearer(token: Vec<u8>) -> Self {
         Self {
@@ -110,18 +100,15 @@ impl Credentials {
 }
 
 /// Who a peer is, as opaque bytes: a SPIFFE ID, a certificate fingerprint,
-/// the `sub` claim of a token. The core only compares, hashes and clones
+/// the `sub` claim of a token. The router only compares, hashes and clones
 /// it, and bounds its length with
 /// [`RouterConfig::max_identity_len`](crate::border::RouterConfig::max_identity_len).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Identity(pub Vec<u8>);
 
-/// What is known about a peer besides its identity, as `(name, value)`
-/// pairs of bytes. The core never reads them itself: it hands them to the
-/// authorisation plug, and a [`KeyRule::EqualsAttribute`] compares a key
-/// with them.
-///
-/// [`KeyRule::EqualsAttribute`]: crate::authorize::KeyRule::EqualsAttribute
+/// What else is known about a peer, as `(name, value)` pairs of bytes. The
+/// router hands them to the authorisation plug, and reads them only for
+/// [`KeyRule::EqualsAttribute`](crate::authorize::KeyRule::EqualsAttribute).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Attributes(pub Vec<(Vec<u8>, Vec<u8>)>);
 
@@ -142,60 +129,32 @@ pub struct Subject {
     pub identity: Identity,
     /// What else is known about it.
     pub attributes: Attributes,
-    /// What the credential itself allows, such as the scopes of a token
-    /// mapped through a `GrantTable` of `teatro-router-token`; `None` when it
-    /// carries no authorisation and a policy decides.
+    /// What the credential itself allows, such as the scopes of a token.
+    /// `None` when it carries no authorisation and a policy decides.
     pub grants: Option<Vec<Grant>>,
     /// Tells this subject from a later one of the same identity.
     pub revision: u64,
-    /// How long the credential stays good from the moment the plug
-    /// answered, such as the time left before a token's `exp`; `None` for
-    /// one that does not expire. The session closes this long after it
-    /// opened, plus [`RouterConfig::refresh_grace`], unless the peer
-    /// refreshes it first.
-    ///
-    /// [`RouterConfig::refresh_grace`]: crate::border::RouterConfig::refresh_grace
+    /// How long the credential stays good from the moment the plug answered.
+    /// `None` for one that does not expire. The session closes this long
+    /// after, plus
+    /// [`RouterConfig::refresh_grace`](crate::border::RouterConfig::refresh_grace),
+    /// unless the peer refreshes it first.
     pub renew_after: Option<Duration>,
 }
 
-/// The authentication plug did not accept a peer's credentials. The core
-/// does not tell why: the peer learns only that it was refused.
+/// The authentication plug did not accept a peer's credentials. The peer
+/// learns only that it was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Refused;
 
-/// Establishes who a peer is from the [`Credentials`] its border binding
-/// hands over: once per session, once per refresh, and again whenever a session
-/// [has to](crate::border::RouterConfig::reauthenticate_every), never per message. A
-/// [`LocalBorder`](crate::local::LocalBorder) has no sessions and asks about every
-/// frame.
+/// The authentication plug of the border `B`: establishes who a peer is from
+/// its [`Credentials`].
 ///
-/// What it answers then decides whether a peer goes on: its new attributes
-/// and grants replace the old ones, and a peer it refuses is cut off. So a
-/// plug that can take a peer's rights away looks them up for each question.
-///
-/// The router asks the grain this interface routes to on the border silo, for
-/// the border `B`:
-/// the `TokenAuthenticator` of `teatro-router-token`, the
-/// `CertificateAuthenticator` of `teatro-router-certificate`, or any grain of
-/// the application's own, such as one asking an external identity provider.
-///
-/// A plug has to bound its own work. The router stops waiting after
-/// [`RouterConfig::plug_timeout`](crate::border::RouterConfig::plug_timeout), or
-/// sooner when the session closes or
-/// [yields](crate::border::RouterConfig::authenticating_yields_after), but nothing
-/// tells the plug: a query it already took runs to its end, and one still in
-/// its mailbox runs when its turn comes, for an answer nobody reads. As a
-/// pinned grain runs its queries alongside each other, more of them may be
-/// running than [`RouterConfig::authenticating_per_shard`] admits, which does
-/// not count open sessions that authenticate again either. A plug
-/// that asks another service therefore needs a timeout of its own, and a
-/// limit on how many requests it has open. A
-/// [drain](teatro_silo::Running::drain) of the border silo waits for such a
-/// query too. One that does not end has the drain
-/// [cut short](teatro_silo::Drained::cut_short): by its window, or, without
-/// one, once nothing it waits for finished for a response timeout.
-///
-/// [`RouterConfig::authenticating_per_shard`]: crate::border::RouterConfig::authenticating_per_shard
+/// The router asks the grain of the border silo that this interface routes to,
+/// once per session and refresh, and again when a session has to, never per
+/// message. A [`local`](crate::local) border has no sessions and asks about
+/// every frame. A plug has to bound its own work: see [bounding a plug's work](crate::authenticate#bounding-a-plugs-work).
+/// [Writing a plug](crate::authenticate#writing-a-plug) has an example.
 #[teatro::interface(
     name = "teatro.router.authenticate",
     version = 1,

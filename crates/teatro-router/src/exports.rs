@@ -327,159 +327,14 @@ where
     })
 }
 
-/// The messages a border lets peers outside the domain call or send, each
-/// with the codec its keys, payloads and replies travel in. Nothing else
-/// crosses, whatever a decision permits.
+/// The messages a border lets peers outside the domain call or send, and the
+/// topics it lets them publish on, each with the codec its keys, payloads and
+/// replies travel in. Nothing else crosses, whatever a decision permits.
 ///
-/// Only messages that may cross silos can be exported: `#[silo_only]` messages
-/// and capabilities never can.
-///
-/// That leaves out `SetReminderApi`: a peer has a reminder started inside the
-/// domain by calling a message of the grain whose turn starts it. Do not export
-/// `ArmEncoded` of `RemindersApi` instead: it names the message it delivers by
-/// fingerprint, so it lets a peer send the grain messages that are not
-/// exported.
-///
-/// A codec runs in the task that proxies one message, never in the turn of a
-/// session shard. So one that panics on what a peer sent costs that message
-/// alone: its peer gets no reply, and its session goes on.
-///
-/// An overflow of the stack is not held back like that. A type that contains
-/// itself recurses as deep as the bytes say under a codec without a limit on
-/// depth, such as `Postcard` of teatro-postcard, and that aborts
-/// the process: one frame from a peer outside the domain ends the border.
-/// Such a type must bound its own depth while it is deserialized, or be
-/// exported with a codec that has a limit, such as one over `serde_json`,
-/// which stops at 128 levels by default. Each export has a codec of its own,
-/// so this can be chosen for that message alone.
-///
-/// # teatro's own interfaces
-///
-/// An interface whose name starts with `_teatro.` or `teatro.router.` is
-/// teatro's own, and exporting a message of it does not build. A grain
-/// decodes such a message as its own: a peer allowed to send a reminder
-/// grain [`ArmEncoded`](teatro_silo::ArmEncoded), say, could have a grain
-/// sent any message that grain decodes. The check comes with code
-/// generation, so `cargo check` passes and a build fails. There is no way
-/// round it: a message of teatro's that is meant for peers has an export of
-/// its own, as [`publish`](Self::publish) is for topics.
-///
-/// An application's interface is exported:
-///
-/// ```
-/// use teatro_postcard::Postcard;
-/// use teatro_router::border::Exports;
-/// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
-/// use teatro_tokio::Tokio;
-///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere, derive(serde::Serialize, serde::Deserialize))]
-/// trait LampApi {
-///     fn switch(on: bool);
-/// }
-///
-/// struct Node {
-///     binding: Tokio,
-///     config: SiloConfig,
-///     lamps: Host<LampApi, Self>,
-/// }
-///
-/// impl Silo for Node {
-///     type Binding = Tokio;
-///     type Cluster = Standalone;
-///
-///     fn binding(&self) -> &Tokio {
-///         &self.binding
-///     }
-///
-///     fn config(&self) -> &SiloConfig {
-///         &self.config
-///     }
-/// }
-///
-/// teatro_silo::routes!(Node { LampApi => lamps });
-///
-/// fn main() {
-///     let _ = Exports::<Node>::new().send::<LampApi, Switch, _>(Postcard);
-/// }
-/// ```
-///
-/// The same one under a name of teatro's is not:
-///
-/// ```compile_fail,E0080
-/// use teatro_postcard::Postcard;
-/// use teatro_router::border::Exports;
-/// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
-/// use teatro_tokio::Tokio;
-///
-/// #[teatro::interface(name = "_teatro.lamp", version = 1, key = u8, placement = teatro::Anywhere, derive(serde::Serialize, serde::Deserialize))]
-/// trait LampApi {
-///     fn switch(on: bool);
-/// }
-///
-/// struct Node {
-///     binding: Tokio,
-///     config: SiloConfig,
-///     lamps: Host<LampApi, Self>,
-/// }
-///
-/// impl Silo for Node {
-///     type Binding = Tokio;
-///     type Cluster = Standalone;
-///
-///     fn binding(&self) -> &Tokio {
-///         &self.binding
-///     }
-///
-///     fn config(&self) -> &SiloConfig {
-///         &self.config
-///     }
-/// }
-///
-/// teatro_silo::routes!(Node { LampApi => lamps });
-///
-/// fn main() {
-///     let _ = Exports::<Node>::new().send::<LampApi, Switch, _>(Postcard);
-/// }
-/// ```
-///
-/// Nor under one of the router's:
-///
-/// ```compile_fail,E0080
-/// use teatro_postcard::Postcard;
-/// use teatro_router::border::Exports;
-/// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
-/// use teatro_tokio::Tokio;
-///
-/// #[teatro::interface(name = "teatro.router.lamp", version = 1, key = u8, placement = teatro::Anywhere, derive(serde::Serialize, serde::Deserialize))]
-/// trait LampApi {
-///     fn switch(on: bool);
-/// }
-///
-/// struct Node {
-///     binding: Tokio,
-///     config: SiloConfig,
-///     lamps: Host<LampApi, Self>,
-/// }
-///
-/// impl Silo for Node {
-///     type Binding = Tokio;
-///     type Cluster = Standalone;
-///
-///     fn binding(&self) -> &Tokio {
-///         &self.binding
-///     }
-///
-///     fn config(&self) -> &SiloConfig {
-///         &self.config
-///     }
-/// }
-///
-/// teatro_silo::routes!(Node { LampApi => lamps });
-///
-/// fn main() {
-///     let _ = Exports::<Node>::new().send::<LampApi, Switch, _>(Postcard);
-/// }
-/// ```
+/// teatro's own interfaces and `#[silo_only]` messages cannot be exported, and
+/// a codec has to bear hostile input. See
+/// [exporting messages](crate::border#exporting-messages) for both, with an
+/// example.
 pub struct Exports<S: Silo>(Table<Proxy<S>>);
 
 impl<S: Silo> fmt::Debug for Exports<S> {
@@ -541,60 +396,11 @@ impl<S: Silo> Exports<S> {
     }
 
     /// Also let peers publish on the streams of topic `T`, with stream keys
-    /// and items in `codec`: for a silo outside whose own
-    /// [`Publisher`](teatro_silo::Publisher) of `T` reaches the streams through
-    /// this border. [`Grant::publish`](crate::authorize::Grant::publish) lets a peer do
-    /// it, and its [`KeyRule`](crate::authorize::KeyRule) ties the peer to streams of its
-    /// own.
+    /// and items in `codec`. The border's silo routes
+    /// [`StreamApi<T>`](StreamApi), and need not host it.
     ///
-    /// It takes [`Publish`] to a stream one way, and nothing else a stream
-    /// takes: no peer adds or removes types of subscriber. The border's silo
-    /// has to route [`StreamApi<T>`](StreamApi), and need not host it.
-    ///
-    /// **An item does not tell who published it.** Every silo of the domain
-    /// may publish on every stream, and so may each peer that some grant
-    /// covers. So a subscriber may take the key of a stream for the peer it
-    /// stands for only if nothing in the domain publishes there for others,
-    /// and no other peer has a grant for that key.
-    ///
-    /// The border [names](Self::named) it by [`Topic::NAMESPACE`] and the name
-    /// of [`Publish`]. A topic of teatro's own, whose namespace starts with
-    /// `_teatro.`, does not build: with
-    /// [`Silos`](teatro::system::Silos) a peer could make silos appear and
-    /// vanish.
-    ///
-    /// ```compile_fail,E0080
-    /// use teatro_postcard::Postcard;
-    /// use teatro::system::{Silos, StreamApi};
-    /// use teatro_router::border::Exports;
-    /// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
-    /// use teatro_tokio::Tokio;
-    ///
-    /// struct Node {
-    ///     binding: Tokio,
-    ///     config: SiloConfig,
-    ///     streams: Host<StreamApi<Silos<u32>>, Self>,
-    /// }
-    ///
-    /// impl Silo for Node {
-    ///     type Binding = Tokio;
-    ///     type Cluster = Standalone;
-    ///
-    ///     fn binding(&self) -> &Tokio {
-    ///         &self.binding
-    ///     }
-    ///
-    ///     fn config(&self) -> &SiloConfig {
-    ///         &self.config
-    ///     }
-    /// }
-    ///
-    /// teatro_silo::routes!(Node { StreamApi<Silos<u32>> => streams });
-    ///
-    /// fn main() {
-    ///     let _ = Exports::<Node>::new().publish::<Silos<u32>, _>(Postcard);
-    /// }
-    /// ```
+    /// **An item does not tell who published it.** See
+    /// [publishing on topics](crate::border#publishing-on-topics).
     #[must_use]
     pub fn publish<T, D>(mut self, codec: D) -> Self
     where

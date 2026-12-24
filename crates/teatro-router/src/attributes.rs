@@ -22,50 +22,13 @@ use teatro::Query;
 use crate::identity::Attributes;
 use crate::identity::Identity;
 
-/// What is known about each peer besides its identity: its credentials say
-/// who a peer is, and the border's operator what it is, or that it is let in
-/// no more.
+/// What the border's operator knows about each peer besides its identity, or
+/// that the peer is let in no more: the grain an authentication plug of the
+/// border `B` asks when its credentials carry no attributes.
 ///
-/// It is also the grain that holds it, for an authentication plug of the
-/// border `B` whose credentials carry no attributes, such as the
-/// `CertificateAuthenticator` of `teatro-router-certificate`: pin one next to
-/// that, with what is known as the silo starts, and route
-/// [`AttributesApi<B>`](AttributesApi) to it. Each border of a silo
-/// has a table of its own: a peer listed or revoked in one is not thereby in
-/// another.
-///
-/// ```ignore
-/// let table = AttributeTable::<Plant>::new()
-///     .attribute("spiffe://plant.example/device/7", "role", "thermostat")
-///     .attribute("spiffe://plant.example/device/7", "device", encoded_key)
-///     .revoke("spiffe://plant.example/device/8");
-/// ```
-///
-/// # Changing it while the border runs
-///
-/// The table is asked each time a peer authenticates, and the operator's code
-/// replaces it whole. It has to do so on every border silo of the domain, and
-/// then have the open sessions there authenticate again:
-///
-/// ```ignore
-/// let table = GrainId::<AttributesApi<Plant>>::new(());
-/// let replaced = Client::new(silo).request(&table, ReplaceAttributes { table: now });
-/// // Wait for the reply, then:
-/// reauthenticate::<Plant, _>(silo, &router, Reauthenticate::Peer(identity)).await?;
-/// ```
-///
-/// Once both returned on a silo, that silo admits nothing more from a peer by
-/// the table from before. Told in the other order, a session may authenticate
-/// by the old table in between. When the second step is forgotten or fails, a
-/// session goes by the old table for up to
-/// [`RouterConfig::reauthenticate_every`](crate::border::RouterConfig::reauthenticate_every).
-/// A border silo that was left out keeps its own table, and lets the peer in.
-///
-/// A [`LocalBorder`](crate::local::LocalBorder) has no sessions to authenticate again:
-/// it goes by the new table from the next frame on.
-///
-/// The table lives as long as the silo, and is saved nowhere: the operator's
-/// code gives the current one as it starts a silo.
+/// It lives as long as its silo and is saved nowhere. See
+/// [attributes of a peer](crate::authorize#attributes-of-a-peer) and
+/// [changing the table](crate::authorize#changing-the-table).
 #[derive_where(Debug, Clone, Default, PartialEq, Eq)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct AttributeTable<B> {
@@ -82,10 +45,8 @@ impl<B> AttributeTable<B> {
     }
 
     /// Also give the peer `identity` a value `value` of the attribute `name`,
-    /// besides those it has. A value that a
-    /// [`KeyRule::EqualsAttribute`](crate::authorize::KeyRule::EqualsAttribute) compares
-    /// with a key must be encoded in the codec of the border's exports, as
-    /// [`encoded_key`](crate::border::encoded_key) does.
+    /// besides those it has. A value compared with a key must be encoded with
+    /// [`encoded_key`](crate::border::encoded_key).
     #[must_use]
     pub fn attribute(
         mut self,
@@ -102,9 +63,7 @@ impl<B> AttributeTable<B> {
     }
 
     /// Also refuse the peer `identity`, whatever attributes it has and however
-    /// long its credentials are good. A peer that the table merely does not
-    /// list has no attributes and may still do what a
-    /// [`Rule`](crate::authorize::Rule) grants to everybody.
+    /// long its credentials are good.
     #[must_use]
     pub fn revoke(mut self, identity: impl Into<Vec<u8>>) -> Self {
         self.revoked.insert(Identity(identity.into()));
@@ -122,12 +81,8 @@ impl<B> AttributeTable<B> {
     }
 }
 
-/// The [`AttributeTable`] of the border `B` of one silo, which the border's
-/// authentication plug asks about each peer that authenticates, when the
-/// peer's credentials carry no attributes of their own.
-///
-/// Only the silo's own code reaches it, so no peer changes or reads it. The
-/// operator's code sends [`ReplaceAttributes`] to each border silo.
+/// The [`AttributeTable`] of the border `B` of one silo. Only the silo's own
+/// code reaches it, so no peer reads or changes it.
 #[teatro::interface(
     name = "teatro.router.attributes",
     version = 1,

@@ -1,4 +1,199 @@
 //! What a peer may do.
+//!
+//! The authorisation plug serves [`AuthorizeApi<B>`] and decides what a
+//! [`Subject`] may do with a [`Resource`]. It is pinned on the border silo, as
+//! the [authentication plug](crate::authenticate#writing-a-plug) is. A message
+//! passes only if the border [exports](crate::border#exporting-messages) it
+//! and the plug permits it for its key.
+//!
+//! # Decisions
+//!
+//! The plug is asked the first time a session uses a message for an
+//! [`Action`], with no key, and its [`Decision`] is kept until the subject is
+//! replaced by a refresh or by
+//! [authenticating again](crate::border#cutting-a-peer-off). The [`KeyRule`]
+//! of a permit is then checked by the router on every message. A plug that
+//! wants every message answers [`Decision::AskEach`]. The question about a
+//! message type never has [`Context::interactive`] set. So a plug that may ask
+//! a person about a message answers that question with `AskEach`: the question
+//! about each message then says whether its caller waits. A
+//! [`local`](crate::local) border asks about every frame, with its key.
+//!
+//! When a plug does not answer within
+//! [`RouterConfig::plug_timeout`](crate::border::RouterConfig::plug_timeout),
+//! the waiting messages are refused as
+//! [denied](crate::front::Refusal::Denied). That is not kept: the next one
+//! asks again.
+//!
+//! Keys are compared as their encoding in the codec of the border's exports.
+//! So a value meant to match one, such as an attribute, must be encoded with
+//! [`encoded_key`](crate::border::encoded_key).
+//!
+//! # Ready plugs
+//!
+//! - [`GrantsFromSubject`] enforces what the credential itself grants, as the
+//!   scopes of a token do.
+//! - [`RulePolicy`] decides by rules over the subject's attributes, as for a
+//!   certificate, which grants nothing.
+//! - [`PermitExported`] permits whatever is exported to whom it lists, where a
+//!   system in front already decided.
+//!
+//! # Rules over attributes
+//!
+//! A [`Rule`] grants to every subject that has all its attributes. One that
+//! lists none holds for every authenticated peer. With no rules everything is
+//! denied. The rules are fixed as the plug is pinned: what a peer may do
+//! changes with its attributes. Rules that change while the border runs need a
+//! policy of the application's own.
+//!
+//! ```
+//! use teatro_router::authenticate::Attributes;
+//! use teatro_router::authorize::{Grant, KeyRule, Rule, RulePolicy, RulePolicyConfig};
+//!
+//! #[teatro::interface(name = "doc.valve", version = 1, key = String, placement = teatro::placement::Anywhere, derive(serde::Serialize, serde::Deserialize))]
+//! trait ValveApi {
+//!     fn open(percent: u8);
+//! }
+//! struct Plant;
+//! # fn main() {
+//! // A thermostat may open the valve its `device` attribute names.
+//! let policy = RulePolicy::<Plant>::new(
+//!     RulePolicyConfig::builder()
+//!         .rules(vec![Rule {
+//!             attributes: Attributes(vec![(b"role".to_vec(), b"thermostat".to_vec())]),
+//!             grants: vec![Grant::call::<ValveApi, Open>(KeyRule::EqualsAttribute(
+//!                 b"device".to_vec(),
+//!             ))],
+//!         }])
+//!         .build(),
+//! );
+//! # }
+//! ```
+//!
+//! # Attributes of a peer
+//!
+//! A plug whose credentials carry no attributes, such as the
+//! `CertificateAuthenticator` of `teatro-router-certificate`, asks the
+//! [`AttributeTable`] of its border. Pin one next to the plug, with what is
+//! known as the silo starts, and route [`AttributesApi<B>`] to it. Each border
+//! has a table of its own: a peer listed or revoked in one is not thereby in
+//! another. A peer that a table merely does not list has no attributes, and may
+//! still get what a rule grants to everybody. Only
+//! [`revoke`](AttributeTable::revoke) keeps it out.
+//!
+//! ```
+//! use teatro_postcard::Postcard;
+//! use teatro_router::authorize::AttributeTable;
+//! use teatro_router::border::encoded_key;
+//! use teatro_silo::FrameSize;
+//!
+//! #[teatro::interface(name = "doc.valve", version = 1, key = String, placement = teatro::placement::Anywhere, derive(serde::Serialize, serde::Deserialize))]
+//! trait ValveApi {
+//!     fn open(percent: u8);
+//! }
+//! struct Plant;
+//! # fn main() {
+//! let size = FrameSize { first: 16, limit: 64 };
+//! let device = encoded_key::<ValveApi, _>(&Postcard, &"valve-7".to_owned(), size)
+//!     .expect("the key fits");
+//! let table = AttributeTable::<Plant>::new()
+//!     .attribute("spiffe://plant.example/device/7", "role", "thermostat")
+//!     .attribute("spiffe://plant.example/device/7", "device", device)
+//!     .revoke("spiffe://plant.example/device/8");
+//! # }
+//! ```
+//!
+//! ## Changing the table
+//!
+//! The operator's code replaces the table whole, on every border silo of the
+//! domain, and then has the open sessions there authenticate again:
+//!
+//! ```
+//! use teatro::grain::GrainId;
+//! use teatro::messaging::CallError;
+//! use teatro_router::authenticate::Identity;
+//! use teatro_router::authorize::{AttributeTable, AttributesApi, ReplaceAttributes};
+//! use teatro_router::border::{Reauthenticate, RouterConfig, SessionsApi, reauthenticate};
+//! use teatro_router::front::{ChannelsOf, Reach};
+//!
+//! struct Plant;
+//!
+//! async fn replace<S>(
+//!     silo: &'static S,
+//!     router: &RouterConfig,
+//!     table: AttributeTable<Plant>,
+//!     changed: Identity,
+//! ) -> Result<(), CallError>
+//! where
+//!     S: Reach<AttributesApi<Plant>, ReplaceAttributes<Plant>>
+//!         + Reach<SessionsApi<ChannelsOf<S>, Plant>, Reauthenticate>,
+//! {
+//!     silo.ask(GrainId::new(()), ReplaceAttributes { table }).await?;
+//!     reauthenticate::<Plant, S>(silo, router, Reauthenticate::Peer(changed)).await
+//! }
+//! ```
+//!
+//! Once both returned on a silo, it admits nothing more from the peer by the
+//! old table. In the other order, a session may authenticate by the old table
+//! in between. When the second step is forgotten or fails, a session goes by
+//! the old table for up to
+//! [`RouterConfig::reauthenticate_every`](crate::border::RouterConfig::reauthenticate_every),
+//! and for as long as its credentials are good when that is `None`. A border
+//! silo that was left out keeps its own table, and lets the peer in. A
+//! [`local`](crate::local) border goes by the new table from the next frame on.
+//!
+//! The table lives as long as the silo and is saved nowhere: give the current
+//! one as you start a silo.
+//!
+//! # Asking a person
+//!
+//! A plug may ask a person to confirm a message, only when
+//! [`Context::interactive`] says the caller waits for that. It then has
+//! [`RouterConfig::person_timeout`](crate::border::RouterConfig::person_timeout).
+//! When a person is needed and the caller does not wait, it answers
+//! [`Decision::Challenge`].
+//!
+//! No person is asked twice about one message. When the session closes, or a
+//! refresh or authenticating again drops its decisions, the router refuses such
+//! a message as [challenged](crate::front::Refusal::Challenged) and never asks
+//! about it again. When
+//! [`RouterConfig::person_timeout`](crate::border::RouterConfig::person_timeout)
+//! passes, it is refused as denied, or as challenged if the credentials
+//! expired. The peer may send it anew, which is another message.
+//! How often a peer may bother a person is for the plug to bound. The router
+//! only bounds how many messages of a session wait at once, by
+//! [`RouterConfig::decision_backlog`](crate::border::RouterConfig::decision_backlog).
+//! One beyond that is refused as [busy](crate::front::Refusal::Busy), and
+//! nobody is asked.
+//!
+//! # When nobody waits any more
+//!
+//! The router also stops waiting when the session closes, or when a refresh or
+//! authenticating again drops its decisions, and then asks again about what no
+//! person was asked about. Nothing tells the plug: it has to bound its own
+//! work, as [an authentication plug does](crate::authenticate#bounding-a-plugs-work).
+//! A query it took runs to its end, and a
+//! [drain](teatro_silo::Running::drain) of the border silo waits for it.
+//!
+//! So a plug that asks people also has to end its prompts, or bound them, once
+//! its silo drains, for instance with
+//! [`Boot::on_drain`](teatro_silo::Boot::on_drain). The router gives up a
+//! message that waits for a person
+//! [`RouterConfig::plug_timeout`](crate::border::RouterConfig::plug_timeout)
+//! after the first drain began, but the drain goes on waiting for the prompt.
+//! If that drain's future was dropped, the next drain sees to it, that long
+//! after it began itself at the latest. Once a shard heard of the drain it
+//! begins no more questions to a person. A drain with a window may give up
+//! sooner, and then says so.
+//!
+//! The drain waits for the queries that the plugs still run, also when nobody
+//! awaits them any more. One that does not end has the drain
+//! [cut short](teatro_silo::Drained::cut_short): by its window, or, without one,
+//! once nothing it waits for finished for a response timeout. Nothing else
+//! holds a drain for ever: the shards wait for a plug for
+//! [`RouterConfig::plug_timeout`](crate::border::RouterConfig::plug_timeout),
+//! and a proxied message gets the silo's
+//! [`response_timeout`](teatro_silo::SiloConfig::response_timeout) once.
 
 use alloc::vec::Vec;
 use core::convert::Infallible;
@@ -65,9 +260,7 @@ impl Action {
     }
 }
 
-/// The grain message a decision is about.
-///
-/// It names the interface and the message twice: by fingerprint, as a frame
+/// The grain message a decision is about, named by fingerprint, as a frame
 /// does, and by the names on the wire, as a policy written outside Rust has
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -112,13 +305,9 @@ pub struct Context {
     pub interactive: bool,
 }
 
-/// Which keys a permit covers, evaluated by the core on every message
-/// against the encoded key the message names, so that a decision cached
-/// for a session still checks each key.
-///
-/// Keys are compared as their encoding in the codec of the border's
-/// exports, so a value meant to match one, such as an attribute, must be
-/// encoded in that codec too, as [`encoded_key`](crate::border::encoded_key) does.
+/// Which keys a permit covers. The router checks it on every message, so a
+/// decision kept for a session still checks each key. See
+/// [decisions](crate::authorize#decisions).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeyRule {
     /// Every key.
@@ -150,14 +339,9 @@ impl KeyRule {
     }
 }
 
-/// What the authorisation plug decided.
-///
-/// The core first asks about a message type, with no
-/// [key](Resource::key), and keeps the answer for as long as the session
-/// keeps its subject: a refresh drops it, and so does
-/// [authenticating again](crate::border::reauthenticate). Only
-/// [`AskEach`](Self::AskEach) has the core ask about each message, with its
-/// key. An answer to such a question covers that one message and is not kept.
+/// What the authorisation plug decided. An answer to a question without a key
+/// is kept for the session, one to a question with a key covers that message.
+/// See [decisions](crate::authorize#decisions).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Decision {
     /// Refuse, as [`Refusal::Denied`].
@@ -167,12 +351,11 @@ pub enum Decision {
     Challenge,
     /// Allow the action on the keys this covers.
     Permit(KeyRule),
-    /// Ask about each message, with its key. A plug that would otherwise
-    /// prompt a person at both questions answers the first one with this.
-    /// Up to [`RouterConfig::decision_backlog`](crate::border::RouterConfig::decision_backlog)
-    /// messages of a session wait for such answers, and those beyond it are
-    /// refused as [busy](Refusal::Busy). In answer to a question with a key,
-    /// this denies.
+    /// Ask about each message, with its key. In answer to a question with a
+    /// key, this denies. Up to
+    /// [`RouterConfig::decision_backlog`](crate::border::RouterConfig::decision_backlog)
+    /// messages of a session wait for such answers, and more are refused as
+    /// [busy](Refusal::Busy).
     AskEach,
 }
 
@@ -259,51 +442,14 @@ impl Grant {
     }
 }
 
-/// Decides whether a session's subject may act on a resource.
+/// The authorisation plug of the border `B`: decides whether a subject may act
+/// on a resource.
 ///
-/// The core asks lazily, the first time a session uses a message for an
-/// action, with no key, and keeps the answer for the session, as [`Decision`]
-/// tells; the [`KeyRule`] of a permit is then checked by the core on every
-/// message. When a plug does not answer within
-/// [`RouterConfig::plug_timeout`](crate::border::RouterConfig::plug_timeout), the
-/// messages that waited are refused as [`Refusal::Denied`], but that is not
-/// kept: the next one asks again. A [`LocalBorder`](crate::local::LocalBorder) has no
-/// sessions: it asks about every frame, with its key.
-///
-/// # Asking a person
-///
-/// A plug may ask a person to confirm a message, but only when
-/// [`Context::interactive`] says that the caller waits for that. It then has
-/// [`RouterConfig::person_timeout`](crate::border::RouterConfig::person_timeout) to
-/// answer. When a person is needed and the caller does not wait, it answers
-/// [`Decision::Challenge`]. No person is asked twice about one message: when
-/// the router stops waiting, as below, it refuses such a message as
-/// [`Refusal::Challenged`] and never asks about it again. The peer may send it
-/// anew, which is another message. How often a peer may bother a person is for
-/// the plug to bound: the router bounds only how many messages of a session
-/// wait at once, by
-/// [`RouterConfig::decision_backlog`](crate::border::RouterConfig::decision_backlog).
-/// One beyond that is refused as [`Refusal::Busy`], and nobody is asked.
-///
-/// # When nobody waits any more
-///
-/// The router also stops waiting when the session closes, or when a refresh or
-/// [authenticating again](crate::border::reauthenticate) drops its decisions, and then
-/// asks again about what no person was asked about. Nothing tells the plug that
-/// nobody waits any more: it has to bound its own work, as an
-/// [`AuthenticateApi`](crate::authenticate::AuthenticateApi) does. A query it already took
-/// runs to its end. A
-/// [drain](teatro_silo::Running::drain) of the border silo waits for such a
-/// query too. One that does not end has the drain
-/// [cut short](teatro_silo::Drained::cut_short): by its window, or, without
-/// one, once nothing it waits for finished for a response timeout.
-///
-/// So a plug that asks people also has to end its prompts, or bound them, once
-/// its silo drains, for instance with
-/// [`Boot::on_drain`](teatro_silo::Boot::on_drain). The router gives up a
-/// message that waits for a person
-/// [`RouterConfig::plug_timeout`](crate::border::RouterConfig::plug_timeout) after the
-/// drain began, but the drain goes on waiting for the prompt.
+/// The router asks it on the border silo, the first time a session uses a
+/// message, and a [`local`](crate::local) border for every frame. See
+/// [decisions](crate::authorize#decisions) for what is kept, and
+/// [asking a person](crate::authorize#asking-a-person) for prompts and
+/// timeouts.
 #[teatro::interface(
     name = "teatro.router.authorize",
     version = 1,
@@ -317,9 +463,8 @@ pub trait AuthorizeApi<B: 'static> {
     fn decide(subject: Subject, resource: Resource, action: Action, context: Context) -> Decision;
 }
 
-/// The authorisation plug for credentials that carry their own
-/// authorisation, such as the scopes of a token: it permits exactly what
-/// the subject's [`grants`](Subject::grants) list, for the session, and
+/// The authorisation plug for credentials that carry their own authorisation:
+/// it permits exactly what the subject's [`grants`](Subject::grants) list, and
 /// denies everything to a subject without grants.
 #[derive_where(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[derive(LocalDispatch, Dispatch)]
@@ -363,18 +508,14 @@ impl<B: 'static, C> Query<Decide, C> for GrantsFromSubject<B> {
 }
 
 /// The authorisation plug for peers that a system in front of the border
-/// already decided about, such as one a broker's access control lets write only
-/// to what is theirs: it permits every key of whatever the border exports, for
-/// the session, to the identities it lists, and denies every other one.
+/// already decided about, such as a broker's access control lists: it permits
+/// every key of whatever the border exports to the identities it lists.
 ///
-/// It fits only where that decision was made before: it takes no notice of the
-/// [grants](Subject::grants) of a subject, of its attributes, or of who
-/// [vouched](Context::vouched) for it, which is the authentication plug's to
-/// check. What a border does not export stays refused all the same.
-///
-/// Nothing chooses it for you: it has no `Default`, an empty list permits
-/// nobody, and only [`to_every_authenticated_peer`] permits whoever the
-/// authentication plug accepts.
+/// It takes no notice of a subject's [grants](Subject::grants) or attributes,
+/// nor of who [vouched](Context::vouched) for it, which the authentication plug
+/// has to check. It has no `Default`: an empty list permits nobody, and only
+/// [`to_every_authenticated_peer`] permits everyone the authentication plug
+/// accepts.
 ///
 /// [`to_every_authenticated_peer`]: Self::to_every_authenticated_peer
 #[derive_where(Debug, Clone, PartialEq, Eq)]

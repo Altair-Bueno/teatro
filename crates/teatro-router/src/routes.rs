@@ -49,18 +49,11 @@ struct Known<P> {
 }
 
 /// Which grains live beyond a silo's own domain, and at which peers: those of
-/// an interface under one key, or under every key. The operator's
-/// configuration, held by a [`RouteTable`] for its silo's
-/// [`Beyond`](crate::beyond::Beyond).
+/// an interface under one key, or under every key.
 ///
 /// A route needs at least one peer. Several are borders of one domain, any of
-/// which reaches the grain.
-///
-/// ```ignore
-/// let routes = Routes::new()
-///     .every::<DepotApi>(border, [other_border])
-///     .key::<DeviceApi>(encoded_key, edge, []);
-/// ```
+/// which reaches the grain. See
+/// [writing routes](crate::beyond#writing-routes).
 #[derive(Debug, Clone)]
 pub struct Routes<P>(HashMap<Fingerprint, Known<P>>);
 
@@ -128,11 +121,10 @@ impl<P> Routes<P> {
     }
 }
 
-/// The [`Routes`] of one silo, which its [`Beyond`](crate::beyond::Beyond) asks for
-/// each grain it is asked about. A [`RouteTable`] serves it.
+/// The [`Routes`] of one silo, served by a [`RouteTable`].
 ///
 /// Only the silo's own code reaches it, so no peer changes or reads a route.
-/// The operator's code sends [`ReplaceRoutes`] to each silo of the domain.
+/// See [changing routes](crate::beyond#changing-routes).
 #[teatro::interface(
     name = "teatro.router.routes",
     version = 1,
@@ -189,8 +181,7 @@ impl<P: Send + 'static> Message for FindRoute<P> {
 /// The grain that holds a silo's [`Routes`]: pin one next to every
 /// [`Beyond`](crate::beyond::Beyond), with the routes the silo starts with.
 ///
-/// The table lives as long as the silo, and is saved nowhere: the operator's
-/// code gives the current one as it starts a silo.
+/// The table lives as long as the silo and is saved nowhere.
 #[derive(Debug, Clone, LocalDispatch, Dispatch)]
 pub struct RouteTable<P>(Routes<P>);
 

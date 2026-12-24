@@ -26,8 +26,7 @@ use crate::identity::Subject;
 pub struct Rule {
     /// The attributes a subject must have for the rule to hold, every one of
     /// them with its value. **A rule that lists none holds for every
-    /// authenticated peer**, also for one nothing is known about but its
-    /// identity.
+    /// authenticated peer.**
     pub attributes: Attributes,
     /// What the subject may then do.
     pub grants: Vec<Grant>,
@@ -51,32 +50,13 @@ pub struct RulePolicyConfig {
     pub rules: Vec<Rule>,
 }
 
-/// The authorisation plug that decides by rules over the subject's
-/// attributes, as for peers whose credentials say who they are but not what
-/// they may do, such as certificates. It permits what the rules that hold for
-/// the subject grant, for the session, and denies everything else.
+/// The authorisation plug that decides by rules over the subject's attributes:
+/// it permits what the rules that hold for the subject grant, and denies
+/// everything else.
 ///
-/// The rules are fixed as it is pinned. What a peer may do changes with its
-/// attributes, which the authentication plug gives anew when the peer
-/// [authenticates again](crate::border::reauthenticate), as the
-/// `CertificateAuthenticator` of `teatro-router-certificate` does from a table
-/// that the operator's code replaces. Rules that have to change while the
-/// border runs need a policy of the application's own.
-///
-/// It does not read the subject's own [`grants`](Subject::grants), which
-/// [`GrantsFromSubject`](crate::authorize::GrantsFromSubject) enforces.
-///
-/// ```ignore
-/// let own = || KeyRule::EqualsAttribute(b"device".to_vec());
-/// let policy = RulePolicy::<Plant>::new(
-///     RulePolicyConfig::builder()
-///         .rules(vec![Rule {
-///             attributes: Attributes(vec![(b"role".to_vec(), b"thermostat".to_vec())]),
-///             grants: vec![Grant::call::<DeviceApi, Switch>(own())],
-///         }])
-///         .build(),
-/// );
-/// ```
+/// It does not read the subject's [`grants`](Subject::grants), which
+/// [`GrantsFromSubject`](crate::authorize::GrantsFromSubject) enforces. See
+/// [rules over attributes](crate::authorize#rules-over-attributes).
 #[derive_where(Debug, Clone, Default, PartialEq, Eq)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct RulePolicy<B> {

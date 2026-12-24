@@ -1,182 +1,135 @@
 //! The border router of a teatro domain.
 //!
-//! # Trust
+//! A domain is a cluster whose silos trust each other. Add a router when a
+//! silo also takes messages from peers it does not trust, such as an HTTP
+//! client, a tenant's gateway or another operator's cluster. Inside the
+//! domain the router costs nothing.
 //!
-//! A domain is a cluster whose silos trust each other: inside it, frames
-//! travel as they always do and the router costs nothing. Peers outside it,
-//! such as an HTTP client, a tenant's gateway or another operator's
-//! cluster, are not trusted, and reach the domain only through the router,
-//! which runs as ordinary grains on the silos at its border. They get no
-//! access to the directory, and see the domain only as the messages the
-//! border exports.
+//! At a border each peer is authenticated, each message is checked, and only
+//! what the border exports gets through. Everything else is refused.
 //!
-//! The router keeps a session for each peer. A border binding, such as the
-//! HTTP front-end of the crate `teatro-router-http`, hands each frame it reads
-//! to the session with the [`Credentials`] the peer presented, saying who
-//! already [vouched](authenticate::Vouched) for them. Then, unless the border is a
-//! [`LocalBorder`], which has no sessions and asks both plugs about every
-//! frame:
+//! # A border that reaches one grain
 //!
-//! - **Authentication** turns the credentials into a [`Subject`]: an opaque
-//!   [`Identity`], [`Attributes`], and the [`Grant`]s the credential carries,
-//!   if any. The [`AuthenticateApi`] plug does it once per session, once per
-//!   refresh and once per [`RouterConfig::reauthenticate_every`], never per
-//!   message.
-//! - **Authorisation** decides what the subject may do. The [`AuthorizeApi`]
-//!   plug is asked the first time a session uses a message, and its
-//!   [`Decision`] is kept for the session; the [`KeyRule`] of a permit is
-//!   checked by the router on every message. A plug may instead have itself
-//!   asked about [each message](authorize::Decision::AskEach), and may
-//!   [challenge](authorize::Decision::Challenge) what a person has to confirm
-//!   first. Credentials that carry their own authorisation, such as the scopes
-//!   of a token, decide through [`GrantsFromSubject`].
-//! - **Default deny.** A message is proxied only if the border [`Exports`] it,
-//!   and a plug permits it for its key. No answer from a plug within
-//!   [`RouterConfig::plug_timeout`], or [`RouterConfig::person_timeout`] when
-//!   it may ask a person, is a refusal. This cannot be configured away.
-//! - **Proxying.** The router takes only calls and one-way messages from
-//!   outside. It calls or sends each from the border silo, as a client of its
-//!   own, so the domain sees a call id this silo minted and answers this silo,
-//!   and the reply goes back only on the session's channel for that frame.
-//!   Replies, outcomes, continuations, notices that a grain moved and the peer
-//!   a frame names are never taken from outside. A border binding whose peers
-//!   may wait for an outcome, as the gRPC one of the crate
-//!   `teatro-router-tonic`, keeps the continuation to itself and hands the
-//!   message over as a call.
-//! - **Replay.** Keeping third parties from replaying a peer's frames is up to
-//!   the transport or its border binding, the only ones that can authenticate a
-//!   frame. The router refuses credentials that come without that protection:
-//!   see [`Credentials::replay_protected`].
-//! - **Expiry.** A subject's credentials are good for [`Subject::renew_after`].
-//!   When that passes without a refresh, plus [`RouterConfig::refresh_grace`],
-//!   the session closes: what it admitted is still answered, nothing new is
-//!   admitted. A refresh replaces the subject and drops the session's
-//!   decisions, so narrower grants take effect at once.
-//! - **Revocation.** An operator who takes a peer's rights away in what the
-//!   plugs read then calls [`reauthenticate`] for the border on each border
-//!   silo. Once that returned, the peer's sessions admit nothing before the
-//!   plug accepted their credentials again, with the rights the peer has now.
-//!   [`RouterConfig::reauthenticate_every`] does the same in time when nobody
-//!   calls it. A [`LocalBorder`] needs neither: it asks about every frame, so
-//!   what the plugs read holds there from the next frame on.
-//! - **Draining.** A drain of the border silo waits for the answers to what the
-//!   sessions took before they heard of it. From then on they refuse new
-//!   messages: see [`pin_sessions`].
-//! - **Crowding.** Sessions still being authenticated have places of their own,
-//!   so peers who never authenticate take none from those who did.
-//!   [`RouterConfig::authenticating_per_shard`] says what that does not
-//!   prevent.
+//! Peers present a JSON Web Token. One whose token has the scope
+//! `thermometer:read` may call `Temperature`, and nothing else.
 //!
-//! Some transports already authenticate or authorise their peers, as TLS
-//! does with client certificates, and so may a system in front of the border,
-//! such as a message bus, a broker or a proxy. The router takes what they
-//! provide, and adds its own checks only where they do not. A plug is told the
-//! [`Scheme`] and who vouched, so it can refuse the wrong one.
+//! ```
+//! # use std::convert::Infallible;
+//! # use std::sync::Arc;
+//! use std::time::{Duration, SystemTime};
+//! use jsonwebtoken::{Algorithm, DecodingKey};
+//! use teatro_postcard::Postcard;
+//! use teatro_router::authenticate::AuthenticateApi;
+//! use teatro_router::authorize::{AuthorizeApi, Grant, GrantsFromSubject, KeyRule};
+//! use teatro_router::border::{Exports, RouterConfig, SessionsApi, pin_sessions};
+//! use teatro_router_token::{GrantTable, TokenAuthenticator, TokenAuthenticatorConfig, TokenKey};
+//! # use teatro::Dispatch;
+//! # use teatro::grain::{Grain, Query, Stateless};
+//! # use teatro::system::SpawnApi;
+//! use teatro::time::Clock;
+//! # use teatro_silo::{Boot, Host, HostConfig, SendTask, Silo, SiloConfig, Standalone, shared};
+//! # use teatro_tokio::{Tokio, TokioChannels};
 //!
-//! # Several borders
+//! #[teatro::interface(name = "doc.thermometer", version = 1, key = u8, placement = teatro::placement::Worker, derive(serde::Serialize, serde::Deserialize))]
+//! trait ThermometerApi {
+//!     #[query]
+//!     fn temperature() -> i32;
+//! }
+//! # #[derive(Default, Dispatch)]
+//! # struct Thermometer;
+//! # impl Grain for Thermometer {
+//! #     type Interface = ThermometerApi;
+//! #     type Error = Infallible;
+//! # }
+//! # impl Stateless for Thermometer {}
+//! # impl<C: Send> Query<Temperature, C> for Thermometer {
+//! #     fn query(&self, _: Temperature, _: &mut C) -> impl Future<Output = Result<i32, Infallible>> + Send {
+//! #         std::future::ready(Ok(21))
+//! #     }
+//! # }
 //!
-//! A silo may have several borders, such as one for devices that certificates
-//! name and one for operators with tokens. A marker type of the application's
-//! names each: it is the `B` of [`AuthenticateApi<B>`], [`AuthorizeApi<B>`]
-//! and [`SessionsApi<K, B>`](border::SessionsApi), or of
-//! [`LocalBorderApi<K, B>`](local::LocalBorderApi), and what starts or serves a border
-//! takes it. A silo that has one border names it too. See [`Border`].
+//! /// Names the border.
+//! struct Home;
 //!
-//! Apart between the borders of a silo are the plugs, the sessions with their
-//! capacities, the [`Exports`] given to each, and the [`AttributeTable`] of the
-//! border. So neither goes by the subject or the decisions of the other, and
-//! taking a peer's rights away at both takes a change to what each one's plugs
-//! read and a [`reauthenticate`] for each. They share the silo: the grains
-//! behind the router, what runs its tasks, and its drain. Plugs of the
-//! application's own are apart only as far as what they read is.
+//! struct Node {
+//!     thermometers: Host<ThermometerApi, Self>,
+//!     authenticate: Host<AuthenticateApi<Home>, Self>,
+//!     authorize: Host<AuthorizeApi<Home>, Self>,
+//!     sessions: Host<SessionsApi<TokioChannels, Home>, Self>,
+//! #     spawner: Host<SpawnApi<SendTask>, Self>,
+//! #     binding: Tokio,
+//! #     config: SiloConfig,
+//! }
+//! # impl Silo for Node {
+//! #     type Binding = Tokio;
+//! #     type Cluster = Standalone;
+//! #     fn binding(&self) -> &Tokio { &self.binding }
+//! #     fn config(&self) -> &SiloConfig { &self.config }
+//! # }
 //!
-//! # Edges
+//! // The plug reads the time of day here, to tell an expired token.
+//! impl Clock for Node {
+//!     type Instant = Duration;
+//!     fn now(&self) -> Duration {
+//!         SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default()
+//!     }
+//! }
+//! # teatro_silo::routes!(Node {
+//! #     SpawnApi<SendTask> => spawner,
+//! #     ThermometerApi => thermometers,
+//! #     AuthenticateApi<Home> => authenticate,
+//! #     AuthorizeApi<Home> => authorize,
+//! #     SessionsApi<TokioChannels, Home> => sessions,
+//! # });
 //!
-//! An untrusted edge is a domain of its own, however small, and no member of
-//! its cloud's cluster. Each side reaches the other as a peer outside does, at
-//! addresses its own operator configured:
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() {
+//! let exports = Exports::<Node>::new().call::<ThermometerApi, Temperature, _>(Postcard);
+//! let tokens = TokenAuthenticatorConfig::builder()
+//!     .keys(vec![TokenKey {
+//!         id: None,
+//!         algorithm: Algorithm::HS256,
+//!         key: DecodingKey::from_secret(b"a secret shared with the issuer").unwrap(),
+//!     }])
+//!     .issuers(vec!["https://issuer.example".into()])
+//!     .audiences(vec!["home".into()])
+//!     .grants(GrantTable::new().scope(
+//!         "thermometer:read",
+//!         Grant::call::<ThermometerApi, Temperature>(KeyRule::Any),
+//!     ))
+//!     .build();
 //!
-//! - **The edge calls the cloud** through the cloud's border and its sessions.
-//!   In a [`Beyond`], its silo names that border for the cloud's grains. It
-//!   publishes on a topic of the cloud where [`Exports::publish`] lets it.
-//! - **The cloud calls the edge** through a border of the edge. In a [`Beyond`]
-//!   of their own, the cloud's silos name it for the keys of the edge's
-//!   devices. An edge that keeps its grains on one thread has a [`LocalBorder`]
-//!   for that, which asks the same plugs as any border and trusts the domain
-//!   they let in.
+//! let mut boot = Boot::new();
+//! let config = HostConfig::default;
+//! let node = Box::leak(Box::new(Node {
+//!     thermometers: shared::host_stateless::<Thermometer, _>(&mut boot, config()),
+//!     authenticate: shared::pin_all(&mut boot, config(), TokenAuthenticator::<Home>::new(tokens)),
+//!     authorize: shared::pin_all(&mut boot, config(), GrantsFromSubject::<Home>::new()),
+//!     sessions: pin_sessions::<Home, _>(&mut boot, config(), RouterConfig::default(), &Arc::new(exports)),
+//! #     spawner: shared::spawner(&mut boot, config()),
+//! #     binding: Tokio::new(tokio::runtime::Handle::current()),
+//! #     config: SiloConfig::default(),
+//! }));
+//! let _running = boot.start(node).expect("the silo starts");
+//! # }
+//! ```
 //!
-//! Each silo's routes are in its [`RouteTable`], which its operator's code
-//! replaces while the silo runs: see [`Beyond`](beyond::Beyond#changing-routes).
+//! The border then waits for a front, which speaks a protocol with peers, to
+//! hand it frames: `teatro-router-tonic` serves gRPC, `teatro-router-http`
+//! serves HTTP.
 //!
-//! Neither writes into the other's directory, so an edge can claim, fence or
-//! forge nothing in the cloud. In return, the cloud has to be able to dial the
-//! edge at an address it knows, and is not told whether an edge is there.
+//! # Modules
 //!
-//! # Plugs
+//! - [`border`]: trust, what a border exports, its sessions, cutting a peer
+//!   off, several borders. Start here.
+//! - [`authenticate`]: who a peer is.
+//! - [`authorize`]: what a peer may do.
+//! - [`local`]: the border of a silo on one thread, such as an edge.
+//! - [`front`]: writing a front for another protocol.
+//! - [`beyond`]: reaching grains of another domain.
 //!
-//! Each plug is an ordinary grain interface placed
-//! [`SiloOnly`](teatro::SiloOnly), as stores and links are: the border silo
-//! routes it to the grain it picks, one of these or a grain of the
-//! application's own. They are pinned grains of the border silo: the router
-//! never asks a plug on another silo. **A plug that panics on what a peer sent
-//! ends the border's process**, as
-//! [any grain does](teatro_silo::Boot::start).
-//!
-//! - For authentication, the `TokenAuthenticator` of the crate
-//!   `teatro-router-token` verifies JSON Web Tokens, and the
-//!   `CertificateAuthenticator` of the crate `teatro-router-certificate` knows
-//!   a peer by the client certificate that its transport, or a front it was
-//!   told to trust, verified. A plug whose credentials carry no attributes asks
-//!   what the peer is from the [`AttributeTable`] of its border, which the
-//!   operator's code replaces while the border runs.
-//! - For authorisation, [`GrantsFromSubject`] enforces what the credential
-//!   itself grants, as a token does, and [`RulePolicy`] decides by rules over
-//!   the subject's attributes, as for a certificate, which grants nothing.
-//!   [`PermitExported`] permits whatever is exported to whom it lists, where a
-//!   system in front already decided.
-//!
-//! # Protocols
-//!
-//! What knows a protocol is a crate of its own:
-//!
-//! - `teatro-router-tonic`: a gRPC border binding for silos outside the domain
-//!   that use the links of `teatro-tonic`, known by their client certificates.
-//! - `teatro-router-http`: an HTTP front-end that terminates bearer tokens.
-//! - `teatro-router-certificate`: the authentication plug for client
-//!   certificates.
-//! - `teatro-router-token`: the authentication plug for JSON Web Tokens.
-//!
-//! [`AttributeTable`]: authorize::AttributeTable
-//! [`AuthenticateApi`]: authenticate::AuthenticateApi
-//! [`AuthenticateApi<B>`]: authenticate::AuthenticateApi
-//! [`Attributes`]: authenticate::Attributes
-//! [`AuthorizeApi`]: authorize::AuthorizeApi
-//! [`AuthorizeApi<B>`]: authorize::AuthorizeApi
-//! [`Beyond`]: beyond::Beyond
-//! [`Border`]: front::Border
-//! [`Credentials`]: authenticate::Credentials
-//! [`Credentials::replay_protected`]: authenticate::Credentials::replay_protected
-//! [`Decision`]: authorize::Decision
-//! [`Exports`]: border::Exports
-//! [`Exports::publish`]: border::Exports::publish
-//! [`Grant`]: authorize::Grant
-//! [`GrantsFromSubject`]: authorize::GrantsFromSubject
-//! [`Identity`]: authenticate::Identity
-//! [`KeyRule`]: authorize::KeyRule
-//! [`LocalBorder`]: local::LocalBorder
-//! [`PermitExported`]: authorize::PermitExported
-//! [`RouteTable`]: beyond::RouteTable
-//! [`RouterConfig::authenticating_per_shard`]: border::RouterConfig::authenticating_per_shard
-//! [`RouterConfig::person_timeout`]: border::RouterConfig::person_timeout
-//! [`RouterConfig::plug_timeout`]: border::RouterConfig::plug_timeout
-//! [`RouterConfig::reauthenticate_every`]: border::RouterConfig::reauthenticate_every
-//! [`RouterConfig::refresh_grace`]: border::RouterConfig::refresh_grace
-//! [`RulePolicy`]: authorize::RulePolicy
-//! [`Scheme`]: authenticate::Scheme
-//! [`Subject`]: authenticate::Subject
-//! [`Subject::renew_after`]: authenticate::Subject::renew_after
-//! [`pin_sessions`]: border::pin_sessions
-//! [`reauthenticate`]: border::reauthenticate
+//! The plug for JSON Web Tokens is `teatro-router-token`, the one for client
+//! certificates `teatro-router-certificate`.
 #![no_std]
 #![expect(
     clippy::redundant_pub_crate,

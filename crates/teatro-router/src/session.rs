@@ -59,16 +59,9 @@ use crate::identity::Scheme;
 use crate::identity::Subject;
 use crate::identity::Vouched;
 
-/// The key a border binding chooses for a session: the link to the peer,
-/// or a digest of the token for a binding without connections, such as
-/// HTTP. Frames under one key share one subject and its grants.
-///
-/// The router does not compare the credentials of a later frame with those the
-/// session was opened with: it takes whoever sends under the key for the peer
-/// it authenticated. So a key has to cover [who vouched](crate::authenticate::Credentials::vouched)
-/// and for whom. **Two peers behind one front must never share a key**, such as
-/// one named after the link to a bus or a proxy that several of them go
-/// through.
+/// The key a [front](crate::front) chooses for a session. Frames under one key
+/// share one subject and its grants, so **two peers must never share a key**:
+/// see [session keys](crate::front#session-keys).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionKey(pub Vec<u8>);
 
@@ -91,13 +84,9 @@ pub fn shard_of(session: &SessionKey, shards: NonZeroU16) -> u16 {
 pub type OutsideFrame = Frame<Vec<u8>, Vec<u8>>;
 
 /// The sessions of peers outside the domain at the border `B`, spread over
-/// pinned shards the border silo starts with [`pin_sessions`]. A border binding
-/// sends each frame it reads to the shard [`shard_of`] the session; every
-/// answer comes back on the channel the frame came with.
-///
-/// `K` is the channels of the silo's binding. The interface is placed
-/// [`SiloOnly`](teatro::SiloOnly): its shards are never advertised, and
-/// only the bindings of their own silo reach them.
+/// pinned shards that [`pin_sessions`] starts. `K` is the channels of the
+/// silo's binding. Only the fronts of the silo itself reach them. See
+/// [handing over a frame](crate::front#handing-over-a-frame).
 #[teatro::interface(
     name = "teatro.router.sessions",
     version = 1,
@@ -122,37 +111,25 @@ pub trait SessionsApi<K: Channels, B: 'static> {
     fn reported(_: Reported);
 }
 
-/// A frame from a peer outside the domain, for its session. The session
-/// opens with `credentials` when its shard does not know it yet; frames of
-/// a session being opened wait until the authentication plug answered.
-///
-/// The router takes only calls and one-way messages without a
-/// continuation; it refuses every other kind of frame, and never reads the
-/// peer a frame names. What became of the frame comes back on `answer`,
-/// once.
+/// A frame from a peer outside the domain, for its session. The session opens
+/// with [`credentials`](Self::credentials) when its shard does not know it yet,
+/// and what became of the frame comes back on [`answer`](Self::answer), once.
+/// The router takes only calls and one-way messages without a continuation.
 pub struct Inbound<K: Channels> {
     /// The session the frame belongs to.
     pub session: SessionKey,
-    /// What the peer presented, to open the session if it is not open, and
-    /// to authenticate it again when it [has to](reauthenticate): a binding
-    /// whose frames bring none has the peer cut off then, with
-    /// [`Refusal::Closed`], until one does. A frame whose credentials are not
-    /// [`replay_protected`](Credentials::replay_protected) is refused, also
-    /// when the session is open. Without credentials nothing tells the
-    /// router so: leave them out only for a frame a third party cannot
-    /// replay.
+    /// What the peer presented, to open the session and to
+    /// [authenticate](reauthenticate) it again. Leave them out only for a frame
+    /// that a third party cannot replay: without them the router cannot tell.
+    /// A session that has to authenticate again then refuses the frame as
+    /// [`Refusal::Closed`].
     pub credentials: Option<Credentials>,
     /// The frame.
     pub frame: OutsideFrame,
-    /// Whether the caller waits while a person is asked to confirm the
-    /// message, as a D-Bus caller says with
-    /// `ALLOW_INTERACTIVE_AUTHORIZATION`. The authorisation plug hears it in
-    /// [`Context::interactive`] when it is asked about this message alone, and
-    /// then has [`RouterConfig::person_timeout`] to answer.
-    ///
-    /// Such a message is asked about once. Whatever has the others asked about
-    /// again, such as a [`Refresh`] or [`reauthenticate`], has this one refused
-    /// as [`Refusal::Challenged`], and so does the end of its session.
+    /// Whether the caller waits while a person is asked to confirm the message,
+    /// for up to [`RouterConfig::person_timeout`]. Such a message is asked
+    /// about once: whatever has the others asked again, such as a [`Refresh`]
+    /// or [`reauthenticate`], refuses it as [`Refusal::Challenged`].
     pub interactive: bool,
     /// Where its answer goes.
     pub answer: K::Sender<Answer>,
@@ -173,30 +150,20 @@ impl<K: Channels> Message for Inbound<K> {
     type Reply = ();
 }
 
-/// Replace the subject of an open session with the one `credentials`
-/// establish, which must have the same identity. Its decisions are
-/// dropped, so narrower grants take effect for every frame admitted after
-/// the answer, [`Answer::Taken`], comes back. Messages that a person is being
-/// [asked about](Inbound::interactive) are refused then. A refused refresh leaves the
-/// session as it was. A session asks the plug one thing at a time: it refuses
-/// a refresh as busy while another one is under way, or while it
-/// [authenticates again](reauthenticate).
+/// Replace the subject of an open session with the one
+/// [`credentials`](Self::credentials) establish, which must have the same
+/// identity. See [refreshing and closing](crate::front#refreshing-and-closing).
 pub struct Refresh<K: Channels> {
     /// The session.
     pub session: SessionKey,
     /// The fresh credentials, refused unless they are
     /// [`replay_protected`](Credentials::replay_protected).
     pub credentials: Credentials,
-    /// Whether the fresh credentials also extend the session: `true` when
-    /// the peer goes on under the same session key, as on a connection, and
-    /// its frames bring the fresh credentials from then on, if any; `false`
-    /// when its old credentials keep naming the session, as a token
-    /// does over HTTP. Then the session admits frames until the earlier of
-    /// the two expiries, so the old credentials never outlive their own,
-    /// and is kept, refusing, until the old credentials expire, even when
-    /// idle, so they cannot open it again with what they granted. For the
-    /// same reason it closes, instead of asking the plug about them, when it
-    /// has to [authenticate again](reauthenticate).
+    /// `true` when the peer goes on under the same session key, as on a
+    /// connection; `false` when its old credentials keep naming the session, as
+    /// a token over HTTP does. Then the session admits frames until the earlier
+    /// of the two expiries, is kept, refusing, until the old credentials
+    /// expire, and closes instead of authenticating them again.
     pub extends: bool,
     /// Where the answer goes.
     pub answer: K::Sender<Answer>,
@@ -215,11 +182,11 @@ impl<K: Channels> Message for Refresh<K> {
     type Reply = ();
 }
 
-/// Close a session, as when its peer disconnected: messages it admitted
-/// are still answered, frames it held are refused. Until those messages are
-/// answered, the session keeps its place among the
+/// Close a session, as when its peer disconnected. Messages it admitted are
+/// still answered, frames it held are refused. Until they are answered, the
+/// session keeps its place among the
 /// [`sessions_per_shard`](RouterConfig::sessions_per_shard), and they count
-/// against a session opened again under its key.
+/// against one opened again under its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Close {
     /// The session.
@@ -259,8 +226,8 @@ impl Message for Reported {
 }
 
 /// What a task of a shard reports to it, on a channel of the shard's own.
-/// Opaque: it is public only so that code calling [`pin_sessions`] on any
-/// silo can name the ends of that channel in its bounds.
+/// Opaque: it is public only so that code calling [`pin_sessions`] on any silo
+/// can name the ends of that channel in its bounds.
 pub struct Report<K: Channels>(Finding<K>);
 
 impl<K: Channels> fmt::Debug for Report<K> {
@@ -383,6 +350,15 @@ impl<S: Border<B>, B: 'static> Drop for Admitted<S, B> {
 /// `Send` tasks and reaches them from those. Every silo on a work-stealing
 /// binding that routes [`AuthenticateApi<B>`], [`AuthorizeApi<B>`] and
 /// [`SessionsApi<_, B>`](SessionsApi) has it.
+///
+/// Code generic over its silo `S` that calls
+/// [`pin_sessions`](crate::border::pin_sessions) needs `S: Border<B>`, a
+/// [`SharedRoute`](teatro_silo::SharedRoute) for [`SessionsApi`] of its
+/// channels, and these bounds on the ends of the binding's channels: the
+/// senders of [`Answer`](crate::front::Answer), [`Report`](crate::front::Report) and
+/// `Infallible` and the receiver of `Report` are `Send + Sync`, and the
+/// receiver of `Infallible` is `Send`. On a silo named in full the compiler
+/// sees that by itself.
 ///
 /// `B` is a marker type of the application's that names the border, and is
 /// never built. Each border of a silo has plugs and sessions of its own, so a
@@ -916,67 +892,24 @@ impl<S: Silo, B: 'static> Sessions<S, B> {
 
 /// Host the sessions of the border `B` of a silo: pinned shards keyed
 /// `0..config.session_shards`, proxying what `exports` lists, for the silo's
-/// route of [`SessionsApi<_, B>`](SessionsApi).
+/// route of [`SessionsApi<_, B>`](SessionsApi). `hosted` sets their mailboxes.
 ///
-/// Do not export to a peer what this domain [routes](crate::beyond::Beyond) back to
-/// that peer. Each message is sent anew from here, with new hops and a new time
-/// to live, so between two borders that do it goes round for ever, and nobody
-/// hears that it is lost.
+/// **Do not export to a peer what this domain
+/// [routes](crate::beyond::Beyond) back to that peer.** See
+/// [trust](crate::border#trust), [limits](crate::border#limits),
+/// [draining](crate::border#draining) and, for the bounds of code generic over
+/// its silo, [`Border`](crate::front::Border).
 ///
-/// The mailbox of the shards, as `hosted` sets it, may be bounded: a full
-/// one loses no answer of a plug and no place of an answered message. They
-/// wait for the shard's next message, though, when all that filled the
-/// mailbox expired before its turn. That takes a border binding that is a
-/// grain itself and passes on the deadline of its own message.
+/// The mailbox of the shards may be bounded: a full one loses no answer of a
+/// plug and no place of an answered message. These wait for the shard's next
+/// message, though, when all that filled the mailbox expired before its turn.
+/// That takes a front that is a grain itself and passes on the deadline of its
+/// own message.
 ///
-/// # Draining
-///
-/// A [drain](teatro_silo::Running::drain) of the silo waits until the shards
-/// answered everything they took before they heard of it: messages they
-/// admitted, frames that wait for a plug, which are still proxied if it lets
-/// them, also those of a session that authenticates again, and refreshes.
-/// Only messages that a person is [asked about](Inbound::interactive) are given
-/// up sooner, as [`Refusal::Challenged`]: [`RouterConfig::plug_timeout`] after
-/// the first drain began. If the future of that one was dropped, the next drain
-/// sees to it, that long after it began itself at the latest. Once a shard
-/// heard of the drain, it begins no more questions to a person. A drain with a
-/// window may give up sooner, and then says so. From the moment a shard hears
-/// of the drain, it refuses all else as [`Refusal::Draining`], also of open
-/// sessions and also what waited in its mailbox. It never goes back, even when
-/// the drain's future is dropped.
-///
-/// The drain also waits for the queries that the plugs still run, as for
-/// those of any pinned grain, also when nobody awaits them any more. One that
-/// does not end has the drain [cut short](teatro_silo::Drained::cut_short): by
-/// its window, or, without one, once nothing it waits for finished for a
-/// response timeout.
-///
-/// Nothing holds a drain up for ever. The shards wait for the answer of a plug
-/// for [`RouterConfig::plug_timeout`], also when a person is asked. A message
-/// proxied to a grain gets the silo's
-/// [`response_timeout`](teatro_silo::SiloConfig::response_timeout) once, for
-/// everything from finding the grain to its reply, on this silo or another.
-///
-/// A shard notices only at its next message or wake-up that a proxied
-/// message's task panicked, or what a task whose wake-up was lost reported.
-/// The drain wakes it every response timeout, so a window that passes sooner
-/// may report the drain [cut short](teatro_silo::Drained::cut_short) although
-/// every peer had its answer.
-///
-/// The drain waits for no answer to a frame that a shard refused because of
-/// it: a peer may get that refusal just after the drain ended. And every
-/// answer still has to be written to its peer. So first drain the silo, with
-/// the border binding still running, and then stop the binding gracefully.
-///
-/// # On any silo
-///
-/// Code generic over its silo `S` needs `S: Border<B>`, a
-/// [`SharedRoute`] for
-/// [`SessionsApi`] of its channels, and has to state these bounds on the ends
-/// of the binding's channels: the senders of [`Answer`], [`Report`] and
-/// [`Infallible`] and the receiver of [`Report`] are `Send + Sync`, and the
-/// receiver of [`Infallible`] is `Send`. On a silo named in full, the compiler
-/// sees that by itself.
+/// A shard notices only at its next message or wake-up that a proxied message's
+/// task panicked, or what a task whose wake-up was lost reported. A drain wakes
+/// it every response timeout, so a window that passes sooner may report the
+/// drain cut short although every peer had its answer.
 pub fn pin_sessions<B: 'static, S>(
     boot: &mut Boot<S>,
     hosted: HostConfig,
@@ -1011,49 +944,35 @@ where
 }
 
 /// Have the sessions of `who` at the border `B` of the silo `silo`
-/// authenticate again,
-/// each with the credentials of its next frame, or at once if frames of it
-/// wait for a plug. `router` is the config its [`pin_sessions`] was given.
+/// authenticate again, to cut a peer off or change what it may do. `router` is
+/// the config its [`pin_sessions`] was given. Change what the plugs read
+/// first, then call this: see
+/// [cutting a peer off](crate::border#cutting-a-peer-off).
 ///
-/// This is how an operator's code cuts a peer off, or changes what it may do,
-/// while the border runs. The sessions of other borders go on as they were.
-/// On each border silo of the domain:
-///
-/// 1. change what the plugs of that silo read, and wait until that holds;
-/// 2. then call this, and wait for it. The other way round, a session may
-///    authenticate in between, by what the plug still read.
-///
-/// Once it returned `Ok`, no session of `who` at this border of this silo
-/// admits a frame
-/// before the authentication plug accepted its credentials anew, in answer to
-/// a question asked since. Then:
+/// Once it returned `Ok`, a session of `who` goes on as the authentication
+/// plug answers anew:
 ///
 /// - The same identity accepted: the new subject replaces the old one, and the
 ///   authorisation plug is asked anew about everything.
-/// - Refused, not answered within [`plug_timeout`](RouterConfig::plug_timeout),
-///   or another identity: the session closes, and the frames it held are
-///   refused. Later ones open a new session, if the plug accepts their
-///   credentials.
-/// - A session whose credentials a refresh replaced without
-///   [extending](Refresh::extends) it closes without a question.
+/// - Refused, not answered in time, or another identity: the session closes,
+///   and the frames it held are refused. Later ones open a new session, if the
+///   plug accepts their credentials.
+/// - A session that a refresh gave new credentials without
+///   [extending](crate::front::Refresh::extends) it closes without a question.
 ///
-/// Messages admitted before run on and are answered, as after any close. The
-/// frames that wait for a plug are asked about again, with the newest
-/// credentials that their session was brought by a frame or by a refresh that
-/// extends it, but for those that a person is
-/// [asked about](Inbound::interactive): they are refused as
-/// [`Refusal::Challenged`]. Sessions being authenticated for the first time are
-/// asked about again too, whoever they are from.
-///
-/// The peers of [`Reauthenticate::Everyone`] all have the plug asked as they
-/// send their next frame. One too slow for that closes sessions.
+/// Messages admitted before run on and are answered. Frames that wait for a
+/// plug are asked about again, with the newest credentials the session was
+/// brought, but those a person is
+/// [asked about](crate::front::Inbound::interactive) are refused as
+/// [challenged](crate::front::Refusal::Challenged). Sessions being
+/// authenticated for the first time are asked about again too, whoever they are
+/// from. After [`Reauthenticate::Everyone`], each peer has the plug asked with
+/// its next frame; a plug too slow for that rush has sessions closed.
 ///
 /// # Errors
 ///
 /// When a shard did not answer. The others were told, but sessions of that
-/// shard may go on as before, so call it again. Until that succeeds, or when
-/// nobody calls it at all, a session goes by what the plugs said before for up
-/// to [`reauthenticate_every`](RouterConfig::reauthenticate_every).
+/// shard may go on as before, so call it again.
 pub async fn reauthenticate<B: 'static, S>(
     silo: &'static S,
     router: &RouterConfig,
