@@ -1,17 +1,20 @@
-//! Macros for the boilerplate of teatro grains, re-exported by `teatro`
-//! under its `macros` feature.
+//! The macros of teatro, which `teatro` re-exports.
 //!
-//! - [`interface`](macro@interface): declares an interface as a trait whose
-//!   methods are its messages, and generates its messages, its mailbox and
-//!   their routing to any grain's handlers.
+//! - [`interface`](macro@interface): turns a trait into a grain interface, with
+//!   a message for each method.
 //! - [`LocalDispatch`](macro@LocalDispatch) and [`Dispatch`](macro@Dispatch):
-//!   on a grain, route its interface's mailbox to its handlers.
-//! - [`Message`](macro@Message): implements `Message` for a message declared
-//!   outside an interface, such as one several interfaces accept.
+//!   hand a grain's requests to its handlers.
+//! - [`Interfaces`](macro@Interfaces): gives a grain interfaces besides its
+//!   own.
+//! - [`Message`](macro@Message): a message declared outside an interface.
 //!
-//! Every macro names the teatro crate it expands to with `crate = path`,
-//! `::teatro` by default, for crates that depend on `teatro-core` directly;
-//! the grain derives take it as `#[dispatch(crate = path)]`.
+//! [The module `grain`](../teatro/grain/index.html) tells how they are used
+//! to write a grain.
+//!
+//! The code a macro generates names the crate `::teatro`. A crate that depends
+//! on `teatro-core` alone says `crate = ::teatro_core`: in
+//! `#[interface(..)]`, in `#[message(..)]`, or for the three grain derives in
+//! `#[dispatch(..)]`.
 
 #![expect(
     clippy::redundant_pub_crate,
@@ -30,72 +33,108 @@ mod message;
 
 /// Declares a grain interface as a trait whose methods are its messages.
 ///
-/// ```ignore
-/// #[teatro::interface(
-///     name = "hvac.support",
+/// ```
+/// use teatro::interface;
+/// use teatro::placement::Anywhere;
+///
+/// #[interface(
+///     name = "doc.lamp",
 ///     version = 1,
-///     key = (),
+///     key = u8,
 ///     placement = Anywhere,
-///     derive(Debug, Clone, Serialize, Deserialize),
+///     derive(Debug, Clone),
 /// )]
-/// pub trait SupportApi {
-///     /// Keep the commands a device does not receive from now on.
-///     fn attend(device: DeviceId);
+/// pub trait LampApi {
+///     /// Switch the lamp on or off.
+///     fn switch(on: bool);
 ///     #[query]
-///     fn get_lost_commands() -> Vec<DeviceDisconnected>;
+///     fn lit() -> bool;
 /// }
+///
+/// // Each method became a struct, with its arguments as fields.
+/// let message = Switch { on: true };
+/// assert!(message.on);
 /// ```
 ///
-/// The trait becomes the interface's marker type: an uninhabited enum, or a
-/// struct when it has type parameters, which may have defaults; it is
-/// `Debug` whatever its parameters are. Each method becomes a message struct
-/// named after it (`Attend`), with one public field per argument, `derive(..)`
-/// derived, the method's return type as its reply and
-/// `"<interface name>.<method>"` as its wire name; `#[message(name = "..",
-/// ttl = ..)]` overrides the name or sets a time to live. `#[accepts] fn
-/// heard(_: Heard);` accepts a message declared elsewhere instead. A grain
-/// receives `Activated` by implementing `LifecycleApi` besides its interface,
-/// with [`Interfaces`](macro@Interfaces), not through its interface.
+/// [The module `grain`](../teatro/grain/index.html) tells how to write the
+/// grain that takes these messages.
 ///
-/// The interface gets `GrainInterface`, a hidden mailbox (with
-/// `mailbox(derive(..))` derived, such as `Clone` for reminders), `Accepts` of
-/// every message, `DecodeRequest`, `EncodeRequest`, and `LocalServe` and
-/// `Serve` for every grain that handles them: `#[query]` messages as read
-/// turns, the rest as write turns, or every one in the turns the grain's
-/// `#[dispatch(reads)]` or `#[dispatch(writes)]` says. The mailbox is `Holds`
-/// of every message, for the grains that take single ones as reads with
-/// `#[dispatch(reads(..))]`. `#[silo_only]` messages are
-/// never decoded from a frame, so they reach only grains on the sender's
-/// silo: sending one to an interface whose placement lets its grains live on
-/// another silo does not compile. `#[outcome(M)]` ones are decoded only as the
-/// outcome of a call with `M`; with `#[outcome(M, acknowledged)]`, of a
-/// request that asked only whether it was handled, whose reply is an
-/// `Acknowledgement` that no codec decodes. `#[outcome]`
-/// and `#[callback]` messages, such as topic items, are only `Receives`: the
-/// runtime delivers them, callers cannot send them:
+/// # Names you get
+///
+/// - `LampApi`, no longer a trait but a type that names the interface, for
+///   grain ids, `Grain::Interface` and `routes!`. It is an enum without values,
+///   or a struct if it takes type parameters, which may have defaults.
+/// - A struct for each method not marked `#[accepts]`, in the same module:
+///   `Switch` and `Lit`. You send these and write handlers for them. Its fields
+///   are public, its reply is the method's return type, and its wire name is
+///   `<interface name>.<method>`. Two interfaces with a method of the same name
+///   need a module each.
+/// - `LampApiRequest`, the hidden mailbox of the interface. It is for the
+///   runtime: you need not name it.
+///
+/// A method has no body and no `self`, and each argument is a name and a type.
+/// A generated struct has no type parameters.
+///
+/// # Arguments
+///
+/// - `name = "doc.lamp"`: the stable name on the wire. When it is not a string
+///   literal, each message must name itself.
+/// - `version = 1`: advertised by silos during rolling deployments.
+/// - `key = K`: what tells one grain of the interface from another.
+/// - `placement = P`: where its grains run, such as `Anywhere` or `SiloOnly`.
+/// - `params = ..`: the interfaces a generic one is generic over, so that each
+///   choice has its own identity on the wire.
+/// - `derive(..)`: derives on every message struct.
+/// - `mailbox(derive(..))`: derives on the mailbox, such as `Clone` for
+///   reminders.
+/// - `private`: an interface nobody addresses, see below.
+/// - `lane`: sets `GrainInterface::LANE`, for the few interfaces of the
+///   runtime.
+/// - `crate = path`: the teatro crate the generated code names.
+///
+/// # On a method
+///
+/// - `#[query]`: a read turn, which runs alongside other reads of the grain. A
+///   method without it is a write turn, unless the grain's `#[dispatch(..)]`
+///   says otherwise.
+/// - `#[accepts] fn heard(_: Heard);`: takes a message declared elsewhere, such
+///   as one with [`Message`](macro@Message).
+/// - `#[message(name = "..", ttl = ..)]`: its wire name, and how long it stays
+///   worth delivering.
+/// - `#[silo_only]`: never decoded from a frame, so it reaches only grains on
+///   the sender's silo. Sending it to an interface whose grains may live on
+///   another silo does not compile.
+/// - `#[outcome(M)]`: the outcome of a call with `M`. Only the runtime delivers
+///   it.
+/// - `#[outcome(M, acknowledged)]`: the outcome of a request that asked only
+///   whether `M` was handled. Its reply is an `Acknowledgement`, which no codec
+///   decodes.
+/// - `#[callback]`: only the runtime delivers it, as a topic item.
+///
+/// Callers cannot send an `#[outcome]` or a `#[callback]` message:
 ///
 /// ```compile_fail,E0277
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
+/// use teatro::grain::{Accepts, Message};
+/// use teatro::placement::Anywhere;
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = Anywhere)]
 /// trait LampApi {
 ///     fn switch(on: bool);
 ///     #[callback]
 ///     fn switched(on: bool);
 /// }
 ///
-/// fn send<I: teatro::Accepts<M>, M: teatro::Message>() {}
+/// fn send<I: Accepts<M>, M: Message>() {}
 /// send::<LampApi, Switched>();
 /// ```
 ///
-/// `#[interface(lane, ..)]` sets `GrainInterface::LANE`, for the few
-/// interfaces of the runtime whose pinned grains take what nobody could be
-/// told to send again.
+/// # Private interfaces
 ///
-/// `#[interface(private, ..)]` declares an interface that is never
-/// addressed or routed, only implemented by a grain besides its own, such
-/// as the messages its reminders deliver to it. It takes no `name`, `version`,
-/// `key`, `placement`, `params` or `lane`: it is named after its module and
-/// trait, its messages, unless `#[message(name = "..")]` names them, after
-/// its methods, and its key is uninhabited, so no grain id of it exists:
+/// `#[interface(private)]` declares an interface that is never addressed or
+/// routed. A grain implements it besides its own, with
+/// [`Interfaces`](macro@Interfaces), for example for the messages of its
+/// reminders. It takes no `name`, `version`, `key`, `placement`, `params` or
+/// `lane`: it is named after its module and trait. No grain id of it exists:
 ///
 /// ```compile_fail,E0308
 /// #[teatro::interface(private)]
@@ -103,18 +142,18 @@ mod message;
 ///     fn dim();
 /// }
 ///
-/// let _ = teatro::GrainId::<LampReminders>::new(());
+/// let _ = teatro::grain::GrainId::<LampReminders>::new(());
 /// ```
 ///
-/// Only the messages `#[message(name = "..")]` names are decoded from a
-/// frame, such as those a reminder delivers on another silo: a stored
-/// message must keep its name when its module moves. A grain cannot set a
-/// reminder of any other:
+/// A message it declares is decoded from a frame only when
+/// `#[message(name = "..")]` names it, as a reminder that fires on another
+/// silo needs. A stored message must also keep its name when its module
+/// moves. So a grain cannot set a reminder of an unnamed one:
 ///
 /// ```compile_fail,E0277
-/// use teatro::system::{LocalSetReminder, ReminderName, Schedule};
+/// use teatro::system::reminder::{LocalSetReminder, ReminderName, Schedule};
 ///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::placement::Anywhere)]
 /// trait LampApi {}
 ///
 /// #[teatro::interface(private)]
@@ -126,9 +165,9 @@ mod message;
 /// #[interfaces(LampReminders)]
 /// struct Lamp;
 ///
-/// impl teatro::Grain for Lamp {
+/// impl teatro::grain::Grain for Lamp {
 ///     type Interface = LampApi;
-///     type Error = teatro::NoReply;
+///     type Error = teatro::messaging::NoReply;
 /// }
 ///
 /// async fn dim_tonight<C: LocalSetReminder<Lamp>>(cx: &mut C) {
@@ -137,33 +176,28 @@ mod message;
 /// }
 /// ```
 ///
-/// Named, it is stored, and decoded wherever the reminder fires:
+/// Named, it can be set:
 ///
 /// ```
-/// use teatro::system::{LocalSetReminder, ReminderName, Schedule};
-///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
-/// trait LampApi {}
-///
+/// # use teatro::system::reminder::{LocalSetReminder, ReminderName, Schedule};
+/// # #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::placement::Anywhere)]
+/// # trait LampApi {}
 /// #[teatro::interface(private)]
 /// trait LampReminders {
 ///     #[message(name = "doc.lamp.dim")]
 ///     fn dim();
 /// }
-///
-/// #[derive(teatro::Interfaces)]
-/// #[interfaces(LampReminders)]
-/// struct Lamp;
-///
-/// impl teatro::Grain for Lamp {
-///     type Interface = LampApi;
-///     type Error = teatro::NoReply;
-/// }
-///
-/// async fn dim_tonight<C: LocalSetReminder<Lamp>>(cx: &mut C) {
-///     let tonight = Schedule::once(core::time::Duration::from_hours(8));
-///     let _ = cx.remind(ReminderName::new("dim"), tonight, Dim).await;
-/// }
+/// # #[derive(teatro::Interfaces)]
+/// # #[interfaces(LampReminders)]
+/// # struct Lamp;
+/// # impl teatro::grain::Grain for Lamp {
+/// #     type Interface = LampApi;
+/// #     type Error = teatro::messaging::NoReply;
+/// # }
+/// # async fn dim_tonight<C: LocalSetReminder<Lamp>>(cx: &mut C) {
+/// #     let tonight = Schedule::once(core::time::Duration::from_hours(8));
+/// #     let _ = cx.remind(ReminderName::new("dim"), tonight, Dim).await;
+/// # }
 /// ```
 #[proc_macro_attribute]
 pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -173,19 +207,37 @@ pub fn interface(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Implements `Message`.
+/// Implements `Message` for a struct or enum declared outside an interface,
+/// such as a message several interfaces accept.
 ///
-/// ```ignore
+/// ```
+/// use teatro::Message;
+/// use teatro::placement::Anywhere;
+///
 /// #[derive(Message)]
-/// #[message(name = "hvac.support.attend", reply = ())]
-/// pub struct Attend {
-///     pub device: DeviceId,
+/// #[message(name = "doc.lamp.switched", reply = ())]
+/// pub struct Switched {
+///     pub lamp: u8,
+/// }
+///
+/// // An interface takes it with `#[accepts]`.
+/// #[teatro::interface(name = "doc.desk", version = 1, key = (), placement = Anywhere)]
+/// pub trait DeskApi {
+///     #[accepts]
+///     fn switched(_: Switched);
 /// }
 /// ```
 ///
-/// `name` (the stable wire name) and `reply` are required; `ttl` takes an
-/// expression of type `Duration`, and `bounds(T: Bound, ..)` adds where
-/// predicates the type itself does not carry.
+/// [The module `grain`](../teatro/grain/index.html) tells how a grain handles
+/// it.
+///
+/// # Arguments of `#[message(..)]`
+///
+/// - `name = ".."`: required, the stable name on the wire.
+/// - `reply = T`: required, what a successful turn returns to the caller.
+/// - `ttl = ..`: a `Duration`, how long it stays worth delivering.
+/// - `bounds(T: Bound, ..)`: where predicates the type itself does not carry.
+/// - `crate = path`: the teatro crate the generated code names.
 #[proc_macro_derive(Message, attributes(message))]
 pub fn derive_message(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -195,29 +247,60 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
 }
 
 /// Implements `Interfaces`: the grain implements the interfaces listed in
-/// `#[interfaces(..)]` besides its own, and its mailbox is the union of
-/// theirs.
+/// `#[interfaces(..)]` besides its own, and its mailbox takes the messages of
+/// all of them.
 ///
-/// ```ignore
-/// #[derive(LocalDispatch, Interfaces)]
-/// #[interfaces(LifecycleApi, DeviceReminders)]
-/// pub struct Device { /* ... */ }
+/// Derive it together with [`LocalDispatch`](macro@LocalDispatch) or
+/// [`Dispatch`](macro@Dispatch), and write a handler for each message.
+///
+/// ```
+/// use teatro::grain::{Activated, Grain, LifecycleApi, LocalHandle};
+/// use teatro::messaging::NoReply;
+/// use teatro::placement::Anywhere;
+/// use teatro::{Interfaces, LocalDispatch};
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+/// pub trait LampApi {}
+///
+/// #[derive(Default, LocalDispatch, Interfaces)]
+/// #[interfaces(LifecycleApi)]
+/// pub struct Lamp;
+///
+/// impl Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = NoReply;
+/// }
+///
+/// // `LifecycleApi` brings `Activated`, the first turn of every activation.
+/// impl<C> LocalHandle<Activated, C> for Lamp {
+///     async fn handle(&mut self, _: Activated, _: &mut C) -> Result<(), NoReply> {
+///         Ok(())
+///     }
+/// }
 /// ```
 ///
-/// A bare `#[interfaces]` lists none: the grain implements its own
-/// interface alone, with a grain's mailbox all the same, so that the
-/// capabilities over `Interfaces`, such as setting reminders,
-/// take its messages. Such a grain, as any deriving `Interfaces`, is routed
-/// `Api => field as Grain`.
+/// [The module `grain`](../teatro/grain/index.html) tells how a grain is
+/// written.
 ///
-/// `Interfaces::mail(msg)` puts a message of one of them in the grain's
-/// mailbox, as a reminder the grain sets for itself holds it. A callback is not
-/// among them, as only the runtime delivers it:
+/// # Attributes
+///
+/// - `#[interfaces(A, B)]`: required, the interfaces besides the grain's own.
+/// - `#[interfaces]`: none, but the grain gets the mailbox of this derive, so
+///   that what asks for `Interfaces`, such as setting reminders, works for its
+///   own messages.
+/// - `#[dispatch(crate = path)]`: the teatro crate the generated code names.
+///
+/// A grain that derives it is routed `Api => field as Grain` in `routes!`.
+///
+/// `Lamp::mail(msg)`, a method of the trait `Interfaces`, returns the message
+/// as a value of the grain's mailbox type, as a reminder the grain sets for
+/// itself holds it. A callback cannot be put there, as only the runtime
+/// delivers it:
 ///
 /// ```compile_fail,E0277
-/// use teatro::Interfaces as _;
+/// use teatro::grain::Interfaces as _;
 ///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::placement::Anywhere)]
 /// trait LampApi {
 ///     fn switch(on: bool);
 ///     #[callback]
@@ -225,12 +308,12 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
 /// }
 ///
 /// #[derive(teatro::Interfaces)]
-/// #[interfaces(teatro::LifecycleApi)]
+/// #[interfaces(teatro::grain::LifecycleApi)]
 /// struct Lamp;
 ///
-/// impl teatro::Grain for Lamp {
+/// impl teatro::grain::Grain for Lamp {
 ///     type Interface = LampApi;
-///     type Error = teatro::NoReply;
+///     type Error = teatro::messaging::NoReply;
 /// }
 ///
 /// let _ = Lamp::mail(Switch { on: true });
@@ -244,49 +327,77 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Implements `LocalDispatch` by handing every request to the grain's
-/// interface, which routes it to the grain's `LocalHandle` and `LocalQuery`
-/// implementations.
+/// Implements `LocalDispatch`: each request of the grain goes to its
+/// `LocalHandle` or `LocalQuery` implementation for that message.
 ///
-/// ```ignore
-/// #[derive(LocalDispatch)]
-/// pub struct Sensor { /* ... */ }
 /// ```
+/// use teatro::LocalDispatch;
+/// use teatro::grain::{Grain, LocalHandle, LocalQuery};
+/// use teatro::messaging::NoReply;
+/// use teatro::placement::Anywhere;
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+/// pub trait LampApi {
+///     fn switch(on: bool);
+///     #[query]
+///     fn lit() -> bool;
+/// }
+///
+/// #[derive(Default, LocalDispatch)]
+/// pub struct Lamp(bool);
+///
+/// impl Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = NoReply;
+/// }
+///
+/// // A write turn.
+/// impl<C> LocalHandle<Switch, C> for Lamp {
+///     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
+///         self.0 = on;
+///         Ok(())
+///     }
+/// }
+///
+/// // A read turn, for a `#[query]` method.
+/// impl<C> LocalQuery<Lit, C> for Lamp {
+///     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
+///         Ok(self.0)
+///     }
+/// }
+/// ```
+///
+/// [The module `grain`](../teatro/grain/index.html) tells how a grain is
+/// written. This derive gives you no name to use. A missing handler shows as
+/// an unsatisfied `LocalHandle` or `LocalQuery` bound where the grain is
+/// hosted.
 ///
 /// A grain that also derives [`Interfaces`](macro@Interfaces) serves every
-/// interface it lists, each request by the interface it belongs to. Every
-/// interface must be declared with [`interface`](macro@interface), or implement `LocalServe` by hand. A missing handler shows as an unsatisfied
-/// `LocalHandle` or `LocalQuery` bound where the grain is hosted.
+/// interface it lists. Each must be declared with
+/// [`interface`](macro@interface), or implement `LocalServe` by hand.
 ///
-/// The grain takes its own interface's queries as reads and the rest as
-/// writes, as the interface declares them. `#[dispatch(reads)]` takes every
-/// one of them as a read, through `LocalQuery`, such as a store whose
-/// requests run side by side against a remote database, and
-/// `#[dispatch(writes)]` every one as a write, through `LocalHandle`:
+/// # Attributes
 ///
-/// ```ignore
-/// #[derive(LocalDispatch)]
-/// #[dispatch(reads)]
-/// pub struct RemoteStore<G> { /* ... */ }
-/// ```
+/// `reads` and `writes` change the turns of the grain's own interface alone,
+/// not of those listed in `#[interfaces(..)]`. Without them, `#[query]`
+/// messages are reads and the rest are writes.
 ///
-/// `#[dispatch(reads(Renew, Advertise<B>))]` takes the messages it lists as
-/// reads, through `LocalQuery`, and leaves the others as the interface
-/// declares them, or as writes with `#[dispatch(writes, reads(..))]`: a
-/// grain whose requests run side by side but for the few that change it.
-/// A write turn the interface still asks for answers them the same way.
+/// - `#[dispatch(reads)]`: every message is a read, through `LocalQuery`, such
+///   as a store whose requests run side by side against a remote database.
+/// - `#[dispatch(writes)]`: every message is a write, through `LocalHandle`.
+/// - `#[dispatch(reads(Renew, Advertise<B>))]`: these are reads, through
+///   `LocalQuery`, and the rest stay as they are. A write turn the interface
+///   still asks for runs the same query handler.
+/// - `#[dispatch(writes, reads(..))]`: the listed ones are reads, all others
+///   writes.
+/// - `#[dispatch(crate = path)]`: the teatro crate the generated code names.
 ///
-/// ```ignore
-/// #[derive(LocalDispatch)]
-/// #[dispatch(reads(Renew, Advertise<B>))]
-/// pub struct RemoteDirectory<B, P> { /* ... */ }
-/// ```
-///
-/// Only reads are listed, as a query handler serves a write turn and not
-/// the other way round:
+/// Only reads are listed, as a query handler serves a write turn and not the
+/// other way round. `reads` with a list besides is refused too, as it takes
+/// every message as a read already.
 ///
 /// ```compile_fail
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::Anywhere)]
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::placement::Anywhere)]
 /// trait LampApi {
 ///     fn switch(on: bool);
 ///     #[query]
@@ -297,20 +408,20 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 /// #[dispatch(writes(Switch))]
 /// struct Lamp(bool);
 ///
-/// impl teatro::Grain for Lamp {
+/// impl teatro::grain::Grain for Lamp {
 ///     type Interface = LampApi;
-///     type Error = teatro::NoReply;
+///     type Error = teatro::messaging::NoReply;
 /// }
 ///
-/// impl<C> teatro::LocalHandle<Switch, C> for Lamp {
-///     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), teatro::NoReply> {
+/// impl<C> teatro::grain::LocalHandle<Switch, C> for Lamp {
+///     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), teatro::messaging::NoReply> {
 ///         self.0 = on;
 ///         Ok(())
 ///     }
 /// }
 ///
-/// impl<C> teatro::LocalQuery<Lit, C> for Lamp {
-///     async fn query(&self, Lit: Lit, _: &mut C) -> Result<bool, teatro::NoReply> {
+/// impl<C> teatro::grain::LocalQuery<Lit, C> for Lamp {
+///     async fn query(&self, Lit: Lit, _: &mut C) -> Result<bool, teatro::messaging::NoReply> {
 ///         Ok(self.0)
 ///     }
 /// }
@@ -323,10 +434,43 @@ pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Implements `Dispatch` through the interface's `Serve`, from the grain's
-/// `Handle` and `Query` implementations, like
-/// [`LocalDispatch`](macro@LocalDispatch); a grain that runs on both kinds
-/// of executor derives both.
+/// Implements `Dispatch`: [`LocalDispatch`](macro@LocalDispatch) for handlers
+/// whose futures are `Send`, `Handle` and `Query`.
+///
+/// Take it for an executor of several threads. A grain that runs on both kinds
+/// of executor derives both, and has both kinds of handler.
+///
+/// ```
+/// use teatro::Dispatch;
+/// use teatro::grain::{Grain, Handle};
+/// use teatro::messaging::NoReply;
+/// use teatro::placement::Anywhere;
+///
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+/// pub trait LampApi {
+///     fn switch(on: bool);
+/// }
+///
+/// #[derive(Default, Dispatch)]
+/// pub struct Lamp(bool);
+///
+/// impl Grain for Lamp {
+///     type Interface = LampApi;
+///     type Error = NoReply;
+/// }
+///
+/// impl<C: Send> Handle<Switch, C> for Lamp {
+///     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
+///         self.0 = on;
+///         Ok(())
+///     }
+/// }
+/// ```
+///
+/// [The module `grain`](../teatro/grain/index.html) tells how a grain is
+/// written. The attributes `#[dispatch(..)]` are those of
+/// [`LocalDispatch`](macro@LocalDispatch), with `Query` and `Handle` for the
+/// local traits.
 #[proc_macro_derive(Dispatch, attributes(dispatch))]
 pub fn derive_dispatch(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
