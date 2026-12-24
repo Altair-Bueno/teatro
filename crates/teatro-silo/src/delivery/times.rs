@@ -173,6 +173,13 @@ impl Times {
         self.leaves_by().into_iter().chain(self.leave).min()
     }
 
+    /// Whether the message expired by `now`, or its caller stopped waiting:
+    /// it must reach no grain any more.
+    pub(crate) fn over(self, now: Duration) -> bool {
+        let mut ends = self.deadline.into_iter().chain(self.ends);
+        ends.any(|end| end <= now)
+    }
+
     /// Have `header` say what is left of these times `now`, as its frame
     /// leaves.
     pub(crate) fn stamp(self, now: Duration, header: &mut Header) {

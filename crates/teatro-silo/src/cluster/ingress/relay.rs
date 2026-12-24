@@ -66,7 +66,7 @@ macro_rules! relay {
             use crate::cluster::ingress::Attempt;
             use crate::cluster::ingress::membership::$flavor::ask_directory_by;
             use crate::cluster::ingress::prelude::*;
-            use crate::cluster::ingress::receipts::{answers_for, gave_up, lose, need_of, outcome_frame, took, turn_of};
+            use crate::cluster::ingress::receipts::{answers_for, decline, gave_up, lose, need_of, outcome_frame, took, turn_until};
             use crate::cluster::Loss;
             use crate::delivery;
             use crate::delivery::Delivery;
@@ -217,8 +217,28 @@ macro_rules! relay {
                 }
             }
 
+            /// A task [sending on](relayed) `frame`, whose time runs from now
+            /// on, however long the task waits for room before it runs.
+            pub(in crate::cluster::ingress) fn relay<S>(
+                silo: &'static S,
+                from: PeerOf<S>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                receipt: Sink<S>,
+                attempt: Attempt,
+                held: Hold<S>,
+            ) -> $task
+            where
+                S: Silo,
+                $($bounds)*
+            {
+                let origin = frame.peer.as_ref().unwrap_or(&from);
+                let times = attempt.times(silo, &frame.header, origin);
+                Box::pin(relayed(silo, from, frame, receipt, (attempt, times), held))
+            }
+
             /// Send on a frame for a grain of an interface this silo does
-            /// not serve to the silo the directory names for it. The peer
+            /// not serve to the silo the directory names for it, unless its
+            /// `times` are [over](overdue) already. The peer
             /// that sent it hears at once that this silo answers for it, so
             /// that the frame holds up none of the peer's others. Once given
             /// up, the silo hears of it, and whoever waits for its outcome,
@@ -235,17 +255,20 @@ macro_rules! relay {
                     from = ?from,
                 ),
             ))]
-            pub(in crate::cluster::ingress) async fn relay<S>(
+            async fn relayed<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 receipt: Sink<S>,
-                attempt: Attempt,
+                (attempt, times): (Attempt, Times),
                 held: Hold<S>,
             ) where
                 S: Silo,
                 $($bounds)*
             {
+                if times.over(silo.binding().now()) {
+                    return overdue(silo, from, frame, (attempt, times), (receipt, held)).await;
+                }
                 let receipt = answers_for(receipt);
                 let header = frame.header;
                 let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
@@ -253,9 +276,8 @@ macro_rules! relay {
                 let continuation = frame.continuation.clone().filter(|_| header.kind == Kind::Send);
                 let relayed = if let Attempt::Allowed { .. } = attempt {
                     let mut kept = attempt.held_back();
-                    let times = Times::of(silo, &header, &origin, true);
-                    let mut turn = turn_of(silo, (&header, frame.id), &origin);
-                    match relay_once(silo, from.clone(), frame.clone(), attempt, Some(&mut kept), &mut turn).await {
+                    let mut turn = turn_until(silo, (&header, frame.id), &origin, times.leave);
+                    match relay_once(silo, from.clone(), frame.clone(), times, Some(&mut kept), &mut turn).await {
                         Ok(()) => Ok(()),
                         Err((loss, false)) => Err(loss),
                         Err((loss, true)) => {
@@ -266,12 +288,38 @@ macro_rules! relay {
                         }
                     }
                 } else {
-                    relay_to(silo, from, frame, attempt).await
+                    relay_to(silo, from, frame, (attempt, times)).await
                 };
                 match relayed {
                     Ok(()) => took(receipt),
                     Err(loss) => abandon(silo, header, origin, continuation, (need, loss), (receipt, held)).await,
                 }
+            }
+
+            /// Give up on `frame`, whose `times` are [over](Times::over) as its
+            /// task gets to run, and which reached no grain: a peer that waits
+            /// on `receipt` hears so and tells whoever waits, or else this silo
+            /// [does](abandon). What was offered gives its turn back.
+            pub(in crate::cluster::ingress) async fn overdue<S>(
+                silo: &'static S,
+                from: PeerOf<S>,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                (attempt, times): (Attempt, Times),
+                (receipt, held): (Sink<S>, Hold<S>),
+            ) where
+                S: Silo,
+                $($bounds)*
+            {
+                let (header, need) = (frame.header, need_of::<S>(&frame));
+                let origin = frame.peer.unwrap_or(from);
+                if let Attempt::Allowed { .. } = attempt {
+                    drop(turn_until(silo, (&header, frame.id), &origin, times.leave));
+                }
+                if receipt.awaited().is_some() {
+                    return decline(receipt, crate::Declined::Busy);
+                }
+                let continuation = frame.continuation.filter(|_| header.kind == Kind::Send);
+                abandon(silo, header, origin, continuation, (need, attempt.loss()), (receipt, held)).await;
             }
 
             /// Give up as `loss` on the frame described by `header`, sent
@@ -332,25 +380,22 @@ macro_rules! relay {
             async fn relay_to<S>(
                 silo: &'static S,
                 from: PeerOf<S>,
-                mut frame: Frame<BufferOf<S>, PeerOf<S>>,
-                attempt: Attempt,
+                frame: Frame<BufferOf<S>, PeerOf<S>>,
+                (attempt, times): (Attempt, Times),
             ) -> Result<(), Loss>
             where
                 S: Silo,
                 $($bounds)*
             {
                 if !attempt.again() {
-                    let relayed = relay_once(silo, from, frame, attempt, None, &mut None).await;
+                    let relayed = relay_once(silo, from, frame, times, None, &mut None).await;
                     return relayed.map_err(|(loss, _)| loss);
                 }
-                let origin = frame.peer.clone().unwrap_or_else(|| from.clone());
-                let times = Times::of(silo, &frame.header, &origin, true);
                 rest(silo, attempt, times.leaves_by()).await?;
                 let until = delivery::until(silo, times.leaves_by());
                 let mut kept = attempt.held_back();
                 loop {
-                    times.stamp(silo.binding().now(), &mut frame.header);
-                    let relayed = relay_once(silo, from.clone(), frame.clone(), attempt, Some(&mut kept), &mut None).await;
+                    let relayed = relay_once(silo, from.clone(), frame.clone(), times, Some(&mut kept), &mut None).await;
                     match relayed {
                         Ok(()) => return Ok(()),
                         Err((loss, false)) => return Err(loss),
@@ -376,7 +421,7 @@ macro_rules! relay {
                 silo: &'static S,
                 from: PeerOf<S>,
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
-                attempt: Attempt,
+                times: Times,
                 kept: Option<&mut HeldBack>,
                 turn: &mut Option<Turn<S>>,
             ) -> Result<(), (Loss, bool)>
@@ -392,7 +437,6 @@ macro_rules! relay {
                 else {
                     return Ok(());
                 };
-                let times = attempt.times(silo, &header, &origin);
                 frame.peer = Some(origin);
                 let locate = Locate::new(header.interface, header.version, frame.key.clone());
                 let asked = ask_directory_by(silo, locate, times.gives_up).await;

@@ -26,8 +26,8 @@ macro_rules! inbound {
             use crate::binding::{Binding as _, Route, Silo, $spawn};
             use crate::cluster::ingress::prelude::*;
             use crate::cluster::ingress::{Attempt, Passage};
-            use crate::cluster::ingress::receipts::{answers_for, decline, give_up, need_of, outcome_frame, respond, route_for, took, turn_of};
-            use crate::cluster::ingress::relay::$flavor::{abandon, answer_frame, forward, keep_again, rest, send_frame, transmit_to};
+            use crate::cluster::ingress::receipts::{answers_for, decline, give_up, need_of, outcome_frame, respond, route_for, took, turn_until};
+            use crate::cluster::ingress::relay::$flavor::{abandon, answer_frame, forward, keep_again, overdue, rest, send_frame, transmit_to};
             use crate::cluster::{CodecOf, Encoded, Loss};
             use crate::delivery;
             use crate::delivery::Delivery;
@@ -48,7 +48,7 @@ macro_rules! inbound {
                 peer: PeerOf<S>,
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
                 receipt: Sink<S>,
-                attempt: Attempt,
+                (attempt, times): (Attempt, Times),
                 passage: Passage<S>,
             ) -> $task
             where
@@ -59,17 +59,19 @@ macro_rules! inbound {
                 $($inbound)*
             {
                 Box::pin(async move {
+                    if times.over(silo.binding().now()) {
+                        return overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
+                    }
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
-                    let mut turn = turn_of(silo, (&header, frame.id), &origin);
-                    let times = Times::of(silo, &header, &origin, true);
+                    let mut turn = turn_until(silo, (&header, frame.id), &origin, times.leave);
                     let until = match attempt {
                         Attempt::Allowed { until, .. } => Some(until),
                         Attempt::First { .. } | Attempt::Shut { .. } | Attempt::Again { .. } => times.waits_until(),
                     };
                     let mut kept = attempt.held_back();
                     let need = need_of::<S>(&frame);
-                    let sink = sink_of::<S>(silo, &frame, &origin, passage.held.clone());
+                    let sink = sink_of::<S>(silo, &frame, &origin, times.ends, passage.held.clone());
                     let Some((key, request)) = decoded::<I, S>(silo, &frame) else {
                         return give_up(silo, (header, &origin), (need, Loss::Undecodable), sink, receipt);
                     };
@@ -180,13 +182,13 @@ macro_rules! inbound {
             }
 
             /// Where the outcome of call `id` from `peer` goes: back across
-            /// the link, as its encoded reply or as no reply.
-            fn answer<S>(silo: &'static S, peer: PeerOf<S>, id: u64, header: Header) -> Continue<S>
+            /// the link, as its encoded reply or as no reply. Its caller stops
+            /// waiting at `ends`, if `header` says so.
+            fn answer<S>(peer: PeerOf<S>, id: u64, header: Header, ends: Option<Duration>) -> Continue<S>
             where
                 S: Route<SpawnApi<$task>>,
                 $($bounds)*
             {
-                let ends = Times::of(silo, &header, &peer, false).ends;
                 Box::new(Answering::<S> { peer, id, header, ends })
             }
 
@@ -275,7 +277,7 @@ macro_rules! inbound {
                 peer: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 receipt: Sink<S>,
-                attempt: Attempt,
+                (attempt, times): (Attempt, Times),
                 passage: Passage<S>,
             ) -> $task
             where
@@ -286,18 +288,18 @@ macro_rules! inbound {
                 $($inbound)*
             {
                 Box::pin(async move {
-                    let header = frame.header;
+                    if times.over(silo.binding().now()) {
+                        return overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
+                    }
+                    let (header, need, until) = (frame.header, need_of::<S>(&frame), delivery::until(silo, times.leaves_by()));
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
-                    let need = need_of::<S>(&frame);
-                    let times = attempt.times(silo, &header, &origin);
-                    let sink = sink_of::<S>(silo, &frame, &origin, passage.held.clone());
-                    let mut entering = passage.entering;
+                    let Passage { mut entering, held } = passage;
+                    let sink = sink_of::<S>(silo, &frame, &origin, times.ends, held.clone());
                     let Some((mut key, request)) = decoded::<I, S>(silo, &frame) else {
                         return give_up(silo, (header, &origin), (need, Loss::Undecodable), sink, receipt);
                     };
                     #[cfg(feature = "tracing")]
                     let name = <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(header.message);
-                    let until = delivery::until(silo, times.leaves_by());
                     let (waits, call) = (attempt.again() || receipt.awaited().is_none(), matches!(header.kind, Kind::Call(_)));
                     // The sender of one that does not wait here keeps it.
                     let (pressing, foreign) = (if waits { need } else { Need::Needed }, silo.network().is_none_or(|network| network.me != peer));
@@ -389,13 +391,14 @@ macro_rules! inbound {
             }
 
             /// Where the outcome of the request in `frame` from `origin`
-            /// goes: back to a caller awaiting it, to the grain its
+            /// goes: back to a caller awaiting it until `ends`, to the grain its
             /// continuation names, or nowhere. The silo's drains wait for
             /// it through `held`.
             fn sink_of<S>(
                 silo: &'static S,
                 frame: &Frame<BufferOf<S>, PeerOf<S>>,
                 origin: &PeerOf<S>,
+                ends: Option<Duration>,
                 held: Hold<S>,
             ) -> Sink<S>
             where
@@ -409,7 +412,7 @@ macro_rules! inbound {
                     return Sink::nobody();
                 }
                 match (header.kind, frame.continuation.clone()) {
-                    (Kind::Call(id), _) => Sink::wire(silo, answer::<S>(silo, origin.clone(), id, header), held),
+                    (Kind::Call(id), _) => Sink::wire(silo, answer::<S>(origin.clone(), id, header, ends), held),
                     (Kind::Send, Some(continuation)) => {
                         Sink::wire(silo, Box::new(Reporting::<S> { continuation, trace: header.trace }), held)
                     }
@@ -492,7 +495,7 @@ macro_rules! inbound {
                 peer: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 receipt: Sink<S>,
-                attempt: Attempt,
+                (attempt, times): (Attempt, Times),
                 passage: Passage<S>,
             ) -> $task
             where
@@ -511,7 +514,7 @@ macro_rules! inbound {
                     if kept {
                         return decline(receipt, crate::Declined::Fenced(Duration::ZERO));
                     }
-                    inbound::<I, S>(silo, peer, frame, receipt, attempt, passage).await;
+                    inbound::<I, S>(silo, peer, frame, receipt, (attempt, times), passage).await;
                 })
             }
 
@@ -523,7 +526,7 @@ macro_rules! inbound {
                 peer: PeerOf<S>,
                 mut frame: Frame<BufferOf<S>, PeerOf<S>>,
                 receipt: Sink<S>,
-                attempt: Attempt,
+                (attempt, times): (Attempt, Times),
                 passage: Passage<S>,
             ) -> $task
             where
@@ -536,14 +539,13 @@ macro_rules! inbound {
                 Box::pin(async move {
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
-                    let times = attempt.times(silo, &header, &origin);
                     if let Err(loss) = rest(silo, attempt, times.leaves_by()).await {
                         let need = need_of::<S>(&frame);
                         let continuation = frame.continuation.filter(|_| header.kind == Kind::Send);
                         return abandon(silo, header, origin, continuation, (need, loss), (receipt, passage.held)).await;
                     }
                     times.stamp(silo.binding().now(), &mut frame.header);
-                    inbound::<I, S>(silo, peer, frame, receipt, attempt, passage).await;
+                    inbound::<I, S>(silo, peer, frame, receipt, (attempt, times), passage).await;
                 })
             }
 
@@ -560,6 +562,7 @@ macro_rules! inbound {
                 peer: PeerOf<S>,
                 frame: Frame<BufferOf<S>, PeerOf<S>>,
                 receipt: Sink<S>,
+                (attempt, times): (Attempt, Times),
                 passage: Passage<S>,
             ) -> $task
             where
@@ -569,15 +572,24 @@ macro_rules! inbound {
                 $($bounds)*
                 $($inbound)*
             {
+                let arrived = silo.binding().now();
                 Box::pin(async move {
+                    let started = silo.binding().now();
+                    if times.over(started) {
+                        return overdue(silo, peer, frame, (attempt, times), (receipt, passage.held)).await;
+                    }
+                    let waited = started.saturating_sub(arrived);
                     let header = frame.header;
                     let origin = frame.peer.clone().unwrap_or(peer);
                     let need = need_of::<S>(&frame);
-                    let sink = sink_of::<S>(silo, &frame, &origin, passage.held);
+                    let sink = sink_of::<S>(silo, &frame, &origin, times.ends, passage.held);
                     let receipt = answers_for(receipt);
                     let decoded = silo.network().and_then(|network| {
                         let key = network.codec.decode(frame.key.as_ref()).ok()?;
-                        let attempt = teatro::system::Attempt::from_bytes(frame.payload.as_ref())?;
+                        let mut attempt = teatro::system::Attempt::from_bytes(frame.payload.as_ref())?;
+                        for ttl in attempt.entries.iter_mut().filter_map(|entry| entry.ttl.as_mut()) {
+                            *ttl = ttl.saturating_sub(waited);
+                        }
                         Some((key, crate::attempt::decode::<I, S, _>(silo, &attempt)))
                     });
                     let Some((key, decoded)) = decoded else {
@@ -609,7 +621,8 @@ macro_rules! inbound {
             }
 
             /// Start the task delivering a request, outcome or topic item
-            /// for a grain of `I` that arrived from `peer`.
+            /// for a grain of `I` that arrived from `peer`. Its time runs from
+            /// now on, however long the task waits for room before it runs.
             pub(in crate::cluster::ingress) fn received<I, S>(
                 silo: &'static S,
                 peer: PeerOf<S>,
@@ -626,8 +639,10 @@ macro_rules! inbound {
                 $($bounds)*
                 $($inbound)*
             {
+                let origin = frame.peer.as_ref().unwrap_or(&peer);
+                let times = attempt.times(silo, &frame.header, origin);
                 if frame.header.is_attempt() && matches!(frame.header.kind, Kind::Call(_)) {
-                    return start(silo, attempted::<I, S>(silo, peer, frame, receipt, passage));
+                    return start(silo, attempted::<I, S>(silo, peer, frame, receipt, (attempt, times), passage));
                 }
                 let deliver = match attempt {
                     Attempt::First { .. } => inbound::<I, S>,
@@ -635,7 +650,7 @@ macro_rules! inbound {
                     Attempt::Again { .. } => again::<I, S>,
                     Attempt::Allowed { .. } => allowed::<I, S>,
                 };
-                start(silo, deliver(silo, peer, frame, receipt, attempt, passage))
+                start(silo, deliver(silo, peer, frame, receipt, (attempt, times), passage))
             }
         }
     };

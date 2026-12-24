@@ -187,7 +187,16 @@ pub(crate) async fn claims_as<B: Binding>(
     holder: KitPeer,
     key: u32,
 ) -> Result<Result<(), Claimed<KitPeer>>, CallError> {
-    let interface = Fingerprint::interface::<CounterApi>();
+    claims_of(client, holder, Fingerprint::interface::<CounterApi>(), key).await
+}
+
+/// [`claims_as`], of the grain of `interface` with `key`.
+pub(crate) async fn claims_of<B: Binding>(
+    client: Client<Kit<B>>,
+    holder: KitPeer,
+    interface: Fingerprint,
+    key: u32,
+) -> Result<Result<(), Claimed<KitPeer>>, CallError> {
     let claim = Claim::new(interface, counter_key(key), ClaimNumber(1));
     match client
         .request_local(&GrainId::<KitClaimsApi>::new(holder), claim)

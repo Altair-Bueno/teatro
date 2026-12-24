@@ -502,6 +502,7 @@ pub use remote::locations::calls_into_grains_that_cannot_start_elsewhere_are_ref
 pub use remote::locations::calls_leave_a_hung_holder_once_its_location_lapsed;
 use remote::locations::claim_as;
 use remote::locations::claims_as;
+use remote::locations::claims_of;
 use remote::locations::counter_key;
 use remote::locations::directory;
 use remote::locations::directory_as;

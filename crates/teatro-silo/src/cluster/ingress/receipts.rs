@@ -4,6 +4,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
+use core::time::Duration;
 
 use teatro::CallError;
 use teatro::system::CallId;
@@ -57,15 +58,27 @@ pub(super) fn call_of<S: Silo>(
     }
 }
 
-/// The turn of what [`call_of`] knows, if it is offered.
+/// The turn of what [`call_of`] knows, if it is offered, for a header read
+/// just now: later, [`turn_until`] takes the end it had then.
 pub(crate) fn turn_of<S: Silo>(
     silo: &'static S,
     (header, sent): (&Header, Option<OneWayId>),
     origin: &PeerOf<S>,
 ) -> Option<Turn<S>> {
-    let leave = header.leave?;
+    let ends = silo.binding().now().saturating_add(header.leave?);
+    turn_until(silo, (header, sent), origin, Some(ends))
+}
+
+/// The turn of what [`call_of`] knows, whose leave ends at `ends` if it is
+/// offered.
+pub(super) fn turn_until<S: Silo>(
+    silo: &'static S,
+    (header, sent): (&Header, Option<OneWayId>),
+    origin: &PeerOf<S>,
+    ends: Option<Duration>,
+) -> Option<Turn<S>> {
+    let ends = ends?;
     let call = call_of(silo, (header, sent), origin)?;
-    let ends = silo.binding().now().saturating_add(leave);
     Some(Turn::of(silo, call, ends))
 }
 

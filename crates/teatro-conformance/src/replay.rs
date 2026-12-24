@@ -101,11 +101,14 @@ use super::KitStore;
 use super::KitWire;
 use super::LEFT;
 use super::MEMBERS;
+use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
 use super::SETTLE;
 use super::THIRD;
 use super::UNREADABLE;
 use super::Version;
+use super::executor::Shuttable;
+use super::executor::Shutting;
 use super::fenced_config;
 use super::read_pair;
 use super::write_pair;
@@ -1894,6 +1897,31 @@ pub async fn attempts_from_elsewhere_run_and_are_answered<H: Harness>(binding: H
         ])
         .await;
     assert!(reading.is_quiet());
+}
+
+/// The entries of an attempt from another silo expire also while the task
+/// that hands them to their grain waits for the executor to have room: the
+/// one that expired by then does not run, and the one before it does.
+pub async fn entries_expire_while_their_task_waits<H: Harness>(binding: H::Binding) {
+    let (binding, mut open, mut turned_away) = Shutting::new(binding);
+    let (mut reading, site) = Reading::alone::<Shuttable<H>>(binding.clone(), Terms::PLAIN);
+    assert_eq!(site.numbers(KEY).await, Some(Vec::new()));
+    let expiring = Entry {
+        ttl: Some(RESPONSE_TIMEOUT),
+        ..enter(2, How::Save)
+    };
+    let attempt = attempt([enter(1, How::Save), expiring]);
+    binding.shut();
+    let waiting = async {
+        let away = <H::Binding as Binding>::Channels::recv(&mut turned_away).await;
+        assert!(away.is_some(), "the binding is gone");
+        binding.sleep(RESPONSE_TIMEOUT).await;
+        let reopened = <H::Binding as Binding>::Channels::try_recv(&mut open);
+        assert!(reopened.is_some(), "the executor was open");
+    };
+    join(site.asked(7, &attempt), waiting).await;
+    assert_eq!(reading.answer(7).await, Some(settled(1)));
+    assert_eq!(site.numbers(KEY).await, Some(alloc::vec![1]));
 }
 
 /// A frame that names an attempt and holds none, or a key that is none, is

@@ -206,6 +206,14 @@ impl Attempt {
         }
     }
 
+    /// Why the frame is given up when its time runs out before it is tried.
+    const fn loss(self) -> Loss {
+        match self {
+            Self::First { .. } | Self::Shut { .. } => Loss::Refused,
+            Self::Again { loss, .. } | Self::Allowed { loss, .. } => loss,
+        }
+    }
+
     /// What is known of why no silo took the frame yet.
     const fn held_back(self) -> HeldBack {
         match self {

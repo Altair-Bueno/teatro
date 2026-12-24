@@ -8,6 +8,7 @@ use core::fmt;
 use core::future::Future;
 use core::future::pending;
 use core::future::ready;
+use core::iter::from_fn;
 use core::marker::PhantomData;
 use core::pin::pin;
 use core::time::Duration;
@@ -34,6 +35,7 @@ use teatro::runtime::Fingerprint;
 use teatro::system::Enlist;
 use teatro::system::Fate;
 use teatro::system::Kind;
+use teatro::system::OneWayId;
 use teatro::system::SpawnApi;
 use teatro::system::StreamApi;
 use teatro::system::Subscribe;
@@ -61,6 +63,7 @@ use teatro_silo::local;
 
 use super::Add;
 use super::CounterApi;
+use super::Ear;
 use super::FENCED;
 use super::Get;
 use super::HELD;
@@ -68,11 +71,14 @@ use super::Hang;
 use super::Harness;
 use super::Heard;
 use super::Kit;
+use super::KitFrame;
+use super::KitInbox;
 use super::LOST;
 use super::LastReport;
 use super::Listen;
 use super::Mishap;
 use super::NEVER_RECEIVED;
+use super::NO_PLACE;
 use super::NobodyApi;
 use super::REFUSED;
 use super::RESPONSE_TIMEOUT;
@@ -101,6 +107,7 @@ use super::advertised;
 use super::ask;
 use super::calling;
 use super::claim_as;
+use super::claims_of;
 use super::cluster;
 use super::count;
 use super::directory;
@@ -118,6 +125,7 @@ use super::spawned_at_once;
 use super::steered_cluster;
 use super::tick;
 use super::watched_holding;
+use super::watched_in;
 use super::watched_with;
 
 /// How many tasks a [`Narrow`] binding queues.
@@ -126,6 +134,10 @@ const ROOM: usize = 4;
 /// How many tasks the scenarios have a silo start at once: more than
 /// [`ROOM`], and few enough for one mailbox of any binding of the suite.
 const BURST: u32 = 40;
+
+/// The counter, and the grain of [`NobodyApi`], that [`overdue`] frames are
+/// for.
+const OVERDUE: u32 = 84;
 
 type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
 
@@ -695,7 +707,7 @@ impl<B: Binding> Shutting<B> {
     /// `inner`, what ends its room once dropped, or makes room again by
     /// receiving, and what hears of each task that is spawned once it is
     /// dropped.
-    fn new(inner: B) -> (Self, Receiver<B, ()>, Receiver<B, ()>) {
+    pub(super) fn new(inner: B) -> (Self, Receiver<B, ()>, Receiver<B, ()>) {
         let (open, shut) = B::Channels::channel(Capacity::ONE);
         let (turned_away, turns_away) = B::Channels::channel(Capacity::Unbounded);
         let binding = Self {
@@ -707,7 +719,7 @@ impl<B: Binding> Shutting<B> {
     }
 
     /// Leave no room, until the test makes some.
-    fn shut(&self) {
+    pub(super) fn shut(&self) {
         let _shut_already = B::Channels::try_send(&self.open, ());
     }
 
@@ -822,6 +834,182 @@ pub async fn replies_nobody_has_room_to_decode_arrive<H: Harness>(binding: H::Bi
     );
     from_right(left, reply).await;
     assert_eq!(awaiting.reply().await, Ok(9));
+}
+
+/// What a frame became whose task waited in the spawner's mailbox until its
+/// time was over: how the silo answered the peer that sent it, unless this
+/// silo had sent it itself, how often its message ran here, what the
+/// undelivered hook heard, and the kinds of the frames that left for
+/// [`RIGHT`] and for [`THIRD`].
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Overdue {
+    received: Option<Result<(), Declined>>,
+    ran: u32,
+    heard: Vec<Loss>,
+    to_right: Vec<Kind>,
+    to_third: Vec<Kind>,
+}
+
+/// Every kind of frame that waits in `wire`.
+fn kinds<B: Binding>(wire: &mut KitInbox<B>) -> Vec<Kind> {
+    from_fn(|| B::Channels::try_recv(wire))
+        .map(|(received, _)| received.frame.header.kind)
+        .collect()
+}
+
+/// Hand the suite's [`LEFT`](super::LEFT) silo `frame` while its executor takes no task,
+/// from [`RIGHT`], or as one that `returned` from [`THIRD`], and let the
+/// executor take tasks again once the frame's response timeout is over.
+/// Counter [`OVERDUE`] lives there and heard nothing by then, and the silo
+/// [`THIRD`] holds the grain of [`NobodyApi`] with that key.
+async fn overdue<H: Harness>(binding: H::Binding, frame: KitFrame, returned: bool) -> Overdue {
+    let (binding, mut open, mut turned_away) = Shutting::new(binding);
+    let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (left, mut right, mut third) = watched_in::<Shuttable<H>>(
+        binding.clone(),
+        ClusterConfig::builder()
+            .fenced_retry(Duration::from_millis(10))
+            .build(),
+        Tuning::LOOSE,
+        (None, None, None, Some(Ear::Told(ear)), None),
+    );
+    let client = Client::new(left);
+    assert_eq!(count(client, OVERDUE).await, Ok(0));
+    let interface = Fingerprint::interface::<NobodyApi>();
+    let claimed = claims_of(client, THIRD, interface, OVERDUE).await;
+    assert_eq!(claimed, Ok(Ok(())));
+    binding.shut();
+
+    let handing = async {
+        if returned {
+            let fate = Fate::Unreachable;
+            client
+                .settle_local(THIRD, frame, fate, Duration::ZERO)
+                .await;
+            None
+        } else {
+            Some(client.receive_local(RIGHT, frame).await)
+        }
+    };
+    let waiting = async {
+        let away = <H::Binding as Binding>::Channels::recv(&mut turned_away);
+        let away = in_time(&binding, "handing over the frame's task", away).await;
+        assert!(away.is_some(), "the binding is gone");
+        binding.sleep(RESPONSE_TIMEOUT).await;
+        let reopened = <H::Binding as Binding>::Channels::try_recv(&mut open);
+        assert!(reopened.is_some(), "the executor was open");
+    };
+    let (received, ()) = join(handing, waiting).await;
+
+    // Declined frames are heard of by their sender alone.
+    let first = if received == Some(Err(Declined::Busy)) {
+        None
+    } else {
+        let hears = <H::Binding as Binding>::Channels::recv(&mut hearing);
+        ended_within(&binding, RESPONSE_TIMEOUT, hears)
+            .await
+            .flatten()
+    };
+    binding.sleep(NO_PLACE).await;
+    let Ok(ran) = count(client, OVERDUE).await else {
+        unreachable!("the counter lives here");
+    };
+    let more = from_fn(|| <H::Binding as Binding>::Channels::try_recv(&mut hearing));
+    Overdue {
+        received,
+        ran,
+        heard: first
+            .into_iter()
+            .chain(more)
+            .map(|lost| lost.loss)
+            .collect(),
+        to_right: kinds::<Shutting<H::Binding>>(&mut right),
+        to_third: kinds::<Shutting<H::Binding>>(&mut third),
+    }
+}
+
+/// `frame`, which expires after a response timeout.
+const fn expiring(mut frame: KitFrame) -> KitFrame {
+    frame.header.ttl = Some(RESPONSE_TIMEOUT);
+    frame
+}
+
+/// `frame`, a one-way message that this silo knows by an id and gives up only
+/// as it expires.
+const fn known(mut frame: KitFrame) -> KitFrame {
+    let until = Duration::MAX;
+    frame.id = Some(OneWayId { id: 1, until });
+    frame
+}
+
+/// A frame of a peer whose task gets to run only once its message expired, or
+/// once its caller stopped waiting, is declined and reaches no grain.
+pub async fn frames_overdue_in_the_spawner_reach_no_grain<H: Harness>(binding: H::Binding) {
+    let mut unawaited = add_one(OVERDUE, Kind::Call(2));
+    unawaited.header.waits = Some(RESPONSE_TIMEOUT);
+    let mut became = Vec::new();
+    for frame in [
+        expiring(add_one(OVERDUE, Kind::Send)),
+        expiring(add_one(OVERDUE, Kind::Call(1))),
+        unawaited,
+    ] {
+        became.push(overdue::<H>(binding.clone(), frame, false).await);
+    }
+    let declined = || Overdue {
+        received: Some(Err(Declined::Busy)),
+        ..Overdue::default()
+    };
+    assert_eq!(became, [declined(), declined(), declined()]);
+}
+
+/// A frame that came back to the silo, and whose next task gets to run only
+/// once its message expired, reaches no grain: the silo's hook hears of it
+/// once, and so does whoever called.
+pub async fn returned_frames_overdue_in_the_spawner_reach_no_grain<H: Harness>(
+    binding: H::Binding,
+) {
+    let mut call = expiring(add_one(OVERDUE, Kind::Call(1)));
+    call.peer = Some(RIGHT);
+    let mut became = Vec::new();
+    for frame in [
+        expiring(add_one(OVERDUE, Kind::Send)),
+        known(expiring(add_one(OVERDUE, Kind::Send))),
+        call,
+    ] {
+        became.push(overdue::<H>(binding.clone(), frame, true).await);
+    }
+    let given_up = || Overdue {
+        heard: alloc::vec![Loss::Unreachable],
+        ..Overdue::default()
+    };
+    let answered = Overdue {
+        to_right: alloc::vec![Kind::NoReply(1, CallError::Refused)],
+        ..given_up()
+    };
+    assert_eq!(became, [given_up(), given_up(), answered]);
+}
+
+/// A frame that this silo sends on for a grain it does not serve does not
+/// leave once its message expired while its task waited: a peer's is
+/// declined, and the silo's hook hears once of one that came back.
+pub async fn frames_overdue_in_the_spawner_are_not_sent_on<H: Harness>(binding: H::Binding) {
+    let frame = || {
+        let get = Fingerprint::message::<Get>();
+        expiring(raw::<NobodyApi>(OVERDUE, get, Kind::Send, Vec::new()))
+    };
+    let mut became = Vec::new();
+    for (frame, returned) in [(frame(), false), (frame(), true), (known(frame()), true)] {
+        became.push(overdue::<H>(binding.clone(), frame, returned).await);
+    }
+    let declined = Overdue {
+        received: Some(Err(Declined::Busy)),
+        ..Overdue::default()
+    };
+    let given_up = || Overdue {
+        heard: alloc::vec![Loss::Unreachable],
+        ..Overdue::default()
+    };
+    assert_eq!(became, [declined, given_up(), given_up()]);
 }
 
 /// A call of another silo that this one sent on, and that comes back while
