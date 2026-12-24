@@ -31,8 +31,8 @@
 //!   token, decide through [`GrantsFromSubject`].
 //! - **Default deny.** A message is proxied only if the border [`Exports`] it,
 //!   and a plug permits it for its key. No answer from a plug within
-//!   [`RouterConfig::plug_timeout`] is a refusal. This cannot be configured
-//!   away.
+//!   [`RouterConfig::plug_timeout`], or [`RouterConfig::person_timeout`] when
+//!   it may ask a person, is a refusal. This cannot be configured away.
 //! - **Proxying.** The router takes only calls and one-way messages from
 //!   outside. It calls or sends each from the border silo, as a client of its
 //!   own, so the domain sees a call id this silo minted and answers this silo,

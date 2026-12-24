@@ -38,8 +38,8 @@ use crate::silo::call;
 use crate::silo::encoded;
 use crate::silo::replied;
 
-/// The times below are in milliseconds. None is the sum of others, so no two
-/// limits pass at once.
+/// The times below are in milliseconds. `PLUG` and `WAIT` add up to `PERSON`,
+/// but the time each step takes to settle keeps those limits apart.
 const PLUG: u64 = 5_000;
 const PERSON: u64 = 11_000;
 /// How long an answer of the authenticator is good for.

@@ -932,8 +932,8 @@ impl<S: Silo, B: 'static> Sessions<S, B> {
 /// Only messages that a person is [asked about](Inbound::interactive) are given
 /// up sooner, as [`Refusal::Challenged`]: [`RouterConfig::plug_timeout`] after
 /// the first drain began. If the future of that one was dropped, the next drain
-/// sees to it, that long after it began itself at the latest. After a shard
-/// heard of the drain, no person is asked about anything more. A drain with a
+/// sees to it, that long after it began itself at the latest. Once a shard
+/// heard of the drain, it begins no more questions to a person. A drain with a
 /// window may give up sooner, and then says so. From the moment a shard hears
 /// of the drain, it refuses all else as [`Refusal::Draining`], also of open
 /// sessions and also what waited in its mailbox. It never goes back, even when
@@ -1203,6 +1203,8 @@ where
         if self.now >= draining.until {
             for session in self.shard.open.values_mut() {
                 session.refuse_prompted();
+                // A silo may run on after a drain nobody awaited, and tokens
+                // are not kept for what no longer waits.
                 session.forget();
             }
         }
