@@ -167,3 +167,6 @@ disallowed_methods = "deny"
 
 [profile.dev]
 debug = false
+
+[profile.dev.package.teatro-silo]
+opt-level = 2
