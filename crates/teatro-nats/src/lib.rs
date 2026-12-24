@@ -1,4 +1,5 @@
-//! Grain state, a message log, a directory and silo links for teatro, on NATS.
+//! Grain state, a message log, topics, a directory and silo links for teatro,
+//! on NATS.
 //!
 //! The parts are independent, and share nothing but the
 //! [`async_nats::Client`] a deployment connects, with whatever credentials
@@ -23,6 +24,17 @@
 //! `JetStream` stream until they are settled, so that they outlive the silo.
 //! Every silo has a stream of its own. It needs nats-server 2.14 or later, on
 //! every server that keeps the stream.
+//!
+//! # Topics
+//!
+//! A [`TopicStream`] keeps the items of topics in a `JetStream` stream that
+//! all silos share, so that an item outlives the silo that published it and
+//! reaches each subscriber at least once. Before a silo boots it opens each
+//! topic with its types of subscriber, hosts it beside the stores of the
+//! subscribers, and once started hands items out with [`HandOut::serve`], or
+//! [`HandOut::serve_local`]. Grains publish and subscribe as with the topics of
+//! [`teatro_silo`]. [`TopicStream`] says what is promised and what an operator
+//! has to do. It needs nats-server 2.14 or later.
 //!
 //! # Directory
 //!
@@ -70,6 +82,7 @@ mod presence;
 mod server;
 mod store;
 mod timer;
+mod topic;
 mod trace;
 mod upkeep;
 mod wire;
@@ -77,7 +90,9 @@ mod wire;
 pub use config::DirectoryConfig;
 pub use config::LinkConfig;
 pub use config::LogConfig;
+pub use config::NatsTopicConfig;
 pub use config::StoreConfig;
+pub use config::TopicStreamConfig;
 pub use directory::NatsDirectory;
 pub use ledger::DirectoryError;
 pub use link::NatsLink;
@@ -91,5 +106,17 @@ pub use store::NatsStore;
 pub use store::ScanGrain;
 pub use store::StoreError;
 pub use store::StoreGrain;
+pub use topic::HandOut;
+pub use topic::HandOutTo;
+pub use topic::HandsOutTypes;
+pub use topic::HostsTypes;
+pub use topic::NatsTopic;
+pub use topic::NatsTopicBuilder;
+pub use topic::NatsTopicHosts;
+pub use topic::OpenTopic;
+pub use topic::SubscriberType;
+pub use topic::SubscriberTypes;
+pub use topic::TopicError;
+pub use topic::TopicStream;
 pub use upkeep::Upkeep;
 pub use wire::Peer;

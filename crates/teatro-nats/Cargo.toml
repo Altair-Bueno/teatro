@@ -6,10 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 publish = false
-description = "Grain state, a message log, a directory and silo links for teatro, on NATS."
+description = "Grain state, a message log, topics, a directory and silo links for teatro, on NATS."
 
 [features]
-tracing = ["dep:tracing"]
+tracing = ["dep:tracing", "teatro-silo/tracing"]
 
 [dependencies]
 teatro = { workspace = true, features = ["serde"] }

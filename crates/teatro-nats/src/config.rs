@@ -1,7 +1,12 @@
 use alloc::borrow::Cow;
 use alloc::format;
+use core::num::NonZeroU64;
 use core::num::NonZeroUsize;
 use core::time::Duration;
+
+use teatro_silo::Capacity;
+use teatro_silo::HostConfig;
+use teatro_silo::StoredConfig;
 
 /// Settings of a silo's NATS links.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
@@ -259,4 +264,129 @@ pub struct LogConfig {
     /// those.
     #[builder(default = 256)]
     pub max_key_len: usize,
+}
+
+/// Settings of a [`TopicStream`](crate::TopicStream), the same on every silo
+/// that opens it.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+pub struct TopicStreamConfig {
+    /// Name of the stream holding the items, `teatro-topics` by default. It
+    /// is created if missing. Clusters sharing NATS servers need one each.
+    #[builder(into, default = Cow::Borrowed("teatro-topics"))]
+    pub stream: Cow<'static, str>,
+    /// What the subjects of the items start with, `teatro.topic` by default:
+    /// subject tokens separated by dots, without wildcards or white space.
+    /// Two streams of one NATS account need one each.
+    #[builder(into, default = Cow::Borrowed("teatro.topic"))]
+    pub prefix: Cow<'static, str>,
+    /// How many NATS servers keep a copy of the stream, when it is created.
+    /// With one, items wait while that server is away.
+    #[builder(default = 1)]
+    pub replicas: usize,
+    /// How many bytes of items the stream may keep, when it is created: no
+    /// limit but that of the servers and the account by default. A full
+    /// stream drops nothing and refuses what is published, so what is
+    /// published then fails.
+    pub max_bytes: Option<NonZeroU64>,
+    /// For how long the servers recognise an item sent again, when the stream
+    /// is created. Keep it above [`NatsTopicConfig::resend_for`] of every
+    /// topic by more than NATS connections are lost for: a client may hold an
+    /// item back until it is connected again, and a repeat that arrives later
+    /// than this is stored as a second item.
+    #[builder(default = Duration::from_secs(120))]
+    pub duplicate_window: Duration,
+}
+
+impl Default for TopicStreamConfig {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
+/// Settings of one topic on a [`TopicStream`](crate::TopicStream).
+///
+/// Those of the consumers, [`ack_wait`](Self::ack_wait) and
+/// [`max_ack_pending`](Self::max_ack_pending), are kept by the servers: where
+/// silos differ, they hold to those of the last one to open the topic.
+#[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
+pub struct NatsTopicConfig {
+    /// Settings of the grain that publishes. Its mailbox holds the items
+    /// that wait to be published.
+    #[builder(default)]
+    pub publisher: HostConfig,
+    /// Settings of the grains keeping the subscribers of each type, and of
+    /// their store.
+    #[builder(default)]
+    pub subscribers: StoredConfig,
+    /// How long the servers wait for a sign that a silo still works on an
+    /// item before they hand it to another. The silo sends one every third of
+    /// this, so it is no limit on how long subscribers may take. A silo that
+    /// hangs or is cut off for longer counts as crashed, and the item is
+    /// handed out again while it may still work on it.
+    #[builder(default = Duration::from_secs(30))]
+    pub ack_wait: Duration,
+    /// How many items of one type of subscriber may be handed out and not
+    /// settled, on all silos together. An item keeps its place until its
+    /// slowest subscriber answered or was given up, and while it waits for
+    /// [`retry_after`](Self::retry_after): once slow or dead subscribers hold
+    /// them all, the type hears nothing new. Other types and topics are not
+    /// held up.
+    #[builder(default = Capacity::Bounded(NonZeroUsize::MIN.saturating_add(999)))]
+    pub max_ack_pending: Capacity,
+    /// How many items of one type of subscriber this silo hands out at once.
+    /// It asks NATS for no more than it has room for. `Unbounded` asks for as
+    /// many as [`max_ack_pending`](Self::max_ack_pending) allows.
+    #[builder(default = Capacity::Bounded(NonZeroUsize::MIN.saturating_add(63)))]
+    pub at_once: Capacity,
+    /// How long after an item could not be handed out it is handed out again:
+    /// when the subscribers of its stream could not be read, or the item could
+    /// not be decoded. Not zero, as such an item would come back at once.
+    #[builder(default = Duration::from_secs(1))]
+    pub retry_after: Duration,
+    /// How long one request for items stays open while there are none. After
+    /// the silo lost its connection, or the stream its leader, it may take
+    /// this long and [`resend_every`](Self::resend_every) more until it asks
+    /// again.
+    #[builder(default = Duration::from_secs(10))]
+    pub pull_timeout: Duration,
+    /// How long after a request for items failed the next one is sent.
+    #[builder(default = Duration::from_secs(1))]
+    pub pull_retry: Duration,
+    /// How long the servers have to answer before an item being published is
+    /// sent again, and before they are told again that one was handed out.
+    /// It must be longer than a normal answer takes, as an attempt is dropped
+    /// when the next one is sent, and not zero. A silo stops telling them
+    /// that an item was handed out when about
+    /// [`ack_wait`](Self::ack_wait) passed: they hand it out again by then,
+    /// unless they heard it.
+    #[builder(default = Duration::from_secs(2))]
+    pub resend_every: Duration,
+    /// How long one item is sent again as
+    /// [`resend_every`](Self::resend_every) says, before publishing it fails.
+    /// It must be less than the
+    /// [`duplicate_window`](TopicStreamConfig::duplicate_window) of the
+    /// stream.
+    #[builder(default = Duration::from_secs(20))]
+    pub resend_for: Duration,
+    /// Longest encoded key of a stream of the topic. Keys are part of NATS
+    /// subjects, at two characters a byte, and the subject must fit the
+    /// `max_control_line` of the servers, 4,096 bytes unless configured,
+    /// together with what else that line holds.
+    #[builder(default = 256)]
+    pub max_key_len: usize,
+    /// Largest encoded item; larger ones fail to publish. An item is one NATS
+    /// message, which with its headers must fit the `max_payload` of the
+    /// servers, 1 MiB unless configured.
+    #[builder(default = 1_048_576)]
+    pub max_encoded_len: usize,
+    /// Size of the first buffer an item or key is encoded into, doubled until
+    /// it fits or reaches its bound.
+    #[builder(default = 256)]
+    pub initial_buffer_len: usize,
+}
+
+impl Default for NatsTopicConfig {
+    fn default() -> Self {
+        Self::builder().build()
+    }
 }
