@@ -42,7 +42,7 @@ macro_rules! stateless {
             use super::Ending;
             use crate::activation::activators::$flavor::activated;
             use crate::activation::prelude::*;
-            use crate::activation::turns::$flavor::{Turn, query_turn};
+            use crate::activation::turns::{Turn, Turns};
             #[cfg(doc)]
             use crate::activation::virtual_grain::$flavor::host_virtual;
             use crate::activator::Mode;
@@ -76,13 +76,13 @@ macro_rules! stateless {
                 if envelope.is_attempt() {
                     return envelope.decline_attempt(Unrunnable::Unsaved);
                 }
-                let envelope: Turn<G, S> = envelope.into_mailbox();
+                let envelope: Turn<$kind, G, S> = envelope.into_mailbox();
                 if envelope.expired(silo) || G::access(&envelope.request) == Access::Write {
                     refuse(silo, envelope);
                     return;
                 }
                 let grain = fatal_call(Of::<G>::NAME, G::default);
-                turn!(silo, envelope, query_turn(silo, &grain, envelope)).await;
+                turn!(silo, envelope, Turns::<$kind, G, S>::query(silo, &grain, envelope)).await;
             }
 
             fn activate_stateless<G, S>(

@@ -36,7 +36,7 @@ macro_rules! virtual_grain {
             use crate::activation::pinned::$flavor::PinAll;
             use crate::activation::prelude::*;
             use crate::activation::stored_turns::$flavor::{attempt_turn, write_turn};
-            use crate::activation::turns::$flavor::read_batch;
+            use crate::activation::turns::Turns;
             use crate::activator::Mode;
             use crate::binding::{Route, Silo, $spawn};
             #[cfg(doc)]
@@ -276,7 +276,7 @@ macro_rules! virtual_grain {
                     }
                     if G::access(&envelope.request) == Access::Read {
                         let mut source = Fenceable { inbox: &mut inbox, fence: &mut fence };
-                        let write = read_batch(silo, &grain, ((), envelope), &mut source).await;
+                        let write = Turns::<$kind, G, S>::read_batch(silo, &grain, ((), envelope), &mut source).await;
                         held = write.map(|((), envelope)| envelope);
                         continue;
                     }

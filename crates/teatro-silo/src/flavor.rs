@@ -10,7 +10,11 @@ use core::time::Duration;
 
 use duplicate::duplicate;
 use teatro::CallError;
+use teatro::Grain;
 use teatro::GrainInterface;
+use teatro::runtime::Access;
+use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
 use teatro::system::DirectoryApi;
 use teatro::system::IngressApi;
 use teatro::system::LinkApi;
@@ -31,6 +35,8 @@ use crate::clock::Wake;
 use crate::cluster::BufferOf;
 use crate::cluster::CallsApi;
 use crate::cluster::PeerOf;
+use crate::context::Cx;
+use crate::context::Responder;
 use crate::host::Ask;
 use crate::host::ChannelsOf;
 use crate::host::Done;
@@ -238,6 +244,95 @@ impl<T: 'static, C: Channels> Carries<T, C> for Local {
 impl<T: Send + 'static, C: SendChannels> Carries<T, C> for Shared {
     fn reserve(sender: &C::Sender<T>) -> impl Future<Output = Option<C::Permit<'_, T>>> {
         C::reserve_send(sender)
+    }
+}
+
+/// A flavour that runs the turns of `G` on silos `S`: through
+/// [`LocalDispatch`] for [`Local`], and through [`Dispatch`] for [`Shared`].
+///
+/// Its futures say nothing of `Send`, and need not: where the flavour is
+/// known, which is wherever a task is made, the compiler sees through them to
+/// those of [`Dispatch`], which are.
+pub(crate) trait Runs<G: Grain, S: Silo> {
+    /// The requests `G` takes.
+    type Mailbox: From<<G::Interface as GrainInterface>::Request> + 'static;
+
+    /// Whether `request` needs a write turn.
+    fn access(request: &Self::Mailbox) -> Access;
+
+    /// Run the handler of `grain` for `request`.
+    fn dispatch(
+        grain: &mut G,
+        request: Self::Mailbox,
+        cx: &mut Cx<S, G::Interface>,
+        responder: &mut Responder<S, G::Interface>,
+    ) -> impl Future<Output = Result<(), G::Error>>;
+
+    /// Run the query handler of `grain` for a read `request`, or hand a
+    /// write request back.
+    fn query(
+        grain: &G,
+        request: Self::Mailbox,
+        cx: &mut Cx<S, G::Interface>,
+        responder: &mut Responder<S, G::Interface>,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Mailbox>>;
+}
+
+impl<G, S: Silo> Runs<G, S> for Local
+where
+    G: LocalDispatch<Cx<S, <G as Grain>::Interface>, Responder<S, <G as Grain>::Interface>>,
+{
+    type Mailbox = G::Mailbox;
+
+    fn access(request: &G::Mailbox) -> Access {
+        G::access(request)
+    }
+
+    fn dispatch(
+        grain: &mut G,
+        request: G::Mailbox,
+        cx: &mut Cx<S, G::Interface>,
+        responder: &mut Responder<S, G::Interface>,
+    ) -> impl Future<Output = Result<(), G::Error>> {
+        grain.dispatch(request, cx, responder)
+    }
+
+    fn query(
+        grain: &G,
+        request: G::Mailbox,
+        cx: &mut Cx<S, G::Interface>,
+        responder: &mut Responder<S, G::Interface>,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, G::Mailbox>> {
+        grain.query(request, cx, responder)
+    }
+}
+
+impl<G, S: Silo> Runs<G, S> for Shared
+where
+    G: Dispatch<Cx<S, <G as Grain>::Interface>, Responder<S, <G as Grain>::Interface>>,
+{
+    type Mailbox = G::Mailbox;
+
+    fn access(request: &G::Mailbox) -> Access {
+        G::access(request)
+    }
+
+    fn dispatch(
+        grain: &mut G,
+        request: G::Mailbox,
+        cx: &mut Cx<S, G::Interface>,
+        responder: &mut Responder<S, G::Interface>,
+    ) -> impl Future<Output = Result<(), G::Error>> {
+        grain.dispatch(request, cx, responder)
+    }
+
+    fn query(
+        grain: &G,
+        request: G::Mailbox,
+        cx: &mut Cx<S, G::Interface>,
+        responder: &mut Responder<S, G::Interface>,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, G::Mailbox>> {
+        grain.query(request, cx, responder)
     }
 }
 

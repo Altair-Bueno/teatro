@@ -28,7 +28,7 @@ macro_rules! stored_turns {
             use crate::activation::fence::Fencing;
             use crate::activation::persist::$flavor::{Unsaved, flush, restore, save, wipe};
             use crate::activation::prelude::*;
-            use crate::activation::turns::$flavor::{Turn, handle, query_turn};
+            use crate::activation::turns::{Turn, Turns};
             use crate::attempt::{Attempted, Work, held};
             use crate::binding::{Route, Silo};
             use crate::context::{Cx, Responder};
@@ -52,7 +52,7 @@ macro_rules! stored_turns {
                 expected: Option<ETag>,
                 unsaved: &mut Unsaved,
                 fence: &mut Fencing<S>,
-                envelope: Turn<G, S>,
+                envelope: Turn<$kind, G, S>,
             ) -> Option<(G, Option<ETag>)>
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
@@ -65,7 +65,7 @@ macro_rules! stored_turns {
                 let Envelope { request, sink, .. } = envelope;
                 let settled = grain.settled().map(core::mem::take);
                 let (handled, reply) =
-                    handle(silo, &mut grain, id.clone(), request, deadline, &sink).await;
+                    Turns::<$kind, G, S>::handle(silo, &mut grain, id.clone(), request, deadline, &sink).await;
                 restore(&mut grain, settled);
                 let deferral = Route::<Of<G>>::host(silo).deferral();
                 let kept = match handled.unwrap_or(Persistence::Save) {
@@ -111,21 +111,21 @@ macro_rules! stored_turns {
                 silo: &'static S,
                 grain: &mut G,
                 (channel, position): (ChannelId, u64),
-                envelope: Turn<G, S>,
+                envelope: Turn<$kind, G, S>,
             ) -> Persistence
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
                 S: Silo,
             {
                 let asked = if G::access(&envelope.request) == Access::Read {
-                    query_turn(silo, grain, envelope).await;
+                    Turns::<$kind, G, S>::query(silo, grain, envelope).await;
                     Persistence::Defer
                 } else {
                     let deadline = envelope.deadline();
                     let Envelope { key, request, sink, .. } = envelope;
                     let settled = grain.settled().map(core::mem::take);
                     let (handled, reply) =
-                        handle(silo, grain, GrainId::new(key), request, deadline, &sink).await;
+                        Turns::<$kind, G, S>::handle(silo, grain, GrainId::new(key), request, deadline, &sink).await;
                     restore(grain, settled);
                     sink.complete(reply);
                     handled.unwrap_or(Persistence::Save)
@@ -266,7 +266,7 @@ macro_rules! stored_turns {
                 unsaved: &mut Unsaved,
                 ending: (&mut Fencing<S>, impl FnMut() -> bool),
                 attempt: Box<Attempted<G::Mailbox>>,
-                envelope: Turn<G, S>,
+                envelope: Turn<$kind, G, S>,
             ) -> (bool, Option<(G, Option<ETag>)>)
             where
                 G: Virtual + $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,

@@ -39,7 +39,7 @@ macro_rules! pinned {
             #[cfg(doc)]
             use crate::activation::activators::$flavor::host_remote;
             use crate::activation::prelude::*;
-            use crate::activation::turns::$flavor::{Turn, query_turn, read_batch, unstored_turn};
+            use crate::activation::turns::{Turn, Turns};
             use crate::backlog::Backlog;
             use crate::binding::{Silo, $spawn};
             use crate::cluster::{Seeks, Serves};
@@ -101,11 +101,11 @@ macro_rules! pinned {
                         continue;
                     }
                     if G::access(&envelope.request) == Access::Read {
-                        held = read_batch(silo, &grain, (ticket, envelope), &mut backlog).await;
+                        held = Turns::<$kind, G, S>::read_batch(silo, &grain, (ticket, envelope), &mut backlog).await;
                         continue;
                     }
                     let mut turn =
-                        pin!(turn!(silo, envelope, unstored_turn(silo, &mut grain, envelope)));
+                        pin!(turn!(silo, envelope, Turns::<$kind, G, S>::unstored(silo, &mut grain, envelope)));
                     let _outcome_is_the_callers = poll_fn(|cx| {
                         backlog.hear(cx);
                         turn.as_mut().poll(cx)
@@ -295,7 +295,7 @@ macro_rules! pinned {
                                 backlog.finish(ticket);
                                 continue;
                             }
-                            let envelope: Turn<G, S> = envelope.into_mailbox();
+                            let envelope: Turn<$kind, G, S> = envelope.into_mailbox();
                             if envelope.expired(silo) {
                                 refuse(silo, envelope);
                                 backlog.finish(ticket);
@@ -317,7 +317,7 @@ macro_rules! pinned {
             async fn serve<G, S>(
                 silo: &'static S,
                 (mut grain, new): (G, Option<Key<G>>),
-                envelope: Turn<G, S>,
+                envelope: Turn<$kind, G, S>,
             ) -> Option<G>
             where
                 G: $dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
@@ -327,16 +327,16 @@ macro_rules! pinned {
                     && let Some(request) = fatal_call(Of::<G>::NAME, G::activated)
                 {
                     let first = Envelope::request(key, request, Some(ACTIVATED));
-                    if !turn!(silo, first, unstored_turn(silo, &mut grain, first)).await {
+                    if !turn!(silo, first, Turns::<$kind, G, S>::unstored(silo, &mut grain, first)).await {
                         refuse(silo, envelope);
                         return None;
                     }
                 }
                 if G::access(&envelope.request) == Access::Read {
-                    turn!(silo, envelope, query_turn(silo, &grain, envelope)).await;
+                    turn!(silo, envelope, Turns::<$kind, G, S>::query(silo, &grain, envelope)).await;
                 } else {
                     let _outcome_is_the_callers =
-                        turn!(silo, envelope, unstored_turn(silo, &mut grain, envelope)).await;
+                        turn!(silo, envelope, Turns::<$kind, G, S>::unstored(silo, &mut grain, envelope)).await;
                 }
                 Some(grain)
             }
