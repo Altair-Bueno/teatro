@@ -1,4 +1,86 @@
-//! Where grains run, and the capabilities a silo offers them.
+//! Where grains run, and how they reach what only their own silo has.
+//!
+//! An interface says where its grains may run, as its `placement`. A caller
+//! never does: it only names the interface and the key.
+//!
+//! # Choosing a placement
+//!
+//! | Placement                    | The grain runs                                    | For             |
+//! | ---------------------------- | ------------------------------------------------- | --------------- |
+//! | [`Anywhere`]                 | on any silo that hosts it                         | virtual, pinned |
+//! | [`NextTo<C>`](NextTo)        | on the silo with the capability `C` of its key    | virtual         |
+//! | [`SameAs<J>`](SameAs)        | on any silo where `J` with the same key may       | virtual         |
+//! | [`Worker`]                   | on the silo of its caller, if that one hosts it   | stateless       |
+//! | [`SiloOnly`]                 | on its own silo, for the grains of that silo only | pinned          |
+//!
+//! Start with [`Anywhere`] for grains that have state. The placement says which
+//! silos are allowed. Which of them gets a virtual grain is up to the directory
+//! of the cluster.
+//!
+//! A virtual grain takes one of the first three. They give each key one
+//! activation at a time in the cluster, which the directory records: see
+//! [`SingleActivation`]. Only one that outlasts its silo's claims, as in a
+//! process that stalled, can run beside the next.
+//!
+//! # Capabilities
+//!
+//! Hardware, sockets, secrets and stores belong to one silo. Put each in a
+//! pinned grain whose interface is placed [`SiloOnly`]. That interface is then
+//! a [`Capability`]: grains on the same silo ask for it with a bound on their
+//! context, and other silos cannot reach it.
+//!
+//! Here a lamp lives on the silo that has the bus with its key:
+//!
+//! ```
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::Virtual;
+//! use teatro::grain::{Grain, LocalHandle};
+//! use teatro::interface;
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::{LocalForKey, NextTo, SiloOnly};
+//!
+//! #[interface(name = "doc.bus", version = 1, key = u8, placement = SiloOnly)]
+//! pub trait BusApi {
+//!     #[silo_only]
+//!     fn write(level: u8);
+//! }
+//!
+//! #[interface(name = "doc.lamp", version = 1, key = u8, placement = NextTo<BusApi>)]
+//! pub trait LampApi {
+//!     fn switch(on: bool);
+//! }
+//!
+//! #[derive(Default, LocalDispatch)]
+//! pub struct Lamp(bool);
+//! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
+//! # impl Virtual for Lamp {}
+//!
+//! impl<C: LocalForKey<BusApi, Write>> LocalHandle<Switch, C> for Lamp {
+//!     async fn handle(&mut self, Switch { on }: Switch, cx: &mut C) -> Result<(), NoReply> {
+//!         let level = if on { 255 } else { 0 };
+//!         cx.call_colocated(Write { level }).await?;
+//!         self.0 = on;
+//!         Ok(())
+//!     }
+//! }
+//! ```
+//!
+//! There are two ways to ask:
+//!
+//! - [`LocalForKey`] asks the one with the key of the grain. Only a grain
+//!   placed [`NextTo`] the capability has it.
+//! - [`LocalOnSilo`] asks the one with the key you give, from a grain with any
+//!   placement. The silo may not host that key: the call is then
+//!   [refused](crate::messaging::CallError::Refused).
+//!
+//! A silo that hosts no grain of the capability's interface cannot host the
+//! grain: that does not compile. A missing key shows at run time: if no silo
+//! has the bus 3, messages to the lamp 3 come back as
+//! [`Undelivered`](crate::messaging::Undelivered).
+//!
+//! These calls wait like any other, up to the response timeout. A capability
+//! must therefore never wait for the grains it serves, or the two could wait
+//! for each other. It may [send](crate::messaging#sending-one-way) to them.
 
 use core::future::Future;
 use core::marker::PhantomData;
@@ -13,71 +95,92 @@ use crate::grain::Message;
 use crate::messaging::CallError;
 use crate::runtime::Capabilities;
 
-/// Where grains of an interface may run, declared by the interface so that
-/// any silo can place them knowing only the interface.
+/// Where the grains of an interface may run.
 ///
-/// Implemented by [`Anywhere`], [`NextTo`], [`SameAs`], [`Worker`] and
-/// [`SiloOnly`].
+/// You name one of the types of this module in `#[teatro::interface]`. See
+/// [choosing a placement](crate::placement#choosing-a-placement).
 ///
-/// Each silo evaluates it against its own [`Capabilities`] when it registers
-/// a grain, and advertises the result to the directory. Choosing among the
-/// silos that allow a grain is the directory's policy.
+/// Each silo asks it about itself, and the directory chooses among those that
+/// allow the grain.
 pub trait Placement<I: GrainInterface> {
-    /// Whether `silo` may host `grain`, beyond having registered its type.
+    /// Whether `silo` may host `grain`, provided it hosts the interface.
     fn allows<S: Capabilities + ?Sized>(silo: &S, grain: &GrainId<I>) -> bool;
 }
 
-/// Placement of interfaces reachable from any silo, which [`Messenger`] and
-/// [`Caller`] may target.
+/// A placement whose grains can be reached from any silo.
 ///
-/// [`Messenger`]: crate::Messenger
-/// [`Caller`]: crate::Caller
+/// Sending messages needs it: see [`messaging`](crate::messaging). All
+/// placements but [`SiloOnly`] have it.
 pub trait Remote {}
 
-/// Virtual grains placed on any silo able to host them.
+/// On any silo that hosts the grain.
 ///
-/// Pinned grains of such an interface live on the silo that pins their key,
-/// and are reached from any silo of the cluster, one that pins other keys of
-/// the interface included.
+/// A pinned grain with this placement stays on the silo that pinned its key,
+/// and is reached from all the others. Several silos can pin different keys of
+/// one interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Anywhere;
 
-/// Virtual grains placed on the silo that hosts capability `C` for the same
-/// key, such as a device grain next to that device's bus driver.
+/// On the silo that hosts the capability `C` with the same key, such as a lamp
+/// next to its bus.
+///
+/// The grain asks it with [`LocalForKey`]. See
+/// [capabilities](crate::placement#capabilities).
 #[derive_where(Debug)]
 #[derive_where(skip_inner)]
 pub struct NextTo<C>(PhantomData<fn() -> C>);
 
-/// Virtual grains placed on any silo where the grain of `J` with the same key
-/// may live, such as one that keeps something for that grain and needs what
-/// its silo knows of `J`.
+/// On any silo where the grain of `J` with the same key may live.
 ///
-/// The two need not share a silo: the grain only stays off the silos that
-/// `J`'s cannot live on, for lack of a host or because `J`'s own placement
-/// forbids it there.
+/// For a grain that serves that one and needs what its silos have. The two need
+/// not share a silo: this only rules out the silos that do not host `J`, or
+/// that the placement of `J` forbids.
 ///
-/// Two interfaces must not be placed as each other, nor one as itself: the
-/// question where their grains may live then never ends.
+/// Do not place an interface as itself, nor two as each other: asking where
+/// their grains may live then never ends.
 #[derive_where(Debug)]
 #[derive_where(skip_inner)]
 pub struct SameAs<J>(PhantomData<fn() -> J>);
 
-/// Capabilities: pinned grains reachable only from their own silo, through
-/// [`LocalOnSilo`] and [`LocalForKey`].
+/// Only for grains of the same silo: the placement of a [`Capability`].
+///
+/// They ask with [`LocalForKey`] or [`LocalOnSilo`]. See
+/// [capabilities](crate::placement#capabilities).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SiloOnly;
 
-/// [`Stateless`](crate::Stateless) grains: activated on the caller's silo
-/// when it registered the grain, without asking the directory, and as many
-/// times as needed. A silo that did not register it routes the message to
-/// one that did; if it knows none, the sender gets
-/// [`Undelivered`](crate::Undelivered).
+/// On the silo of the caller, with as many activations as needed: for
+/// [`Stateless`](crate::grain::Stateless) grains.
+///
+/// If the silo of the caller does not host the grain, another that does takes
+/// the message. If the silo knows of none, the sender gets
+/// [`Undelivered`](crate::messaging::Undelivered).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Worker;
 
-/// Placements whose grains have a single activation in the cluster,
-/// recorded in the directory: the placements of [`Virtual`](crate::Virtual)
-/// grains. [`Worker`] is not one, so a stored grain cannot be placed there.
+/// A placement that gives each key one activation at a time in the cluster,
+/// which the directory records.
+///
+/// [`Virtual`](crate::grain::Virtual) grains need one. [`Worker`] is none, as
+/// the copies of a stored grain would diverge:
+///
+/// ```compile_fail,E0277
+/// use teatro::grain::{Grain, Virtual};
+/// use teatro::placement::Worker;
+///
+/// #[teatro::interface(name = "doc.counter", version = 1, key = u8, placement = Worker)]
+/// pub trait CounterApi {}
+///
+/// #[derive(Default)]
+/// pub struct Counter(u64);
+///
+/// impl Grain for Counter {
+///     type Interface = CounterApi;
+///     type Error = ();
+/// }
+///
+/// impl Virtual for Counter {}
+/// ```
 pub trait SingleActivation {}
 
 impl SingleActivation for Anywhere {}
@@ -124,19 +227,27 @@ impl<I: GrainInterface> Placement<I> for SiloOnly {
     }
 }
 
-/// An interface whose implementation runs next to its users: reminders, stores,
-/// hardware drivers, task spawners. A silo has the capability when it hosts a
-/// [`Pinned`](crate::Pinned) grain implementing it.
+/// An interface placed [`SiloOnly`], whose [`Pinned`](crate::grain::Pinned)
+/// grains serve their own silo: a bus, a store, a spawner of tasks.
+///
+/// Every such interface has it. See
+/// [capabilities](crate::placement#capabilities).
 pub trait Capability: GrainInterface<Placement = SiloOnly> {}
 
 impl<I: GrainInterface<Placement = SiloOnly>> Capability for I {}
 
-/// Context capability: call capability `C` on this silo.
+/// Context: ask a capability of this silo, by its key.
 ///
-/// A silo whose context does not implement it for a capability cannot host
-/// grains that need it.
+/// See [capabilities](crate::placement#capabilities). [`OnSilo`] is the same
+/// with `Send` futures.
 pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message> {
-    /// Ask the capability grain `key` to handle `msg`.
+    /// Ask the grain `key` of the capability to handle `msg`, and wait for its
+    /// reply.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Refused`] if it did not run and will not, as when the silo
+    /// does not host `key`. [`CallError::NoReply`] if it may have run.
     fn call_on_silo(
         &mut self,
         key: &C::Key,
@@ -144,9 +255,13 @@ pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message> {
     ) -> impl Future<Output = Result<M::Reply, CallError>>;
 }
 
-/// [`LocalOnSilo`] for work-stealing executors.
+/// [`LocalOnSilo`] with `Send` futures, for an executor of several threads.
 pub trait OnSilo<C: Capability + Accepts<M>, M: Message> {
-    /// Ask the capability grain `key` to handle `msg`.
+    /// Ask the grain `key` of the capability, as [`LocalOnSilo::call_on_silo`].
+    ///
+    /// # Errors
+    ///
+    /// The same.
     fn call_on_silo(
         &mut self,
         key: &C::Key,
@@ -154,49 +269,37 @@ pub trait OnSilo<C: Capability + Accepts<M>, M: Message> {
     ) -> impl Future<Output = Result<M::Reply, CallError>> + Send;
 }
 
-/// Context capability: call the capability grain `C` that shares this
-/// grain's key. Only available to grains whose interface is placed
-/// [`NextTo<C>`], so the bound and the placement cannot drift apart: no
-/// context of a grain placed elsewhere can provide it.
+/// Context: ask the capability that has the key of this grain.
+///
+/// See [capabilities](crate::placement#capabilities). [`ForKey`] is the same
+/// with `Send` futures. Only the context of a grain placed [`NextTo<C>`](NextTo)
+/// can have it:
 ///
 /// ```compile_fail,E0271
-/// use teatro_core::{Accepts, Activation, Anywhere, GrainId, GrainInterface};
-/// use teatro_core::{CallError, LocalForKey, Message, SiloOnly};
+/// use teatro::grain::{Activation, GrainId};
+/// use teatro::messaging::CallError;
+/// use teatro::placement::{Anywhere, LocalForKey, SiloOnly};
 ///
-/// enum Bus {}
-/// impl GrainInterface for Bus {
-///     const NAME: &'static str = "bus";
-///     const VERSION: u16 = 1;
-///     type Key = u8;
-///     type Request = Ping;
-///     type Placement = SiloOnly;
-/// }
-/// struct Ping;
-/// impl Message for Ping {
-///     const NAME: &'static str = "ping";
-///     type Reply = ();
-/// }
-/// impl Accepts<Ping> for Bus {}
-///
-/// enum Roaming {}
-/// impl GrainInterface for Roaming {
-///     const NAME: &'static str = "roaming";
-///     const VERSION: u16 = 1;
-///     type Key = u8;
-///     type Request = ();
-///     type Placement = Anywhere;
+/// #[teatro::interface(name = "doc.bus", version = 1, key = u8, placement = SiloOnly)]
+/// pub trait BusApi {
+///     fn reset();
 /// }
 ///
-/// struct Cx(GrainId<Roaming>);
-/// impl Activation for Cx {
-///     type Interface = Roaming;
-///     fn id(&self) -> &GrainId<Roaming> {
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+/// pub trait LampApi {}
+///
+/// struct Context(GrainId<LampApi>);
+///
+/// impl Activation for Context {
+///     type Interface = LampApi;
+///
+///     fn id(&self) -> &GrainId<LampApi> {
 ///         &self.0
 ///     }
 /// }
-/// // A grain placed `Anywhere` cannot reach a bus keyed like itself.
-/// impl LocalForKey<Bus, Ping> for Cx {
-///     async fn call_colocated(&mut self, _: Ping) -> Result<(), CallError> {
+///
+/// impl LocalForKey<BusApi, Reset> for Context {
+///     async fn call_colocated(&mut self, _: Reset) -> Result<(), CallError> {
 ///         Ok(())
 ///     }
 /// }
@@ -206,17 +309,25 @@ where
     C: Capability + Accepts<M>,
     M: Message,
 {
-    /// Ask the colocated capability grain to handle `msg`.
+    /// Ask the capability to handle `msg`, and wait for its reply.
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalOnSilo::call_on_silo`].
     fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, CallError>>;
 }
 
-/// [`LocalForKey`] for work-stealing executors.
+/// [`LocalForKey`] with `Send` futures, for an executor of several threads.
 pub trait ForKey<C, M>: Activation<Interface: GrainInterface<Placement = NextTo<C>>>
 where
     C: Capability + Accepts<M>,
     M: Message,
 {
-    /// Ask the colocated capability grain to handle `msg`.
+    /// Ask the capability, as [`LocalForKey::call_colocated`].
+    ///
+    /// # Errors
+    ///
+    /// The same.
     fn call_colocated(
         &mut self,
         msg: M,
