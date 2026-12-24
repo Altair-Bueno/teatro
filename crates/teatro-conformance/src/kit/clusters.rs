@@ -680,5 +680,8 @@ pub(crate) async fn hosted<B: Binding>(
     key: u32,
 ) -> bool {
     let locate = Locate::new(interface, 1, counter_key(key));
-    matches!(directory(client, locate).await, Ok(Located::At(_)))
+    matches!(
+        directory(client, locate).await,
+        Ok(Located::At(_) | Located::Among(_))
+    )
 }

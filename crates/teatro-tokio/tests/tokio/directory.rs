@@ -363,19 +363,20 @@ impl DirectoryMember for Member {
         self.ask(Leave).await
     }
 
-    async fn advertise(
+    async fn advertise_sharing(
         &mut self,
         interface: Fingerprint,
         version: u16,
         eligible: Eligible<Vec<u8>>,
         hosting: Hosting,
+        sharing: Sharing,
     ) -> Result<(), NoReply> {
         self.ask(Advertise {
             interface,
             version,
             eligible,
             hosting,
-            sharing: Sharing::One,
+            sharing,
         })
         .await
     }
@@ -425,6 +426,8 @@ macro_rules! contract {
 }
 
 teatro_conformance::directory_scenarios!(contract);
+
+teatro_conformance::directory_sharing_scenarios!(contract);
 
 /// Silos joining, leaving, lapsing at an operator's hand or with time, and
 /// joining again are each published once on the presence topic, with

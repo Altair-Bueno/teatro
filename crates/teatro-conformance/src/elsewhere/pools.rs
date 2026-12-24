@@ -6,7 +6,9 @@
 //! [`DRAWS`] times at most, or so often that a silo goes undrawn with a
 //! negligible chance.
 
+use teatro::system::Eligible;
 use teatro::system::Loss;
+use teatro::system::Sharing;
 
 use super::leaving::occupy;
 use super::*;
@@ -157,6 +159,28 @@ impl<B: Binding + SpawnLocal + Clone> Tap<B> {
         let told = B::Channels::try_send(&self.0, hushed);
         assert!(told.is_ok(), "the tap is gone");
     }
+}
+
+/// A silo advertises the keys it pools and its stateless grains as ones that
+/// each silo serves by itself, and the keys it pins as its own.
+///
+/// Fails when a silo advertises either kind of host as the other.
+pub async fn silos_say_which_grains_each_serves_by_itself<H: Harness>(binding: H::Binding) {
+    limited(&binding, async {
+        let mut yard = Yard::new::<H>(binding.clone());
+        let one = serve(&mut yard, ONE).await;
+        served_by(&yard, &one, &[ONE]).await;
+        let shelf = Fingerprint::interface::<ShelfApi>();
+        let located = loop {
+            let locate = Locate::new(shelf, 1, counter_key(HERE));
+            match claims(&one, ONE, locate).await {
+                Located::Nowhere => yard.binding.sleep(Duration::from_millis(1)).await,
+                located => break located,
+            }
+        };
+        assert_eq!(located, Located::At(ONE));
+    })
+    .await;
 }
 
 /// The messages of one silo reach every silo that pools their key, and every
@@ -430,6 +454,56 @@ pub async fn drains_of_one_silo_serving_a_grain_lose_no_message<H: Harness>(bind
                 let ran = (ONE, HERE, Ran::Stow(item));
                 assert_eq!(yard.turn().await, ran, "{hosting:?}");
             }
+        }
+        assert!(yard.stays_quiet().await);
+    })
+    .await;
+}
+
+/// A silo that is sent a message for a grain it does not serve, though the
+/// directory names it, sends it on to a silo that serves the grain, and not
+/// back to the one it came from, which the directory names as well.
+///
+/// Fails when a silo that sends a message on draws among all silos of the set.
+pub async fn messages_sent_on_go_to_another_silo_than_their_sender<H: Harness>(
+    binding: H::Binding,
+) {
+    limited(&binding, async {
+        let mut yard = Yard::new::<H>(binding.clone());
+        yard.located_for = None;
+        yard.forwards = 1;
+        let _two = serve(&mut yard, TWO).await;
+        yard.kiosks = Kiosks::Elsewhere;
+        let _one = yard.start(ONE, &[], None).await;
+        let none = yard.start(NONE, &[], None).await;
+        for interface in [
+            Fingerprint::interface::<BinApi>(),
+            Fingerprint::interface::<KioskApi>(),
+        ] {
+            for silo in [ONE, NONE] {
+                let advert = Advertise {
+                    interface,
+                    version: 1,
+                    eligible: Eligible::Key(counter_key(HERE)),
+                    hosting: teatro::system::Hosting::Open,
+                    sharing: Sharing::Each,
+                };
+                claims(&none, silo, advert).await;
+            }
+        }
+        served_by(&yard, &none, &[ONE, TWO, NONE]).await;
+        yard.forget_questions();
+        for hosting in SHARED {
+            for item in 0..DRAWS {
+                assert_eq!(none.post(hosting, HERE, item).await, Ok(()));
+                let ran = (TWO, HERE, Ran::Stow(item));
+                assert_eq!(yard.turn().await, ran, "{hosting:?}");
+            }
+            let mut asked = yard.questions().into_iter();
+            assert!(
+                asked.any(|(by, ..)| by == ONE),
+                "{hosting:?}: nothing was sent on"
+            );
         }
         assert!(yard.stays_quiet().await);
     })

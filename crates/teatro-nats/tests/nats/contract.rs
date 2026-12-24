@@ -244,12 +244,13 @@ impl DirectoryMember for Member {
         self.ask(Leave).await
     }
 
-    async fn advertise(
+    async fn advertise_sharing(
         &mut self,
         interface: Fingerprint,
         version: u16,
         eligible: Eligible<Vec<u8>>,
         hosting: Hosting,
+        sharing: Sharing,
     ) -> Result<(), NoReply> {
         let eligible = match eligible {
             Eligible::AnyKey => Eligible::AnyKey,
@@ -260,7 +261,7 @@ impl DirectoryMember for Member {
             version,
             eligible,
             hosting,
-            sharing: Sharing::One,
+            sharing,
         })
         .await
     }
@@ -314,6 +315,8 @@ macro_rules! contract {
 }
 
 teatro_conformance::directory_scenarios!(contract);
+
+teatro_conformance::directory_sharing_scenarios!(contract);
 
 /// Which of the silos advertising a grain a lookup picks is the backend's
 /// policy: this one spreads lookups among them at random.

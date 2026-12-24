@@ -91,24 +91,6 @@ struct Member {
 }
 
 impl Member {
-    /// Advertise version 1 of `interface`, saying how this silo shares it.
-    async fn advertise_as(
-        &mut self,
-        interface: Fingerprint,
-        eligible: Eligible<Vec<u8>>,
-        hosting: Hosting,
-        sharing: Sharing,
-    ) -> Result<(), NoReply> {
-        self.ask(Advertise {
-            interface,
-            version: 1,
-            eligible,
-            hosting,
-            sharing,
-        })
-        .await
-    }
-
     async fn ask<M>(&mut self, msg: M) -> Result<M::Reply, NoReply>
     where
         M: Message,
@@ -228,19 +210,20 @@ impl DirectoryMember for Member {
         self.ask(Leave).await
     }
 
-    async fn advertise(
+    async fn advertise_sharing(
         &mut self,
         interface: Fingerprint,
         version: u16,
         eligible: Eligible<Vec<u8>>,
         hosting: Hosting,
+        sharing: Sharing,
     ) -> Result<(), NoReply> {
         self.ask(Advertise {
             interface,
             version,
             eligible,
             hosting,
-            sharing: Sharing::One,
+            sharing,
         })
         .await
     }
@@ -294,6 +277,8 @@ macro_rules! contract {
 
 teatro_conformance::directory_scenarios!(contract);
 
+teatro_conformance::directory_sharing_scenarios!(contract);
+
 /// Which of the silos advertising a grain a lookup picks is the backend's
 /// policy: this one spreads lookups among them at random.
 #[rstest]
@@ -320,105 +305,6 @@ async fn lookups_spread_among_advertisers(#[future(awt)] etcd: Option<Etcd>) {
     );
 }
 
-/// Silos opened in one cluster, each advertising `interface` under any key as
-/// [`Sharing::Each`].
-async fn pooling<const N: usize>(cluster: &mut Cluster, interface: Fingerprint) -> [Member; N] {
-    let mut members = Vec::new();
-    for silo in 1..=N {
-        let mut member = cluster.open(u8::try_from(silo).unwrap()).await;
-        let advertised = member
-            .advertise_as(interface, Eligible::AnyKey, Hosting::Open, Sharing::Each)
-            .await;
-        assert_eq!(advertised, Ok(()));
-        members.push(member);
-    }
-    members.try_into().ok().unwrap()
-}
-
-/// Where `member` is told a message to grain `k` of `interface` goes, with the
-/// silos of a set in order, as they come in none.
-async fn located(member: &mut Member, interface: Fingerprint) -> Result<Located<u8>, NoReply> {
-    let mut found = member.locate(interface, 1, b"k").await;
-    if let Ok(Located::Among(silos)) = &mut found {
-        silos.sort_unstable();
-    }
-    found
-}
-
-#[rstest]
-#[tokio::test]
-async fn silos_that_each_serve_a_grain_are_all_named_once(#[future(awt)] etcd: Option<Etcd>) {
-    let Some(server) = etcd else { return };
-    let mut cluster = Cluster::new(server);
-    let pooled = Fingerprint::from(7);
-    let [mut left, right] = pooling(&mut cluster, pooled).await;
-    let keyed = Eligible::Key(b"k".to_vec());
-    let advertised = left
-        .advertise_as(pooled, keyed, Hosting::Open, Sharing::Each)
-        .await;
-    assert_eq!(advertised, Ok(()));
-    let both = Located::Among(vec![left.peer(), right.peer()]);
-    assert_eq!(located(&mut left, pooled).await, Ok(both));
-}
-
-#[rstest]
-#[tokio::test]
-async fn silos_that_drain_or_withdraw_leave_the_set(#[future(awt)] etcd: Option<Etcd>) {
-    let Some(server) = etcd else { return };
-    let mut cluster = Cluster::new(server);
-    let pooled = Fingerprint::from(7);
-    let [mut left, mut middle, mut right] = pooling(&mut cluster, pooled).await;
-    let drained = middle
-        .advertise_as(pooled, Eligible::AnyKey, Hosting::Draining, Sharing::Each)
-        .await;
-    assert_eq!(drained, Ok(()));
-    let withdrawn = right
-        .advertise_as(pooled, Eligible::AnyKey, Hosting::Withdrawn, Sharing::Each)
-        .await;
-    assert_eq!(withdrawn, Ok(()));
-    let alone = Located::Among(vec![left.peer()]);
-    assert_eq!(located(&mut right, pooled).await, Ok(alone));
-    let drained = left
-        .advertise_as(pooled, Eligible::AnyKey, Hosting::Draining, Sharing::Each)
-        .await;
-    assert_eq!(drained, Ok(()));
-    let found = located(&mut right, pooled).await;
-    assert_eq!(found, Ok(Located::Draining));
-}
-
-#[rstest]
-#[tokio::test]
-async fn one_silo_is_named_when_not_all_serve_by_themselves(#[future(awt)] etcd: Option<Etcd>) {
-    let Some(server) = etcd else { return };
-    let mut cluster = Cluster::new(server);
-    let pooled = Fingerprint::from(7);
-    let [mut left] = pooling(&mut cluster, pooled).await;
-    let mut right = cluster.open(2).await;
-    let advertised = right
-        .advertise_as(pooled, Eligible::AnyKey, Hosting::Open, Sharing::One)
-        .await;
-    assert_eq!(advertised, Ok(()));
-    let found = located(&mut left, pooled).await;
-    assert!(
-        matches!(found, Ok(Located::At(silo)) if silo == left.peer() || silo == right.peer()),
-        "{found:?}"
-    );
-}
-
-#[rstest]
-#[tokio::test]
-async fn a_claim_is_answered_over_those_that_advertise(#[future(awt)] etcd: Option<Etcd>) {
-    let Some(server) = etcd else { return };
-    let mut cluster = Cluster::new(server);
-    let pooled = Fingerprint::from(7);
-    let [mut left, _right] = pooling(&mut cluster, pooled).await;
-    let mut holder = cluster.open(3).await;
-    let claimed = holder.claim(pooled, b"k", ClaimNumber(1)).await;
-    assert_eq!(claimed, Ok(Ok(())));
-    let found = located(&mut left, pooled).await;
-    assert_eq!(found, Ok(Located::At(holder.peer())));
-}
-
 /// An advertisement etcd holds already is only looked up, so one that says
 /// otherwise how the silo shares the grain must not pass for the same.
 #[rstest]
@@ -427,17 +313,18 @@ async fn advertising_again_replaces_the_sharing(#[future(awt)] etcd: Option<Etcd
     let Some(server) = etcd else { return };
     let mut cluster = Cluster::new(server);
     let pooled = Fingerprint::from(7);
-    let [mut left] = pooling(&mut cluster, pooled).await;
+    let mut left = cluster.open(1).await;
     let me = left.peer();
     for (sharing, expected) in [
+        (Sharing::Each, Located::Among(vec![me])),
         (Sharing::One, Located::At(me)),
         (Sharing::Each, Located::Among(vec![me])),
     ] {
         let advertised = left
-            .advertise_as(pooled, Eligible::AnyKey, Hosting::Open, sharing)
+            .advertise_sharing(pooled, 1, Eligible::AnyKey, Hosting::Open, sharing)
             .await;
         assert_eq!(advertised, Ok(()));
-        assert_eq!(located(&mut left, pooled).await, Ok(expected));
+        assert_eq!(left.locate(pooled, 1, b"k").await, Ok(expected));
     }
 }
 
@@ -449,7 +336,11 @@ async fn unreadable_addresses_are_left_out_of_the_set(#[future(awt)] etcd: Optio
     let Some(server) = etcd else { return };
     let mut cluster = Cluster::new(server);
     let (pooled, broken) = (Fingerprint::from(7), Fingerprint::from(8));
-    let [mut left] = pooling(&mut cluster, pooled).await;
+    let mut left = cluster.open(1).await;
+    let advertised = left
+        .advertise_each(pooled, 1, Eligible::AnyKey, Hosting::Open)
+        .await;
+    assert_eq!(advertised, Ok(()));
     let mut admin = cluster.server.client().await.unwrap();
     // Version 1, open and `Each`, with no address.
     for interface in [pooled, broken] {
@@ -460,8 +351,8 @@ async fn unreadable_addresses_are_left_out_of_the_set(#[future(awt)] etcd: Optio
         admin.put(key, vec![0, 1, 2], None).await.unwrap();
     }
     let alone = Located::Among(vec![left.peer()]);
-    assert_eq!(located(&mut left, pooled).await, Ok(alone));
-    assert_eq!(located(&mut left, broken).await, Err(NoReply));
+    assert_eq!(left.locate(pooled, 1, b"k").await, Ok(alone));
+    assert_eq!(left.locate(broken, 1, b"k").await, Err(NoReply));
 }
 
 #[rstest]

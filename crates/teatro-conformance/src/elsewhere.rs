@@ -1010,7 +1010,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         ] {
             loop {
                 let locate = Locate::new(interface, 1, counter_key(key));
-                if claims(site, ONE, locate).await == located {
+                if says(&claims(site, ONE, locate).await, &located) {
                     break;
                 }
                 self.binding.sleep(Duration::from_millis(1)).await;
@@ -1093,6 +1093,16 @@ fn read<B: Binding + SpawnLocal>(silo: &'static Depot<B>, mut frames: KitInbox<B
         silo.binding().spawn_local(reading).is_ok(),
         "the binding refused a link reader"
     );
+}
+
+/// Whether `answer` says that a grain is `located` so; a set of one silo says
+/// that it is at that one.
+fn says(answer: &Located<KitPeer>, located: &Located<KitPeer>) -> bool {
+    answer == located
+        || matches!(
+            (answer, located),
+            (Located::Among(silos), Located::At(silo)) if *silos == [*silo]
+        )
 }
 
 /// Ask the directory `msg`, as the silo `peer`.
@@ -1267,7 +1277,7 @@ pub async fn outcomes_leave_a_silo_whose_spawner_is_gone<H: Harness>(binding: H:
     let two = yard.start(TWO, &[THERE], None).await;
     let interface = Fingerprint::interface::<KioskApi>();
     let locate = || Locate::new(interface, 1, counter_key(THERE));
-    while claims(&two, ONE, locate()).await != Located::At(TWO) {
+    while !says(&claims(&two, ONE, locate()).await, &Located::At(TWO)) {
         yard.binding.sleep(Duration::from_millis(1)).await;
     }
     let mut client = one.client;

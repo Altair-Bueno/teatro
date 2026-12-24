@@ -682,23 +682,19 @@ macro_rules! conformance_tests {
             messages_sent_on_are_tried_until_their_deadline,
             drains_wait_for_what_no_silo_hosts_yet,
         );
+        $crate::conformance_tests!(@cluster $harness;
+            silos_say_which_grains_each_serves_by_itself,
+            messages_reach_every_silo_serving_their_grain,
+            silos_serving_a_grain_later_are_sent_to,
+            silent_silos_are_sent_no_more_messages_to_a_pool,
+            sets_of_silos_that_were_all_given_up_are_looked_up_again,
+            full_pools_pass_messages_on_to_pools_with_room,
+            messages_that_every_pool_is_full_for_are_refused,
+            silos_use_their_own_pool_even_when_it_is_full,
+            drains_of_one_silo_serving_a_grain_lose_no_message,
+            messages_sent_on_go_to_another_silo_than_their_sender,
+        );
         $crate::conformance_tests!(@open $harness;
-            messages_reach_every_silo_serving_their_grain =>
-                "open: a sender draws a silo of a set for each message (backlog 183)",
-            silos_serving_a_grain_later_are_sent_to =>
-                "open: a sender draws a silo of a set for each message (backlog 183)",
-            silent_silos_are_sent_no_more_messages_to_a_pool =>
-                "open: a sender draws a silo of a set for each message (backlog 183)",
-            sets_of_silos_that_were_all_given_up_are_looked_up_again =>
-                "open: a sender draws a silo of a set for each message (backlog 183)",
-            full_pools_pass_messages_on_to_pools_with_room =>
-                "open: a sender draws a silo of a set for each message (backlog 183)",
-            messages_that_every_pool_is_full_for_are_refused =>
-                "open: a sender draws a silo of a set for each message (backlog 183)",
-            silos_use_their_own_pool_even_when_it_is_full =>
-                "open: a sender draws a silo of a set for each message (backlog 183)",
-            drains_of_one_silo_serving_a_grain_lose_no_message =>
-                "open: a sender draws a silo of a set for each message (backlog 183)",
             calls_are_answered_only_to_their_sender =>
                 "open: a call's answer goes to the silo its Frame::peer names (router lane 2 strips it at the border)",
             replies_come_only_from_the_peer_called =>

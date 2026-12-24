@@ -1,9 +1,10 @@
 //! Scenarios for a [`DirectoryApi`] backend.
 //!
 //! A backend implements [`DirectoryHarness`] for a cluster of its own, and
-//! has each scenario run on a fresh one. The scenario list lives in
-//! [`directory_scenarios!`](crate::directory_scenarios), which hands it to
-//! a macro of the backend's that wraps each scenario in a test:
+//! has each scenario run on a fresh one. The scenarios are listed in
+//! [`directory_scenarios!`](crate::directory_scenarios) and
+//! [`directory_sharing_scenarios!`](crate::directory_sharing_scenarios), which
+//! hand them to a macro of the backend's that wraps each in a test:
 //!
 //! ```ignore
 //! macro_rules! contract {
@@ -17,6 +18,7 @@
 //! }
 //!
 //! teatro_conformance::directory_scenarios!(contract);
+//! teatro_conformance::directory_sharing_scenarios!(contract);
 //! ```
 //!
 //! The scenarios ask each silo's directory directly, with no silo around
@@ -851,8 +853,9 @@ pub async fn lookups_name_every_silo_that_serves_a_key_by_itself<H: DirectoryHar
     let mut right = cluster.open(2).await;
     let mut third = cluster.open(3).await;
     let key = || Eligible::Key(b"k".to_vec());
+    let advertised = left.advertise_each(tallies(), 1, Eligible::AnyKey, Hosting::Open);
+    assert_eq!(advertised.await, Ok(()));
     for (silo, eligible) in [
-        (&mut left, Eligible::AnyKey),
         (&mut left, key()),
         (&mut right, key()),
         (&mut third, Eligible::AnyKey),

@@ -655,7 +655,10 @@ impl Caller {
         let found = eventually(|| async {
             let locate = Locate::new(interface, 1, key.clone());
             let located = self.0.request(&registry, locate).await.unwrap();
-            matches!(located.reply().await.unwrap(), Located::At(_))
+            matches!(
+                located.reply().await.unwrap(),
+                Located::At(_) | Located::Among(_)
+            )
         })
         .await;
         assert!(found, "no silo advertised {hosting:?}");

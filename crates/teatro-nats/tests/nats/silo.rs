@@ -596,7 +596,10 @@ async fn advertised<I: GrainInterface<Key = u32>>(client: Client<Node>, me: &Pee
             .request(&GrainId::<RegistryApi>::new(me.clone()), locate)
             .await;
         match asked {
-            Ok(awaiting) => matches!(awaiting.reply().await, Ok(Located::At(_))),
+            Ok(awaiting) => matches!(
+                awaiting.reply().await,
+                Ok(Located::At(_) | Located::Among(_))
+            ),
             Err(_) => false,
         }
     })
