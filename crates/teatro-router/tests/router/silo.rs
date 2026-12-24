@@ -475,13 +475,19 @@ impl Started {
     /// Have the binding run the tasks it took, and new ones at once: how many
     /// waited.
     pub(crate) fn run_tasks(&mut self) -> usize {
-        assert!(self.busy.try_recv().is_ok());
-        let mut late = 0;
-        while let Ok(task) = self.late.try_recv() {
+        let late = self.take_late();
+        let waited = late.len();
+        for task in late {
             assert!(Spawn::spawn(&self.silo.binding.tokio, task).is_ok());
-            late += 1;
         }
-        late
+        waited
+    }
+
+    /// Have the binding run new tasks at once, and leave those it took to the
+    /// test.
+    pub(crate) fn take_late(&mut self) -> Vec<SendTask> {
+        assert!(self.busy.try_recv().is_ok());
+        core::iter::from_fn(|| self.late.try_recv().ok()).collect()
     }
 
     /// What reached a counter since last asked.

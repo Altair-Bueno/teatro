@@ -2,8 +2,12 @@
 //! nobody is asked twice about one message.
 
 use core::future::Future;
+use core::num::NonZeroU16;
 use core::pin::Pin;
 use core::pin::pin;
+use core::task::Context;
+use core::task::Poll;
+use core::task::Waker;
 use core::time::Duration;
 
 use teatro::Message as _;
@@ -22,6 +26,7 @@ use teatro_silo::Channels;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::HostConfig;
+use teatro_silo::SendTask;
 use teatro_silo::shared;
 use teatro_tokio::TokioChannels;
 use tokio::sync::mpsc;
@@ -34,6 +39,8 @@ use crate::plugs::Check;
 use crate::plugs::Polkit;
 use crate::plugs::Steered;
 use crate::plugs::alice;
+use crate::reports::Stall;
+use crate::reports::slow_down;
 use crate::silo::Add;
 use crate::silo::Get;
 use crate::silo::Hold;
@@ -230,7 +237,7 @@ impl Bus {
 async fn one_message_prompts_once() {
     for cut in CUTS {
         let shards = RouterConfig {
-            session_shards: core::num::NonZeroU16::MIN,
+            session_shards: NonZeroU16::MIN,
             session_idle: Duration::from_secs(1),
             ..router()
         };
@@ -546,4 +553,118 @@ async fn nobody_is_asked_once_the_border_drains() {
     assert!(answer.send(PERMIT).is_ok());
     assert!(drain.await.is_clean());
     assert_eq!(recv(other).await, Some(replied(&1_u32)));
+}
+
+/// Two sessions, each with a message that a person is asked about and a
+/// refresh. The plug accepted both refreshes, but the tasks that asked it read
+/// that only while the shard is in the middle of a turn: the first one that
+/// refuses one of the messages.
+struct Late {
+    bus: Bus,
+    refreshed: Vec<Answered>,
+    /// Told once the tasks ended, in that turn.
+    reported: std::sync::mpsc::Receiver<()>,
+    _prompted: Vec<(Answered, oneshot::Sender<Decision>)>,
+}
+
+impl Late {
+    /// How long the credentials that open the sessions are good for.
+    const GOOD: Duration = Duration::from_secs(10);
+
+    async fn start() -> Self {
+        let mut bus = Bus::start(RouterConfig {
+            session_shards: NonZeroU16::MIN,
+            ..router()
+        });
+        let mut prompted = Vec::new();
+        for (session, key) in [("s", 8), ("t", 9)] {
+            let answered = bus.border.post_waiting(session, session, add(key)).await;
+            let peer = Subject {
+                renew_after: Some(Self::GOOD),
+                ..alice()
+            };
+            bus.know(Ok(peer)).await;
+            bus.answer(None, Decision::AskEach).await;
+            prompted.push((answered, bus.check(Some(key), true).await));
+        }
+        bus.border.delay_tasks();
+        let mut refreshed = Vec::new();
+        for session in ["s", "t"] {
+            let fresh = Credentials::bearer(b"fresh".to_vec());
+            refreshed.push(bus.border.post_refresh_for(session, fresh, true).await);
+        }
+        settle().await;
+        let mut asking = bus.border.take_late();
+        assert_eq!(asking.len(), 2, "not one question for each refresh");
+        for task in &mut asking {
+            assert!(poll(task).is_pending());
+        }
+        for _ in &asking {
+            bus.know(Ok(forever())).await;
+        }
+        settle().await;
+
+        let (report, reported) = std::sync::mpsc::channel();
+        let (stall, stalled) = std::sync::mpsc::channel::<Stall>();
+        for (answered, _) in &mut prompted {
+            let mut stalls = slow_down(answered);
+            let stall = stall.clone();
+            std::thread::spawn(move || stalls.blocking_recv().map(|held| stall.send(held)));
+        }
+        std::thread::spawn(move || {
+            let _held = stalled.recv();
+            let ended = asking.iter_mut().all(|task| poll(task).is_ready());
+            assert!(ended, "a task did not report");
+            let _test_gone = report.send(());
+            // Later turns are not held up.
+            drop(stalled);
+        });
+        Self {
+            bus,
+            refreshed,
+            reported,
+            _prompted: prompted,
+        }
+    }
+
+    /// Check that the late answers came in the middle of a turn, and that
+    /// those to a question given up had no effect.
+    async fn reported(&mut self) {
+        settle().await;
+        assert!(self.reported.try_recv().is_ok(), "no turn was held up");
+        self.bus.not_asked().await;
+    }
+}
+
+fn poll(task: &mut SendTask) -> Poll<()> {
+    task.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// One turn ends the session, whose credentials expired, and opens it again.
+#[tokio::test(start_paused = true)]
+async fn an_answer_reported_while_the_session_ends_does_not_open_the_next_one() {
+    let mut late = Late::start().await;
+    tokio::time::advance(Late::GOOD).await;
+    let again = late.bus.border.post("s", Some("bob"), call(7, &Get)).await;
+    late.reported().await;
+    late.bus.know(Err(Refused)).await;
+    assert_eq!(recv(again).await, Some(refused(Refusal::Unauthenticated)));
+}
+
+/// One turn has both sessions ask again. In which order is open, but the
+/// second still waits for its first question while the shard is held up.
+#[tokio::test(start_paused = true)]
+async fn an_answer_reported_while_the_session_asks_again_does_not_count() {
+    let mut late = Late::start().await;
+    late.bus.reauthenticate().await;
+    late.reported().await;
+    for _ in 0..2 {
+        late.bus.know(Err(Refused)).await;
+    }
+    for refreshed in late.refreshed {
+        assert_eq!(
+            recv(refreshed).await,
+            Some(refused(Refusal::Unauthenticated))
+        );
+    }
 }

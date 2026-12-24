@@ -46,7 +46,7 @@ use crate::silo::replied;
 use crate::silo::start_still;
 
 /// Holds up whoever answered a [`Slow`] peer, until dropped.
-type Stall = std::sync::mpsc::Sender<Infallible>;
+pub(crate) type Stall = std::sync::mpsc::Sender<Infallible>;
 
 /// A peer that holds up whoever hands it something, until the test, which
 /// it hands a [`Stall`], lets go of that.
@@ -62,7 +62,7 @@ impl Wake for Slow {
 
 /// Make the peer waiting for `answered` a [`Slow`] one, which hands its
 /// [`Stall`] to the channel returned.
-fn slow_down(
+pub(crate) fn slow_down(
     answered: &mut <TokioChannels as Channels>::Receiver<Answer>,
 ) -> mpsc::UnboundedReceiver<Stall> {
     let (slow, stalls) = mpsc::unbounded_channel();
