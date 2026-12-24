@@ -556,6 +556,7 @@ macro_rules! conformance_tests {
             stored_messages_cross_small_frames,
             a_message_too_large_for_a_frame_is_held,
             a_failing_log_tells_what_it_stored,
+            a_log_replaced_as_it_is_read_has_its_messages_run,
             a_next_life_runs_no_expired_message,
             a_message_that_expires_behind_another_does_not_run,
             a_message_that_expires_as_its_attempt_waits_does_not_run,

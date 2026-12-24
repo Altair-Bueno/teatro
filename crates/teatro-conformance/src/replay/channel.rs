@@ -194,8 +194,15 @@ enum Storing {
 #[derive_where(Debug)]
 #[derive_where(skip_inner)]
 pub struct Journal<B: Binding> {
+    channel: ChannelId,
     newest: Option<u64>,
     entries: BTreeMap<u64, Unsettled>,
+    /// Each value has a copy with this identity take its place as it is read
+    /// next.
+    replaced: Receiver<B, ChannelId>,
+    /// Nobody asked it yet which log it is since it took the place of another,
+    /// and until then it fails everything else.
+    unknown: bool,
     orders: Receiver<B, Storing>,
     /// Each value has it never answer the next [`Lines`], nor anything after.
     hushed: Receiver<B, ()>,
@@ -208,6 +215,13 @@ impl<B: Binding> Grain for Journal<B> {
 
 impl<B: Binding> Pinned for Journal<B> {}
 
+impl<B: Binding> Journal<B> {
+    /// Fails while nobody knows which log this is.
+    const fn known(&self) -> Result<(), ()> {
+        if self.unknown { Err(()) } else { Ok(()) }
+    }
+}
+
 /// Where a line comes in the pages.
 fn rank(line: &Line) -> (u64, &[u8]) {
     (line.interface.get(), &line.key)
@@ -215,8 +229,9 @@ fn rank(line: &Line) -> (u64, &[u8]) {
 
 impl<B: Binding, C> LocalHandle<Identify, C> for Journal<B> {
     fn handle(&mut self, _: Identify, _: &mut C) -> impl Future<Output = Result<Identity, ()>> {
+        self.unknown = false;
         ready(Ok(Identity {
-            channel: JOURNAL,
+            channel: self.channel,
             newest: self.newest,
         }))
     }
@@ -224,6 +239,7 @@ impl<B: Binding, C> LocalHandle<Identify, C> for Journal<B> {
 
 impl<B: Binding, C> LocalHandle<Append, C> for Journal<B> {
     async fn handle(&mut self, Append { messages }: Append, _: &mut C) -> Result<Option<u64>, ()> {
+        self.known()?;
         let order = B::Channels::try_recv(&mut self.orders);
         match order {
             Some(Storing::Fail) => return Err(()),
@@ -245,6 +261,7 @@ impl<B: Binding, C> LocalHandle<Append, C> for Journal<B> {
 
 impl<B: Binding, C> LocalHandle<Lines, C> for Journal<B> {
     async fn handle(&mut self, Lines { after, limit }: Lines, _: &mut C) -> Result<LinePage, ()> {
+        self.known()?;
         if B::Channels::try_recv(&mut self.hushed).is_some() {
             pending::<()>().await;
         }
@@ -269,6 +286,10 @@ impl<B: Binding, C> LocalHandle<Lines, C> for Journal<B> {
 
 impl<B: Binding, C> LocalHandle<Read, C> for Journal<B> {
     fn handle(&mut self, read: Read, _: &mut C) -> impl Future<Output = Result<Vec<Logged>, ()>> {
+        if let Some(copy) = B::Channels::try_recv(&mut self.replaced) {
+            self.channel = copy;
+            self.unknown = true;
+        }
         let mut bytes = read.bytes;
         let mut logged: Vec<Logged> = Vec::new();
         let entries = self.entries.range(read.from..);
@@ -285,7 +306,7 @@ impl<B: Binding, C> LocalHandle<Read, C> for Journal<B> {
                 expires: entry.expires,
             });
         }
-        ready(Ok(logged))
+        ready(self.known().map(|()| logged))
     }
 }
 
@@ -295,9 +316,12 @@ impl<B: Binding, C> LocalHandle<ForgetEntries, C> for Journal<B> {
         ForgetEntries { line, positions }: ForgetEntries,
         _: &mut C,
     ) -> impl Future<Output = Result<(), ()>> {
-        self.entries
-            .retain(|position, entry| entry.line != line || !positions.contains(position));
-        ready(Ok(()))
+        let known = self.known();
+        if known.is_ok() {
+            self.entries
+                .retain(|position, entry| entry.line != line || !positions.contains(position));
+        }
+        ready(known)
     }
 }
 
@@ -366,8 +390,9 @@ teatro_silo::routes!(impl<B: Binding> Office<B> {
     KitClaimsApi => claims,
 });
 
-/// The identity of the log.
+/// The identities of the log and of a copy.
 const JOURNAL: ChannelId = ChannelId::from_bytes([9; 16]);
+const COPY: ChannelId = ChannelId::from_bytes([10; 16]);
 
 /// The silos of a scenario after [`LEFT`] is gone.
 const NEXT: KitPeer = 5;
@@ -510,6 +535,7 @@ struct Books<B: Binding> {
     /// Keeps the keeper running.
     _kept: Life<B>,
     storing: Sender<B, Storing>,
+    replace: Sender<B, ChannelId>,
     hush: Sender<B, ()>,
     events: Sender<B, (u32, Event)>,
     paused: Sender<B, Relief<B>>,
@@ -548,6 +574,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
         let (pausing, paused) = B::Channels::channel(Capacity::Unbounded);
         let (orders, ordered) = B::Channels::channel(Capacity::Unbounded);
         let (storing, stores) = B::Channels::channel(Capacity::Unbounded);
+        let (replace, replaced) = B::Channels::channel(Capacity::Unbounded);
         let (hush, hushed) = B::Channels::channel(Capacity::Unbounded);
         let (_, asker) = B::Channels::channel(Capacity::ONE);
         let (_, leaving) = B::Channels::channel(Capacity::ONE);
@@ -566,8 +593,11 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             orders: ordered,
         };
         let journal = Journal::<B> {
+            channel: JOURNAL,
             newest: None,
             entries: BTreeMap::new(),
+            replaced,
+            unknown: false,
             orders: stores,
             hushed,
         };
@@ -602,6 +632,7 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             keeper,
             _kept: kept,
             storing,
+            replace,
             hush,
             events,
             paused: pausing,
@@ -1055,6 +1086,19 @@ pub async fn a_failing_log_tells_what_it_stored<H: Harness>(binding: H::Binding)
     life.enter([2, 3]).await;
     books.holds(0).await;
     assert_eq!(books.told(), (Vec::from([2, 3]), Vec::new()));
+}
+
+/// A log that another takes the place of as it is read has what the other holds
+/// run, although nobody sends anything: the read that failed has the channel
+/// ask which log it is.
+pub async fn a_log_replaced_as_it_is_read_has_its_messages_run<H: Harness>(binding: H::Binding) {
+    let mut books = Books::open(binding);
+    let life = books.start::<H>(Terms::of(LEFT));
+    assert!(<H::Binding as Binding>::Channels::try_send(&books.replace, COPY).is_ok());
+    life.enter([1]).await;
+    while books.reading.next(KEY).await != Event::Ran(1) {}
+    books.holds(0).await;
+    assert_eq!(books.told(), (Vec::new(), Vec::new()));
 }
 
 /// A message whose time was over before a silo started again does not run, and
