@@ -79,7 +79,7 @@ impl Delivery<Chatter> for Heard {
     type Context = u32;
 }
 
-#[derive(Debug, Default, Clone, Dispatch)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, Dispatch)]
 pub struct Listener;
 
 impl Grain for Listener {
@@ -91,13 +91,23 @@ impl Virtual for Listener {}
 
 pub type Sink = <TokioChannels as teatro_silo::Channels>::Sender<()>;
 pub type Inbox = <TokioChannels as teatro_silo::Channels>::Receiver<()>;
-type ListenerCx = teatro_silo::Cx<Node, ListenerApi>;
+/// A silo that hosts listeners.
+pub trait Sinks: Silo + Sync {
+    /// Where its listeners report what they hear.
+    fn sink(&self) -> &Sink;
+}
 
-impl Handle<Listen, ListenerCx> for Listener {
+type ListenerCx<S> = teatro_silo::Cx<S, ListenerApi>;
+
+impl<S> Handle<Listen, ListenerCx<S>> for Listener
+where
+    S: Sinks,
+    ListenerCx<S>: Subscriptions<Chatter, ListenerApi, Heard> + Send,
+{
     async fn handle(
         &mut self,
         Listen { stream }: Listen,
-        cx: &mut ListenerCx,
+        cx: &mut ListenerCx<S>,
     ) -> Result<bool, NoReply> {
         let me = cx.id().clone();
         let context = me.key() * 10;
@@ -108,13 +118,13 @@ impl Handle<Listen, ListenerCx> for Listener {
     }
 }
 
-impl Handle<Heard, ListenerCx> for Listener {
+impl<S: Sinks> Handle<Heard, ListenerCx<S>> for Listener {
     fn handle(
         &mut self,
         _: Heard,
-        cx: &mut ListenerCx,
+        cx: &mut ListenerCx<S>,
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        let _receiver_gone = TokioChannels::try_send(&cx.silo().sink, ());
+        let _receiver_gone = TokioChannels::try_send(cx.silo().sink(), ());
         ready(Ok(()))
     }
 }
@@ -139,6 +149,12 @@ impl Silo for Node {
 
     fn config(&self) -> &SiloConfig {
         &self.config
+    }
+}
+
+impl Sinks for Node {
+    fn sink(&self) -> &Sink {
+        &self.sink
     }
 }
 
