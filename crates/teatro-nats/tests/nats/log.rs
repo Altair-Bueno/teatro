@@ -149,12 +149,20 @@ async fn waiting(log: &mut NatsLog) -> Vec<usize> {
 
 /// What every log promises, each scenario on a server of its own.
 mod of_every_log {
-    teatro_conformance::log_tests!(tokio::test, {
-        let Some(server) = super::nats().await else {
-            return;
-        };
-        async move || super::open(server.connect().await).await
-    });
+    teatro_conformance::log_tests!(
+        tokio::test,
+        {
+            let Some(server) = super::nats().await else {
+                return;
+            };
+            async move || super::open(server.connect().await).await
+        },
+        super::renew
+    );
+}
+
+async fn renew(log: &mut NatsLog) {
+    log.renew_identity().await.unwrap();
 }
 
 fn commits(sent: &str) -> bool {
@@ -423,6 +431,7 @@ async fn a_log_with_a_newer_mark_than_the_owner_learns_that_it_was_ousted(
         .build();
     let mut ousted = open_as(server.connect().await, &config).await.unwrap();
     ousted.renew_identity().await.unwrap();
+    identity(&mut ousted).await;
     jetstream.delete_stream(STREAM).await.unwrap();
     let mut owner = open(server.connect().await).await;
     let line = line(b"a");
@@ -625,6 +634,37 @@ async fn a_renewed_identity_stays(#[future(awt)] nats: Option<Server>) {
     let mut again = open(server.connect().await).await;
     assert_eq!(identity(&mut again).await, (renewed, Some(first)));
     assert_eq!(payloads(&mut again, &line).await, ["one"]);
+}
+
+/// The servers stored the new identity, but the log does not know.
+#[rstest]
+#[tokio::test]
+async fn a_log_whose_renewal_was_dropped_serves_nothing_until_it_is_asked_which_it_is(
+    #[future(awt)] nats: Option<Server>,
+) {
+    let Some(server) = nats else { return };
+    let (address, meddler) = meddling(&server).await;
+    let mut log = open(connect(address).await).await;
+    let line = line(b"a");
+    let first = stored(&mut log, &line, &["one"]).await;
+    let (old, _) = identity(&mut log).await;
+    let withheld = meddler.hold(marks);
+    select! {
+        biased;
+        renewed = log.renew_identity() => panic!("{renewed:?}"),
+        kept = withheld.kept => kept.unwrap(),
+    }
+
+    let late = ForgetEntries {
+        line: line.clone(),
+        positions: 0..=u64::MAX,
+    };
+    let refused = ask(&mut log, late).await;
+    assert!(matches!(refused, Err(LogError::Replaced)), "{refused:?}");
+    let (renewed, newest) = identity(&mut log).await;
+    assert_ne!(renewed, old);
+    assert_eq!(newest, Some(first));
+    assert_eq!(payloads(&mut log, &line).await, ["one"]);
 }
 
 #[rstest]

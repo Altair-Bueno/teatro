@@ -170,6 +170,9 @@ pub struct MessageLog {
     /// Whether a commit may have left frames that opening the file again
     /// would still recover.
     doubt: bool,
+    /// Whether the log may have another identity than the one it was asked
+    /// for last. Until it is asked again, it fails everything else.
+    renewed: bool,
 }
 
 impl fmt::Debug for MessageLog {
@@ -233,6 +236,7 @@ impl MessageLog {
             statements: Statements::new(&table, &identity),
             table: config.table().into(),
             doubt: true,
+            renewed: false,
         })
     }
 
@@ -242,16 +246,33 @@ impl MessageLog {
     /// before a silo hosts the grain, as a channel asks for the identity once
     /// it starts.
     ///
+    /// From the call on, also if it fails, the log refuses everything with
+    /// [`DatabaseError::Renewed`] until it was asked [`Identify`], so that
+    /// nothing sent to it under the old identity takes effect. Only an
+    /// [`Append`] without messages is answered as ever. Another `MessageLog`
+    /// open on the same database does not notice the renewal, and goes on
+    /// serving what was sent under the old identity.
+    ///
     /// # Errors
     ///
     /// Fails if the database cannot store it, and then the log may have
     /// either identity once opened again: call it until it succeeds.
     pub async fn renew_identity(&mut self) -> Result<ChannelId, DatabaseError> {
+        self.renewed = true;
         self.doubt = true;
         let found = self.query_one(|s| &s.renew, ()).await?;
         // Its page holds random bytes as well.
         self.doubt = false;
         channel_of(found.as_ref())
+    }
+
+    /// Fails while the log may have an identity that nobody asked for yet.
+    const fn known(&self) -> Result<(), DatabaseError> {
+        if self.renewed {
+            Err(DatabaseError::Renewed)
+        } else {
+            Ok(())
+        }
     }
 
     /// Commit over whatever a failed commit left, if one may have. Until that
@@ -306,6 +327,7 @@ impl MessageLog {
             None | Some(Value::Null) => None,
             Some(newest) => Some(unsigned(&newest)?),
         };
+        self.renewed = false;
         Ok(Identity { channel, newest })
     }
 
@@ -327,6 +349,7 @@ impl MessageLog {
         if count == 0 {
             return Ok(None);
         }
+        self.known()?;
         self.settle().await?;
         let mut sql = self.statements.append.clone();
         let mut params = Vec::with_capacity(count.saturating_mul(5));
@@ -368,6 +391,7 @@ impl MessageLog {
         )
     )]
     async fn lines(&mut self, lines: Lines) -> Result<LinePage, DatabaseError> {
+        self.known()?;
         let Lines { mut after, limit } = lines;
         let mut page = Vec::new();
         while page.len() < limit.get() {
@@ -427,6 +451,7 @@ impl MessageLog {
         )
     )]
     async fn read(&mut self, read: Read) -> Result<Vec<Logged>, DatabaseError> {
+        self.known()?;
         let Read {
             line,
             from,
@@ -475,6 +500,7 @@ impl MessageLog {
         )
     )]
     async fn forget(&mut self, forget: ForgetEntries) -> Result<(), DatabaseError> {
+        self.known()?;
         let ForgetEntries { line, positions } = forget;
         if positions.is_empty() {
             return Ok(());

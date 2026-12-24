@@ -54,6 +54,7 @@ use teatro_silo::host::HostConfig;
 use teatro_silo::shared;
 use teatro_test::Slot;
 use teatro_tokio::Tokio;
+use teatro_turso::DatabaseError;
 use teatro_turso::LogConfig;
 use teatro_turso::MessageLog;
 use turso::core::Buffer;
@@ -178,14 +179,18 @@ fn in_a_file() -> impl AsyncFnMut() -> MessageLog {
     async move || open(&path(&files, "log.db")).await
 }
 
+async fn renew(log: &mut MessageLog) {
+    log.renew_identity().await.unwrap();
+}
+
 /// What every log promises, over a database in memory.
 mod of_a_log_in_memory {
-    teatro_conformance::log_tests!(tokio::test, super::in_memory().await);
+    teatro_conformance::log_tests!(tokio::test, super::in_memory().await, super::renew);
 }
 
 /// What every log promises, over a database in a file.
 mod of_a_log_in_a_file {
-    teatro_conformance::log_tests!(tokio::test, super::in_a_file());
+    teatro_conformance::log_tests!(tokio::test, super::in_a_file(), super::renew);
 }
 
 /// A turn that is over at its first poll cannot be dropped half way, so no
@@ -420,6 +425,39 @@ async fn the_identity_is_kept_in_the_file_until_it_is_renewed() {
     assert_eq!(identity(&mut log).await, renewed);
     drop(log);
     assert_eq!(identity(&mut open(&one).await).await, renewed);
+}
+
+/// Nobody knows which identity the log has then, so it serves nothing sent
+/// before, not even once it could write again.
+#[tokio::test]
+async fn a_log_whose_renewal_failed_serves_nothing_until_it_is_asked_which_it_is() {
+    let files = files();
+    let (mut log, answers) = open_faulty(&path(&files, "log.db")).await;
+    let lamp = line(b"lamp");
+    let first = append(&mut log, batch(&lamp, 1)).await;
+    identity(&mut log).await;
+    answers.try_send(true).unwrap();
+    assert!(log.renew_identity().await.is_err());
+
+    let late = ForgetEntries {
+        line: lamp.clone(),
+        positions: 0..=u64::MAX,
+    };
+    let mut slot = Slot::default();
+    let request = late.clone().into();
+    let refused = LocalDispatch::<(), Slot>::dispatch(&mut log, request, &mut (), &mut slot).await;
+    assert!(
+        matches!(refused, Err(DatabaseError::Renewed)),
+        "{refused:?}"
+    );
+    answers.try_send(true).unwrap();
+    assert_eq!(ask(&mut log, Identify).await, Err(NoReply));
+    assert_eq!(ask(&mut log, late.clone()).await, Err(NoReply));
+
+    assert_eq!(newest(&mut log).await, first);
+    assert_eq!(read_all(&mut log, &lamp).await.len(), 1);
+    ask(&mut log, late).await.unwrap();
+    assert_eq!(read_all(&mut log, &lamp).await, []);
 }
 
 /// As a process leaves the file that died after creating the table of the

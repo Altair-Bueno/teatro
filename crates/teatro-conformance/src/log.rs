@@ -13,6 +13,10 @@
 //! Whatever opening needs to do, it does inside `open`, which panics if it
 //! cannot.
 //!
+//! [`LogApi`] has no request that gives a log a new identity, so the scenario
+//! of that is also given `renew`, which has the log under test draw one and
+//! panics if it cannot.
+//!
 //! [`log_tests!`](crate::log_tests) makes a test of each scenario.
 
 #![expect(
@@ -50,16 +54,21 @@ use teatro_test::Slot;
 ///
 /// `$test` is the attribute that runs an async test, and `$open` an expression
 /// for the `open` of one scenario, evaluated anew in each test, inside it, so
-/// it may `.await`. Each evaluation is of a log of its own.
+/// it may `.await`. Each evaluation is of a log of its own. `$renew` is one for
+/// the `renew` of the scenario that needs it.
 ///
 /// ```ignore
-/// teatro_conformance::log_tests!(tokio::test, a_fresh_log().await);
+/// teatro_conformance::log_tests!(
+///     tokio::test,
+///     a_fresh_log().await,
+///     async |log: &mut MyLog| log.renew_identity().await.unwrap(),
+/// );
 /// ```
 #[macro_export]
 macro_rules! log_tests {
-    ($test:meta, $open:expr) => {
+    ($test:meta, $open:expr, $renew:expr $(,)?) => {
         $crate::log_tests!(
-            @each $test, $open;
+            @each $test, ($open);
             entries_are_read_back_as_they_were_appended,
             an_append_of_nothing_stores_nothing,
             a_read_stops_at_its_limits_but_reads_the_first_entry_however_large,
@@ -70,12 +79,16 @@ macro_rules! log_tests {
             the_newest_position_outlives_its_entry_and_a_reopening,
             the_identity_stays_over_a_reopening,
         );
+        $crate::log_tests!(
+            @each $test, ($open, $renew);
+            a_renewed_log_fails_everything_until_it_is_asked_which_it_is,
+        );
     };
-    (@each $test:meta, $open:expr; $($scenario:ident),* $(,)?) => {
+    (@each $test:meta, $given:tt; $($scenario:ident),* $(,)?) => {
         $(
             #[$test]
             async fn $scenario() {
-                $crate::log::$scenario($open).await;
+                $crate::log::$scenario $given.await;
             }
         )*
     };
@@ -521,4 +534,66 @@ where
     drop(log);
     let mut log = open().await;
     assert_eq!(identify(&mut log).await.channel, drawn);
+}
+
+/// Once a log has a new identity, whatever was sent to the log before fails and
+/// changes nothing, until somebody asked which log this is.
+pub async fn a_renewed_log_fails_everything_until_it_is_asked_which_it_is<L>(
+    mut open: impl AsyncFnMut() -> L,
+    mut renew: impl AsyncFnMut(&mut L),
+) where
+    L: LocalDispatch<(), Slot>,
+    L::Mailbox: From<Request>,
+{
+    let (lamp, door) = (line(b"lamp"), line(b"door"));
+    let mut log = open().await;
+    let messages = alloc::vec![
+        message(&lamp, b"1"),
+        message(&door, b"2"),
+        message(&lamp, b"3"),
+    ];
+    append(&mut log, messages).await;
+    let before = identify(&mut log).await;
+    let kept = (
+        entries_of(&mut log, &lamp).await,
+        entries_of(&mut log, &door).await,
+    );
+    renew(&mut log).await;
+
+    let late = Append {
+        messages: alloc::vec![message(&lamp, b"late")],
+    };
+    assert_eq!(ask(&mut log, late).await, None, "an append was served");
+    let lines = Lines {
+        after: None,
+        limit: NonZeroUsize::MIN,
+    };
+    assert_eq!(ask(&mut log, lines).await, None, "lines were served");
+    let read = Read {
+        line: lamp.clone(),
+        from: 0,
+        entries: NonZeroUsize::MIN,
+        bytes: usize::MAX,
+    };
+    assert_eq!(ask(&mut log, read).await, None, "a read was served");
+    let late = ForgetEntries {
+        line: lamp.clone(),
+        positions: 0..=u64::MAX,
+    };
+    assert_eq!(ask(&mut log, late).await, None, "a forgetting was served");
+
+    let after = identify(&mut log).await;
+    assert_ne!(after.channel, before.channel);
+    assert_eq!(after.newest, before.newest);
+    assert_names(
+        &listing(&mut log, 1, false).await,
+        &[lamp.clone(), door.clone()],
+    );
+    assert_eq!(entries_of(&mut log, &lamp).await, kept.0);
+    assert_eq!(entries_of(&mut log, &door).await, kept.1);
+    let next = append(&mut log, alloc::vec![message(&door, b"4")]).await;
+    assert!(next > before.newest, "{next:?} after {before:?}");
+    forget(&mut log, &lamp, 0..=u64::MAX).await;
+    assert_eq!(entries_of(&mut log, &lamp).await, []);
+    assert_eq!(identify(&mut log).await.channel, after.channel);
 }

@@ -99,8 +99,9 @@ pub enum LogError {
     /// same settings or by this one. This log does not
     /// write while the mark of the other one is the last.
     TakenOver,
-    /// The stream is no longer the one the channel knows, which has to ask
-    /// for the [`Identity`] before anything else.
+    /// The stream is no longer the one the channel knows, or the log's identity
+    /// was [renewed](NatsLog::renew_identity). The channel has to ask for the
+    /// [`Identity`] before anything else.
     Replaced,
     /// A message is larger than the servers take, or the key of its grain
     /// longer than [`LogConfig::max_key_len`]. Nothing of the [`Append`] was
@@ -125,7 +126,9 @@ impl fmt::Display for LogError {
             }
             Self::OldServer => f.write_str("the log needs nats-server 2.14 or later"),
             Self::TakenOver => f.write_str("the log's stream was taken over by another silo"),
-            Self::Replaced => f.write_str("the log's stream was replaced or lost entries"),
+            Self::Replaced => f.write_str(
+                "the log has a new identity: its stream was replaced or lost entries, or it was renewed",
+            ),
             Self::TooLarge => f.write_str("a message or its key is too large for the log"),
             Self::Unreadable(at) => write!(f, "message {at} of the stream is not one of a log"),
             Self::Missing(at) => write!(f, "entry {at} of the log is missing from its stream"),
@@ -525,17 +528,21 @@ impl NatsLog {
         Ok(log)
     }
 
-    /// Draw a new identity for the log and keep it.
+    /// Draw a new identity for the log and keep it. From then on the log
+    /// refuses everything with [`LogError::Replaced`] until it was asked
+    /// [`Identify`], so that nothing sent to it under the old identity takes
+    /// effect. Only an [`Append`] without messages is answered as ever.
     ///
     /// # Errors
     ///
-    /// Fails if NATS does not store it, and then the log may have either
-    /// identity: call it until it succeeds.
+    /// Fails if NATS does not confirm it, and then the log may keep the old
+    /// identity, and serve what was sent under it, or get a new one: call it
+    /// until it succeeds.
     pub async fn renew_identity(&mut self) -> Result<ChannelId, LogError> {
         self.fence.doubt();
         let channel = self.drawn(self.fence.mark());
         self.settle(Some(channel)).await?;
-        Ok(self.fence.tell().channel)
+        Ok(channel)
     }
 
     fn drawn(&mut self, last: u64) -> ChannelId {

@@ -666,6 +666,12 @@ pub enum DatabaseError {
     Sql(turso::Error),
     /// A stored row does not have the shape this crate writes.
     Malformed,
+    /// The identity of the [`MessageLog`] was
+    /// [renewed](MessageLog::renew_identity), or may have been by a renewal
+    /// that failed. The channel has to ask for the
+    /// [`Identity`](teatro::system::log::Identity) before anything else. A
+    /// [`Database`] has no identity and never fails so.
+    Renewed,
 }
 
 impl fmt::Display for DatabaseError {
@@ -673,6 +679,7 @@ impl fmt::Display for DatabaseError {
         match self {
             Self::Sql(e) => write!(f, "database error: {e}"),
             Self::Malformed => f.write_str("malformed stored row"),
+            Self::Renewed => f.write_str("the identity of the log was renewed or may have been"),
         }
     }
 }
@@ -681,7 +688,7 @@ impl Error for DatabaseError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Sql(e) => Some(e),
-            Self::Malformed => None,
+            Self::Malformed | Self::Renewed => None,
         }
     }
 }
