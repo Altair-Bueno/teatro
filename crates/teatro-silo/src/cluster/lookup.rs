@@ -110,6 +110,7 @@ fn without<P: PartialEq>(mut silos: Vec<P>, avoided: &[&P]) -> Vec<P> {
 #[cfg(test)]
 mod tests {
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use teatro::system::Hosting::Draining;
     use teatro::system::Hosting::Open;
@@ -129,7 +130,7 @@ mod tests {
         assert_eq!(left(vec!['x', 'y']), ['x', 'y']);
         assert_eq!(left(vec![me, from]), [from], "the sender serves it");
         assert_eq!(left(vec![me]), [me]);
-        assert!(left(vec![]).is_empty());
+        assert_eq!(left(vec![]), Vec::<char>::new());
     }
 
     #[test]

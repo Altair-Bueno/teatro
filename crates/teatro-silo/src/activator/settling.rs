@@ -72,7 +72,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         };
         let settlement = match settlement {
             Settlement::Among(peers) => self.others(silo, &key, peers, sought.is_some()),
-            settlement => settlement,
+            settlement @ (Settlement::Claimed
+            | Settlement::Placed
+            | Settlement::Held(_)
+            | Settlement::Nowhere
+            | Settlement::Draining
+            | Settlement::Failed) => settlement,
         };
         let elsewhere = matches!(settlement, Settlement::Held(_) | Settlement::Among(_));
         if self.stage.draining() && !elsewhere {

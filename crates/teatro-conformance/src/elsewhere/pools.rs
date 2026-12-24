@@ -175,7 +175,9 @@ pub async fn silos_say_which_grains_each_serves_by_itself<H: Harness>(binding: H
             let locate = Locate::new(shelf, 1, counter_key(HERE));
             match claims(&one, ONE, locate).await {
                 Located::Nowhere => yard.binding.sleep(Duration::from_millis(1)).await,
-                located => break located,
+                located @ (Located::At(_) | Located::Among(_) | Located::Draining) => {
+                    break located;
+                }
             }
         };
         assert_eq!(located, Located::At(ONE));
@@ -251,7 +253,7 @@ pub async fn silent_silos_are_sent_no_more_messages_to_a_pool<H: Harness>(bindin
                 Learnt::Told(Ok(_)) => {
                     assert_eq!(yard.turn().await, (ONE, HERE, Ran::Stow(item)));
                 }
-                told => {
+                told @ (Learnt::HandedBack(_) | Learnt::Told(_)) => {
                     assert_eq!(told, Learnt::Told(Err(CallError::NoReply)));
                     doubted = true;
                     break;

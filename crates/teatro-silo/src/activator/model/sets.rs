@@ -199,7 +199,7 @@ impl Known {
                     Self::Among(peers)
                 }
             }
-            known => known,
+            known @ (Self::Nothing | Self::One(_)) => known,
         }
     }
 
@@ -232,13 +232,14 @@ impl Heard {
 /// What tells two worlds apart: what the silo knows, whether that is old,
 /// whether a question waits, for how many senders and whether for too long,
 /// how many older ones may still be answered, and the rest of the world.
-type State = (
-    (Known, bool),
-    (bool, usize, bool),
-    usize,
-    (bool, bool),
-    Budget,
-);
+type State = ((Known, bool), (bool, usize, bool), usize, Stands, Budget);
+
+/// How the silo stands with its lease and its drain.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct Stands {
+    fenced: bool,
+    leaving: bool,
+}
 
 struct World {
     silo: &'static Node,
@@ -252,8 +253,7 @@ struct World {
     /// Those the directory did not answer yet.
     questions: Vec<Question>,
     senders: Vec<Resolution<ModelApi, Node, u32>>,
-    fenced: bool,
-    leaving: bool,
+    stands: Stands,
     left: Budget,
 }
 
@@ -273,8 +273,7 @@ impl World {
             overdue: false,
             questions: Vec::new(),
             senders: Vec::new(),
-            fenced: false,
-            leaving: false,
+            stands: Stands::default(),
             left,
         }
     }
@@ -285,7 +284,7 @@ impl World {
             (self.known.clone(), self.aged),
             (self.asked.is_some(), self.senders.len(), self.overdue),
             older.count(),
-            (self.fenced, self.leaving),
+            self.stands,
             self.left,
         )
     }
@@ -326,12 +325,12 @@ impl World {
             }
         }
         if self.left.leases > 0 {
-            events.push(if self.fenced {
+            events.push(if self.stands.fenced {
                 Event::Renewal
             } else {
                 Event::Fence
             });
-            if self.hires != Hires::Elsewhere && !self.leaving {
+            if self.hires != Hires::Elsewhere && !self.stands.leaving {
                 events.push(Event::Leaves);
             }
         }
@@ -398,7 +397,7 @@ impl World {
                 let evict = Evict { key: GRAIN, peer };
                 let plan = self.activator.decide(self.silo, evict);
                 self.known = self.known.clone().without(peer);
-                self.nothing_heard(plan)?;
+                self.nothing_heard(&plan)?;
             }
             Event::Relocates { from, to } => {
                 self.left.news -= 1;
@@ -410,13 +409,15 @@ impl World {
                 let plan = self.activator.decide(self.silo, relocated);
                 self.known = match self.known.clone() {
                     Known::One(peer) if peer == from && to != THIS => Known::One(to),
-                    known => known.without(from),
+                    known @ (Known::Nothing | Known::One(_) | Known::Among(_)) => {
+                        known.without(from)
+                    }
                 };
-                self.nothing_heard(plan)?;
+                self.nothing_heard(&plan)?;
             }
             Event::Fence => {
                 self.left.leases -= 1;
-                self.fenced = true;
+                self.stands.fenced = true;
                 let waiting = self.senders.len();
                 self.activator.stand(self.silo, Standing::Fenced(NOW));
                 self.known = Known::Nothing;
@@ -426,12 +427,12 @@ impl World {
             }
             Event::Renewal => {
                 self.left.leases -= 1;
-                self.fenced = false;
+                self.stands.fenced = false;
                 self.activator.stand(self.silo, Standing::Renewed);
             }
             Event::Leaves => {
                 self.left.leases -= 1;
-                self.leaving = true;
+                self.stands.leaving = true;
                 self.activator.stand(self.silo, Standing::Leaving);
             }
         }
@@ -441,7 +442,7 @@ impl World {
         self.wrong().map_or(Ok(()), Err)
     }
 
-    fn nothing_heard(&mut self, plan: Plan<ModelApi, Node, u32>) -> Result<(), &'static str> {
+    fn nothing_heard(&mut self, plan: &Plan<ModelApi, Node, u32>) -> Result<(), &'static str> {
         if !matches!(plan, Plan::Done) || self.hear(None)?.total() > 0 {
             return Err("news of other silos did more than change what is known");
         }
@@ -457,7 +458,7 @@ impl World {
                 self.overdue = true;
             }
             Some(Slot::Elsewhere { since, .. }) => {
-                *since = NOW - TTL;
+                *since = NOW.saturating_sub(TTL);
                 self.aged = true;
             }
             Some(Slot::Active(_)) | None => {}
@@ -481,9 +482,9 @@ impl World {
         let plan = self.activator.decide(self.silo, resolve);
         let heard = self.hear(Some(plan))?;
         let asked = self.questions.len() > questions;
-        let here = self.hires == Hires::Here && !(self.leaving && foreign);
-        let leaves = self.hires == Hires::Here && self.leaving;
-        if self.fenced && !leaves {
+        let here = self.hires == Hires::Here && !(self.stands.leaving && foreign);
+        let leaves = self.hires == Hires::Here && self.stands.leaving;
+        if self.stands.fenced && !leaves {
             // Only what the directory answered since the fence is known.
             let told = heard.fenced == 1
                 || !fresh && !self.aged && matches!(&heard.sent_to[..], [to] if known.names(*to));
@@ -508,7 +509,7 @@ impl World {
             _ if waiting && !overdue => (heard.total() == 0 && !asked)
                 .then_some(())
                 .ok_or("a message did not wait for the answer under way"),
-            _ => (heard.sent_to.is_empty() && asked)
+            Known::Nothing | Known::One(_) | Known::Among(_) => (heard.sent_to.is_empty() && asked)
                 .then_some(())
                 .ok_or("a message went somewhere before the directory was asked"),
         }
@@ -541,7 +542,7 @@ impl World {
         if matches!(self.known, Known::Nothing | Known::One(THIS)) {
             let settled = if leaves {
                 heard.started
-            } else if self.fenced {
+            } else if self.stands.fenced {
                 heard.fenced
             } else if answer == Answer::Draining {
                 heard.asked_again
@@ -685,7 +686,7 @@ fn drawn(count: usize) -> [Vec<u8>; 2] {
         world.hear(Some(plan)).unwrap().sent_to
     };
     let early: Vec<_> = (0..count).flat_map(|_| ask(&mut world)).collect();
-    assert!(early.is_empty());
+    assert_eq!(early, Vec::<u8>::new());
     let settled = Settled {
         key: GRAIN,
         settlement: located(silo, Answer::Among(&[THIS, OTHER, THIRD, STRANGER]).reply()),
