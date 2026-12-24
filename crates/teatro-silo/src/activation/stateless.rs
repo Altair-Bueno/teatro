@@ -170,7 +170,14 @@ where
 }
 
 pub(super) mod shared {
-    use super::*;
+    use super::Boot;
+    use super::Host;
+    use super::HostConfig;
+    use super::HostsStateless;
+    use super::Mail;
+    use super::Of;
+    use super::Route;
+    use super::Shared;
     #[cfg(doc)]
     use crate::activation::virtual_grain::shared::host_virtual;
 
@@ -191,7 +198,13 @@ pub(super) mod shared {
 }
 
 pub(super) mod local {
-    use super::*;
+    use super::Boot;
+    use super::Host;
+    use super::HostConfig;
+    use super::HostsStateless;
+    use super::Mail;
+    use super::Of;
+    use super::Route;
     use crate::flavor::Local;
 
     /// [`shared::host_stateless`](crate::shared::host_stateless), for grains

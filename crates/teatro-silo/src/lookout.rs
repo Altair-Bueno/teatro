@@ -48,6 +48,7 @@ use crate::clock::ClockApi;
 use crate::clock::ClockFlavor;
 use crate::clock::ClockFull;
 use crate::clock::Local;
+use crate::clock::Posts;
 use crate::clock::Shared;
 use crate::clock::Told;
 use crate::clock::Wake;
@@ -533,10 +534,6 @@ trait Rouses<S: 'static, I, Q>: ClockFlavor {
     /// `rouse`, for the clock to keep.
     fn wake(rouse: Rouse<S, I, Q>) -> Box<Self::Wake>;
 
-    /// Tell the clock that the lookout did not answer, again after each
-    /// `retry` until it took that.
-    fn missed(rouse: Rouse<S, I, Q>, retry: Duration) -> impl Future<Output = ()>;
-
     /// What a clock that drains hears at once.
     fn answered() -> Self::Boxed<Told>;
 }
@@ -547,10 +544,6 @@ where
 {
     fn wake(rouse: Rouse<S, I, Q>) -> Box<<Self as ClockFlavor>::Wake> {
         Box::new(rouse)
-    }
-
-    fn missed(rouse: Rouse<S, I, Q>, retry: Duration) -> impl Future<Output = ()> {
-        clock::missed::<Self, S>(rouse.silo, Self::wake(rouse), retry)
     }
 
     fn answered() -> Self::Boxed<Told> {
@@ -564,10 +557,6 @@ where
 {
     fn wake(rouse: Rouse<S, I, Q>) -> Box<<Self as ClockFlavor>::Wake> {
         Box::new(rouse)
-    }
-
-    fn missed(rouse: Rouse<S, I, Q>, retry: Duration) -> impl Future<Output = ()> {
-        clock::missed::<Self, S>(rouse.silo, Self::wake(rouse), retry)
     }
 
     fn answered() -> Self::Boxed<Told> {
@@ -644,8 +633,8 @@ where
 
 impl<F, S, I, Q> Job<F> for Rousing<S, I, Q>
 where
-    F: Rouses<S, I, Q> + Tells<S, I, Q>,
-    S: Route<LookoutApi<I, Q>>,
+    F: Rouses<S, I, Q> + Tells<S, I, Q> + Posts<S>,
+    S: Route<ClockApi<F>> + Route<LookoutApi<I, Q>>,
     I: GrainInterface,
     Q: 'static,
 {
@@ -654,7 +643,7 @@ where
     async fn run(self) {
         let Self { rouse, retry } = self;
         if !looked::<F, S, I, Q>(rouse.silo).await {
-            F::missed(rouse, retry).await;
+            clock::missed::<F, S>(rouse.silo, F::wake(rouse), retry).await;
         }
     }
 }

@@ -23,6 +23,7 @@ use crate::binding::Route;
 use crate::clock;
 use crate::clock::ClockApi;
 use crate::clock::ClockFull;
+use crate::clock::Posts;
 use crate::clock::Wake;
 use crate::clock::WakeAt;
 use crate::cluster::Awaits;
@@ -56,10 +57,6 @@ impl<S: Route<J>, J> Woken<S> for J where
 pub(super) trait Wakes<S: 'static, J: GrainInterface>: ClockFlavor {
     /// `waking`, for the clock to keep.
     fn wake(waking: Waking<S, J>) -> Box<Self::Wake>;
-
-    /// Tell the clock that the grain of `waking` did not answer, again after
-    /// each `retry` until it took that.
-    fn missed(waking: Waking<S, J>, retry: Duration) -> impl Future<Output = ()>;
 }
 
 impl<S, J> Wakes<S, J> for Local
@@ -70,10 +67,6 @@ where
     fn wake(waking: Waking<S, J>) -> Box<<Self as ClockFlavor>::Wake> {
         Box::new(waking)
     }
-
-    fn missed(waking: Waking<S, J>, retry: Duration) -> impl Future<Output = ()> {
-        clock::missed::<Self, S>(waking.silo, Self::wake(waking), retry)
-    }
 }
 
 impl<S, J> Wakes<S, J> for Shared
@@ -83,10 +76,6 @@ where
 {
     fn wake(waking: Waking<S, J>) -> Box<<Self as ClockFlavor>::Wake> {
         Box::new(waking)
-    }
-
-    fn missed(waking: Waking<S, J>, retry: Duration) -> impl Future<Output = ()> {
-        clock::missed::<Self, S>(waking.silo, Self::wake(waking), retry)
     }
 }
 
@@ -141,8 +130,8 @@ where
 
 impl<F, S, J> Job<F> for Nudging<S, J>
 where
-    F: Wakes<S, J> + Reaches<J, S, Mail<J, S>> + Crosses<S>,
-    S: Route<J>,
+    F: Wakes<S, J> + Reaches<J, S, Mail<J, S>> + Posts<S>,
+    S: Route<J> + Route<ClockApi<F>>,
     J: Woken<S>,
 {
     type Output = ();
@@ -150,7 +139,7 @@ where
     async fn run(self) {
         let Self { waking, retry } = self;
         if !waking.answered::<F>().await {
-            F::missed(waking, retry).await;
+            clock::missed::<F, S>(waking.silo, F::wake(waking), retry).await;
         }
     }
 }

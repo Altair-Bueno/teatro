@@ -4,6 +4,7 @@ use alloc::boxed::Box;
 use core::future::Future;
 use core::future::poll_fn;
 use core::hash::Hash;
+use core::marker::PhantomData;
 use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
@@ -14,6 +15,7 @@ use teatro::GrainInterface;
 use teatro::Virtual;
 use teatro::runtime::Access;
 use teatro::runtime::Dispatch;
+use teatro::system::ETag;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 
@@ -197,6 +199,150 @@ where
     }
 }
 
+/// What the task of an activation works on, in one place that its steps
+/// borrow.
+struct Live<F, G: Grain, S: Route<Of<G>>> {
+    silo: &'static S,
+    /// The grain and its tag, once loaded: `None` again when a store refused
+    /// it, and the activation must end.
+    kept: Option<(G, Option<ETag>)>,
+    /// What the grain asked to handle before any other request.
+    first: Option<Envelope<Of<G>, S, Mail<Of<G>, S>>>,
+    /// The write that ended a batch of reads.
+    held: Option<Envelope<Of<G>, S, Mail<Of<G>, S>>>,
+    inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
+    /// Whether `inbox` takes no more.
+    closed: bool,
+    unsaved: Unsaved,
+    /// Whether any request was served.
+    served: bool,
+    retiring: Retiring<S>,
+    fence: Fencing<S>,
+    flavor: PhantomData<F>,
+}
+
+impl<F, G, S> Live<F, G, S>
+where
+    F: Runs<G, S, Mailbox = Mail<Of<G>, S>> + Reaches<StoreApi<G>, S, Mail<StoreApi<G>, S>>,
+    G: Virtual,
+    S: Route<Of<G>> + Route<StoreApi<G>>,
+    Key<G>: Hash,
+{
+    /// What to do next: end once a fence's deadline passed, flush what waited
+    /// long enough, or serve the first request, the one held back, or the next
+    /// one to arrive.
+    async fn next(&mut self) -> Next<Of<G>, S, Mail<Of<G>, S>> {
+        if self.fence.absorb() || (self.fence.fenced() && !self.closed) {
+            ChannelsOf::<S>::close(&mut self.inbox);
+            self.closed = true;
+        }
+        if self.fence.lapsed(self.silo) {
+            return Next::Fenced;
+        }
+        if self.unsaved.due(self.silo) {
+            return Next::Flush;
+        }
+        if let Some(envelope) = self.first.take().or_else(|| self.held.take()) {
+            return Next::Request(envelope);
+        }
+        next_request::<Of<G>, S>(
+            self.silo,
+            &mut self.inbox,
+            &mut self.closed,
+            self.unsaved.until,
+            &mut self.retiring,
+            &mut self.fence,
+        )
+        .await
+    }
+
+    /// Serve the grain `id` until it must end, and save what it deferred.
+    /// Whether it lost any of that.
+    async fn serve(&mut self, id: &GrainId<Of<G>>) -> bool {
+        let silo = self.silo;
+        while self.kept.is_some() {
+            let starting = self.first.is_some();
+            let mut envelope = match self.next().await {
+                Next::Request(envelope) => envelope,
+                Next::Flush => {
+                    self.flush(id).await;
+                    continue;
+                }
+                Next::Fenced if !self.fence.lapsed(silo) => continue,
+                Next::Ended | Next::Fenced => break,
+            };
+            if let Some(attempt) = envelope.take_attempt() {
+                let Some(kept) = self.kept.take() else { break };
+                let ending = (&mut self.fence, || {
+                    self.retiring.asked(&mut self.inbox, &mut self.closed)
+                });
+                let attempting = StoredTurns::<F, G, S>::attempt_turn(
+                    silo,
+                    id,
+                    kept,
+                    &mut self.unsaved,
+                    ending,
+                    attempt,
+                    envelope,
+                );
+                let (ran, kept) = Box::pin(attempting).await;
+                self.served |= ran;
+                self.kept = kept;
+                continue;
+            }
+            self.served |= !starting;
+            if envelope.expired(silo) {
+                refuse(silo, envelope);
+                continue;
+            }
+            if F::access(&envelope.request) == Access::Read {
+                let Some((grain, _)) = &self.kept else { break };
+                let mut source = Fenceable {
+                    inbox: &mut self.inbox,
+                    fence: &mut self.fence,
+                };
+                let write = Turns::<F, G, S>::read_batch::<Mail<Of<G>, S>, _>(
+                    silo,
+                    grain,
+                    ((), envelope),
+                    &mut source,
+                )
+                .await;
+                self.held = write.map(|((), envelope)| envelope);
+                continue;
+            }
+            let Some((grain, tag)) = self.kept.take() else {
+                break;
+            };
+            let turn = in_span(silo, envelope, |envelope| {
+                StoredTurns::<F, G, S>::write_turn(
+                    silo,
+                    id,
+                    grain,
+                    tag,
+                    &mut self.unsaved,
+                    &mut self.fence,
+                    envelope,
+                )
+            });
+            self.kept = turn.await;
+        }
+        let Some((grain, tag)) = self.kept.take() else {
+            return self.unsaved.lost();
+        };
+        let unsaved = core::mem::take(&mut self.unsaved);
+        Storage::<F, G, S>::save_deferred(silo, id, grain, tag, unsaved, &mut self.fence).await
+    }
+
+    /// Save the turns that were deferred.
+    async fn flush(&mut self, id: &GrainId<Of<G>>) {
+        if let Some((grain, tag)) = self.kept.take() {
+            let (unsaved, fence) = (&mut self.unsaved, &mut self.fence);
+            self.kept = Storage::<F, G, S>::flush(self.silo, id, grain, tag, unsaved, fence).await;
+        }
+    }
+}
+
 /// The task of one activation of a virtual grain `G`.
 struct Activation<G: Grain, S: Route<Of<G>>> {
     silo: &'static S,
@@ -222,158 +368,68 @@ where
         let Self {
             silo,
             key,
-            mut inbox,
+            inbox,
             lineage,
         } = self;
-        fatal(Of::<G>::NAME, async move {
-            let Lineage {
-                after,
-                done,
-                generation,
-                stop,
-                fence,
-            } = lineage;
-            let mut retiring = Retiring::<S> {
+        let Lineage {
+            after,
+            done,
+            generation,
+            stop,
+            fence,
+        } = lineage;
+        let mut live = Live::<F, G, S> {
+            silo,
+            kept: None,
+            first: None,
+            held: None,
+            inbox,
+            closed: false,
+            unsaved: Unsaved::default(),
+            served: false,
+            retiring: Retiring {
                 stop,
                 listening: true,
                 held: None,
-            };
-            let mut fence = Fencing::<S>::new(fence);
+            },
+            fence: Fencing::new(fence),
+            flavor: PhantomData,
+        };
+        fatal(Of::<G>::NAME, async move {
             follow::<S>(after).await;
             let id = GrainId::<Of<G>>::new(key.clone());
-            let Some((mut grain, mut tag)) = Storage::<F, G, S>::load(silo, &id).await else {
+            live.kept = Storage::<F, G, S>::load(silo, &id).await;
+            if live.kept.is_none() {
                 let nothing =
-                    Ending::<F, Of<G>, S>::unserved(silo, &key, inbox, None, false, false).await;
-                return Ending::<F, Of<G>, S>::end(silo, key, done, generation, nothing, false)
-                    .await;
-            };
+                    Ending::<F, Of<G>, S>::unserved(silo, &key, live.inbox, None, false, false)
+                        .await;
+                Ending::<F, Of<G>, S>::end(silo, key, done, generation, nothing, false).await;
+                drop(live.retiring);
+                return;
+            }
             #[cfg(feature = "tracing")]
             tracing::debug!(
                 target: crate::trace::GRAIN,
                 grain = Of::<G>::NAME,
                 ?key,
-                new = tag.is_none(),
+                new = live.kept.as_ref().is_some_and(|(_, tag)| tag.is_none()),
                 "grain activated"
             );
-            let mut first = fatal_call(Of::<G>::NAME, F::activated)
+            live.first = fatal_call(Of::<G>::NAME, F::activated)
                 .map(|request| Envelope::request(key.clone(), request, Some(ACTIVATED)));
-            let mut held = None;
-            let mut closed = false;
-            let mut unsaved = Unsaved::default();
-            let mut served = false;
-            let lost = loop {
-                if fence.absorb() || (fence.fenced() && !closed) {
-                    ChannelsOf::<S>::close(&mut inbox);
-                    closed = true;
-                }
-                let starting = first.is_some();
-                let next = if fence.lapsed(silo) {
-                    Next::Fenced
-                } else if unsaved.due(silo) {
-                    Next::Flush
-                } else if let Some(envelope) = first.take().or_else(|| held.take()) {
-                    Next::Request(envelope)
-                } else {
-                    next_request::<Of<G>, S>(
-                        silo,
-                        &mut inbox,
-                        &mut closed,
-                        unsaved.until,
-                        &mut retiring,
-                        &mut fence,
-                    )
-                    .await
-                };
-                let mut envelope = match next {
-                    Next::Request(envelope) => envelope,
-                    Next::Flush => {
-                        match Storage::<F, G, S>::flush(
-                            silo,
-                            &id,
-                            grain,
-                            tag,
-                            &mut unsaved,
-                            &mut fence,
-                        )
-                        .await
-                        {
-                            Some((saved, new_tag)) => {
-                                grain = saved;
-                                tag = new_tag;
-                                continue;
-                            }
-                            None => break unsaved.lost(),
-                        }
-                    }
-                    Next::Fenced if !fence.lapsed(silo) => continue,
-                    Next::Ended | Next::Fenced => {
-                        break Storage::<F, G, S>::save_deferred(
-                            silo, &id, grain, tag, unsaved, &mut fence,
-                        )
-                        .await;
-                    }
-                };
-                if let Some(attempt) = envelope.take_attempt() {
-                    let kept = (grain, tag);
-                    let ending = (&mut fence, || retiring.asked(&mut inbox, &mut closed));
-                    let attempting = StoredTurns::<F, G, S>::attempt_turn(
-                        silo,
-                        &id,
-                        kept,
-                        &mut unsaved,
-                        ending,
-                        attempt,
-                        envelope,
-                    );
-                    let (ran, kept) = Box::pin(attempting).await;
-                    served |= ran;
-                    match kept {
-                        Some(kept) => (grain, tag) = kept,
-                        None => break unsaved.lost(),
-                    }
-                    continue;
-                }
-                served |= !starting;
-                if envelope.expired(silo) {
-                    refuse(silo, envelope);
-                    continue;
-                }
-                if F::access(&envelope.request) == Access::Read {
-                    let mut source = Fenceable {
-                        inbox: &mut inbox,
-                        fence: &mut fence,
-                    };
-                    let write = Turns::<F, G, S>::read_batch::<Mail<Of<G>, S>, _>(
-                        silo,
-                        &grain,
-                        ((), envelope),
-                        &mut source,
-                    )
-                    .await;
-                    held = write.map(|((), envelope)| envelope);
-                    continue;
-                }
-                let turn = in_span(silo, envelope, |envelope| {
-                    StoredTurns::<F, G, S>::write_turn(
-                        silo,
-                        &id,
-                        grain,
-                        tag,
-                        &mut unsaved,
-                        &mut fence,
-                        envelope,
-                    )
-                });
-                match turn.await {
-                    Some(kept) => (grain, tag) = kept,
-                    None => break unsaved.lost(),
-                }
-            };
-            let leftovers =
-                Ending::<F, Of<G>, S>::unserved(silo, &key, inbox, held, served, fence.heard())
-                    .await;
+            let lost = live.serve(&id).await;
+            let fenced = live.fence.heard();
+            let leftovers = Ending::<F, Of<G>, S>::unserved(
+                silo,
+                &key,
+                live.inbox,
+                live.held,
+                live.served,
+                fenced,
+            )
+            .await;
             Ending::<F, Of<G>, S>::retire(silo, key, done, generation, leftovers, lost).await;
-            drop(retiring);
+            drop(live.retiring);
         })
     }
 }
