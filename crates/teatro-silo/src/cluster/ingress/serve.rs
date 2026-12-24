@@ -3,23 +3,41 @@
 use alloc::vec::Vec;
 use core::hash::Hash;
 
+use teatro::Anywhere;
 use teatro::GrainInterface;
+use teatro::NextTo;
+use teatro::SameAs;
 use teatro::SiloOnly;
+use teatro::Worker;
+use teatro::runtime::Decode;
+use teatro::runtime::DecodeMail;
+use teatro::runtime::DecodeRequest;
 use teatro::runtime::Encode;
+use teatro::runtime::EncodeMail;
 use teatro::runtime::Fingerprint;
 use teatro::system::Eligible;
+use teatro::system::SpawnApi;
 
 use super::Inbound;
+use super::inbound::Receives;
+use super::inbound::received;
 use crate::activator::ActivatorApi;
+use crate::attempt::Attempts;
+use crate::attempt::Carrying;
+use crate::attempt::unsettled;
 use crate::binding::Route;
 use crate::binding::Silo;
+use crate::channel::Routing;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
 use crate::cluster::Eligibility;
 use crate::cluster::FrameSize;
 use crate::config::HostConfig;
+use crate::flavor::Flavor;
+use crate::flavor::Makes;
 use crate::host::Boot;
 use crate::host::Mailbox;
+use crate::placement::Placed;
 
 /// An interface a silo serves to other silos, registered by the host of
 /// its grains.
@@ -157,163 +175,65 @@ where
     Route::<I>::host(silo).eligible(silo, codec, size)
 }
 
-macro_rules! serve {
-    (
-        $flavor:ident,
-        $handle:ident,
-        $spawn:ident :: $method:ident,
-        $task:ty,
-        $kind:ty,
-        [$($send:tt)*],
-        [$($bounds:tt)*],
-        [$($inbound:tt)*],
-        [$($network:tt)*]
-    ) => {
-        pub(in crate::cluster::ingress) mod $flavor {
-            use alloc::vec::Vec;
-            use core::hash::Hash;
-
-            use teatro::runtime::{Decode, DecodeMail, DecodeRequest, Encode, EncodeMail, Fingerprint};
-            use teatro::system::SpawnApi;
-            use teatro::{Anywhere, NextTo, SameAs, Worker};
-
-            use super::{Served, Serves, held};
-            use crate::binding::{Route, Silo, $spawn};
-            use crate::cluster::ingress::inbound::received;
-            use crate::cluster::ingress::prelude::*;
-            use crate::cluster::CodecOf;
-            use crate::host::Boot;
-            use crate::placement::Placed;
-
-            /// Which grains of `I` silo `S` advertises it may host.
-            fn eligible<I, S>(
-                silo: &'static S,
-                codec: &CodecOf<S>,
-                size: crate::cluster::FrameSize,
-            ) -> Vec<teatro::system::Eligible<BufferOf<S>>>
-            where
-                I: GrainInterface<Placement: Placed<S, I>>,
-                S: Silo,
-            {
-                <I::Placement as Placed<S, I>>::eligible(silo, codec, size)
-            }
-
-            /// Serve the grains of `I` this silo hosts to other silos, once
-            /// it joins a cluster: requests for them that links receive are
-            /// decoded and delivered, and the silo advertises the grains of
-            /// `I` that `eligibility` names. `routing` tells how the silo's
-            /// persistent channel reaches them.
-            fn serve<I, S>(
-                boot: &mut Boot<S>,
-                eligibility: crate::cluster::Eligibility<S>,
-                routing: crate::channel::Routing<S>,
-            )
-            where
-                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
-                S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Decode<I::Key>,
-                $($bounds)*
-                $($inbound)*
-            {
-                boot.serve(Served {
-                    interface: Fingerprint::interface::<I>(),
-                    version: I::VERSION,
-                    inbound: received::<$kind, I, S>,
-                    eligibility,
-                });
-                boot.route(routing);
-            }
-
-            impl<S, I> Serves<S, I, $kind> for Anywhere
-            where
-                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
-                S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
-                $($bounds)*
-                $($inbound)*
-            {
-                fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::Attempts::<$kind, I, S>::carried);
-                }
-
-                fn pinned(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, held::<I, S>, crate::attempt::unsettled::<I, S>);
-                }
-
-                fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
-                    Some(crate::cluster::hand_over::<I, S>)
-                }
-            }
-
-            impl<S, I> Serves<S, I, $kind> for Worker
-            where
-                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
-                S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
-                $($bounds)*
-                $($inbound)*
-            {
-                fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::Attempts::<$kind, I, S>::carried);
-                }
-
-                fn pinned(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, held::<I, S>, crate::attempt::unsettled::<I, S>);
-                }
-
-                fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
-                    Some(crate::cluster::hand_over::<I, S>)
-                }
-            }
-
-            impl<S, I, C> Serves<S, I, $kind> for NextTo<C>
-            where
-                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
-                S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
-                $($bounds)*
-                $($inbound)*
-            {
-                fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::Attempts::<$kind, I, S>::carried);
-                }
-
-                fn pinned(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, held::<I, S>, crate::attempt::unsettled::<I, S>);
-                }
-
-                fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
-                    Some(crate::cluster::hand_over::<I, S>)
-                }
-            }
-
-            impl<S, I, J> Serves<S, I, $kind> for SameAs<J>
-            where
-                I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
-                S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>> + Route<SpawnApi<$task>>,
-                S::Binding: $spawn,
-                CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
-                $($bounds)*
-                $($inbound)*
-            {
-                fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::Attempts::<$kind, I, S>::carried);
-                }
-
-                fn pinned(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, held::<I, S>, crate::attempt::unsettled::<I, S>);
-                }
-
-                fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
-                    Some(crate::cluster::hand_over::<I, S>)
-                }
-            }
-        }
-    };
+/// Which grains of `I` silo `S` advertises it may host.
+fn eligible<I, S>(
+    silo: &'static S,
+    codec: &CodecOf<S>,
+    size: FrameSize,
+) -> Vec<Eligible<BufferOf<S>>>
+where
+    I: GrainInterface<Placement: Placed<S, I>>,
+    S: Silo,
+{
+    <I::Placement as Placed<S, I>>::eligible(silo, codec, size)
 }
 
-each_flavor!(serve);
+/// Serve the grains of `I` this silo hosts to other silos, once it joins a
+/// cluster: requests for them that links receive are decoded and delivered,
+/// and the silo advertises the grains of `I` that `eligibility` names.
+/// `routing` tells how the silo's persistent channel reaches them.
+fn serve<F, I, S>(boot: &mut Boot<S>, eligibility: Eligibility<S>, routing: Routing<S>)
+where
+    F: Receives<I, S>,
+    I: GrainInterface,
+    S: Silo + Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
+{
+    boot.serve(Served {
+        interface: Fingerprint::interface::<I>(),
+        version: I::VERSION,
+        inbound: received::<F, I, S>,
+        eligibility,
+    });
+    boot.route(routing);
+}
+
+/// A placement that has a silo serve its grains to others, all of them in the
+/// one way their implementation of [`Serves`] tells.
+trait Travels {}
+
+impl Travels for Anywhere {}
+impl Travels for Worker {}
+impl<C> Travels for NextTo<C> {}
+impl<J> Travels for SameAs<J> {}
+
+impl<F, I, P, S> Serves<S, I, F> for P
+where
+    F: Receives<I, S> + Makes<Carrying<I, S>>,
+    I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash, Placement: Placed<S, I>>,
+    P: Travels,
+    S: Route<I, Implements: DecodeMail<CodecOf<S>> + EncodeMail<CodecOf<S>>>
+        + Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
+    CodecOf<S>: Encode<I::Key> + Decode<I::Key>,
+{
+    fn activated(boot: &mut Boot<S>) {
+        serve::<F, I, S>(boot, eligible::<I, S>, Attempts::<F, I, S>::carried);
+    }
+
+    fn pinned(boot: &mut Boot<S>) {
+        serve::<F, I, S>(boot, held::<I, S>, unsettled::<I, S>);
+    }
+
+    fn handover() -> Option<crate::cluster::Handover<I, S, crate::host::Mail<I, S>>> {
+        Some(crate::cluster::hand_over::<I, S>)
+    }
+}

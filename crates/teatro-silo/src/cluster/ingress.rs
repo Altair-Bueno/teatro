@@ -1,6 +1,5 @@
 //! The silo's ingress grain, and the functions that serve interfaces to
-//! other silos and join a cluster, stamped out for the local and the `Send`
-//! dispatch traits.
+//! other silos and join a cluster.
 
 use core::time::Duration;
 
@@ -24,77 +23,6 @@ use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Hold;
 use crate::host::Sink;
-
-/// Hands `$stamp` the parameters of each flavor, once for `local` and once
-/// for `shared`: the children of this module stamp out their flavors with it.
-macro_rules! each_flavor {
-    ($stamp:ident) => {
-        $stamp!(
-            local,
-            LocalHandle,
-            SpawnLocal::spawn_local,
-            crate::binding::LocalTask,
-            crate::flavor::Local,
-            [],
-            [],
-            [],
-            []
-        );
-
-        $stamp!(
-            shared,
-            Handle,
-            Spawn::spawn,
-            crate::binding::SendTask,
-            crate::flavor::Shared,
-            [+ Send],
-            [
-                S: Sync,
-                ChannelsOf<S>: crate::binding::SendChannels,
-                <S::Binding as crate::binding::Binding>::Sleep: Send,
-                crate::host::ReplySender<S>: Send,
-                crate::host::ReplyReceiver<S>: Send,
-                crate::host::Finished<S>: Send,
-                crate::host::DeadlineReceiver<S>: Send,
-                crate::host::Done<S>: Send,
-                crate::host::Stop<S>: Send,
-                crate::host::Mailbox<teatro::system::LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-                crate::host::Mailbox<teatro::system::DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-                crate::host::Mailbox<crate::cluster::CallsApi<S>, S>: Send,
-                Envelope<crate::cluster::CallsApi<S>, S>: Send,
-            ]
-        ,
-            [
-                I::Key: Send,
-                crate::host::Mail<I, S>: Send,
-                Envelope<crate::ActivatorApi<I, S, crate::host::Mail<I, S>>, S>: Send,
-                crate::host::Mailbox<I, S, crate::host::Mail<I, S>>: Send,
-                crate::host::Mailbox<crate::ActivatorApi<I, S, crate::host::Mail<I, S>>, S>: Send,
-                crate::host::Resolution<I, S, crate::host::Mail<I, S>>: Send,
-                crate::host::Resolver<I, S, crate::host::Mail<I, S>>: Send,
-            ]
-        ,
-            [
-                crate::host::Inbox<crate::cluster::CallsApi<S>, S>: Send,
-                crate::host::Asks<S>: Send,
-                crate::host::Inbox<teatro::system::IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-                Calls<S>: Send + Sync,
-                <crate::cluster::CallsApi<S> as GrainInterface>::Request: Send,
-            ]
-        );
-    };
-}
-
-/// What the lists of `each_flavor` name, for the flavor modules of the
-/// children.
-mod prelude {
-    pub(super) use teatro::GrainInterface;
-
-    pub(super) use crate::cluster::BufferOf;
-    pub(super) use crate::cluster::PeerOf;
-    pub(super) use crate::host::ChannelsOf;
-    pub(super) use crate::host::Envelope;
-}
 
 /// A flavour that carries what a frame passes through on its way: what the
 /// calls grain, the links and the ingress of a silo read.
