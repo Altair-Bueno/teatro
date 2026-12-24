@@ -204,6 +204,14 @@ fn tight() -> Plan {
     }
 }
 
+/// `plan`, for a silo that gives up after `response_timeout` and pauses a
+/// fifth of that before a retry.
+fn giving_up_after(response_timeout: Duration, mut plan: Plan) -> Plan {
+    plan.response_timeout = response_timeout;
+    plan.cluster.fenced_retry = response_timeout / 5;
+    plan
+}
+
 /// A silo that sends requests to `peer`, one after the other: each leaves
 /// once `peer` answered the one before.
 async fn sender_to(peer: &Peer) -> Site {
@@ -254,10 +262,8 @@ async fn full_grains_refuse(mut host: Receiver) {
     assert_eq!(sender.losses.next().await.loss, Loss::Refused);
     // The frame waits for room as long as its sender waits for an answer:
     // one that gives up soon sends it, over a link that is already open.
-    let waits_briefly = Plan {
-        response_timeout: ROOM,
-        ..one_by_one()
-    };
+    // It also needs its last message answered in time.
+    let waits_briefly = giving_up_after(Duration::from_secs(3), one_by_one());
     let mut hasty = self::sender(&host.me, waits_briefly).await;
     assert!(hasty.caller.post(InKept, NOBODYS, 0).await);
     hasty.losses.next().await;
@@ -268,7 +274,8 @@ async fn full_grains_refuse(mut host: Receiver) {
     assert_eq!(lost.origin, Some(hasty.me));
     running.pass();
     assert_eq!(host.turns.next().await.pass(), 2);
-    assert!(sender.caller.post(InKept, KEY, 4).await);
+    // From the sender of message 3, so that 3, were it kept, would run first.
+    assert!(hasty.caller.post(InKept, KEY, 4).await);
     assert_eq!(host.turns.next().await.pass(), 4, "the refused message ran");
     assert_eq!(
         (sender.losses.rest(), hasty.losses.rest()),
@@ -346,10 +353,7 @@ async fn servers_stop(mut host: Receiver) {
     // The frames that wait at the server wait out their sender's response
     // timeout: theirs is short, but not that of the one that is to run.
     let first = sender(&host.me, Plan::default()).await;
-    let waits_briefly = Plan {
-        response_timeout: ROOM,
-        ..Plan::default()
-    };
+    let waits_briefly = giving_up_after(ROOM, Plan::default());
     let mut sender = sender(&host.me, waits_briefly).await;
     assert!(first.caller.post(InKept, KEY, 0).await);
     let running = host.turns.next().await;

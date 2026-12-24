@@ -216,7 +216,9 @@ fn tonic_config() -> TonicConfig {
 async fn start(plan: Plan) -> Started {
     let listener = Listener::bind(&tonic_config(), teatro_tokio::seed().unwrap()).unwrap();
     let me = listener.me().clone();
-    let cluster = ClusterConfig::builder().maybe_name(plan.name).build();
+    let mut cluster = ClusterConfig::builder().maybe_name(plan.name).build();
+    // A silo that gives up soon retries soon too.
+    cluster.fenced_retry = cluster.fenced_retry.min(plan.response_timeout / 5);
     let etcd = EtcdConfig::builder()
         .endpoints(vec![plan.endpoint])
         .cluster("crash")

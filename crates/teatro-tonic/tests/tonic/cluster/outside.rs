@@ -127,7 +127,17 @@ const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0be902b7-
 /// The response timeout of a silo whose test waits for it to pass: longer
 /// than [`super::HASTY`], as its first request to a border also opens the TLS
 /// connection to it.
-const HASTY: Duration = Duration::from_secs(2);
+const HASTY: Duration = Duration::from_secs(3);
+
+/// What a silo that gives up after [`HASTY`] does its own way. It pauses a
+/// fifth of that before a retry.
+fn hasty() -> Setup {
+    Setup {
+        cluster: ClusterConfig::builder().fenced_retry(HASTY / 5).build(),
+        response_timeout: HASTY,
+        ..Setup::default()
+    }
+}
 
 /// What a border's handler answers.
 type Verdict = Result<Option<Frame<Bytes, Peer>>, NotTaken>;
@@ -758,11 +768,7 @@ async fn calls_of_a_silo_outside_take_their_replies_from_the_answers() {
 async fn an_answer_that_is_no_reply_to_its_call_completes_no_call() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
-    let setup = Setup {
-        response_timeout: HASTY,
-        ..Setup::default()
-    };
-    let (silo, _losses) = outsider_as(&border.me, &settings, setup).await;
+    let (silo, _losses) = outsider_as(&border.me, &settings, hasty()).await;
     let honest = asking(silo, 1);
     let honest_asked = border.next().await;
     let awaited = honest_asked.call();
@@ -873,15 +879,10 @@ async fn callers_hear_soon_why_a_border_did_not_take_their_message() {
 /// its settings, until the time of its message runs out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_draining_border_is_asked_again_at_a_pace_until_the_deadline() {
-    let pace = Duration::from_millis(200);
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
-    let cluster = ClusterConfig::builder().fenced_retry(pace).build();
-    let setup = Setup {
-        cluster,
-        response_timeout: HASTY,
-        ..Setup::default()
-    };
+    let setup = hasty();
+    let pace = setup.cluster.fenced_retry;
     let (silo, _losses) = outsider_as(&border.me, &settings, setup).await;
     let mut call = asking(silo, 1);
     let mut attempts = 0_u32;
@@ -1231,11 +1232,7 @@ async fn a_status_that_does_not_decode_is_only_a_frame_not_taken() {
 async fn a_call_that_a_border_never_answers_is_given_up() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
-    let setup = Setup {
-        response_timeout: HASTY,
-        ..Setup::default()
-    };
-    let (silo, _losses) = outsider_as(&border.me, &settings, setup).await;
+    let (silo, _losses) = outsider_as(&border.me, &settings, hasty()).await;
     let mute = asking(silo, 1);
     let mut held = border.next().await;
     assert_eq!(mute.await.unwrap(), Err(CallError::NoReply));

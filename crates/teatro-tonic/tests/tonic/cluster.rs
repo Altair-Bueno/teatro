@@ -786,9 +786,11 @@ fn reporting(me: Peer, lost: UnboundedSender<Undeliverable<Peer>>) -> (&'static 
     build(me, false, None, &localhost(), Some(lost))
 }
 
-/// A [`node`] that hosts nothing and gives up after [`HASTY`].
+/// A [`node`] that hosts nothing and gives up after [`HASTY`], with a pause
+/// before a retry that fits several times in that.
 fn hasty(me: Peer) -> (&'static Node, Boot<Node>) {
     let setup = Setup {
+        cluster: ClusterConfig::builder().fenced_retry(HASTY / 5).build(),
         response_timeout: HASTY,
         ..Setup::default()
     };

@@ -227,7 +227,8 @@ fn start(
     start_with(binding, elsewhere, RESPONSE_TIMEOUT)
 }
 
-/// [`start`] a silo that gives up after `response_timeout`.
+/// [`start`] a silo that gives up after `response_timeout`, and pauses a fifth
+/// of that before a retry.
 fn start_with(
     binding: &TokioLocal,
     elsewhere: Option<Peer>,
@@ -249,7 +250,9 @@ fn start_with(
         me: me.clone(),
         codec: Postcard,
         seed: teatro_tokio::seed().unwrap(),
-        config: ClusterConfig::default(),
+        config: ClusterConfig::builder()
+            .fenced_retry(response_timeout / 5)
+            .build(),
         links: local::pin_all(&mut boot, config(), TonicLink::new(me.clone(), &settings)),
         directory: local::pin_all(&mut boot, config(), Always(elsewhere)),
     };
