@@ -410,10 +410,11 @@ async fn within<T>(
 ///
 /// An [`Append`] is one atomic batch. nats-server takes 1,000 messages in one
 /// by default; a larger one fails as a whole and stores nothing. The channel
-/// puts everything that waits into one [`Append`], so raise the limit
-/// (`max_batch_size` in the `limits` of the servers' `jetstream` block) where
-/// more messages may wait at a time. A message with its headers may be as
-/// large as `max_payload` of the servers, 1 MB by default.
+/// sends at most `ReplayConfig::append_entries` messages in one, 1,000 by
+/// default as well. Keep that no higher than the servers' limit,
+/// `max_batch_size` in the `limits` of their `jetstream` block. A message with
+/// its headers may be as large as `max_payload` of the servers, 1 MB by
+/// default.
 ///
 /// The log holds the position and size of every entry in memory, but not the
 /// entry, and lists the stream once as it opens.
