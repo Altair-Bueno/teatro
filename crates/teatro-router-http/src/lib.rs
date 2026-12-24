@@ -1,7 +1,255 @@
-//! The HTTP front-end of [`teatro-router`](teatro_router): a border binding
-//! on `axum` that terminates bearer tokens.
+//! The HTTP front-end of [`teatro-router`](teatro_router): it lets programs
+//! that are not silos call grains over HTTP, with a bearer token.
 //!
-//! See [`front`] for the requests it takes and what it answers.
+//! Pick it for clients such as web pages, scripts and phones. Silos outside
+//! the domain (the cluster whose silos trust each other) use
+//! `teatro-router-tonic` instead.
+//!
+//! # Opening the front
+//!
+//! A border silo hosts the router's sessions and plugs next to its grains.
+//! [`front`] then makes an `axum` router of what it exports. This one lets the
+//! holder of a JSON Web Token with the scope `counter:add` add to any counter.
+//!
+//! ```no_run
+//! use core::time::Duration;
+//! use std::sync::Arc;
+//!
+//! use jsonwebtoken::Algorithm;
+//! use jsonwebtoken::DecodingKey;
+//! use serde::Deserialize;
+//! use serde::Serialize;
+//! use teatro::Dispatch;
+//! use teatro::grain::Grain;
+//! use teatro::grain::Handle;
+//! use teatro::grain::Virtual;
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::Anywhere;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro::time::Clock;
+//! use teatro_postcard::Postcard;
+//! use teatro_router::authenticate::AuthenticateApi;
+//! use teatro_router::authorize::AttributeTable;
+//! use teatro_router::authorize::AttributesApi;
+//! use teatro_router::authorize::AuthorizeApi;
+//! use teatro_router::authorize::Grant;
+//! use teatro_router::authorize::GrantsFromSubject;
+//! use teatro_router::authorize::KeyRule;
+//! use teatro_router::border::Exports;
+//! use teatro_router::border::RouterConfig;
+//! use teatro_router::border::SessionsApi;
+//! use teatro_router::border::pin_sessions;
+//! use teatro_router_http::HttpConfig;
+//! use teatro_router_http::front;
+//! use teatro_router_token::GrantTable;
+//! use teatro_router_token::TokenAuthenticator;
+//! use teatro_router_token::TokenAuthenticatorConfig;
+//! use teatro_router_token::TokenKey;
+//! use teatro_silo::Binding;
+//! use teatro_silo::Boot;
+//! use teatro_silo::Host;
+//! use teatro_silo::HostConfig;
+//! use teatro_silo::MemoryStores;
+//! use teatro_silo::SendTask;
+//! use teatro_silo::Silo;
+//! use teatro_silo::SiloConfig;
+//! use teatro_silo::Standalone;
+//! use teatro_silo::Stored;
+//! use teatro_silo::StoredConfig;
+//! use teatro_silo::shared;
+//! use teatro_tokio::Tokio;
+//! use teatro_tokio::TokioChannels;
+//!
+//! #[teatro::interface(
+//!     name = "doc.counter",
+//!     version = 1,
+//!     key = u32,
+//!     placement = Anywhere,
+//!     derive(Serialize, Deserialize),
+//! )]
+//! trait CounterApi {
+//!     fn add(n: u32) -> u32;
+//! }
+//!
+//! #[derive(Clone, Default, Dispatch)]
+//! struct Counter {
+//!     total: u32,
+//! }
+//!
+//! impl Grain for Counter {
+//!     type Interface = CounterApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Virtual for Counter {}
+//!
+//! impl<C: Send> Handle<Add, C> for Counter {
+//!     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
+//!         self.total += add.n;
+//!         Ok(self.total)
+//!     }
+//! }
+//!
+//! /// Names this border, apart from any other of the same silo.
+//! struct Plant;
+//!
+//! struct Edge {
+//!     binding: Tokio,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<SendTask>, Self>,
+//!     counters: Stored<Counter, Self>,
+//!     authenticate: Host<AuthenticateApi<Plant>, Self>,
+//!     authorize: Host<AuthorizeApi<Plant>, Self>,
+//!     attributes: Host<AttributesApi<Plant>, Self>,
+//!     sessions: Host<SessionsApi<TokioChannels, Plant>, Self>,
+//! }
+//!
+//! impl Silo for Edge {
+//!     type Binding = Tokio;
+//!     type Cluster = Standalone;
+//!
+//!     fn binding(&self) -> &Tokio {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//! }
+//!
+//! // Tokens expire, so the authenticator reads the time since the Unix epoch.
+//! impl Clock for Edge {
+//!     type Instant = Duration;
+//!
+//!     fn now(&self) -> Duration {
+//!         self.binding.since_epoch().unwrap_or_default()
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Edge {
+//!     SpawnApi<SendTask> => spawner,
+//!     stored CounterApi = Counter => counters,
+//!     AuthenticateApi<Plant> => authenticate,
+//!     AuthorizeApi<Plant> => authorize,
+//!     AttributesApi<Plant> => attributes,
+//!     SessionsApi<TokioChannels, Plant> => sessions,
+//! });
+//!
+//! fn authenticator(
+//!     secret: &[u8],
+//! ) -> Result<TokenAuthenticator<Plant>, jsonwebtoken::errors::Error> {
+//!     let add = Grant::call::<CounterApi, Add>(KeyRule::Any);
+//!     let config = TokenAuthenticatorConfig::builder()
+//!         .keys(vec![TokenKey {
+//!             id: None,
+//!             algorithm: Algorithm::HS256,
+//!             key: DecodingKey::from_secret(secret)?,
+//!         }])
+//!         .issuers(vec!["https://issuer.example".into()])
+//!         .audiences(vec!["plant".into()])
+//!         .grants(GrantTable::new().scope("counter:add", add))
+//!         .build();
+//!     Ok(TokenAuthenticator::new(config))
+//! }
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let router = RouterConfig::default();
+//!     let exports = Arc::new(Exports::new().call::<CounterApi, Add, _>(Postcard));
+//!     let config = HostConfig::default;
+//!     let mut boot = Boot::new();
+//!     let silo: &'static Edge = Box::leak(Box::new(Edge {
+//!         binding: Tokio::new(tokio::runtime::Handle::current()),
+//!         config: SiloConfig::default(),
+//!         spawner: shared::spawner(&mut boot, config()),
+//!         counters: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
+//!         authenticate: shared::pin_all(&mut boot, config(), authenticator(b"secret")?),
+//!         authorize: shared::pin_all(&mut boot, config(), GrantsFromSubject::new()),
+//!         attributes: shared::pin_all(&mut boot, config(), AttributeTable::new()),
+//!         sessions: pin_sessions::<Plant, _>(&mut boot, config(), router, &exports),
+//!     }));
+//!     let _running = boot.start(silo)?;
+//!
+//!     // Plain HTTP on the loopback interface, for a proxy that ends TLS.
+//!     let app = front::<Plant, _>(silo, router, exports, HttpConfig::default());
+//!     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
+//!     axum::serve(listener, app).await?;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Requests
+//!
+//! Two endpoints, both `POST`, with the message's payload as the body, in the
+//! codec of the [`Exports`]:
+//!
+//! - `/call/{interface}/{message}/{key}` calls the message and answers `200 OK`
+//!   with its encoded reply;
+//! - `/send/{interface}/{message}/{key}` sends it one way and answers `202
+//!   Accepted` once the silo took it.
+//!
+//! `interface` and `message` are the wire names of the exported message, such
+//! as `doc.counter` and `doc.counter.add`, and `key` is the grain's
+//! encoded key in hexadecimal. A body longer than [`HttpConfig::max_body`] is
+//! refused with `413 Payload Too Large`.
+//!
+//! # Tokens and sessions
+//!
+//! Every request carries its token as `Authorization: Bearer <token>`. The
+//! border's authentication plug says whether it is good, such as the
+//! `TokenAuthenticator` of `teatro-router-token`. The session of a request is
+//! keyed by the digest of its token ([`session_of`]), so tokens with different
+//! grants never share a session.
+//!
+//! A request whose token replaces an earlier one names that one in the
+//! [`teatro-refreshes`](REFRESHES) header. The earlier token's session then
+//! takes the new token's subject before the request runs, so narrower grants
+//! hold at once for both tokens. A refresh as another identity is refused. The
+//! replaced token is served, with the narrower grants, only until its session
+//! has to authenticate again, at the latest after
+//! [`RouterConfig::reauthenticate_every`].
+//! From then on it answers `401`.
+//!
+//! The header is a service to honest clients, not a way to enforce narrower
+//! grants: a client that leaves it out keeps what the earlier token grants. To
+//! take that away before the token expires, have the authentication plug
+//! refuse the token, and call
+//! [`reauthenticate`](teatro_router::border::reauthenticate).
+//!
+//! # Responses
+//!
+//! | Status | When |
+//! |---|---|
+//! | `400 Bad Request` | the key is not hexadecimal, or the key or payload does not decode |
+//! | `401 Unauthorized` | no bearer token, a token refused, or a session that closed, as when its token expired or was replaced |
+//! | `401 Unauthorized` with `error="insufficient_user_authentication"` in `WWW-Authenticate` | the token may do this only after a person confirms ([RFC 9470](https://www.rfc-editor.org/rfc/rfc9470)); the same token is challenged again while its session keeps that answer |
+//! | `403 Forbidden` | the message is not exported, or the token does not grant it for this key |
+//! | `413 Payload Too Large` | the body is longer than [`HttpConfig::max_body`] |
+//! | `425 Too Early` | the request came in TLS early data, as its `Early-Data` header says |
+//! | `502 Bad Gateway` | the message may have run: the turn of a call failed, the response timeout passed, or nobody knows whether the message, a one-way one included, reached the grain |
+//! | `503 Service Unavailable` | the border silo drains, a capacity of the router was reached, no grain could be reached, or the grain had no room, on any silo of the domain: the message never ran, so sending it again is safe |
+//!
+//! # What the front does not do
+//!
+//! - **It ends no TLS.** Serve it behind TLS, which keeps a third party from
+//!   replaying requests, so plain HTTP does not qualify, and neither does TLS
+//!   early data (0-RTT). Whatever ends TLS has to refuse early data, or mark
+//!   each request it takes from it with `Early-Data: 1`
+//!   ([RFC 8470](https://www.rfc-editor.org/rfc/rfc8470)). Such a request
+//!   reaches no session, and its client sends it again once the handshake is
+//!   complete.
+//! - It verifies no token and grants nothing itself. The border's plugs do.
+//! - It limits no connections and no request rate. Do that in front of it.
+//!   [`RouterConfig`] bounds what the sessions hold.
+//!
+//! # Stopping
+//!
+//! [Drain](teatro_silo::Running::drain) the border silo while the HTTP server
+//! still runs, then shut the server down gracefully. The drain ends once the
+//! requests that the sessions took before they heard of it have their answers.
+//! The server still has to write those, and the `503` of requests refused
+//! since, which may come just after the drain ended. See
+//! [`pin_sessions`](teatro_router::border::pin_sessions).
 #![no_std]
 
 extern crate alloc;
@@ -93,68 +341,11 @@ pub fn session_of(token: &[u8]) -> SessionKey {
     SessionKey(Sha256::digest(token).to_vec())
 }
 
-/// The HTTP front-end of the border `B` of the silo `silo`: a border binding
-/// that terminates bearer tokens and hands each request to its session as a
-/// frame. Serve it with any `axum` server, behind TLS.
+/// The routes of the front of the border `B` of `silo`, to serve with any
+/// `axum` server behind TLS.
 ///
-/// TLS is what keeps a third party from replaying requests, so plain HTTP
-/// does not qualify, and neither does TLS early data (0-RTT). Whatever
-/// terminates TLS has to refuse early data, or mark each request it takes
-/// from it with `Early-Data: 1`
-/// ([RFC 8470](https://www.rfc-editor.org/rfc/rfc8470)). Such a request
-/// reaches no session, and its client sends it again once the handshake is
-/// complete.
-///
-/// To stop a border, [drain](teatro_silo::Running::drain) its silo while the
-/// HTTP server still runs, then shut the server down gracefully. The drain
-/// ends once the requests that the sessions took before they heard of it
-/// have their answers. The server still has to write those, and the `503` of
-/// requests refused since, which may come just after the drain ended. See
-/// [`pin_sessions`](teatro_router::border::pin_sessions).
-///
-/// Two endpoints, both `POST`, with the body the message's payload in the
-/// codec of `exports`:
-///
-/// - `/call/{interface}/{message}/{key}` calls the message and answers `200 OK`
-///   with its encoded reply;
-/// - `/send/{interface}/{message}/{key}` sends it one way and answers `202
-///   Accepted` once the silo took it.
-///
-/// `interface` and `message` are the wire names of the exported message,
-/// such as `hvac.device` and `hvac.device.switch`, and `key` is the grain's
-/// encoded key in hexadecimal.
-///
-/// Every request carries its token as `Authorization: Bearer <token>`. Its
-/// session is keyed by the digest of the token ([`session_of`]), so tokens
-/// with different grants never share a session. A request whose token
-/// replaces an earlier one names that one in the `teatro-refreshes`
-/// header: the earlier token's session then takes the new token's subject
-/// before the request runs, so narrower grants hold at once for both
-/// tokens; a refresh as another identity is refused.
-///
-/// The header is a service to honest clients, not a way to enforce
-/// narrower grants: a client that leaves it out keeps what the earlier
-/// token grants. To take that away before the token expires, have the
-/// authentication plug refuse the token, as the `TokenAuthenticator` of
-/// `teatro-router-token` tells, and call
-/// [`reauthenticate`](teatro_router::border::reauthenticate).
-///
-/// A replaced token is served, with the narrower grants, only until its
-/// session has to authenticate again, at the latest after
-/// [`RouterConfig::reauthenticate_every`]. From then on it answers `401`, so a
-/// client goes on with the new token.
-///
-/// What else it answers:
-///
-/// | Status | When |
-/// |---|---|
-/// | `400 Bad Request` | the key is not hexadecimal, or the key or payload does not decode |
-/// | `401 Unauthorized` | no bearer token, a token refused, or a session that closed, as when its token expired or was replaced |
-/// | `401 Unauthorized` with `error="insufficient_user_authentication"` in `WWW-Authenticate` | the token may do this only after a person confirms ([RFC 9470](https://www.rfc-editor.org/rfc/rfc9470)); the same token is challenged again while its session keeps that answer |
-/// | `403 Forbidden` | the message is not exported, or the token does not grant it for this key |
-/// | `425 Too Early` | the request came in TLS early data, as its `Early-Data` header says |
-/// | `502 Bad Gateway` | the message may have run: the turn of a call failed, the response timeout passed, or nobody knows whether the message, a one-way one included, reached the grain |
-/// | `503 Service Unavailable` | the border silo drains, a capacity of the router was reached, no grain could be reached, or the grain had no room, on any silo of the domain: the message never ran, so sending it again is safe |
+/// The [crate page](crate) shows how to open it, and says what it takes and
+/// what it answers.
 pub fn front<B: 'static, S: Front<B>>(
     silo: &'static S,
     router: RouterConfig,
