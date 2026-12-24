@@ -118,7 +118,7 @@ A decision that no longer stands is replaced, not annotated. Open and unbuilt wo
 
 ### Who hears what
 
-What becomes of a message that no turn answered. "Hears" is what the caller's `Result` or the grain waiting for the outcome of a `call_into` gets; a one-way message is told to its sender, as `Undelivered`, while the send still waits, and to [`Silo::undelivered`](../crates/teatro-silo/src/binding.rs) of the silo that gave it up after that.
+What becomes of a message that no turn answered. "Hears" is what the caller's `Result` or the grain waiting for the outcome of a `call_into` gets; a one-way message is told to its sender, as `Undelivered`, while the send still waits, and to [`Silo::undelivered`](../crates/teatro-silo/src/silo.rs) of the silo that gave it up after that.
 
 | What happened                                                                                                                                 | A call, or its outcome, hears                                                                         | A one-way message is                                                               |
 | --------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |

@@ -1,3 +1,5 @@
+//! Where state is kept.
+
 use alloc::fmt;
 use alloc::vec::Vec;
 use core::convert::Infallible;
@@ -30,8 +32,8 @@ use teatro::system::ScanApi;
 use teatro::system::ScanPage;
 use teatro::system::StoreApi;
 
-use crate::stored::Scans;
-use crate::stored::Stores;
+pub use crate::stored::Scans;
+pub use crate::stored::Stores;
 
 type Key<G> = GrainId<<G as Grain>::Interface>;
 

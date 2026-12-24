@@ -57,7 +57,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 - **10. Repeated helpers.** `Turns::query`, `run_virtual` and `run_pinned` in `activation/` (`turns.rs`, `virtual_grain.rs`, `pinned.rs`) keep their own loops, and some `poll_fn(poll_recv)` copies could use `Channels::recv`. `run_stateless` and `run_pool` stay separate by design. **Waits:** a change that has to be made in more than one of the copies.
 - **5. Pinned grains carry their interface's requests.** `pin`, `pin_all` and `pool` return a `Host` of those requests, so their grains cannot be routed `as Grain` (a type error, nothing silent) and cannot set reminders with private messages. Recommended: have them carry the route's `Mail`, as `host_virtual` does. **Waits:** a pinned grain that needs a private message.
-- **18. `routes!` accepts only single-path bounds** (`binding.rs`). A bound such as `Future<Output = ()> + 'static` needs hand-written `Route` impls. **Waits:** a bound that `routes!` refuses.
+- **18. `routes!` accepts only single-path bounds** (`silo.rs`). A bound such as `Future<Output = ()> + 'static` needs hand-written `Route` impls. **Waits:** a bound that `routes!` refuses.
 - **19. Limits of the topic and stored-grain bundles.** A topic takes at most eight subscriber types, a bundle always hosts its own store, and `Stores` and `Stored` are one letter apart. Recommended: a `host_stored` variant taking an existing store host, when needed. **Waits:** a bundle that must share a store.
 - **43. An allocator passed to the silo.** Parked until `allocator_ext` is stable, since today it would pay off only on embedded targets and platforms should behave alike. **Waits:** a stable `allocator_ext`.
 

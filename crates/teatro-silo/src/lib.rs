@@ -201,7 +201,7 @@ mod activation;
 mod activator;
 mod attempt;
 mod backlog;
-mod binding;
+pub mod binding;
 mod channel;
 mod clock;
 mod cluster;
@@ -213,7 +213,7 @@ mod driver;
 mod flavor;
 mod growing;
 mod held_back;
-mod host;
+pub mod host;
 mod lookout;
 #[doc(hidden)]
 pub mod pace;
@@ -231,212 +231,364 @@ pub mod reexport {
 }
 mod reminders;
 mod schedule;
-mod seed;
+pub mod seed;
 mod spawner;
 #[cfg(test)]
 mod still;
-mod store;
+pub mod store;
 mod stored;
 mod topic;
 #[cfg(feature = "tracing")]
 pub mod trace;
 mod tuple;
 
+#[doc(hidden)]
 pub use activation::HostRemote;
+#[doc(hidden)]
 pub use activation::HostsStateless;
+#[doc(hidden)]
 pub use activation::HostsVirtual;
+#[doc(hidden)]
 pub use activation::Pins;
+#[doc(hidden)]
 pub use activation::PinsAll;
+#[doc(hidden)]
 pub use activation::Pools;
 pub use activation::local;
 pub use activation::shared;
+#[doc(hidden)]
 pub use activator::Activator;
+#[doc(hidden)]
 pub use activator::ActivatorApi;
+#[doc(hidden)]
 pub use activator::Drain;
+#[doc(hidden)]
 pub use activator::Evict;
+#[doc(hidden)]
 pub use activator::Fence;
+#[doc(hidden)]
 pub use activator::Handing;
+#[doc(hidden)]
 pub use activator::Offer;
+#[doc(hidden)]
 pub use activator::Overdue;
+#[doc(hidden)]
 pub use activator::Parked;
+#[doc(hidden)]
 pub use activator::Question;
+#[doc(hidden)]
 pub use activator::Relocated;
+#[doc(hidden)]
 pub use activator::Resolve;
+#[doc(hidden)]
 pub use activator::Retired;
+#[doc(hidden)]
 pub use activator::Settled;
+#[doc(hidden)]
 pub use activator::Settlement;
+#[doc(hidden)]
 pub use binding::Binding;
-pub use binding::Capacity;
+#[doc(hidden)]
 pub use binding::Channels;
+#[doc(hidden)]
 pub use binding::LocalTask;
+#[doc(hidden)]
 pub use binding::Recv;
-pub use binding::Route;
+#[doc(hidden)]
 pub use binding::SendChannels;
+#[doc(hidden)]
 pub use binding::SendTask;
-pub use binding::Silo;
+#[doc(hidden)]
 pub use binding::Spawn;
+#[doc(hidden)]
 pub use binding::SpawnLocal;
 pub use channel::Channel;
 pub use channel::ChannelApi;
+#[doc(hidden)]
 pub use channel::Delete;
+#[doc(hidden)]
 pub use channel::Keep;
+#[doc(hidden)]
 pub use channel::Through;
+#[doc(hidden)]
 pub use channel::Turn;
+#[doc(hidden)]
 pub use channel::Watch;
+#[doc(hidden)]
 pub use clock::Asking;
 pub use clock::Clock;
 pub use clock::ClockApi;
 pub use clock::ClockConfig;
 pub use clock::ClockFlavor;
+#[doc(hidden)]
 pub use clock::ClockFull;
+#[doc(hidden)]
 pub use clock::Ended;
 pub use clock::Flush;
 pub use clock::Flushed;
+#[doc(hidden)]
 pub use clock::Local;
 pub use clock::Missed;
+#[doc(hidden)]
 pub use clock::Settle;
+#[doc(hidden)]
 pub use clock::Shared;
 pub use clock::Sleeping;
 pub use clock::Slots;
+#[doc(hidden)]
 pub use clock::Tick;
 pub use clock::Told;
 pub use clock::Wake;
 pub use clock::WakeAt;
+#[doc(hidden)]
 pub use cluster::Abandoned;
+#[doc(hidden)]
 pub use cluster::Answer;
 pub use cluster::Awaits;
+#[doc(hidden)]
 pub use cluster::Board;
 pub use cluster::BufferOf;
+#[doc(hidden)]
 pub use cluster::Callee;
+#[doc(hidden)]
 pub use cluster::Calls;
+#[doc(hidden)]
 pub use cluster::CallsApi;
 pub use cluster::Cluster;
 pub use cluster::CodecOf;
+#[doc(hidden)]
 pub use cluster::Connects;
+#[doc(hidden)]
 pub use cluster::Decoder;
+#[doc(hidden)]
 pub use cluster::Directory;
+#[doc(hidden)]
 pub use cluster::Expect;
+#[doc(hidden)]
 pub use cluster::Forget;
 pub use cluster::FrameSize;
+#[doc(hidden)]
 pub use cluster::GivenBack;
+#[doc(hidden)]
 pub use cluster::Ingress;
+#[doc(hidden)]
 pub use cluster::Ingresses;
 pub use cluster::Joining;
+#[doc(hidden)]
 pub use cluster::Landed;
+#[doc(hidden)]
 pub use cluster::Links;
+#[doc(hidden)]
 pub use cluster::Load;
+#[doc(hidden)]
 pub use cluster::Loss;
 pub use cluster::Network;
 pub use cluster::PeerOf;
+#[doc(hidden)]
 pub use cluster::Replies;
+#[doc(hidden)]
 pub use cluster::Seeks;
 pub use cluster::Sends;
+#[doc(hidden)]
 pub use cluster::Serves;
+#[doc(hidden)]
 pub use cluster::Sort;
+#[doc(hidden)]
 pub use cluster::Sound;
 pub use cluster::Standalone;
+#[doc(hidden)]
 pub use cluster::TimeOut;
+#[doc(hidden)]
 pub use cluster::Undeliverable;
+#[doc(hidden)]
 pub use cluster::Unencodable;
 pub use cluster::pick_advertiser;
 pub use config::ClusterConfig;
+#[doc(hidden)]
 pub use config::DrainConfig;
 pub use config::FiringConfig;
+#[doc(hidden)]
 pub use config::HostConfig;
 pub use config::Pacing;
+#[doc(hidden)]
 pub use config::PoolConfig;
 pub use config::RemindersConfig;
 pub use config::ReplayConfig;
 pub use config::ScanConfig;
+#[doc(hidden)]
 pub use config::SiloConfig;
+#[doc(hidden)]
 pub use context::Awaiting;
+#[doc(hidden)]
 pub use context::Client;
+#[doc(hidden)]
 pub use context::Cx;
+#[doc(hidden)]
 pub use context::Declined;
+#[doc(hidden)]
 pub use context::LocalPending;
+#[doc(hidden)]
 pub use context::Responder;
+#[doc(hidden)]
 pub use context::SendPending;
+#[doc(hidden)]
 pub use crash::Fatal;
+#[doc(hidden)]
 pub use crash::fatal;
+#[doc(hidden)]
 pub use driver::LocalDriver;
+#[doc(hidden)]
 pub use driver::LocalTasks;
+#[doc(hidden)]
 pub use flavor::Flavor;
 pub use flavor::SharedRoute;
 pub use flavor::SharedSilo;
 pub use growing::encode_growing;
+#[doc(hidden)]
 pub use host::Ask;
+#[doc(hidden)]
 pub use host::Asker;
+#[doc(hidden)]
 pub use host::Asks;
-pub use host::Boot;
+#[doc(hidden)]
+pub use host::Capacity;
+#[doc(hidden)]
 pub use host::DeadlineReceiver;
+#[doc(hidden)]
 pub use host::DeadlineSender;
+#[doc(hidden)]
 pub use host::Done;
-pub use host::Drained;
+#[doc(hidden)]
 pub use host::Envelope;
-pub use host::Fencer;
+#[doc(hidden)]
 pub use host::Finished;
+#[doc(hidden)]
 pub use host::Host;
+#[doc(hidden)]
 pub use host::Inbox;
+#[doc(hidden)]
 pub use host::Mail;
+#[doc(hidden)]
 pub use host::Mailbox;
-pub use host::NotStarted;
+#[doc(hidden)]
 pub use host::Reply;
+#[doc(hidden)]
 pub use host::ReplyReceiver;
+#[doc(hidden)]
 pub use host::ReplySender;
+#[doc(hidden)]
 pub use host::Resolution;
+#[doc(hidden)]
 pub use host::Resolved;
+#[doc(hidden)]
 pub use host::Resolver;
-pub use host::Running;
+#[doc(hidden)]
 pub use host::Sight;
+#[doc(hidden)]
 pub use host::Standing;
+#[doc(hidden)]
 pub use host::StandingReceiver;
+#[doc(hidden)]
 pub use host::StandingSender;
+#[doc(hidden)]
 pub use host::Stop;
+#[doc(hidden)]
 pub use host::Stopper;
+#[doc(hidden)]
 pub use host::Teller;
+#[doc(hidden)]
 pub use host::Viewer;
+#[doc(hidden)]
+pub use lifecycle::Boot;
+#[doc(hidden)]
+pub use lifecycle::Drained;
+#[doc(hidden)]
+pub use lifecycle::Fencer;
+#[doc(hidden)]
+pub use lifecycle::NotStarted;
+#[doc(hidden)]
+pub use lifecycle::Running;
+#[doc(hidden)]
 pub use lookout::Look;
 pub use lookout::Lookout;
+#[doc(hidden)]
 pub use lookout::LookoutApi;
+#[doc(hidden)]
 pub use lookout::Paged;
+#[doc(hidden)]
 pub use lookout::Rest;
+#[doc(hidden)]
 pub use lookout::Woken;
+#[doc(hidden)]
 pub use placement::Placed;
+#[doc(hidden)]
 pub use reminders::Arm;
+#[doc(hidden)]
 pub use reminders::ArmEncoded;
+#[doc(hidden)]
 pub use reminders::Delivery;
+#[doc(hidden)]
 pub use reminders::Disarm;
+#[doc(hidden)]
 pub use reminders::Due;
+#[doc(hidden)]
 pub use reminders::Fired;
+#[doc(hidden)]
 pub use reminders::Firing;
+#[doc(hidden)]
 pub use reminders::NotArmed;
 pub use reminders::ReminderFront;
 pub use reminders::ReminderHosts;
 pub use reminders::Reminders;
 pub use reminders::RemindersApi;
+#[doc(hidden)]
 pub use seed::Domain;
+#[doc(hidden)]
 pub use seed::Draws;
+#[doc(hidden)]
 pub use seed::Seed;
+#[doc(hidden)]
+pub use silo::Route;
+#[doc(hidden)]
+pub use silo::Silo;
+#[doc(hidden)]
 pub use spawner::Refused;
+#[doc(hidden)]
 pub use spawner::Spawner;
+#[doc(hidden)]
 pub use store::MemoryScanner;
+#[doc(hidden)]
 pub use store::MemoryStore;
+#[doc(hidden)]
 pub use store::MemoryStores;
+#[doc(hidden)]
 pub use stored::Scans;
+#[doc(hidden)]
 pub use stored::Stored;
+#[doc(hidden)]
 pub use stored::StoredConfig;
+#[doc(hidden)]
 pub use stored::Stores;
+#[doc(hidden)]
 pub use teatro::runtime::activated;
+#[doc(hidden)]
 pub use topic::Fanout;
+#[doc(hidden)]
 pub use topic::FanoutApi;
 pub use topic::Forwards;
 pub use topic::Publisher;
+#[doc(hidden)]
 pub use topic::Reaches;
+#[doc(hidden)]
 pub use topic::Spread;
 pub use topic::Stream;
 pub use topic::Subscribers;
 pub use topic::TopicBuilder;
 pub use topic::TopicConfig;
 pub use topic::TopicHosts;
+#[doc(hidden)]
 pub use tuple::Append;
+#[doc(hidden)]
 pub use tuple::Prepend;
+pub mod lifecycle;
+pub mod silo;

@@ -138,11 +138,11 @@ Scenarios of E: messages of one silo reach every silo that pools the key within 
 
 | Piece | Content                                                                                                         | Files                                                                            |
 | ----- | --------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| F     | `SubjectsApi` and `Route::subjects` with `over`                                                                 | teatro-system, new `subjects.rs`; teatro-silo `binding.rs`                       |
+| F     | `SubjectsApi` and `Route::subjects` with `over`                                                                 | teatro-system, new `subjects.rs`; teatro-silo `silo.rs`                          |
 | G     | Listen after the claim, cease before the release; `Resolved::Subject` and the way back to the directory; places | teatro-silo `activator/`, `activation/`, `delivery/message.rs`, `cluster/calls/` |
 | H     | `NatsSubjects`, sharing receipts and headers with the link                                                      | teatro-nats, new `subjects.rs`; `link.rs`, `listener.rs`                         |
 | I     | Subjects in memory for the kit, and a scenario for each row of the step table                                   | teatro-conformance `kit/`, new `subjects.rs`                                     |
 
 H must first show with two clustered servers what the table assumes and the NATS documentation does not state: that a message under way during an unsubscribe is dropped without a word, and how long the subscription of a hung client lasts.
 
-**Part 3, if someone needs it.** `QueueApi` and its route first (teatro-system, teatro-silo `binding.rs`); then the sending side (teatro-silo `delivery/`), the pool that asks (`activation/pinned.rs`), the stream (teatro-nats, new `queue.rs`) and the scenarios side by side. It shares the handling of streams with items 182 and 184, so build it after those.
+**Part 3, if someone needs it.** `QueueApi` and its route first (teatro-system, teatro-silo `silo.rs`); then the sending side (teatro-silo `delivery/`), the pool that asks (`activation/pinned.rs`), the stream (teatro-nats, new `queue.rs`) and the scenarios side by side. It shares the handling of streams with items 182 and 184, so build it after those.
