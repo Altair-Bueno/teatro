@@ -43,8 +43,6 @@ macro_rules! each_flavor {
             [],
             [],
             [],
-            [],
-            [],
             []
         );
 
@@ -104,7 +102,6 @@ macro_rules! each_flavor {
                 Envelope<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
                 crate::host::Mailbox<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
             ],
-            [],
             [
                 ChannelsOf<S>: crate::binding::SendChannels,
                 Envelope<crate::ActivatorApi<I, S, Mail<I, S>>, S>: Send,
@@ -165,7 +162,6 @@ macro_rules! each_flavor {
                 Envelope<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
                 crate::host::Mailbox<teatro::system::DirectoryApi<crate::BufferOf<S>, crate::PeerOf<S>>, S>: Send,
             ],
-            [],
             [
                 S: Sync,
                 <S::Binding as Binding>::Sleep: Send,
@@ -230,11 +226,9 @@ macro_rules! flavor {
         $kind:ty,
         [$($extra:tt)*],
         [$($activated:tt)*],
-        [$($spawner:tt)*],
         [$($reach:tt)*],
         [$($stored:tt)*],
         [$($interface:tt)*],
-        [$($pool:tt)*],
         [$($handback:tt)*]
     ) => {
         #[doc = $doc]

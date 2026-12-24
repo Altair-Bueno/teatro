@@ -10,11 +10,9 @@ macro_rules! stored_turns {
         $kind:ty,
         [$($extra:tt)*],
         [$($activated:tt)*],
-        [$($spawner:tt)*],
         [$($reach:tt)*],
         [$($stored:tt)*],
         [$($interface:tt)*],
-        [$($pool:tt)*],
         [$($handback:tt)*]
     ) => {
         pub(in crate::activation) mod $flavor {
