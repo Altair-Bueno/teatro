@@ -1,408 +1,440 @@
-//! The activator's turn, and the tasks that stop and start activations,
-//! stamped out for the local and the `Send` dispatch traits.
+//! The activator's turn, and how it has activations stopped and started.
 
+use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::future::Future;
+use core::future::poll_fn;
+use core::hash::Hash;
+use core::marker::PhantomData;
+use core::mem::take;
+use core::pin::pin;
+use core::task::Poll;
+use core::time::Duration;
 
+use futures_util::future::Either;
 use teatro::GrainInterface;
+use teatro::Handle;
+use teatro::LocalHandle;
+use teatro::Message;
+use teatro::runtime::Encode;
+use teatro::runtime::Fingerprint;
+use teatro::system::Claim;
+use teatro::system::DirectoryApi;
+use teatro::system::Spawn as Run;
+use teatro::system::SpawnApi;
 
+use super::Activator;
+use super::ActivatorApi;
 use super::Active;
 use super::Asking;
-use crate::binding::Silo;
+use super::Decide;
+use super::Holds;
+use super::Plan;
+use super::Question;
+use super::Seed;
+use super::directory::Directory;
+use super::directory::HandingOver;
+use super::directory::Settling;
+use super::directory::SpawnerOf;
+use super::directory::claimed;
+use super::directory::encoded_key;
+use super::directory::located;
+use super::directory::lookup;
+use crate::binding::Binding;
+use crate::binding::Channels as _;
+use crate::binding::LocalTask;
+use crate::binding::Route;
+use crate::binding::SendChannels;
+use crate::binding::SendTask;
+use crate::cluster::BufferOf;
+use crate::cluster::CodecOf;
+use crate::cluster::Loss;
+use crate::cluster::PeerOf;
+use crate::context::Cx;
+use crate::delivery::Delivery;
+use crate::delivery::give_up;
+use crate::flavor::Carries;
+use crate::flavor::Flavor;
+use crate::flavor::Heard;
+use crate::flavor::Local;
+use crate::flavor::Makes;
+use crate::flavor::Reaches;
+use crate::flavor::Shared;
+use crate::flavor::Told;
+use crate::host::Activate;
+use crate::host::Ask;
+use crate::host::Asker;
+use crate::host::ChannelsOf;
+use crate::host::Done;
+use crate::host::Envelope;
+use crate::host::Inbox;
+use crate::host::Mail;
+use crate::host::Mailbox;
+use crate::host::ReplyReceiver;
+use crate::host::ReplySender;
+use crate::host::Resolution;
+use crate::host::Resolver;
+use crate::host::Standing;
+use crate::host::StandingReceiver;
+use crate::host::Stopper;
 
-/// What a turn awaits once it planned.
-enum Step<I: GrainInterface, S: Silo, Q: 'static, W, A> {
-    Done,
-    Start(W, I::Key, Active<I, S, Q>, Vec<Asking<I, S, Q>>),
-    StartEach(I::Key, Vec<Asking<I, S, Q>>, Option<A>),
-    Ask(A),
+/// The activator of `I` on silos `S` whose tasks are those of `F`.
+type ActivatorOf<F, I, S> = Activator<I, S, <F as Flavor>::Boxed<()>, Mail<I, S>>;
+
+type SeedOf<I, S> = Seed<I, S, Mail<I, S>>;
+type ActiveOf<I, S> = Active<I, S, Mail<I, S>>;
+type AskingOf<I, S> = Asking<I, S, Mail<I, S>>;
+
+/// What a turn awaits once it planned: `W` for the spawner to take an
+/// activation, and `A`, if any, for the directory to take a message.
+enum Step<I: GrainInterface, S: Route<I>, W, A> {
+    Start(W, I::Key, ActiveOf<I, S>, Vec<AskingOf<I, S>>),
+    StartEach(I::Key, Vec<AskingOf<I, S>>, Option<A>),
+    Ask(Option<A>),
 }
 
-macro_rules! dispatch {
-    ($handle:ident, $task:ty, $flavor:ident, $kind:ty, [$($send:tt)*], [$($bounds:tt)*], [$($key:tt)*], [$($mail:tt)*]) => {
-        mod $flavor {
-            use alloc::boxed::Box;
-            use alloc::vec::Vec;
-            use alloc::vec;
-            use core::convert::Infallible;
-            use core::future::Future;
-            use core::hash::Hash;
-            use core::task::Poll;
-            use core::time::Duration;
+/// The turns of the activator of `I` on silos `S`, whose futures stay on the
+/// current thread when `F` is [`Local`], or may move between threads when it is
+/// [`Shared`].
+struct Turns<F, I, S>(PhantomData<(F, I, S)>);
 
-            use teatro::Message;
-            use teatro::runtime::Encode;
-            use teatro::runtime::Fingerprint;
-            use teatro::system::Claim;
-            use teatro::system::Spawn as Run;
-
-            use crate::activator::Active;
-            use crate::activator::Asking;
-            use crate::activator::Decide;
-            use crate::activator::Holds;
-            use crate::activator::Plan;
-            use crate::activator::Question;
-            use crate::activator::Seed;
-            use crate::activator::directory::claimed;
-            use crate::activator::directory::$flavor::ask_directory;
-            use crate::activator::directory::$flavor::boxed;
-            use crate::activator::directory::$flavor::hand_over;
-            use crate::activator::directory::$flavor::release;
-            use crate::activator::directory::encoded_key;
-            use crate::activator::directory::located;
-            use crate::activator::directory::lookup;
-            use crate::activator::prelude::*;
-            use crate::activator::turn::Step;
-            use crate::binding::Channels as _;
-            use crate::binding::Route;
-            use crate::cluster::CodecOf;
-            use crate::context::Cx;
-            use crate::host::Standing;
-
-            /// Await `work`, fencing every activation as soon as a fence
-            /// arrives meanwhile rather than at the next turn, and tell when
-            /// the claims of the earliest such fence lapse.
-            fn fencing<'a, I, S, Q, W>(
-                this: &'a mut Activator<I, S, $task, Q>,
-                silo: &'static S,
-                work: W,
-            ) -> impl Future<Output = (W::Output, Option<Duration>)> $($send)* + use<'a, I, S, Q, W>
-            where
-                I: GrainInterface<Key: Hash>,
-                Q: 'static,
-                S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
-                W: Future $($send)* + 'a,
-                $($bounds)*
-                $($key)*
-                $($mail)*
-            {
-                async move {
-                    let mut work = core::pin::pin!(work);
-                    let mut fenced = None::<Duration>;
-                    let mut listening = true;
-                    loop {
-                        let fences = &mut this.fences;
-                        let next = core::future::poll_fn(|cx| {
-                            if listening
-                                && let Poll::Ready(fence) = ChannelsOf::<S>::poll_recv(fences, cx)
-                            {
-                                return Poll::Ready(Err(fence));
-                            }
-                            work.as_mut().poll(cx).map(Ok)
-                        })
-                        .await;
-                        match next {
-                            Ok(output) => return (output, fenced),
-                            Err(Some(standing)) => {
-                                if let Standing::Fenced(lapse) = standing {
-                                    fenced = Some(fenced.map_or(lapse, |before| before.min(lapse)));
-                                }
-                                this.stand(silo, standing);
-                            }
-                            Err(None) => listening = false,
-                        }
-                    }
+impl<F, I, S> Turns<F, I, S>
+where
+    F: Makes<Settling<I, S>>
+        + Makes<HandingOver<I, S>>
+        + Carries<Told<S>, ChannelsOf<S>>
+        + Carries<Ask<S>, ChannelsOf<S>>
+        + Carries<Done<S>, ChannelsOf<S>>
+        + Reaches<SpawnerOf<F>, S, Mail<SpawnerOf<F>, S>>,
+    I: GrainInterface<Key: Hash>,
+    S: Route<I> + Route<SpawnerOf<F>>,
+    CodecOf<S>: Encode<I::Key>,
+{
+    /// Await `work`, fencing every activation as soon as a fence arrives
+    /// meanwhile rather than at the next turn, and tell when the claims of the
+    /// earliest such fence lapse.
+    async fn fencing<W: Future>(
+        this: &mut ActivatorOf<F, I, S>,
+        silo: &'static S,
+        work: W,
+    ) -> (W::Output, Option<Duration>) {
+        let mut work = pin!(work);
+        let mut fenced = None::<Duration>;
+        let mut listening = true;
+        loop {
+            let arriving = &mut this.fences;
+            let next = poll_fn(|cx| {
+                if listening && let Poll::Ready(fence) = ChannelsOf::<S>::poll_recv(arriving, cx) {
+                    return Poll::Ready(Err(fence));
                 }
-            }
-
-            /// Have the activations that still hand requests on hold each drain
-            /// of `asking`.
-            async fn ask_to_hold<S>(silo: &'static S, asking: Holds<S>)
-            where
-                S: Route<SpawnApi<$task>>,
-                $($bounds)*
-            {
-                for (stopper, done) in asking {
-                    let sending = crate::delivery::Delivery::<$kind>::offer_for(silo, stopper, None, done, |done| done);
-                    let _ended = sending.await;
+                work.as_mut().poll(cx).map(Ok)
+            })
+            .await;
+            match next {
+                Ok(output) => return (output, fenced),
+                Err(Some(standing)) => {
+                    if let Standing::Fenced(lapse) = standing {
+                        fenced = Some(fenced.map_or(lapse, |before| before.min(lapse)));
+                    }
+                    this.stand(silo, standing);
                 }
+                Err(None) => listening = false,
             }
+        }
+    }
 
-            /// Drop the senders `turned_away`, give up every message queued in
-            /// `abandoned`, and tell `asker`, the activator's own, which hears it
-            /// as this turn runs, unless every message was
-            /// [expendable](crate::host::Sink::expendable). An attempt among the
-            /// messages goes unanswered, as whoever keeps its messages tries again.
-            ///
-            /// Of the senders it is told before they are dropped, for a drain that
-            /// waits for the activator no more and may look at any time, and again
-            /// after, for one that begins meanwhile.
-            fn give_up_abandoned<I, S, Q>(
-                silo: &'static S,
-                turned_away: Vec<Asking<I, S, Q>>,
-                abandoned: Vec<crate::host::Inbox<I, S, Q>>,
-                asker: Asker<S>,
-            ) -> impl Future<Output = ()> $($send)* + use<I, S, Q>
-            where
-                I: GrainInterface<Key: Hash>,
-                Q: 'static,
-                S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
-                CodecOf<S>: Encode<I::Key>,
-                $($bounds)*
-                $($key)*
-                $($mail)*
-            {
-                async move {
-                    let now = || crate::binding::Binding::now(silo.binding());
-                    let mut gave_up = None;
-                    if !turned_away.is_empty() {
-                        let (asker, at) = (asker.clone(), now());
-                        let telling = crate::delivery::Delivery::<$kind>::offer_for(silo, asker, None, at, Ask::GaveUp);
-                        let _activator_gone = telling.await;
-                        drop(turned_away);
-                        gave_up = Some(now());
-                    }
-                    for mut inbox in abandoned {
-                        ChannelsOf::<S>::close(&mut inbox);
-                        while let Some(envelope) = ChannelsOf::<S>::recv(&mut inbox).await {
-                            if envelope.is_attempt() {
-                                continue;
-                            }
-                            let loss = crate::cluster::Loss::Refused;
-                            let expendable = envelope.sink.expendable();
-                            crate::delivery::give_up::<I, S>(silo, envelope, None, loss);
-                            if !expendable {
-                                gave_up = Some(now());
-                            }
-                        }
-                    }
-                    if let Some(at) = gave_up {
-                        let telling = crate::delivery::Delivery::<$kind>::offer_for(silo, asker, None, at, Ask::GaveUp);
-                        let _activator_gone = telling.await;
-                    }
+    /// Have the activations that still hand requests on hold each drain of
+    /// `asking`.
+    async fn ask_to_hold(silo: &'static S, asking: Holds<S>) {
+        for (stopper, done) in asking {
+            let _ended = Delivery::<F>::offer_for(silo, stopper, None, done, |done| done).await;
+        }
+    }
+
+    /// Drop the senders `turned_away`, give up every message queued in
+    /// `abandoned`, and tell `asker`, the activator's own, which hears it as
+    /// this turn runs, unless every message was
+    /// [expendable](crate::host::Sink::expendable). An attempt among the
+    /// messages goes unanswered, as whoever keeps its messages tries again.
+    ///
+    /// Of the senders it is told before they are dropped, for a drain that
+    /// waits for the activator no more and may look at any time, and again
+    /// after, for one that begins meanwhile.
+    async fn give_up_abandoned(
+        silo: &'static S,
+        turned_away: Vec<AskingOf<I, S>>,
+        abandoned: Vec<Inbox<I, S, Mail<I, S>>>,
+        asker: Asker<S>,
+    ) {
+        let now = || silo.binding().now();
+        let mut gave_up = None;
+        if !turned_away.is_empty() {
+            let (asker, at) = (asker.clone(), now());
+            let _activator_gone =
+                Delivery::<F>::offer_for(silo, asker, None, at, Ask::GaveUp).await;
+            drop(turned_away);
+            gave_up = Some(now());
+        }
+        for mut inbox in abandoned {
+            ChannelsOf::<S>::close(&mut inbox);
+            while let Some(envelope) = ChannelsOf::<S>::recv(&mut inbox).await {
+                if envelope.is_attempt() {
+                    continue;
                 }
-            }
-
-            /// Hand the activation that starts from `seed` to the silo's spawner,
-            /// or `seed` back when that did not take it.
-            fn spawning<I, S, Q>(
-                this: &Activator<I, S, $task, Q>,
-                silo: &'static S,
-                seed: Seed<I, S, Q>,
-            ) -> impl Future<Output = Result<(), Seed<I, S, Q>>> $($send)* + use<I, S, Q>
-            where
-                I: GrainInterface<Key: Hash>,
-                Q: 'static,
-                S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
-                CodecOf<S>: Encode<I::Key>,
-                $($bounds)*
-                $($key)*
-                $($mail)*
-            {
-                let activate = this.activate;
-                crate::delivery::Delivery::<$kind>::forward::<SpawnApi<$task>, S, _>(
-                    silo,
-                    (),
-                    seed,
-                    None,
-                    move |key, seed: Seed<I, S, Q>| {
-                        let Seed { key: of, inbox, lineage, .. } = seed;
-                        Envelope::internal(key, Run(activate(silo, of, inbox, lineage)).into())
-                    },
-                )
-            }
-
-            /// Wait until the spawner took the activation `active` of `key`, and
-            /// answer `replies` with it.
-            fn start<'a, I, S, Q>(
-                this: &'a mut Activator<I, S, $task, Q>,
-                silo: &'static S,
-                spawning: impl Future<Output = Result<(), Seed<I, S, Q>>> $($send)* + 'a,
-                (key, active, replies): (I::Key, Active<I, S, Q>, Vec<Asking<I, S, Q>>),
-            ) -> impl Future<Output = ()> $($send)* + 'a
-            where
-                I: GrainInterface<Key: Hash>,
-                Q: 'static,
-                S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
-                CodecOf<S>: Encode<I::Key>,
-                $($bounds)*
-                $($key)*
-                $($mail)*
-            {
-                async move {
-                    match fencing(this, silo, spawning).await {
-                        (Ok(()), fenced) => {
-                            this.absorb(silo);
-                            let fenced = match (fenced, this.lapse) {
-                                (Some(during), Some(now)) => Some(during.min(now)),
-                                (during, now) => during.or(now),
-                            };
-                            this.started(silo, key, active, &replies, fenced);
-                        }
-                        (Err(seed), fenced) => {
-                            let unclaimed = this.unstarted(silo, seed, active.claim, fenced);
-                            if let Some((key, claim)) = unclaimed {
-                                let releasing = release::<I, S>(silo, key, claim);
-                                let ((), _fenced) = fencing(this, silo, releasing).await;
-                            }
-                        }
-                    }
-                }
-            }
-
-            /// Start an activation of the stateless grain `key` for each of
-            /// `replies` still waited for.
-            fn start_each<'a, I, S, Q>(
-                this: &'a mut Activator<I, S, $task, Q>,
-                silo: &'static S,
-                key: I::Key,
-                replies: Vec<Asking<I, S, Q>>,
-            ) -> impl Future<Output = ()> $($send)* + 'a
-            where
-                I: GrainInterface<Key: Hash>,
-                Q: 'static,
-                S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
-                CodecOf<S>: Encode<I::Key>,
-                $($bounds)*
-                $($key)*
-                $($mail)*
-            {
-                async move {
-                    for reply in replies {
-                        if !reply.waits() {
-                            continue;
-                        }
-                        let (seed, active) = this.seed(silo, key.clone(), None, None);
-                        let spawning = spawning(this, silo, seed);
-                        start(this, silo, spawning, (key.clone(), active, vec![reply])).await;
-                    }
-                }
-            }
-
-            fn turn<I, S, Q>(
-                this: &mut Activator<I, S, $task, Q>,
-                silo: &'static S,
-                plan: Plan<I, S, Q>,
-            ) -> impl Future<Output = Result<(), Infallible>> $($send)*
-            where
-                I: GrainInterface<Key: Hash>,
-                Q: 'static,
-                S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
-                CodecOf<S>: Encode<I::Key>,
-                $($bounds)*
-                $($key)*
-                $($mail)*
-            {
-                let step: Step<I, S, Q, _, $task> = match plan {
-                    Plan::Done => Step::Done,
-                    Plan::Start(seed, active, replies) => {
-                        let key = seed.key.clone();
-                        Step::Start(spawning(this, silo, seed), key, active, replies)
-                    }
-                    Plan::StartEach(key, replies) => Step::StartEach(key, replies, None),
-                    Plan::Claim(key, claim) => match encoded_key::<I, S>(silo, &key) {
-                        Some(encoded) => Step::Ask(boxed(Box::pin(ask_directory::<I, S, Q, _>(
-                            silo,
-                            key,
-                            Claim::<BufferOf<S>, PeerOf<S>>::new(
-                                Fingerprint::interface::<I>(),
-                                encoded,
-                                claim,
-                            ),
-                            claimed::<S>,
-                            (Question::Claim(claim), None),
-                        )))),
-                        None => {
-                            this.slots.remove(&key);
-                            Step::Done
-                        }
-                    },
-                    Plan::Locate(key, question) => match encoded_key::<I, S>(silo, &key) {
-                        Some(encoded) => Step::Ask(boxed(Box::pin(ask_directory::<I, S, Q, _>(
-                            silo,
-                            key,
-                            lookup::<I, S>(encoded),
-                            located::<S>,
-                            (question, None),
-                        )))),
-                        None => {
-                            this.slots.remove(&key);
-                            Step::Done
-                        }
-                    },
-                    Plan::Seek(key, question, by, late) => {
-                        let asking = encoded_key::<I, S>(silo, &key).map(|encoded| {
-                            boxed(Box::pin(ask_directory::<I, S, Q, _>(
-                                silo,
-                                key.clone(),
-                                lookup::<I, S>(encoded),
-                                located::<S>,
-                                (question, Some(by)),
-                            )))
-                        });
-                        if asking.is_none() {
-                            this.slots.remove(&key);
-                        }
-                        Step::StartEach(key, late, asking)
-                    }
-                    Plan::Release(key, claim) => {
-                        Step::Ask(boxed(Box::pin(release::<I, S>(silo, key, claim))))
-                    }
-                    Plan::Hand(key, claim, question) => match encoded_key::<I, S>(silo, &key) {
-                        Some(encoded) => {
-                            let handing = hand_over::<I, S, Q>(silo, key, encoded, (claim, question));
-                            Step::Ask(boxed(Box::pin(handing)))
-                        }
-                        None => {
-                            this.slots.remove(&key);
-                            Step::Done
-                        }
-                    },
-                };
-                async move {
-                    if !this.abandoned.is_empty() || !this.turned_away.is_empty() {
-                        let turned_away = core::mem::take(&mut this.turned_away);
-                        let abandoned = core::mem::take(&mut this.abandoned);
-                        let asker = this.asker.clone();
-                        let giving_up = Box::pin(give_up_abandoned::<I, S, Q>(silo, turned_away, abandoned, asker));
-                        let ((), _fenced) = fencing(this, silo, giving_up).await;
-                    }
-                    match step {
-                        Step::Done => {}
-                        Step::Ask(asking) => {
-                            let ((), _fenced) = fencing(this, silo, asking).await;
-                        }
-                        Step::Start(spawning, key, active, replies) => {
-                            start(this, silo, spawning, (key, active, replies)).await;
-                        }
-                        Step::StartEach(key, replies, asking) => {
-                            start_each(this, silo, key, replies).await;
-                            if let Some(asking) = asking {
-                                let ((), _fenced) = fencing(this, silo, asking).await;
-                            }
-                        }
-                    }
-                    let asking = core::mem::take(&mut this.asking);
-                    let ((), _fenced) = fencing(this, silo, ask_to_hold::<S>(silo, asking)).await;
-                    this.settle_drain();
-                    Ok(())
-                }
-            }
-
-            impl<I, S, Q, M> $handle<M, Cx<S, ActivatorApi<I, S, Q>>> for Activator<I, S, $task, Q>
-            where
-                I: GrainInterface<Key: Hash>,
-                Q: 'static,
-                S: Route<I, Mail = Q> + Route<SpawnApi<$task>>,
-                CodecOf<S>: Encode<I::Key>,
-                M: Message<Reply = ()>,
-                Self: Decide<M, I, S, Q>,
-                $($bounds)*
-                $($key)*
-                $($mail)*
-            {
-                fn handle(
-                    &mut self,
-                    msg: M,
-                    cx: &mut Cx<S, ActivatorApi<I, S, Q>>,
-                ) -> impl Future<Output = Result<(), Infallible>> $($send)* {
-                    let silo = cx.silo();
-                    self.absorb(silo);
-                    let plan = self.decide(silo, msg);
-                    turn(self, silo, plan)
+                let expendable = envelope.sink.expendable();
+                give_up::<I, S>(silo, envelope, None, Loss::Refused);
+                if !expendable {
+                    gave_up = Some(now());
                 }
             }
         }
-    };
+        if let Some(at) = gave_up {
+            let _activator_gone =
+                Delivery::<F>::offer_for(silo, asker, None, at, Ask::GaveUp).await;
+        }
+    }
+
+    /// Hand the activation that `activate` starts from `seed` to the silo's
+    /// spawner, or `seed` back when that did not take it.
+    fn spawning(
+        activate: Activate<I, S, F::Boxed<()>, Mail<I, S>>,
+        silo: &'static S,
+        seed: SeedOf<I, S>,
+    ) -> impl Future<Output = Result<(), SeedOf<I, S>>> + use<F, I, S> {
+        Delivery::<F>::deliver::<SpawnerOf<F>, S, _>(silo, (), seed, None, move |key, seed| {
+            let Seed {
+                key: of,
+                inbox,
+                lineage,
+                ..
+            } = seed;
+            Envelope::internal(key, Run(activate(silo, of, inbox, lineage)).into())
+        })
+    }
+
+    /// Wait until the spawner took the activation `active` of `key`, and
+    /// answer `replies` with it.
+    async fn start(
+        this: &mut ActivatorOf<F, I, S>,
+        silo: &'static S,
+        spawning: impl Future<Output = Result<(), SeedOf<I, S>>>,
+        key: I::Key,
+        active: ActiveOf<I, S>,
+        replies: Vec<AskingOf<I, S>>,
+    ) {
+        match Self::fencing(this, silo, spawning).await {
+            (Ok(()), fenced) => {
+                this.absorb(silo);
+                let fenced = match (fenced, this.lapse) {
+                    (Some(during), Some(now)) => Some(during.min(now)),
+                    (during, now) => during.or(now),
+                };
+                this.started(silo, key, active, &replies, fenced);
+            }
+            (Err(seed), fenced) => {
+                let unclaimed = this.unstarted(silo, seed, active.claim, fenced);
+                if let Some((key, claim)) = unclaimed {
+                    let releasing = Directory::<F, I, S>::release(silo, key, claim);
+                    let ((), _fenced) = Self::fencing(this, silo, releasing).await;
+                }
+            }
+        }
+    }
+
+    /// Start an activation of the stateless grain `key` for each of `replies`
+    /// still waited for.
+    async fn start_each(
+        this: &mut ActivatorOf<F, I, S>,
+        silo: &'static S,
+        key: I::Key,
+        replies: Vec<AskingOf<I, S>>,
+    ) {
+        for reply in replies {
+            if !reply.waits() {
+                continue;
+            }
+            let (seed, active) = this.seed(silo, key.clone(), None, None);
+            let spawning = Self::spawning(this.activate, silo, seed);
+            Self::start(this, silo, spawning, key.clone(), active, vec![reply]).await;
+        }
+    }
+
+    /// `key` as the directory reads it. The grain is forgotten when its key
+    /// cannot be encoded.
+    fn encoded(
+        this: &mut ActivatorOf<F, I, S>,
+        silo: &'static S,
+        key: &I::Key,
+    ) -> Option<BufferOf<S>> {
+        let encoded = encoded_key::<I, S>(silo, key);
+        if encoded.is_none() {
+            this.slots.remove(key);
+        }
+        encoded
+    }
+
+    /// Ask the directory where the grain `key`, encoded as `encoded`, lives.
+    fn locate(
+        silo: &'static S,
+        key: I::Key,
+        encoded: BufferOf<S>,
+        asked: (Question, Option<Duration>),
+    ) -> impl Future<Output = ()> + use<F, I, S> {
+        Directory::<F, I, S>::ask(silo, key, lookup::<I, S>(encoded), located::<S>, asked)
+    }
+
+    /// Do what `plan` says: give up what the turn abandoned, take the step
+    /// planned, and have the drains wait for what they must.
+    fn turn(
+        this: &mut ActivatorOf<F, I, S>,
+        silo: &'static S,
+        plan: Plan<I, S, Mail<I, S>>,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        let step = match plan {
+            Plan::Done => Step::Ask(None),
+            Plan::Start(seed, active, replies) => {
+                let key = seed.key.clone();
+                let spawning = Self::spawning(this.activate, silo, seed);
+                Step::Start(spawning, key, active, replies)
+            }
+            Plan::StartEach(key, replies) => Step::StartEach(key, replies, None),
+            Plan::Claim(key, claim) => Step::Ask(Self::encoded(this, silo, &key).map(|encoded| {
+                let interface = Fingerprint::interface::<I>();
+                let claiming = Directory::<F, I, S>::ask(
+                    silo,
+                    key,
+                    Claim::<BufferOf<S>, PeerOf<S>>::new(interface, encoded, claim),
+                    claimed::<S>,
+                    (Question::Claim(claim), None),
+                );
+                Either::Left(Either::Left(Box::pin(claiming)))
+            })),
+            Plan::Locate(key, question) => {
+                Step::Ask(Self::encoded(this, silo, &key).map(|encoded| {
+                    let locating = Self::locate(silo, key, encoded, (question, None));
+                    Either::Left(Either::Right(Box::pin(locating)))
+                }))
+            }
+            Plan::Seek(key, question, by, late) => {
+                let asking = Self::encoded(this, silo, &key).map(|encoded| {
+                    let locating = Self::locate(silo, key.clone(), encoded, (question, Some(by)));
+                    Either::Left(Either::Right(Box::pin(locating)))
+                });
+                Step::StartEach(key, late, asking)
+            }
+            Plan::Release(key, claim) => {
+                let releasing = Directory::<F, I, S>::release(silo, key, claim);
+                Step::Ask(Some(Either::Right(Either::Left(Box::pin(releasing)))))
+            }
+            Plan::Hand(key, claim, question) => {
+                Step::Ask(Self::encoded(this, silo, &key).map(|encoded| {
+                    let handing =
+                        Directory::<F, I, S>::hand_over(silo, key, encoded, (claim, question));
+                    Either::Right(Either::Right(Box::pin(handing)))
+                }))
+            }
+        };
+        async move {
+            if !this.abandoned.is_empty() || !this.turned_away.is_empty() {
+                let turned_away = take(&mut this.turned_away);
+                let abandoned = take(&mut this.abandoned);
+                let asker = this.asker.clone();
+                let giving_up = Self::give_up_abandoned(silo, turned_away, abandoned, asker);
+                let ((), _fenced) = Self::fencing(this, silo, Box::pin(giving_up)).await;
+            }
+            let asking = match step {
+                Step::Start(spawning, key, active, replies) => {
+                    Self::start(this, silo, spawning, key, active, replies).await;
+                    None
+                }
+                Step::StartEach(key, replies, asking) => {
+                    Self::start_each(this, silo, key, replies).await;
+                    asking
+                }
+                Step::Ask(asking) => asking,
+            };
+            if let Some(asking) = asking {
+                let ((), _fenced) = Self::fencing(this, silo, asking).await;
+            }
+            let holding = take(&mut this.asking);
+            let ((), _fenced) = Self::fencing(this, silo, Self::ask_to_hold(silo, holding)).await;
+            this.settle_drain();
+            Ok(())
+        }
+    }
+
+    /// Decide what `msg` asks for at once, and hand back what is left to await.
+    fn handle<M>(
+        this: &mut ActivatorOf<F, I, S>,
+        silo: &'static S,
+        msg: M,
+    ) -> impl Future<Output = Result<(), Infallible>>
+    where
+        ActivatorOf<F, I, S>: Decide<M, I, S, Mail<I, S>>,
+    {
+        this.absorb(silo);
+        let plan = this.decide(silo, msg);
+        Self::turn(this, silo, plan)
+    }
 }
 
-each_flavor!(dispatch);
+impl<I, S, Q, M> LocalHandle<M, Cx<S, ActivatorApi<I, S, Q>>> for Activator<I, S, LocalTask, Q>
+where
+    I: GrainInterface<Key: Hash>,
+    Q: 'static,
+    S: Route<I, Mail = Q> + Route<SpawnApi<LocalTask>>,
+    CodecOf<S>: Encode<I::Key>,
+    M: Message<Reply = ()>,
+    Self: Decide<M, I, S, Q>,
+{
+    fn handle(
+        &mut self,
+        msg: M,
+        cx: &mut Cx<S, ActivatorApi<I, S, Q>>,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        Turns::<Local, I, S>::handle(self, cx.silo(), msg)
+    }
+}
+
+impl<I, S, Q, M> Handle<M, Cx<S, ActivatorApi<I, S, Q>>> for Activator<I, S, SendTask, Q>
+where
+    I: GrainInterface<Key: Hash + Send>,
+    Q: 'static,
+    S: Route<I, Mail = Q> + Route<SpawnApi<SendTask>> + Sync,
+    S::Binding: Binding<Sleep: Send>,
+    CodecOf<S>: Encode<I::Key>,
+    M: Message<Reply = ()>,
+    Self: Decide<M, I, S, Q> + Send,
+    ChannelsOf<S>: SendChannels,
+    Done<S>: Send,
+    Stopper<S>: Send,
+    Inbox<I, S, Q>: Send,
+    Seed<I, S, Q>: Send,
+    Active<I, S, Q>: Send,
+    Asking<I, S, Q>: Send,
+    StandingReceiver<S>: Send,
+    Ask<S>: Send,
+    Asker<S>: Send,
+    ReplySender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Heard<I, S>: Send,
+    Mailbox<ActivatorApi<I, S, Q>, S>: Send,
+    Told<S>: Send,
+    Mailbox<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
+    Envelope<SpawnerOf<Shared>, S, Mail<SpawnerOf<Shared>, S>>: Send,
+    Mailbox<SpawnerOf<Shared>, S, Mail<SpawnerOf<Shared>, S>>: Send,
+    Heard<SpawnerOf<Shared>, S>: Send,
+    Mailbox<ActivatorApi<SpawnerOf<Shared>, S, Mail<SpawnerOf<Shared>, S>>, S>: Send,
+    Resolution<SpawnerOf<Shared>, S, Mail<SpawnerOf<Shared>, S>>: Send,
+    Resolver<SpawnerOf<Shared>, S, Mail<SpawnerOf<Shared>, S>>: Send,
+{
+    fn handle(
+        &mut self,
+        msg: M,
+        cx: &mut Cx<S, ActivatorApi<I, S, Q>>,
+    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+        Turns::<Shared, I, S>::handle(self, cx.silo(), msg)
+    }
+}

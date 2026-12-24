@@ -431,26 +431,9 @@ impl<F> Delivery<F> {
 }
 
 impl Delivery<Local> {
-    /// [`deliver`](Self::deliver), as a future whose `Send`-ness is declared
-    /// rather than inferred, for callers that build it outside the async block
-    /// awaiting it.
-    pub(crate) fn forward<J, S, T>(
-        silo: &'static S,
-        key: J::Key,
-        value: T,
-        deadline: Option<Duration>,
-        wrap: impl FnOnce(J::Key, T) -> Envelope<J, S> + 'static,
-    ) -> impl Future<Output = Result<(), T>>
-    where
-        J: GrainInterface<Key: Hash>,
-        S: Route<J>,
-        T: 'static,
-    {
-        Self::deliver(silo, key, value, deadline, wrap)
-    }
-
-    /// [`forward`](Self::forward), telling apart a value refused here from one
-    /// for a grain another silo holds, and waiting for a host as `need` says.
+    /// [`deliver_told`](Self::deliver_told), as a future whose `Send`-ness is
+    /// declared rather than inferred, for callers that build it outside the
+    /// async block awaiting it.
     pub(crate) fn forward_to<J, S, T>(
         silo: &'static S,
         key: J::Key,
@@ -468,32 +451,6 @@ impl Delivery<Local> {
 }
 
 impl Delivery<Shared> {
-    /// [`forward`](Delivery::<Local>::forward), for a task that may move
-    /// between threads.
-    pub(crate) fn forward<J, S, T>(
-        silo: &'static S,
-        key: J::Key,
-        value: T,
-        deadline: Option<Duration>,
-        wrap: impl FnOnce(J::Key, T) -> Envelope<J, S> + Send + 'static,
-    ) -> impl Future<Output = Result<(), T>> + Send
-    where
-        J: GrainInterface<Key: Hash + Send>,
-        S: Route<J> + Sync,
-        T: Send + 'static,
-        ChannelsOf<S>: SendChannels,
-        Envelope<J, S, Mail<J, S>>: Send,
-        Envelope<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Mailbox<J, S, Mail<J, S>>: Send,
-        Mailbox<ActivatorApi<J, S, Mail<J, S>>, S>: Send,
-        Resolution<J, S, Mail<J, S>>: Send,
-        Resolver<J, S, Mail<J, S>>: Send,
-        <S::Binding as Binding>::Sleep: Send,
-        ReplySender<S>: Send,
-    {
-        Self::deliver(silo, key, value, deadline, wrap)
-    }
-
     /// [`forward_to`](Delivery::<Local>::forward_to), for a task that may move
     /// between threads.
     pub(crate) fn forward_to<J, S, T>(

@@ -52,14 +52,16 @@ type Answered = Result<Reply, CallError>;
 type Calls<S> = Envelope<CallsApi<S>, S>;
 type Links<S> = Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>;
 type Ingress<S> = Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>;
-type Directory<S> = Envelope<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>;
+/// What the directory reads.
+pub(crate) type Told<S> = Envelope<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>;
 type Persistent<S> = Envelope<ChannelApi<S>, S>;
 type Mailed<J, S> = Envelope<J, S, Mail<J, S>>;
 /// What a pinned grain reads: its interface's requests, which a route's mail
 /// need not be.
 type Requested<J, S> = Envelope<J, S>;
 type Sought<J, S> = Envelope<ActivatorApi<J, S>, S>;
-type Asked<J, S> = Envelope<ActivatorApi<J, S, Mail<J, S>>, S>;
+/// What the activator of `J` reads.
+pub(crate) type Heard<J, S> = Envelope<ActivatorApi<J, S, Mail<J, S>>, S>;
 type Found<J, S> = Resolved<J, S, Mail<J, S>>;
 type Kept<J, S> = Parked<J, S, Mail<J, S>>;
 
@@ -103,7 +105,7 @@ duplicate! {
                     Sender<Calls<this>>: Send,
                     Sender<Links<this>>: Send,
                     Sender<Ingress<this>>: Send,
-                    Sender<Directory<this>>: Send,
+                    Sender<Told<this>>: Send,
                     Sender<Persistent<this>>: Send,
                 >,
             >,
@@ -171,8 +173,8 @@ duplicate! {
                 Channels: Channels<
                     Sender<Mailed<J, this>>: Send,
                     Receiver<Mailed<J, this>>: Send,
-                    Sender<Asked<J, this>>: Send,
-                    Receiver<Asked<J, this>>: Send,
+                    Sender<Heard<J, this>>: Send,
+                    Receiver<Heard<J, this>>: Send,
                     Sender<Found<J, this>>: Send,
                     Receiver<Found<J, this>>: Send,
                     Sender<Kept<J, this>>: Send,
