@@ -91,6 +91,24 @@ struct Member {
 }
 
 impl Member {
+    /// Advertise version 1 of `interface`, saying how this silo shares it.
+    async fn advertise_as(
+        &mut self,
+        interface: Fingerprint,
+        eligible: Eligible<Vec<u8>>,
+        hosting: Hosting,
+        sharing: Sharing,
+    ) -> Result<(), NoReply> {
+        self.ask(Advertise {
+            interface,
+            version: 1,
+            eligible,
+            hosting,
+            sharing,
+        })
+        .await
+    }
+
     async fn ask<M>(&mut self, msg: M) -> Result<M::Reply, NoReply>
     where
         M: Message,
@@ -300,6 +318,150 @@ async fn lookups_spread_among_advertisers(#[future(awt)] etcd: Option<Etcd>) {
         seen.contains(&Located::At(left.peer())) && seen.contains(&Located::At(right.peer())),
         "{seen:?}"
     );
+}
+
+/// Silos opened in one cluster, each advertising `interface` under any key as
+/// [`Sharing::Each`].
+async fn pooling<const N: usize>(cluster: &mut Cluster, interface: Fingerprint) -> [Member; N] {
+    let mut members = Vec::new();
+    for silo in 1..=N {
+        let mut member = cluster.open(u8::try_from(silo).unwrap()).await;
+        let advertised = member
+            .advertise_as(interface, Eligible::AnyKey, Hosting::Open, Sharing::Each)
+            .await;
+        assert_eq!(advertised, Ok(()));
+        members.push(member);
+    }
+    members.try_into().ok().unwrap()
+}
+
+/// Where `member` is told a message to grain `k` of `interface` goes, with the
+/// silos of a set in order, as they come in none.
+async fn located(member: &mut Member, interface: Fingerprint) -> Result<Located<u8>, NoReply> {
+    let mut found = member.locate(interface, 1, b"k").await;
+    if let Ok(Located::Among(silos)) = &mut found {
+        silos.sort_unstable();
+    }
+    found
+}
+
+#[rstest]
+#[tokio::test]
+async fn silos_that_each_serve_a_grain_are_all_named_once(#[future(awt)] etcd: Option<Etcd>) {
+    let Some(server) = etcd else { return };
+    let mut cluster = Cluster::new(server);
+    let pooled = Fingerprint::from(7);
+    let [mut left, right] = pooling(&mut cluster, pooled).await;
+    let keyed = Eligible::Key(b"k".to_vec());
+    let advertised = left
+        .advertise_as(pooled, keyed, Hosting::Open, Sharing::Each)
+        .await;
+    assert_eq!(advertised, Ok(()));
+    let both = Located::Among(vec![left.peer(), right.peer()]);
+    assert_eq!(located(&mut left, pooled).await, Ok(both));
+}
+
+#[rstest]
+#[tokio::test]
+async fn silos_that_drain_or_withdraw_leave_the_set(#[future(awt)] etcd: Option<Etcd>) {
+    let Some(server) = etcd else { return };
+    let mut cluster = Cluster::new(server);
+    let pooled = Fingerprint::from(7);
+    let [mut left, mut middle, mut right] = pooling(&mut cluster, pooled).await;
+    let drained = middle
+        .advertise_as(pooled, Eligible::AnyKey, Hosting::Draining, Sharing::Each)
+        .await;
+    assert_eq!(drained, Ok(()));
+    let withdrawn = right
+        .advertise_as(pooled, Eligible::AnyKey, Hosting::Withdrawn, Sharing::Each)
+        .await;
+    assert_eq!(withdrawn, Ok(()));
+    let alone = Located::Among(vec![left.peer()]);
+    assert_eq!(located(&mut right, pooled).await, Ok(alone));
+    let drained = left
+        .advertise_as(pooled, Eligible::AnyKey, Hosting::Draining, Sharing::Each)
+        .await;
+    assert_eq!(drained, Ok(()));
+    let found = located(&mut right, pooled).await;
+    assert_eq!(found, Ok(Located::Draining));
+}
+
+#[rstest]
+#[tokio::test]
+async fn one_silo_is_named_when_not_all_serve_by_themselves(#[future(awt)] etcd: Option<Etcd>) {
+    let Some(server) = etcd else { return };
+    let mut cluster = Cluster::new(server);
+    let pooled = Fingerprint::from(7);
+    let [mut left] = pooling(&mut cluster, pooled).await;
+    let mut right = cluster.open(2).await;
+    let advertised = right
+        .advertise_as(pooled, Eligible::AnyKey, Hosting::Open, Sharing::One)
+        .await;
+    assert_eq!(advertised, Ok(()));
+    let found = located(&mut left, pooled).await;
+    assert!(
+        matches!(found, Ok(Located::At(silo)) if silo == left.peer() || silo == right.peer()),
+        "{found:?}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_claim_is_answered_over_those_that_advertise(#[future(awt)] etcd: Option<Etcd>) {
+    let Some(server) = etcd else { return };
+    let mut cluster = Cluster::new(server);
+    let pooled = Fingerprint::from(7);
+    let [mut left, _right] = pooling(&mut cluster, pooled).await;
+    let mut holder = cluster.open(3).await;
+    let claimed = holder.claim(pooled, b"k", ClaimNumber(1)).await;
+    assert_eq!(claimed, Ok(Ok(())));
+    let found = located(&mut left, pooled).await;
+    assert_eq!(found, Ok(Located::At(holder.peer())));
+}
+
+/// An advertisement etcd holds already is only looked up, so one that says
+/// otherwise how the silo shares the grain must not pass for the same.
+#[rstest]
+#[tokio::test]
+async fn advertising_again_replaces_the_sharing(#[future(awt)] etcd: Option<Etcd>) {
+    let Some(server) = etcd else { return };
+    let mut cluster = Cluster::new(server);
+    let pooled = Fingerprint::from(7);
+    let [mut left] = pooling(&mut cluster, pooled).await;
+    let me = left.peer();
+    for (sharing, expected) in [
+        (Sharing::One, Located::At(me)),
+        (Sharing::Each, Located::Among(vec![me])),
+    ] {
+        let advertised = left
+            .advertise_as(pooled, Eligible::AnyKey, Hosting::Open, sharing)
+            .await;
+        assert_eq!(advertised, Ok(()));
+        assert_eq!(located(&mut left, pooled).await, Ok(expected));
+    }
+}
+
+/// A silo whose address cannot be read is left out of a set, and only a set
+/// left empty by that fails the lookup.
+#[rstest]
+#[tokio::test]
+async fn unreadable_addresses_are_left_out_of_the_set(#[future(awt)] etcd: Option<Etcd>) {
+    let Some(server) = etcd else { return };
+    let mut cluster = Cluster::new(server);
+    let (pooled, broken) = (Fingerprint::from(7), Fingerprint::from(8));
+    let [mut left] = pooling(&mut cluster, pooled).await;
+    let mut admin = cluster.server.client().await.unwrap();
+    // Version 1, open and `Each`, with no address.
+    for interface in [pooled, broken] {
+        let key = format!(
+            "/teatro/default/advertise/{:016x}/other/any",
+            interface.get()
+        );
+        admin.put(key, vec![0, 1, 2], None).await.unwrap();
+    }
+    let alone = Located::Among(vec![left.peer()]);
+    assert_eq!(located(&mut left, pooled).await, Ok(alone));
+    assert_eq!(located(&mut left, broken).await, Err(NoReply));
 }
 
 #[rstest]

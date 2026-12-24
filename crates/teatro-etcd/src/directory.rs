@@ -557,7 +557,8 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     /// it.
     ///
     /// The directory waits on the clock of `binding`, the one its silo runs
-    /// on. `seed` spreads lookups among the silos advertising a grain.
+    /// on. Where a lookup names one of several silos advertising a grain,
+    /// `seed` spreads lookups among them.
     ///
     /// The silo is announced under its
     /// [`name`](teatro_silo::ClusterConfig::name), or its address when it has
@@ -820,7 +821,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
             };
         }
         let mut value = advert.version.to_be_bytes().to_vec();
-        value.push(u8::from(advert.hosting == Hosting::Draining));
+        value.push(state(advert.hosting, advert.sharing));
         value.extend_from_slice(&self.lease.me);
         let held = Txn::new()
             .when([
@@ -998,8 +999,16 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         match pick_advertiser(advertisers, locate.version, draw) {
             Located::At(peer) => self.decode(peer).map(Located::At),
             Located::Among(peers) => {
-                let peers: Result<_, _> = peers.into_iter().map(|peer| self.decode(peer)).collect();
-                peers.map(Located::Among)
+                // One silo with an unreadable address does not fail the rest.
+                let among: Vec<P> = peers
+                    .into_iter()
+                    .filter_map(|peer| self.decode(peer).ok())
+                    .collect();
+                if among.is_empty() {
+                    Err(NoReply)
+                } else {
+                    Ok(Located::Among(among))
+                }
             }
             Located::Draining => Ok(Located::Draining),
             Located::Nowhere => Ok(Located::Nowhere),
@@ -1042,8 +1051,30 @@ fn first_value(response: Option<&TxnOpResponse>) -> Option<Vec<u8>> {
     }
 }
 
-/// The version, state and address of the silo whose advertisement `kv` is,
-/// if that covers the grain.
+/// The state byte of an advertisement, which [`advertised`] reads back: bit 0
+/// set while the silo drains, bit 1 for [`Sharing::Each`]. A withdrawal
+/// deletes the advertisement instead.
+fn state(hosting: Hosting, sharing: Sharing) -> u8 {
+    u8::from(hosting == Hosting::Draining) | (u8::from(sharing == Sharing::Each) << 1)
+}
+
+/// The version, hosting, sharing and address an advertisement's `value`
+/// holds: the version in two bytes, the [`state`] in one, then the address.
+fn advertised(value: &[u8]) -> Option<(u16, Hosting, Sharing, &[u8])> {
+    let (version, rest) = value.split_first_chunk::<2>()?;
+    let (&state, peer) = rest.split_first()?;
+    let (hosting, sharing) = match state {
+        0 => (Hosting::Open, Sharing::One),
+        1 => (Hosting::Draining, Sharing::One),
+        2 => (Hosting::Open, Sharing::Each),
+        3 => (Hosting::Draining, Sharing::Each),
+        _ => return None,
+    };
+    Some((u16::from_be_bytes(*version), hosting, sharing, peer))
+}
+
+/// What the advertisement `kv` says, as [`advertised`] reads it, if it covers
+/// the grain.
 fn advertiser<'a>(
     kv: &'a KeyValue,
     adverts: &str,
@@ -1054,13 +1085,7 @@ fn advertiser<'a>(
     if eligible != "any" && eligible != only {
         return None;
     }
-    let (version, rest) = kv.value().split_first_chunk::<2>()?;
-    let (hosting, peer) = match rest.split_first()? {
-        (0, peer) => (Hosting::Open, peer),
-        (1, peer) => (Hosting::Draining, peer),
-        _ => return None,
-    };
-    Some((u16::from_be_bytes(*version), hosting, Sharing::One, peer))
+    advertised(kv.value())
 }
 
 impl<B: 'static, P: 'static, C: 'static> Grain for EtcdDirectory<B, P, C> {
@@ -1613,6 +1638,7 @@ mod tests {
     use super::EtcdDirectory;
     use super::Keys;
     use super::Role;
+    use super::advertised;
     use super::connect_options;
     use super::presence;
     use super::record;
@@ -1852,6 +1878,26 @@ mod tests {
         assert_eq!(split_presence(b"123456781234567"), None);
     }
 
+    /// What an older silo wrote, states 0 and 1, reads as [`Sharing::One`].
+    /// An advertisement in a state unknown here, or too short to hold one, is
+    /// ignored.
+    #[rstest]
+    #[case::open_one(&[1, 2, 0, 9], Some((Hosting::Open, Sharing::One)))]
+    #[case::draining_one(&[1, 2, 1, 9], Some((Hosting::Draining, Sharing::One)))]
+    #[case::open_each(&[1, 2, 2, 9], Some((Hosting::Open, Sharing::Each)))]
+    #[case::draining_each(&[1, 2, 3, 9], Some((Hosting::Draining, Sharing::Each)))]
+    #[case::unknown(&[1, 2, 4, 9], None)]
+    #[case::every_bit(&[1, 2, 255, 9], None)]
+    #[case::without_a_state(&[1, 2], None)]
+    #[case::without_a_version(&[1], None)]
+    fn advertisements_read_back_by_their_state(
+        #[case] value: &[u8],
+        #[case] read: Option<(Hosting, Sharing)>,
+    ) {
+        let expected = read.map(|(hosting, sharing)| (0x0102, hosting, sharing, &[9][..]));
+        assert_eq!(advertised(value), expected);
+    }
+
     #[test]
     fn leases_round_up_to_whole_seconds_of_at_least_one() {
         assert_eq!(ttl_seconds(Duration::ZERO), 1);
@@ -1998,17 +2044,19 @@ mod tests {
     async fn advertisements_keep_their_keys_and_values(#[future(awt)] etcd: Option<Etcd>) {
         let Some(server) = etcd else { return };
         let directory = joined(1, None, &server).await;
-        let keyed = Eligible::Key(b"\xff\x00".to_vec());
-        for (eligible, hosting) in [
-            (Eligible::AnyKey, Hosting::Open),
-            (keyed, Hosting::Draining),
+        let keyed = |key: &[u8]| Eligible::Key(key.to_vec());
+        for (eligible, hosting, sharing) in [
+            (Eligible::AnyKey, Hosting::Open, Sharing::One),
+            (keyed(b"\xff\x00"), Hosting::Draining, Sharing::One),
+            (keyed(b"\x01"), Hosting::Open, Sharing::Each),
+            (keyed(b"\x02"), Hosting::Draining, Sharing::Each),
         ] {
             let advert = Advertise {
                 interface: Fingerprint::from(0xab),
                 version: 0x0102,
                 eligible,
                 hosting,
-                sharing: Sharing::One,
+                sharing,
             };
             assert_eq!(directory.advertise(advert).await, Ok(()));
         }
