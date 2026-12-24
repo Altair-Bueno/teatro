@@ -1,4 +1,48 @@
 //! Tasks that a silo runs outside grain turns.
+//!
+//! Read this to write a spawner grain or a runtime; to run `teatro-silo` on an
+//! executor of your own, implement its `Binding` instead. A silo hands its
+//! tasks to the pinned grain that serves [`SpawnApi`].
+//!
+//! # What a spawner must do
+//!
+//! - Run each future to completion, detached from the turn that spawned it. Run
+//!   tasks side by side: one may live as long as the silo.
+//! - Run it on the silo's executor: a work-stealing pool when the future is
+//!   `Send`, the current thread otherwise.
+//! - While the executor has no room, keep the task and take no other. Fail the
+//!   turn, dropping the task, only once the executor will never take it.
+//!
+//! The interface has a [lane](teatro_core::grain::GrainInterface::LANE): a
+//! second queue beside the mailbox, opened as unbounded (`teatro-embassy` caps
+//! it like any unbounded channel), for tasks that carry the outcome of a call,
+//! whose sender could not be told to try again.
+//!
+//! ```
+//! use std::sync::mpsc::Sender;
+//!
+//! use teatro::LocalDispatch;
+//! use teatro::grain::{Grain, LocalHandle, Pinned};
+//! use teatro::messaging::NoReply;
+//! use teatro::system::spawn::{Spawn, SpawnApi};
+//!
+//! /// Hands tasks to a loop that spawns each, so that they run side by side.
+//! #[derive(LocalDispatch)]
+//! pub struct Queue<F: Future<Output = ()> + 'static>(Sender<F>);
+//!
+//! impl<F: Future<Output = ()> + 'static> Grain for Queue<F> {
+//!     type Interface = SpawnApi<F>;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl<F: Future<Output = ()> + 'static> Pinned for Queue<F> {}
+//!
+//! impl<F: Future<Output = ()> + 'static, C> LocalHandle<Spawn<F>, C> for Queue<F> {
+//!     async fn handle(&mut self, Spawn(task): Spawn<F>, _: &mut C) -> Result<(), NoReply> {
+//!         self.0.send(task).map_err(|_| NoReply)
+//!     }
+//! }
+//! ```
 
 use core::future::Future;
 
@@ -6,11 +50,9 @@ use derive_where::derive_where;
 use teatro_core::Message;
 use teatro_core::SiloOnly;
 
-/// Runs detached tasks of type `F` on the silo's executor: a work-stealing
-/// pool when `F: Send`, the current thread otherwise.
+/// Runs detached tasks of type `F` on the silo's executor.
 ///
-/// Whichever grain a silo pins for it has a
-/// [lane](teatro_core::GrainInterface::LANE) for the tasks that carry outcomes.
+/// See [what a spawner must do](crate::spawn#what-a-spawner-must-do).
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.spawn",
