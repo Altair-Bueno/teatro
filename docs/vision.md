@@ -2,6 +2,19 @@
 
 teatro explores how far one actor model stretches: the same virtual grains, written once, from a cloud cluster to a microcontroller. It is a research and learning project. It has no deadline and no users to protect, so an interesting problem done well is worth more than a feature somebody might adopt, and breaking changes are free.
 
+## Why it is flexible
+
+Its worth lies in how many different systems it fits, across the whole continuum from cloud to things: a cluster behind a broker, one process on a laptop, a gateway with a poor connection, a chip whose second core runs a silo only while there is work for it. The designs we know are examples of that range, not its limits.
+
+So a design:
+
+- **Lets the user bring the parts.** Executor, channels, links, directory, store, log, codec and clock are replaceable, by one the user wrote as easily as by one of ours. What ships with teatro gets no access that others lack.
+- **Assumes no surroundings.** The engine does not count on a server, a network, several threads, the standard library, or a silo that lives as long as its process. A part that needs one of them says so, and only who uses that part pays for it.
+- **Falls back where it can do so correctly.** A grain written for a large machine still runs on a small one, slower if need be, and the documentation says what that costs. What cannot be done correctly there does not compile, or is refused with a reason.
+- **Makes the common case short.** Flexibility shows only to who uses it: a default needs no wiring, and replacing one part leaves the others alone.
+
+A new capability is tried in thought against both ends, a cluster and a microcontroller, before it is built.
+
 ## What it promises
 
 - **One primitive.** Everything is a grain that exchanges messages. A feature that needs another primitive is the wrong design.
