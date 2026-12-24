@@ -1,6 +1,6 @@
 # Channels over core NATS, and pools of several silos
 
-Items 183 and 188 of [backlog.md](../backlog.md), designed together because both decide how a message reaches a pool. Nothing is built. It waits for item 165, which is rewriting teatro-silo, so this names symbols and gives files as they are today.
+Items 183 and 188 of [backlog.md](../backlog.md), designed together because both decide how a message reaches a pool. Nothing is built. This names symbols and gives files as they are today.
 
 **Recommendation.** Three parts, to be judged apart:
 

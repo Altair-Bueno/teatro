@@ -111,11 +111,11 @@ The five `ignore` blocks of teatro-silo show a line or two of `routes!` or of a 
 
 ## Pieces
 
-Moves and texts are separate commits, so that a review of a move only looks for a lost item. A move must not touch the files that import from it, as item 165 holds many of them. So a crate that moves its items keeps the old names at its root as `#[doc(hidden)] pub use`, until the last piece removes them.
+Moves and texts are separate commits, so that a review of a move only looks for a lost item. A move must not touch the files that import from it. So a crate that moves its items keeps the old names at its root as `#[doc(hidden)] pub use`, until the last piece removes them.
 
 | Piece                     | Files                                                                                          | Starts                                 |
 | ------------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------- |
-| 13. silo, other moves     | `activator`, `clock`, `cluster`, `reminder`, `topic`, `channel`, `lookout.rs`                  | after 165                              |
+| 13. silo, other moves     | `activator`, `clock`, `cluster`, `reminder`, `topic`, `channel`, `lookout.rs`                  | now                                    |
 | 14. silo, texts           | `silo`, `host`, `lifecycle`, `store`, `binding`, `seed`, then the modules of 13                | now, then after 13 and item 183        |
 | 15. nats, moves and texts | `teatro-nats/src`                                                                              | now                                    |
 | 16. the old names         | imports of the whole workspace, by a script from the hidden re-exports; the lint and the check | last, when nothing else is being built |
