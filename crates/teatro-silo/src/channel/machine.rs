@@ -760,8 +760,8 @@ impl<S, D> Machine<S, D> {
             return None;
         }
         let number = self.number();
-        let most = self.config.append_entries.get();
-        let mut bytes = self.config.append_bytes;
+        let most = self.config.append_entries.limit().unwrap_or(usize::MAX);
+        let mut bytes = self.config.append_bytes.limit().unwrap_or(usize::MAX);
         let mut messages = Vec::with_capacity(self.waiting.len().min(most));
         let mut lines = Vec::with_capacity(messages.capacity());
         let mut senders = BTreeMap::new();

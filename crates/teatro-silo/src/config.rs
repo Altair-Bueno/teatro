@@ -761,12 +761,16 @@ pub struct ReplayConfig {
     /// so the messages beyond wait for the next one, while the time of their
     /// senders runs on. If a log cannot store as many at once as it is sent,
     /// it stores none of them, and all their senders hear so.
-    #[builder(default = NonZeroUsize::MIN.saturating_add(999))]
-    pub append_entries: NonZeroUsize,
+    /// [`Capacity::Unbounded`] is for a log without such a limit: a request
+    /// then carries all that waits, up to [`append_bytes`](Self::append_bytes).
+    #[builder(default = Capacity::from_const(1000))]
+    pub append_entries: Capacity,
     /// How many bytes of encoded messages one such request carries at most. A
-    /// larger message goes alone.
-    #[builder(default = 8 * 1024 * 1024)]
-    pub append_bytes: usize,
+    /// larger message goes alone. With [`Capacity::Unbounded`] their size does
+    /// not count, and only [`append_entries`](Self::append_entries) limits a
+    /// request.
+    #[builder(default = Capacity::from_const(8 * 1024 * 1024))]
+    pub append_bytes: Capacity,
     /// How long a line waits after its first failed attempt, and the channel
     /// after its log first gave no answer. Each further failure in a row
     /// doubles the wait, up to [`retry_max`](Self::retry_max). An attempt also

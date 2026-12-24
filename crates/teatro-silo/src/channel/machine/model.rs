@@ -334,7 +334,7 @@ struct World {
 /// The settings of a channel that has its log store so many messages at once.
 fn config(together: usize) -> ReplayConfig {
     ReplayConfig::builder()
-        .append_entries(NonZeroUsize::new(together).unwrap())
+        .append_entries(Capacity::from_const(together))
         .entries(NonZeroUsize::new(2).unwrap())
         .line(Capacity::from_const(LINE))
         .room(Capacity::from_const(ROOM))
@@ -549,7 +549,8 @@ impl World {
             sent.life == self.life && sent.asked.is_none() && sent.answer.is_none()
         });
         let first = waiting.map(|(number, _)| number);
-        let first = first.take(self.config.append_entries.get());
+        let most = self.config.append_entries.limit();
+        let first = first.take(most.unwrap_or(usize::MAX));
         assert_eq!(self.storing, first.collect::<Vec<_>>());
     }
 
@@ -1413,20 +1414,23 @@ fn send(machine: &mut Machine<usize, ()>, number: usize) -> (u64, Vec<Unsettled>
 /// order they came in, as many at once as the settings allow: `parts` says how
 /// many that is each time.
 #[rstest]
-#[case::by_number(2, 100, &[1, 1, 1, 1, 1], &[2, 2, 1])]
-#[case::by_size(100, 4, &[1, 3, 1, 4], &[2, 1, 1])]
-#[case::a_large_one_first(100, 4, &[9, 1, 1], &[1, 2])]
-#[case::a_large_one_between(100, 4, &[1, 9, 1], &[1, 1, 1])]
+#[case::by_number(Capacity::from_const(2), Capacity::from_const(100), &[1, 1, 1, 1, 1], &[2, 2, 1])]
+#[case::by_number_at_any_size(Capacity::from_const(2), Capacity::Unbounded, &[9, 1, 1, 1, 1], &[2, 2, 1])]
+#[case::by_size(Capacity::from_const(100), Capacity::from_const(4), &[1, 3, 1, 4], &[2, 1, 1])]
+#[case::by_size_in_any_number(Capacity::Unbounded, Capacity::from_const(4), &[1, 3, 1, 4], &[2, 1, 1])]
+#[case::all_at_once(Capacity::Unbounded, Capacity::Unbounded, &[9, 1, 0, 100, 1], &[5])]
+#[case::a_large_one_first(Capacity::from_const(100), Capacity::from_const(4), &[9, 1, 1], &[1, 2])]
+#[case::a_large_one_between(Capacity::from_const(100), Capacity::from_const(4), &[1, 9, 1], &[1, 1, 1])]
 fn what_waits_is_stored_in_order_and_in_parts(
-    #[case] together: usize,
-    #[case] bytes: usize,
+    #[case] append_entries: Capacity,
+    #[case] append_bytes: Capacity,
     #[case] sizes: &[usize],
     #[case] parts: &[usize],
 ) {
     let now = Duration::ZERO;
     let config = ReplayConfig {
-        append_entries: NonZeroUsize::new(together).unwrap(),
-        append_bytes: bytes,
+        append_entries,
+        append_bytes,
         ..ReplayConfig::default()
     };
     let mut machine = Machine::new(config, Seed::from_bytes([0; 16]));
