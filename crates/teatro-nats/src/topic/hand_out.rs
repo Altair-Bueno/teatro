@@ -129,6 +129,10 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
     ///
     /// Resolve `shutdown` before draining the silo, and drain it once this
     /// returned. See [handing items out](crate::topic#handing-items-out).
+    ///
+    /// # Panics
+    ///
+    /// A panic while it runs ends the process, as one in a grain does.
     pub async fn serve<S>(self, silo: &'static S, shutdown: impl Future<Output = ()> + Send)
     where
         S: SharedSilo,

@@ -23,21 +23,24 @@
 //! each.
 //!
 //! [`TopicStream::open`] refuses an existing stream that could drop items or
-//! keep the topics from working. Such a stream has the subjects `{prefix}.>`
-//! alone, file storage, interest retention, discard of new messages, no limit
-//! of age or of messages per subject, acknowledgements and the default
-//! persistence. It is not sealed, a mirror or fed by sources, and neither
-//! transforms nor republishes. Its size may be limited: a full stream drops
-//! nothing and refuses what is published.
+//! keep the topics from working. A stream it takes has the subjects
+//! `{prefix}.>` alone, file storage, interest retention, discard of new
+//! messages, no limit of age or of messages per subject, acknowledgements and
+//! the default persistence. It is not sealed, a mirror or fed by sources, and
+//! neither transforms nor republishes. Its size may be limited: a full stream
+//! drops nothing and refuses what is published.
 //!
 //! # Hosting a topic
 //!
 //! [`TopicStream::topic`] names the topic, and
 //! [`subscriber`](NatsTopicBuilder::subscriber) each type of subscriber, up to
-//! eight. [`open`](NatsTopicBuilder::open) creates a consumer for each type,
-//! or brings the one it has to the settings of its [`NatsTopicConfig`],
-//! without losing its place. Any number of silos may do so at once. Where
-//! their settings differ, the servers keep the last ones.
+//! eight. [`open`](NatsTopicBuilder::open) creates a consumer for each type, or
+//! brings the one it has to the settings of its [`NatsTopicConfig`], without
+//! losing its place. Any number of silos may do so at once. Where their
+//! settings differ, the servers keep the last ones. A silo still sends its
+//! signs of progress by its own [`ack_wait`](NatsTopicConfig::ack_wait), so
+//! while silos with a longer one run, their slow items are handed out more than
+//! once.
 //!
 //! [`OpenTopic::host`] then hosts the topic at boot, as
 //! [`shared::sourced`] does, with stores for the
@@ -47,7 +50,12 @@
 //!
 //! All silos of a cluster must pick this backend for the topic, and share one
 //! store for its subscribers. A silo whose store ends with it does not start,
-//! but a file that one silo alone reads cannot be told apart.
+//! but a store in a file that one silo alone reads cannot be told apart: such a
+//! silo starts, and loses items once a grain moves.
+//!
+//! The silo below is the only one of its cluster. Several silos also join a
+//! cluster, as the [silo of the crate page](crate#a-silo) does, or each would
+//! activate the grains keeping the subscribers for itself.
 //!
 //! ```no_run
 //! # use async_nats::jetstream;
@@ -67,7 +75,7 @@
 //! # use teatro_tokio::Tokio;
 //! # use tokio::sync::oneshot;
 //! # use teatro::system::topic::SubscribersApi;
-//! # use teatro_silo::{Sourced, SourcedHosts, Subscribers};
+//! use teatro_silo::{Sourced, SourcedHosts, Subscribers};
 //! # enum News {}
 //! # impl Topic for News {
 //! #     const NAMESPACE: &'static str = "doc.news";
@@ -113,14 +121,14 @@
 //! #         Ok(())
 //! #     }
 //! # }
-//! # struct Node {
-//! #     binding: Tokio,
-//! #     config: SiloConfig,
-//! #     spawner: Host<SpawnApi<SendTask>, Self>,
-//! #     news: SourcedHosts<News, Self>,
-//! #     readers: Stored<Reader, Self>,
-//! #     subscribed: Stored<Subscribers<News, ReaderApi, Heard, Sourced>, Self>,
-//! # }
+//! struct Node {
+//!     binding: Tokio,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<SendTask>, Self>,
+//!     news: SourcedHosts<News, Self>,
+//!     readers: Stored<Reader, Self>,
+//!     subscribed: Stored<Subscribers<News, ReaderApi, Heard, Sourced>, Self>,
+//! }
 //! # impl Silo for Node {
 //! #     type Binding = Tokio;
 //! #     type Cluster = Standalone;
@@ -131,13 +139,13 @@
 //! #         &self.config
 //! #     }
 //! # }
-//! # teatro_silo::routes!(Node {
-//! #     SpawnApi<SendTask> => spawner,
-//! #     sourced News => news,
-//! #     stored ReaderApi = Reader => readers,
-//! #     stored SubscribersApi<News, ReaderApi, Heard> =
-//! #         Subscribers<News, ReaderApi, Heard, Sourced> => subscribed,
-//! # });
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<SendTask> => spawner,
+//!     sourced News => news,
+//!     stored ReaderApi = Reader => readers,
+//!     stored SubscribersApi<News, ReaderApi, Heard> =
+//!         Subscribers<News, ReaderApi, Heard, Sourced> => subscribed,
+//! });
 //! #
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -182,39 +190,42 @@
 //! # Handing items out
 //!
 //! Once the silo runs, [`HandOut::serve`] hands the items out, or
-//! [`serve_local`](HandOut::serve_local) on one thread. It runs a loop for
-//! each type of subscriber, and each item on its own. A silo takes up to
+//! [`serve_local`](HandOut::serve_local) on one thread. It runs a loop for each
+//! type of subscriber, and each item on its own. A silo takes up to
 //! [`at_once`](NatsTopicConfig::at_once) items of a type at a time, and all
 //! silos together hold up to
 //! [`max_ack_pending`](NatsTopicConfig::max_ack_pending). An item keeps its
-//! place until it is settled, so slow or dead subscribers may hold up their
-//! own type, and no other. While a silo works on an item it tells the servers
-//! every third of [`ack_wait`](NatsTopicConfig::ack_wait), so that a
-//! subscriber may take longer than that. While NATS is out of reach the loops
-//! wait for it.
+//! place until it is settled, so slow or dead subscribers may hold up their own
+//! type, and no other. While a silo works on an item it tells the servers every
+//! third of [`ack_wait`](NatsTopicConfig::ack_wait), so that a subscriber may
+//! take longer than that. No turn waits for a subscriber, so one may subscribe,
+//! unsubscribe or publish while it takes an item. While NATS is out of reach
+//! the loops wait for it.
 //!
 //! To stop, resolve the future given to `serve`, wait for it to return, and
 //! then [drain](teatro_silo::lifecycle::Running::drain) the silo. No new items
 //! are asked for, and those not begun go back to the servers, for other silos.
-//! It returns once the subscribers of the items begun answered or were given
-//! up, which without a limit on
-//! [attempts](teatro_silo::silo::SiloConfig::delivery_attempts) may take for
-//! ever. Dropping it instead has the items it was working on handed out again.
-//! A panic while it runs ends the process.
+//! One that does not get back, as NATS is out of reach or it was still on its
+//! way here, comes to another silo after its ack wait. It returns once the
+//! subscribers of the items begun answered or were given up, which without a
+//! limit on [attempts](teatro_silo::silo::SiloConfig::delivery_attempts) may
+//! take for ever. Dropping it instead has the items it was working on handed
+//! out again. A panic while it runs ends the process.
 //!
 //! # Publishing
 //!
 //! A publish is answered once the stream confirmed the item, which is then as
-//! safe as the stream: a server that keeps the only copy may still lose it in
-//! a crash. Until then the item is sent again every
+//! safe as the stream: a server that keeps the only copy may still lose it in a
+//! crash. Until then the item is sent again every
 //! [`resend_every`](NatsTopicConfig::resend_every), under one id by which the
-//! server knows it, for up to [`resend_for`](NatsTopicConfig::resend_for).
-//! That may be longer than the caller waits, which then hears
-//! [`NoReply`](teatro::messaging::NoReply) while the publishing goes on. An
-//! item given up fails the call and is reported to
-//! [`Silo::undelivered`]; the stream may
-//! still have stored it. A silo that crashes while it publishes may have
-//! stored the item or not.
+//! server knows it, for up to [`resend_for`](NatsTopicConfig::resend_for). That
+//! may be longer than the caller waits, which then hears
+//! [`NoReply`](teatro::messaging::NoReply) while the publishing goes on: the
+//! item is still stored, or reported as given up, unless the silo stops first.
+//! An item given up fails the call and is reported to [`Silo::undelivered`];
+//! with [`Loss::Lost`](teatro_silo::Loss::Lost) the stream may still have
+//! stored it. A silo that crashes while it publishes may have stored the item
+//! or not.
 //!
 //! An item is one NATS message. One larger than
 //! [`max_encoded_len`](NatsTopicConfig::max_encoded_len), or with a key longer
@@ -239,8 +250,9 @@
 //! - when the servers did not hear that it was handed out, or a server that
 //!   keeps the only copy was killed before it wrote that to disk;
 //! - when a client cut off for longer than the [duplicate
-//!   window](TopicStreamConfig::duplicate_window) sends it again, or the server
-//!   restarted and forgot its id;
+//!   window](TopicStreamConfig::duplicate_window) sends it again, or when it is
+//!   sent again to a server that restarted and forgot the id of an item already
+//!   done with;
 //! - when a silo that hung while the item waited in its connection gives it
 //!   back late.
 //!
@@ -255,7 +267,8 @@
 //! An item may also stay. One that cannot be decoded, or whose list of
 //! subscribers cannot be read, is handed out again every
 //! [`retry_after`](NatsTopicConfig::retry_after) and keeps a place meanwhile.
-//! It is traced as an error each time it cannot be decoded. A list too large
+//! It is traced as an error each time it cannot be decoded. Such an item stays
+//! until a newer silo can decode it or an operator removes it. A list too large
 //! for a frame is not read from another silo.
 //!
 //! # Retiring a type of subscriber
@@ -269,7 +282,9 @@
 //! # Limits
 //!
 //! Every type of subscriber of every topic is one consumer of the stream.
-//! Servers from 2.15 on allow 1,000 of them by default. The settings and their
+//! Servers from 2.15 on allow 1,000 of them by default. The subscribers of one
+//! key and type must fit one stored record and one frame between silos. A
+//! subscription that no longer fits the record fails. The settings and their
 //! defaults are those of [`TopicStreamConfig`] and [`NatsTopicConfig`].
 
 mod hand_out;
