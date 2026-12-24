@@ -45,7 +45,7 @@ use super::Tick;
 use super::Told;
 use super::Wake as _;
 use super::WakeAt;
-use crate::binding::Binding;
+use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels;
 use crate::binding::LocalTask;
@@ -304,38 +304,17 @@ impl<F: Flavor> Job<F> for TellingAll<F> {
     }
 }
 
-/// What a silo's clock asks of it for the tasks of [`Shared`] to move between
-/// threads.
-trait SharedClock:
-    SharedRoute<ClockApi<Shared>>
-    + Silo<
-        Binding: Binding<
-            Channels: Channels<Sender<Steer<Shared>>: Send + Sync, Receiver<Steer<Shared>>: Send>,
-        >,
-    >
-{
-}
-
-impl<S> SharedClock for S where
-    S: SharedRoute<ClockApi<Shared>>
-        + Silo<
-            Binding: Binding<
-                Channels: Channels<
-                    Sender<Steer<Shared>>: Send + Sync,
-                    Receiver<Steer<Shared>>: Send,
-                >,
-            >,
-        >
-{
-}
-
 duplicate! {
     [
         kind;
         [Sleeper];
         [Telling];
     ]
-    impl<S: SharedClock> Makes<kind<Self, S>> for Shared {
+    impl<S> Makes<kind<Self, S>> for Shared
+    where
+        S: SharedRoute<ClockApi<Self>>,
+        ChannelsOf<S>: Channels<Sender<Steer<Self>>: Send + Sync, Receiver<Steer<Self>>: Send>,
+    {
         fn task(job: kind<Self, S>) -> SendTask {
             Box::pin(Job::<Self>::run(job))
         }
@@ -708,8 +687,8 @@ where
 
 impl<S, M: Message<Reply: Send>> Handle<M, Cx<S, ClockApi<Shared>>> for Clock<Shared, ChannelsOf<S>>
 where
-    S: SharedClock,
-    Self: Takes<M, S>,
+    S: Route<ClockApi<Shared>>,
+    Self: Takes<M, S> + Send,
 {
     fn handle(
         &mut self,
