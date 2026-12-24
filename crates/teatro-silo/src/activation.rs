@@ -286,8 +286,8 @@ macro_rules! flavor {
             use crate::delivery;
             use crate::delivery::Delivery;
             use crate::host::{
-                Activate, Ask, Asker, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lineage, Mail, Places, Reply,
-                Sink, Stop,
+                Activate, Ask, Asker, Boot, ChannelsOf, Done, Drained, Envelope, Finished, Host, Inbox, Lanes, Lineage, Mail, Places,
+                Reply, Sink, Stop,
             };
             pub use crate::cluster::$flavor::network;
             pub use crate::topic::$flavor::topic;
@@ -2049,15 +2049,16 @@ macro_rules! flavor {
                 <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::pinned(boot);
                 let elsewhere = <<Of<G> as GrainInterface>::Placement as Seeks<S, Of<G>, $task>>::elsewhere(boot, &config);
                 let mut keys = HashMap::new();
+                let mut lanes = Lanes::default();
                 for (key, grain) in grains {
-                    let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
+                    let (mailbox, lane, backlog) = Backlog::open(config.mailbox, boot.asks());
                     keys.insert(key.clone(), mailbox);
-                    let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
+                    lanes.keys.extend(lane.map(|lane| (key.clone(), lane)));
                     spawn_at_boot(boot, move |silo| {
                         Box::pin(fatal(Of::<G>::NAME, run_pinned::<G, S>(silo, Some(key), grain, backlog)))
                     });
                 }
-                Host::pinned_beside(keys, elsewhere)
+                Host::pinned_beside(keys, elsewhere).with_lanes(lanes)
             }
 
             /// Host one pinned grain serving every key of its interface,
@@ -2079,10 +2080,10 @@ macro_rules! flavor {
                 $($extra)*
             {
                 <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::pinned(boot);
-                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
-                let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
+                let (mailbox, lane, backlog) = Backlog::open(config.mailbox, boot.asks());
                 spawn_at_boot(boot, move |silo| pinned_task::<G, S>(silo, grain, backlog));
-                Host::pinned(HashMap::new(), Some(mailbox))
+                let lanes = Lanes { any: lane, ..Lanes::default() };
+                Host::pinned(HashMap::new(), Some(mailbox)).with_lanes(lanes)
             }
 
             /// A virtual grain that [`host_virtual`] can host on silo `S`:
@@ -2213,15 +2214,16 @@ macro_rules! flavor {
                 <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, $task>>::pinned(boot);
                 let elsewhere = <<Of<G> as GrainInterface>::Placement as Seeks<S, Of<G>, $task>>::elsewhere(boot, &config.elsewhere());
                 let mut mailboxes = HashMap::new();
+                let mut lanes = Lanes::default();
                 for key in keys {
-                    let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
+                    let (mailbox, lane, backlog) = Backlog::open(config.mailbox, boot.asks());
                     mailboxes.insert(key.clone(), mailbox);
-                    let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
+                    lanes.keys.extend(lane.map(|lane| (key.clone(), lane)));
                     spawn_at_boot(boot, move |silo| {
                         Box::pin(fatal(Of::<G>::NAME, run_pool::<G, S>(silo, key, config.members, backlog)))
                     });
                 }
-                Host::pinned_beside(mailboxes, elsewhere)
+                Host::pinned_beside(mailboxes, elsewhere).with_lanes(lanes)
             }
 
             /// The pool of grain `key`: hands each request in `backlog` to an
@@ -2340,12 +2342,12 @@ macro_rules! flavor {
                 Spawner<$task>: $dispatch<Cx<S, SpawnApi<$task>>, Responder<S, SpawnApi<$task>>>,
                 $($spawner)*
             {
-                let (mailbox, inbox) = ChannelsOf::<S>::channel(config.mailbox);
-                let backlog = Backlog::new(inbox, boot.asks(), config.mailbox);
+                let (mailbox, lane, backlog) = Backlog::open(config.mailbox, boot.asks());
                 spawn_at_boot(boot, move |silo| {
                     Box::pin(fatal("the spawner", run_pinned::<Spawner<$task>, S>(silo, None, Spawner::default(), backlog)))
                 });
-                Host::pinned(HashMap::new(), Some(mailbox))
+                let lanes = Lanes { any: lane, ..Lanes::default() };
+                Host::pinned(HashMap::new(), Some(mailbox)).with_lanes(lanes)
             }
         }
     };

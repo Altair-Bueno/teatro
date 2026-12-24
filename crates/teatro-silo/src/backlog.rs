@@ -29,11 +29,15 @@ use crate::host::Done;
 use crate::host::Drained;
 use crate::host::Envelope;
 use crate::host::Inbox;
+use crate::host::Mailbox;
 use crate::host::Reply;
 use crate::host::Shut;
 use crate::host::Sight;
 use crate::host::Stopper;
 use crate::spawner::GaveUp;
+
+#[cfg(test)]
+mod model;
 
 /// A drain waiting for what a grain had when it heard of it.
 struct Waiting<S: Silo> {
@@ -155,17 +159,57 @@ pub(crate) struct Ticket {
 /// `None` once the mailbox closed and is empty.
 pub(crate) type Taken<T, I, S, R> = Option<(T, Envelope<I, S, R>)>;
 
-/// The requests of a pinned grain or pool. A drain waits for what the grain
-/// had taken, or its mailbox held, as it was heard, and not for what keeps
-/// coming.
-pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
+/// Which way requests come to a pinned grain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Mailbox,
+    /// Its [lane](GrainInterface::LANE).
+    Lane,
+}
+
+impl Way {
+    const fn other(self) -> Self {
+        match self {
+            Self::Mailbox => Self::Lane,
+            Self::Lane => Self::Mailbox,
+        }
+    }
+}
+
+/// What came one way and was not taken yet.
+struct Queue<I: GrainInterface, S: Silo, R: 'static> {
     inbox: Inbox<I, S, R>,
     /// How much the inbox holds at once.
-    mailbox: Capacity,
+    capacity: Capacity,
+    /// What the inbox held as a drain was heard, which goes first.
+    queued: VecDeque<(Ticket, Envelope<I, S, R>)>,
+}
+
+impl<I: GrainInterface, S: Silo, R: 'static> Queue<I, S, R> {
+    const fn new(inbox: Inbox<I, S, R>, capacity: Capacity) -> Self {
+        Self {
+            inbox,
+            capacity,
+            queued: VecDeque::new(),
+        }
+    }
+}
+
+/// The mailbox of a pinned grain, its lane, if it has one, and what comes by
+/// them.
+type Opened<I, S, R> = (Mailbox<I, S, R>, Option<Mailbox<I, S, R>>, Backlog<I, S, R>);
+
+/// The requests of a pinned grain or pool. A drain waits for what the grain
+/// had taken, or its mailbox and its lane held, as it was heard, and not for
+/// what keeps coming.
+pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
+    mailbox: Queue<I, S, R>,
+    lane: Option<Queue<I, S, R>>,
+    /// The way that goes first at the next request, so that while both hold
+    /// some they take turns.
+    first: Way,
     /// Ends once the silo's drains are gone.
     asks: Option<Asks<S>>,
-    /// What the mailbox held as a drain was heard, which goes first.
-    queued: VecDeque<(Ticket, Envelope<I, S, R>)>,
     /// How many requests were taken and did not finish yet.
     running: usize,
     /// How many of those are unwatched.
@@ -176,8 +220,8 @@ pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
     started: Started<S, ()>,
     /// The drains that wait for tasks.
     carried: Tally<S>,
-    /// The tasks a spawner started, or its mailbox held as a drain was heard,
-    /// that carry the outcomes of calls.
+    /// The tasks a spawner started, or its mailbox or lane held as a drain was
+    /// heard, that carry the outcomes of calls.
     tasks: Started<S, Result<Reply, CallError>>,
     /// When one of those last gave up its outcome, or an activation of an
     /// activator, or the activator itself, a message.
@@ -199,12 +243,26 @@ fn given_up(latest: &mut Option<Duration>) -> impl FnMut(Result<Reply, CallError
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
-    pub(crate) const fn new(inbox: Inbox<I, S, R>, asks: Asks<S>, mailbox: Capacity) -> Self {
+    /// The mailbox of a pinned grain that holds `capacity`, its lane, if its
+    /// interface has [one](GrainInterface::LANE), and what comes by them.
+    pub(crate) fn open(capacity: Capacity, asks: Asks<S>) -> Opened<I, S, R> {
+        let (mailbox, inbox) = ChannelsOf::<S>::channel(capacity);
+        let mut backlog = Self::new(inbox, asks, capacity);
+        let lane = I::LANE.then(|| {
+            let (lane, inbox) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+            backlog.lane = Some(Queue::new(inbox, Capacity::Unbounded));
+            lane
+        });
+        (mailbox, lane, backlog)
+    }
+
+    /// What comes by `inbox`, which holds `capacity`, without a lane.
+    pub(crate) const fn new(inbox: Inbox<I, S, R>, asks: Asks<S>, capacity: Capacity) -> Self {
         Self {
-            inbox,
-            mailbox,
+            mailbox: Queue::new(inbox, capacity),
+            lane: None,
+            first: Way::Mailbox,
             asks: Some(asks),
-            queued: VecDeque::new(),
             running: 0,
             unwatched: 0,
             served: Tally::new(),
@@ -239,19 +297,57 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
     }
 
     /// The next request, once the drains were [heard](Self::hear); `None`
-    /// once the mailbox closed and is empty.
+    /// once the mailbox and the lane closed and are empty.
     pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Taken<Ticket, I, S, R>> {
         self.hear(cx);
-        if let Some((ticket, envelope)) = self.queued.pop_front() {
+        let mut ended = true;
+        for way in [self.first, self.first.other()] {
+            match self.poll_way(way, cx) {
+                Poll::Ready(Some(taken)) => {
+                    self.first = way.other();
+                    return Poll::Ready(Some(taken));
+                }
+                Poll::Ready(None) => {}
+                Poll::Pending => ended = false,
+            }
+        }
+        if ended {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    }
+
+    /// The next request that came by `way`; `None` once that closed and is
+    /// empty, or when there is no such way.
+    fn poll_way(&mut self, way: Way, cx: &mut Context<'_>) -> Poll<Taken<Ticket, I, S, R>> {
+        let Some(queue) = self.queue_mut(way) else {
+            return Poll::Ready(None);
+        };
+        if let Some((ticket, envelope)) = queue.queued.pop_front() {
             self.begin(ticket);
             return Poll::Ready(Some((ticket, envelope)));
         }
-        ChannelsOf::<S>::poll_recv(&mut self.inbox, cx).map(|next| {
+        ChannelsOf::<S>::poll_recv(&mut queue.inbox, cx).map(|next| {
             next.map(|mut envelope| {
                 self.carry(&mut envelope, cx);
                 (self.take(&envelope), envelope)
             })
         })
+    }
+
+    const fn queue_mut(&mut self, way: Way) -> Option<&mut Queue<I, S, R>> {
+        match way {
+            Way::Mailbox => Some(&mut self.mailbox),
+            Way::Lane => self.lane.as_mut(),
+        }
+    }
+
+    /// What the mailbox and the lane held as a drain was heard, and was not
+    /// taken yet.
+    fn queued(&self) -> impl Iterator<Item = &(Ticket, Envelope<I, S, R>)> {
+        let lane = self.lane.iter().flat_map(|lane| &lane.queued);
+        self.mailbox.queued.iter().chain(lane)
     }
 
     /// Count the task `envelope` asks for, if drains wait for it, from now
@@ -276,7 +372,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
                 Poll::Ready(Some(Ask::Wait(told))) => {
                     self.started.sweep(&mut self.served, cx, drop);
                     self.queue(cx);
-                    let left = self.running + self.queued.len() + self.started.len();
+                    let left = self.running + self.queued().count() + self.started.len();
                     self.served.count(left, told);
                 }
                 Poll::Ready(Some(Ask::Carried(told))) => {
@@ -317,23 +413,34 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
         }
     }
 
-    /// Take in what the mailbox holds, and no more than it can hold at once.
-    /// What senders on other threads add meanwhile to one without a bound is
-    /// taken in too, for as long as they are faster.
+    /// Take in what the mailbox and the lane hold, and no more than each can
+    /// hold at once. What senders on other threads add meanwhile to one
+    /// without a bound is taken in too, for as long as they are faster.
     fn queue(&mut self, cx: &mut Context<'_>) {
-        let most = self.mailbox.limit().unwrap_or(usize::MAX);
+        self.queue_way(Way::Mailbox, cx);
+        self.queue_way(Way::Lane, cx);
+    }
+
+    fn queue_way(&mut self, way: Way, cx: &mut Context<'_>) {
+        let capacity = self.queue_mut(way).map(|queue| queue.capacity);
+        let most = capacity.map_or(0, |capacity| capacity.limit().unwrap_or(usize::MAX));
         for _ in 0..most {
-            let Some(mut envelope) = ChannelsOf::<S>::try_recv(&mut self.inbox) else {
+            let next = self
+                .queue_mut(way)
+                .and_then(|queue| ChannelsOf::<S>::try_recv(&mut queue.inbox));
+            let Some(mut envelope) = next else {
                 return;
             };
             self.carry(&mut envelope, cx);
-            self.queued.push_back((self.ticket(&envelope), envelope));
+            let ticket = self.ticket(&envelope);
+            if let Some(queue) = self.queue_mut(way) {
+                queue.queued.push_back((ticket, envelope));
+            }
         }
     }
 
     fn unwatched_queued(&self) -> usize {
-        let unwatched = |(ticket, _): &&(Ticket, _)| ticket.unwatched;
-        self.queued.iter().filter(unwatched).count()
+        self.queued().filter(|(ticket, _)| ticket.unwatched).count()
     }
 
     /// The request of `ticket` finished.

@@ -86,12 +86,16 @@ mod message;
 /// send::<LampApi, Switched>();
 /// ```
 ///
+/// `#[interface(lane, ..)]` sets `GrainInterface::LANE`, for the few
+/// interfaces of the runtime whose pinned grains take what nobody could be
+/// told to send again.
+///
 /// `#[interface(private, ..)]` declares an interface that is never
 /// addressed or routed, only implemented by a grain besides its own, such
 /// as the messages its timers deliver to it. It takes no `name`, `version`,
-/// `key`, `placement` or `params`: it is named after its module and trait,
-/// its messages, unless `#[message(name = "..")]` names them, after its
-/// methods, and its key is uninhabited, so no grain id of it exists:
+/// `key`, `placement`, `params` or `lane`: it is named after its module and
+/// trait, its messages, unless `#[message(name = "..")]` names them, after
+/// its methods, and its key is uninhabited, so no grain id of it exists:
 ///
 /// ```compile_fail,E0308
 /// #[teatro::interface(private)]

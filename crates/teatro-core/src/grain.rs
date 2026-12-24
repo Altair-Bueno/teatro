@@ -56,6 +56,14 @@ pub trait GrainInterface: Sized + 'static {
     /// Interfaces this one is generic over, so that for example the timers
     /// of two different interfaces have different identities on the wire.
     const PARAMS: &'static [InterfaceId] = &[];
+    /// Whether each pinned grain of this interface has, beside its bounded
+    /// mailbox, a lane without a bound, for what the runtime hands it that
+    /// nobody could be told to send again. What anyone else sends it meets
+    /// the mailbox, and its backpressure.
+    ///
+    /// It costs a channel for each grain, and the runtime uses it only for
+    /// the interface that runs a silo's tasks: on any other it does nothing.
+    const LANE: bool = false;
     /// Identity of one grain of this interface.
     type Key: Clone + Eq + fmt::Debug + 'static;
     /// Mailbox type: one variant per accepted message, built with `From`.

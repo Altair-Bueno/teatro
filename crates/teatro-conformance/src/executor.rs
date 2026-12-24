@@ -77,6 +77,7 @@ use super::NobodyApi;
 use super::REFUSED;
 use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
+use super::Reported;
 use super::Role;
 use super::SaveGate;
 use super::SpawnGate;
@@ -664,8 +665,9 @@ pub async fn drains_return_although_the_executor_is_gone<H: Harness>(binding: H:
         .await;
 }
 
-/// `B` with an executor that takes no more tasks once a test says so, by
-/// dropping the other end of `open`, and never has room again.
+/// `B` with an executor that takes no more tasks while `open` is full, as a
+/// test has it by `shut`, and never again once the test dropped
+/// its other end.
 pub struct Shutting<B: Binding> {
     inner: B,
     open: Sender<B, ()>,
@@ -690,8 +692,9 @@ impl<B: Binding> fmt::Debug for Shutting<B> {
 }
 
 impl<B: Binding> Shutting<B> {
-    /// `inner`, what ends its room once dropped, and what hears of each task
-    /// that is spawned after that.
+    /// `inner`, what ends its room once dropped, or makes room again by
+    /// receiving, and what hears of each task that is spawned once it is
+    /// dropped.
     fn new(inner: B) -> (Self, Receiver<B, ()>, Receiver<B, ()>) {
         let (open, shut) = B::Channels::channel(Capacity::ONE);
         let (turned_away, turns_away) = B::Channels::channel(Capacity::Unbounded);
@@ -703,8 +706,13 @@ impl<B: Binding> Shutting<B> {
         (binding, shut, turns_away)
     }
 
+    /// Leave no room, until the test makes some.
+    fn shut(&self) {
+        let _shut_already = B::Channels::try_send(&self.open, ());
+    }
+
     fn is_open(&self) -> bool {
-        B::Channels::room(&self.open).is_some()
+        B::Channels::try_reserve(&self.open).is_some()
     }
 }
 
@@ -736,7 +744,8 @@ impl<B: Binding + SpawnLocal> SpawnLocal for Shutting<B> {
     }
 
     async fn offer_local(&self, task: LocalTask) -> Result<(), LocalTask> {
-        if self.is_open() {
+        let open = B::Channels::reserve(&self.open).await.is_some();
+        if open {
             self.inner.offer_local(task).await
         } else {
             pending().await
@@ -903,6 +912,79 @@ pub async fn refusals_waiting_at_a_full_link_hold_up_no_frame<H: Harness>(bindin
         answer.map(|(received, _)| received.frame.header.kind),
         Some(Kind::NoReply(3, CallError::Refused))
     );
+}
+
+/// The outcomes of calls answered while neither the executor nor the silo's
+/// spawner has room for a task arrive once both have: at a virtual grain of
+/// the silo, and at one that lives elsewhere.
+pub async fn outcomes_nobody_has_room_to_carry_arrive_later<H: Harness>(binding: H::Binding) {
+    let (binding, mut open, _turned_away) = Shutting::new(binding);
+    let (spawns, (holds, mut held, unhold)) = spawn_gate::<Shutting<H::Binding>>();
+    let gates = (None, None, Some(spawns), None, None);
+    let (left, mut right, mut third) =
+        watched_with::<Shuttable<H>>(binding.clone(), TIGHT_SPAWNER, gates);
+    let (here, other, away) = (80, 81, 82);
+    let client = Client::new(left);
+    assert_eq!(ask::<_, CounterApi, _>(client, other, Add(3)).await, Ok(3));
+    assert_eq!(count(client, here).await, Ok(0));
+    located_on_right(&binding, left, (&mut right, &mut third), away).await;
+    let mut calls = Vec::new();
+    for _ in 0..3 {
+        let (awaiting, call) = calling(&binding, left, (&mut right, &mut third), away).await;
+        let Some(reply) = reply_to(&call, 0, 9) else {
+            unreachable!("the frame is a call");
+        };
+        calls.push((awaiting, reply));
+    }
+    hold_the_spawner(left, &holds, &mut held).await;
+    binding.shut();
+    assert!(
+        binding.spawn_local(Box::pin(async {})).is_err(),
+        "the executor has room"
+    );
+    assert!(
+        !spawned_at_once(left, Box::pin(async {})),
+        "the spawner has room"
+    );
+    for asker in [here, away] {
+        let mut from = client;
+        let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+            &mut from,
+            &GrainId::new(other),
+            Get,
+            &GrainId::new(asker),
+            other,
+        )
+        .await;
+        assert!(called.is_ok(), "the counter took no call");
+    }
+    // The turn that answers this ends after those that led to the outcomes.
+    assert_eq!(count(client, other).await, Ok(3));
+    // The ingress reads what peers and the silo itself send it in turns, so
+    // whatever of the two outcomes the silo queued there is read by the last.
+    for (awaiting, reply) in calls {
+        from_right(left, reply).await;
+        assert_eq!(awaiting.reply().await, Ok(9));
+    }
+    let room = <H::Binding as Binding>::Channels::try_recv(&mut open);
+    assert_eq!(room, Some(()), "the executor was not shut");
+    let _held_gone = <H::Binding as Binding>::Channels::try_send(&unhold, ());
+    let reported = eventually(&binding, || async {
+        ask::<_, CounterApi, _>(client, here, LastReport).await == Ok(Some(Ok(3)))
+    });
+    assert!(reported.await, "no outcome reached the grain on the silo");
+    let left_for_right = pin!(async {
+        while let Some((wired, _)) = <H::Binding as Binding>::Channels::recv(&mut right).await {
+            if wired.frame.header.kind == Kind::Outcome {
+                return true;
+            }
+        }
+        false
+    });
+    let patience = pin!(binding.sleep(RESPONSE_TIMEOUT));
+    let Either::Left((true, _)) = select(left_for_right, patience).await else {
+        unreachable!("no outcome left for the other silo");
+    };
 }
 
 /// A task waiting for room in a [`LocalDriver`] is queued once the runner

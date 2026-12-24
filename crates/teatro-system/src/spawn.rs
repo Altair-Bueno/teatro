@@ -6,12 +6,16 @@ use teatro_core::SiloOnly;
 
 /// Runs detached tasks of type `F` on the silo's executor: a work-stealing
 /// pool when `F: Send`, the current thread otherwise.
+///
+/// Whichever grain a silo pins for it has a
+/// [lane](teatro_core::GrainInterface::LANE) for the tasks that carry outcomes.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.spawn",
     version = 1,
     key = (),
     placement = SiloOnly,
+    lane,
 )]
 pub trait SpawnApi<F: Future<Output = ()> + 'static> {
     #[accepts]

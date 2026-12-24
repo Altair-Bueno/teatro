@@ -2011,11 +2011,21 @@ impl<S: Silo> Fencer<S> {
     }
 }
 
+/// The [lanes](GrainInterface::LANE) of pinned grains, beside their mailboxes.
+#[derive_where(Clone; I::Key)]
+#[derive_where(Default)]
+pub(crate) struct Lanes<I: GrainInterface, S: Silo, R: 'static> {
+    pub(crate) keys: HashMap<I::Key, Mailbox<I, S, R>>,
+    /// That of a grain serving every key.
+    pub(crate) any: Option<Mailbox<I, S, R>>,
+}
+
 enum Hosting<I: GrainInterface, S: Silo, R: 'static> {
     Nothing,
     Pinned {
         keys: HashMap<I::Key, Mailbox<I, S, R>>,
         any: Option<Mailbox<I, S, R>>,
+        lanes: Lanes<I, S, R>,
         /// The activator that finds the grains of other keys on other silos,
         /// and starts none.
         elsewhere: Option<Mailbox<ActivatorApi<I, S, R>, S>>,
@@ -2072,7 +2082,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
         }
     }
 
-    pub(crate) const fn pinned(
+    pub(crate) fn pinned(
         keys: HashMap<I::Key, Mailbox<I, S, R>>,
         any: Option<Mailbox<I, S, R>>,
     ) -> Self {
@@ -2080,6 +2090,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
             hosting: Hosting::Pinned {
                 keys,
                 any,
+                lanes: Lanes::default(),
                 elsewhere: None,
             },
             store_outlives_silo: true,
@@ -2088,7 +2099,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
 
     /// Pinned grains serving `keys`, and `elsewhere`, when given, finding
     /// those of other keys that other silos pin.
-    pub(crate) const fn pinned_beside(
+    pub(crate) fn pinned_beside(
         keys: HashMap<I::Key, Mailbox<I, S, R>>,
         elsewhere: Option<Mailbox<ActivatorApi<I, S, R>, S>>,
     ) -> Self {
@@ -2096,10 +2107,20 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
             hosting: Hosting::Pinned {
                 keys,
                 any: None,
+                lanes: Lanes::default(),
                 elsewhere,
             },
             store_outlives_silo: true,
         }
+    }
+
+    /// This host, whose pinned grains have `beside` their mailboxes these
+    /// lanes.
+    pub(crate) fn with_lanes(mut self, beside: Lanes<I, S, R>) -> Self {
+        if let Hosting::Pinned { lanes, .. } = &mut self.hosting {
+            *lanes = beside;
+        }
+        self
     }
 
     pub(crate) fn activated(
@@ -2165,7 +2186,9 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
     pub fn share(&self) -> Option<Self> {
         match &self.hosting {
             Hosting::Nothing => Some(Self::nothing()),
-            Hosting::Pinned { keys, any, .. } => Some(Self::pinned(keys.clone(), any.clone())),
+            Hosting::Pinned {
+                keys, any, lanes, ..
+            } => Some(Self::pinned(keys.clone(), any.clone()).with_lanes(lanes.clone())),
             Hosting::Activated { .. } => None,
         }
     }
@@ -2287,6 +2310,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
                 keys,
                 any,
                 elsewhere,
+                ..
             } => match (keys.get(key).or(any.as_ref()), elsewhere) {
                 (Some(mailbox), _) => Target::Grain(mailbox),
                 (None, Some(activator)) if silo.network().is_some() => Target::Activator(activator),
@@ -2314,17 +2338,59 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, R: From<I::Request> + 'static> Host<
         value: T,
         wrap: impl FnOnce(I::Key, T) -> Envelope<I, S>,
     ) -> Result<(), T> {
-        match self.target(silo, &key) {
-            Target::Refused | Target::Activator(_) => Err(value),
-            Target::Grain(mailbox) => {
-                let Some(permit) = ChannelsOf::<S>::try_reserve(mailbox) else {
-                    return Err(value);
-                };
-                ChannelsOf::<S>::send(permit, wrap(key, value).into_mailbox());
-                Ok(())
-            }
+        deliver_first([self.mailbox(silo, &key)], key, value, wrap)
+    }
+
+    /// The mailbox of the pinned grain `key`.
+    fn mailbox(&self, silo: &'static S, key: &I::Key) -> Option<&Mailbox<I, S, R>> {
+        match self.target(silo, key) {
+            Target::Refused | Target::Activator(_) => None,
+            Target::Grain(mailbox) => Some(mailbox),
         }
     }
+
+    /// [`try_deliver`](Self::try_deliver) for what nobody could be told to
+    /// send again, which goes into the [lane](GrainInterface::LANE) of the
+    /// pinned grain `key` while its mailbox is full. Hands `value` back when
+    /// that has no room either: the grain is gone or has no lane, or the
+    /// binding bounds that too.
+    pub(crate) fn try_deliver_beside<T>(
+        &self,
+        silo: &'static S,
+        key: I::Key,
+        value: T,
+        wrap: impl FnOnce(I::Key, T) -> Envelope<I, S>,
+    ) -> Result<(), T> {
+        let lane = match &self.hosting {
+            Hosting::Pinned { lanes, .. } => lanes.keys.get(&key).or(lanes.any.as_ref()),
+            Hosting::Nothing | Hosting::Activated { .. } => None,
+        };
+        deliver_first([self.mailbox(silo, &key), lane], key, value, wrap)
+    }
+}
+
+/// Queue `value`, wrapped into an envelope, in the first of `ways` that has
+/// room, or hand it back.
+fn deliver_first<const N: usize, I, S, R, T>(
+    ways: [Option<&Mailbox<I, S, R>>; N],
+    key: I::Key,
+    value: T,
+    wrap: impl FnOnce(I::Key, T) -> Envelope<I, S>,
+) -> Result<(), T>
+where
+    I: GrainInterface,
+    S: Silo,
+    R: From<I::Request> + 'static,
+{
+    let permit = ways
+        .into_iter()
+        .flatten()
+        .find_map(ChannelsOf::<S>::try_reserve);
+    let Some(permit) = permit else {
+        return Err(value);
+    };
+    ChannelsOf::<S>::send(permit, wrap(key, value).into_mailbox());
+    Ok(())
 }
 
 /// Where a request goes: nowhere, straight into a grain's mailbox, or

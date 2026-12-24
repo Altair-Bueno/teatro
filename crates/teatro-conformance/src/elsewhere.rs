@@ -8,6 +8,7 @@ use core::fmt;
 use core::future::Future;
 use core::future::pending;
 use core::future::ready;
+use core::mem;
 use core::time::Duration;
 
 use duplicate::duplicate;
@@ -729,6 +730,15 @@ enum Kiosks {
     Here,
 }
 
+/// The spawner of a silo of a [`Yard`].
+enum Spawning<B: Binding> {
+    Free,
+    /// Its mailbox has room for one task, and the gate holds those it takes.
+    Held(SpawnGate<B>),
+    /// The silo has none.
+    Nowhere,
+}
+
 /// A silo of a [`Yard`].
 struct Site<B: Binding> {
     client: Client<Depot<B>>,
@@ -744,9 +754,8 @@ struct Yard<B: Binding> {
     first: Option<&'static Depot<B>>,
     /// What the next silos do with stateless grains.
     kiosks: Kiosks,
-    /// Where the spawner of the next silo, whose mailbox then has room for
-    /// one task, holds its tasks.
-    spawning: Option<SpawnGate<B>>,
+    /// What the next silo runs its tasks with.
+    spawning: Spawning<B>,
     /// How often the next silos let a frame be sent on.
     forwards: u8,
     tells: (Sender<B, Turn>, Sender<B, Question>, Sender<B, Loss>),
@@ -776,7 +785,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             frames,
             first: None,
             kiosks: Kiosks::Nowhere,
-            spawning: None,
+            spawning: Spawning::Free,
             forwards: 2,
             tells: (ran, asks, lost),
             busy: B::Channels::channel(Capacity::Unbounded),
@@ -905,12 +914,13 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             me,
             binding: self.binding.clone(),
             config: SiloConfig::builder().response_timeout(PATIENCE).build(),
-            spawner: match self.spawning.take() {
-                None => local::spawner(&mut boot, config()),
-                gate => {
+            spawner: match mem::replace(&mut self.spawning, Spawning::Free) {
+                Spawning::Free => local::spawner(&mut boot, config()),
+                Spawning::Held(gate) => {
                     let tight = HostConfig::builder().mailbox(Capacity::ONE).build();
-                    local::pin_all(&mut boot, tight, HeldSpawner::new(gate))
+                    local::pin_all(&mut boot, tight, HeldSpawner::new(Some(gate)))
                 }
+                Spawning::Nowhere => Host::nothing(),
             },
             clock: local::clock(&mut boot, ClockConfig::default()),
             shelves,
@@ -1174,6 +1184,34 @@ pub async fn outcomes_reach_grains_pinned_elsewhere<H: Harness>(binding: H::Bind
             assert_eq!(yard.turn().await, outcome, "{hosting:?}");
         }
     }
+    assert!(yard.is_quiet());
+}
+
+/// The outcome of a call that a grain of a silo without a spawner answered
+/// reaches a grain of another silo, of an interface the first hosts none of.
+pub async fn outcomes_leave_a_silo_without_a_spawner<H: Harness>(binding: H::Binding) {
+    let mut yard = Yard::new::<H>(binding);
+    yard.spawning = Spawning::Nowhere;
+    let one = yard.start(ONE, &[HERE], None).await;
+    yard.kiosks = Kiosks::Here;
+    let two = yard.start(TWO, &[THERE], None).await;
+    let interface = Fingerprint::interface::<KioskApi>();
+    let locate = || Locate::new(interface, 1, counter_key(THERE));
+    while claims(&two, ONE, locate()).await != Located::At(TWO) {
+        yard.binding.sleep(Duration::from_millis(1)).await;
+    }
+    let mut client = one.client;
+    let (shelf, kiosk) = (GrainId::new(HERE), GrainId::new(THERE));
+    let called = LocalCallInto::<ShelfApi, Stow, KioskApi, Stowed>::call_into(
+        &mut client,
+        &shelf,
+        Stow(7),
+        &kiosk,
+        0,
+    );
+    assert!(called.await.is_ok(), "the call was handed back");
+    assert_eq!(yard.turn().await, (ONE, HERE, Ran::Stow(7)));
+    assert_eq!(yard.turn().await, (TWO, THERE, Ran::Stowed(Ok(7))));
     assert!(yard.is_quiet());
 }
 

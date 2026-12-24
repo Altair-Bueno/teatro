@@ -44,6 +44,7 @@ struct Args {
     derives: Vec<Path>,
     mailbox: Vec<Path>,
     private: bool,
+    lane: bool,
 }
 
 fn paths(meta: &ParseNestedMeta<'_>) -> syn::Result<Punctuated<Path, Token![,]>> {
@@ -57,6 +58,8 @@ impl Args {
         if self.krate.parse(meta)? {
         } else if meta.path.is_ident("private") {
             self.private = true;
+        } else if meta.path.is_ident("lane") {
+            self.lane = true;
         } else if meta.path.is_ident("name") {
             self.name = Some(meta.value()?.parse()?);
         } else if meta.path.is_ident("version") {
@@ -80,7 +83,7 @@ impl Args {
             })?;
         } else {
             return Err(meta.error(
-                "expected `private`, `name`, `version`, `key`, `placement`, `params`, `derive`, `mailbox` or `crate`",
+                "expected `private`, `name`, `version`, `key`, `placement`, `params`, `lane`, `derive`, `mailbox` or `crate`",
             ));
         }
         Ok(())
@@ -353,6 +356,7 @@ fn identity(args: &mut Args, span: Span) -> syn::Result<(TokenStream, Naming)> {
     let params = args.params.as_ref().map(|params| {
         quote! { const PARAMS: &'static [#krate::InterfaceId] = #params; }
     });
+    let lane = args.lane.then(|| quote! { const LANE: bool = true; });
     let naming = if let Expr::Lit(ExprLit {
         lit: Lit::Str(name),
         ..
@@ -367,6 +371,7 @@ fn identity(args: &mut Args, span: Span) -> syn::Result<(TokenStream, Naming)> {
             const NAME: &'static str = #name;
             const VERSION: u16 = #version;
             #params
+            #lane
             type Key = #key;
             type Placement = #placement;
         },
@@ -384,6 +389,7 @@ fn identity_private(args: &Args, item: &ItemTrait) -> syn::Result<(TokenStream, 
         (args.key.is_some(), "key"),
         (args.placement.is_some(), "placement"),
         (args.params.is_some(), "params"),
+        (args.lane, "lane"),
     ];
     if let Some((_, arg)) = given.iter().find(|(given, _)| *given) {
         return Err(syn::Error::new(

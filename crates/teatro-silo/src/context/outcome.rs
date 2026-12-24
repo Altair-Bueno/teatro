@@ -59,6 +59,7 @@ use crate::host::Resolver;
 use crate::host::Sink;
 use crate::spawner::Underway;
 use crate::spawner::try_spawn_carrying;
+use crate::spawner::try_spawn_carrying_beside;
 
 /// Encodes a reply `R` for an outcome frame; `None` when it cannot cross a
 /// link.
@@ -108,12 +109,20 @@ type Deliver<S, M, K, R, F> = fn(
 /// message `R` to `reply_to`, sent by a task that `task` builds and the
 /// silo's spawner grain runs, so that waiting for room in `reply_to`'s
 /// mailbox holds up neither the callee nor the caller. The silo's drains wait
-/// for that task, from before the turn that led to the outcome finishes. While
-/// the spawner has no room for the task, the outcome goes [without
-/// one](without_task). A call crossing to another silo carries it encoded, and
-/// the callee's silo sends the outcome to `reply_to` itself; when the callee is
-/// here but `reply_to` lives on another silo, the task encodes the outcome with
-/// `reply` and sends it there in an outcome frame.
+/// for that task, from before the turn that led to the outcome finishes.
+///
+/// While the spawner's mailbox is full, the outcome goes at once to a pinned
+/// or pooled grain here with room in its mailbox. For any other grain the
+/// task goes into the spawner's [lane](GrainInterface::LANE). When that
+/// refuses it too, as when the silo hosts no spawner, the outcome goes encoded
+/// to the silo's own ingress, which delivers it here or sends it on as it does
+/// any frame. When nothing took it, the silo [hears](Silo::undelivered) of it,
+/// unless it is but an [acknowledgement](Wanted::Acknowledgement).
+///
+/// A call crossing to another silo carries it encoded, and the callee's silo
+/// sends the outcome to `reply_to` itself; when the callee is here but
+/// `reply_to` lives on another silo, the task encodes the outcome with `reply`
+/// and sends it there in an outcome frame.
 struct IntoReply<S: Silo, M: Message, K: GrainInterface, R: Outcome<M>, F> {
     reply_to: K::Key,
     context: R::Context,
@@ -140,18 +149,34 @@ where
             ..
         } = *self;
         let outcome = outcome.and_then(|reply| Ok(downcast(reply)?));
+        let carry = |(reply_to, context, outcome), underway| {
+            task(silo, reply_to, context, outcome, reply, underway)
+        };
         let value = (reply_to, context, outcome);
-        let started = try_spawn_carrying(
-            silo,
-            reply.wanted,
-            value,
-            |(reply_to, context, outcome), underway| {
-                task(silo, reply_to, context, outcome, reply, underway)
-            },
-        );
-        if let Err((reply_to, context, outcome)) = started {
-            without_task::<S, M, K, R>(silo, reply_to, (context, outcome), reply);
+        let Err((reply_to, context, outcome)) =
+            try_spawn_carrying(silo, reply.wanted, value, carry)
+        else {
+            return;
+        };
+        let host = Route::<K>::host(silo);
+        let value = (context, outcome);
+        let delivered = host.try_deliver(silo, reply_to.clone(), value, |key, value| {
+            outcome_of::<S, M, K, R>(reply.wanted, key, value)
+        });
+        let Err((context, outcome)) = delivered else {
+            return;
+        };
+        let value = (reply_to, context, outcome);
+        let Err((reply_to, context, outcome)) =
+            try_spawn_carrying_beside(silo, reply.wanted, value, carry)
+        else {
+            return;
+        };
+        let frame = outcome_elsewhere::<S, M, K, R>(silo, &reply_to, &context, &outcome, reply);
+        if frame.is_some_and(|frame| crate::cluster::route(silo, frame)) {
+            return;
         }
+        lose_outcome::<S, M, K, R>(silo, reply.wanted, &outcome, Loss::Refused);
     }
 
     fn continuation(&self, silo: &'static S) -> Option<Continuation<BufferOf<S>>> {
@@ -272,42 +297,6 @@ where
         reply,
         trace,
     ))
-}
-
-/// Hand on the outcome of a call to `to` at once, without a task: into its
-/// mailbox when it is pinned here and has room, or else encoded with `reply`
-/// to this silo's ingress, which delivers it here or sends it on as it does
-/// any frame. When neither takes it, as for a grain that is not pinned on a
-/// silo without a network, the silo [hears](Silo::undelivered) of it, unless
-/// it is but an [acknowledgement](Wanted::Acknowledgement).
-///
-/// All of it happens before this returns, and so before the turn that led to
-/// the outcome finishes: the silo's drains wait for that turn, and then for
-/// what the ingress has queued.
-fn without_task<S, M, K, R>(
-    silo: &'static S,
-    to: K::Key,
-    value: (R::Context, Result<M::Reply, CallError>),
-    reply: EncodeReply<S, M>,
-) where
-    S: Route<K>,
-    K: Receives<R> + GrainInterface<Key: Hash>,
-    M: Message,
-    R: Outcome<M>,
-    CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
-{
-    let host = Route::<K>::host(silo);
-    let delivered = host.try_deliver(silo, to.clone(), value, |key, value| {
-        outcome_of::<S, M, K, R>(reply.wanted, key, value)
-    });
-    let Err((context, outcome)) = delivered else {
-        return;
-    };
-    let frame = outcome_elsewhere::<S, M, K, R>(silo, &to, &context, &outcome, reply);
-    if frame.is_some_and(|frame| crate::cluster::route(silo, frame)) {
-        return;
-    }
-    lose_outcome::<S, M, K, R>(silo, reply.wanted, &outcome, Loss::Refused);
 }
 
 /// Tell the silo that it gave up, for `loss`, the `outcome` of a call, on its

@@ -39,8 +39,11 @@ pub struct Refused;
 ///
 /// While the executor has no room for a task, the spawner keeps it and takes
 /// no other, so that its mailbox fills and whoever hands it more tasks waits
-/// for room there, or learns that there is none. It drops a task only once
-/// the executor is gone.
+/// for room there, or learns that there is none. A task that carries an
+/// outcome, whose sender nobody could tell to try again, may come by the
+/// spawner's [lane](teatro::GrainInterface::LANE) while the mailbox is full;
+/// the spawner takes turns between the two. It drops a task only once the
+/// executor is gone.
 ///
 /// `F` is [`LocalTask`] on silos running local grains and [`SendTask`] on
 /// silos running `Send` grains.
@@ -138,8 +141,8 @@ impl<S: Silo> Drop for Underway<S> {
 /// Have the silo's spawner run the task `build` makes of `value`, which
 /// carries the outcome of a call, which is to tell what is `wanted`, and holds
 /// the [`Underway`] it is given: the silo's drains wait for it from now on.
-/// Hands `value` back when the spawner has no room, and then nothing is built,
-/// nor counted.
+/// Hands `value` back when the spawner's mailbox has no room, and then nothing
+/// is built, nor counted.
 pub(crate) fn try_spawn_carrying<S, F, T>(
     silo: &'static S,
     wanted: Wanted,
@@ -150,10 +153,46 @@ where
     S: Route<SpawnApi<F>>,
     F: Future<Output = ()> + 'static,
 {
-    Route::<SpawnApi<F>>::host(silo).try_deliver(silo, (), value, |key, value| {
-        let (underway, ended) = Underway::new(silo, wanted);
-        Envelope::internal(key, Run(build(value, underway)).into()).outlasted_by(ended)
+    let host = Route::<SpawnApi<F>>::host(silo);
+    host.try_deliver(silo, (), value, |(), value| {
+        carrying(silo, wanted, value, build)
     })
+}
+
+/// [`try_spawn_carrying`], whose task goes into the spawner's
+/// [lane](teatro::GrainInterface::LANE) while the mailbox is full. Hands
+/// `value` back when neither takes it, as when the silo hosts no spawner or
+/// the binding bounds the lane too.
+pub(crate) fn try_spawn_carrying_beside<S, F, T>(
+    silo: &'static S,
+    wanted: Wanted,
+    value: T,
+    build: impl FnOnce(T, Underway<S>) -> F,
+) -> Result<(), T>
+where
+    S: Route<SpawnApi<F>>,
+    F: Future<Output = ()> + 'static,
+{
+    let host = Route::<SpawnApi<F>>::host(silo);
+    host.try_deliver_beside(silo, (), value, |(), value| {
+        carrying(silo, wanted, value, build)
+    })
+}
+
+/// Asks the spawner to run the task `build` makes of `value`, and tells it
+/// when that ended.
+fn carrying<S, F, T>(
+    silo: &'static S,
+    wanted: Wanted,
+    value: T,
+    build: impl FnOnce(T, Underway<S>) -> F,
+) -> Envelope<SpawnApi<F>, S>
+where
+    S: Silo,
+    F: Future<Output = ()> + 'static,
+{
+    let (underway, ended) = Underway::new(silo, wanted);
+    Envelope::internal((), Run(build(value, underway)).into()).outlasted_by(ended)
 }
 
 pub(crate) fn spawn_detached<S, F>(silo: &'static S, task: F) -> bool

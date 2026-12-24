@@ -186,7 +186,7 @@ pub async fn requests_of_peers_start_one_activation_on_a_full_spawner<H: Harness
 ) {
     let mut yard = Yard::new::<H>(binding);
     let (gate, (holds, mut held, release)) = spawn_gate();
-    yard.spawning = Some(gate);
+    yard.spawning = Spawning::Held(gate);
     yard.kiosks = Kiosks::Here;
     let one = yard.start(ONE, LEFT_BEHIND, None).await;
     yard.kiosks = Kiosks::Elsewhere;

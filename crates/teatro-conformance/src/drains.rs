@@ -17,10 +17,12 @@ use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
+use teatro::Accepts;
 use teatro::Anywhere;
 use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::GrainInterface;
 use teatro::LocalCallInto;
 use teatro::LocalHandle;
 use teatro::LocalMessenger;
@@ -29,7 +31,9 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
+use teatro::Remote;
 use teatro::Stateless;
+use teatro::Virtual;
 use teatro::Worker;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
@@ -44,6 +48,7 @@ use teatro::system::Publish;
 use teatro::system::Receive;
 use teatro::system::Spawn;
 use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
 use teatro::system::Wanted;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
@@ -60,6 +65,7 @@ use teatro_silo::Fired;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
+use teatro_silo::MemoryStore;
 use teatro_silo::PoolConfig;
 use teatro_silo::Running;
 use teatro_silo::Silo;
@@ -177,6 +183,8 @@ pub trait DockApi {
     /// Suite message `kit.quay.log`: the last outcome kept.
     #[query]
     fn log() -> Option<u32>;
+    #[accepts]
+    fn landed(_: Landed);
 }
 
 impl Outcome<Moor> for Logged {
@@ -187,6 +195,31 @@ impl From<((), Result<u32, CallError>)> for Logged {
     fn from(((), moored): ((), Result<u32, CallError>)) -> Self {
         Self { ship: moored.ok() }
     }
+}
+
+/// Suite message `kit.quay.landed`: the outcome of a [`Moor`], which any grain
+/// tells the test of.
+#[derive(Debug, Message)]
+#[message(name = "kit.quay.landed", reply = ())]
+pub struct Landed {
+    ship: Option<u32>,
+}
+
+impl Outcome<Moor> for Landed {
+    type Context = ();
+}
+
+impl From<((), Result<u32, CallError>)> for Landed {
+    fn from(((), moored): ((), Result<u32, CallError>)) -> Self {
+        Self { ship: moored.ok() }
+    }
+}
+
+/// Virtual grains.
+#[teatro::interface(name = "kit.quay.buoy", version = 1, key = u32, placement = Anywhere)]
+pub trait BuoyApi {
+    #[accepts]
+    fn landed(_: Landed);
 }
 
 /// Pools of one member.
@@ -202,6 +235,9 @@ pub trait TempApi {
     #[accepts]
     #[query]
     fn moor(_: Moor);
+    #[accepts]
+    #[query]
+    fn landed(_: Landed);
 }
 
 /// A pinned grain.
@@ -248,6 +284,17 @@ impl<C> LocalQuery<Log, C> for Dock {
     }
 }
 
+impl<B: Binding> LocalHandle<Landed, Cx<Quay<B>, DockApi>> for Dock {
+    fn handle(
+        &mut self,
+        Landed { ship }: Landed,
+        cx: &mut Cx<Quay<B>, DockApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        cx.silo().ashore(ship);
+        ready(Ok(()))
+    }
+}
+
 /// The member of a pool.
 #[derive(Debug, Default, teatro::LocalDispatch)]
 pub struct Crane;
@@ -287,6 +334,39 @@ impl<B: Binding> LocalQuery<Moor, Cx<Quay<B>, TempApi>> for Temp {
         _: &mut Cx<Quay<B>, TempApi>,
     ) -> Result<u32, NoReply> {
         berth::<B>(ship, gate).await
+    }
+}
+
+impl<B: Binding> LocalQuery<Landed, Cx<Quay<B>, TempApi>> for Temp {
+    fn query(
+        &self,
+        Landed { ship }: Landed,
+        cx: &mut Cx<Quay<B>, TempApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        cx.silo().ashore(ship);
+        ready(Ok(()))
+    }
+}
+
+/// A virtual grain.
+#[derive(Debug, Default, Clone, teatro::LocalDispatch)]
+pub struct Buoy;
+
+impl Grain for Buoy {
+    type Interface = BuoyApi;
+    type Error = NoReply;
+}
+
+impl Virtual for Buoy {}
+
+impl<B: Binding> LocalHandle<Landed, Cx<Quay<B>, BuoyApi>> for Buoy {
+    fn handle(
+        &mut self,
+        Landed { ship }: Landed,
+        cx: &mut Cx<Quay<B>, BuoyApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        cx.silo().ashore(ship);
+        ready(Ok(()))
     }
 }
 
@@ -345,6 +425,16 @@ pub struct Quay<B: Binding> {
     docks: Host<DockApi, Self>,
     cranes: Host<CraneApi, Self>,
     temps: Host<TempApi, Self>,
+    buoys: Host<BuoyApi, Self>,
+    store: Host<StoreApi<Buoy>, Self>,
+    shore: Sender<B, Option<u32>>,
+}
+
+impl<B: Binding> Quay<B> {
+    /// Tell the test which ship landed.
+    fn ashore(&self, ship: Option<u32>) {
+        let _test_gone = B::Channels::try_send(&self.shore, ship);
+    }
 }
 
 impl<B: Binding> fmt::Debug for Quay<B> {
@@ -371,6 +461,8 @@ teatro_silo::routes!(impl<B: Binding> Quay<B> {
     DockApi => docks,
     CraneApi => cranes,
     TempApi => temps,
+    BuoyApi => buoys,
+    StoreApi<Buoy> => store,
 });
 
 /// The key the scenarios moor at, and that of another pinned grain.
@@ -393,6 +485,8 @@ struct Port<B: Binding> {
     running: Running<Quay<B>>,
     telling: Sender<B, u32>,
     begun: Receiver<B, u32>,
+    /// The ships whose [`Landed`] a grain took.
+    ashore: Receiver<B, Option<u32>>,
 }
 
 /// Lets a turn end.
@@ -409,6 +503,7 @@ impl<B: Binding + SpawnLocal> Port<B> {
         let mut boot = Boot::new();
         let config = HostConfig::default;
         let pool = PoolConfig::builder().members(NonZeroUsize::MIN).build();
+        let (shore, ashore) = B::Channels::channel(Capacity::Unbounded);
         let silo: &'static Quay<B> = Box::leak(Box::new(Quay {
             binding,
             config: SiloConfig::builder()
@@ -422,6 +517,9 @@ impl<B: Binding + SpawnLocal> Port<B> {
             ),
             cranes: local::pool::<Crane, _>(&mut boot, pool, [HERE]),
             temps: local::host_stateless::<Temp, _>(&mut boot, config()),
+            buoys: local::host_virtual::<Buoy, _>(&mut boot, config()),
+            store: local::pin_all(&mut boot, config(), MemoryStore::default()),
+            shore,
         }));
         let started = boot.start(silo);
         assert!(started.is_ok(), "the binding refused a grain");
@@ -434,6 +532,7 @@ impl<B: Binding + SpawnLocal> Port<B> {
             running,
             telling,
             begun,
+            ashore,
         }
     }
 
@@ -477,6 +576,21 @@ impl<B: Binding + SpawnLocal> Port<B> {
         let (moor, release) = self.ship(ship, None);
         self.post(kind, moor).await;
         release
+    }
+
+    /// Run turn `ship` of the pinned grain [`HERE`], whose outcome goes to
+    /// `to`.
+    async fn call_into<I>(&mut self, ship: u32, to: &GrainId<I>)
+    where
+        I: GrainInterface<Placement: Remote> + Accepts<Landed>,
+        Client<Quay<B>>: LocalCallInto<DockApi, Moor, I, Landed>,
+    {
+        let (moor, release) = self.ship(ship, None);
+        let here = GrainId::new(HERE);
+        let called = self.client.call_into(&here, moor, to, ()).await;
+        assert!(called.is_ok(), "the grain took no call");
+        assert_eq!(self.next().await, Some(ship));
+        let_go::<B>(&release);
     }
 
     /// The number of the next turn to begin.
@@ -946,8 +1060,8 @@ pub async fn drains_send_again_the_outcomes_peers_decline<H: Harness>(binding: H
     assert_eq!(drain.await, Drained::default());
 }
 
-/// An outcome that found the silo's spawner full, and so left without a task,
-/// holds a drain up as any other does, until its peer took it.
+/// An outcome that found the mailbox of the silo's spawner full holds a drain
+/// up as any other does, until its peer took it.
 pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(binding: H::Binding) {
     let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
@@ -979,16 +1093,101 @@ pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(bi
     let _sender_gone = <H::Binding as Binding>::Channels::try_send(&learnt, Ok(()));
     hold_the_spawner(left, &holds, &mut held).await;
     survey(client).await;
-    let receipt = next_of::<H::Binding>(&mut right, FrameKind::Outcome).await;
-    let_go::<H::Binding>(&unhold);
+    let mut drain = pin!(running.drain(DrainConfig::default()));
+    let leaves = pin!(async {
+        let_go::<H::Binding>(&unhold);
+        next_of::<H::Binding>(&mut right, FrameKind::Outcome).await
+    });
+    let receipt = match select(drain.as_mut(), leaves).await {
+        Either::Left((drained, _)) => unreachable!("{drained:?} before the outcome left"),
+        Either::Right((receipt, _)) => receipt,
+    };
     let Some(receipt) = receipt else {
         unreachable!("no outcome left");
     };
-    let window = DrainConfig::builder().window(Some(RETIRING)).build();
-    let drained = running.drain(window).await;
-    assert_eq!(drained, cut_short(0), "a link still carries the outcome");
     let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
-    drain_fully(&running).await;
+    assert_eq!(drain.await, Drained::default());
+}
+
+/// A silo without a network whose spawner has room for one task beside the
+/// outcome numbered 0, which it holds until the sender is told.
+async fn held_port<H: Harness>(binding: H::Binding) -> (Port<H::Binding>, Release<H::Binding>) {
+    let (held, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let (unhold, released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let one = HostConfig::builder().mailbox(Capacity::ONE).build();
+    let mut port = Port::hoisting(binding, one, Some((held, released)));
+    port.call_into(0, &GrainId::<DockApi>::new(THERE)).await;
+    let first = <H::Binding as Binding>::Channels::recv(&mut holding).await;
+    assert!(first.is_some(), "the spawner held no task");
+    (port, unhold)
+}
+
+/// The outcomes for a virtual, a pinned and a stateless grain all arrive on a
+/// silo without a network whose spawner was held, more of them than its
+/// mailbox holds.
+pub async fn outcomes_beyond_the_mailbox_of_the_spawner_arrive<H: Harness>(binding: H::Binding) {
+    let (mut port, unhold) = held_port::<H>(binding.clone()).await;
+    for round in 0..3 {
+        let (buoy, dock) = (
+            GrainId::<BuoyApi>::new(HERE),
+            GrainId::<DockApi>::new(THERE),
+        );
+        port.call_into(3 * round + 1, &buoy).await;
+        port.call_into(3 * round + 2, &dock).await;
+        port.call_into(3 * round + 3, &GrainId::<TempApi>::new(HERE))
+            .await;
+    }
+    let_go::<H::Binding>(&unhold);
+    let mut arrived = Vec::new();
+    while let Some(Some(outcome)) = super::ended_within(
+        &binding,
+        RESPONSE_TIMEOUT,
+        <H::Binding as Binding>::Channels::recv(&mut port.ashore),
+    )
+    .await
+    {
+        arrived.push(outcome);
+        if arrived.len() > 9 {
+            break;
+        }
+    }
+    arrived.sort_unstable();
+    let all: Vec<Option<u32>> = (0..=9).map(Some).collect();
+    assert_eq!(arrived, all, "the outcomes that arrived");
+}
+
+/// The outcome for a pinned grain with room for it arrives while the spawner
+/// is held and its mailbox full: it waits for no task.
+pub async fn outcomes_reach_pinned_grains_past_a_full_spawner<H: Harness>(binding: H::Binding) {
+    let (mut port, _unhold) = held_port::<H>(binding.clone()).await;
+    port.call_into(1, &GrainId::<TempApi>::new(HERE)).await;
+    port.call_into(2, &GrainId::<DockApi>::new(THERE)).await;
+    let first = <H::Binding as Binding>::Channels::recv(&mut port.ashore);
+    let first = super::ended_within(&binding, RESPONSE_TIMEOUT, first).await;
+    assert_eq!(first, Some(Some(Some(2))), "the first outcome to arrive");
+}
+
+/// A drain counts the outcomes that the mailbox of the held spawner has no
+/// room for, and the next one waits for them until they arrived. They are for
+/// a stateless grain, which a draining silo without a network still runs.
+pub async fn drains_wait_for_outcomes_beyond_the_mailbox_of_the_spawner<H: Harness>(
+    binding: H::Binding,
+) {
+    let (mut port, unhold) = held_port::<H>(binding).await;
+    for ship in 1..=6 {
+        port.call_into(ship, &GrainId::<TempApi>::new(HERE)).await;
+    }
+    let window = DrainConfig::builder().window(Some(RETIRING)).build();
+    let drained = port.running.drain(window).await;
+    assert_eq!(drained, cut_short(7), "the spawner is still held");
+    let_go::<H::Binding>(&unhold);
+    drain_fully(&port.running).await;
+    let ashore = &mut port.ashore;
+    let mut arrived: Vec<Option<u32>> =
+        core::iter::from_fn(|| <H::Binding as Binding>::Channels::try_recv(ashore)).collect();
+    arrived.sort_unstable();
+    let all: Vec<Option<u32>> = (0..=6).map(Some).collect();
+    assert_eq!(arrived, all, "the outcomes that arrived");
 }
 
 /// The reply to a call from another silo that finds its silo's spawner full as

@@ -4,6 +4,7 @@ extern crate alloc;
 
 use alloc::rc::Rc;
 use core::future::Future;
+use core::future::Ready;
 use core::future::ready;
 use core::marker::PhantomData;
 use core::pin::pin;
@@ -49,6 +50,7 @@ use teatro::runtime::Fingerprint;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::SetReminder;
+use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
 use teatro::system::TimerApi;
@@ -748,6 +750,14 @@ impl<F: Fruit, C> LocalHandle<Activated, C> for Crate<F> {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.0 = 100;
         ready(Ok(()))
+    }
+}
+
+#[test]
+fn interfaces_have_a_lane_when_they_ask_for_one() {
+    const {
+        assert!(<SpawnApi<Ready<()>> as GrainInterface>::LANE);
+        assert!(!<PingerApi as GrainInterface>::LANE);
     }
 }
 
