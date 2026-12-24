@@ -61,6 +61,13 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 - **19. Limits of the topic and stored-grain bundles.** A topic takes at most eight subscriber types, a bundle always hosts its own store, and `Stores` and `Stored` are one letter apart. Recommended: a `host_stored` variant taking an existing store host, when needed. **Waits:** a bundle that must share a store.
 - **43. An allocator passed to the silo.** Parked until `allocator_ext` is stable, since today it would pay off only on embedded targets and platforms should behave alike. **Waits:** a stable `allocator_ext`.
 
+- **190. The generated documentation is hard to find one's way in.** Reported by the owner. What `cargo doc` shows is to follow the documentation guide of the `effective-rust` skill and to read like that of tokio:
+  - **`teatro` shows more than a grain needs.** It re-exports all of teatro-core at its root, beside the macros, and teatro-system as `system`. Find out what a basic grain needs and put that first. The feature `testing` goes, and tests depend on teatro-test themselves.
+  - **Crates put everything in their root module.** teatro-silo re-exports about 190 names there, teatro-system 90, teatro-router 60 and teatro-core 45, with hardly a public module between them. Items are to be grouped in modules by what they are for.
+  - **Not every public item may belong to the API.** Go through them all: make private what nobody outside needs, and hide what only macros or other crates of teatro need.
+  - **What the macros generate clutters the page of a grain.** Hide or make private what its author does not use.
+  - **The texts are long, repeat each other and leave out what matters.** Each module explains how its items are used together, with an example, such as one on grains that shows each kind of grain. An item says in a few lines what it is, and refers to its module for the rest.
+
 ## Native backends
 
 What a backend could do itself, asked for by the owner. Stores, scans, directories, presence and links already have native ones. `SpawnApi`, `ActivatorApi`, `FanoutApi`, `CallsApi`, `ClockApi`, `LookoutApi`, `ChannelApi`, `SessionsApi` and `LocalBorderApi` work inside one silo, so a backend has nothing to take over.
