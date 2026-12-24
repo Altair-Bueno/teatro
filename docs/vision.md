@@ -9,6 +9,7 @@ Its worth lies in how many different systems it fits, across the whole continuum
 So a design:
 
 - **Lets the user bring the parts.** Executor, channels, links, directory, store, log, codec and clock are replaceable, by one the user wrote as easily as by one of ours. What ships with teatro gets no access that others lack.
+- **Uses what the platform is good at.** A part leans on the established features of what it runs on instead of rebuilding them: over NATS queue groups, request and reply, and streams; on a chip its interrupts and DMA. No part is held to what all platforms have in common, and none of it shows in the code of a grain, so parts can be mixed and exchanged without changing it.
 - **Assumes no surroundings.** The engine does not count on a server, a network, several threads, the standard library, or a silo that lives as long as its process. A part that needs one of them says so, and only who uses that part pays for it.
 - **Falls back where it can do so correctly.** A grain written for a large machine still runs on a small one, slower if need be, and the documentation says what that costs. What cannot be done correctly there does not compile, or is refused with a reason.
 - **Makes the common case short.** Flexibility shows only to who uses it: a default needs no wiring, and replacing one part leaves the others alone.
