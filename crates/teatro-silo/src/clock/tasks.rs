@@ -155,7 +155,7 @@ duplicate::duplicate! {
         use super::kind;
         use crate::context::Client;
         use crate::cluster::Sends;
-        use crate::host::{Boot, Drained, Host, Reply, Target};
+        use crate::host::{Boot, Drained, Host, Reply};
 
         /// Start the [`sleeper`] of the silo's clock; `false` when the
         /// spawner did not take it. It is the clock's own loop, so that a
@@ -277,10 +277,10 @@ duplicate::duplicate! {
 
         /// Whether the silo's clock takes no message any more.
         fn gone<S: Route<ClockApi<kind>>>(silo: &'static S) -> bool {
-            match Route::<ClockApi<kind>>::host(silo).target(silo, &()) {
-                Target::Grain(mailbox) => crate::host::ChannelsOf::<S>::room(mailbox).is_none(),
-                Target::Refused | Target::Activator(_) => true,
-            }
+            Route::<ClockApi<kind>>::host(silo)
+                .mailbox(silo, &())
+                .and_then(crate::host::ChannelsOf::<S>::room)
+                .is_none()
         }
 
         /// Tell the silo's clock that the grain of `wake` did not answer, again

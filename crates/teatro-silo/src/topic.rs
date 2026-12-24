@@ -120,7 +120,6 @@ use crate::flavor::SharedSilo;
 use crate::host::Boot;
 use crate::host::Envelope;
 use crate::host::Host;
-use crate::host::Target;
 use crate::pace::Pace;
 use crate::stored::Stored;
 use crate::stored::StoredConfig;
@@ -941,10 +940,7 @@ macro_rules! flavor {
                 F: Future<Output = ()> + 'static,
                 $($spawning)*
             {
-                let spawner = match Route::<SpawnApi<F>>::host(silo).target(silo, &()) {
-                    Target::Grain(spawner) => Some(spawner.clone()),
-                    Target::Refused | Target::Activator(_) => None,
-                };
+                let spawner = Route::<SpawnApi<F>>::host(silo).mailbox(silo, &()).cloned();
                 async move {
                     let Some(spawner) = spawner else {
                         return Err(task);

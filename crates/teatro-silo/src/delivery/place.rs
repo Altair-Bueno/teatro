@@ -16,7 +16,6 @@ use crate::flavor::Crosses;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::ReplyReceiver;
-use crate::host::Target;
 use crate::host::recv_until;
 
 /// A place a request or an outcome holds, or is about to be granted, among
@@ -178,10 +177,7 @@ impl<F> Delivery<F> {
                 State::Turning(granted)
             },
         };
-        let mailbox = calls::<S>(silo).and_then(|host| match host.target(silo, &()) {
-            Target::Grain(mailbox) => Some(mailbox.clone()),
-            Target::Refused | Target::Activator(_) => None,
-        });
+        let mailbox = calls::<S>(silo).and_then(|host| host.mailbox(silo, &()).cloned());
         let Some(mailbox) = mailbox else {
             return place;
         };
