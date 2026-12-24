@@ -1,70 +1,341 @@
-//! Durable [`StoreApi`] grains backed by SQLite through [`turso`].
+//! Stored grains and channel logs in SQLite, through [`turso`].
 //!
-//! Two kinds of grain cooperate:
+//! Pick this crate to keep the state of grains in a database file, or in
+//! memory for tests. It has two tools:
 //!
-//! - [`Database`] is a [`Pinned`] grain owning the silo's one [`Connection`] to
-//!   the database. It implements the [`DatabaseApi`] capability, whose messages
-//!   are byte operations on rows: [`LoadRow`], [`SaveRow`], [`ClearRow`] and
-//!   [`ScanRows`]. It knows nothing about grains or codecs.
-//! - [`StoreGrain`] is the [`StoreApi<G>`] grain of one stored grain type `G`,
-//!   handed out by a [`TursoStore`]. It encodes and decodes `G` and its key
-//!   with the store's codec and asks the database grain of its silo to read and
-//!   write the bytes, through [`LocalOnSilo`] or [`OnSilo`]. One pinned
-//!   instance per silo serves every key of `G`, learning which grain a turn is
-//!   about from its context's [`Activation`] id.
+//! | You want to | Use |
+//! |-------------|-----|
+//! | keep the state of virtual grains over restarts | [`TursoStore`] and [`Database`] |
+//! | keep one-way messages of a channel until they are handled | [`MessageLog`] |
 //!
-//! A silo hosts the database grain once, serving the [`DatabaseApi`] key
-//! `()`, next to one store grain per stored type:
+//! # Storing grains
 //!
-//! ```ignore
-//! let database = Database::memory(&DatabaseConfig::default()).await?;
-//! let store = TursoStore::new(Postcard, &TursoConfig::default());
-//! let databases = local::pin_all(&mut boot, HostConfig::default(), database);
-//! let devices = local::pin_all(&mut boot, HostConfig::default(), store.grain::<Device>());
+//! This silo hosts a counter whose state is kept in `grains.db`.
+//!
+//! ```no_run
+//! use serde::Deserialize;
+//! use serde::Serialize;
+//! use teatro::Dispatch;
+//! use teatro::grain::Grain;
+//! use teatro::grain::Handle;
+//! use teatro::grain::Virtual;
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::Anywhere;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro_postcard::Postcard;
+//! use teatro_silo::Boot;
+//! use teatro_silo::Host;
+//! use teatro_silo::HostConfig;
+//! use teatro_silo::SendTask;
+//! use teatro_silo::Silo;
+//! use teatro_silo::SiloConfig;
+//! use teatro_silo::Standalone;
+//! use teatro_silo::Stored;
+//! use teatro_silo::StoredConfig;
+//! use teatro_silo::shared;
+//! use teatro_tokio::Tokio;
+//! use teatro_turso::Database;
+//! use teatro_turso::DatabaseApi;
+//! use teatro_turso::DatabaseConfig;
+//! use teatro_turso::TursoConfig;
+//! use teatro_turso::TursoStore;
+//!
+//! #[teatro::interface(name = "doc.counter", version = 1, key = u32, placement = Anywhere)]
+//! trait CounterApi {
+//!     fn add(n: u32) -> u32;
+//! }
+//!
+//! #[derive(Default, Clone, Serialize, Deserialize, Dispatch)]
+//! struct Counter {
+//!     total: u32,
+//! }
+//!
+//! impl Grain for Counter {
+//!     type Interface = CounterApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Virtual for Counter {}
+//!
+//! impl<C: Send> Handle<Add, C> for Counter {
+//!     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
+//!         self.total += add.n;
+//!         Ok(self.total)
+//!     }
+//! }
+//!
+//! struct Node {
+//!     binding: Tokio,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<SendTask>, Self>,
+//!     counters: Stored<Counter, Self>,
+//!     database: Host<DatabaseApi, Self>,
+//! }
+//!
+//! impl Silo for Node {
+//!     type Binding = Tokio;
+//!     type Cluster = Standalone;
+//!
+//!     fn binding(&self) -> &Tokio {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<SendTask> => spawner,
+//!     stored CounterApi = Counter => counters,
+//!     DatabaseApi => database,
+//! });
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let database = Database::open("grains.db", &DatabaseConfig::default()).await?;
+//!     let store = TursoStore::new(Postcard, &TursoConfig::default());
+//!
+//!     let mut boot = Boot::new();
+//!     let silo: &'static Node = Box::leak(Box::new(Node {
+//!         binding: Tokio::new(tokio::runtime::Handle::current()),
+//!         config: SiloConfig::default(),
+//!         spawner: shared::spawner(&mut boot, HostConfig::default()),
+//!         counters: shared::host_stored(&mut boot, StoredConfig::default(), store),
+//!         database: shared::pin_all(&mut boot, HostConfig::default(), database),
+//!     }));
+//!     let _running = boot.start(silo)?;
+//!     Ok(())
+//! }
 //! ```
 //!
-//! and routes [`DatabaseApi`] to the first host and each [`StoreApi<G>`] to
-//! its own.
+//! # How the pieces fit
 //!
-//! A silo that must find stored grains without knowing their keys also pins
-//! [`TursoStore::scanner`], the [`ScanApi<G>`] grain of one type. It asks the
-//! database grain for one page of rows at a time, in the order of their
-//! encoded keys, and needs a codec that decodes those keys too.
+//! A silo pins one [`Database`], which owns its one connection, and routes the
+//! [`DatabaseApi`] key `()` to it. A [`TursoStore`] holds the codec and hands
+//! out, for each stored grain type, the [`StoreGrain`] that loads and saves
+//! it. `host_stored` pins that for you.
 //!
-//! Because every statement of a silo runs in a turn of its one database
-//! grain, store grains of different types never contend for SQLite's single
-//! write lock: their requests queue in the database grain's mailbox instead
-//! of failing as busy or spinning on a busy timeout. A store grain finding
-//! that mailbox full waits for room, like any sender. A statement that
-//! still finds the database locked, by a connection other than the
-//! database grain's, fails its turn at once.
+//! All statements on stored grains run in turns of the silo's one database
+//! grain, so store grains never fight over SQLite's write lock: their requests
+//! wait in its mailbox. A statement that finds the database locked by another
+//! connection fails its turn at once.
 //!
-//! Every grain type shares one table, `teatro_grains` unless configured
-//! otherwise, keyed by the [`Fingerprint`] of the stored grain's interface
-//! and the key encoded with the codec. The fingerprint leaves out the
-//! interface version, so stored values survive version bumps; reading values
-//! written by an earlier version of `G` is the codec's job.
+//! - [`TursoStore::scanner`] finds stored grains without knowing their keys,
+//!   one page at a time, in the order of the encoded keys. Its codec must
+//!   decode keys. It leaves out, and traces as an error, a row whose key or
+//!   value it cannot read.
+//! - A silo can keep its reminders in the same store: see
+//!   [`host_reminders`](teatro_silo::local::host_reminders).
+//! - [`DatabaseConfig`] names the table, and [`TursoConfig`] bounds the size of
+//!   an encoded grain or key (1 MiB by default).
 //!
-//! Saves and clears compare the [`ETag`] in the statement that writes or
-//! deletes the row, so they are atomic even against other connections
-//! writing the same rows. Clearing a grain deletes its row. No tag is ever
-//! issued twice for a row, so one handed out before a clear never matches a
-//! grain saved after it: a second table, named after the first with
-//! `_cleared` appended, holds one number, the highest tag any cleared grain
-//! had, and grains saved as new are tagged above it. A failed database turn
-//! reaches the store grain as [`NoReply`], and the store grain fails its own
-//! turn, leaving the stored row untouched.
+//! # What is stored
 //!
-//! A store of this crate also keeps a silo's reminders, once the silo hosts its
-//! reminders over it: see [`host_reminders`](teatro_silo::local::host_reminders).
+//! One table, `teatro_grains` by default, holds a row for each grain, under
+//! the fingerprint of its interface and its encoded key. The fingerprint
+//! leaves out the interface version, so values survive a new version: your
+//! codec has to read what an older one wrote.
 //!
-//! The messages of a persistent channel are kept in a database file of their
-//! own, by the [`MessageLog`] grain, which implements
-//! [`LogApi`](teatro::system::LogApi) and shows how a silo puts it behind a
-//! channel.
+//! Each row has a tag. A save or clear checks it in the statement that writes,
+//! so a stale grain cannot overwrite a newer one, even through another
+//! connection. A tag is never used twice for a row, also after a clear: a
+//! second table, with `_cleared` appended to the name, keeps the highest tag
+//! of the cleared rows.
 //!
-//! The crate spawns nothing and owns no executor: every operation is a
-//! future the silo's runtime polls.
+//! # Where state lives
+//!
+//! A grain finds its state on another silo only if all silos read the same
+//! rows, as the cloud silo of the `cloud-to-things` example does. Over a file
+//! or memory of one silo, a grain activated elsewhere starts from `Default`,
+//! and its row waits in the old silo. That happens after a drain, a fence or a
+//! crash, and also after an ordinary idle retirement. Grains that cannot leave
+//! their silo, because they are placed
+//! [`NextTo`](teatro::placement::NextTo) something the silo pins or are
+//! hosted on one silo only, are not affected.
+//!
+//! # What survives a crash
+//!
+//! The crate keeps turso's defaults: a write-ahead log that is synced at each
+//! commit (`synchronous = FULL`), before the turn is answered.
+//!
+//! - A saved grain, and an appended message, survive the end of the process and
+//!   a crash of the operating system.
+//! - Whether they survive a loss of power is up to the drive. turso calls
+//!   `fsync`, which on macOS leaves data in the drive's cache.
+//! - [`Database::memory`] and [`MessageLog::memory`] keep nothing over a
+//!   restart.
+//! - A clear is two statements. A crash between them leaves the row, and only
+//!   makes later tags start higher.
+//! - A save that failed leaves the running silo's row as it was. If it failed
+//!   because the sync failed, reopening the file may still find it. Only the
+//!   [`MessageLog`] guards against this.
+//!
+//! # Keeping channel messages
+//!
+//! A [`MessageLog`] keeps the one-way messages of a persistent channel until
+//! they are handled. Give it a database file of its own: it is there to keep
+//! messages while the other one fails. A silo pins the log and a
+//! [`channel`](teatro_silo::shared::channel), routes the interfaces to protect
+//! `through` the channel, and joins a network as in any cluster.
+//!
+//! ```
+//! use serde::Deserialize;
+//! use serde::Serialize;
+//! use teatro::Dispatch;
+//! use teatro::grain::Grain;
+//! use teatro::grain::Handle;
+//! use teatro::grain::Virtual;
+//! use teatro::messaging::NoReply;
+//! use teatro::persistence::Settled;
+//! use teatro::placement::Anywhere;
+//! use teatro::system::log::LogApi;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro_postcard::Postcard;
+//! use teatro_silo::Boot;
+//! use teatro_silo::ChannelApi;
+//! use teatro_silo::Cluster;
+//! use teatro_silo::Host;
+//! use teatro_silo::HostConfig;
+//! use teatro_silo::Network;
+//! use teatro_silo::ReplayConfig;
+//! use teatro_silo::SendTask;
+//! use teatro_silo::Silo;
+//! use teatro_silo::SiloConfig;
+//! use teatro_silo::Stored;
+//! use teatro_silo::StoredConfig;
+//! use teatro_silo::shared;
+//! use teatro_tokio::Tokio;
+//! use teatro_turso::Database;
+//! use teatro_turso::DatabaseApi;
+//! use teatro_turso::DatabaseConfig;
+//! use teatro_turso::LogConfig;
+//! use teatro_turso::MessageLog;
+//! use teatro_turso::TursoConfig;
+//! use teatro_turso::TursoStore;
+//!
+//! #[teatro::interface(
+//!     name = "doc.order",
+//!     version = 1,
+//!     key = u64,
+//!     placement = Anywhere,
+//!     derive(Clone, Serialize, Deserialize),
+//! )]
+//! trait OrderApi {
+//!     #[message(name = "doc.order.add")]
+//!     fn add(item: u32);
+//! }
+//!
+//! #[derive(Default, Clone, Serialize, Deserialize, Dispatch)]
+//! struct Order {
+//!     items: Vec<u32>,
+//!     // Saved with the items, so that a message handed over again adds nothing.
+//!     settled: Settled,
+//! }
+//!
+//! impl Grain for Order {
+//!     type Interface = OrderApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Virtual for Order {
+//!     fn settled(&mut self) -> Option<&mut Settled> {
+//!         Some(&mut self.settled)
+//!     }
+//! }
+//!
+//! impl<C: Send> Handle<Add, C> for Order {
+//!     async fn handle(&mut self, Add { item }: Add, _: &mut C) -> Result<(), NoReply> {
+//!         self.items.push(item);
+//!         Ok(())
+//!     }
+//! }
+//!
+//! enum Shops {}
+//!
+//! impl Cluster for Shops {
+//!     type Codec = Postcard;
+//!     type Buffer = Vec<u8>;
+//!     type Peer = u64;
+//! }
+//!
+//! struct Shop {
+//!     binding: Tokio,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<SendTask>, Self>,
+//!     orders: Stored<Order, Self>,
+//!     databases: Host<DatabaseApi, Self>,
+//!     outbox: Host<ChannelApi<Self>, Self>,
+//!     log: Host<LogApi, Self>,
+//!     network: Network<Self>,
+//! }
+//!
+//! impl Silo for Shop {
+//!     type Binding = Tokio;
+//!     type Cluster = Shops;
+//!
+//!     fn binding(&self) -> &Tokio {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//!
+//!     fn network(&self) -> Option<&Network<Self>> {
+//!         Some(&self.network)
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Shop {
+//!     SpawnApi<SendTask> => spawner,
+//!     through outbox: stored OrderApi = Order => orders,
+//!     DatabaseApi => databases,
+//!     LogApi => log,
+//! });
+//!
+//! async fn shop(
+//!     binding: Tokio,
+//!     boot: &mut Boot<Shop>,
+//!     network: Network<Shop>,
+//! ) -> Result<Shop, turso::Error> {
+//!     let config = HostConfig::default;
+//!     let database = Database::open("shop.db", &DatabaseConfig::default()).await?;
+//!     let log = MessageLog::open("shop-log.db", &LogConfig::default()).await?;
+//!     let store = TursoStore::new(Postcard, &TursoConfig::default());
+//!     Ok(Shop {
+//!         binding,
+//!         config: SiloConfig::default(),
+//!         spawner: shared::spawner(boot, config()),
+//!         orders: shared::host_stored(boot, StoredConfig::default(), store),
+//!         databases: shared::pin_all(boot, config(), database),
+//!         outbox: shared::channel(boot, ReplayConfig::default()),
+//!         log: shared::pin_all(boot, config(), log),
+//!         network,
+//!     })
+//! }
+//! ```
+//!
+//! # Running a log
+//!
+//! - Each [`Append`](teatro::system::log::Append) and each
+//!   [`ForgetEntries`](teatro::system::log::ForgetEntries) is one commit, and
+//!   so one sync: send together what waits together.
+//! - An append stores all of its messages or none. The batch is not bounded,
+//!   and is held in memory while it is stored.
+//! - After a commit whose sync failed, the next identify or append first writes
+//!   a page of its own over what it left, and fails if that fails.
+//! - [`Read`](teatro::system::log::Read) shows the entries of a line.
+//!   `ForgetEntries` with one position as both ends of its range deletes that
+//!   entry. While a silo runs the channel, use
+//!   [`Client::delete_entry`](teatro_silo::Client::delete_entry) instead, so
+//!   that the channel knows.
+//! - A file restored from a backup, or copied, needs
+//!   [`MessageLog::renew_identity`] before a silo uses it, or positions are
+//!   used again and messages dropped.
+//!
+//! The crate spawns nothing: every operation is a future the silo's runtime
+//! polls.
 
 extern crate alloc;
 
@@ -737,21 +1008,12 @@ impl<D: Codec> Shared<D> {
     }
 }
 
-/// Shared handle to the codec that encodes grains and keys, handing out
-/// the store grains of a silo. Cloning it is cheap; every clone uses the
-/// same codec.
+/// The codec of stored grains, handing out the store grains of a silo.
 ///
-/// Whether a grain's state follows it to another silo depends on the rows
-/// the silo's [`Database`] reads, not on this store. Over rows that all
-/// silos share, as the cloud silo of the `cloud-to-things` example keeps
-/// them, a grain activated on another silo loads what it saved. Over a
-/// database file or memory that belongs to one silo, it starts from
-/// `Default` there, and its row waits in the old silo's database. That
-/// happens after a drain, a fence or a crash, and also after an ordinary
-/// idle retirement: a retired activation releases its claim, and the next
-/// message may activate the grain on another silo. Grains that cannot leave
-/// their silo, placed [`NextTo`](teatro::NextTo) a capability the silo pins
-/// or hosted on one silo only, are not affected.
+/// Cloning it is cheap; every clone uses the same codec. Whether a grain's
+/// state follows it to another silo depends on the rows the silo's
+/// [`Database`] reads, not on this store: see
+/// [where state lives](crate#where-state-lives).
 #[derive_where(Clone)]
 pub struct TursoStore<D> {
     shared: Arc<Shared<D>>,
