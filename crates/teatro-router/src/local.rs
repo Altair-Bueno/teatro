@@ -227,7 +227,9 @@ impl<K: Channels> Message for Arrived<K> {
 /// 6. refuses what is not exported as denied, so that a peer that is not let in
 ///    learns nothing about the exports;
 /// 7. asks the authorisation plug, with the key and the wire names;
-/// 8. proxies the message.
+/// 8. refuses it as [`Refusal::Draining`] if the silo began to drain while the
+///    plugs were asked;
+/// 9. proxies the message.
 ///
 /// A refusal by the authentication plug, its failure, or no answer within
 /// [`plug_timeout`](LocalBorderConfig::plug_timeout) refuses the frame as
@@ -271,10 +273,14 @@ impl<K: Channels> Message for Arrived<K> {
 ///
 /// From the moment a [drain](teatro_silo::Running::drain) of the silo begins,
 /// it refuses every new frame as [`Refusal::Draining`], and never goes back,
-/// even when the drain's future is dropped. The drain waits for the frames
-/// taken before, their plugs included, as for what any pinned grain runs. A
-/// virtual grain that retires meanwhile takes no more messages, so a message
-/// on its way to one, or one still waiting for a plug, fails at its timeout.
+/// even when the drain's future is dropped. A frame taken before whose plugs
+/// then permit it is refused the same way: its message has not run, so the
+/// peer's silo may send it elsewhere. That is so also for a pinned grain,
+/// which would still have served it, and where there is nowhere else to send
+/// it. The drain waits for the frames taken before, their plugs included, as
+/// for what any pinned grain runs. A virtual grain that retires meanwhile takes
+/// no more messages, so a message already proxied and still on its way to one
+/// fails.
 #[derive(teatro::LocalDispatch)]
 pub struct LocalBorder<S: Silo, B: 'static> {
     config: LocalBorderConfig,
@@ -369,6 +375,11 @@ impl<S: Silo, B: 'static> LocalBorder<S, B> {
             .await
             .ok_or(Refusal::Denied)?
             .admit(&frame.key, &attributes)?;
+        // A drain may have begun while the plugs were asked, and a virtual
+        // grain whose activator retired starts nothing any more.
+        if self.drains() {
+            return Err(Refusal::Draining);
+        }
         let proxied = proxy(silo, &frame.key, &frame.payload, self.config.reply_size);
         drop(frame);
         Ok(proxied.await)

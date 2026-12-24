@@ -541,6 +541,8 @@ enum Wired {
     /// Activated where they are needed, but for a route that says the cloud
     /// has every one of them.
     InTheCloud,
+    /// Activated where they are needed, which is here.
+    Virtual,
 }
 
 impl StartedEdge {
@@ -590,7 +592,7 @@ impl StartedEdge {
             .every::<DepotApi>(cloud.clone(), [])
             .every::<StreamApi<Reports>>(cloud.clone(), []);
         let routes = match wired {
-            Wired::Here => routes,
+            Wired::Here | Wired::Virtual => routes,
             Wired::InTheCloud => routes.every::<DeviceApi>(cloud.clone(), []),
         };
         let joining = Joining {
@@ -618,7 +620,9 @@ impl StartedEdge {
             spawner: local::spawner(&mut boot, config()),
             devices: match wired {
                 Wired::Here => local::pin_all(&mut boot, config(), devices),
-                Wired::InTheCloud => local::host_virtual::<Twin, _>(&mut boot, config()),
+                Wired::InTheCloud | Wired::Virtual => {
+                    local::host_virtual::<Twin, _>(&mut boot, config())
+                }
             },
             twins: local::pin_all(&mut boot, config(), MemoryStore::<Twin>::default()),
             depots: local::host_remote(&mut boot, config()),
@@ -1550,6 +1554,16 @@ fn guarded(
     plugs: impl FnOnce(&mut Boot<Edge>) -> Plugs,
     scenario: impl AsyncFnOnce(StartedEdge),
 ) -> Pin<Box<impl Future<Output = ()>>> {
+    guarded_over(Wired::Here, open_frames, plugs, scenario)
+}
+
+/// As [`guarded`], with the devices of the edge as `wired` has them.
+fn guarded_over(
+    wired: Wired,
+    open_frames: Capacity,
+    plugs: impl FnOnce(&mut Boot<Edge>) -> Plugs,
+    scenario: impl AsyncFnOnce(StartedEdge),
+) -> Pin<Box<impl Future<Output = ()>>> {
     Box::pin(async move {
         let binding = TokioLocal::current().unwrap();
         let socket = Socket::bind(&authority(), SEVEN);
@@ -1560,7 +1574,7 @@ fn guarded(
             .build();
         let started = &binding;
         let run = Box::pin(async move {
-            let hosted = (&nowhere, Wired::Here);
+            let hosted = (&nowhere, wired);
             let edge = StartedEdge::start_guarded(started, (socket, 70), border, hosted, plugs);
             scenario(edge).await;
         });
@@ -1762,6 +1776,61 @@ async fn an_edge_asks_about_each_frame_with_its_key_and_wire_names() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_edge_keeps_no_permit() {
+    let (what, mut asked) = mpsc::unbounded_channel();
+    let plugs = |boot: &mut Boot<Edge>| {
+        let what = local::pin_all(boot, HostConfig::default(), AskedWhat(what));
+        (by_certificate(boot), what)
+    };
+    guarded(ROOM, plugs, async |edge: StartedEdge| {
+        let decisions = [
+            (Decision::Permit(KeyRule::Any), replied(&70_u32)),
+            (Decision::Deny, refused(Refusal::Denied)),
+        ];
+        for (decision, expected) in decisions {
+            let answered = arrive(edge.silo, cloud_peer(), setting()).await;
+            let (_, answer) = next(&mut asked).await;
+            answer.send(decision).unwrap();
+            assert_eq!(recv(answered).await, Some(expected));
+        }
+    })
+    .await;
+}
+
+/// A policy may go by how the peer proved who it is.
+#[tokio::test(start_paused = true)]
+async fn an_edge_tells_the_authoriser_how_the_peer_proved_who_it_is() {
+    let (what, mut asked) = mpsc::unbounded_channel();
+    let plugs = |boot: &mut Boot<Edge>| {
+        let by_token = authenticator(Duration::ZERO);
+        let by_token = local::pin_all(boot, HostConfig::default(), by_token);
+        let what = local::pin_all(boot, HostConfig::default(), AskedWhat(what));
+        (by_token, what)
+    };
+    guarded(ROOM, plugs, async |edge: StartedEdge| {
+        let bearer = Credentials {
+            scheme: Scheme::BEARER,
+            presented: token("alice", "", 3600).into_bytes(),
+            vouched: Vouched::Nobody,
+            ..cloud_peer()
+        };
+        let answered = arrive(edge.silo, bearer, setting()).await;
+        let (question, answer) = next(&mut asked).await;
+        assert_eq!(
+            question.context,
+            Context {
+                scheme: Scheme::BEARER,
+                vouched: Vouched::Nobody,
+                epoch: 0,
+            }
+        );
+        answer.send(Decision::Deny).unwrap();
+        assert_eq!(recv(answered).await, Some(refused(Refusal::Denied)));
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_edge_refuses_a_subject_with_no_time_left() {
     let (who, mut asked) = mpsc::unbounded_channel();
     let plugs = |boot: &mut Boot<Edge>| {
@@ -1851,6 +1920,8 @@ async fn a_frame_that_waits_for_a_plug_holds_its_place() {
     .await;
 }
 
+/// The activator of a virtual grain starts nothing once its silo drains, so a
+/// frame proxied then would fail at its timeout without having run.
 #[tokio::test(start_paused = true)]
 async fn a_drain_waits_for_a_frame_whose_plug_is_asked() {
     let (who, mut asked) = mpsc::unbounded_channel();
@@ -1858,7 +1929,7 @@ async fn a_drain_waits_for_a_frame_whose_plug_is_asked() {
         let who = local::pin_all(boot, HostConfig::default(), AskedWho(who));
         (who, permitting_the_cloud(boot))
     };
-    guarded(ROOM, plugs, async |edge: StartedEdge| {
+    guarded_over(Wired::Virtual, ROOM, plugs, async |edge: StartedEdge| {
         let silo = edge.silo;
         let first = arrive(silo, cloud_peer(), setting()).await;
         let answer = next(&mut asked).await;
@@ -1872,7 +1943,7 @@ async fn a_drain_waits_for_a_frame_whose_plug_is_asked() {
         assert!(asked.try_recv().is_err());
         answer.send(Ok(cloud_subject(None))).unwrap();
         let (report, first) = tokio::join!(drain, recv(first));
-        assert_eq!(first, Some(replied(&70_u32)));
+        assert_eq!(first, Some(refused(Refusal::Draining)));
         assert!(report.is_clean(), "{report:?}");
     })
     .await;
