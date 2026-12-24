@@ -14,9 +14,7 @@ use teatro_core::Virtual;
 /// Finds grains of type `G` in the store that keeps them, without activating
 /// any.
 ///
-/// It stands beside [`StoreApi`](crate::StoreApi), as most stores are never
-/// asked: only one whose grains must be found without knowing their keys
-/// offers it. Its one grain on a silo serves all of `G`, so its key is `()`.
+/// See [scanning](crate::store#scanning).
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.scan",
@@ -33,11 +31,8 @@ pub trait ScanApi<G: Virtual> {
 
 type Matches<G> = Box<dyn Fn(&G) -> bool + Send>;
 
-/// Where a page of a [`Scan`] ended, so that the next one goes on from there.
-///
-/// Its bytes mean something only to the store that issued it. A caller hands
-/// it back, with [`Scan::after`], to the store that gave it for the same
-/// grain type. A store that cannot read a cursor fails the turn.
+/// Where a page of a [`Scan`] ended, so that the next one goes on from there:
+/// see [cursors](crate::store#cursors).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanCursor(Vec<u8>);
 
@@ -67,27 +62,8 @@ pub struct ScanPage<I: GrainInterface> {
 
 /// Read a page of the stored grains, and find those a predicate holds for.
 ///
-/// A scan starts with a `Scan` without a cursor and goes on with one
-/// [after](Self::after) the cursor of each [`ScanPage`], until a page has
-/// none. Every page is a turn and a reply of its own, so a scan takes as
-/// many as there is to read, and each reads no more than its limit.
-///
-/// The predicate sees each grain as it was last saved. What an activation
-/// has not saved yet is not in the store.
-///
-/// A scan is no snapshot. A grain that was stored before its first page,
-/// whose last saved value matches and that nobody saves or clears until its
-/// last one, is always found. The scan may find more than that: a grain more
-/// than once, also within one page, and by an older value or one cleared
-/// since, which a store may still show. A grain that is saved or cleared
-/// while it runs may also be missing from all its pages. So a caller may ask
-/// a grain too often, never too seldom.
-///
-/// A stored grain the store cannot read is left out, and the store traces
-/// it as an error. If the store cannot tell whether a page holds everything
-/// it should, the turn fails, and the caller sees
-/// [`NoReply`](teatro_core::NoReply) rather than a part of the page. The
-/// cursor that was asked with still holds.
+/// A scan is no snapshot: see
+/// [what a scan finds](crate::store#what-a-scan-finds).
 pub struct Scan<G> {
     matches: Matches<G>,
     cursor: Option<ScanCursor>,
