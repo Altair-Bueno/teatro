@@ -261,6 +261,8 @@ pub async fn silent_silos_are_sent_no_more_messages_to_a_pool<H: Harness>(bindin
             }
         }
         assert!(doubted, "the silent silo was sent nothing");
+        // A caller may hear of the silence before the activator does.
+        assert!(yard.stays_quiet().await);
         for item in 2 * DRAWS..3 * DRAWS {
             let at = served(&mut yard, &none, Hosting::Pooled, item).await;
             assert_eq!(at, ONE);
@@ -291,10 +293,12 @@ pub async fn sets_of_silos_that_were_all_given_up_are_looked_up_again<H: Harness
         for tap in &taps {
             tap.hush(true);
         }
-        // One for each silo of the set.
+        // One for each silo of the set, as the activator hears of each silence
+        // before the next. The caller may hear of it earlier.
         for item in DRAWS..DRAWS + 2 {
             let told = none.call(Hosting::Pooled, HERE, item).await;
             assert_eq!(told, Learnt::Told(Err(CallError::NoReply)));
+            assert!(yard.stays_quiet().await);
         }
         for tap in &taps {
             tap.hush(false);
@@ -436,17 +440,22 @@ pub async fn drains_of_one_silo_serving_a_grain_lose_no_message<H: Harness>(bind
                 }
             }
         };
-        let (drained, ()) = join(two.running.drain(DrainConfig::default()), load).await;
+        // Each item was called and posted, for each hosting. They are heard as
+        // they run, since a channel of embassy does not hold them all.
+        let heard = async {
+            let mut ran = Vec::new();
+            for _ in 0..DRAWS / 2 * 4 {
+                let (_, _, stowed) = yard.turn().await;
+                let Ran::Stow(item) = stowed else {
+                    unreachable!("nothing else was sent");
+                };
+                ran.push(item);
+            }
+            ran
+        };
+        let drain = two.running.drain(DrainConfig::default());
+        let (drained, ((), mut ran)) = join(drain, join(load, heard)).await;
         assert_eq!(drained, Drained::default());
-        // Each item was called and posted, for each hosting.
-        let mut ran = Vec::new();
-        for _ in 0..DRAWS / 2 * 4 {
-            let (_, _, stowed) = yard.turn().await;
-            let Ran::Stow(item) = stowed else {
-                unreachable!("nothing else was sent");
-            };
-            ran.push(item);
-        }
         ran.sort_unstable();
         let sent: Vec<u32> = (0..DRAWS / 2).flat_map(|item| [item; 4]).collect();
         assert_eq!(ran, sent, "a message was lost or ran twice");
