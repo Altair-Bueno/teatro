@@ -439,8 +439,9 @@ async fn called_for_a_counter<B: Binding + SpawnLocal>(client: Client<Kit<B>>) {
     assert!(called.is_ok(), "the worker took no call: {called:?}");
 }
 
-/// So is the outcome of a call answered on this silo whose grain gets no silo
-/// in time.
+/// The outcome of a call answered on this silo, whose grain gets no silo in
+/// time, is reported for what kept it: a drain of the grain's last host, or a
+/// fence of this silo.
 pub async fn outcomes_of_calls_answered_here_are_reported_for_what_kept_them<H: Harness>(
     binding: H::Binding,
 ) {

@@ -96,7 +96,7 @@ pub(super) trait KeptApi {
     fn fleeting(_: Fleeting);
 }
 
-/// The outcome of a [`Pass`], told to a pooled grain.
+/// The outcome of a [`Pass`], told to a pooled grain or a virtual one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
 #[message(name = "grpc.gated.passed", reply = ())]
 pub(super) struct Passed(Option<u32>);
