@@ -1,0 +1,23 @@
+[package]
+name = "teatro-serde"
+description = "A codec for teatro over any serde format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+teatro-core = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+rmp-serde = { workspace = true }
+rstest = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+teatro-system = { workspace = true, features = ["serde"] }
+
+[lints]
+workspace = true

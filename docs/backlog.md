@@ -37,7 +37,6 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 ## Engine and code health
 
 - **177. The checks repeat themselves.** Wanted by the owner: what runs for every change checks the workspace once, with every feature. The build for thumb and the combinations of features go to a task of their own, run on demand.
-- **176. No codec takes any serde format.** Wanted by the owner: a crate `teatro-serde` whose one codec takes the serializer and the deserializer of a format as arguments, see [decisions.md](decisions.md).
 - **165. Most of the engine is still written twice.** Macros of teatro-silo stamp out `activator/`, `activation/`, the modules in `cluster/ingress/`, `topic.rs`, `reminders/` and `attempt.rs` once with `Send` bounds and once without; so are `clock/tasks.rs`, `lookout.rs` and `channel/tasks.rs`, which mostly make tasks. All of it is to be written once, with the flavour as a type parameter, as [decisions.md](decisions.md) says and as `delivery/`, `activation/turns.rs` and `activation/persist.rs` are. The rest of `activation/` is next; `topic.rs` calls stamped functions of it, so it comes after that. The three that mostly make tasks come last. The smallest examples are in `spikes/send/` on the branch `spike-29`.
 
   Written per flavour in any case: impls of traits users see in two flavours, such as `Handle` and `LocalHandle`, which is all that `cluster/calls.rs` and `store.rs` repeat, and most of `context.rs` and `context/`.
