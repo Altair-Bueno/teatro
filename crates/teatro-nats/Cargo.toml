@@ -46,6 +46,7 @@ teatro-router = { workspace = true }
 teatro-tokio = { workspace = true }
 etcd-client = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
+serde_json = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = [
   "io-util",
   "macros",

@@ -8,7 +8,7 @@
 # `mise run verify` sets its own number.
 test-threads = 2
 fail-fast = false
-default-filter = "not (package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|log::fence::a_new_leader_refuses_an_append_older_than_the_mark|log::the_log_settles_what_a_lost_leader_left_open|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders|reminders::a_running_silo_fires_its_reminders_after_nats_was_down)$/))"
+default-filter = "not (package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|log::fence::a_new_leader_refuses_an_append_older_than_the_mark|log::the_log_settles_what_a_lost_leader_left_open|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders|reminders::a_running_silo_fires_its_reminders_after_nats_was_down|topics::server::a_confirmed_acknowledgement_outlives_the_leader)$/))"
 
 # The clock of these tests, of many of them on tokio, moves only when no task
 # can run, so a busy loop would hang its test for ever instead of failing it.
@@ -18,7 +18,7 @@ filter = "package(teatro-embassy) | package(teatro-router*) | package(teatro-tok
 slow-timeout = { period = "60s", terminate-after = 2 }
 
 [profile.failover]
-default-filter = "package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|log::fence::a_new_leader_refuses_an_append_older_than_the_mark|log::the_log_settles_what_a_lost_leader_left_open|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders|reminders::a_running_silo_fires_its_reminders_after_nats_was_down)$/)"
+default-filter = "package(teatro-nats) & test(/^(failover::confirmed_turns_survive_nats_losing_its_leaders|log::fence::a_new_leader_refuses_an_append_older_than_the_mark|log::the_log_settles_what_a_lost_leader_left_open|members::grains_have_one_holder_while_nats_loses_its_leaders|members::clusters_remember_claims_after_losing_a_server|presence::presence_survives_nats_losing_its_leaders|reminders::a_running_silo_fires_its_reminders_after_nats_was_down|topics::server::a_confirmed_acknowledgement_outlives_the_leader)$/)"
 
 # For `mise run prove`: one failing test shows that a fault is noticed, and a
 # fault may hang any test, whatever its package.

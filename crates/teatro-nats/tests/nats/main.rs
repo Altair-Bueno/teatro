@@ -38,3 +38,4 @@ mod store;
 mod tally;
 #[cfg(feature = "tracing")]
 mod told;
+mod topics;

@@ -4184,6 +4184,7 @@ dependencies = [
  "postcard",
  "rstest",
  "serde",
+ "serde_json",
  "teatro",
  "teatro-conformance",
  "teatro-etcd",
