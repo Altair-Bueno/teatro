@@ -6,6 +6,7 @@ use core::time::Duration;
 
 use teatro::GrainInterface;
 use teatro::runtime::Fingerprint;
+use teatro::system::DirectoryApi;
 use teatro::system::Kind;
 use teatro::system::LinkApi;
 use teatro::system::Receive;
@@ -79,6 +80,7 @@ use crate::Ticks;
 use crate::Tight;
 use crate::Version;
 use crate::WideLink;
+use crate::drains::releasing::SlowDirectory;
 use crate::kit_reminders;
 use crate::lost;
 use crate::pool_config;
@@ -144,6 +146,9 @@ pub(crate) struct Tuning {
     pub(crate) per_silo_stores: bool,
     /// The mailbox of the silos' views of the directory.
     pub(crate) directory: Capacity,
+    /// How late a directory that serves requests side by side is with claims
+    /// and releases, when the silos have a [`SlowDirectory`].
+    pub(crate) slow_directory: Option<Duration>,
     /// Each link's mailbox.
     pub(crate) links: Capacity,
     /// Each reminder grain's mailbox.
@@ -178,6 +183,7 @@ impl Tuning {
         deliveries: (Capacity::from_const(16), Duration::from_secs(30)),
         per_silo_stores: false,
         directory: Capacity::Unbounded,
+        slow_directory: None,
         links: Capacity::Unbounded,
         clock: Capacity::Unbounded,
         prefer_own_silo: true,
@@ -327,8 +333,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         peers.extend(wires.third.clone().map(|third| (THIRD, third)));
         let link = KitLink::<B>::new(me, peers);
         let links = Self::links(&mut boot, link, hold.as_ref(), tuning.links);
-        let views = tuning.views();
-        let directory = local::pin_all(&mut boot, views, HeldDirectory::<B>::new(me, claiming));
+        let directory = Self::directory(&mut boot, me, tuning, claiming);
         let view = shared_or(Some(&directory), Host::nothing);
         let counters = tuning.counters(idle);
         let counters = match role {
@@ -440,6 +445,21 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                 local::host_remote::<LendingApi, _>(boot, config()),
                 local::host_remote::<KeeperApi, _>(boot, config()),
             ),
+        }
+    }
+
+    /// The view of the directory of silo `me`: a slow one when `tuning` says
+    /// so, or one that holds claims at `claiming`, when given.
+    fn directory(
+        boot: &mut Boot<Self>,
+        me: KitPeer,
+        tuning: Tuning,
+        claiming: Option<SaveGate<B>>,
+    ) -> Host<DirectoryApi<Vec<u8>, KitPeer>, Self> {
+        let views = tuning.views();
+        match tuning.slow_directory {
+            Some(late) => local::pin_all(boot, views, SlowDirectory::new(me, late)),
+            None => local::pin_all(boot, views, HeldDirectory::<B>::new(me, claiming)),
         }
     }
 

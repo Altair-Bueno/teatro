@@ -202,6 +202,21 @@ pub async fn senders_to_grains_nothing_ever_hosted_fail_at_once<H: Harness>(bind
     }
 }
 
+/// Senders to a grain whose key the directory cannot be told, as it does not
+/// fit in a frame, fail at once, although their silo may host the grain, and
+/// so do those that come after them.
+pub async fn senders_to_grains_whose_key_fits_no_frame_fail_at_once<H: Harness>(
+    binding: H::Binding,
+) {
+    let config = ClusterConfig::builder()
+        .frame_limit(size_of::<u32>() - 1)
+        .build();
+    let (left, ..) = draining_cluster::<H>(binding.clone(), Role::Host, Role::Remote, None, config);
+    let left = Client::new(left);
+    fails_at_once(&binding, left, 71).await;
+    fails_at_once(&binding, left, 71).await;
+}
+
 /// A call and a one-way message from a peer for a grain of an interface
 /// this silo serves, but that no silo may host, are declined at once, and
 /// not as by a fenced silo, which would have the peer send them again.

@@ -157,6 +157,7 @@ pub(crate) mod handover;
 pub(crate) mod ingress;
 pub(crate) mod last_host;
 pub(crate) mod one_silo;
+pub(crate) mod releasing;
 pub(crate) mod retiring;
 pub(crate) mod windows;
 

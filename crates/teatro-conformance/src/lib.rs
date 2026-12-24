@@ -120,6 +120,7 @@ pub use drains::last_host::senders_fail_at_once_while_the_directory_does_not_ans
 pub use drains::last_host::senders_to_a_crashed_last_host_fail_once_the_directory_forgets_it;
 pub use drains::last_host::senders_to_a_last_host_that_crashed_while_draining_fail_once_it_is_forgotten;
 pub use drains::last_host::senders_to_grains_nothing_ever_hosted_fail_at_once;
+pub use drains::last_host::senders_to_grains_whose_key_fits_no_frame_fail_at_once;
 pub use drains::last_host::senders_waiting_out_a_drain_fail_only_at_the_deadline;
 use drains::last_host::told_of_a_drain;
 use drains::one_silo::counters;
@@ -136,6 +137,7 @@ pub use drains::one_silo::drains_report_failed_final_saves;
 pub use drains::one_silo::drains_report_turns_lost_to_a_refused_clear;
 pub use drains::one_silo::drains_report_turns_lost_to_a_refused_flush;
 pub use drains::one_silo::drains_report_turns_lost_to_a_refused_save;
+pub use drains::releasing::calls_that_claimed_as_a_drain_began_are_answered_elsewhere;
 pub use drains::retiring::drains_return_once_their_waiting_senders_are_answered;
 pub use drains::retiring::drains_wait_for_outcomes_sent_on_for_a_retiring_grain;
 pub use drains::retiring::last_turns_sending_to_their_own_grain_reach_its_next_activation;
