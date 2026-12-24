@@ -19,113 +19,199 @@
 
 extern crate alloc;
 
-mod attempt;
+#[doc(hidden)]
+pub mod attempt;
 #[cfg(feature = "serde")]
 mod call_error;
-mod directory;
+pub mod directory;
 #[cfg(feature = "serde")]
 mod fingerprint;
-mod link;
-mod log;
-mod reminder;
+pub mod link;
+pub mod log;
+pub mod reminder;
 mod scan;
 mod set_reminder;
-mod spawn;
-mod store;
-mod topic;
+pub mod spawn;
+pub mod store;
+pub mod topic;
 
+#[doc(hidden)]
 pub use attempt::ATTEMPT;
+#[doc(hidden)]
 pub use attempt::Attempt;
+#[doc(hidden)]
 pub use attempt::Entry;
+#[doc(hidden)]
 pub use attempt::Held;
+#[doc(hidden)]
 pub use attempt::Progress;
+#[doc(hidden)]
 pub use attempt::Unrunnable;
+#[doc(hidden)]
 pub use directory::Advertise;
+#[doc(hidden)]
 pub use directory::Claim;
+#[doc(hidden)]
 pub use directory::ClaimNumber;
+#[doc(hidden)]
 pub use directory::Claimed;
+#[doc(hidden)]
 pub use directory::DirectoryApi;
+#[doc(hidden)]
 pub use directory::Eligible;
+#[doc(hidden)]
 pub use directory::Hosting;
+#[doc(hidden)]
 pub use directory::Leave;
+#[doc(hidden)]
 pub use directory::Locate;
+#[doc(hidden)]
 pub use directory::Located;
+#[doc(hidden)]
 pub use directory::Presence;
+#[doc(hidden)]
 pub use directory::Release;
+#[doc(hidden)]
 pub use directory::Renew;
+#[doc(hidden)]
 pub use directory::Silos;
+#[doc(hidden)]
 pub use directory::Superseded;
+#[doc(hidden)]
 pub use directory::Term;
+#[doc(hidden)]
 pub use link::Aftermath;
+#[doc(hidden)]
 pub use link::Allow;
+#[doc(hidden)]
 pub use link::CallId;
+#[doc(hidden)]
 pub use link::Continuation;
+#[doc(hidden)]
+pub use link::DEFAULT_FRAME_LIMIT;
+#[doc(hidden)]
 pub use link::Fate;
+#[doc(hidden)]
 pub use link::Frame;
+#[doc(hidden)]
 pub use link::Header;
+#[doc(hidden)]
 pub use link::IngressApi;
 #[doc(hidden)]
 pub use link::IngressApiRequest;
+#[doc(hidden)]
 pub use link::Kind;
+#[doc(hidden)]
 pub use link::LinkApi;
+#[doc(hidden)]
 pub use link::Loss;
+#[doc(hidden)]
 pub use link::OneWayId;
+#[doc(hidden)]
 pub use link::ParseTraceContextError;
+#[doc(hidden)]
 pub use link::Receive;
+#[doc(hidden)]
 pub use link::Refused;
+#[doc(hidden)]
 pub use link::Respond;
+#[doc(hidden)]
 pub use link::Retry;
+#[doc(hidden)]
 pub use link::TraceContext;
+#[doc(hidden)]
 pub use link::Transmit;
+#[doc(hidden)]
 pub use link::Undeliverable;
+#[doc(hidden)]
 pub use link::Wanted;
+#[doc(hidden)]
 pub use log::Append;
+#[doc(hidden)]
 pub use log::ForgetEntries;
+#[doc(hidden)]
 pub use log::Identify;
+#[doc(hidden)]
 pub use log::Identity;
+#[doc(hidden)]
 pub use log::Line;
+#[doc(hidden)]
 pub use log::LinePage;
+#[doc(hidden)]
 pub use log::Lines;
+#[doc(hidden)]
 pub use log::LogApi;
+#[doc(hidden)]
 pub use log::Logged;
+#[doc(hidden)]
 pub use log::Read;
+#[doc(hidden)]
 pub use log::Unsettled;
+#[doc(hidden)]
 pub use log::Waiting;
+#[doc(hidden)]
 pub use reminder::LocalSetReminder;
+#[doc(hidden)]
 pub use reminder::ReminderName;
+#[doc(hidden)]
 pub use reminder::Schedule;
+#[doc(hidden)]
 pub use reminder::SetReminder;
-pub use scan::Scan;
-pub use scan::ScanApi;
-pub use scan::ScanCursor;
-pub use scan::ScanPage;
-pub use set_reminder::SetReminderApi;
-pub use set_reminder::Start;
-pub use set_reminder::Stop;
+#[doc(hidden)]
+pub use reminder::SetReminderApi;
+#[doc(hidden)]
+pub use reminder::Start;
+#[doc(hidden)]
+pub use reminder::Stop;
+#[doc(hidden)]
 pub use spawn::Spawn;
+#[doc(hidden)]
 pub use spawn::SpawnApi;
+#[doc(hidden)]
 pub use store::Clear;
+#[doc(hidden)]
 pub use store::Conflict;
+#[doc(hidden)]
 pub use store::ETag;
+#[doc(hidden)]
 pub use store::Load;
+#[doc(hidden)]
 pub use store::Save;
+#[doc(hidden)]
 pub use store::Saved;
+#[doc(hidden)]
+pub use store::Scan;
+#[doc(hidden)]
+pub use store::ScanApi;
+#[doc(hidden)]
+pub use store::ScanCursor;
+#[doc(hidden)]
+pub use store::ScanPage;
+#[doc(hidden)]
 pub use store::StoreApi;
+#[doc(hidden)]
 pub use topic::Delist;
+#[doc(hidden)]
 pub use topic::Delivery;
+#[doc(hidden)]
 pub use topic::Enlist;
+#[doc(hidden)]
 pub use topic::LocalSubscriptions;
+#[doc(hidden)]
 pub use topic::Publish;
+#[doc(hidden)]
 pub use topic::StreamApi;
+#[doc(hidden)]
 pub use topic::Subscribe;
+#[doc(hidden)]
 pub use topic::SubscriberType;
+#[doc(hidden)]
 pub use topic::SubscribersApi;
+#[doc(hidden)]
 pub use topic::Subscriptions;
+#[doc(hidden)]
 pub use topic::Topic;
+#[doc(hidden)]
 pub use topic::TopicApi;
+#[doc(hidden)]
 pub use topic::Unsubscribe;
-
-/// The largest encoded key, message or reply a silo sends unless configured
-/// otherwise: the default of a cluster's frame limit, and of every check
-/// that a value fits one.
-pub const DEFAULT_FRAME_LIMIT: usize = 65_536;

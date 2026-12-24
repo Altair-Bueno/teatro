@@ -1,3 +1,5 @@
+//! The log that keeps the messages of persistent channels.
+
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 use core::ops::RangeInclusive;

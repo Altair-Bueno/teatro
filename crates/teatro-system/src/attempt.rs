@@ -1,3 +1,5 @@
+//! Messages of a persistent channel that a grain runs together.
+
 mod encoding;
 
 use alloc::vec::Vec;

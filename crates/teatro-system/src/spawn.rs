@@ -1,3 +1,5 @@
+//! Tasks that a silo runs outside grain turns.
+
 use core::future::Future;
 
 use derive_where::derive_where;

@@ -1,3 +1,5 @@
+//! Topics: streams of items that grains subscribe to.
+
 use core::fmt;
 use core::future::Future;
 
@@ -89,6 +91,7 @@ impl<T: Topic> Message for Publish<T> {
     placement = Anywhere,
     params = &[InterfaceId::of::<TopicApi<T>>()],
 )]
+#[doc(hidden)]
 pub trait StreamApi<T: Topic> {
     #[accepts]
     #[query]
@@ -103,6 +106,7 @@ pub trait StreamApi<T: Topic> {
 /// keeping them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[doc(hidden)]
 pub struct SubscriberType {
     /// Fingerprint of its [`SubscribersApi`].
     #[cfg_attr(feature = "serde", serde(with = "crate::fingerprint"))]
@@ -132,6 +136,7 @@ impl SubscriberType {
 /// Enlisting again changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[doc(hidden)]
 pub struct Enlist(pub SubscriberType);
 
 impl Message for Enlist {
@@ -154,6 +159,7 @@ impl Message for Enlist {
 /// of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[doc(hidden)]
 pub struct Delist(pub SubscriberType);
 
 impl Message for Delist {

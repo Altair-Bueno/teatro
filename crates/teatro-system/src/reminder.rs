@@ -1,3 +1,5 @@
+//! Reminders: requests delivered to a grain later, once or periodically.
+
 use core::future::Future;
 use core::time::Duration;
 
@@ -13,9 +15,9 @@ use teatro_core::runtime::Embed;
 use teatro_core::runtime::Pick;
 use xxhash_rust::const_xxh64::xxh64;
 
-use crate::set_reminder::SetReminderApi;
-use crate::set_reminder::Start;
-use crate::set_reminder::Stop;
+pub use crate::set_reminder::SetReminderApi;
+pub use crate::set_reminder::Start;
+pub use crate::set_reminder::Stop;
 
 /// The name of a reminder, unique per grain: a 64-bit hash of its text,
 /// computed at compile time, so it is fixed-size and can be stored and read

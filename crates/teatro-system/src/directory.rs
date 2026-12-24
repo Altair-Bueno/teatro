@@ -1,3 +1,5 @@
+//! The directory: which silo each grain lives on.
+
 use core::fmt;
 use core::marker::PhantomData;
 use core::time::Duration;

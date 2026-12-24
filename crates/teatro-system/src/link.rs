@@ -1,3 +1,6 @@
+//! What silos send each other: frames, the links that carry them and the
+//! ingress that takes them in.
+
 use core::error::Error;
 use core::fmt;
 use core::num::NonZeroU64;
@@ -10,6 +13,11 @@ use teatro_core::CallError;
 use teatro_core::Message;
 use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
+
+/// The largest encoded key, message or reply a silo sends unless configured
+/// otherwise: the default of a cluster's frame limit, and of every check
+/// that a value fits one.
+pub const DEFAULT_FRAME_LIMIT: usize = 65_536;
 
 /// What a frame carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -412,6 +420,7 @@ pub enum Fate {
 /// report.
 #[derive_where(Default)]
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
 pub struct Aftermath<B, P> {
     /// The notice that the grain moved on, from this silo.
     pub forget: Option<(P, Frame<B, P>)>,
@@ -458,6 +467,7 @@ impl Fate {
     /// [reported](Aftermath::lost) as well. An [attempt](Header::is_attempt)
     /// is never retried, but given up at once. `empty` is an empty buffer.
     #[must_use]
+    #[doc(hidden)]
     pub fn aftermath<B: Clone, P: Clone + PartialEq>(
         self,
         me: P,
@@ -742,6 +752,7 @@ pub struct Undeliverable<P> {
 /// The ingress keeps a call or a one-way message meanwhile, and one whose grain
 /// is full, until the silo's calls grain [says](Allow) that it is its turn.
 #[derive(Debug)]
+#[doc(hidden)]
 pub struct Retry<B, P> {
     /// The peer that refused the frame.
     pub from: P,
@@ -768,6 +779,7 @@ impl<B: 'static, P: 'static> Message for Retry<B, P> {
 /// without room for a task to carry it: the ingress hands it to the link to
 /// `to` itself, taking in other frames meanwhile.
 #[derive(Debug)]
+#[doc(hidden)]
 pub struct Respond<B, P> {
     /// The peer that made the call.
     pub to: P,
@@ -784,6 +796,7 @@ impl<B: 'static, P: 'static> Message for Respond<B, P> {
 /// one-way messages that the ingress keeps, as they came back and wait to
 /// leave again.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
 pub enum Allow<P> {
     /// It is the turn of this call: the ingress delivers it wherever its grain
     /// lives now, and gives it up by `until`, on the silo's clock, unless it
@@ -816,6 +829,7 @@ pub enum Allow<P> {
 /// that first. As it answers for each one-way message it sends, that counts
 /// like a call sent on, with this silo as its origin.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[doc(hidden)]
 pub struct CallId<P> {
     /// The silo that made the call, `None` for the silo itself; or the silo
     /// itself for a one-way message.

@@ -1,3 +1,5 @@
+//! The store that keeps grains, and the scan of what it keeps.
+
 use core::fmt;
 use core::marker::PhantomData;
 
@@ -7,6 +9,11 @@ use teatro_core::InterfaceId;
 use teatro_core::Message;
 use teatro_core::SiloOnly;
 use teatro_core::Virtual;
+
+pub use crate::scan::Scan;
+pub use crate::scan::ScanApi;
+pub use crate::scan::ScanCursor;
+pub use crate::scan::ScanPage;
 
 /// Durable state of virtual grains of type `G`, used by the runtime to load
 /// and save them. One store grain is keyed by the grain it stores.
