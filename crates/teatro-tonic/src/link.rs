@@ -99,68 +99,10 @@ struct Reach {
 /// The links of a silo to its peers over gRPC: one pinned grain serving
 /// every peer, connecting to each on first use.
 ///
-/// A frame is handed to a task that delivers it, and [`Transmit`] is
-/// answered as soon as that task started. Frames are refused for a while
-/// after a peer could not be reached. The task tells the silo how the frame
-/// fared once the peer answered, which it does once the grain's mailbox
-/// took the frame. A frame is sent again only when connecting to the peer
-/// failed, or the peer said it did not take it; one whose connection broke
-/// may have arrived. When the peer restarted since the frame was addressed,
-/// the silo also forgets that the grain lived there.
-///
-/// The border of another cluster, serving with `Listener::serve_outside`,
-/// answers a call only once it has its reply, and brings the reply with that
-/// answer. The link hands it to its silo, as one from that border. It takes
-/// nothing but a reply, or that there is none, to the very call it sent: the
-/// border may be hostile too. A call takes no place among those on their way
-/// to a border, which
-/// [`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight) bounds
-/// for one-way messages only. Its request ends once the message's time to
-/// live ([`Message::TTL`](teatro::Message::TTL)) ran out, or, if it has
-/// none, the silo's
-/// [`response_timeout`](teatro_silo::SiloConfig::response_timeout): without
-/// that limit, each unanswered call would keep its task and stream for ever.
-/// A one-way message keeps its place until it is answered or its time to
-/// live ran out. One without a time to live has no such limit: a border that
-/// never answers it keeps its place for ever, and holds up the messages to
-/// that border.
-///
-/// The outcome of a [`call_into`](teatro::LocalCallInto) comes the same way,
-/// and goes to the grain that the frame named, whatever the border says. The
-/// request of such a message has no limit even when the message has a time to
-/// live, as the outcome comes once the grain made it: a border that never
-/// answers holds its place. When a connection breaks, or a status is not
-/// the router's, the grain hears that there is
-/// [no reply](teatro::CallError::NoReply), and the
-/// [silo](teatro_silo::Silo::undelivered) hears of the
-/// message. A [drain](teatro_silo::Running::drain) of this silo waits for a
-/// request that is still open, and is
-/// [cut short](teatro_silo::Drained::cut_short) if no answer came in time: if
-/// this silo then stops, the outcome is lost. An outcome that arrives while
-/// this silo is fenced or draining is sent to the grain again, as one from a
-/// member is.
-///
-/// Whether a call without a reply [was refused](teatro::CallError::Refused),
-/// and so never ran, is for whoever hosts its grain to say, and nothing here
-/// can check it: a border that says so of a call that ran has its caller make
-/// it again.
-///
-/// A reply from a border is input from outside the cluster. So decoding the
-/// reply types of the messages sent through one must not panic, whatever the
-/// bytes, and a type that holds itself needs a limit to how deep it may nest.
-///
-/// Only the silo that made a call can take a reply that comes this way. A
-/// silo outside must therefore call a border itself: a call that another
-/// silo of its cluster sent on to the border may run, and its caller hears,
-/// when the answer arrives, that it has no reply.
-///
-/// The [trace context](teatro::system::TraceContext) of a frame travels as
-/// `traceparent` metadata of its request, where proxies and tracers look for
-/// it.
-///
-/// It serves silos hosting grains on any thread, pinned with
-/// [`shared`](teatro_silo::shared), and silos keeping them on one, pinned
-/// with [`local`](teatro_silo::local); both kinds reach each other.
+/// Pin it as the links of the silo, with [`shared`](teatro_silo::shared) or
+/// [`local`](teatro_silo::local). [Delivery](crate#delivery) says when a
+/// frame is sent again or lost, and [borders](crate#borders) how replies
+/// come back from another cluster.
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct TonicLink {
     me: Peer,
