@@ -53,31 +53,6 @@ So it takes two macros, four traits, a placement and an error. It is the example
 
 An item that is not listed as hidden is visible. A hidden one stays `pub`, because generated code, a sibling crate or a public bound names it.
 
-### teatro-silo
-
-Of its 193 root names, 94 stay visible, 96 are hidden and 3 go. The root keeps `routes!`, `local` and `shared`, whose functions host the grains.
-
-| Module      | For                                        | Items                                                                                                                                                                                             |
-| ----------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `silo`      | declaring a silo and calling it            | `Awaiting`, `Client`, `Cx`, `Declined`, `LocalPending`, `Responder`, `Route`, `SendPending`, `Silo`, `SiloConfig`                                                                                 |
-| `host`      | what the hosting functions take and return | `Capacity`, `Host`, `HostConfig`, `Mail`, `PoolConfig`, `Stored`, `StoredConfig`                                                                                                                  |
-| `lifecycle` | starting and stopping                      | `Boot`, `DrainConfig`, `Drained`, `Fencer`, `NotStarted`, `Running`                                                                                                                               |
-| `store`     | where state is kept                        | `MemoryScanner`, `MemoryStore`, `MemoryStores`, `Scans`, `Stores`                                                                                                                                 |
-| `reminder`  | hosting reminders                          | `FiringConfig`, `Lookout`, `ReminderFront`, `ReminderHosts`, `Reminders`, `RemindersApi`, `RemindersConfig`, `ScanConfig`                                                                         |
-| `topic`     | hosting topics                             | `Publisher`, `Stream`, `Subscribers`, `TopicBuilder`, `TopicConfig`, `TopicHosts`                                                                                                                 |
-| `channel`   | persistent channels                        | `Channel`, `ChannelApi`, `Pacing`, `ReplayConfig`                                                                                                                                                 |
-| `clock`     | what wakes reminders                       | `Clock`, `ClockApi`, `ClockConfig`, `ClockFlavor`, `Flush`, `Flushed`, `Missed`, `Sleeping`, `Slots`, `Told`, `Wake`, `WakeAt`                                                                    |
-| `cluster`   | several silos                              | `Awaits`, `BufferOf`, `Cluster`, `ClusterConfig`, `CodecOf`, `FrameSize`, `Joining`, `Network`, `PeerOf`, `Sends`, `SharedRoute`, `SharedSilo`, `Standalone`, `encode_growing`, `pick_advertiser` |
-| `binding`   | running on another executor                | `Binding`, `Channels`, `Flavor`, `Local`, `LocalDriver`, `LocalTask`, `LocalTasks`, `Recv`, `Refused`, `SendChannels`, `SendTask`, `Shared`, `Spawn`, `SpawnLocal`, `Spawner`, `fatal`            |
-| `seed`      | the randomness of a silo                   | `Domain`, `Draws`, `Seed`                                                                                                                                                                         |
-| `trace`     | OpenTelemetry, as today                    |                                                                                                                                                                                                   |
-
-- **Go:** `activated`, which `teatro::runtime` has, and `Loss` and `Undeliverable`, which `teatro::system::link` has.
-- **Hidden:** all other names. Most are in the bounds of the hosting functions or of `Cx`, so they cannot be private. `routes!` names `Through`, `LookoutApi` and `FanoutApi`. Each is marked where it is written, and `activator`, `pace` and `reexport` are hidden whole. Rejected: one hidden module for all of them, which moves 96 names for nothing a reader sees.
-- **The conformance suite** names 15 of the hidden ones, such as `Envelope`, `Resolver` and `Firing`, mostly in bounds of its own silo. That keeps the decision that nothing is exposed for tests: they are public because of the engine's own bounds, not because of the suite.
-- **Fewer bounds** would let many of the 96 be private. That is a change of the engine and not of its pages, so it is no part of this item.
-
-The root text of 215 lines becomes that of the modules: declaring, turns and delivery go to `silo`, what is promised and shutdown to `lifecycle`, and what moves with a grain to `store`. The long examples of `routes!` become one on `silo`, and the macro lists only its forms.
 
 ## Rules for the texts
 
@@ -96,7 +71,7 @@ The root text of 215 lines becomes that of the modules: declaring, turns and del
 
 The workspace is on edition 2024, which builds the doctests of a crate as one program, so each costs little. Each `compile_fail` is still built alone, so new ones need a reason.
 
-The five `ignore` blocks of teatro-silo show a line or two of `routes!` or of a topic. They go, and the examples on `silo`, `reminder` and `topic` cover them.
+The two `ignore` blocks of teatro-silo, in `topic/sourced.rs`, show a line or two of `routes!` and of a topic. They go too.
 
 ## Checks
 
@@ -109,10 +84,8 @@ The five `ignore` blocks of teatro-silo show a line or two of `routes!` or of a 
 
 Moves and texts are separate commits, so that a review of a move only looks for a lost item. A move must not touch the files that import from it. So a crate that moves its items keeps the old names at its root as `#[doc(hidden)] pub use`, until the last piece removes them.
 
-| Piece                 | Files                                                                                          | Starts                                 |
-| --------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------- |
-| 13. silo, other moves | `activator`, `clock`, `cluster`, `reminder`, `topic`, `channel`, `lookout.rs`                  | now                                    |
-| 14. silo, texts       | `silo`, `host`, `lifecycle`, `store`, `binding`, `seed`, then the modules of 13                | now, then after 13                     |
-| 16. the old names     | imports of the whole workspace, by a script from the hidden re-exports; the lint and the check | last, when nothing else is being built |
+| Piece             | Files                                                                                          | Starts                                 |
+| ----------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------- |
+| 16. the old names | imports of the whole workspace, by a script from the hidden re-exports; the lint and the check | last, when nothing else is being built |
 
 Piece 16 also removes the re-exports of `MemoryStore` and `MemoryStores` from teatro-tokio and teatro-embassy, which have their path in teatro-silo.
