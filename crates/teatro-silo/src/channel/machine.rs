@@ -211,7 +211,7 @@ struct Watch {
 /// It takes no message to the log before it read every line of it, since the
 /// new entry could otherwise overtake older ones of its grain. **It asks the
 /// log to store one batch at a time**, and messages that come meanwhile share
-/// the next one, so that the newest position tells whether an unanswered batch
+/// the next ones, so that the newest position tells whether an unanswered batch
 /// was stored.
 ///
 /// Each step that names a method is followed by one call of it, with `None`
@@ -706,18 +706,28 @@ impl<S, D> Machine<S, D> {
         })
     }
 
-    /// Have the log store all that waits, unless it still stores something.
+    /// Have the log store what waited longest, as much as may go at once,
+    /// unless it still stores something.
     fn append(&mut self) -> Option<Step<S, D>> {
         let serving = matches!(self.state, State::Serving) && self.batch.is_none();
         if !serving || self.waiting.is_empty() {
             return None;
         }
         let number = self.number();
-        let waiting = mem::take(&mut self.waiting);
-        let mut messages = Vec::with_capacity(waiting.len());
-        let mut lines = Vec::with_capacity(waiting.len());
+        let most = self.config.append_entries.get();
+        let mut bytes = self.config.append_bytes;
+        let mut messages = Vec::with_capacity(self.waiting.len().min(most));
+        let mut lines = Vec::with_capacity(messages.capacity());
         let mut senders = BTreeMap::new();
-        for (number, waiting) in waiting {
+        while messages.len() < most
+            && let Some(first) = self.waiting.first_entry()
+        {
+            let size = first.get().message.payload.len();
+            if size > bytes && !messages.is_empty() {
+                break;
+            }
+            bytes = bytes.saturating_sub(size);
+            let (number, waiting) = first.remove_entry();
             lines.push((number, waiting.message.line.clone()));
             senders.insert(number, (waiting.until, waiting.sender));
             messages.push(waiting.message);

@@ -119,6 +119,9 @@ struct Budget {
     times: usize,
     /// Whether the log was opened before the first event.
     opened: bool,
+    /// Whether the log is asked to store two messages at once if they wait,
+    /// and not one after the other.
+    pairs: bool,
 }
 
 /// How far any attempt with a message got.
@@ -305,6 +308,7 @@ struct World {
     life: usize,
     logs: u8,
     log: Log,
+    config: ReplayConfig,
     machine: Machine<usize, usize>,
     sent: Vec<Sent>,
     /// The last position that each grain settled, for each log.
@@ -323,8 +327,10 @@ struct World {
     mended: bool,
 }
 
-fn config() -> ReplayConfig {
+/// The settings of a channel that has its log store so many messages at once.
+fn config(together: usize) -> ReplayConfig {
     ReplayConfig::builder()
+        .append_entries(NonZeroUsize::new(together).unwrap())
         .entries(NonZeroUsize::new(2).unwrap())
         .line(Capacity::from_const(LINE))
         .room(Capacity::from_const(ROOM))
@@ -335,9 +341,9 @@ fn config() -> ReplayConfig {
         .build()
 }
 
-fn machine<S, D>(life: usize) -> Machine<S, D> {
+fn machine<S, D>(config: ReplayConfig, life: usize) -> Machine<S, D> {
     let life = u64::try_from(life).unwrap();
-    Machine::new(config(), Seed::from_bytes([3; 16]).child(life))
+    Machine::new(config, Seed::from_bytes([3; 16]).child(life))
 }
 
 fn number(entry: &Unsettled) -> usize {
@@ -358,6 +364,7 @@ impl Drop for World {
 
 impl World {
     fn new(choices: Choices, left: Budget) -> Self {
+        let config = config(if left.pairs { 2 } else { 1 });
         let mut world = Self {
             happened: Vec::new(),
             choices,
@@ -366,7 +373,8 @@ impl World {
             life: 0,
             logs: 1,
             log: Log::new(1),
-            machine: machine(0),
+            config,
+            machine: machine(config, 0),
             sent: Vec::new(),
             settled: [HashMap::new(), HashMap::new()],
             pending: Vec::new(),
@@ -445,6 +453,7 @@ impl World {
                 let twice = asked.any(|p| !p.told && matches!(p.request, Request::Append(..)));
                 assert!(!twice, "one append at a time");
                 self.storing = messages.iter().map(self::number).collect();
+                self.check_batch();
                 for &number in &self.storing {
                     self.sent[number].asked = self.machine.channel;
                 }
@@ -525,6 +534,18 @@ impl World {
             reply: None,
             told: false,
         });
+    }
+
+    /// What the log is about to be asked to store came first of all that waits,
+    /// and is as much as may go at once.
+    fn check_batch(&self) {
+        let waiting = self.sent.iter().enumerate();
+        let waiting = waiting.filter(|(_, sent)| {
+            sent.life == self.life && sent.asked.is_none() && sent.answer.is_none()
+        });
+        let first = waiting.map(|(number, _)| number);
+        let first = first.take(self.config.append_entries.get());
+        assert_eq!(self.storing, first.collect::<Vec<_>>());
     }
 
     /// Whoever asked hears whether an entry was deleted.
@@ -780,7 +801,7 @@ impl World {
             Event::Crash => {
                 self.left.crashes -= 1;
                 self.life += 1;
-                self.machine = machine(self.life);
+                self.machine = machine(self.config, self.life);
                 self.watches.clear();
                 self.known = None;
                 // A grain on another silo may have an attempt still.
@@ -1209,6 +1230,10 @@ fn read(reply: Reply) -> Vec<Logged> {
 /// Every run of up to `events` events, and then without any failure.
 #[rstest]
 #[case::nothing_fails(13, Budget { sends: 2, ..Budget::default() })]
+#[case::two_stored_at_once(13, Budget { sends: 2, pairs: true, ..Budget::default() })]
+#[case::two_stored_at_once_or_refused(13, Budget { sends: 2, failures: 1, pairs: true, ..Budget::default() })]
+#[case::one_waits_for_the_next_append(12, Budget { sends: 3, failures: 1, pairs: true, opened: true, ..Budget::default() })]
+#[case::a_sender_gives_up_before_its_append(12, Budget { sends: 2, hasty: 1, times: 1, losses: 1, opened: true, ..Budget::default() })]
 #[case::answers_lost(14, Budget { sends: 1, losses: 2, ..Budget::default() })]
 #[case::answers_late(14, Budget { sends: 1, losses: 1, late: 1, ..Budget::default() })]
 #[case::saves_and_appends_refused(13, Budget { sends: 2, failures: 1, ..Budget::default() })]
@@ -1228,6 +1253,7 @@ fn read(reply: Reply) -> Vec<Logged> {
 #[case::a_delete_and_a_crash(14, Budget { sends: 1, deletes: 1, crashes: 1, ..Budget::default() })]
 #[case::two_of_a_grain_and_a_crash(14, Budget { sends: 2, crashes: 1, ..Budget::default() })]
 #[case::log_replaced(14, Budget { sends: 2, replaced: 1, losses: 1, opened: true, ..Budget::default() })]
+#[case::log_replaced_as_it_stores_two(14, Budget { sends: 2, replaced: 1, losses: 1, pairs: true, opened: true, ..Budget::default() })]
 #[case::log_replaced_and_a_delete(12, Budget { sends: 1, deletes: 1, replaced: 1, losses: 1, opened: true, ..Budget::default() })]
 #[case::drains(12, Budget { sends: 2, watches: 1, opened: true, ..Budget::default() })]
 #[case::drains_dropped(12, Budget { sends: 1, watches: 2, unwatched: 1, opened: true, ..Budget::default() })]
@@ -1287,6 +1313,7 @@ fn random_orders_of_many_events_keep_what_was_promised() {
         clockless: 2,
         times: 12,
         opened: false,
+        pairs: true,
     };
     for seed in 0..10_000_u128 {
         let run = catch_unwind(|| {
@@ -1303,9 +1330,13 @@ fn random_orders_of_many_events_keep_what_was_promised() {
     }
 }
 
-/// Everything the channel wants done now.
+/// Everything the channel wants done at the start.
 fn steps(machine: &mut Machine<usize, ()>) -> Vec<Step<usize, ()>> {
-    core::iter::from_fn(|| machine.next(Duration::ZERO)).collect()
+    steps_at(machine, Duration::ZERO)
+}
+
+fn steps_at(machine: &mut Machine<usize, ()>, now: Duration) -> Vec<Step<usize, ()>> {
+    core::iter::from_fn(|| machine.next(now)).collect()
 }
 
 /// The channel opens the log `number`, which is empty.
@@ -1327,19 +1358,117 @@ fn open(machine: &mut Machine<usize, ()>, number: u8) -> Vec<Step<usize, ()>> {
     listing
 }
 
-/// Sends a message, up to the request to store it.
-fn send(machine: &mut Machine<usize, ()>, number: usize) -> (u64, Vec<Unsettled>) {
+/// A message of so many bytes comes in, whose sender waits until `until`.
+fn arrive(machine: &mut Machine<usize, ()>, number: usize, size: usize, until: Duration) {
     let message = Unsettled {
         line: line(0),
         message: fingerprint(number),
-        payload: Vec::new(),
+        payload: vec![0; size],
         expires: None,
     };
-    machine.send(message, SECOND, number);
+    machine.send(message, until, number);
+}
+
+/// The messages that the log is to store in one of these steps, and the number
+/// of that request.
+fn append(steps: &[Step<usize, ()>]) -> Option<(u64, Vec<Fingerprint>)> {
+    steps.iter().find_map(|step| {
+        let Step::Do(Order::Append(batch, messages)) = step else {
+            return None;
+        };
+        Some((*batch, messages.iter().map(|it| it.message).collect()))
+    })
+}
+
+/// Sends a message, up to the request to store it.
+fn send(machine: &mut Machine<usize, ()>, number: usize) -> (u64, Vec<Unsettled>) {
+    arrive(machine, number, 0, SECOND);
     match steps(machine).pop() {
         Some(Step::Do(Order::Append(batch, messages))) => (batch, messages),
         other => panic!("{other:?}"),
     }
+}
+
+/// The messages wait as the channel opens its log, and then go to it in the
+/// order they came in, as many at once as the settings allow: `parts` says how
+/// many that is each time.
+#[rstest]
+#[case::by_number(2, 100, &[1, 1, 1, 1, 1], &[2, 2, 1])]
+#[case::by_size(100, 4, &[1, 3, 1, 4], &[2, 1, 1])]
+#[case::a_large_one_first(100, 4, &[9, 1, 1], &[1, 2])]
+#[case::a_large_one_between(100, 4, &[1, 9, 1], &[1, 1, 1])]
+fn what_waits_is_stored_in_order_and_in_parts(
+    #[case] together: usize,
+    #[case] bytes: usize,
+    #[case] sizes: &[usize],
+    #[case] parts: &[usize],
+) {
+    let now = Duration::ZERO;
+    let config = ReplayConfig {
+        append_entries: NonZeroUsize::new(together).unwrap(),
+        append_bytes: bytes,
+        ..ReplayConfig::default()
+    };
+    let mut machine = Machine::new(config, Seed::from_bytes([0; 16]));
+    for (number, &size) in sizes.iter().enumerate() {
+        arrive(&mut machine, number, size, SECOND);
+    }
+    open(&mut machine, 1);
+    let mut asked = steps(&mut machine);
+    let mut stored = 0;
+    for part in parts {
+        let numbers = stored..stored + part;
+        stored += part;
+        let (batch, messages) = append(&asked).expect("something waits");
+        let expected: Vec<_> = numbers.clone().map(fingerprint).collect();
+        assert_eq!(messages, expected);
+        let first = u64::try_from(numbers.start).unwrap();
+        machine.appended(batch, Stored::From(first), now);
+        asked = steps(&mut machine);
+        for number in numbers {
+            assert!(asked.contains(&Step::Answer(number, Ok(()))), "{asked:?}");
+        }
+    }
+    assert_eq!((stored, append(&asked)), (sizes.len(), None));
+}
+
+/// Two messages wait, which the log is asked to store one after the other.
+fn one_by_one(first: Duration, second: Duration) -> (Machine<usize, ()>, u64) {
+    let mut machine = machine(config(1), 0);
+    arrive(&mut machine, 0, 0, first);
+    arrive(&mut machine, 1, 0, second);
+    open(&mut machine, 1);
+    let asked = append(&steps(&mut machine));
+    let (batch, messages) = asked.expect("two wait");
+    assert_eq!(messages, [fingerprint(0)]);
+    (machine, batch)
+}
+
+#[test]
+fn an_append_that_failed_refuses_no_message_that_still_waits() {
+    let now = Duration::ZERO;
+    let (mut machine, batch) = one_by_one(SECOND, SECOND);
+    machine.appended(batch, Stored::Nothing, now);
+    let asked = steps(&mut machine);
+    let (batch, messages) = append(&asked).expect("one waits");
+    assert_eq!(messages, [fingerprint(1)]);
+    assert_eq!(asked[0], Step::Answer(0, Err(Loss::Refused)));
+    assert_eq!(asked.len(), 2);
+    machine.appended(batch, Stored::From(0), now);
+    let asked = steps(&mut machine);
+    assert!(asked.contains(&Step::Answer(1, Ok(()))), "{asked:?}");
+}
+
+#[test]
+fn a_message_that_waits_for_a_later_append_is_refused_once_its_time_is_over() {
+    let (mut machine, batch) = one_by_one(2 * SECOND, SECOND);
+    assert_eq!(machine.wake_at(), Some(SECOND));
+    let asked = steps_at(&mut machine, SECOND);
+    assert_eq!(asked, [Step::Answer(1, Err(Loss::Refused))]);
+    machine.appended(batch, Stored::From(0), SECOND);
+    let asked = steps_at(&mut machine, SECOND);
+    assert!(asked.contains(&Step::Answer(0, Ok(()))), "{asked:?}");
+    assert_eq!(append(&asked), None);
 }
 
 /// Positions and the numbers of steps start again with another log, so that

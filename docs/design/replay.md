@@ -59,7 +59,7 @@ A silo that never starts again keeps its entries. Where that matters, the channe
 
 ## What it costs
 
-- With a channel: an encoding per message, a durable write to store it, which messages that wait together can share, a save per attempt at least, and one write to forget what it settled.
+- With a channel: an encoding per message, a durable write to store it, which messages that wait together can share up to a number and a size that the user sets, a save per attempt at least, and one write to forget what it settled.
 - Without one: a route's method that returns `None`, known at compile time; a check per envelope, as another silo may have a channel; and nothing on the wire, where an attempt is a call with a reserved message.
 
 **Decided against for now: holding back an entry's one-way sends until its save.** It trades a repeat for a loss: a silo that crashes between the save and the sends has settled the entry, so nobody sends them again, and nobody hears of it. `send` could also no longer hand a message that was refused back to the turn, as `Undelivered`, and calls, which cannot be held back, would overtake earlier sends. Only an outbox saved with the state gives neither loss nor repeat, and it is not planned now.

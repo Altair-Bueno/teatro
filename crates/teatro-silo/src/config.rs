@@ -756,6 +756,17 @@ pub struct ReplayConfig {
     /// beyond them is refused.
     #[builder(default = Capacity::from_const(65_536))]
     pub room: Capacity,
+    /// How many messages the channel has its log store in one
+    /// [`Append`](teatro::system::Append) at most. It asks for one at a time,
+    /// so the messages beyond wait for the next one, while the time of their
+    /// senders runs on. If a log cannot store as many at once as it is sent,
+    /// it stores none of them, and all their senders hear so.
+    #[builder(default = NonZeroUsize::MIN.saturating_add(999))]
+    pub append_entries: NonZeroUsize,
+    /// How many bytes of encoded messages one such request carries at most. A
+    /// larger message goes alone.
+    #[builder(default = 8 * 1024 * 1024)]
+    pub append_bytes: usize,
     /// How long a line waits after its first failed attempt, and the channel
     /// after its log first gave no answer. Each further failure in a row
     /// doubles the wait, up to [`retry_max`](Self::retry_max). An attempt also

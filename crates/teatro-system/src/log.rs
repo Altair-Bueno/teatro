@@ -123,8 +123,9 @@ pub struct Unsettled {
 /// follow it without a gap, in the order given. Without messages, nothing is
 /// stored and the reply is `None`.
 ///
-/// How many messages one request may carry is bounded only by what the log can
-/// store at once: one that cannot store them all fails the turn.
+/// A log that cannot store them all at once fails the turn. The channel sends
+/// no more in one request than its settings allow, so a log with a limit of its
+/// own names it to whoever chooses them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Append {
     /// The messages, those of one grain in the order they are to run in.
