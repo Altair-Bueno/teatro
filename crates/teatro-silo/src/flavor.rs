@@ -208,8 +208,8 @@ pub trait Flavor: sealed::Sealed + Sized + 'static {
     type Boxed<T: 'static>: Future<Output = T> + Unpin + 'static;
 }
 
-/// How a [`Clock`](crate::clock::Clock) runs: the [task](Flavor::Boxed) its sleeper runs to tell
-/// a grain it is due, and the [`Wake`] it keeps for that grain.
+/// The kind of grains a clock wakes: [`Local`](crate::binding::Local) or
+/// [`Shared`](crate::binding::Shared).
 pub trait ClockFlavor: Flavor {
     /// The [`Wake`] of a grain, boxed in a [`WakeAt`](crate::clock::WakeAt).
     type Wake: ?Sized + Wake<Self>;

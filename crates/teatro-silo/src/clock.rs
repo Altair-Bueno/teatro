@@ -1,8 +1,123 @@
-//! The clock of a silo: one pinned grain that wakes the grains asking it
-//! when their deadline comes, and the only thing on the silo that sleeps
-//! for them.
+//! The silo's clock: what wakes a grain at a deadline, also after it retired.
 //!
-//! A draining clock hands its grains over: see [`Clock`].
+//! A silo hosts one clock if any of its grains has
+//! [reminders](crate::reminder), and nothing else is needed from the
+//! application.
+//!
+//! # Host the clock
+//!
+//! Host it with [`local::clock`](crate::local::clock) or
+//! [`shared::clock`](crate::shared::clock), and route
+//! [`ClockApi<Local>`](crate::clock::ClockApi) or `ClockApi<Shared>`, after the
+//! flavour of the silo's grains.
+//!
+//! ```
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro_silo::lifecycle::Boot;
+//! use teatro_silo::clock::ClockApi;
+//! use teatro_silo::clock::ClockConfig;
+//! use teatro_silo::lifecycle::DrainConfig;
+//! use teatro_silo::host::Host;
+//! use teatro_silo::host::HostConfig;
+//! use teatro_silo::binding::Local;
+//! use teatro_silo::binding::LocalTask;
+//! use teatro_silo::silo::Silo;
+//! use teatro_silo::silo::SiloConfig;
+//! use teatro_silo::cluster::Standalone;
+//! use teatro_silo::local;
+//! use teatro_tokio::TokioLocal;
+//!
+//! struct Node {
+//!     binding: TokioLocal,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<LocalTask>, Self>,
+//!     clock: Host<ClockApi<Local>, Self>,
+//! }
+//!
+//! impl Silo for Node {
+//!     type Binding = TokioLocal;
+//!     type Cluster = Standalone;
+//!
+//!     fn binding(&self) -> &TokioLocal {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<LocalTask> => spawner,
+//!     ClockApi<Local> => clock,
+//! });
+//!
+//! #[tokio::main(flavor = "current_thread")]
+//! async fn main() -> Result<(), Box<dyn core::error::Error>> {
+//!     let binding = TokioLocal::current()?;
+//!     let mut boot = Boot::new();
+//!     let node: &'static Node = Box::leak(Box::new(Node {
+//!         spawner: local::spawner(&mut boot, HostConfig::default()),
+//!         clock: local::clock(&mut boot, ClockConfig::default()),
+//!         config: SiloConfig::default(),
+//!         binding: binding.clone(),
+//!     }));
+//!     binding
+//!         .run_until(async {
+//!             let running = boot.start(node)?;
+//!             assert!(running.drain(DrainConfig::default()).await.is_clean());
+//!             Ok(())
+//!         })
+//!         .await
+//! }
+//! ```
+//!
+//! # What it does
+//!
+//! The clock holds one entry for each grain it wakes, of any interface, and
+//! keeps one task, its sleeper, that sleeps until the earliest deadline. Its
+//! turns never wait, so a grain asking it is answered at once.
+//!
+//! A grain that does not answer that it is due is told again after
+//! [`ClockConfig::retry`](crate::clock::ClockConfig::retry). So a grain may be told
+//! more often than needed: once per `retry` while it takes the message and its
+//! answer does not come back.
+//!
+//! A clock whose bounded mailbox stays full wakes its grains late. A wake-up is
+//! lost with the silo of its clock.
+//!
+//! # Limits
+//!
+//! [`ClockConfig::entries`](crate::clock::ClockConfig::entries) bounds the grains
+//! it wakes, unbounded by default. A deadline beyond it is refused with
+//! [`ClockFull`](crate::clock::ClockFull), as is one that finds no sleeper running
+//! and no room in the silo's spawner to start one. A reminder lookout of a
+//! store that outlives the silo takes an entry too.
+//!
+//! # Drain
+//!
+//! A draining silo's clock tells every grain it holds, whose state
+//! [outlives the silo](crate::store::Stores::outlives_silo), that it is due.
+//! Each is activated where it lives next and gives its deadline to that silo's
+//! clock. A grain asking the draining clock from then on is told at once. The
+//! drain waits until no grain is being told, a later drain also for those an
+//! earlier one left, or until its window passed. Without a window it waits for
+//! as long as the clock takes no message.
+//!
+//! The clock goes on telling such a grain for as long as some silo may take it:
+//! one with no room, one that is fenced, or one that a silent directory might
+//! name. It gives the grain up only once every answer of the directory during a
+//! whole response timeout named no silo that could host it, and at once without
+//! a network. A silo that comes up in that time takes it. Nothing is lost with
+//! it, as its state stays.
+//!
+//! A grain whose state ends with the silo is not told, as no other silo can
+//! have it: the drain counts it at once, see
+//! [`Drained::unwoken`](crate::lifecycle::Drained::unwoken).
+//!
+//! Tasks telling grains keep running after a window cuts the drain short. Those
+//! still unanswered are lost when the silo stops. A clock that is gone cuts the
+//! drain short.
 
 mod grain;
 mod messages;
@@ -42,25 +157,17 @@ pub use crate::flavor::ClockFlavor;
 pub(crate) use crate::flavor::Local;
 pub(crate) use crate::flavor::Shared;
 
-/// What a [`Clock`] holds for one grain it wakes: how to tell that grain it
-/// is due, and what tells it apart from every other grain the clock wakes,
-/// of whatever interface.
-///
-/// `K` is the clock's flavor: [`Local`] on silos running local grains,
-/// [`Shared`] on silos running `Send` grains.
+/// What a clock holds for a grain: how to tell it that it is due, and what
+/// tells it apart from other grains.
 pub trait Wake<K: ClockFlavor>: Any {
-    /// The task telling the grain it is due, and waiting until the grain
-    /// answered. When the grain did not answer, because the message was
-    /// given up or refused, or no answer came within the response timeout,
-    /// the task sends the clock [`Missed`] with a [`Wake`] of the same
-    /// grain, again after each `retry` until the clock took it, so that the
-    /// clock tells the grain again. The clock drops the task as it ends.
+    /// The task that tells the grain it is due. Without an answer it sends the
+    /// clock `Missed`, again after each `retry` until taken.
     fn due(&self, retry: Duration) -> K::Boxed<()>;
 
-    /// The task telling the grain, as its silo drains, that it is due once
-    /// some silo hosts it, and waiting until the grain answered, or no silo
-    /// can host it, or that is in doubt. A grain whose state ends with the silo
-    /// is not told, but [lost](Told::Lost) at once. It sends the clock nothing.
+    /// The task that tells the grain at a drain and waits until it answered,
+    /// no silo can host it, or that is in doubt. A grain whose state ends with
+    /// the silo is not told, but [lost](Told::Lost) at once. It sends the clock
+    /// nothing.
     fn tell(&self) -> K::Boxed<Told>;
 
     /// Another [`Wake`] of the same grain.
@@ -76,53 +183,37 @@ pub trait Wake<K: ClockFlavor>: Any {
     fn as_any(&self) -> &dyn Any;
 }
 
-/// How telling a grain that it is due went, while its clock's silo drains.
+/// How telling a grain that it is due went, during a drain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Told {
     /// The grain answered.
     Answered,
-    /// It did not, but some silo may still take it, or whether one may is in
-    /// doubt, as when the directory did not answer once.
+    /// No answer, but some silo may still take it, or that is in doubt.
     Missed,
-    /// Every answer of the directory during a whole response timeout named no
-    /// silo that could host it; or the silo has no network, and so no other
-    /// to host the grain. Its state outlives the silo, so nothing is lost.
+    /// No silo can host the grain: every directory answer during a response
+    /// timeout named none, or there is no network. Its state outlives this
+    /// silo, so nothing is lost.
     Nowhere,
     /// It was not told, as its state
-    /// [ends with this silo](crate::Stores::outlives_silo): no other silo can
-    /// have it.
+    /// [ends with this silo](crate::store::Stores::outlives_silo).
     Lost,
 }
 
-/// Settings of a silo's [`Clock`].
+/// Settings of a silo's clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bon::Builder)]
 pub struct ClockConfig {
-    /// How many grains the clock holds an entry for at once. A grain keeps
-    /// its entry from its first [`WakeAt`] until it forgets it, also while
-    /// it is being told it is due; one more is refused with [`ClockFull`], as
-    /// is any whose deadline finds no sleeper running and no room in the
-    /// silo's spawner to start one.
-    /// The [`Lookout`](crate::Lookout) of each type of reminder whose store
-    /// outlives the silo keeps one too, from when the silo starts.
+    /// Most grains the clock holds an entry for. A grain keeps its entry from
+    /// its first deadline until it forgets it, also while being told. Each
+    /// reminder lookout of a durable store keeps one too. Default unbounded.
     #[builder(default = Capacity::Unbounded)]
     pub entries: Capacity,
-    /// How long after a grain did not answer that it was told it is due the
-    /// clock tells it again, for as long as the grain neither asks for a
-    /// deadline nor forgets its entry. A grain is told again only when it
-    /// did not answer, so it is told once more than it needed only when it
-    /// took the message but its answer was lost or came after the response
-    /// timeout: at most once per `retry` while that lasts.
-    ///
-    /// Also how long the clock's sleeper waits before it asks again what is
-    /// due, and a task telling a grain before it says again that the grain did
-    /// not answer, when the clock's mailbox had no room for that during a
-    /// whole response timeout. A grain is then told that it is due up to that
-    /// much later still, unless the clock wakes the sleeper before. A drain
-    /// waits as long before it sends the clock again what had no room, so it
-    /// ends up to that much later each time one had none.
+    /// Wait before telling a grain again that did not answer. Also the wait
+    /// before the sleeper or a task retries when the clock's mailbox had no
+    /// room for a whole response timeout, so a wake-up or a drain ends up to
+    /// that much later each time. Default 1 s.
     #[builder(default = Duration::from_secs(1))]
     pub retry: Duration,
-    /// Settings of the clock's host.
+    /// Host of the clock.
     #[builder(default = HostConfig::builder().build())]
     pub host: HostConfig,
 }

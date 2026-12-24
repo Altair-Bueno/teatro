@@ -44,64 +44,8 @@ struct Entry<T: ClockFlavor> {
     lost: bool,
 }
 
-/// The grain behind [`ClockApi`]: one per silo, holding one entry per grain
-/// it wakes, whatever the grain's interface, and keeping a single task of
-/// its silo, its sleeper, that sleeps until the earliest deadline.
-///
-/// The sleeper asks the clock for what is due with [`Tick`](super::Tick), runs the tasks
-/// telling each of those grains side by side, so that a grain being
-/// activated holds no other back, and sleeps until the next deadline, or
-/// until the clock pokes it, over a channel of `C`, because a grain asked
-/// for an earlier one. The clock's own turns never wait, so a grain asking
-/// it is answered at once.
-///
-/// A grain told it is due keeps its entry, without a deadline, until it
-/// asks again or forgets it, so that a clock full of others still has room for
-/// it. The task telling it waits for its answer: a grain that
-/// did not answer, because the message was given up on its way or no answer
-/// came within the response timeout, is told again after the clock's
-/// [`retry`](ClockConfig::retry), as [`Missed`](super::Missed) asks, unless it asked for a
-/// deadline meanwhile. So a grain may be told it is due more often than
-/// needed: once per `retry` for as long as it takes the message but its
-/// answer does not come back.
-///
-/// A clock whose mailbox is bounded and stays full wakes its grains late: for
-/// as long as the clock is there, its sleeper asks again after the same
-/// `retry`, and so does a task whose [`Missed`](super::Missed) had no room. A drain sends
-/// [`Flush`](super::Flush) and [`Settle`](super::Settle) again in the same way, until its window passed, so
-/// one without a window waits for as long as the clock takes no message. A
-/// wake-up is lost with the silo of its clock.
-///
-/// When its silo drains, the clock is sent [`Flush`](super::Flush): it ends its sleeper and
-/// hands back a task telling every grain it holds an entry for that it is
-/// due, again after each `retry` until the grain answered, was given up or
-/// is lost,
-/// when the task sends [`Ended`], again after each `retry` while the clock has
-/// no room for it, and the clock lets the entry go, or keeps
-/// that of a grain lost with its state until a drain heard of it. Each grain
-/// told so is then activated where it lives next, through the draining
-/// silo's activators, and asks the clock of that silo for its deadline. From
-/// then on a grain that asks this clock for a deadline, as one still retiring
-/// may, is told at once in the same way, unless it is being told already.
-/// An [`Ended`] says which entry it is for, as several tasks may tell one grain
-/// after a second drain, or after the grain forgot its entry and asked again:
-/// one that comes late changes nothing about an entry made since.
-/// Drains wait until no grain is being told, as [`Settle`](super::Settle) says, a later drain
-/// also for those an earlier one left.
-///
-/// It goes on telling a grain for as long as some silo may take it: one that
-/// has no room for it, or whose clock has none, one that is fenced, or one
-/// that a directory which does not answer might name. A grain is given up only
-/// once every answer of the directory during a whole response timeout named
-/// no silo that could host it, as [`Told::Nowhere`] says; any other answer, or
-/// none, starts that time anew. So a silo that comes up, or comes back with
-/// the directory, has that long to take it. Without a network no other silo
-/// exists, and the grain is given up at once. A grain whose state ends with
-/// the silo is not told at all but [lost](Told::Lost) at once: see
-/// [`Drained::unwoken`](crate::Drained::unwoken).
-///
-/// Hosted with [`local::clock`](crate::local::clock) or
-/// [`shared::clock`](crate::shared::clock).
+/// The grain behind [`ClockApi`](crate::clock::ClockApi): one per silo,
+/// holding one entry per grain it wakes. See [`clock`](crate::clock).
 #[derive(LocalDispatch, Dispatch)]
 pub struct Clock<T: ClockFlavor, C: Channels> {
     entries: Capacity,

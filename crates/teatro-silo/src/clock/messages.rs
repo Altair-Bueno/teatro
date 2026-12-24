@@ -20,6 +20,8 @@ use super::Told;
     key = (),
     placement = SiloOnly,
 )]
+/// The silo's clock, as grains reach it: it wakes a grain that asks with
+/// `WakeAt` once its deadline comes.
 pub trait ClockApi<T: ClockFlavor> {
     #[accepts]
     #[silo_only]
@@ -47,8 +49,8 @@ pub trait ClockApi<T: ClockFlavor> {
     fn missed(_: Missed<T>);
 }
 
-/// Wake the grain of `wake` at `at`, on the silo's clock, replacing the
-/// deadline it had there; `None` forgets the grain.
+/// Wake the grain at `at` on the binding's clock, replacing its deadline;
+/// `None` forgets the grain.
 pub struct WakeAt<T: ClockFlavor> {
     /// When the grain is due, on the binding's clock; `None` forgets it.
     pub at: Option<Duration>,
@@ -69,23 +71,14 @@ impl<T: ClockFlavor> Message for WakeAt<T> {
     type Reply = Result<(), ClockFull>;
 }
 
-/// The clock took no deadline: it already wakes as many grains as its
-/// [`ClockConfig::entries`](super::ClockConfig::entries) allows, or the silo's spawner did not take the
-/// task it needs: its sleeper, when none runs yet, or, flushed as its silo
-/// drains, the one telling the grain at once that it is due. The clock then
-/// holds what it held before: nothing for a grain it did not know, and the
-/// deadline it had for one it knew. A reminder grain refuses the start that
-/// asked, or does not answer the `Due` that woke it, so that its sender tells
-/// it again.
+/// The clock took no deadline: `entries` is reached, or the spawner did not
+/// take the task it needs. It holds what it held before. A reminder grain then
+/// refuses the start, or leaves its wake-up unanswered so it is sent again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClockFull;
 
-/// The grain of `wake` did not answer that it was told it is due: the
-/// message was given up, by a link, a full mailbox, a fence or a drain, or
-/// no answer came within the response timeout. What the task telling it
-/// sends the clock, which tells the grain again after its
-/// [`ClockConfig::retry`](super::ClockConfig::retry), unless the grain asked for a deadline or forgot
-/// its entry meanwhile.
+/// Sent when a grain did not answer that it is due; the clock tells it again
+/// after `retry`, unless it asked for a deadline or forgot its entry meanwhile.
 pub struct Missed<T: ClockFlavor> {
     /// The grain, and how to tell it.
     pub wake: Box<T::Wake>,
@@ -141,11 +134,8 @@ impl Message for Sleeping {
     type Reply = bool;
 }
 
-/// Hand over every grain the clock wakes, as its silo drains: the clock
-/// forgets their deadlines, stops its sleeper, and from then on wakes at once
-/// every grain that asks it for a deadline, wherever that grain lives next.
-/// It holds each until it [`Ended`]. The silo sends it once a drain starts,
-/// and a later drain has it hand over anew those it still holds.
+/// Hand over every grain the clock wakes, as its silo drains. A later drain
+/// hands over again those it still holds.
 pub struct Flush<T: ClockFlavor> {
     /// Takes what the clock hands over, within the clock's turn.
     pub hand_over: Box<T::HandOver>,

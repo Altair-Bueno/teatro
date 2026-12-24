@@ -520,35 +520,7 @@ pub(crate) mod shared {
     use super::*;
     use crate::activation::shared::PinAll;
 
-    /// Host the silo's [`Clock`], configured by `config`: the one
-    /// grain of the silo that sleeps until the deadlines of the
-    /// grains asking it, such as the reminder grains keeping reminders.
-    /// Its sleeper starts with the first deadline.
-    ///
-    /// The silo routes `ClockApi` of the flavor's task type through
-    /// the host returned.
-    ///
-    /// When the silo drains, the clock hands every grain it wakes
-    /// over to the silo where that grain lives next: it tells each one
-    /// it is due, through the silo's activators, which send it on to
-    /// that silo, and the grain asks that silo's clock for its
-    /// deadline. A grain that did not answer, because its message was
-    /// given up on its way, waiting for a grain still retiring or for
-    /// the directory, or because no clock keeps its deadline, is told
-    /// again after the clock's retry, unless no silo can host it: see
-    /// [`Clock`](crate::Clock). The drain returns once each grain
-    /// answered or was given up and the clock's sleeper ended, when the
-    /// clock holds no entry, or at its window. While the clock's bounded
-    /// mailbox has no room, the drain asks it again after each retry, and
-    /// waits for no clock that is gone, but is then
-    /// [cut short](Drained::cut_short), as nothing tells whether the clock
-    /// left a grain behind. The grains are told by a
-    /// task of their own, which a drain cut short by its window leaves
-    /// running, telling them again for as long as the drained silo runs:
-    /// a later drain waits for them, and one still unanswered when the
-    /// silo stops is lost. A grain whose state ends with the drained silo, such
-    /// as a reminder grain on [`MemoryStores`](crate::MemoryStores), is not
-    /// handed over: the drain counts it as [`unwoken`](Drained::unwoken).
+    /// [`local::clock`](crate::local::clock) for `Send` grains.
     pub fn clock<S>(boot: &mut Boot<S>, config: ClockConfig) -> Host<ClockApi<Shared>, S>
     where
         S: Silo + Route<ClockApi<Shared>> + Route<SpawnApi<SendTask>>,
@@ -566,8 +538,8 @@ pub(crate) mod local {
     use super::*;
     use crate::activation::local::PinAll;
 
-    /// [`shared::clock`](crate::shared::clock), for grains that stay on the
-    /// current thread.
+    /// Hosts the silo's clock. See [host the
+    /// clock](crate::clock#host-the-clock).
     pub fn clock<S>(boot: &mut Boot<S>, config: ClockConfig) -> Host<ClockApi<Local>, S>
     where
         S: Silo + Route<ClockApi<Local>> + Route<SpawnApi<LocalTask>>,
