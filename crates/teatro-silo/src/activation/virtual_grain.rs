@@ -28,7 +28,7 @@ macro_rules! virtual_grain {
 
             use crate::activation::ACTIVATED;
             use crate::activation::activators::$flavor::activated;
-            use crate::activation::ending::$flavor::{drain, end, retire, unserved};
+            use crate::activation::ending::Ending;
             use crate::activation::fence::{Fenceable, Fencing};
             use crate::activation::persist::{Storage, Unsaved};
             use crate::activation::pinned::$flavor::PinAll;
@@ -200,8 +200,8 @@ macro_rules! virtual_grain {
                 follow::<S>(after).await;
                 let id = GrainId::<Of<G>>::new(key.clone());
                 let Some((mut grain, mut tag)) = Storage::<$kind, G, S>::load(silo, &id).await else {
-                    let nothing = unserved::<Of<G>, S>(silo, &key, inbox, None, false, false).await;
-                    return end::<Of<G>, S>(silo, key, done, generation, nothing, false).await;
+                    let nothing = Ending::<$kind, Of<G>, S>::unserved(silo, &key, inbox, None, false, false).await;
+                    return Ending::<$kind, Of<G>, S>::end(silo, key, done, generation, nothing, false).await;
                 };
                 #[cfg(feature = "tracing")]
                 tracing::debug!(
@@ -289,8 +289,8 @@ macro_rules! virtual_grain {
                     }
                 };
                 let leftovers =
-                    unserved::<Of<G>, S>(silo, &key, inbox, held, served, fence.heard()).await;
-                retire::<Of<G>, S>(silo, key, done, generation, leftovers, lost).await;
+                    Ending::<$kind, Of<G>, S>::unserved(silo, &key, inbox, held, served, fence.heard()).await;
+                Ending::<$kind, Of<G>, S>::retire(silo, key, done, generation, leftovers, lost).await;
                 drop(retiring);
             }
 
@@ -380,7 +380,7 @@ macro_rules! virtual_grain {
             {
                 boot.route(settles::<G, S>);
                 let host = activated::<G, S>(boot, activate_virtual::<G, S>, Mode::PerKey, &config);
-                boot.on_retire(drain::<Of<G>, S>);
+                boot.on_retire(Ending::<$kind, Of<G>, S>::drain);
                 host
             }
 
