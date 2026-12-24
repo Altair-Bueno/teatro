@@ -274,6 +274,7 @@ impl Grant {
 /// the plug to bound: the router bounds only how many messages of a session
 /// wait at once, by
 /// [`RouterConfig::decision_backlog`](crate::RouterConfig::decision_backlog).
+/// One beyond that is refused as [`Refusal::Busy`], and nobody is asked.
 ///
 /// # When nobody waits any more
 ///

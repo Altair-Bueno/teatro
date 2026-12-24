@@ -91,7 +91,11 @@ pub struct RouterConfig {
     /// How long the authorisation plug may take to answer a question that it
     /// may ask a person about, as
     /// [`Context::interactive`](crate::Context::interactive) says. After
-    /// that the message is refused as [denied](crate::Refusal::Denied).
+    /// that the message is refused as [denied](crate::Refusal::Denied), or as
+    /// [challenged](crate::Refusal::Challenged) if the credentials of the
+    /// session expired meanwhile. That they expired does not end the wait by
+    /// itself: the router finds it out when the answer or another message
+    /// comes.
     ///
     /// The silo's
     /// [`response_timeout`](teatro_silo::SiloConfig::response_timeout), 30
