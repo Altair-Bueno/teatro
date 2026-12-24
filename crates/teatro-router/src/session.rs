@@ -1602,7 +1602,6 @@ where
             return held.answer(Answer::Refused(Refusal::Closed));
         };
         let subject = session.subject.clone();
-        let context = session.context();
         let resource = |key: Option<Vec<u8>>| Resource {
             interface: header.interface,
             version: header.version,
@@ -1639,7 +1638,7 @@ where
                     subject,
                     resource: asked,
                     action,
-                    context,
+                    context: session.context(),
                 };
                 self.decide(left, key.clone(), ticket, question);
             }
@@ -1658,7 +1657,7 @@ where
                     subject,
                     resource: resource(None),
                     action,
-                    context,
+                    context: session.context(),
                 };
                 self.decide(left, key.clone(), ticket, question);
             }
