@@ -23,6 +23,7 @@ use async_nats::jetstream::consumer::AckPolicy;
 use async_nats::jetstream::consumer::DeliverPolicy;
 use async_nats::jetstream::consumer::pull;
 use async_nats::jetstream::context::CreateStreamError;
+use async_nats::jetstream::context::CreateStreamErrorKind;
 use async_nats::jetstream::stream;
 use async_nats::jetstream::stream::ConsumerError;
 use async_nats::jetstream::stream::ConsumerErrorKind;
@@ -225,7 +226,11 @@ impl<C> TopicStream<C> {
         if outdated(jetstream) {
             return Err(TopicError::OldServer);
         }
-        let opened = jetstream.get_or_create_stream(created(settings)).await;
+        let mut opened = jetstream.get_or_create_stream(created(settings)).await;
+        // Another silo created it meanwhile, with other settings.
+        if opened.as_ref().is_err_and(taken) {
+            opened = jetstream.get_or_create_stream(created(settings)).await;
+        }
         // A client that had not connected before knows its server only now.
         if outdated(jetstream) {
             return Err(TopicError::OldServer);
@@ -528,6 +533,14 @@ fn consuming(
         filter_subject: filter,
         ..Default::default()
     }
+}
+
+/// Whether the servers have a stream of that name with other settings.
+fn taken(error: &CreateStreamError) -> bool {
+    matches!(
+        error.kind(),
+        CreateStreamErrorKind::JetStream(error) if error.error_code() == ErrorCode::STREAM_NAME_EXIST
+    )
 }
 
 /// Whether the servers know no consumer of that name.
