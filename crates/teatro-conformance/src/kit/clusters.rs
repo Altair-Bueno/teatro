@@ -30,6 +30,7 @@ use crate::Bump;
 use crate::CounterApi;
 use crate::CounterReminders;
 use crate::Ear;
+use crate::FENCE_MARGIN;
 #[cfg(doc)]
 use crate::GONE;
 use crate::Harness;
@@ -55,6 +56,7 @@ use crate::THIRD;
 #[cfg(doc)]
 use crate::Tallies;
 use crate::TallyApi;
+use crate::TickLayout;
 use crate::Tight;
 use crate::Tuning;
 use crate::Wires;
@@ -287,6 +289,7 @@ pub(crate) fn linked_cluster<H: Harness>(
         config,
         tuning,
         hold,
+        source: None,
     };
     let (l, left_boot) = Kit::member(
         binding.clone(),
@@ -312,6 +315,87 @@ pub(crate) fn linked_cluster<H: Harness>(
     Kit::read(l, left_frames, None);
     Kit::read(r, right_frames, steer);
     ((l, r, running), wires)
+}
+
+/// How the links of the two silos of a [`SourcedCluster`] hold frames, first
+/// those of [`LEFT`].
+type Holds<B> = (Option<Holding<B>>, Option<Holding<B>>);
+
+/// The suite's two silos, both hosting counters and the grains of
+/// [`Ticks`](crate::Ticks) laid out as [`TickLayout::Sourced`].
+pub(crate) struct SourcedCluster<B: Binding> {
+    pub(crate) left: &'static Kit<B>,
+    pub(crate) right: &'static Kit<B>,
+    /// Drains [`RIGHT`]. [`LEFT`] holds the claims and the stores, so it is
+    /// never drained.
+    pub(crate) running: Running<Kit<B>>,
+    /// The items published on either silo, each with its stream.
+    pub(crate) items: <B::Channels as Channels>::Receiver<(u32, u32)>,
+    /// What either silo reports to [`teatro_silo::Silo::undelivered`].
+    pub(crate) reports: <B::Channels as Channels>::Receiver<Undeliverable<KitPeer>>,
+}
+
+/// A [`SourcedCluster`], its silos tuned as `tuning` says and their links
+/// holding frames as `holds` says, first those of [`LEFT`].
+pub(crate) fn sourced_cluster<H: Harness>(
+    binding: H::Binding,
+    tuning: Tuning,
+    (hold, right_hold): Holds<H::Binding>,
+) -> SourcedCluster<H::Binding> {
+    let (to_left, left_frames) =
+        <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
+    let (to_right, right_frames) =
+        <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
+    let (source, items) =
+        <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
+    let (report, reports) =
+        <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
+    let wires = Wires {
+        left: to_left,
+        right: to_right,
+        third: None,
+    };
+    let joint = Joint {
+        wires: &wires,
+        seed: H::seed(),
+        config: ClusterConfig::builder().fenced_retry(FENCE_MARGIN).build(),
+        tuning: Tuning {
+            ticks: TickLayout::Sourced,
+            ..tuning
+        },
+        hold,
+        source: Some(source),
+    };
+    let ear = Some(Ear::Told(report.clone()));
+    let (l, left_boot) = Kit::member(
+        binding.clone(),
+        LEFT,
+        Role::Host,
+        None,
+        None,
+        &joint,
+        (None, None, None, ear, None),
+    );
+    let joint = Joint {
+        hold: right_hold,
+        ..joint
+    };
+    let gates = (None, None, None, Some(Ear::Told(report)), None);
+    let (r, right_boot) = Kit::member(binding, RIGHT, Role::Host, None, Some(l), &joint, gates);
+    assert!(
+        left_boot.start(l).is_ok(),
+        "the binding refused a suite grain"
+    );
+    let running = started(right_boot.start(r));
+    Kit::read(l, left_frames, None);
+    Kit::read(r, right_frames, None);
+    SourcedCluster {
+        left: l,
+        right: r,
+        running,
+        items,
+        reports,
+    }
 }
 
 /// The silo [`LEFT`] of a cluster it did not join yet.
@@ -382,6 +466,7 @@ pub(crate) fn gated_lone_silo<H: Harness>(
         config,
         tuning,
         hold: None,
+        source: None,
     };
     let host = Role::Host;
     let (right, right_boot) = Kit::member(binding.clone(), RIGHT, host, None, None, &joint, gates);

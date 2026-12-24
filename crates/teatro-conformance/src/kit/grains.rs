@@ -5,6 +5,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::convert::Infallible;
+use core::fmt;
 use core::future::Future;
 use core::future::ready;
 use core::num::NonZeroUsize;
@@ -39,8 +40,10 @@ use teatro::Worker;
 use teatro::system::DEFAULT_FRAME_LIMIT;
 use teatro::system::LocalSetReminder;
 use teatro::system::LocalSubscriptions;
+use teatro::system::Publish;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::TopicApi;
 use teatro_silo::Binding;
 use teatro_silo::Channels;
 use teatro_silo::Cx;
@@ -302,14 +305,98 @@ impl<B: Binding + SpawnLocal> LocalHandle<Unlisten, Cx<Kit<B>, CounterApi>> for 
     }
 }
 
-impl<C> LocalHandle<Heard, C> for Counter {
-    fn handle(
+/// The counter whose turns that hear an item all fail: it never answers.
+pub(crate) const MUTE: u32 = 911;
+/// The counter whose turns that hear an item fail until its count reaches
+/// [`OPENED`]: it holds the item back until a test adds that much to it.
+pub(crate) const RELUCTANT: u32 = 912;
+/// The count from which [`RELUCTANT`] hears its items, more than the items of
+/// a scenario add up to.
+pub(crate) const OPENED: u32 = 1000;
+/// The counter that, as it hears an item, subscribes to [`REACTOR_NEXT`],
+/// unsubscribes from [`REACTOR_STREAM`] and publishes the item on
+/// [`REACTOR_OUT`].
+pub(crate) const REACTOR: u32 = 913;
+pub(crate) const REACTOR_STREAM: u32 = 41;
+pub(crate) const REACTOR_NEXT: u32 = 42;
+pub(crate) const REACTOR_OUT: u32 = 43;
+
+impl<B: Binding + SpawnLocal> LocalHandle<Heard, Cx<Kit<B>, CounterApi>> for Counter {
+    async fn handle(
         &mut self,
         Heard { item, .. }: Heard,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), ()>> {
+        cx: &mut Cx<Kit<B>, CounterApi>,
+    ) -> Result<(), ()> {
+        let key = *cx.id().key();
+        if key == MUTE || (key == RELUCTANT && self.count < OPENED) {
+            return Err(());
+        }
+        if key == REACTOR {
+            react(cx, item).await?;
+        }
         self.count += item;
-        ready(Ok(()))
+        Ok(())
+    }
+}
+
+/// What [`REACTOR`] does in the turn that hears `item`.
+async fn react<B: Binding + SpawnLocal>(
+    cx: &mut Cx<Kit<B>, CounterApi>,
+    item: u32,
+) -> Result<(), ()> {
+    let me = cx.id().clone();
+    LocalSubscriptions::<Ticks, CounterApi, Heard>::subscribe(cx, &REACTOR_NEXT, &me, REACTOR)
+        .await
+        .map_err(|_| ())?;
+    LocalSubscriptions::<Ticks, CounterApi, Heard>::unsubscribe(cx, &REACTOR_STREAM, &me)
+        .await
+        .map_err(|_| ())?;
+    let out = GrainId::<TopicApi<Ticks>>::new(REACTOR_OUT);
+    let publishing = LocalCaller::call(cx, &out, Publish(item))
+        .await
+        .map_err(|_| ())?;
+    publishing.await.map_err(|_| ())
+}
+
+/// The publisher of [`Ticks`] whose items a source outside the cluster keeps:
+/// it puts each item into the source, which a test plays at the other end of
+/// its channel, and answers once it is kept.
+#[derive(teatro::LocalDispatch)]
+pub(crate) struct SourcePublisher<B: Binding> {
+    source: <B::Channels as Channels>::Sender<(u32, u32)>,
+}
+
+impl<B: Binding> SourcePublisher<B> {
+    pub(crate) const fn new(source: <B::Channels as Channels>::Sender<(u32, u32)>) -> Self {
+        Self { source }
+    }
+}
+
+impl<B: Binding> fmt::Debug for SourcePublisher<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SourcePublisher")
+    }
+}
+
+impl<B: Binding> Grain for SourcePublisher<B> {
+    type Interface = TopicApi<Ticks>;
+    type Error = ();
+}
+
+impl<B: Binding> Pinned for SourcePublisher<B> {}
+
+impl<B, C> LocalQuery<Publish<Ticks>, C> for SourcePublisher<B>
+where
+    B: Binding,
+    C: teatro::Activation<Interface = TopicApi<Ticks>>,
+{
+    fn query(
+        &self,
+        Publish(item): Publish<Ticks>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<(), ()>> {
+        let kept = <B::Channels as Channels>::try_send(&self.source, (*cx.id().key(), item));
+        ready(kept.map_err(|_| ()))
     }
 }
 

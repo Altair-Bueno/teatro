@@ -47,7 +47,9 @@ use teatro_silo::ScanConfig;
 use teatro_silo::Sends;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::Sourced;
 use teatro_silo::SpawnLocal;
+use teatro_silo::StoredConfig;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
 use teatro_silo::Undeliverable;
@@ -74,6 +76,7 @@ use crate::KitCluster;
 use crate::KitPeer;
 use crate::KitStore;
 use crate::LEFT;
+use crate::LastingStores;
 use crate::LendingApi;
 use crate::Member;
 use crate::Meter;
@@ -86,6 +89,7 @@ use crate::RESPONSE_TIMEOUT;
 use crate::RIGHT;
 use crate::Reader;
 use crate::SaveGate;
+use crate::SourcePublisher;
 use crate::TallyApi;
 use crate::Ticks;
 use crate::WorkerApi;
@@ -121,6 +125,9 @@ pub struct Kit<B: Binding> {
     pub(crate) tick_fanout: Host<FanoutApi<Ticks>, Self>,
     pub(crate) tick_counters: Host<TickCounters, Self>,
     pub(crate) tick_counter_store: Host<StoreApi<Subscribers<Ticks, CounterApi, Heard>>, Self>,
+    /// The store of the subscribers of [`Ticks`] laid out as
+    /// [`TickLayout::Sourced`].
+    pub(crate) sourced_store: Host<SourcedStore, Self>,
     pub(crate) network: Option<Network<Self>>,
     /// Counts the messages the silo gave up, as the suite's cluster does.
     pub(crate) lost: Option<Hook<B>>,
@@ -188,12 +195,17 @@ pub(crate) fn kit_reminders(
 /// Counters listening to [`Ticks`].
 pub(crate) type TickCounters = SubscribersApi<Ticks, CounterApi, Heard>;
 
+/// The store of those listening to [`Ticks`] whose items an outside source
+/// keeps.
+pub(crate) type SourcedStore = StoreApi<Subscribers<Ticks, CounterApi, Heard, Sourced>>;
+
 /// The hosts of the suite's topic grains.
 pub(crate) struct TickHosts<B: Binding> {
     pub(crate) ticks: Host<TopicApi<Ticks>, Kit<B>>,
     pub(crate) tick_streams: Host<StreamApi<Ticks>, Kit<B>>,
     pub(crate) tick_fanout: Host<FanoutApi<Ticks>, Kit<B>>,
     pub(crate) tick_counters: Host<TickCounters, Kit<B>>,
+    pub(crate) sourced_store: Host<SourcedStore, Kit<B>>,
 }
 
 /// Where the grains of [`Ticks`] live in the suite's cluster.
@@ -214,6 +226,10 @@ pub(crate) enum TickLayout {
     /// [`RIGHT`] alone hosts streams and [`TickCounters`], which its fanout
     /// does not know.
     SubscribersUnknownRight,
+    /// Every silo hosts the publisher of an outside source and
+    /// [`TickCounters`], which keep their subscribers in one store: no stream
+    /// and no fanout.
+    Sourced,
 }
 
 impl TickLayout {
@@ -221,6 +237,7 @@ impl TickLayout {
     fn streams(self, me: KitPeer) -> bool {
         match self {
             Self::Everywhere | Self::SubscribersUnknown => true,
+            Self::Sourced => false,
             Self::SubscribersRight | Self::SubscribersUnknownLeft => me == LEFT,
             Self::SubscribersUnknownRight => me == RIGHT,
         }
@@ -234,15 +251,42 @@ impl TickLayout {
 
 impl<B: Binding + SpawnLocal> TickHosts<B> {
     fn new(boot: &mut Boot<Kit<B>>) -> Self {
-        Self::laid_out(boot, LEFT, TickLayout::Everywhere)
+        Self::laid_out(boot, LEFT, TickLayout::Everywhere, None, None)
     }
 
     /// The tick grains of silo `me` in a cluster laid out as `layout` says.
-    pub(crate) fn laid_out(boot: &mut Boot<Kit<B>>, me: KitPeer, layout: TickLayout) -> Self {
+    /// Those of [`TickLayout::Sourced`] need the `source`, and keep their
+    /// subscribers in the store of `shared` when given.
+    pub(crate) fn laid_out(
+        boot: &mut Boot<Kit<B>>,
+        me: KitPeer,
+        layout: TickLayout,
+        source: Option<&<B::Channels as Channels>::Sender<(u32, u32)>>,
+        shared: Option<&Kit<B>>,
+    ) -> Self {
         let config = HostConfig::default;
+        if layout == TickLayout::Sourced {
+            let Some(source) = source else {
+                unreachable!("a silo of sourced items has a source");
+            };
+            let publisher = SourcePublisher::<B>::new(source.clone());
+            let publisher = local::pin_all(boot, config(), publisher);
+            let (sourced, listening) = local::sourced(boot, publisher, LastingStores)
+                .subscriber::<CounterApi, Heard>(StoredConfig::default())
+                .finish();
+            return Self {
+                ticks: sourced.publisher,
+                tick_streams: Host::nothing(),
+                tick_fanout: Host::nothing(),
+                tick_counters: listening.grains,
+                sourced_store: shared
+                    .and_then(|other| other.sourced_store.share())
+                    .unwrap_or(listening.store),
+            };
+        }
         let fanout = Fanout::<Ticks, Kit<B>, Local>::default();
         let unknown = match layout {
-            TickLayout::Everywhere | TickLayout::SubscribersRight => false,
+            TickLayout::Everywhere | TickLayout::SubscribersRight | TickLayout::Sourced => false,
             TickLayout::SubscribersUnknownLeft => me == LEFT,
             TickLayout::SubscribersUnknown | TickLayout::SubscribersUnknownRight => true,
         };
@@ -266,6 +310,7 @@ impl<B: Binding + SpawnLocal> TickHosts<B> {
             } else {
                 Host::nothing()
             },
+            sourced_store: Host::nothing(),
         }
     }
 }
@@ -343,6 +388,7 @@ teatro_silo::routes!(impl<B: Binding> Kit<B> {
     FanoutApi<Ticks> => tick_fanout,
     TickCounters => tick_counters,
     StoreApi<Subscribers<Ticks, CounterApi, Heard>> => tick_counter_store,
+    SourcedStore => sourced_store,
 });
 
 /// Capacities of the suite silo, to run scenarios against small mailboxes.
@@ -472,6 +518,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
             tick_fanout: tick_hosts.tick_fanout,
             tick_counters: tick_hosts.tick_counters,
             tick_counter_store,
+            sourced_store: tick_hosts.sourced_store,
             network: None,
             lost: None,
             ear,

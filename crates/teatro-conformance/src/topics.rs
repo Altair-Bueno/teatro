@@ -39,6 +39,20 @@ use super::wired_cluster;
 
 pub(crate) mod handovers;
 pub(crate) mod one_silo;
+pub(crate) mod sourced;
+
+pub use sourced::sourced_items_a_fence_refuses_are_reported;
+pub use sourced::sourced_items_a_fenced_silo_hands_out_wait_for_another;
+pub use sourced::sourced_items_are_done_despite_a_mute_subscriber;
+pub use sourced::sourced_items_are_done_once_every_subscriber_answered;
+pub use sourced::sourced_items_of_a_silo_that_crashes_reach_every_subscriber;
+pub use sourced::sourced_items_survive_a_clean_stop_once;
+pub use sourced::sourced_items_wait_for_the_silo_keeping_their_subscribers;
+pub use sourced::sourced_items_wait_out_a_fence_on_their_subscribers_silo;
+pub use sourced::sourced_items_without_subscribers_are_done;
+pub use sourced::sourced_subscribers_may_use_the_topic_as_they_hear;
+pub use sourced::sourced_subscriptions_move_with_their_grain;
+pub use sourced::sourced_topics_need_a_store_that_outlives_the_silo;
 
 /// The streams of [`Ticks`]. One asked to publish replies once its fanout
 /// handed the item out.

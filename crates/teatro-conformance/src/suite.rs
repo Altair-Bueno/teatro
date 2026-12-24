@@ -576,6 +576,18 @@ macro_rules! conformance_tests {
             delisted_types_cost_items_nothing,
             delisted_types_are_heard_again_once_one_subscribes,
             silos_delist_types_they_do_not_reach,
+            sourced_items_a_fence_refuses_are_reported,
+            sourced_items_a_fenced_silo_hands_out_wait_for_another,
+            sourced_items_are_done_despite_a_mute_subscriber,
+            sourced_items_are_done_once_every_subscriber_answered,
+            sourced_items_of_a_silo_that_crashes_reach_every_subscriber,
+            sourced_items_survive_a_clean_stop_once,
+            sourced_items_wait_for_the_silo_keeping_their_subscribers,
+            sourced_items_wait_out_a_fence_on_their_subscribers_silo,
+            sourced_items_without_subscribers_are_done,
+            sourced_subscribers_may_use_the_topic_as_they_hear,
+            sourced_subscriptions_move_with_their_grain,
+            sourced_topics_need_a_store_that_outlives_the_silo,
         );
         $crate::conformance_tests!(@drains $harness;
             drains_wait_for_turns_nobody_awaits,

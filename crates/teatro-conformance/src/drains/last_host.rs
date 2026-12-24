@@ -553,6 +553,7 @@ pub async fn messages_waiting_out_a_drain_reach_the_next_host_once<H: Harness>(
             config,
             tuning: Tuning::LOOSE,
             hold: None,
+            source: None,
         };
         let gates = (None, None, None, None, None);
         let (next, boot) = Kit::member(

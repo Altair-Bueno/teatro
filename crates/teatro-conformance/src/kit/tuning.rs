@@ -120,6 +120,9 @@ pub(crate) struct Joint<'a, B: Binding> {
     pub(crate) tuning: Tuning,
     /// How the silo's links hold its frames, when they do.
     pub(crate) hold: Option<Holding<B>>,
+    /// Where the publisher of a silo laid out as [`TickLayout::Sourced`] puts
+    /// its items, by stream.
+    pub(crate) source: Option<<B::Channels as Channels>::Sender<(u32, u32)>>,
 }
 
 /// Capacities and settings of the suite's cluster silos.
@@ -300,6 +303,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             config: ref cluster,
             tuning,
             ref hold,
+            ref source,
         } = *joint;
         let mut boot = Boot::new();
         let config = HostConfig::default;
@@ -328,7 +332,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                 KitStore::<Subscribers<Ticks, CounterApi, Heard>>::default(),
             )
         });
-        let tick_hosts = TickHosts::laid_out(&mut boot, me, tuning.ticks);
+        let tick_hosts = TickHosts::laid_out(&mut boot, me, tuning.ticks, source.as_ref(), shared);
         let mut peers = alloc::vec![(LEFT, wires.left.clone()), (RIGHT, wires.right.clone())];
         peers.extend(wires.third.clone().map(|third| (THIRD, third)));
         let link = KitLink::<B>::new(me, peers);
@@ -387,6 +391,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             tick_fanout: tick_hosts.tick_fanout,
             tick_counters: tick_hosts.tick_counters,
             tick_counter_store,
+            sourced_store: tick_hosts.sourced_store,
             network: Some(network),
             lost: Some(lost::<B>),
             ear,

@@ -213,6 +213,7 @@ pub(crate) fn watched_holding<H: Harness>(
         config,
         tuning,
         hold,
+        source: None,
     };
     let (left, boot) = Kit::member(binding, LEFT, role, None, None, &joint, gates);
     let running = started(boot.start(left));
