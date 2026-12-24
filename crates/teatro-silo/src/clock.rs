@@ -52,8 +52,14 @@
 //!     ClockApi<Local> => clock,
 //! });
 //!
-//! #[tokio::main(flavor = "current_thread")]
-//! async fn main() -> Result<(), Box<dyn core::error::Error>> {
+//! fn main() -> Result<(), Box<dyn core::error::Error>> {
+//!     tokio::runtime::Builder::new_current_thread()
+//!         .enable_time()
+//!         .build()?
+//!         .block_on(run())
+//! }
+//!
+//! async fn run() -> Result<(), Box<dyn core::error::Error>> {
 //!     let binding = TokioLocal::current()?;
 //!     let mut boot = Boot::new();
 //!     let node: &'static Node = Box::leak(Box::new(Node {

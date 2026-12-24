@@ -24,9 +24,11 @@
 //! use teatro::messaging::NoReply;
 //! use teatro::persistence::Settled;
 //! use teatro::system::log::LogApi;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro_silo::binding::LocalTask;
 //! use teatro_silo::channel::{ChannelApi, ReplayConfig};
 //! use teatro_silo::cluster::{Cluster, Network};
-//! use teatro_silo::host::{Host, Stored, StoredConfig};
+//! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
 //! use teatro_silo::lifecycle::Boot;
 //! use teatro_silo::local;
 //! use teatro_silo::silo::{Silo, SiloConfig};
@@ -93,6 +95,7 @@
 //!     binding: TokioLocal,
 //!     config: SiloConfig,
 //!     network: Network<Self>,
+//!     spawner: Host<SpawnApi<LocalTask>, Self>,
 //!     log: Host<LogApi, Self>,
 //!     outbox: Host<ChannelApi<Self>, Self>,
 //!     orders: Stored<Order, Self>,
@@ -118,6 +121,7 @@
 //! teatro_silo::routes!(Node {
 //!     through outbox: stored OrderApi = Order => orders,
 //!     LogApi => log,
+//!     SpawnApi<LocalTask> => spawner,
 //! });
 //!
 //! fn node(
@@ -131,6 +135,7 @@
 //!         config: SiloConfig::default(),
 //!         network,
 //!         log,
+//!         spawner: local::spawner(boot, HostConfig::default()),
 //!         outbox: local::channel(boot, ReplayConfig::default()),
 //!         orders: local::host_stored(boot, StoredConfig::default(), MemoryStores),
 //!     }

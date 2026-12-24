@@ -41,7 +41,14 @@
 //! use teatro_silo::local;
 //! use teatro_tokio::TokioLocal;
 //!
-//! #[interface(name = "doc.pot", version = 1, key = u8, placement = Anywhere)]
+//! #[interface(
+//!     name = "doc.pot",
+//!     version = 1,
+//!     key = u8,
+//!     placement = Anywhere,
+//!     derive(Debug, Clone),
+//!     mailbox(derive(Debug, Clone)),
+//! )]
 //! pub trait PotApi {
 //!     fn plant();
 //!     fn water();
@@ -81,7 +88,7 @@
 //!     spawner: Host<SpawnApi<LocalTask>, Self>,
 //!     clock: Host<ClockApi<Local>, Self>,
 //!     reminders: ReminderHosts<PotApi, Self>,
-//!     pots: Stored<Pot, Self>,
+//!     pots: Stored<Pot, Self, <Pot as Interfaces>::Mailbox>,
 //! }
 //!
 //! impl Silo for Node {
@@ -101,11 +108,17 @@
 //!     SpawnApi<LocalTask> => spawner,
 //!     ClockApi<Local> => clock,
 //!     SetReminderApi<PotApi, _> => reminders,
-//!     stored PotApi = Pot => pots,
+//!     stored PotApi as Pot => pots,
 //! });
 //!
-//! #[tokio::main(flavor = "current_thread")]
-//! async fn main() -> Result<(), Box<dyn core::error::Error>> {
+//! fn main() -> Result<(), Box<dyn core::error::Error>> {
+//!     tokio::runtime::Builder::new_current_thread()
+//!         .enable_time()
+//!         .build()?
+//!         .block_on(run())
+//! }
+//!
+//! async fn run() -> Result<(), Box<dyn core::error::Error>> {
 //!     let binding = TokioLocal::current()?;
 //!     let mut boot = Boot::new();
 //!     let node: &'static Node = Box::leak(Box::new(Node {
@@ -125,7 +138,8 @@
 //!                 .map_err(|undelivered| undelivered.error())?
 //!                 .reply()
 //!                 .await?;
-//!             assert!(running.drain(DrainConfig::default()).await.is_clean());
+//!             // The reminder ends with the only silo, whose store it is in.
+//!             assert_eq!(running.drain(DrainConfig::default()).await.unwoken, 1);
 //!             Ok(())
 //!         })
 //!         .await
