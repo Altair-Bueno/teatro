@@ -25,8 +25,6 @@ use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
 use teatro::system::Term;
-use teatro::testing::Shared;
-use teatro::testing::Stage;
 use teatro_conformance::directory::DirectoryHarness;
 use teatro_conformance::directory::DirectoryMember;
 use teatro_conformance::directory::LEASE;
@@ -39,6 +37,8 @@ use teatro_postcard::Postcard;
 use teatro_silo::Binding;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Seed;
+use teatro_test::Shared;
+use teatro_test::Stage;
 use teatro_tokio::Tokio;
 
 type Directory = EtcdDirectory<Vec<u8>, u8, Postcard>;

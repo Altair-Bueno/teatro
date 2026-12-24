@@ -17,5 +17,5 @@ workspace = true
 [dev-dependencies]
 insta = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
-teatro = { workspace = true, features = ["macros", "serde", "testing"] }
+teatro-test = { workspace = true }
 teatro-postcard = { workspace = true }

@@ -10,13 +10,11 @@ publish = false
 [features]
 macros = ["dep:teatro-macros"]
 serde = ["teatro-system/serde"]
-testing = ["dep:teatro-test"]
 
 [dependencies]
 teatro-core = { workspace = true }
 teatro-macros = { workspace = true, optional = true }
 teatro-system = { workspace = true }
-teatro-test = { workspace = true, optional = true }
 
 [lints]
 workspace = true

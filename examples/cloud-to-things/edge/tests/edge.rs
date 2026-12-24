@@ -40,7 +40,7 @@ use teatro::runtime::activated;
 use teatro::system::Publish;
 use teatro::system::Schedule;
 use teatro::system::TopicApi;
-use teatro::testing::Stage;
+use teatro_test::Stage;
 
 /// An I2C register file standing in for the HVAC unit.
 struct Registers([u8; 256]);

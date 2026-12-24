@@ -72,6 +72,6 @@ impl<C> renamed::LocalHandle<renamed::Activated, C> for RenamedGrain {
 #[test]
 fn grain_derives_name_the_crate_through_dispatch() {
     let activated =
-        <RenamedGrain as renamed::runtime::LocalDispatch<(), renamed::testing::Slot>>::activated();
+        <RenamedGrain as renamed::runtime::LocalDispatch<(), teatro_test::Slot>>::activated();
     assert!(matches!(activated, Some(renamed::runtime::Also::There(_))));
 }

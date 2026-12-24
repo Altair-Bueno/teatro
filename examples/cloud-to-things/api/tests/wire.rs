@@ -41,10 +41,10 @@ use teatro::system::Publish;
 use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
 use teatro::system::TopicApi;
-use teatro::testing::CodecCheck;
-use teatro::testing::Encodings;
-use teatro::testing::WireCatalog;
 use teatro_postcard::Postcard;
+use teatro_test::CodecCheck;
+use teatro_test::Encodings;
+use teatro_test::WireCatalog;
 
 #[test]
 fn the_interfaces_keep_their_fingerprints() {

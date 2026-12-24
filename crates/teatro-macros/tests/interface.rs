@@ -54,9 +54,9 @@ use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
-use teatro::testing::Local;
-use teatro::testing::Slot;
-use teatro::testing::Stage;
+use teatro_test::Local;
+use teatro_test::Slot;
+use teatro_test::Stage;
 
 #[teatro::interface(
     name = "test.counter",
@@ -461,10 +461,10 @@ fn shared_turns_are_send() {
         .on(Get)
         .replies(6)
         .only_reads()
-        .run::<teatro::testing::Shared>();
+        .run::<teatro_test::Shared>();
     Stage::with(Shared(6), 1)
         .on(Add { n: 1 })
-        .hands_back::<teatro::testing::Shared>();
+        .hands_back::<teatro_test::Shared>();
 }
 
 trait Fruit: 'static {}
@@ -1085,7 +1085,7 @@ fn grains_can_take_every_message_as_a_read_or_a_write() {
         .on(Add { n: 1 })
         .replies(11)
         .only_reads()
-        .run::<teatro::testing::Shared>();
+        .run::<teatro_test::Shared>();
     remote
         .on(Add { n: 1 })
         .replies(21)
@@ -1147,7 +1147,7 @@ fn grains_can_take_single_messages_as_reads() {
         .on(Put(PhantomData))
         .replies(1)
         .only_reads()
-        .run::<teatro::testing::Shared>();
+        .run::<teatro_test::Shared>();
     shelf
         .on(Put(PhantomData))
         .replies(101)
@@ -1157,7 +1157,7 @@ fn grains_can_take_single_messages_as_reads() {
         .on(Add { n: 1 })
         .replies(2)
         .persists(Persistence::Save)
-        .run::<teatro::testing::Shared>();
+        .run::<teatro_test::Shared>();
     shelf
         .on(Add { n: 1 })
         .replies(4)
@@ -1396,7 +1396,7 @@ fn grains_are_shared_only_when_what_they_hold_is() {
     Stage::with(Holding(0_u8), ())
         .on(Look)
         .replies(1)
-        .run::<teatro::testing::Shared>();
+        .run::<teatro_test::Shared>();
     Stage::with(Holding(Rc::new(0_u8)), ())
         .on(Look)
         .replies(2)

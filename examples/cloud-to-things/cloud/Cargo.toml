@@ -13,7 +13,7 @@ teatro = { workspace = true, features = ["macros", "serde"] }
 serde = { workspace = true, features = ["derive", "alloc"] }
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["macros", "serde", "testing"] }
+teatro-test = { workspace = true }
 teatro-postcard = { workspace = true }
 
 [lints]

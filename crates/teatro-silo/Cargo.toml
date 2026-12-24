@@ -31,7 +31,7 @@ tracing-opentelemetry = { workspace = true, optional = true }
 [dev-dependencies]
 postcard = { workspace = true, features = ["alloc"] }
 rstest = { workspace = true }
-teatro = { workspace = true, features = ["testing"] }
+teatro-test = { workspace = true }
 teatro-tokio = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 opentelemetry_sdk = { workspace = true, features = ["testing", "trace"] }

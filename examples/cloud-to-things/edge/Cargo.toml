@@ -15,7 +15,7 @@ embedded-hal-async = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["macros", "serde", "testing"] }
+teatro-test = { workspace = true }
 
 [lints]
 workspace = true

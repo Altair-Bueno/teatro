@@ -11,11 +11,11 @@ use core::time::Duration;
 
 use rstest::rstest;
 use teatro::system::Presence;
-use teatro::testing::Stage;
 use teatro_etcd::EtcdConfig;
 use teatro_fixtures::Etcd as EtcdServer;
 use teatro_fixtures::EtcdSetup;
 use teatro_fixtures::etcd;
+use teatro_test::Stage;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
 use tokio::time::timeout;

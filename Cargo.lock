@@ -712,6 +712,7 @@ dependencies = [
  "serde",
  "teatro",
  "teatro-postcard",
+ "teatro-test",
 ]
 
 [[package]]
@@ -722,6 +723,7 @@ dependencies = [
  "serde",
  "teatro",
  "teatro-postcard",
+ "teatro-test",
 ]
 
 [[package]]
@@ -765,6 +767,7 @@ dependencies = [
  "embedded-hal-async",
  "serde",
  "teatro",
+ "teatro-test",
 ]
 
 [[package]]
@@ -4015,7 +4018,6 @@ dependencies = [
  "teatro-core",
  "teatro-macros",
  "teatro-system",
- "teatro-test",
 ]
 
 [[package]]
@@ -4118,6 +4120,7 @@ dependencies = [
  "teatro-fixtures",
  "teatro-postcard",
  "teatro-silo",
+ "teatro-test",
  "teatro-tokio",
  "teatro-tonic",
  "tokio",
@@ -4154,6 +4157,7 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "teatro",
+ "teatro-test",
 ]
 
 [[package]]
@@ -4179,6 +4183,7 @@ dependencies = [
  "teatro-fixtures",
  "teatro-postcard",
  "teatro-silo",
+ "teatro-test",
  "teatro-tokio",
  "tokio",
  "tracing",
@@ -4342,6 +4347,7 @@ dependencies = [
  "serde",
  "siphasher",
  "teatro",
+ "teatro-test",
  "teatro-tokio",
  "tokio",
  "tracing",
@@ -4458,6 +4464,7 @@ dependencies = [
  "teatro-postcard",
  "teatro-router",
  "teatro-silo",
+ "teatro-test",
  "teatro-tokio",
  "tokio",
  "tracing",

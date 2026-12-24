@@ -18,13 +18,13 @@ use teatro::NoReply;
 use teatro::system::Renew;
 use teatro::system::Superseded;
 use teatro::system::Term;
-use teatro::testing::Shared;
-use teatro::testing::Stage;
 use teatro_etcd::Credentials;
 use teatro_etcd::EtcdConfig;
 use teatro_fixtures::Etcd as EtcdServer;
 use teatro_fixtures::EtcdSetup;
 use teatro_fixtures::etcd;
+use teatro_test::Shared;
+use teatro_test::Stage;
 use tokio::time::timeout;
 
 use crate::gate::Gate;

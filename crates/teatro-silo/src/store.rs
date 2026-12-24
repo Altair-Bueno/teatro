@@ -240,9 +240,9 @@ mod tests {
     use teatro::system::Save;
     use teatro::system::Scan;
     use teatro::system::ScanPage;
-    use teatro::testing::Local;
-    use teatro::testing::Shared;
-    use teatro::testing::Stage;
+    use teatro_test::Local;
+    use teatro_test::Shared;
+    use teatro_test::Stage;
 
     use super::GrainId;
     use super::Infallible;

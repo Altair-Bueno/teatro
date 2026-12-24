@@ -31,8 +31,6 @@ use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
 use teatro::system::Term;
-use teatro::testing::Shared;
-use teatro::testing::Stage;
 use teatro_nats::DirectoryConfig;
 use teatro_nats::DirectoryError;
 use teatro_nats::NatsDirectory;
@@ -40,6 +38,8 @@ use teatro_nats::Peer;
 use teatro_postcard::Postcard;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Seed;
+use teatro_test::Shared;
+use teatro_test::Stage;
 use tokio::sync::oneshot;
 
 use crate::clock::PAUSE;
