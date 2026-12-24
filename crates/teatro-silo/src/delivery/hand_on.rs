@@ -213,7 +213,10 @@ impl<F> Delivery<F> {
     /// own, not forwarded yet, so that silo does not take it for one that may
     /// have run there: it runs the message, declines it, after which it is
     /// tried again here, or sends it on as any other, which counts as its
-    /// first forward and leaves this silo out while another serves the grain.
+    /// first forward. It leaves this silo out then if the directory names a
+    /// set. If it names one silo, as for a virtual grain, that may be this one
+    /// until the directory hears of its drain; a silo that hosts the grain
+    /// stateless then runs the message itself.
     async fn hand_on<J, S>(
         silo: &'static S,
         key: J::Key,

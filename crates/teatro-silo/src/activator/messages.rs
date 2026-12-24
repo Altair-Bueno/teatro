@@ -56,8 +56,9 @@ pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface
     /// it can wait: one for a stateless grain goes to another silo that hosts
     /// it once this silo drains. Until then this changes nothing.
     pub foreign: Option<Duration>,
-    /// The silo that sent the message here, if a peer did, whether or not it
-    /// was the first to send it.
+    /// The silo to leave out while another serves the grain: the peer that sent
+    /// the message here, whether or not it was the first to send it, or, for
+    /// one that this silo sent and that came back, the peer that refused it.
     pub from: Option<PeerOf<S>>,
     /// Whether giving the message up is no loss, so that no drain hears of its
     /// sender when it is dropped.
