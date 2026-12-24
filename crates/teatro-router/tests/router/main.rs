@@ -9,19 +9,21 @@
 
 extern crate alloc;
 
+mod attributes;
 mod beyond;
 mod border;
 mod borders;
 mod certificates;
 mod drain;
 mod edges;
-mod far;
 mod grpc;
 mod http;
 mod person;
 mod person_model;
-mod plugs;
 mod reports;
 mod revoke;
-mod silo;
 mod vouched;
+
+use teatro_router_fixtures::far;
+use teatro_router_fixtures::plugs;
+use teatro_router_fixtures::silo;

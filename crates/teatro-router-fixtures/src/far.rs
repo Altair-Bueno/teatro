@@ -81,9 +81,9 @@ use crate::silo::Add;
 use crate::silo::CounterApi;
 
 /// Who signs the certificates of a border and its peers.
-pub(crate) type Authority = CertifiedIssuer<'static, KeyPair>;
+pub type Authority = CertifiedIssuer<'static, KeyPair>;
 
-pub(crate) fn authority() -> Authority {
+pub fn authority() -> Authority {
     let mut params = CertificateParams::default();
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
@@ -101,13 +101,13 @@ fn signed(by: &Authority, names: Vec<SanType>) -> Identity {
 }
 
 /// A certificate for the peer `identity`, signed `by`.
-pub(crate) fn certified(by: &Authority, identity: &str) -> Identity {
+pub fn certified(by: &Authority, identity: &str) -> Identity {
     signed(by, vec![SanType::URI(identity.try_into().unwrap())])
 }
 
 /// Settings of a border whose peers `trusted` certifies, or of such a peer
 /// presenting `identity`, if any.
-pub(crate) fn settings(trusted: &Authority, identity: Option<Identity>) -> TonicConfig {
+pub fn settings(trusted: &Authority, identity: Option<Identity>) -> TonicConfig {
     let root = Certificate::from_pem(trusted.pem());
     let localhost = SanType::DnsName("localhost".try_into().unwrap());
     let mut client = ClientTlsConfig::new()
@@ -259,7 +259,7 @@ impl<C: Send> Handle<Told, C> for Asker {
 }
 
 /// What a silo outside carries across its links.
-pub(crate) enum Grpc {}
+pub enum Grpc {}
 
 impl Cluster for Grpc {
     type Codec = Postcard;
@@ -268,7 +268,7 @@ impl Cluster for Grpc {
 }
 
 /// A silo outside the domain.
-pub(crate) struct Far {
+pub struct Far {
     binding: Tokio,
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
@@ -327,24 +327,24 @@ teatro_silo::routes!(Far {
 });
 
 /// A started silo outside.
-pub(crate) struct Outsider {
+pub struct Outsider {
     silo: &'static Far,
     /// What it reports undelivered.
-    pub(crate) losses: mpsc::UnboundedReceiver<Undeliverable<Peer>>,
+    pub losses: mpsc::UnboundedReceiver<Undeliverable<Peer>>,
     /// Which border its directory named, each time it was asked.
-    pub(crate) located: mpsc::UnboundedReceiver<Peer>,
+    pub located: mpsc::UnboundedReceiver<Peer>,
     /// The outcomes its grain hears, each with the counter it asked.
     told: mpsc::UnboundedReceiver<(u32, Result<u32, CallError>)>,
 }
 
 /// How long a message of a silo outside may take in all.
-pub(crate) const DEADLINE: Duration = Duration::from_secs(10);
+pub const DEADLINE: Duration = Duration::from_secs(10);
 
 impl Outsider {
     /// Start a silo that says it is reached at `endpoint`, linked as
     /// `settings` say, whose directory names `borders` in turn for every
     /// counter.
-    pub(crate) fn start(endpoint: &str, settings: &TonicConfig, borders: Vec<Peer>) -> Self {
+    pub fn start(endpoint: &str, settings: &TonicConfig, borders: Vec<Peer>) -> Self {
         let me = Peer {
             endpoint: endpoint.to_owned(),
             incarnation: 1,
@@ -386,7 +386,7 @@ impl Outsider {
     }
 
     /// Call counter `key` with `msg`.
-    pub(crate) fn call<M>(
+    pub fn call<M>(
         &self,
         key: u32,
         msg: M,
@@ -403,14 +403,14 @@ impl Outsider {
     }
 
     /// Hand `frame` to the link to `border`, as it is.
-    pub(crate) async fn transmit(&self, border: &Peer, frame: Frame<Bytes, Peer>) {
+    pub async fn transmit(&self, border: &Peer, frame: Frame<Bytes, Peer>) {
         let link = GrainId::<LinkApi<Bytes, Peer>>::new(border.clone());
         let taken = Client::new(self.silo).request(&link, Transmit(frame)).await;
         assert_eq!(taken.unwrap().reply().await, Ok(Ok(())));
     }
 
     /// Have its grain add `n` to `counter`, and wait for the outcome it hears.
-    pub(crate) async fn call_into(&mut self, counter: u32, n: u32) -> Result<u32, CallError> {
+    pub async fn call_into(&mut self, counter: u32, n: u32) -> Result<u32, CallError> {
         let asker = GrainId::<AskerApi>::new(1);
         let ask = Client::new(self.silo).request(&asker, Ask { counter, n });
         assert_eq!(ask.await.unwrap().reply().await, Ok(()));
@@ -421,7 +421,7 @@ impl Outsider {
     }
 
     /// The next message it reports undelivered.
-    pub(crate) async fn lost(&mut self) -> Undeliverable<Peer> {
+    pub async fn lost(&mut self) -> Undeliverable<Peer> {
         let lost = tokio::time::timeout(DEADLINE * 2, self.losses.recv()).await;
         lost.unwrap().unwrap()
     }

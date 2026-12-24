@@ -20,6 +20,7 @@ teatro-fixtures = { path = "crates/teatro-fixtures" }
 teatro-nats = { path = "crates/teatro-nats", default-features = false }
 teatro-postcard = { path = "crates/teatro-postcard", default-features = false }
 teatro-router = { path = "crates/teatro-router", default-features = false }
+teatro-router-fixtures = { path = "crates/teatro-router-fixtures" }
 teatro-silo = { path = "crates/teatro-silo", default-features = false }
 teatro-system = { path = "crates/teatro-system", default-features = false }
 teatro-test = { path = "crates/teatro-test", default-features = false }

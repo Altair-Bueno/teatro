@@ -82,7 +82,7 @@ use tokio::sync::oneshot;
     placement = Anywhere,
     derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
 )]
-pub(crate) trait CounterApi {
+pub trait CounterApi {
     /// Add `n` and answer the new count.
     fn add(n: u32) -> u32;
     /// Answer the count.
@@ -95,11 +95,11 @@ pub(crate) trait CounterApi {
 }
 
 /// What a counter was sent: its key and the message's name.
-pub(crate) type Seen = (u32, &'static str);
+pub type Seen = (u32, &'static str);
 
 /// Every counter, in one pinned grain that tells the test what reaches it.
 #[derive(Dispatch)]
-pub(crate) struct Counters {
+pub struct Counters {
     counts: HashMap<u32, u32>,
     seen: mpsc::UnboundedSender<Seen>,
     gate: mpsc::UnboundedReceiver<u32>,
@@ -115,10 +115,7 @@ impl Pinned for Counters {}
 impl Counters {
     /// Counters at zero that tell the test on `seen` what reaches them, and
     /// wait for `gate` to hold no longer.
-    pub(crate) fn new(
-        seen: mpsc::UnboundedSender<Seen>,
-        gate: mpsc::UnboundedReceiver<u32>,
-    ) -> Self {
+    pub fn new(seen: mpsc::UnboundedSender<Seen>, gate: mpsc::UnboundedReceiver<u32>) -> Self {
         Self {
             counts: HashMap::new(),
             seen,
@@ -177,9 +174,9 @@ impl<C: Activation<Interface = CounterApi> + Send> Handle<Reset, C> for Counters
 }
 
 /// A wait on a clock that stands still: it lapses when the test says so.
-pub(crate) struct Wait {
+pub struct Wait {
     /// For how long the border meant to wait.
-    pub(crate) wanted: Duration,
+    pub wanted: Duration,
     lapse: oneshot::Sender<()>,
     dropped: oneshot::Receiver<Infallible>,
 }
@@ -187,17 +184,17 @@ pub(crate) struct Wait {
 impl Wait {
     /// Whether the border no longer waits, as when what it waited for came
     /// first.
-    pub(crate) fn is_over(&mut self) -> bool {
+    pub fn is_over(&mut self) -> bool {
         self.dropped.try_recv() == Err(oneshot::error::TryRecvError::Closed)
     }
 
     /// Wait until the border no longer does.
-    pub(crate) async fn over(self) {
+    pub async fn over(self) {
         let _dropped = self.dropped.await;
     }
 
     /// Let the time pass, and wait until the border noticed.
-    pub(crate) async fn lapse(self) {
+    pub async fn lapse(self) {
         assert!(self.lapse.send(()).is_ok(), "the border waits no longer");
         let _dropped = self.dropped.await;
     }
@@ -205,7 +202,7 @@ impl Wait {
 
 /// The tokio binding, on the runtime's clock, or on one that stands still
 /// and hands every wait to the test.
-pub(crate) struct Timed {
+pub struct Timed {
     tokio: Tokio,
     still: Option<mpsc::UnboundedSender<Wait>>,
     /// Takes tasks while there is room here.
@@ -218,7 +215,7 @@ pub(crate) struct Timed {
 
 impl Timed {
     /// On the current runtime, and on its clock.
-    pub(crate) fn running() -> Self {
+    pub fn running() -> Self {
         Self {
             tokio: Tokio::new(Runtime::current()),
             still: None,
@@ -282,13 +279,13 @@ impl Spawn for Timed {
 
 /// The time on the border's wall clock when its binding started: a fixed
 /// instant, so tokens can be minted for it.
-pub(crate) const EPOCH: Duration = Duration::from_hours(500_000);
+pub const EPOCH: Duration = Duration::from_hours(500_000);
 
 /// The one border of [`Edge`].
-pub(crate) struct Plant;
+pub struct Plant;
 
 /// A border silo of the domain.
-pub(crate) struct Edge {
+pub struct Edge {
     binding: Timed,
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
@@ -298,7 +295,7 @@ pub(crate) struct Edge {
     attributes: Host<AttributesApi<Plant>, Self>,
     sessions: Host<SessionsApi<TokioChannels, Plant>, Self>,
     /// The router's settings.
-    pub(crate) router: RouterConfig,
+    pub router: RouterConfig,
 }
 
 impl Silo for Edge {
@@ -359,7 +356,7 @@ route!(
 
 /// What a [`Breaking`] codec panics on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Breaks {
+pub enum Breaks {
     /// Decoding a key.
     Key,
     /// Decoding a message.
@@ -427,7 +424,7 @@ impl Encode<()> for Breaking {
 
 /// What the border exports: calls of `add`, `get` and `hold` and one-way
 /// `add`, never `reset`.
-pub(crate) fn exports() -> Exports<Edge> {
+pub fn exports() -> Exports<Edge> {
     Exports::new()
         .call::<CounterApi, Add, _>(Postcard)
         .call::<CounterApi, Get, _>(Postcard)
@@ -436,17 +433,17 @@ pub(crate) fn exports() -> Exports<Edge> {
 }
 
 /// A started border, and what its counters saw.
-pub(crate) struct Started {
+pub struct Started {
     /// The silo.
-    pub(crate) silo: &'static Edge,
+    pub silo: &'static Edge,
     /// Drains the silo.
-    pub(crate) running: Running<Edge>,
+    pub running: Running<Edge>,
     /// What reached a counter, in order.
-    pub(crate) seen: mpsc::UnboundedReceiver<Seen>,
+    pub seen: mpsc::UnboundedReceiver<Seen>,
     /// Opens the gate of `hold` once per value.
-    pub(crate) gate: mpsc::UnboundedSender<u32>,
+    pub gate: mpsc::UnboundedSender<u32>,
     /// What the border exports.
-    pub(crate) exports: Arc<Exports<Edge>>,
+    pub exports: Arc<Exports<Edge>>,
     /// Whether the binding takes tasks: not while there is something here.
     full: mpsc::Receiver<()>,
     /// Whether tasks run at once: not while there is something here.
@@ -457,24 +454,24 @@ pub(crate) struct Started {
 
 impl Started {
     /// Have the binding take no task, until [`take_tasks`](Self::take_tasks).
-    pub(crate) fn refuse_tasks(&self) {
+    pub fn refuse_tasks(&self) {
         assert!(self.silo.binding.room.try_send(()).is_ok());
     }
 
     /// Have the binding take tasks again.
-    pub(crate) fn take_tasks(&mut self) {
+    pub fn take_tasks(&mut self) {
         assert!(self.full.try_recv().is_ok());
     }
 
     /// Have the binding take tasks but run none of them, until
     /// [`run_tasks`](Self::run_tasks), as an executor with much to do does.
-    pub(crate) fn delay_tasks(&self) {
+    pub fn delay_tasks(&self) {
         assert!(self.silo.binding.prompt.try_send(()).is_ok());
     }
 
     /// Have the binding run the tasks it took, and new ones at once: how many
     /// waited.
-    pub(crate) fn run_tasks(&mut self) -> usize {
+    pub fn run_tasks(&mut self) -> usize {
         let late = self.take_late();
         let waited = late.len();
         for task in late {
@@ -485,13 +482,13 @@ impl Started {
 
     /// Have the binding run new tasks at once, and leave those it took to the
     /// test.
-    pub(crate) fn take_late(&mut self) -> Vec<SendTask> {
+    pub fn take_late(&mut self) -> Vec<SendTask> {
         assert!(self.busy.try_recv().is_ok());
         core::iter::from_fn(|| self.late.try_recv().ok()).collect()
     }
 
     /// What reached a counter since last asked.
-    pub(crate) fn seen(&mut self) -> Vec<Seen> {
+    pub fn seen(&mut self) -> Vec<Seen> {
         let mut seen = Vec::new();
         while let Ok(one) = self.seen.try_recv() {
             seen.push(one);
@@ -502,7 +499,7 @@ impl Started {
     /// Hand `frame` to the session `session`, with `token` as its
     /// credentials, and wait for its answer: `None` when the router dropped
     /// it unanswered.
-    pub(crate) async fn submit(
+    pub async fn submit(
         &self,
         session: &str,
         token: Option<&str>,
@@ -513,7 +510,7 @@ impl Started {
     }
 
     /// [`submit`](Self::submit), without waiting for the answer.
-    pub(crate) async fn post(
+    pub async fn post(
         &self,
         session: &str,
         token: Option<&str>,
@@ -524,7 +521,7 @@ impl Started {
     }
 
     /// [`post`](Self::post), with `credentials` as they are.
-    pub(crate) async fn post_as(
+    pub async fn post_as(
         &self,
         session: &str,
         credentials: Option<Credentials>,
@@ -536,7 +533,7 @@ impl Started {
     }
 
     /// [`post_as`](Self::post_as), to be answered on `answer`.
-    pub(crate) async fn post_for(
+    pub async fn post_for(
         &self,
         session: &str,
         credentials: Option<Credentials>,
@@ -554,7 +551,7 @@ impl Started {
     }
 
     /// [`post`](Self::post), by a caller that waits for a person.
-    pub(crate) async fn post_waiting(
+    pub async fn post_waiting(
         &self,
         session: &str,
         token: &str,
@@ -584,13 +581,13 @@ impl Started {
     }
 
     /// Refresh the session `session` with `token`.
-    pub(crate) async fn refresh(&self, session: &str, token: &str) -> Option<Answer> {
+    pub async fn refresh(&self, session: &str, token: &str) -> Option<Answer> {
         let answered = self.post_refresh(session, token).await;
         recv(answered).await
     }
 
     /// [`refresh`](Self::refresh), without waiting for the answer.
-    pub(crate) async fn post_refresh(
+    pub async fn post_refresh(
         &self,
         session: &str,
         token: &str,
@@ -600,7 +597,7 @@ impl Started {
     }
 
     /// [`post_refresh`](Self::post_refresh), with `credentials` as they are.
-    pub(crate) async fn post_refresh_as(
+    pub async fn post_refresh_as(
         &self,
         session: &str,
         credentials: Credentials,
@@ -610,7 +607,7 @@ impl Started {
 
     /// [`post_refresh_as`](Self::post_refresh_as), which extends the session
     /// only if `extends` says so.
-    pub(crate) async fn post_refresh_for(
+    pub async fn post_refresh_for(
         &self,
         session: &str,
         credentials: Credentials,
@@ -636,7 +633,7 @@ impl Started {
     }
 
     /// Close the session `session`.
-    pub(crate) async fn close(&self, session: &str) {
+    pub async fn close(&self, session: &str) {
         let session = SessionKey(session.as_bytes().to_vec());
         let shard = shard_of(&session, self.silo.router.session_shards);
         let posted = Client::new(self.silo)
@@ -650,15 +647,13 @@ impl Started {
 }
 
 /// The answer on `answered`, or `None` once its sender is gone.
-pub(crate) async fn recv(
-    mut answered: <TokioChannels as Channels>::Receiver<Answer>,
-) -> Option<Answer> {
+pub async fn recv(mut answered: <TokioChannels as Channels>::Receiver<Answer>) -> Option<Answer> {
     TokioChannels::recv(&mut answered).await
 }
 
 /// Start a border on the current runtime with `router` settings, whose
 /// authentication and authorisation plugs `plugs` hosts.
-pub(crate) fn start(
+pub fn start(
     router: RouterConfig,
     plugs: impl FnOnce(
         &mut Boot<Edge>,
@@ -671,7 +666,7 @@ pub(crate) fn start(
 }
 
 /// [`start`], with the counters hosted with `hosted`.
-pub(crate) fn start_with(
+pub fn start_with(
     router: RouterConfig,
     hosted: HostConfig,
     plugs: impl FnOnce(
@@ -690,7 +685,7 @@ pub(crate) fn start_with(
 }
 
 /// [`start`], with the table of attributes that `attributes` hosts.
-pub(crate) fn start_knowing(
+pub fn start_knowing(
     router: RouterConfig,
     attributes: impl FnOnce(&mut Boot<Edge>) -> Host<AttributesApi<Plant>, Edge>,
     plugs: impl FnOnce(
@@ -715,7 +710,7 @@ fn nobody(boot: &mut Boot<Edge>) -> Host<AttributesApi<Plant>, Edge> {
 
 /// [`start`], but calls of `reset` and `hold` and one-way `add` are exported
 /// in a codec that panics on what `breaks` says.
-pub(crate) fn start_breaking(
+pub fn start_breaking(
     router: RouterConfig,
     breaks: Breaks,
     plugs: impl FnOnce(
@@ -739,7 +734,7 @@ pub(crate) fn start_breaking(
 
 /// [`start`], with the shards hosted with `hosted`, on a clock that stands
 /// still, and with every wait of the border.
-pub(crate) fn start_still(
+pub fn start_still(
     router: RouterConfig,
     hosted: HostConfig,
     plugs: impl FnOnce(
@@ -837,7 +832,7 @@ fn start_on(
 }
 
 /// A frame from outside for counter `key`, carrying `msg` as `kind`.
-pub(crate) fn frame<M: Message + Serialize>(key: u32, kind: Kind, msg: &M) -> OutsideFrame {
+pub fn frame<M: Message + Serialize>(key: u32, kind: Kind, msg: &M) -> OutsideFrame {
     Frame {
         header: Header {
             interface: Fingerprint::interface::<CounterApi>(),
@@ -859,22 +854,22 @@ pub(crate) fn frame<M: Message + Serialize>(key: u32, kind: Kind, msg: &M) -> Ou
 }
 
 /// A call from outside of counter `key` with `msg`.
-pub(crate) fn call<M: Message + Serialize>(key: u32, msg: &M) -> OutsideFrame {
+pub fn call<M: Message + Serialize>(key: u32, msg: &M) -> OutsideFrame {
     frame(key, Kind::Call(1), msg)
 }
 
 /// `value` in the border's codec.
-pub(crate) fn encoded<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
+pub fn encoded<T: Serialize + ?Sized>(value: &T) -> Vec<u8> {
     postcard::to_allocvec(value).unwrap_or_default()
 }
 
 /// The reply `value`, as the router answers it.
-pub(crate) fn replied<T: Serialize>(value: &T) -> Answer {
+pub fn replied<T: Serialize>(value: &T) -> Answer {
     Answer::Replied(encoded(value))
 }
 
 /// A continuation sending an outcome to counter `key` as `add`.
-pub(crate) fn continuation(key: u32) -> Continuation<Vec<u8>> {
+pub fn continuation(key: u32) -> Continuation<Vec<u8>> {
     Continuation {
         interface: Fingerprint::interface::<CounterApi>(),
         version: CounterApi::VERSION,

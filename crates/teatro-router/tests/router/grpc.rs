@@ -15,12 +15,24 @@ use teatro::system::Loss;
 use teatro::system::Wanted;
 use teatro_fixtures::eventually;
 use teatro_router::Answer;
+use teatro_router::AuthenticateApi;
 use teatro_router::CertificateAuthenticator;
 use teatro_router::Refusal;
 use teatro_router::RouterConfig;
 use teatro_router::tonic::serve;
+use teatro_router_fixtures::peers;
+use teatro_router_fixtures::peers::EIGHT;
+use teatro_router_fixtures::peers::SEVEN;
+use teatro_router_fixtures::peers::STRANGER;
+use teatro_router_fixtures::peers::certificate;
+use teatro_router_fixtures::peers::change;
+use teatro_router_fixtures::peers::known;
+use teatro_router_fixtures::peers::verified;
+use teatro_router_fixtures::silo::Edge;
+use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::DrainConfig;
+use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::shared;
 use teatro_tonic::Listener;
@@ -31,14 +43,6 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::border::until_seen;
-use crate::certificates::EIGHT;
-use crate::certificates::SEVEN;
-use crate::certificates::STRANGER;
-use crate::certificates::border;
-use crate::certificates::certificate;
-use crate::certificates::change;
-use crate::certificates::known;
-use crate::certificates::verified;
 use crate::far::Authority;
 use crate::far::DEADLINE;
 use crate::far::Outsider;
@@ -59,6 +63,12 @@ use crate::silo::start;
 /// Where a silo outside says it is reached: nowhere.
 const NOWHERE: &str = "https://outside.test:1";
 
+/// The authentication plug for the certificates that TLS verified.
+fn by_certificate(boot: &mut Boot<Edge>) -> Host<AuthenticateApi<Plant>, Edge> {
+    let plug = CertificateAuthenticator::default();
+    shared::pin_all(boot, HostConfig::default(), plug)
+}
+
 /// A border of the domain, served over gRPC.
 struct Gate {
     border: Started,
@@ -74,7 +84,7 @@ impl Gate {
     }
 
     fn trusting(trusted: Arc<Authority>, router: RouterConfig) -> Self {
-        Self::serving(trusted, router, border(router))
+        Self::serving(trusted, router, peers::border(router, by_certificate))
     }
 
     /// Listen in front of `border`, trusting `trusted`.

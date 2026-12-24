@@ -1,0 +1,26 @@
+[package]
+name = "teatro-router-fixtures"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "The border silo, plugs and peers that the tests of teatro-router and its protocol crates share."
+
+[dependencies]
+teatro = { workspace = true, features = ["macros", "serde"] }
+teatro-postcard = { workspace = true }
+teatro-router = { workspace = true, features = ["certificate"] }
+teatro-silo = { workspace = true }
+teatro-tokio = { workspace = true }
+teatro-tonic = { workspace = true, features = ["tls"] }
+bytes = { workspace = true }
+postcard = { workspace = true, features = ["alloc"] }
+rcgen = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tonic = { workspace = true, features = ["tls-ring", "transport"] }
+
+[lints]
+workspace = true

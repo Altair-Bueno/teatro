@@ -36,7 +36,7 @@ use crate::silo::encoded;
 /// An authenticator answering from a table of tokens; a token it does not
 /// know is refused, and the token `"silent"` is never answered.
 #[derive(Dispatch)]
-pub(crate) struct Table(pub HashMap<Vec<u8>, Subject>);
+pub struct Table(pub HashMap<Vec<u8>, Subject>);
 
 impl Grain for Table {
     type Interface = AuthenticateApi<Plant>;
@@ -67,11 +67,11 @@ impl<C: Send> Query<Authenticate, C> for Table {
 }
 
 /// What [`Steered`] was asked: the token, and where the test answers.
-pub(crate) type Asked = (Vec<u8>, oneshot::Sender<Result<Subject, Refused>>);
+pub type Asked = (Vec<u8>, oneshot::Sender<Result<Subject, Refused>>);
 
 /// An authenticator that hands every token to the test, which answers it.
 #[derive(Dispatch)]
-pub(crate) struct Steered(pub mpsc::UnboundedSender<Asked>);
+pub struct Steered(pub mpsc::UnboundedSender<Asked>);
 
 impl Grain for Steered {
     type Interface = AuthenticateApi<Plant>;
@@ -94,7 +94,7 @@ impl<C: Send> Query<Authenticate, C> for Steered {
 
 /// A subject of `identity` for counter `device`, with `grants`, good for
 /// `renew_after`.
-pub(crate) fn subject(
+pub fn subject(
     identity: &str,
     device: u32,
     grants: Vec<Grant>,
@@ -111,7 +111,7 @@ pub(crate) fn subject(
 
 /// Everything a device may do with its own counter, and `reset`, which the
 /// border does not export.
-pub(crate) fn device_grants() -> Vec<Grant> {
+pub fn device_grants() -> Vec<Grant> {
     let own = || KeyRule::EqualsAttribute(b"device".to_vec());
     vec![
         Grant::call::<CounterApi, Add>(own()),
@@ -123,7 +123,7 @@ pub(crate) fn device_grants() -> Vec<Grant> {
 }
 
 /// Alice, as [`table`] knows her.
-pub(crate) fn alice() -> Subject {
+pub fn alice() -> Subject {
     subject("alice", 7, device_grants(), Some(Duration::from_mins(1)))
 }
 
@@ -132,7 +132,7 @@ pub(crate) fn alice() -> Subject {
 /// - `narrow`: alice again, who may only read counters;
 /// - `short`: alice, for ten seconds;
 /// - `bob`: device 8, who may only read counters.
-pub(crate) fn table() -> Table {
+pub fn table() -> Table {
     let minute = Some(Duration::from_mins(1));
     let reads = || vec![Grant::call::<CounterApi, Get>(KeyRule::Any)];
     Table(HashMap::from([
@@ -147,11 +147,11 @@ pub(crate) fn table() -> Table {
 }
 
 /// A question to [`Every`]: the key it is about, and where the test answers.
-pub(crate) type Question = (Option<Vec<u8>>, oneshot::Sender<Decision>);
+pub type Question = (Option<Vec<u8>>, oneshot::Sender<Decision>);
 
 /// An authoriser that hands every question to the test, which answers it.
 #[derive(Dispatch)]
-pub(crate) struct Every(pub mpsc::UnboundedSender<Question>);
+pub struct Every(pub mpsc::UnboundedSender<Question>);
 
 impl Grain for Every {
     type Interface = AuthorizeApi<Plant>;
@@ -175,7 +175,7 @@ impl<C: Send> Query<Decide, C> for Every {
 /// An authoriser that answers [`Decision::Challenge`]: at once, or only once
 /// it is asked about one message.
 #[derive(Debug, Dispatch)]
-pub(crate) struct Challenging {
+pub struct Challenging {
     pub keyed: bool,
 }
 
@@ -204,7 +204,7 @@ impl<C: Send> Query<Decide, C> for Challenging {
 /// Asks to be asked about every message; what it decides about one is the
 /// test's to answer.
 #[derive(Dispatch)]
-pub(crate) struct PerKey(pub mpsc::UnboundedSender<oneshot::Sender<Decision>>);
+pub struct PerKey(pub mpsc::UnboundedSender<oneshot::Sender<Decision>>);
 
 impl Grain for PerKey {
     type Interface = AuthorizeApi<Plant>;
@@ -231,7 +231,7 @@ impl<C: Send> Query<Decide, C> for PerKey {
 
 /// An authoriser that never answers.
 #[derive(Debug, Dispatch)]
-pub(crate) struct Mute;
+pub struct Mute;
 
 impl Grain for Mute {
     type Interface = AuthorizeApi<Plant>;
@@ -252,7 +252,7 @@ impl<C: Send> Query<Decide, C> for Mute {
 
 /// Knows every peer as alice; the token `"ask"` is the test's to answer.
 #[derive(Dispatch)]
-pub(crate) struct Known(pub mpsc::UnboundedSender<oneshot::Sender<Result<Subject, Refused>>>);
+pub struct Known(pub mpsc::UnboundedSender<oneshot::Sender<Result<Subject, Refused>>>);
 
 impl Grain for Known {
     type Interface = AuthenticateApi<Plant>;
@@ -279,7 +279,7 @@ impl<C: Send> Query<Authenticate, C> for Known {
 
 /// Permits everything; whether `add` is permitted is the test's to answer.
 #[derive(Dispatch)]
-pub(crate) struct Permitting(pub mpsc::UnboundedSender<oneshot::Sender<Decision>>);
+pub struct Permitting(pub mpsc::UnboundedSender<oneshot::Sender<Decision>>);
 
 impl Grain for Permitting {
     type Interface = AuthorizeApi<Plant>;
@@ -305,12 +305,12 @@ impl<C: Send> Query<Decide, C> for Permitting {
 }
 
 /// What [`Polkit`] was asked, and where the test answers.
-pub(crate) type Check = (Decide, oneshot::Sender<Decision>);
+pub type Check = (Decide, oneshot::Sender<Decision>);
 
 /// An authoriser that stands for a bus with polkit: the test is the policy,
 /// and the person it asks.
 #[derive(Dispatch)]
-pub(crate) struct Polkit(pub mpsc::UnboundedSender<Check>);
+pub struct Polkit(pub mpsc::UnboundedSender<Check>);
 
 impl Grain for Polkit {
     type Interface = AuthorizeApi<Plant>;

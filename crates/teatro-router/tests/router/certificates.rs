@@ -4,14 +4,11 @@
 use core::future::Future;
 use core::time::Duration;
 
-use rcgen::CertificateParams;
 use rcgen::CustomExtension;
-use rcgen::KeyPair;
 use rcgen::SanType;
 use rcgen::date_time_ymd;
 use teatro::Dispatch;
 use teatro::Grain;
-use teatro::GrainId;
 use teatro::Handle;
 use teatro::Message as _;
 use teatro::NoReply;
@@ -22,6 +19,7 @@ use teatro_router::Answer;
 use teatro_router::AttributeTable;
 use teatro_router::Attributes;
 use teatro_router::AttributesApi;
+use teatro_router::AuthenticateApi;
 use teatro_router::CertificateAuthenticator;
 use teatro_router::CertificateAuthenticatorConfig;
 use teatro_router::Credentials;
@@ -30,7 +28,6 @@ use teatro_router::FrontName;
 use teatro_router::Grant;
 use teatro_router::Identity;
 use teatro_router::KeyRule;
-use teatro_router::Reauthenticate;
 use teatro_router::Refusal;
 use teatro_router::Refused;
 use teatro_router::ReplaceAttributes;
@@ -41,155 +38,54 @@ use teatro_router::RulePolicyConfig;
 use teatro_router::Scheme;
 use teatro_router::Subject;
 use teatro_router::Vouched;
-use teatro_router::reauthenticate;
+use teatro_router_fixtures::peers;
+use teatro_router_fixtures::peers::EIGHT;
+use teatro_router_fixtures::peers::SEVEN;
+use teatro_router_fixtures::peers::STRANGER;
+use teatro_router_fixtures::peers::border_knowing;
+use teatro_router_fixtures::peers::certificate;
+use teatro_router_fixtures::peers::change;
+use teatro_router_fixtures::peers::known;
+use teatro_router_fixtures::peers::params;
+use teatro_router_fixtures::peers::replace;
+use teatro_router_fixtures::peers::rules;
+use teatro_router_fixtures::peers::signed;
+use teatro_router_fixtures::peers::uri;
+use teatro_router_fixtures::peers::verified;
+use teatro_router_fixtures::silo::Add;
+use teatro_router_fixtures::silo::CounterApi;
+use teatro_router_fixtures::silo::EPOCH;
+use teatro_router_fixtures::silo::Edge;
+use teatro_router_fixtures::silo::Get;
+use teatro_router_fixtures::silo::Plant;
+use teatro_router_fixtures::silo::Started;
+use teatro_router_fixtures::silo::call;
+use teatro_router_fixtures::silo::encoded;
+use teatro_router_fixtures::silo::frame;
+use teatro_router_fixtures::silo::recv;
+use teatro_router_fixtures::silo::replied;
+use teatro_router_fixtures::silo::start_knowing;
 use teatro_silo::Boot;
-use teatro_silo::Client;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::shared;
 
-use crate::silo::Add;
-use crate::silo::CounterApi;
-use crate::silo::EPOCH;
-use crate::silo::Edge;
-use crate::silo::Get;
-use crate::silo::Hold;
-use crate::silo::Plant;
-use crate::silo::Started;
-use crate::silo::call;
-use crate::silo::encoded;
-use crate::silo::frame;
-use crate::silo::recv;
-use crate::silo::replied;
-use crate::silo::start_knowing;
-
-/// Device 7, at the lab.
-pub(crate) const SEVEN: &str = "spiffe://plant.test/device/7";
-/// Device 8, at no site.
-pub(crate) const EIGHT: &str = "spiffe://plant.test/device/8";
-/// A peer the border's operator lists nowhere.
-pub(crate) const STRANGER: &str = "spiffe://plant.test/stranger";
-
 /// The object identifier of the subject alternative names.
 const ALTERNATIVE_NAMES: &[u64] = &[2, 5, 29, 17];
 
-/// What the border knows as it starts.
-pub(crate) fn known() -> AttributeTable<Plant> {
-    AttributeTable::new()
-        .attribute(SEVEN, "role", "device")
-        .attribute(SEVEN, "device", encoded(&7_u32))
-        .attribute(SEVEN, "site", "lab")
-        .attribute(EIGHT, "role", "device")
-        .attribute(EIGHT, "device", encoded(&8_u32))
-}
-
-fn having(attributes: &[(&str, &str)]) -> Attributes {
-    let bytes = |text: &str| text.as_bytes().to_vec();
-    Attributes(
-        attributes
-            .iter()
-            .map(|(name, value)| (bytes(name), bytes(value)))
-            .collect(),
-    )
-}
-
-/// Devices add to their own counter, hold and read it; those at the lab read
-/// every counter.
-fn rules() -> Vec<Rule> {
-    let own = || KeyRule::EqualsAttribute(b"device".to_vec());
-    vec![
-        Rule {
-            attributes: having(&[("role", "device")]),
-            grants: vec![
-                Grant::call::<CounterApi, Add>(own()),
-                Grant::send::<CounterApi, Add>(own()),
-                Grant::call::<CounterApi, Get>(own()),
-                Grant::call::<CounterApi, Hold>(own()),
-            ],
-        },
-        Rule {
-            attributes: having(&[("role", "device"), ("site", "lab")]),
-            grants: vec![Grant::call::<CounterApi, Get>(KeyRule::Any)],
-        },
-    ]
+/// The plug under test, with its default settings.
+fn by_certificate(boot: &mut Boot<Edge>) -> Host<AuthenticateApi<Plant>, Edge> {
+    let plug = CertificateAuthenticator::default();
+    shared::pin_all(boot, HostConfig::default(), plug)
 }
 
 fn border_with(router: RouterConfig, rules: Vec<Rule>) -> Started {
-    border_knowing(router, rules, |boot| {
-        shared::pin_all(boot, HostConfig::default(), known())
-    })
+    let attributes = |boot: &mut _| shared::pin_all(boot, HostConfig::default(), known());
+    border_knowing(router, rules, attributes, by_certificate)
 }
 
-fn border_knowing(
-    router: RouterConfig,
-    rules: Vec<Rule>,
-    attributes: impl FnOnce(&mut Boot<Edge>) -> Host<AttributesApi<Plant>, Edge>,
-) -> Started {
-    let policy = RulePolicy::new(RulePolicyConfig::builder().rules(rules).build());
-    start_knowing(router, attributes, |boot| {
-        (
-            shared::pin_all(
-                boot,
-                HostConfig::default(),
-                CertificateAuthenticator::default(),
-            ),
-            shared::pin_all(boot, HostConfig::default(), policy),
-        )
-    })
-}
-
-/// Have the border know `table` instead, as its operator's code does.
-pub(crate) async fn replace(border: &Started, table: AttributeTable<Plant>) {
-    let to = GrainId::<AttributesApi<Plant>>::new(());
-    let sent = Client::new(border.silo).request(&to, ReplaceAttributes { table });
-    let replaced = sent.await.ok().unwrap();
-    assert_eq!(replaced.reply().await, Ok(()));
-}
-
-/// Have the border know `table` instead, and the sessions of `identity` go by
-/// it.
-pub(crate) async fn change(border: &Started, table: AttributeTable<Plant>, identity: &str) {
-    replace(border, table).await;
-    let who = Reauthenticate::Peer(Identity(identity.as_bytes().to_vec()));
-    let told = reauthenticate::<Plant, _>(border.silo, &border.silo.router, who).await;
-    assert_eq!(told, Ok(()));
-}
-
-pub(crate) fn border(router: RouterConfig) -> Started {
-    border_with(router, rules())
-}
-
-fn uri(uri: &str) -> SanType {
-    SanType::URI(uri.try_into().unwrap())
-}
-
-/// What a certificate for `names` says, good until `left` after the border
-/// started.
-fn params(names: Vec<SanType>, left: Duration) -> CertificateParams {
-    let mut params = CertificateParams::default();
-    params.subject_alt_names = names;
-    params.not_after = date_time_ymd(1970, 1, 1) + EPOCH + left;
-    params
-}
-
-fn signed(params: &CertificateParams) -> Vec<u8> {
-    let key = KeyPair::generate().unwrap();
-    params.self_signed(&key).unwrap().der().to_vec()
-}
-
-/// A certificate for the peer `identity`, good for an hour.
-pub(crate) fn certificate(identity: &str) -> Vec<u8> {
-    signed(&params(vec![uri(identity)], Duration::from_hours(1)))
-}
-
-/// `chain`, as a transport that verified it hands it over.
-pub(crate) fn verified(chain: Vec<u8>) -> Credentials {
-    Credentials {
-        scheme: Scheme::CERTIFICATE,
-        presented: chain,
-        vouched: Vouched::Transport,
-        replay_protected: true,
-    }
+fn border(router: RouterConfig) -> Started {
+    peers::border(router, by_certificate)
 }
 
 fn refused(refusal: Refusal) -> Answer {
@@ -687,24 +583,15 @@ async fn nobody_gets_in_while_the_table_does_not_answer() {
         attributes: Attributes::default(),
         grants: vec![Grant::call::<CounterApi, Get>(KeyRule::Any)],
     };
-    let mut border = border_knowing(RouterConfig::default(), vec![everyone], |boot| {
-        shared::pin_all(boot, HostConfig::default(), Silent)
-    });
+    let mut border = border_knowing(
+        RouterConfig::default(),
+        vec![everyone],
+        |boot| shared::pin_all(boot, HostConfig::default(), Silent),
+        by_certificate,
+    );
     assert_eq!(
         get(&border, "7", Some(verified(certificate(SEVEN))), 7).await,
         Some(refused(Refusal::Unauthenticated))
     );
     assert_eq!(border.seen(), []);
-}
-
-#[test]
-fn a_revoked_peer_has_no_attributes_and_an_unknown_one_none_to_name() {
-    let table = AttributeTable::<Plant>::new()
-        .revoke(SEVEN)
-        .attribute(SEVEN, "role", "device")
-        .attribute(EIGHT, "role", "device");
-    let of = |identity: &str| table.attributes(&Identity(identity.as_bytes().to_vec()));
-    assert_eq!(of(SEVEN), None);
-    assert_eq!(of(EIGHT), Some(having(&[("role", "device")])));
-    assert_eq!(of(STRANGER), Some(Attributes::default()));
 }

@@ -4212,13 +4212,31 @@ dependencies = [
  "teatro-conformance",
  "teatro-fixtures",
  "teatro-postcard",
+ "teatro-router-fixtures",
+ "teatro-silo",
+ "teatro-tokio",
+ "teatro-tonic",
+ "tokio",
+ "tower",
+ "x509-parser",
+]
+
+[[package]]
+name = "teatro-router-fixtures"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "postcard",
+ "rcgen",
+ "serde",
+ "teatro",
+ "teatro-postcard",
+ "teatro-router",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
  "tokio",
  "tonic",
- "tower",
- "x509-parser",
 ]
 
 [[package]]
