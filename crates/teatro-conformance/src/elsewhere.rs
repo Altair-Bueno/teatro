@@ -762,6 +762,8 @@ struct Yard<B: Binding> {
     spawning: Spawning<B>,
     /// How often the next silos let a frame be sent on.
     forwards: u8,
+    /// How long the next silos keep where a shelf or a bin lives.
+    located_for: Option<Duration>,
     tells: (Sender<B, Turn>, Sender<B, Question>, Sender<B, Loss>),
     /// Where a grain that is [occupied](Occupy) hands what lets it go.
     busy: (Sender<B, Relief<B>>, Receiver<B, Relief<B>>),
@@ -791,6 +793,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             kiosks: Kiosks::Nowhere,
             spawning: Spawning::Free,
             forwards: 2,
+            located_for: HostConfig::default().location_ttl,
             tells: (ran, asks, lost),
             busy: B::Channels::channel(Capacity::Unbounded),
             turns,
@@ -908,15 +911,22 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
         network: Option<Network<Depot<B>>>,
     ) -> (&'static Depot<B>, Result<Running<Depot<B>>, NotStarted>) {
         let config = HostConfig::default;
-        let pool = PoolConfig::builder().members(MEMBERS).build();
+        let found = HostConfig {
+            location_ttl: self.located_for,
+            ..config()
+        };
+        let pool = PoolConfig {
+            location_ttl: self.located_for,
+            ..PoolConfig::builder().members(MEMBERS).build()
+        };
         let (shelves, bins) = if keys.is_empty() {
             (
-                local::host_remote(&mut boot, config()),
-                local::host_remote(&mut boot, config()),
+                local::host_remote(&mut boot, found),
+                local::host_remote(&mut boot, found),
             )
         } else {
             (
-                local::pin(&mut boot, config(), keys.iter().map(|key| (*key, Shelf))),
+                local::pin(&mut boot, found, keys.iter().map(|key| (*key, Shelf))),
                 local::pool::<Bin, _>(&mut boot, pool, keys.iter().copied()),
             )
         };
@@ -1303,6 +1313,28 @@ pub async fn grains_nobody_pins_are_refused_alike<H: Harness>(binding: H::Bindin
         assert!(!asked[0].is_empty(), "{hosting:?}: nobody was asked");
     }
     assert!(yard.is_quiet());
+}
+
+/// A silo that pins others asks the directory again where a grain lives once
+/// the time its host configured for that passed, not the default one.
+pub async fn silos_that_pin_grains_forget_where_others_live_as_configured<H: Harness>(
+    binding: H::Binding,
+) {
+    let mut yard = Yard::new::<H>(binding);
+    yard.located_for = Some(RETRY);
+    let one = yard.start(ONE, &[HERE], None).await;
+    let two = yard.start(TWO, &[THERE], None).await;
+    yard.finds(&two, THERE, Located::At(TWO)).await;
+    for hosting in BOTH {
+        for item in [7, 8] {
+            yard.forget_questions();
+            assert_eq!(one.call(hosting, THERE, item).await, Learnt::Told(Ok(item)));
+            let questions = yard.questions().into_iter();
+            let asked = questions.filter(|(by, _, _)| *by == ONE).count();
+            assert_ne!(asked, 0, "{hosting:?}: no question before item {item}");
+            yard.binding.sleep(RETRY * 2).await;
+        }
+    }
 }
 
 /// A message to a grain that never leaves its silo, pinned under this key on

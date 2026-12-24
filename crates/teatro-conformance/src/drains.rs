@@ -509,6 +509,14 @@ impl<B: Binding + SpawnLocal> Port<B> {
     /// [`open`](Self::open), with a spawner hosted as `config` says that holds
     /// a task at `hoist`, when given.
     fn hoisting(binding: B, spawner: HostConfig, hoist: Option<Hoist<B>>) -> Self {
+        Self::hosting(binding, |boot| local::pin_all(boot, spawner, Winch(hoist)))
+    }
+
+    /// [`open`](Self::open), with the spawner that `spawner` hosts.
+    fn hosting(
+        binding: B,
+        spawner: impl FnOnce(&mut Boot<Quay<B>>) -> Host<SpawnApi<LocalTask>, Quay<B>>,
+    ) -> Self {
         let mut boot = Boot::new();
         let config = HostConfig::default;
         let pool = PoolConfig::builder().members(NonZeroUsize::MIN).build();
@@ -518,7 +526,7 @@ impl<B: Binding + SpawnLocal> Port<B> {
             config: SiloConfig::builder()
                 .response_timeout(RESPONSE_TIMEOUT)
                 .build(),
-            spawner: local::pin_all(&mut boot, spawner, Winch(hoist)),
+            spawner: spawner(&mut boot),
             docks: local::pin(
                 &mut boot,
                 config(),
@@ -1117,10 +1125,23 @@ pub async fn drains_wait_for_outcomes_the_spawner_had_no_room_for<H: Harness>(bi
 /// A silo without a network whose spawner has room for one task beside the
 /// outcome numbered 0, which it holds until the sender is told.
 async fn held_port<H: Harness>(binding: H::Binding) -> (Port<H::Binding>, Release<H::Binding>) {
+    held_port_with::<H>(binding, local::pin_all).await
+}
+
+/// [`held_port`], with the spawner that `host` hosts.
+async fn held_port_with<H: Harness>(
+    binding: H::Binding,
+    host: impl FnOnce(
+        &mut Boot<Quay<H::Binding>>,
+        HostConfig,
+        Winch<H::Binding>,
+    ) -> Host<SpawnApi<LocalTask>, Quay<H::Binding>>,
+) -> (Port<H::Binding>, Release<H::Binding>) {
     let (held, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
     let (unhold, released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
     let one = HostConfig::builder().mailbox(Capacity::ONE).build();
-    let mut port = Port::hoisting(binding, one, Some((held, released)));
+    let winch = Winch(Some((held, released)));
+    let mut port = Port::hosting(binding, |boot| host(boot, one, winch));
     port.call_into(0, &GrainId::<DockApi>::new(THERE)).await;
     let first = <H::Binding as Binding>::Channels::recv(&mut holding).await;
     assert!(first.is_some(), "the spawner held no task");
@@ -1131,7 +1152,26 @@ async fn held_port<H: Harness>(binding: H::Binding) -> (Port<H::Binding>, Releas
 /// silo without a network whose spawner was held, more of them than its
 /// mailbox holds.
 pub async fn outcomes_beyond_the_mailbox_of_the_spawner_arrive<H: Harness>(binding: H::Binding) {
-    let (mut port, unhold) = held_port::<H>(binding.clone()).await;
+    let held = held_port::<H>(binding.clone()).await;
+    all_arrive::<H>(binding, held).await;
+}
+
+/// They do as well when the spawner is a grain pinned under its key, not one
+/// that serves all of them.
+pub async fn outcomes_beyond_the_mailbox_of_a_spawner_pinned_by_key_arrive<H: Harness>(
+    binding: H::Binding,
+) {
+    let held = held_port_with::<H>(binding.clone(), |boot, one, winch| {
+        local::pin(boot, one, [((), winch)])
+    });
+    all_arrive::<H>(binding, held.await).await;
+}
+
+/// The outcomes of nine calls arrive once the spawner of `port` is let go.
+async fn all_arrive<H: Harness>(
+    binding: H::Binding,
+    (mut port, unhold): (Port<H::Binding>, Release<H::Binding>),
+) {
     for round in 0..3 {
         let (buoy, dock) = (
             GrainId::<BuoyApi>::new(HERE),
