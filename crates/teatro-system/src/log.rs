@@ -24,8 +24,9 @@
 //! }
 //! ```
 //!
-//! The conformance tests have a log kept in memory, `Journal` in
-//! `teatro-conformance/src/replay/channel.rs`.
+//! `teatro-conformance` tests a log with the scenarios of its `log` module,
+//! which `log_tests!` runs, and keeps one in memory, `Journal` in its
+//! `src/replay/channel.rs`.
 //!
 //! An *entry* is a message with its position. A [`Line`] is what waits for one
 //! grain. The channel stores with [`Append`], asks how far the log got with
@@ -184,7 +185,7 @@ pub struct Unsettled {
     /// The message, encoded.
     pub payload: Vec<u8>,
     /// When its time to live runs out, as the time since the Unix epoch,
-    /// unless never. The log only keeps it: it drops no entry by itself.
+    /// unless never: see [time to live](crate::log#time-to-live).
     pub expires: Option<Duration>,
 }
 
