@@ -261,6 +261,8 @@
 //!   or, without one, none of it finished for a response timeout;
 //! - a pinned grain or a pool did not say within a response timeout what it
 //!   still has;
+//! - the silo's ingress did not confirm, by the window or within a response
+//!   timeout, that it [takes no more](#messages-a-drain-refuses) from peers;
 //! - one-way messages, or outcomes of a
 //!   [`CallInto`](teatro::messaging::CallInto), were still on their way to
 //!   other silos;
