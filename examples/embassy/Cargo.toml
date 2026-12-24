@@ -1,0 +1,65 @@
+# A workspace of its own: running on a computer takes the `std` driver of
+# `embassy-time`, which cargo would also link into the tests of the main
+# workspace (docs/decisions.md).
+[workspace]
+
+[package]
+name = "embassy-hello"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+authors = ["Altair Bueno"]
+publish = false
+
+# What a board needs as much as a computer does. The library is `no_std` and
+# uses nothing else.
+[dependencies]
+embassy-executor = { version = "0.10.0", default-features = false }
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
+hello-world = { path = "../hello-world", default-features = false }
+teatro = { path = "../../crates/teatro", default-features = false }
+teatro-embassy = { path = "../../crates/teatro-embassy", default-features = false }
+teatro-silo = { path = "../../crates/teatro-silo", default-features = false }
+
+# What only a computer needs: an executor, a clock and a critical section on
+# top of the operating system. A board gets these from its HAL.
+[target.'cfg(not(target_os = "none"))'.dependencies]
+critical-section = { version = "1.2.0", default-features = false, features = ["std"] }
+embassy-executor = { version = "0.10.0", default-features = false, features = [
+  "executor-thread",
+  "platform-std",
+] }
+embassy-time = { version = "0.5.2", default-features = false, features = ["std"] }
+
+[profile.dev]
+debug = false
+
+# Some of the lints of the main workspace, which does not reach this one.
+[lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+let_underscore_drop = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+multiple_crate_versions = "allow"
+std_instead_of_core = "warn"
+std_instead_of_alloc = "warn"
+alloc_instead_of_core = "warn"
+unused_trait_names = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+exit = "warn"
+allow_attributes = "warn"
+disallowed_types = "deny"
+disallowed_macros = "deny"
+disallowed_methods = "deny"
