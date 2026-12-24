@@ -1,9 +1,68 @@
 //! The authentication plug of [`teatro-router`](teatro_router) for JSON Web
-//! Tokens: [`TokenAuthenticator`].
+//! Tokens.
 //!
-//! It verifies a bearer token with the `jsonwebtoken` crate and maps its
-//! claims to attributes and grants. Pin it, and route [`AuthenticateApi`] to
-//! it.
+//! Use it when peers of a border present bearer tokens. A
+//! [`TokenAuthenticator`] turns each into a subject: its identity, the
+//! attributes made from its claims, and the grants of its scopes.
+//!
+//! ```
+//! use jsonwebtoken::{Algorithm, DecodingKey};
+//! use teatro_postcard::Postcard;
+//! use teatro_router::authorize::{Grant, KeyRule};
+//! use teatro_router_token::{
+//!     ClaimAttribute, GrantTable, TokenAuthenticator, TokenAuthenticatorConfig, TokenKey,
+//! };
+//!
+//! #[teatro::interface(name = "doc.device", version = 1, key = String, placement = teatro::placement::Anywhere)]
+//! trait DeviceApi {
+//!     fn switch(on: bool);
+//! }
+//!
+//! /// Names the border.
+//! struct Home;
+//!
+//! # fn main() {
+//! // A token with this scope may switch the device its `device` claim names.
+//! let switch = Grant::call::<DeviceApi, Switch>(KeyRule::EqualsAttribute(b"device".to_vec()));
+//! let config = TokenAuthenticatorConfig::builder()
+//!     .keys(vec![TokenKey {
+//!         id: Some("2026".into()),
+//!         algorithm: Algorithm::HS256,
+//!         key: DecodingKey::from_secret(b"a secret shared with the issuer").unwrap(),
+//!     }])
+//!     .issuers(vec!["https://issuer.example".into()])
+//!     .audiences(vec!["home".into()])
+//!     .attributes(vec![ClaimAttribute::encoded::<String, _>("device", "device", Postcard)])
+//!     .grants(GrantTable::new().scope("device:switch", switch))
+//!     .build();
+//! let plug = TokenAuthenticator::<Home>::new(config);
+//! # }
+//! ```
+//!
+//! Pin the plug on the border silo and route
+//! [`AuthenticateApi<Home>`](AuthenticateApi) to it. The
+//! [crate page of teatro-router](teatro_router#a-border-that-reaches-one-grain)
+//! shows a whole border.
+//!
+//! An attribute that a [`KeyRule::EqualsAttribute`] compares with a key must
+//! be encoded as the key is, in the codec of the border's exports: that is what
+//! [`ClaimAttribute::encoded`] does. [`ClaimAttribute::text`] gives the bare
+//! UTF-8 bytes. A codec such as `Postcard` writes a length first, so these are
+//! not the encoding of the same string, and the rule denies the key.
+//!
+//! # Revoking a token
+//!
+//! **A token is accepted until it expires**, as nothing in it says that it was
+//! revoked. An application that has to revoke one pins a plug of its own for
+//! the border's [`AuthenticateApi`] instead. For each question that plug looks
+//! up whether the token, such as by its `jti` or its digest, or its subject was
+//! revoked, and refuses it then. It leaves the rest to
+//! [`TokenAuthenticator::subject`]. The list belongs in a grain that the plug
+//! asks and the operator's code changes. Then
+//! [`reauthenticate`](teatro_router::border::reauthenticate) has the open
+//! sessions ask the plug again.
+//!
+//! [`KeyRule::EqualsAttribute`]: teatro_router::authorize::KeyRule::EqualsAttribute
 #![no_std]
 
 extern crate alloc;
@@ -118,6 +177,11 @@ impl ClaimAttribute {
 
     /// Claim `claim`, a string, becomes attribute `attribute` as its UTF-8
     /// bytes. A claim that is not a string gives no attribute.
+    ///
+    /// Not for a
+    /// [`KeyRule::EqualsAttribute`](teatro_router::authorize::KeyRule::EqualsAttribute)
+    /// under a codec such as `Postcard`, which writes a length first: use
+    /// [`encoded`](Self::encoded).
     #[must_use]
     pub fn text(claim: impl Into<String>, attribute: impl Into<Vec<u8>>) -> Self {
         Self {
@@ -132,14 +196,7 @@ impl ClaimAttribute {
 }
 
 /// What each scope of a token grants: built in Rust, with the typed
-/// fingerprints of [`Grant`].
-///
-/// ```ignore
-/// let grants = GrantTable::new().scope(
-///     "hvac.device:switch",
-///     Grant::call::<DeviceApi, Switch>(KeyRule::EqualsAttribute(b"device".to_vec())),
-/// );
-/// ```
+/// fingerprints of [`Grant`]. See [the crate page](crate) for an example.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GrantTable(HashMap<String, Vec<Grant>>);
 
@@ -173,37 +230,40 @@ impl GrantTable {
 /// it accepts, and how a token's claims become a subject.
 #[derive(Debug, Clone, bon::Builder)]
 pub struct TokenAuthenticatorConfig {
-    /// The keys tokens may be signed with. A token is checked against the
-    /// key its header's `kid` names, or against those without an id when it
-    /// names none.
+    /// The keys tokens may be signed with. None by default. A token is checked
+    /// against the first key whose [`id`](TokenKey::id) and algorithm are those
+    /// its header names, an id of `None` for a header without a `kid`. A second
+    /// key with the same id and algorithm is never tried, so tokens it signed
+    /// are refused: during a rotation give each key its own `kid`.
     #[builder(default)]
     pub keys: Vec<TokenKey>,
-    /// The issuers whose tokens are accepted, as their `iss`. With none,
-    /// every token is refused.
+    /// The issuers whose tokens are accepted, as their `iss`. None by default,
+    /// and then every token is refused.
     #[builder(default)]
     pub issuers: Vec<String>,
-    /// The audiences a token must name one of in its `aud`. With none,
-    /// every token is refused.
+    /// The audiences a token must name one of in its `aud`. None by default,
+    /// and then every token is refused.
     #[builder(default)]
     pub audiences: Vec<String>,
     /// How far the border's clock may be behind or ahead of the issuer's
-    /// when checking `exp` and `nbf`. A token stays good until `exp` plus
-    /// this.
+    /// when checking `exp` and `nbf`. Default 60 s. A token stays good until
+    /// `exp` plus this.
     #[builder(default = Duration::from_secs(60))]
     pub leeway: Duration,
-    /// The claim whose string value is the subject's identity.
+    /// The claim whose string value is the subject's identity. Default `sub`. A
+    /// token without it is refused.
     #[builder(default = String::from("sub"))]
     pub identity_claim: String,
     /// The claim listing the token's scopes: a string of scopes separated
-    /// by spaces, or an array of strings.
+    /// by spaces, or an array of strings. Default `scope`.
     #[builder(default = String::from("scope"))]
     pub scope_claim: String,
     /// The claims that become attributes of the subject.
     #[builder(default)]
     pub attributes: Vec<ClaimAttribute>,
-    /// How large an attribute value a claim may give, in bytes, and the
-    /// size of the first buffer tried for one; a longer one gives no
-    /// attribute.
+    /// How large an attribute value a claim may give, in bytes, and the size of
+    /// the first buffer tried for one. Default 16 and 1024 bytes. A longer
+    /// value gives no attribute.
     #[builder(default = FrameSize { first: 16, limit: 1024 })]
     pub attribute_size: FrameSize,
     /// What each scope grants.
@@ -211,33 +271,19 @@ pub struct TokenAuthenticatorConfig {
     pub grants: GrantTable,
 }
 
-/// The authentication plug for JSON Web Tokens: it verifies a bearer
-/// token's signature with the keys of its config, checks its `iss`, `aud`,
-/// `exp` and `nbf`, the last two against the silo's clock, and maps its
-/// claims to the subject: the identity, attributes, and the grants of its
-/// scopes, which [`GrantsFromSubject`](teatro_router::authorize::GrantsFromSubject) then
-/// enforces. The subject's [`renew_after`](Subject::renew_after) is the
-/// time left until `exp`, plus the leeway.
+/// The authentication plug for JSON Web Tokens.
 ///
-/// It checks the signature itself, so who
-/// [vouched](Credentials::vouched) for a token does not matter to it: a token
-/// that a system in front of the border hands over is verified all the same.
+/// It verifies a bearer token's signature with the keys of its config and
+/// requires `exp`, `iss` and `aud`. It checks `exp` and `nbf` against the
+/// silo's [`Clock`], whose instant must convert into the time since the Unix
+/// epoch. The subject's [`renew_after`](Subject::renew_after) is the time left
+/// until `exp`, plus the leeway. Its grants are those of the token's scopes,
+/// which [`GrantsFromSubject`](teatro_router::authorize::GrantsFromSubject)
+/// enforces.
 ///
-/// It is pinned with its config, and reads the time from the silo's
-/// [`Clock`], whose instant must convert into the time since the Unix
-/// epoch.
-///
-/// # Revoking a token
-///
-/// It accepts a token until that expires, as nothing in the token says that it
-/// was revoked. An application that has to revoke one pins a plug of its own
-/// for the border's [`AuthenticateApi`] instead. For each question, that plug
-/// looks up whether the token was revoked, such as by its `jti` or its digest,
-/// or its subject, and refuses it then. It leaves the rest to
-/// [`subject`](Self::subject). The list belongs in a grain that the plug asks,
-/// which the operator's code changes. Then
-/// [`reauthenticate`](teatro_router::border::reauthenticate) has the open sessions ask the plug
-/// again.
+/// It checks the signature itself, whoever
+/// [vouched](Credentials::vouched) for the token. **It accepts a token until
+/// that expires**: see [revoking a token](crate#revoking-a-token).
 #[derive_where(Debug)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct TokenAuthenticator<B> {
