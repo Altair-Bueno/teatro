@@ -763,14 +763,17 @@ impl<C> LocalHandle<Lend, C> for Lender {
     mailbox(derive(Debug)),
 )]
 pub trait KeeperApi {
-    /// Suite message `kit.keeper.kept`: answer what the grain keeps.
+    /// Suite message `kit.keeper.kept`: answer `KEPT`.
     #[query]
     fn kept() -> u32;
 }
 
-/// A pinned grain keeping a number.
-#[derive(Debug, teatro::LocalDispatch)]
-pub struct Keeper(pub(crate) u32);
+/// A pinned grain that answers `KEPT`, but only once it was activated.
+#[derive(Debug, Default, teatro::LocalDispatch, Interfaces)]
+#[interfaces(LifecycleApi)]
+pub struct Keeper {
+    open: bool,
+}
 
 impl Grain for Keeper {
     type Interface = KeeperApi;
@@ -779,13 +782,20 @@ impl Grain for Keeper {
 
 impl Pinned for Keeper {}
 
-impl<C> LocalQuery<Kept, C> for Keeper {
-    fn query(&self, Kept: Kept, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
-        ready(Ok(self.0))
+impl<C> LocalHandle<Activated, C> for Keeper {
+    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        self.open = true;
+        ready(Ok(()))
     }
 }
 
-/// The key of the suite's [`Keeper`], and what it keeps.
+impl<C> LocalQuery<Kept, C> for Keeper {
+    fn query(&self, Kept: Kept, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        ready(self.open.then_some(KEPT).ok_or(NoReply))
+    }
+}
+
+/// The key of the suite's [`Keeper`], and what it answers.
 pub(crate) const KEPT: u32 = 21;
 
 /// The settings of the suite's pools.

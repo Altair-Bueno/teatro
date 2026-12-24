@@ -434,7 +434,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
         match role {
             Role::Host => (
                 local::pool::<Lender, _>(boot, pool_config(), [POOL]),
-                local::pin(boot, config(), [(KEPT, Keeper(KEPT))]),
+                local::pin(boot, config(), [(KEPT, Keeper::default())]),
             ),
             Role::Remote => (
                 local::host_remote::<LendingApi, _>(boot, config()),

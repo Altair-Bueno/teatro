@@ -80,7 +80,7 @@ use crate::kit::wire::KitWire as _;
 use crate::started;
 
 /// A grain pooled on one silo, and one pinned there, answer callers on a
-/// silo that reaches them remotely.
+/// silo that reaches them remotely, the pinned one after its `Activated` turn.
 pub async fn pooled_and_pinned_grains_answer_other_silos<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
     let left = Client::new(left);
