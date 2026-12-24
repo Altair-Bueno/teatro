@@ -1,4 +1,362 @@
-//! Grains, their interfaces and the messages they take.
+//! Grains: the actors of teatro, and the messages they take.
+//!
+//! A grain is a value that takes messages in turns. You address it by its
+//! interface and a key ([`GrainId`]), never by where it runs. What runs it is a
+//! silo, one in each process or device; several can form a cluster. There are
+//! three kinds. They share the traits of this module, and differ in who creates
+//! them and whether they are stored:
+//!
+//! | Kind                           | Created                   | Stored | Use it for                   |
+//! | ------------------------------ | ------------------------- | ------ | ---------------------------- |
+//! | [virtual](#virtual-grains)     | when first addressed      | yes    | state with a key             |
+//! | [stateless](#stateless-grains) | for each request          | no     | entry points that ask others |
+//! | [pinned](#pinned-grains)       | by you, or by its pool    | no     | hardware, sockets, secrets   |
+//!
+//! # Writing a grain
+//!
+//! 1. Declare what callers may ask with `#[teatro::interface]`. It makes a
+//!    struct of every method: `fn switch(on: bool)` becomes the message `Switch
+//!    { on }`.
+//! 2. Write the grain, a type that derives `teatro::LocalDispatch`. Implement
+//!    [`Grain`] and the trait of its kind.
+//! 3. Write one handler per message: [`LocalHandle`] for those that change the
+//!    grain, and [`LocalQuery`] for those marked `#[query]`, which only read
+//!    it.
+//!
+//! A handler that returns `Ok` answers its caller. One that returns `Err`
+//! leaves the caller without a reply. A handler reaches the world through its
+//! context `C`, and bounds on `C` say what it needs, such as calling another
+//! grain. Hosting the grain on a silo that cannot offer it does not compile.
+//!
+//! [`Handle`], [`Query`] and the derive `teatro::Dispatch` are the same for
+//! grains whose futures are `Send`. Take those for an executor of several
+//! threads, and the `Local` ones for a single thread.
+//!
+//! # Virtual grains
+//!
+//! A [`Virtual`] grain exists for every key. Its first message activates it: a
+//! silo loads it from its store, or makes it from [`Default`] if it was never
+//! stored. The value is its state, and is saved after each write turn. It stays
+//! in memory until its silo stops or loses its claim to it, until a save fails,
+//! or until it was idle for as long as `HostConfig::idle` allows, which has no
+//! limit by default. The next message activates it again.
+//!
+//! ```
+//! use teatro::LocalDispatch;
+//! use teatro::grain::{Grain, LocalHandle, LocalQuery, Virtual};
+//! use teatro::interface;
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::Anywhere;
+//!
+//! #[interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! pub trait LampApi {
+//!     fn switch(on: bool);
+//!     #[query]
+//!     fn lit() -> bool;
+//! }
+//!
+//! #[derive(Clone, Default, LocalDispatch)]
+//! pub struct Lamp(bool);
+//!
+//! impl Grain for Lamp {
+//!     type Interface = LampApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Virtual for Lamp {}
+//!
+//! impl<C> LocalHandle<Switch, C> for Lamp {
+//!     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
+//!         self.0 = on;
+//!         Ok(())
+//!     }
+//! }
+//!
+//! impl<C> LocalQuery<Lit, C> for Lamp {
+//!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
+//!         Ok(self.0)
+//!     }
+//! }
+//! ```
+//!
+//! Its interface needs a placement that allows one activation per key, such as
+//! [`Anywhere`](crate::placement::Anywhere). The state is saved even when a
+//! write turn fails: change it only once you know the outcome. To skip or delay
+//! a save, see [`persistence`](crate::persistence).
+//!
+//! Every virtual grain has a store. teatro-silo hosts the two together with
+//! `host_stored`. With `host_virtual` you host and route the store yourself,
+//! for example to share it. The state follows a grain to another silo only if
+//! both use the same stored data. `MemoryStores` keeps it in the memory of one
+//! silo, so there it ends with the silo.
+//!
+//! # Stateless grains
+//!
+//! A [`Stateless`] grain is made for one request and dropped after it, and many
+//! can run at once. It runs on the silo of its caller if that one hosts it, and
+//! on another that does otherwise. Its interface is placed
+//! [`Worker`], and it only answers queries: any other message to it is
+//! [refused](crate::messaging::CallError::Refused).
+//!
+//! ```
+//! # use teatro::placement::Anywhere;
+//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! # pub trait LampApi {
+//! #     #[query]
+//! #     fn lit() -> bool;
+//! # }
+//! use teatro::LocalDispatch;
+//! use teatro::grain::{Grain, GrainId, LocalQuery, Stateless};
+//! use teatro::interface;
+//! use teatro::messaging::{LocalCaller, NoReply};
+//! use teatro::placement::Worker;
+//!
+//! #[interface(name = "doc.desk", version = 1, key = (), placement = Worker)]
+//! pub trait DeskApi {
+//!     #[query]
+//!     fn is_lit(lamp: u8) -> bool;
+//! }
+//!
+//! #[derive(Default, LocalDispatch)]
+//! pub struct Desk;
+//!
+//! impl Grain for Desk {
+//!     type Interface = DeskApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Stateless for Desk {}
+//!
+//! impl<C: LocalCaller<LampApi, Lit>> LocalQuery<IsLit, C> for Desk {
+//!     async fn query(&self, IsLit { lamp }: IsLit, cx: &mut C) -> Result<bool, NoReply> {
+//!         let reply = cx.call(&GrainId::new(lamp), Lit).await;
+//!         Ok(reply.map_err(|_undelivered| NoReply)?.await?)
+//!     }
+//! }
+//! ```
+//!
+//! This is the place to wait for other grains. A virtual grain that waits in a
+//! write turn holds up its key, and waits for the whole timeout if the call
+//! comes back to it: see [`messaging`](crate::messaging#waiting-for-a-reply).
+//!
+//! # Pinned grains
+//!
+//! A [`Pinned`] grain comes with what it owns: a bus, a socket, a key. You
+//! build it and hand it to the silo. It is never stored nor moved, and lives as
+//! long as its silo. Placed [`SiloOnly`](crate::placement::SiloOnly) it is a
+//! capability, which only grains of its own silo can ask for: see
+//! [`placement`](crate::placement#capabilities).
+//!
+//! ```
+//! use teatro::LocalDispatch;
+//! use teatro::grain::{Grain, LocalHandle, Pinned};
+//! use teatro::interface;
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::SiloOnly;
+//!
+//! #[interface(name = "doc.bus", version = 1, key = u8, placement = SiloOnly)]
+//! pub trait BusApi {
+//!     #[silo_only]
+//!     fn write(level: u8);
+//! }
+//!
+//! #[derive(Default, LocalDispatch)]
+//! pub struct Bus {
+//!     written: Vec<u8>,
+//! }
+//!
+//! impl Grain for Bus {
+//!     type Interface = BusApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Pinned for Bus {}
+//!
+//! impl<C> LocalHandle<Write, C> for Bus {
+//!     async fn handle(&mut self, Write { level }: Write, _: &mut C) -> Result<(), NoReply> {
+//!         self.written.push(level);
+//!         Ok(())
+//!     }
+//! }
+//! ```
+//!
+//! You choose how many there are as you host it:
+//!
+//! - `pin` takes one grain per key, such as one per bus.
+//! - `pin_all` takes one grain that serves every key, such as a database.
+//! - `pool` runs up to `PoolConfig::members` of them per key, for work that
+//!   takes long. It builds them with [`Default`]. Each serves one request at a
+//!   time, and an idle one takes the next, so two requests need not reach the
+//!   same member.
+//!
+//! # Hosting them
+//!
+//! With teatro-silo, a silo has one field per interface and names it in
+//! `routes!`. The functions of `teatro_silo::local` host grains that stay on
+//! one thread, and those of `teatro_silo::shared` the others.
+//!
+//! ```
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::{Grain, Pinned, Stateless, Virtual};
+//! # use teatro::messaging::NoReply;
+//! # use teatro::placement::{Anywhere, SiloOnly, Worker};
+//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! # pub trait LampApi {}
+//! # #[teatro::interface(name = "doc.desk", version = 1, key = (), placement = Worker)]
+//! # pub trait DeskApi {}
+//! # #[teatro::interface(name = "doc.bus", version = 1, key = u8, placement = SiloOnly)]
+//! # pub trait BusApi {}
+//! # #[teatro::interface(name = "doc.signer", version = 1, key = (), placement = SiloOnly)]
+//! # pub trait SignerApi {}
+//! # #[derive(Clone, Default, LocalDispatch)]
+//! # pub struct Lamp;
+//! # #[derive(Default, LocalDispatch)]
+//! # pub struct Desk;
+//! # #[derive(Default, LocalDispatch)]
+//! # pub struct Bus;
+//! # #[derive(Default, LocalDispatch)]
+//! # pub struct Signer;
+//! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
+//! # impl Grain for Desk { type Interface = DeskApi; type Error = NoReply; }
+//! # impl Grain for Bus { type Interface = BusApi; type Error = NoReply; }
+//! # impl Grain for Signer { type Interface = SignerApi; type Error = NoReply; }
+//! # impl Virtual for Lamp {}
+//! # impl Stateless for Desk {}
+//! # impl Pinned for Bus {}
+//! # impl Pinned for Signer {}
+//! use std::num::NonZeroUsize;
+//!
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro_silo::{Boot, Host, HostConfig, LocalTask, MemoryStores, PoolConfig};
+//! use teatro_silo::{Silo, SiloConfig, Standalone, Stored, StoredConfig, local};
+//! use teatro_tokio::TokioLocal;
+//!
+//! struct Node {
+//!     binding: TokioLocal,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<LocalTask>, Self>,
+//!     lamps: Stored<Lamp, Self>,
+//!     desks: Host<DeskApi, Self>,
+//!     buses: Host<BusApi, Self>,
+//!     signers: Host<SignerApi, Self>,
+//! }
+//!
+//! impl Silo for Node {
+//!     type Binding = TokioLocal;
+//!     type Cluster = Standalone;
+//!
+//!     fn binding(&self) -> &TokioLocal {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<LocalTask> => spawner,
+//!     stored LampApi = Lamp => lamps,
+//!     DeskApi => desks,
+//!     BusApi => buses,
+//!     SignerApi => signers,
+//! });
+//!
+//! fn node(boot: &mut Boot<Node>, binding: TokioLocal) -> Node {
+//!     let config = HostConfig::default;
+//!     let four = PoolConfig::builder().members(NonZeroUsize::new(4).unwrap()).build();
+//!     Node {
+//!         binding,
+//!         config: SiloConfig::default(),
+//!         // Starts the activations of the virtual and stateless grains.
+//!         spawner: local::spawner(boot, config()),
+//!         // `MemoryStores` needs a grain that is `Clone`.
+//!         lamps: local::host_stored(boot, StoredConfig::default(), MemoryStores),
+//!         desks: local::host_stateless::<Desk, _>(boot, config()),
+//!         buses: local::pin(boot, config(), [(1, Bus::default()), (2, Bus::default())]),
+//!         signers: local::pool::<Signer, _>(boot, four, [()]),
+//!     }
+//! }
+//! ```
+//!
+//! The crate page of teatro-tokio starts a silo and calls its grains.
+//!
+//! # The first turn of an activation
+//!
+//! A grain that has work to do before its first message, such as switching the
+//! hardware to its stored state, handles [`Activated`]. It implements
+//! [`LifecycleApi`] besides its own interface:
+//!
+//! ```
+//! # use teatro::grain::{Grain, Virtual};
+//! # use teatro::messaging::NoReply;
+//! # use teatro::placement::{NextTo, SiloOnly};
+//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = NextTo<BusApi>)]
+//! # pub trait LampApi {}
+//! # #[teatro::interface(name = "doc.bus", version = 1, key = u8, placement = SiloOnly)]
+//! # pub trait BusApi {
+//! #     #[silo_only]
+//! #     fn write(level: u8);
+//! # }
+//! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
+//! # impl Virtual for Lamp {}
+//! use teatro::grain::{Activated, LifecycleApi, LocalHandle};
+//! use teatro::placement::LocalForKey;
+//! use teatro::{Interfaces, LocalDispatch};
+//!
+//! #[derive(Default, LocalDispatch, Interfaces)]
+//! #[interfaces(LifecycleApi)]
+//! pub struct Lamp(bool);
+//!
+//! impl<C: LocalForKey<BusApi, Write>> LocalHandle<Activated, C> for Lamp {
+//!     async fn handle(&mut self, _: Activated, cx: &mut C) -> Result<(), NoReply> {
+//!         let level = if self.0 { 255 } else { 0 };
+//!         Ok(cx.call_colocated(Write { level }).await?)
+//!     }
+//! }
+//! ```
+//!
+//! The route of a grain that derives [`Interfaces`] names it with `as`, such as
+//! `stored LampApi as Lamp => lamps`. Virtual grains, those hosted with `pin`
+//! and the members of a pool get `Activated`. Stateless grains and those hosted
+//! with `pin_all` do not.
+//!
+//! It is a write turn like any other, so the state is saved after it. If it
+//! fails, a virtual grain, or one hosted with `pin`, takes its messages all the
+//! same. A member of a pool is dropped, and the request it was started for is
+//! refused. It does not wake a grain: one that must act after its silo restarts
+//! sets a reminder, whose delivery activates it.
+//!
+//! # Rules all grains share
+//!
+//! - A panic in a grain ends the process, as the grain may be left half
+//!   changed. Return an error instead.
+//! - A write turn runs alone. Queries of one activation run side by side,
+//!   except in a pool.
+//! - A grain may take messages that are not in its interface, such as its own
+//!   reminders: see [`Interfaces`].
+//! - A message is one operation. To change its shape, add a new message, and
+//!   keep taking the old one until no caller sends it.
+//!
+//! # Messages that expire
+//!
+//! A command to an actuator is worth nothing a minute later. Give it a time to
+//! live ([`Message::TTL`]) with `#[message(ttl = ..)]` on its method. A message
+//! whose time is over before its turn starts is never handled, and a call with
+//! it is [refused](crate::messaging::CallError::Refused). A caller that stopped
+//! waiting before that hears
+//! [`NoReply`](crate::messaging::CallError::NoReply).
+//!
+//! - The time left travels with the message, and each silo counts it down on
+//!   its own clock. So the clocks of silos need not agree.
+//! - Time on the way between two silos is not counted, though a message that is
+//!   on the way for longer than its time left is dropped. So it can be handled
+//!   late by at most one more time to live for each hop. A link that cannot
+//!   bound that time takes no message that expires.
+//! - Whatever a turn sends or calls expires no later than the request which
+//!   that turn handles.
+//! - For a message that a reminder delivers, the time starts when the reminder
+//!   was due.
 
 use core::fmt;
 use core::future::Future;
@@ -16,82 +374,68 @@ use crate::placement::SingleActivation;
 use crate::placement::Worker;
 use crate::wire::InterfaceId;
 
-/// A typed message.
+/// A message: one operation of a [`GrainInterface`].
 ///
-/// One message type is one operation of a [`GrainInterface`]. Changing its
-/// shape means a new message type; keep the old one accepted and convert it
-/// with `From` until no caller sends it.
+/// `#[teatro::interface]` makes one of each method, and the derive
+/// `teatro::Message` makes one of a struct. To change its shape, see
+/// [the rules all grains share](crate::grain#rules-all-grains-share).
 pub trait Message: 'static {
-    /// Stable name on the wire.
+    /// The name on the wire, which must stay the same across releases.
     const NAME: &'static str;
-    /// How long the message stays worth delivering after it is sent, such
-    /// as a few seconds for a command to an actuator. `None` never expires.
-    ///
-    /// The time left travels with the message: each silo subtracts the time
-    /// the message spent with it on its own monotonic clock, so silos need
-    /// not agree on the time. Time in transit is bounded by the TTL but not
-    /// subtracted: the receiving silo restarts the countdown with the time
-    /// left when the frame left, so a request may be handled up to its transit
-    /// time late, at most one extra TTL per hop. An expired request is never
-    /// handled; its caller sees
-    /// [`CallError::NoReply`](crate::CallError::NoReply). A call made during
-    /// a turn expires no later than the request that turn is handling.
-    ///
-    /// The time of a message a reminder delivers counts from when the
-    /// reminder was due by its schedule, not from when it was set, first sent
-    /// or sent again, and not from the request of the turn that set it. What
-    /// becomes of a reminder whose message expired, and how far the clocks of
-    /// silos matter, is told with the reminders of teatro-system.
+    /// How long after it was sent the message is still worth handling. `None`,
+    /// the default, never expires. See
+    /// [messages that expire](crate::grain#messages-that-expire).
     const TTL: Option<Duration> = None;
-    /// Value returned to a caller by a successful turn.
+    /// What a caller gets from a turn that succeeds.
     type Reply: 'static;
 }
 
-/// The public face of a grain, shared by every silo that may call it.
+/// What a grain takes, and where it may run: all that a caller needs to know.
 ///
-/// Implementations live in a separate type ([`Grain`]) linked only into silos
-/// that host the grain.
+/// Declare one with `#[teatro::interface]`. Every silo that calls the grain
+/// shares it, and only those that host the grain link its implementation, a
+/// [`Grain`].
 pub trait GrainInterface: Sized + 'static {
-    /// Stable name on the wire.
+    /// The name on the wire, which must stay the same across releases.
     const NAME: &'static str;
-    /// Interface version, advertised by silos during rolling deployments.
+    /// The version of the interface. Silos advertise it. During a rolling
+    /// deployment the directory prefers a silo with the version of the caller
+    /// or a later one.
     const VERSION: u16;
-    /// Interfaces this one is generic over, so that for example the reminders
-    /// of two different interfaces have different identities on the wire.
+    /// The interfaces this one is generic over, so that for example the
+    /// reminders of two interfaces differ on the wire. Empty by default.
     const PARAMS: &'static [InterfaceId] = &[];
-    /// Whether each pinned grain of this interface has, beside its bounded
-    /// mailbox, a lane without a bound, for what the runtime hands it that
-    /// nobody could be told to send again. What anyone else sends it meets
-    /// the mailbox, and its backpressure.
-    ///
-    /// It costs a channel for each grain, and the runtime uses it only for
-    /// the interface that runs a silo's tasks: on any other it does nothing.
+    /// Whether each pinned grain has an unbounded lane beside its mailbox, for
+    /// what the runtime alone hands it. `false` by default: only the interface
+    /// that runs a silo's tasks needs it, and it does nothing on any other.
     const LANE: bool = false;
-    /// Identity of one grain of this interface.
+    /// What tells the grains of this interface apart.
     type Key: Clone + Eq + fmt::Debug + 'static;
-    /// Mailbox type: one variant per accepted message, built with `From`.
+    /// The mailbox: one variant per message, built with `From`.
     type Request;
-    /// Where grains of this interface run: [`Anywhere`](crate::Anywhere),
-    /// [`NextTo`](crate::NextTo) a capability, where another interface's may,
-    /// as [`SameAs`](crate::SameAs), or [`SiloOnly`](crate::SiloOnly) for
-    /// capabilities themselves.
+    /// Where the grains may run: see
+    /// [choosing a placement](crate::placement#choosing-a-placement).
     type Placement: Placement<Self>;
 }
 
-/// Declares that interface `Self` accepts message `M`.
+/// Interface `Self` takes message `M` from callers.
+///
+/// `#[teatro::interface]` implements it for each method, except those marked
+/// `#[outcome(..)]` or `#[callback]`.
 pub trait Accepts<M: Message>: GrainInterface<Request: From<M>> {}
 
-/// Declares that the mailbox of interface `Self` takes message `M`: every
-/// message it [`Accepts`], and the callbacks only the runtime delivers, such
-/// as the outcome of a call made with [`LocalCallInto`](crate::LocalCallInto)
-/// or a topic item, which callers cannot send.
+/// The mailbox of interface `Self` takes message `M`, from callers or from the
+/// runtime alone.
+///
+/// It holds for all it [`Accepts`], and for what callers cannot send: the
+/// [`Outcome`](crate::messaging::Outcome) of a call and the items of a topic.
 pub trait Receives<M: Message>: GrainInterface<Request: From<M>> {}
 
 impl<I: Accepts<M>, M: Message> Receives<M> for I {}
 
-/// Typed reference to one grain.
+/// The address of a grain: its interface and its key.
 ///
-/// Holding an id costs nothing: it neither activates nor locates the grain.
+/// Making one does nothing to the grain: it neither activates nor looks for it.
 #[derive_where(Clone, PartialEq, Eq)]
 #[derive_where(Hash; I::Key)]
 pub struct GrainId<I: GrainInterface> {
@@ -99,12 +443,12 @@ pub struct GrainId<I: GrainInterface> {
 }
 
 impl<I: GrainInterface> GrainId<I> {
-    /// Reference the grain of interface `I` with this key.
+    /// The grain of interface `I` with this key.
     pub const fn new(key: I::Key) -> Self {
         Self { key }
     }
 
-    /// The grain key.
+    /// The key of the grain.
     pub const fn key(&self) -> &I::Key {
         &self.key
     }
@@ -116,122 +460,73 @@ impl<I: GrainInterface> fmt::Debug for GrainId<I> {
     }
 }
 
-/// A grain implementation: the only building block of teatro.
+/// A type that implements an interface.
 ///
-/// Grains come in three kinds, [`Virtual`], [`Stateless`] and [`Pinned`],
-/// which share every trait in this module and differ only in how they are
-/// activated and whether they are stored.
-///
-/// A panic in a grain, in a turn or outside of one, ends the process its silo
-/// runs in, as the grain may be left half changed: a turn that cannot go on
-/// returns an error instead.
+/// Implement it together with the trait of its kind, [`Virtual`],
+/// [`Stateless`] or [`Pinned`]: see
+/// [writing a grain](crate::grain#writing-a-grain).
 pub trait Grain: 'static {
     /// The interface this grain implements.
     type Interface: GrainInterface;
-    /// Failure of a turn, reported to callers as
-    /// [`CallError::NoReply`](crate::CallError::NoReply).
+    /// What a handler that fails returns. The caller does not see it, only
+    /// [`CallError::NoReply`](crate::messaging::CallError::NoReply). Often
+    /// [`NoReply`](crate::messaging::NoReply).
     type Error;
 }
 
-/// A grain activated on demand and resumable on another silo.
+/// A grain that exists for every key, and whose value is its stored state.
 ///
-/// The grain value is its persisted state: there is no other in-memory state.
-/// A grain never stored before starts from [`Default`]. After every
-/// [`LocalHandle`] turn, `Ok` or `Err`, the runtime saves the value: a
-/// handler that must not change state on failure leaves it untouched until
-/// it knows the outcome. A turn that succeeds may skip or defer its save
-/// through [`Persist`](crate::Persist). [`LocalQuery`] turns never save.
+/// It is activated by its first message, from [`Default`] if it was never
+/// stored, and saved after every write turn. Its interface needs a placement
+/// that allows one activation per key, a [`SingleActivation`].
 ///
-/// A silo can host the grain only if its context provides every capability
-/// the handlers ask for, which is checked when the silo registers the grain.
-///
-/// Its interface must be placed with a [`SingleActivation`] placement, so a
-/// stored grain is never activated twice:
-///
-/// ```compile_fail,E0277
-/// use teatro_core::{Grain, GrainInterface, Virtual, Worker};
-///
-/// enum Counter {}
-/// impl GrainInterface for Counter {
-///     const NAME: &'static str = "counter";
-///     const VERSION: u16 = 1;
-///     type Key = u8;
-///     type Request = ();
-///     type Placement = Worker;
-/// }
-///
-/// #[derive(Default)]
-/// struct Count(u64);
-/// impl Grain for Count {
-///     type Interface = Counter;
-///     type Error = ();
-/// }
-/// // Workers run many activations at once: their counts would diverge.
-/// impl Virtual for Count {}
-/// ```
+/// See [virtual grains](crate::grain#virtual-grains) for an example.
 pub trait Virtual: Grain<Interface: GrainInterface<Placement: SingleActivation>> + Default {
     /// Where the grain keeps which messages of persistent channels it
-    /// settled: `None`, the default, when it keeps that nowhere and so runs
-    /// none.
+    /// settled. `None`, the default, means that it takes none.
     ///
-    /// A grain that hands out a [`Settled`] does so in every state, its
-    /// [`Default`] included, and stores it with the rest of its value. The
-    /// runtime alone changes it, and takes it out before every write turn, so
-    /// a handler finds it empty and what it leaves there is dropped: one that
-    /// sets the whole grain back to its [`Default`] does not lose it. A turn
-    /// that asks for [`Persistence::Clear`](crate::Persistence::Clear) does not
-    /// either, as described there.
-    ///
-    /// So each message takes effect once in the grain's state. What a turn did
-    /// outside its grain, such as the messages it sent, is repeated when its
-    /// save failed or its silo crashed: a receiver that must not count it twice
-    /// needs an id of its own in the message, even behind a persistent channel,
-    /// which stores the repeat as a new message.
+    /// Hand out the same field in every state, and leave it to the runtime:
+    /// see [persistent channels](crate::persistence#persistent-channels).
     fn settled(&mut self) -> Option<&mut Settled> {
         None
     }
 }
 
-/// A grain without state: never loaded or stored, activated as many times as
-/// needed on any silo that registered it, and dropped between turns.
+/// A grain without state, made for one request and dropped after it.
 ///
-/// Its interface is placed [`Worker`], so callers know to activate it on
-/// their own silo without asking the directory. It implements only
-/// [`LocalQuery`] and [`Query`]: changes made by a write turn would be lost,
-/// so the runtime only runs its requests through the dispatch traits' `query`
-/// and answers any write request with
-/// [`CallError::NoReply`](crate::CallError::NoReply). It never receives
-/// [`Activated`]. Because it never blocks a call cycle, it is where turns
-/// that await replies with [`Caller`](crate::Caller) belong, such as an API
-/// entry point.
+/// It is made from [`Default`]. Its interface is placed [`Worker`], and it
+/// takes queries only.
+///
+/// See [stateless grains](crate::grain#stateless-grains) for an example.
 pub trait Stateless: Grain<Interface: GrainInterface<Placement = Worker>> + Default {}
 
-/// A grain created by its silo, together with resources such as a bus, a
-/// socket or a key, and never stored or moved.
+/// A grain that its silo creates with what it owns, such as a bus or a socket.
 ///
-/// Hosting a pinned grain whose interface is a
-/// [`Capability`](crate::Capability) is what gives a silo that capability.
+/// It is never stored nor moved. If its interface is a
+/// [`Capability`](crate::placement::Capability), hosting it gives the silo that
+/// capability.
+///
+/// See [pinned grains](crate::grain#pinned-grains) for an example.
 pub trait Pinned: Grain {}
 
-/// Mutating handler for message `M`, given capabilities through context `C`.
+/// Handles message `M` in a write turn, on an executor of one thread.
 ///
-/// Runs on single-threaded or thread-per-core executors.
+/// `C` is the context: bound it by what the handler needs, such as
+/// [`LocalCaller`](crate::messaging::LocalCaller). A query takes [`LocalQuery`]
+/// instead, and an executor of several threads [`Handle`].
 pub trait LocalHandle<M: Message, C>: Grain {
-    /// Handle one message. The state is saved either way, unless an `Ok`
-    /// turn chose otherwise through [`Persist`](crate::Persist); `Err`
-    /// means the caller gets no reply.
+    /// Handle one message, alone. `Err` leaves the caller without a reply. A
+    /// virtual grain is saved after either, unless an `Ok` turn chose otherwise
+    /// with [`Persist`](crate::persistence::Persist).
     fn handle(&mut self, msg: M, cx: &mut C)
     -> impl Future<Output = Result<M::Reply, Self::Error>>;
 }
 
-/// [`LocalHandle`] for work-stealing executors.
+/// [`LocalHandle`] with `Send` futures, for an executor of several threads.
 ///
-/// A local executor can run it too, provided its context implements the
-/// `Send` variants of the capabilities the grain asks for.
+/// An executor of one thread can run it too.
 pub trait Handle<M: Message, C>: Grain + Send {
-    /// Handle one message. The state is saved either way, unless an `Ok`
-    /// turn chose otherwise through [`Persist`](crate::Persist); `Err`
-    /// means the caller gets no reply.
+    /// Handle one message, as [`LocalHandle::handle`].
     fn handle(
         &mut self,
         msg: M,
@@ -239,16 +534,19 @@ pub trait Handle<M: Message, C>: Grain + Send {
     ) -> impl Future<Output = Result<M::Reply, Self::Error>> + Send;
 }
 
-/// Read-only handler for message `M`. Never saves; may interleave with other
-/// queries on the same activation.
+/// Answers message `M` in a query turn, on an executor of one thread.
+///
+/// A query leaves the grain as it is and never saves it. It can run beside
+/// other queries of the same activation. For an executor of several threads
+/// there is [`Query`].
 pub trait LocalQuery<M: Message, C>: Grain {
-    /// Answer one message without changing state.
+    /// Answer one message. `Err` leaves the caller without a reply.
     fn query(&self, msg: M, cx: &mut C) -> impl Future<Output = Result<M::Reply, Self::Error>>;
 }
 
-/// [`LocalQuery`] for work-stealing executors.
+/// [`LocalQuery`] with `Send` futures, for an executor of several threads.
 pub trait Query<M: Message, C>: Grain + Sync {
-    /// Answer one message without changing state.
+    /// Answer one message, as [`LocalQuery::query`].
     fn query(
         &self,
         msg: M,
@@ -256,16 +554,10 @@ pub trait Query<M: Message, C>: Grain + Sync {
     ) -> impl Future<Output = Result<M::Reply, Self::Error>> + Send;
 }
 
-/// Delivered by the runtime as the first turn of every activation of a grain
-/// whose interface accepts it, before any queued request.
+/// The message a grain gets first in each activation, if it asks for it.
 ///
-/// It is an ordinary write turn with the grain's usual context, saved like
-/// any other: a device grain can re-apply its stored state to the hardware.
-/// Only runtimes send it: it has no wire encoding, and runtimes build it
-/// with [`runtime::activated`](crate::runtime::activated) and find out
-/// whether a grain wants it through `LocalDispatch::activated`. A grain that
-/// must wake up after its silo restarts registers a reminder: the reminder's
-/// delivery activates it, and `Activated` runs first.
+/// Only the runtime sends it. See
+/// [the first turn of an activation](crate::grain#the-first-turn-of-an-activation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Activated(());
 
@@ -280,10 +572,10 @@ impl Message for Activated {
     type Reply = ();
 }
 
-/// The interface of the activation lifecycle, which a grain implements
-/// besides its own to receive [`Activated`] as the first turn of every
-/// activation. Only runtimes send it, so it is never decoded from a frame
-/// and grains reach it through no reference.
+/// The interface a grain implements besides its own to get [`Activated`].
+///
+/// No caller can address it. See
+/// [the first turn of an activation](crate::grain#the-first-turn-of-an-activation).
 #[derive(Debug)]
 pub enum LifecycleApi {}
 
@@ -297,19 +589,23 @@ impl GrainInterface for LifecycleApi {
 
 impl Accepts<Activated> for LifecycleApi {}
 
-/// The interfaces a grain implements besides its own, which make its
-/// mailbox the union of theirs. Derived with `#[derive(Interfaces)]`.
+/// The interfaces a grain implements besides its own.
+///
+/// Derive it with `teatro::Interfaces` and name them in `#[interfaces(..)]`.
+/// The grain then takes the messages of all of them, such as [`Activated`], or
+/// those its own reminders deliver, which callers need not see.
 pub trait Interfaces: Grain {
-    /// The grain's mailbox: an [`Also`](crate::runtime::Also) list of the mailboxes of its
-    /// interface and then of every other interface it implements.
+    /// The mailbox of the grain: the mailboxes of its interface and then of the
+    /// others, as an [`Also`](crate::runtime::Also) list.
     type Mailbox: From<<Self::Interface as GrainInterface>::Request> + 'static;
 
-    /// The grain's interface and then every other interface it implements,
-    /// as an [`Also`](crate::runtime::Also) list in the order of [`Mailbox`](Self::Mailbox).
+    /// The interface of the grain and then the others, as an
+    /// [`Also`](crate::runtime::Also) list in the order of
+    /// [`Mailbox`](Self::Mailbox).
     type Implements: Mailboxes<Mail = Self::Mailbox>;
 
-    /// Message `msg`, of whichever of the grain's interfaces accepts it, in
-    /// the grain's mailbox.
+    /// Put `msg` in the mailbox of the grain, whichever of its interfaces
+    /// accepts it.
     fn mail<M, N>(msg: M) -> Self::Mailbox
     where
         Self::Implements: Pick<M, N>,
@@ -319,10 +615,13 @@ pub trait Interfaces: Grain {
     }
 }
 
-/// Capability: the identity of the running activation.
+/// Context: which grain is running.
+///
+/// Bound `C` by it to learn your own key, or to have an answer sent to
+/// yourself. The context of a client does not have it, as it runs no grain.
 pub trait Activation {
-    /// Interface of the running grain.
+    /// The interface of the running grain.
     type Interface: GrainInterface;
-    /// Id of the running grain.
+    /// The address of the running grain.
     fn id(&self) -> &GrainId<Self::Interface>;
 }

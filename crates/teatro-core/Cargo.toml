@@ -16,7 +16,10 @@ serde = { workspace = true, features = ["alloc", "derive"], optional = true }
 xxhash-rust = { workspace = true, features = ["const_xxh64"] }
 
 [dev-dependencies]
+teatro = { workspace = true }
 teatro-macros = { workspace = true }
+teatro-silo = { workspace = true }
+teatro-tokio = { workspace = true }
 
 [lints]
 workspace = true

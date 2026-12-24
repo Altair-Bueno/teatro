@@ -4081,7 +4081,10 @@ version = "0.1.0"
 dependencies = [
  "derive-where",
  "serde",
+ "teatro",
  "teatro-macros",
+ "teatro-silo",
+ "teatro-tokio",
  "xxhash-rust",
 ]
 
