@@ -1,0 +1,26 @@
+[package]
+name = "clustering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+async-nats = { workspace = true, features = ["ring"] }
+bytes = { workspace = true }
+clap = { workspace = true, features = ["derive", "error-context", "help", "std", "usage"] }
+hello-world = { path = "../hello-world", default-features = false }
+teatro = { workspace = true }
+teatro-nats = { workspace = true }
+teatro-postcard = { workspace = true }
+# `tracing` makes the silo tell when a grain activates and retires.
+teatro-silo = { workspace = true, features = ["serde", "tracing"] }
+teatro-tokio = { workspace = true }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["fmt", "registry", "std"] }
+
+[lints]
+workspace = true

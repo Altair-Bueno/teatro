@@ -159,6 +159,11 @@ description = "Check formatting of Rust with nightly rustfmt, and of everything 
 extends = "nightly-rustfmt"
 run = ["cargo fmt --all --check", "oxfmt --check"]
 
+[tasks.example-clustering]
+description = "Run a silo of the clustering example, with NATS started"
+daemons = ["nats"]
+run = "cargo run -q -p clustering --"
+
 [tasks.example-cloud]
 description = "Run a cloud silo of the example, traced to the viewer"
 extends = "example-silo"

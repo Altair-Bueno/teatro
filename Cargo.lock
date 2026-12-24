@@ -842,6 +842,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "clustering"
+version = "0.1.0"
+dependencies = [
+ "async-nats",
+ "bytes",
+ "clap",
+ "hello-world",
+ "teatro",
+ "teatro-nats",
+ "teatro-postcard",
+ "teatro-silo",
+ "teatro-tokio",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
