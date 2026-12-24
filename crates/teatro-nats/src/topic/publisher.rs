@@ -152,13 +152,13 @@ impl<T: Topic, C: Encode<T::Key> + Encode<T::Item>> NatsTopic<T, C> {
         let subject =
             wire::subject::<T, C>(&self.prefix, &self.codec, key, initial, self.max_key_len)?;
         let body = encode(&self.codec, item, initial, self.max_encoded_len)?;
-        // The last token of an inbox is unique to each call, so neither
-        // another silo nor an earlier run of this one has used it.
-        let inbox = self.jetstream.client().new_inbox();
-        let id = inbox.rsplit('.').next().unwrap_or(&inbox);
+        // An inbox is unique to each call, so neither another silo nor an
+        // earlier run of this one has used it. It is taken whole, as the
+        // stream would drop an item whose id another one had, in silence.
+        let id = self.jetstream.client().new_inbox();
         Some(Letter {
             subject,
-            headers: wire::headers::<T>(id, &self.stream, trace),
+            headers: wire::headers::<T>(&id, &self.stream, trace),
             body: Bytes::from(body),
         })
     }
@@ -259,11 +259,14 @@ fn judge(answer: Result<&str, (PublishErrorKind, Option<ErrorCode>)>, stream: &s
             // The first says that an earlier attempt with this id is still
             // being stored. The second is what a full stream says, which has
             // room again once an item is acknowledged, but also the leader of
-            // a replicated stream of an item that its followers keep.
+            // a replicated stream of an item that its followers keep. The item
+            // may be stored after the third as well.
             None
-            | Some(ErrorCode::STREAM_DUPLICATE_MESSAGE_CONFLICT | ErrorCode::STREAM_STORE_FAILED) => {
-                Verdict::Again(Loss::Lost)
-            }
+            | Some(
+                ErrorCode::STREAM_DUPLICATE_MESSAGE_CONFLICT
+                | ErrorCode::STREAM_STORE_FAILED
+                | ErrorCode::STREAM_SEQUENCE_NOT_MATCH,
+            ) => Verdict::Again(Loss::Lost),
             Some(code) if is_final(code) => Verdict::Refused(Loss::Refused),
             Some(_) => Verdict::Again(Loss::Refused),
         },
@@ -387,6 +390,7 @@ mod tests {
         ErrorCode::STREAM_DUPLICATE_MESSAGE_CONFLICT,
         Verdict::Again(Loss::Lost)
     )]
+    #[case::out_of_step(ErrorCode::STREAM_SEQUENCE_NOT_MATCH, Verdict::Again(Loss::Lost))]
     fn refusals_of_the_server(#[case] code: ErrorCode, #[case] verdict: Verdict) {
         let answer = Err((PublishErrorKind::Other, Some(code)));
         assert_eq!(judge(answer, "items"), verdict);
