@@ -4215,6 +4215,7 @@ dependencies = [
  "teatro-postcard",
  "teatro-router-certificate",
  "teatro-router-fixtures",
+ "teatro-router-token",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
@@ -4254,6 +4255,23 @@ dependencies = [
  "teatro-tonic",
  "tokio",
  "tonic",
+]
+
+[[package]]
+name = "teatro-router-token"
+version = "0.1.0"
+dependencies = [
+ "bon",
+ "derive-where",
+ "hashbrown 0.17.2",
+ "jsonwebtoken",
+ "serde",
+ "serde_json",
+ "teatro",
+ "teatro-postcard",
+ "teatro-router",
+ "teatro-router-fixtures",
+ "teatro-silo",
 ]
 
 [[package]]

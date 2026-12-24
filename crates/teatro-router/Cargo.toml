@@ -9,8 +9,7 @@ publish = false
 description = "The border router of a teatro domain: sessions for untrusted peers, default deny, and pluggable authentication and authorisation."
 
 [features]
-default = ["http", "token", "tonic"]
-token = ["dep:jsonwebtoken", "jsonwebtoken/rust_crypto", "dep:serde", "dep:serde_json"]
+default = ["http", "tonic"]
 http = ["dep:axum", "dep:hex", "dep:sha2"]
 tonic = ["dep:bytes", "dep:sha2", "dep:teatro-tonic"]
 
@@ -26,9 +25,6 @@ duplicate = { workspace = true }
 futures-util = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
 hex = { workspace = true, features = ["alloc"], optional = true }
-jsonwebtoken = { workspace = true, optional = true }
-serde = { workspace = true, features = ["derive", "std"], optional = true }
-serde_json = { workspace = true, features = ["std"], optional = true }
 sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -38,7 +34,9 @@ teatro-tokio = { workspace = true }
 teatro-fixtures = { workspace = true }
 teatro-router-certificate = { workspace = true }
 teatro-router-fixtures = { workspace = true }
+teatro-router-token = { workspace = true }
 teatro-postcard = { workspace = true }
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 bytes = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 serde = { workspace = true, features = ["derive", "std"] }
@@ -55,7 +53,7 @@ tower = { workspace = true, features = ["util"] }
 
 [[test]]
 name = "router"
-required-features = ["http", "token", "tonic"]
+required-features = ["http", "tonic"]
 
 [lints]
 workspace = true

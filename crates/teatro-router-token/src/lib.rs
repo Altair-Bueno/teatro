@@ -1,3 +1,13 @@
+//! The authentication plug of [`teatro-router`](teatro_router) for JSON Web
+//! Tokens: [`TokenAuthenticator`].
+//!
+//! It verifies a bearer token with the `jsonwebtoken` crate and maps its
+//! claims to attributes and grants. Pin it, and route [`AuthenticateApi`] to
+//! it.
+#![no_std]
+
+extern crate alloc;
+
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -24,18 +34,17 @@ use teatro::LocalQuery;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::runtime::Encode;
+use teatro_router::Attributes;
+use teatro_router::Authenticate;
+use teatro_router::AuthenticateApi;
+use teatro_router::Credentials;
+use teatro_router::Grant;
+use teatro_router::Identity;
+use teatro_router::Refused;
+use teatro_router::Scheme;
+use teatro_router::Subject;
 use teatro_silo::FrameSize;
 use teatro_silo::encode_growing;
-
-use crate::authorize::Grant;
-use crate::identity::Attributes;
-use crate::identity::Authenticate;
-use crate::identity::AuthenticateApi;
-use crate::identity::Credentials;
-use crate::identity::Identity;
-use crate::identity::Refused;
-use crate::identity::Scheme;
-use crate::identity::Subject;
 
 /// A key tokens may be signed with.
 #[derive(Clone)]
@@ -84,7 +93,8 @@ impl fmt::Debug for ClaimAttribute {
 impl ClaimAttribute {
     /// Claim `claim`, read as a `T` and encoded in `codec`, becomes
     /// attribute `attribute`: what a
-    /// [`KeyRule::EqualsAttribute`](crate::KeyRule::EqualsAttribute) needs
+    /// [`KeyRule::EqualsAttribute`](teatro_router::KeyRule::EqualsAttribute)
+    /// needs
     /// when `T` is the key of an interface and `codec` the one its exports
     /// use. A claim that is not a `T` gives no attribute.
     #[must_use]
@@ -205,7 +215,7 @@ pub struct TokenAuthenticatorConfig {
 /// token's signature with the keys of its config, checks its `iss`, `aud`,
 /// `exp` and `nbf`, the last two against the silo's clock, and maps its
 /// claims to the subject: the identity, attributes, and the grants of its
-/// scopes, which [`GrantsFromSubject`](crate::GrantsFromSubject) then
+/// scopes, which [`GrantsFromSubject`](teatro_router::GrantsFromSubject) then
 /// enforces. The subject's [`renew_after`](Subject::renew_after) is the
 /// time left until `exp`, plus the leeway.
 ///
@@ -226,7 +236,7 @@ pub struct TokenAuthenticatorConfig {
 /// or its subject, and refuses it then. It leaves the rest to
 /// [`subject`](Self::subject). The list belongs in a grain that the plug asks,
 /// which the operator's code changes. Then
-/// [`reauthenticate`](crate::reauthenticate) has the open sessions ask the plug
+/// [`reauthenticate`](teatro_router::reauthenticate) has the open sessions ask the plug
 /// again.
 #[derive_where(Debug)]
 #[derive(LocalDispatch, Dispatch)]

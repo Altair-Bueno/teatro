@@ -143,7 +143,7 @@ pub struct Subject {
     /// What else is known about it.
     pub attributes: Attributes,
     /// What the credential itself allows, such as the scopes of a token
-    /// mapped through a `GrantTable` (feature `token`); `None` when it
+    /// mapped through a `GrantTable` of `teatro-router-token`; `None` when it
     /// carries no authorisation and a policy decides.
     pub grants: Option<Vec<Grant>>,
     /// Tells this subject from a later one of the same identity.
@@ -175,9 +175,9 @@ pub struct Refused;
 ///
 /// The router asks the grain this interface routes to on the border silo, for
 /// the border `B`:
-/// a `TokenAuthenticator` (feature `token`), the `CertificateAuthenticator` of
-/// `teatro-router-certificate`, or any grain of the application's own, such as
-/// one asking an external identity provider.
+/// the `TokenAuthenticator` of `teatro-router-token`, the
+/// `CertificateAuthenticator` of `teatro-router-certificate`, or any grain of
+/// the application's own, such as one asking an external identity provider.
 ///
 /// A plug has to bound its own work. The router stops waiting after
 /// [`RouterConfig::plug_timeout`](crate::RouterConfig::plug_timeout), or

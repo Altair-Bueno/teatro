@@ -1,0 +1,27 @@
+[package]
+name = "teatro-router-token"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "The authentication plug of teatro-router for JSON Web Tokens."
+
+[dependencies]
+teatro = { workspace = true, features = ["macros"] }
+teatro-silo = { workspace = true }
+teatro-router = { workspace = true }
+bon = { workspace = true }
+derive-where = { workspace = true }
+hashbrown = { workspace = true }
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+teatro-postcard = { workspace = true }
+teatro-router-fixtures = { workspace = true }
+
+[lints]
+workspace = true

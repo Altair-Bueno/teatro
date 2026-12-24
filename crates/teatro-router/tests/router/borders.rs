@@ -47,8 +47,6 @@ use teatro_router::RulePolicyConfig;
 use teatro_router::SessionKey;
 use teatro_router::SessionsApi;
 use teatro_router::Subject;
-#[cfg(feature = "token")]
-use teatro_router::TokenAuthenticator;
 use teatro_router::pin_sessions;
 use teatro_router::reauthenticate;
 use teatro_router::shard_of;
@@ -56,6 +54,7 @@ use teatro_router_certificate::CertificateAuthenticator;
 use teatro_router_fixtures::peers::SEVEN;
 use teatro_router_fixtures::peers::certificate;
 use teatro_router_fixtures::peers::verified;
+use teatro_router_token::TokenAuthenticator;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
@@ -519,7 +518,6 @@ async fn a_message_one_border_does_not_export_is_refused_there() {
 fn the_supplied_plugs_ask_nothing_of_their_border() {
     fn unit<T: Debug + Clone + Copy + Default + PartialEq + Eq + Send + Sync + 'static>() {}
     fn held<T: Debug + Clone + PartialEq + Eq + Send + Sync + 'static>() {}
-    #[cfg(feature = "token")]
     fn plug<T: Debug + Send + Sync + 'static>() {}
     unit::<GrantsFromSubject<A>>();
     held::<CertificateAuthenticator<A>>();
@@ -527,6 +525,5 @@ fn the_supplied_plugs_ask_nothing_of_their_border() {
     held::<RulePolicy<A>>();
     held::<AttributeTable<A>>();
     held::<ReplaceAttributes<A>>();
-    #[cfg(feature = "token")]
     plug::<TokenAuthenticator<A>>();
 }

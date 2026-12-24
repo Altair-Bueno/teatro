@@ -17,22 +17,20 @@ use serde_json::Value;
 use serde_json::json;
 use teatro::Message;
 use teatro_postcard::Postcard;
-use teatro_router::ClaimAttribute;
-use teatro_router::Credentials;
 use teatro_router::Grant;
-use teatro_router::GrantTable;
 use teatro_router::GrantsFromSubject;
 use teatro_router::KeyRule;
 use teatro_router::Reauthenticate;
-use teatro_router::Refused;
 use teatro_router::RouterConfig;
-use teatro_router::TokenAuthenticator;
-use teatro_router::TokenAuthenticatorConfig;
-use teatro_router::TokenKey;
 use teatro_router::http::HttpConfig;
 use teatro_router::http::REFRESHES;
 use teatro_router::http::front;
 use teatro_router::reauthenticate;
+use teatro_router_token::ClaimAttribute;
+use teatro_router_token::GrantTable;
+use teatro_router_token::TokenAuthenticator;
+use teatro_router_token::TokenAuthenticatorConfig;
+use teatro_router_token::TokenKey;
 use teatro_silo::Capacity;
 use teatro_silo::DrainConfig;
 use teatro_silo::HostConfig;
@@ -541,54 +539,6 @@ async fn requests_that_do_not_decode_are_refused() {
     *attempt.uri_mut() = "/call/test.counter/_teatro.attempt/07".parse().unwrap();
     assert_eq!(send(&http, attempt).await, status(StatusCode::FORBIDDEN));
     assert_eq!(border.seen(), []);
-}
-
-#[test]
-fn the_authenticator_checks_the_signature_and_the_times_itself() {
-    let authenticator = authenticator(Duration::from_secs(5));
-    let at = |offset: u64| EPOCH + Duration::from_secs(offset);
-    let good = token("alice", "counter:add", 60);
-    let subject = authenticator.subject(&Credentials::bearer(good.clone().into_bytes()), at(0));
-    let subject = subject.unwrap();
-    assert_eq!(subject.renew_after, Some(Duration::from_secs(65)));
-    assert_eq!(
-        subject.attributes.values(b"device").collect::<Vec<_>>(),
-        [encoded(&7_u32).as_slice()]
-    );
-    assert_eq!(subject.grants.map(|grants| grants.len()), Some(2));
-    let refused = |token: &str, now| {
-        authenticator.subject(&Credentials::bearer(token.as_bytes().to_vec()), now)
-    };
-    assert_eq!(
-        refused(&good, at(64)).map(|subject| subject.renew_after),
-        Ok(Some(Duration::from_secs(1)))
-    );
-    assert_eq!(
-        refused(&good, at(65)),
-        Err(Refused),
-        "a token past exp and the leeway was accepted"
-    );
-    let forged = signed(
-        &claims("alice", "counter:add", 60),
-        b"a key mallory made up",
-    );
-    assert_eq!(
-        refused(&forged, at(0)),
-        Err(Refused),
-        "a token with a forged signature was accepted"
-    );
-    let mut early = claims("alice", "counter:add", 60);
-    early["nbf"] = json!(EPOCH.as_secs() + 10);
-    let early = signed(&early, SECRET);
-    assert_eq!(
-        refused(&early, at(4)),
-        Err(Refused),
-        "a token was accepted before nbf and the leeway"
-    );
-    assert!(refused(&early, at(5)).is_ok());
-    let mut anonymous = claims("alice", "counter:add", 60);
-    anonymous.as_object_mut().unwrap().remove("sub");
-    assert_eq!(refused(&signed(&anonymous, SECRET), at(0)), Err(Refused));
 }
 
 #[tokio::test(start_paused = true)]

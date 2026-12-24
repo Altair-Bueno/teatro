@@ -120,7 +120,8 @@
 //! ends the border's process**, as
 //! [any grain does](teatro_silo::Boot::start).
 //!
-//! - For authentication, `TokenAuthenticator` verifies JSON Web Tokens, and the
+//! - For authentication, the `TokenAuthenticator` of the crate
+//!   `teatro-router-token` verifies JSON Web Tokens, and the
 //!   `CertificateAuthenticator` of the crate `teatro-router-certificate` knows
 //!   a peer by the client certificate that its transport, or a front it was
 //!   told to trust, verified. A plug whose credentials carry no attributes asks
@@ -136,8 +137,6 @@
 //!
 //! All are on by default.
 //!
-//! - `token`: `TokenAuthenticator`, which verifies JSON Web Tokens with the
-//!   `jsonwebtoken` crate and maps their claims to attributes and grants.
 //! - `http`: an HTTP front-end on `axum` that terminates bearer tokens.
 //! - `tonic`: a gRPC border binding for silos outside the domain that use the
 //!   links of `teatro-tonic`, known by their client certificates.
@@ -161,8 +160,6 @@ mod local;
 mod routes;
 mod rules;
 mod session;
-#[cfg(feature = "token")]
-mod token;
 #[cfg(feature = "tonic")]
 pub mod tonic;
 
@@ -227,13 +224,3 @@ pub use session::SessionsApi;
 pub use session::pin_sessions;
 pub use session::reauthenticate;
 pub use session::shard_of;
-#[cfg(feature = "token")]
-pub use token::ClaimAttribute;
-#[cfg(feature = "token")]
-pub use token::GrantTable;
-#[cfg(feature = "token")]
-pub use token::TokenAuthenticator;
-#[cfg(feature = "token")]
-pub use token::TokenAuthenticatorConfig;
-#[cfg(feature = "token")]
-pub use token::TokenKey;

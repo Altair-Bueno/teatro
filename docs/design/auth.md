@@ -61,5 +61,5 @@ Test first, each step with hostile scenarios that fail before it.
 
 1. Built: the contracts, points 1 to 7.
 2. Built: `LocalBorder` asks the plugs.
-3. **The crates**: `teatro-router-token`, `teatro-router-http` and `teatro-router-tonic` leave `teatro-router`, as `teatro-router-certificate` has, built. The router then keeps no features. `AttributeTable` stays, as nothing in it is about certificates.
+3. **The crates**: `teatro-router-http` and `teatro-router-tonic` leave `teatro-router`, as `teatro-router-certificate` and `teatro-router-token` have, built. The router then keeps no features. `AttributeTable` stays, as nothing in it is about certificates.
 4. **The integrations**, each in a crate of its own once an application needs it.
