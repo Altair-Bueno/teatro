@@ -23,7 +23,8 @@ use crate::activator::ActivatorApi;
 use crate::activator::Fence;
 use crate::activator::Mode;
 use crate::activator::Relocated;
-use crate::attempt::CarriesAway;
+use crate::attempt::Attempts;
+use crate::attempt::Carrying;
 use crate::backlog::Backlog;
 use crate::binding::Binding;
 use crate::binding::Capacity;
@@ -327,12 +328,13 @@ pub trait HostRemote<S: Route<Self>, F: Flavor>: GrainInterface {
 
 impl<F, I, S> HostRemote<S, F> for I
 where
-    F: Activates<I, S> + CarriesAway<I, S>,
+    F: Activates<I, S> + Makes<Carrying<I, S>>,
     I: GrainInterface<Key: Hash>,
     S: Route<I> + Route<SpawnApi<F::Boxed<()>>>,
+    CodecOf<S>: Decode<I::Key>,
 {
     fn host_remote(boot: &mut Boot<S>, config: HostConfig) -> Host<I, S, Mail<I, S>> {
-        boot.route(F::carried_away);
+        boot.route(Attempts::<F, I, S>::carried_away);
         let never = Activators::<F, I, S>::never;
         Activators::<F, I, S>::host(boot, never, nowhere(), Mode::Remote, &config, None)
     }

@@ -235,7 +235,7 @@ macro_rules! serve {
                 $($inbound)*
             {
                 fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::$flavor::carried::<I, S>);
+                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::Attempts::<$kind, I, S>::carried);
                 }
 
                 fn pinned(boot: &mut Boot<S>) {
@@ -257,7 +257,7 @@ macro_rules! serve {
                 $($inbound)*
             {
                 fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::$flavor::carried::<I, S>);
+                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::Attempts::<$kind, I, S>::carried);
                 }
 
                 fn pinned(boot: &mut Boot<S>) {
@@ -279,7 +279,7 @@ macro_rules! serve {
                 $($inbound)*
             {
                 fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::$flavor::carried::<I, S>);
+                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::Attempts::<$kind, I, S>::carried);
                 }
 
                 fn pinned(boot: &mut Boot<S>) {
@@ -301,7 +301,7 @@ macro_rules! serve {
                 $($inbound)*
             {
                 fn activated(boot: &mut Boot<S>) {
-                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::$flavor::carried::<I, S>);
+                    serve::<I, S>(boot, eligible::<I, S>, crate::attempt::Attempts::<$kind, I, S>::carried);
                 }
 
                 fn pinned(boot: &mut Boot<S>) {

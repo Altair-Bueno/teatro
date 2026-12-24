@@ -588,7 +588,7 @@ macro_rules! inbound {
                     };
                     let asker = Some(origin.clone());
                     let patience = crate::delivery::Patience::Refuse;
-                    let offered = crate::attempt::$flavor::offer::<I, S>(silo, key, decoded, asker, patience).await;
+                    let offered = crate::attempt::Attempts::<$kind, I, S>::offer(silo, key, decoded, asker, patience).await;
                     took(receipt);
                     let progress = match offered {
                         Offered::Queued(answer) => crate::attempt::answered::<S>(answer).await,
