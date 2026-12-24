@@ -310,8 +310,10 @@ impl Default for TopicStreamConfig {
 /// silos differ, they hold to those of the last one to open the topic.
 #[derive(Debug, Clone, PartialEq, Eq, bon::Builder)]
 pub struct NatsTopicConfig {
-    /// Settings of the grain that publishes. Its mailbox holds the items
-    /// that wait to be published.
+    /// Settings of the grain that publishes. It takes items as they come and
+    /// publishes them side by side, so a bound on its mailbox does not limit
+    /// how many are being published: each stays in memory until the stream
+    /// confirmed it or it was given up.
     #[builder(default)]
     pub publisher: HostConfig,
     /// Settings of the grains keeping the subscribers of each type, and of
@@ -358,7 +360,9 @@ pub struct NatsTopicConfig {
     /// when the next one is sent, and not zero. A silo stops telling them
     /// that an item was handed out when about
     /// [`ack_wait`](Self::ack_wait) passed: they hand it out again by then,
-    /// unless they heard it.
+    /// unless they heard it. When handing out stops, it also bounds how long
+    /// the silo waits for items nobody began to go back, and then for the
+    /// client to send what it still holds.
     #[builder(default = Duration::from_secs(2))]
     pub resend_every: Duration,
     /// How long one item is sent again as

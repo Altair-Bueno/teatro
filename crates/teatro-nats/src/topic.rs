@@ -138,6 +138,10 @@ impl core::error::Error for TopicError {
 /// when the item was handed out, unless the silo gave the item up for it and
 /// [reported](Silo::undelivered) that. Items come in no order.
 ///
+/// The stream drops no item for its age: one stays until each type settled it
+/// or was [retired](Self::retire). No turn waits for a subscriber, so one may
+/// subscribe, unsubscribe or publish while it takes an item.
+///
 /// - **Types.** The servers keep an item for the types of subscriber that have
 ///   a consumer when it is published. An item of a topic without any is
 ///   confirmed and not kept. A new type hears what is published after a silo
@@ -146,6 +150,9 @@ impl core::error::Error for TopicError {
 ///   gets it once [`ack_wait`](NatsTopicConfig::ack_wait) passed, and hands it
 ///   to all subscribers of the type, so those that had it hear it again. A silo
 ///   that hangs or is cut off for as long counts as crashed.
+/// - **A clean stop**, as [`HandOut::serve`] describes, repeats no item as long
+///   as NATS hears how each one went. One that was still on its way to the silo
+///   comes to another after its ack wait.
 /// - **A silo that crashes while it publishes** may have stored the item or
 ///   not, as its caller learns by getting no reply. One that is told to publish
 ///   and gives up reports it to [`Silo::undelivered`].
@@ -170,6 +177,14 @@ impl core::error::Error for TopicError {
 /// Every type of subscriber of every topic is one consumer of the stream.
 /// Servers from 2.15 on allow 1,000 of them by default. A topic takes at most
 /// eight types.
+///
+/// An item costs a write to the stream and, for each type, a delivery, a call
+/// to the grain keeping its subscribers and an acknowledgement, also for a key
+/// without subscribers.
+///
+/// The subscribers of one key and type must fit one stored record and one frame
+/// between silos. A subscription that no longer fits the record is refused. A
+/// list too large for a frame is not read from another silo, so its items stay.
 ///
 /// Items a type has not settled hold places, up to
 /// [`max_ack_pending`](NatsTopicConfig::max_ack_pending): slow or dead
