@@ -25,13 +25,8 @@ pub struct StoredConfig {
 /// [`shared::host_stored`](crate::shared::host_stored) and
 /// [`local::host_stored`](crate::local::host_stored).
 ///
-/// A silo holds one as a field and routes each host through a path:
-///
-/// ```ignore
-/// teatro_silo::routes!(Node {
-///     stored LampApi = Lamp => lamps,
-/// });
-/// ```
+/// A silo holds one as a field, and routes both hosts with the line
+/// `stored LampApi = Lamp => lamps` of [`routes!`](crate::routes).
 ///
 /// `R` is what the silo's route of the grain's interface carries, and by
 /// default is exactly that, [`Mail`]: `Stored<Lamp, Self>` is right whether
@@ -52,14 +47,14 @@ impl Default for StoredConfig {
     }
 }
 
-/// Hands out the store grain of virtual grains of type `G`: the storage a
-/// bundle hosts the store of its grains with, as
-/// [`shared::host_stored`](crate::shared::host_stored) and
-/// [`shared::topic`](crate::shared::topic) do.
+/// Where the grains of type `G` are stored: a source that hands out the store
+/// grain, as [`shared::host_stored`](crate::shared::host_stored) and
+/// [`shared::topic`](crate::shared::topic) take it.
 ///
-/// A source implementing it for every `G`, such as
-/// [`MemoryStores`](crate::MemoryStores), stores every grain of a silo; one
-/// implementing it for each type in its own way picks a store per type.
+/// One that implements it for every `G`, such as
+/// [`MemoryStores`](crate::MemoryStores), stores every grain of a silo. One that
+/// implements it for each type picks a store per type. The [`store`](crate::store)
+/// page has an example.
 pub trait Stores<G: Virtual> {
     /// The pinned grain serving [`StoreApi<G>`].
     type Grain;
@@ -71,22 +66,10 @@ pub trait Stores<G: Virtual> {
     /// ended, on disk, on a server or in another silo: `true` unless the
     /// source says otherwise.
     ///
-    /// A source that answers `false`, such as
-    /// [`MemoryStores`](crate::MemoryStores), lets its grains answer before
-    /// they are saved, as its store is lost with the silo just as a grain
-    /// not saved yet is: see [`Host::store_outlives_silo`]. It accepts for
-    /// them that a later save its store refuses or does not answer loses what
-    /// they had answered but not saved.
-    ///
-    /// A source may answer `false` only if its store handles requests in the
-    /// order they arrive, as [`MemoryStore`](crate::MemoryStore) does by
-    /// taking each in a write turn, and no other silo shares it, not even
-    /// through [`Host::share`]. An activation gives a save up after the
-    /// response timeout, but the save may still be under way. In any other
-    /// store a deferred one could land after the grain's next activation
-    /// loaded what was stored before it, and bring back what that
-    /// activation knows nothing of: a reminder whose stop was answered `Ok`
-    /// would fire.
+    /// With `false` a reminder grain may answer a start before it is saved.
+    /// Only a store that takes requests in order, and that no other silo
+    /// shares, may answer that: see [stores that end with their
+    /// silo](crate::store#stores-that-end-with-their-silo).
     fn outlives_silo(&self) -> bool {
         true
     }

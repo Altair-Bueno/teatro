@@ -126,7 +126,8 @@
 //!
 //! ## After a fence
 //!
-//! A silo is fenced when it could not renew its lease in time, or when a
+//! A silo is fenced when it could not renew its lease in time, when the window
+//! of a drain passed with activations still running, or when a
 //! [`Fencer`] says so. A fence does as much as it can:
 //!
 //! - Queued messages go to the grain's next activation, but one may fail at its

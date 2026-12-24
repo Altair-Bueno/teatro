@@ -1,4 +1,96 @@
-//! Where state is kept.
+//! Choose where a silo keeps the state of its grains.
+//!
+//! A virtual grain is loaded from a store and saved to it. You choose the store
+//! when you host the grain: the last argument of
+//! [`host_stored`](crate::shared::host_stored) is a source of stores, a type
+//! that implements [`Stores`].
+//!
+//! | Source                       | State lasts                       | Moves with the grain   |
+//! | ---------------------------- | --------------------------------- | ---------------------- |
+//! | [`MemoryStores`]             | until the silo ends               | no                     |
+//! | `TursoStore` of teatro-turso | as long as its database file      | no                     |
+//! | `NatsStore` of teatro-nats   | as long as the key-value bucket   | to silos that share it |
+//!
+//! To write a store of your own, for flash or another database, see
+//! [`teatro::system::store`].
+//!
+//! # What moves with a grain
+//!
+//! In a cluster a grain may be activated on another silo each time. Whether its
+//! state is there too depends on the store you pick; teatro does not work
+//! around it:
+//!
+//! - Silos that share the store, such as those opening one NATS key-value
+//!   bucket, hand state over: a grain activated on another silo loads what it
+//!   saved.
+//! - A store of each silo's own does not. The grain starts from `Default` on
+//!   the other silo, and its stored value waits on the old one.
+//!
+//! This holds after a drain, a fence, a crash and an ordinary idle retirement:
+//! a retired activation releases its claim, and the next message may activate
+//! the grain on another silo. Grains that cannot leave their silo, placed
+//! [`NextTo`](teatro::placement::NextTo) a capability or hosted on one silo
+//! only, are not affected.
+//!
+//! # Giving one type a store of its own
+//!
+//! `MemoryStores` serves every type of grain. A source that implements
+//! [`Stores`] for one type gives that type a store of its own:
+//!
+//! ```
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::{Grain, Virtual};
+//! # use teatro::messaging::NoReply;
+//! # use teatro::placement::Anywhere;
+//! use teatro_silo::store::{MemoryStore, Stores};
+//! #
+//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! # pub trait LampApi {}
+//! # #[derive(Clone, Default, LocalDispatch)]
+//! # pub struct Lamp;
+//! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
+//! # impl Virtual for Lamp {}
+//!
+//! struct NodeStores;
+//!
+//! impl Stores<Lamp> for NodeStores {
+//!     type Grain = MemoryStore<Lamp>;
+//!
+//!     fn grain(&self) -> MemoryStore<Lamp> {
+//!         MemoryStore::default()
+//!     }
+//!
+//!     fn outlives_silo(&self) -> bool {
+//!         false
+//!     }
+//! }
+//! ```
+//!
+//! # Stores that end with their silo
+//!
+//! A source says with [`Stores::outlives_silo`] whether what it saved is still
+//! there once the silo ended. `true` is the default. With `false`, as
+//! [`MemoryStores`] answers, a reminder grain
+//! [defers the save of a start](crate::reminder#when-the-table-is-saved). Other
+//! grains are saved before they answer all the same.
+//!
+//! Answer `false` only if both hold:
+//!
+//! - The store handles requests in the order they arrive, as [`MemoryStore`]
+//!   does by taking each in a write turn.
+//! - No other silo shares it, not even through
+//!   [`Host::share`](crate::host::Host::share).
+//!
+//! Otherwise old state can come back. An activation gives a save up after the
+//! response timeout, but the save may still be under way. It could then land
+//! after the grain's next activation loaded what was stored before it. A
+//! reminder whose stop was answered `Ok` would fire, for example.
+//!
+//! # Finding stored grains
+//!
+//! Reminders need to find the grains that an earlier silo left in a store. A
+//! source for them implements [`Scans`] too. One that only keeps grains whose
+//! keys are known implements [`Stores`] alone.
 
 use alloc::fmt;
 use alloc::vec::Vec;
@@ -48,16 +140,8 @@ type Key<G> = GrainId<<G as Grain>::Interface>;
 /// One instance serves every grain of type `G` on its silo: pin it for all
 /// keys.
 ///
-/// The store belongs to its silo. In a cluster, a grain that is next
-/// activated on another silo starts from `Default` there, and its stored
-/// value waits in the memory of the silo that saved it. That happens after a
-/// drain, a fence or a crash, and also after an ordinary idle retirement:
-/// a retired activation releases its claim, and the next message may
-/// activate the grain on another silo. Grains that cannot leave their silo,
-/// placed [`NextTo`](teatro::NextTo) a capability the silo pins or hosted on
-/// one silo only, are not affected. To keep state across silos, hand the
-/// grains a store that all silos share, such as the `NatsStore` of
-/// `teatro-nats`.
+/// It ends with its silo, and other silos do not see it: see [what moves with a
+/// grain](crate::store#what-moves-with-a-grain).
 #[derive_where(Default)]
 #[derive(LocalDispatch, Dispatch)]
 pub struct MemoryStore<G: Virtual> {
@@ -75,9 +159,8 @@ impl<G: Virtual> fmt::Debug for MemoryStore<G> {
 
 /// Hands out a new [`MemoryStore`] for each type of virtual grain.
 ///
-/// Every silo that uses it has stores of its own: see [`MemoryStore`] for
-/// what that means for a grain activated on another silo. They end with
-/// their silo, and say so through [`Stores::outlives_silo`].
+/// The stores end with their silo, and other silos do not see them: see [what
+/// moves with a grain](crate::store#what-moves-with-a-grain).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryStores;
 
