@@ -5,6 +5,7 @@ members = [
   "examples/chat-room",
   "examples/cloud-to-things/*",
   "examples/clustering",
+  "examples/hashing",
   "examples/hello-world",
 ]
 # It has a workspace of its own.

@@ -1879,6 +1879,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashing"
+version = "0.1.0"
+dependencies = [
+ "duplicate",
+ "sha2",
+ "teatro",
+ "teatro-silo",
+ "teatro-test",
+ "teatro-tokio",
+ "tokio",
+]
+
+[[package]]
 name = "hdrhistogram"
 version = "7.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
