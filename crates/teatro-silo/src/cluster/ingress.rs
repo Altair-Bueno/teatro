@@ -197,7 +197,9 @@ impl Attempt {
                 gives_up: until,
                 ..times
             },
-            _ => times,
+            Self::First { .. } | Self::Shut { .. } | Self::Again { .. } | Self::Allowed { .. } => {
+                times
+            }
         }
     }
 
