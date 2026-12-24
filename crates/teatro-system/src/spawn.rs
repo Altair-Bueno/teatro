@@ -19,27 +19,37 @@
 //! whose sender could not be told to try again.
 //!
 //! ```
-//! use std::sync::mpsc::Sender;
+//! use core::marker::PhantomData;
 //!
 //! use teatro::LocalDispatch;
 //! use teatro::grain::{Grain, LocalHandle, Pinned};
 //! use teatro::messaging::NoReply;
 //! use teatro::system::spawn::{Spawn, SpawnApi};
 //!
-//! /// Hands tasks to a loop that spawns each, so that they run side by side.
-//! #[derive(LocalDispatch)]
-//! pub struct Queue<F: Future<Output = ()> + 'static>(Sender<F>);
+//! /// The silo's executor.
+//! pub trait Executor<F>: 'static {
+//!     /// Starts `task` beside the others, waiting while there is no room:
+//!     /// `false` once it will never take it.
+//!     fn start(&mut self, task: F) -> impl Future<Output = bool>;
+//! }
 //!
-//! impl<F: Future<Output = ()> + 'static> Grain for Queue<F> {
+//! #[derive(LocalDispatch)]
+//! pub struct Spawner<E, F>(E, PhantomData<fn(F)>);
+//!
+//! impl<E: Executor<F>, F: Future<Output = ()> + 'static> Grain for Spawner<E, F> {
 //!     type Interface = SpawnApi<F>;
 //!     type Error = NoReply;
 //! }
 //!
-//! impl<F: Future<Output = ()> + 'static> Pinned for Queue<F> {}
+//! impl<E: Executor<F>, F: Future<Output = ()> + 'static> Pinned for Spawner<E, F> {}
 //!
-//! impl<F: Future<Output = ()> + 'static, C> LocalHandle<Spawn<F>, C> for Queue<F> {
+//! impl<E, F, C> LocalHandle<Spawn<F>, C> for Spawner<E, F>
+//! where
+//!     E: Executor<F>,
+//!     F: Future<Output = ()> + 'static,
+//! {
 //!     async fn handle(&mut self, Spawn(task): Spawn<F>, _: &mut C) -> Result<(), NoReply> {
-//!         self.0.send(task).map_err(|_| NoReply)
+//!         if self.0.start(task).await { Ok(()) } else { Err(NoReply) }
 //!     }
 //! }
 //! ```

@@ -101,7 +101,7 @@ pub struct RouterConfig {
     #[builder(default = Duration::from_mins(5))]
     pub session_idle: Duration,
     /// The limit of an encoded reply of a proxied call, and the size of the
-    /// first buffer tried for it. Default 256 bytes and the frame limit. A
+    /// first buffer tried for it. Default the frame limit, and 256 bytes. A
     /// longer reply is answered as no reply.
     #[builder(default = FrameSize { first: 256, limit: DEFAULT_FRAME_LIMIT })]
     pub reply_size: FrameSize,
@@ -125,7 +125,7 @@ pub struct LocalBorderConfig {
     #[builder(default = Duration::from_secs(5))]
     pub plug_timeout: Duration,
     /// The limit of an encoded reply, and the size of the first buffer tried
-    /// for it. Default 256 bytes and the frame limit. A longer reply is
+    /// for it. Default the frame limit, and 256 bytes. A longer reply is
     /// answered as no reply.
     #[builder(default = FrameSize { first: 256, limit: DEFAULT_FRAME_LIMIT })]
     pub reply_size: FrameSize,

@@ -15,8 +15,8 @@ use crate::grain::Message;
 
 /// How a request runs: next to others, or alone.
 ///
-/// A write turn holds its grain while it awaits. A call that comes back to the
-/// grain waits for that turn, until the response timeout ends it.
+/// A write turn holds its grain while it awaits: see
+/// [waiting for a reply](crate::messaging#waiting-for-a-reply).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Access {
     /// Next to the other queries of the activation, through

@@ -22,9 +22,9 @@
 //! to another silo, or is kept by a
 //! [persistent channel](crate::persistence#persistent-channels). It does not
 //! mean that it was handled, and the sender does not hear if that fails. If the
-//! message is lost before its turn, the silo hears of it in `Silo::undelivered`
-//! of teatro-silo, unless a crash took it or a drain was cut short while it
-//! still waited to be sent again.
+//! message is lost before its turn, the silo that gave it up hears of it in
+//! `Silo::undelivered` of teatro-silo, unless a crash took it or a drain was
+//! cut short while it still waited to be sent again.
 //!
 //! ```
 //! # use teatro::LocalDispatch;
@@ -68,8 +68,10 @@
 //! saved, unless that turn [chose otherwise](crate::persistence). The page of
 //! [stateless grains](crate::grain#stateless-grains) has an example.
 //!
-//! Wait in stateless grains and in clients, not in a write turn of a virtual or
-//! pinned grain. A write turn holds its grain until it ends, so:
+//! Wait for other grains in stateless grains and in clients, not in a write
+//! turn of a virtual or pinned grain. A [capability](crate::placement#capabilities)
+//! is the exception: it never waits for the grains it serves, so no circle of
+//! calls closes through it. A write turn holds its grain until it ends, so:
 //!
 //! - Every other message to the grain waits as well.
 //! - A call that comes back to the grain cannot be let in. Both wait until the
@@ -175,8 +177,9 @@
 //!
 //! [`Undelivered`] can come at once, or after a wait: for room at the grain,
 //! for a silo to host it during a drain, or for the link to another silo to
-//! answer. Each wait lasts up to the response timeout, and the turn that sends
-//! waits with it. With `call` its error is [`CallError::Refused`]. With `send`
+//! answer. Together these waits last up to the response timeout, counted from
+//! when the message was sent, and the turn that sends waits with them. With
+//! `call` its error is [`CallError::Refused`]. With `send`
 //! and `call_into` it can be [`CallError::NoReply`]: the link to another silo
 //! never said whether it took the message, and may still deliver it.
 //!
@@ -335,7 +338,7 @@ pub trait Messenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Messag
 
 /// Context: send message `M` to grains of interface `I` and get its reply.
 ///
-/// Wait for it in stateless grains and clients only: see
+/// Where to wait for it:
 /// [waiting for a reply](crate::messaging#waiting-for-a-reply). [`Caller`] is
 /// the same with `Send` futures.
 pub trait LocalCaller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {

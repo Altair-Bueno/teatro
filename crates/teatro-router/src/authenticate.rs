@@ -20,7 +20,8 @@
 //! A plug is an ordinary grain that serves [`AuthenticateApi<B>`], where `B`
 //! [names the border](crate::border#several-borders). Pin it on the border
 //! silo and route the interface to it. The router never asks a plug on another
-//! silo. A plug that panics on what a peer sent ends the border's process, as
+//! silo. A plug that panics on what a peer sent, this one or the
+//! [authorisation plug](crate::authorize), ends the border's process, as
 //! [any grain does](teatro_silo::Boot::start).
 //!
 //! This one believes the user name a message bus vouches for:

@@ -262,7 +262,7 @@ pub struct TokenAuthenticatorConfig {
     #[builder(default)]
     pub attributes: Vec<ClaimAttribute>,
     /// How large an attribute value a claim may give, in bytes, and the size of
-    /// the first buffer tried for one. Default 16 and 1024 bytes. A longer
+    /// the first buffer tried for one. Default 1024 and 16 bytes. A longer
     /// value gives no attribute.
     #[builder(default = FrameSize { first: 16, limit: 1024 })]
     pub attribute_size: FrameSize,

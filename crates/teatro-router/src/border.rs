@@ -218,7 +218,7 @@
 //! [`SessionKey`](crate::front::SessionKey), and the shard holds what the plugs
 //! said:
 //!
-//! - The plugs are not asked about every message: see [when a plug is
+//! - How often the plugs are asked is in [when a plug is
 //!   asked](crate::authenticate#when-a-plug-is-asked) and
 //!   [decisions](crate::authorize#decisions).
 //! - Credentials are good for

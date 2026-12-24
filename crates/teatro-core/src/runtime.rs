@@ -18,10 +18,12 @@
 //!   store answers that it holds none. If the store cannot read what it holds,
 //!   or does not answer, the grain is not activated: saving a default would
 //!   erase it.
-//! - **Response timeout.** Every awaited reply ends with [`CallError::NoReply`]
-//!   once a configured time has passed since the call, its wait for room
-//!   included. This holds for calls to capabilities too. It is what ends a
-//!   cycle of calls between grains in write turns.
+//! - **Response timeout.** Every awaited reply ends once a configured time has
+//!   passed since the call, its wait for room included: with
+//!   [`CallError::NoReply`], or with [`CallError::Refused`] if the runtime
+//!   knows that the call never ran and never will. This holds for calls to
+//!   capabilities too. It is what ends a cycle of calls between grains in write
+//!   turns.
 //! - **Refusals.** A call ends with [`CallError::Refused`], or comes back as
 //!   [`Undelivered`] with it, only when its turn certainly never started and
 //!   never will, whichever silos it passed through. When the runtime cannot

@@ -172,8 +172,7 @@
 //! authenticating again drops its decisions, and then asks again about what no
 //! person was asked about. Nothing tells the plug: it has to bound its own
 //! work, as [an authentication plug does](crate::authenticate#bounding-a-plugs-work).
-//! A query it took runs to its end, and a
-//! [drain](teatro_silo::Running::drain) of the border silo waits for it.
+//! A query it took runs to its end.
 //!
 //! So a plug that asks people also has to end its prompts, or bound them, once
 //! its silo drains, for instance with

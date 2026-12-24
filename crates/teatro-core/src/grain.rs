@@ -321,11 +321,11 @@
 //! and the members of a pool get `Activated`. Stateless grains and those hosted
 //! with `pin_all` do not.
 //!
-//! It is a write turn like any other, so the state is saved after it. If it
-//! fails, a virtual grain, or one hosted with `pin`, takes its messages all the
-//! same. A member of a pool is dropped, and the request it was started for is
-//! refused. It does not wake a grain: one that must act after its silo restarts
-//! sets a reminder, whose delivery activates it.
+//! It is a write turn like any other, so a virtual grain is saved after it. If
+//! it fails, a virtual grain, or one hosted with `pin`, takes its messages all
+//! the same. A member of a pool is dropped, and the request it was started for
+//! is refused. It does not wake a grain: one that must act after its silo
+//! restarts sets a reminder, whose delivery activates it.
 //!
 //! # Rules all grains share
 //!

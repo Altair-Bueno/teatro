@@ -99,8 +99,8 @@
 //! [`unsubscribe`](LocalSubscriptions::unsubscribe) takes the same stream and
 //! subscriber. Subscribing again replaces the context. Subscriptions are kept
 //! for each message type, so a grain may receive one stream as several
-//! messages. A context that feeds several deliveries needs `Clone`, as every
-//! delivery takes one. A grain with `Send` futures uses [`Subscriptions`].
+//! messages. Every delivery takes a clone of the context. A grain with `Send`
+//! futures uses [`Subscriptions`].
 //!
 //! # What may be lost, repeated or reordered
 //!
@@ -118,11 +118,12 @@
 //!   told.
 //! - Subscriptions are state of virtual grains, so they last as long as the
 //!   silo's store keeps them.
-//! - A stream remembers which message types have subscribers, and keeps each
-//!   one until it is sent a `Delist` (in this module, hidden from these pages),
-//!   although no silo serves it any more: it cannot tell a retired type from
-//!   one whose only silo is away for a while. Until then, every item costs the
-//!   attempts to deliver it.
+//! - With the cluster backend of `teatro-silo`, a stream remembers which
+//!   message types have subscribers, and keeps each one until it is sent a
+//!   `Delist` (in this module, hidden from these pages), although no silo
+//!   serves it any more: it cannot tell a retired type from one whose only silo
+//!   is away for a while. Until then, every item costs the attempts to deliver
+//!   it.
 //!
 //! # Hosting
 //!

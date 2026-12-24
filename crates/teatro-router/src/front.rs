@@ -89,12 +89,15 @@
 //! disconnects. A refresh keeps the identity, drops the session's decisions and
 //! is answered with [`Answer::Taken`]. A refused one leaves the session as it
 //! was. A session asks the authentication plug one thing at a time, so a
-//! refresh is refused as busy while another is under way.
+//! refresh is refused as busy while another is under way, or while the session
+//! authenticates again.
 //!
 //! [`Refresh::extends`] says whether the peer goes on under the same session
-//! key, as on a connection, or whether the old credentials keep naming the
-//! session, as a token over HTTP does. In the second case the session never
-//! outlives the old credentials.
+//! key, as on a connection, or whether its old credentials keep naming the
+//! session, as a token over HTTP does. With `true`, later frames bring the
+//! fresh credentials or none: a session authenticates again with what its
+//! frames bring, so old ones would undo the refresh. With `false` the session
+//! never outlives the old credentials.
 //!
 //! # Answers
 //!

@@ -5,7 +5,9 @@
 //! a silo serves them like any other, and picks what stands behind each. The
 //! crate `teatro` re-exports this one as `teatro::system`.
 //!
-//! Grains use two of these modules, when they need them:
+//! Grains use two of these modules when they need them, and whoever must find
+//! stored grains without knowing their keys uses
+//! [scanning](crate::store#scanning):
 //!
 //! - [`reminder`], to have a message delivered to a grain later or
 //!   periodically.

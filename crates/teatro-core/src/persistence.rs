@@ -12,12 +12,12 @@
 //! Bound the context by [`Persist`] and call [`persist`](Persist::persist)
 //! during a write turn. The last call counts, for this turn only.
 //!
-//! | [`Persistence`]                          | The grain is                  | Its caller waits for the store |
-//! | ---------------------------------------- | ----------------------------- | ------------------------------ |
-//! | [`Save`](Persistence::Save), the default | saved                         | yes                            |
-//! | [`Skip`](Persistence::Skip)              | not saved, as nothing changed | no                             |
-//! | [`Defer`](Persistence::Defer)            | saved later, with other turns | no                             |
-//! | [`Clear`](Persistence::Clear)            | deleted from the store        | yes                            |
+//! | [`Persistence`]                          | The grain is                  | Its caller waits for the store                |
+//! | ---------------------------------------- | ----------------------------- | ------------------------------------------    |
+//! | [`Save`](Persistence::Save), the default | saved                         | yes                                           |
+//! | [`Skip`](Persistence::Skip)              | not saved, as nothing changed | no                                            |
+//! | [`Defer`](Persistence::Defer)            | saved later, with other turns | no, if the host [bounds it](#deferring-saves) |
+//! | [`Clear`](Persistence::Clear)            | deleted from the store        | yes                                           |
 //!
 //! ```
 //! # use teatro::LocalDispatch;
@@ -92,8 +92,8 @@
 //!   save of that turn.
 //! - **The store may refuse**, if another activation saved the grain meanwhile.
 //!   That counts as a failed save, and leaves the stored grain as it was.
-//! - **A late save can undo it**: an old activation that stalled may store the
-//!   grain after it was cleared.
+//! - **A late save can undo it**: an old activation that stalled and expects
+//!   nothing stored may store the grain after it was cleared.
 //! - **A read turn clears nothing.**
 //! - **A grain that settled messages of persistent channels** is not deleted.
 //!   Its [`Default`] is stored in its place, with the settled positions, so
@@ -137,10 +137,10 @@
 //! }
 //! ```
 //!
-//! The runtime writes into it the last message of each channel whose turn is
-//! part of the state, and the two are saved together. A message that comes
-//! again is recognised. One whose turn was not saved runs again, from the state
-//! before it.
+//! For each channel, the runtime writes into it the position of the last
+//! message whose turn is part of the state, and the two are saved together. A
+//! message that comes again is recognised. One whose turn was not saved runs
+//! again, from the state before it.
 //!
 //! - **Hand it out in every state**, [`Default`] included, and store it with
 //!   the rest of the grain. A grain that returns `None` takes no messages from
