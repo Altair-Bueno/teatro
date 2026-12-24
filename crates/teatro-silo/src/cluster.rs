@@ -1,6 +1,191 @@
-//! What a silo needs to take part in a cluster: the types its frames carry,
-//! the encodings of the messages it sends, and the grains that move frames
-//! between it and its peers.
+//! Several silos serving grains together: what a silo needs to join them,
+//! where grains live, and what a message between silos can expect.
+//!
+//! A silo without a network uses [`Standalone`]. A
+//! [persistent channel](crate::channel) needs a network, even on a silo that
+//! is alone. A silo in a cluster names the types its frames carry in
+//! [`Cluster`], and joins with [`shared::network`](crate::shared::network) or
+//! [`local::network`](crate::local::network). Two things connect it to the
+//! others, and other crates of teatro provide them: links, which carry frames
+//! between silos, and a directory, which says which silos there are and which
+//! one holds each grain.
+//!
+//! # Join a cluster
+//!
+//! The silo declares its [`Network`] and returns it from
+//! [`Silo::network`](crate::silo::Silo::network). It also hosts a
+//! [spawner](teatro::system::spawn::SpawnApi), or it does not start:
+//! [`NotStarted::NoSpawner`](crate::lifecycle::NotStarted::NoSpawner). Every
+//! start of a silo needs a fresh [`Seed`](crate::seed::Seed). The codec must
+//! decode what other silos may send to the grains the silo hosts, and encode
+//! what it sends to theirs.
+//!
+//! ```
+//! use teatro::grain::{Grain, Virtual};
+//! use teatro::messaging::NoReply;
+//! use teatro::system::directory::DirectoryApi;
+//! use teatro::system::link::LinkApi;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro_silo::binding::LocalTask;
+//! use teatro_silo::cluster::{Cluster, ClusterConfig, Joining, Network};
+//! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
+//! use teatro_silo::lifecycle::Boot;
+//! use teatro_silo::local;
+//! use teatro_silo::seed::Seed;
+//! use teatro_silo::silo::{Silo, SiloConfig};
+//! use teatro_silo::store::MemoryStores;
+//! use teatro_tokio::TokioLocal;
+//!
+//! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::placement::Anywhere)]
+//! # trait LampApi {
+//! #     fn switch(on: bool);
+//! # }
+//! # #[derive(Clone, Default, teatro::LocalDispatch)]
+//! # struct Lamp;
+//! # impl Grain for Lamp {
+//! #     type Interface = LampApi;
+//! #     type Error = NoReply;
+//! # }
+//! # impl Virtual for Lamp {}
+//! # impl<C> teatro::grain::LocalHandle<Switch, C> for Lamp {
+//! #     async fn handle(&mut self, _: Switch, _: &mut C) -> Result<(), NoReply> {
+//! #         Ok(())
+//! #     }
+//! # }
+//! # use teatro::runtime::{Codec, Decode, Encode};
+//! # struct Wire;
+//! # impl Codec for Wire {
+//! #     type Error = ();
+//! # }
+//! # impl<T: ?Sized> Encode<T> for Wire {
+//! #     fn encode(&self, _: &T, _: &mut [u8]) -> Result<usize, ()> {
+//! #         Err(())
+//! #     }
+//! # }
+//! # impl Decode<u8> for Wire {
+//! #     fn decode(&self, _: &[u8]) -> Result<u8, ()> {
+//! #         Err(())
+//! #     }
+//! # }
+//! # impl Decode<Switch> for Wire {
+//! #     fn decode(&self, _: &[u8]) -> Result<Switch, ()> {
+//! #         Err(())
+//! #     }
+//! # }
+//! // `Wire` is the codec of the application.
+//! struct Lan;
+//!
+//! impl Cluster for Lan {
+//!     type Codec = Wire;
+//!     type Buffer = Vec<u8>;
+//!     // The address of a silo, as the links understand it.
+//!     type Peer = u8;
+//! }
+//!
+//! struct Node {
+//!     binding: TokioLocal,
+//!     config: SiloConfig,
+//!     network: Network<Self>,
+//!     spawner: Host<SpawnApi<LocalTask>, Self>,
+//!     lamps: Stored<Lamp, Self>,
+//! }
+//!
+//! impl Silo for Node {
+//!     type Binding = TokioLocal;
+//!     type Cluster = Lan;
+//!
+//!     fn binding(&self) -> &TokioLocal {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//!
+//!     fn network(&self) -> Option<&Network<Self>> {
+//!         Some(&self.network)
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<LocalTask> => spawner,
+//!     stored LampApi = Lamp => lamps,
+//! });
+//!
+//! fn node(
+//!     boot: &mut Boot<Node>,
+//!     binding: TokioLocal,
+//!     me: u8,
+//!     seed: Seed,
+//!     links: Host<LinkApi<Vec<u8>, u8>, Node>,
+//!     directory: Host<DirectoryApi<Vec<u8>, u8>, Node>,
+//! ) -> Node {
+//!     let joining = Joining {
+//!         me,
+//!         codec: Wire,
+//!         seed,
+//!         config: ClusterConfig::default(),
+//!         links,
+//!         directory,
+//!     };
+//!     Node {
+//!         binding,
+//!         config: SiloConfig::default(),
+//!         network: local::network(boot, joining),
+//!         spawner: local::spawner(boot, HostConfig::default()),
+//!         lamps: local::host_stored(boot, StoredConfig::default(), MemoryStores),
+//!     }
+//! }
+//! ```
+//!
+//! # Membership and leases
+//!
+//! A silo keeps its place in the directory with a lease, which it renews.
+//! [`Boot::start`](crate::lifecycle::Boot::start) returns before the directory
+//! has answered, so other silos may not know a silo yet when it returns. A silo
+//! whose lease goes unconfirmed for its whole length is fenced: it gives up its
+//! grains, so that another silo can have them. A confirmed renewal lifts that
+//! fence. A silo that joins under the
+//! [`name`](ClusterConfig::name) of another supersedes it, and the older one is
+//! fenced while the newer one lives. [`ClusterConfig`] sets the times; see
+//! [what a fence promises](crate::lifecycle#after-a-fence).
+//!
+//! # Where a grain lives
+//!
+//! The directory holds which silo claimed each virtual grain. A silo that
+//! sends to an unclaimed grain it hosts itself claims it, unless
+//! [`prefer_own_silo`](crate::host::HostConfig::prefer_own_silo) says
+//! otherwise. Else the directory names a silo that hosts it, preferring one
+//! whose version of the interface is at least the sender's. A silo that joins
+//! moves no grain: it gets grains that nobody holds. A stateless grain runs on
+//! the sender's silo when that hosts it, and needs no claim.
+//!
+//! # Messages between silos
+//!
+//! For a grain on another silo, the `Ok` of a one-way message says that the
+//! link took it, not that the grain ran it. A frame whose link did not answer
+//! is never sent again, as it may have arrived, and a call then fails with
+//! [`CallError::NoReply`](teatro::messaging::CallError::NoReply). The sender
+//! of a one-way message is told that it was not confirmed only while its own
+//! silo is still sending it. Once the sender heard `Ok`, as when another silo
+//! passes the message on, the silo that gives it up hears of it through
+//! [`Silo::undelivered`]. A
+//! [persistent channel](crate::channel) sends a message it keeps again, in a
+//! new frame.
+//!
+//! A message to a grain whose silo cannot be reached, is fenced or is draining
+//! waits and asks again, until its deadline or the response timeout, and is
+//! then given up. A sender cannot count on its messages arriving in the order
+//! it sent them. A one-way message that must take effect goes through a
+//! persistent channel.
+//!
+//! # Leaving
+//!
+//! A silo leaves the directory at the end of a
+//! [drain](crate::lifecycle#what-a-drain-does). One that
+//! [did not drain in time](crate::lifecycle#after-any-other-drain), or
+//! [crashed](crate::lifecycle#after-a-crash), is gone once its lease lapsed,
+//! and its grains are then claimed again.
 
 #[cfg(test)]
 pub(crate) use calls::tests::Probe;
@@ -99,20 +284,24 @@ use crate::host::Reply;
 
 /// The types a silo's frames carry across its links.
 ///
-/// A silo that never leaves its process uses [`Standalone`].
-///
-/// A silo serves every grain it hosts whose placement lets it live on
-/// another silo to the other silos of its cluster, as [`Serves`] tells, so
-/// its codec decodes the key and every message of the grain's interface
-/// that may cross silos:
+/// A silo without peers uses [`Standalone`]. The codec of any other decodes
+/// the key and every message that may cross silos of the grains it serves to
+/// them, as [`Serves`] tells. See
+/// [join a cluster](crate::cluster#join-a-cluster).
 ///
 /// ```
 /// use teatro::runtime::{Codec, Decode, Encode};
-/// use teatro::system::{SpawnApi, StoreApi};
-/// use teatro_silo::{Boot, Cluster, Host, HostConfig, LocalTask, Silo, SiloConfig, local};
+/// use teatro::system::spawn::SpawnApi;
+/// use teatro::system::store::StoreApi;
+/// use teatro_silo::binding::LocalTask;
+/// use teatro_silo::cluster::Cluster;
+/// use teatro_silo::host::{Host, HostConfig};
+/// use teatro_silo::lifecycle::Boot;
+/// use teatro_silo::local;
+/// use teatro_silo::silo::{Silo, SiloConfig};
 /// use teatro_tokio::TokioLocal;
 ///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::placement::Anywhere)]
 /// trait LampApi {
 ///     fn switch(on: bool);
 /// }
@@ -120,15 +309,15 @@ use crate::host::Reply;
 /// #[derive(Default, teatro::LocalDispatch)]
 /// struct Lamp;
 ///
-/// impl teatro::Grain for Lamp {
+/// impl teatro::grain::Grain for Lamp {
 ///     type Interface = LampApi;
-///     type Error = teatro::NoReply;
+///     type Error = teatro::messaging::NoReply;
 /// }
 ///
-/// impl teatro::Virtual for Lamp {}
+/// impl teatro::grain::Virtual for Lamp {}
 ///
-/// impl<C> teatro::LocalHandle<Switch, C> for Lamp {
-///     async fn handle(&mut self, _: Switch, _: &mut C) -> Result<(), teatro::NoReply> {
+/// impl<C> teatro::grain::LocalHandle<Switch, C> for Lamp {
+///     async fn handle(&mut self, _: Switch, _: &mut C) -> Result<(), teatro::messaging::NoReply> {
 ///         Ok(())
 ///     }
 /// }
@@ -202,11 +391,17 @@ use crate::host::Reply;
 ///
 /// ```compile_fail,E0277
 /// use teatro::runtime::{Codec, Decode, Encode};
-/// use teatro::system::{SpawnApi, StoreApi};
-/// use teatro_silo::{Boot, Cluster, Host, HostConfig, LocalTask, Silo, SiloConfig, local};
+/// use teatro::system::spawn::SpawnApi;
+/// use teatro::system::store::StoreApi;
+/// use teatro_silo::binding::LocalTask;
+/// use teatro_silo::cluster::Cluster;
+/// use teatro_silo::host::{Host, HostConfig};
+/// use teatro_silo::lifecycle::Boot;
+/// use teatro_silo::local;
+/// use teatro_silo::silo::{Silo, SiloConfig};
 /// use teatro_tokio::TokioLocal;
 ///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::placement::Anywhere)]
 /// trait LampApi {
 ///     fn switch(on: bool);
 /// }
@@ -214,15 +409,15 @@ use crate::host::Reply;
 /// #[derive(Default, teatro::LocalDispatch)]
 /// struct Lamp;
 ///
-/// impl teatro::Grain for Lamp {
+/// impl teatro::grain::Grain for Lamp {
 ///     type Interface = LampApi;
-///     type Error = teatro::NoReply;
+///     type Error = teatro::messaging::NoReply;
 /// }
 ///
-/// impl teatro::Virtual for Lamp {}
+/// impl teatro::grain::Virtual for Lamp {}
 ///
-/// impl<C> teatro::LocalHandle<Switch, C> for Lamp {
-///     async fn handle(&mut self, _: Switch, _: &mut C) -> Result<(), teatro::NoReply> {
+/// impl<C> teatro::grain::LocalHandle<Switch, C> for Lamp {
+///     async fn handle(&mut self, _: Switch, _: &mut C) -> Result<(), teatro::messaging::NoReply> {
 ///         Ok(())
 ///     }
 /// }
@@ -440,23 +635,22 @@ where
     (<S as crate::binding::Route<I>>::mail(implemented), crossing)
 }
 
-/// How a caller on silo `S` sends message `M` to grains of interface `I`
-/// on another silo, decided by the interface's placement.
+/// How a caller on silo `S` sends message `M` to grains of interface `I` on
+/// another silo, as the interface's placement decides.
 ///
-/// Placements whose grains other silos reach require the codec of `S` to
-/// encode the key and the message, and the interface to decode the message
-/// ([`Crosses`]); [`SiloOnly`] capabilities never leave their silo and
-/// require nothing. A standalone silo's codec satisfies every codec
-/// requirement, but a `#[silo_only]` message still cannot be sent to a grain
-/// that may live on another silo, so that it does not compile on a
-/// standalone silo only to fail once the grain lives elsewhere:
+/// A `#[silo_only]` message cannot be sent to a grain that may live on another
+/// silo, not even by a [`Standalone`] silo, whose codec meets every other
+/// requirement. So such a send does not compile, rather than fail once the
+/// grain lives elsewhere. See
+/// [messages between silos](crate::cluster#messages-between-silos).
 ///
 /// ```
-/// use teatro::GrainId;
+/// use teatro::grain::GrainId;
 /// use teatro::runtime::Encode;
-/// use teatro_silo::{Client, CodecOf, Route, Silo};
+/// use teatro_silo::cluster::CodecOf;
+/// use teatro_silo::silo::{Client, Route, Silo};
 ///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::placement::Anywhere)]
 /// trait LampApi {
 ///     fn switch(on: bool);
 ///     #[silo_only]
@@ -475,11 +669,12 @@ where
 /// The `#[silo_only]` message does not compile, whatever the codec:
 ///
 /// ```compile_fail,E0277
-/// use teatro::GrainId;
+/// use teatro::grain::GrainId;
 /// use teatro::runtime::Encode;
-/// use teatro_silo::{Client, CodecOf, Route, Silo};
+/// use teatro_silo::cluster::CodecOf;
+/// use teatro_silo::silo::{Client, Route, Silo};
 ///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::Anywhere)]
+/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::placement::Anywhere)]
 /// trait LampApi {
 ///     fn switch(on: bool);
 ///     #[silo_only]
@@ -617,7 +812,7 @@ where
 /// A silo's part in its cluster: who it is, how it encodes, and the grains
 /// that reach its peers. Built by [`local::network`](crate::local::network)
 /// or [`shared::network`](crate::shared::network) and returned by
-/// [`Silo::network`].
+/// [`Silo::network`]. See [join a cluster](crate::cluster#join-a-cluster).
 pub struct Network<S: Silo> {
     pub(crate) me: PeerOf<S>,
     pub(crate) codec: CodecOf<S>,
@@ -747,7 +942,8 @@ pub(crate) fn calls<S: Silo>(silo: &'static S) -> Option<&'static Host<CallsApi<
 /// What a silo needs to join a cluster, given to
 /// [`local::network`](crate::local::network) or
 /// [`shared::network`](crate::shared::network). The silo also needs a
-/// [spawner](teatro::system::SpawnApi) of that flavour to start.
+/// [spawner](teatro::system::spawn::SpawnApi) of that flavour to start. See
+/// [join a cluster](crate::cluster#join-a-cluster).
 pub struct Joining<S: Silo> {
     /// The address of this silo among its peers.
     pub me: PeerOf<S>,
