@@ -198,7 +198,7 @@ impl<T: ClockFlavor> Message for Ended<T> {
 }
 
 /// Tell `told`, once a flushed clock tells no grain any more, how many it
-/// gave up whose state ends with the silo, since it last told a drain that
+/// [lost](Told::Lost) with the silo, since it last told a drain that
 /// still listened, leaving out those that asked for no deadline since. A drain
 /// sends it once every activation retired, as those may ask the clock for
 /// deadlines until then.
@@ -222,8 +222,9 @@ impl<T: ClockFlavor> Message for Settle<T> {
 pub struct Flushed<T: ClockFlavor> {
     /// A task telling each grain the clock woke, due or not, that it is
     /// due, so that it learns its deadline again where it lives next, until
-    /// the grain [answered](Told::Answered) or can live
-    /// [nowhere](Told::Nowhere), and then sending the clock [`Ended`].
+    /// the grain [answered](Told::Answered), can live
+    /// [nowhere](Told::Nowhere) or is [lost](Told::Lost), and then sending the
+    /// clock [`Ended`].
     pub due: Vec<T::Boxed<()>>,
     /// A task that ends once the clock's sleeper ended, if it had one.
     pub sleeper: Option<T::Boxed<()>>,

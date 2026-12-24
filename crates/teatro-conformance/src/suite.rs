@@ -243,6 +243,7 @@ macro_rules! conformance_tests {
             reminders_of_many_grains_all_move_at_a_drain,
             reminders_armed_as_their_silo_drains_fire_once,
             reminders_of_a_drained_silo_with_its_own_store_are_lost,
+            drains_count_no_reminders_that_ended_before,
             reminders_of_a_drain_cut_short_still_fire_once,
             reminders_whose_hand_over_waits_past_the_window_still_fire,
             last_silos_drain_while_reminders_are_armed,

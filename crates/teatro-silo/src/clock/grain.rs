@@ -40,7 +40,7 @@ struct Entry<T: ClockFlavor> {
     /// Tells the entry apart from every other the clock held, also of the
     /// same grain.
     asking: Asking,
-    /// Whether the grain was given up with its state as its silo drains.
+    /// Whether the grain's state ends with its silo, which drains.
     lost: bool,
 }
 
@@ -74,7 +74,8 @@ struct Entry<T: ClockFlavor> {
 ///
 /// When its silo drains, the clock is sent [`Flush`](super::Flush): it ends its sleeper and
 /// hands back a task telling every grain it holds an entry for that it is
-/// due, again after each `retry` until the grain answered or was given up,
+/// due, again after each `retry` until the grain answered, was given up or
+/// is lost,
 /// when the task sends [`Ended`], again after each `retry` while the clock has
 /// no room for it, and the clock lets the entry go, or keeps
 /// that of a grain lost with its state until a drain heard of it. Each grain
@@ -95,8 +96,9 @@ struct Entry<T: ClockFlavor> {
 /// no silo that could host it, as [`Told::Nowhere`] says; any other answer, or
 /// none, starts that time anew. So a silo that comes up, or comes back with
 /// the directory, has that long to take it. Without a network no other silo
-/// exists, and the grain is given up at once. What is lost with it depends on
-/// where its state is: see [`Drained::unwoken`](crate::Drained::unwoken).
+/// exists, and the grain is given up at once. A grain whose state ends with
+/// the silo is not told at all but [lost](Told::Lost) at once: see
+/// [`Drained::unwoken`](crate::Drained::unwoken).
 ///
 /// Hosted with [`local::clock`](crate::local::clock) or
 /// [`shared::clock`](crate::shared::clock).
@@ -447,8 +449,8 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
         Ok(())
     }
 
-    /// Take [`Ended`]: let the entry go, or keep it as lost when the grain was
-    /// given up with its state, so that it counts once however often it asks
+    /// Take [`Ended`]: let the entry go, or keep it as lost when the grain's
+    /// state ends with the silo, so that it counts once however often it asks
     /// again. A grain that forgot its entry meanwhile does not count, and one
     /// that asked anew since is still being told for its new entry, which
     /// stays.
@@ -460,7 +462,7 @@ impl<T: ClockFlavor, C: Channels> Clock<T, C> {
                 .entry(slot)
                 .is_some_and(|entry| entry.asking == *asking)
         {
-            if *told != (Told::Nowhere { kept: false }) {
+            if *told != Told::Lost {
                 self.forget(hash, slot);
             } else if let Some(Some(entry)) = self.slots.get_mut(slot)
                 && !entry.lost
@@ -727,12 +729,8 @@ mod tests {
             for &asking in &self.askings {
                 if self.tasks.contains(&asking) {
                     events.extend(
-                        [
-                            Told::Answered,
-                            Told::Nowhere { kept: true },
-                            Told::Nowhere { kept: false },
-                        ]
-                        .map(|told| Event::Ended(asking, told)),
+                        [Told::Answered, Told::Nowhere, Told::Lost]
+                            .map(|told| Event::Ended(asking, told)),
                     );
                 }
             }
@@ -787,11 +785,11 @@ mod tests {
                     task.map(|task| self.tasks.remove(task));
                     let wake: Box<dyn Wake<Local>> = Box::new(Numbered(1));
                     self.clock.ended(&Ended { wake, asking, told });
-                    let given_up = told == Told::Nowhere { kept: false };
+                    let lost = told == Told::Lost;
                     self.held = match self.held {
-                        Held::Telling(held) if held == asking && given_up => Held::Lost(held),
+                        Held::Telling(held) if held == asking && lost => Held::Lost(held),
                         Held::Telling(held) if held == asking => Held::Nothing,
-                        Held::Lost(held) if held == asking && !given_up => Held::Nothing,
+                        Held::Lost(held) if held == asking && !lost => Held::Nothing,
                         held @ (Held::Nothing | Held::Telling(_) | Held::Lost(_)) => held,
                     };
                 }

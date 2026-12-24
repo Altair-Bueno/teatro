@@ -92,7 +92,8 @@ impl<S, J: GrainInterface> Waking<S, J> {
     }
 }
 
-/// Tells a grain, as its silo drains, that it is due once some silo hosts it.
+/// Tells a grain, as its silo drains, that it is due once some silo hosts it,
+/// unless its reminders end with this silo.
 struct Telling<S: 'static, J: GrainInterface>(Waking<S, J>);
 
 /// Tells a grain that it is due, and the clock when the grain did not answer.
@@ -111,13 +112,14 @@ where
 
     async fn run(self) -> clock::Told {
         let Self(waking) = self;
+        // No other silo has the grain's table then, wherever it lives next.
+        if !Route::<J>::host(waking.silo).store_outlives_silo() {
+            return clock::Told::Lost;
+        }
         match Delivery::<F>::await_host::<J, S>(waking.silo, waking.key.clone()).await {
             Whereabouts::Somewhere => {}
             Whereabouts::Doubtful => return clock::Told::Missed,
-            Whereabouts::Nowhere => {
-                let kept = Route::<J>::host(waking.silo).store_outlives_silo();
-                return clock::Told::Nowhere { kept };
-            }
+            Whereabouts::Nowhere => return clock::Told::Nowhere,
         }
         if waking.answered::<F>().await {
             clock::Told::Answered

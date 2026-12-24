@@ -76,8 +76,8 @@ use crate::spawner::spawn_detached;
 use crate::spawner::try_spawn_detached;
 
 /// Tell the grain of `wake`, as its silo drains, that it is due, again after
-/// each `retry`, until it answered or no silo can host it: the outcome is
-/// never [`Told::Missed`].
+/// each `retry`, until it answered, no silo can host it, or it is lost: the
+/// outcome is never [`Told::Missed`].
 async fn tell_until<S: Silo, T: ClockFlavor>(
     silo: &'static S,
     wake: &T::Wake,
@@ -86,7 +86,7 @@ async fn tell_until<S: Silo, T: ClockFlavor>(
     loop {
         match wake.tell().await {
             Told::Missed => silo.binding().sleep(retry).await,
-            told @ (Told::Answered | Told::Nowhere { .. }) => return told,
+            told @ (Told::Answered | Told::Nowhere | Told::Lost) => return told,
         }
     }
 }

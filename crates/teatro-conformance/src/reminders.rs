@@ -2060,16 +2060,12 @@ pub async fn draining_clocks_tell_grains_until_no_silo_can_host_them<H: Reminder
     let (silo, running) = drainable(binding);
     let mut asked = scripted(silo, 1).await;
     let answering = async {
-        for told in [Told::Missed, Told::Missed, Told::Nowhere { kept: false }] {
+        for told in [Told::Missed, Told::Missed, Told::Nowhere] {
             answer::<H::Binding>(&mut asked, told).await;
         }
     };
     let (drained, ()) = join(running.drain(DrainConfig::default()), answering).await;
-    let expected = Drained {
-        unwoken: 1,
-        ..Drained::default()
-    };
-    assert_eq!(drained, expected);
+    assert_eq!(drained, Drained::default());
     let again = <H::Binding as Binding>::Channels::recv(&mut asked).await;
     assert!(again.is_none(), "the clock told a grain it gave up");
 }
@@ -2080,11 +2076,7 @@ pub async fn draining_clocks_tell_grains_until_no_silo_can_host_them<H: Reminder
 pub async fn drains_hear_of_grains_that_ask_a_draining_clock<H: ReminderHarness>(
     binding: H::Binding,
 ) {
-    for (told, unwoken) in [
-        (Told::Answered, 0),
-        (Told::Nowhere { kept: true }, 0),
-        (Told::Nowhere { kept: false }, 1),
-    ] {
+    for (told, unwoken) in [(Told::Answered, 0), (Told::Nowhere, 0), (Told::Lost, 1)] {
         let (silo, running) = drainable(binding.clone());
         let mut first = scripted(silo, 1).await;
         let answering = async {
@@ -2117,7 +2109,7 @@ pub async fn drains_count_grains_given_up_once_and_only_while_they_want_a_deadli
 >(
     binding: H::Binding,
 ) {
-    let nowhere = Told::Nowhere { kept: false };
+    let lost = Told::Lost;
     for (forgets, unwoken) in [(false, 1), (true, 0)] {
         let (silo, running) = drainable(binding.clone());
         let mut first = scripted(silo, 1).await;
@@ -2128,9 +2120,9 @@ pub async fn drains_count_grains_given_up_once_and_only_while_they_want_a_deadli
             let late = handed_over(silo).await;
             let mut other = scripted(silo, 2).await;
             // Each ends once the clock was sent how it went.
-            join(join_all(early), answer::<H::Binding>(&mut first, nowhere)).await;
+            join(join_all(early), answer::<H::Binding>(&mut first, lost)).await;
             let _asked = scripted(silo, 1).await;
-            join(join_all(late), answer::<H::Binding>(&mut first, nowhere)).await;
+            join(join_all(late), answer::<H::Binding>(&mut first, lost)).await;
             if forgets {
                 let forget = WakeAt::<Local> {
                     at: None,
@@ -2138,9 +2130,8 @@ pub async fn drains_count_grains_given_up_once_and_only_while_they_want_a_deadli
                 };
                 assert_eq!(ask_clock(silo, forget).await, Ok(Ok(())));
             }
-            let sent = telling.map(|telling| {
-                <H::Binding as Binding>::Channels::try_send(&telling, nowhere).is_ok()
-            });
+            let sent = telling
+                .map(|telling| <H::Binding as Binding>::Channels::try_send(&telling, lost).is_ok());
             assert_eq!(sent, Some(true), "the drain stopped telling the grain");
             answer::<H::Binding>(&mut other, Told::Answered).await;
         };
@@ -2182,16 +2173,16 @@ pub async fn draining_clocks_start_no_sleeper_for_a_late_miss<H: ReminderHarness
 pub async fn later_drains_report_the_reminders_an_earlier_one_left<H: ReminderHarness>(
     binding: H::Binding,
 ) {
-    let nowhere = Told::Nowhere { kept: false };
+    let lost = Told::Lost;
     let (silo, running) = drainable(binding);
     let mut early = scripted(silo, 1).await;
     let mut late = scripted(silo, 2).await;
     let window = DrainConfig::builder().window(Some(SETTLED)).build();
-    let answering = answer::<H::Binding>(&mut early, nowhere);
+    let answering = answer::<H::Binding>(&mut early, lost);
     let (cut, ()) = join(running.drain(window), answering).await;
     assert!(cut.cut_short, "the drain did not wait for the second grain");
     assert_eq!(cut.unwoken, 0, "a cut drain counted what it left out");
-    let answering = answer::<H::Binding>(&mut late, nowhere);
+    let answering = answer::<H::Binding>(&mut late, lost);
     let (drained, ()) = join(running.drain(DrainConfig::default()), answering).await;
     let expected = Drained {
         unwoken: 2,

@@ -496,6 +496,7 @@ use reminders::cluster::time;
 use reminders::draining::DRAINED;
 use reminders::draining::MANY;
 use reminders::draining::clock_handed_over;
+pub use reminders::draining::drains_count_no_reminders_that_ended_before;
 pub use reminders::draining::drains_count_the_wait_for_a_silo_from_when_the_directory_answers;
 pub use reminders::draining::drains_free_grains_whose_release_was_lost;
 pub use reminders::draining::drains_keep_reminders_while_the_directory_is_silent;

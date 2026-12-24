@@ -392,10 +392,10 @@ pub async fn reminders_armed_as_their_silo_drains_fire_once<H: Harness>(binding:
     );
 }
 
-/// A known limitation of stores of each silo's own: a drain hands the
-/// reminders of the drained silo's reminder grains over, but their tables stay
-/// in that silo's store, so the reminder grain woken on the next silo
-/// finds none, the reminders never fire, and nothing is left behind there.
+/// A known limitation of stores of each silo's own: the tables of the drained
+/// silo's reminder grains stay in that silo's store, so the reminders never
+/// fire, although another silo could host the grain. The drain counts the
+/// grain, and leaves nothing behind on the other silo.
 pub async fn reminders_of_a_drained_silo_with_its_own_store_are_lost<H: Harness>(
     binding: H::Binding,
 ) {
@@ -404,7 +404,12 @@ pub async fn reminders_of_a_drained_silo_with_its_own_store_are_lost<H: Harness>
     let due = REMINDER_PERIOD * 30;
     time(right, 205, "once", adding(due, None, 1)).await;
     assert_eq!(reminders_held(right, 205).await, Some(RIGHT));
-    drain_fully(&running).await;
+    let drained = running.drain(DrainConfig::default()).await;
+    let expected = Drained {
+        unwoken: 1,
+        ..Drained::default()
+    };
+    assert_eq!(drained, expected);
     clock_handed_over(right).await;
     binding.sleep(due * 2).await;
     assert_eq!(
@@ -413,6 +418,34 @@ pub async fn reminders_of_a_drained_silo_with_its_own_store_are_lost<H: Harness>
         "the reminder moved without its store"
     );
     reminders_gone(&binding, left, 205).await;
+}
+
+/// With a store of each silo's own, a drain counts the grain whose reminder is
+/// still armed, and neither one whose last reminder was stopped nor one whose
+/// one-shot fired.
+pub async fn drains_count_no_reminders_that_ended_before<H: Harness>(binding: H::Binding) {
+    let (_left, right, running) = per_silo_cluster::<H>(binding.clone(), None);
+    let right = Client::new(right);
+    time(right, 212, "armed", adding(DRAINED * 100, None, 1)).await;
+    time(right, 213, "stopped", adding(DRAINED * 100, None, 1)).await;
+    time(right, 214, "fired", adding(REMINDER_PERIOD, None, 1)).await;
+    for key in [212, 213] {
+        assert_eq!(reminders_held(right, key).await, Some(RIGHT));
+    }
+    time(right, 213, "stopped", Stop).await;
+    assert!(
+        eventually(&binding, || async {
+            count(right, 214).await == Ok(1) && clock_slots(right).await == Ok(1)
+        })
+        .await,
+        "the clock kept the entry of a reminder that ended"
+    );
+    let drained = running.drain(DrainConfig::default()).await;
+    let expected = Drained {
+        unwoken: 1,
+        ..Drained::default()
+    };
+    assert_eq!(drained, expected);
 }
 
 /// A drain cut short by its window while the reminder grains of the

@@ -54,7 +54,8 @@ pub trait Wake<K: ClockFlavor>: Any {
 
     /// The task telling the grain, as its silo drains, that it is due once
     /// some silo hosts it, and waiting until the grain answered, or no silo
-    /// can host it, or that is in doubt. It sends the clock nothing.
+    /// can host it, or that is in doubt. A grain whose state ends with the silo
+    /// is not told, but [lost](Told::Lost) at once. It sends the clock nothing.
     fn tell(&self) -> K::Boxed<Told>;
 
     /// Another [`Wake`] of the same grain.
@@ -80,12 +81,12 @@ pub enum Told {
     Missed,
     /// Every answer of the directory during a whole response timeout named no
     /// silo that could host it; or the silo has no network, and so no other
-    /// to host the grain.
-    Nowhere {
-        /// Whether the grain's state
-        /// [outlives this silo](crate::Stores::outlives_silo).
-        kept: bool,
-    },
+    /// to host the grain. Its state outlives the silo, so nothing is lost.
+    Nowhere,
+    /// It was not told, as its state
+    /// [ends with this silo](crate::Stores::outlives_silo): no other silo can
+    /// have it.
+    Lost,
 }
 
 /// Settings of a silo's [`Clock`].

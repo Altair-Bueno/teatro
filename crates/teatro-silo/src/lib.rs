@@ -85,7 +85,7 @@
 //! messages and [`CallInto`](teatro::CallInto) outcomes on their way to other
 //! silos. Only a clean drain says that the process may stop without losing
 //! more. That goes for each of several drains that ran at once, except for
-//! reminders: a grain given up with them is told only to the drains that wait
+//! reminders: a grain that lost them is told only to the drains that wait
 //! for the silo's [clock](Clock) right then, so look at the
 //! [`unwoken`](Drained::unwoken) of all of them.
 //!
@@ -103,11 +103,10 @@
 //!   lost if the process stops first.
 //! - [`unsaved`](Drained::unsaved): activations that lost deferred turns,
 //!   although their callers saw them succeed. Nor is it told of these.
-//! - [`unwoken`](Drained::unwoken): grains with [reminders](Reminders) that no
-//!   silo could take, as when the last one drains, whose reminders are lost
-//!   with a store that ends with this silo; a store that outlives it keeps them
-//!   until a silo that hosts them [looks through it](Lookout), and leaves the
-//!   drain clean.
+//! - [`unwoken`](Drained::unwoken): grains whose [reminders](Reminders) are
+//!   lost with a store that ends with this silo, whichever silo hosts them
+//!   next; a store that outlives it keeps those no silo could take until a silo
+//!   that hosts them [looks through it](Lookout), and leaves the drain clean.
 //!
 //! No drain covers a message that the silo itself sends to a pinned or
 //! stateless grain of its own after the drain's last look, or that such a grain

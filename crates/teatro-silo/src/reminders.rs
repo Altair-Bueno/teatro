@@ -309,12 +309,15 @@ enum Told {
 /// reminder grain, but starts and stops its reminders all the same; where no
 /// silo can host the grain, a start is answered with an error.
 ///
-/// When its silo drains, the silo's clock tells it that it is due, until it
-/// answers, and that `Due` reaches it on the silo where it lives next, whose
-/// clock it then tells its deadline: with a store all silos share, its
-/// reminders keep firing there on schedule, a firing that fell due during the
-/// move late by at most the move, and with a store of each silo's own they are
-/// lost with the table. A silo that is fenced keeps its clock: its
+/// When its silo drains, and its store outlives the silo, the silo's clock
+/// tells it that it is due, until it answers, and that `Due` reaches it on the
+/// silo where it lives next, whose clock it then tells its deadline: with a
+/// store all silos share, its reminders keep firing there on schedule, a firing
+/// that fell due during the move late by at most the move. With a store that
+/// ends with the silo they are lost with the table: nobody is told, and the
+/// drain counts the grain as [`unwoken`](crate::Drained::unwoken).
+///
+/// A silo that is fenced keeps its clock: its
 /// `Due`s wait out the fence, up to the silo's response timeout, and reach the
 /// grain where it lives next. A `Due` is a call, and one the grain did not
 /// answer, given up on its way or answered too late, is sent again after the
@@ -335,9 +338,9 @@ enum Told {
 /// the directory, nor one that no silo could host for a whole response
 /// timeout while its silo drained, as when the last silo that hosts its grain
 /// drains, whichever others reach the grain, or a silo has no network. With a
-/// store that ends with the silo its reminders are lost, and a drain counts the
-/// grain as [`unwoken`](crate::Drained::unwoken). With one that outlives it they stay
-/// in the store, and the drain is clean. The [`Lookout`](crate::Lookout) of
+/// store that ends with the silo its reminders are lost. With one that outlives
+/// it they stay in the store, and the drain is clean. The
+/// [`Lookout`](crate::Lookout) of
 /// any silo that hosts the grain and reads that store finds them there, as
 /// it starts and at each later look, and they fire, those that fell due
 /// meanwhile late: a periodic reminder once for all the periods it missed. See

@@ -141,25 +141,25 @@ pub struct Drained {
     /// may not. The messages of a grain this silo [shares](Host::share) count,
     /// whichever silo they came from.
     pub unfinished: usize,
-    /// How many grains with [reminders](crate::Reminders) were given up, losing
-    /// every reminder of each: for a whole response timeout the directory named
-    /// no silo that could host the grain that keeps them, and their table is
-    /// in a store that [ends with this silo](crate::Stores::outlives_silo). A
-    /// silo without a network, which no other silo can stand in for, gives
-    /// them up at once. It counts grains, not reminders.
+    /// How many grains lost every [reminder](crate::Reminders) they had here,
+    /// as their table is in a store that
+    /// [ends with this silo](crate::Stores::outlives_silo), whether or not
+    /// another silo hosts them next. It counts grains, not reminders.
     ///
     /// Not counted are those whose table outlives the silo, as nothing is
     /// lost: they fire once a silo that hosts them
-    /// [finds](crate::Lookout) them there. Nor are those that another silo
-    /// took over without the table, which stayed in this silo's store,
-    /// although their reminders are lost: a clean drain does not say that such
-    /// reminders live on.
+    /// [finds](crate::Lookout) them there.
     ///
-    /// A drain [cut short](Self::cut_short) by its window while grains were
-    /// still being told of their reminders leaves out those given up until
-    /// then. The next drain waits for the others, and counts both. Of drains
-    /// that run at once, only those that wait for the grains as the last is
-    /// given up count them.
+    /// What counts is that the table here still holds a reminder. So does one
+    /// with a one-shot that ran, if its acknowledgement had not come back
+    /// before the grain keeping the table retired, and one with a reminder
+    /// whose stop another silo took. A grain whose last reminder ended counts
+    /// too if the silo's clock had no room to hear of that.
+    ///
+    /// A drain [cut short](Self::cut_short) by its window before it heard the
+    /// count leaves the grains to the next one, which counts them. Of drains
+    /// that run at once, only those that wait for the clock as it tells the
+    /// count have them.
     pub unwoken: usize,
     /// How many messages the silo's [persistent channel](crate::local::channel)
     /// still kept in its log as the drain returned, at most: a grain may have
@@ -271,7 +271,7 @@ impl<S: Silo> Running<S> {
     /// a whole response timeout named none. So the last silo of a cluster
     /// drains too, while a directory that never answers holds up a drain
     /// without a window. A silo without a network gives them up at once. Those
-    /// whose reminders end with the silo are reported as
+    /// whose reminders end with the silo are not handed over, but reported as
     /// [`unwoken`](Drained::unwoken).
     ///
     /// The drain then waits for the turns that stateless grains run for
