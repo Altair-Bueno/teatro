@@ -67,6 +67,7 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
+use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Continue;
 use crate::host::DeadlineReceiver;
@@ -99,9 +100,94 @@ struct Arrival<S: Silo> {
     passage: Passage<S>,
 }
 
-/// What delivers a request, outcome or topic item for a grain of `I`, as its
-/// [`Attempt`] says.
+/// A request `R` that arrived, and where its outcome goes.
+type Asked<R, S> = (R, Sink<S>);
+
+/// Why a grain of `I` did not get the request `R`, which it hands back.
+type Undelivered<I, S, R> = Refusal<I, S, Asked<R, S>>;
+
+/// What delivering a frame goes by, wherever its grain moves meanwhile.
+struct Terms<S: Silo> {
+    header: Header,
+    origin: PeerOf<S>,
+    need: Need,
+    /// Whether the frame is needed here: the sender of one that does not wait
+    /// here keeps it.
+    pressing: Need,
+    patience: Patience,
+    /// Whether the frame waits here for its grain.
+    waits: bool,
+    /// Whether the peer is told that its grain has no room.
+    declines: bool,
+    /// Whether the peer waits to hear that this silo took the frame.
+    awaited: bool,
+}
+
+impl<S: Silo> Terms<S> {
+    fn of(arrival: &Arrival<S>) -> Self {
+        let (silo, frame, peer) = (arrival.silo, &arrival.frame, &arrival.peer);
+        let (header, need) = (frame.header, need_of::<S>(frame));
+        let awaited = arrival.receipt.awaited().is_some();
+        let waits = arrival.attempt.again() || !awaited;
+        let foreign = silo.network().is_none_or(|network| network.me != *peer);
+        let call = matches!(header.kind, Kind::Call(_));
+        let declines = !waits && (call || (foreign && header.kind == Kind::Send));
+        Self {
+            header,
+            origin: frame.peer.as_ref().unwrap_or(peer).clone(),
+            need,
+            pressing: if waits { need } else { Need::Needed },
+            patience: if declines && foreign && arrival.times.leave.is_none() {
+                Patience::Hasty
+            } else {
+                Patience::Refuse
+            },
+            waits,
+            declines,
+            awaited,
+        }
+    }
+
+    /// [Give up](give_up) the frame for `loss`.
+    fn lost(&self, silo: &'static S, loss: Loss, sink: Sink<S>, receipt: Sink<S>) {
+        let why = (self.need, loss);
+        give_up(silo, (self.header, &self.origin), why, sink, receipt);
+    }
+
+    /// What to decline the frame with, and the sink of its outcome, if its peer
+    /// is to keep it after this `refusal`, which is handed back otherwise.
+    fn declined<J: GrainInterface, R>(
+        &self,
+        refusal: Undelivered<J, S, R>,
+    ) -> Result<Undelivered<J, S, R>, (crate::Declined, Sink<S>)> {
+        let call = matches!(self.header.kind, Kind::Call(_));
+        match refusal {
+            Refusal::Fenced(lapse_in, _, (_, sink)) if !self.waits => {
+                Err((crate::Declined::Fenced(lapse_in), sink))
+            }
+            Refusal::Full((_, sink)) if self.declines => Err((crate::Declined::Full, sink)),
+            Refusal::Refused((_, sink)) | Refusal::Full((_, sink)) | Refusal::Ended((_, sink))
+                if self.awaited && (self.declines || !call) =>
+            {
+                Err((crate::Declined::Busy, sink))
+            }
+            refusal @ (Refusal::Remote(..)
+            | Refusal::Fenced(..)
+            | Refusal::Refused(_)
+            | Refusal::Full(_)
+            | Refusal::Ended(_)) => Ok(refusal),
+        }
+    }
+}
+
+/// What delivers a request, outcome or topic item for a grain of `I` that
+/// arrived, or that this silo retries, as its [`Attempt`] says.
 pub(crate) struct Delivering<I, S: Silo>(Arrival<S>, PhantomData<fn() -> I>);
+
+/// What delivers a message that the calls grain [lets](Attempt::Allowed) leave
+/// again to its grain of `I`: a job of its own, so that a frame that arrives
+/// has no room to pay for what only this one keeps.
+pub(crate) struct Leaving<I, S: Silo>(Arrival<S>, PhantomData<fn() -> I>);
 
 /// What [hands](Deliveries::attempted) an attempt of a persistent channel,
 /// which arrived when it says, to its grain of `I`.
@@ -116,14 +202,22 @@ where
 {
     type Output = ();
 
-    async fn run(self) {
-        let arrival = self.0;
-        match arrival.attempt {
-            Attempt::First { .. } => Deliveries::<F, I, S>::inbound(arrival).await,
-            Attempt::Shut { .. } => Deliveries::<F, I, S>::shut_out(arrival).await,
-            Attempt::Again { .. } => Deliveries::<F, I, S>::again(arrival).await,
-            Attempt::Allowed { .. } => Deliveries::<F, I, S>::allowed(arrival).await,
-        }
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        Deliveries::<F, I, S>::inbound(self.0)
+    }
+}
+
+impl<F, I, S> Job<F> for Leaving<I, S>
+where
+    F: Joins<S> + Reaches<I, S, Mail<I, S>>,
+    I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash>,
+    S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
+    CodecOf<S>: Decode<I::Key>,
+{
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        Deliveries::<F, I, S>::allowed(self.0)
     }
 }
 
@@ -145,6 +239,7 @@ duplicate! {
     [
         job;
         [Delivering];
+        [Leaving];
         [Offering];
     ]
     impl<I, S> Makes<job<I, S>> for Shared
@@ -161,13 +256,10 @@ duplicate! {
         Done<S>: Send,
         Stop<S>: Send,
         Envelope<CallsApi<S>, S>: Send,
-        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Mailbox<CallsApi<S>, S>: Send,
         Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Mailbox<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
         Mail<I, S>: Send,
-        Envelope<I, S, Mail<I, S>>: Send,
         Envelope<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
         Mailbox<I, S, Mail<I, S>>: Send,
         Mailbox<ActivatorApi<I, S, Mail<I, S>>, S>: Send,
@@ -182,12 +274,12 @@ duplicate! {
 
 /// A flavour whose silos `S` deliver what arrives for the grains of `I`.
 pub(crate) trait Receives<I: GrainInterface, S: Silo>:
-    Spawns<S::Binding> + Makes<Delivering<I, S>> + Makes<Offering<I, S>>
+    Spawns<S::Binding> + Makes<Delivering<I, S>> + Makes<Leaving<I, S>> + Makes<Offering<I, S>>
 {
 }
 
 impl<F, I: GrainInterface, S: Silo> Receives<I, S> for F where
-    F: Spawns<S::Binding> + Makes<Delivering<I, S>> + Makes<Offering<I, S>>
+    F: Spawns<S::Binding> + Makes<Delivering<I, S>> + Makes<Leaving<I, S>> + Makes<Offering<I, S>>
 {
 }
 
@@ -206,7 +298,7 @@ where
     /// calls grain lets leave again: wherever its grain lives now, asking the
     /// directory afresh, and waiting for room until `until` at most before it
     /// may leave again.
-    async fn allowed(arrival: Arrival<S>)
+    fn allowed(arrival: Arrival<S>) -> impl Future<Output = ()> + 'static
     where
         F: Reaches<I, S, Mail<I, S>>,
     {
@@ -219,94 +311,100 @@ where
             times,
             passage,
         } = arrival;
-        if times.over(silo.binding().now()) {
-            let what = (receipt, passage.held);
-            return Relay::<F, S>::overdue(silo, peer, frame, (attempt, times), what).await;
-        }
-        let header = frame.header;
-        let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
-        let mut turn = turn_until(silo, (&header, frame.id), &origin, times.leave);
-        let until = match attempt {
-            Attempt::Allowed { until, .. } => Some(until),
-            Attempt::First { .. } | Attempt::Shut { .. } | Attempt::Again { .. } => {
-                times.waits_until()
+        async move {
+            if times.over(silo.binding().now()) {
+                let what = (receipt, passage.held);
+                return Relay::<F, S>::overdue(silo, peer, frame, (attempt, times), what).await;
             }
-        };
-        let mut kept = attempt.held_back();
-        let need = need_of::<S>(&frame);
-        let sink = Self::sink_of(silo, &frame, &origin, times.ends, passage.held.clone());
-        let Some((key, request)) = Self::decoded(silo, &frame) else {
-            let why = (need, Loss::Undecodable);
-            return give_up(silo, (header, &origin), why, sink, receipt);
-        };
-        #[cfg(feature = "tracing")]
-        let cause = {
-            let name = <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(
-                header.message,
-            );
-            crate::trace::Cause::frame(&header, &origin, name)
-        };
-        let delivered = Delivery::<F>::deliver_to::<I, S, _, _>(
-            silo,
-            crate::cluster::routed::<I, S>,
-            key,
-            (request, sink),
-            until,
-            true,
-            true,
-            false,
-            (Patience::Refuse, need),
-            &mut kept,
-            move |key, (request, sink)| {
-                let envelope: Envelope<I, S, Mail<I, S>> =
-                    Envelope::new(key, request, sink, times.deadline);
-                #[cfg(feature = "tracing")]
-                let envelope = envelope.because(cause);
-                envelope
-            },
-        )
-        .await;
-        let Err(refusal) = delivered else {
-            return;
-        };
-        let (sink, wait, loss) = match refusal {
-            Refusal::Remote(holder, at, (_, sink)) => {
-                let to = (holder, at);
-                let copy = frame.clone();
-                match Relay::<F, S>::transmit_to::<I>(silo, to, copy, times, &mut turn).await {
-                    Handed::Taken => return sink.release(),
-                    Handed::Unconfirmed => {
-                        let why = (need, Loss::Lost);
-                        return give_up(silo, (header, &origin), why, sink, receipt);
-                    }
-                    Handed::Busy | Handed::Refused => {}
+            let header = frame.header;
+            let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
+            let mut turn = turn_until(silo, (&header, frame.id), &origin, times.leave);
+            let until = match attempt {
+                Attempt::Allowed { until, .. } => Some(until),
+                Attempt::First { .. } | Attempt::Shut { .. } | Attempt::Again { .. } => {
+                    times.waits_until()
                 }
-                (sink, Duration::ZERO, Loss::Unreachable)
-            }
-            // Not as refused, which would say that its grain is full.
-            Refusal::Fenced(lapse_in, _, (_, sink)) => {
-                (sink, lapse_in, kept.loss(Loss::Unreachable))
-            }
-            Refusal::Full((_, sink)) => {
-                // Its leave ended: it is offered no more.
-                frame.header.leave = Some(Duration::ZERO);
-                (sink, Duration::ZERO, Loss::Refused)
-            }
-            Refusal::Refused((_, sink)) | Refusal::Ended((_, sink)) => {
-                let why = (need, kept.loss(Loss::Refused));
+            };
+            let mut kept = attempt.held_back();
+            let need = need_of::<S>(&frame);
+            let sink = Self::sink_of(silo, &frame, &origin, times.ends, passage.held.clone());
+            let Some((key, request)) = Self::decoded(silo, &frame) else {
+                let why = (need, Loss::Undecodable);
                 return give_up(silo, (header, &origin), why, sink, receipt);
-            }
-        };
-        sink.release();
-        let drained = kept.drained();
-        let retry = Retry {
-            from: peer,
-            frame,
-            wait,
-            loss,
-            drained,
-        };
-        Relay::<F, S>::keep_again(silo, retry, times, passage.held, turn).await;
+            };
+            #[cfg(feature = "tracing")]
+            let cause = Self::cause(&header, &origin);
+            let delivered = Delivery::<F>::deliver_to::<I, S, _, _>(
+                silo,
+                crate::cluster::routed::<I, S>,
+                key,
+                (request, sink),
+                until,
+                true,
+                true,
+                false,
+                (Patience::Refuse, need),
+                &mut kept,
+                move |key, (request, sink)| {
+                    let envelope: Envelope<I, S, Mail<I, S>> =
+                        Envelope::new(key, request, sink, times.deadline);
+                    #[cfg(feature = "tracing")]
+                    let envelope = envelope.because(cause);
+                    envelope
+                },
+            )
+            .await;
+            let Err(refusal) = delivered else {
+                return;
+            };
+            let (sink, wait, loss) = match refusal {
+                Refusal::Remote(holder, at, (_, sink)) => {
+                    let to = (holder, at);
+                    let copy = frame.clone();
+                    match Relay::<F, S>::transmit_to::<I>(silo, to, copy, times, &mut turn).await {
+                        Handed::Taken => return sink.release(),
+                        Handed::Unconfirmed => {
+                            let why = (need, Loss::Lost);
+                            return give_up(silo, (header, &origin), why, sink, receipt);
+                        }
+                        Handed::Busy | Handed::Refused => {}
+                    }
+                    (sink, Duration::ZERO, Loss::Unreachable)
+                }
+                // Not as refused, which would say that its grain is full.
+                Refusal::Fenced(lapse_in, _, (_, sink)) => {
+                    (sink, lapse_in, kept.loss(Loss::Unreachable))
+                }
+                Refusal::Full((_, sink)) => {
+                    // Its leave ended: it is offered no more.
+                    frame.header.leave = Some(Duration::ZERO);
+                    (sink, Duration::ZERO, Loss::Refused)
+                }
+                Refusal::Refused((_, sink)) | Refusal::Ended((_, sink)) => {
+                    let why = (need, kept.loss(Loss::Refused));
+                    return give_up(silo, (header, &origin), why, sink, receipt);
+                }
+            };
+            sink.release();
+            let drained = kept.drained();
+            let retry = Retry {
+                from: peer,
+                frame,
+                wait,
+                loss,
+                drained,
+            };
+            Relay::<F, S>::keep_again(silo, retry, times, passage.held, turn).await;
+        }
+    }
+
+    /// What a grain traces as the cause of the message that `header` describes
+    /// and `origin` sent.
+    #[cfg(feature = "tracing")]
+    fn cause(header: &Header, origin: &PeerOf<S>) -> crate::trace::Cause {
+        let name =
+            <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(header.message);
+        crate::trace::Cause::frame(header, origin, name)
     }
 
     /// Deliver a request, outcome or topic item for a grain of `I` that
@@ -333,153 +431,175 @@ where
     /// one that waits here and is not [needed](need_of) is given up once the
     /// directory answered that no silo can host its grain. The silo's drains
     /// wait for all of this, and for the reply it leads to, through `passage`.
-    async fn inbound(arrival: Arrival<S>)
+    ///
+    /// A frame that a drain [shut out](Self::shuts_out) is declined as if no
+    /// silo hosted its grain, because of the drain, so that its sender looks
+    /// for another silo that does. One this silo retries [waits](Self::rested)
+    /// first, and is given up once its time ran out by then.
+    fn inbound(mut arrival: Arrival<S>) -> impl Future<Output = ()> + 'static
     where
         F: Reaches<I, S, Mail<I, S>>,
     {
-        let Arrival {
-            silo,
-            peer,
-            frame,
-            receipt,
-            attempt,
-            times,
-            passage,
-        } = arrival;
-        if times.over(silo.binding().now()) {
-            let what = (receipt, passage.held);
-            return Relay::<F, S>::overdue(silo, peer, frame, (attempt, times), what).await;
-        }
-        let (header, need, until) = (
-            frame.header,
-            need_of::<S>(&frame),
-            delivery::until(silo, times.leaves_by()),
-        );
-        let origin = frame.peer.clone().unwrap_or_else(|| peer.clone());
-        let Passage { mut entering, held } = passage;
-        let sink = Self::sink_of(silo, &frame, &origin, times.ends, held.clone());
-        let Some((mut key, request)) = Self::decoded(silo, &frame) else {
-            let why = (need, Loss::Undecodable);
-            return give_up(silo, (header, &origin), why, sink, receipt);
-        };
-        #[cfg(feature = "tracing")]
-        let name =
-            <<S as Route<I>>::Implements as DecodeMail<CodecOf<S>>>::message_name(header.message);
-        let (waits, call) = (
-            attempt.again() || receipt.awaited().is_none(),
-            matches!(header.kind, Kind::Call(_)),
-        );
-        // The sender of one that does not wait here keeps it.
-        let (pressing, foreign) = (
-            if waits { need } else { Need::Needed },
-            silo.network().is_none_or(|network| network.me != peer),
-        );
-        let declines = !waits && (call || (foreign && header.kind == Kind::Send));
-        let (mut fresh, mut kept) = (header.hops > 0 || attempt.again(), attempt.held_back());
-        let mut value = (request, sink);
-        loop {
-            #[cfg(feature = "tracing")]
-            let cause = crate::trace::Cause::frame(&header, &origin, name);
-            let patience = if declines && foreign && times.leave.is_none() {
-                Patience::Hasty
-            } else {
-                Patience::Refuse
+        let (silo, attempt, times) = (arrival.silo, arrival.attempt, arrival.times);
+        async move {
+            if Self::shuts_out(&arrival) {
+                return decline(arrival.receipt, crate::Declined::Fenced(Duration::ZERO));
+            }
+            if !Self::rested(&mut arrival).await || times.over(silo.binding().now()) {
+                let (peer, frame) = (arrival.peer, arrival.frame);
+                let what = (arrival.receipt, arrival.passage.held);
+                return Relay::<F, S>::overdue(silo, peer, frame, (attempt, times), what).await;
+            }
+            let terms = Terms::of(&arrival);
+            let until = delivery::until(silo, times.leaves_by());
+            let held = arrival.passage.held.clone();
+            let sink = Self::sink_of(silo, &arrival.frame, &terms.origin, times.ends, held);
+            let Some((mut key, request)) = Self::decoded(silo, &arrival.frame) else {
+                return terms.lost(silo, Loss::Undecodable, sink, arrival.receipt);
             };
-            let delivered = Delivery::<F>::deliver_to::<I, S, _, _>(
-                silo,
-                crate::cluster::routed::<I, S>,
-                key,
-                value,
-                times.waits_until(),
-                fresh,
-                matches!(header.kind, Kind::Send | Kind::Call(_)),
-                !fresh && super::requests::may_send_on(silo, &origin),
-                (patience, pressing),
-                &mut kept,
-                move |key, (request, sink)| {
-                    let envelope: Envelope<I, S, Mail<I, S>> =
-                        Envelope::new(key, request, sink, times.deadline);
-                    #[cfg(feature = "tracing")]
-                    let envelope = envelope.because(cause);
-                    envelope
-                },
-            )
-            .await;
-            let Err(refusal) = delivered else {
-                return took(receipt);
-            };
-            drop(matches!(refusal, Refusal::Remote(..)).then(|| entering.take()));
-            (key, value) = match refusal {
-                Refusal::Remote(holder, at, (request, sink)) if attempt.again() => {
-                    let to = (holder, at.clone());
-                    let copy = frame.clone();
-                    match Relay::<F, S>::transmit_to::<I>(silo, to, copy, times, &mut None).await {
-                        Handed::Taken => {
-                            sink.release();
-                            return took(receipt);
-                        }
-                        Handed::Unconfirmed => {
-                            let why = (need, Loss::Lost);
-                            return give_up(silo, (header, &origin), why, sink, receipt);
-                        }
-                        Handed::Busy | Handed::Refused => {}
-                    }
-                    if !delivery::wait_out(silo, Duration::ZERO, until).await {
-                        let why = (need, Loss::Unreachable);
-                        return give_up(silo, (header, &origin), why, sink, receipt);
-                    }
-                    (at, (request, sink))
+            let mut fresh = terms.header.hops > 0 || attempt.again();
+            let (mut kept, mut value) = (attempt.held_back(), (request, sink));
+            loop {
+                let to = (key, value);
+                let delivered = Self::deliver(silo, to, &terms, times, fresh, &mut kept).await;
+                let Err(refusal) = delivered else {
+                    return took(arrival.receipt);
+                };
+                if matches!(refusal, Refusal::Remote(..)) {
+                    drop(arrival.passage.entering.take());
                 }
-                Refusal::Remote(holder, at, value) if !fresh && holder == origin => (at, value),
-                Refusal::Remote(holder, _, (_, sink))
-                    if header.kind == Kind::Send && header.hops > 0 && holder == peer =>
-                {
-                    return give_up(silo, (header, &origin), (need, Loss::Lost), sink, receipt);
-                }
-                Refusal::Remote(holder, at, (_, sink)) => {
-                    let receipt = answers_for(receipt);
-                    let to = (holder, at);
-                    let sender = origin.clone();
-                    if let Err(loss) =
-                        Relay::<F, S>::forward::<I>(silo, sender, to, frame, times).await
+                let refusal = match terms.declined(refusal) {
+                    Ok(refusal) => refusal,
+                    Err((why, sink)) => {
+                        sink.release();
+                        return decline(arrival.receipt, why);
+                    }
+                };
+                (key, value) = match refusal {
+                    Refusal::Remote(holder, at, (request, sink)) if attempt.again() => {
+                        let to = (holder, at.clone());
+                        let copy = arrival.frame.clone();
+                        match Relay::<F, S>::transmit_to::<I>(silo, to, copy, times, &mut None)
+                            .await
+                        {
+                            Handed::Taken => {
+                                sink.release();
+                                return took(arrival.receipt);
+                            }
+                            Handed::Unconfirmed => {
+                                return terms.lost(silo, Loss::Lost, sink, arrival.receipt);
+                            }
+                            Handed::Busy | Handed::Refused => {}
+                        }
+                        if !delivery::wait_out(silo, Duration::ZERO, until).await {
+                            return terms.lost(silo, Loss::Unreachable, sink, arrival.receipt);
+                        }
+                        (at, (request, sink))
+                    }
+                    Refusal::Remote(holder, at, value) if !fresh && holder == terms.origin => {
+                        (at, value)
+                    }
+                    Refusal::Remote(holder, _, (_, sink))
+                        if terms.header.kind == Kind::Send
+                            && terms.header.hops > 0
+                            && holder == arrival.peer =>
                     {
-                        return give_up(silo, (header, &origin), (need, loss), sink, receipt);
+                        return terms.lost(silo, Loss::Lost, sink, arrival.receipt);
                     }
-                    sink.release();
-                    return took(receipt);
-                }
-                Refusal::Fenced(lapse_in, _, (_, sink)) if !waits => {
-                    sink.release();
-                    return decline(receipt, crate::Declined::Fenced(lapse_in));
-                }
-                Refusal::Fenced(lapse_in, at, (request, sink)) => {
-                    if !delivery::wait_out(silo, lapse_in, until).await {
-                        let why = (need, kept.loss(Loss::Refused));
-                        return give_up(silo, (header, &origin), why, sink, receipt);
+                    Refusal::Remote(holder, at, (_, sink)) => {
+                        let receipt = answers_for(arrival.receipt);
+                        let (sender, to) = (terms.origin.clone(), (holder, at));
+                        let frame = arrival.frame;
+                        if let Err(loss) =
+                            Relay::<F, S>::forward::<I>(silo, sender, to, frame, times).await
+                        {
+                            return terms.lost(silo, loss, sink, receipt);
+                        }
+                        sink.release();
+                        return took(receipt);
                     }
-                    (at, (request, sink))
-                }
-                Refusal::Full((_, sink)) if declines => {
-                    sink.release();
-                    return decline(receipt, crate::Declined::Full);
-                }
-                Refusal::Refused((_, sink))
-                | Refusal::Full((_, sink))
-                | Refusal::Ended((_, sink))
-                    if receipt.awaited().is_some() && (declines || !call) =>
-                {
-                    sink.release();
-                    return decline(receipt, crate::Declined::Busy);
-                }
-                Refusal::Refused((_, sink))
-                | Refusal::Full((_, sink))
-                | Refusal::Ended((_, sink)) => {
-                    let why = (need, kept.loss(Loss::Refused));
-                    return give_up(silo, (header, &origin), why, sink, receipt);
-                }
-            };
-            fresh = true;
+                    Refusal::Fenced(lapse_in, at, (request, sink)) => {
+                        if !delivery::wait_out(silo, lapse_in, until).await {
+                            let loss = kept.loss(Loss::Refused);
+                            return terms.lost(silo, loss, sink, arrival.receipt);
+                        }
+                        (at, (request, sink))
+                    }
+                    Refusal::Refused((_, sink))
+                    | Refusal::Full((_, sink))
+                    | Refusal::Ended((_, sink)) => {
+                        let loss = kept.loss(Loss::Refused);
+                        return terms.lost(silo, loss, sink, arrival.receipt);
+                    }
+                };
+                fresh = true;
+            }
         }
+    }
+
+    /// Offer the request to the grain `key`, as `terms` and `times` say: where
+    /// this silo remembers the grain, or where the directory says it lives if
+    /// `fresh`. `kept` learns what holds it back.
+    fn deliver(
+        silo: &'static S,
+        (key, value): (I::Key, Asked<Mail<I, S>, S>),
+        terms: &Terms<S>,
+        times: Times,
+        fresh: bool,
+        kept: &mut HeldBack,
+    ) -> impl Future<Output = Result<(), Undelivered<I, S, Mail<I, S>>>>
+    where
+        F: Reaches<I, S, Mail<I, S>>,
+    {
+        #[cfg(feature = "tracing")]
+        let cause = Self::cause(&terms.header, &terms.origin);
+        Delivery::<F>::deliver_to::<I, S, _, _>(
+            silo,
+            crate::cluster::routed::<I, S>,
+            key,
+            value,
+            times.waits_until(),
+            fresh,
+            matches!(terms.header.kind, Kind::Send | Kind::Call(_)),
+            !fresh && super::requests::may_send_on(silo, &terms.origin),
+            (terms.patience, terms.pressing),
+            kept,
+            move |key, (request, sink)| {
+                let envelope: Envelope<I, S, Mail<I, S>> =
+                    Envelope::new(key, request, sink, times.deadline);
+                #[cfg(feature = "tracing")]
+                let envelope = envelope.because(cause);
+                envelope
+            },
+        )
+    }
+
+    /// Whether a drain [shut](Attempt::Shut) this silo to the frame, whose
+    /// grain this silo pins, pools or hosts stateless.
+    fn shuts_out(arrival: &Arrival<S>) -> bool {
+        if !matches!(arrival.attempt, Attempt::Shut { .. }) {
+            return false;
+        }
+        let silo = arrival.silo;
+        let key = silo
+            .network()
+            .and_then(|network| network.codec.decode(arrival.frame.key.as_ref()).ok());
+        let host = crate::cluster::routed::<I, S>(silo);
+        key.is_some_and(|key| host.is_some_and(|host| host.keeps(silo, &key)))
+    }
+
+    /// Wait as long as a frame that this silo [retries](Attempt::Again) does
+    /// first: `false` once its time ran out by then. No other frame waits.
+    async fn rested(arrival: &mut Arrival<S>) -> bool {
+        let (silo, attempt, times) = (arrival.silo, arrival.attempt, arrival.times);
+        if !matches!(attempt, Attempt::Again { .. }) {
+            return true;
+        }
+        let rested = rest(silo, attempt, times.leaves_by()).await.is_ok();
+        if rested {
+            times.stamp(silo.binding().now(), &mut arrival.frame.header);
+        }
+        rested
     }
 
     /// Where the outcome of the request in `frame` from `origin` goes: back to
@@ -562,51 +682,6 @@ where
             ) => return None,
         };
         Some((key, request.ok()?))
-    }
-
-    /// [`inbound`](Self::inbound), for a frame of a kind that a drain
-    /// [shut](Attempt::Shut) the silo to: one for a grain that this silo pins,
-    /// pools or hosts stateless is declined as if no silo hosted the grain,
-    /// because of the drain, so that its sender looks for another silo that
-    /// does.
-    async fn shut_out(arrival: Arrival<S>)
-    where
-        F: Reaches<I, S, Mail<I, S>>,
-    {
-        let silo = arrival.silo;
-        let kept = {
-            let key = silo
-                .network()
-                .and_then(|network| network.codec.decode(arrival.frame.key.as_ref()).ok());
-            let host = crate::cluster::routed::<I, S>(silo);
-            key.is_some_and(|key| host.is_some_and(|host| host.keeps(silo, &key)))
-        };
-        if kept {
-            return decline(arrival.receipt, crate::Declined::Fenced(Duration::ZERO));
-        }
-        Self::inbound(arrival).await;
-    }
-
-    /// [`inbound`](Self::inbound), for a frame this silo retries, which waits
-    /// first, as `attempt` says: once its time ran out by then, it is given up.
-    async fn again(mut arrival: Arrival<S>)
-    where
-        F: Reaches<I, S, Mail<I, S>>,
-    {
-        let (silo, attempt, times) = (arrival.silo, arrival.attempt, arrival.times);
-        if rest(silo, attempt, times.leaves_by()).await.is_err() {
-            let Arrival {
-                peer,
-                frame,
-                receipt,
-                passage,
-                ..
-            } = arrival;
-            let what = (receipt, passage.held);
-            return Relay::<F, S>::overdue(silo, peer, frame, (attempt, times), what).await;
-        }
-        times.stamp(silo.binding().now(), &mut arrival.frame.header);
-        Self::inbound(arrival).await;
     }
 
     /// Hand the attempt in `frame`, which `peer` sent and which `arrived`
@@ -826,6 +901,8 @@ where
     };
     let task = if offers {
         F::task(Offering::<I, S>(arrival, silo.binding().now(), PhantomData))
+    } else if matches!(attempt, Attempt::Allowed { .. }) {
+        F::task(Leaving::<I, S>(arrival, PhantomData))
     } else {
         F::task(Delivering::<I, S>(arrival, PhantomData))
     };
