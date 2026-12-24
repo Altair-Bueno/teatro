@@ -42,7 +42,7 @@ pub(crate) fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
     let ident = &input.ident;
     let (impl_generics, params, bounds) = generics.split_for_impl();
     Ok(quote! {
-        impl #impl_generics #krate::Message for #ident #params #bounds {
+        impl #impl_generics #krate::grain::Message for #ident #params #bounds {
             const NAME: &'static str = #name;
             #ttl
             type Reply = #reply;

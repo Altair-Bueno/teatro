@@ -97,13 +97,13 @@ fn adapters(input: &DeriveInput, flavor: Flavor, parts: &Parts<'_>) -> TokenStre
     let Parts { krate, reads, .. } = parts;
     let (handle, query, send) = match flavor {
         Flavor::Local => (
-            quote!(#krate::LocalHandle),
-            quote!(#krate::LocalQuery),
+            quote!(#krate::grain::LocalHandle),
+            quote!(#krate::grain::LocalQuery),
             None,
         ),
         Flavor::Shared => (
-            quote!(#krate::Handle),
-            quote!(#krate::Query),
+            quote!(#krate::grain::Handle),
+            quote!(#krate::grain::Query),
             Some(quote!(+ ::core::marker::Send)),
         ),
     };
@@ -114,7 +114,7 @@ fn adapters(input: &DeriveInput, flavor: Flavor, parts: &Parts<'_>) -> TokenStre
         let mut generics = input.generics.clone();
         generics.params.push(parse_quote!(#cx));
         let predicates = &mut generics.make_where_clause().predicates;
-        predicates.push(parse_quote!(#message: #krate::Message));
+        predicates.push(parse_quote!(#message: #krate::grain::Message));
         predicates.push(parse_quote!(Self: #query<#message, #cx> #send));
         let (impl_generics, _, bounds) = generics.split_for_impl();
         quote! {
@@ -126,8 +126,8 @@ fn adapters(input: &DeriveInput, flavor: Flavor, parts: &Parts<'_>) -> TokenStre
                     cx: &mut #cx,
                 ) -> impl ::core::future::Future<
                     Output = ::core::result::Result<
-                        <#message as #krate::Message>::Reply,
-                        <Self as #krate::Grain>::Error,
+                        <#message as #krate::grain::Message>::Reply,
+                        <Self as #krate::grain::Grain>::Error,
                     >,
                 > #send {
                     #query::<#message, #cx>::query(&*self, msg, cx)
@@ -172,23 +172,23 @@ pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream>
     let Options { krate, .. } = options(input)?;
     let krate = krate.path();
     let runtime = quote!(#krate::runtime);
-    let own: Type = parse_quote!(<Self as #krate::Grain>::Interface);
+    let own: Type = parse_quote!(<Self as #krate::grain::Grain>::Interface);
     let mut mailbox = quote!(::core::convert::Infallible);
     let mut implements = quote!(::core::convert::Infallible);
     for interface in core::iter::once(&own).chain(&also).rev() {
-        mailbox = quote!(#runtime::Also<<#interface as #krate::GrainInterface>::Request, #mailbox>);
+        mailbox = quote!(#runtime::Also<<#interface as #krate::grain::GrainInterface>::Request, #mailbox>);
         implements = quote!(#runtime::Also<#interface, #implements>);
     }
     let mut generics = input.generics.clone();
     generics
         .make_where_clause()
         .predicates
-        .push(parse_quote!(Self: #krate::Grain));
+        .push(parse_quote!(Self: #krate::grain::Grain));
     let (impl_generics, params, bounds) = generics.split_for_impl();
     let grain = &input.ident;
     Ok(quote! {
         #[doc(hidden)]
-        impl #impl_generics #krate::Interfaces for #grain #params #bounds {
+        impl #impl_generics #krate::grain::Interfaces for #grain #params #bounds {
             type Mailbox = #mailbox;
             type Implements = #implements;
         }
@@ -225,13 +225,13 @@ impl<'a> Parts<'a> {
             Flavor::Local => (
                 quote!(#runtime::LocalDispatch),
                 quote!(#runtime::LocalServe),
-                quote!(#krate::LocalQuery),
+                quote!(#krate::grain::LocalQuery),
                 None,
             ),
             Flavor::Shared => (
                 quote!(#runtime::Dispatch),
                 quote!(#runtime::Serve),
-                quote!(#krate::Query),
+                quote!(#krate::grain::Query),
                 Some(quote!(+ ::core::marker::Send)),
             ),
         };
@@ -240,7 +240,7 @@ impl<'a> Parts<'a> {
         generics.params.push(parse_quote!(#cx));
         let responder = args::fresh("R", &generics);
         generics.params.push(parse_quote!(#responder));
-        let own: Type = parse_quote!(<Self as #krate::Grain>::Interface);
+        let own: Type = parse_quote!(<Self as #krate::grain::Grain>::Interface);
         let declared = Turns::Declared.marker(krate);
         let interfaces: Vec<(Type, TokenStream)> = core::iter::once((own, turns.marker(krate)))
             .chain(
@@ -251,16 +251,16 @@ impl<'a> Parts<'a> {
             .map(|(interface, mode)| (interface, quote!(#serve<Self, #cx, #responder, #mode>)))
             .collect();
         let predicates = &mut generics.make_where_clause().predicates;
-        predicates.push(parse_quote!(Self: #krate::Grain));
+        predicates.push(parse_quote!(Self: #krate::grain::Grain));
         for (interface, serving) in &interfaces {
             predicates.push(parse_quote!(#interface: #serving));
         }
         for message in &reads {
-            predicates.push(parse_quote!(#message: #krate::Message));
+            predicates.push(parse_quote!(#message: #krate::grain::Message));
             predicates.push(parse_quote!(Self: #query<#message, #cx>));
             predicates.push(parse_quote!(#responder: #runtime::Respond<#message>));
             predicates.push(parse_quote!(
-                <<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request:
+                <<Self as #krate::grain::Grain>::Interface as #krate::grain::GrainInterface>::Request:
                     #runtime::Holds<#message>
             ));
         }
@@ -269,9 +269,9 @@ impl<'a> Parts<'a> {
             predicates.push(parse_quote!(#cx: ::core::marker::Send));
             predicates.push(parse_quote!(#responder: ::core::marker::Send));
             let mailbox: Type = if also.is_some() {
-                parse_quote!(<Self as #krate::Interfaces>::Mailbox)
+                parse_quote!(<Self as #krate::grain::Interfaces>::Mailbox)
             } else {
-                parse_quote!(<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request)
+                parse_quote!(<<Self as #krate::grain::Grain>::Interface as #krate::grain::GrainInterface>::Request)
             };
             predicates.push(parse_quote!(#mailbox: ::core::marker::Send));
             for message in &reads {
@@ -286,7 +286,7 @@ impl<'a> Parts<'a> {
                 #[doc(hidden)]
                 impl #impl_generics #dispatch<#cx, #responder> for #grain #params #bounds
             },
-            error: quote!(<Self as #krate::Grain>::Error),
+            error: quote!(<Self as #krate::grain::Grain>::Error),
             runtime,
             send,
             interfaces,
@@ -315,7 +315,7 @@ impl<'a> Parts<'a> {
         let Self { runtime, krate, .. } = self;
         let held = self.reads.iter().map(|message| {
             quote! {
-                <<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request
+                <<<Self as #krate::grain::Grain>::Interface as #krate::grain::GrainInterface>::Request
                     as #runtime::Holds<#message>>::holds(#request)
             }
         });
@@ -345,7 +345,7 @@ impl<'a> Parts<'a> {
         }
         self.reads.iter().rev().fold(asked, |otherwise, message| {
             quote! {
-                match <<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request
+                match <<<Self as #krate::grain::Grain>::Interface as #krate::grain::GrainInterface>::Request
                     as #runtime::Holds<#message>>::take(request)
                 {
                     ::core::result::Result::Ok(msg) => ::core::result::Result::Ok(
@@ -385,7 +385,7 @@ fn single(parts: &Parts<'_>) -> TokenStream {
         ..
     } = parts;
     let own = parts.serving(0);
-    let request = quote!(<<Self as #krate::Grain>::Interface as #krate::GrainInterface>::Request);
+    let request = quote!(<<Self as #krate::grain::Grain>::Interface as #krate::grain::GrainInterface>::Request);
     let access = parts.access(0, &quote!(request));
     let query = if parts.reads.is_empty() {
         quote! {
@@ -452,7 +452,7 @@ fn union(parts: &Parts<'_>) -> TokenStream {
         responder,
         ..
     } = parts;
-    let mailbox = quote!(<Self as #krate::Interfaces>::Mailbox);
+    let mailbox = quote!(<Self as #krate::grain::Interfaces>::Mailbox);
     let mut never = quote!(never);
     for _ in interfaces {
         never = quote!(#runtime::Also::There(#never));

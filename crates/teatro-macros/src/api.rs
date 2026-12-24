@@ -270,7 +270,7 @@ fn message(
             #derive
             #vis struct #ident #body
 
-            impl #krate::Message for #ident {
+            impl #krate::grain::Message for #ident {
                 const NAME: &'static str = #wire_name;
                 #ttl
                 type Reply = #reply;
@@ -354,7 +354,7 @@ fn identity(args: &mut Args, span: Span) -> syn::Result<(TokenStream, Naming)> {
     let placement = args::required(args.placement.take(), span, "#[interface(placement = P)]")?;
     let krate = args.krate.path();
     let params = args.params.as_ref().map(|params| {
-        quote! { const PARAMS: &'static [#krate::InterfaceId] = #params; }
+        quote! { const PARAMS: &'static [#krate::wire::InterfaceId] = #params; }
     });
     let lane = args.lane.then(|| quote! { const LANE: bool = true; });
     let naming = if let Expr::Lit(ExprLit {
@@ -404,7 +404,7 @@ fn identity_private(args: &Args, item: &ItemTrait) -> syn::Result<(TokenStream, 
             const NAME: &'static str = ::core::concat!(::core::module_path!(), #name);
             const VERSION: u16 = 1;
             type Key = ::core::convert::Infallible;
-            type Placement = #krate::SiloOnly;
+            type Placement = #krate::placement::SiloOnly;
         },
         Naming::Private(item.ident.to_string()),
     ))
@@ -514,7 +514,7 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
             #never
         }
 
-        impl #impl_generics #krate::GrainInterface for #interface #bounds {
+        impl #impl_generics #krate::grain::GrainInterface for #interface #bounds {
             #identity
             type Request = #request #params;
         }
@@ -539,7 +539,7 @@ fn catalog(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
         generics,
         ..
     } = names;
-    let runtime = quote!(#krate::runtime);
+    let formats = quote!(#krate::wire);
     let (impl_generics, _, bounds) = generics.split_for_impl();
     let each = entries.iter().map(|Entry { variant, read, .. }| {
         let message = &variant.message;
@@ -549,13 +549,13 @@ fn catalog(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
             Wire::SiloOnly => quote!(SiloOnly),
         };
         quote! {
-            #runtime::MessageInfo::of::<#message>(#runtime::Reach::#reach, #read)
+            #formats::MessageInfo::of::<#message>(#formats::Reach::#reach, #read)
         }
     });
     quote! {
         #[doc(hidden)]
-        impl #impl_generics #runtime::Catalog for #interface #bounds {
-            const MESSAGES: &'static [#runtime::MessageInfo] = &[#(#each),*];
+        impl #impl_generics #formats::Catalog for #interface #bounds {
+            const MESSAGES: &'static [#formats::MessageInfo] = &[#(#each),*];
         }
     }
 }
@@ -576,9 +576,9 @@ fn accepts(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
          }| {
             let (ident, message) = (&variant.ident, &variant.message);
             let takes = if *callback {
-                quote!(#krate::Receives)
+                quote!(#krate::grain::Receives)
             } else {
-                quote!(#krate::Accepts)
+                quote!(#krate::grain::Accepts)
             };
             quote! {
                 #[doc(hidden)]
@@ -724,14 +724,14 @@ impl Serving {
         let (serve, handle, query, send) = match flavor {
             Flavor::Local => (
                 quote!(#runtime::LocalServe),
-                quote!(#krate::LocalHandle),
-                quote!(#krate::LocalQuery),
+                quote!(#krate::grain::LocalHandle),
+                quote!(#krate::grain::LocalQuery),
                 None,
             ),
             Flavor::Shared => (
                 quote!(#runtime::Serve),
-                quote!(#krate::Handle),
-                quote!(#krate::Query),
+                quote!(#krate::grain::Handle),
+                quote!(#krate::grain::Query),
                 Some(quote!(+ ::core::marker::Send)),
             ),
         };
@@ -743,7 +743,7 @@ impl Serving {
         let responder = args::fresh("R", &serving);
         serving.params.push(parse_quote!(#responder));
         let predicates = &mut serving.make_where_clause().predicates;
-        predicates.push(parse_quote!(#grain: #krate::Grain));
+        predicates.push(parse_quote!(#grain: #krate::grain::Grain));
         for Entry { variant, read, .. } in entries {
             let message = &variant.message;
             let handler = if *read { &query } else { &handle };
@@ -754,7 +754,8 @@ impl Serving {
             predicates.push(parse_quote!(#grain: ::core::marker::Send + ::core::marker::Sync));
             predicates.push(parse_quote!(#cx: ::core::marker::Send));
             predicates.push(parse_quote!(#responder: ::core::marker::Send));
-            predicates.push(parse_quote!(<#grain as #krate::Grain>::Error: ::core::marker::Send));
+            predicates
+                .push(parse_quote!(<#grain as #krate::grain::Grain>::Error: ::core::marker::Send));
             if phantom.is_some() {
                 let (_, params, _) = generics.split_for_impl();
                 predicates.push(parse_quote!(#request #params: ::core::marker::Send));
@@ -832,7 +833,7 @@ fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor, turns: Turns) -> 
             }
         }
     });
-    let error = quote!(<#grain as #krate::Grain>::Error);
+    let error = quote!(<#grain as #krate::grain::Grain>::Error);
     let query_turn = read_turn(names, entries, &serving, &writes);
     let empty = entries.is_empty() && names.phantom.is_none();
     let scrutinee = if empty {
@@ -895,7 +896,7 @@ fn read_turn(
         responder,
         ..
     } = serving;
-    let error = quote!(<#grain as #krate::Grain>::Error);
+    let error = quote!(<#grain as #krate::grain::Grain>::Error);
     let read_turns: Vec<TokenStream> = entries
         .iter()
         .filter(|e| e.read)

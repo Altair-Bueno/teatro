@@ -79,8 +79,9 @@ pub(crate) fn decode_request(
     let codec = args::fresh("D", &decoding);
     decoding.params.push(parse_quote!(#codec));
     let predicates = &mut decoding.make_where_clause().predicates;
-    predicates.push(parse_quote!(#codec: #krate::runtime::Codec));
+    predicates.push(parse_quote!(#codec: #krate::wire::Codec));
     let runtime = quote!(#krate::runtime);
+    let formats = quote!(#krate::wire);
     let mut requests = Vec::new();
     let mut outcomes = Vec::new();
     let mut named = Vec::new();
@@ -95,27 +96,27 @@ pub(crate) fn decode_request(
         match wire {
             Wire::SiloOnly => {}
             Wire::Request => {
-                predicates.push(parse_quote!(#codec: #runtime::Decode<#message>));
+                predicates.push(parse_quote!(#codec: #formats::Decode<#message>));
                 named.push(message);
                 decodes.push(quote! {
                     #[doc(hidden)]
                     impl #impl_generics #runtime::Decodes<#message> for #interface #bounds {}
                 });
                 requests.push(quote! {
-                    if message == #runtime::Fingerprint::message::<#message>() {
-                        return #runtime::Decode::<#message>::decode(codec, payload)
+                    if message == #formats::Fingerprint::message::<#message>() {
+                        return #formats::Decode::<#message>::decode(codec, payload)
                             .map(#request::#ident)
-                            .map_err(#runtime::DecodeError::Codec);
+                            .map_err(#formats::DecodeError::Codec);
                     }
                 });
             }
             Wire::Outcome(call) => {
                 let called = &call.message;
-                let context = quote!(<#message as #krate::Outcome<#called>>::Context);
-                predicates.push(parse_quote!(#codec: #runtime::Decode<#context>));
+                let context = quote!(<#message as #krate::messaging::Outcome<#called>>::Context);
+                predicates.push(parse_quote!(#codec: #formats::Decode<#context>));
                 if call.replied == Replied::Decoded {
-                    let reply = quote!(<#called as #krate::Message>::Reply);
-                    predicates.push(parse_quote!(#codec: #runtime::Decode<#reply>));
+                    let reply = quote!(<#called as #krate::grain::Message>::Reply);
+                    predicates.push(parse_quote!(#codec: #formats::Decode<#reply>));
                 }
                 named.push(message);
                 outcomes.push(outcome(krate, request, ident, message, call));
@@ -126,12 +127,12 @@ pub(crate) fn decode_request(
         quote! {
             fn decode_outcome(
                 codec: &#codec,
-                message: #runtime::Fingerprint,
+                message: #formats::Fingerprint,
                 context: &[u8],
-                reply: ::core::result::Result<&[u8], #krate::CallError>,
-            ) -> ::core::result::Result<Self::Request, #runtime::DecodeError<#codec::Error>> {
+                reply: ::core::result::Result<&[u8], #krate::messaging::CallError>,
+            ) -> ::core::result::Result<Self::Request, #formats::DecodeError<#codec::Error>> {
                 #(#outcomes)*
-                ::core::result::Result::Err(#runtime::DecodeError::UnknownMessage)
+                ::core::result::Result::Err(#formats::DecodeError::UnknownMessage)
             }
         }
     });
@@ -145,15 +146,15 @@ pub(crate) fn decode_request(
         impl #decoding_generics #runtime::DecodeRequest<#codec> for #interface #decoding_bounds {
             fn decode_request(
                 codec: &#codec,
-                message: #runtime::Fingerprint,
+                message: #formats::Fingerprint,
                 payload: &[u8],
-            ) -> ::core::result::Result<Self::Request, #runtime::DecodeError<#codec::Error>> {
+            ) -> ::core::result::Result<Self::Request, #formats::DecodeError<#codec::Error>> {
                 #unused
                 #(#requests)*
-                ::core::result::Result::Err(#runtime::DecodeError::UnknownMessage)
+                ::core::result::Result::Err(#formats::DecodeError::UnknownMessage)
             }
 
-            fn message_name(message: #runtime::Fingerprint) -> ::core::option::Option<&'static str> {
+            fn message_name(message: #formats::Fingerprint) -> ::core::option::Option<&'static str> {
                 ::core::option::Option::None
                     #(.or_else(|| message.name_of::<#named>()))*
             }
@@ -180,8 +181,9 @@ pub(crate) fn encode_request(
     let codec = args::fresh("D", &encoding);
     encoding.params.push(parse_quote!(#codec));
     let predicates = &mut encoding.make_where_clause().predicates;
-    predicates.push(parse_quote!(#codec: #krate::runtime::Codec));
+    predicates.push(parse_quote!(#codec: #krate::wire::Codec));
     let runtime = quote!(#krate::runtime);
+    let formats = quote!(#krate::wire);
     let arms: Vec<TokenStream> = variants
         .iter()
         .map(
@@ -191,11 +193,11 @@ pub(crate) fn encode_request(
                  wire,
              }| match wire {
                 Wire::Request => {
-                    predicates.push(parse_quote!(#codec: #runtime::Encode<#message>));
+                    predicates.push(parse_quote!(#codec: #formats::Encode<#message>));
                     quote! {
                         #request::#ident(msg) => ::core::option::Option::Some((
-                            #runtime::Fingerprint::message::<#message>(),
-                            #runtime::Encode::<#message>::encode(codec, msg, buf),
+                            #formats::Fingerprint::message::<#message>(),
+                            #formats::Encode::<#message>::encode(codec, msg, buf),
                         )),
                     }
                 }
@@ -223,7 +225,7 @@ pub(crate) fn encode_request(
                 request: &Self::Request,
                 buf: &mut [u8],
             ) -> ::core::option::Option<(
-                #runtime::Fingerprint,
+                #formats::Fingerprint,
                 ::core::result::Result<usize, #codec::Error>,
             )> {
                 #unused
@@ -244,24 +246,24 @@ fn outcome(
     message: &Type,
     call: &Call,
 ) -> TokenStream {
-    let runtime = quote!(#krate::runtime);
+    let formats = quote!(#krate::wire);
     let called = &call.message;
-    let context = quote!(<#message as #krate::Outcome<#called>>::Context);
-    let replied = quote!(<#called as #krate::Message>::Reply);
+    let context = quote!(<#message as #krate::messaging::Outcome<#called>>::Context);
+    let replied = quote!(<#called as #krate::grain::Message>::Reply);
     let read = match call.replied {
-        Replied::Acknowledged => quote!(#runtime::Acknowledgement::from_bytes(reply)),
+        Replied::Acknowledged => quote!(#formats::Acknowledgement::from_bytes(reply)),
         Replied::Decoded => quote! {
             ::core::result::Result::Ok(
-                #runtime::Decode::<#replied>::decode(codec, reply)
-                    .map_err(#runtime::DecodeError::Codec)?,
+                #formats::Decode::<#replied>::decode(codec, reply)
+                    .map_err(#formats::DecodeError::Codec)?,
             )
         },
     };
     quote! {
-                    if message == #runtime::Fingerprint::message::<#message>() {
-                        let context = #runtime::Decode::<#context>::decode(codec, context)
-                            .map_err(#runtime::DecodeError::Codec)?;
-                        let reply: ::core::result::Result<#replied, #krate::CallError> = match reply {
+                    if message == #formats::Fingerprint::message::<#message>() {
+                        let context = #formats::Decode::<#context>::decode(codec, context)
+                            .map_err(#formats::DecodeError::Codec)?;
+                        let reply: ::core::result::Result<#replied, #krate::messaging::CallError> = match reply {
                             ::core::result::Result::Ok(reply) => #read,
                             ::core::result::Result::Err(error) => {
                                 ::core::result::Result::Err(error)
