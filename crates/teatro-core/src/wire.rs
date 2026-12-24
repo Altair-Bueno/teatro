@@ -1,4 +1,76 @@
-//! Codecs, and the identities of interfaces and messages on the wire.
+//! How messages cross from one silo to another.
+//!
+//! Grains need nothing from here. Open this module to write a codec, to check
+//! what your interfaces show on the wire, or to write a runtime.
+//!
+//! # Writing a codec
+//!
+//! A codec turns messages, replies and keys into bytes and back.
+//! teatro-postcard has one for types with serde. For another format, implement
+//! [`Codec`], and [`Encode`] and [`Decode`] for every type it supports:
+//!
+//! ```
+//! use teatro::wire::{Codec, Decode, Encode};
+//!
+//! pub struct LittleEndian;
+//!
+//! #[derive(Debug)]
+//! pub struct WrongSize;
+//!
+//! impl Codec for LittleEndian {
+//!     type Error = WrongSize;
+//! }
+//!
+//! impl Encode<u32> for LittleEndian {
+//!     fn encode(&self, value: &u32, buf: &mut [u8]) -> Result<usize, WrongSize> {
+//!         *buf.first_chunk_mut().ok_or(WrongSize)? = value.to_le_bytes();
+//!         Ok(4)
+//!     }
+//! }
+//!
+//! impl Decode<u32> for LittleEndian {
+//!     fn decode(&self, bytes: &[u8]) -> Result<u32, WrongSize> {
+//!         bytes.try_into().map(u32::from_le_bytes).map_err(|_| WrongSize)
+//!     }
+//! }
+//!
+//! let mut buf = [0; 8];
+//! let written = LittleEndian.encode(&7, &mut buf).unwrap();
+//! assert_eq!(LittleEndian.decode(&buf[..written]).unwrap(), 7);
+//! ```
+//!
+//! Its errors stay in the runtime. Grains see the failures of
+//! [`messaging`](crate::messaging#what-a-failure-means) instead.
+//!
+//! # What names a message
+//!
+//! Silos know interfaces and messages by a [`Fingerprint`], a hash of their
+//! names. The name of a message is that of its interface and its method, such
+//! as `doc.lamp.switch`, unless you give it another. So renaming either one is
+//! a new message to the other silos, and renaming a field is not, though the
+//! codec may mind.
+//!
+//! [`Catalog`] lists the messages of an interface, for a test that notices such
+//! a change. teatro-test makes a snapshot of it.
+//!
+//! ```
+//! use teatro::wire::{Catalog, Reach};
+//!
+//! #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = teatro::placement::Anywhere)]
+//! pub trait LampApi {
+//!     fn switch(on: bool);
+//!     #[query]
+//!     fn lit() -> bool;
+//! }
+//!
+//! let lit = &LampApi::MESSAGES[1];
+//! assert_eq!(lit.name(), "doc.lamp.lit");
+//! assert_eq!(lit.reach(), Reach::Request);
+//! assert!(lit.read() && lit.replies());
+//! ```
+//!
+//! The version of an interface is not part of its fingerprint. Silos with
+//! different versions of it still understand the messages that both know.
 
 use core::error::Error;
 use core::fmt;
@@ -13,28 +85,29 @@ pub use crate::identity::Reach;
 use crate::mail::Decodes;
 use crate::messaging::CallError;
 
-/// A wire format. Its failures stay inside the runtime: grains only ever see
-/// [`Undelivered`](crate::Undelivered), [`CallError`] or
-/// [`NoReply`](crate::NoReply).
+/// A wire format. It says which types it supports with [`Encode`] and
+/// [`Decode`].
+///
+/// See [writing a codec](crate::wire#writing-a-codec).
 pub trait Codec {
-    /// Why encoding or decoding failed.
+    /// Why it could not encode or decode a value. Grains never see it.
     type Error;
 }
 
-/// Encodes values of type `T` into a caller-supplied buffer.
+/// Writes values of type `T` into a buffer.
 ///
-/// Codecs implement it for every type they support, typically with a blanket
-/// impl over their serialisation trait. A runtime's messaging context
-/// requires it for the messages and keys it sends, so a silo whose codec
-/// cannot encode a message cannot register a grain that sends it:
+/// A silo can only host a grain that sends messages to other silos if its codec
+/// encodes them. A type without an encoding does not compile there:
 ///
 /// ```compile_fail,E0277
-/// use teatro_core::runtime::{Codec, Encode};
+/// use teatro::wire::{Codec, Encode};
 ///
 /// struct Bytes;
+///
 /// impl Codec for Bytes {
 ///     type Error = ();
 /// }
+///
 /// impl Encode<[u8]> for Bytes {
 ///     fn encode(&self, value: &[u8], buf: &mut [u8]) -> Result<usize, ()> {
 ///         buf.get_mut(..value.len()).ok_or(())?.copy_from_slice(value);
@@ -42,17 +115,16 @@ pub trait Codec {
 ///     }
 /// }
 ///
-/// // What a messaging context does with every message it sends remotely.
-/// fn over_the_wire<D: Encode<M>, M>(codec: &D, msg: &M) {
+/// fn send<M>(codec: &impl Encode<M>, msg: &M) {
 ///     let _ = codec.encode(msg, &mut [0; 64]);
 /// }
 ///
-/// // A handle to an in-process resource has no encoding.
-/// struct Handoff(std::rc::Rc<()>);
-/// over_the_wire(&Bytes, &Handoff(std::rc::Rc::new(())));
+/// struct Handle(std::rc::Rc<()>);
+/// send(&Bytes, &Handle(std::rc::Rc::new(())));
 /// ```
 pub trait Encode<T: ?Sized>: Codec {
-    /// Write `value` into `buf` and return the number of bytes written.
+    /// Write `value` at the start of `buf`, and return the number of bytes
+    /// written.
     ///
     /// # Errors
     ///
@@ -60,10 +132,11 @@ pub trait Encode<T: ?Sized>: Codec {
     fn encode(&self, value: &T, buf: &mut [u8]) -> Result<usize, Self::Error>;
 }
 
-/// Decodes values of type `T` from a byte slice.
+/// Reads values of type `T` from bytes.
 ///
-/// A type that contains itself can overflow the stack while it is decoded,
-/// which aborts the process, unless it or the codec bounds its depth.
+/// The bytes come from other silos. Bound the depth of a type that contains
+/// itself, in the type or the codec: decoding one too deep overflows the stack,
+/// which aborts the process.
 pub trait Decode<T>: Codec {
     /// Read a `T` from `bytes`.
     ///
@@ -73,25 +146,22 @@ pub trait Decode<T>: Codec {
     fn decode(&self, bytes: &[u8]) -> Result<T, Self::Error>;
 }
 
-/// What becomes known of a request whose sender asked only whether it was
-/// handled, once a turn took it: it stands for the turn's reply, which is
-/// dropped where the turn ran, so that neither its size nor its encoding
-/// matters.
+/// Whether a turn handled a request, for a sender that does not want its reply.
 ///
-/// A request no turn took gets a [`CallError`] instead, which tells whether
-/// that is certain. An interface reads one from the outcome of such a request
-/// with `#[outcome(M, acknowledged)]`.
+/// The reply is dropped on the silo that ran the turn, so it need not have an
+/// encoding. An interface takes one with `#[outcome(M, acknowledged)]`. If no
+/// turn took the request, the sender gets a [`CallError`] instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Acknowledgement {
     /// The turn handled it.
     Handled,
-    /// The turn ended without that: it failed, or what it changed could not
-    /// be saved, or was saved too late to count. It runs no more.
+    /// The turn ended without handling it: it failed, or its change could not
+    /// be saved, or not in time. It does not run again.
     Failed,
 }
 
 impl Acknowledgement {
-    /// How it crosses silos, whatever their codec.
+    /// Its bytes on the wire, the same with every codec.
     #[must_use]
     pub const fn as_bytes(self) -> &'static [u8] {
         match self {
@@ -100,13 +170,13 @@ impl Acknowledgement {
         }
     }
 
-    /// The acknowledgement `bytes` carried; [`CallError::NoReply`] when they
-    /// are none, as nobody can tell then what became of the request.
+    /// The acknowledgement with these bytes.
     ///
     /// # Errors
     ///
-    /// [`CallError::NoReply`], when `bytes` are not from
-    /// [`as_bytes`](Self::as_bytes).
+    /// [`CallError::NoReply`] if `bytes` are not from
+    /// [`as_bytes`](Self::as_bytes), as nobody can tell then what became of the
+    /// request.
     pub const fn from_bytes(bytes: &[u8]) -> Result<Self, CallError> {
         match bytes {
             [0] => Ok(Self::Handled),
@@ -116,20 +186,21 @@ impl Acknowledgement {
     }
 }
 
-/// Message `Self` may reach a grain of interface `I` on another silo:
-/// [`Decodes`] seen from the message. A bound on the message rather than
-/// the interface, so that the interface's messages do not decide which
-/// message a call sends before its argument does.
+/// A message that may reach a grain of `I` on another silo.
+///
+/// Those marked `#[silo_only]`, and private ones without a `#[message(name)]`,
+/// may not. For runtimes, which bound the messages they send with it.
 pub trait Crosses<I: GrainInterface>: Message {}
 
 impl<M: Message, I: Decodes<M>> Crosses<I> for M {}
 
-/// Why an incoming frame could not become a request.
+/// Why a frame from another silo is not a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecodeError<E> {
-    /// The interface does not accept a message with this fingerprint.
+    /// The interface has no message with this fingerprint that other silos may
+    /// send.
     UnknownMessage,
-    /// The payload is not a valid encoding of the message.
+    /// The codec could not read the message.
     Codec(E),
 }
 
