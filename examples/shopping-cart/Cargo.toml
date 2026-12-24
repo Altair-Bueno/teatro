@@ -1,0 +1,25 @@
+[package]
+name = "shopping-cart"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+axum = { workspace = true, features = ["form", "http1", "query", "tokio"] }
+maud = { workspace = true, features = ["axum"] }
+serde = { workspace = true, features = ["alloc", "derive"] }
+teatro = { workspace = true, features = ["serde"] }
+teatro-postcard = { workspace = true }
+teatro-silo = { workspace = true }
+teatro-tokio = { workspace = true }
+teatro-turso = { workspace = true }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal"] }
+
+[dev-dependencies]
+teatro-test = { workspace = true }
+
+[lints]
+workspace = true

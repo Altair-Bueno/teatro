@@ -7,6 +7,7 @@ members = [
   "examples/clustering",
   "examples/hashing",
   "examples/hello-world",
+  "examples/shopping-cart",
 ]
 # It has a workspace of its own.
 exclude = ["examples/embassy"]
@@ -71,6 +72,7 @@ hyper-util = { version = "0.1.22", default-features = false }
 insta = { version = "1.49.0", default-features = false }
 jsonwebtoken = { version = "12.0.0", default-features = false }
 loole = { version = "0.6.0", default-features = false }
+maud = { version = "0.28.0", default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }
 opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
 opentelemetry-otlp = { version = "0.33.1", default-features = false }
