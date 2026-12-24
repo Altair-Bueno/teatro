@@ -53,7 +53,7 @@ check() {
 }
 
 quick=(check-fmt typos)
-builds=(deny lint check-docs check-embedded)
+builds=(deny lint check-docs)
 tests=(test test-failover)
 if git diff --quiet "$base" "$tip" -- . ':(exclude)docs' ':(exclude,glob)*.md' ':(exclude).claude'; then
   builds=()

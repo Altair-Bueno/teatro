@@ -52,7 +52,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
   - **A remote call takes 16 µs, against 12,** in many small steps from 3b21fab3 on; not profiled. Encoding a frame takes 36 ns against 31 since 35363d2e or shortly before.
   - **A persistent channel carries 154,000 messages a second from 64 senders to one grain, and 37,000 to a grain each,** against 914,000 and 1,108,000 without it. With a grain each, most of the time goes to forgetting, one commit per grain and attempt, so forgetting several grains in one commit is worth measuring.
   - **Bytes per remote message:** a one-way message allocates about 32 bytes more than before the persistent channel, and a request with its reply about 64, in as many allocations; the cause was not found.
-  - `bench-latency` and `bench-scans` were not run in this round.
+  - The `latency` and `scans` harnesses of teatro-bench were not run in this round.
 
   Profile before changing anything, and mend only what the figures justify. No locks in grains, and a larger redesign goes to the owner as a proposal. Decided: the one-shot reply channel (branch `oneshot-followup`) is not taken. **Waits:** the owner's review of the code; no benchmark is run before it.
 

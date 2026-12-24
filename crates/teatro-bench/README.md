@@ -6,21 +6,22 @@ crate: it measures.
 
 ## Running
 
-| Command                                                  | What it does                                                                          |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `mise run bench`                                         | Everything, with the full profile                                                     |
-| `mise run bench-quick`                                   | Everything, with the quick profile: 1 s per benchmark and fewer sizes, to see it work |
-| `mise run bench-save <name> [filter]`                    | Run and store the results as the criterion baseline `<name>`                          |
-| `mise run bench-compare <name> [filter] [--threshold 5]` | Run and print a table of how each benchmark differs from baseline `<name>`            |
-| `mise run bench-profile <bench> <filter> [seconds]`      | Run benchmarks under the `samply` sampling profiler                                   |
-| `mise run bench-alloc [filter]`                          | Count allocations and bytes per message with `dhat` and print a table                 |
-| `mise run bench-latency [filter]`                        | Print latency percentiles of request-reply under contention                           |
-| `mise run bench-scans`                                   | Print the time and processor time of a silo's look through the stored reminders       |
+| Command                                                        | What it does                                                                          |
+| -------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| `cargo bench -p teatro-bench`                                  | Everything, with the full profile; criterion arguments go after `--`                  |
+| `TEATRO_BENCH_PROFILE=quick cargo bench -p teatro-bench`       | Everything, with the quick profile: 1 s per benchmark and fewer sizes, to see it work |
+| `mise run bench-save <name> [filter]`                          | Run and store the results as the criterion baseline `<name>`                          |
+| `mise run bench-compare <name> [filter] [--threshold 5]`       | Run and print a table of how each benchmark differs from baseline `<name>`            |
+| `mise run bench-profile <bench> <filter> [seconds]`            | Run benchmarks under the `samply` sampling profiler                                   |
+| `cargo bench -p teatro-bench --bench alloc [-- <substring>]`   | Count allocations and bytes per message with `dhat` and print a table                 |
+| `cargo bench -p teatro-bench --bench latency [-- <substring>]` | Print latency percentiles of request-reply under contention                           |
+| `cargo bench -p teatro-bench --bench scans`                    | Print the time and processor time of a silo's look through the stored reminders       |
 
 `filter` is a regular expression over benchmark names, as criterion takes it.
+`substring` is a part of a scenario name, such as `pinned`.
 `TEATRO_BENCH_PROFILE=quick` selects the quick profile for any command,
-including `bench-save` and `bench-compare`; compare runs of the same profile
-only. A single target runs with `cargo bench -p teatro-bench --bench grains`.
+including the `mise` tasks; compare runs of the same profile only. A single
+target runs with `cargo bench -p teatro-bench --bench grains`.
 
 Profiles and sizes come from `BenchConfig` (`src/lib.rs`): `BenchConfig::default()`
 is the full profile and `BenchConfig::quick()` the quick one. Every size,
@@ -33,7 +34,7 @@ Every criterion target and the latency harness run with jemalloc
 global allocator, unconditionally. All timings in this crate are therefore
 timings on jemalloc, and only representative of silos that also run on
 jemalloc; the system allocator or another one can give different numbers. The
-exception is the `bench-alloc` harness, which runs on `dhat`'s allocator
+exception is the `alloc` harness, which runs on `dhat`'s allocator
 because that is how it counts.
 
 ### Baselines
@@ -236,7 +237,7 @@ channels.
   intervals, so no figure includes waiting for a disk. A backend whose server program is not
   found (`etcd` or `nats-server` on `PATH`, or `TEATRO_ETCD` or
   `TEATRO_NATS_SERVER`) is left out of the run: the fixture prints a `skipped`
-  line and the run succeeds, as `bench-scans` does without NATS. A baseline
+  line and the run succeeds, as the `scans` harness does without NATS. A baseline
   stored that way has no figures for it.
 
 ### `benches/replay.rs`
@@ -275,12 +276,12 @@ channels.
 Criterion measures time only and reports means and medians. Three targets with
 `harness = false` print what it cannot. They are excluded from a plain
 `cargo bench -p teatro-bench` (their manifest entries say `bench = false`), so
-`bench`, `bench-save` and `bench-compare` do not run them; run them by name.
+that command, `bench-save` and `bench-compare` do not run them; run them by name.
 All read `BenchConfig`, so `TEATRO_BENCH_PROFILE=quick` shortens them. The
 first two take one optional argument, a substring of a scenario name, to print
 only those rows.
 
-### `mise run bench-alloc`: allocations per message
+### `cargo bench -p teatro-bench --bench alloc`: allocations per message
 
 `benches/alloc.rs` installs [`dhat`](https://crates.io/crates/dhat) as its
 global allocator in testing mode (no profile file) and reads its heap
@@ -307,7 +308,7 @@ One-way scenarios count their closing request too, and every scenario fails
 when a reply or a delivery is missing. The line under the table is the peak of
 live bytes of the whole process so far, not of one scenario.
 
-### `mise run bench-latency`: tail latency
+### `cargo bench -p teatro-bench --bench latency`: tail latency
 
 `benches/latency.rs` records the time from sending a request to receiving its
 reply, for `latency_requests` requests of each scenario after
@@ -331,7 +332,7 @@ the requests that would have followed it and is recorded once: the high
 percentiles of a closed loop understate what an open-loop load would see. The
 run uses jemalloc.
 
-### `mise run bench-scans`: looks for the reminders of crashed silos
+### `cargo bench -p teatro-bench --bench scans`: looks for the reminders of crashed silos
 
 `benches/scans.rs` fills the store of the reminder grains with `scanned`
 tables of one reminder each, none of them due, and reads them all `scan_looks`
@@ -349,5 +350,5 @@ server spends is not counted.
 - New groups on alternative channel adapters: those are covered by `delivery`
   and `fanout` in `silo.rs` only.
 - Stateless one-way messages: stateless grains are read-only.
-- The cost of tracing, and of turso and other stores outside `bench-scans` and
+- The cost of tracing, and of turso and other stores outside the `scans` harness and
   the log of `replay.rs`.

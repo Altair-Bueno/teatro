@@ -35,9 +35,11 @@ Capacities, timeouts, attempt counts, buffer sizes, table names and limits are a
 
 [mise.toml](mise.toml) pins the tools and defines every check: `mise install`, then `mise tasks`. It also generates the git hooks from the `pre-commit` and `pre-push` tasks, replacing whatever is in `.git/hooks`.
 
-A change is ready when `lint`, `check-fmt`, `typos`, `check-docs`, `check-embedded`, `deny`, `test` with `CI=true` (a missing snapshot then fails instead of being written) and `test-failover` pass. The hooks run only some of these. `check-fmt` and `typos` read the whole working tree, untracked files included.
+A change is ready when every check that [mise-tasks/verify](mise-tasks/verify) names passes. The hooks run only some of them. Verify sets `CI=true`, so a missing snapshot fails instead of being written. `check-fmt` and `typos` read the whole working tree, untracked files included.
 
-`test` and `test-failover` build with every feature, as no member turns some on, such as `tls`, and the tests behind those would otherwise be compiled by clippy and never run. A test that needs a feature to be off would not run.
+The checks that compile do so once, with every feature, as no member turns some on, such as `tls`, and what is behind those would otherwise never be linted, documented or run. So a test that needs a feature to be off would not run.
+
+A compile error or warning that shows only with a feature off, or on thumb, is left to `mise run check-matrix`, which checks every combination of features of each crate and the embedded crates for thumb, and which neither verify nor a hook runs. Clippy lints and documentation links that show only with a feature off are not checked. Run `check-matrix` when a change touches `[features]`, optional dependencies, `#[cfg(feature)]` or an embedded crate's dependencies, and before a release.
 
 `pitchfork` runs the etcd, NATS and trace viewer daemons that `mise.toml` declares. Benchmarks: [teatro-bench](crates/teatro-bench/README.md).
 

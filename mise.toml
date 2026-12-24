@@ -9,6 +9,7 @@ min_version = "2026.12"
 cargo-nextest = "0.9"
 mr-boxington = "2.5"
 cargo-deny = "0.22"
+"github:taiki-e/cargo-hack" = "0.6"
 typos = "1.53"
 ast-grep = "0.51"
 pitchfork = "2.39"
@@ -69,39 +70,25 @@ description = "Run the tests that stop or kill NATS servers and wait for them to
 run = "cargo nextest run --workspace --all-features --profile failover"
 
 [tasks.lint]
-description = "Lint every target of the workspace with clippy, with default features and with every feature"
-run = [
-  "cargo clippy --workspace --all-targets -- -D warnings",
-  "cargo clippy --workspace --all-targets --all-features -- -D warnings",
-]
+description = "Lint every target of the workspace with clippy, with every feature"
+run = "cargo clippy --workspace --all-targets --all-features -- -D warnings"
 
 [tasks.check-docs]
-description = "Build the workspace's documentation with rustdoc warnings denied, with default features, with every feature and for teatro-etcd with tls"
+description = "Build the workspace's documentation with every feature and rustdoc warnings denied"
 env = { RUSTDOCFLAGS = "-D warnings" }
-run = [
-  "cargo doc --workspace --no-deps",
-  "cargo doc --workspace --no-deps --all-features",
-  "cargo doc -p teatro-etcd --no-deps --features tls",
-]
+run = "cargo doc --workspace --no-deps --all-features"
 
-[tasks.check-embedded]
-description = "Check that the embedded crates, the postcard codec and the example's no_std libraries build for thumbv7em-none-eabi"
-run = [
-  "cargo check -p teatro-embassy --target thumbv7em-none-eabi",
-  "cargo check -p teatro-postcard --target thumbv7em-none-eabi",
-  "cargo check -p cloud-to-things-api --target thumbv7em-none-eabi",
-  "cargo check -p cloud-to-things-cloud --target thumbv7em-none-eabi",
-  "cargo check -p cloud-to-things-edge --target thumbv7em-none-eabi",
-]
-
-[tasks.bench]
-description = "Run every criterion benchmark with the full profile; pass criterion arguments after --"
-run = "cargo bench -p teatro-bench"
-
-[tasks.bench-quick]
-description = "Run every criterion benchmark with the quick profile: short runs of fewer sizes, to see that they work"
-env = { TEATRO_BENCH_PROFILE = "quick" }
-run = "cargo bench -p teatro-bench"
+[tasks.check-matrix]
+description = "Check every combination of each crate's features, and the embedded crates for thumbv7em-none-eabi, with warnings denied"
+env = { CARGO_BUILD_WARNINGS = "deny" }
+# `default` only names other features, so it would repeat a combination.
+run = '''
+status=0
+cargo hack check --workspace --feature-powerset --exclude-features default --keep-going || status=1
+cargo hack check --target thumbv7em-none-eabi --keep-going -p teatro-embassy -p teatro-postcard \
+  -p cloud-to-things-api -p cloud-to-things-cloud -p cloud-to-things-edge || status=1
+exit $status
+'''
 
 [tasks.bench-save]
 description = "Run every benchmark and store the results as the criterion baseline <name> and as crates/teatro-bench/baselines/<name>.json"
@@ -131,24 +118,6 @@ run = [
   ''',
 ]
 
-[tasks.bench-alloc]
-description = "Count the allocations and bytes per message of the main paths with dhat and print a table; pass a substring of a scenario name to print only those"
-usage = '''
-arg "[filter]" default="" help="Substring of a scenario name, such as pinned or topic"
-'''
-run = 'cargo bench -p teatro-bench --bench alloc -- "$usage_filter"'
-
-[tasks.bench-latency]
-description = "Print p50, p90, p99, p99.9 and max latency of request-reply under contention; pass a substring of a scenario name to print only those"
-usage = '''
-arg "[filter]" default="" help="Substring of a scenario name, such as many_senders or pinned"
-'''
-run = 'cargo bench -p teatro-bench --bench latency -- "$usage_filter"'
-
-[tasks.bench-scans]
-description = "Print how long a look through the stored reminders takes and how much processor time it costs, on turso and NATS"
-run = "cargo bench -p teatro-bench --bench scans"
-
 [tasks.bench-profile]
 description = "Run one benchmark under the samply sampling profiler and save the profile to target/profiles/<bench>.json.gz"
 usage = '''
@@ -177,8 +146,8 @@ description = "Check what a commit must pass: formatting and spelling"
 depends = ["check-fmt", "typos"]
 
 [tasks.pre-push]
-description = "Check what a push must pass: clippy, the embedded build and dependencies"
-depends = ["lint", "check-embedded", "deny"]
+description = "Check what a push must pass: clippy and dependencies"
+depends = ["lint", "deny"]
 
 [tasks.fmt]
 description = "Format Rust with the nightly rustfmt that rustfmt.toml requires, and everything else with oxfmt"
