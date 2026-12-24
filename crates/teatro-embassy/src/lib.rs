@@ -270,7 +270,9 @@ use teatro_silo::Capacity;
 use teatro_silo::LocalDriver;
 use teatro_silo::LocalTask;
 use teatro_silo::LocalTasks;
+#[doc(hidden)]
 pub use teatro_silo::MemoryStore;
+#[doc(hidden)]
 pub use teatro_silo::MemoryStores;
 use teatro_silo::SpawnLocal;
 

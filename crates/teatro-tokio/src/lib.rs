@@ -197,7 +197,9 @@ pub use channels::MAX_BOUNDED;
 pub use channels::TokioChannels;
 use teatro_silo::Binding;
 use teatro_silo::LocalTask;
+#[doc(hidden)]
 pub use teatro_silo::MemoryStore;
+#[doc(hidden)]
 pub use teatro_silo::MemoryStores;
 use teatro_silo::SendTask;
 use teatro_silo::Spawn;
