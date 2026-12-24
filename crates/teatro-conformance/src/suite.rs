@@ -352,6 +352,10 @@ macro_rules! conformance_tests {
             hosted_subscribers_the_fanout_does_not_know_hear_items,
             items_a_fence_holds_back_are_reported_fenced,
         );
+        $crate::conformance_tests!(@starting $harness;
+            lone_silos_run_no_task_to_find_grains_elsewhere,
+            silos_without_room_for_an_activator_do_not_start,
+        );
     };
     ($harness:ty, queues) => {
         $crate::conformance_tests!(@answers $harness;
@@ -698,6 +702,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::executor::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@starting $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::starting::$scenario::<$harness>,
                 );
             }
         )*
