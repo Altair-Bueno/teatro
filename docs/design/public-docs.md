@@ -81,7 +81,7 @@ The root text of 215 lines becomes that of the modules: declaring, turns and del
 
 ### teatro-nats
 
-It has 16 names, but the log (item 184) and topics (item 182) take it past twenty, and its parts are independent. So it gets a module per part: `store` (`BucketError`, `NatsStore`, `ScanGrain`, `StoreConfig`, `StoreError`, `StoreGrain`), `directory` (`DirectoryConfig`, `DirectoryError`, `NatsDirectory`, `Publisher`, `Upkeep`), `link` (`LinkConfig`, `ListenError`, `NatsLink`, `NatsListener`, `Peer`), then `log` and `topic`.
+It has 33 names, and its parts are independent. So it gets a module per part: `store` (`BucketError`, `NatsStore`, `ScanGrain`, `StoreConfig`, `StoreError`, `StoreGrain`), `directory` (`DirectoryConfig`, `DirectoryError`, `NatsDirectory`, `Publisher`, `Upkeep`), `link` (`LinkConfig`, `ListenError`, `NatsLink`, `NatsListener`, `Peer`), `log` (`LogConfig`, `LogError`, `NatsLog`) and `topic` (`HandOut`, `HandOutTo`, `HandsOutTypes`, `HostsTypes`, `NatsTopic`, `NatsTopicBuilder`, `NatsTopicConfig`, `NatsTopicHosts`, `OpenTopic`, `SubscriberType`, `SubscriberTypes`, `TopicError`, `TopicStream`, `TopicStreamConfig`).
 
 ## Rules for the texts
 
@@ -113,11 +113,11 @@ The five `ignore` blocks of teatro-silo show a line or two of `routes!` or of a 
 
 Moves and texts are separate commits, so that a review of a move only looks for a lost item. A move must not touch the files that import from it, as item 165 holds many of them. So a crate that moves its items keeps the old names at its root as `#[doc(hidden)] pub use`, until the last piece removes them.
 
-| Piece                     | Files                                                                                          | Starts                                   |
-| ------------------------- | ---------------------------------------------------------------------------------------------- | ---------------------------------------- |
-| 13. silo, other moves     | `activator`, `clock`, `cluster`, `reminder`, `topic`, `channel`, `lookout.rs`                  | after 165                                |
-| 14. silo, texts           | `silo`, `host`, `lifecycle`, `store`, `binding`, `seed`, then the modules of 13                | now, then after 13 and items 182 and 183 |
-| 15. nats, moves and texts | `teatro-nats/src`                                                                              | after 184                                |
-| 16. the old names         | imports of the whole workspace, by a script from the hidden re-exports; the lint and the check | last, when nothing else is being built   |
+| Piece                     | Files                                                                                          | Starts                                 |
+| ------------------------- | ---------------------------------------------------------------------------------------------- | -------------------------------------- |
+| 13. silo, other moves     | `activator`, `clock`, `cluster`, `reminder`, `topic`, `channel`, `lookout.rs`                  | after 165                              |
+| 14. silo, texts           | `silo`, `host`, `lifecycle`, `store`, `binding`, `seed`, then the modules of 13                | now, then after 13 and item 183        |
+| 15. nats, moves and texts | `teatro-nats/src`                                                                              | now                                    |
+| 16. the old names         | imports of the whole workspace, by a script from the hidden re-exports; the lint and the check | last, when nothing else is being built |
 
 Piece 16 also removes the re-exports of `MemoryStore` and `MemoryStores` from teatro-tokio and teatro-embassy, which have their path in teatro-silo.

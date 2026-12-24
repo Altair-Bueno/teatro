@@ -114,7 +114,7 @@ For one-way messages only. Calls go to the pool directly, as in part 1.
 - **Drain, fence, crash.** A drain stops asking and finishes what runs; the rest stays in the stream for other silos. Pools have no claims, so a fence changes nothing for them.
 - **Permissions** can keep the sender's name in the subject, as for grains. Whoever may ask the consumer gets any message of that pool.
 
-NATS 2.15 allows 1000 consumers per stream by default (item 182), so this suits pools, not a queue per user.
+NATS 2.15 allows 1000 consumers per stream by default, so this suits pools, not a queue per user.
 
 ## Decided
 
@@ -145,4 +145,4 @@ Scenarios of E: messages of one silo reach every silo that pools the key within 
 
 H must first show with two clustered servers what the table assumes and the NATS documentation does not state: that a message under way during an unsubscribe is dropped without a word, and how long the subscription of a hung client lasts.
 
-**Part 3, if someone needs it.** `QueueApi` and its route first (teatro-system, teatro-silo `silo.rs`); then the sending side (teatro-silo `delivery/`), the pool that asks (`activation/pinned.rs`), the stream (teatro-nats, new `queue.rs`) and the scenarios side by side. It shares the handling of streams with items 182 and 184, so build it after those.
+**Part 3, if someone needs it.** `QueueApi` and its route first (teatro-system, teatro-silo `silo.rs`); then the sending side (teatro-silo `delivery/`), the pool that asks (`activation/pinned.rs`), the stream (teatro-nats, new `queue.rs`) and the scenarios side by side. It shares the handling of streams with `topic.rs` and `log.rs` of teatro-nats.

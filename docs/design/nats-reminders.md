@@ -62,7 +62,7 @@ If it is not answered, because the directory still holds the claim or no silo ho
 
 ### Shared with other items
 
-The code that opens a stream, the hex keys in subjects and the settings are those of items 182, 183 and 184, see [nats-topics.md](nats-topics.md). The stream is its own. It must allow schedules and per ADR-51 may not refuse new messages when full, and it is a work queue whose consumer is filtered to the target subjects, so that no acknowledgement removes a schedule.
+teatro-nats has what its streams share: `outdated` in `server.rs` refuses an old server, `named` and `encode` in `wire.rs` make subjects, beside hex keys, and `TopicStream::open` in `topic.rs` shows how a stream is created and an unsuitable one refused. The stream is its own. It must allow schedules and per ADR-51 may not refuse new messages when full, and it is a work queue whose consumer is filtered to the target subjects, so that no acknowledgement removes a schedule.
 
 ## Decided
 
