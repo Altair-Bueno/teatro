@@ -208,7 +208,10 @@ async fn run_pinned<F, G, S>(
 
 /// The pool of grain `key`: hands each request in `backlog` to an idle
 /// member, or to a new one while fewer than `members` are alive, until the
-/// silo stops and the busy members are done.
+/// mailbox closes. Nobody is busy then: a request comes through the host of a
+/// silo, which is `'static` and keeps the mailbox open. So it closes only when
+/// no silo can reach it: the host was dropped before a silo was started with
+/// it, or its key was given twice and the later pool took its place.
 async fn run_pool<F, G, S>(
     silo: &'static S,
     key: Key<G>,
@@ -221,17 +224,13 @@ async fn run_pool<F, G, S>(
 {
     let mut idle = Vec::new();
     let mut busy = FuturesUnordered::new();
-    let mut open = true;
     loop {
-        if !open && busy.is_empty() {
-            return;
-        }
         let room = !idle.is_empty() || idle.len() + busy.len() < members.get();
         let next = poll_fn(|cx| {
             if let Poll::Ready(Some(ended)) = busy.poll_next_unpin(cx) {
                 return Poll::Ready(Either::Left(ended));
             }
-            if open && room {
+            if room {
                 return backlog.poll_next(cx).map(Either::Right);
             }
             backlog.hear(cx);
@@ -243,7 +242,7 @@ async fn run_pool<F, G, S>(
                 backlog.finish(ticket);
                 idle.extend(member);
             }
-            Either::Right(None) => open = false,
+            Either::Right(None) => return,
             Either::Right(Some((ticket, envelope))) => {
                 if envelope.is_attempt() {
                     envelope.decline_attempt(Unrunnable::Unsaved);
