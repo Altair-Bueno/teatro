@@ -116,11 +116,9 @@ For one-way messages only. Calls go to the pool directly, as in part 1.
 
 NATS 2.15 allows 1000 consumers per stream by default (item 182), so this suits pools, not a queue per user.
 
-## For the owner
+## Decided
 
-1. **Subjects per grain (188): build or not?** Recommended: not now, and measure first what share of the time lookups take, with the `directory` harness of teatro-bench and a real load.
-2. **May a pool run a one-way message twice, if its user chose the work queue?** Recommended: yes, by name on the route, and built only when someone needs it. The mend stays the default and never repeats.
-3. **Should a silo whose own pool is full send to other silos?** Today it waits for its own. Recommended: leave it so. It costs no hop, and whoever wants load to spread takes the queue.
+Part 1 is built. Parts 2 and 3 wait for a need, items 188 and 189 of the [backlog](../backlog.md). A pool may run a one-way message twice only if its user chose the work queue by name on the route. A silo whose own pool is full waits for that one, as it costs no hop. The reasons are in [decisions.md](../decisions.md).
 
 ## The work, in pieces
 

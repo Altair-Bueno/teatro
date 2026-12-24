@@ -80,10 +80,9 @@ The same shape fits: the key of the grain is the key of the record, a consumer g
 
 Items 183 and 184 also open streams. They should share with this one the code that opens or creates a stream and refuses an unsuitable or old server, the hex keys in subjects, the headers and the names of the settings (`stream`, `prefix`, `replicas`). The streams themselves stay apart: a log needs an order and deletes single entries, a work queue has one consumer per subject, and this one keeps items by interest. Atomic batches are not needed, as an item is one message. The first of the three to be built moves the shared code out of `directory.rs`.
 
-## For the owner
+## Decided
 
-1. Build it in this shape: at least once, and after a crash all subscribers of a type may hear an item again. Recommended.
-2. Keep items until every type is done with them, with no reading of old ones, and with a retired type removed by the operator. Recommended. The alternative, a limit of age by default, loses items in silence.
+It is built in this shape: at least once, so that after a crash all subscribers of a type may hear an item again. Items stay until every type is done with them, nobody reads old ones, and the operator removes a retired type. The alternative, a limit of age by default, loses items in silence.
 
 ## The work
 

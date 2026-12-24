@@ -64,9 +64,9 @@ If it is not answered, because the directory still holds the claim or no silo ho
 
 The code that opens a stream, the hex keys in subjects and the settings are those of items 182, 183 and 184, see [nats-topics.md](nats-topics.md). The stream is its own. It must allow schedules and per ADR-51 may not refuse new messages when full, and it is a work queue whose consumer is filtered to the target subjects, so that no acknowledgement removes a schedule.
 
-## For the owner
+## Decided
 
-Do not build it, and mark item 187 **Waits:** a cluster whose reminders must fire within a minute of the lease's end, and whose looks every minute cost too much. The default of five minutes stays, as the server pays for the looks of every silo.
+It is not built: item 187 of the [backlog](../backlog.md) says what it waits for. The default of five minutes stays, as the server pays for the looks of every silo.
 
 ## The work, if it is built
 
