@@ -84,6 +84,7 @@ use super::HELD;
 use super::Hang;
 use super::Harness;
 use super::Kit;
+use super::KitFrame;
 use super::KitInbox;
 use super::KitPeer;
 use super::KitReceipt;
@@ -488,7 +489,7 @@ fn let_go<B: Binding>(release: &Release<B>) {
 }
 
 /// What a drain reports that was cut short and left `unfinished` messages.
-fn cut_short(unfinished: usize) -> Drained {
+pub(super) fn cut_short(unfinished: usize) -> Drained {
     Drained {
         cut_short: true,
         unfinished,
@@ -1465,37 +1466,75 @@ async fn sent_to_the_last_host_from_afar<H: Harness>(
     binding: &H::Binding,
     send: impl AsyncFnOnce(Client<Kit<H::Binding>>, Client<Kit<H::Binding>>),
 ) -> (Drained, Duration) {
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
-    let tuning = Tuning {
-        defer_turns: Capacity::from_const(100),
-        ..Tuning::LOOSE
-    };
+    let (saves, gated) = holding_saves::<H::Binding>();
     let (left, right, running) = steered_cluster::<H>(
         binding.clone(),
         (Role::Remote, Role::Host),
         None,
         fenced_config(FENCE_MARGIN),
-        tuning,
+        SAVING_LATER,
         (Some(saves), (None, None), None, None, None),
     );
     let (left, right) = (Client::new(left), Client::new(right));
     advertised(binding, left).await;
-    let noted = ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await;
+    let send = async || send(left, right).await;
+    drained_while_held_retires(binding, right, &running, gated, send).await
+}
+
+/// How silos are tuned whose counters save what they [noted](Note) as they
+/// retire.
+pub(super) const SAVING_LATER: Tuning = Tuning {
+    defer_turns: Capacity::from_const(100),
+    ..Tuning::LOOSE
+};
+
+/// A gate for the saves of a silo, and what [`drained_while_held_retires`]
+/// takes of it.
+pub(super) fn holding_saves<B: Binding>() -> (SaveGate<B>, (Receiver<B, u32>, Release<B>)) {
+    let (entered, entering) = B::Channels::channel(Capacity::Unbounded);
+    let (release, released) = B::Channels::channel(Capacity::Unbounded);
+    let saves = SaveGate {
+        entered,
+        release: released,
+    };
+    (saves, (entering, release))
+}
+
+/// Drain `silo`, tuned to [save later](SAVING_LATER), and `send` while the
+/// store holds the last save of its counter [`HELD`], which ends then. Returns
+/// how the drain ended, and how long it took from then on.
+pub(super) async fn drained_while_held_retires<B: Binding + SpawnLocal>(
+    binding: &B,
+    silo: Client<Kit<B>>,
+    running: &Running<Kit<B>>,
+    (mut entering, release): (Receiver<B, u32>, Release<B>),
+    send: impl AsyncFnOnce(),
+) -> (Drained, Duration) {
+    let noted = ask::<_, CounterApi, _>(silo, HELD, Note { n: 1 }).await;
     assert_eq!(noted, Ok(1));
     let (drained, started) = join(running.drain(DrainConfig::default()), async {
-        let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
+        let saving = B::Channels::recv(&mut entering).await;
         assert_eq!(saving, Some(HELD), "the retiring activation never saved");
-        send(left, right).await;
+        send().await;
         drop(release);
         binding.now()
     })
     .await;
     (drained, binding.now().saturating_sub(started))
+}
+
+/// A frame of a timer of counter `key` that wants to hear that it fired.
+pub(super) fn firing(key: u32) -> KitFrame {
+    let mut firing = add_one(key, FrameKind::Send);
+    firing.continuation = Some(Continuation {
+        interface: Fingerprint::interface::<CounterReminders>(),
+        version: 1,
+        key: counter_key(key),
+        message: Fingerprint::message::<Fired>(),
+        wanted: Wanted::Acknowledgement,
+        context: Vec::new(),
+    });
+    firing
 }
 
 /// A firing taken in for a retiring grain that no other silo hosts is no loss
@@ -1504,16 +1543,7 @@ async fn sent_to_the_last_host_from_afar<H: Harness>(
 /// reminder grain has no silo either.
 pub async fn drains_give_up_firings_no_silo_takes_without_waiting<H: Harness>(binding: H::Binding) {
     let fire = async |_, right: Client<Kit<H::Binding>>| {
-        let mut firing = add_one(HELD, FrameKind::Send);
-        firing.continuation = Some(Continuation {
-            interface: Fingerprint::interface::<CounterReminders>(),
-            version: 1,
-            key: counter_key(HELD),
-            message: Fingerprint::message::<Fired>(),
-            wanted: Wanted::Acknowledgement,
-            context: Vec::new(),
-        });
-        let received = right.receive_local(LEFT, firing).await;
+        let received = right.receive_local(LEFT, firing(HELD)).await;
         assert!(received.is_ok(), "the ingress refused the firing");
     };
     let (drained, took) = sent_to_the_last_host_from_afar::<H>(&binding, fire).await;

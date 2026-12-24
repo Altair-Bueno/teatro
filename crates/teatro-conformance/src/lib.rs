@@ -15854,6 +15854,7 @@ macro_rules! conformance_tests {
             offers_past_the_limit_of_an_ingress_arrive_once,
             drains_lose_nothing_past_the_limit_of_an_ingress,
             messages_past_the_limit_of_an_ingress_leave_with_its_drain,
+            drains_give_up_firings_past_the_limit_of_their_ingress,
             firings_a_full_grain_elsewhere_refuses_are_reported_once,
         );
         $crate::conformance_tests!(@delivery $harness;

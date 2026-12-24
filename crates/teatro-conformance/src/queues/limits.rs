@@ -17,6 +17,7 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
 use teatro_silo::SpawnLocal;
 
 use super::Full;
@@ -55,6 +56,11 @@ use crate::advertised;
 use crate::ask;
 use crate::claim_as;
 use crate::count;
+use crate::drains::SAVING_LATER;
+use crate::drains::cut_short;
+use crate::drains::drained_while_held_retires;
+use crate::drains::firing;
+use crate::drains::holding_saves;
 use crate::ended_within;
 use crate::eventually;
 use crate::once;
@@ -448,4 +454,54 @@ pub async fn messages_past_the_limit_of_an_ingress_leave_with_its_drain<H: Harne
     let (drained, told) = in_time(&binding, "the drain", draining).await;
     assert!(drained.cut_short, "{drained:?}");
     assert_eq!(told, Err(Declined::Fenced(Duration::ZERO)));
+}
+
+/// A firing that waits for the ingress of its draining silo to hold fewer
+/// requests, and is taken in then for a retiring grain that no other silo
+/// hosts, is no loss of the drain either, and does not make it wait for a
+/// host. Any other message in its place is one, and does.
+pub async fn drains_give_up_firings_past_the_limit_of_their_ingress<H: Harness>(
+    binding: H::Binding,
+) {
+    let (drained, took) = set_aside_by_the_last_host::<H>(&binding, firing(HELD)).await;
+    assert_eq!(drained, Drained::default());
+    assert!(took < RESPONSE_TIMEOUT / 2, "the drain waited {took:?}");
+    let message = add_one(HELD, Kind::Send);
+    let (drained, took) = set_aside_by_the_last_host::<H>(&binding, message).await;
+    assert_eq!(drained, cut_short(0));
+    assert!(took >= RESPONSE_TIMEOUT * 3 / 4, "it waited only {took:?}");
+}
+
+/// Drain the only silo that hosts counters while its counter [`HELD`] retires,
+/// having its ingress set `frame` aside meanwhile, until the link of the
+/// message that holds the only place takes that one. Returns how the drain
+/// ended, and how long it took once the counter retired.
+async fn set_aside_by_the_last_host<H: Harness>(
+    binding: &H::Binding,
+    frame: KitFrame,
+) -> (Drained, Duration) {
+    let key = 172;
+    let (saves, gated) = holding_saves::<H::Binding>();
+    let (gate, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let ((left, mut right, _third), running) = watched_holding::<H>(
+        binding.clone(),
+        Role::Host,
+        holding_one(1),
+        SAVING_LATER,
+        (Some(saves), None, None, None, None),
+        Some(Holding::Abreast(gate)),
+    );
+    let left = Client::new(left);
+    claim_as(left, RIGHT, key).await;
+    let sent_on = left.receive_local(THIRD, add_one(key, Kind::Send));
+    assert_eq!(in_time(binding, "sending on", sent_on).await, Ok(()));
+    let leaving = reaches_link(binding, &mut held).await;
+    let send = async || {
+        let mut aside = Box::pin(left.receive_local(THIRD, frame));
+        assert!(waits(binding, &mut aside).await, "it had a place");
+        decided(&leaving, true);
+        told::<H::Binding>(comes(binding, &mut right).await, Ok(()));
+        assert_eq!(in_time(binding, "the message", aside).await, Ok(()));
+    };
+    drained_while_held_retires(binding, left, &running, gated, send).await
 }
