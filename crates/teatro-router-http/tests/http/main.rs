@@ -1,6 +1,10 @@
 //! The HTTP front-end with JSON Web Tokens whose claims both authenticate
 //! and authorise, against keys that are test fixtures.
 
+#![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
+
+extern crate alloc;
+
 use alloc::sync::Arc;
 use core::time::Duration;
 
@@ -22,10 +26,21 @@ use teatro_router::GrantsFromSubject;
 use teatro_router::KeyRule;
 use teatro_router::Reauthenticate;
 use teatro_router::RouterConfig;
-use teatro_router::http::HttpConfig;
-use teatro_router::http::REFRESHES;
-use teatro_router::http::front;
 use teatro_router::reauthenticate;
+use teatro_router_fixtures::plugs::Challenging;
+use teatro_router_fixtures::silo;
+use teatro_router_fixtures::silo::Add;
+use teatro_router_fixtures::silo::CounterApi;
+use teatro_router_fixtures::silo::EPOCH;
+use teatro_router_fixtures::silo::Get;
+use teatro_router_fixtures::silo::Hold;
+use teatro_router_fixtures::silo::Plant;
+use teatro_router_fixtures::silo::Started;
+use teatro_router_fixtures::silo::encoded;
+use teatro_router_fixtures::silo::start_with;
+use teatro_router_http::HttpConfig;
+use teatro_router_http::REFRESHES;
+use teatro_router_http::front;
 use teatro_router_token::ClaimAttribute;
 use teatro_router_token::GrantTable;
 use teatro_router_token::TokenAuthenticator;
@@ -37,22 +52,11 @@ use teatro_silo::HostConfig;
 use teatro_silo::shared;
 use tower::ServiceExt as _;
 
-use crate::plugs::Challenging;
-use crate::silo::Add;
-use crate::silo::CounterApi;
-use crate::silo::EPOCH;
-use crate::silo::Get;
-use crate::silo::Hold;
-use crate::silo::Plant;
-use crate::silo::Started;
-use crate::silo::encoded;
-use crate::silo::start_with;
-
 const SECRET: &[u8] = b"a key only the issuer and the border know";
 const ISSUER: &str = "https://issuer.test";
 const AUDIENCE: &str = "teatro-border";
 
-pub(crate) fn authenticator(leeway: Duration) -> TokenAuthenticator<Plant> {
+fn authenticator(leeway: Duration) -> TokenAuthenticator<Plant> {
     let own = || KeyRule::EqualsAttribute(b"device".to_vec());
     let grants = GrantTable::new()
         .scope("counter:add", Grant::call::<CounterApi, Add>(own()))
@@ -118,7 +122,7 @@ fn signed(claims: &Value, secret: &[u8]) -> String {
     jsonwebtoken::encode(&header, claims, &EncodingKey::from_secret(secret).unwrap()).unwrap()
 }
 
-pub(crate) fn token(sub: &str, scope: &str, exp: u64) -> String {
+fn token(sub: &str, scope: &str, exp: u64) -> String {
     signed(&claims(sub, scope, exp), SECRET)
 }
 
@@ -306,11 +310,7 @@ async fn a_token_calling_what_its_scopes_do_not_grant_is_refused_unseen() {
         call(&http, 7, &Add { n: 1 }, &reader).await,
         status(StatusCode::FORBIDDEN)
     );
-    let reset = send(
-        &http,
-        request("call", 7, &crate::silo::Reset, Some(&reader), None),
-    )
-    .await;
+    let reset = send(&http, request("call", 7, &silo::Reset, Some(&reader), None)).await;
     assert_eq!(reset, status(StatusCode::FORBIDDEN));
     assert_eq!(
         border.seen(),

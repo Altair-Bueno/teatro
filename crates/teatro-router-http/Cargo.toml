@@ -1,0 +1,31 @@
+[package]
+name = "teatro-router-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+description = "The HTTP front-end of teatro-router, which terminates bearer tokens."
+
+[dependencies]
+teatro = { workspace = true }
+teatro-silo = { workspace = true }
+teatro-router = { workspace = true }
+axum = { workspace = true }
+bon = { workspace = true }
+hex = { workspace = true, features = ["alloc"] }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+teatro-postcard = { workspace = true }
+teatro-router-fixtures = { workspace = true }
+teatro-router-token = { workspace = true }
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

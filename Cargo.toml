@@ -22,6 +22,7 @@ teatro-postcard = { path = "crates/teatro-postcard", default-features = false }
 teatro-router = { path = "crates/teatro-router", default-features = false }
 teatro-router-certificate = { path = "crates/teatro-router-certificate", default-features = false }
 teatro-router-fixtures = { path = "crates/teatro-router-fixtures" }
+teatro-router-http = { path = "crates/teatro-router-http", default-features = false }
 teatro-router-token = { path = "crates/teatro-router-token", default-features = false }
 teatro-silo = { path = "crates/teatro-silo", default-features = false }
 teatro-system = { path = "crates/teatro-system", default-features = false }

@@ -11,10 +11,11 @@
 //! border exports.
 //!
 //! The router keeps a session for each peer. A border binding, such as the
-//! HTTP front-end of the `http` feature, hands each frame it reads to the
-//! session with the [`Credentials`] the peer presented, saying who already
-//! [vouched](Vouched) for them. Then, unless the border is a [`LocalBorder`],
-//! which has no sessions and asks both plugs about every frame:
+//! HTTP front-end of the crate `teatro-router-http`, hands each frame it reads
+//! to the session with the [`Credentials`] the peer presented, saying who
+//! already [vouched](Vouched) for them. Then, unless the border is a
+//! [`LocalBorder`], which has no sessions and asks both plugs about every
+//! frame:
 //!
 //! - **Authentication** turns the credentials into a [`Subject`]: an opaque
 //!   [`Identity`], [`Attributes`], and the [`Grant`]s the credential carries,
@@ -135,9 +136,8 @@
 //!
 //! # Features
 //!
-//! All are on by default.
+//! On by default:
 //!
-//! - `http`: an HTTP front-end on `axum` that terminates bearer tokens.
 //! - `tonic`: a gRPC border binding for silos outside the domain that use the
 //!   links of `teatro-tonic`, known by their client certificates.
 #![no_std]
@@ -153,8 +153,6 @@ mod authorize;
 mod beyond;
 mod config;
 mod exports;
-#[cfg(feature = "http")]
-pub mod http;
 mod identity;
 mod local;
 mod routes;

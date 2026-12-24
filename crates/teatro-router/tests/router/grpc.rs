@@ -139,7 +139,7 @@ fn linked<M: teatro::Message + serde::Serialize>(
 #[test]
 fn no_token_names_the_session_of_a_certificate() {
     let leaf = certificate(SEVEN);
-    let by_token = teatro_router::http::session_of(&leaf);
+    let by_token = teatro_router_http::session_of(&leaf);
     let session = teatro_router::tonic::session_of(&leaf);
     assert_ne!(session.0.len(), by_token.0.len());
 }

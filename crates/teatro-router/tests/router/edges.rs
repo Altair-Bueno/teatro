@@ -13,9 +13,13 @@ use std::time::UNIX_EPOCH;
 
 use bytes::Bytes;
 use duplicate::duplicate;
+use jsonwebtoken::Algorithm;
+use jsonwebtoken::DecodingKey;
+use jsonwebtoken::EncodingKey;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::json;
 use teatro::Accepts;
 use teatro::Activation;
 use teatro::Anywhere;
@@ -103,6 +107,9 @@ use teatro_router_fixtures::peers::SEVEN;
 use teatro_router_fixtures::peers::STRANGER;
 use teatro_router_fixtures::peers::certificate;
 use teatro_router_fixtures::peers::verified;
+use teatro_router_token::TokenAuthenticator;
+use teatro_router_token::TokenAuthenticatorConfig;
+use teatro_router_token::TokenKey;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
@@ -149,8 +156,6 @@ use crate::far::Grpc;
 use crate::far::authority;
 use crate::far::certified;
 use crate::far::settings;
-use crate::http::authenticator;
-use crate::http::token;
 use crate::plugs::subject;
 use crate::silo::EPOCH;
 use crate::silo::Plant;
@@ -164,6 +169,38 @@ const CLOUD: &str = "spiffe://plant.test/cloud";
 
 /// How soon a silo asks again where a grain is.
 const AGAIN: Duration = Duration::from_millis(20);
+
+const SECRET: &[u8] = b"a key only the issuer and the edge know";
+const ISSUER: &str = "https://issuer.test";
+const AUDIENCE: &str = "teatro-border";
+
+/// The plug for tokens, with no leeway.
+fn authenticator() -> TokenAuthenticator<Plant> {
+    TokenAuthenticator::new(
+        TokenAuthenticatorConfig::builder()
+            .keys(vec![TokenKey {
+                id: None,
+                algorithm: Algorithm::HS256,
+                key: DecodingKey::from_secret(SECRET).unwrap(),
+            }])
+            .issuers(vec![ISSUER.to_owned()])
+            .audiences(vec![AUDIENCE.to_owned()])
+            .leeway(Duration::ZERO)
+            .build(),
+    )
+}
+
+/// A token of `alice`, good until `exp` seconds after the edge started.
+fn token(exp: u64) -> String {
+    let claims = json!({
+        "sub": "alice",
+        "iss": ISSUER,
+        "aud": AUDIENCE,
+        "exp": EPOCH.as_secs() + exp,
+    });
+    let header = jsonwebtoken::Header::new(Algorithm::HS256);
+    jsonwebtoken::encode(&header, &claims, &EncodingKey::from_secret(SECRET).unwrap()).unwrap()
+}
 
 /// Devices, on edges.
 #[teatro::interface(
@@ -1803,7 +1840,7 @@ async fn an_edge_keeps_no_permit() {
 async fn an_edge_tells_the_authoriser_how_the_peer_proved_who_it_is() {
     let (what, mut asked) = mpsc::unbounded_channel();
     let plugs = |boot: &mut Boot<Edge>| {
-        let by_token = authenticator(Duration::ZERO);
+        let by_token = authenticator();
         let by_token = local::pin_all(boot, HostConfig::default(), by_token);
         let what = local::pin_all(boot, HostConfig::default(), AskedWhat(what));
         (by_token, what)
@@ -1811,7 +1848,7 @@ async fn an_edge_tells_the_authoriser_how_the_peer_proved_who_it_is() {
     guarded(ROOM, plugs, async |edge: StartedEdge| {
         let bearer = Credentials {
             scheme: Scheme::BEARER,
-            presented: token("alice", "", 3600).into_bytes(),
+            presented: token(3600).into_bytes(),
             vouched: Vouched::Nobody,
             ..cloud_peer()
         };
@@ -1954,7 +1991,7 @@ async fn a_drain_waits_for_a_frame_whose_plug_is_asked() {
 #[tokio::test(start_paused = true)]
 async fn an_edge_authenticates_a_bearer_token_by_the_plug_for_those() {
     let plugs = |boot: &mut Boot<Edge>| {
-        let by_token = authenticator(Duration::ZERO);
+        let by_token = authenticator();
         let by_token = local::pin_all(boot, HostConfig::default(), by_token);
         let everyone = PermitExported::to_every_authenticated_peer();
         let everyone = local::pin_all(boot, HostConfig::default(), everyone);
@@ -1966,10 +2003,10 @@ async fn an_edge_authenticates_a_bearer_token_by_the_plug_for_those() {
             presented: token.into_bytes(),
             ..cloud_peer()
         };
-        let good = bearer(token("alice", "", 3600));
+        let good = bearer(token(3600));
         let answer = edge.submit(good, setting()).await;
         assert_eq!(answer, Some(replied(&70_u32)));
-        let expired = bearer(token("alice", "", 0));
+        let expired = bearer(token(0));
         let answer = edge.submit(expired, setting()).await;
         assert_eq!(answer, Some(refused(Refusal::Unauthenticated)));
     })

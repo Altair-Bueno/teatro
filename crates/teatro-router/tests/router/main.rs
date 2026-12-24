@@ -16,7 +16,6 @@ mod borders;
 mod drain;
 mod edges;
 mod grpc;
-mod http;
 mod person;
 mod person_model;
 mod reports;

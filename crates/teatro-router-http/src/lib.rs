@@ -1,6 +1,10 @@
-//! The HTTP front-end: a border binding that terminates bearer tokens.
+//! The HTTP front-end of [`teatro-router`](teatro_router): a border binding
+//! on `axum` that terminates bearer tokens.
 //!
 //! See [`front`] for the requests it takes and what it answers.
+#![no_std]
+
+extern crate alloc;
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -24,22 +28,21 @@ use teatro::GrainId;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
+use teatro_router::Answer;
+use teatro_router::ChannelsOf;
+use teatro_router::Credentials;
+use teatro_router::Exports;
+use teatro_router::Inbound;
+use teatro_router::Reach;
+use teatro_router::Refresh;
+use teatro_router::Refusal;
+use teatro_router::RouterConfig;
+use teatro_router::SessionKey;
+use teatro_router::SessionsApi;
+use teatro_router::shard_of;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Silo;
-
-use crate::config::RouterConfig;
-use crate::exports::Answer;
-use crate::exports::ChannelsOf;
-use crate::exports::Exports;
-use crate::exports::Reach;
-use crate::exports::Refusal;
-use crate::identity::Credentials;
-use crate::session::Inbound;
-use crate::session::Refresh;
-use crate::session::SessionKey;
-use crate::session::SessionsApi;
-use crate::session::shard_of;
 
 /// The header naming the token a request's token replaces.
 pub const REFRESHES: &str = "teatro-refreshes";
@@ -107,7 +110,7 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// ends once the requests that the sessions took before they heard of it
 /// have their answers. The server still has to write those, and the `503` of
 /// requests refused since, which may come just after the drain ended. See
-/// [`pin_sessions`](crate::pin_sessions).
+/// [`pin_sessions`](teatro_router::pin_sessions).
 ///
 /// Two endpoints, both `POST`, with the body the message's payload in the
 /// codec of `exports`:
@@ -132,8 +135,9 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// The header is a service to honest clients, not a way to enforce
 /// narrower grants: a client that leaves it out keeps what the earlier
 /// token grants. To take that away before the token expires, have the
-/// authentication plug refuse the token, as `TokenAuthenticator` tells, and
-/// call [`reauthenticate`](crate::reauthenticate).
+/// authentication plug refuse the token, as the `TokenAuthenticator` of
+/// `teatro-router-token` tells, and call
+/// [`reauthenticate`](teatro_router::reauthenticate).
 ///
 /// A replaced token is served, with the narrower grants, only until its
 /// session has to authenticate again, at the latest after
