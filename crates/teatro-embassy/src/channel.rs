@@ -26,53 +26,29 @@ use teatro_silo::Channels;
 /// [`NoopRawMutex`]: single-threaded channels whose ends are neither `Send`
 /// nor `Sync`, for silos that stay on one executor.
 ///
-/// # Capacity
-///
-/// Every channel allocates a buffer of `N` slots with it, whatever the
-/// capacity asked for, and queues at most:
-///
-/// - `min(n, N)` values for [`Capacity::Bounded(n)`](Capacity::Bounded),
-///   counting the queued values against that limit;
-/// - `N` values for [`Capacity::Unbounded`].
-///
-/// `N` is therefore the largest number of values any queue of the silo
-/// holds at once, including those configured as unbounded.
-///
-/// A [`Binding`](teatro_silo::Binding) built on these channels therefore needs
-/// `N` of at least 3, as [`Channels::channel`] asks of it;
-/// [`Embassy`](crate::Embassy) does not build with less.
-///
-/// # Ends
-///
-/// Embassy channels never close, so senders reach the queue through a
-/// shared token holding weak references to it and to the receiver's
-/// `open` token: the receiver owns the queue, closing drops `open` so that
-/// sending fails while queued values are still received, and dropping the
-/// receiver drops every queued value. When the token's last sender is gone
-/// it posts to a single-slot `closed` channel, which wakes the receiver to
-/// end once the queue is empty.
-///
-/// # Reservations
-///
-/// Room is a second channel of `()` tokens, one per free slot, filled when
-/// the channel is made. A permit is a token taken from it: the token goes
-/// back when the receiver takes a value or when the permit is dropped
-/// unused, and a value sent through the permit spends it.
-///
-/// An embassy channel keeps a single waker, so senders waiting for room
-/// keep theirs in a list, with one entry for each reservation that waits,
-/// not one for each task. A reservation that is dropped takes its entry with
-/// it. A token given back, closing and dropping the receiver take all the
-/// entries and wake them: waking one would lose the room if that one had
-/// stopped waiting. Those that find no room then queue again.
-///
-/// The list is the only value of a third channel, of one, in every channel.
-/// Its entries, 16 bytes each on thumbv7em, are on the heap: there are as
-/// many as reservations waiting at once, which `N` does not bound. The list
-/// keeps its size until the next wake, which frees it, so it is allocated
-/// again as senders queue again. A reservation looks through the list for
-/// its entry, so a token given back while `n` wait costs in the order of
-/// `n` squared comparisons.
+/// Every channel allocates `N` slots and queues at most that many values, or
+/// fewer when a smaller [`Capacity::Bounded`] is asked for. Senders waiting
+/// for room are on the heap; see [capacity](crate#capacity).
+// Embassy channels never close, so senders reach the queue through a shared
+// token holding weak references to it and to the receiver's `open` token: the
+// receiver owns the queue, closing drops `open` so that sending fails while
+// queued values are still received, and dropping the receiver drops every
+// queued value. When the token's last sender is gone it posts to a
+// single-slot `closed` channel, which wakes the receiver to end once the
+// queue is empty.
+//
+// Room is a second channel of `()` tokens, one per free slot, filled when the
+// channel is made. A permit is a token taken from it: the token goes back when
+// the receiver takes a value or when the permit is dropped unused, and a value
+// sent through the permit spends it.
+//
+// An embassy channel keeps a single waker, so senders waiting for room keep
+// theirs in a list, with one entry for each reservation that waits, not one
+// for each task. A reservation that is dropped takes its entry with it. A
+// token given back, closing and dropping the receiver take all the entries
+// and wake them: waking one would lose the room if that one had stopped
+// waiting. Those that find no room then queue again. The list is the only
+// value of a third channel, of one, in every channel.
 #[derive(Clone, Copy)]
 pub struct EmbassyChannels<const N: usize>;
 

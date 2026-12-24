@@ -1,45 +1,152 @@
-//! Embassy binding for teatro silos, and system grains that need neither
-//! `std` nor dynamic task spawning.
+//! Run a teatro silo on embassy, without `std`.
 //!
-//! - [`Embassy`] is the [`Binding`]: channels from [`EmbassyChannels`], on
-//!   embassy-sync's [`Channel`](embassy_sync::channel::Channel), and time from
-//!   [`embassy_time`]. It hosts grains implementing
-//!   [`LocalDispatch`](teatro::runtime::LocalDispatch).
-//! - Embassy tasks are allocated statically, so a silo cannot spawn one per
-//!   activation. The binding queues every activation to its [`Tasks`] instead,
-//!   and a single embassy task runs them all with [`drive`], which also wakes
-//!   whatever sleeps in the silo.
-//! - [`MemoryStore`] is a system grain kept in memory; reminders are hosted
-//!   with [`host_reminders`](teatro_silo::local::host_reminders), and woken by
-//!   the silo's [`EmbassyClock`], on embassy's clock and channels.
+//! A silo takes its channels, timers and tasks from a binding. Use this crate
+//! on a microcontroller or anywhere else embassy runs; on tokio, use
+//! `teatro-tokio`. Grains are written as for any silo. What differs from
+//! tokio:
 //!
-//! The binding shares nothing across threads: its channels and driver are
-//! reference counted with [`Rc`](alloc::rc::Rc) and use no atomics, so the
-//! silo, its clients and the driving task stay on one executor.
+//! - **`no_std` with an allocator.** The crate and its binding need a global
+//!   allocator, not the standard library.
+//! - **One task runs every grain.** Embassy tasks are allocated statically, so
+//!   a silo cannot spawn one for each activation. The binding queues
+//!   activations to its [`Tasks`], and one embassy task runs them all with
+//!   [`drive`].
+//! - **Nothing is `Send`.** The binding counts references with
+//!   [`Rc`](alloc::rc::Rc) and uses no atomics: the silo, its clients and the
+//!   driving task stay on one executor. Grains implement
+//!   [`LocalDispatch`](teatro::runtime::LocalDispatch) and
+//!   [`local`](teatro_silo::local) hosts them.
+//! - **Sizes are fixed.** Channels hold `N` values and the queue of new tasks
+//!   `T`, both const parameters of [`Embassy`]; see [capacity](#capacity).
+//! - **The silo is `'static`.** An embassy task cannot borrow it, so leak it or
+//!   keep it in a static cell. An embassy task cannot be generic either: the
+//!   task that drives the silo names the type of [`Tasks`].
 //!
-//! # Wiring a silo into an embassy application
+//! # A first grain
 //!
-//! Embassy tasks cannot be generic, so the task driving the silo names the
-//! concrete runner type. The silo lives for the whole program, and the
-//! binding needs the global allocator.
+//! A lamp that one embassy task switches on, on a silo that another task
+//! drives.
 //!
 //! ```no_run
 //! use embassy_executor::Spawner;
-//! use teatro_embassy::{Embassy, Tasks, drive};
+//! use teatro::LocalDispatch;
+//! use teatro::grain::Grain;
+//! use teatro::grain::GrainId;
+//! use teatro::grain::LocalHandle;
+//! use teatro::grain::LocalQuery;
+//! use teatro::grain::Virtual;
+//! use teatro::interface;
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::Anywhere;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro_embassy::Embassy;
+//! use teatro_embassy::Tasks;
+//! use teatro_embassy::drive;
+//! use teatro_silo::Boot;
+//! use teatro_silo::Client;
+//! use teatro_silo::Host;
+//! use teatro_silo::HostConfig;
+//! use teatro_silo::LocalTask;
+//! use teatro_silo::MemoryStores;
+//! use teatro_silo::Silo;
+//! use teatro_silo::SiloConfig;
+//! use teatro_silo::Standalone;
+//! use teatro_silo::Stored;
+//! use teatro_silo::StoredConfig;
+//! use teatro_silo::local;
 //!
+//! #[interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
+//! pub trait LampApi {
+//!     fn switch(on: bool);
+//!     #[query]
+//!     fn lit() -> bool;
+//! }
+//!
+//! #[derive(Clone, Default, LocalDispatch)]
+//! pub struct Lamp(bool);
+//!
+//! impl Grain for Lamp {
+//!     type Interface = LampApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Virtual for Lamp {}
+//!
+//! impl<C> LocalHandle<Switch, C> for Lamp {
+//!     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
+//!         self.0 = on;
+//!         Ok(())
+//!     }
+//! }
+//!
+//! impl<C> LocalQuery<Lit, C> for Lamp {
+//!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
+//!         Ok(self.0)
+//!     }
+//! }
+//!
+//! struct Node {
+//!     binding: Embassy,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<LocalTask>, Self>,
+//!     lamps: Stored<Lamp, Self>,
+//! }
+//!
+//! impl Silo for Node {
+//!     type Binding = Embassy;
+//!     type Cluster = Standalone;
+//!
+//!     fn binding(&self) -> &Embassy {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Node {
+//!     SpawnApi<LocalTask> => spawner,
+//!     stored LampApi = Lamp => lamps,
+//! });
+//!
+//! // Runs every grain of the silo.
 //! #[embassy_executor::task]
 //! async fn silo(tasks: Tasks) -> ! {
 //!     drive(tasks).await
 //! }
 //!
+//! #[embassy_executor::task]
+//! async fn switch_on(client: Client<Node>) {
+//!     let lamp = GrainId::<LampApi>::new(1);
+//!     if let Ok(answer) = client.request_local(&lamp, Switch { on: true }).await {
+//!         let _switched = answer.reply().await;
+//!     }
+//! }
+//!
 //! fn start(spawner: Spawner) -> Result<(), embassy_executor::SpawnError> {
-//!     let (_binding, tasks): (Embassy, Tasks) = Embassy::new();
+//!     let (binding, tasks): (Embassy, Tasks) = Embassy::new();
+//!     let mut boot = Boot::new();
+//!     let node: &'static Node = Box::leak(Box::new(Node {
+//!         spawner: local::spawner(&mut boot, HostConfig::default()),
+//!         lamps: local::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
+//!         config: SiloConfig::default(),
+//!         binding,
+//!     }));
+//!     let _running = boot.start(node).unwrap();
 //!     spawner.spawn(silo(tasks)?);
-//!     // Build the silo with the binding, leak it, and start its grains.
+//!     spawner.spawn(switch_on(Client::new(node))?);
 //!     Ok(())
 //! }
 //! # fn main() {}
 //! ```
+//!
+//! # Stores and reminders
+//!
+//! [`MemoryStores`] keeps grain state in memory, and
+//! it is gone after a reset. Reminders are hosted with
+//! [`host_reminders`](teatro_silo::local::host_reminders) and woken by the
+//! silo's [`EmbassyClock`].
 //!
 //! # Seed
 //!
@@ -57,7 +164,8 @@
 //! knows the time, from a real-time clock or a time server, gives it to the
 //! binding with [`Embassy::with_since_epoch`] before it builds the silo.
 //! Without it, a silo refuses reminders whose store outlives it, such as one in
-//! flash; those in a [`MemoryStores`] need no time of day.
+//! flash; those in a [`MemoryStores`] need no time
+//! of day.
 //!
 //! # Sleeping
 //!
@@ -98,6 +206,11 @@
 //! Single-reply channels take `N` slots too, though they hold one value.
 //! `N` is at least 3, or [`Embassy::new`] does not build, since the silo's
 //! clock steers its sleeper over a channel of three.
+//!
+//! Senders that wait for room are listed on the heap, 16 bytes each on
+//! thumbv7em. `N` does not bound how many wait at once, and the list is
+//! allocated anew as they queue again after each wake. Freeing room while `n`
+//! wait costs in the order of `n` squared comparisons.
 //!
 //! Queues the silo configures as unbounded by default, such as activator
 //! and spawner mailboxes, therefore make senders wait once `N` are queued,
@@ -169,11 +282,12 @@ pub const CAPACITY: usize = 8;
 /// [`Tasks`] pick them up; see [Capacity](crate#capacity).
 pub const TASK_CAPACITY: usize = 16;
 
-/// The clock of a silo on an [`Embassy`] binding with channels of `N` slots:
-/// the one grain of the silo that sleeps, on embassy's clock, until the
-/// deadlines of the reminder grains keeping its reminders. Host it with
-/// [`local::clock`](teatro_silo::local::clock), bounding how many grains it
-/// wakes with [`ClockConfig::entries`](teatro_silo::ClockConfig::entries).
+/// The clock grain of a silo with channels of `N` slots: it sleeps on
+/// embassy's clock until the next reminder is due.
+///
+/// Host it with [`local::clock`](teatro_silo::local::clock), and bound how
+/// many grains it wakes with
+/// [`ClockConfig::entries`](teatro_silo::ClockConfig::entries).
 pub type EmbassyClock<const N: usize = CAPACITY> =
     teatro_silo::Clock<teatro_silo::Local, EmbassyChannels<N>>;
 
