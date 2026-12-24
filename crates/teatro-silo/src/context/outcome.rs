@@ -24,11 +24,8 @@ use teatro::system::Loss;
 use teatro::system::SpawnApi;
 use teatro::system::Wanted;
 
-use crate::activator::ActivatorApi;
-use crate::binding::Binding;
 use crate::binding::LocalTask;
 use crate::binding::Route;
-use crate::binding::SendChannels;
 use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
@@ -44,18 +41,14 @@ use crate::flavor::Carries;
 use crate::flavor::Local;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
+use crate::flavor::SharedRoute;
 use crate::host::ChannelsOf;
 use crate::host::Continue;
 use crate::host::Envelope;
 use crate::host::Mail;
-use crate::host::Mailbox;
 use crate::host::Owed;
 use crate::host::Proceed;
 use crate::host::Reply;
-use crate::host::ReplyReceiver;
-use crate::host::ReplySender;
-use crate::host::Resolution;
-use crate::host::Resolver;
 use crate::host::Sink;
 use crate::spawner::Underway;
 use crate::spawner::try_spawn_carrying;
@@ -451,21 +444,11 @@ pub(crate) fn send_shared<S, M, K, R>(
     underway: Underway<S>,
 ) -> SendTask
 where
-    S: Route<K> + Sync,
+    S: SharedRoute<K>,
     K: Receives<R> + GrainInterface<Key: Hash + Send>,
     M: Message<Reply: Send>,
     R: Outcome<M, Context: Send> + Send,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
-    ChannelsOf<S>: SendChannels,
-    Envelope<K, S, Mail<K, S>>: Send,
-    Envelope<ActivatorApi<K, S, Mail<K, S>>, S>: Send,
-    Mailbox<K, S, Mail<K, S>>: Send,
-    Mailbox<ActivatorApi<K, S, Mail<K, S>>, S>: Send,
-    Resolution<K, S, Mail<K, S>>: Send,
-    Resolver<K, S, Mail<K, S>>: Send,
-    <S::Binding as Binding>::Sleep: Send,
-    ReplySender<S>: Send,
-    ReplyReceiver<S>: Send,
 {
     Box::pin(sending::<Shared, S, M, K, R>(
         silo, to, context, outcome, reply, underway,
