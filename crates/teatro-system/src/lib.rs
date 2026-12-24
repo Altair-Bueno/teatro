@@ -1,20 +1,52 @@
-//! System grain interfaces: everything an application needs from teatro,
-//! expressed as grains.
+//! System grains: what teatro itself offers to grains, and asks of its
+//! backends, as ordinary grain interfaces.
 //!
-//! Each interface here is implemented by grains in runtime or backend
-//! crates and placed wherever a deployment wants: a reminder grain on every
-//! silo, a store grain backed by flash on a device. Interfaces placed
-//! [`SiloOnly`](teatro_core::SiloOnly) are capabilities: grains ask for them
-//! through [`LocalOnSilo`](teatro_core::LocalOnSilo) and only run on silos
-//! that host them.
+//! Reminders, topics, stores, the directory, links and logs are all grains:
+//! a silo serves them like any other, and picks what stands behind each. The
+//! crate `teatro` re-exports this one as `teatro::system`.
 //!
-//! Some capabilities are reached through context traits of their own, such
-//! as [`LocalSetReminder`] and [`LocalSubscriptions`]: business code hands them
-//! a typed message and never handles bytes.
+//! Grains use two of these modules, when they need them:
 //!
-//! Every message travels like any other: asynchronously, and failing only as
-//! [`Undelivered`](teatro_core::Undelivered) or
-//! [`NoReply`](teatro_core::NoReply).
+//! - [`reminder`], to have a message delivered to a grain later or
+//!   periodically.
+//! - [`topic`], to publish items that many grains subscribe to.
+//!
+//! A grain's author writes a few lines, such as these to publish an item:
+//!
+//! ```
+//! use teatro::grain::GrainId;
+//! use teatro::messaging::{LocalMessenger, Undelivered};
+//! use teatro::system::topic::{Publish, Topic, TopicApi};
+//!
+//! /// Temperatures, one stream per room.
+//! pub struct Temperatures;
+//!
+//! impl Topic for Temperatures {
+//!     const NAMESPACE: &'static str = "doc.temperatures";
+//!     type Key = u8;
+//!     type Item = i16;
+//! }
+//!
+//! /// Publishes a reading for whoever subscribed to the room.
+//! pub async fn report<C>(cx: &mut C, room: u8) -> Result<(), Undelivered<Publish<Temperatures>>>
+//! where
+//!     C: LocalMessenger<TopicApi<Temperatures>, Publish<Temperatures>>,
+//! {
+//!     cx.send(&GrainId::new(room), Publish(21)).await
+//! }
+//! ```
+//!
+//! The rest is for those who write a backend, and holds the rules it must
+//! keep:
+//!
+//! - [`store`], to keep the state of virtual grains, and to scan it.
+//! - [`directory`], to say which silo holds each grain.
+//! - [`link`], to carry frames between silos.
+//! - [`log`], to keep the messages of persistent channels.
+//! - [`spawn`], to run tasks on a silo's executor.
+//!
+//! The feature `serde` derives `Serialize` and `Deserialize` for the types
+//! that may cross silos or be stored.
 #![no_std]
 
 extern crate alloc;
