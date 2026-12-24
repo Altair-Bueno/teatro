@@ -1,9 +1,9 @@
 //! Scenarios for a rolling update that makes a stateless grain virtual: silos
 //! of both kinds advertise it at once, and two of them drain.
 //!
-//! [`ONE`] still hosts it stateless and sends one-way messages on to [`LATER`],
+//! One silo still hosts it stateless and sends one-way messages on to a second,
 //! which hosts it as a virtual one. Both drain, and the directory does not hear
-//! of the drain of [`ONE`]. [`TWO`] is the silo that takes the messages.
+//! of the drain of the first. A third silo is the one that takes the messages.
 
 use super::*;
 

@@ -3,7 +3,7 @@
 //!
 //! The draw is fixed by the silo's seed, but which silo it picks when is not
 //! what these scenarios are about: they send until each silo was reached,
-//! [`DRAWS`] times at most, or so often that a silo goes undrawn with a
+//! a bounded number of times, or so often that a silo goes undrawn with a
 //! negligible chance.
 
 use teatro::system::Eligible;
