@@ -42,6 +42,7 @@ pub use channels::Stopper;
 pub use channels::Teller;
 pub use channels::Viewer;
 pub(crate) use channels::finished;
+pub(crate) use channels::recv_until;
 pub(crate) use channels::recv_within;
 pub use envelope::Envelope;
 pub use running::Drained;

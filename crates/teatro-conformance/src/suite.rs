@@ -451,6 +451,7 @@ macro_rules! conformance_tests {
         );
         $crate::conformance_tests!(@timeouts $harness;
             calls_that_waited_for_room_here_end_after_one_timeout,
+            replies_already_here_are_returned_after_the_timeout,
             calls_their_link_took_late_end_after_one_timeout,
             replies_that_overtake_their_links_answer_are_heard,
             items_for_unknown_types_are_given_up_after_one_timeout,

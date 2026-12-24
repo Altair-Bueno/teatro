@@ -138,6 +138,14 @@ impl Clock {
         let _context = self.handle.enter();
         tokio::time::sleep(duration)
     }
+
+    fn sleep_until(&self, until: Duration) -> Sleep {
+        let _context = self.handle.enter();
+        match self.origin.checked_add(until) {
+            Some(until) => tokio::time::sleep_until(until),
+            None => tokio::time::sleep(until),
+        }
+    }
 }
 
 /// Runs activations as tasks of a tokio runtime, on any of its threads.
@@ -203,6 +211,10 @@ impl Binding for Tokio {
 
     fn sleep(&self, duration: Duration) -> Sleep {
         self.clock.sleep(duration)
+    }
+
+    fn sleep_until(&self, until: Duration) -> Sleep {
+        self.clock.sleep_until(until)
     }
 
     fn since_epoch(&self) -> Option<Duration> {
@@ -308,6 +320,10 @@ impl Binding for TokioLocal {
 
     fn sleep(&self, duration: Duration) -> Sleep {
         self.clock.sleep(duration)
+    }
+
+    fn sleep_until(&self, until: Duration) -> Sleep {
+        self.clock.sleep_until(until)
     }
 
     fn since_epoch(&self) -> Option<Duration> {

@@ -47,10 +47,7 @@ impl<F> Delivery<F> {
         F: Carries<T, ChannelsOf<S>>,
     {
         let reserve = F::reserve(mailbox);
-        let timeout = until.map(|until| {
-            let wait = until.saturating_sub(silo.binding().now());
-            silo.binding().sleep(wait)
-        });
+        let timeout = until.map(|until| silo.binding().sleep_until(until));
         async move {
             let Some(timeout) = timeout else {
                 return reserve.await;

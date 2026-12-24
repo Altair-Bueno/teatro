@@ -93,8 +93,7 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
     }
 
     async fn outcome(mut self) -> Result<Reply, CallError> {
-        let wait = self.until.saturating_sub(self.silo.binding().now());
-        let lapsed = pin!(self.silo.binding().sleep(wait));
+        let lapsed = pin!(self.silo.binding().sleep_until(self.until));
         let reply = select(ChannelsOf::<S>::recv(&mut self.receiver), lapsed).await;
         let reply = match reply {
             Either::Left((reply, _)) => reply,

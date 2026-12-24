@@ -47,6 +47,14 @@ pub trait Binding: 'static {
     /// Wait for `duration`.
     fn sleep(&self, duration: Duration) -> Self::Sleep;
 
+    /// Wait until [`now`](Self::now) reaches `until`, or not at all once it
+    /// did. By default it reads the clock and [sleeps](Self::sleep) for what
+    /// is left. A binding whose timers take an instant overrides it, as every
+    /// awaited call sleeps this way.
+    fn sleep_until(&self, until: Duration) -> Self::Sleep {
+        self.sleep(until.saturating_sub(self.now()))
+    }
+
     /// The time since the Unix epoch, for what is kept longer than the silo
     /// runs, such as the deadlines of reminders in a store that outlives it.
     /// `None`, the default, when the binding does not know it: the silo then

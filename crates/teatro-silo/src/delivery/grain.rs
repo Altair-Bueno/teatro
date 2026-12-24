@@ -38,7 +38,7 @@ use crate::host::Resolution;
 use crate::host::Resolved;
 use crate::host::Resolver;
 use crate::host::Target;
-use crate::host::recv_within;
+use crate::host::recv_until;
 
 impl<F> Delivery<F> {
     /// The mailbox of the activation of `key`, as its activator
@@ -77,8 +77,7 @@ impl<F> Delivery<F> {
             )
         });
         asked.await.ok()?;
-        let wait = until.saturating_sub(silo.binding().now());
-        recv_within(silo, &mut resolution, wait).await
+        recv_until(silo, &mut resolution, until).await
     }
 
     /// Wait, on a silo that drains, until some silo hosts the grain

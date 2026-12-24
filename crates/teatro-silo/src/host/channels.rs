@@ -230,11 +230,24 @@ pub(crate) fn recv_within<'a, S: Silo, T: 'static>(
     receiver: &'a mut <ChannelsOf<S> as Channels>::Receiver<T>,
     wait: Duration,
 ) -> impl Future<Output = Option<T>> + use<'a, S, T> {
-    let timeout = silo.binding().sleep(wait);
-    async move {
-        match select(ChannelsOf::<S>::recv(receiver), pin!(timeout)).await {
-            Either::Left((value, _)) => value,
-            Either::Right(((), _)) => None,
-        }
+    recv_or::<S, T>(receiver, silo.binding().sleep(wait))
+}
+
+/// [`recv_within`], until an instant on the binding's clock.
+pub(crate) fn recv_until<'a, S: Silo, T: 'static>(
+    silo: &S,
+    receiver: &'a mut <ChannelsOf<S> as Channels>::Receiver<T>,
+    until: Duration,
+) -> impl Future<Output = Option<T>> + use<'a, S, T> {
+    recv_or::<S, T>(receiver, silo.binding().sleep_until(until))
+}
+
+async fn recv_or<S: Silo, T: 'static>(
+    receiver: &mut <ChannelsOf<S> as Channels>::Receiver<T>,
+    timeout: <S::Binding as Binding>::Sleep,
+) -> Option<T> {
+    match select(ChannelsOf::<S>::recv(receiver), pin!(timeout)).await {
+        Either::Left((value, _)) => value,
+        Either::Right(((), _)) => None,
     }
 }

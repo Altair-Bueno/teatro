@@ -84,6 +84,23 @@ pub async fn calls_that_waited_for_room_here_end_after_one_timeout<H: Harness>(
     assert_eq!(called, Some(Err(CallError::NoReply)));
 }
 
+/// A caller that turns to its call only once the response timeout passed
+/// gets the reply that came before.
+pub async fn replies_already_here_are_returned_after_the_timeout<H: Harness>(binding: H::Binding) {
+    let client = Client::new(Kit::build(binding.clone(), None, Tight::LOOSE));
+    let counter = GrainId::<CounterApi>::new(1);
+    let called = client.request_local(&counter, Add(1)).await;
+    // The grain runs one turn at a time, so this reply comes after that one.
+    assert_eq!(ask::<_, CounterApi, _>(client, 1, Add(1)).await, Ok(2));
+    binding
+        .sleep(RESPONSE_TIMEOUT.saturating_add(WAITING))
+        .await;
+    let Ok(called) = called else {
+        unreachable!("the grain has room");
+    };
+    assert_eq!(called.reply().await, Ok(1));
+}
+
 /// [`LEFT`](super::LEFT), whose link to [`RIGHT`], where the counters live,
 /// holds each request until the test decides, and those decisions.
 async fn held<H: Harness>(
