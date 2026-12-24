@@ -15673,6 +15673,7 @@ macro_rules! conformance_tests {
             posts_peers_decline_are_reported_by_the_last_answer,
             messages_sent_on_are_reported_by_the_last_answer,
             outcomes_peers_decline_are_reported_by_the_last_answer,
+            outcomes_of_calls_answered_here_are_reported_for_what_kept_them,
             losses_keep_their_name_while_the_directory_is_silent,
             frames_first_sent_on_during_a_drain_are_reported_for_it,
             items_for_unknown_types_wait_out_a_fence_of_their_silo,

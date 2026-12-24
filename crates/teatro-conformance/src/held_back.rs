@@ -8,7 +8,11 @@ use core::time::Duration;
 
 use futures_util::future::Either;
 use futures_util::future::select;
+use teatro::CallError;
 use teatro::GrainId;
+use teatro::GrainInterface as _;
+use teatro::LocalCallInto;
+use teatro::Outcome;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Continuation;
@@ -39,11 +43,13 @@ use super::LEFT;
 use super::LOST;
 use super::LOST_TO_DRAIN;
 use super::Listen;
+use super::Mutate;
 use super::NEVER_RECEIVED;
 use super::Outage;
 use super::REFUSED;
 use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
+use super::Reported;
 use super::Role;
 use super::Sought;
 use super::SpawnGate;
@@ -58,6 +64,7 @@ use super::Ticks;
 use super::Tuning;
 use super::UNDECODABLE;
 use super::UNSERVED;
+use super::WorkerApi;
 use super::add_one;
 use super::advertised;
 use super::ask;
@@ -403,4 +410,81 @@ pub async fn items_for_unknown_types_wait_out_a_drain_of_their_last_host<H: Harn
         assert_eq!(header.interface, Fingerprint::interface::<TickCounters>());
         assert!(matches!(header.kind, FrameKind::Call(_)), "{header:?}");
     }
+}
+
+/// A worker fails every mutation, which its caller hears as no reply.
+impl Outcome<Mutate> for Reported {
+    type Context = u32;
+}
+
+impl From<(u32, Result<(), CallError>)> for Reported {
+    fn from((from, done): (u32, Result<(), CallError>)) -> Self {
+        let count = done.map(|()| 0);
+        Self { from, count }
+    }
+}
+
+/// Call a worker, which every silo hosts, for an outcome that goes to a
+/// counter.
+async fn called_for_a_counter<B: Binding + SpawnLocal>(client: Client<Kit<B>>) {
+    let mut client = client;
+    let called = LocalCallInto::<WorkerApi, Mutate, CounterApi, Reported>::call_into(
+        &mut client,
+        &GrainId::new(755),
+        Mutate,
+        &GrainId::new(756),
+        755,
+    )
+    .await;
+    assert!(called.is_ok(), "the worker took no call: {called:?}");
+}
+
+/// So is the outcome of a call answered on this silo whose grain gets no silo
+/// in time.
+pub async fn outcomes_of_calls_answered_here_are_reported_for_what_kept_them<H: Harness>(
+    binding: H::Binding,
+) {
+    // A drain of the grain's last host.
+    let (left, _right, _third) = declined::<H>(&binding, Role::Remote);
+    let client = Client::new(left);
+    let drains = Advertise {
+        interface: Fingerprint::interface::<CounterApi>(),
+        version: CounterApi::VERSION,
+        eligible: Eligible::AnyKey,
+        hosting: Hosting::Draining,
+    };
+    assert_eq!(directory_as(client, THIRD, drains).await, Ok(()));
+    called_for_a_counter(client).await;
+    reported(&binding, client, LOST_TO_DRAIN).await;
+
+    // A fence of the silo, which the task carrying the outcome meets.
+    let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let spawns = SpawnGate {
+        holds: held_next,
+        entered,
+        release: released,
+    };
+    // The next renewal, which would end the fence, comes after the outcome's
+    // time ran out.
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(60))
+        .renew_every(RESPONSE_TIMEOUT * 20)
+        .fence_margin(FENCE_MARGIN)
+        .fenced_retry(RESPONSE_TIMEOUT * 2)
+        .build();
+    let gates = (None, (None, None), None, None, Some(spawns));
+    let roles = (Role::Remote, Role::Host);
+    let (left, right, running) =
+        steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
+    let (left, right) = (Client::new(left), Client::new(right));
+    advertised(&binding, left).await;
+    let _held = <H::Binding as Binding>::Channels::try_send(&holds, ());
+    called_for_a_counter(right).await;
+    let handing = <H::Binding as Binding>::Channels::recv(&mut held).await;
+    assert_eq!(handing, Some(()), "the spawner never held the task");
+    running.fencer().fence();
+    let _let_go = <H::Binding as Binding>::Channels::try_send(&release, ());
+    reported(&binding, right, FENCED).await;
 }
