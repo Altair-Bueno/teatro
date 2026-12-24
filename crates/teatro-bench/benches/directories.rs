@@ -132,19 +132,20 @@ where
     );
 }
 
-/// Both silos host the interface, as the silos of a cluster do, and have
-/// renewed their terms once, as a started silo has.
+/// Both silos have renewed their terms once, as a started silo has, and only
+/// `other` advertises the interface: a grain that `holder` did not claim is
+/// then located at `other`, never at `holder` by chance.
 async fn join<D: Turns>(holder: &mut D, other: &mut D, lease: Duration) {
-    for directory in [holder, other] {
+    for directory in [holder, &mut *other] {
         assert_eq!(directory.renew(lease).await.unwrap(), Ok(Term::OPENING));
-        let advert = Advertise {
-            interface: interface(),
-            version: 1,
-            eligible: Eligible::AnyKey,
-            hosting: Hosting::Open,
-        };
-        directory.advertise(advert).await.unwrap();
     }
+    let advert = Advertise {
+        interface: interface(),
+        version: 1,
+        eligible: Eligible::AnyKey,
+        hosting: Hosting::Open,
+    };
+    other.advertise(advert).await.unwrap();
 }
 
 /// The benchmarks of one backend, whose directories of two silos `holder`

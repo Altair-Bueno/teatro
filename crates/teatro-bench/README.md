@@ -230,8 +230,10 @@ channels.
 
   The servers are started by the fixtures of `teatro-fixtures`, which put a
   forwarder between a directory and its server, so every request also pays for
-  that hop. It runs, with the server's client, on `fixture_workers` threads of a
-  runtime apart from the directories'. A backend whose server program is not
+  that hop. It runs on `fixture_workers` threads of a runtime apart from the one
+  that the directories and their clients run on. The etcd fixture runs with
+  `--unsafe-no-fsync`, and `nats-server` by default syncs to disk only at
+  intervals, so no figure includes waiting for a disk. A backend whose server program is not
   found (`etcd` or `nats-server` on `PATH`, or `TEATRO_ETCD` or
   `TEATRO_NATS_SERVER`) is left out of the run: the fixture prints a `skipped`
   line and the run succeeds, as `bench-scans` does without NATS. A baseline
