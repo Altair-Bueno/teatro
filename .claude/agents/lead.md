@@ -2,7 +2,7 @@
 name: lead
 description: Takes one backlog item of teatro from brief to landed. Has it built, reviewed and landed by other agents, and reports in a few lines. Use one per item.
 model: opus
-autoCompactWindow: 200000
+autoCompactWindow: 300000
 experimental:
   cacheTtl: 1h
 ---

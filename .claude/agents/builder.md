@@ -3,7 +3,7 @@ name: builder
 description: Implements one briefed change to teatro in a worktree of its own, test first, and commits it to its branch.
 model: sonnet
 isolation: worktree
-autoCompactWindow: 200000
+autoCompactWindow: 300000
 experimental:
   cacheTtl: 1h
 ---
