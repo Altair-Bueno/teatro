@@ -723,6 +723,20 @@ impl<B: Binding> Shutting<B> {
         let _shut_already = B::Channels::try_send(&self.open, ());
     }
 
+    /// Wait until `turned_away` hears of a task, and make room again by `open`
+    /// a response timeout later, when what the task carries may be overdue.
+    pub(super) async fn reopen_late(
+        &self,
+        open: &mut Receiver<B, ()>,
+        turned_away: &mut Receiver<B, ()>,
+    ) {
+        let away = in_time(self, "handing over a task", B::Channels::recv(turned_away)).await;
+        assert!(away.is_some(), "the binding is gone");
+        self.sleep(RESPONSE_TIMEOUT).await;
+        let reopened = B::Channels::try_recv(open);
+        assert!(reopened.is_some(), "the executor was open");
+    }
+
     fn is_open(&self) -> bool {
         B::Channels::try_reserve(&self.open).is_some()
     }
@@ -891,14 +905,7 @@ async fn overdue<H: Harness>(binding: H::Binding, frame: KitFrame, returned: boo
             Some(client.receive_local(RIGHT, frame).await)
         }
     };
-    let waiting = async {
-        let away = <H::Binding as Binding>::Channels::recv(&mut turned_away);
-        let away = in_time(&binding, "handing over the frame's task", away).await;
-        assert!(away.is_some(), "the binding is gone");
-        binding.sleep(RESPONSE_TIMEOUT).await;
-        let reopened = <H::Binding as Binding>::Channels::try_recv(&mut open);
-        assert!(reopened.is_some(), "the executor was open");
-    };
+    let waiting = binding.reopen_late(&mut open, &mut turned_away);
     let (received, ()) = join(handing, waiting).await;
 
     // Declined frames are heard of by their sender alone.
@@ -929,7 +936,7 @@ async fn overdue<H: Harness>(binding: H::Binding, frame: KitFrame, returned: boo
 }
 
 /// `frame`, which expires after a response timeout.
-const fn expiring(mut frame: KitFrame) -> KitFrame {
+pub(super) const fn expiring(mut frame: KitFrame) -> KitFrame {
     frame.header.ttl = Some(RESPONSE_TIMEOUT);
     frame
 }

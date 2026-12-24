@@ -1912,13 +1912,7 @@ pub async fn entries_expire_while_their_task_waits<H: Harness>(binding: H::Bindi
     };
     let attempt = attempt([enter(1, How::Save), expiring]);
     binding.shut();
-    let waiting = async {
-        let away = <H::Binding as Binding>::Channels::recv(&mut turned_away).await;
-        assert!(away.is_some(), "the binding is gone");
-        binding.sleep(RESPONSE_TIMEOUT).await;
-        let reopened = <H::Binding as Binding>::Channels::try_recv(&mut open);
-        assert!(reopened.is_some(), "the executor was open");
-    };
+    let waiting = binding.reopen_late(&mut open, &mut turned_away);
     join(site.asked(7, &attempt), waiting).await;
     assert_eq!(reading.answer(7).await, Some(settled(1)));
     assert_eq!(site.numbers(KEY).await, Some(alloc::vec![1]));

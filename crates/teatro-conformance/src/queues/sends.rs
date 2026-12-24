@@ -82,6 +82,7 @@ use crate::drains::lets_go;
 use crate::eventually;
 use crate::executor::Shuttable;
 use crate::executor::Shutting;
+use crate::executor::expiring;
 use crate::hosted;
 use crate::once;
 use crate::refusals::in_time;
@@ -482,8 +483,7 @@ pub async fn offers_overdue_in_the_spawner_give_their_turn_back<H: Harness>(bind
     );
     let left = Client::new(left);
     claim_as(left, RIGHT, key).await;
-    let mut first = add_one(key, Kind::Send);
-    first.header.ttl = Some(RESPONSE_TIMEOUT);
+    let mut first = expiring(add_one(key, Kind::Send));
     first.id = Some(OneWayId {
         id: u64::MAX,
         until: Duration::MAX,
@@ -491,12 +491,7 @@ pub async fn offers_overdue_in_the_spawner_give_their_turn_back<H: Harness>(bind
     binding.shut();
     left.settle_local(RIGHT, first, Fate::Full, Duration::ZERO)
         .await;
-    let away = <H::Binding as Binding>::Channels::recv(&mut turned_away);
-    let away = in_time(&binding, "handing over the task of the offer", away).await;
-    assert!(away.is_some(), "the binding is gone");
-    binding.sleep(RESPONSE_TIMEOUT).await;
-    let reopened = <H::Binding as Binding>::Channels::try_recv(&mut open);
-    assert!(reopened.is_some(), "the executor was open");
+    binding.reopen_late(&mut open, &mut turned_away).await;
     let reported = eventually(&binding, || async { count(left, REFUSED).await == Ok(1) });
     assert!(reported.await, "nobody heard that it expired");
     assert!(stays_quiet(&binding, &mut right).await, "it left");
