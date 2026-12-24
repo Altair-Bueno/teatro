@@ -1,12 +1,11 @@
-# Channels over core NATS, and pools of several silos
+# Channels over core NATS, and a work queue for pools
 
-Items 183 and 188 of [backlog.md](../backlog.md), designed together because both decide how a message reaches a pool. Nothing is built. This names symbols and gives files as they are today.
+Items 188 and 189 of [backlog.md](../backlog.md), designed together because both decide how a message reaches a grain. Neither is built. This names symbols and gives files as they are today. Both rely on how pools are reached today: with each silo's `Sharing` in its advertisement, a lookup answers `Located::Among` with the silos that pool a key, and the sender's silo draws one for each message.
 
-**Recommendation.** Three parts, to be judged apart:
+**Recommendation.** Two parts, to be judged apart:
 
-1. **Mend the pools in the engine first, for every backend.** A silo remembers all silos that pool a key and draws one for each message. That is what item 183 asks for, without NATS.
-2. **Do not build subjects per grain (188) now.** They save a directory lookup that a silo makes once per grain and `location_ttl`, and nothing else. In return they lose more messages when a silo hangs, cost a subscription per active grain and weaken what NATS permissions guarantee. The design is below, ready to build if measured lookups turn out to matter.
-3. **A JetStream work queue is the only native that gives pools something new**: load that spreads by itself, and messages that outlive their silos. It may run a message twice, so a user must ask for it by name. Build it when someone needs it.
+1. **Do not build subjects per grain (188) now.** They save a directory lookup that a silo makes once per grain and `location_ttl`, and nothing else. In return they lose more messages when a silo hangs, cost a subscription per active grain and weaken what NATS permissions guarantee. The design is below, ready to build if measured lookups turn out to matter.
+2. **A JetStream work queue is the only native that gives pools something new**: load that spreads by itself, and messages that outlive their silos. It may run a message twice, so a user must ask for it by name. Build it when someone needs it.
 
 ## What a message costs today
 
@@ -23,24 +22,7 @@ A request to a grain elsewhere goes to the silo that the activator remembers (`S
 
 So a hot grain gains nothing. A grain that many silos call rarely gains one lookup per call.
 
-## 1. The mend: draw a silo for each message to a pool
-
-Today `Located::At` does not say whether the silo holds the grain or was drawn among several, so the caller must stay with it. For a virtual grain that is right: callers that drew anew would race each other's claims. For a pool it is wrong, and for a stateless grain too, which has the same fault.
-
-- **The advertisement says it.** `Advertise` gains a field, say `sharing: Sharing::{One, Each}`. `Each` means that every advertiser serves the key by itself. Pools and stateless grains advertise `Each`; virtual grains `One`. Pinned grains stay `One`: two silos that pin one key each keep their own state, and a caller should not alternate between them.
-- **One lookup answers all of them.** `Located` gains `Among(Vec<P>)`, the open advertisers of an `Each` interface, chosen by version as `pick_advertiser` does. A claim still answers `At`. If advertisers disagree, as during a rolling update, the answer is one drawn silo, as today.
-- **The activator remembers the set** for `location_ttl` and draws from it for each message with the silo's seed. `Evict` removes one peer from the set, and an empty set is forgotten. A message that comes back full is looked up `fresh`, as today, and so is drawn anew.
-- **Unchanged:** a silo with a pool of its own uses that, and no message is sent again that may have run. A silo that starts pooling is noticed within `location_ttl`. One that hangs costs each sender the messages on their way, and until its lease ends perhaps one more each `location_ttl`.
-
-Calls and one-way messages both gain. The draw does not look at load, but a pool with a bounded `PoolConfig::mailbox` says when it is full, and the message then goes elsewhere. **The default mailbox is unbounded and never says so**; the rustdoc of `PoolConfig` has to tell.
-
-Rejected: a lookup for each message (`location_ttl` of zero for pools), as it costs directory reads for every message. Drawing by load needs every silo to know the load of the others.
-
-### A queue group instead?
-
-The silos that pool a key could subscribe to one subject in a [queue group](https://docs.nats.io/learn/core-nats/queue-groups), where the server hands each message to a random member. Beside the mend it saves the lookup, and in a super-cluster it [prefers members in the sender's cluster](https://docs.nats.io/learn/topologies/super-clusters). It is just as blind to load. It is worse with a silo that hangs: the server goes on drawing it until the connection counts as dead, and no sender can take it out of the group, while the mend evicts it after one silent message and asks for it again only once `location_ttl` passed. So it is not worth a second way to reach a pool. If part 2 is ever built, pools come with it at no extra cost.
-
-## 2. A subject per grain, if it is ever built
+## 1. A subject per grain, if it is ever built
 
 ### Where it plugs in
 
@@ -101,9 +83,9 @@ Today, with a NATS user per silo, none can send in another's name or read anothe
 
 Silos of a cluster trust each other by [decision](../decisions.md), so this breaks no rule. It still gives up something that operators can have today.
 
-## 3. A work queue on JetStream for pools
+## 2. A work queue on JetStream for pools
 
-For one-way messages only. Calls go to the pool directly, as in part 1.
+For one-way messages only. Calls go to the pool directly, as they do today.
 
 - **How it plugs in.** A capability `QueueApi<B>` in teatro-system, a pinned system grain, and `queued jobs: ResizeApi => pool` in `routes!`. The persistent channel cannot serve: it hands a line to one grain in order and needs its `Settled`, which a pool does not keep.
 - **Sending.** The message is encoded and published, and the sender hears `Ok` once the stream stored it. A publish without an answer is tried again with the same `Nats-Msg-Id`, which the stream [recognises for two minutes](https://docs.nats.io/learn/jetstream/publishing); after that it is `Lost`, as it may be stored. No pool needs to run at that time.
@@ -118,31 +100,19 @@ NATS 2.15 allows 1000 consumers per stream by default, so this suits pools, not 
 
 ## Decided
 
-Part 1 is built. Parts 2 and 3 wait for a need, items 188 and 189 of the [backlog](../backlog.md). A pool may run a one-way message twice only if its user chose the work queue by name on the route. A silo whose own pool is full waits for that one, as it costs no hop. The reasons are in [decisions.md](../decisions.md).
+Both parts wait for a need, items 188 and 189 of the [backlog](../backlog.md). A pool may run a one-way message twice only if its user chose the work queue by name on the route. The reasons are in [decisions.md](../decisions.md).
 
 ## The work, in pieces
 
-**Part 1, first and by itself.** Piece A lands before the others, which can then be built side by side.
-
-| Piece | Content                                                                                                                     | Files                                                                                                                                                                                                                 |
-| ----- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A     | `Sharing`, `Located::Among`, the choice of the set; every caller of `Located` compiles and treats the set as one drawn silo | teatro-system `directory.rs`; teatro-silo `cluster/lookup.rs`, `cluster/ingress/{serve,membership,relay}.rs`, `host/targets.rs`, `activator/directory.rs`, `delivery/unrouted.rs`; teatro-conformance `kit/claims.rs` |
-| B     | The NATS directory keeps and answers it                                                                                     | teatro-nats `ledger.rs`, `directory.rs`                                                                                                                                                                               |
-| C     | The etcd directory does                                                                                                     | teatro-etcd `directory.rs`                                                                                                                                                                                            |
-| D     | The activator remembers the set, draws, evicts one peer; the redirect of stateless grains in a drain draws among the others | teatro-silo `activator.rs`, `activator/{slots,routing,settling,draining,model}.rs`, `config.rs` (rustdoc)                                                                                                             |
-| E     | Scenarios, `@open` until D lands                                                                                            | teatro-conformance `directory.rs`, a new `pools.rs`                                                                                                                                                                   |
-
-Scenarios of E: messages of one silo reach every silo that pools the key within one `location_ttl`; a pool that hangs gets no more from a sender after a message in doubt, until the next lookup; one that is full passes messages on; a virtual grain without a holder is still claimed by one silo; a set that shrinks to nothing is looked up again.
-
-**Part 2, if the owner wants it.** F first, then G, H and I side by side.
+**Part 1, if the owner wants it.** A first, then B, C and D side by side.
 
 | Piece | Content                                                                                                         | Files                                                                            |
 | ----- | --------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| F     | `SubjectsApi` and `Route::subjects` with `over`                                                                 | teatro-system, new `subjects.rs`; teatro-silo `silo.rs`                          |
-| G     | Listen after the claim, cease before the release; `Resolved::Subject` and the way back to the directory; places | teatro-silo `activator/`, `activation/`, `delivery/message.rs`, `cluster/calls/` |
-| H     | `NatsSubjects`, sharing receipts and headers with the link                                                      | teatro-nats, new `subjects.rs`; `link.rs`, `listener.rs`                         |
-| I     | Subjects in memory for the kit, and a scenario for each row of the step table                                   | teatro-conformance `kit/`, new `subjects.rs`                                     |
+| A     | `SubjectsApi` and `Route::subjects` with `over`                                                                 | teatro-system, new `subjects.rs`; teatro-silo `silo.rs`                          |
+| B     | Listen after the claim, cease before the release; `Resolved::Subject` and the way back to the directory; places | teatro-silo `activator/`, `activation/`, `delivery/message.rs`, `cluster/calls/` |
+| C     | `NatsSubjects`, sharing receipts and headers with the link                                                      | teatro-nats, new `subjects.rs`; `link.rs`, `listener.rs`                         |
+| D     | Subjects in memory for the kit, and a scenario for each row of the step table                                   | teatro-conformance `kit/`, new `subjects.rs`                                     |
 
-H must first show with two clustered servers what the table assumes and the NATS documentation does not state: that a message under way during an unsubscribe is dropped without a word, and how long the subscription of a hung client lasts.
+C must first show with two clustered servers what the table assumes and the NATS documentation does not state: that a message under way during an unsubscribe is dropped without a word, and how long the subscription of a hung client lasts.
 
-**Part 3, if someone needs it.** `QueueApi` and its route first (teatro-system, teatro-silo `silo.rs`); then the sending side (teatro-silo `delivery/`), the pool that asks (`activation/pinned.rs`), the stream (teatro-nats, new `queue.rs`) and the scenarios side by side. It shares the handling of streams with `topic.rs` and `log.rs` of teatro-nats.
+**Part 2, if someone needs it.** `QueueApi` and its route first (teatro-system, teatro-silo `silo.rs`); then the sending side (teatro-silo `delivery/`), the pool that asks (`activation/pinned.rs`), the stream (teatro-nats, new `queue.rs`) and the scenarios side by side. It shares the handling of streams with `topic.rs` and `log.rs` of teatro-nats.
