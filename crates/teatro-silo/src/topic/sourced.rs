@@ -57,15 +57,8 @@ where
 /// returned by [`SourcedBuilder::finish`] ahead of those of its subscribers.
 ///
 /// A silo holds one as a field, and routes the hosts of the subscribers with
-/// the grain they are kept by:
-///
-/// ```ignore
-/// teatro_silo::routes!(Node {
-///     sourced Chatter => chatter,
-///     stored SubscribersApi<Chatter, ListenerApi, Heard>
-///         = Subscribers<Chatter, ListenerApi, Heard, Sourced> => listening,
-/// });
-/// ```
+/// the grain they are kept by, as the example of
+/// [`shared::sourced`](crate::shared::sourced) shows.
 pub struct SourcedHosts<T: Topic, S: Silo> {
     /// The host of [`TopicApi`], as it was given to
     /// [`shared::sourced`](crate::shared::sourced) or
@@ -197,11 +190,109 @@ pub(super) mod shared {
     /// forget it once that says [`HandedOut::Done`](crate::HandedOut::Done)
     /// for all of them.
     ///
-    /// ```ignore
-    /// let publisher = shared::pin_all(&mut boot, HostConfig::default(), ToStream::new(&stream));
-    /// let (chatter, listening) = shared::sourced(&mut boot, publisher, stores)
-    ///     .subscriber::<ListenerApi, Heard>(StoredConfig::default())
-    ///     .finish();
+    /// The publisher is a pinned grain of your own:
+    ///
+    /// ```
+    /// # use teatro::Dispatch;
+    /// # use teatro::grain::{Grain, Handle, Pinned, Query, Virtual};
+    /// # use teatro::messaging::NoReply;
+    /// # use teatro::placement::Anywhere;
+    /// # use teatro::grain::Activation as _;
+    /// # use teatro::system::spawn::SpawnApi;
+    /// # use teatro::system::topic::{Delivery, Publish, SubscribersApi, Subscriptions, Topic, TopicApi};
+    /// # use teatro_silo::binding::SendTask;
+    /// # use teatro_silo::cluster::Standalone;
+    /// # use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
+    /// # use teatro_silo::lifecycle::Boot;
+    /// # use teatro_silo::silo::{Cx, Silo, SiloConfig};
+    /// # use teatro_silo::store::{MemoryStore, Stores};
+    /// # use teatro_silo::topic::{SourcedHosts, Sourced, Subscribers};
+    /// # use teatro_silo::shared;
+    /// # use teatro_tokio::Tokio;
+    /// # enum Chatter {}
+    /// # impl Topic for Chatter {
+    /// #     const NAMESPACE: &'static str = "doc.chatter";
+    /// #     type Key = u32;
+    /// #     type Item = u32;
+    /// # }
+    /// # #[teatro::interface(name = "doc.listener", version = 1, key = u32, placement = Anywhere,
+    /// #     derive(Debug, Clone), mailbox(derive(Debug)))]
+    /// # trait ListenerApi {
+    /// #     fn listen(stream: u32);
+    /// #     #[callback]
+    /// #     fn heard(context: u32, item: u32);
+    /// # }
+    /// # impl From<(u32, u32)> for Heard {
+    /// #     fn from((context, item): (u32, u32)) -> Self { Self { context, item } }
+    /// # }
+    /// # impl Delivery<Chatter> for Heard { type Context = u32; }
+    /// # type ListenerCx = Cx<Node, ListenerApi>;
+    /// # #[derive(Clone, Default, Dispatch)]
+    /// # struct Listener;
+    /// # impl Grain for Listener { type Interface = ListenerApi; type Error = NoReply; }
+    /// # impl Virtual for Listener {}
+    /// # impl Handle<Listen, ListenerCx> for Listener {
+    /// #     async fn handle(&mut self, Listen { stream }: Listen, cx: &mut ListenerCx) -> Result<(), NoReply> {
+    /// #         let me = cx.id().clone();
+    /// #         Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, 0)
+    /// #             .await
+    /// #             .map_err(|_| NoReply)
+    /// #     }
+    /// # }
+    /// # impl Handle<Heard, ListenerCx> for Listener {
+    /// #     async fn handle(&mut self, _: Heard, _: &mut ListenerCx) -> Result<(), NoReply> { Ok(()) }
+    /// # }
+    /// # #[derive(Dispatch)]
+    /// # struct ToSource;
+    /// # impl Grain for ToSource { type Interface = TopicApi<Chatter>; type Error = NoReply; }
+    /// # impl Pinned for ToSource {}
+    /// # type PublisherCx = Cx<Node, TopicApi<Chatter>>;
+    /// # impl Query<Publish<Chatter>, PublisherCx> for ToSource {
+    /// #     async fn query(&self, _: Publish<Chatter>, _: &mut PublisherCx) -> Result<(), NoReply> { Ok(()) }
+    /// # }
+    /// # /// A store that outlives its silo, as one on a server does.
+    /// # struct Lasting;
+    /// # impl<G: Virtual> Stores<G> for Lasting where MemoryStore<G>: Default {
+    /// #     type Grain = MemoryStore<G>;
+    /// #     fn grain(&self) -> MemoryStore<G> { MemoryStore::default() }
+    /// # }
+    /// struct Node {
+    ///     binding: Tokio,
+    ///     config: SiloConfig,
+    ///     spawner: Host<SpawnApi<SendTask>, Self>,
+    ///     listeners: Stored<Listener, Self>,
+    ///     chatter: SourcedHosts<Chatter, Self>,
+    ///     listening: Stored<Subscribers<Chatter, ListenerApi, Heard, Sourced>, Self>,
+    /// }
+    /// # impl Silo for Node {
+    /// #     type Binding = Tokio;
+    /// #     type Cluster = Standalone;
+    /// #     fn binding(&self) -> &Tokio { &self.binding }
+    /// #     fn config(&self) -> &SiloConfig { &self.config }
+    /// # }
+    ///
+    /// teatro_silo::routes!(Node {
+    ///     SpawnApi<SendTask> => spawner,
+    ///     stored ListenerApi = Listener => listeners,
+    ///     sourced Chatter => chatter,
+    ///     stored SubscribersApi<Chatter, ListenerApi, Heard>
+    ///         = Subscribers<Chatter, ListenerApi, Heard, Sourced> => listening,
+    /// });
+    ///
+    /// fn node(boot: &mut Boot<Node>, binding: Tokio) -> Node {
+    ///     let publisher = shared::pin_all(boot, HostConfig::default(), ToSource);
+    ///     let (chatter, listening) = shared::sourced(boot, publisher, Lasting)
+    ///         .subscriber::<ListenerApi, Heard>(StoredConfig::default())
+    ///         .finish();
+    ///     Node {
+    ///         binding,
+    ///         config: SiloConfig::default(),
+    ///         spawner: shared::spawner(boot, HostConfig::default()),
+    ///         listeners: shared::host_stored(boot, StoredConfig::default(), Lasting),
+    ///         chatter,
+    ///         listening,
+    ///     }
+    /// }
     /// ```
     ///
     /// # What the silos must agree on

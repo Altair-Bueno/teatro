@@ -71,8 +71,6 @@ An item that is not listed as hidden is visible. A hidden one stays `pub`, becau
 
 The workspace is on edition 2024, which builds the doctests of a crate as one program, so each costs little. Each `compile_fail` is still built alone, so new ones need a reason.
 
-The two `ignore` blocks of teatro-silo, in `topic/sourced.rs`, show a line or two of `routes!` and of a topic. They go too.
-
 ## Checks
 
 - **Clippy's `too_long_first_doc_paragraph`** is turned on in the workspace's lints once the texts are done. It keeps the lists on module pages short.
