@@ -1,4 +1,179 @@
 //! The directory: which silo each grain lives on.
+//!
+//! Read this to write a directory: a static table on a microcontroller, MQTT
+//! retained messages with last will on an edge, etcd or a SQL table in the
+//! cloud. A silo asks its directory, a pinned grain serving [`DirectoryApi`],
+//! which silos may host which grains, which silo holds each activation, and
+//! which silos are alive. Peers have address type `P`; keys are encoded in
+//! buffers of type `B`.
+//!
+//! A silo takes a lease with [`Renew`], says what it can host with
+//! [`Advertise`], takes a grain with [`Claim`], gives it back with
+//! [`Release`], finds one with [`Locate`] and ends its lease with [`Leave`]. A
+//! silo whose lease lapses is gone, and the directory then publishes
+//! [`Presence::Left`] on the topic [`Silos`].
+//!
+//! What a silo sends, here as a function over any context that reaches the
+//! directory:
+//!
+//! ```
+//! use teatro::messaging::CallError;
+//! use teatro::placement::LocalOnSilo;
+//! use teatro::runtime::Fingerprint;
+//! use teatro::system::directory::{Claim, ClaimNumber, Claimed, DirectoryApi};
+//!
+//! /// Takes a grain for this silo, or names the silo that holds it.
+//! pub async fn take<C>(
+//!     cx: &mut C,
+//!     interface: Fingerprint,
+//!     key: Vec<u8>,
+//!     number: ClaimNumber,
+//! ) -> Result<Option<u32>, CallError>
+//! where
+//!     C: LocalOnSilo<DirectoryApi<Vec<u8>, u32>, Claim<Vec<u8>, u32>>,
+//! {
+//!     let claim = Claim::new(interface, key, number);
+//!     let holder = cx.call_on_silo(&(), claim).await?.err();
+//!     Ok(holder.map(|Claimed(peer)| peer))
+//! }
+//! ```
+//!
+//! The conformance tests have a directory kept in memory, in
+//! `teatro-conformance/src/kit/directory.rs` and `claims.rs`.
+//!
+//! # Leases
+//!
+//! A [`Renew`] keeps what the silo claimed and advertised its own for the
+//! length of the lease. The silo renews before its lease ends, whether it
+//! advertises anything or not, and fences its activations once it could not for
+//! a whole lease.
+//!
+//! The directory answers only once the lease can hold claims and the cluster
+//! knows the silo again. Until then it gives no reply.
+//!
+//! It keeps what the silo claimed for at least the silo's renewal period past
+//! the lease, counted from when it renewed it. A silo fenced once its lease
+//! went unconfirmed lets its activations serve what they queued until shortly
+//! before then, so letting the claims go sooner would let another silo activate
+//! a grain the fenced one still serves.
+//!
+//! # Terms
+//!
+//! The directory answers the [`Term`] of the lease the silo now holds. When it
+//! finds that the lease ended, it grants another one and answers its term. A
+//! term other than the last one the silo heard, which is [`Term::OPENING`]
+//! before the first answer, tells the silo that its claims are void: it fences
+//! its activations at once.
+//!
+//! The lease a directory was opened with has the term [`Term::OPENING`].
+//!
+//! - Answer the same term for as long as the same lease holds, and another one
+//!   after each lapse, however often a renewal is repeated and whatever became
+//!   of the answers before. A silo that missed one then learns of the lapse
+//!   from the next.
+//! - Take the term from the lease itself, or from what changes along with it. A
+//!   renewal that is granted a lease and fails after that leaves nobody to
+//!   remember that it did.
+//! - Never use one term for two leases while the directory is open. Terms are
+//!   only compared for equality. A silo that starts again opens a directory of
+//!   its own, whose terms have nothing to do with those before.
+//!
+//! # A later run of the same name
+//!
+//! A silo may keep a name across restarts. A silo starting under the name of an
+//! earlier one supersedes it: everything the earlier one held is free at once,
+//! instead of when its lease runs out, and its claims fail.
+//!
+//! To the superseded silo, answer [`Superseded`] for as long as the later run
+//! holds a lease, and leave that one's place, claims and advertisements alone.
+//! No reply would leave the old silo serving until its own lease ran out,
+//! though its claims are gone. The silo then fences its activations at once,
+//! stays fenced, and goes on renewing until it is answered a term. Once the
+//! later run's lease ended, the superseded silo may be granted one again, with
+//! another term.
+//!
+//! # Leaving
+//!
+//! A [`Leave`] ends the silo's lease for good, as a silo that finished draining
+//! does: what it claimed and advertised is free at once. Leaving a lease that
+//! already ended succeeds. A silo that left is gone for good: refuse its
+//! renewals, advertisements and claims with
+//! [`NoReply`](teatro_core::messaging::NoReply). To come back, a silo starts
+//! again as a new incarnation, under its name if it has one.
+//!
+//! # Advertisements
+//!
+//! An [`Advertise`] replaces the one the silo made before for the same
+//! interface and the same [`eligible`](Advertise::eligible) keys, and the silo
+//! makes it again with every [`Renew`]. Keep it while the silo renews its lease
+//! and advertises again, and drop it once that lease ended.
+//!
+//! A silo that drains says in one write that it takes no more of these grains
+//! and that their senders should wait for the next host
+//! ([`Hosting::Draining`]). No [`Locate`] may find neither the advertisement
+//! replaced nor the one replacing it, as its sender would give up in mid-drain.
+//!
+//! A silo whose lease lapsed gets no reply to an advertisement, whatever it
+//! says and whichever directory it asks: only a [`Renew`] grants it another
+//! lease, and so only its answer tells of one.
+//!
+//! # Claims
+//!
+//! [`Claim`] is what guarantees a single activation per virtual grain: it is
+//! granted unless another silo already holds the grain.
+//!
+//! - Keep the claim's [number](ClaimNumber) beside its holder. When the silo
+//!   holds the grain already, grant the claim: a higher number replaces the one
+//!   kept, and a lower one, as of a claim that arrives late, leaves it.
+//! - A former run of the silo, though it had the same address, is another
+//!   holder.
+//! - Once the silo's lease ended, fail its claims with
+//!   [`NoReply`](teatro_core::messaging::NoReply) until a [`Renew`] was granted
+//!   another: a claim made meanwhile would hang from a lease that no longer
+//!   holds it, so another silo could take the grain while this one believes it
+//!   holds it.
+//!
+//! # Releases
+//!
+//! A [`Release`] removes the claim of this run of the silo if its number is at
+//! most the number it names. Otherwise, as when the silo claimed the grain
+//! again since, another silo holds it, or a later run of this one does, it
+//! changes nothing and is answered all the same. So a release may be served
+//! beside a later claim of the grain, or long after it.
+//!
+//! A claim that arrives only after the release that names its number is
+//! granted, and stands though nothing runs. The silo releases it once more on
+//! hearing the answer. If the answer is lost too, or the release itself, the
+//! claim stands until the silo was asked for the grain again and released it,
+//! as a draining silo does without running the grain, or its lease ends.
+//!
+//! # Locating
+//!
+//! [`Locate`] is answered with the silo holding the activation, or else one
+//! chosen among those advertising it as [`Hosting::Open`], preferring those at
+//! the caller's version or above. How to choose is the directory's policy:
+//! random, hashed, closest to the caller or least loaded. When there is none
+//! either, the answer tells whether a silo advertises the grain as
+//! [`Hosting::Draining`].
+//!
+//! Answer from one snapshot of the claims and the advertisements, or a silo
+//! that starts to drain meanwhile may be seen neither as a host nor as
+//! draining.
+//!
+//! # Presence
+//!
+//! Each [`Presence`] event carries the revision of the cluster's presence
+//! history it came from. Revisions grow with every change, and an event
+//! published again (after its publisher failed over, say) keeps its revision.
+//!
+//! Like the items of any [`Topic`], events may arrive in another order than
+//! they were published in. To keep the latest state of each silo, a subscriber
+//! remembers, for each silo, the highest revision it handled and drops every
+//! event of that silo at or below it. It
+//! keeps the revision of silos that left too, or a late
+//! [`Joined`](Presence::Joined) would bring them back. It does not compare
+//! revisions of different silos, which would drop changes that merely arrived
+//! late.
 
 use core::fmt;
 use core::marker::PhantomData;
@@ -9,21 +184,12 @@ use teatro_core::Message;
 use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
 
-use crate::Topic;
+use crate::topic::Topic;
 
-/// The cluster as seen from one silo: which silos may host which grains,
-/// which silo holds each activation, and which silos are alive. Peers have
-/// address type `P`; keys are encoded in buffers of type `B`.
+/// The cluster as seen from one silo, with peers of address type `P` and keys
+/// encoded in buffers of type `B`.
 ///
-/// The client is a pinned grain; the backend behind it may be a static
-/// table on a microcontroller, MQTT retained messages with last will on an
-/// edge, or etcd or a SQL table in the cloud. Silos announce themselves with
-/// leases, so a silo whose lease lapses is gone; the backend then publishes
-/// [`Presence::Left`] on [`Silos`].
-///
-/// A silo may keep a name across restarts. A silo starting under the name
-/// of an earlier one supersedes it: everything the earlier one held is free
-/// at once, and its claims fail, instead of when its lease runs out.
+/// See [the module](crate::directory) for what a directory must do.
 #[teatro_macros::interface(
     crate = ::teatro_core,
     name = "_teatro.directory",
@@ -55,57 +221,25 @@ pub trait DirectoryApi<B: 'static, P: 'static> {
     fn locate(_: Locate<B, P>);
 }
 
-/// Which grains of an interface a silo may host, as its own
-/// [`Placement`](teatro_core::Placement) decided when it registered them.
+/// Which grains of an interface a silo may host, as its
+/// [`Placement`](teatro_core::placement::Placement) decided when it registered
+/// them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Eligible<B> {
-    /// Any key: interfaces placed [`Anywhere`](teatro_core::Anywhere) or
-    /// [`Worker`](teatro_core::Worker).
+    /// Any key: interfaces placed
+    /// [`Anywhere`](teatro_core::placement::Anywhere) or
+    /// [`Worker`](teatro_core::placement::Worker).
     AnyKey,
     /// One encoded key: an interface placed
-    /// [`NextTo`](teatro_core::NextTo) a capability the silo hosts for that
-    /// key, or [`SameAs`](teatro_core::SameAs) one that is, or a grain of a client connected to the silo.
+    /// [`NextTo`](teatro_core::placement::NextTo) a capability the silo hosts
+    /// for that key, or [`SameAs`](teatro_core::placement::SameAs) one that is,
+    /// or a grain of a client connected to the silo.
     Key(B),
 }
 
-/// Renew this silo's lease for `lease`: what it claimed and advertised
-/// stays its own for that long. The silo renews before its lease ends,
-/// whether it advertises anything or not, and fences its activations once
-/// it could not for a whole lease. A silo ends its lease with [`Leave`].
+/// Renew this silo's lease for `lease`.
 ///
-/// The directory answers the [`Term`] of the lease the silo now holds. When
-/// it finds that the lease ended, it grants another one and answers its
-/// term. A term other than the last one the silo heard, which is
-/// [`Term::OPENING`] before the first answer, tells the silo that its claims
-/// are void: it fences its activations at once.
-///
-/// It answers [`Superseded`] while a later run of the silo's name holds its
-/// place. The silo then fences its activations at once and stays fenced, and
-/// goes on renewing until it is answered a term.
-///
-/// For authors of directories:
-///
-/// - Answer the same term for as long as the same lease holds, and another one
-///   after each lapse, however often a renewal is repeated and whatever became
-///   of the answers before. A silo that missed one then learns of the lapse
-///   from the next.
-/// - Take the term from the lease itself, or from what changes along with it. A
-///   renewal that is granted a lease and fails after that leaves nobody to
-///   remember that it did.
-/// - Answer only once the lease can hold claims and the cluster knows the silo
-///   again. Until then give no reply.
-/// - To a silo that a later run of its name superseded, answer [`Superseded`]
-///   for as long as that one holds a lease, and leave that one's place, claims
-///   and advertisements alone. No reply would leave the silo serving until its
-///   own lease ran out, though its claims are gone. Once the later run's lease
-///   ended, the silo may be granted one again, with another term.
-///
-/// A directory keeps what the silo claimed for at least the silo's renewal
-/// period past `lease`, counted from when it renewed the lease: a silo
-/// fenced once its lease went unconfirmed lets its activations serve what
-/// they queued until shortly before then, so a directory that let the
-/// claims go sooner would let another silo activate a grain the fenced one
-/// still serves.
+/// See [leases](crate::directory#leases) and [terms](crate::directory#terms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Renew {
     /// How long the lease holds without renewal.
@@ -117,14 +251,10 @@ impl Message for Renew {
     type Reply = Result<Term, Superseded>;
 }
 
-/// Which of a silo's leases a [`Renew`] renewed. What the silo claimed
-/// under any other lease is void, and other silos may already hold it.
+/// Which of a silo's leases a [`Renew`] renewed: what the silo claimed under
+/// any other lease is void.
 ///
-/// Terms are only compared for equality. The lease that a directory was
-/// opened with has the term [`OPENING`](Self::OPENING). The others are the
-/// directory's to choose, but it never uses one for two leases while it is
-/// open. A silo that starts again opens a directory of its own, whose terms
-/// have nothing to do with those before.
+/// See [terms](crate::directory#terms).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Term(pub u64);
@@ -140,14 +270,7 @@ impl Term {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Superseded;
 
-/// End this silo's lease for good, as a silo that finished draining does:
-/// what it claimed and advertised is free at once, instead of when the
-/// lease would have run out. Leaving a lease that already ended succeeds.
-///
-/// A silo that left is gone for good: the directory refuses its renewals,
-/// advertisements and claims with [`NoReply`](teatro_core::NoReply). To
-/// come back, a silo starts again as a new incarnation, under its name if
-/// it has one.
+/// End this silo's lease for good: see [leaving](crate::directory#leaving).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Leave;
 
@@ -156,20 +279,9 @@ impl Message for Leave {
     type Reply = ();
 }
 
-/// Announce how this silo stands to the `eligible` grains of `interface`,
-/// which it was built with at `version`. An advertisement replaces the one the
-/// silo made before for the same interface and the same
-/// [`eligible`](Self::eligible) keys, and the silo makes it again with every
-/// [`Renew`].
+/// Announce how this silo stands to some grains of an interface.
 ///
-/// A silo that drains so says in one write that it takes no more of these
-/// grains and that their senders should wait for the next host. For authors of
-/// directories: no [`Locate`] may find neither the advertisement replaced nor
-/// the one replacing it, as its sender would give up in mid-drain.
-///
-/// A silo whose lease lapsed gets no reply to an advertisement, whatever it
-/// says, and whichever directory it asks: only a [`Renew`] grants it another
-/// lease, and so only its answer tells of one.
+/// See [advertisements](crate::directory#advertisements).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Advertise<B> {
     /// Interface the silo registered.
@@ -178,9 +290,7 @@ pub struct Advertise<B> {
     pub version: u16,
     /// Which keys the advertisement covers.
     pub eligible: Eligible<B>,
-    /// Whether the silo takes these grains. A directory keeps the advertisement
-    /// while the silo renews its lease and advertises again, and drops it once
-    /// that lease ended.
+    /// Whether the silo takes these grains.
     pub hosting: Hosting,
 }
 
@@ -207,30 +317,18 @@ impl<B: 'static> Message for Advertise<B> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Claimed<P>(pub P);
 
-/// Which [`Claim`] of a grain this is, by the count of the silo that asks:
-/// each claim it asks for has a higher number than those before.
+/// Which [`Claim`] of a grain this is: each claim of a silo has a higher number
+/// than those before.
 ///
-/// Numbers compare only within one run of a silo, as a silo that starts
-/// again counts from the beginning.
+/// Numbers compare only within one run of a silo, as a silo that starts again
+/// counts from the beginning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClaimNumber(pub u64);
 
-/// Record that this silo activates grain `key` of `interface`, unless
-/// another silo already holds the activation. This is what guarantees a
-/// single activation per virtual grain.
+/// Record that this silo activates grain `key` of `interface`, unless another
+/// silo already holds the activation.
 ///
-/// The directory keeps the claim's number beside its holder. When the silo
-/// holds the grain already, the claim is granted: a higher number replaces
-/// the one kept, and a lower one, as of a claim that arrives late, leaves it.
-/// The silo knows what to [`Release`] that way even when the answer is lost.
-/// A former run of the silo, though it had the same address, is another
-/// holder.
-///
-/// Once the silo's lease ended, claims fail with
-/// [`NoReply`](teatro_core::NoReply) until a [`Renew`] was granted another:
-/// a claim made meanwhile would hang from a lease that no longer holds
-/// it, so another silo could take the grain while this one believes it
-/// holds it.
+/// See [claims](crate::directory#claims).
 pub struct Claim<B, P> {
     /// Interface of the grain.
     pub interface: Fingerprint,
@@ -268,21 +366,10 @@ impl<B: 'static, P: 'static> Message for Claim<B, P> {
     type Reply = Result<(), Claimed<P>>;
 }
 
-/// This silo no longer activates grain `key` of `interface` under any claim
-/// up to `number`.
+/// This silo no longer activates grain `key` of `interface` under any claim up
+/// to `number`.
 ///
-/// The directory removes the claim of this run of the silo if its number is
-/// at most `number`. Otherwise, as when the silo claimed the grain again
-/// since, another silo holds it, or a later run of this one does, a release
-/// changes nothing and is answered all the same. So a release may be served
-/// beside a later claim of the grain, or long after it.
-///
-/// A claim that arrives only after the release that names its number is
-/// granted, and stands though nothing runs. The silo releases it once more
-/// on hearing the answer. If the answer is lost too, or the release itself,
-/// the claim stands until the silo was asked for the grain again and
-/// released it, as a draining silo does without running the grain, or its
-/// lease ends.
+/// See [releases](crate::directory#releases).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release<B> {
     /// Interface of the grain.
@@ -298,16 +385,9 @@ impl<B: 'static> Message for Release<B> {
     type Reply = ();
 }
 
-/// Where should a message to grain `key` of `interface` go? The reply is
-/// [`Located::At`] the silo holding its activation, or else one chosen among
-/// those advertising it as [`Hosting::Open`], preferring those at `version` or
-/// above. How to choose is the backend's policy: random, hashed, closest to
-/// the caller or least loaded. When there is none either, the reply tells
-/// whether a silo advertises the grain as [`Hosting::Draining`].
+/// Where should a message to grain `key` of `interface` go?
 ///
-/// For authors of directories: answer from one snapshot of the claims and the
-/// advertisements, or a silo that starts to drain meanwhile may be seen
-/// neither as a host nor as draining.
+/// See [locating](crate::directory#locating).
 pub struct Locate<B, P> {
     /// Interface of the grain.
     pub interface: Fingerprint,
@@ -361,17 +441,7 @@ pub enum Located<P> {
 
 /// A silo joining or leaving the cluster.
 ///
-/// Each event carries the `revision` of the cluster's presence history it
-/// came from: revisions grow with every change, and an event published
-/// again (after its publisher failed over, say) keeps its revision.
-///
-/// Like the items of any [`Topic`], events may arrive in another order than
-/// they were published in. A subscriber that remembers, for each silo, the
-/// highest revision it handled and drops every event of that silo at or
-/// below it ends up knowing the silo's latest state. It keeps the revision
-/// of silos that left too, or a late [`Joined`](Self::Joined) would bring
-/// them back. Comparing revisions of different silos would instead drop
-/// changes that merely arrived late.
+/// See [presence](crate::directory#presence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Presence<P> {
