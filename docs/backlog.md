@@ -52,7 +52,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
   - **Bytes per remote message:** a one-way message allocates about 32 bytes more than before the persistent channel, and a request with its reply about 64, in as many allocations; the cause was not found.
   - `bench-latency` and `bench-scans` were not run in this round.
 
-  Profile before changing anything, and mend only what the figures justify. No locks in grains, and a larger redesign goes to the owner as a proposal. Decided: the one-shot reply channel (branch `oneshot-followup`) is not taken.
+  Profile before changing anything, and mend only what the figures justify. No locks in grains, and a larger redesign goes to the owner as a proposal. Decided: the one-shot reply channel (branch `oneshot-followup`) is not taken. **Waits:** the owner's review of the code; no benchmark is run before it.
 
 - **10. Repeated helpers.** `query_turn`, `run_virtual` and `run_pinned` in `activation/` (`turns.rs`, `virtual_grain.rs`, `pinned.rs`) keep their own loops, and some `poll_fn(poll_recv)` copies could use `Channels::recv`. `run_stateless` and `run_pool` stay separate by design. **Waits:** a change that has to be made in more than one of the copies.
 - **5. Pinned grains carry their interface's requests.** `pin`, `pin_all` and `pool` return a `Host` of those requests, so their grains cannot be routed `as Grain` (a type error, nothing silent) and cannot set reminders with private messages. Recommended: have them carry the route's `Mail`, as `host_virtual` does. **Waits:** a pinned grain that needs a private message.
