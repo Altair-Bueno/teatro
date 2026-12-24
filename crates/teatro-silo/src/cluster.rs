@@ -165,8 +165,9 @@
 //! for that message. A silo that passes one on does not draw the silo it came
 //! from while another serves the grain, though one that kept it for an
 //! activation of its own may. A key pinned without a pool is not drawn for
-//! each message: a sender stays with the silo it was named, and silos that pin
-//! the same key each keep a state of their own.
+//! each message: a sender stays with the silo it was named until it asks the
+//! directory again, and silos that pin the same key each keep a state of their
+//! own.
 //! [`Locate`](teatro::system::directory::Locate) says what the directory
 //! answers during a rolling update that changes the kind of a grain.
 //!

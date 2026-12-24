@@ -252,6 +252,10 @@
 //!   leave their silo wait until their deadline.
 //! - A message that a link took and could not deliver, with nobody having told
 //!   of a drain, may fail before its deadline once the drained silo left.
+//! - Where two silos that host a virtual grain drain at once, before the
+//!   directory heard of either, a one-way message that one hands on to the
+//!   other may be given up before its deadline, although a third silo could
+//!   take it. [`Silo::undelivered`] hears of it.
 //! - [Topic](crate::topic#what-happens-to-an-item) items that the cluster is
 //!   still delivering when the process stops are lost without a report.
 //! - The [reminders](crate::reminder#drains-and-crashes) of a store that ends

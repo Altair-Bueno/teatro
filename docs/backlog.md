@@ -16,7 +16,8 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 - **194. A topic's items survive a crash only with NATS.** Without it, a pinned grain could write each item once to a `LogApi` log of its own and hand it out with `hand_out` of teatro-silo; items would still wait for their silo to return. **Waits:** a user who needs such a topic without NATS.
 - **199. A one-way message can be lost between two silos that drain at once.** Both host the same virtual grain, and the directory has heard of neither drain. The activation on D retires and hands the message on to P (`hand_on` in teatro-silo `delivery/hand_on.rs`). P is told D twice and sends it back; D is then told P, and `inbound` in `cluster/ingress/inbound.rs` reports `Loss::Lost`, although a third silo could take it. It takes four unlucky answers of the directory. Found by reading, not reproduced. `Resolve::from` can't help, since the directory names one silo here and not a set. Open: whether such a message may wait and ask again until its deadline, as it certainly did not run, instead of being given up at once.
 - **197. A clean drain loses the items of a built-in topic that are still being offered.** The tasks of `Fanout` and `Subscribers` try again in memory (`insist` in teatro-silo `topic/offer.rs`), and no drain waits for them or counts them, so a process stopped after a clean drain loses them without a report. [vision.md](vision.md) promises that no message is lost at a drain. Found by reading.
-- **198. A clean drain can lose the reminders of a store that ends with its silo without counting them.** The next silo's reminder grain answers `Due` from an empty table, so the clock is told `Told::Answered` and `Drained::unwoken` does not count them. Losing them is the price of that store; the silence is the fault. Found by reading.- Other drain work follows the build plan in [design/drain.md](design/drain.md).
+- **198. A clean drain can lose the reminders of a store that ends with its silo without counting them.** The next silo's reminder grain answers `Due` from an empty table, so the clock is told `Told::Answered` and `Drained::unwoken` does not count them. Losing them is the price of that store; the silence is the fault. Found by reading.
+- Other drain work follows the build plan in [design/drain.md](design/drain.md).
 
 ## Router and trust
 
@@ -56,11 +57,7 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 - **19. Limits of the topic and stored-grain bundles.** A topic takes at most eight subscriber types, a bundle always hosts its own store, and `Stores` and `Stored` are one letter apart. Recommended: a `host_stored` variant taking an existing store host, when needed. **Waits:** a bundle that must share a store.
 - **43. An allocator passed to the silo.** Parked until `allocator_ext` is stable, since today it would pay off only on embedded targets and platforms should behave alike. **Waits:** a stable `allocator_ext`.
 
-- **190. The generated documentation is hard to find one's way in.** Reported by the owner. What `cargo doc` shows is to follow the documentation guide of the `effective-rust` skill and to read like that of tokio:
-  - **Items still in root modules.** Parts of teatro-silo are to be grouped in modules by what they are for, and the old names that other roots keep hidden are to go.
-  - **The texts are long, repeat each other and leave out what matters.** Those of teatro-silo are left. Each module explains how its items are used together, with an example, such as one on grains that shows each kind of grain. An item says in a few lines what it is, and refers to its module for the rest.
-
-  The design, with its pieces, is [design/public-docs.md](design/public-docs.md).
+- **190. The generated documentation is hard to find one's way in.** Reported by the owner. What `cargo doc` shows is to follow the documentation guide of the `effective-rust` skill and to read like that of tokio. Left: the old names that crate roots keep hidden are to go, and the lint and the check that keep the pages so are to be added. The design is [design/public-docs.md](design/public-docs.md).
 
 ## Native backends
 

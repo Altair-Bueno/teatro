@@ -51,8 +51,7 @@ So it takes two macros, four traits, a placement and an error. It is the example
 
 ## Modules and their items
 
-An item that is not listed as hidden is visible. A hidden one stays `pub`, because generated code, a sibling crate or a public bound names it.
-
+A hidden item stays `pub`, because generated code, a sibling crate or a public bound names it.
 
 ## Rules for the texts
 
