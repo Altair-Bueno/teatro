@@ -29,6 +29,7 @@ use teatro::NoReply;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::LocalDispatch;
 use teatro::system::Append;
+use teatro::system::ForgetEntries;
 use teatro::system::Identify;
 use teatro::system::Line;
 use teatro::system::LinePage;
@@ -406,7 +407,13 @@ async fn the_identity_is_kept_in_the_file_until_it_is_renewed() {
     assert_eq!(identity(&mut log).await, drawn);
     assert_ne!(identity(&mut open(&two).await).await, drawn);
 
-    let first = append(&mut log, vec![message(&line(b"lamp"), b"1")]).await;
+    let lamp = line(b"lamp");
+    let first = append(&mut log, vec![message(&lamp, b"1")]).await;
+    let forget = ForgetEntries {
+        line: lamp,
+        positions: 0..=u64::MAX,
+    };
+    ask(&mut log, forget).await.unwrap();
     let renewed = log.renew_identity().await.unwrap();
     assert_ne!(renewed, drawn);
     assert_eq!(newest(&mut log).await, first);

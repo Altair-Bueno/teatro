@@ -1,5 +1,8 @@
-//! Scenarios for the log of a persistent channel, what every implementation of
-//! [`LogApi`] promises, driven turn by turn as a silo's runtime would.
+//! Scenarios for the log of a persistent channel: what [`LogApi`] promises
+//! while every turn is answered, driven turn by turn as a silo's runtime would.
+//! That a failed [`Append`] stores nothing, and that [`Identify`] counts one
+//! that failed or was dropped, needs faults that only the tests of each log can
+//! cause.
 //!
 //! No silo and no clock of the suite is involved, so a log that talks to a
 //! server takes as long as it needs.
@@ -15,6 +18,7 @@
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::panic,
     reason = "scenarios are tests: they panic when a log breaks a rule"
 )]
 
@@ -39,6 +43,7 @@ use teatro::system::LogApi;
 use teatro::system::Logged;
 use teatro::system::Read;
 use teatro::system::Unsettled;
+use teatro::system::Waiting;
 use teatro_test::Slot;
 
 /// Expand to a test of every scenario of [`log`](crate::log).
@@ -59,6 +64,7 @@ macro_rules! log_tests {
             an_append_of_nothing_stores_nothing,
             a_read_stops_at_its_limits_but_reads_the_first_entry_however_large,
             forgetting_drops_the_positions_of_one_line_and_repeats_harmlessly,
+            entries_that_were_not_forgotten_are_there_after_a_reopening,
             pages_of_lines_miss_none_when_their_last_one_is_forgotten,
             no_position_is_used_twice_after_all_were_forgotten_and_the_log_reopened,
             the_newest_position_outlives_its_entry_and_a_reopening,
@@ -181,6 +187,67 @@ where
     ask(log, Lines { after, limit }).await.expect("lines")
 }
 
+/// Follow the pages of lines from the first to the last, none of which may
+/// exceed `limit`, forgetting the entries of the last line of each before the
+/// next is asked for, if `forgetting`. A line may be named more than once.
+async fn listing<L>(log: &mut L, limit: usize, forgetting: bool) -> Vec<Waiting>
+where
+    L: LocalDispatch<(), Slot>,
+    L::Mailbox: From<Request>,
+{
+    // Far more pages than the few lines of a scenario need, empty ones
+    // included: a listing that takes more never ends.
+    let most = 1000;
+    let mut found = Vec::new();
+    let mut after = None;
+    for _ in 0..most {
+        let read = page(log, after, limit).await;
+        assert!(read.lines.len() <= limit, "{read:?}");
+        if let Some(last) = read.lines.last().filter(|_| forgetting) {
+            forget(log, &last.line, 0..=u64::MAX).await;
+        }
+        found.extend(read.lines);
+        after = read.next;
+        if after.is_none() {
+            return found;
+        }
+    }
+    panic!("no end after {most} pages: {found:?}");
+}
+
+/// Assert that `found` names every one of `lines`, and no other.
+fn assert_names(found: &[Waiting], lines: &[Line]) {
+    assert!(
+        lines
+            .iter()
+            .all(|line| found.iter().any(|w| w.line == *line)),
+        "a line is missing: {found:?}"
+    );
+    assert!(
+        found.iter().all(|w| lines.contains(&w.line)),
+        "a line too many: {found:?}"
+    );
+}
+
+/// The entry that keeps `message` at `position`.
+fn logged(position: u64, message: &Unsettled) -> Logged {
+    Logged {
+        position,
+        message: message.message,
+        payload: message.payload.clone(),
+        expires: message.expires,
+    }
+}
+
+/// Every entry of `line`, whole.
+async fn entries_of<L>(log: &mut L, line: &Line) -> Vec<Logged>
+where
+    L: LocalDispatch<(), Slot>,
+    L::Mailbox: From<Request>,
+{
+    read_some(log, line, 0, 1000, usize::MAX).await
+}
+
 async fn identify<L>(log: &mut L) -> Identity
 where
     L: LocalDispatch<(), Slot>,
@@ -197,45 +264,37 @@ where
     L::Mailbox: From<Request>,
 {
     let mut log = open().await;
-    let (lamp, door) = (line(b"lamp"), line(b""));
+    // A key may be any bytes, also ones that mean something where a log may
+    // write them.
+    let (lamp, door) = (line(b""), line(b"a.b *>\0\xff"));
+    let on = message(&lamp, b"on");
     let dated = Unsettled {
         expires: Some(Duration::new(u64::from(u32::MAX) * 7, 999_999_999)),
         ..message(&door, b"open")
     };
+    let other = Unsettled {
+        message: Fingerprint::message::<Append>(),
+        ..message(&lamp, b"")
+    };
+    let shut = message(&door, b"shut");
     let first = append(
         &mut log,
-        alloc::vec![message(&lamp, b"on"), dated.clone(), message(&lamp, b"")],
+        alloc::vec![on.clone(), dated.clone(), other.clone()],
     )
     .await
     .unwrap();
-    let fourth = append(&mut log, alloc::vec![message(&door, b"shut")])
-        .await
-        .unwrap();
+    let fourth = append(&mut log, alloc::vec![shut.clone()]).await.unwrap();
     assert!(fourth > first + 2, "{fourth} after {first}");
 
     assert_eq!(
-        read_all(&mut log, &lamp).await,
-        [(first, b"on".to_vec()), (first + 2, Vec::new())]
+        entries_of(&mut log, &lamp).await,
+        [logged(first, &on), logged(first + 2, &other)]
     );
-    let of_the_door = read_some(&mut log, &door, 0, 10, 100).await;
     assert_eq!(
-        of_the_door,
-        [
-            Logged {
-                position: first + 1,
-                message: dated.message,
-                payload: dated.payload,
-                expires: dated.expires,
-            },
-            Logged {
-                position: fourth,
-                message: Fingerprint::message::<Identify>(),
-                payload: b"shut".to_vec(),
-                expires: None,
-            },
-        ]
+        entries_of(&mut log, &door).await,
+        [logged(first + 1, &dated), logged(fourth, &shut)]
     );
-    assert_eq!(read_all(&mut log, &other_line(b"lamp")).await, []);
+    assert_eq!(entries_of(&mut log, &other_line(b"")).await, []);
 }
 
 /// An append without messages answers `None` and stores nothing.
@@ -246,7 +305,7 @@ where
 {
     let mut log = open().await;
     assert_eq!(append(&mut log, Vec::new()).await, None);
-    assert_eq!(page(&mut log, None, 10).await.lines, []);
+    assert_eq!(listing(&mut log, 10, false).await, []);
     assert_eq!(identify(&mut log).await.newest, None);
 }
 
@@ -319,6 +378,50 @@ pub async fn forgetting_drops_the_positions_of_one_line_and_repeats_harmlessly<L
     assert_eq!(read_all(&mut log, &lamp).await, []);
 }
 
+/// What was not forgotten is there once the log is opened again, and what was
+/// forgotten is not.
+pub async fn entries_that_were_not_forgotten_are_there_after_a_reopening<L>(
+    mut open: impl AsyncFnMut() -> L,
+) where
+    L: LocalDispatch<(), Slot>,
+    L::Mailbox: From<Request>,
+{
+    let mut log = open().await;
+    let (lamp, door) = (line(b"lamp"), line(b"door"));
+    let messages = [
+        message(&lamp, b"1"),
+        message(&door, b"2"),
+        Unsettled {
+            message: Fingerprint::message::<Append>(),
+            expires: Some(Duration::new(7, 1)),
+            ..message(&lamp, b"3")
+        },
+    ];
+    let first = append(&mut log, messages.to_vec()).await.unwrap();
+    forget(&mut log, &lamp, first..=first).await;
+    drop(log);
+    let mut log = open().await;
+
+    assert_eq!(
+        entries_of(&mut log, &lamp).await,
+        [logged(first + 2, &messages[2])]
+    );
+    assert_eq!(
+        entries_of(&mut log, &door).await,
+        [logged(first + 1, &messages[1])]
+    );
+    let found = listing(&mut log, 10, false).await;
+    assert_names(&found, &[lamp.clone(), door]);
+    for waiting in &found {
+        let at = if waiting.line == lamp {
+            first + 2
+        } else {
+            first + 1
+        };
+        assert_eq!((waiting.entries, waiting.first), (1, at), "{waiting:?}");
+    }
+}
+
 /// Following the pages of lines misses none, also when the last line of each
 /// page is forgotten before the next one is asked for.
 pub async fn pages_of_lines_miss_none_when_their_last_one_is_forgotten<L>(
@@ -338,45 +441,20 @@ pub async fn pages_of_lines_miss_none_when_their_last_one_is_forgotten<L>(
     let messages = lines.iter().chain([&lines[2]]).map(|l| message(l, b"x"));
     let first = append(&mut log, messages.collect()).await.unwrap();
 
-    let whole = page(&mut log, None, 10).await;
-    assert_eq!(whole.lines.len(), lines.len());
+    let whole = listing(&mut log, 10, false).await;
+    assert_names(&whole, &lines);
     for (at, line) in (first..).zip(&lines) {
-        let found = whole.lines.iter().find(|w| w.line == *line).unwrap();
         let entries = if *line == lines[2] { 2 } else { 1 };
-        assert_eq!((found.entries, found.first), (entries, at), "{line:?}");
+        for found in whole.iter().filter(|w| w.line == *line) {
+            assert_eq!((found.entries, found.first), (entries, at), "{line:?}");
+        }
     }
 
     for limit in 1..=lines.len() + 1 {
-        let mut found = Vec::new();
-        let mut after = None;
-        loop {
-            let read = page(&mut log, after, limit).await;
-            assert!(read.lines.len() <= limit, "{read:?}");
-            found.extend(read.lines.into_iter().map(|w| w.line));
-            after = read.next;
-            if after.is_none() {
-                break;
-            }
-        }
-        assert_eq!(found.len(), lines.len(), "pages of {limit}: {found:?}");
-        assert!(lines.iter().all(|line| found.contains(line)), "{found:?}");
+        assert_names(&listing(&mut log, limit, false).await, &lines);
     }
 
-    let mut found = Vec::new();
-    let mut after = None;
-    loop {
-        let read = page(&mut log, after, 2).await;
-        if let Some(last) = read.lines.last() {
-            forget(&mut log, &last.line, 0..=u64::MAX).await;
-        }
-        found.extend(read.lines.into_iter().map(|w| w.line));
-        after = read.next;
-        if after.is_none() {
-            break;
-        }
-    }
-    assert!(lines.iter().all(|line| found.contains(line)), "{found:?}");
-    assert_eq!(found.len(), lines.len(), "{found:?}");
+    assert_names(&listing(&mut log, 2, true).await, &lines);
 }
 
 /// No position is given out twice, not after all entries were forgotten and
