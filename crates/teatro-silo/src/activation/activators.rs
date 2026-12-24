@@ -11,7 +11,6 @@ macro_rules! activators {
         $kind:ty,
         [$($extra:tt)*],
         [$($activated:tt)*],
-        [$($reach:tt)*],
         [$($stored:tt)*],
         [$($interface:tt)*],
         [$($handback:tt)*]

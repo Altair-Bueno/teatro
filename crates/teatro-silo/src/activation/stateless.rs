@@ -24,7 +24,6 @@ macro_rules! stateless {
         $kind:ty,
         [$($extra:tt)*],
         [$($activated:tt)*],
-        [$($reach:tt)*],
         [$($stored:tt)*],
         [$($interface:tt)*],
         [$($handback:tt)*]

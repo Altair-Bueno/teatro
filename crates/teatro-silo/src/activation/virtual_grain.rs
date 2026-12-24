@@ -10,7 +10,6 @@ macro_rules! virtual_grain {
         $kind:ty,
         [$($extra:tt)*],
         [$($activated:tt)*],
-        [$($reach:tt)*],
         [$($stored:tt)*],
         [$($interface:tt)*],
         [$($handback:tt)*]
