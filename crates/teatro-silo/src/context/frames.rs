@@ -42,7 +42,9 @@ pub enum Declined {
     /// ingress had no room for a call as that arrived, in its mailbox or
     /// among [those it holds](crate::ClusterConfig::ingress_requests); or its
     /// ingress or the grain had no room for any other frame until its deadline
-    /// or the response timeout. The peer learns the frame was
+    /// or the response timeout; or its executor had no room for the task
+    /// delivering the frame until the message expired or the caller of a call
+    /// stopped waiting. The peer learns the frame was
     /// [declined](teatro::system::Fate::Declined).
     Busy,
     /// The mailbox of the grain that a call or a one-way message is for is
