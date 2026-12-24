@@ -870,13 +870,13 @@ mod tests {
     use teatro::Grain;
     use teatro::NoReply;
     use teatro::Virtual;
-    use teatro::runtime::Postcard;
     use teatro::system::Clear;
     use teatro::system::Conflict;
     use teatro::system::ETag;
     use teatro::system::Save;
     use teatro_fixtures::Nats;
     use teatro_fixtures::nats;
+    use teatro_postcard::Postcard;
     use teatro_tokio::Tokio;
 
     use super::AckPolicy;

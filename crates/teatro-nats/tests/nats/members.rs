@@ -17,7 +17,6 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::Postcard;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::ClaimNumber;
@@ -39,6 +38,7 @@ use teatro_nats::DirectoryConfig;
 use teatro_nats::DirectoryError;
 use teatro_nats::NatsDirectory;
 use teatro_nats::Peer;
+use teatro_postcard::Postcard;
 use teatro_silo::ClusterConfig;
 use tokio::sync::mpsc;
 

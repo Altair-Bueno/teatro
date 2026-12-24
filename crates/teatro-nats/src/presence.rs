@@ -520,9 +520,9 @@ mod tests {
 
     use async_nats::jetstream;
     use rstest::rstest;
-    use teatro::runtime::Postcard;
     use teatro_fixtures::Nats;
     use teatro_fixtures::nats;
+    use teatro_postcard::Postcard;
     use teatro_silo::ClusterConfig;
     use teatro_tokio::Tokio;
 

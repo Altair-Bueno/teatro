@@ -39,8 +39,9 @@ teatro-conformance = { workspace = true }
 teatro-silo = { workspace = true, features = ["serde"] }
 rstest = { workspace = true }
 teatro-fixtures = { workspace = true }
-teatro = { workspace = true, features = ["macros", "postcard", "serde", "testing"] }
+teatro = { workspace = true, features = ["macros", "serde", "testing"] }
 teatro-etcd = { workspace = true }
+teatro-postcard = { workspace = true }
 teatro-tokio = { workspace = true }
 etcd-client = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }

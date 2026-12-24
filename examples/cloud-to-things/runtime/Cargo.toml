@@ -9,8 +9,9 @@ publish = false
 
 [dependencies]
 cloud-to-things-api = { path = "../api" }
-teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
+teatro = { workspace = true, features = ["macros", "serde"] }
 teatro-etcd = { workspace = true, features = ["tracing"] }
+teatro-postcard = { workspace = true }
 teatro-silo = { workspace = true, features = ["opentelemetry", "serde"] }
 teatro-tonic = { workspace = true, features = ["tls", "tracing"] }
 bon = { workspace = true, features = ["std"] }

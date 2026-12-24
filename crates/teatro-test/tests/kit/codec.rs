@@ -20,12 +20,12 @@ use teatro::Messenger;
 use teatro::NoReply;
 use teatro::SiloOnly;
 use teatro::Virtual;
-use teatro::runtime::Postcard;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::SetReminder;
 use teatro::system::SetReminderApi;
 use teatro::system::Start;
+use teatro_postcard::Postcard;
 use teatro_test::CodecCheck;
 use teatro_test::Stage;
 

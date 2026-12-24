@@ -13,8 +13,9 @@ autobenches = false
 bench = false
 
 [dependencies]
-teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
+teatro = { workspace = true, features = ["macros", "serde"] }
 teatro-conformance = { workspace = true }
+teatro-postcard = { workspace = true }
 teatro-silo = { workspace = true }
 teatro-tokio = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -44,7 +45,6 @@ rustix = { workspace = true, features = ["std", "time"] }
 turso = { workspace = true }
 bytes = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["alloc"] }
-postcard = { workspace = true, features = ["alloc"] }
 
 [[bench]]
 name = "silo"

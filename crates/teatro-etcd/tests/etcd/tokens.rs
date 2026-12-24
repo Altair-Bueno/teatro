@@ -107,7 +107,7 @@ async fn requests_log_in_again_once_the_token_expired(#[case] first: First) {
 
 /// Asserts that `watch` hears a silo with `settings` join.
 async fn assert_hears_a_join(
-    watch: &mut teatro_etcd::Presences<u8, teatro::runtime::Postcard>,
+    watch: &mut teatro_etcd::Presences<u8, teatro_postcard::Postcard>,
     settings: &EtcdConfig,
 ) {
     let other = connect(2, settings).await.unwrap();

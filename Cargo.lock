@@ -711,6 +711,7 @@ dependencies = [
  "insta",
  "serde",
  "teatro",
+ "teatro-postcard",
 ]
 
 [[package]]
@@ -720,6 +721,7 @@ dependencies = [
  "cloud-to-things-api",
  "serde",
  "teatro",
+ "teatro-postcard",
 ]
 
 [[package]]
@@ -741,6 +743,7 @@ dependencies = [
  "teatro",
  "teatro-etcd",
  "teatro-fixtures",
+ "teatro-postcard",
  "teatro-router",
  "teatro-silo",
  "teatro-tokio",
@@ -776,6 +779,7 @@ dependencies = [
  "serde",
  "teatro",
  "teatro-fixtures",
+ "teatro-postcard",
  "teatro-router",
  "teatro-silo",
  "teatro-tokio",
@@ -803,6 +807,7 @@ dependencies = [
  "serde",
  "teatro",
  "teatro-etcd",
+ "teatro-postcard",
  "teatro-silo",
  "teatro-tonic",
  "tempfile",
@@ -4006,7 +4011,6 @@ dependencies = [
  "futures-util",
  "hdrhistogram",
  "loole",
- "postcard",
  "rustix 1.1.6",
  "serde",
  "teatro",
@@ -4014,6 +4018,7 @@ dependencies = [
  "teatro-etcd",
  "teatro-fixtures",
  "teatro-nats",
+ "teatro-postcard",
  "teatro-router",
  "teatro-silo",
  "teatro-tokio",
@@ -4046,7 +4051,6 @@ name = "teatro-core"
 version = "0.1.0"
 dependencies = [
  "derive-where",
- "postcard",
  "serde",
  "teatro-macros",
  "xxhash-rust",
@@ -4089,6 +4093,7 @@ dependencies = [
  "teatro",
  "teatro-conformance",
  "teatro-fixtures",
+ "teatro-postcard",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
@@ -4149,11 +4154,21 @@ dependencies = [
  "teatro-conformance",
  "teatro-etcd",
  "teatro-fixtures",
+ "teatro-postcard",
  "teatro-silo",
  "teatro-tokio",
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "teatro-postcard"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
+ "teatro-core",
 ]
 
 [[package]]
@@ -4177,6 +4192,7 @@ dependencies = [
  "teatro",
  "teatro-conformance",
  "teatro-fixtures",
+ "teatro-postcard",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",
@@ -4235,6 +4251,7 @@ dependencies = [
  "serde",
  "teatro",
  "teatro-core",
+ "teatro-postcard",
  "teatro-silo",
  "teatro-system",
 ]
@@ -4250,11 +4267,11 @@ dependencies = [
  "getrandom 0.4.4",
  "opentelemetry",
  "opentelemetry_sdk",
- "postcard",
  "serde",
  "teatro",
  "teatro-conformance",
  "teatro-fixtures",
+ "teatro-postcard",
  "teatro-silo",
  "tokio",
  "tracing",
@@ -4284,6 +4301,7 @@ dependencies = [
  "teatro",
  "teatro-etcd",
  "teatro-fixtures",
+ "teatro-postcard",
  "teatro-silo",
  "teatro-tokio",
  "teatro-turso",
@@ -4315,6 +4333,7 @@ dependencies = [
  "teatro",
  "teatro-conformance",
  "teatro-fixtures",
+ "teatro-postcard",
  "teatro-router",
  "teatro-silo",
  "teatro-tokio",

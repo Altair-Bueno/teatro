@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 use teatro::Message;
-use teatro::runtime::Postcard;
+use teatro_postcard::Postcard;
 use teatro_router::ClaimAttribute;
 use teatro_router::Credentials;
 use teatro_router::Grant;

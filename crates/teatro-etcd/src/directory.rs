@@ -1638,7 +1638,6 @@ mod tests {
     use rstest::rstest;
     use teatro::NoReply;
     use teatro::runtime::Fingerprint;
-    use teatro::runtime::Postcard;
     use teatro::system::Advertise;
     use teatro::system::Claim;
     use teatro::system::ClaimNumber;
@@ -1648,6 +1647,7 @@ mod tests {
     use teatro::system::Term;
     use teatro_fixtures::Etcd;
     use teatro_fixtures::etcd;
+    use teatro_postcard::Postcard;
     use teatro_silo::ClusterConfig;
     use teatro_tokio::Tokio;
     use tokio::sync::mpsc;

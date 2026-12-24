@@ -1,11 +1,17 @@
+//! The [`Postcard`] codec for teatro: a compact binary format for frames, keys
+//! and stored grains, for any type serde can encode.
+//!
+//! A protocol is a choice of the user, so teatro re-exports no codec: add this
+//! crate next to `teatro`, and name [`Postcard`] where a codec is asked for.
+#![no_std]
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use teatro_core::runtime::Codec;
+use teatro_core::runtime::Decode;
+use teatro_core::runtime::Encode;
 
-use crate::wire::Codec;
-use crate::wire::Decode;
-use crate::wire::Encode;
-
-/// Encodes with [postcard](::postcard) whatever serde can: frames, keys and
+/// Encodes with [postcard] whatever serde can: frames, keys and
 /// stored grains.
 ///
 /// # Types that contain themselves

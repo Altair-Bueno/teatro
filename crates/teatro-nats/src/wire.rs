@@ -172,7 +172,7 @@ mod tests {
 
     use async_nats::HeaderMap;
     use rstest::rstest;
-    use teatro::runtime::Postcard;
+    use teatro_postcard::Postcard;
 
     use super::Peer;
     use super::Receipt;

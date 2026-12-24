@@ -86,8 +86,6 @@ mod grain;
 mod identity;
 mod messaging;
 mod persistence;
-#[cfg(feature = "postcard")]
-mod postcard;
 pub mod runtime;
 mod settled;
 mod time;

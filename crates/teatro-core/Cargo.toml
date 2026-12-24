@@ -8,12 +8,10 @@ authors.workspace = true
 publish = false
 
 [features]
-postcard = ["dep:postcard", "serde"]
 serde = ["dep:serde"]
 
 [dependencies]
 derive-where = { workspace = true }
-postcard = { workspace = true, optional = true }
 serde = { workspace = true, features = ["alloc", "derive"], optional = true }
 xxhash-rust = { workspace = true, features = ["const_xxh64"] }
 

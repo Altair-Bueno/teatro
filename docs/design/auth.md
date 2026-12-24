@@ -70,5 +70,5 @@ Test first, each step with hostile scenarios that fail before it.
 
 1. **The contracts**, with fake plugs and bindings that stand for a bus, STS and a broker. Points 1 to 4 are built. Done when one message prompts once.
 2. **`LocalBorder` asks the plugs.** Done when the edge of the `cloud-to-things` example runs on them, and a plug without an answer refuses.
-3. **The crates**: `teatro-router-certificate`, `teatro-router-token`, `teatro-router-http` and `teatro-router-tonic` leave `teatro-router`, which keeps no features. `AttributeTable` stays, as nothing in it is about certificates. `teatro-postcard` leaves `teatro-core`.
+3. **The crates**: `teatro-router-certificate`, `teatro-router-token`, `teatro-router-http` and `teatro-router-tonic` leave `teatro-router`, which keeps no features. `AttributeTable` stays, as nothing in it is about certificates.
 4. **The integrations**, each in a crate of its own once an application needs it.

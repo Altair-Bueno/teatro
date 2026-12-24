@@ -169,7 +169,7 @@ impl Statements {
 ///
 /// ```
 /// use serde::{Deserialize, Serialize};
-/// use teatro::runtime::Postcard;
+/// use teatro_postcard::Postcard;
 /// use teatro::system::{LogApi, SpawnApi};
 /// use teatro_silo::{
 ///     Boot, ChannelApi, Cluster, Host, HostConfig, Network, ReplayConfig, SendTask, Silo,

@@ -971,7 +971,6 @@ mod tests {
     use bytes::Bytes;
     use rstest::rstest;
     use teatro::runtime::Fingerprint;
-    use teatro::runtime::Postcard;
     use teatro::system::Advertise;
     use teatro::system::Claim;
     use teatro::system::ClaimNumber;
@@ -980,6 +979,7 @@ mod tests {
     use teatro::system::Release;
     use teatro_fixtures::Nats;
     use teatro_fixtures::nats;
+    use teatro_postcard::Postcard;
     use teatro_silo::ClusterConfig;
     use teatro_tokio::Tokio;
 

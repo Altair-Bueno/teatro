@@ -10,12 +10,12 @@
 )]
 
 use rstest::rstest;
-use teatro::runtime::Postcard;
 use teatro_etcd::Credentials;
 use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
 use teatro_fixtures::Etcd as EtcdServer;
 use teatro_fixtures::etcd;
+use teatro_postcard::Postcard;
 use teatro_silo::ClusterConfig;
 use teatro_tokio::Tokio;
 use tokio::runtime::Handle;

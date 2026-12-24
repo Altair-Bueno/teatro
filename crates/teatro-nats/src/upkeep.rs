@@ -123,9 +123,9 @@ mod tests {
     use futures_util::future::Either;
     use futures_util::future::select;
     use rstest::rstest;
-    use teatro::runtime::Postcard;
     use teatro_fixtures::Nats;
     use teatro_fixtures::nats;
+    use teatro_postcard::Postcard;
     use teatro_silo::Cluster;
     use teatro_silo::Silo;
     use teatro_silo::SiloConfig;

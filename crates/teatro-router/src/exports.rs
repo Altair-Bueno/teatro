@@ -338,7 +338,7 @@ where
 ///
 /// An overflow of the stack is not held back like that. A type that contains
 /// itself recurses as deep as the bytes say under a codec without a limit on
-/// depth, such as teatro's `Postcard` (feature `postcard`), and that aborts
+/// depth, such as `Postcard` of teatro-postcard, and that aborts
 /// the process: one frame from a peer outside the domain ends the border.
 /// Such a type must bound its own depth while it is deserialized, or be
 /// exported with a codec that has a limit, such as one over `serde_json`,
@@ -359,7 +359,7 @@ where
 /// An application's interface is exported:
 ///
 /// ```
-/// use teatro::runtime::Postcard;
+/// use teatro_postcard::Postcard;
 /// use teatro_router::Exports;
 /// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
 /// use teatro_tokio::Tokio;
@@ -398,7 +398,7 @@ where
 /// The same one under a name of teatro's is not:
 ///
 /// ```compile_fail,E0080
-/// use teatro::runtime::Postcard;
+/// use teatro_postcard::Postcard;
 /// use teatro_router::Exports;
 /// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
 /// use teatro_tokio::Tokio;
@@ -437,7 +437,7 @@ where
 /// Nor under one of the router's:
 ///
 /// ```compile_fail,E0080
-/// use teatro::runtime::Postcard;
+/// use teatro_postcard::Postcard;
 /// use teatro_router::Exports;
 /// use teatro_silo::{Host, Silo, SiloConfig, Standalone};
 /// use teatro_tokio::Tokio;
@@ -556,7 +556,7 @@ impl<S: Silo> Exports<S> {
     /// vanish.
     ///
     /// ```compile_fail,E0080
-    /// use teatro::runtime::Postcard;
+    /// use teatro_postcard::Postcard;
     /// use teatro::system::{Silos, StreamApi};
     /// use teatro_router::Exports;
     /// use teatro_silo::{Host, Silo, SiloConfig, Standalone};

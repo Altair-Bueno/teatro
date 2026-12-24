@@ -86,7 +86,7 @@ impl<G: Grain, T> Stage<G, T> {
     ///
     /// ```
     /// use serde::{Deserialize, Serialize};
-    /// use teatro::runtime::Postcard;
+    /// use teatro_postcard::Postcard;
     /// use teatro_test::{CodecCheck, Stage};
     ///
     /// #[teatro::interface(

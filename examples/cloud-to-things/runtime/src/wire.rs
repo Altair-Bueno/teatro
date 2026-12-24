@@ -1,7 +1,7 @@
 //! What every silo of the cluster agrees on to read each other's frames.
 
 use bytes::Bytes;
-use teatro::runtime::Postcard;
+use teatro_postcard::Postcard;
 use teatro_silo::Cluster;
 use teatro_tonic::Peer;
 

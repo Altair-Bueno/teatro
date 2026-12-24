@@ -37,7 +37,6 @@ use cloud_to_things_api::Telemetry;
 use cloud_to_things_api::TemperatureRead;
 use cloud_to_things_api::Timestamp;
 use cloud_to_things_api::Unfollow;
-use teatro::runtime::Postcard;
 use teatro::system::Publish;
 use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
@@ -45,6 +44,7 @@ use teatro::system::TopicApi;
 use teatro::testing::CodecCheck;
 use teatro::testing::Encodings;
 use teatro::testing::WireCatalog;
+use teatro_postcard::Postcard;
 
 #[test]
 fn the_interfaces_keep_their_fingerprints() {

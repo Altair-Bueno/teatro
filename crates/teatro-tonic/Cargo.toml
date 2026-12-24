@@ -37,9 +37,10 @@ protoc-bin-vendored = { workspace = true }
 tonic-prost-build = { workspace = true, features = ["transport"] }
 
 [dev-dependencies]
-teatro = { workspace = true, features = ["macros", "postcard", "serde"] }
+teatro = { workspace = true, features = ["macros", "serde"] }
 teatro-etcd = { workspace = true }
 teatro-fixtures = { workspace = true }
+teatro-postcard = { workspace = true }
 teatro-tokio = { workspace = true }
 teatro-turso = { workspace = true }
 h2 = { workspace = true }

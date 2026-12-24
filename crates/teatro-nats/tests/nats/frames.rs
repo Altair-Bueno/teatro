@@ -10,8 +10,8 @@ use serde::Serialize;
 use teatro::GrainInterface;
 use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
-use teatro::runtime::Postcard;
 use teatro_nats::Peer;
+use teatro_postcard::Postcard;
 
 /// `peer` as subjects and headers name it.
 pub(crate) fn token(peer: &Peer) -> String {

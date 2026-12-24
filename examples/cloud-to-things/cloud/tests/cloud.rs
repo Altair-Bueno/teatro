@@ -36,11 +36,11 @@ use cloud_to_things_cloud::support::Support;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::Persistence;
-use teatro::runtime::Postcard;
 use teatro::system::Publish;
 use teatro::system::TopicApi;
 use teatro::testing::CodecCheck;
 use teatro::testing::Stage;
+use teatro_postcard::Postcard;
 
 const NOW: Timestamp = Timestamp(Duration::from_mins(29_425_000));
 
