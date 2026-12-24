@@ -191,7 +191,10 @@
 //!
 //!     // Stay a member for a while, so that the other silo can join.
 //!     tokio::time::sleep(Duration::from_secs(60)).await;
-//!     running.drain(DrainConfig::default()).await;
+//!     let drained = running.drain(DrainConfig::default()).await;
+//!     if !drained.is_clean() {
+//!         eprintln!("the drain was not clean: {drained:?}");
+//!     }
 //!     Ok(())
 //! }
 //! ```
@@ -234,8 +237,9 @@
 //!
 //! Needs the feature `tls`. Set `TonicConfig::tls` to a `Tls`: what the
 //! server presents and trusts, and what the links trust and present. For
-//! mutual TLS, give the server a client CA and the links an identity. The
-//! advertised URI then starts with `https://`.
+//! mutual TLS, give the server a client CA and the links an identity. Unless
+//! [`TonicConfig::advertise`] gives another, the advertised URI then starts
+//! with `https://`.
 //!
 //! By default (`Senders::Certified`) a frame counts as sent by the silo it
 //! names only when the client certificate of its connection is valid for the
@@ -271,10 +275,11 @@
 //!   reply](teatro::messaging::CallError::NoReply), and
 //!   [`Silo::undelivered`](teatro_silo::Silo::undelivered) hears of the
 //!   message.
-//! - A [drain](teatro_silo::Running::drain) waits for open requests, and is
-//!   [cut short](teatro_silo::Drained::cut_short) if no answer came in time: if
-//!   the silo then stops, the outcome is lost. An outcome that arrives while
-//!   the silo is fenced or draining is sent to the grain again.
+//! - A [drain](teatro_silo::Running::drain) waits for the request of a one-way
+//!   message or of a `call_into` that is still open, and is [cut
+//!   short](teatro_silo::Drained::cut_short) if no answer came in time: if the
+//!   silo then stops, the outcome of the `call_into` is lost. An outcome that
+//!   arrives while the silo is fenced or draining is sent to the grain again.
 //! - Only the silo that made a call can take its reply this way. A silo outside
 //!   must call a border itself: a call that another silo of its cluster sent on
 //!   to the border may run, and its caller hears that it has no reply.

@@ -163,7 +163,10 @@
 //!     tokio::spawn(lease_watch.run(move || fencer.fence()));
 //!
 //!     tokio::signal::ctrl_c().await?;
-//!     running.drain(DrainConfig::default()).await;
+//!     let drained = running.drain(DrainConfig::default()).await;
+//!     if !drained.is_clean() {
+//!         eprintln!("the drain was not clean: {drained:?}");
+//!     }
 //!     serving.abort();
 //!     Ok(())
 //! }
@@ -182,11 +185,12 @@
 //!   which silos join and leave, over the topic
 //!   [`Silos`](teatro::system::directory::Silos). Run it on every silo; one of
 //!   them publishes at a time.
-//! - [`revoker`](EtcdDirectory::revoker): puts a silo out of the cluster at
-//!   once, without waiting for its lease to end.
+//! - [`revoker`](EtcdDirectory::revoker): revokes the lease of this silo, which
+//!   drops its claims at once. While the silo still runs turns, another may
+//!   then run its grains beside it: see [`Revoker::revoke`].
 //!
-//! [`presence`](EtcdDirectory::presence) reads the same news as the
-//! publisher, without a topic.
+//! [`presence`](EtcdDirectory::presence) watches silos join and leave from the
+//! call on, without a topic. It does not tell of those already there.
 //!
 //! [`EtcdConfig::connect_options`] gives the settings for an etcd client of
 //! your own, such as that of a store in the same etcd.
@@ -223,9 +227,11 @@
 //!
 //! A silo is known by the `name` of its
 //! [`ClusterConfig`](teatro_silo::ClusterConfig), or by its address. A silo
-//! that connects under the name of an earlier one at another address revokes
-//! that one's lease. A second silo at the same name and address gets
-//! [`Error::Held`] until the first lease ends.
+//! that connects under the name of an earlier one with another address, as a
+//! restarted `teatro-tonic` silo has, revokes that one's lease. A second silo
+//! with the same name and the same address, incarnation included, as one
+//! started from the same seed has, gets [`Error::Held`] until the first lease
+//! ends.
 //!
 //! etcd restored from a backup is not noticed: the claims made since the
 //! backup are gone.

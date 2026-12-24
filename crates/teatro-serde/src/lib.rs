@@ -72,7 +72,7 @@
 //!   does with its default settings. Removing, reordering or retyping a field
 //!   can then give a wrong value without an error.
 //!
-//! `WireCatalog` and `Encodings` of `teatro-test` turn a change of the bytes
+//! `Encodings` of `teatro-test` turns a change of the bytes of sample values
 //! into a failing snapshot test.
 
 use core::fmt;

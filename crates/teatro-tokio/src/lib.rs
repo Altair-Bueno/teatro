@@ -139,7 +139,7 @@
 //! - A field holds each host, and [`routes!`](teatro_silo::routes) says which
 //!   field serves which interface.
 //! - The silo also hosts the [`Spawner`](teatro_silo::Spawner), through which
-//!   activations and timers reach tokio.
+//!   activations and the clock's sleeper reach tokio.
 //! - [`Boot::start`](teatro_silo::Boot::start) starts it, a
 //!   [`Client`](teatro_silo::Client) calls it from outside, and
 //!   [`Running::drain`](teatro_silo::Running::drain) ends it. Await the drain

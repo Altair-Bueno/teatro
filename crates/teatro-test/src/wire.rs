@@ -2,9 +2,10 @@
 //!
 //! A message is known on the wire by the hash of its name, and an interface by
 //! the hash of its name and of the interfaces it is generic over. The name of
-//! a private interface includes its module. Renaming one leaves silos of
-//! another version unable to recognise it. Changing the type, order or number
-//! of a field leaves them reading other bytes. The build of one version still
+//! a private interface includes its module. So renaming a message or an
+//! interface, or moving the module of a private one, leaves silos of another
+//! version unable to recognise it. Changing the type, order or number of a
+//! field leaves them reading other bytes. The build of one version still
 //! succeeds: the fault shows only when two versions meet.
 //!
 //! # Pinning the wire

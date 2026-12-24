@@ -43,7 +43,7 @@
 //!   reader. A newer reader fails to decode the older bytes.
 //! - A variant added at the end of an enum fails to decode in an older reader.
 //!
-//! `WireCatalog` and `Encodings` of `teatro-test` turn a change of the bytes
+//! `Encodings` of `teatro-test` turns a change of the bytes of sample values
 //! into a failing snapshot test.
 //!
 //! # Limits

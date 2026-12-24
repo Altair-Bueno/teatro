@@ -12,7 +12,8 @@
 //!
 //! A border silo hosts the router's sessions and plugs next to its grains, and
 //! [`serve`] hands each frame of a peer to its session. This one lets every
-//! peer with a certificate of the authority add to any counter.
+//! peer add to any counter whose certificate the authority issued with one URI
+//! that names it.
 //!
 //! ```no_run
 //! use core::time::Duration;

@@ -190,8 +190,7 @@
 //!
 //! `interface` and `message` are the wire names of the exported message, such
 //! as `doc.counter` and `doc.counter.add`, and `key` is the grain's
-//! encoded key in hexadecimal. A body longer than [`HttpConfig::max_body`] is
-//! refused with `413 Payload Too Large`.
+//! encoded key in hexadecimal.
 //!
 //! # Tokens and sessions
 //!
@@ -205,15 +204,19 @@
 //! [`teatro-refreshes`](REFRESHES) header. The earlier token's session then
 //! takes the new token's subject before the request runs, so narrower grants
 //! hold at once for both tokens. A refresh as another identity is refused. The
-//! replaced token is served, with the narrower grants, only until its session
-//! has to authenticate again, at the latest after
+//! border silo must still hold a session for the earlier token. If it holds
+//! none, as after that session idled out, the request answers `401` and does
+//! not run, and the client sends it again without the header. The replaced
+//! token is served, with the narrower grants, only until its session has to
+//! authenticate again, at the latest after
 //! [`RouterConfig::reauthenticate_every`].
 //! From then on it answers `401`.
 //!
 //! The header is a service to honest clients, not a way to enforce narrower
 //! grants: a client that leaves it out keeps what the earlier token grants. To
 //! take that away before the token expires, have the authentication plug
-//! refuse the token, and call
+//! refuse the token, which takes a plug of your own, as the
+//! `TokenAuthenticator` of `teatro-router-token` tells, and call
 //! [`reauthenticate`](teatro_router::border::reauthenticate).
 //!
 //! # Responses

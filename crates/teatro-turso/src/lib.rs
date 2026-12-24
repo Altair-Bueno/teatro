@@ -17,6 +17,7 @@
 //! use serde::Serialize;
 //! use teatro::Dispatch;
 //! use teatro::grain::Grain;
+//! use teatro::grain::GrainId;
 //! use teatro::grain::Handle;
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
@@ -24,6 +25,8 @@
 //! use teatro::system::spawn::SpawnApi;
 //! use teatro_postcard::Postcard;
 //! use teatro_silo::Boot;
+//! use teatro_silo::Client;
+//! use teatro_silo::DrainConfig;
 //! use teatro_silo::Host;
 //! use teatro_silo::HostConfig;
 //! use teatro_silo::SendTask;
@@ -104,7 +107,16 @@
 //!         counters: shared::host_stored(&mut boot, StoredConfig::default(), store),
 //!         database: shared::pin_all(&mut boot, HostConfig::default(), database),
 //!     }));
-//!     let _running = boot.start(silo)?;
+//!     let running = boot.start(silo)?;
+//!     let counter = GrainId::<CounterApi>::new(1);
+//!     let total = Client::new(silo)
+//!         .request(&counter, Add { n: 1 })
+//!         .await
+//!         .map_err(|undelivered| undelivered.error())?
+//!         .reply()
+//!         .await?;
+//!     println!("{total}");
+//!     assert!(running.drain(DrainConfig::default()).await.is_clean());
 //!     Ok(())
 //! }
 //! ```
@@ -336,6 +348,10 @@
 //!
 //! The crate spawns nothing: every operation is a future the silo's runtime
 //! polls.
+//!
+//! # Features
+//!
+//! - `tracing`: spans and errors through the `tracing` crate.
 
 extern crate alloc;
 
