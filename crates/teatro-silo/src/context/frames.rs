@@ -7,17 +7,14 @@ use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::IngressApi;
 use teatro::system::Kind;
-use teatro::system::LinkApi;
 use teatro::system::Receive;
 use teatro::system::Undeliverable;
 
-use crate::binding::Binding;
+use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
-use crate::binding::SendChannels;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
-use crate::cluster::CallsApi;
 use crate::cluster::PeerOf;
 use crate::context::Client;
 use crate::delivery;
@@ -29,7 +26,6 @@ use crate::flavor::Shared;
 use crate::flavor::SharedSilo;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
-use crate::host::Mailbox;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 
@@ -110,7 +106,7 @@ pub(crate) async fn taken<S: Silo>(
 macro_rules! links_side {
     (
         $receive:ident, $settle:ident, $settle_answered:ident, $kind:ty,
-        [$($send:tt)*], [$($bounds:tt)*], [$($settles:tt)*]
+        [$($send:tt)*], [$($bounds:tt)*]
     ) => {
         impl<S: Silo> Client<S> {
             /// Hand a frame a link read from `from` to the silo's ingress
@@ -200,7 +196,7 @@ macro_rules! links_side {
                 elapsed: Duration,
             ) -> impl Future<Output = ()> $($send)* + use<S>
             where
-                $($settles)*
+                $($bounds)*
             {
                 settled::<$kind, S>(self.silo, to, frame, fate, elapsed)
             }
@@ -341,7 +337,6 @@ links_side!(
     settle_answered_local,
     Local,
     [],
-    [],
     []
 );
 
@@ -351,20 +346,7 @@ links_side!(
     settle_answered,
     Shared,
     [+ Send],
-    [S: SharedSilo,],
-    [
-        S: Sync,
-        ChannelsOf<S>: SendChannels,
-        <S::Binding as Binding>::Sleep: Send,
-        Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Mailbox<IngressApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        ReplySender<S>: Send,
-        ReplyReceiver<S>: Send,
-        Mailbox<CallsApi<S>, S>: Send,
-        Envelope<CallsApi<S>, S>: Send,
-        Mailbox<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-        Envelope<LinkApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-    ]
+    [S: SharedSilo,]
 );
 
 /// The turn of what is in `frame`, which a link has, if it was offered to a

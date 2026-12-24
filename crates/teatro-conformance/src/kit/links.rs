@@ -24,19 +24,15 @@ use teatro::system::Refused;
 use teatro::system::SpawnApi;
 use teatro::system::Transmit;
 use teatro_silo::Binding;
-use teatro_silo::CallsApi;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
 use teatro_silo::Declined;
-use teatro_silo::Envelope;
 use teatro_silo::LocalTask;
-use teatro_silo::Mailbox;
-use teatro_silo::ReplyReceiver;
-use teatro_silo::ReplySender;
 use teatro_silo::SendChannels;
+use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
 use teatro_silo::SpawnLocal;
 
@@ -244,22 +240,13 @@ duplicate! {
         handle_trait spawn_trait offer_method settle_method maybe_send shared_bounds;
         [LocalHandle] [SpawnLocal] [offer_local] [settle_local] [] [];
         [Handle] [teatro_silo::Spawn] [offer] [settle] [+ Send] [
-            S: Sync,
+            S: SharedSilo,
             B: Sync,
             B::Channels: SendChannels,
-            B::Sleep: Send,
             KitFrames<B>: Send + Sync,
             KitHold<B>: Send + Sync,
             KitAnswer<B>: Send,
             <B::Channels as Channels>::Receiver<bool>: Send,
-            Envelope<teatro::system::IngressApi<Vec<u8>, KitPeer>, S>: Send,
-            Mailbox<teatro::system::IngressApi<Vec<u8>, KitPeer>, S>: Send,
-            ReplySender<S>: Send,
-            ReplyReceiver<S>: Send,
-            Mailbox<CallsApi<S>, S>: Send,
-            Envelope<CallsApi<S>, S>: Send,
-            Mailbox<LinkApi<Vec<u8>, KitPeer>, S>: Send,
-            Envelope<LinkApi<Vec<u8>, KitPeer>, S>: Send,
         ];
     ]
     impl<B, S> handle_trait<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for KitLink<B>
