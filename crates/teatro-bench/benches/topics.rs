@@ -53,6 +53,7 @@ use teatro_silo::Stored;
 use teatro_silo::StoredConfig;
 use teatro_silo::Subscribers;
 use teatro_silo::shared;
+use teatro_tokio::MemoryStores;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioChannels;
 
@@ -150,7 +151,8 @@ teatro_silo::routes!(Streamed {
     stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard, Sourced> => listening,
 });
 
-/// Start a silo that hands out the items of the stream on `nats`.
+/// Start a silo that hands out the items of the stream on `nats`. Its listeners
+/// are kept in memory, as those of the built-in topic are.
 async fn streamed(nats: async_nats::Client, sink: Sink) -> Client<Streamed> {
     let context = jetstream::new(nats);
     let binding = Tokio::current().unwrap();
@@ -173,7 +175,7 @@ async fn streamed(nats: async_nats::Client, sink: Sink) -> Client<Streamed> {
         .await
         .unwrap();
     let mut boot = Boot::new();
-    let listeners = shared::host_stored(&mut boot, StoredConfig::default(), &store);
+    let listeners = shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores);
     let ((chatter, listening), hand_out) = subscribers.host(&mut boot, store);
     let node: &'static Streamed = Box::leak(Box::new(Streamed {
         binding,

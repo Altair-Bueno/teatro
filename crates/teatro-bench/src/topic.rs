@@ -79,7 +79,7 @@ impl Delivery<Chatter> for Heard {
     type Context = u32;
 }
 
-#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Dispatch)]
 pub struct Listener;
 
 impl Grain for Listener {
