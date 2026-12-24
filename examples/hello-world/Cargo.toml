@@ -1,0 +1,34 @@
+[package]
+name = "hello-world"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish = false
+
+# The library is `no_std`. What only the program needs is behind `silo`, so
+# that `default-features = false` leaves a user of the library without it.
+[features]
+default = ["silo"]
+silo = ["dep:teatro-silo", "dep:teatro-tokio", "dep:tokio"]
+
+[[bin]]
+name = "hello-world"
+path = "src/main.rs"
+required-features = ["silo"]
+
+[dependencies]
+duplicate = { workspace = true }
+serde = { workspace = true, features = ["alloc", "derive"] }
+teatro = { workspace = true, features = ["serde"] }
+teatro-silo = { workspace = true, optional = true }
+teatro-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"], optional = true }
+
+[dev-dependencies]
+teatro-postcard = { workspace = true }
+teatro-test = { workspace = true }
+
+[lints]
+workspace = true

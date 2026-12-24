@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/cloud-to-things/*"]
+members = ["crates/*", "examples/cloud-to-things/*", "examples/hello-world"]
+# It has a workspace of its own.
+exclude = ["examples/embassy"]
 default-members = ["crates/*"]
 
 [workspace.package]
