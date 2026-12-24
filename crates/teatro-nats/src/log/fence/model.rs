@@ -122,8 +122,8 @@ struct World {
     /// What was sent and may still arrive.
     sent: Vec<What>,
     logs: Vec<Log>,
-    /// The logs that took themselves for ousted by what a server said that
-    /// still had the stream from before the loss. They have to be opened again.
+    /// The logs that took themselves for ousted by an outdated answer, after
+    /// the stream had lost something. They have to be opened again.
     misled: BTreeSet<usize>,
     /// What a channel was told was not stored.
     refused: BTreeSet<Id>,

@@ -230,7 +230,9 @@ async fn within<T>(
 ///
 /// Every silo needs a stream of its own, which it opens under the same name
 /// each time it starts: [`LogConfig::stream`] has no default. The [`Seed`] has
-/// to be another random one at each start: it tells who owns the stream.
+/// to be another random one each time a log is opened: it tells who owns the
+/// stream, and two logs with one seed may take each other's writes for their
+/// own.
 ///
 /// A silo pins the log and a [`channel`](teatro_silo::shared::channel), and
 /// routes the interfaces whose one-way messages are to outlive it `through`
@@ -393,8 +395,9 @@ async fn within<T>(
 ///
 /// After such a loss a log may also fail with [`LogError::TakenOver`] though
 /// none was opened since: where the stream was turned back past the mark that
-/// this log replaced as it opened, or where a server still answers for the
-/// stream as it was. It does so until it is opened again.
+/// this log replaced as it opened, where a server still answers for the stream
+/// as it was, or where a late mark of a log opened before was stored after all.
+/// It does so until it is opened again.
 ///
 /// # Limits
 ///
