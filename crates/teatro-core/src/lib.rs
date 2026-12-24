@@ -81,59 +81,106 @@
 
 extern crate alloc;
 
-mod capability;
-mod grain;
+mod dispatch;
+pub mod grain;
 mod identity;
-mod messaging;
-mod persistence;
+mod mail;
+pub mod messaging;
+pub mod persistence;
+pub mod placement;
 pub mod runtime;
-mod settled;
-mod time;
-mod wire;
+pub mod time;
+pub mod wire;
 
-pub use capability::Anywhere;
-pub use capability::Capability;
-pub use capability::ForKey;
-pub use capability::LocalForKey;
-pub use capability::LocalOnSilo;
-pub use capability::NextTo;
-pub use capability::OnSilo;
-pub use capability::Placement;
-pub use capability::Remote;
-pub use capability::SameAs;
-pub use capability::SiloOnly;
-pub use capability::SingleActivation;
-pub use capability::Worker;
+#[doc(hidden)]
 pub use grain::Accepts;
+#[doc(hidden)]
 pub use grain::Activated;
+#[doc(hidden)]
 pub use grain::Activation;
+#[doc(hidden)]
 pub use grain::Grain;
+#[doc(hidden)]
 pub use grain::GrainId;
+#[doc(hidden)]
 pub use grain::GrainInterface;
+#[doc(hidden)]
 pub use grain::Handle;
+#[doc(hidden)]
 pub use grain::Interfaces;
+#[doc(hidden)]
 pub use grain::LifecycleApi;
+#[doc(hidden)]
 pub use grain::LocalHandle;
+#[doc(hidden)]
 pub use grain::LocalQuery;
+#[doc(hidden)]
 pub use grain::Message;
+#[doc(hidden)]
 pub use grain::Pinned;
+#[doc(hidden)]
 pub use grain::Query;
+#[doc(hidden)]
 pub use grain::Receives;
+#[doc(hidden)]
 pub use grain::Stateless;
+#[doc(hidden)]
 pub use grain::Virtual;
-pub use identity::InterfaceId;
+#[doc(hidden)]
 pub use messaging::CallError;
+#[doc(hidden)]
 pub use messaging::CallInto;
+#[doc(hidden)]
 pub use messaging::Caller;
+#[doc(hidden)]
 pub use messaging::LocalCallInto;
+#[doc(hidden)]
 pub use messaging::LocalCaller;
+#[doc(hidden)]
 pub use messaging::LocalMessenger;
+#[doc(hidden)]
 pub use messaging::Messenger;
+#[doc(hidden)]
 pub use messaging::NoReply;
+#[doc(hidden)]
 pub use messaging::Outcome;
+#[doc(hidden)]
 pub use messaging::Undelivered;
+#[doc(hidden)]
+pub use persistence::ChannelId;
+#[doc(hidden)]
 pub use persistence::Persist;
+#[doc(hidden)]
 pub use persistence::Persistence;
-pub use settled::ChannelId;
-pub use settled::Settled;
+#[doc(hidden)]
+pub use persistence::Settled;
+#[doc(hidden)]
+pub use placement::Anywhere;
+#[doc(hidden)]
+pub use placement::Capability;
+#[doc(hidden)]
+pub use placement::ForKey;
+#[doc(hidden)]
+pub use placement::LocalForKey;
+#[doc(hidden)]
+pub use placement::LocalOnSilo;
+#[doc(hidden)]
+pub use placement::NextTo;
+#[doc(hidden)]
+pub use placement::OnSilo;
+#[doc(hidden)]
+pub use placement::Placement;
+#[doc(hidden)]
+pub use placement::Remote;
+#[doc(hidden)]
+pub use placement::SameAs;
+#[doc(hidden)]
+pub use placement::SiloOnly;
+#[doc(hidden)]
+pub use placement::SingleActivation;
+#[doc(hidden)]
+pub use placement::Worker;
+#[doc(hidden)]
 pub use time::Clock;
+#[doc(hidden)]
+pub use wire::InterfaceId;

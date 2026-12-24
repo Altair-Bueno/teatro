@@ -1,0 +1,376 @@
+//! The machinery behind the dispatch of requests, shown in [`runtime`](crate::runtime).
+
+use core::convert::Infallible;
+use core::future::Future;
+use core::marker::PhantomData;
+
+use crate::grain::Accepts;
+use crate::grain::Activated;
+use crate::grain::Grain;
+use crate::grain::GrainInterface;
+use crate::grain::Handle;
+use crate::grain::LifecycleApi;
+use crate::grain::LocalHandle;
+use crate::grain::Message;
+
+/// Whether a request runs as a [`LocalHandle`] or a [`LocalQuery`](crate::grain::LocalQuery) turn.
+///
+/// Query turns of one activation run alongside each other; a write turn runs
+/// alone. A write turn holds the grain across its awaits, so a call that
+/// cycles back to a grain in a write turn waits until the response timeout
+/// ends the cycle with [`CallError::NoReply`](crate::CallError::NoReply).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Access {
+    /// Query turn: leaves the grain's own value unchanged, whatever messages
+    /// it sends. Never saved.
+    Read,
+    /// Handle turn: saved after it ends, whatever its outcome, unless it
+    /// succeeded and chose otherwise through [`Persist`](crate::Persist).
+    Write,
+}
+
+/// Runtime-side sink for the reply to message `M`.
+///
+/// The runtime picks the representation: a responder on the silo moves the
+/// reply into the caller's slot, a wire responder encodes it with its codec.
+/// Either way it holds the reply until the turn is saved, or released, when the
+/// turn skipped or deferred its save; if the save fails the caller sees
+/// [`CallError::NoReply`](crate::CallError::NoReply).
+pub trait Respond<M: Message> {
+    /// Hand over the reply of a successful handler.
+    fn respond(&mut self, reply: M::Reply);
+}
+
+/// Routes the mailbox enum of the grain's interface to its handlers.
+///
+/// This is what the runtime calls; grain authors implement
+/// [`LocalHandle`] and [`LocalQuery`](crate::grain::LocalQuery) and let a derive generate this trait.
+///
+/// The runtime runs read requests through [`query`](Self::query), so several
+/// can share the activation, and write requests through
+/// [`dispatch`](Self::dispatch), alone.
+pub trait LocalDispatch<C, R>: Grain {
+    /// The requests the grain takes: its interface's mailbox, or the union
+    /// of the mailboxes of every interface it implements.
+    type Mailbox: From<<Self::Interface as GrainInterface>::Request>;
+
+    /// Whether `request` needs a write turn.
+    fn access(request: &Self::Mailbox) -> Access;
+
+    /// The request delivered as the first turn of every activation: the
+    /// [`Activated`] message, when the interface accepts it. The derive
+    /// overrides it for such interfaces.
+    #[must_use]
+    fn activated() -> Option<Self::Mailbox> {
+        None
+    }
+
+    /// Run the handler for `request` and send its reply to `responder`.
+    fn dispatch(
+        &mut self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), Self::Error>>;
+
+    /// Run the query handler for a read `request` and send its reply to
+    /// `responder`. A write request is handed back as `Err`, unhandled.
+    fn query(
+        &self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Self::Error>, Self::Mailbox>>;
+}
+
+/// [`LocalDispatch`] for work-stealing executors.
+pub trait Dispatch<C, R>: Grain + Send + Sync {
+    /// The requests the grain takes: its interface's mailbox, or the union
+    /// of the mailboxes of every interface it implements.
+    type Mailbox: From<<Self::Interface as GrainInterface>::Request> + Send;
+
+    /// Whether `request` needs a write turn.
+    fn access(request: &Self::Mailbox) -> Access;
+
+    /// The request delivered as the first turn of every activation: the
+    /// [`Activated`] message, when the interface accepts it. The derive
+    /// overrides it for such interfaces.
+    #[must_use]
+    fn activated() -> Option<Self::Mailbox> {
+        None
+    }
+
+    /// Run the handler for `request` and send its reply to `responder`.
+    fn dispatch(
+        &mut self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// Run the query handler for a read `request` and send its reply to
+    /// `responder`. A write request is handed back as `Err`, unhandled.
+    fn query(
+        &self,
+        request: Self::Mailbox,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), Self::Error>, Self::Mailbox>> + Send;
+}
+
+/// Which turns a grain takes an interface's messages in, as the interface
+/// declares them: its queries as reads, through [`LocalQuery`](crate::grain::LocalQuery) or
+/// [`Query`](crate::grain::Query), and the rest as writes, through [`LocalHandle`] or
+/// [`Handle`].
+#[derive(Debug)]
+pub enum Declared {}
+
+/// Every message of the interface in a read turn, through [`LocalQuery`](crate::grain::LocalQuery) or
+/// [`Query`](crate::grain::Query), whatever the interface declares: for grains that serve
+/// requests side by side, such as a store over a remote database.
+#[derive(Debug)]
+pub enum Reads {}
+
+/// Every message of the interface in a write turn, through [`LocalHandle`]
+/// or [`Handle`], whatever the interface declares.
+#[derive(Debug)]
+pub enum Writes {}
+
+/// A mailbox that may hold message `M`, which a grain's dispatch picks out
+/// to take in a read turn when its interface serves it in a write turn.
+///
+/// Generated with the interface, for each of its messages.
+pub trait Holds<M>: Sized {
+    /// Whether this request is an `M`.
+    fn holds(&self) -> bool;
+
+    /// The `M` this request is, or the request itself.
+    ///
+    /// # Errors
+    ///
+    /// The request, when it is another message.
+    fn take(self) -> Result<M, Self>;
+}
+
+/// Routes the mailbox of interface `Self` to the handlers of grain `G`, in
+/// the turns `T` says: [`Declared`], [`Reads`] or [`Writes`].
+///
+/// Generated with the interface, next to its mailbox, so that whoever
+/// implements it only writes handlers; a grain forwards its
+/// [`LocalDispatch`] here.
+pub trait LocalServe<G: Grain, C, R, T = Declared>: GrainInterface {
+    /// Whether `request` needs a write turn.
+    fn access(request: &Self::Request) -> Access;
+
+    /// The request delivered as the first turn of every activation.
+    #[must_use]
+    fn activated() -> Option<Self::Request> {
+        None
+    }
+
+    /// Run the handler of `grain` for `request` and send its reply to
+    /// `responder`.
+    fn dispatch(
+        grain: &mut G,
+        request: Self::Request,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), G::Error>>;
+
+    /// Run the query handler of `grain` for a read `request` and send its
+    /// reply to `responder`. A write request is handed back as `Err`.
+    fn query(
+        grain: &G,
+        request: Self::Request,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Request>>;
+}
+
+/// [`LocalServe`] for work-stealing executors.
+pub trait Serve<G: Grain, C, R, T = Declared>: GrainInterface {
+    /// Whether `request` needs a write turn.
+    fn access(request: &Self::Request) -> Access;
+
+    /// The request delivered as the first turn of every activation.
+    #[must_use]
+    fn activated() -> Option<Self::Request> {
+        None
+    }
+
+    /// Run the handler of `grain` for `request` and send its reply to
+    /// `responder`.
+    fn dispatch(
+        grain: &mut G,
+        request: Self::Request,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<(), G::Error>> + Send;
+
+    /// Run the query handler of `grain` for a read `request` and send its
+    /// reply to `responder`. A write request is handed back as `Err`.
+    fn query(
+        grain: &G,
+        request: Self::Request,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Request>> + Send;
+}
+
+impl<G, C, R> LocalServe<G, C, R> for LifecycleApi
+where
+    G: LocalHandle<Activated, C>,
+    R: Respond<Activated>,
+{
+    fn access(_: &Activated) -> Access {
+        Access::Write
+    }
+
+    fn activated() -> Option<Activated> {
+        Some(Activated::new())
+    }
+
+    async fn dispatch(
+        grain: &mut G,
+        request: Activated,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> Result<(), G::Error> {
+        grain.handle(request, cx).await?;
+        responder.respond(());
+        Ok(())
+    }
+
+    fn query(
+        _: &G,
+        request: Activated,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, Activated>> {
+        core::future::ready(Err(request))
+    }
+}
+
+impl<G, C, R> Serve<G, C, R> for LifecycleApi
+where
+    G: Handle<Activated, C> + Sync,
+    G::Error: Send,
+    C: Send,
+    R: Respond<Activated> + Send,
+{
+    fn access(_: &Activated) -> Access {
+        Access::Write
+    }
+
+    fn activated() -> Option<Activated> {
+        Some(Activated::new())
+    }
+
+    async fn dispatch(
+        grain: &mut G,
+        request: Activated,
+        cx: &mut C,
+        responder: &mut R,
+    ) -> Result<(), G::Error> {
+        grain.handle(request, cx).await?;
+        responder.respond(());
+        Ok(())
+    }
+
+    fn query(
+        _: &G,
+        request: Activated,
+        _: &mut C,
+        _: &mut R,
+    ) -> impl Future<Output = Result<Result<(), G::Error>, Activated>> + Send {
+        core::future::ready(Err(request))
+    }
+}
+
+/// The mailbox of a grain that implements several interfaces: a request
+/// of the first interface, `Here`, or of one of the rest, `There`. The
+/// list ends with [`Infallible`](core::convert::Infallible).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Also<H, T> {
+    /// A request of the first interface.
+    Here(H),
+    /// A request of one of the other interfaces.
+    There(T),
+}
+
+impl<H, T> From<H> for Also<H, T> {
+    fn from(request: H) -> Self {
+        Self::Here(request)
+    }
+}
+
+/// Where a request sits in an [`Also`] list: first.
+#[derive(Debug)]
+pub enum First {}
+
+/// Where a request sits in an [`Also`] list: after the first, at `N`.
+#[derive(Debug)]
+pub struct After<N>(PhantomData<N>);
+
+/// Puts a request of one of the interfaces of an [`Also`] list into it.
+/// `N` says where that interface sits, and is always inferred.
+pub trait Embed<R, N> {
+    /// `request` in the list.
+    fn embed(request: R) -> Self;
+}
+
+impl<R, T> Embed<R, First> for Also<R, T> {
+    fn embed(request: R) -> Self {
+        Self::Here(request)
+    }
+}
+
+impl<H, T: Embed<R, N>, R, N> Embed<R, After<N>> for Also<H, T> {
+    fn embed(request: R) -> Self {
+        Self::There(T::embed(request))
+    }
+}
+
+/// Picks, from an [`Also`] list of interfaces, the one that accepts message
+/// `M`, and builds its request. `N` says where that interface sits, and is
+/// always inferred.
+pub trait Pick<M, N> {
+    /// The interface that accepts `M`.
+    type Interface: GrainInterface;
+    /// Mailbox of the interface that accepts `M`.
+    type Request;
+    /// `msg` as a request of that interface.
+    fn request(msg: M) -> Self::Request;
+}
+
+impl<J: Accepts<M>, T, M: Message> Pick<M, First> for Also<J, T> {
+    type Interface = J;
+    type Request = J::Request;
+
+    fn request(msg: M) -> J::Request {
+        J::Request::from(msg)
+    }
+}
+
+impl<J, T: Pick<M, N>, M, N> Pick<M, After<N>> for Also<J, T> {
+    type Interface = T::Interface;
+    type Request = T::Request;
+
+    fn request(msg: M) -> T::Request {
+        T::request(msg)
+    }
+}
+
+/// An [`Also`] list of interfaces, and the union of their mailboxes.
+pub trait Mailboxes {
+    /// An [`Also`] list of the mailboxes of the interfaces, in their order.
+    type Mail;
+}
+
+impl<J: GrainInterface, T: Mailboxes> Mailboxes for Also<J, T> {
+    type Mail = Also<J::Request, T::Mail>;
+}
+
+impl Mailboxes for Infallible {
+    type Mail = Self;
+}

@@ -1,3 +1,5 @@
+//! The clock of a silo.
+
 /// Capability: read a clock.
 ///
 /// The one capability outside the grain model, because reading the time is

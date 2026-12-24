@@ -1,13 +1,15 @@
+//! Calls between grains, and how they fail.
+
 use core::error::Error;
 use core::fmt;
 use core::future::Future;
 
-use crate::Accepts;
-use crate::GrainId;
-use crate::GrainInterface;
-use crate::Message;
-use crate::Receives;
-use crate::Remote;
+use crate::grain::Accepts;
+use crate::grain::GrainId;
+use crate::grain::GrainInterface;
+use crate::grain::Message;
+use crate::grain::Receives;
+use crate::placement::Remote;
 
 /// A message the framework could not take responsibility for, handed back to
 /// its sender so it can be retried or published elsewhere without cloning.

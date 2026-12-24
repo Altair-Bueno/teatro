@@ -34,72 +34,82 @@
 //!   silos, the directory prefers one advertising a version at or above the
 //!   caller's.
 
-use core::error::Error;
-use core::fmt;
-
-use crate::Activated;
-pub use crate::capability::Capabilities;
-pub use crate::grain::Access;
-pub use crate::grain::After;
-pub use crate::grain::Also;
-pub use crate::grain::Declared;
-pub use crate::grain::Dispatch;
-pub use crate::grain::Embed;
-pub use crate::grain::First;
-pub use crate::grain::Holds;
-pub use crate::grain::LocalDispatch;
-pub use crate::grain::LocalServe;
-pub use crate::grain::Mailboxes;
-pub use crate::grain::Pick;
-pub use crate::grain::Reads;
-pub use crate::grain::Respond;
-pub use crate::grain::Serve;
-pub use crate::grain::Writes;
-pub use crate::identity::Catalog;
-pub use crate::identity::Fingerprint;
-pub use crate::identity::MessageInfo;
-pub use crate::identity::Reach;
+pub use crate::dispatch::Access;
+#[doc(hidden)]
+pub use crate::dispatch::After;
+#[doc(hidden)]
+pub use crate::dispatch::Also;
+#[doc(hidden)]
+pub use crate::dispatch::Declared;
+pub use crate::dispatch::Dispatch;
+#[doc(hidden)]
+pub use crate::dispatch::Embed;
+#[doc(hidden)]
+pub use crate::dispatch::First;
+#[doc(hidden)]
+pub use crate::dispatch::Holds;
+pub use crate::dispatch::LocalDispatch;
+#[doc(hidden)]
+pub use crate::dispatch::LocalServe;
+pub use crate::dispatch::Mailboxes;
+#[doc(hidden)]
+pub use crate::dispatch::Pick;
+#[doc(hidden)]
+pub use crate::dispatch::Reads;
+pub use crate::dispatch::Respond;
+#[doc(hidden)]
+pub use crate::dispatch::Serve;
+#[doc(hidden)]
+pub use crate::dispatch::Writes;
+use crate::grain::Activated;
+use crate::grain::GrainId;
+use crate::grain::GrainInterface;
+#[doc(hidden)]
+pub use crate::mail::DecodeMail;
+#[doc(hidden)]
+pub use crate::mail::DecodeRequest;
+#[doc(hidden)]
+pub use crate::mail::Decodes;
+#[doc(hidden)]
+pub use crate::mail::EncodeMail;
+#[doc(hidden)]
+pub use crate::mail::EncodeRequest;
+use crate::placement::Capability;
+#[doc(hidden)]
 pub use crate::wire::Acknowledgement;
+#[doc(hidden)]
+pub use crate::wire::Catalog;
+#[doc(hidden)]
 pub use crate::wire::Codec;
+#[doc(hidden)]
 pub use crate::wire::Crosses;
+#[doc(hidden)]
 pub use crate::wire::Decode;
-pub use crate::wire::DecodeMail;
-pub use crate::wire::DecodeRequest;
-pub use crate::wire::Decodes;
+#[doc(hidden)]
+pub use crate::wire::DecodeError;
+#[doc(hidden)]
 pub use crate::wire::Encode;
-pub use crate::wire::EncodeMail;
-pub use crate::wire::EncodeRequest;
+#[doc(hidden)]
+pub use crate::wire::Fingerprint;
+#[doc(hidden)]
+pub use crate::wire::MessageInfo;
+#[doc(hidden)]
+pub use crate::wire::Reach;
+
+/// What a silo hosts, as seen by placement.
+pub trait Capabilities {
+    /// Whether the silo hosts the capability grain `id`.
+    fn hosts<C: Capability>(&self, id: &GrainId<C>) -> bool;
+
+    /// Whether the grain `id` may live on the silo: it hosts the interface,
+    /// rather than only reaching grains of it on other silos, and the
+    /// placement of the interface allows `id` there.
+    fn may_host<J: GrainInterface>(&self, id: &GrainId<J>) -> bool;
+}
 
 /// The [`Activated`] message, delivered as the first turn of an activation
 /// of a grain whose interface accepts it.
 #[must_use]
 pub const fn activated() -> Activated {
     Activated::new()
-}
-
-/// Why an incoming frame could not become a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DecodeError<E> {
-    /// The interface does not accept a message with this fingerprint.
-    UnknownMessage,
-    /// The payload is not a valid encoding of the message.
-    Codec(E),
-}
-
-impl<E: fmt::Display> fmt::Display for DecodeError<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownMessage => f.write_str("unknown message"),
-            Self::Codec(e) => write!(f, "invalid payload: {e}"),
-        }
-    }
-}
-
-impl<E: Error + 'static> Error for DecodeError<E> {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::UnknownMessage => None,
-            Self::Codec(e) => Some(e),
-        }
-    }
 }
