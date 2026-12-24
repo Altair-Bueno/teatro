@@ -215,9 +215,9 @@ pub struct TokenAuthenticatorConfig {
 ///
 /// It accepts a token until that expires, as nothing in the token says that it
 /// was revoked. An application that has to revoke one pins a plug of its own
-/// for [`AuthenticateApi`] instead. For each question, that plug looks up
-/// whether the token was revoked, such as by its `jti` or its digest, or its
-/// subject, and refuses it then. It leaves the rest to
+/// for the border's [`AuthenticateApi`] instead. For each question, that plug
+/// looks up whether the token was revoked, such as by its `jti` or its digest,
+/// or its subject, and refuses it then. It leaves the rest to
 /// [`subject`](Self::subject). The list belongs in a grain that the plug asks,
 /// which the operator's code changes. Then
 /// [`reauthenticate`](crate::reauthenticate) has the open sessions ask the plug

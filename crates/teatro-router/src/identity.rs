@@ -125,7 +125,8 @@ pub struct Refused;
 /// and grants replace the old ones, and a peer it refuses is cut off. So a
 /// plug that can take a peer's rights away looks them up for each question.
 ///
-/// The router asks the grain this interface routes to on the border silo:
+/// The router asks the grain this interface routes to on the border silo, for
+/// the border `B`:
 /// a `TokenAuthenticator` (feature `token`), a `CertificateAuthenticator`
 /// (feature `certificate`), or any grain of the application's own, such as
 /// one asking an external identity provider.

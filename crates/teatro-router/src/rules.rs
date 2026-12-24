@@ -67,7 +67,7 @@ pub struct RulePolicyConfig {
 ///
 /// ```ignore
 /// let own = || KeyRule::EqualsAttribute(b"device".to_vec());
-/// let policy = RulePolicy::new(
+/// let policy = RulePolicy::<Plant>::new(
 ///     RulePolicyConfig::builder()
 ///         .rules(vec![Rule {
 ///             attributes: Attributes(vec![(b"role".to_vec(), b"thermostat".to_vec())]),

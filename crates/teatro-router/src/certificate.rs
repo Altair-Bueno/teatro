@@ -41,12 +41,14 @@ use crate::identity::Subject;
 /// who a peer is, and the border's operator what it is, or that it is let in
 /// no more.
 ///
-/// It is also the grain that holds it, for the silo's
-/// [`CertificateAuthenticator`]: pin one next to that, with what is known as
-/// the silo starts, and route [`AttributesApi`] to it.
+/// It is also the grain that holds it, for the [`CertificateAuthenticator`] of
+/// the border `B`: pin one next to that, with what is known as the silo starts,
+/// and route [`AttributesApi<B>`](AttributesApi) to it. Each border of a silo
+/// has a table of its own: a peer listed or revoked in one is not thereby in
+/// another.
 ///
 /// ```ignore
-/// let table = AttributeTable::new()
+/// let table = AttributeTable::<Plant>::new()
 ///     .attribute("spiffe://plant.example/device/7", "role", "thermostat")
 ///     .attribute("spiffe://plant.example/device/7", "device", encoded_key)
 ///     .revoke("spiffe://plant.example/device/8");
@@ -59,10 +61,10 @@ use crate::identity::Subject;
 /// then have the open sessions there authenticate again:
 ///
 /// ```ignore
-/// let table = GrainId::<AttributesApi>::new(());
+/// let table = GrainId::<AttributesApi<Plant>>::new(());
 /// let replaced = Client::new(silo).request(&table, ReplaceAttributes { table: now });
 /// // Wait for the reply, then:
-/// reauthenticate(silo, &router, Reauthenticate::Peer(identity)).await?;
+/// reauthenticate::<Plant, _>(silo, &router, Reauthenticate::Peer(identity)).await?;
 /// ```
 ///
 /// Once both returned on a silo, that silo admits nothing more from a peer by
@@ -130,8 +132,8 @@ impl<B> AttributeTable<B> {
     }
 }
 
-/// The [`AttributeTable`] of one silo, which its [`CertificateAuthenticator`]
-/// asks about each peer that authenticates.
+/// The [`AttributeTable`] of the border `B` of one silo, which the border's
+/// [`CertificateAuthenticator`] asks about each peer that authenticates.
 ///
 /// Only the silo's own code reaches it, so no peer changes or reads it. The
 /// operator's code sends [`ReplaceAttributes`] to each border silo.
@@ -208,7 +210,7 @@ impl<B: 'static, C: Send> Query<FindAttributes, C> for AttributeTable<B> {
 /// under those roots decides who a peer is.
 ///
 /// The certificate grants nothing: the subject has the attributes that the
-/// silo's [`AttributeTable`] lists for its identity, and a policy such as
+/// border's [`AttributeTable`] lists for its identity, and a policy such as
 /// [`RulePolicy`](crate::RulePolicy) decides what it may do. A peer that the
 /// table revokes is refused, and so is every peer while the table gives no
 /// answer. The table is asked each time, so

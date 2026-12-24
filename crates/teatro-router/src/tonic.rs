@@ -61,7 +61,8 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
     SessionKey(key)
 }
 
-/// Serve silos outside the domain over gRPC, at the border silo `silo`, until
+/// Serve silos outside the domain over gRPC, at the border `B` of the silo
+/// `silo`, until
 /// `shutdown` resolves: a border binding that hands each frame to the session
 /// of the client certificate it came with.
 ///

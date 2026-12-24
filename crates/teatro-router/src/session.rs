@@ -83,8 +83,8 @@ pub fn shard_of(session: &SessionKey, shards: NonZeroU16) -> u16 {
 /// and the peer it names opaque, since the router never follows it.
 pub type OutsideFrame = Frame<Vec<u8>, Vec<u8>>;
 
-/// The sessions of peers outside the domain, spread over pinned shards the
-/// border silo starts with [`pin_sessions`]. A border binding
+/// The sessions of peers outside the domain at the border `B`, spread over
+/// pinned shards the border silo starts with [`pin_sessions`]. A border binding
 /// sends each frame it reads to the shard [`shard_of`] the session; every
 /// answer comes back on the channel the frame came with.
 ///
@@ -846,9 +846,9 @@ impl<S: Silo, B: 'static> Sessions<S, B> {
     }
 }
 
-/// Host the sessions of a border silo: pinned shards keyed
+/// Host the sessions of the border `B` of a silo: pinned shards keyed
 /// `0..config.session_shards`, proxying what `exports` lists, for the silo's
-/// route of [`SessionsApi`].
+/// route of [`SessionsApi<_, B>`](SessionsApi).
 ///
 /// Do not export to a peer what this domain [routes](crate::Beyond) back to
 /// that peer. Each message is sent anew from here, with new hops and a new time
@@ -897,7 +897,7 @@ impl<S: Silo, B: 'static> Sessions<S, B> {
 ///
 /// # On any silo
 ///
-/// Code generic over its silo `S` needs `S: Border`, a
+/// Code generic over its silo `S` needs `S: Border<B>`, a
 /// [`SharedRoute`] for
 /// [`SessionsApi`] of its channels, and has to state these bounds on the ends
 /// of the binding's channels: the senders of [`Answer`], [`Report`] and
@@ -937,18 +937,21 @@ where
     shared::pin(boot, hosted, shards)
 }
 
-/// Have the sessions of `who` at the border silo `silo` authenticate again,
+/// Have the sessions of `who` at the border `B` of the silo `silo`
+/// authenticate again,
 /// each with the credentials of its next frame, or at once if frames of it
 /// wait for a plug. `router` is the config its [`pin_sessions`] was given.
 ///
 /// This is how an operator's code cuts a peer off, or changes what it may do,
-/// while the border runs. On each border silo of the domain:
+/// while the border runs. The sessions of other borders go on as they were.
+/// On each border silo of the domain:
 ///
 /// 1. change what the plugs of that silo read, and wait until that holds;
 /// 2. then call this, and wait for it. The other way round, a session may
 ///    authenticate in between, by what the plug still read.
 ///
-/// Once it returned `Ok`, no session of `who` on this silo admits a frame
+/// Once it returned `Ok`, no session of `who` at this border of this silo
+/// admits a frame
 /// before the authentication plug accepted its credentials anew, in answer to
 /// a question asked since. Then:
 ///

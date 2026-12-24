@@ -48,9 +48,9 @@
 //!   admitted. A refresh replaces the subject and drops the session's
 //!   decisions, so narrower grants take effect at once.
 //! - **Revocation.** An operator who takes a peer's rights away in what the
-//!   plugs read then calls [`reauthenticate`] on each border silo. Once that
-//!   returned, the peer's sessions admit nothing before the plug accepted their
-//!   credentials again, with the rights the peer has now.
+//!   plugs read then calls [`reauthenticate`] for the border on each border
+//!   silo. Once that returned, the peer's sessions admit nothing before the
+//!   plug accepted their credentials again, with the rights the peer has now.
 //!   [`RouterConfig::reauthenticate_every`] does the same in time when nobody
 //!   calls it. None of this reaches a `LocalBorder`: it has no sessions, and
 //!   the peers it lets in are fixed as it is pinned, so cutting one off there
@@ -66,6 +66,22 @@
 //! Some transports already authenticate or authorise their peers, as TLS
 //! does with client certificates. The router takes what they provide, and
 //! adds its own checks only where they do not.
+//!
+//! # Several borders
+//!
+//! A silo may have several borders, such as one for devices that certificates
+//! name and one for operators with tokens. A marker type of the application's
+//! names each: it is the `B` of [`AuthenticateApi<B>`], [`AuthorizeApi<B>`]
+//! and [`SessionsApi<K, B>`](SessionsApi), and what starts or serves a border
+//! takes it. A silo that has one border names it too. See [`Border`].
+//!
+//! Apart between the borders of a silo are the plugs, the sessions with their
+//! capacities, the [`Exports`] given to each, and the `AttributeTable` of the
+//! certificate plugs. So neither goes by the subject or the decisions of the
+//! other, and taking a peer's rights away at both takes a change to what each
+//! one's plugs read and a [`reauthenticate`] for each. They share the silo:
+//! the grains behind the router, what runs its tasks, and its drain. Plugs of
+//! the application's own are apart only as far as what they read is.
 //!
 //! # Edges
 //!
@@ -100,8 +116,8 @@
 //!
 //! - For authentication, `TokenAuthenticator` verifies JSON Web Tokens, and
 //!   `CertificateAuthenticator` knows a peer by the client certificate its
-//!   transport verified, and what it is from the `AttributeTable` of its silo,
-//!   which the operator's code replaces while the border runs.
+//!   transport verified, and what it is from the `AttributeTable` of its
+//!   border, which the operator's code replaces while the border runs.
 //! - For authorisation, [`GrantsFromSubject`] enforces what the credential
 //!   itself grants, as a token does, and [`RulePolicy`] decides by rules over
 //!   the subject's attributes, as for a certificate, which grants nothing.
