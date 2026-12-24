@@ -128,7 +128,10 @@
 //! It also waits for replies and requests of other silos to leave, a response
 //! timeout at most once the activations ended, and for the messages and
 //! outcomes on their way to them. Last, it asks the directory to end the silo's
-//! lease, so that other silos may take its grains at once.
+//! lease, so that other silos may take its grains at once. While the directory
+//! does not answer, the silo keeps asking for at most a `lease`, also after a
+//! drain whose window passed has returned. A lease it never heard end lapses a
+//! `lease` and a `renew_every` after the last renewal.
 //!
 //! Without a window it waits for pinned and stateless grains while something
 //! of theirs finishes within each response timeout, so a drain awaited by one
@@ -157,11 +160,11 @@
 //! The drain gives up what still waits for a retiring grain, leaves the rest to
 //! the executor, ends the lease and returns cut short.
 //!
-//! When activations still run by then, it does not end the lease, but
-//! [fences](#after-a-fence) the silo and stops renewing. Their grains are
-//! served nowhere else until the activation ends or the claims lapse, a
-//! `lease` and a `renew_every` after the last renewal, also if the process
-//! stops.
+//! When activations of a silo in a cluster still run by then, it does not end
+//! the lease, but [fences](#after-a-fence) the silo and stops renewing. Their
+//! grains are served nowhere else until the activation ends or the claims
+//! lapse, a `lease` and a `renew_every` after the last renewal, also if the
+//! process stops.
 //!
 //! # What a drain reports
 //!
@@ -173,23 +176,24 @@
 //! [`cut_short`](Drained::cut_short) says that something was given up or is
 //! still under way: the window passed; a message, reply or outcome was given
 //! up; or something did not finish, leave or answer in time. What was given up
-//! is lost, and its caller sees the call fail. [`Silo::undelivered`] hears of
-//! the one-way messages given up while they waited for a retiring grain.
-//! Stopping now also loses what is still under way, so keep the process up, or
-//! drain again.
+//! is lost, and a call among it fails for its caller. [`Silo::undelivered`]
+//! hears of the one-way messages given up while they waited for a retiring
+//! grain. Stopping now also loses what is still under way, so keep the process
+//! up, or drain again.
 //!
-//! Activations may still run, on a [fenced](#as-the-window-passes) silo. Do
-//! not end its lease sooner, as by revoking it in the directory, or other
-//! silos run those grains beside them.
+//! Activations may still run, in a cluster on a
+//! [fenced](#as-the-window-passes) silo. Do not end its lease sooner, as by
+//! revoking it in the directory, or other silos run those grains beside them.
 //!
 //! ## Unsaved turns
 //!
-//! [`unsaved`](Drained::unsaved) counts activations that ended without saving
-//! the turns they deferred, as the store did not save or clear them, or
-//! answered only after a fence's claims lapsed. Those turns are lost, or may
-//! be, although their callers saw them succeed. Draining again brings nothing
-//! back and the silo is not told which they were: check the store, and repeat
-//! the work from the callers' side. The count may be too low.
+//! [`unsaved`](Drained::unsaved) counts activations that ended during the drain
+//! without saving the turns they deferred, as the store did not save or clear
+//! them, or answered only after a fence's claims lapsed. Those turns are lost,
+//! or may be, although their callers saw them succeed. Draining again brings
+//! nothing back, and a later drain does not count them again, so it may be
+//! clean. The silo is not told which they were: check the store, and repeat the
+//! work from the callers' side. The count may be too low.
 //!
 //! ## Unfinished messages
 //!
@@ -202,12 +206,12 @@
 //!
 //! ## Unwoken grains
 //!
-//! [`unwoken`](Drained::unwoken) counts the grains, not the reminders, that
-//! were given up with a reminder table in a store that
-//! [ends with this silo](crate::store::Stores::outlives_silo). Their reminders
-//! are lost: set them again. A drain cut short, or one of several at once, may
-//! count too few. Reminders whose table outlives the silo are not counted, as
-//! a [lookout](crate::reminder::Lookout) finds them.
+//! [`unwoken`](Drained::unwoken) counts the grains, not the reminders, with
+//! reminders that no silo could take, and whose reminder table is in a store
+//! that [ends with this silo](crate::store::Stores::outlives_silo). Their
+//! reminders are lost: set them again. A drain cut short, or one of several at
+//! once, may count too few. Reminders whose table outlives the silo are not
+//! counted, as a [lookout](crate::reminder::Lookout) finds them.
 //!
 //! ## Kept messages
 //!
@@ -258,17 +262,18 @@
 //!
 //! A silo is fenced when it could not renew its lease in time, when the window
 //! of a drain passed with activations still running, or when a [`Fencer`] says
-//! so: another silo may then claim its grains. Each activation of its virtual
-//! grains finishes the turns it is running, saves the deferred ones, and hands
-//! what is still queued back to the silo, for the grain's next activation.
-//! [`Fencer::fence_within`] lets them serve their queue until
-//! [`fence_margin`](crate::cluster::ClusterConfig::fence_margin) before the
-//! claims lapse. A confirmed renewal lifts the fence.
+//! so: another silo may claim its grains once its claims lapse. Each activation
+//! of its virtual grains serves what it has queued until
+//! [`fence_margin`](crate::cluster::ClusterConfig::fence_margin) before then,
+//! and nothing more when they lapsed already, as [`Fencer::fence`] says they
+//! did. It then finishes the turns it is running, saves the deferred ones, and
+//! hands what is still queued back to the silo, for the grain's next
+//! activation. A confirmed renewal lifts the fence.
 //!
 //! A write turn saved only after the claims lapsed gets no reply, though it may
-//! be stored. A message whose deadline passes first is given up. What a fenced
-//! silo still holds is lost if it stops for good. So `fence_margin` must
-//! outlast slow turns, reads included.
+//! be stored. A message whose deadline, or the response timeout, passes first
+//! is given up. What a fenced silo still holds is lost if it stops for good.
+//! `fence_margin` must outlast slow turns, reads included.
 //!
 //! A silo that does not learn of its fence in time, as when its process
 //! stalled, goes on serving. A store that checks the entity tag then keeps the

@@ -190,7 +190,9 @@ pub(super) mod shared {
     /// forget it once that says [`HandedOut::Done`](crate::HandedOut::Done)
     /// for all of them.
     ///
-    /// The publisher is a pinned grain of your own:
+    /// The publisher is a pinned grain of your own, `ToSource` here. `Lasting`
+    /// stands for a source of stores whose state outlives its silo and that all
+    /// silos share, such as the `NatsStore` of teatro-nats:
     ///
     /// ```
     /// # use teatro::Dispatch;

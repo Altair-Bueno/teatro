@@ -37,11 +37,12 @@ use crate::host::call;
 ///
 /// The activations retire first, beside the futures of
 /// [`Boot::on_drain`]. All the waits share the end of the drain's window.
-/// Without one each has a limit of its own, the response timeout, and when
-/// the requests of [`replied`](Self::replied) took all of it, the drain
-/// leaves out what pinned grains have queued, [`settled`](Self::settled) and
-/// [`landed`](Self::landed), and is cut short; it leaves out `landed` too when
-/// the waits before it were cut short.
+/// Without one, the activations and [`moved`](Self::moved) have no limit, and
+/// the others have their own. When the requests of [`replied`](Self::replied)
+/// took a whole response timeout, the drain then leaves out what
+/// [activators](Self::activators) and [pinned](Self::pinned) grains have
+/// queued, [`settled`](Self::settled) and [`landed`](Self::landed), and is cut
+/// short; it leaves out `landed` too when the waits before it were cut short.
 ///
 /// Each drain asks everything anew: a further one waits for the same
 /// activations, those still handing on what they never ran included, and
