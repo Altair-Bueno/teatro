@@ -640,6 +640,7 @@ pub mod executor;
 pub mod firings;
 pub mod full;
 pub mod held_back;
+pub mod log;
 pub mod losses;
 pub mod panics;
 pub mod queues;

@@ -12,7 +12,6 @@ mod replay;
 use alloc::sync::Arc;
 use core::future::Future as _;
 use core::num::NonZeroUsize;
-use core::ops::RangeInclusive;
 use core::pin::pin;
 use core::task::Context;
 use core::task::Poll;
@@ -30,9 +29,7 @@ use teatro::NoReply;
 use teatro::runtime::Fingerprint;
 use teatro::runtime::LocalDispatch;
 use teatro::system::Append;
-use teatro::system::ForgetEntries;
 use teatro::system::Identify;
-use teatro::system::Identity;
 use teatro::system::Line;
 use teatro::system::LinePage;
 use teatro::system::Lines;
@@ -151,14 +148,6 @@ async fn read_all(log: &mut MessageLog, line: &Line) -> Vec<(u64, Vec<u8>)> {
         .collect()
 }
 
-async fn forget(log: &mut MessageLog, line: &Line, positions: RangeInclusive<u64>) {
-    let forget = ForgetEntries {
-        line: line.clone(),
-        positions,
-    };
-    ask(log, forget).await.unwrap();
-}
-
 async fn page(log: &mut MessageLog, after: Option<Line>, limit: usize) -> LinePage {
     let limit = NonZeroUsize::new(limit).unwrap();
     ask(log, Lines { after, limit }).await.unwrap()
@@ -172,211 +161,30 @@ async fn newest(log: &mut MessageLog) -> Option<u64> {
     ask(log, Identify).await.unwrap().newest
 }
 
-#[tokio::test]
-async fn entries_are_read_back_as_they_were_appended_each_line_in_order() {
-    let mut log = memory().await;
-    let (lamp, door) = (line(b"lamp"), line(b""));
-    let dated = Unsettled {
-        expires: Some(Duration::new(u64::from(u32::MAX) * 7, 999_999_999)),
-        ..message(&door, b"open")
-    };
-    let first = append(
-        &mut log,
-        vec![message(&lamp, b"on"), dated.clone(), message(&lamp, b"")],
-    )
-    .await
-    .unwrap();
-    let fourth = append(&mut log, vec![message(&door, b"shut")]).await;
-    assert_eq!(fourth, Some(first + 3));
-
-    assert_eq!(
-        read_all(&mut log, &lamp).await,
-        [(first, b"on".to_vec()), (first + 2, Vec::new())]
-    );
-    let of_the_door = read_some(&mut log, &door, 0, 10, 100).await;
-    assert_eq!(
-        of_the_door.first(),
-        Some(&Logged {
-            position: first + 1,
-            message: dated.message,
-            payload: dated.payload,
-            expires: dated.expires,
-        })
-    );
-    assert_eq!(of_the_door.len(), 2);
-    assert_eq!(of_the_door[1].expires, None);
-    let elsewhere = Line {
-        interface: Fingerprint::interface::<LogApi>(),
-        ..lamp
-    };
-    assert_eq!(read_all(&mut log, &elsewhere).await, []);
-}
-
-#[tokio::test]
-async fn an_append_of_nothing_stores_nothing() {
-    let mut log = memory().await;
-    assert_eq!(append(&mut log, Vec::new()).await, None);
-    assert_eq!(page(&mut log, None, 10).await.lines, []);
-}
-
-#[tokio::test]
-async fn a_read_stops_at_its_limits_but_reads_the_first_entry_however_large() {
-    let mut log = memory().await;
-    let lamp = line(b"lamp");
-    let payloads: [&[u8]; 4] = [&[1; 10], &[2; 4], &[3; 4], &[4; 1]];
-    let messages = payloads.map(|p| message(&lamp, p)).to_vec();
-    let first = append(&mut log, messages).await.unwrap();
-    let mut positions = async |from, entries, bytes| {
-        read_some(&mut log, &lamp, from, entries, bytes)
+/// Opens the log of one database in memory, as often as asked.
+async fn in_memory() -> impl AsyncFnMut() -> MessageLog {
+    let database = turso::Builder::new_local(":memory:").build().await.unwrap();
+    async move || {
+        MessageLog::new(&database, &LogConfig::default())
             .await
-            .into_iter()
-            .map(|entry| entry.position - first)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(positions(0, 2, usize::MAX).await, [0, 1]);
-    assert_eq!(positions(0, 9, 3).await, [0]);
-    assert_eq!(positions(0, 9, 0).await, [0]);
-    assert_eq!(positions(first + 1, 9, 8).await, [1, 2]);
-    assert_eq!(positions(first + 1, 9, 7).await, [1]);
-    assert_eq!(positions(first + 1, 9, 9).await, [1, 2, 3]);
-    assert_eq!(positions(first + 4, 9, 100).await, [0_u64; 0]);
-    assert_eq!(positions(u64::MAX, 9, 100).await, [0_u64; 0]);
-    // A read that stopped early leaves the log free to write.
-    assert_eq!(
-        append(&mut log, vec![message(&lamp, b"x")]).await,
-        Some(first + 4)
-    );
+            .unwrap()
+    }
 }
 
-#[tokio::test]
-async fn forgetting_drops_the_positions_of_one_line_and_repeats_harmlessly() {
-    let mut log = memory().await;
-    let (lamp, door) = (line(b"lamp"), line(b"door"));
-    let messages = vec![
-        message(&lamp, b"1"),
-        message(&door, b"2"),
-        message(&lamp, b"3"),
-        message(&lamp, b"4"),
-    ];
-    let first = append(&mut log, messages).await.unwrap();
-    let left = [(first + 3, b"4".to_vec())];
-
-    forget(&mut log, &lamp, first + 3..=first).await;
-    assert_eq!(read_all(&mut log, &lamp).await.len(), 3);
-    forget(&mut log, &lamp, first..=first + 2).await;
-    assert_eq!(read_all(&mut log, &lamp).await, left);
-    forget(&mut log, &lamp, first..=first + 2).await;
-    assert_eq!(read_all(&mut log, &lamp).await, left);
-    assert_eq!(
-        read_all(&mut log, &door).await,
-        [(first + 1, b"2".to_vec())]
-    );
-    forget(&mut log, &lamp, u64::MAX..=u64::MAX).await;
-    assert_eq!(read_all(&mut log, &lamp).await, left);
-    forget(&mut log, &lamp, 0..=u64::MAX).await;
-    assert_eq!(read_all(&mut log, &lamp).await, []);
-}
-
-#[tokio::test]
-async fn pages_of_lines_miss_none_when_their_last_one_is_forgotten() {
-    let mut log = memory().await;
-    let other = Line {
-        interface: Fingerprint::interface::<LogApi>(),
-        key: b"a".to_vec(),
-    };
-    let lines = [line(b""), line(b"a"), line(b"ab"), line(b"b"), other];
-    let messages = lines.iter().chain([&lines[2]]).map(|l| message(l, b"x"));
-    let first = append(&mut log, messages.collect()).await.unwrap();
-
-    let whole = page(&mut log, None, 10).await;
-    assert_eq!(whole.next, None);
-    assert_eq!(whole.lines.len(), lines.len());
-    for (at, line) in (first..).zip(&lines) {
-        let found = whole.lines.iter().find(|w| w.line == *line).unwrap();
-        let entries = if *line == lines[2] { 2 } else { 1 };
-        assert_eq!((found.entries, found.first), (entries, at), "{line:?}");
-    }
-
-    for limit in 1..=lines.len() + 1 {
-        let mut found = Vec::new();
-        let mut after = None;
-        loop {
-            let read = page(&mut log, after, limit).await;
-            assert!(read.lines.len() <= limit, "{read:?}");
-            found.extend(read.lines.into_iter().map(|w| w.line));
-            after = read.next;
-            if after.is_none() {
-                break;
-            }
-        }
-        assert_eq!(found.len(), lines.len(), "pages of {limit}: {found:?}");
-        assert!(lines.iter().all(|line| found.contains(line)), "{found:?}");
-    }
-
-    let mut found = Vec::new();
-    let mut after = None;
-    loop {
-        let read = page(&mut log, after, 2).await;
-        if let Some(last) = read.lines.last() {
-            forget(&mut log, &last.line, 0..=u64::MAX).await;
-        }
-        found.extend(read.lines.into_iter().map(|w| w.line));
-        after = read.next;
-        if after.is_none() {
-            break;
-        }
-    }
-    assert!(lines.iter().all(|line| found.contains(line)), "{found:?}");
-    assert_eq!(found.len(), lines.len(), "{found:?}");
-}
-
-#[tokio::test]
-async fn no_position_is_used_twice_after_all_were_forgotten_and_the_file_reopened() {
+/// Opens the log in one file, as often as asked.
+fn in_a_file() -> impl AsyncFnMut() -> MessageLog {
     let files = files();
-    let file = path(&files, "log.db");
-    let lamp = line(b"lamp");
-    let mut log = open(&file).await;
-    let messages = vec![message(&lamp, b"1"), message(&lamp, b"2")];
-    let first = append(&mut log, messages).await.unwrap();
-    forget(&mut log, &lamp, 0..=u64::MAX).await;
-    drop(log);
-    let mut log = open(&file).await;
-    let next = append(&mut log, vec![message(&lamp, b"3")]).await.unwrap();
-    assert!(next > first + 1, "{next} after {first}");
-    forget(&mut log, &lamp, next..=next).await;
-    let last = append(&mut log, vec![message(&lamp, b"4")]).await.unwrap();
-    assert!(last > next, "{last} after {next}");
+    async move || open(&path(&files, "log.db")).await
 }
 
-#[tokio::test]
-async fn the_newest_position_outlives_its_entry_the_file_and_the_identity() {
-    let files = files();
-    let file = path(&files, "log.db");
-    let lamp = line(b"lamp");
-    let mut log = open(&file).await;
-    let Identity {
-        channel,
-        newest: at,
-    } = ask(&mut log, Identify).await.unwrap();
-    assert_eq!(at, None);
-    let messages = vec![message(&lamp, b"1"), message(&lamp, b"2")];
-    let first = append(&mut log, messages).await.unwrap();
-    assert_eq!(newest(&mut log).await, Some(first + 1));
-    append(&mut log, Vec::new()).await;
-    assert_eq!(newest(&mut log).await, Some(first + 1));
-    forget(&mut log, &lamp, 0..=u64::MAX).await;
-    assert_eq!(newest(&mut log).await, Some(first + 1));
-    drop(log);
-    let mut log = open(&file).await;
-    assert_eq!(
-        ask(&mut log, Identify).await.unwrap(),
-        Identity {
-            channel,
-            newest: Some(first + 1),
-        }
-    );
-    log.renew_identity().await.unwrap();
-    assert_eq!(newest(&mut log).await, Some(first + 1));
+/// What every log promises, over a database in memory.
+mod of_a_log_in_memory {
+    teatro_conformance::log_tests!(tokio::test, super::in_memory().await);
+}
+
+/// What every log promises, over a database in a file.
+mod of_a_log_in_a_file {
+    teatro_conformance::log_tests!(tokio::test, super::in_a_file());
 }
 
 /// A turn that is over at its first poll cannot be dropped half way, so no
@@ -598,8 +406,10 @@ async fn the_identity_is_kept_in_the_file_until_it_is_renewed() {
     assert_eq!(identity(&mut log).await, drawn);
     assert_ne!(identity(&mut open(&two).await).await, drawn);
 
+    let first = append(&mut log, vec![message(&line(b"lamp"), b"1")]).await;
     let renewed = log.renew_identity().await.unwrap();
     assert_ne!(renewed, drawn);
+    assert_eq!(newest(&mut log).await, first);
     assert_eq!(identity(&mut log).await, renewed);
     drop(log);
     assert_eq!(identity(&mut open(&one).await).await, renewed);
