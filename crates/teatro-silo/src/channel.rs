@@ -11,7 +11,7 @@
 //! or [`local::channel`]. It also routes
 //! [`LogApi`](teatro::system::log::LogApi) to a log, which decides what the
 //! messages survive. `MessageLog` of teatro-turso keeps them in a database,
-//! and `NatsLog` of teatro-nats in a JetStream stream.
+//! and `NatsLog` of teatro-nats in a `JetStream` stream.
 //! `through` in [`routes!`](crate::routes) sends the one-way messages for an
 //! interface through the channel.
 //!
