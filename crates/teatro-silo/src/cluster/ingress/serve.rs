@@ -16,6 +16,7 @@ use teatro::runtime::Encode;
 use teatro::runtime::EncodeMail;
 use teatro::runtime::Fingerprint;
 use teatro::system::Eligible;
+use teatro::system::Sharing;
 use teatro::system::SpawnApi;
 
 use super::Inbound;
@@ -46,6 +47,7 @@ pub(crate) struct Served<S: Silo> {
     pub(crate) version: u16,
     pub(crate) inbound: Inbound<S>,
     pub(crate) eligibility: Eligibility<S>,
+    pub(crate) sharing: fn(&'static S) -> Sharing,
 }
 
 /// How a silo `S` of flavour `F`, which is [`Local`](crate::Local) or
@@ -200,13 +202,14 @@ fn serve<F, I, S>(boot: &mut Boot<S>, eligibility: Eligibility<S>, routing: Rout
 where
     F: Receives<I, S>,
     I: GrainInterface,
-    S: Silo + Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
+    S: Silo + Route<I> + Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
 {
     boot.serve(Served {
         interface: Fingerprint::interface::<I>(),
         version: I::VERSION,
         inbound: received::<F, I, S>,
         eligibility,
+        sharing: |silo| Route::<I>::host(silo).sharing(),
     });
     boot.route(routing);
 }

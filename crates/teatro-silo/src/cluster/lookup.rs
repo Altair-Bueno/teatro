@@ -119,6 +119,18 @@ mod tests {
     use teatro::system::Sharing::One;
 
     use super::pick_advertiser;
+    use super::without;
+
+    #[test]
+    fn avoided_silos_are_left_out_while_another_is_left() {
+        let (me, from) = ('m', 'f');
+        let left = |silos| without(silos, &[&me, &from]);
+        assert_eq!(left(vec![from, 'x', me, 'y']), ['x', 'y']);
+        assert_eq!(left(vec!['x', 'y']), ['x', 'y']);
+        assert_eq!(left(vec![me, from]), [from], "the sender serves it");
+        assert_eq!(left(vec![me]), [me]);
+        assert!(left(vec![]).is_empty());
+    }
 
     #[test]
     fn nobody_advertising_leaves_nobody() {

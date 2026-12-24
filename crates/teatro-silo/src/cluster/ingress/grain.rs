@@ -144,12 +144,21 @@ impl<S: Silo, F> Ingress<S, F> {
     /// The ingress of the hosts that `served` and `reached` name, and what the
     /// silo advertises of them.
     fn open(
+        silo: &'static S,
         served: Vec<Served<S>>,
         reached: Vec<(Fingerprint, Relocate<S>)>,
     ) -> (Vec<Advert<S>>, Self) {
         let adverts = served
             .iter()
-            .map(|served| (served.interface, served.version, served.eligibility))
+            .map(|served| {
+                let sharing = (served.sharing)(silo);
+                (
+                    served.interface,
+                    served.version,
+                    served.eligibility,
+                    sharing,
+                )
+            })
             .collect();
         let ingress = Self {
             inbound: served
@@ -233,7 +242,7 @@ where
                 fences,
                 served,
             } = hooks;
-            let (adverts, ingress) = Ingress::open(served, reached);
+            let (adverts, ingress) = Ingress::open(silo, served, reached);
             let membership = Membership::<F, S>::new(adverts, lease, renew_every);
             let requests = Requests::new(
                 [inbox, own, overflowed, allowed],

@@ -422,7 +422,7 @@ where
             })
         };
         let keys = keys.into_iter().map(|key| (key, ()));
-        host_keys::<F, G, S, ()>(boot, config.mailbox, &config.elsewhere(), keys, start)
+        host_keys::<F, G, S, ()>(boot, config.mailbox, &config.elsewhere(), keys, start).pooled()
     }
 }
 

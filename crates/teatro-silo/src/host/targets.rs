@@ -10,6 +10,7 @@ use hashbrown::HashMap;
 use teatro::GrainInterface;
 use teatro::runtime::Encode;
 use teatro::system::Eligible;
+use teatro::system::Sharing;
 
 use crate::activator::ActivatorApi;
 use crate::binding::Channels as _;
@@ -61,6 +62,8 @@ pub(super) enum Hosting<I: GrainInterface, S: Silo, R: 'static> {
         /// The activator that finds the grains of other keys on other silos,
         /// and starts none.
         elsewhere: Option<Mailbox<ActivatorApi<I, S, R>, S>>,
+        /// Whether pools serve the grains.
+        pooled: bool,
     },
     Activated {
         activator: Mailbox<ActivatorApi<I, S, R>, S>,
@@ -124,6 +127,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
                 any,
                 lanes: Lanes::default(),
                 elsewhere: None,
+                pooled: false,
             },
             store_outlives_silo: true,
         }
@@ -141,9 +145,18 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
                 any: None,
                 lanes: Lanes::default(),
                 elsewhere,
+                pooled: false,
             },
             store_outlives_silo: true,
         }
+    }
+
+    /// This host, whose pinned grains pools serve.
+    pub(crate) fn pooled(mut self) -> Self {
+        if let Hosting::Pinned { pooled, .. } = &mut self.hosting {
+            *pooled = true;
+        }
+        self
     }
 
     /// This host, whose pinned grains have `beside` their mailboxes these
@@ -222,6 +235,18 @@ impl<I: GrainInterface, S: Silo, R: 'static> Host<I, S, R> {
                 keys, any, lanes, ..
             } => Some(Self::pinned(keys.clone(), any.clone()).with_lanes(lanes.clone())),
             Hosting::Activated { .. } => None,
+        }
+    }
+
+    /// Whether each silo hosting such grains serves them by itself, as pools
+    /// and stateless grains do, or one silo does for all.
+    pub(crate) const fn sharing(&self) -> Sharing {
+        match &self.hosting {
+            Hosting::Pinned { pooled: true, .. }
+            | Hosting::Activated {
+                stateless: true, ..
+            } => Sharing::Each,
+            Hosting::Nothing | Hosting::Pinned { .. } | Hosting::Activated { .. } => Sharing::One,
         }
     }
 

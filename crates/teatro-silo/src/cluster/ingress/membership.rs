@@ -80,9 +80,9 @@ pub(super) fn warn_of_short_timeout<S: Silo>(silo: &S, renew_every: Duration) {
 #[cfg(not(feature = "tracing"))]
 pub(super) const fn warn_of_short_timeout<S: Silo>(_: &S, _: Duration) {}
 
-/// An interface a silo serves, its version, and which of its keys the silo
-/// may host.
-pub(super) type Advert<S> = (Fingerprint, u16, Eligibility<S>);
+/// An interface a silo serves, its version, which of its keys the silo may
+/// host, and whether each silo doing so serves them by itself.
+pub(super) type Advert<S> = (Fingerprint, u16, Eligibility<S>, Sharing);
 
 /// How one of a silo's advertisements stands in the directory.
 #[derive(Debug, Clone, Copy, Default)]
@@ -413,7 +413,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
     /// or did not.
     async fn advertise(
         silo: &'static S,
-        (interface, version, eligibility): Advert<S>,
+        (interface, version, eligibility, sharing): Advert<S>,
         hosting: Hosting,
     ) {
         let eligible = silo
@@ -427,7 +427,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
                     version,
                     eligible,
                     hosting,
-                    sharing: Sharing::One,
+                    sharing,
                 },
                 None,
             )
