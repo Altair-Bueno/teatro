@@ -277,7 +277,7 @@ fn a_reminder_a_catch_all_accepts_fails_the_turn() {
 
 #[test]
 #[should_panic(expected = "the codec check cannot see the message of reminder")]
-fn a_reminder_expected_as_a_local_call_fails_the_turn() {
+fn a_reminder_expected_as_a_call_on_the_silo_fails_the_turn() {
     type CrierTimer = TimerApi<CrierApi, <Crier as Interfaces>::Mailbox>;
     type CrierStart = Start<CrierApi, <Crier as Interfaces>::Mailbox>;
     crier()

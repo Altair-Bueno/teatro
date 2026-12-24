@@ -4,7 +4,7 @@ A message to a full grain on another silo waits on the sender's silo, as it woul
 
 ## A shorter wait for room
 
-A sender must also be able to wait for room for less than the response timeout, so that a border can keep one outsider from making the others wait. The message's own deadline does not do it: `Message::TTL` belongs to the message type and also covers its time in the mailbox, and `Client::request`, which the router uses, takes no deadline. Proposed: a limit on the wait for room that a `Client` carries, for local grains too, and a setting in `RouterConfig`, beside `plug_timeout`, that uses it.
+A sender must also be able to wait for room for less than the response timeout, so that a border can keep one outsider from making the others wait. The message's own deadline does not do it: `Message::TTL` belongs to the message type and also covers its time in the mailbox, and `Client::request`, which the router uses, takes no deadline. Proposed: a limit on the wait for room that a `Client` carries, for grains on the silo too, and a setting in `RouterConfig`, beside `plug_timeout`, that uses it.
 
 ## Done when
 

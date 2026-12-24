@@ -1,4 +1,4 @@
-//! What a silo does for local grains on the multi-threaded tokio binding:
+//! What a silo does for its own grains on the multi-threaded tokio binding:
 //! delivery from outside the runtime, from a task in it and from another
 //! grain, contention, read turns against write turns, activation, the spawner
 //! grain, and what it costs that a grain runs on another thread than its
@@ -19,20 +19,20 @@ use teatro::GrainId;
 use teatro::system::Spawn;
 use teatro::system::SpawnApi;
 use teatro_bench::BenchConfig;
-use teatro_bench::local::Bump;
-use teatro_bench::local::Drive;
-use teatro_bench::local::DriverApi;
-use teatro_bench::local::Node;
-use teatro_bench::local::Read;
-use teatro_bench::local::Rig;
-use teatro_bench::local::TallyApi;
-use teatro_bench::local::Target;
-use teatro_bench::local::ViaPinned;
-use teatro_bench::local::ViaStored;
-use teatro_bench::local::WorkerApi;
-use teatro_bench::local::current_thread;
-use teatro_bench::local::key;
-use teatro_bench::local::multi_thread;
+use teatro_bench::on_silo::Bump;
+use teatro_bench::on_silo::Drive;
+use teatro_bench::on_silo::DriverApi;
+use teatro_bench::on_silo::Node;
+use teatro_bench::on_silo::Read;
+use teatro_bench::on_silo::Rig;
+use teatro_bench::on_silo::TallyApi;
+use teatro_bench::on_silo::Target;
+use teatro_bench::on_silo::ViaPinned;
+use teatro_bench::on_silo::ViaStored;
+use teatro_bench::on_silo::WorkerApi;
+use teatro_bench::on_silo::current_thread;
+use teatro_bench::on_silo::key;
+use teatro_bench::on_silo::multi_thread;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
 use teatro_silo::Client;
@@ -173,7 +173,7 @@ macro_rules! kind_benches {
     }};
 }
 
-fn local_delivery(criterion: &mut Criterion, config: &BenchConfig) {
+fn on_silo_delivery(criterion: &mut Criterion, config: &BenchConfig) {
     let rig = Rig::start(config, None);
     let client = rig.client;
     let mut group = criterion.benchmark_group(format!("local/{BINDING}"));
@@ -657,7 +657,7 @@ fn scheduling(criterion: &mut Criterion, config: &BenchConfig) {
 fn main() {
     let config = BenchConfig::from_env();
     let mut criterion = config.criterion();
-    local_delivery(&mut criterion, &config);
+    on_silo_delivery(&mut criterion, &config);
     contention(&mut criterion, &config);
     turns(&mut criterion, &config);
     activation(&mut criterion, &config);

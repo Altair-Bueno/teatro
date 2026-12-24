@@ -249,7 +249,7 @@ pub async fn calls_leave_while_every_place_to_their_peer_is_taken<H: Harness>(bi
 
 /// A call beyond those a silo may await is refused on its own silo at
 /// once, and never handled, while the call before it is answered.
-pub async fn calls_beyond_those_awaited_are_refused_locally<H: Harness>(binding: H::Binding) {
+pub async fn calls_beyond_those_awaited_are_refused_on_their_silo<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder()
         .in_flight(Capacity::ONE)
         .pending_calls(Capacity::ONE)

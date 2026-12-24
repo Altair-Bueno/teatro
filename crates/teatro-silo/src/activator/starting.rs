@@ -39,15 +39,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         reply: Asking<I, S, Q>,
         (previous, claim): Held<I, S, Q>,
     ) -> Plan<I, S, Q> {
-        let local = self.local(silo, &key);
-        if silo.network().is_none() || (local && self.mode == Mode::PerRequest) {
-            return if local {
+        let here = self.on_silo(silo, &key);
+        if silo.network().is_none() || (here && self.mode == Mode::PerRequest) {
+            return if here {
                 self.prepare(silo, key, claim, previous.map(Active::lineage), vec![reply])
             } else {
                 Plan::Done
             };
         }
-        if local && self.locating.prefer_local {
+        if here && self.locating.prefer_own_silo {
             self.claim(silo, key, vec![reply], previous)
         } else {
             let question = self.look_up(silo, &key, vec![reply], (previous, claim));

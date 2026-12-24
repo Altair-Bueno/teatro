@@ -269,7 +269,7 @@ macro_rules! attempts {
                         let until = delivery::until(silo, None);
                         let asked = (fresh, false, false);
                         match Delivery::<$kind>::resolve(silo, activator.clone(), key.clone(), until, asked, Need::Needed).await {
-                            Some(Resolved::Local(..)) => break,
+                            Some(Resolved::OnSilo(..)) => break,
                             Some(Resolved::Remote(holder)) if !fresh && asker.as_ref() == Some(&holder) => {
                                 fresh = true;
                             }

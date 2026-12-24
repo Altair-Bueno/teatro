@@ -333,14 +333,14 @@ pub fn payload(len: usize) -> Vec<u8> {
 pub struct Links {
     pub runtime: tokio::runtime::Runtime,
     pub remote: Client<Pool>,
-    pub local: Client<Pool>,
+    pub on_silo: Client<Pool>,
     _left: teatro_silo::Running<Pool>,
     _right: teatro_silo::Running<Pool>,
 }
 
 impl Links {
     pub fn start(config: &BenchConfig) -> Self {
-        let runtime = crate::local::multi_thread(config.workers.get());
+        let runtime = crate::on_silo::multi_thread(config.workers.get());
         let binding = Tokio::new(runtime.handle().clone());
         let (to_left, left_frames) = TokioChannels::channel(Capacity::Unbounded);
         let (to_right, right_frames) = TokioChannels::channel(Capacity::Unbounded);
@@ -365,20 +365,20 @@ impl Links {
         let right_running = right_boot.start(right).unwrap();
         read_frames(&runtime, left, left_frames);
         read_frames(&runtime, right, right_frames);
-        let (remote, local) = (Client::new(left), Client::new(right));
+        let (remote, on_silo) = (Client::new(left), Client::new(right));
         assert!(
             runtime.block_on(advertised(remote, config)),
             "no silo advertised tallies"
         );
         runtime.block_on(async {
             assert_eq!(bump(remote, 0, 1).await, 1);
-            assert_eq!(bump(local, 0, 1).await, 2);
-            assert_eq!(read(remote, 0).await, read(local, 0).await);
+            assert_eq!(bump(on_silo, 0, 1).await, 2);
+            assert_eq!(read(remote, 0).await, read(on_silo, 0).await);
         });
         Self {
             runtime,
             remote,
-            local,
+            on_silo,
             _left: left_running,
             _right: right_running,
         }

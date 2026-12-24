@@ -46,7 +46,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         if self.stage.draining() {
             return self.redirect(silo, key, reply, (fresh, crosses));
         }
-        if self.stage == Stage::Leaving && self.local(silo, &key) {
+        if self.stage == Stage::Leaving && self.on_silo(silo, &key) {
             return match foreign {
                 Some(until) if silo.network().is_some() => self.send_away(silo, key, reply, until),
                 Some(_) | None => self.prepare(silo, key, None, None, vec![reply]),
@@ -264,7 +264,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let (parking, _) = active
             .parking
             .get_or_insert_with(|| ChannelsOf::<S>::channel(most));
-        reply.answer(Resolved::Local(parking.clone(), now));
+        reply.answer(Resolved::OnSilo(parking.clone(), now));
     }
 
     /// Add `reply` to the senders `parked`, at most `most` of them still

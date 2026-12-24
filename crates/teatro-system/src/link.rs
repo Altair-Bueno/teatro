@@ -69,8 +69,8 @@ pub struct Header {
     pub waits: Option<Duration>,
     /// On a [`Kind::Call`] or [`Kind::Send`] that is offered to a grain which
     /// had no room before: how long the receiving silo may let it wait for
-    /// room, in line with the grain's local senders, before it gives it back
-    /// as [`Full`](Fate::Full). `None` leaves the request no time to wait: a
+    /// room, in line with the senders on the grain's silo, before it gives it
+    /// back as [`Full`](Fate::Full). `None` leaves the request no time to wait: a
     /// full grain gives it back at once. It ends before [`ttl`](Self::ttl) and
     /// [`waits`](Self::waits), so that the sender hears of it in time, and is
     /// counted like them from the frame's arrival. A silo that sends the

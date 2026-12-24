@@ -11,10 +11,10 @@ use std::time::Instant;
 use futures_util::future::join_all;
 use hdrhistogram::Histogram;
 use teatro_bench::BenchConfig;
-use teatro_bench::local::Rig;
-use teatro_bench::local::ViaPinned;
-use teatro_bench::local::ViaStored;
-use teatro_bench::local::key;
+use teatro_bench::on_silo::Rig;
+use teatro_bench::on_silo::ViaPinned;
+use teatro_bench::on_silo::ViaStored;
+use teatro_bench::on_silo::key;
 use teatro_bench::report::table;
 
 teatro_bench::use_jemalloc!();

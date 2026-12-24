@@ -31,7 +31,7 @@ use teatro::system::SpawnApi;
 use teatro_bench::BenchConfig;
 use teatro_bench::links::LEFT;
 use teatro_bench::links::PoolCluster;
-use teatro_bench::local::multi_thread;
+use teatro_bench::on_silo::multi_thread;
 use teatro_conformance::KitLink;
 use teatro_fixtures::Scratch;
 use teatro_fixtures::ScratchSetup;

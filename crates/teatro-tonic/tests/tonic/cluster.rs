@@ -1401,7 +1401,7 @@ fn tight() -> HostConfig {
 /// A sender on the tally's own silo waits for room, and every message
 /// arrives: the reference the remote case must match.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_senders_wait_for_slow_grains() {
+async fn senders_on_the_silo_wait_for_slow_grains() {
     let (tx, mut rx) = unbounded_channel();
     let ear = listener();
     let (silo, boot) = build_with(
@@ -1416,7 +1416,7 @@ async fn local_senders_wait_for_slow_grains() {
     let _running = serve(silo, boot, ear);
     let only = Client::new(silo);
     let burst = burst(only, only, 1, &mut rx).await;
-    eprintln!("local: {burst:?}");
+    eprintln!("on the silo: {burst:?}");
     assert_eq!(burst.delivered, POSTS, "{burst:?}");
     assert_eq!(burst.handed_back, 0, "{burst:?}");
     assert!(burst.lost.is_empty(), "{burst:?}");
@@ -1426,7 +1426,7 @@ async fn local_senders_wait_for_slow_grains() {
     );
 }
 
-/// A sender on another silo than the tally's waits for room as a local one
+/// A sender on another silo than the tally's waits for room as one on it
 /// does, and every message arrives.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_senders_wait_for_slow_grains() {

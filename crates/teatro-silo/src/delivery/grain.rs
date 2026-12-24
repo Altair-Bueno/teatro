@@ -110,7 +110,7 @@ impl<F> Delivery<F> {
             );
             match asking.await {
                 Some(Resolved::Nowhere) => {}
-                Some(Resolved::Local(..) | Resolved::Remote(_)) => return Whereabouts::Somewhere,
+                Some(Resolved::OnSilo(..) | Resolved::Remote(_)) => return Whereabouts::Somewhere,
                 None | Some(Resolved::Draining | Resolved::Fenced(_)) => {
                     return Whereabouts::Doubtful;
                 }
@@ -301,7 +301,7 @@ impl<F> Delivery<F> {
                     fresh = true;
                     continue;
                 }
-                Some(Resolved::Local(mailbox, prepared)) => (mailbox, prepared),
+                Some(Resolved::OnSilo(mailbox, prepared)) => (mailbox, prepared),
             };
             if let Some(permit) = ChannelsOf::<S>::try_reserve(&mailbox) {
                 ChannelsOf::<S>::send(permit, wrap(key, value));

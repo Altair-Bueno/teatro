@@ -255,7 +255,7 @@ impl<I: GrainInterface, S: Silo, Q: 'static> Active<I, S, Q> {
 
     /// The answer that sends a sender to it.
     fn resolved(&self) -> Resolved<I, S, Q> {
-        Resolved::Local(self.mailbox.clone(), self.prepared)
+        Resolved::OnSilo(self.mailbox.clone(), self.prepared)
     }
 
     /// Tell it, and the activation it follows, that the silo was fenced,
@@ -521,7 +521,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     }
 
     /// Whether this silo may run the grain `key`.
-    fn local(&self, silo: &'static S, key: &I::Key) -> bool {
+    fn on_silo(&self, silo: &'static S, key: &I::Key) -> bool {
         self.mode != Mode::Remote && (self.allows)(silo, key)
     }
 }

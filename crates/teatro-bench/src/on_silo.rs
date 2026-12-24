@@ -1,6 +1,7 @@
-//! The local grains of the delivery benchmarks: counters that are virtual
-//! with a memory store, pinned or stateless, a driver grain that calls them
-//! from a turn, and a silo of the multi-threaded tokio binding to host them.
+//! The grains of the delivery benchmarks, all on one silo: counters that are
+//! virtual with a memory store, pinned or stateless, a driver grain that calls
+//! them from a turn, and a silo of the multi-threaded tokio binding to host
+//! them.
 
 #![expect(
     missing_docs,

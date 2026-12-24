@@ -255,7 +255,7 @@ pub struct TimersConfig {
     /// holding its next deadline, which activates it again; one with
     /// nothing armed leaves nothing behind once it retires. A silo that
     /// claims the reminder grains of the grains it hosts and starts timers for
-    /// keeps their timers next to them, as `prefer_local` does by default.
+    /// keeps their timers next to them, as `prefer_own_silo` does by default.
     ///
     /// A reminder grain saves its whole table before it answers a turn that
     /// starts, stops or ends a timer, or, in a store that outlives the silo,
@@ -452,7 +452,7 @@ pub struct ClusterConfig {
     /// How many calls and one-way messages to one full grain on another silo
     /// the silo offers at once. One the grain had no room for waits on this
     /// silo, in a queue with later ones to that grain, and those offered wait
-    /// at the grain's silo, in line with its local senders. One whose fate
+    /// at the grain's silo, in line with the senders there. One whose fate
     /// nobody knows counts until the time it had to wait there is over. One
     /// that is given up while it waits never ran: its sender hears so, or
     /// [`Silo::undelivered`](crate::Silo::undelivered) if that heard already
@@ -462,8 +462,8 @@ pub struct ClusterConfig {
     /// decoded messages on the grain's silo, and when that crashes more of its
     /// callers may hear [`CallError::NoReply`](teatro::CallError::NoReply) and
     /// more one-way messages may be lost. Lower, its senders get a smaller
-    /// share of the grain, as local senders each stand in line, and fewer
-    /// messages per round trip. The offers to all
+    /// share of the grain, as senders on that silo each stand in line, and
+    /// fewer messages per round trip. The offers to all
     /// grains together are also bounded by what an unbounded channel of the
     /// binding holds, such as `N` values on embassy.
     #[builder(default = NonZeroUsize::MIN.saturating_add(7))]
@@ -665,7 +665,7 @@ pub struct HostConfig {
     /// Whether a silo that may host a grain claims it for itself when no
     /// silo holds it, rather than asking the directory where to place it.
     #[builder(default = true)]
-    pub prefer_local: bool,
+    pub prefer_own_silo: bool,
 }
 
 impl Default for HostConfig {
@@ -820,7 +820,7 @@ pub(crate) struct Locating {
     /// How long a remembered location is trusted.
     pub(crate) ttl: Option<Duration>,
     /// Whether it claims grains for its silo before asking the directory.
-    pub(crate) prefer_local: bool,
+    pub(crate) prefer_own_silo: bool,
 }
 
 impl Locating {
@@ -828,7 +828,7 @@ impl Locating {
         Self {
             locations: config.locations,
             ttl: config.location_ttl,
-            prefer_local: config.prefer_local,
+            prefer_own_silo: config.prefer_own_silo,
         }
     }
 }

@@ -147,12 +147,12 @@ fn plan(hosts: bool, lost: &UnboundedSender<Undeliverable<Peer>>) -> Plan {
 /// arrives: the reference the remote case must match.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn local_senders_wait_for_slow_grains(#[future(awt)] nats: Option<Server>) {
+async fn senders_on_the_silo_wait_for_slow_grains(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let (tx, mut rx) = unbounded_channel();
     let only = start(&server, plan(true, &tx)).await;
     let burst = burst(only.client, only.client, 1, &mut rx).await;
-    eprintln!("local: {burst:?}");
+    eprintln!("on the silo: {burst:?}");
     assert_eq!(burst.delivered, POSTS, "{burst:?}");
     assert_eq!(burst.handed_back, 0, "{burst:?}");
     assert!(burst.lost.is_empty(), "{burst:?}");
@@ -203,7 +203,7 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply(
     assert_eq!(handled().await, Ok(3), "the refused call was handled");
 }
 
-/// A sender on another silo than the tally's waits for room as a local one
+/// A sender on another silo than the tally's waits for room as one on it
 /// does, and every message arrives.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

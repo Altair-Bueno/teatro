@@ -90,7 +90,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
             Settlement::Claimed => self.claim(silo, key, parked, previous),
             Settlement::Placed | Settlement::Nowhere | Settlement::Draining
-                if self.local(silo, &key) =>
+                if self.on_silo(silo, &key) =>
             {
                 match self.mode {
                     Mode::PerKey => self.claim(silo, key, parked, previous),

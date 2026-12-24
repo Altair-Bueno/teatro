@@ -1,7 +1,7 @@
-//! Allocations per message of the main paths, counted by `dhat`: local
-//! request-reply and one-way delivery to virtual stored, pinned and stateless
-//! grains, a request-reply and one-way messages across the in-memory links
-//! of two silos, one topic publish to many subscribers, and starting,
+//! Allocations per message of the main paths, counted by `dhat`:
+//! request-reply and one-way delivery on one silo to virtual stored, pinned and
+//! stateless grains, a request-reply and one-way messages across the in-memory
+//! links of two silos, one topic publish to many subscribers, and starting,
 //! stopping and firing a timer.
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
@@ -26,14 +26,14 @@ use teatro_bench::links::TallyApi;
 use teatro_bench::links::bump;
 use teatro_bench::links::counted as settled;
 use teatro_bench::links::read as read_remote;
-use teatro_bench::local::PinnedApi;
-use teatro_bench::local::Poke;
-use teatro_bench::local::Read;
-use teatro_bench::local::Rig;
-use teatro_bench::local::ViaPinned;
-use teatro_bench::local::ViaStored;
-use teatro_bench::local::WorkerApi;
-use teatro_bench::local::multi_thread;
+use teatro_bench::on_silo::PinnedApi;
+use teatro_bench::on_silo::Poke;
+use teatro_bench::on_silo::Read;
+use teatro_bench::on_silo::Rig;
+use teatro_bench::on_silo::ViaPinned;
+use teatro_bench::on_silo::ViaStored;
+use teatro_bench::on_silo::WorkerApi;
+use teatro_bench::on_silo::multi_thread;
 use teatro_bench::report::table;
 use teatro_bench::topic;
 use teatro_silo::Capacity;
@@ -123,7 +123,7 @@ macro_rules! kind_rows {
     }};
 }
 
-fn local(config: &BenchConfig, rows: &mut Vec<Row>) {
+fn on_silo(config: &BenchConfig, rows: &mut Vec<Row>) {
     let rig = Rig::start(config, None);
     kind_rows!(rows, rig, config, "local/virtual_stored", ViaStored);
     kind_rows!(rows, rig, config, "local/pinned", ViaPinned);
@@ -147,7 +147,7 @@ fn local(config: &BenchConfig, rows: &mut Vec<Row>) {
 /// Start the timer `name` of pinned grain `key`, due long after the
 /// benchmark ends.
 async fn start_timer(
-    client: teatro_silo::Client<teatro_bench::local::Node>,
+    client: teatro_silo::Client<teatro_bench::on_silo::Node>,
     key: u32,
     name: &'static str,
 ) {
@@ -159,7 +159,7 @@ async fn start_timer(
 
 /// Stop the timer `name` of pinned grain `key`.
 async fn stop_timer(
-    client: teatro_silo::Client<teatro_bench::local::Node>,
+    client: teatro_silo::Client<teatro_bench::on_silo::Node>,
     key: u32,
     name: &'static str,
 ) {
@@ -355,7 +355,7 @@ fn main() {
     let config = BenchConfig::from_env();
     let _profiler = Profiler::builder().testing().build();
     let mut rows = Vec::new();
-    local(&config, &mut rows);
+    on_silo(&config, &mut rows);
     remote(&config, &mut rows);
     topic(&config, &mut rows);
     timers(&config, &mut rows);

@@ -445,31 +445,33 @@ pub async fn calls_waiting_for_a_full_grain_follow_it_home_from_a_drained_silo<H
     assert_eq!(count(left, HELD).await, Ok(CALLS + 2));
 }
 
-/// Local callers of a grain that always wait for room keep no call from
+/// Callers on the silo of a grain that always wait for room keep no call from
 /// another silo waiting for good: it gets its turn in line with them. Only on
 /// bindings whose channels serve those who wait in order.
-pub async fn offered_calls_get_their_turn_among_local_callers<H: Harness>(binding: H::Binding) {
-    const LOCALS: usize = 8;
+pub async fn offered_calls_get_their_turn_among_callers_on_the_silo<H: Harness>(
+    binding: H::Binding,
+) {
+    const CALLERS: usize = 8;
     let full = Full::new::<H>(&binding, Role::Remote, offering(1)).await;
     let (left, right) = (full.left, full.right);
-    let mut locals: Vec<_> = (0..LOCALS)
+    let mut callers: Vec<_> = (0..CALLERS)
         .map(|_| {
             alloc::boxed::Box::pin(async move {
                 loop {
                     let asked = ask::<_, CounterApi, _>(right, HELD, Add(1)).await;
-                    assert!(asked.is_ok(), "a local caller heard {asked:?}");
+                    assert!(asked.is_ok(), "a caller on the silo heard {asked:?}");
                 }
             })
         })
         .collect();
-    for local in &mut locals {
-        assert!(once(local).await.is_pending());
+    for caller in &mut callers {
+        assert!(once(caller).await.is_pending());
     }
     drop(full.release);
     let asked = pin!(all_ask(left, HELD, 3));
-    let served = select(asked, join_all(locals)).await;
+    let served = select(asked, join_all(callers)).await;
     let Either::Left((asked, _)) = served else {
-        unreachable!("local callers never stop");
+        unreachable!("callers on the silo never stop");
     };
     assert!(asked.iter().all(Result::is_ok), "{asked:?}");
 }
@@ -1320,16 +1322,16 @@ async fn caller_leaves<H: Harness>(binding: H::Binding, keys: (u32, u32), late: 
     assert!(drained.is_clean(), "{drained:?}");
 }
 
-/// Expands the scenario of a full grain whose local callers never stop, for a
-/// [`Harness`] whose channels serve those who wait for room in order, as
+/// Expands the scenario of a full grain whose callers on the silo never stop,
+/// for a [`Harness`] whose channels serve those who wait for room in order, as
 /// tokio's do. Embassy's promise no order, so it holds there only by chance.
 #[macro_export]
 macro_rules! fair_tests {
     ($harness:ty) => {
         #[test]
-        fn offered_calls_get_their_turn_among_local_callers() {
+        fn offered_calls_get_their_turn_among_callers_on_the_silo() {
             <$harness as $crate::Harness>::run(
-                $crate::queues::offered_calls_get_their_turn_among_local_callers::<$harness>,
+                $crate::queues::offered_calls_get_their_turn_among_callers_on_the_silo::<$harness>,
             );
         }
     };

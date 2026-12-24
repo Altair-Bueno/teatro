@@ -22,7 +22,7 @@ Look for what the tools cannot see:
 - **What a panic still does.** It ends the process, but whatever is dropped before the abort may still act: a dropped sink answers its caller. A panic in a future that many requests share ends them all.
 - **Wakers run foreign code.** Cloning, waking and dropping one may drop a permit or a receiver of the same channel, or poll a sender of it. So state is whole before any of them, and code that cloned looks again before it waits, or it sleeps through that news.
 - **Waiting inside a turn.** A turn that awaits a grain which may be awaiting this one stalls until the timeout. A pinned grain that awaits in a write turn holds up all its callers.
-- **Remote and local alike.** A grain on another silo must behave as one on this silo. A difference needs a decision.
+- **Remote or not, alike.** A grain on another silo must behave as one on this silo. A difference needs a decision.
 - **What every message pays.** A field added to a type that each message carries by value, a variant of an enum included, costs bytes on every message, used or not.
 - **Every kind of silo.** Follow the change on a silo that only calls the grain and never hosts it, one that may host it but has not advertised yet or prefers not to, one that is draining or fenced itself, and one without a network.
 - **The true reason.** Whoever hears of a loss acts on its reason, so a fence, a drain, a full mailbox and an unknown fate must not be reported as one another. When the reason is uncertain, the report must be the cautious one. One flag must not serve both how long to wait and why a message was lost, or a loss names an earlier cause.

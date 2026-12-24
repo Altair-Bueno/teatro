@@ -271,9 +271,9 @@ pub enum Access {
 
 /// Runtime-side sink for the reply to message `M`.
 ///
-/// The runtime picks the representation: a local responder moves the reply
-/// into the caller's slot, a wire responder encodes it with its codec. Either
-/// way it holds the reply until the turn is saved, or released, when the
+/// The runtime picks the representation: a responder on the silo moves the
+/// reply into the caller's slot, a wire responder encodes it with its codec.
+/// Either way it holds the reply until the turn is saved, or released, when the
 /// turn skipped or deferred its save; if the save fails the caller sees
 /// [`CallError::NoReply`](crate::CallError::NoReply).
 pub trait Respond<M: Message> {

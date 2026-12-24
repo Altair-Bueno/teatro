@@ -1,5 +1,5 @@
-//! Delivery to a local grain and topic fan-out, on the multi-threaded tokio
-//! binding and the single-threaded tokio binding.
+//! Delivery to a grain on the silo and topic fan-out, on the multi-threaded
+//! tokio binding and the single-threaded tokio binding.
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
 #![expect(

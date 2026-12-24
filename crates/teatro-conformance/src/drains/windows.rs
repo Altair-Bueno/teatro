@@ -63,7 +63,7 @@ pub async fn hosts_not_advertised_yet_take_the_grains_they_may_host<H: Harness>(
     binding: H::Binding,
 ) {
     let tuning = Tuning {
-        prefer_local: false,
+        prefer_own_silo: false,
         ..Tuning::LOOSE
     };
     let roles = (Role::Host, Role::Remote);

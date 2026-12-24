@@ -313,7 +313,7 @@ pub async fn last_turns_sending_to_their_own_grain_reach_its_next_activation<H: 
 /// handed on to the grain's next silo, where it could never go: its sender
 /// gets it back once the activation ended, as the sender of a request to
 /// a grain another silo holds does, and the grain never counts it.
-pub async fn local_requests_to_a_grain_retiring_from_a_draining_silo_come_back<H: Harness>(
+pub async fn silo_only_requests_to_a_grain_retiring_from_a_draining_silo_come_back<H: Harness>(
     binding: H::Binding,
 ) {
     let (left, right, running) = draining_cluster::<H>(

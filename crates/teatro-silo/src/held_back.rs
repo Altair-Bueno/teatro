@@ -84,7 +84,7 @@ impl HeldBack {
                 self.last = Some((*lapse_in).max(Duration::from_nanos(1)));
             }
             Some(Resolved::Draining | Resolved::Nowhere) => self.drain(),
-            Some(Resolved::Local(..) | Resolved::Remote(_)) => self.clear(),
+            Some(Resolved::OnSilo(..) | Resolved::Remote(_)) => self.clear(),
             None => {}
         }
     }
@@ -186,7 +186,7 @@ mod tests {
         Draining,
         Nowhere,
         /// An activation, whose mailbox closed.
-        Local,
+        OnSilo,
         Remote,
         Silent,
     }
@@ -197,9 +197,9 @@ mod tests {
                 Self::Fenced(lapse_in) => Resolved::Fenced(lapse_in),
                 Self::Draining => Resolved::Draining,
                 Self::Nowhere => Resolved::Nowhere,
-                Self::Local => {
+                Self::OnSilo => {
                     let (mailbox, _) = ChannelsOf::<Probe>::channel(Capacity::ONE);
-                    Resolved::Local(mailbox, Duration::ZERO)
+                    Resolved::OnSilo(mailbox, Duration::ZERO)
                 }
                 Self::Remote => Resolved::Remote(1),
                 Self::Silent => return None,
@@ -214,7 +214,7 @@ mod tests {
             Some((Answer::Silent, before)) => table(known, before),
             Some((Answer::Fenced(_), _)) => Loss::Fenced,
             Some((Answer::Draining | Answer::Nowhere, _)) => Loss::Drained,
-            Some((Answer::Local | Answer::Remote, _)) => Loss::Refused,
+            Some((Answer::OnSilo | Answer::Remote, _)) => Loss::Refused,
         }
     }
 
@@ -225,7 +225,7 @@ mod tests {
             Answer::Fenced(Duration::ZERO),
             Answer::Draining,
             Answer::Nowhere,
-            Answer::Local,
+            Answer::OnSilo,
             Answer::Remote,
             Answer::Silent,
         ];

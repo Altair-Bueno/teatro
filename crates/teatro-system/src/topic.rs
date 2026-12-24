@@ -23,8 +23,8 @@ pub trait Topic: 'static {
     type Item: 'static;
 }
 
-/// The streams of topic `T`, one stream grain per key. Backed by a local
-/// broadcast, MQTT, Kafka or anything else.
+/// The streams of topic `T`, one stream grain per key. Backed by a
+/// broadcast on the silo, MQTT, Kafka or anything else.
 ///
 /// Publishing is a message to the stream grain. Subscribing is a message to
 /// the [`SubscribersApi`] grain keeping the subscribers of one type.

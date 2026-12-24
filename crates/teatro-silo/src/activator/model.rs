@@ -299,13 +299,13 @@ struct World {
 }
 
 impl World {
-    fn new(silo: &'static Node, prefer_local: bool, left: Budget) -> Self {
+    fn new(silo: &'static Node, prefer_own_silo: bool, left: Budget) -> Self {
         let (fences, standings) = Wires::channel(Capacity::Unbounded);
         let (starting, _) = Wires::channel(Capacity::ONE);
         let locating = Locating {
             locations: Capacity::Unbounded,
             ttl: None,
-            prefer_local,
+            prefer_own_silo,
         };
         let mailbox = Capacity::from_const(8);
         Self {
@@ -609,7 +609,7 @@ impl World {
                 Poll::Ready(answer) => answer,
             };
             match answer {
-                Some(Resolved::Local(parking, _)) if sender.draining => {
+                Some(Resolved::OnSilo(parking, _)) if sender.draining => {
                     let message = Envelope::new(GRAIN, 0, Sink::ignore(), None);
                     let sent = Wires::try_send(&parking, message);
                     self.taken_in += usize::from(sent.is_ok());
@@ -1008,7 +1008,7 @@ fn listed(events: &[Event]) -> String {
 /// before, an order goes on as from there.
 struct Explorer {
     silo: &'static Node,
-    prefer_local: bool,
+    prefer_own_silo: bool,
     budget: Budget,
     /// How many orders lead on from each state.
     seen: HashMap<State, u64>,
@@ -1017,10 +1017,10 @@ struct Explorer {
 }
 
 impl Explorer {
-    fn new(prefer_local: bool, budget: Budget) -> Self {
+    fn new(prefer_own_silo: bool, budget: Budget) -> Self {
         Self {
             silo: node(),
-            prefer_local,
+            prefer_own_silo,
             budget,
             seen: HashMap::new(),
             events: Vec::new(),
@@ -1029,7 +1029,7 @@ impl Explorer {
 
     /// The world the events so far lead to.
     fn world(&self) -> World {
-        let mut world = World::new(self.silo, self.prefer_local, self.budget);
+        let mut world = World::new(self.silo, self.prefer_own_silo, self.budget);
         for event in &self.events {
             world.step(*event);
         }
@@ -1081,9 +1081,9 @@ impl Explorer {
 #[case::drained_twice(Budget { asks: 3, fences: 1, drains: 2, ..Budget::default() })]
 fn every_order_keeps_one_claim_for_one_activation(
     #[case] budget: Budget,
-    #[values(true, false)] prefer_local: bool,
+    #[values(true, false)] prefer_own_silo: bool,
 ) {
-    let mut explorer = Explorer::new(prefer_local, budget);
+    let mut explorer = Explorer::new(prefer_own_silo, budget);
     let world = explorer.world();
     match explorer.explore(world) {
         Ok(orders) => {
@@ -1095,8 +1095,8 @@ fn every_order_keeps_one_claim_for_one_activation(
 }
 
 /// Take `events` one by one, checking after each.
-fn take(prefer_local: bool, budget: Budget, events: &[Event]) -> World {
-    let mut world = World::new(node(), prefer_local, budget);
+fn take(prefer_own_silo: bool, budget: Budget, events: &[Event]) -> World {
+    let mut world = World::new(node(), prefer_own_silo, budget);
     for event in events {
         world.step(*event);
         assert_eq!(world.wrong(), None, "after {event:?}");
@@ -1215,7 +1215,7 @@ fn hired() -> Activator<ModelApi, Node, (), u32> {
     let locating = Locating {
         locations: Capacity::Unbounded,
         ttl: None,
-        prefer_local: false,
+        prefer_own_silo: false,
     };
     Activator::new(
         |_, _, _, _| (),

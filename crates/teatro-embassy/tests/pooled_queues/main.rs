@@ -14,7 +14,7 @@ mod pool;
 mod conformance {
     use crate::harness::Harness;
 
-    teatro_conformance::conformance_tests!(Harness, local);
+    teatro_conformance::conformance_tests!(Harness, on_silo);
 
     teatro_conformance::conformance_tests!(Harness, queues);
 }

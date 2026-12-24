@@ -6,20 +6,20 @@ use crate::Harness;
 /// Expands one `#[test]` per conformance scenario for a [`Harness`].
 ///
 /// `($harness:ty)` expands every group. A test binary too big to compile with
-/// all of them names one instead, `($harness:ty, local)`, `cluster`, `room`,
+/// all of them names one instead, `($harness:ty, on_silo)`, `cluster`, `room`,
 /// `queues` or `recovery`, and other binaries take the rest. A new list goes
 /// inside one of these groups: a new group would have to be named by every
 /// such binary.
 #[macro_export]
 macro_rules! conformance_tests {
     ($harness:ty) => {
-        $crate::conformance_tests!($harness, local);
+        $crate::conformance_tests!($harness, on_silo);
         $crate::conformance_tests!($harness, cluster);
         $crate::conformance_tests!($harness, room);
         $crate::conformance_tests!($harness, queues);
         $crate::conformance_tests!($harness, recovery);
     };
-    ($harness:ty, local) => {
+    ($harness:ty, on_silo) => {
         $crate::conformance_tests!(@tests $harness;
             virtual_grains_start_from_default_and_keep_writes,
             retired_grains_reload_their_saved_state,
@@ -143,7 +143,7 @@ macro_rules! conformance_tests {
             outcomes_for_a_retiring_grain_leave_before_the_drain_returns,
             outcomes_between_drained_grains_leave_before_the_drain_returns,
             drains_wait_for_outcomes_sent_on_for_a_retiring_grain,
-            local_requests_to_a_grain_retiring_from_a_draining_silo_come_back,
+            silo_only_requests_to_a_grain_retiring_from_a_draining_silo_come_back,
             outcomes_for_a_grain_retiring_from_a_draining_silo_reach_its_next_activation,
             drains_past_their_window_answer_waiting_senders,
             drains_report_failed_final_saves,
@@ -285,7 +285,7 @@ macro_rules! conformance_tests {
             remote_grains_that_stay_busy_hand_messages_back,
             places_are_kept_per_peer_and_come_back_when_dropped,
             calls_leave_while_every_place_to_their_peer_is_taken,
-            calls_beyond_those_awaited_are_refused_locally,
+            calls_beyond_those_awaited_are_refused_on_their_silo,
             calls_dropped_at_their_link_hold_no_place_and_arrive_once_taken,
             calls_dropped_at_their_link_hold_no_place_and_are_not_handled_once_refused,
             places_given_back_to_a_full_calls_grain_come_back,

@@ -173,7 +173,7 @@ pub async fn memory_stored_grains_start_fresh_after_their_silo_drained<H: Harnes
 /// With a store of each silo's own, a grain that idled out is next
 /// activated on the silo that calls it, which has no state for it: it
 /// starts from `Default` there, without any drain. The silo that calls
-/// claims the grain itself (`prefer_local`, the default).
+/// claims the grain itself (`prefer_own_silo`, the default).
 /// [`retired_grains_move_to_their_next_caller`] is the case of a shared
 /// store.
 pub async fn per_silo_stored_grains_may_start_fresh_after_idling_out<H: Harness>(

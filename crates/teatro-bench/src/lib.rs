@@ -1,14 +1,14 @@
-//! Benchmarks of teatro: delivery to a local grain, topic fan-out, and the
-//! cost of a [`Channels`] implementation, which any binding can be measured
+//! Benchmarks of teatro: delivery to a grain on the silo, topic fan-out, and
+//! the cost of a [`Channels`] implementation, which any binding can be measured
 //! with through [`bench_channels`]. The fixtures the benchmarks and the
-//! harnesses share are in [`local`], [`topic`] and [`links`].
+//! harnesses share are in [`on_silo`], [`topic`] and [`links`].
 
 #![expect(clippy::unwrap_used, clippy::panic, reason = "benchmarks fail loudly")]
 
 pub mod adapters;
 pub mod allocator;
 pub mod links;
-pub mod local;
+pub mod on_silo;
 pub mod report;
 pub mod topic;
 

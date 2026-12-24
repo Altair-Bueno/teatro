@@ -159,7 +159,7 @@ pub(crate) struct Tuning {
     /// How many grains each silo's clock wakes.
     pub(crate) clock: Capacity,
     /// Whether the counters' hosts claim them before asking the directory.
-    pub(crate) prefer_local: bool,
+    pub(crate) prefer_own_silo: bool,
     /// How long a silo trusts where it was told a counter lives, when not
     /// as long as [`HostConfig`]'s default.
     pub(crate) short_location_ttl: Option<Duration>,
@@ -180,7 +180,7 @@ impl Tuning {
         directory: Capacity::Unbounded,
         links: Capacity::Unbounded,
         clock: Capacity::Unbounded,
-        prefer_local: true,
+        prefer_own_silo: true,
         reminders: Capacity::Unbounded,
         firing_attempts: Capacity::Unbounded,
         ack_wait: Duration::from_secs(90),
@@ -212,7 +212,7 @@ impl Tuning {
             .activator(self.tight.activator)
             .defer_turns(self.defer_turns)
             .defer_for(self.defer_for)
-            .prefer_local(self.prefer_local)
+            .prefer_own_silo(self.prefer_own_silo)
             .build();
         if let Some(ttl) = self.short_location_ttl {
             counters.location_ttl = Some(ttl);

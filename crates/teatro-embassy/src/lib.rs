@@ -115,8 +115,8 @@
 //! silos at a time, however many
 //! [`ClusterConfig::offers`](teatro_silo::ClusterConfig::offers) allows each.
 //! Embassy wakes all that wait for room in a channel, and the first to run
-//! takes it, so there is no line: local senders that never pause can keep such
-//! a call from its turn until its time runs out.
+//! takes it, so there is no line: senders on the silo that never pause can keep
+//! such a call from its turn until its time runs out.
 //!
 //! The queue of tasks to start has a capacity of its own, `T`, the second
 //! parameter of [`Embassy`]. It must hold every task handed to the binding

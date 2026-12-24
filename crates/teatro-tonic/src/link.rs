@@ -322,7 +322,7 @@ impl Departure {
         let header = frame.header;
         let started = binding.now();
         let kept = frame.clone();
-        let local = me.clone();
+        let own = me.clone();
         let sent_on = kept.peer.as_ref().is_some_and(|origin| *origin != me);
         let mut request = Request::new(Delivery {
             frame: Some(wire::frame(frame)),
@@ -373,7 +373,7 @@ impl Departure {
             );
         }
         let mut fate = status.as_ref().map_or(Fate::Arrived, fate_of);
-        let mut reply = brought.and_then(|brought| wire::answer_to(&kept, brought, &local));
+        let mut reply = brought.and_then(|brought| wire::answer_to(&kept, brought, &own));
         if sent_on && matches!(header.kind, Kind::Call(_)) && reply.is_some() {
             // The call of another silo, under an id of that silo's: filed
             // here, the reply could complete a call of this one.

@@ -35,7 +35,7 @@ use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro_bench::BenchConfig;
 use teatro_bench::links::TallyApi;
-use teatro_bench::local::multi_thread;
+use teatro_bench::on_silo::multi_thread;
 use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
 use teatro_fixtures::Etcd;

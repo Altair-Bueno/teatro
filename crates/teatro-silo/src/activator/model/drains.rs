@@ -232,7 +232,7 @@ impl Overlap {
         let locating = Locating {
             locations: Capacity::Unbounded,
             ttl: None,
-            prefer_local: true,
+            prefer_own_silo: true,
         };
         let mut activator = Activator::new(
             |_, _, _, _| (),
@@ -381,7 +381,7 @@ impl Overlap {
         for (message, mut answer) in take(&mut self.senders) {
             match Wires::poll_recv(&mut answer, cx) {
                 Poll::Pending => self.senders.push((message, answer)),
-                Poll::Ready(Some(Resolved::Local(parking, _))) => {
+                Poll::Ready(Some(Resolved::OnSilo(parking, _))) => {
                     let sink = if self.expendable.contains(&message) {
                         Sink::nobody()
                     } else {

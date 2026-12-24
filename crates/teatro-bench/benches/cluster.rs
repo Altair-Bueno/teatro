@@ -54,7 +54,7 @@ use teatro_bench::links::counted;
 use teatro_bench::links::echo;
 use teatro_bench::links::payload;
 use teatro_bench::links::read;
-use teatro_bench::local::multi_thread;
+use teatro_bench::on_silo::multi_thread;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
@@ -80,12 +80,12 @@ use tokio::runtime::Runtime;
 fn links(criterion: &mut Criterion, config: &BenchConfig) {
     let links = Links::start(config);
     let runtime = &links.runtime;
-    let (asks_remote, asks_local) = (links.remote, links.local);
+    let (asks_remote, asks_on_silo) = (links.remote, links.on_silo);
 
     let (poll_every, poll_timeout) = (config.poll_every, config.poll_timeout);
     let mut group = criterion.benchmark_group("cluster_channels/tokio_multi_thread");
     group.throughput(Throughput::Elements(1));
-    for (name, client) in [("local", asks_local), ("remote", asks_remote)] {
+    for (name, client) in [("local", asks_on_silo), ("remote", asks_remote)] {
         group.bench_function(format!("{name}/request_reply/small"), |bencher| {
             bencher.iter_custom(|iters| {
                 runtime
