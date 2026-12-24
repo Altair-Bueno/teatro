@@ -797,8 +797,13 @@ impl World {
                 let joins = deleting.any(|it| it.is(&line, position));
                 let serving = matches!(self.machine.state, State::Serving);
                 let known = joins || (serving && self.machine.newest >= Some(position));
+                let era = self.era();
+                // Another log may have another message there by now.
+                let mut deletes = self.deletes.iter();
+                let first = deletes.find(|it| joins && it.era == era && it.position == position);
+                let number = first.map_or(number, |first| first.number);
                 self.deletes.push(Delete {
-                    era: self.era(),
+                    era,
                     position,
                     number,
                     until,
@@ -1185,11 +1190,15 @@ impl World {
         {
             event = events[self.choices.pick(events.len())];
         }
+        self.play(event);
+        true
+    }
+
+    fn play(&mut self, event: Event) {
         self.happened.push(event);
         self.event(event);
         self.settle();
         self.tidy();
-        true
     }
 
     /// From now on nothing fails: all that can run must, and once the grains
@@ -1371,6 +1380,44 @@ fn random_orders_of_many_events_keep_what_was_promised() {
         });
         assert!(run.is_ok(), "failed with seed {seed}");
     }
+}
+
+/// The log forgot the first of two messages for a grain, and before the channel
+/// hears so, another takes its place that has the second one at that position.
+/// Whoever wants the position deleted then means the first one still.
+#[test]
+fn a_deletion_is_joined_after_its_position_went_to_another_message() {
+    let choices = |taken| Choices::Script { taken, at: 0 };
+    let budget = Budget {
+        sends: 2,
+        deletes: 2,
+        losses: 1,
+        replaced: 1,
+        opened: true,
+        ..Budget::default()
+    };
+    let mut world = World::new(choices(Vec::new()), budget);
+    let stored_and_read = [Event::Do(0), Event::Tell(0), Event::Do(0), Event::Tell(0)];
+    let next_stored = [Event::Send(0), Event::Do(1), Event::Tell(1)];
+    let deleted = [Event::Delete, Event::Do(1), Event::Tell(1)];
+    // The line has nothing else to do once its attempt is lost.
+    let forgotten = [Event::Vanish(0), Event::Do(0)];
+    world.play(Event::Send(0));
+    let events = stored_and_read.into_iter().chain(next_stored);
+    for event in events.chain(deleted).chain(forgotten) {
+        world.play(event);
+    }
+    assert!(!world.log.entries.contains_key(&0), "it is not forgotten");
+    // The other way round.
+    world.choices = choices(vec![(3, 4)]);
+    world.play(Event::Replace);
+    assert_eq!(world.log.entries.get(&0).map(number), Some(1));
+    world.choices = choices(Vec::new());
+    world.play(Event::Delete);
+    world.play(Event::Tell(0));
+    let answers = world.deletes.iter().map(|delete| delete.answer);
+    assert!(answers.eq([Some(Ok(true)); 2]));
+    world.finish();
 }
 
 /// Everything the channel wants done at the start.
