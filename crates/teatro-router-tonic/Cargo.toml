@@ -21,9 +21,19 @@ teatro-fixtures = { workspace = true }
 teatro-router-certificate = { workspace = true }
 teatro-router-fixtures = { workspace = true }
 teatro-router-http = { workspace = true }
+teatro-postcard = { workspace = true }
+teatro = { workspace = true, features = ["serde"] }
+tonic = { workspace = true, features = ["tls-ring", "transport"] }
 teatro-tokio = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = [
+  "macros",
+  "rt",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
 
 [lints]
 workspace = true

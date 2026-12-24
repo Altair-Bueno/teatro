@@ -283,6 +283,8 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "itoa",
  "matchit",
  "memchr",
@@ -291,6 +293,7 @@ dependencies = [
  "pin-project-lite",
  "serde_core",
  "sync_wrapper",
+ "tokio",
  "tower",
  "tower-layer",
  "tower-service",
@@ -4234,10 +4237,13 @@ dependencies = [
  "derive-where",
  "hashbrown 0.17.2",
  "rcgen",
+ "serde",
  "teatro",
+ "teatro-postcard",
  "teatro-router",
  "teatro-router-fixtures",
  "teatro-silo",
+ "teatro-tokio",
  "tokio",
  "x509-parser",
 ]
@@ -4277,6 +4283,7 @@ dependencies = [
  "teatro-router-fixtures",
  "teatro-router-token",
  "teatro-silo",
+ "teatro-tokio",
  "tokio",
  "tower",
 ]
@@ -4307,6 +4314,7 @@ dependencies = [
  "sha2",
  "teatro",
  "teatro-fixtures",
+ "teatro-postcard",
  "teatro-router",
  "teatro-router-certificate",
  "teatro-router-fixtures",
@@ -4315,6 +4323,7 @@ dependencies = [
  "teatro-tokio",
  "teatro-tonic",
  "tokio",
+ "tonic",
 ]
 
 [[package]]

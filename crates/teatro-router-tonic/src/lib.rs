@@ -1,8 +1,306 @@
-//! The gRPC border binding of [`teatro-router`](teatro_router): silos outside
-//! the domain reach it with the link they use among themselves, over mutual
-//! TLS.
+//! The gRPC border binding of [`teatro-router`](teatro_router): it lets silos
+//! outside the domain (the cluster whose silos trust each other) call grains,
+//! over mutual TLS.
 //!
-//! See [`serve`] for what it takes and what it answers.
+//! Pick it when the peer is itself a silo, such as one on a device or in a
+//! factory. A silo outside needs nothing but a
+//! [`TonicLink`](teatro_tonic::TonicLink) with a certificate, and a directory
+//! that names this border for the grains it may reach. It calls and sends as
+//! to any silo. For programs that are not silos, use `teatro-router-http`.
+//!
+//! # Opening the border
+//!
+//! A border silo hosts the router's sessions and plugs next to its grains, and
+//! [`serve`] hands each frame of a peer to its session. This one lets every
+//! peer with a certificate of the authority add to any counter.
+//!
+//! ```no_run
+//! use core::time::Duration;
+//! use std::sync::Arc;
+//! use std::time::SystemTime;
+//! use std::time::UNIX_EPOCH;
+//!
+//! use serde::Deserialize;
+//! use serde::Serialize;
+//! use teatro::Dispatch;
+//! use teatro::grain::Grain;
+//! use teatro::grain::Handle;
+//! use teatro::grain::Virtual;
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::Anywhere;
+//! use teatro::system::spawn::SpawnApi;
+//! use teatro::time::Clock;
+//! use teatro_postcard::Postcard;
+//! use teatro_router::authenticate::AuthenticateApi;
+//! use teatro_router::authenticate::Attributes;
+//! use teatro_router::authorize::AttributeTable;
+//! use teatro_router::authorize::AttributesApi;
+//! use teatro_router::authorize::AuthorizeApi;
+//! use teatro_router::authorize::Grant;
+//! use teatro_router::authorize::KeyRule;
+//! use teatro_router::authorize::Rule;
+//! use teatro_router::authorize::RulePolicy;
+//! use teatro_router::authorize::RulePolicyConfig;
+//! use teatro_router::border::Exports;
+//! use teatro_router::border::RouterConfig;
+//! use teatro_router::border::SessionsApi;
+//! use teatro_router::border::pin_sessions;
+//! use teatro_router_certificate::CertificateAuthenticator;
+//! use teatro_router_tonic::serve;
+//! use teatro_silo::Boot;
+//! use teatro_silo::DrainConfig;
+//! use teatro_silo::Host;
+//! use teatro_silo::HostConfig;
+//! use teatro_silo::MemoryStores;
+//! use teatro_silo::SendTask;
+//! use teatro_silo::Silo;
+//! use teatro_silo::SiloConfig;
+//! use teatro_silo::Standalone;
+//! use teatro_silo::Stored;
+//! use teatro_silo::StoredConfig;
+//! use teatro_silo::shared;
+//! use teatro_tokio::Tokio;
+//! use teatro_tokio::TokioChannels;
+//! use teatro_tonic::Listener;
+//! use teatro_tonic::OutsideConfig;
+//! use teatro_tonic::Tls;
+//! use teatro_tonic::TonicConfig;
+//! use tonic::transport::Certificate;
+//! use tonic::transport::ClientTlsConfig;
+//! use tonic::transport::Identity;
+//! use tonic::transport::ServerTlsConfig;
+//!
+//! #[teatro::interface(
+//!     name = "doc.counter",
+//!     version = 1,
+//!     key = u32,
+//!     placement = Anywhere,
+//!     derive(Serialize, Deserialize),
+//! )]
+//! trait CounterApi {
+//!     fn add(n: u32) -> u32;
+//! }
+//!
+//! #[derive(Clone, Default, Dispatch)]
+//! struct Counter {
+//!     total: u32,
+//! }
+//!
+//! impl Grain for Counter {
+//!     type Interface = CounterApi;
+//!     type Error = NoReply;
+//! }
+//!
+//! impl Virtual for Counter {}
+//!
+//! impl<C: Send> Handle<Add, C> for Counter {
+//!     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
+//!         self.total += add.n;
+//!         Ok(self.total)
+//!     }
+//! }
+//!
+//! /// Names this border, apart from any other of the same silo.
+//! struct Plant;
+//!
+//! struct Edge {
+//!     binding: Tokio,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<SendTask>, Self>,
+//!     counters: Stored<Counter, Self>,
+//!     authenticate: Host<AuthenticateApi<Plant>, Self>,
+//!     authorize: Host<AuthorizeApi<Plant>, Self>,
+//!     attributes: Host<AttributesApi<Plant>, Self>,
+//!     sessions: Host<SessionsApi<TokioChannels, Plant>, Self>,
+//! }
+//!
+//! impl Silo for Edge {
+//!     type Binding = Tokio;
+//!     type Cluster = Standalone;
+//!
+//!     fn binding(&self) -> &Tokio {
+//!         &self.binding
+//!     }
+//!
+//!     fn config(&self) -> &SiloConfig {
+//!         &self.config
+//!     }
+//! }
+//!
+//! impl Clock for Edge {
+//!     type Instant = Duration;
+//!
+//!     fn now(&self) -> Duration {
+//!         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+//!     }
+//! }
+//!
+//! teatro_silo::routes!(Edge {
+//!     SpawnApi<SendTask> => spawner,
+//!     stored CounterApi = Counter => counters,
+//!     AuthenticateApi<Plant> => authenticate,
+//!     AuthorizeApi<Plant> => authorize,
+//!     AttributesApi<Plant> => attributes,
+//!     SessionsApi<TokioChannels, Plant> => sessions,
+//! });
+//!
+//! fn policy() -> RulePolicy<Plant> {
+//!     let anybody = Rule {
+//!         attributes: Attributes::default(),
+//!         grants: vec![Grant::call::<CounterApi, Add>(KeyRule::Any)],
+//!     };
+//!     RulePolicy::new(RulePolicyConfig::builder().rules(vec![anybody]).build())
+//! }
+//!
+//! #[tokio::main]
+//! async fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     // The server's certificate, and the authority its peers' certificates
+//!     // come from.
+//!     let authority = Certificate::from_pem(std::fs::read("authority.pem")?);
+//!     let identity = Identity::from_pem(std::fs::read("cert.pem")?, std::fs::read("key.pem")?);
+//!     let tls = Tls {
+//!         server: ServerTlsConfig::new()
+//!             .identity(identity)
+//!             .client_ca_root(authority.clone()),
+//!         client: ClientTlsConfig::new().ca_certificate(authority),
+//!     };
+//!     let settings = TonicConfig::builder()
+//!         .bind("0.0.0.0:7443".parse()?)
+//!         .tls(tls)
+//!         .build();
+//!
+//!     let router = RouterConfig::default();
+//!     let exports = Arc::new(Exports::new().call::<CounterApi, Add, _>(Postcard));
+//!     let config = HostConfig::default;
+//!     let mut boot = Boot::new();
+//!     let silo: &'static Edge = Box::leak(Box::new(Edge {
+//!         binding: Tokio::new(tokio::runtime::Handle::current()),
+//!         config: SiloConfig::default(),
+//!         spawner: shared::spawner(&mut boot, config()),
+//!         counters: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
+//!         authenticate: shared::pin_all(&mut boot, config(), CertificateAuthenticator::default()),
+//!         authorize: shared::pin_all(&mut boot, config(), policy()),
+//!         attributes: shared::pin_all(&mut boot, config(), AttributeTable::new()),
+//!         sessions: pin_sessions::<Plant, _>(&mut boot, config(), router, &exports),
+//!     }));
+//!     let running = boot.start(silo)?;
+//!
+//!     let listener = Listener::bind(&settings, teatro_tokio::seed()?)?;
+//!     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+//!     let serving = tokio::spawn(serve::<Plant, _>(
+//!         listener,
+//!         silo,
+//!         router,
+//!         OutsideConfig::default(),
+//!         async { _ = stopped.await },
+//!     ));
+//!
+//!     // Drain while the border still serves, then stop serving.
+//!     tokio::signal::ctrl_c().await?;
+//!     running.drain(DrainConfig::default()).await;
+//!     _ = stop.send(());
+//!     serving.await??;
+//!     Ok(())
+//! }
+//! ```
+//!
+//! [`serve_local`] does the same for a silo that keeps its grains on one
+//! thread, with a [`LocalBorder`](teatro_router::local::LocalBorder) instead of
+//! sessions.
+//!
+//! # Calls and replies
+//!
+//! The reply to a call comes in the answer to its own request, so the border
+//! opens no connection to a peer, whatever address the peer names. So does the
+//! outcome of a [`call_into`](teatro::messaging::LocalCallInto): the router
+//! takes such a message as a call, for which it needs a grant to
+//! [call](teatro_router::authorize::Grant::call), and never learns where the outcome goes.
+//!
+//! A silo outside has to call the border itself: a call another silo sent on
+//! for it may run, but its reply finds no way back, and its caller hears that
+//! there is none when the answer comes.
+//!
+//! # Who a peer is
+//!
+//! The listener verifies the client's certificate against the `client_ca_root`
+//! of its settings, and turns away clients without one. The session gets it as
+//! [`Credentials`] that the [transport](Vouched::Transport) vouches for, for a
+//! plug such as the `CertificateAuthenticator` of
+//! `teatro-router-certificate`. They are also
+//! [protected against replays](Credentials::replay_protected): TLS keeps third
+//! parties from replaying a frame within a connection, and the server takes no
+//! early data (0-RTT), as [`Listener::serve_outside`] says.
+//!
+//! The session is keyed by the digest of the client's own certificate
+//! ([`session_of`]). All connections with one certificate share it, and it does
+//! not close with any of them: it ends once it was idle for
+//! [`RouterConfig::session_idle`], when the certificate expires, or when the
+//! plug refuses it as the session has to
+//! [authenticate again](teatro_router::border::reauthenticate), also over connections that stay
+//! open. A peer that
+//! renews its certificate gets another session as it connects with the new one,
+//! and calls it made under the old one are still answered.
+//!
+//! When a certificate expires is for the authentication plug to say, and so
+//! for the clock that one reads. `CertificateAuthenticator` reads the
+//! [`Clock`](teatro::time::Clock) of the silo, which must tell the time since the
+//! Unix epoch. The session then counts the time that was left on the clock of
+//! the silo's binding.
+//!
+//! # What a peer can make the border hold
+//!
+//! - Sessions, frames that wait for a plug, and messages admitted but not
+//!   answered: [`RouterConfig`] bounds each, per shard or per session.
+//! - Requests open at once on a connection, handshakes that never end, and
+//!   answers nobody reads when the server is to stop: [`OutsideConfig`].
+//! - The size of a frame:
+//!   [`TonicConfig::max_message`](teatro_tonic::TonicConfig::max_message).
+//! - Connections are not bounded here. Limit them, for each source too, in
+//!   front of the border.
+//!
+//! The border does not apply the time to live that a frame carries, which may
+//! be shorter than its message's own, as when the peer's turn had a deadline.
+//! Inside the domain a message has the time to live of its type
+//! ([`Message::TTL`](teatro::grain::Message::TTL)), counted anew from the border, so
+//! it may run after its peer stopped waiting. A peer that disconnects or stops
+//! waiting gets no answer. What the session admitted still runs, and gives its
+//! place back when it ends.
+//!
+//! # What the peer's silo hears
+//!
+//! | The router's answer | At the peer's silo |
+//! |---|---|
+//! | a reply, or that there is none | the same |
+//! | a one-way message was taken | nothing more |
+//! | [`Refusal::Draining`] | it looks the grain up again and sends the message there, until its time runs out: another border may take it |
+//! | any other [`Refusal`], or [`Answer::Undelivered`] | the call, or the outcome of a `call_into`, [was refused](teatro::messaging::CallError::Refused), and a one-way message is reported [refused](teatro::system::link::Loss::Refused): it never ran, and is not sent again |
+//! | [`Answer::NoReply`] | the call, or the outcome of a `call_into`, has [no reply](teatro::messaging::CallError::NoReply), and a one-way message is reported [lost](teatro::system::link::Loss::Lost): it may have run |
+//!
+//! The peer's silo believes the border in this, as it does whoever hosts a
+//! grain: a border that says that a call was refused although it ran has its
+//! caller make it again.
+//!
+//! The caller cannot tell one refusal from another. Its silo's link logs which
+//! it was, in one word, except for a `call_into`, whose refusal the border
+//! answers with a failed outcome.
+//!
+//! The request of a `call_into` has no limit of its own at the peer's silo,
+//! so that an outcome made after the message's time to live still finds its
+//! way. When a connection breaks, or a status is not the router's, the grain
+//! hears that there is [no reply](teatro::messaging::CallError::NoReply), and the peer
+//! [silo](teatro_silo::Silo::undelivered) hears of the
+//! message. When the peer's silo itself drains while the request is open, its
+//! drain waits for the outcome, and is
+//! [cut short](teatro_silo::Drained::cut_short) if none came in time: if that
+//! silo then stops, the outcome is lost. A border that never answers holds
+//! such a message's place among those on their way to it.
+//!
+//! # Stopping
+//!
+//! [Drain](teatro_silo::Running::drain) the border silo while this still
+//! serves, then resolve `shutdown`: the server ends once it wrote the answers
+//! it owes, or [`OutsideConfig::shutdown_grace`] later, if a peer does not read
+//! them. See [`pin_sessions`](teatro_router::border::pin_sessions).
 #![no_std]
 
 extern crate alloc;
@@ -64,105 +362,12 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
     SessionKey(key)
 }
 
-/// Serve silos outside the domain over gRPC, at the border `B` of the silo
-/// `silo`, until
-/// `shutdown` resolves: a border binding that hands each frame to the session
-/// of the client certificate it came with.
+/// Serve silos outside the domain over gRPC, at the border `B` of `silo`, until
+/// `shutdown` resolves: each frame goes to the session of the client
+/// certificate it came with.
 ///
-/// Outside, a silo needs nothing but a
-/// [`TonicLink`](teatro_tonic::TonicLink) with a certificate, and a directory
-/// that names this border for the grains it may reach. It calls and sends as
-/// to any silo. The reply to a call comes in the answer to its own request, so
-/// the border opens no connection to a peer, whatever address the peer names.
-/// So does the outcome of a [`call_into`](teatro::LocalCallInto): the router
-/// takes such a message as a call, for which it needs a grant to
-/// [call](teatro_router::authorize::Grant::call), and never learns where the outcome goes.
-///
-/// A silo outside has to call the border itself: a call another silo sent on
-/// for it may run, but its reply finds no way back, and its caller hears that
-/// there is none when the answer comes.
-///
-/// # Who a peer is
-///
-/// `listener` verifies the client's certificate against the `client_ca_root`
-/// of its settings, and turns away clients without one. The session gets it as
-/// [`Credentials`] that the [transport](Vouched::Transport) vouches for, for a
-/// plug such as the `CertificateAuthenticator` of
-/// `teatro-router-certificate`. They are also
-/// [protected against replays](Credentials::replay_protected): TLS keeps third
-/// parties from replaying a frame within a connection, and the server takes no
-/// early data (0-RTT), as [`Listener::serve_outside`] says.
-///
-/// The session is keyed by the digest of the client's own certificate
-/// ([`session_of`]). All connections with one certificate share it, and it does
-/// not close with any of them: it ends once it was idle for
-/// [`RouterConfig::session_idle`], when the certificate expires, or when the
-/// plug refuses it as the session has to
-/// [authenticate again](teatro_router::border::reauthenticate), also over connections that stay
-/// open. A peer that
-/// renews its certificate gets another session as it connects with the new one,
-/// and calls it made under the old one are still answered.
-///
-/// When a certificate expires is for the authentication plug to say, and so
-/// for the clock that one reads. `CertificateAuthenticator` reads the
-/// [`Clock`](teatro::Clock) of the silo, which must tell the time since the
-/// Unix epoch. The session then counts the time that was left on the clock of
-/// the silo's binding.
-///
-/// # What a peer can make the border hold
-///
-/// - Sessions, frames that wait for a plug, and messages admitted but not
-///   answered: [`RouterConfig`] bounds each, per shard or per session.
-/// - Requests open at once on a connection, handshakes that never end, and
-///   answers nobody reads when the server is to stop: [`OutsideConfig`].
-/// - The size of a frame:
-///   [`TonicConfig::max_message`](teatro_tonic::TonicConfig::max_message).
-/// - Connections are not bounded here. Limit them, for each source too, in
-///   front of the border.
-///
-/// The border does not apply the time to live that a frame carries, which may
-/// be shorter than its message's own, as when the peer's turn had a deadline.
-/// Inside the domain a message has the time to live of its type
-/// ([`Message::TTL`](teatro::Message::TTL)), counted anew from the border, so
-/// it may run after its peer stopped waiting. A peer that disconnects or stops
-/// waiting gets no answer. What the session admitted still runs, and gives its
-/// place back when it ends.
-///
-/// # What the peer's silo hears
-///
-/// | The router's answer | At the peer's silo |
-/// |---|---|
-/// | a reply, or that there is none | the same |
-/// | a one-way message was taken | nothing more |
-/// | [`Refusal::Draining`] | it looks the grain up again and sends the message there, until its time runs out: another border may take it |
-/// | any other [`Refusal`], or [`Answer::Undelivered`] | the call, or the outcome of a `call_into`, [was refused](teatro::CallError::Refused), and a one-way message is reported [refused](teatro::system::Loss::Refused): it never ran, and is not sent again |
-/// | [`Answer::NoReply`] | the call, or the outcome of a `call_into`, has [no reply](teatro::CallError::NoReply), and a one-way message is reported [lost](teatro::system::Loss::Lost): it may have run |
-///
-/// The peer's silo believes the border in this, as it does whoever hosts a
-/// grain: a border that says that a call was refused although it ran has its
-/// caller make it again.
-///
-/// The caller cannot tell one refusal from another. Its silo's link logs which
-/// it was, in one word, except for a `call_into`, whose refusal the border
-/// answers with a failed outcome.
-///
-/// The request of a `call_into` has no limit of its own at the peer's silo,
-/// so that an outcome made after the message's time to live still finds its
-/// way. When a connection breaks, or a status is not the router's, the grain
-/// hears that there is [no reply](teatro::CallError::NoReply), and the peer
-/// [silo](teatro_silo::Silo::undelivered) hears of the
-/// message. When the peer's silo itself drains while the request is open, its
-/// drain waits for the outcome, and is
-/// [cut short](teatro_silo::Drained::cut_short) if none came in time: if that
-/// silo then stops, the outcome is lost. A border that never answers holds
-/// such a message's place among those on their way to it.
-///
-/// # Stopping
-///
-/// [Drain](teatro_silo::Running::drain) the border silo while this still
-/// serves, then resolve `shutdown`: the server ends once it wrote the answers
-/// it owes, or [`OutsideConfig::shutdown_grace`] later, if a peer does not read
-/// them. See [`pin_sessions`](teatro_router::border::pin_sessions).
+/// The [crate page](crate) shows how to open a border, and says what a peer
+/// must present, what it hears and how to stop.
 ///
 /// # Errors
 ///
@@ -189,7 +394,7 @@ where
 ///
 /// The plugs of the border `B` say who may be let in this way. `listener`
 /// verifies the certificates as for [`serve`], the plug gets them as
-/// [there](serve#who-a-peer-is), and the peer's silo hears the same answers. The returned future reads the frames, and stays on the
+/// [there](crate#who-a-peer-is), and the peer's silo hears the same answers. The returned future reads the frames, and stays on the
 /// thread of the silo.
 ///
 /// `config` bounds the requests of one connection, and
