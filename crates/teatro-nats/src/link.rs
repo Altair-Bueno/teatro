@@ -87,11 +87,13 @@
 //!
 //! Everything a frame says besides its payload is in the headers of its
 //! message, `Teatro-Interface` and so on, and its trace in the standard
-//! `traceparent`. The body is the encoded message or reply alone. The answer
-//! to a frame has no body, only the header `Teatro-Receipt`. A frame with a
-//! header that is not understood, or given twice, is not taken. A trace that
-//! does not parse is only left out, and headers with unknown names are
-//! ignored.
+//! `traceparent`. The body is the encoded message or reply alone. The answer to
+//! a frame has no body, only the header `Teatro-Receipt`. A frame with a header
+//! that is not understood, or given twice, is not taken, with two exceptions. A
+//! trace that does not parse is only left out, and an error that is missing,
+//! unknown or given twice reads as
+//! [`CallError::NoReply`](teatro::messaging::CallError::NoReply): the call may
+//! have run. Headers with unknown names are ignored.
 
 use core::convert::Infallible;
 use core::fmt;

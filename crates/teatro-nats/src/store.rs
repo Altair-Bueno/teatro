@@ -121,16 +121,18 @@
 //! consumer behind for [`StoreConfig::scan_inactive_threshold`]. Markers of
 //! cleared grains count towards the limit of a page.
 //!
-//! A scan ends with the last entry written before its first page. A replica
-//! that lags, or a bucket made with a longer history, shows older values too. A
-//! page fails its turn when `JetStream` fails it, or after
-//! [`StoreConfig::scan_timeout`].
+//! A scan ends with the last entry written before its first page, so a grain
+//! saved while it runs is left out if it was not read yet. A grain may be found
+//! more than once, and by an older value: a replica may lag, and a bucket made
+//! with a longer history keeps older values. A page fails its turn when
+//! `JetStream` fails it, or after [`StoreConfig::scan_timeout`].
 //!
 //! # Entries and tags
 //!
 //! Every grain type shares the bucket. An entry is named after the fingerprint
-//! of the grain's interface, which leaves out the version, and its key,
-//! encoded with the codec and written in hex.
+//! of the grain's interface, which leaves out the version, and its key, encoded
+//! with the codec and written in hex. Reading values written by an earlier
+//! version of the grain is the codec's job.
 //!
 //! The [`ETag`] of a grain is the revision of its
 //! entry. Revisions grow across the whole bucket and are never used twice, so a

@@ -27,8 +27,11 @@
 //!     me: &Peer,
 //!     binding: &Tokio,
 //!     seed: Seed,
+//!     // This silo's own, such as the name of its pod: a silo starting under
+//!     // the name of another one supersedes it.
+//!     name: &str,
 //! ) -> Result<NatsDirectory<Peer, Postcard>, DirectoryError> {
-//!     let cluster = ClusterConfig::builder().name("shop-1").build();
+//!     let cluster = ClusterConfig::builder().name(name).build();
 //!     let settings = DirectoryConfig::builder()
 //!         .stream("shop-directory")
 //!         .prefix("shop.directory")
@@ -123,15 +126,18 @@
 //! Every silo may run a publisher, but only one publishes at a time; the others
 //! stand by and take over once its session ends. The directory remembers what
 //! was announced of every silo, so the next publisher announces what changed
-//! while none ran. So is the leaving of every silo whose joining a subscriber
-//! may have heard of. A silo that joined and left while none ran may be
-//! announced as both or not at all.
+//! while none ran. It also announces the leaving of every silo whose joining a
+//! subscriber may have heard of, whatever became of the silo that published the
+//! joining. A silo that joined and left while none ran may be announced as both
+//! or not at all.
 //!
 //! An event counts as published once the topic replied to it. Until then the
-//! publisher tries again every [`retry_every`](DirectoryConfig::retry_every),
-//! holding back the events after it. So an event may be published more than
-//! once: [presence](teatro::system::directory#presence) says how a subscriber
-//! drops repeats.
+//! publisher tries again, first after
+//! [`retry_every`](DirectoryConfig::retry_every) and then ever later, up to
+//! [`retry_max`](DirectoryConfig::retry_max), holding back the events after it.
+//! So an event may be published more than once:
+//! [presence](teatro::system::directory#presence) says how a subscriber drops
+//! repeats.
 //!
 //! A silo left when its session ended, not when it stopped answering: at once
 //! if it finished [draining](teatro_silo::lifecycle::Running::drain) or
@@ -146,7 +152,8 @@
 //! written only if it is still what the writer believes, so of several silos
 //! claiming a grain one wins.
 //!
-//! A session lasts longer than the silo's own lease by
+//! A session lasts longer than the silo's own lease, by its renewal period,
+//! [`coalesce`](DirectoryConfig::coalesce) and
 //! [`ttl_margin`](DirectoryConfig::ttl_margin), so a silo cut off from NATS
 //! stops its activations before another silo may claim them. By default it
 //! lasts 56 seconds after its last renewal, and so do the claims of a silo that
@@ -194,10 +201,11 @@
 //! the wrong silo for it is passed on by that silo.
 //!
 //! Nothing can be written while the stream has no leader, though its servers
-//! may be up. A silo that finishes draining meanwhile tries to end its session
-//! for up to a [`lease`](teatro_silo::ClusterConfig::lease), and only if no try
-//! succeeds is it told to have left when the session expires. Silos that keep
-//! running cannot renew their session either, and fence once their lease ends.
+//! may be up. No further change is announced until it has one again. A silo
+//! that finishes draining meanwhile tries to end its session for up to a
+//! [`lease`](teatro_silo::ClusterConfig::lease), and only if no try succeeds is
+//! it told to have left when the session expires. Silos that keep running
+//! cannot renew their session either, and fence once their lease ends.
 //!
 //! # Servers and limits
 //!
