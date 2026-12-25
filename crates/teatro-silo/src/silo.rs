@@ -407,6 +407,7 @@ pub use crate::context::Cx;
 pub use crate::context::Declined;
 pub use crate::context::Pending;
 pub use crate::context::Responder;
+pub use crate::handle::Held;
 use crate::host::Host;
 pub use crate::host::answer::Replying;
 

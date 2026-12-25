@@ -143,6 +143,7 @@ mod driver;
 pub mod fixed;
 mod flavor;
 mod growing;
+mod handle;
 mod held_back;
 pub mod host;
 mod lookout;
@@ -567,6 +568,8 @@ pub use silo::Client;
 pub use silo::Cx;
 #[doc(hidden)]
 pub use silo::Declined;
+#[doc(hidden)]
+pub use silo::Held;
 #[doc(hidden)]
 pub use silo::Pending;
 #[doc(hidden)]
