@@ -59,6 +59,8 @@ pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface
     /// The silo to leave out while another serves the grain: the peer that sent
     /// the message here, whether or not it was the first to send it, or, for
     /// one that this silo sent and that came back, the peer that refused it.
+    /// If the message is also `fresh`, this silo claims a virtual grain that it
+    /// may run, instead of asking the directory where to place it.
     pub from: Option<PeerOf<S>>,
     /// Whether giving the message up is no loss, so that no drain hears of its
     /// sender when it is dropped.

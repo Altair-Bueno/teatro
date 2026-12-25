@@ -611,6 +611,11 @@ pub struct HostConfig {
     pub location_ttl: Option<Duration>,
     /// Whether a silo that may host a grain claims it for itself when no
     /// silo holds it, rather than asking the directory where to place it.
+    ///
+    /// When this is off, the silo still claims the grain of a message that
+    /// another silo sent on to it, or would not take from it. The directory
+    /// might otherwise name that other silo again, as it goes on doing until
+    /// it heard that the silo drains.
     #[builder(default = true)]
     pub prefer_own_silo: bool,
 }
