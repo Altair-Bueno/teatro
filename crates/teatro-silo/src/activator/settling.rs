@@ -22,7 +22,7 @@ use crate::binding::Binding as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
 use crate::delivery::Need;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q> {
     /// Act on the directory's answer about `key`, if it answers what the slot
@@ -40,7 +40,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// of a drain before fail at once.
     pub(super) fn settle(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         Settled {
             key,
             settlement,
@@ -144,7 +144,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// when no other silo is named. Otherwise the others serve it.
     fn others(
         &self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: &I::Key,
         mut peers: Vec<PeerOf<S>>,
         leaves: bool,
@@ -166,7 +166,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// another silo: an earlier one, served after it, may stand.
     fn held(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         at: Whereabouts<PeerOf<S>>,
         parked: &[Asking<I, S, Q>],
@@ -213,7 +213,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// then does a draining silo claim anything.
     fn settle_draining(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         parked: Vec<Asking<I, S, Q>>,
         (previous, claim): Retained<I, S, Q>,
@@ -254,7 +254,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// rest.
     fn wake(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         claim: ClaimNumber,
         parked: Vec<Asking<I, S, Q>>,
@@ -288,7 +288,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// for the senders `parked`.
     pub(super) fn hand(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         claim: ClaimNumber,
         parked: Vec<Asking<I, S, Q>>,
@@ -302,7 +302,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// `previous`.
     pub(super) fn claim(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         parked: Vec<Asking<I, S, Q>>,
         previous: Option<Active<I, S, Q>>,

@@ -63,9 +63,9 @@
 //! use teatro::messaging::CallError;
 //! use teatro_router::beyond::{ReplaceRoutes, Routes, RoutesApi};
 //! use teatro_router::front::Reach;
-//! use teatro_silo::Held;
+//! use teatro_silo::SiloHandle;
 //!
-//! async fn change<S, P>(silo: &Held<S>, routes: Routes<P>) -> Result<(), CallError>
+//! async fn change<S, P>(silo: &SiloHandle<S>, routes: Routes<P>) -> Result<(), CallError>
 //! where
 //!     S: Reach<RoutesApi<P>, ReplaceRoutes<P>>,
 //!     P: Send + 'static,

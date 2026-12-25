@@ -365,7 +365,7 @@ use crate::binding::Silo;
 pub use crate::config::ClusterConfig;
 use crate::config::SiloConfig;
 pub use crate::growing::encode_growing;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::Host;
 use crate::host::Reply;
@@ -783,12 +783,12 @@ pub(crate) type Crossing<S> = (Fingerprint, BufferOf<S>, BufferOf<S>);
 /// took and must hand on to the silo holding the grain now: it hands the
 /// request back, with its encoding, or `None` when it never crosses silos.
 pub(crate) type Handover<I, S, R> =
-    fn(&Held<S>, &<I as GrainInterface>::Key, R) -> (R, Option<Crossing<S>>);
+    fn(&SiloHandle<S>, &<I as GrainInterface>::Key, R) -> (R, Option<Crossing<S>>);
 
 /// The [`Handover`] of grains of `I` hosted on `S`, which encodes a request
 /// of any interface the grain implements.
 pub(crate) fn hand_over<I, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     key: &I::Key,
     mail: crate::host::Mail<I, S>,
 ) -> (crate::host::Mail<I, S>, Option<Crossing<S>>)
@@ -1047,7 +1047,7 @@ impl<S: Silo> Network<S> {
 /// Finds the host of `J` on silo `S`, if the silo has one, so futures that
 /// move between threads hold a function rather than a reference.
 pub(crate) type Reach<J, S, R = <J as GrainInterface>::Request> =
-    fn(&Held<S>) -> Option<&Host<J, S, R>>;
+    fn(&SiloHandle<S>) -> Option<&Host<J, S, R>>;
 
 /// The host the silo routes `J` to.
 #[expect(
@@ -1055,7 +1055,7 @@ pub(crate) type Reach<J, S, R = <J as GrainInterface>::Request> =
     reason = "it is a `Reach`, whose other implementations may find no host"
 )]
 pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
 ) -> Option<&Host<J, S, crate::host::Mail<J, S>>> {
     Some(<S as crate::binding::Route<J>>::host(silo))
 }
@@ -1063,7 +1063,7 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
 /// The link that finds grains of `J` by their names, if the silo routes `J`
 /// over one.
 pub(crate) fn named<J: GrainInterface, S: crate::binding::Route<J>>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
 ) -> Option<&GrainLinks<S>> {
     <S as crate::binding::Route<J>>::grain_link(silo)
 }
@@ -1102,17 +1102,17 @@ pub(crate) const fn for_grain(kind: teatro::system::Kind) -> bool {
 }
 
 /// The silo's links.
-pub(crate) fn links<S: Silo>(silo: &Held<S>) -> Option<&Links<S>> {
+pub(crate) fn links<S: Silo>(silo: &SiloHandle<S>) -> Option<&Links<S>> {
     silo.network().map(|network| &network.links)
 }
 
 /// The silo's view of the directory.
-pub(crate) fn directory<S: Silo>(silo: &Held<S>) -> Option<&Directory<S>> {
+pub(crate) fn directory<S: Silo>(silo: &SiloHandle<S>) -> Option<&Directory<S>> {
     silo.network().map(|network| &network.directory)
 }
 
 /// The silo's calls grain.
-pub(crate) fn calls<S: Silo>(silo: &Held<S>) -> Option<&Host<CallsApi<S>, S>> {
+pub(crate) fn calls<S: Silo>(silo: &SiloHandle<S>) -> Option<&Host<CallsApi<S>, S>> {
     silo.network().map(|network| &network.calls)
 }
 
@@ -1149,7 +1149,7 @@ impl<S: Silo> fmt::Debug for Joining<S> {
 /// Which grains of an interface a silo advertises it may host, given the
 /// capabilities it hosts.
 pub(crate) type Eligibility<S> =
-    fn(&Held<S>, &CodecOf<S>, FrameSize) -> Vec<teatro::system::Eligible<BufferOf<S>>>;
+    fn(&SiloHandle<S>, &CodecOf<S>, FrameSize) -> Vec<teatro::system::Eligible<BufferOf<S>>>;
 
 pub use crate::flavor::SharedRoute;
 pub use crate::flavor::SharedSilo;

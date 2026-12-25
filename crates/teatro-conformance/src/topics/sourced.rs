@@ -26,10 +26,10 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::DrainConfig;
 use teatro_silo::HandedOut;
-use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::MemoryStores;
 use teatro_silo::NotStarted;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 use teatro_silo::StoredConfig;
 use teatro_silo::Undeliverable;
@@ -100,7 +100,7 @@ type Items<B> = <<B as Binding>::Channels as Channels>::Receiver<(u32, u32)>;
 
 /// Hand `item` of `stream` out from `silo` to the counters listening.
 fn hand_out<B: Binding + SpawnLocal>(
-    silo: &Held<Kit<B>>,
+    silo: &SiloHandle<Kit<B>>,
     stream: u32,
     item: u32,
 ) -> impl Future<Output = HandedOut> {
@@ -177,7 +177,7 @@ async fn cutting<B: Binding>(
 /// Hand `item` of `stream` out from `silo` until it is done, a few times.
 async fn done_in_the_end<B: Binding + SpawnLocal>(
     binding: &B,
-    silo: &Held<Kit<B>>,
+    silo: &SiloHandle<Kit<B>>,
     stream: u32,
     item: u32,
 ) -> bool {

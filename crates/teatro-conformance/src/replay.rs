@@ -67,7 +67,6 @@ use teatro_silo::Cx;
 use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -79,6 +78,7 @@ use teatro_silo::PoolConfig;
 use teatro_silo::Running;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Stored;
 use teatro_silo::StoredConfig;
@@ -615,7 +615,7 @@ impl<B: Binding> Silo for Archive<B> {
         Some(&self.codec)
     }
 
-    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<KitPeer>) {
+    fn undelivered(silo: &SiloHandle<Self>, lost: &Undeliverable<KitPeer>) {
         silo.tell(KEY, Event::Lost(lost.loss, lost.position));
     }
 }
@@ -819,7 +819,7 @@ type Wire<B> = (KitPeer, KitFrames<B>);
 
 /// A silo of a [`Reading`].
 struct Site<B: Binding> {
-    silo: Held<Archive<B>>,
+    silo: SiloHandle<Archive<B>>,
     client: Client<Archive<B>>,
     running: Running<Archive<B>>,
 }
@@ -868,7 +868,7 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
             events: events.clone(),
             orders: ordered,
         });
-        let mut first: Option<Held<Archive<B>>> = None;
+        let mut first: Option<SiloHandle<Archive<B>>> = None;
         let sites = peers.map(|me| {
             let mut boot = Boot::new();
             let config = claiming();
@@ -1109,7 +1109,7 @@ fn claiming() -> ClusterConfig {
 /// that tells its sender whether the silo took it. The silo misses those that
 /// `misses` names, whose sender is told that it took them.
 fn read<B, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     mut frames: KitInbox<B>,
     mut misses: impl FnMut(&KitFrame) -> bool + 'static,
 ) where

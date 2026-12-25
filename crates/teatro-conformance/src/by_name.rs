@@ -52,7 +52,6 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -65,6 +64,7 @@ use teatro_silo::Running;
 use teatro_silo::Seed;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Undeliverable;
 use teatro_silo::cluster::GrainLinks;
@@ -364,7 +364,7 @@ impl<B: Binding> Silo for Node<B> {
         self.network.as_ref()
     }
 
-    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<KitPeer>) {
+    fn undelivered(silo: &SiloHandle<Self>, lost: &Undeliverable<KitPeer>) {
         let _test_gone = B::Channels::try_send(&silo.lost, (silo.me, lost.loss));
     }
 }
@@ -436,7 +436,7 @@ const CALLER: Plan = Plan {
 /// A silo started in a [`Town`].
 struct Site<B: Binding> {
     me: KitPeer,
-    silo: Held<Node<B>>,
+    silo: SiloHandle<Node<B>>,
     client: Client<Node<B>>,
     running: Running<Node<B>>,
 }
@@ -452,7 +452,7 @@ struct Town<B: Binding> {
     frames: Vec<(KitPeer, KitInbox<B>)>,
     /// Ends the reader of a silo's frames.
     readers: Vec<(KitPeer, Sender<B, ()>)>,
-    first: Option<Held<Node<B>>>,
+    first: Option<SiloHandle<Node<B>>>,
     cluster: ClusterConfig,
     /// After how long without a message a note retires.
     idle: Option<Duration>,
@@ -801,7 +801,7 @@ impl<B: Binding + SpawnLocal> Site<B> {
 /// that tells its sender whether the silo took it, until `ended` hears of it.
 /// A silo that hangs answers none.
 fn read<B: Binding + SpawnLocal>(
-    silo: &Held<Node<B>>,
+    silo: &SiloHandle<Node<B>>,
     mut frames: KitInbox<B>,
     mut ended: Receiver<B, ()>,
 ) {

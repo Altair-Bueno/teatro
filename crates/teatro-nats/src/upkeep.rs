@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use bytes::Bytes;
 use teatro_silo::Binding as _;
-use teatro_silo::Held;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 use teatro_silo::fatal;
 
 use crate::ledger::Ledger;
@@ -44,7 +44,7 @@ impl Upkeep {
     /// ended sessions left, waiting on `silo`'s clock. Runs until dropped, and
     /// keeps the silo until then, also once that has stopped. A panic in it
     /// ends the process.
-    pub async fn run<S: Silo>(self, silo: Held<S>) {
+    pub async fn run<S: Silo>(self, silo: SiloHandle<S>) {
         fatal("the NATS upkeep", self.sweep(&*silo)).await;
     }
 

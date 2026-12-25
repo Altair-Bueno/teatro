@@ -6,7 +6,7 @@ use teatro::GrainInterface;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::delivery::refuse;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -14,7 +14,10 @@ use crate::host::Inbox;
 
 /// Refuse `envelope`, whose turn never began. An attempt goes unanswered, as
 /// whoever keeps its messages tries again.
-pub(crate) fn forgo<I: GrainInterface, S: Silo, R>(silo: &Held<S>, envelope: Envelope<I, S, R>) {
+pub(crate) fn forgo<I: GrainInterface, S: Silo, R>(
+    silo: &SiloHandle<S>,
+    envelope: Envelope<I, S, R>,
+) {
     if !envelope.is_attempt() {
         refuse(silo, envelope);
     }
@@ -24,7 +27,7 @@ pub(crate) fn forgo<I: GrainInterface, S: Silo, R>(silo: &Held<S>, envelope: Env
 /// has room for, and did not send yet, is not among that: it stays in the
 /// channel, unheard of, for as long as any sender of it lives.
 pub(crate) fn forgo_all<I: GrainInterface, S: Silo, R: 'static>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     inbox: &mut Inbox<I, S, R>,
 ) {
     ChannelsOf::<S>::close(inbox);
@@ -47,7 +50,7 @@ pub(crate) struct Unread<I: GrainInterface, S: Silo, R: 'static> {
 }
 
 impl<I: GrainInterface, S: Silo, R: 'static> Unread<I, S, R> {
-    pub(crate) fn new(silo: &Held<S>, inbox: Inbox<I, S, R>) -> Self {
+    pub(crate) fn new(silo: &SiloHandle<S>, inbox: Inbox<I, S, R>) -> Self {
         Self {
             silo: silo.waiting(),
             inbox,
@@ -69,13 +72,13 @@ impl<I: GrainInterface, S: Silo, R: 'static> Drop for Unread<I, S, R> {
 /// handed on. It is refused when this is dropped. It borrows the silo of the
 /// running task that holds it.
 pub(crate) struct Unrun<'a, I: GrainInterface, S: Silo, R> {
-    silo: &'a Held<S>,
+    silo: &'a SiloHandle<S>,
     /// `None` once it was [taken](Self::take).
     envelope: Option<Envelope<I, S, R>>,
 }
 
 impl<'a, I: GrainInterface, S: Silo, R> Unrun<'a, I, S, R> {
-    pub(crate) const fn new(silo: &'a Held<S>, envelope: Envelope<I, S, R>) -> Self {
+    pub(crate) const fn new(silo: &'a SiloHandle<S>, envelope: Envelope<I, S, R>) -> Self {
         Self {
             silo,
             envelope: Some(envelope),

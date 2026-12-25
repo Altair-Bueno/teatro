@@ -65,7 +65,7 @@ use crate::flavor::Job;
 use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::SharedRoute;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
@@ -84,7 +84,7 @@ use crate::spawner::try_spawn_detached;
 /// outcome is [`Told::Missed`] only once the clock is gone, as after the tasks
 /// of the silo ended: a drain may run this outside of them, where the grain
 /// would never answer and the sleep may end at once.
-async fn tell_until<S, T>(silo: &Held<S>, wake: &T::Wake, retry: Duration) -> Told
+async fn tell_until<S, T>(silo: &SiloHandle<S>, wake: &T::Wake, retry: Duration) -> Told
 where
     S: Route<ClockApi<T>>,
     T: Posts<S>,
@@ -106,7 +106,7 @@ async fn until_ended<C: Channels>(mut ended: C::Receiver<()>) {
 /// Wait until `at`, or until poked: `false` once the clock is gone, also when
 /// `at` has passed.
 async fn sleep_until<S: Silo, T: ClockFlavor>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     at: Option<Duration>,
     steered: &mut <ChannelsOf<S> as Channels>::Receiver<Steer<T>>,
 ) -> bool {
@@ -168,7 +168,7 @@ impl<F, S: Route<ClockApi<F>>> Posts<S> for F where
 
 /// Post `msg` to the silo's clock, again after each `retry` until the clock
 /// had room for it, which takes it once, or is gone, which drops it.
-async fn post_until<F, S, M>(silo: &Held<S>, mut msg: M, retry: Duration)
+async fn post_until<F, S, M>(silo: &SiloHandle<S>, mut msg: M, retry: Duration)
 where
     S: Route<ClockApi<F>>,
     F: Posts<S>,
@@ -185,7 +185,7 @@ where
 }
 
 /// Whether the silo's clock takes no message any more.
-fn gone<F: ClockFlavor, S: Route<ClockApi<F>>>(silo: &Held<S>) -> bool {
+fn gone<F: ClockFlavor, S: Route<ClockApi<F>>>(silo: &SiloHandle<S>) -> bool {
     <S as Route<ClockApi<F>>>::host(silo)
         .mailbox(silo, &())
         .and_then(ChannelsOf::<S>::room)
@@ -194,7 +194,7 @@ fn gone<F: ClockFlavor, S: Route<ClockApi<F>>>(silo: &Held<S>) -> bool {
 
 /// Tell the silo's clock that the grain of `wake` did not answer, again after
 /// each `retry` until the clock had room for it or is gone.
-pub(crate) async fn missed<F, S>(silo: &Held<S>, wake: Box<F::Wake>, retry: Duration)
+pub(crate) async fn missed<F, S>(silo: &SiloHandle<S>, wake: Box<F::Wake>, retry: Duration)
 where
     S: Route<ClockApi<F>>,
     F: Posts<S>,
@@ -353,7 +353,7 @@ trait Starts<S: Route<ClockApi<Self>>>:
     /// not take it. It is the clock's own loop, so that a panic in it ends the
     /// process, as one in a turn does.
     fn start_sleeper(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         steered: <ChannelsOf<S> as Channels>::Receiver<Steer<Self>>,
         alive: <ChannelsOf<S> as Channels>::Sender<()>,
         retry: Duration,
@@ -380,7 +380,7 @@ impl<F, S: Route<ClockApi<F>>> Starts<S> for F where
 trait Drains<S: Route<ClockApi<Self>>>: Posts<S> {
     /// [`hand_over`] to the drain that reads `handed`.
     fn hands_over(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         handed: <ChannelsOf<S> as Channels>::Sender<Vec<Self::Boxed<()>>>,
     ) -> Box<Self::HandOver>;
 
@@ -393,7 +393,7 @@ where
     S: Route<ClockApi<Self>> + Route<SpawnApi<LocalTask>>,
 {
     fn hands_over(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         handed: <ChannelsOf<S> as Channels>::Sender<Vec<LocalTask>>,
     ) -> Box<<Self as ClockFlavor>::HandOver> {
         let silo = silo.waiting();
@@ -416,7 +416,7 @@ where
     <ChannelsOf<S> as Channels>::Sender<Vec<SendTask>>: Send,
 {
     fn hands_over(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         handed: <ChannelsOf<S> as Channels>::Sender<Vec<SendTask>>,
     ) -> Box<<Self as ClockFlavor>::HandOver> {
         let silo = silo.waiting();
@@ -436,7 +436,7 @@ where
 /// drain what it is to wait for: what ends with the clock's sleeper, and that
 /// task when the spawner did not take it.
 fn hand_over<F, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     handed: &<ChannelsOf<S> as Channels>::Sender<Vec<F::Boxed<()>>>,
     Flushed { due, sleeper }: Flushed<F>,
 ) where
@@ -480,7 +480,7 @@ where
 /// Wait until the silo's flushed clock holds no grain, or until `until`, and
 /// tell how many grains were lost with their state. A clock without room is
 /// asked again after each `retry`.
-async fn settled<F, S>(silo: &Held<S>, until: Option<Duration>, retry: Duration) -> Drained
+async fn settled<F, S>(silo: &SiloHandle<S>, until: Option<Duration>, retry: Duration) -> Drained
 where
     S: Route<ClockApi<F>>,
     F: Drains<S>,
@@ -527,7 +527,7 @@ where
 /// Flush the silo's clock, have every grain it woke told, each as soon as it
 /// can be, and wait until its sleeper ended. A clock without room is asked
 /// again after each `retry`.
-async fn flush<F, S>(silo: &Held<S>, retry: Duration)
+async fn flush<F, S>(silo: &SiloHandle<S>, retry: Duration)
 where
     S: Route<ClockApi<F>>,
     F: Drains<S>,
@@ -606,11 +606,11 @@ pub(crate) mod local {
 /// How a clock on silo `S` answers `M`, within its turn. Every message of
 /// [`ClockApi`] is one of these.
 trait Takes<M: Message, S: Silo> {
-    fn take(&mut self, msg: M, silo: &Held<S>) -> M::Reply;
+    fn take(&mut self, msg: M, silo: &SiloHandle<S>) -> M::Reply;
 }
 
 impl<F: Starts<S>, S: Route<ClockApi<F>>> Takes<Flush<F>, S> for Clock<F, ChannelsOf<S>> {
-    fn take(&mut self, flush: Flush<F>, silo: &Held<S>) {
+    fn take(&mut self, flush: Flush<F>, silo: &SiloHandle<S>) {
         let retry = self.retry;
         let (wakes, ended) = self.flush();
         let due = wakes
@@ -630,13 +630,13 @@ impl<F: Starts<S>, S: Route<ClockApi<F>>> Takes<Flush<F>, S> for Clock<F, Channe
 }
 
 impl<F: ClockFlavor, S: Silo> Takes<Ended<F>, S> for Clock<F, ChannelsOf<S>> {
-    fn take(&mut self, ended: Ended<F>, _: &Held<S>) {
+    fn take(&mut self, ended: Ended<F>, _: &SiloHandle<S>) {
         self.ended(&ended);
     }
 }
 
 impl<F: ClockFlavor, S: Silo> Takes<Settle<F>, S> for Clock<F, ChannelsOf<S>> {
-    fn take(&mut self, Settle { told }: Settle<F>, _: &Held<S>) {
+    fn take(&mut self, Settle { told }: Settle<F>, _: &SiloHandle<S>) {
         self.settle_for(told);
     }
 }
@@ -646,7 +646,7 @@ where
     F: Starts<S>,
     S: Route<ClockApi<F>> + Route<SpawnApi<F::Boxed<()>>>,
 {
-    fn take(&mut self, Missed { wake }: Missed<F>, silo: &Held<S>) {
+    fn take(&mut self, Missed { wake }: Missed<F>, silo: &SiloHandle<S>) {
         let retry = self.retry;
         if self.missed(silo.binding().now(), &*wake) {
             self.poke(|steered, alive| F::start_sleeper(silo, steered, alive, retry));
@@ -659,7 +659,7 @@ where
     F: Starts<S>,
     S: Route<ClockApi<F>> + Route<SpawnApi<F::Boxed<()>>>,
 {
-    fn take(&mut self, wake: WakeAt<F>, silo: &Held<S>) -> Result<(), ClockFull> {
+    fn take(&mut self, wake: WakeAt<F>, silo: &SiloHandle<S>) -> Result<(), ClockFull> {
         let retry = self.retry;
         if self.flushed {
             return self.wake_flushed(wake, |asking, wake| {
@@ -683,7 +683,7 @@ where
     F: Starts<S>,
     S: Route<ClockApi<F>> + Route<SpawnApi<F::Boxed<()>>>,
 {
-    fn take(&mut self, Tick: Tick, silo: &Held<S>) {
+    fn take(&mut self, Tick: Tick, silo: &SiloHandle<S>) {
         let retry = self.retry;
         self.tick(silo.binding().now(), |steered, alive| {
             F::start_sleeper(silo, steered, alive, retry)
@@ -692,13 +692,13 @@ where
 }
 
 impl<F: ClockFlavor, S: Silo> Takes<Slots, S> for Clock<F, ChannelsOf<S>> {
-    fn take(&mut self, Slots: Slots, _: &Held<S>) -> usize {
+    fn take(&mut self, Slots: Slots, _: &SiloHandle<S>) -> usize {
         self.index.len()
     }
 }
 
 impl<F: ClockFlavor, S: Silo> Takes<Sleeping, S> for Clock<F, ChannelsOf<S>> {
-    fn take(&mut self, Sleeping: Sleeping, _: &Held<S>) -> bool {
+    fn take(&mut self, Sleeping: Sleeping, _: &SiloHandle<S>) -> bool {
         self.sleeping()
     }
 }

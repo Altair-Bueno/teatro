@@ -44,7 +44,7 @@ use crate::delivery::turn::Lent;
 use crate::delivery::turn::Turn;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Sink;
@@ -133,7 +133,7 @@ impl<F> Delivery<F> {
     /// it. A one-way message without an id gets one, and keeps the
     /// instant at which it is given up while it waits for its grain.
     pub(crate) async fn hand<S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         peer: PeerOf<S>,
         mut frame: Frame<BufferOf<S>, PeerOf<S>>,
         until: Duration,
@@ -187,7 +187,7 @@ impl<F> Delivery<F> {
     /// [`hand`](Self::hand), for a frame that holds a place, if it boards, and whose
     /// header says what was left of its times at `stamped`, on any [`Way`].
     async fn depart<S, W>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         way: W,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         stamped: Duration,
@@ -301,7 +301,7 @@ impl<S: Silo> Terms<S> {
     }
 
     /// Those of a message sent now that no caller awaits.
-    pub(super) fn one_way(silo: &Held<S>, deadline: Option<Duration>) -> Self {
+    pub(super) fn one_way(silo: &SiloHandle<S>, deadline: Option<Duration>) -> Self {
         Self {
             deadline,
             ends: None,
@@ -343,7 +343,7 @@ impl<F> Delivery<F> {
     /// message for a place if it has no turn. A call registers where
     /// its reply goes before its frame leaves.
     pub(super) async fn transmit<S, J, M, W>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         way: W,
         key: J::Key,
         msg: M,
@@ -391,7 +391,7 @@ impl<F> Delivery<F> {
         reason = "every argument is part of the message and none belongs with another"
     )]
     pub(super) async fn transmit_encoded<S, W>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         way: W,
         (interface, version, message): (Fingerprint, u16, Fingerprint),
         mut key: BufferOf<S>,

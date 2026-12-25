@@ -64,7 +64,7 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::SendSilo;
 use crate::flavor::Shared;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
@@ -150,7 +150,7 @@ pub(super) fn answer_frame<S: Silo>(
 /// [`fenced_retry`](crate::ClusterConfig::fenced_retry) at
 /// least; why the frame is given up when `deadline` came first.
 pub(super) async fn rest<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     attempt: Attempt,
     deadline: Option<Duration>,
 ) -> Result<(), Loss> {
@@ -265,7 +265,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// they say. What is offered comes with its `turn`, which is left
     /// there when it did not leave.
     async fn transmit(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         peer: PeerOf<S>,
         mut frame: Frame<BufferOf<S>, PeerOf<S>>,
         times: Times,
@@ -282,7 +282,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// hold the grain `at`; when its link never confirmed taking the
     /// frame, the silo forgets that.
     pub(super) async fn transmit_to<I>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         (holder, at): (PeerOf<S>, I::Key),
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         times: Times,
@@ -306,7 +306,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// without leave to wait. Fails with why it did not go when `holder`, known
     /// to hold the grain `at`, did not take it.
     pub(super) async fn forward<I>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         origin: PeerOf<S>,
         (holder, at): (PeerOf<S>, I::Key),
         mut frame: Frame<BufferOf<S>, PeerOf<S>>,
@@ -356,7 +356,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// ingress when `peer` is this silo, telling `receipt` whether that took
     /// it.
     pub(super) fn send_frame(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         peer: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Sink<S>,
@@ -373,7 +373,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// however long the task waits for room before it runs. When this silo
     /// retries it, `learns` hears where the directory says its grain is.
     pub(super) fn relay(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Sink<S>,
@@ -493,7 +493,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// tells whoever waits, or else this silo [does](Self::abandon). What was
     /// offered gives its turn back.
     pub(super) async fn overdue(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         (attempt, times): (Attempt, Times),
@@ -526,7 +526,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// `continuation` names, that no reply comes and whether the call may
     /// have run, which drains wait for through `held`.
     async fn abandon(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         header: Header,
         origin: PeerOf<S>,
         continuation: Option<Continuation<BufferOf<S>>>,
@@ -561,7 +561,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// the directory's answer.
     /// A retried frame waits first, as its attempt says.
     async fn relay_to(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         (attempt, times, learns): (Attempt, Times, Option<Relocate<S>>),
@@ -608,7 +608,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// why it did not leave, and whether it is worth trying again later:
     /// then the `turn` of what is offered is still there.
     async fn relay_once(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         from: PeerOf<S>,
         mut frame: Frame<BufferOf<S>, PeerOf<S>>,
         times: Times,
@@ -700,7 +700,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// that takes nothing any more, as the silo stopped, keeps nothing either:
     /// then it is [lost](lose_returned).
     pub(super) async fn keep_again(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         mut retry: Retry<BufferOf<S>, PeerOf<S>>,
         times: Times,
         held: Hold<S>,

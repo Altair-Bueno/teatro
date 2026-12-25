@@ -85,7 +85,7 @@ duplicate! {
     ]
     impl<B: Binding> Query<message, Asking<B>> for SlowDirectory {
         async fn query(&self, msg: message, cx: &mut Asking<B>) -> Result<answer, NoReply> {
-            let silo = cx.share_silo();
+            let silo = cx.silo_handle();
             let binding = silo.binding();
             binding.sleep(before).await;
             let answered = Handle::handle(&mut KitDirectory::new(self.me), msg, cx).await;

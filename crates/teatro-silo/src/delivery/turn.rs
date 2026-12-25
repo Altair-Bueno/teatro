@@ -10,7 +10,7 @@ use crate::cluster::PeerOf;
 use crate::delivery::Delivery;
 use crate::delivery::loss::refused;
 use crate::flavor::Crosses;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -31,7 +31,7 @@ type CallOf<S> = teatro::system::CallId<PeerOf<S>>;
 
 impl<S: Silo> Turn<S> {
     /// The turn of `call`, which waits for room until `ends` at most.
-    pub(crate) fn of(silo: &Held<S>, call: CallOf<S>, ends: Duration) -> Self {
+    pub(crate) fn of(silo: &SiloHandle<S>, call: CallOf<S>, ends: Duration) -> Self {
         Self {
             silo: silo.waiting(),
             call: Some(call),
@@ -130,7 +130,7 @@ impl<S: Silo> Drop for Lent<S> {
 /// Give back, without waiting, the turn of `call`, as [`give_back`](crate::delivery::place::give_back) does with
 /// a place, or tell that nobody will know how the call fared if it is `lost`.
 /// Whoever has the turn does so once, and the channel has room for that.
-fn free<S: Silo>(silo: &Held<S>, call: CallOf<S>, lost: bool) {
+fn free<S: Silo>(silo: &SiloHandle<S>, call: CallOf<S>, lost: bool) {
     if silo
         .network()
         .is_some_and(|network| network.landing.free(call, lost))
@@ -142,7 +142,7 @@ fn free<S: Silo>(silo: &Held<S>, call: CallOf<S>, lost: bool) {
 /// Have the calls grain go on with what came back, and with its queues,
 /// without waiting, unless its mailbox is full, which already holds its next
 /// turn.
-pub(crate) fn nudge<S: Silo>(silo: &Held<S>) {
+pub(crate) fn nudge<S: Silo>(silo: &SiloHandle<S>) {
     let Some(network) = silo.network() else {
         return;
     };
@@ -156,7 +156,7 @@ pub(crate) fn nudge<S: Silo>(silo: &Held<S>) {
 impl<F> Delivery<F> {
     /// Give back the `turn` of what does not leave on it, and expect the
     /// reply of a call no more, as it comes another way or never.
-    pub(super) async fn step_aside<S>(silo: &Held<S>, turn: Turn<S>)
+    pub(super) async fn step_aside<S>(silo: &SiloHandle<S>, turn: Turn<S>)
     where
         S: Silo,
         F: Crosses<S>,

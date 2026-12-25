@@ -72,7 +72,7 @@ use crate::cluster::Unencoded;
 use crate::config::Locating;
 use crate::config::SiloConfig;
 use crate::delivery::Need;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::DeadlineReceiver;
 use crate::host::Done;
@@ -144,12 +144,12 @@ impl Silo for Node {
 
 type Wires = ChannelsOf<Node>;
 
-pub(crate) fn node() -> Held<Node> {
+pub(crate) fn node() -> SiloHandle<Node> {
     node_at(NOW)
 }
 
 /// A silo whose clock stands at `now`.
-pub(crate) fn node_at(now: Duration) -> Held<Node> {
+pub(crate) fn node_at(now: Duration) -> SiloHandle<Node> {
     node_with_aside(now).0
 }
 
@@ -167,20 +167,20 @@ pub(crate) struct Ends {
 
 /// A silo whose clock stands at `now`, and what it hands to its ingress itself,
 /// for which there is room for one at a time.
-pub(crate) fn node_with_aside(now: Duration) -> (Held<Node>, Ingress) {
+pub(crate) fn node_with_aside(now: Duration) -> (SiloHandle<Node>, Ingress) {
     let (node, ends) = node_with_ends(now);
     (node, ends.aside)
 }
 
 /// A silo whose clock stands at `now`, and the far ends of what it writes.
-pub(crate) fn node_with_ends(now: Duration) -> (Held<Node>, Ends) {
+pub(crate) fn node_with_ends(now: Duration) -> (SiloHandle<Node>, Ends) {
     let (alarm, _) = Wires::channel(Capacity::ONE);
     let (landing, _, turns) = crate::cluster::Landing::open(Capacity::ONE);
     let (serving, _) = Wires::channel(Capacity::ONE);
     let (outlasted, _) = Wires::channel(Capacity::ONE);
     let (aside, handed) = Wires::channel(Capacity::ONE);
     let (overflow, overflowing) = Wires::channel(Capacity::ONE);
-    let node = Held::share(Node {
+    let node = SiloHandle::share(Node {
         binding: Still(now),
         config: SiloConfig::default(),
         network: Some(Network {
@@ -212,8 +212,8 @@ pub(crate) fn node_with_ends(now: Duration) -> (Held<Node>, Ends) {
 }
 
 /// A silo without a network.
-fn alone() -> Held<Node> {
-    Held::share(Node {
+fn alone() -> SiloHandle<Node> {
+    SiloHandle::share(Node {
         binding: Still(NOW),
         config: SiloConfig::default(),
         network: None,
@@ -464,7 +464,7 @@ enum Leaving {
 }
 
 struct World {
-    silo: Held<Node>,
+    silo: SiloHandle<Node>,
     activator: Activator<ModelApi, Node, (), u32>,
     _fences: StandingSender<Node>,
     /// The silo holding the grain, and under which claim.
@@ -525,7 +525,7 @@ struct World {
 }
 
 impl World {
-    fn new(silo: &Held<Node>, prefer_own_silo: bool, left: Budget) -> Self {
+    fn new(silo: &SiloHandle<Node>, prefer_own_silo: bool, left: Budget) -> Self {
         let (fences, standings) = Wires::channel(Capacity::Unbounded);
         let (asker, _) = Wires::channel(Capacity::ONE);
         let locating = Locating {
@@ -1603,7 +1603,7 @@ fn listed<E: core::fmt::Debug>(events: &[E]) -> String {
 /// way also what is left once every activation ended. From a state seen
 /// before, an order goes on as from there.
 struct Explorer {
-    silo: Held<Node>,
+    silo: SiloHandle<Node>,
     prefer_own_silo: bool,
     budget: Budget,
     /// How many orders lead on from each state.
@@ -1889,7 +1889,7 @@ fn hired() -> Activator<ModelApi, Node, (), u32> {
 /// that a peer sent and that can wait until `foreign`, when given.
 fn sent(
     activator: &mut Activator<ModelApi, Node, (), u32>,
-    silo: &Held<Node>,
+    silo: &SiloHandle<Node>,
     foreign: Option<Duration>,
 ) -> (Plan<ModelApi, Node, u32>, Resolution<ModelApi, Node, u32>) {
     let (reply, answer) = Wires::channel(Capacity::ONE);

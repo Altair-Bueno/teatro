@@ -31,7 +31,7 @@ use crate::cluster::Undeliverable;
 use crate::crash::fatal_call;
 use crate::delivery::Need;
 use crate::delivery::Turn;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Owed;
@@ -41,7 +41,7 @@ use crate::host::Sink;
 /// How this silo knows the call that `header` describes, made by `origin`, or
 /// the one-way message that it `sent`, whoever sent that first.
 pub(super) fn call_of<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     (header, sent): (&Header, Option<OneWayId>),
     origin: &PeerOf<S>,
 ) -> Option<CallId<PeerOf<S>>> {
@@ -65,7 +65,7 @@ pub(super) fn call_of<S: Silo>(
 /// The turn of what [`call_of`] knows, if it is offered, for a header read
 /// just now: later, [`turn_until`] takes the end it had then.
 pub(crate) fn turn_of<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     (header, sent): (&Header, Option<OneWayId>),
     origin: &PeerOf<S>,
 ) -> Option<Turn<S>> {
@@ -76,7 +76,7 @@ pub(crate) fn turn_of<S: Silo>(
 /// The turn of what [`call_of`] knows, whose leave ends at `ends` if it is
 /// offered.
 pub(super) fn turn_until<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     (header, sent): (&Header, Option<OneWayId>),
     origin: &PeerOf<S>,
     ends: Option<Duration>,
@@ -132,7 +132,7 @@ pub(crate) fn decline<S: Silo>(receipt: Sink<S>, why: crate::Declined) {
 /// reminder grain sends it again, or tells of the reminder it gives up. One
 /// that could not be decoded is told of, as nobody else says so.
 pub(crate) fn lose<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     header: Header,
     origin: Option<PeerOf<S>>,
     (need, loss): (Need, Loss),
@@ -151,7 +151,7 @@ pub(crate) fn lose<S: Silo>(
 /// again. A call made here whose grain had no room is not told of: whoever made
 /// it hears that it did not run or has no reply, and nobody else has to.
 pub(crate) fn lose_returned<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     from: &PeerOf<S>,
     frame: &Frame<BufferOf<S>, PeerOf<S>>,
     loss: Loss,
@@ -167,7 +167,7 @@ pub(crate) fn lose_returned<S: Silo>(
 
 /// [`lose`], with all that is known of the message.
 pub(crate) fn undelivered<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     need: Need,
     given_up: &Undeliverable<PeerOf<S>>,
     to: Option<(&'static str, &dyn fmt::Debug)>,
@@ -194,7 +194,7 @@ pub(crate) fn undelivered<S: Silo>(
 /// [`lose`] says, whoever waits on `sink` for its outcome learns whether it
 /// may have run, and its sender, on `receipt`, that the silo is done with it.
 pub(super) fn give_up<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     (header, origin): (Header, &PeerOf<S>),
     (need, loss): (Need, Loss),
     sink: Sink<S>,
@@ -254,7 +254,7 @@ pub(crate) const fn sender<S: Silo>(_: &S) -> Option<TraceContext> {
 /// reaches its grain here, or the silo holding it. `false` when the silo has
 /// no network, or its binding, which may bound even unbounded channels, no
 /// room now.
-pub(crate) fn route<S: Silo>(silo: &Held<S>, frame: Frame<BufferOf<S>, PeerOf<S>>) -> bool {
+pub(crate) fn route<S: Silo>(silo: &SiloHandle<S>, frame: Frame<BufferOf<S>, PeerOf<S>>) -> bool {
     route_for(silo, frame, Sink::ignore())
 }
 
@@ -262,7 +262,7 @@ pub(crate) fn route<S: Silo>(silo: &Held<S>, frame: Frame<BufferOf<S>, PeerOf<S>
 /// grain's mailbox holds it, or the link of the silo holding the grain took
 /// it.
 pub(super) fn route_for<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     frame: Frame<BufferOf<S>, PeerOf<S>>,
     receipt: Sink<S>,
 ) -> bool {
@@ -280,7 +280,7 @@ pub(super) fn route_for<S: Silo>(
 /// link took it, and hear that it was lost when the binding, which may bound
 /// even unbounded channels, has no room now.
 pub(super) fn respond<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     to: PeerOf<S>,
     frame: Frame<BufferOf<S>, PeerOf<S>>,
     owed: Owed<S>,

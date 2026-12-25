@@ -258,8 +258,8 @@ use teatro_router::front::SessionKey;
 use teatro_router::front::shard_of;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
-use teatro_silo::Held;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 
 /// The header naming the token a request's token replaces.
 pub const REFRESHES: &str = "teatro-refreshes";
@@ -298,7 +298,7 @@ impl<S, B: 'static> Front<B> for S where
 }
 
 struct Shared<S: Silo> {
-    silo: Held<S>,
+    silo: SiloHandle<S>,
     router: RouterConfig,
     exports: Arc<Exports<S>>,
 }
@@ -321,7 +321,7 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 /// that ends once its connections did, as with `with_graceful_shutdown` of
 /// `axum::serve`, holds it no longer after that.
 pub fn front<B: 'static, S: Front<B>>(
-    silo: Held<S>,
+    silo: SiloHandle<S>,
     router: RouterConfig,
     exports: Arc<Exports<S>>,
     config: HttpConfig,

@@ -44,7 +44,7 @@ use crate::delivery::times::wait_out;
 use crate::delivery::turn::Turn;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::held_back::HeldBack;
 use crate::held_back::Unrouted;
 use crate::host::ChannelsOf;
@@ -72,7 +72,7 @@ impl<F> Delivery<F> {
     /// knows no silo for the grain any more, or does not answer.
     /// One that may have run is not sent again.
     pub(crate) async fn call_unrouted<S, M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         (interface, version): (Fingerprint, u16),
         key: BufferOf<S>,
         payload: BufferOf<S>,
@@ -168,7 +168,7 @@ impl<F> Delivery<F> {
     /// Where the directory says the grain `key` of the interface and
     /// version given lives, if it answers until `ends`.
     pub(crate) async fn located<S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         (interface, version): (Fingerprint, u16),
         key: BufferOf<S>,
         ends: Duration,
@@ -200,7 +200,7 @@ impl<F> Delivery<F> {
     /// nowhere if the grain did not take it. Without word of that until
     /// `ends`, it may have. `to` is as for [`transmit_encoded`](Self::transmit_encoded).
     async fn enter<S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         me: PeerOf<S>,
         (interface, version, message): (Fingerprint, u16, Fingerprint),
         (key, payload): (BufferOf<S>, BufferOf<S>),
@@ -281,7 +281,7 @@ impl<F> Delivery<F> {
     /// it as `loss`. So it does at once when the ingress takes nothing any
     /// more, as the silo stopped.
     pub(crate) async fn retry<S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         (wait, at_once): (Duration, bool),
@@ -315,7 +315,7 @@ impl<F> Delivery<F> {
     /// the link to that silo if it is another one, and a drain waits
     /// for that.
     pub(crate) async fn unanswered<S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         origin: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
     ) where

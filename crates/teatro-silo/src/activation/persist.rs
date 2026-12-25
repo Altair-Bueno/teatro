@@ -31,7 +31,7 @@ use crate::context::Called;
 use crate::crash::fatal_call;
 use crate::delivery::Delivery;
 use crate::flavor::Reaches;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
@@ -58,7 +58,7 @@ where
         skip_all,
         fields(grain = Of::<G>::NAME, key = ?id.key(), request = M::NAME),
     ))]
-    async fn ask<M>(silo: &Held<S>, id: &GrainId<Of<G>>, msg: M) -> Result<M::Reply, NoReply>
+    async fn ask<M>(silo: &SiloHandle<S>, id: &GrainId<Of<G>>, msg: M) -> Result<M::Reply, NoReply>
     where
         <StoreApi<G> as GrainInterface>::Request: From<M>,
         M: Message,
@@ -79,7 +79,7 @@ where
 
     /// Save `grain` if the store still holds `expected`.
     pub(super) async fn save(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         id: &GrainId<Of<G>>,
         grain: G,
         expected: Option<ETag>,
@@ -107,7 +107,7 @@ where
 
     /// Delete the stored grain `id` if the store still holds `expected`:
     /// `false` when it could not be deleted and the activation must end.
-    async fn clear(silo: &Held<S>, id: &GrainId<Of<G>>, expected: Option<ETag>) -> bool {
+    async fn clear(silo: &SiloHandle<S>, id: &GrainId<Of<G>>, expected: Option<ETag>) -> bool {
         let cleared = matches!(Self::ask(silo, id, Clear::new(expected)).await, Ok(Ok(())));
         #[cfg(feature = "tracing")]
         if !cleared {
@@ -127,7 +127,7 @@ where
     /// new tag, or `None` when the store refused and the activation must
     /// end.
     pub(super) async fn wipe(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         id: &GrainId<Of<G>>,
         mut grain: G,
         expected: Option<ETag>,
@@ -153,7 +153,7 @@ where
     /// must end. Those saved only after the silo's claims lapsed, as `fence`
     /// tells, count as lost.
     pub(super) async fn flush(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         id: &GrainId<Of<G>>,
         grain: G,
         expected: Option<ETag>,
@@ -167,7 +167,10 @@ where
 
     /// Load the grain `id`, or a new one when the store holds none: `None`
     /// when it could not be read.
-    pub(super) async fn load(silo: &Held<S>, id: &GrainId<Of<G>>) -> Option<(G, Option<ETag>)> {
+    pub(super) async fn load(
+        silo: &SiloHandle<S>,
+        id: &GrainId<Of<G>>,
+    ) -> Option<(G, Option<ETag>)> {
         match Self::ask(silo, id, Load::new()).await {
             Ok(Some((grain, tag))) => Some((grain, Some(tag))),
             Ok(None) => Some((fatal_call(Of::<G>::NAME, G::default), None)),
@@ -187,7 +190,7 @@ where
     /// Save the turns an ending activation deferred, if any; the store may
     /// refuse them. Whether it lost any.
     pub(super) async fn save_deferred(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         id: &GrainId<Of<G>>,
         grain: G,
         expected: Option<ETag>,
@@ -230,7 +233,7 @@ impl Unsaved {
         self.late || self.any()
     }
 
-    pub(super) fn due<S: Silo>(&self, silo: &Held<S>) -> bool {
+    pub(super) fn due<S: Silo>(&self, silo: &SiloHandle<S>) -> bool {
         self.until
             .is_some_and(|until| silo.binding().now() >= until)
     }

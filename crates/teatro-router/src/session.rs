@@ -30,12 +30,12 @@ use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Cx;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::SendTask;
 use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 use teatro_silo::Spawn;
 use teatro_silo::shared;
 
@@ -268,7 +268,7 @@ enum Finding<K: Channels> {
 
 /// Takes the report of one task to the shard that spawned it.
 struct Reporter<S: Silo, B: 'static> {
-    silo: Held<S>,
+    silo: SiloHandle<S>,
     shard: GrainId<SessionsApi<ChannelsOf<S>, B>>,
     reports: <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>,
 }
@@ -313,7 +313,7 @@ struct Unanswered<S: Border<B>, B: 'static> {
 
 impl<S: Border<B>, B: 'static> Admitted<S, B> {
     /// The silo it runs on, until it ended.
-    fn silo(&self) -> Option<&Held<S>> {
+    fn silo(&self) -> Option<&SiloHandle<S>> {
         self.0.as_ref().map(|unanswered| &unanswered.reporter.silo)
     }
 
@@ -981,7 +981,7 @@ where
 /// When a shard did not answer. The others were told, but sessions of that
 /// shard may go on as before, so call it again.
 pub async fn reauthenticate<B: 'static, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     router: &RouterConfig,
     who: Reauthenticate,
 ) -> Result<(), CallError>
@@ -999,7 +999,7 @@ where
 /// `reports`, and wait until it owes no answer, or is gone. Messages that a
 /// person has to confirm wait for no longer than `patience`.
 fn drain<S: Border<B>, B: 'static>(
-    silo: Held<S>,
+    silo: SiloHandle<S>,
     key: u16,
     reports: &<ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>,
     patience: Duration,
@@ -1083,7 +1083,7 @@ where
 
     fn reporter(&self) -> Reporter<S, B> {
         Reporter {
-            silo: self.cx.share_silo(),
+            silo: self.cx.silo_handle(),
             shard: GrainId::new(self.key),
             reports: self.shard.reports.clone(),
         }

@@ -505,7 +505,7 @@ where
         }: Arrived<ChannelsOf<S>>,
         cx: &mut Cx<S, LocalBorderApi<ChannelsOf<S>, B>>,
     ) -> Result<(), Infallible> {
-        let client = Client::new(&cx.share_silo());
+        let client = Client::new(&cx.silo_handle());
         let answered = self.answer(cx.silo(), &client, credentials, frame).await;
         let answered = answered.unwrap_or_else(Answer::Refused);
         let _peer_gone = ChannelsOf::<S>::try_send(&answer, answered);

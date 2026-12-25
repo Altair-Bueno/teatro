@@ -49,7 +49,6 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -57,6 +56,7 @@ use teatro_silo::Network;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
 use teatro_tonic::Listener;
@@ -158,7 +158,7 @@ impl Silo for Node {
     }
 
     /// Tell the test of a frame the silo reports undelivered.
-    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+    fn undelivered(silo: &SiloHandle<Self>, undeliverable: &Undeliverable<Peer>) {
         let _test_gone = silo.lost.send(undeliverable.clone());
     }
 }

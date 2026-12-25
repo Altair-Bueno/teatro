@@ -37,7 +37,7 @@ use crate::flavor::Local;
 use crate::flavor::MakesOn;
 use crate::flavor::Runs;
 use crate::flavor::Shared;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
@@ -96,7 +96,7 @@ pub struct StatelessJob<G: Grain, S: Route<Of<G>>>(#[derive_where(skip)] OneTurn
 
 impl<G: Grain, S: Route<Of<G>>> StatelessJob<G, S> {
     pub(crate) fn new(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
         lineage: Lineage<S>,
     ) -> Self {

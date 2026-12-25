@@ -42,7 +42,6 @@ use teatro::system::StoreApi;
 use teatro_silo::Binding as _;
 use teatro_silo::Boot;
 use teatro_silo::Client;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::PoolConfig;
@@ -50,6 +49,7 @@ use teatro_silo::SendTask;
 use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Standalone;
 use teatro_silo::part;
 use teatro_silo::shared;
@@ -255,11 +255,11 @@ teatro_silo::tasks!(Counting {
     pool Tally,
 });
 
-fn counting(idle: Option<Duration>) -> Held<Counting> {
+fn counting(idle: Option<Duration>) -> SiloHandle<Counting> {
     configured(SiloConfig::default(), idle)
 }
 
-fn configured(config: SiloConfig, idle: Option<Duration>) -> Held<Counting> {
+fn configured(config: SiloConfig, idle: Option<Duration>) -> SiloHandle<Counting> {
     let mut boot = Boot::new();
     let silo = Counting {
         binding: Tokio::current().unwrap(),

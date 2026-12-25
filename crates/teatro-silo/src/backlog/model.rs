@@ -42,7 +42,7 @@ use crate::activator::model::Node;
 use crate::activator::model::node;
 use crate::binding::Capacity;
 use crate::binding::Channels;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Ask;
 use crate::host::Asker;
 use crate::host::ChannelsOf;
@@ -161,7 +161,7 @@ struct Drain {
 }
 
 struct World {
-    silo: Held<Node>,
+    silo: SiloHandle<Node>,
     host: Host<LaneApi, Node>,
     mailbox: Mailbox<LaneApi, Node>,
     /// `None` once the spawner is gone.
@@ -208,7 +208,7 @@ fn over(finished: &mut Finished<Node>) -> bool {
 }
 
 impl World {
-    fn new(silo: &Held<Node>, budget: Budget) -> Self {
+    fn new(silo: &SiloHandle<Node>, budget: Budget) -> Self {
         let (asker, asks) = Wires::channel(Capacity::Unbounded);
         let room = Capacity::from_const(budget.mailbox);
         let (mailbox, mut lane, mut backlog) =

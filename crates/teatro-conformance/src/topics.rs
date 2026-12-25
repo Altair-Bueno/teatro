@@ -14,7 +14,7 @@ use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Held;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 
 use super::Bump;
@@ -91,7 +91,7 @@ fn strangers() -> SubscriberType {
 
 /// Tally an item given up on for its type of subscriber, in the order the
 /// silo gives items up.
-fn missed<B: Binding + SpawnLocal>(silo: &Held<Kit<B>>, missed: &Undeliverable<KitPeer>) {
+fn missed<B: Binding + SpawnLocal>(silo: &SiloHandle<Kit<B>>, missed: &Undeliverable<KitPeer>) {
     let tally = if missed.header.interface == counters().interface {
         COUNTERS
     } else if missed.header.interface == strangers().interface {

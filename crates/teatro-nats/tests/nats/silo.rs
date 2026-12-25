@@ -55,7 +55,6 @@ use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use teatro_silo::Fencer;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -68,6 +67,7 @@ use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
@@ -157,7 +157,7 @@ impl Silo for Node {
     }
 
     /// Tell the test of a frame the silo reports undelivered.
-    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+    fn undelivered(silo: &SiloHandle<Self>, undeliverable: &Undeliverable<Peer>) {
         if let Some(lost) = &silo.lost {
             let _test_gone = lost.send(undeliverable.clone());
         }
@@ -204,7 +204,7 @@ pub(crate) struct Plan {
     /// remembers where one lives, so that each call goes by name.
     pub(crate) counts: bool,
     /// The silo whose store and directory it shares.
-    pub(crate) shared: Option<Held<Node>>,
+    pub(crate) shared: Option<SiloHandle<Node>>,
     pub(crate) link: LinkConfig,
     pub(crate) lost: Option<UnboundedSender<Undeliverable<Peer>>>,
     pub(crate) shares: Shares,
@@ -253,7 +253,7 @@ impl Shares {
 
 /// A running silo, serving its links.
 pub(crate) struct Started {
-    pub(crate) silo: Held<Node>,
+    pub(crate) silo: SiloHandle<Node>,
     pub(crate) client: Client<Node>,
     pub(crate) me: Peer,
     running: Running<Node>,
@@ -410,7 +410,7 @@ async fn tables(
     boot: &mut Boot<Node>,
     nats: &async_nats::Client,
     among: &Shares,
-    shared: Option<&Held<Node>>,
+    shared: Option<&SiloHandle<Node>>,
     reminders: Option<&RemindersConfig>,
 ) -> (Host<StoreApi<Tally>, Node>, ReminderHosts<TallyApi, Node>) {
     let replicas = among.replicas();
@@ -467,7 +467,7 @@ fn gate(boot: &mut Boot<Node>, shut: Option<oneshot::Receiver<()>>) -> (Host<Gat
 /// is the one of `shared` if there is such a silo.
 fn counters(
     boot: &mut Boot<Node>,
-    shared: Option<&Held<Node>>,
+    shared: Option<&SiloHandle<Node>>,
     here: bool,
 ) -> (Host<CounterApi, Node>, Host<StoreApi<Counter>, Node>) {
     let forgets = HostConfig::builder()
@@ -505,7 +505,11 @@ pub(crate) fn cluster() -> ClusterConfig {
 }
 
 /// Run the chores of `silo`, publishing presence only if it `announces`.
-fn work(silo: &Held<Node>, (upkeep, publisher): Chores, announces: bool) -> Option<JoinHandle<()>> {
+fn work(
+    silo: &SiloHandle<Node>,
+    (upkeep, publisher): Chores,
+    announces: bool,
+) -> Option<JoinHandle<()>> {
     tokio::spawn(upkeep.run(silo.clone()));
     announces.then(|| tokio::spawn(publisher.publish(Client::new(silo))))
 }

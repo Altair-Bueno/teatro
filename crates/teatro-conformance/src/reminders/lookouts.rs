@@ -130,7 +130,7 @@ where
                 break;
             }
             let id = GrainId::<StoreApi<G>>::new(GrainId::new(key));
-            let loaded = Client::new(&cx.share_silo())
+            let loaded = Client::new(&cx.silo_handle())
                 .request_local(&id, Load::new())
                 .await;
             let loaded = loaded.map_err(|_undelivered| NoReply)?.reply().await;

@@ -51,7 +51,7 @@ use crate::flavor::Reaches;
 use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Told;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -68,14 +68,14 @@ use crate::host::recv_until;
 pub(super) type SpawnerOf<F> = SpawnApi<<F as Flavor>::Boxed<()>>;
 
 /// Whether `peer` is this silo.
-pub(super) fn is_me<S: Silo>(silo: &Held<S>, peer: &PeerOf<S>) -> bool {
+pub(super) fn is_me<S: Silo>(silo: &SiloHandle<S>, peer: &PeerOf<S>) -> bool {
     silo.network().is_some_and(|network| network.me == *peer)
 }
 
 /// What the directory's reply to a claim of this silo's means. A directory
 /// that names this silo as the holder means a former run of it.
 pub(super) fn claimed<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     outcome: Result<Reply, NoReply>,
 ) -> Settlement<PeerOf<S>> {
     match outcome.and_then(downcast::<Result<(), Claimed<PeerOf<S>>>>) {
@@ -88,7 +88,7 @@ pub(super) fn claimed<S: Silo>(
 
 /// What the directory's reply to a lookup means for this silo.
 pub(super) fn located<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     outcome: Result<Reply, NoReply>,
 ) -> Settlement<PeerOf<S>> {
     match outcome.and_then(downcast::<Located<PeerOf<S>>>) {
@@ -115,7 +115,7 @@ pub(super) const fn lookup<I: GrainInterface, S: Silo>(
 }
 
 /// The encoded key of `key`, as the directory knows it.
-pub(super) fn encoded_key<I, S>(silo: &Held<S>, key: &I::Key) -> Option<BufferOf<S>>
+pub(super) fn encoded_key<I, S>(silo: &SiloHandle<S>, key: &I::Key) -> Option<BufferOf<S>>
 where
     I: GrainInterface,
     S: Silo,
@@ -128,7 +128,11 @@ where
 /// Send `msg` to the directory, waiting for room in its mailbox, and hand back
 /// where its reply comes: [`NoReply`] when it did not take `msg` by `by`, or
 /// within the response timeout.
-async fn to_directory<F, S, M>(silo: &Held<S>, msg: M, by: Option<Duration>) -> ReplyReceiver<S>
+async fn to_directory<F, S, M>(
+    silo: &SiloHandle<S>,
+    msg: M,
+    by: Option<Duration>,
+) -> ReplyReceiver<S>
 where
     F: Carries<Told<S>, ChannelsOf<S>>,
     S: Silo,
@@ -149,7 +153,7 @@ where
 }
 
 /// Reads the directory's reply, or that none came.
-type Settle<S> = fn(&Held<S>, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>;
+type Settle<S> = fn(&SiloHandle<S>, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>;
 
 /// Waits for the directory's reply on `answer`, and tells the activator of `I`
 /// what it means for `key`, as `settle` reads it, in a [`Settled`] message,
@@ -293,7 +297,7 @@ where
     /// for the executor to have room, which needs no task to end, so room
     /// comes once it read the tasks queued before; no activator holds it up.
     /// `task` is dropped only when the spawner or the executor is gone.
-    async fn spawn_waiting(silo: &Held<S>, mut task: F::Boxed<()>) {
+    async fn spawn_waiting(silo: &SiloHandle<S>, mut task: F::Boxed<()>) {
         loop {
             let until = until(silo, None);
             let spawning =
@@ -319,7 +323,7 @@ where
         fields(grain = I::NAME, key = ?key, request = M::NAME),
     ))]
     pub(super) async fn ask<M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         msg: M,
         settle: Settle<S>,
@@ -351,7 +355,7 @@ where
         skip_all,
         fields(grain = I::NAME, key = ?key, request = <Release<BufferOf<S>> as Message>::NAME),
     ))]
-    pub(super) async fn release(silo: &Held<S>, key: I::Key, claim: ClaimNumber)
+    pub(super) async fn release(silo: &SiloHandle<S>, key: I::Key, claim: ClaimNumber)
     where
         CodecOf<S>: Encode<I::Key>,
     {
@@ -382,7 +386,7 @@ where
         fields(grain = I::NAME, key = ?key, request = <Release<BufferOf<S>> as Message>::NAME),
     ))]
     pub(super) async fn hand_over(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         encoded: BufferOf<S>,
         (claim, question): (ClaimNumber, Question),

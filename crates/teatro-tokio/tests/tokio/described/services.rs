@@ -216,7 +216,7 @@ impl<S: Route<TopicApi<News>>> Query<Publish<News>, Cx<S, TopicApi<News>>> for U
         _: Publish<News>,
         cx: &mut Cx<S, TopicApi<News>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        given_up::<TopicApi<News>, Publish<News>, _>(&cx.share_silo(), Loss::Lost);
+        given_up::<TopicApi<News>, Publish<News>, _>(&cx.silo_handle(), Loss::Lost);
         ready(Err(NoReply))
     }
 }

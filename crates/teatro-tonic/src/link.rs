@@ -26,11 +26,11 @@ use teatro_silo::Binding;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
-use teatro_silo::Held;
 use teatro_silo::Local;
 use teatro_silo::Shared;
 use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -393,7 +393,7 @@ where
         let sent = self.transmit(cx.silo().binding().now(), to, frame, |departure| {
             <<S as Silo>::Flavor as Departs<S>>::depart(
                 cx.silo().binding(),
-                cx.share_silo(),
+                cx.silo_handle(),
                 departure,
             )
         });
@@ -411,7 +411,7 @@ where
 pub trait Departs<S: Silo> {
     /// Run the delivery of `departure` on `binding`, that of `silo`, and tell
     /// whether the executor took it.
-    fn depart(binding: &S::Binding, silo: Held<S>, departure: Departure) -> bool;
+    fn depart(binding: &S::Binding, silo: SiloHandle<S>, departure: Departure) -> bool;
 }
 
 duplicate! {
@@ -428,7 +428,7 @@ where
     S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     shared_bounds
 {
-    fn depart(binding: &S::Binding, silo: Held<S>, departure: Departure) -> bool {
+    fn depart(binding: &S::Binding, silo: SiloHandle<S>, departure: Departure) -> bool {
         let task = Box::pin(async move {
             let to = departure.to.clone();
             let settled = departure.deliver(silo.binding(), silo.config().response_timeout).await;

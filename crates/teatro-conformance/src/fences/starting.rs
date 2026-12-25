@@ -15,9 +15,9 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Held;
 use teatro_silo::LocalTask;
 use teatro_silo::Running;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 
 use crate::Activations;
@@ -229,8 +229,8 @@ pub(crate) const UNCLAIMED: u32 = 71;
 /// that it holds one, and lets it go; and where it learns which claim
 /// reached the directory of [`RIGHT`], and lets each through.
 pub(crate) struct Succession<B: Binding> {
-    left: Held<Kit<B>>,
-    pub(crate) right: Held<Kit<B>>,
+    left: SiloHandle<Kit<B>>,
+    pub(crate) right: SiloHandle<Kit<B>>,
     running: Running<Kit<B>>,
     saves: Gated<B>,
     holds: <B::Channels as Channels>::Sender<()>,
@@ -297,7 +297,7 @@ pub(crate) async fn succession<H: Harness>(
 /// as `holds` asks it to, and fill its mailbox, so that the next task
 /// waits for room, or is refused when given without waiting.
 pub(crate) async fn hold_the_spawner<B: Binding + SpawnLocal>(
-    silo: &Held<Kit<B>>,
+    silo: &SiloHandle<Kit<B>>,
     holds: &<B::Channels as Channels>::Sender<()>,
     held: &mut <B::Channels as Channels>::Receiver<()>,
 ) {

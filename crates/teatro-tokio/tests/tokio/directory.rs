@@ -51,13 +51,13 @@ use teatro_conformance::directory::DirectoryMember;
 use teatro_conformance::directory::LEASE;
 use teatro_silo::Boot;
 use teatro_silo::Client;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Standalone;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
@@ -202,7 +202,7 @@ async fn lapse(client: &Client<Lone>, peer: KitPeer) {
 struct Cluster {
     binding: Tokio,
     silos: Vec<(u8, Member, Running<Lone>)>,
-    claims: Option<Held<Lone>>,
+    claims: Option<SiloHandle<Lone>>,
     seen: Option<UnboundedSender<Presence<KitPeer>>>,
 }
 

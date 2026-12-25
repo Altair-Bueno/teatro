@@ -41,12 +41,12 @@ use teatro_router::beyond::Routes;
 use teatro_router::beyond::RoutesApi;
 use teatro_silo::Boot;
 use teatro_silo::Client;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Seed;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Standalone;
 use teatro_silo::local;
 use teatro_silo::shared;
@@ -208,7 +208,7 @@ macro_rules! scenarios {
                 RoutesApi<Peer> => table,
             });
 
-            fn start(host: impl FnOnce(&mut Boot<Node>) -> Host<Dir, Node>) -> Held<Node> {
+            fn start(host: impl FnOnce(&mut Boot<Node>) -> Host<Dir, Node>) -> SiloHandle<Node> {
                 start_with(host, |boot| {
                     let table = RouteTable::new(first_routes());
                     $flavour::pin_all(boot, HostConfig::default(), table)
@@ -218,7 +218,7 @@ macro_rules! scenarios {
             fn start_with(
                 directory: impl FnOnce(&mut Boot<Node>) -> Host<Dir, Node>,
                 table: impl FnOnce(&mut Boot<Node>) -> Host<RoutesApi<Peer>, Node>,
-            ) -> Held<Node> {
+            ) -> SiloHandle<Node> {
                 let mut boot = Boot::new();
                 let directory = directory(&mut boot);
                 let table = table(&mut boot);
@@ -232,7 +232,7 @@ macro_rules! scenarios {
                 running.handle()
             }
 
-            async fn ask<M>(silo: &Held<Node>, msg: M) -> Result<M::Reply, NoReply>
+            async fn ask<M>(silo: &SiloHandle<Node>, msg: M) -> Result<M::Reply, NoReply>
             where
                 M: Message<Reply: Send> + Send,
                 Dir: teatro::Receives<M>,
@@ -245,7 +245,7 @@ macro_rules! scenarios {
                 asked.reply().await.map_err(NoReply::from)
             }
 
-            async fn replace(silo: &Held<Node>, routes: Routes<Peer>) {
+            async fn replace(silo: &SiloHandle<Node>, routes: Routes<Peer>) {
                 let table = GrainId::<RoutesApi<Peer>>::new(());
                 let client = Client::new(silo);
                 let sent = client.$request(&table, ReplaceRoutes(routes));

@@ -28,7 +28,7 @@ use crate::delivery::Delivery;
 use crate::flavor::Reaches;
 use crate::flavor::SendSilo;
 use crate::flavor::Shared;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -81,7 +81,7 @@ impl<F> Delivery<F> {
     /// limit: the pool answers whatever it takes, also when `deadline` passed
     /// before the turn.
     pub(crate) async fn block<S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         deadline: Option<core::time::Duration>,
         work: Work,
     ) -> Result<Worked, CallError>

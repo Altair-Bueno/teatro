@@ -47,7 +47,6 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use teatro_silo::Framed;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -57,6 +56,7 @@ use teatro_silo::SendTask;
 use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::part::SiloOf;
 use teatro_silo::part::StartConfig;
 use teatro_silo::part::Stored;
@@ -258,7 +258,7 @@ async fn side(
     cluster: &str,
     hosts: bool,
     shared: Option<&Node>,
-) -> (Held<Node>, Side) {
+) -> (SiloHandle<Node>, Side) {
     let listener = Listener::bind(&tonic_config(), teatro_tokio::seed().unwrap()).unwrap();
     let me = listener.me().clone();
     let etcd = connect(&me, endpoint, cluster).await;

@@ -142,7 +142,7 @@ duplicate! {
             ///
             /// ```
             /// use teatro::{GrainId, SiloOnly};
-            /// use teatro_silo::silo::Held;
+            /// use teatro_silo::silo::SiloHandle;
             /// use teatro_silo::{Client, SendTask, SharedRoute, SharedSilo, Silo};
             ///
             /// #[derive(teatro::Message)]
@@ -156,7 +156,7 @@ duplicate! {
             ///     fn add(_: Add);
             /// }
             ///
-            /// fn count<S: SharedRoute<CounterApi>>(silo: Held<S>) -> SendTask {
+            /// fn count<S: SharedRoute<CounterApi>>(silo: SiloHandle<S>) -> SendTask {
             ///     Box::pin(async move {
             ///         let counter = GrainId::<CounterApi>::new(7);
             ///         if let Ok(added) = Client::new(&silo).request(&counter, Add(1)).await {
@@ -166,7 +166,7 @@ duplicate! {
             ///     })
             /// }
             ///
-            /// fn pause<S: SharedSilo>(silo: &Held<S>) -> impl Future<Output = ()> + Send {
+            /// fn pause<S: SharedSilo>(silo: &SiloHandle<S>) -> impl Future<Output = ()> + Send {
             ///     use teatro_silo::Binding as _;
             ///
             ///     async move { silo.binding().sleep(silo.config().response_timeout).await }

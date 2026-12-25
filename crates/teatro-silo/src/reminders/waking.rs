@@ -40,7 +40,7 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Mail;
 
 /// An interface whose grains silo `S` can tell that they are [`Due`].
@@ -82,7 +82,7 @@ where
 
 /// Tell the grain `key` that it is due, and wait until it answered: `false`
 /// when it did not.
-async fn answered<F, S, J>(silo: &Held<S>, key: &J::Key) -> bool
+async fn answered<F, S, J>(silo: &SiloHandle<S>, key: &J::Key) -> bool
 where
     F: Reaches<J, S, Mail<J, S>> + Crosses<S>,
     S: Route<J>,
@@ -209,7 +209,7 @@ impl<I: GrainInterface, Q: Clone + 'static> Reminders<I, Q> {
     /// earliest deadline.
     pub(super) async fn tell_clock<F, S>(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: &I::Key,
     ) -> Result<(), NotArmed>
     where

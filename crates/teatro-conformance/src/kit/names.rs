@@ -37,10 +37,10 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
-use teatro_silo::Held;
 use teatro_silo::LocalTask;
 use teatro_silo::Route;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 
 use super::claims::KitPeer;
@@ -378,7 +378,7 @@ impl<C> Handle<Log, C> for Exchange {
 }
 
 /// Ask the exchange `msg` from `silo`.
-pub(crate) async fn ask_exchange<S, M>(silo: &Held<S>, msg: M) -> M::Reply
+pub(crate) async fn ask_exchange<S, M>(silo: &SiloHandle<S>, msg: M) -> M::Reply
 where
     S: Route<ExchangeApi>,
     ExchangeApi: Receives<M>,
@@ -439,7 +439,7 @@ where
             interface,
             key,
         };
-        ask_exchange(&cx.share_silo(), change).await;
+        ask_exchange(&cx.silo_handle(), change).await;
         Ok(())
     }
 }
@@ -460,7 +460,7 @@ where
             interface,
             key,
         };
-        ask_exchange(&cx.share_silo(), change).await;
+        ask_exchange(&cx.silo_handle(), change).await;
         Ok(())
     }
 }
@@ -475,7 +475,7 @@ where
         Address(frame): Address<Vec<u8>, KitPeer>,
         cx: &mut Cx<S, GrainLinkApi<Vec<u8>, KitPeer>>,
     ) -> Result<Result<(), Refused>, NoReply> {
-        let silo = cx.share_silo();
+        let silo = cx.silo_handle();
         let from = self.me;
         let post = Post {
             from,

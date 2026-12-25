@@ -63,7 +63,6 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -72,6 +71,7 @@ use teatro_silo::NotStarted;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
@@ -256,7 +256,7 @@ fn member(
 }
 
 /// Deliver every frame arriving on `frames` to `silo`.
-fn read(silo: &Held<Pool>, mut frames: Inbox) {
+fn read(silo: &SiloHandle<Pool>, mut frames: Inbox) {
     let silo = silo.clone();
     tokio::spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =

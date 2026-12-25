@@ -17,9 +17,9 @@ use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
-use teatro_silo::Held;
 use teatro_silo::Loss;
 use teatro_silo::Silo as _;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 
 use crate::Add;
@@ -136,7 +136,7 @@ pub(crate) async fn recv_within<B: Binding, T: 'static>(
 /// The next request a member of `silo`'s pool reports it started, within
 /// the response timeout.
 pub(crate) async fn next_start<B: Binding>(
-    silo: &Held<Kit<B>>,
+    silo: &SiloHandle<Kit<B>>,
     starts: &mut <B::Channels as Channels>::Receiver<usize>,
 ) -> usize {
     let started = recv_within(silo.binding(), starts, RESPONSE_TIMEOUT).await;

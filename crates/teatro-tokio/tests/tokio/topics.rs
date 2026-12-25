@@ -56,7 +56,6 @@ use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -66,6 +65,7 @@ use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
 use teatro_silo::shared;
@@ -487,7 +487,7 @@ fn member(
 
 /// Deliver every frame arriving on `frames` to `silo`. Aborting the task cuts
 /// the silo off, as when its process exits: links to it refuse frames.
-fn read(silo: &Held<Pool>, mut frames: Inbox) -> JoinHandle<()> {
+fn read(silo: &SiloHandle<Pool>, mut frames: Inbox) -> JoinHandle<()> {
     let silo = silo.clone();
     tokio::spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =

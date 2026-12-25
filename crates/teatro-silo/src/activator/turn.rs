@@ -72,7 +72,7 @@ use crate::flavor::Reaches;
 use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Told;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Activate;
 use crate::host::Ask;
 use crate::host::Asker;
@@ -128,7 +128,7 @@ where
     /// earliest such fence lapse.
     async fn fencing<W: Future>(
         this: &mut ActivatorOf<F, I, S>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         work: W,
     ) -> (W::Output, Option<Duration>) {
         let mut work = pin!(work);
@@ -158,7 +158,7 @@ where
 
     /// Have the activations that still hand requests on hold each drain of
     /// `asking`.
-    async fn ask_to_hold(silo: &Held<S>, asking: Holds<S>) {
+    async fn ask_to_hold(silo: &SiloHandle<S>, asking: Holds<S>) {
         for (stopper, done) in asking {
             let _ended = Delivery::<F>::offer_for(silo, stopper, None, done, |done| done).await;
         }
@@ -174,7 +174,7 @@ where
     /// waits for the activator no more and may look at any time, and again
     /// after, for one that begins meanwhile.
     async fn give_up_abandoned(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         turned_away: Vec<AskingOf<I, S>>,
         abandoned: Vec<Inbox<I, S, Mail<I, S>>>,
         asker: Asker<S>,
@@ -211,7 +211,7 @@ where
     /// spawner, or `seed` back when that did not take it.
     async fn spawning(
         activate: Activate<I, S, F::Boxed<()>, Mail<I, S>>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         seed: SeedOf<I, S>,
     ) -> Result<(), SeedOf<I, S>> {
         Delivery::<F>::deliver::<SpawnerOf<F>, S, _>(silo, (), seed, None, move |key, seed| {
@@ -231,7 +231,7 @@ where
     /// answer `replies` with it.
     async fn start(
         this: &mut ActivatorOf<F, I, S>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         spawning: impl Future<Output = Result<(), SeedOf<I, S>>>,
         key: I::Key,
         active: ActiveOf<I, S>,
@@ -265,7 +265,7 @@ where
     /// still waited for.
     async fn start_each(
         this: &mut ActivatorOf<F, I, S>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         replies: Vec<AskingOf<I, S>>,
     ) {
@@ -282,7 +282,7 @@ where
     /// Have the grain link of `I`, if it has one, listen for `key` while this
     /// silo holds that grain, and cease once it does not. It hears so without
     /// this turn waiting for it, as [`Named`](super::named::Named) says.
-    fn hint(this: &mut ActivatorOf<F, I, S>, silo: &Held<S>, key: &I::Key) {
+    fn hint(this: &mut ActivatorOf<F, I, S>, silo: &SiloHandle<S>, key: &I::Key) {
         let holds = this.holds(key);
         if let Some(link) = <S as Route<I>>::grain_link(silo)
             && (holds || this.named.is_some())
@@ -293,7 +293,7 @@ where
     }
 
     /// Tell `link` `hint` about `key`, if it has room.
-    fn tell(silo: &Held<S>, link: &GrainLinks<S>, key: &I::Key, hint: Hint) -> bool {
+    fn tell(silo: &SiloHandle<S>, link: &GrainLinks<S>, key: &I::Key, hint: Hint) -> bool {
         let Some(key) = encoded_key::<I, S>(silo, key) else {
             return false;
         };
@@ -310,7 +310,7 @@ where
     /// cannot be encoded.
     fn encoded(
         this: &mut ActivatorOf<F, I, S>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: &I::Key,
     ) -> Option<BufferOf<S>> {
         let encoded = encoded_key::<I, S>(silo, key);
@@ -322,7 +322,7 @@ where
 
     /// Ask the directory where the grain `key`, encoded as `encoded`, lives.
     fn locate(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         encoded: BufferOf<S>,
         asked: (Question, Option<Duration>),
@@ -334,7 +334,7 @@ where
     /// planned, and have the drains wait for what they must.
     fn turn(
         this: &mut ActivatorOf<F, I, S>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         plan: Plan<I, S, Mail<I, S>>,
     ) -> impl Future<Output = Result<(), Infallible>> {
         let step = match plan {
@@ -415,7 +415,7 @@ where
     /// Decide what `msg` asks for at once, and hand back what is left to await.
     fn handle<M>(
         this: &mut ActivatorOf<F, I, S>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         msg: M,
     ) -> impl Future<Output = Result<(), Infallible>>
     where

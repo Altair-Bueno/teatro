@@ -55,7 +55,6 @@ use teatro_silo::Channels as _;
 use teatro_silo::Client;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -69,6 +68,7 @@ use teatro_silo::ReplayConfig;
 use teatro_silo::Running;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Stored;
 use teatro_silo::StoredConfig;
@@ -395,7 +395,7 @@ impl<B: Binding> Silo for Office<B> {
         self.codec.as_ref()
     }
 
-    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<KitPeer>) {
+    fn undelivered(silo: &SiloHandle<Self>, lost: &Undeliverable<KitPeer>) {
         silo.tell(KEY, Event::Lost(lost.loss, lost.position));
     }
 }
@@ -522,7 +522,7 @@ impl Terms {
 
 /// A silo of a scenario, which ends once this is dropped.
 struct Life<B: Binding> {
-    silo: Held<Office<B>>,
+    silo: SiloHandle<Office<B>>,
     client: Client<Office<B>>,
     running: Running<Office<B>>,
     /// Each value sent has the silo miss one reply from another silo.
@@ -586,7 +586,7 @@ type Given = (Loss, Option<u64>);
 /// What the silos of a scenario share, and what the test hears of them.
 struct Books<B: Binding> {
     reading: Reading<B>,
-    keeper: Held<Office<B>>,
+    keeper: SiloHandle<Office<B>>,
     /// Keeps the keeper running.
     _kept: Life<B>,
     storing: Sender<B, Storing>,
@@ -614,7 +614,7 @@ async fn live<B: Binding>(
 /// Hand every frame arriving on `frames` to `silo`, but the replies it is to
 /// miss.
 fn read<B: Binding + SpawnLocal>(
-    silo: &Held<Office<B>>,
+    silo: &SiloHandle<Office<B>>,
     frames: KitInbox<B>,
     mut deaf: Receiver<B, ()>,
 ) {

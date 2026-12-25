@@ -81,7 +81,6 @@ use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -93,6 +92,7 @@ use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
 use teatro_silo::pick_advertiser;
@@ -724,7 +724,7 @@ impl Silo for Node {
     }
 
     /// Tell the test of a frame the silo reports undelivered.
-    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+    fn undelivered(silo: &SiloHandle<Self>, undeliverable: &Undeliverable<Peer>) {
         if let Some(lost) = &silo.lost {
             let _test_gone = lost.send(undeliverable.clone());
         }
@@ -1700,7 +1700,7 @@ mod tls {
     use rcgen::CertifiedIssuer;
     use rcgen::IsCa;
     use rcgen::KeyPair;
-    use teatro_silo::Held;
+    use teatro_silo::SiloHandle;
     use teatro_tonic::Senders;
     use teatro_tonic::Tls;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -1850,7 +1850,7 @@ mod tls {
     }
 
     /// Hand `frame` to the links of `silo` for `to`.
-    pub(super) async fn transmit(silo: &Held<Node>, to: &Peer, frame: Frame<Bytes, Peer>) {
+    pub(super) async fn transmit(silo: &SiloHandle<Node>, to: &Peer, frame: Frame<Bytes, Peer>) {
         let taken = Client::new(silo)
             .request(
                 &GrainId::<LinkApi<Bytes, Peer>>::new(to.clone()),

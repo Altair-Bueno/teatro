@@ -69,7 +69,7 @@ use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::flavor::SharedSilo;
 use crate::flavor::Spawns;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
@@ -88,7 +88,7 @@ use crate::spawner::Refused;
 /// Hands an attempt to the grain with the encoded key given, from a task of
 /// its own, which answers with a [`Progress`](teatro::system::Progress) or
 /// drops its end; `false` when the spawner had no room for the task.
-pub(crate) type Carry<S> = fn(&Held<S>, Vec<u8>, Attempt<Vec<u8>>, ReplySender<S>) -> bool;
+pub(crate) type Carry<S> = fn(&SiloHandle<S>, Vec<u8>, Attempt<Vec<u8>>, ReplySender<S>) -> bool;
 
 /// An interface whose one-way messages a silo sends through its channel.
 pub(crate) struct Routed<S: Silo> {
@@ -101,10 +101,10 @@ pub(crate) struct Routed<S: Silo> {
 /// How a host has the attempts of its interface reach their grains, asked as
 /// the silo starts: `None` when the silo sends to them without a channel, or
 /// when another host of the interface tells.
-pub(crate) type Routing<S> = fn(&Held<S>) -> Result<Option<Routed<S>>, NotStarted>;
+pub(crate) type Routing<S> = fn(&SiloHandle<S>) -> Result<Option<Routed<S>>, NotStarted>;
 
 /// Wait until `at`, or for ever.
-async fn sleep_until<S: Silo>(silo: &Held<S>, at: Option<Duration>) {
+async fn sleep_until<S: Silo>(silo: &SiloHandle<S>, at: Option<Duration>) {
     match at {
         Some(at) => silo.binding().sleep_until(at).await,
         None => pending().await,
@@ -122,7 +122,7 @@ type Placing<F> = <F as Flavor>::Boxed<Result<Working<F>, Heard>>;
 trait Asks<S: Route<LogApi>>: Flavor {
     /// Ask the log for `msg`, and tell `hear` its answer.
     fn ask<M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         msg: M,
         hear: impl FnOnce(Option<M::Reply>) -> Heard + Send + 'static,
     ) -> Placing<Self>
@@ -134,7 +134,7 @@ trait Asks<S: Route<LogApi>>: Flavor {
 
 impl<S: Route<LogApi>> Asks<S> for Local {
     fn ask<M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         msg: M,
         hear: impl FnOnce(Option<M::Reply>) -> Heard + Send + 'static,
     ) -> Placing<Self>
@@ -156,7 +156,7 @@ impl<S: Route<LogApi>> Asks<S> for Local {
 
 impl<S: SharedRoute<LogApi>> Asks<S> for Shared {
     fn ask<M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         msg: M,
         hear: impl FnOnce(Option<M::Reply>) -> Heard + Send + 'static,
     ) -> Placing<Self>
@@ -179,7 +179,7 @@ impl<S: SharedRoute<LogApi>> Asks<S> for Shared {
 /// Hand `msg` to the log: what answers it, with `hear` to tell, or what `hear`
 /// makes of no answer for a request the log never took.
 async fn asked<F, S, M, H>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     msg: M,
     hear: H,
 ) -> Result<(Called<S, M::Reply>, H), Heard>
@@ -274,7 +274,7 @@ struct Work<F: Flavor, S: Silo> {
     unsent: VecDeque<Placing<F>>,
     /// What waits for an answer.
     working: FuturesUnordered<Working<F>>,
-    silo: Held<S>,
+    silo: SiloHandle<S>,
 }
 
 impl<F, S> Work<F, S>
@@ -282,7 +282,7 @@ where
     S: Route<LogApi>,
     F: Asks<S> + Makes<Known, Heard> + Makes<Awaited<S>, Heard>,
 {
-    fn new(silo: Held<S>, routed: Vec<Routed<S>>) -> Self {
+    fn new(silo: SiloHandle<S>, routed: Vec<Routed<S>>) -> Self {
         Self {
             routed,
             unsent: VecDeque::new(),
@@ -458,7 +458,7 @@ fn hosted<F, S>(
     boot: &mut Boot<S>,
     config: ReplayConfig,
     pinned: impl FnOnce(
-        &Held<S>,
+        &SiloHandle<S>,
         &'static str,
         Channel<S>,
         Backlog<ChannelApi<S>, S, <ChannelApi<S> as GrainInterface>::Request>,
@@ -586,7 +586,7 @@ mod tests {
     use crate::cluster::Standalone;
     use crate::config::SiloConfig;
     use crate::flavor::Local;
-    use crate::handle::Held;
+    use crate::handle::SiloHandle;
     use crate::host::Drained;
     use crate::host::Envelope;
     use crate::host::Host;
@@ -656,8 +656,8 @@ mod tests {
     type Request = <LogApi as GrainInterface>::Request;
     type ChannelRequest = <ChannelApi<Probe> as GrainInterface>::Request;
 
-    fn probe(log: Host<LogApi, Probe>) -> Held<Probe> {
-        Held::share(Probe {
+    fn probe(log: Host<LogApi, Probe>) -> SiloHandle<Probe> {
+        SiloHandle::share(Probe {
             config: SiloConfig::default(),
             log,
             outbox: Host::nothing(),

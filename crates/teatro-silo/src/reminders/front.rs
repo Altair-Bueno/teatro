@@ -59,7 +59,7 @@ use crate::flavor::Local;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -244,7 +244,7 @@ where
     /// Start the reminder `arm` on the reminder grain of the grain `key`: as
     /// it is on this silo, or encoded for the silo that holds the reminder
     /// grain, and wait until that grain kept it.
-    async fn arm(silo: &Held<S>, key: I::Key, arm: Arm<Q>) -> Result<(), NoReply> {
+    async fn arm(silo: &SiloHandle<S>, key: I::Key, arm: Arm<Q>) -> Result<(), NoReply> {
         let (sender, receiver) = ChannelsOf::<S>::channel(Capacity::ONE);
         let forwarded = Delivery::<F>::deliver_told::<RemindersApi<I, Q>, S, _>(
             silo,

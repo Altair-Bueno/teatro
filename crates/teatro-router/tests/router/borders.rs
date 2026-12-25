@@ -58,7 +58,6 @@ use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
 use teatro_silo::DrainConfig;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Running;
@@ -66,6 +65,7 @@ use teatro_silo::SendTask;
 use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Standalone;
 use teatro_silo::shared;
 use teatro_tokio::TokioChannels;
@@ -220,7 +220,7 @@ fn exports() -> Exports<Two> {
 }
 
 struct Started {
-    silo: Held<Two>,
+    silo: SiloHandle<Two>,
     running: Running<Two>,
     _seen: mpsc::UnboundedReceiver<(u32, &'static str)>,
     _gate: mpsc::UnboundedSender<u32>,

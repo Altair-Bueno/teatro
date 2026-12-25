@@ -21,7 +21,7 @@ use super::*;
 use crate::backlog::Backlog;
 use crate::backlog::Glance;
 use crate::backlog::look;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Asker;
 
 type Answer = <Wires as Channels>::Receiver<Resolved<ModelApi, Node, u32>>;
@@ -153,7 +153,7 @@ struct Draining {
 }
 
 struct World {
-    silo: Held<Node>,
+    silo: SiloHandle<Node>,
     activator: Activator<ModelApi, Node, (), u32>,
     backlog: Backlog<ModelApi, Node, u32>,
     asker: Asker<Node>,
@@ -192,7 +192,11 @@ fn is_over(finished: &Finished<Node>) -> bool {
 
 impl World {
     /// `calls` whose callees run, of a grain with an activation.
-    fn new(silo: &Held<Node>, (calls, more, idles): (usize, usize, usize), times: &[Time]) -> Self {
+    fn new(
+        silo: &SiloHandle<Node>,
+        (calls, more, idles): (usize, usize, usize),
+        times: &[Time],
+    ) -> Self {
         let (fences, standings) = Wires::channel(Capacity::Unbounded);
         let (asker, questions) = Wires::channel(Capacity::Unbounded);
         let (own, heard) = Wires::channel(Capacity::Unbounded);
@@ -850,7 +854,7 @@ impl World {
 #[case::on_a_last_silo_in_a_chain(node(), (1, 1, 1), &[Time::Unbounded])]
 #[case::on_a_last_silo_with_two_drains(node(), (1, 0, 0), &[Time::Unbounded, Time::Bounded])]
 fn drains_hand_over_every_outcome_or_say_that_they_did_not(
-    #[case] silo: Held<Node>,
+    #[case] silo: SiloHandle<Node>,
     #[case] budget: (usize, usize, usize),
     #[case] times: &[Time],
 ) {

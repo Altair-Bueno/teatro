@@ -27,7 +27,7 @@ use crate::flavor::Crosses;
 use crate::flavor::Local;
 use crate::flavor::Shared;
 use crate::flavor::SharedSilo;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Receipt;
@@ -80,7 +80,7 @@ pub enum Declined {
 
 /// The instant a frame with `header` received now on `silo` stops being
 /// worth delivering.
-fn deadline_of_frame<S: Silo>(silo: &Held<S>, header: &Header) -> Option<Duration> {
+fn deadline_of_frame<S: Silo>(silo: &SiloHandle<S>, header: &Header) -> Option<Duration> {
     header
         .ttl
         .map(|ttl| silo.binding().now().saturating_add(ttl))
@@ -124,7 +124,7 @@ fn verdict(told: Result<Reply, CallError>) -> Option<Result<(), Declined>> {
 /// [`taken`], for a link that waits for the reply to a `call` on `words` too.
 /// A reply that comes first says that the silo took the call.
 pub(crate) async fn taken_or_answered<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     mut words: ReceiptReceiver<S>,
     call: bool,
 ) -> Result<Answering<S>, Declined> {
@@ -159,7 +159,7 @@ pub struct Answering<S: Silo> {
     /// The reply, when it came before the silo said that it took the call.
     reply: Option<Replying<S>>,
     words: ReceiptReceiver<S>,
-    silo: Held<S>,
+    silo: SiloHandle<S>,
 }
 
 impl<S: Silo> Answering<S> {
@@ -193,7 +193,7 @@ impl<S: Silo> Answering<S> {
 /// Queue `frame`, which a link read from `from`, for the silo's ingress, as
 /// [`Delivery::admit`] does. `waiter` hears whether the silo took it.
 fn admitted<F, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     from: PeerOf<S>,
     mut frame: Frame<BufferOf<S>, PeerOf<S>>,
     waiter: Waiter<S>,
@@ -455,7 +455,7 @@ enum Carrier<P> {
 /// What [`Client::settle`] and [`Client::settle_addressed`] do, and their local
 /// forms, as a future of flavour `F`.
 fn settled<F, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     carrier: Carrier<PeerOf<S>>,
     frame: Frame<BufferOf<S>, PeerOf<S>>,
     fate: teatro::system::Fate,
@@ -570,7 +570,7 @@ links_side!(
 /// The turn of what is in `frame`, which a link has, if it was offered to a
 /// full grain.
 fn turn_of_frame<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     frame: &Frame<BufferOf<S>, PeerOf<S>>,
 ) -> Option<delivery::Turn<S>> {
     let me = || silo.network().map(|network| &network.me);

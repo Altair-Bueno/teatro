@@ -310,8 +310,8 @@ use teatro_router::local::LocalBorderApi;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
-use teatro_silo::Held;
 use teatro_silo::Route;
+use teatro_silo::SiloHandle;
 use teatro_tonic::ClientCertificates;
 use teatro_tonic::Listener;
 use teatro_tonic::NotTaken;
@@ -350,7 +350,7 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// then serves nobody. Otherwise when the socket or the server fails.
 pub async fn serve<B: 'static, S>(
     listener: Listener,
-    silo: Held<S>,
+    silo: SiloHandle<S>,
     router: RouterConfig,
     config: OutsideConfig,
     shutdown: impl Future<Output = ()> + Send,
@@ -384,7 +384,7 @@ where
 /// As [`serve`].
 pub async fn serve_local<B: 'static, S>(
     listener: Listener,
-    silo: Held<S>,
+    silo: SiloHandle<S>,
     config: OutsideConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError>
@@ -439,7 +439,7 @@ fn presented(certificates: &ClientCertificates) -> Credentials {
 
 /// Hand a frame to its session, wait for what becomes of it, and say so.
 async fn handle<B: 'static, S>(
-    silo: Held<S>,
+    silo: SiloHandle<S>,
     router: RouterConfig,
     Outside {
         frame,

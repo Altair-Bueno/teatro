@@ -29,12 +29,12 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
 
@@ -104,7 +104,7 @@ teatro_silo::routes!(Bare {
 });
 teatro_silo::tasks!(Bare {});
 
-fn bare() -> Held<Bare> {
+fn bare() -> SiloHandle<Bare> {
     let mut boot = Boot::new();
     let silo = Bare {
         binding: Tokio::current().unwrap(),

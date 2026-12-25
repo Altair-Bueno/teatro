@@ -20,7 +20,7 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::context::downcast;
 use crate::delivery;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::ReplyReceiver;
@@ -38,7 +38,7 @@ pub(crate) struct Called<S: Silo, T> {
 
 impl<S: Silo, T: 'static> Called<S, T> {
     /// A reply awaited for the silo's response timeout from now on.
-    pub(crate) fn new(silo: &Held<S>, receiver: ReplyReceiver<S>) -> Self {
+    pub(crate) fn new(silo: &SiloHandle<S>, receiver: ReplyReceiver<S>) -> Self {
         Self::ending(receiver, delivery::until::<S>(silo, None))
     }
 
@@ -64,7 +64,7 @@ impl<S: Silo, T: 'static> Called<S, T> {
     }
 
     /// Wait for the reply, as [`Awaiting::reply`] does.
-    pub(crate) async fn reply(self, silo: &Held<S>) -> Result<T, CallError> {
+    pub(crate) async fn reply(self, silo: &SiloHandle<S>) -> Result<T, CallError> {
         let mut wait = pin!(self.wait());
         poll_fn(|cx| wait.as_mut().poll_on(silo, cx)).await
     }
@@ -95,7 +95,7 @@ impl<S: Silo, T: 'static> Called<S, T> {
 /// it the call spent waiting for room.
 pub struct Awaiting<S: Silo, T> {
     called: Called<S, T>,
-    silo: Held<S>,
+    silo: SiloHandle<S>,
 }
 
 impl<S: Silo, T> fmt::Debug for Awaiting<S, T> {
@@ -106,7 +106,7 @@ impl<S: Silo, T> fmt::Debug for Awaiting<S, T> {
 
 impl<S: Silo, T: 'static> Awaiting<S, T> {
     /// The reply to `called`, which was made on `silo`.
-    pub(crate) const fn on(silo: Held<S>, called: Called<S, T>) -> Self {
+    pub(crate) const fn on(silo: SiloHandle<S>, called: Called<S, T>) -> Self {
         Self { called, silo }
     }
 
@@ -167,7 +167,7 @@ pin_project_lite::pin_project! {
     pub struct Pending<S: Silo, T> {
         #[pin]
         wait: Wait<S, T>,
-        silo: Held<S>,
+        silo: SiloHandle<S>,
     }
 }
 
@@ -189,7 +189,7 @@ impl<S: Silo, T: 'static> Future for Pending<S, T> {
 impl<S: Silo, T: 'static> Wait<S, T> {
     fn poll_on(
         self: Pin<&mut Self>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<T, CallError>> {
         let mut this = self.project();
@@ -232,7 +232,7 @@ impl<S: Silo, T: 'static> Wait<S, T> {
 /// it answers once their callers heard. Without a network, or when that grain
 /// has no room to be asked, as on a binding that bounds its mailbox, nobody can
 /// tell.
-fn time_out<S: Silo>(silo: &Held<S>, until: Duration) -> Option<ReplyReceiver<S>> {
+fn time_out<S: Silo>(silo: &SiloHandle<S>, until: Duration) -> Option<ReplyReceiver<S>> {
     let network = silo.network()?;
     let (answer, answered) = ChannelsOf::<S>::channel(Capacity::ONE);
     let msg = crate::cluster::TimeOut { at: until };
@@ -244,7 +244,7 @@ fn time_out<S: Silo>(silo: &Held<S>, until: Duration) -> Option<ReplyReceiver<S>
 
 /// The reply to a call made on `silo`, once `called` delivered it.
 pub(crate) async fn ask<S: Silo, T: 'static, M>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     called: impl Future<Output = Result<Called<S, T>, Undelivered<M>>>,
 ) -> Result<T, CallError> {
     match called.await {

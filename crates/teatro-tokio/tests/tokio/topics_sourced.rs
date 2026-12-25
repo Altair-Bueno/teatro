@@ -125,7 +125,7 @@ macro_rules! suite {
             use teatro_silo::Channels;
             use teatro_silo::Cx;
             use teatro_silo::HandedOut;
-            use teatro_silo::Held;
+            use teatro_silo::SiloHandle;
             use teatro_silo::Host;
             use teatro_silo::HostConfig;
             use teatro_silo::Loss;
@@ -201,7 +201,7 @@ macro_rules! suite {
                     _: Publish<Chatter>,
                     cx: &mut PublisherCx,
                 ) -> impl Future<Output = Result<(), NoReply>> {
-                    given_up::<TopicApi<Chatter>, Publish<Chatter>, _>(&cx.share_silo(), Loss::Lost);
+                    given_up::<TopicApi<Chatter>, Publish<Chatter>, _>(&cx.silo_handle(), Loss::Lost);
                     ready(Err(NoReply))
                 }
             }
@@ -239,7 +239,7 @@ macro_rules! suite {
                     &self.config
                 }
 
-                fn undelivered(silo: &Held<Self>, lost: &Undeliverable<PeerOf<Self>>) {
+                fn undelivered(silo: &SiloHandle<Self>, lost: &Undeliverable<PeerOf<Self>>) {
                     let told = (lost.header.interface, lost.header.message, lost.loss);
                     let _nobody_listens = TokioChannels::try_send(&silo.told, told);
                 }

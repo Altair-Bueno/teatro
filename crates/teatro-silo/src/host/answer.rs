@@ -11,7 +11,7 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
 use crate::cluster::PeerOf;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Owed;
@@ -53,7 +53,7 @@ impl<S: Silo> Waiter<S> {
 }
 
 /// How a silo sends a reply to a peer in a frame of its own.
-pub(crate) type SendBack<S> = fn(&Held<S>, PeerOf<S>, Frame<BufferOf<S>, PeerOf<S>>, Owed<S>);
+pub(crate) type SendBack<S> = fn(&SiloHandle<S>, PeerOf<S>, Frame<BufferOf<S>, PeerOf<S>>, Owed<S>);
 
 /// The reply to a call, for a link to put into its answer to the peer that made
 /// the call. The silo's drains wait for it until the link says that it
@@ -70,7 +70,7 @@ impl<S: Silo> Replying<S> {
     /// [sends](Self::sent) it.
     pub(crate) fn offer(
         answer: &ReceiptSender<S>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         (peer, frame): (PeerOf<S>, Frame<BufferOf<S>, PeerOf<S>>),
         owed: Owed<S>,
         back: SendBack<S>,

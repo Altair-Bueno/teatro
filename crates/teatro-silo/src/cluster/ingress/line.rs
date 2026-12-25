@@ -20,7 +20,7 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::delivery;
 use crate::delivery::Times;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::Hold;
 use crate::host::Released;
@@ -152,7 +152,7 @@ impl<S: Silo> Line<S> {
 
     /// Set `held` aside, a request with `times`. It waits no longer than one
     /// that found no room in the ingress's mailbox.
-    pub(super) fn set_aside(&mut self, silo: &Held<S>, held: Entry<S>, times: Times) {
+    pub(super) fn set_aside(&mut self, silo: &SiloHandle<S>, held: Entry<S>, times: Times) {
         let ends = held
             .0
             .deadline()
@@ -169,7 +169,7 @@ impl<S: Silo> Line<S> {
     /// its grain ends then too.
     pub(super) fn poll_next(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         shut: bool,
         cx: &mut Context<'_>,
     ) -> Option<Entry<S>> {
@@ -198,7 +198,7 @@ impl<S: Silo> Line<S> {
     }
 
     /// Decline those that are over, and ring again for the first of the others.
-    fn decline_over(&mut self, silo: &Held<S>) {
+    fn decline_over(&mut self, silo: &SiloHandle<S>) {
         let now = silo.binding().now();
         for aside in mem::take(&mut self.aside) {
             if let Some(why) = aside.over(now) {

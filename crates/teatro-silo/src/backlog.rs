@@ -22,7 +22,7 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::delivery;
 use crate::delivery::Delivery;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::Ask;
 use crate::host::Asker;
@@ -381,7 +381,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
 
     /// Serve what came to `silo`, which hears of the one-way messages that
     /// never ran as this is dropped.
-    pub(crate) fn serving(mut self, silo: &Held<S>) -> Self {
+    pub(crate) fn serving(mut self, silo: &SiloHandle<S>) -> Self {
         self.mailbox.silo = Some(silo.waiting());
         if let Some(lane) = &mut self.lane {
             lane.silo = Some(silo.waiting());
@@ -650,7 +650,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
 /// one, before nothing of any of them finished for the response timeout. The
 /// rest stays with the grains, which go on.
 pub(crate) async fn settle<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     asked: &[Asker<S>],
     ask: Awaited<S>,
     until: Option<Duration>,
@@ -670,7 +670,7 @@ pub(crate) async fn settle<S: Silo>(
 /// [nothing](Shut::All) any more tells of every one-way message and outcome it
 /// lost instead, which are counted.
 pub(crate) async fn shut<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     shutters: &[(Shut, Stopper<S>)],
     what: Shut,
     until: Option<Duration>,
@@ -694,7 +694,7 @@ pub(crate) async fn shut<S: Silo>(
 /// without it, for the response timeout. Whether the grain heard it, or is
 /// gone and has nothing to say.
 async fn put<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     asked: &Asker<S>,
     ask: Ask<S>,
     until: Option<Duration>,
@@ -718,11 +718,11 @@ pub(crate) struct Glance<S: Silo> {
 
 impl<S: Silo> Glance<S> {
     /// Ask the grain that `asked` reaches, without waiting for its answer.
-    pub(crate) async fn at(silo: &Held<S>, asked: &Asker<S>) -> Self {
+    pub(crate) async fn at(silo: &SiloHandle<S>, asked: &Asker<S>) -> Self {
         Self::asking(silo, asked, Ask::Look).await
     }
 
-    async fn asking(silo: &Held<S>, asked: &Asker<S>, ask: fn(Viewer<S>) -> Ask<S>) -> Self {
+    async fn asking(silo: &SiloHandle<S>, asked: &Asker<S>, ask: fn(Viewer<S>) -> Ask<S>) -> Self {
         let (told, answer) = ChannelsOf::<S>::channel(Capacity::ONE);
         let asked = put(silo, asked, ask(told), None).await;
         Self {
@@ -734,7 +734,7 @@ impl<S: Silo> Glance<S> {
 
     /// The grain's answer, `None` when it is gone, and whether it said
     /// nothing within the response timeout.
-    async fn read(&mut self, silo: &Held<S>) -> (Option<Sight>, bool) {
+    async fn read(&mut self, silo: &SiloHandle<S>) -> (Option<Sight>, bool) {
         if let Some(told) = self.told {
             return told;
         }
@@ -745,7 +745,7 @@ impl<S: Silo> Glance<S> {
 
     /// Whether the activator that `asked` reaches started more activations for
     /// outcomes since this glance, or since it was last asked this.
-    pub(crate) async fn woke(&mut self, silo: &Held<S>, asked: &Asker<S>) -> bool {
+    pub(crate) async fn woke(&mut self, silo: &SiloHandle<S>, asked: &Asker<S>) -> bool {
         let last = async { Self::at(silo, asked).await.read(silo).await };
         let ((last, _), _) = join(last, self.read(silo)).await;
         let (Some((Some(first), _)), Some(last)) = (&mut self.told, last) else {
@@ -779,7 +779,7 @@ impl<S: Silo> Glance<S> {
 /// of all that was lost while they ran, whichever of them caused it. One whose
 /// window passed may count too few, but is cut short anyway.
 pub(crate) async fn look<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     asked: Asker<S>,
     first: Option<Glance<S>>,
     began: Duration,
@@ -812,7 +812,7 @@ pub(crate) async fn look<S: Silo>(
 /// does not say within the response timeout. A grain that is gone has nothing
 /// left.
 pub(crate) async fn close<'a, S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     asked: impl IntoIterator<Item = &'a Asker<S>>,
     began: Duration,
 ) -> Drained {
@@ -835,7 +835,7 @@ pub(crate) async fn close<'a, S: Silo>(
 /// Read what comes on `heard` until it ends, telling `each`; whether it did
 /// by `until`, or, without it, before nothing came for the response timeout.
 async fn outlast<S: Silo, T: 'static>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     heard: &mut <ChannelsOf<S> as crate::binding::Channels>::Receiver<T>,
     until: Option<Duration>,
     mut each: impl FnMut(T),

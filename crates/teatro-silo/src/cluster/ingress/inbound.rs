@@ -72,7 +72,7 @@ use crate::flavor::Reaches;
 use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
@@ -132,7 +132,7 @@ struct Terms<S: Silo> {
 }
 
 impl<S: Silo> Terms<S> {
-    fn of(silo: &Held<S>, arrival: &Arrival<S>) -> Self {
+    fn of(silo: &SiloHandle<S>, arrival: &Arrival<S>) -> Self {
         let (frame, peer) = (&arrival.frame, &arrival.peer);
         let (header, need) = (frame.header, need_of::<S>(frame));
         let awaited = arrival.receipt.waiter().is_some();
@@ -160,7 +160,7 @@ impl<S: Silo> Terms<S> {
     }
 
     /// [Give up](give_up) the frame for `loss`.
-    fn lost(&self, silo: &Held<S>, loss: Loss, sink: Sink<S>, receipt: Sink<S>) {
+    fn lost(&self, silo: &SiloHandle<S>, loss: Loss, sink: Sink<S>, receipt: Sink<S>) {
         let why = (self.need, loss);
         give_up(silo, (self.header, &self.origin), why, sink, receipt);
     }
@@ -174,7 +174,7 @@ impl<S: Silo> Terms<S> {
     /// Whether `peer` is to keep the frame, whose grain lives on `holder`, as
     /// this silo drains and may not send it there: it [came](Self::returns)
     /// from there, or was forwarded too often. Not one that waits here.
-    fn turned_back(&self, silo: &Held<S>, holder: &PeerOf<S>, peer: &PeerOf<S>) -> bool {
+    fn turned_back(&self, silo: &SiloHandle<S>, holder: &PeerOf<S>, peer: &PeerOf<S>) -> bool {
         !self.waits
             && silo.network().is_some_and(|network| {
                 let spent = self.header.hops >= network.max_forwards;
@@ -188,7 +188,7 @@ impl<S: Silo> Terms<S> {
     /// is not `fresh`, as the directory is asked again first.
     fn declined<J: GrainInterface, R>(
         &self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         refusal: Undelivered<J, S, R>,
         (peer, fresh): (&PeerOf<S>, bool),
     ) -> Result<Undelivered<J, S, R>, (crate::Declined, Sink<S>)> {
@@ -599,7 +599,7 @@ where
     /// `fresh`, but not where it came `from` if another silo serves the grain.
     /// `kept` learns what holds it back.
     fn deliver(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         (key, value): (I::Key, Asked<Mail<I, S>, S>),
         terms: &Terms<S>,
         times: Times,
@@ -634,7 +634,7 @@ where
 
     /// Whether a drain [shut](Attempt::Shut) this silo to the frame, whose
     /// grain this silo pins, pools or hosts stateless.
-    fn shuts_out(silo: &Held<S>, arrival: &Arrival<S>) -> bool {
+    fn shuts_out(silo: &SiloHandle<S>, arrival: &Arrival<S>) -> bool {
         if !matches!(arrival.attempt, Attempt::Shut { .. }) {
             return false;
         }
@@ -647,7 +647,7 @@ where
 
     /// Wait as long as a frame that this silo [retries](Attempt::Again) does
     /// first: `false` once its time ran out by then. No other frame waits.
-    async fn rested(silo: &Held<S>, arrival: &mut Arrival<S>) -> bool {
+    async fn rested(silo: &SiloHandle<S>, arrival: &mut Arrival<S>) -> bool {
         let (attempt, times) = (arrival.attempt, arrival.times);
         if !matches!(attempt, Attempt::Again { .. }) {
             return true;
@@ -663,7 +663,7 @@ where
     /// a caller awaiting it until `ends`, to the grain its continuation names,
     /// or nowhere. The silo's drains wait for it through `held`.
     fn sink_of(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         frame: &Frame<BufferOf<S>, PeerOf<S>>,
         origin: &PeerOf<S>,
         ends: Option<Duration>,
@@ -708,7 +708,7 @@ where
     /// The key and the request of `frame`, for a grain of `I`, as the silo's
     /// codec reads them; `None` when it cannot.
     fn decoded(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         frame: &Frame<BufferOf<S>, PeerOf<S>>,
     ) -> Option<(I::Key, Mail<I, S>)> {
         let header = frame.header;
@@ -837,7 +837,12 @@ impl<S: Silo> Proceed<S> for Reporting<S>
 where
     BufferOf<S>: Send,
 {
-    fn proceed(self: Box<Self>, silo: &Held<S>, outcome: Result<Reply, CallError>, owed: Owed<S>) {
+    fn proceed(
+        self: Box<Self>,
+        silo: &SiloHandle<S>,
+        outcome: Result<Reply, CallError>,
+        owed: Owed<S>,
+    ) {
         let Self {
             continuation,
             trace,
@@ -850,7 +855,7 @@ where
         let _ingress_full = route_for(silo, frame, Sink::owing(owed));
     }
 
-    fn continuation(&self, _: &Held<S>) -> Option<Continuation<BufferOf<S>>> {
+    fn continuation(&self, _: &SiloHandle<S>) -> Option<Continuation<BufferOf<S>>> {
         Some(self.continuation.clone())
     }
 
@@ -882,7 +887,7 @@ fn answer_of<S: Silo>(
 /// link: from a task of the silo's spawner, or, while that has no room, from
 /// the silo's [ingress](respond).
 fn send_back<F, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     peer: PeerOf<S>,
     frame: Frame<BufferOf<S>, PeerOf<S>>,
     owed: Owed<S>,
@@ -927,14 +932,19 @@ where
     F: Joins<S>,
     S: Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
 {
-    fn proceed(self: Box<Self>, silo: &Held<S>, outcome: Result<Reply, CallError>, owed: Owed<S>) {
+    fn proceed(
+        self: Box<Self>,
+        silo: &SiloHandle<S>,
+        outcome: Result<Reply, CallError>,
+        owed: Owed<S>,
+    ) {
         let (peer, frame) = self.framed(outcome);
         send_back::<F, S>(silo, peer, frame, owed);
     }
 
     fn answer(
         self: Box<Self>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         outcome: Result<Reply, CallError>,
         owed: Owed<S>,
         answer: ReceiptSender<S>,
@@ -946,7 +956,7 @@ where
         Replying::offer(&answer, silo, framed, owed, send_back::<F, S>);
     }
 
-    fn continuation(&self, _: &Held<S>) -> Option<Continuation<BufferOf<S>>> {
+    fn continuation(&self, _: &SiloHandle<S>) -> Option<Continuation<BufferOf<S>>> {
         None
     }
 
@@ -967,7 +977,7 @@ where
 /// for room, while the binding has none. The ingress never waits for room
 /// itself: it reads the replies other tasks wait for. `false` when the spawner
 /// had no room either.
-pub(super) fn start<F, S>(silo: &Held<S>, task: <F as Flavor>::Boxed<()>) -> bool
+pub(super) fn start<F, S>(silo: &SiloHandle<S>, task: <F as Flavor>::Boxed<()>) -> bool
 where
     F: Spawns<S::Binding>,
     S: Silo + Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
@@ -982,7 +992,7 @@ where
 /// `I` that arrived from `peer`. Its time runs from now on, however long the
 /// task waits for room before it runs.
 pub(super) fn received<F, I, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     peer: PeerOf<S>,
     frame: Frame<BufferOf<S>, PeerOf<S>>,
     receipt: Sink<S>,

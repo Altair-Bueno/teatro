@@ -61,7 +61,7 @@ use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::config::Locating;
 use crate::delivery::Need;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Reply;
 use crate::host::Resolution;
 use crate::host::Resolved;
@@ -263,7 +263,7 @@ struct Stands {
 }
 
 struct World {
-    silo: Held<Node>,
+    silo: SiloHandle<Node>,
     hires: Hires,
     activator: Hired,
     known: Known,
@@ -280,7 +280,7 @@ struct World {
 }
 
 impl World {
-    fn new(silo: &Held<Node>, hires: Hires, left: Budget) -> Self {
+    fn new(silo: &SiloHandle<Node>, hires: Hires, left: Budget) -> Self {
         let mode = match hires {
             Hires::Here | Hires::Barred => Mode::PerRequest,
             Hires::Elsewhere => Mode::Remote,
@@ -642,7 +642,7 @@ impl World {
 /// Runs every order of the events that a budget allows, checking after each.
 /// From a state seen before, an order goes on as from there.
 struct Explorer {
-    silo: Held<Node>,
+    silo: SiloHandle<Node>,
     hires: Hires,
     budget: Budget,
     seen: HashSet<State>,

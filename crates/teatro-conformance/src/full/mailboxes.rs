@@ -21,11 +21,11 @@ use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels as _;
 use teatro_silo::Client;
-use teatro_silo::Held;
 use teatro_silo::LocalTask;
 use teatro_silo::Route;
 use teatro_silo::Sends;
 use teatro_silo::Silo as _;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 
 use crate::Add;
@@ -92,7 +92,7 @@ where
 }
 
 /// [`posted_at_once`], for a task handed to the spawner of `silo`.
-pub(crate) fn spawned_at_once<B: Binding>(silo: &Held<Kit<B>>, task: LocalTask) -> bool {
+pub(crate) fn spawned_at_once<B: Binding>(silo: &SiloHandle<Kit<B>>, task: LocalTask) -> bool {
     let spawn = teatro::system::Spawn(task);
     posted_at_once::<B, SpawnApi<LocalTask>, _>(&Client::new(silo), (), spawn)
 }

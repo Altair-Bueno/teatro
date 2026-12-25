@@ -573,8 +573,6 @@ pub use silo::Cx;
 #[doc(hidden)]
 pub use silo::Declined;
 #[doc(hidden)]
-pub use silo::Held;
-#[doc(hidden)]
 pub use silo::Pending;
 #[doc(hidden)]
 pub use silo::Replying;
@@ -586,6 +584,8 @@ pub use silo::Route;
 pub use silo::Silo;
 #[doc(hidden)]
 pub use silo::SiloConfig;
+#[doc(hidden)]
+pub use silo::SiloHandle;
 #[doc(hidden)]
 pub use store::MemoryScanner;
 #[doc(hidden)]

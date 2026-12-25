@@ -65,7 +65,7 @@ use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::flavor::SharedSilo;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -117,7 +117,7 @@ pub struct Reaches(pub(super) SubscriberType);
 /// Builds the task handing an item of a stream to the subscribers of one
 /// type.
 type Forward<T, S, F> =
-    fn(&Held<S>, <T as Topic>::Key, <T as Topic>::Item) -> <F as Flavor>::Boxed<bool>;
+    fn(&SiloHandle<S>, <T as Topic>::Key, <T as Topic>::Item) -> <F as Flavor>::Boxed<bool>;
 
 /// The grain behind [`FanoutApi`], passing items on in tasks of flavour `F`.
 /// Pin one on each silo, serving every key, that knows every type of
@@ -152,7 +152,7 @@ impl<T: Topic, S: Silo, F: Flavor> Pinned for Fanout<T, S, F> {}
 /// Stream `key` and `item`, encoded for the subscribers of types this silo
 /// does not know; `None` when the silo has no network or cannot encode them.
 fn encoded<S, T>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     key: &T::Key,
     item: &Publish<T>,
 ) -> Option<(BufferOf<S>, BufferOf<S>)>
@@ -246,7 +246,7 @@ where
 pub trait Forwards<T: Topic, S: Silo, F: Flavor> {
     /// The task offering `item` of `stream` to the grain of that stream, which
     /// says whether the grain took it.
-    fn forward(silo: &Held<S>, stream: T::Key, item: T::Item) -> F::Boxed<bool>;
+    fn forward(silo: &SiloHandle<S>, stream: T::Key, item: T::Item) -> F::Boxed<bool>;
 }
 
 impl<F, S, T, J, R> Forwards<T, S, F> for Subscribers<T, J, R>
@@ -257,7 +257,7 @@ where
     J: Receives<R>,
     R: Delivery<T>,
 {
-    fn forward(silo: &Held<S>, stream: T::Key, item: T::Item) -> F::Boxed<bool> {
+    fn forward(silo: &SiloHandle<S>, stream: T::Key, item: T::Item) -> F::Boxed<bool> {
         let subscribers = GrainId::new(stream);
         #[cfg(feature = "tracing")]
         let span = crate::trace::detached::<SubscribersApi<T, J, R>, S>(
@@ -357,13 +357,13 @@ impl<T: Topic, S: Silo, F: Flavor> Fanout<T, S, F> {
     }
 
     /// Whether items get from `silo` to `subscribers`.
-    fn reaches(&self, silo: &Held<S>, subscribers: SubscriberType) -> bool {
+    fn reaches(&self, silo: &SiloHandle<S>, subscribers: SubscriberType) -> bool {
         silo.network().is_some() || self.types.contains_key(&subscribers.interface)
     }
 
     /// Start a task for each type in `spread`, passing its item on to the
     /// subscribers of `stream`.
-    async fn spread(&self, silo: &Held<S>, stream: T::Key, Spread { item, types }: Spread<T>)
+    async fn spread(&self, silo: &SiloHandle<S>, stream: T::Key, Spread { item, types }: Spread<T>)
     where
         F: Starts<S> + Makes<HandingOver<S, T>, bool>,
         T::Item: Clone,

@@ -58,7 +58,7 @@ use crate::flavor::MakesOn;
 use crate::flavor::Reaches;
 use crate::flavor::Runs;
 use crate::flavor::Shared;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::Ask;
 use crate::host::Boot;
@@ -153,7 +153,7 @@ impl<S: Silo> Retiring<S> {
 /// fenced, and once the fence's deadline passed, comes
 /// [`Next::Fenced`].
 async fn next_request<I, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     inbox: &mut Inbox<I, S, Mail<I, S>>,
     closed: &mut bool,
     flush_at: Option<Duration>,
@@ -216,7 +216,7 @@ type Unserved<'a, G, S> = Unrun<'a, Of<G>, S, Mail<Of<G>, S>>;
 /// What the task of an activation works on, in one place that its steps
 /// borrow.
 struct Live<'a, F, G: Grain, S: Route<Of<G>>> {
-    silo: &'a Held<S>,
+    silo: &'a SiloHandle<S>,
     /// The grain and its tag, once loaded: `None` again when a store refused
     /// it, and the activation must end.
     kept: Option<(G, Option<ETag>)>,
@@ -466,7 +466,7 @@ pub struct VirtualJob<G: Grain, S: Route<Of<G>>>(#[derive_where(skip)] Activatio
 
 impl<G: Grain, S: Route<Of<G>>> VirtualJob<G, S> {
     pub(crate) fn new(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: Key<G>,
         inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
         lineage: Lineage<S>,
@@ -553,7 +553,7 @@ where
 /// Refuse to start a silo that sends to `G` through a persistent channel when
 /// `G` keeps nothing of what it settled.
 fn settles<G, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
 ) -> Result<Option<crate::channel::Routed<S>>, crate::host::NotStarted>
 where
     G: Virtual,

@@ -48,7 +48,6 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalDriver;
@@ -56,6 +55,7 @@ use teatro_silo::LocalTask;
 use teatro_silo::Loss;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Standalone;
 use teatro_silo::Undeliverable;
@@ -459,7 +459,7 @@ impl<B: Binding> Silo for Spawnless<B> {
         &self.config
     }
 
-    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<Infallible>) {
+    fn undelivered(silo: &SiloHandle<Self>, lost: &Undeliverable<Infallible>) {
         if let Some(told) = &silo.told {
             let _test_gone = B::Channels::try_send(told, lost.clone());
         }
@@ -1599,7 +1599,7 @@ async fn crowded<H: Harness>(
     keys: core::ops::Range<u32>,
     patience: Duration,
 ) -> (
-    Held<Kit<H::Binding>>,
+    SiloHandle<Kit<H::Binding>>,
     Holding<H::Binding>,
     Receiver<H::Binding, ()>,
 ) {

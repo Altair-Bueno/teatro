@@ -54,7 +54,6 @@ use teatro_silo::Client;
 use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
 use teatro_silo::DrainConfig;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -64,6 +63,7 @@ use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Sourced;
 use teatro_silo::SourcedHosts;
 use teatro_silo::Stored;
@@ -189,7 +189,7 @@ macro_rules! subscriber {
                     cx: &mut Cx,
                 ) -> Result<(), NoReply> {
                     let me = cx.id().clone();
-                    let silo = cx.share_silo();
+                    let silo = cx.silo_handle();
                     let told = Told {
                         at: silo.at,
                         kind: $kind,
@@ -275,7 +275,7 @@ impl Silo for Paper {
     }
 
     /// Tell the test of a message the silo gave up.
-    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+    fn undelivered(silo: &SiloHandle<Self>, undeliverable: &Undeliverable<Peer>) {
         if let Some(lost) = &silo.lost {
             let _test_over = lost.send(undeliverable.clone());
         }
@@ -354,7 +354,7 @@ struct Handing {
 }
 
 impl Handing {
-    fn start(hand_out: NewsHandOut, silo: Held<Paper>) -> Self {
+    fn start(hand_out: NewsHandOut, silo: SiloHandle<Paper>) -> Self {
         let (stop, stopped) = oneshot::channel();
         let ended = tokio::spawn(async move {
             hand_out.serve(silo, told_to(stopped)).await;
@@ -371,7 +371,7 @@ type Kinds = (((), (FirstApi, first::Heard)), (SecondApi, second::Heard));
 
 pub(crate) struct Started {
     pub(crate) client: Client<Paper>,
-    silo: Held<Paper>,
+    silo: SiloHandle<Paper>,
     /// Kept by a silo that was told to hand nothing out.
     hand_out: Option<NewsHandOut>,
     running: Running<Paper>,

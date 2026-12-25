@@ -39,7 +39,6 @@ use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Publisher;
@@ -48,6 +47,7 @@ use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Standalone;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
@@ -209,7 +209,7 @@ teatro_silo::tasks!(Lone {
 });
 
 /// A started silo keeping its grains in the SQLite file at `path`.
-async fn lone(path: &str) -> (Held<Lone>, Running<Lone>) {
+async fn lone(path: &str) -> (SiloHandle<Lone>, Running<Lone>) {
     let database = Database::open(path, &DatabaseConfig::default())
         .await
         .unwrap();
@@ -262,7 +262,7 @@ async fn say(client: &Client<Lone>, stream: u32, item: u32) {
 }
 
 /// Wait until listener `key` heard `expected`, for up to two seconds.
-async fn hears(silo: &Held<Lone>, key: u32, expected: &[(u32, u32)]) -> bool {
+async fn hears(silo: &SiloHandle<Lone>, key: u32, expected: &[(u32, u32)]) -> bool {
     for _ in 0..400 {
         if ask(&Client::new(silo), key, Logged).await.as_deref() == Ok(expected) {
             return true;

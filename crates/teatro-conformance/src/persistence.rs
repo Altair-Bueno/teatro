@@ -8,9 +8,9 @@ use teatro::system::Load;
 use teatro::system::StoreApi;
 use teatro_silo::Binding;
 use teatro_silo::Client;
-use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::Silo as _;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 
 use crate::Activations;
@@ -158,7 +158,7 @@ pub(crate) fn deferring<B: Binding + SpawnLocal>(
     idle: Option<Duration>,
     turns: usize,
     within: Option<Duration>,
-) -> Held<Kit<B>> {
+) -> SiloHandle<Kit<B>> {
     Kit::with(
         binding,
         counters(idle, turns, within),

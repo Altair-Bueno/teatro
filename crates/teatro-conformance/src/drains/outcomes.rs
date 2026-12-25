@@ -33,13 +33,13 @@ use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
 use teatro_silo::Running;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Standalone;
 use teatro_silo::Undeliverable;
@@ -217,7 +217,7 @@ impl<B: Binding> Silo for Mill<B> {
         &self.config
     }
 
-    fn undelivered(silo: &Held<Self>, _: &Undeliverable<Infallible>) {
+    fn undelivered(silo: &SiloHandle<Self>, _: &Undeliverable<Infallible>) {
         let _test_gone = B::Channels::try_send(&silo.lost, ());
     }
 }

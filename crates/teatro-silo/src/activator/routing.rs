@@ -28,7 +28,7 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
 use crate::delivery::Need;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Ask;
 use crate::host::ChannelsOf;
 use crate::host::Resolved;
@@ -37,7 +37,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// Answer from what is known about `key`, or plan how to learn more.
     pub(super) fn plan(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         Resolve {
             key,
             reply,
@@ -150,7 +150,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// [did not answer](Self::keep).
     fn send_away(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         reply: Asking<I, S, Q>,
         until: Duration,
@@ -205,7 +205,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// the advertisement that tells of its drain.
     pub(super) fn keep(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         parked: Vec<Asking<I, S, Q>>,
         settlement: &Settlement<PeerOf<S>>,
@@ -233,7 +233,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// others, and may stay fenced for good.
     fn redirect(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: I::Key,
         reply: Asking<I, S, Q>,
         (trust, crosses): (Trust, bool),
@@ -360,7 +360,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// does. Returns the question.
     pub(super) fn look_up(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: &I::Key,
         parked: Vec<Asking<I, S, Q>>,
         held: Retained<I, S, Q>,
@@ -375,7 +375,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// ending, and the claims up to `claim`.
     pub(super) fn ask(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: &I::Key,
         question: Question,
         parked: Vec<Asking<I, S, Q>>,

@@ -44,7 +44,7 @@
 //!
 //! The `start` that [`silo!`](crate::silo!) writes, and
 //! [`Boot::start`](crate::lifecycle::Boot::start), take the silo by value, and
-//! [`Running::handle`](crate::lifecycle::Running::handle) then gives a [`Held`],
+//! [`Running::handle`](crate::lifecycle::Running::handle) then gives a [`SiloHandle`],
 //! a counted handle that lends it. The silo keeps its memory also once it was
 //! [stopped](crate::lifecycle#stopping-a-silo).
 //!
@@ -70,7 +70,7 @@
 //! # use teatro_silo::silo::{Silo, SiloConfig};
 //! # use teatro_tokio::TokioLocal;
 //! use teatro::messaging::CallError;
-//! use teatro_silo::silo::{Client, Held};
+//! use teatro_silo::silo::{Client, SiloHandle};
 //! #
 //! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
 //! # pub trait LampApi {
@@ -111,7 +111,7 @@
 //! #     stored LampApi = Lamp => lamps,
 //! # });
 //!
-//! async fn is_lit(silo: &Held<Node>, key: u8) -> Result<bool, CallError> {
+//! async fn is_lit(silo: &SiloHandle<Node>, key: u8) -> Result<bool, CallError> {
 //!     Client::new(silo).grain::<LampApi>(key).lit().await
 //! }
 //! ```
@@ -407,7 +407,7 @@ pub use crate::context::Cx;
 pub use crate::context::Declined;
 pub use crate::context::Pending;
 pub use crate::context::Responder;
-pub use crate::handle::Held;
+pub use crate::handle::SiloHandle;
 use crate::host::Host;
 pub use crate::host::answer::Replying;
 
@@ -416,7 +416,7 @@ pub use crate::host::answer::Replying;
 /// register at compile time.
 ///
 /// [`Boot::start`](crate::lifecycle::Boot::start) takes the silo by value, and
-/// the engine shares it as [`Held`].
+/// the engine shares it as [`SiloHandle`].
 pub trait Silo: Sized + 'static {
     /// Primitives the silo runs on.
     type Binding: Binding;
@@ -466,7 +466,7 @@ pub trait Silo: Sized + 'static {
     /// It must not block, and a panic in it ends the process. What it hears of,
     /// and what not, is under [hearing of lost
     /// messages](mod@crate::silo#hearing-of-lost-messages).
-    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<PeerOf<Self>>) {
+    fn undelivered(silo: &SiloHandle<Self>, lost: &Undeliverable<PeerOf<Self>>) {
         let _ = (silo, lost);
     }
 

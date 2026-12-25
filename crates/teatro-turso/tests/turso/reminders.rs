@@ -46,7 +46,6 @@ use teatro_silo::ClockConfig;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -57,6 +56,7 @@ use teatro_silo::ReminderHosts;
 use teatro_silo::RemindersConfig;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::local;
 use teatro_tokio::TokioLocal;
 use teatro_turso::Database;
@@ -194,7 +194,7 @@ fn process<T>(
     file: &Scratch,
     since_epoch: Duration,
     ahead: Duration,
-    life: impl AsyncFnOnce(Held<Tower>) -> T,
+    life: impl AsyncFnOnce(SiloHandle<Tower>) -> T,
 ) -> T {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -246,7 +246,7 @@ fn process<T>(
 
 impl Tower {
     async fn start(
-        silo: &Held<Self>,
+        silo: &SiloHandle<Self>,
         name: &'static str,
         due: Duration,
         period: Option<Duration>,
@@ -265,7 +265,7 @@ impl Tower {
         assert_eq!(awaiting.reply().await, Ok(()), "the reminder was refused");
     }
 
-    async fn struck(silo: &Held<Self>, n: u8) -> Option<Duration> {
+    async fn struck(silo: &SiloHandle<Self>, n: u8) -> Option<Duration> {
         let gong = GrainId::<GongApi>::new(GONG);
         let awaiting = Client::new(silo)
             .request_local(&gong, Struck { n })

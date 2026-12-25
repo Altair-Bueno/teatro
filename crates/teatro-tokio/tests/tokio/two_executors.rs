@@ -73,7 +73,6 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
@@ -81,6 +80,7 @@ use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Standalone;
@@ -380,7 +380,7 @@ fn start(
     fast: runtime::Handle,
     slow: runtime::Handle,
     draining: tokio::sync::mpsc::UnboundedSender<()>,
-) -> (Held<Node>, Running<Node>) {
+) -> (SiloHandle<Node>, Running<Node>) {
     let mut boot = Boot::new();
     boot.on_drain(move |_| {
         let draining = draining.clone();

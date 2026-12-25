@@ -131,12 +131,10 @@
 //! # On a silo written by hand
 //!
 //! [`silo!`](crate::silo!) writes a silo whole. Write one by hand for what it
-//! does not: a silo in memory of your own choosing, as a `static` cell in
-//! place of the `Box` that `start` leaks, a route it does not write, such as
-//! one over a grain link that another silo of the same type leaves out, or data
-//! of your own in the silo. Such a silo can host with these parts too. Its
-//! grains are written the same, for several threads as well, and the silo says
-//! how to make their tasks:
+//! does not: a route, such as one over a grain link that another silo of the
+//! same type leaves out, or data of your own in the silo. Such a silo can host
+//! with these parts too. Its grains are written the same, for several threads
+//! as well, and the silo says how to make their tasks:
 //!
 //! ```
 //! use teatro::grain::{Grain, Handle};

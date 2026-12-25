@@ -73,7 +73,7 @@ struct Waits {
 
 struct Grain {
     kind: Kind,
-    silo: Held<Node>,
+    silo: SiloHandle<Node>,
     left: Most,
     backlog: Backlog<LaneApi, Node, LaneApiRequest>,
     mailbox: Mailbox<LaneApi, Node>,
@@ -97,7 +97,7 @@ struct Grain {
 }
 
 impl Grain {
-    fn new(silo: &Held<Node>, kind: Kind, left: Most) -> Self {
+    fn new(silo: &SiloHandle<Node>, kind: Kind, left: Most) -> Self {
         let (asker, asks) = Wires::channel(Capacity::Unbounded);
         let (own, started) = Wires::channel(Capacity::Unbounded);
         let room = Capacity::from_const(8);

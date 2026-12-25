@@ -33,7 +33,6 @@ use teatro_silo::Client;
 use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
 use teatro_silo::ClockFlavor;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
@@ -49,6 +48,7 @@ use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Spawn;
 use teatro_silo::local;
 use teatro_silo::part::MakesTask;
@@ -242,7 +242,10 @@ where
     }
 }
 
-fn local_clocks(binding: TokioLocal, reminders: bool) -> (Held<Clocks<TokioLocal, Local>>, Seen) {
+fn local_clocks(
+    binding: TokioLocal,
+    reminders: bool,
+) -> (SiloHandle<Clocks<TokioLocal, Local>>, Seen) {
     let (ticks, seen) = ticks();
     let mut boot = Boot::new();
     let silo = Clocks {
@@ -261,14 +264,14 @@ fn local_clocks(binding: TokioLocal, reminders: bool) -> (Held<Clocks<TokioLocal
     (running.handle(), seen)
 }
 
-fn shared_clocks(binding: Tokio, reminders: bool) -> (Held<Clocks<Tokio, Shared>>, Seen) {
+fn shared_clocks(binding: Tokio, reminders: bool) -> (SiloHandle<Clocks<Tokio, Shared>>, Seen) {
     shared_clocks_with(binding, reminders.then(RemindersConfig::default).as_ref())
 }
 
 fn shared_clocks_with<B>(
     binding: B,
     reminders: Option<&RemindersConfig>,
-) -> (Held<Clocks<B, Shared>>, Seen)
+) -> (SiloHandle<Clocks<B, Shared>>, Seen)
 where
     B: Spawn + Send + Sync,
     B: Binding<Channels = TokioChannels, Handles = <Tokio as Binding>::Handles, Sleep: Send>,

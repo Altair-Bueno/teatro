@@ -47,7 +47,6 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -57,6 +56,7 @@ use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
@@ -312,7 +312,7 @@ impl Silo for Node {
     /// Tell the test of a message the silo gave up. While the test leaves no
     /// room for it, whatever gave it up stands still, which the test hears
     /// first.
-    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+    fn undelivered(silo: &SiloHandle<Self>, undeliverable: &Undeliverable<Peer>) {
         if let Err(TrySendError::Full(undeliverable)) = silo.lost.try_send(undeliverable.clone()) {
             let _test_gone = silo.blocking.send(());
             let _test_listens =
@@ -492,7 +492,7 @@ pub(super) struct Site {
     /// Where its server listens, which `me` need not name.
     pub(super) address: SocketAddr,
     pub(super) caller: Caller,
-    node: Held<Node>,
+    node: SiloHandle<Node>,
     pub(super) running: Running<Node>,
     pub(super) losses: Losses,
     /// Hears that the silo's ingress stands still, for want of room for a

@@ -25,7 +25,7 @@ use teatro::system::Sharing;
 use teatro::system::TraceContext;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
-use teatro_silo::Held;
+use teatro_silo::SiloHandle;
 use teatro_tonic::ClientCertificates;
 use teatro_tonic::NotTaken;
 use teatro_tonic::Outside;
@@ -284,7 +284,7 @@ async fn outsider(
     to: &Peer,
     settings: &TonicConfig,
     cluster: ClusterConfig,
-) -> (Held<Node>, UnboundedReceiver<Undeliverable<Peer>>) {
+) -> (SiloHandle<Node>, UnboundedReceiver<Undeliverable<Peer>>) {
     let setup = Setup {
         cluster,
         ..Setup::default()
@@ -297,7 +297,7 @@ async fn outsider_as(
     to: &Peer,
     settings: &TonicConfig,
     setup: Setup,
-) -> (Held<Node>, UnboundedReceiver<Undeliverable<Peer>>) {
+) -> (SiloHandle<Node>, UnboundedReceiver<Undeliverable<Peer>>) {
     let (silo, losses, _running) = start_as(false, settings, setup);
     let hosts = Advertise::<Bytes> {
         interface: Fingerprint::interface::<TallyApi>(),
@@ -317,7 +317,7 @@ fn start(
     hosts: bool,
     settings: &TonicConfig,
     cluster: ClusterConfig,
-) -> (Held<Node>, UnboundedReceiver<Undeliverable<Peer>>) {
+) -> (SiloHandle<Node>, UnboundedReceiver<Undeliverable<Peer>>) {
     let host = HostConfig::default();
     let (silo, losses, _running) = start_running(hosts, settings, host, cluster);
     (silo, losses)
@@ -331,7 +331,7 @@ fn start_running(
     host: HostConfig,
     cluster: ClusterConfig,
 ) -> (
-    Held<Node>,
+    SiloHandle<Node>,
     UnboundedReceiver<Undeliverable<Peer>>,
     Running<Node>,
 ) {
@@ -349,7 +349,7 @@ fn start_as(
     settings: &TonicConfig,
     setup: Setup,
 ) -> (
-    Held<Node>,
+    SiloHandle<Node>,
     UnboundedReceiver<Undeliverable<Peer>>,
     Running<Node>,
 ) {
@@ -364,7 +364,7 @@ fn start_as(
 }
 
 /// [`ask`] in a task of its own.
-fn asking(silo: &Held<Node>, key: u32) -> JoinHandle<Result<u32, CallError>> {
+fn asking(silo: &SiloHandle<Node>, key: u32) -> JoinHandle<Result<u32, CallError>> {
     let client = Client::new(silo);
     tokio::spawn(async move { ask(&client, key, Bump { by: 1 }).await })
 }

@@ -27,7 +27,7 @@ use crate::delivery::report;
 use crate::flavor::Flavor;
 use crate::flavor::Local;
 use crate::flavor::Shared;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Boot;
 use crate::host::Host;
 use crate::stored::Stored;
@@ -47,7 +47,7 @@ use crate::tuple::Prepend;
 /// A turn cannot tell a one-way message from a call, so a grain reports both.
 /// The caller of a call hears [`NoReply`](teatro::NoReply) as well, once the
 /// turn fails.
-pub fn given_up<I, M, S>(silo: &Held<S>, loss: Loss)
+pub fn given_up<I, M, S>(silo: &SiloHandle<S>, loss: Loss)
 where
     I: Accepts<M>,
     M: Message,

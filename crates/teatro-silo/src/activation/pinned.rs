@@ -51,7 +51,7 @@ use crate::flavor::MakesOn;
 use crate::flavor::Runs;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::Envelope;
@@ -76,7 +76,7 @@ pub(crate) struct PinnedLoop<G: Grain, S: Silo> {
 
 impl<G: Grain, S: Silo> PinnedLoop<G, S> {
     fn new(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         name: &'static str,
         key: Option<Key<G>>,
         grain: G,
@@ -188,7 +188,7 @@ impl<F: Runs<G, S>, G: Pinned + Default, S: Silo> Job<F> for PoolJob<G, S> {
 /// The task that runs `grain` as a pinned grain serving every key, reading
 /// `backlog`; called `name` if it panics.
 pub(crate) fn pinned_task<F, G, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     name: &'static str,
     grain: G,
     backlog: Requests<G, S>,
@@ -340,7 +340,7 @@ type Member<G, S> = (G, Option<Cx<S, Of<G>>>);
 /// the key `new` when it is new. Hands the member back, unless it failed to
 /// start, which refuses the request: no turn of it ran.
 async fn serve<F, G, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     (mut grain, mut cx): Member<G, S>,
     new: Option<Key<G>>,
     mut envelope: Turn<F, G, S>,
@@ -428,7 +428,7 @@ where
     Key<G>: Hash,
     S: Silo,
 {
-    let start = move |silo: &Held<S>, key, grain, backlog| {
+    let start = move |silo: &SiloHandle<S>, key, grain, backlog| {
         let name = Of::<G>::NAME;
         make(PinnedJob(PinnedLoop::new(
             silo,
@@ -541,7 +541,7 @@ where
     Key<G>: Hash,
     S: Silo,
 {
-    let start = move |silo: &Held<S>, key, (), backlog: Requests<G, S>| {
+    let start = move |silo: &SiloHandle<S>, key, (), backlog: Requests<G, S>| {
         make(PoolJob(PoolLoop {
             key,
             members: config.members,
@@ -561,7 +561,7 @@ fn host_keys<F, G, S, T>(
     mailbox: Capacity,
     elsewhere: &HostConfig,
     keys: impl IntoIterator<Item = (Key<G>, T)>,
-    start: impl FnOnce(&Held<S>, Key<G>, T, Requests<G, S>) -> F::Boxed<()> + Copy + 'static,
+    start: impl FnOnce(&SiloHandle<S>, Key<G>, T, Requests<G, S>) -> F::Boxed<()> + Copy + 'static,
 ) -> Host<Of<G>, S>
 where
     F: Spawns<S::Binding>,

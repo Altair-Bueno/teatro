@@ -30,11 +30,11 @@ use teatro_silo::Cluster;
 use teatro_silo::Cx;
 use teatro_silo::Declined;
 use teatro_silo::Flavor;
-use teatro_silo::Held;
 use teatro_silo::LocalTask;
 use teatro_silo::SendChannels;
 use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 use teatro_silo::binding::Local;
@@ -252,7 +252,7 @@ where
     /// Settle `kept`, sent to `to`, as `answer` tells, in a task of its own,
     /// and tell whether the binding took the task.
     fn settle(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         to: KitPeer,
         kept: KitFrame,
         answer: KitAnswer<S::Binding>,
@@ -276,7 +276,7 @@ duplicate! {
         shared_bounds
     {
         fn settle(
-            silo: &Held<S>,
+            silo: &SiloHandle<S>,
             to: KitPeer,
             kept: KitFrame,
             answer: KitAnswer<S::Binding>,
@@ -309,7 +309,7 @@ where
         Transmit(frame): Transmit<Vec<u8>, KitPeer>,
         cx: &mut Cx<S, LinkApi<Vec<u8>, KitPeer>>,
     ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> {
-        let silo = cx.share_silo();
+        let silo = cx.silo_handle();
         let to = *cx.id().key();
         let from = self.me;
         let wire = self

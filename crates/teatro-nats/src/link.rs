@@ -150,11 +150,11 @@ use teatro::system::Transmit;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
-use teatro_silo::Held;
 use teatro_silo::Local;
 use teatro_silo::Shared;
 use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 
@@ -238,7 +238,7 @@ where
             let departure = sealed::Departure { to, shipment };
             let departed = <<S as Silo>::Flavor as sealed::Departs<S>>::depart(
                 cx.silo().binding(),
-                cx.share_silo(),
+                cx.silo_handle(),
                 departure,
             );
             departed.then_some(()).ok_or(Refused)
@@ -252,8 +252,8 @@ where
 mod sealed {
     use core::fmt;
 
-    use teatro_silo::Held;
     use teatro_silo::Silo;
+    use teatro_silo::SiloHandle;
 
     /// A frame that is about to leave.
     #[expect(
@@ -283,7 +283,7 @@ mod sealed {
     pub trait Departs<S: Silo> {
         /// Run the delivery of `departure` on `binding`, that of `silo`, and
         /// tell whether the executor took it.
-        fn depart(binding: &S::Binding, silo: Held<S>, departure: Departure) -> bool;
+        fn depart(binding: &S::Binding, silo: SiloHandle<S>, departure: Departure) -> bool;
     }
 }
 
@@ -301,7 +301,7 @@ where
     S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     shared_bounds
 {
-    fn depart(binding: &S::Binding, silo: Held<S>, departure: sealed::Departure) -> bool {
+    fn depart(binding: &S::Binding, silo: SiloHandle<S>, departure: sealed::Departure) -> bool {
         let sealed::Departure { to, shipment } = departure;
         let task = Box::pin(async move {
             let (landed, elapsed) = shipment.deliver(silo.binding()).await;

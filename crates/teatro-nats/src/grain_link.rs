@@ -269,9 +269,9 @@ use teatro::system::grain_link::GrainLinkApi;
 use teatro::system::grain_link::Listen;
 use teatro::system::link::Frame;
 use teatro::system::link::Refused;
-use teatro_silo::Held;
 use teatro_silo::Local;
 use teatro_silo::Shared;
+use teatro_silo::SiloHandle;
 use teatro_silo::binding::Spawn;
 use teatro_silo::binding::SpawnLocal;
 use teatro_silo::binding::fatal;
@@ -556,7 +556,7 @@ where
     ) -> impl Future<Output = Result<(), Infallible>> {
         self.listen(interface, &key, |listening| {
             <<S as Silo>::Flavor as sealed::Departs<S>>::listen(
-                &cx.share_silo(),
+                &cx.silo_handle(),
                 sealed::Subscription(listening),
             )
         });
@@ -579,7 +579,7 @@ where
             let departure = sealed::Departure(shipment);
             let departed = <<S as Silo>::Flavor as sealed::Departs<S>>::depart(
                 cx.silo().binding(),
-                cx.share_silo(),
+                cx.silo_handle(),
                 departure,
             );
             departed.then_some(()).ok_or(Refused)
@@ -593,7 +593,7 @@ where
 mod sealed {
     use core::fmt;
 
-    use teatro_silo::Held;
+    use teatro_silo::SiloHandle;
     use teatro_silo::silo::Silo;
 
     /// A subscription that is about to start.
@@ -631,11 +631,11 @@ mod sealed {
     )]
     pub trait Departs<S: Silo> {
         /// Run `subscription` on `silo`, and tell whether the executor took it.
-        fn listen(silo: &Held<S>, subscription: Subscription) -> bool;
+        fn listen(silo: &SiloHandle<S>, subscription: Subscription) -> bool;
 
         /// Run the delivery of `departure` on `binding`, that of `silo`, and
         /// tell whether the executor took it.
-        fn depart(binding: &S::Binding, silo: Held<S>, departure: Departure) -> bool;
+        fn depart(binding: &S::Binding, silo: SiloHandle<S>, departure: Departure) -> bool;
     }
 }
 
@@ -653,7 +653,7 @@ where
     S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     shared_bounds
 {
-    fn listen(silo: &Held<S>, sealed::Subscription(listening): sealed::Subscription) -> bool {
+    fn listen(silo: &SiloHandle<S>, sealed::Subscription(listening): sealed::Subscription) -> bool {
         let client = Client::new(silo);
         let task = Box::pin(async move {
             let serving = listening.run(|from, frame| client.receive_method(from, frame));
@@ -662,7 +662,7 @@ where
         silo.binding().spawn_method(task).is_ok()
     }
 
-    fn depart(binding: &S::Binding, silo: Held<S>, sealed::Departure(shipment): sealed::Departure) -> bool {
+    fn depart(binding: &S::Binding, silo: SiloHandle<S>, sealed::Departure(shipment): sealed::Departure) -> bool {
         let task = Box::pin(async move {
             let (landed, elapsed) = shipment.deliver(silo.binding()).await;
             let Landed {

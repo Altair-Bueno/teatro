@@ -24,13 +24,13 @@
 //! use teatro_router::front::{
 //!     Answer, Border, ChannelsOf, Inbound, OutsideFrame, Reach, SessionKey, shard_of,
 //! };
-//! use teatro_silo::{Capacity, Channels, Held};
+//! use teatro_silo::{Capacity, Channels, SiloHandle};
 //!
 //! /// Names the border.
 //! struct Home;
 //!
 //! async fn hand_over<S>(
-//!     silo: &Held<S>,
+//!     silo: &SiloHandle<S>,
 //!     router: &RouterConfig,
 //!     session: SessionKey,
 //!     token: Vec<u8>,

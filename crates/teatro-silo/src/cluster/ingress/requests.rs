@@ -30,7 +30,7 @@ use crate::cluster::BufferOf;
 use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::delivery::Times;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Done;
@@ -200,13 +200,13 @@ pub(super) fn shutting<S: Silo>(boot: &mut Boot<S>) -> [Stop<S>; 3] {
 }
 
 /// Whether this silo may send on a frame that `origin` sent it.
-pub(super) fn may_send_on<S: Silo>(silo: &Held<S>, origin: &PeerOf<S>) -> bool {
+pub(super) fn may_send_on<S: Silo>(silo: &SiloHandle<S>, origin: &PeerOf<S>) -> bool {
     silo.network()
         .is_some_and(|network| network.me != *origin && network.max_forwards > 0)
 }
 
 /// Whether `from` is another silo.
-pub(super) fn is_peer<S: Silo>(silo: &Held<S>, from: &PeerOf<S>) -> bool {
+pub(super) fn is_peer<S: Silo>(silo: &SiloHandle<S>, from: &PeerOf<S>) -> bool {
     silo.network().is_some_and(|network| network.me != *from)
 }
 
@@ -240,7 +240,7 @@ impl<S: Silo> Requests<S> {
     /// while what the ingress still sends goes on.
     pub(super) fn poll_next(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Entry<S>>> {
         loop {
@@ -274,7 +274,11 @@ impl<S: Silo> Requests<S> {
     }
 
     /// The next request of the inboxes, `None` once they all ended.
-    fn poll_inboxes(&mut self, silo: &Held<S>, cx: &mut Context<'_>) -> Poll<Option<Entry<S>>> {
+    fn poll_inboxes(
+        &mut self,
+        silo: &SiloHandle<S>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Entry<S>>> {
         let mut ended = true;
         for _ in 0..self.inboxes.len() {
             let [first, ..] = &mut self.inboxes;
@@ -299,7 +303,7 @@ impl<S: Silo> Requests<S> {
     /// Let `held` in, with a place among the requests of peers if it is one.
     /// `None` when it was declined, as its deadline passed or as a call found
     /// no place, or set aside until there is one.
-    fn admit(&mut self, silo: &Held<S>, held: Entry<S>) -> Option<Entry<S>> {
+    fn admit(&mut self, silo: &SiloHandle<S>, held: Entry<S>) -> Option<Entry<S>> {
         let (envelope, passage) = held;
         if envelope.expired(silo) {
             decline(envelope.sink, Declined::Busy);
@@ -336,7 +340,7 @@ impl<S: Silo> Requests<S> {
     /// What `envelope` holds up.
     fn hold(
         &self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         envelope: &Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
     ) -> Passage<S> {
         let entering = match &envelope.request {
@@ -377,7 +381,7 @@ impl<S: Silo> Requests<S> {
     /// A drain looks for losses once it is let go, so it is told of them
     /// before. And as a loss may follow the beginning of a drain at any time,
     /// that is read after the losses.
-    fn hear(&mut self, silo: &Held<S>, cx: &mut Context<'_>) {
+    fn hear(&mut self, silo: &SiloHandle<S>, cx: &mut Context<'_>) {
         while let Poll::Ready(Some(drain)) = ChannelsOf::<S>::poll_recv(&mut self.retired, cx) {
             for at in 0..self.inboxes.len() {
                 while let Some(envelope) = ChannelsOf::<S>::try_recv(&mut self.inboxes[at]) {
@@ -414,7 +418,7 @@ impl<S: Silo> Requests<S> {
     /// of them has room, give up what the ingress [keeps](Self::keeping): not
     /// before, as the calls grain may have said that it was let go. Tell the
     /// stop of each that is lost, and then let it go.
-    fn close(&mut self, silo: &Held<S>, cx: &mut Context<'_>) {
+    fn close(&mut self, silo: &SiloHandle<S>, cx: &mut Context<'_>) {
         while let Poll::Ready(Some(stop)) = ChannelsOf::<S>::poll_recv(&mut self.stopping, cx) {
             for inbox in &mut self.inboxes {
                 ChannelsOf::<S>::close(inbox);
@@ -469,7 +473,7 @@ impl<S: Silo> Requests<S> {
 /// grain let go of leaves `keeping` untold, as nobody waits for it any more, or
 /// its loss was told before; whatever else that grain allows stays there.
 fn turn_away<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     keeping: &mut Keeping<S>,
     envelope: Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
 ) -> bool {
@@ -508,7 +512,7 @@ fn turn_away<S: Silo>(
 /// as it stops. Whether it is a one-way message or an outcome, which the stop
 /// counts.
 fn give_up<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     from: &PeerOf<S>,
     frame: &Frame<BufferOf<S>, PeerOf<S>>,
     loss: Loss,
@@ -562,7 +566,7 @@ pub(super) mod tests {
     use crate::context::downcast;
     use crate::delivery::Need;
     use crate::delivery::Times;
-    use crate::handle::Held;
+    use crate::handle::SiloHandle;
     use crate::host::ChannelsOf;
     use crate::host::Done;
     use crate::host::Envelope;
@@ -634,7 +638,7 @@ pub(super) mod tests {
         )
     }
 
-    fn node() -> Held<Node> {
+    fn node() -> SiloHandle<Node> {
         crate::activator::model::node()
     }
 

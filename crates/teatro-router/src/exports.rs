@@ -24,11 +24,11 @@ use teatro_silo::Awaits;
 use teatro_silo::Binding;
 use teatro_silo::Client;
 use teatro_silo::FrameSize;
-use teatro_silo::Held;
 use teatro_silo::Sends;
 use teatro_silo::SharedRoute;
 use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 use teatro_silo::encode_growing;
 
 use crate::authorize::Action;
@@ -43,14 +43,14 @@ pub trait Reach<J: GrainInterface, M: Message>: SharedSilo {
     /// Call `to` with `msg` through `silo` and await its reply. A call the silo
     /// hands back fails as its [`Undelivered::error`] says.
     fn ask(
-        silo: &Held<Self>,
+        silo: &SiloHandle<Self>,
         to: GrainId<J>,
         msg: M,
     ) -> impl Future<Output = Result<M::Reply, CallError>> + Send;
 
     /// Send `msg` one way to `to` through `silo`.
     fn tell(
-        silo: &Held<Self>,
+        silo: &SiloHandle<Self>,
         to: GrainId<J>,
         msg: M,
     ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send;
@@ -63,13 +63,13 @@ where
     S: SharedRoute<J>,
     J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
 {
-    async fn ask(silo: &Held<Self>, to: GrainId<J>, msg: M) -> Result<M::Reply, CallError> {
+    async fn ask(silo: &SiloHandle<Self>, to: GrainId<J>, msg: M) -> Result<M::Reply, CallError> {
         let called = Client::new(silo).request(&to, msg).await;
         let awaiting = called.map_err(|undelivered| undelivered.error())?;
         awaiting.reply().await
     }
 
-    async fn tell(silo: &Held<Self>, to: GrainId<J>, msg: M) -> Result<(), Undelivered<M>> {
+    async fn tell(silo: &SiloHandle<Self>, to: GrainId<J>, msg: M) -> Result<(), Undelivered<M>> {
         Client::new(silo).post(&to, msg).await
     }
 }
@@ -135,7 +135,7 @@ type Proxied<'a> = Pin<Box<dyn Future<Output = Answer> + Send + 'a>>;
 /// sends it from the silo as a client, and encodes the reply within the
 /// size given.
 type Proxy<S> =
-    Box<dyn for<'a> Fn(&'a Held<S>, &[u8], &[u8], FrameSize) -> Proxied<'a> + Send + Sync>;
+    Box<dyn for<'a> Fn(&'a SiloHandle<S>, &[u8], &[u8], FrameSize) -> Proxied<'a> + Send + Sync>;
 
 /// Whether the interface called `name` is one of teatro's own.
 const fn is_teatros(name: &str) -> bool {
@@ -443,7 +443,7 @@ impl<S: Silo> Exports<S> {
     /// exported.
     pub(crate) fn proxy<'a>(
         &self,
-        silo: &'a Held<S>,
+        silo: &'a SiloHandle<S>,
         used: Use,
         key: &[u8],
         payload: &[u8],

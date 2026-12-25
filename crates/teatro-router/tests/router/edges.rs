@@ -115,7 +115,6 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -126,6 +125,7 @@ use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Stored;
 use teatro_silo::StoredConfig;
 use teatro_silo::Subscribers;
@@ -425,7 +425,7 @@ impl Silo for Edge {
         Some(&self.network)
     }
 
-    fn undelivered(silo: &Held<Self>, lost_frame: &Undeliverable<Peer>) {
+    fn undelivered(silo: &SiloHandle<Self>, lost_frame: &Undeliverable<Peer>) {
         let _test_gone = silo.lost.send(lost_frame.clone());
     }
 }
@@ -563,7 +563,7 @@ fn reporting(timeout: Duration) -> SiloConfig {
 
 /// A started edge.
 struct StartedEdge {
-    silo: Held<Edge>,
+    silo: SiloHandle<Edge>,
     running: Running<Edge>,
     served: Served,
     told: mpsc::UnboundedReceiver<Told>,
@@ -733,7 +733,7 @@ impl StartedEdge {
 /// Hand `frame` to the border of `silo`, and hand back where its answer
 /// comes.
 async fn arrive(
-    silo: &Held<Edge>,
+    silo: &SiloHandle<Edge>,
     credentials: Credentials,
     frame: OutsideFrame,
 ) -> <TokioChannels as teatro_silo::Channels>::Receiver<Answer> {
@@ -928,7 +928,7 @@ impl Silo for Cloud {
         Some(&self.network)
     }
 
-    fn undelivered(silo: &Held<Self>, lost_frame: &Undeliverable<Peer>) {
+    fn undelivered(silo: &SiloHandle<Self>, lost_frame: &Undeliverable<Peer>) {
         let _test_gone = silo.lost.send(lost_frame.clone());
     }
 }
@@ -976,7 +976,7 @@ enum Twins {
 
 /// A started cloud.
 struct StartedCloud {
-    silo: Held<Cloud>,
+    silo: SiloHandle<Cloud>,
     served: Served,
     told: mpsc::UnboundedReceiver<Told>,
     losses: mpsc::UnboundedReceiver<Undeliverable<Peer>>,

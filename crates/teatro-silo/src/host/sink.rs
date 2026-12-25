@@ -19,7 +19,7 @@ use crate::cluster::Counted;
 use crate::cluster::PeerOf;
 use crate::delivery::Need;
 use crate::delivery::Turn;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::ReceiptSender;
@@ -38,14 +38,19 @@ pub struct Reply(pub(crate) Box<dyn Any + Send>);
 pub(crate) trait Proceed<S: Silo>: Send {
     /// Hand on `outcome`. Drains wait on `owed` until it left the silo: only
     /// an outcome [encoded for the wire](Sink::wire) is owed to any.
-    fn proceed(self: Box<Self>, silo: &Held<S>, outcome: Result<Reply, CallError>, owed: Owed<S>);
+    fn proceed(
+        self: Box<Self>,
+        silo: &SiloHandle<S>,
+        outcome: Result<Reply, CallError>,
+        owed: Owed<S>,
+    );
 
     /// [`proceed`](Self::proceed), when the link that brought the request may
     /// carry the outcome back in what it answers, which it waits for on
     /// `answer`.
     fn answer(
         self: Box<Self>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         outcome: Result<Reply, CallError>,
         owed: Owed<S>,
         answer: ReceiptSender<S>,
@@ -56,7 +61,7 @@ pub(crate) trait Proceed<S: Silo>: Send {
 
     /// Where the outcome goes, encoded for a frame, when the request
     /// crosses to another silo; `None` when it cannot.
-    fn continuation(&self, silo: &Held<S>) -> Option<Continuation<BufferOf<S>>>;
+    fn continuation(&self, silo: &SiloHandle<S>) -> Option<Continuation<BufferOf<S>>>;
 
     /// What the outcome is to tell of the request.
     fn wanted(&self) -> Wanted {
@@ -80,12 +85,19 @@ pub(crate) trait Proceed<S: Silo>: Send {
     }
 }
 
-impl<S: Silo, F: FnOnce(&Held<S>, Result<Reply, CallError>, Owed<S>) + Send> Proceed<S> for F {
-    fn proceed(self: Box<Self>, silo: &Held<S>, outcome: Result<Reply, CallError>, owed: Owed<S>) {
+impl<S: Silo, F: FnOnce(&SiloHandle<S>, Result<Reply, CallError>, Owed<S>) + Send> Proceed<S>
+    for F
+{
+    fn proceed(
+        self: Box<Self>,
+        silo: &SiloHandle<S>,
+        outcome: Result<Reply, CallError>,
+        owed: Owed<S>,
+    ) {
         self(silo, outcome, owed);
     }
 
-    fn continuation(&self, _: &Held<S>) -> Option<Continuation<BufferOf<S>>> {
+    fn continuation(&self, _: &SiloHandle<S>) -> Option<Continuation<BufferOf<S>>> {
         None
     }
 }
@@ -296,7 +308,11 @@ impl<S: Silo> Sink<S> {
 
     /// A caller awaits whether a link takes the frame that holds the place
     /// `berth`: unless the link took it, the place comes back.
-    pub(crate) fn boarded(sender: ReplySender<S>, silo: &Held<S>, berth: Berth<PeerOf<S>>) -> Self {
+    pub(crate) fn boarded(
+        sender: ReplySender<S>,
+        silo: &SiloHandle<S>,
+        berth: Berth<PeerOf<S>>,
+    ) -> Self {
         Self {
             outcome: Some(Outcome::Board(sender, silo.waiting(), berth)),
         }
@@ -312,7 +328,7 @@ impl<S: Silo> Sink<S> {
     }
 
     /// The outcome becomes a message to another grain.
-    pub(crate) fn then(silo: &Held<S>, next: Continue<S>) -> Self {
+    pub(crate) fn then(silo: &SiloHandle<S>, next: Continue<S>) -> Self {
         Self {
             outcome: Some(Outcome::Continue(silo.waiting(), next, None)),
         }
@@ -321,7 +337,7 @@ impl<S: Silo> Sink<S> {
     /// The reply crosses a link back to a caller on another silo: the turn
     /// encodes it, and `next` sends it. It holds up the silo's drains
     /// through `held` until it left, or until the sink is released.
-    pub(crate) fn wire(silo: &Held<S>, next: Continue<S>, held: Hold<S>) -> Self {
+    pub(crate) fn wire(silo: &SiloHandle<S>, next: Continue<S>, held: Hold<S>) -> Self {
         let crossing = Crossing { held, answer: None };
         Self {
             outcome: Some(Outcome::Continue(silo.waiting(), next, Some(crossing))),
@@ -472,7 +488,7 @@ impl<S: Silo> Sink<S> {
     }
 
     /// Where the outcome goes, encoded for a frame to another silo.
-    pub(crate) fn continuation(&self, silo: &Held<S>) -> Option<Continuation<BufferOf<S>>> {
+    pub(crate) fn continuation(&self, silo: &SiloHandle<S>) -> Option<Continuation<BufferOf<S>>> {
         match &self.outcome {
             Some(Outcome::Continue(_, next, _)) => next.continuation(silo),
             Some(

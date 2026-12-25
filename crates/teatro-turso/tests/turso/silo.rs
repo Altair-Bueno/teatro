@@ -34,7 +34,6 @@ use teatro_silo::Awaiting;
 use teatro_silo::Binding as _;
 use teatro_silo::Boot;
 use teatro_silo::Client;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
@@ -42,6 +41,7 @@ use teatro_silo::Route;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::local;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
@@ -337,7 +337,7 @@ const IDLE: Duration = Duration::from_millis(100);
 
 /// A local silo on the current runtime keeping its apple tallies in SQLite.
 #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
-async fn grove() -> Held<Grove> {
+async fn grove() -> SiloHandle<Grove> {
     let database = Database::memory(&DatabaseConfig::default())
         .await
         .expect("a database");

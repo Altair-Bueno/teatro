@@ -18,7 +18,7 @@ use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Flavor;
 use crate::flavor::Makes;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -94,8 +94,14 @@ pub(crate) mod shared {
 /// the receipt given whether the silo took it; `false` when neither the binding
 /// nor the silo's spawner had room for the task. The task and the reply it
 /// leads to hold up the silo's drains through the [`Passage`] given.
-pub(crate) type Inbound<S> =
-    fn(&Held<S>, PeerOf<S>, Frame<BufferOf<S>, PeerOf<S>>, Sink<S>, Attempt, Passage<S>) -> bool;
+pub(crate) type Inbound<S> = fn(
+    &SiloHandle<S>,
+    PeerOf<S>,
+    Frame<BufferOf<S>, PeerOf<S>>,
+    Sink<S>,
+    Attempt,
+    Passage<S>,
+) -> bool;
 
 /// What a request holds up on its way through the silo.
 pub(crate) struct Passage<S: Silo> {
@@ -154,7 +160,7 @@ impl Attempt {
     /// `origin`. A message that waited for the ingress is given up once it
     /// waited as long as one that did not, but does not expire then: its header
     /// says nothing of it. A call is given up in time for its caller.
-    fn times<S: Silo>(self, silo: &Held<S>, header: &Header, origin: &PeerOf<S>) -> Times {
+    fn times<S: Silo>(self, silo: &SiloHandle<S>, header: &Header, origin: &PeerOf<S>) -> Times {
         let times = Times::of(silo, header, origin, self.again());
         match self {
             Self::First { until } | Self::Shut { until } if times.ends.is_none() => Times {

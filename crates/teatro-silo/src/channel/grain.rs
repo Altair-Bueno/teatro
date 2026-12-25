@@ -47,7 +47,7 @@ use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::SendSilo;
 use crate::flavor::Shared;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::ReceiptSender;
 use crate::host::Reply;
@@ -130,7 +130,7 @@ impl<S: Silo> Channel<S> {
     }
 
     /// Have everything done that is to be done now.
-    fn advance(&mut self, silo: &Held<S>) {
+    fn advance(&mut self, silo: &SiloHandle<S>) {
         self.forget_watches();
         let now = silo.binding().now();
         while let Some(step) = self.machine.next(now) {
@@ -167,7 +167,7 @@ impl<S: Silo> Channel<S> {
 
     /// [`advance`](Self::advance), and have the runner come if it is to do
     /// anything before it would by itself.
-    fn advance_and_poke(&mut self, silo: &Held<S>) {
+    fn advance_and_poke(&mut self, silo: &SiloHandle<S>) {
         self.advance(silo);
         if !self.orders.is_empty() || self.machine.wake_at() != self.wake_at {
             answer::<S>(&self.poke, ());
@@ -182,7 +182,14 @@ impl<S: Silo> Channel<S> {
         found.map(|&(_, name, version)| (name, version))
     }
 
-    fn report(&self, silo: &Held<S>, line: &Line, position: u64, message: Fingerprint, loss: Loss) {
+    fn report(
+        &self,
+        silo: &SiloHandle<S>,
+        line: &Line,
+        position: u64,
+        message: Fingerprint,
+        loss: Loss,
+    ) {
         let named = self.named(line.interface);
         let version = named.map_or(0, |(_, version)| version);
         let key: &dyn fmt::Debug = &line.key;
@@ -212,7 +219,7 @@ impl<S: Silo> Channel<S> {
         let _ = (self, line, entries);
     }
 
-    fn hear(&mut self, silo: &Held<S>, heard: Heard) {
+    fn hear(&mut self, silo: &SiloHandle<S>, heard: Heard) {
         let now = silo.binding().now();
         match heard {
             Heard::Identified(number, identity) => self.machine.identified(number, identity, now),
@@ -252,11 +259,11 @@ fn replaced(log: teatro::ChannelId) {
 /// How the channel takes `M`, within its turn. Every message of
 /// [`ChannelApi`] is one of these.
 trait Takes<M, S: Silo> {
-    fn take(&mut self, msg: M, silo: &Held<S>);
+    fn take(&mut self, msg: M, silo: &SiloHandle<S>);
 }
 
 impl<S: Silo> Takes<Keep<S>, S> for Channel<S> {
-    fn take(&mut self, keep: Keep<S>, silo: &Held<S>) {
+    fn take(&mut self, keep: Keep<S>, silo: &SiloHandle<S>) {
         if self.named(keep.message.line.interface).is_some() {
             self.machine.send(keep.message, keep.until, keep.answer);
         } else {
@@ -269,7 +276,7 @@ impl<S: Silo> Takes<Keep<S>, S> for Channel<S> {
 }
 
 impl<S: Silo> Takes<Delete<S>, S> for Channel<S> {
-    fn take(&mut self, delete: Delete<S>, silo: &Held<S>) {
+    fn take(&mut self, delete: Delete<S>, silo: &SiloHandle<S>) {
         let Delete {
             line,
             position,
@@ -282,7 +289,7 @@ impl<S: Silo> Takes<Delete<S>, S> for Channel<S> {
 }
 
 impl<S: Silo> Takes<Watch<S>, S> for Channel<S> {
-    fn take(&mut self, Watch { told }: Watch<S>, silo: &Held<S>) {
+    fn take(&mut self, Watch { told }: Watch<S>, silo: &SiloHandle<S>) {
         answer::<S>(&told, self.kept());
         let id = self.next;
         self.next += 1;
@@ -293,7 +300,7 @@ impl<S: Silo> Takes<Watch<S>, S> for Channel<S> {
 }
 
 impl<S: Silo> Takes<Turn<S>, S> for Channel<S> {
-    fn take(&mut self, turn: Turn<S>, silo: &Held<S>) {
+    fn take(&mut self, turn: Turn<S>, silo: &SiloHandle<S>) {
         for heard in turn.heard {
             self.hear(silo, heard);
         }

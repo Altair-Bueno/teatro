@@ -29,7 +29,6 @@ use teatro_silo::Capacity;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
 use teatro_silo::Declined;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -37,6 +36,7 @@ use teatro_silo::LocalTask;
 use teatro_silo::Network;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::local;
 use teatro_tokio::TokioLocal;
 use teatro_tonic::Listener;
@@ -105,7 +105,7 @@ impl Silo for LocalNode {
         Some(&self.network)
     }
 
-    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+    fn undelivered(silo: &SiloHandle<Self>, undeliverable: &Undeliverable<Peer>) {
         silo.lost.try_send(undeliverable.clone()).unwrap();
     }
 }

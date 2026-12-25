@@ -40,7 +40,7 @@ use crate::delivery::Delivery;
 use crate::flavor::Local;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -460,7 +460,7 @@ impl<S: Silo> Client<S> {
 
 /// Where the outcome of a call of `J` with `M` made now goes, its reply to
 /// await, and the instant the call expires, if it does.
-fn calling<S, J, M>(silo: &Held<S>) -> (Sink<S>, Awaiting<S, M::Reply>, Option<Duration>)
+fn calling<S, J, M>(silo: &SiloHandle<S>) -> (Sink<S>, Awaiting<S, M::Reply>, Option<Duration>)
 where
     S: Silo,
     J: GrainInterface<Placement: Awaits<S, J, M>>,

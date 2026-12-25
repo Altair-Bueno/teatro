@@ -32,11 +32,11 @@ use teatro_nats::store::StoreGrain;
 use teatro_postcard::Postcard;
 use teatro_silo::Boot;
 use teatro_silo::Client;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Standalone;
 use teatro_silo::Stored;
 use teatro_silo::StoredConfig;
@@ -170,7 +170,7 @@ teatro_silo::tasks!(Node {
     pinned StoreGrain<Subscribers<Chatter, ListenerApi, Heard>, Postcard>,
 });
 
-fn node(store: &NatsStore<Postcard>) -> Held<Node> {
+fn node(store: &NatsStore<Postcard>) -> SiloHandle<Node> {
     let mut boot = Boot::new();
     let stored = StoredConfig::default;
     let (chatter, listening) = shared::topic(&mut boot, TopicConfig::default(), store)

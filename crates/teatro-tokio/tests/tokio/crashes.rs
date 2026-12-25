@@ -65,7 +65,6 @@ use teatro_silo::ClockConfig;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -78,6 +77,7 @@ use teatro_silo::Sends;
 use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Spawn;
 use teatro_silo::Standalone;
 use teatro_silo::Told;
@@ -537,7 +537,7 @@ impl Silo for Hooked {
         Some(&self.network)
     }
 
-    fn undelivered(_: &Held<Self>, _: &Undeliverable<KitPeer>) {
+    fn undelivered(_: &SiloHandle<Self>, _: &Undeliverable<KitPeer>) {
         panic!("{PANIC}");
     }
 }

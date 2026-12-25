@@ -23,7 +23,7 @@ use crate::cluster::Escort;
 use crate::cluster::PeerOf;
 use crate::cluster::Served;
 use crate::flavor::Flavor;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Asker;
 use crate::host::Asks;
 use crate::host::ChannelsOf;
@@ -57,20 +57,20 @@ pub struct Boot<S: Silo> {
 /// that the grain whose encoded key is given lives on the peers given last,
 /// from a task, which decodes the key; `false` when the silo's spawner had no
 /// room for the task, or there is no activator.
-pub(crate) type Relocate<S> = fn(&Held<S>, PeerOf<S>, BufferOf<S>, Vec<PeerOf<S>>) -> bool;
+pub(crate) type Relocate<S> = fn(&SiloHandle<S>, PeerOf<S>, BufferOf<S>, Vec<PeerOf<S>>) -> bool;
 
 /// What the silo's ingress has for each interface whose grains the silo reaches
 /// through an activator, whether it hosts them or not.
 pub(crate) struct Reached<S: Silo> {
     pub(crate) relocate: Relocate<S>,
     /// Whether messages find grains of the interface by name.
-    pub(crate) by_name: fn(&Held<S>) -> bool,
+    pub(crate) by_name: fn(&SiloHandle<S>) -> bool,
 }
 
 /// Tells the activator of one interface how the silo's lease stands: the
 /// silo may no longer hold its claims, so its activations stop serving
 /// before they lapse and it claims nothing, or it renewed its lease since.
-pub(crate) type Fence<S> = fn(&Held<S>, Standing);
+pub(crate) type Fence<S> = fn(&SiloHandle<S>, Standing);
 
 /// What a silo's hosts registered for its network, whatever order the silo
 /// built them in.
@@ -81,30 +81,30 @@ pub(crate) struct Hooks<S: Silo> {
 }
 
 /// Whether the silo hosts a spawner of its network's flavour.
-pub(super) type Spawns<S> = fn(&Held<S>) -> bool;
+pub(super) type Spawns<S> = fn(&SiloHandle<S>) -> bool;
 
 /// Starts the silo's network once every host registered its hooks.
-pub(super) type Join<S> = Box<dyn FnOnce(&Held<S>, Hooks<S>) -> Result<(), Refused>>;
+pub(super) type Join<S> = Box<dyn FnOnce(&SiloHandle<S>, Hooks<S>) -> Result<(), Refused>>;
 
 /// Starts a persistent channel for the interfaces routed through it.
-pub(super) type Channel<S> = Box<dyn FnOnce(&Held<S>, Vec<Routed<S>>) -> Result<(), Refused>>;
+pub(super) type Channel<S> = Box<dyn FnOnce(&SiloHandle<S>, Vec<Routed<S>>) -> Result<(), Refused>>;
 
 /// Starts one deferred grain.
-pub(super) type Start<S> = Box<dyn FnOnce(&Held<S>) -> Result<(), Refused>>;
+pub(super) type Start<S> = Box<dyn FnOnce(&SiloHandle<S>) -> Result<(), Refused>>;
 
 /// Drains the activations of one interface.
-pub(super) type DrainHook<S> = Box<dyn Fn(&Held<S>) -> Pin<Box<dyn Future<Output = ()>>>>;
+pub(super) type DrainHook<S> = Box<dyn Fn(&SiloHandle<S>) -> Pin<Box<dyn Future<Output = ()>>>>;
 
 /// Waits for something, for a drain that may take until the instant given, and
 /// tells how that went.
 pub(super) type RetireHook<S> =
-    Box<dyn Fn(&Held<S>, Option<Duration>) -> Pin<Box<dyn Future<Output = Drained>>>>;
+    Box<dyn Fn(&SiloHandle<S>, Option<Duration>) -> Pin<Box<dyn Future<Output = Drained>>>>;
 
 /// Retires the activations of one interface, as often as a drain asks, as a
 /// [`RetireHook`] waits, and says whether that is the last time before the
 /// lease ends.
 pub(super) type Retire<S> =
-    fn(&Held<S>, Option<Duration>, bool) -> Pin<Box<dyn Future<Output = Drained>>>;
+    fn(&SiloHandle<S>, Option<Duration>, bool) -> Pin<Box<dyn Future<Output = Drained>>>;
 
 /// What a silo's ingress takes from peers no more, for the pinned, pooled
 /// and stateless grains of the silo, once a drain says so, or from anybody
@@ -122,7 +122,7 @@ pub(crate) enum Shut {
 /// Run every one of `hooks`, and tell how all of them went.
 pub(super) fn call<S: Silo>(
     hooks: &[RetireHook<S>],
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     until: Option<Duration>,
 ) -> impl Future<Output = Drained> + use<S> {
     let calls: Vec<_> = hooks.iter().map(|hook| hook(silo, until)).collect();
@@ -223,7 +223,7 @@ impl<S: Silo> Boot<S> {
     pub(crate) fn join(
         &mut self,
         spawns: Spawns<S>,
-        join: impl FnOnce(&Held<S>, Hooks<S>) -> Result<(), Refused> + 'static,
+        join: impl FnOnce(&SiloHandle<S>, Hooks<S>) -> Result<(), Refused> + 'static,
     ) {
         self.join = Some((spawns, Box::new(join)));
     }
@@ -238,7 +238,7 @@ impl<S: Silo> Boot<S> {
     /// cluster.
     pub(crate) fn channel(
         &mut self,
-        start: impl FnOnce(&Held<S>, Vec<Routed<S>>) -> Result<(), Refused> + 'static,
+        start: impl FnOnce(&SiloHandle<S>, Vec<Routed<S>>) -> Result<(), Refused> + 'static,
     ) {
         self.channels.push(Box::new(start));
     }
@@ -279,7 +279,7 @@ impl<S: Silo> Boot<S> {
 
     /// The interfaces the silo sends to through its persistent channel, each
     /// once, unless it cannot have one as it is.
-    fn routed(&self, silo: &Held<S>) -> Result<Vec<Routed<S>>, NotStarted> {
+    fn routed(&self, silo: &SiloHandle<S>) -> Result<Vec<Routed<S>>, NotStarted> {
         let mut routed: Vec<Routed<S>> = Vec::new();
         for routing in &self.routing {
             if let Some(route) = routing(silo)?
@@ -299,7 +299,10 @@ impl<S: Silo> Boot<S> {
     /// to the binding keeps only a [`Waiting`](crate::handle::Waiting) until its
     /// first poll: one the executor never polls, as when it refuses a later one
     /// and the silo does not start, then does not keep the silo.
-    pub(crate) fn defer(&mut self, start: impl FnOnce(&Held<S>) -> Result<(), Refused> + 'static) {
+    pub(crate) fn defer(
+        &mut self,
+        start: impl FnOnce(&SiloHandle<S>) -> Result<(), Refused> + 'static,
+    ) {
         self.starts.push(Box::new(start));
     }
 
@@ -307,7 +310,7 @@ impl<S: Silo> Boot<S> {
     /// retiring: [`Running::drain`] resolves once every such future did.
     /// The future cannot borrow the handle that `drain` is given, but may own a
     /// clone of it.
-    pub fn on_drain<F>(&mut self, drain: impl Fn(&Held<S>) -> F + 'static)
+    pub fn on_drain<F>(&mut self, drain: impl Fn(&SiloHandle<S>) -> F + 'static)
     where
         F: Future<Output = ()> + 'static,
     {
@@ -327,7 +330,7 @@ impl<S: Silo> Boot<S> {
     /// activation, to wait for the requests the silo's ingress had by then.
     pub(crate) fn on_replied<F>(
         &mut self,
-        replied: impl Fn(&Held<S>, Option<Duration>) -> F + 'static,
+        replied: impl Fn(&SiloHandle<S>, Option<Duration>) -> F + 'static,
     ) where
         F: Future<Output = Drained> + 'static,
     {
@@ -338,8 +341,10 @@ impl<S: Silo> Boot<S> {
 
     /// [`on_replied`](Self::on_replied), before the drain waits for anything
     /// else, to wait for the grains with reminders to move to other silos.
-    pub(crate) fn on_moved<F>(&mut self, moved: impl Fn(&Held<S>, Option<Duration>) -> F + 'static)
-    where
+    pub(crate) fn on_moved<F>(
+        &mut self,
+        moved: impl Fn(&SiloHandle<S>, Option<Duration>) -> F + 'static,
+    ) where
         F: Future<Output = Drained> + 'static,
     {
         self.waits
@@ -352,7 +357,7 @@ impl<S: Silo> Boot<S> {
     /// on that are on their way to other silos.
     pub(crate) fn on_landed<F>(
         &mut self,
-        landed: impl Fn(&Held<S>, Option<Duration>) -> F + 'static,
+        landed: impl Fn(&SiloHandle<S>, Option<Duration>) -> F + 'static,
     ) where
         F: Future<Output = Drained> + 'static,
     {
@@ -365,7 +370,7 @@ impl<S: Silo> Boot<S> {
     /// pinned grains are empty, to wait for what such a grain goes on with.
     pub(crate) fn on_settled<F>(
         &mut self,
-        settled: impl Fn(&Held<S>, Option<Duration>) -> F + 'static,
+        settled: impl Fn(&SiloHandle<S>, Option<Duration>) -> F + 'static,
     ) where
         F: Future<Output = Drained> + 'static,
     {
@@ -378,7 +383,7 @@ impl<S: Silo> Boot<S> {
     /// what is left.
     pub(crate) fn on_drained<F>(
         &mut self,
-        drained: impl Fn(&Held<S>, Option<Duration>) -> F + 'static,
+        drained: impl Fn(&SiloHandle<S>, Option<Duration>) -> F + 'static,
     ) where
         F: Future<Output = Drained> + 'static,
     {
@@ -419,8 +424,10 @@ impl<S: Silo> Boot<S> {
 
     /// [`on_replied`](Self::on_replied), once the drain waits for nothing
     /// more, as the silo then holds nothing the cluster must know about.
-    pub(crate) fn on_left<F>(&mut self, left: impl Fn(&Held<S>, Option<Duration>) -> F + 'static)
-    where
+    pub(crate) fn on_left<F>(
+        &mut self,
+        left: impl Fn(&SiloHandle<S>, Option<Duration>) -> F + 'static,
+    ) where
         F: Future<Output = Drained> + 'static,
     {
         self.waits
@@ -430,6 +437,9 @@ impl<S: Silo> Boot<S> {
 
     /// Start every grain registered while building `silo`, and hand back
     /// the handle that drains it.
+    ///
+    /// The silo stays in memory until the process ends, also once it was
+    /// [stopped](Running::stop) or if it was [refused](NotStarted::Refused).
     ///
     /// A panic in any grain then [ends the
     /// process](crate::lifecycle#when-a-grain-panics).
@@ -446,7 +456,7 @@ impl<S: Silo> Boot<S> {
     /// [subscribers](NotStarted::StoreEnds) of a topic, or to host
     /// [reminders](NotStarted::UndrainedClock), and then nothing was started.
     pub fn start(self, silo: S) -> Result<Running<S>, NotStarted> {
-        let silo = &Held::share(silo);
+        let silo = &SiloHandle::share(silo);
         // Keeps every silo in memory for good, as when it was leaked. The next
         // step of docs/design/silo-memory.md removes it.
         let _for_good = ManuallyDrop::new(silo.clone());

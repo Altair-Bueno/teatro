@@ -25,10 +25,10 @@ use teatro_silo::Client;
 use teatro_silo::ClockApi;
 use teatro_silo::ClockFlavor;
 use teatro_silo::Cx;
-use teatro_silo::Held;
 use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::Silo as _;
+use teatro_silo::SiloHandle;
 use teatro_silo::Told;
 use teatro_silo::clock::Asking;
 use teatro_silo::clock::ClockFull;
@@ -91,7 +91,7 @@ impl<B: Binding> Grain for ListClock<B> {
 impl<B: Binding> Pinned for ListClock<B> {}
 
 /// Have the spawner of `silo` run `task`, without waiting for room.
-fn spawn<B: Binding>(silo: &Held<Kit<B>>, task: LocalTask) -> Result<(), ClockFull> {
+fn spawn<B: Binding>(silo: &SiloHandle<Kit<B>>, task: LocalTask) -> Result<(), ClockFull> {
     let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
     let client = Client::new(silo);
     let handing = client.post_local(&spawner, Spawn(task));
@@ -121,7 +121,7 @@ impl<B: Binding> ListClock<B> {
     /// Start a task that tells the grain of `wake` at `at` that it is due.
     fn sleep(
         &self,
-        silo: &Held<Kit<B>>,
+        silo: &SiloHandle<Kit<B>>,
         wake: &Waking,
         at: Duration,
     ) -> Result<Sender<B>, ClockFull> {
@@ -142,7 +142,7 @@ impl<B: Binding> ListClock<B> {
     }
 
     /// The task that tells the grain of `wake` as its silo drains.
-    fn tell(&self, silo: &Held<Kit<B>>, wake: Box<Waking>, asking: Asking) -> LocalTask {
+    fn tell(&self, silo: &SiloHandle<Kit<B>>, wake: Box<Waking>, asking: Asking) -> LocalTask {
         let (alive, retry) = (self.alive.0.clone(), self.retry);
         let silo = silo.clone();
         Box::pin(async move {
@@ -163,7 +163,7 @@ impl<B: Binding> ListClock<B> {
     fn wake_at(
         &mut self,
         WakeAt { at, wake }: WakeAt<Local>,
-        silo: &Held<Kit<B>>,
+        silo: &SiloHandle<Kit<B>>,
     ) -> Result<(), ClockFull> {
         let found = self.position(&*wake);
         let Some(at) = at else {
@@ -197,7 +197,7 @@ impl<B: Binding> ListClock<B> {
         Ok(())
     }
 
-    fn missed(&mut self, Missed { wake }: Missed<Local>, silo: &Held<Kit<B>>) {
+    fn missed(&mut self, Missed { wake }: Missed<Local>, silo: &SiloHandle<Kit<B>>) {
         let found = self.position(&*wake).filter(|_| !self.flushed);
         let entry = found.and_then(|found| self.entries.get(found));
         if entry.is_some_and(|entry| !entry.asleep()) {
@@ -209,7 +209,7 @@ impl<B: Binding> ListClock<B> {
         }
     }
 
-    fn flush(&mut self, Flush { hand_over }: Flush<Local>, silo: &Held<Kit<B>>) {
+    fn flush(&mut self, Flush { hand_over }: Flush<Local>, silo: &SiloHandle<Kit<B>>) {
         self.flushed = true;
         for entry in &mut self.entries {
             entry.timer = None;
@@ -222,7 +222,7 @@ impl<B: Binding> ListClock<B> {
         hand_over(Flushed { due, sleeper });
     }
 
-    fn ended(&mut self, Ended { wake, asking, told }: Ended<Local>, _: &Held<Kit<B>>) {
+    fn ended(&mut self, Ended { wake, asking, told }: Ended<Local>, _: &SiloHandle<Kit<B>>) {
         let found = self.position(&*wake);
         let entry = found.and_then(|found| Some((found, self.entries.get_mut(found)?)));
         if let Some((found, entry)) = entry.filter(|(_, entry)| entry.asking == asking) {
@@ -235,7 +235,7 @@ impl<B: Binding> ListClock<B> {
         self.settle_all();
     }
 
-    fn settle(&mut self, Settle { told }: Settle<Local>, _: &Held<Kit<B>>) {
+    fn settle(&mut self, Settle { told }: Settle<Local>, _: &SiloHandle<Kit<B>>) {
         self.settling.push(told);
         self.settle_all();
     }
@@ -255,11 +255,11 @@ impl<B: Binding> ListClock<B> {
         }
     }
 
-    fn slots(&self, _: Slots, _: &Held<Kit<B>>) -> usize {
+    fn slots(&self, _: Slots, _: &SiloHandle<Kit<B>>) -> usize {
         self.entries.len()
     }
 
-    fn sleeping(&self, _: Sleeping, _: &Held<Kit<B>>) -> bool {
+    fn sleeping(&self, _: Sleeping, _: &SiloHandle<Kit<B>>) -> bool {
         self.entries.iter().any(Entry::asleep)
     }
 }
@@ -278,7 +278,7 @@ duplicate! {
             msg: message,
             cx: &mut Turn<B>,
         ) -> impl Future<Output = Result<(), NoReply>> {
-            self.takes(msg, &cx.share_silo());
+            self.takes(msg, &cx.silo_handle());
             ready(Ok(()))
         }
     }
@@ -297,7 +297,7 @@ duplicate! {
             msg: message,
             cx: &mut Turn<B>,
         ) -> impl Future<Output = Result<answer, NoReply>> {
-            ready(Ok(self.answers(msg, &cx.share_silo())))
+            ready(Ok(self.answers(msg, &cx.silo_handle())))
         }
     }
 }

@@ -52,7 +52,7 @@ use crate::cluster::ingress::requests::tests::frame;
 use crate::context::Answering;
 use crate::context::WORDS_AND_REPLY;
 use crate::context::taken_or_answered;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Inbox;
@@ -173,7 +173,7 @@ fn replied(outcome: &Result<Reply, CallError>) -> Frame<Vec<u8>, u8> {
 impl Proceed<Node> for Returned {
     fn proceed(
         self: Box<Self>,
-        silo: &Held<Node>,
+        silo: &SiloHandle<Node>,
         outcome: Result<Reply, CallError>,
         owed: Owed<Node>,
     ) {
@@ -182,7 +182,7 @@ impl Proceed<Node> for Returned {
 
     fn answer(
         self: Box<Self>,
-        silo: &Held<Node>,
+        silo: &SiloHandle<Node>,
         outcome: Result<Reply, CallError>,
         owed: Owed<Node>,
         answer: ReceiptSender<Node>,
@@ -191,13 +191,13 @@ impl Proceed<Node> for Returned {
         Replying::offer(&answer, silo, framed, owed, respond::<Node>);
     }
 
-    fn continuation(&self, _: &Held<Node>) -> Option<Continuation<Vec<u8>>> {
+    fn continuation(&self, _: &SiloHandle<Node>) -> Option<Continuation<Vec<u8>>> {
         None
     }
 }
 
 struct World<'a> {
-    silo: &'a Held<Node>,
+    silo: &'a SiloHandle<Node>,
     aside: &'a mut Aside,
     receipt: Option<Sink<Node>>,
     /// Where the grain's reply goes.
@@ -220,7 +220,7 @@ struct World<'a> {
 }
 
 impl<'a> World<'a> {
-    fn new(silo: &'a Held<Node>, aside: &'a mut Aside) -> Self {
+    fn new(silo: &'a SiloHandle<Node>, aside: &'a mut Aside) -> Self {
         while Wires::try_recv(aside).is_some() {}
         let (sender, words) = Wires::channel(WORDS_AND_REPLY);
         let (held, released) = Wires::channel(Capacity::ONE);
@@ -564,7 +564,7 @@ impl<'a> World<'a> {
 /// what is left once all went on. From a state `seen` before, an order goes on
 /// as from there.
 fn explore(
-    silo: &Held<Node>,
+    silo: &SiloHandle<Node>,
     aside: &mut Aside,
     seen: &mut HashMap<String, u64>,
     events: &mut Vec<Event>,

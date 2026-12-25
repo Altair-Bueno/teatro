@@ -65,7 +65,7 @@ use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
 use crate::flavor::TaskOf;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::ReceiptSender;
@@ -392,7 +392,7 @@ impl<S: Silo> Calls<S> {
 
     /// Give every place given back since the last turn to the next request
     /// waiting for it, and go on with the queues.
-    fn absorb(&mut self, silo: &Held<S>) {
+    fn absorb(&mut self, silo: &SiloHandle<S>) {
         let now = silo.binding().now();
         self.absorb_places(now);
         self.catch_up(now);
@@ -624,7 +624,7 @@ impl<S: Silo> Calls<S> {
     /// leaves again.
     fn answer(
         &mut self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         Answer { id, reply }: Answer<BufferOf<S>>,
     ) -> Option<Decoding<S>> {
         self.expire(silo.binding().now());
@@ -658,7 +658,7 @@ impl<S: Silo> Calls<S> {
         }
     }
 
-    fn turn<M: Message<Reply = ()>>(&mut self, silo: &Held<S>, msg: M)
+    fn turn<M: Message<Reply = ()>>(&mut self, silo: &SiloHandle<S>, msg: M)
     where
         Self: Takes<M>,
     {
@@ -819,7 +819,7 @@ pub(crate) mod tests {
     use crate::cluster::Cluster;
     use crate::cluster::Unencoded;
     use crate::config::SiloConfig;
-    use crate::handle::Held;
+    use crate::handle::SiloHandle;
     use crate::host::ChannelsOf;
     use crate::host::Reply;
     use crate::host::ReplyReceiver;
@@ -854,8 +854,8 @@ pub(crate) mod tests {
 
     /// A silo to run the calls grain's turns on, and the grain, which
     /// awaits at most `capacity` calls at once.
-    fn calls(capacity: Option<usize>) -> (Held<Probe>, Calls<Probe>) {
-        let silo = Held::share(Probe {
+    fn calls(capacity: Option<usize>) -> (SiloHandle<Probe>, Calls<Probe>) {
+        let silo = SiloHandle::share(Probe {
             binding: Still(Duration::ZERO),
             config: SiloConfig::default(),
         });
@@ -1208,7 +1208,7 @@ pub(crate) mod tests {
 
     /// Register a call, and hand back its correlation id, if the grain
     /// awaits it.
-    fn expect(calls: &mut Calls<Probe>, silo: &Held<Probe>) -> Option<u64> {
+    fn expect(calls: &mut Calls<Probe>, silo: &SiloHandle<Probe>) -> Option<u64> {
         let (reply, _replies) = ChannelsOf::<Probe>::channel(Capacity::ONE);
         let (grant, mut granted) = ChannelsOf::<Probe>::channel(Capacity::ONE);
         let expect = Expect {

@@ -831,7 +831,7 @@ impl Field {
             (Names::Undelivered, _) => Some(quote_spanned! {at=>
                 #(#cfgs)*
                 fn undelivered(
-                    silo: &#krate::silo::Held<Self>,
+                    silo: &#krate::silo::SiloHandle<Self>,
                     lost: &#krate::Undeliverable<#krate::cluster::PeerOf<Self>>,
                 ) {
                     silo.#name.hear(lost);

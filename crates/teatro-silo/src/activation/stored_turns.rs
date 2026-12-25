@@ -31,7 +31,7 @@ use crate::binding::Route;
 use crate::context::Cx;
 use crate::flavor::Reaches;
 use crate::flavor::Runs;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Envelope;
 use crate::host::Mail;
 use crate::host::Reply;
@@ -72,7 +72,7 @@ where
     /// `None` when the grain could not be saved or cleared and the
     /// activation must end.
     pub(super) async fn write_turn(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         cx: &mut Option<Cx<S, Of<G>>>,
         id: &GrainId<Of<G>>,
         (mut grain, expected): (G, Option<ETag>),
@@ -134,7 +134,7 @@ where
     /// which may be repeated no more than a write, waits for a later
     /// save.
     async fn entry_turn(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         cx: &mut Option<Cx<S, Of<G>>>,
         grain: &mut G,
         (channel, position): (ChannelId, u64),
@@ -166,7 +166,7 @@ where
     /// `progress` then tells, unless the silo's claims lapsed by the
     /// time the store answered. Returns as [`flush`](Storage::flush) does.
     async fn settle(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         id: &GrainId<Of<G>>,
         (grain, expected): (G, Option<ETag>),
         unsaved: &mut Unsaved,
@@ -198,7 +198,7 @@ where
     /// ran, and returns the grain and its tag, or `None` when it could
     /// not be saved and the activation must end.
     async fn run_entries(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         cx: &mut Option<Cx<S, Of<G>>>,
         id: &GrainId<Of<G>>,
         mut kept: (G, Option<ETag>),
@@ -280,7 +280,7 @@ where
     /// out of it as `attempt`, and answer how far they are settled.
     /// Returns as [`run_entries`](Self::run_entries) does.
     pub(super) async fn attempt_turn(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         cx: &mut Option<Cx<S, Of<G>>>,
         id: &GrainId<Of<G>>,
         kept: (G, Option<ETag>),

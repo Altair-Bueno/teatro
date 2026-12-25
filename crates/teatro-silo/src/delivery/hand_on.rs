@@ -37,7 +37,7 @@ use crate::delivery::times::until;
 use crate::delivery::times::wait_out;
 use crate::flavor::Crosses;
 use crate::flavor::Reaches;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::held_back::HeldBack;
 use crate::host::Envelope;
 use crate::host::Implemented;
@@ -61,7 +61,7 @@ impl<F> Delivery<F> {
     /// to be handed on. Once it left, no turn takes it at or after
     /// `deadline`: `sink` hears then that it was refused.
     pub(crate) async fn send_into<J, S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: J::Key,
         request: Implemented<J, S>,
         sink: Sink<S>,
@@ -125,7 +125,7 @@ impl<F> Delivery<F> {
 /// outcome going where `sink` says, with what is left until
 /// `deadline`; `None` when one of them cannot be encoded.
 fn crossing<J, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     key: &J::Key,
     request: &Implemented<J, S>,
     sink: &Sink<S>,
@@ -176,7 +176,7 @@ impl<F> Delivery<F> {
     /// Tells when the last of those given up was, if any was, but for
     /// the [expendable](Sink::expendable) ones, which are no loss.
     pub(crate) async fn hand_back<J, S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: J::Key,
         leftovers: alloc::vec::Vec<Unrun<'_, J, S, Mail<J, S>>>,
         cutoff: Option<Duration>,
@@ -226,7 +226,7 @@ impl<F> Delivery<F> {
     /// until the directory hears of its drain; a silo that hosts the grain
     /// stateless then runs the message itself.
     async fn hand_on<J, S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: J::Key,
         (unrun, need): (Unrun<'_, J, S, Mail<J, S>>, Need),
         until: Duration,
@@ -314,7 +314,7 @@ impl<F> Delivery<F> {
     /// gone here: straight back to the silo that sent it, when that
     /// is another one. Hands `envelope` back when it did not cross.
     async fn cross<J, S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         peer: PeerOf<S>,
         key: &J::Key,
         mut envelope: Envelope<J, S, Mail<J, S>>,

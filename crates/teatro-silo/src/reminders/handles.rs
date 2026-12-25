@@ -67,7 +67,7 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Continue;
 use crate::host::Implemented;
 use crate::host::Mail;
@@ -184,7 +184,7 @@ where
 
     /// Send a firing to the grain `key`, its outcome coming back to the
     /// grain's reminder grain as [`Fired`]; `false` when it did not leave.
-    async fn send(silo: &Held<S>, key: &I::Key, sending: Sending<Implemented<I, S>>) -> bool {
+    async fn send(silo: &SiloHandle<S>, key: &I::Key, sending: Sending<Implemented<I, S>>) -> bool {
         let Sending {
             firing,
             request,
@@ -199,7 +199,7 @@ where
 
     /// Tell the silo of the one-shot reminder `reminder` of the grain `key`,
     /// given up: as refused only if none of its firings can have run.
-    fn give_up(silo: &Held<S>, key: &I::Key, reminder: Entry<Q>) {
+    fn give_up(silo: &SiloHandle<S>, key: &I::Key, reminder: Entry<Q>) {
         let message = match reminder.request {
             Request::Typed(request) => {
                 let mail = Implemented::<I, S>::from(request);

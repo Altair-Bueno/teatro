@@ -145,7 +145,7 @@ macro_rules! suite {
             use teatro::system::TopicApi;
             use teatro_silo::Boot;
             use teatro_silo::Client;
-            use teatro_silo::Held;
+            use teatro_silo::SiloHandle;
             use teatro_silo::Host;
             use teatro_silo::Silo;
             use teatro_silo::SiloConfig;
@@ -301,7 +301,7 @@ macro_rules! suite {
                 $($routes)*
             });
 
-            fn node(binding: $binding) -> Held<Node> {
+            fn node(binding: $binding) -> SiloHandle<Node> {
                 let mut boot = Boot::new();
                 let stored = StoredConfig::default;
                 let (chatter, listening, echoing) =
@@ -327,7 +327,7 @@ macro_rules! suite {
                 running.handle()
             }
 
-            async fn exercise(node: &Held<Node>) {
+            async fn exercise(node: &SiloHandle<Node>) {
                 let client = Client::new(node);
                 let listen = client
                     .$request(&GrainId::<ListenerApi>::new(1), Listen { stream: 5 })
@@ -364,7 +364,7 @@ macro_rules! suite {
                 assert!(eventually(stored).await, "the grain was never stored");
             }
 
-            async fn dim(node: &Held<Node>) {
+            async fn dim(node: &SiloHandle<Node>) {
                 let client = Client::new(node);
                 let lamp = GrainId::<LampApi>::new(3);
                 let lit = client.$request(&lamp, Light).await.unwrap();

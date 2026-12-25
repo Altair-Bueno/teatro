@@ -32,11 +32,11 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Declined;
 use teatro_silo::Domain;
-use teatro_silo::Held;
 use teatro_silo::Replying;
 use teatro_silo::Seed;
 use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 #[cfg(feature = "tls")]
 use teatro_silo::fatal;
@@ -267,7 +267,7 @@ impl Listener {
     /// When the socket or the server fails.
     pub async fn serve<S>(
         self,
-        silo: Held<S>,
+        silo: SiloHandle<S>,
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<(), ServeError>
     where
@@ -301,7 +301,7 @@ impl Listener {
     /// When the socket or the server fails.
     pub async fn serve_local<S>(
         self,
-        silo: Held<S>,
+        silo: SiloHandle<S>,
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<(), ServeError>
     where

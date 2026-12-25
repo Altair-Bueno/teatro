@@ -24,11 +24,11 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
-use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::Running;
 use teatro_silo::Silo as _;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 
 use super::ALSO_UNREADABLE;
@@ -641,7 +641,7 @@ const BURST_REFUSED: u32 = 93;
 
 /// Tally a message `undeliverable` was refused, at once.
 fn tally_refused<B: Binding + SpawnLocal>(
-    silo: &Held<Kit<B>>,
+    silo: &SiloHandle<Kit<B>>,
     undeliverable: &Undeliverable<KitPeer>,
 ) {
     if undeliverable.loss == Loss::Refused {

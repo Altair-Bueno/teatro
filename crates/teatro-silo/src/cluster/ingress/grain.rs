@@ -99,7 +99,7 @@ use crate::flavor::Makes;
 use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
@@ -150,7 +150,7 @@ impl<S: Silo, F> Ingress<S, F> {
     /// The ingress of the hosts that `served` and `reached` name, and what the
     /// silo advertises of them.
     fn open(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         served: Vec<Served<S>>,
         reached: Vec<(Fingerprint, Reached<S>)>,
     ) -> (Vec<Advert<S>>, Self) {
@@ -236,7 +236,7 @@ where
             (config.lease, config.renew_every, config.ingress_requests);
         // What the directory says of a grain reaches its activator in a
         // task, which only the silo's spawner runs.
-        let spawns = |silo: &Held<S>| {
+        let spawns = |silo: &SiloHandle<S>| {
             <S as Route<SpawnApi<<F as Flavor>::Boxed<()>>>>::host(silo)
                 .mailbox(silo, &())
                 .is_some()
@@ -481,7 +481,7 @@ where
     /// silo's drains wait for the frame through `passage`.
     async fn receive(
         &self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Sink<S>,
@@ -574,7 +574,7 @@ where
     /// [`receive`](Self::receive) does. The silo's drains wait for it through
     /// `held`.
     async fn unserved(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         (header, origin): (Header, PeerOf<S>),
         continuation: Option<Continuation<BufferOf<S>>>,
         error: CallError,
@@ -625,7 +625,7 @@ where
     /// through `held`.
     async fn keep(
         &self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         keeping: &mut Keeping<S>,
         retry: Retry<BufferOf<S>, PeerOf<S>>,
         call: CallId<PeerOf<S>>,
@@ -706,7 +706,7 @@ where
     /// that a one-way message names for its outcome hears that there is none.
     async fn allow(
         &self,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         keeping: &mut Keeping<S>,
         word: Allow<PeerOf<S>>,
     ) -> Option<F::Boxed<()>> {
@@ -891,7 +891,7 @@ where
 
     /// File `answer` with the silo's calls grain, for the caller
     /// awaiting it.
-    async fn file(silo: &Held<S>, answer: Answer<BufferOf<S>>) {
+    async fn file(silo: &SiloHandle<S>, answer: Answer<BufferOf<S>>) {
         let calls = crate::cluster::calls::<S>;
         let _calls_gone = Delivery::<F>::to_pinned(silo, calls, (), answer, None, |key, answer| {
             Envelope::internal(key, answer.into())
@@ -906,7 +906,7 @@ where
     /// happened, which it did not when the calls grain gave no answer. A
     /// request that comes back takes to the air again, so it asks until
     /// nothing more did.
-    async fn landed(silo: &Held<S>, retire: Stopper<S>, until: Option<Duration>) -> bool {
+    async fn landed(silo: &SiloHandle<S>, retire: Stopper<S>, until: Option<Duration>) -> bool {
         let left = until.map_or(silo.config().response_timeout, |until| {
             until.saturating_sub(silo.binding().now())
         });
@@ -928,7 +928,7 @@ where
     /// How many requests came back to the ingress so far, once nothing
     /// that has a place on its way now is; `None` when the calls grain is gone
     /// or does not answer.
-    async fn sounded(silo: &Held<S>) -> Option<usize> {
+    async fn sounded(silo: &SiloHandle<S>) -> Option<usize> {
         let (told, mut tells) = ChannelsOf::<S>::channel(Capacity::ONE);
         let asked = Delivery::<F>::to_pinned(
             silo,
@@ -946,7 +946,11 @@ where
 /// Wait until every request the silo's ingress took in by now
 /// was handed on, and its reply left, for the response timeout
 /// and until `until` at most; whether they all did.
-async fn replied<S: Silo>(silo: &Held<S>, retire: Stopper<S>, until: Option<Duration>) -> bool {
+async fn replied<S: Silo>(
+    silo: &SiloHandle<S>,
+    retire: Stopper<S>,
+    until: Option<Duration>,
+) -> bool {
     let until = delivery::until::<S>(silo, until);
     let lapsed = pin!(silo.binding().sleep_until(until));
     matches!(

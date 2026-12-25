@@ -120,7 +120,7 @@ where
         Transmit(frame): Transmit<Buffer, Peer>,
         cx: &mut Cx<S, LinkApi<Buffer, Peer>>,
     ) -> Result<Result<(), Refused>, Infallible> {
-        let (silo, to) = (cx.share_silo(), *cx.id().key());
+        let (silo, to) = (cx.silo_handle(), *cx.id().key());
         let (taken, answer) = oneshot::channel();
         let kept = frame.clone();
         let wire = self.peers.iter().find(|(peer, _)| *peer == to);

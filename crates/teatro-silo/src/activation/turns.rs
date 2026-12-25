@@ -34,7 +34,7 @@ use crate::context::Responder;
 use crate::crash::fatal;
 use crate::delivery::refuse;
 use crate::flavor::Runs;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Envelope;
 use crate::host::Reply;
 use crate::host::Sink;
@@ -57,7 +57,7 @@ where
     /// The read turn of `envelope` on `grain`, in the context `cx`, or in one
     /// of its own while another read has that.
     pub(super) async fn query(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         cx: Option<&mut Option<Cx<S, Of<G>>>>,
         grain: &G,
         envelope: Turn<F, G, S>,
@@ -88,7 +88,7 @@ where
     /// as a write turn running then does: each one's request went to the
     /// grain and cannot be handed on.
     pub(super) async fn read_batch<R, W>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         cx: &mut Option<Cx<S, Of<G>>>,
         grain: &G,
         (ticket, first): (W::Ticket, Turn<F, G, S>),
@@ -161,7 +161,7 @@ where
     /// The write turn of `request` on `grain`, whose outcome is for `sink`:
     /// the future does not borrow it, and so stays smaller.
     pub(super) fn handle<'a>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         cx: &'a mut Option<Cx<S, Of<G>>>,
         grain: &'a mut G,
         key: Key<G>,
@@ -190,7 +190,7 @@ where
     /// Run the write turn of `envelope` on `grain`, which is never saved,
     /// and answer its sender; whether the handler succeeded.
     pub(super) async fn unstored(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         cx: &mut Option<Cx<S, Of<G>>>,
         grain: &mut G,
         envelope: Turn<F, G, S>,

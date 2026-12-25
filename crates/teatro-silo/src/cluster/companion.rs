@@ -27,7 +27,7 @@ use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedSilo;
 use crate::flavor::Spawns;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
@@ -126,7 +126,7 @@ impl<S: Silo> Companion<S, Shared> for () {
 pub struct Accompanied<S: Silo> {
     fencer: Fencer<S>,
     stop: Finished<S>,
-    silo: Held<S>,
+    silo: SiloHandle<S>,
 }
 
 impl<S: Silo> fmt::Debug for Accompanied<S> {
@@ -167,13 +167,14 @@ impl<S: Silo> Accompanied<S> {
 
     /// The silo itself, for a listener, which takes a clone of the handle.
     #[must_use]
-    pub const fn silo(&self) -> &Held<S> {
+    pub const fn silo(&self) -> &SiloHandle<S> {
         &self.silo
     }
 }
 
 /// Starts one companion, and tells where a drain asks it to end.
-pub(crate) type Escort<S> = Box<dyn FnOnce(&Held<S>, Vec<Fence<S>>) -> Result<Stopper<S>, Refused>>;
+pub(crate) type Escort<S> =
+    Box<dyn FnOnce(&SiloHandle<S>, Vec<Fence<S>>) -> Result<Stopper<S>, Refused>>;
 
 /// What [`shared::accompany`](crate::shared::accompany) and
 /// [`local::accompany`](crate::local::accompany) ask of a task: the one bound
@@ -195,7 +196,7 @@ where
 {
     fn accompany(self, boot: &mut Boot<S>) {
         self.prepare(boot);
-        boot.accompany(Box::new(move |silo: &Held<S>, fences| {
+        boot.accompany(Box::new(move |silo: &SiloHandle<S>, fences| {
             let (stopper, asked) = ChannelsOf::<S>::channel(Capacity::Unbounded);
             let (running, stop) = ChannelsOf::<S>::channel(Capacity::ONE);
             let job = Accompanying {
@@ -322,7 +323,7 @@ fn ended_with(_: &'static str, ended: CompanionResult, _: bool) {
 /// Ask the companions behind `companions` to end, and wait until all did: until
 /// the end of the drain's window, or for a response timeout when it has none.
 pub(crate) async fn part<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     companions: Vec<Stopper<S>>,
     until: Option<Duration>,
 ) -> Drained {

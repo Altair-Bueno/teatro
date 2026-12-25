@@ -34,7 +34,7 @@ use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::Mail;
 
@@ -73,7 +73,7 @@ pub enum HandedOut {
 /// hold must be `Send` too. There is nothing to implement.
 pub trait HandsOut<T: Topic, S: Silo, F: Flavor> {
     /// The future handing `item` of `stream` out to its subscribers.
-    fn hand_out(silo: &Held<S>, stream: T::Key, item: T::Item) -> F::Boxed<HandedOut>;
+    fn hand_out(silo: &SiloHandle<S>, stream: T::Key, item: T::Item) -> F::Boxed<HandedOut>;
 }
 
 impl<F, S, T, J, R> HandsOut<T, S, F> for Subscribers<T, J, R>
@@ -84,7 +84,7 @@ where
     J: Receives<R>,
     R: Delivery<T>,
 {
-    fn hand_out(silo: &Held<S>, stream: T::Key, item: T::Item) -> F::Boxed<HandedOut> {
+    fn hand_out(silo: &SiloHandle<S>, stream: T::Key, item: T::Item) -> F::Boxed<HandedOut> {
         let subscribers = GrainId::new(stream);
         #[cfg(feature = "tracing")]
         let span = crate::trace::detached::<SubscribersApi<T, J, R>, S>(
@@ -187,10 +187,10 @@ pub(super) mod shared {
     use super::Future;
     use super::HandedOut;
     use super::HandsOut;
-    use super::Held;
     use super::Receives;
     use super::Shared;
     use super::Silo;
+    use super::SiloHandle;
     use super::Subscribers;
     use super::Topic;
 
@@ -220,7 +220,7 @@ pub(super) mod shared {
     /// any grain. Whoever subscribed since then does not hear the item, though
     /// this says [`HandedOut::Done`].
     pub fn hand_out<T, J, R, S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         stream: T::Key,
         item: T::Item,
     ) -> impl Future<Output = HandedOut> + Send + 'static
@@ -240,10 +240,10 @@ pub(super) mod local {
     use super::Future;
     use super::HandedOut;
     use super::HandsOut;
-    use super::Held;
     use super::Local;
     use super::Receives;
     use super::Silo;
+    use super::SiloHandle;
     use super::Subscribers;
     use super::Topic;
 
@@ -255,7 +255,7 @@ pub(super) mod local {
     /// too, so an item may be given up that the source could still have handed
     /// out later.
     pub fn hand_out<T, J, R, S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         stream: T::Key,
         item: T::Item,
     ) -> impl Future<Output = HandedOut> + 'static

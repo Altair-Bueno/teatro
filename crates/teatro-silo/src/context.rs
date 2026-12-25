@@ -45,7 +45,7 @@ use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::Encoded;
 use crate::cluster::Replies;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Reply;
 use crate::host::Sink;
 
@@ -59,7 +59,7 @@ pub struct Responder<S: Silo, I: GrainInterface> {
     wanted: Wanted,
     interface: PhantomData<fn() -> I>,
     /// The silo, whose codec encodes a reply bound for another one.
-    wire: Option<Held<S>>,
+    wire: Option<SiloHandle<S>>,
 }
 
 impl<S: Silo, I: GrainInterface> fmt::Debug for Responder<S, I> {
@@ -74,7 +74,7 @@ impl<S: Silo, I: GrainInterface> fmt::Debug for Responder<S, I> {
 
 impl<S: Silo, I: GrainInterface> Responder<S, I> {
     /// A responder for the request whose outcome goes to `sink`.
-    pub(crate) fn of(silo: &Held<S>, sink: &Sink<S>) -> Self {
+    pub(crate) fn of(silo: &SiloHandle<S>, sink: &Sink<S>) -> Self {
         Self {
             reply: None,
             wanted: sink.wanted(),
@@ -128,7 +128,7 @@ pub struct Cx<S: Silo, I: GrainInterface> {
     id: GrainId<I>,
     deadline: Option<Duration>,
     persistence: Persistence,
-    silo: Held<S>,
+    silo: SiloHandle<S>,
 }
 
 impl<S: Silo, I: GrainInterface> fmt::Debug for Cx<S, I> {
@@ -142,7 +142,11 @@ impl<S: Silo, I: GrainInterface> fmt::Debug for Cx<S, I> {
 }
 
 impl<S: Silo, I: GrainInterface> Cx<S, I> {
-    pub(crate) const fn new(silo: Held<S>, id: GrainId<I>, deadline: Option<Duration>) -> Self {
+    pub(crate) const fn new(
+        silo: SiloHandle<S>,
+        id: GrainId<I>,
+        deadline: Option<Duration>,
+    ) -> Self {
         Self {
             id,
             deadline,
@@ -155,7 +159,7 @@ impl<S: Silo, I: GrainInterface> Cx<S, I> {
     /// grain `id`: only the first turn clones the handle of the `silo`.
     pub(crate) fn turn<'a>(
         kept: &'a mut Option<Self>,
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         id: GrainId<I>,
         deadline: Option<Duration>,
     ) -> &'a mut Self {
@@ -198,12 +202,12 @@ impl<S: Silo, I: GrainInterface> Cx<S, I> {
     /// The silo running the turn, for what borrows nothing of the context, as
     /// while the turn sends through it.
     #[must_use]
-    pub fn share_silo(&self) -> Held<S> {
+    pub fn silo_handle(&self) -> SiloHandle<S> {
         self.silo.clone()
     }
 
     /// The handle of the silo running the turn.
-    pub(crate) const fn held(&self) -> &Held<S> {
+    pub(crate) const fn held(&self) -> &SiloHandle<S> {
         &self.silo
     }
 }
@@ -237,7 +241,7 @@ impl<S: Silo + Clock, I: GrainInterface> Clock for Cx<S, I> {
 /// Lend it where you can, and clone it for a task that outlives it.
 #[derive_where(Clone)]
 pub struct Client<S: Silo> {
-    silo: Held<S>,
+    silo: SiloHandle<S>,
 }
 
 impl<S: Silo> fmt::Debug for Client<S> {
@@ -249,7 +253,7 @@ impl<S: Silo> fmt::Debug for Client<S> {
 impl<S: Silo> Client<S> {
     /// A client of `silo`.
     #[must_use]
-    pub fn new(silo: &Held<S>) -> Self {
+    pub fn new(silo: &SiloHandle<S>) -> Self {
         Self { silo: silo.clone() }
     }
 
@@ -315,7 +319,7 @@ impl<S: Silo> Client<S> {
     }
 
     /// The handle of its silo.
-    pub(crate) const fn held(&self) -> &Held<S> {
+    pub(crate) const fn held(&self) -> &SiloHandle<S> {
         &self.silo
     }
 }

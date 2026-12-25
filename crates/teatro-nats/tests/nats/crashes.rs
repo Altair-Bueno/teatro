@@ -28,13 +28,13 @@ use teatro_postcard::Postcard;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Network;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
 use tokio::io::AsyncBufReadExt as _;
@@ -129,7 +129,7 @@ teatro_silo::routes!(Bare {
 teatro_silo::tasks!(Bare {});
 
 /// A silo that has started, and what keeps it from panicking.
-fn bare() -> (Held<Bare>, mpsc::UnboundedReceiver<Infallible>) {
+fn bare() -> (SiloHandle<Bare>, mpsc::UnboundedReceiver<Infallible>) {
     let (calm, keeps_calm) = mpsc::unbounded_channel();
     let mut boot = Boot::new();
     let silo = Bare {

@@ -36,9 +36,9 @@ use teatro_silo::Awaits;
 use teatro_silo::Binding;
 use teatro_silo::Channels as _;
 use teatro_silo::Client;
-use teatro_silo::Held;
 use teatro_silo::Sends;
 use teatro_silo::SharedRoute;
+use teatro_silo::SiloHandle;
 
 use crate::Asked;
 use crate::CONFLICTING;
@@ -89,7 +89,7 @@ impl KitPresence {
     /// Publish every change on the [`Silos`] topic of `silo`, which hosts
     /// or reaches [`KitClaims`]. Spawn it next to the silo once it started;
     /// it runs until dropped.
-    pub async fn publish<S>(self, silo: Held<S>)
+    pub async fn publish<S>(self, silo: SiloHandle<S>)
     where
         S: SharedRoute<KitClaimsApi> + SharedRoute<TopicApi<Silos<KitPeer>>>,
         SiloOnly: Sends<S, KitClaimsApi, Presences> + Awaits<S, KitClaimsApi, Presences>,

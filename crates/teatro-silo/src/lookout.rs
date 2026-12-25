@@ -69,7 +69,7 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::SharedRoute;
 use crate::flavor::Spawns;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
@@ -400,7 +400,7 @@ impl<S: Silo, I, Q> Rouse<S, I, Q> {
 }
 
 /// Whether `silo` may run a reminder grain of `I` at all.
-fn hosts<S, I, Q>(silo: &Held<S>) -> bool
+fn hosts<S, I, Q>(silo: &SiloHandle<S>) -> bool
 where
     S: Route<Api<I, Q>>,
     I: GrainInterface<Key: Hash>,
@@ -416,7 +416,7 @@ where
 }
 
 /// When a turn that runs now on `silo` runs.
-fn moment<S, I, Q>(silo: &Held<S>) -> Moment
+fn moment<S, I, Q>(silo: &SiloHandle<S>) -> Moment
 where
     S: Route<Api<I, Q>>,
     I: GrainInterface,
@@ -521,7 +521,7 @@ where
 
 /// Ask the silo's [`Lookout`] to look: whether it answered that the silo's
 /// clock wakes it from then on, or that it rests.
-async fn looked<F, S, I, Q>(silo: &Held<S>) -> bool
+async fn looked<F, S, I, Q>(silo: &SiloHandle<S>) -> bool
 where
     F: Tells<S, I, Q>,
     S: Route<LookoutApi<I, Q>>,
@@ -777,7 +777,7 @@ where
     Q: Clone + 'static,
 {
     /// Has the silo's spawner do an errand; whether it took it.
-    fn start(silo: &Held<S>, patience: Duration) -> impl FnOnce(Errand<I, Q>) -> bool {
+    fn start(silo: &SiloHandle<S>, patience: Duration) -> impl FnOnce(Errand<I, Q>) -> bool {
         move |errand| {
             let running = Running {
                 patience,
@@ -789,7 +789,7 @@ where
     }
 
     /// Have the silo's clock wake `lookout` when it is to go on by itself.
-    async fn arm(silo: &Held<S>, lookout: &Lookout<I, Q>) -> Result<(), NoReply> {
+    async fn arm(silo: &SiloHandle<S>, lookout: &Lookout<I, Q>) -> Result<(), NoReply> {
         let wake = F::wake(Rouse::new(silo.waiting()));
         let at = lookout.wake();
         let asked = Delivery::<F>::call::<S, ClockApi<F>, _>(silo, None, (), WakeAt { at, wake });

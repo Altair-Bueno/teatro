@@ -20,7 +20,6 @@ use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Declined;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -32,6 +31,7 @@ use teatro_silo::ReminderHosts;
 use teatro_silo::Replying;
 use teatro_silo::Silo as _;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Stream;
 use teatro_silo::Subscribers;
@@ -555,7 +555,11 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
     /// Deliver every frame arriving on `frames` to `silo`, each in a task
     /// of its own that tells the frame's sender whether the silo took it,
     /// unless `steer` plans a mishap for it.
-    pub(crate) fn read(silo: &Held<Self>, mut frames: KitInbox<B>, mut steer: Option<Steer<B>>) {
+    pub(crate) fn read(
+        silo: &SiloHandle<Self>,
+        mut frames: KitInbox<B>,
+        mut steer: Option<Steer<B>>,
+    ) {
         let reader = silo.clone();
         let reading: LocalTask = Box::pin(async move {
             while let Some((Receive { from, frame }, receipt)) =

@@ -80,7 +80,6 @@ use teatro_silo::FiringConfig;
 use teatro_silo::Flavor;
 use teatro_silo::Flush;
 use teatro_silo::Flushed;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
@@ -98,6 +97,7 @@ use teatro_silo::ScanConfig;
 use teatro_silo::Scans;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Sleeping;
 use teatro_silo::Slots;
 use teatro_silo::SpawnLocal;
@@ -740,7 +740,7 @@ impl<B: Binding> Silo for Tower<B> {
         &self.config
     }
 
-    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<Infallible>) {
+    fn undelivered(silo: &SiloHandle<Self>, lost: &Undeliverable<Infallible>) {
         if let Some(ears) = &silo.ears {
             let _test_gone = B::Channels::try_send(&ears.told, lost.clone());
         }
@@ -920,12 +920,12 @@ impl<B: Binding + SpawnLocal> Tower<B> {
 
 /// A running [`Tower`], as a scenario drives it.
 #[derive_where(Clone)]
-struct Belfry<B: Binding>(Held<Tower<B>>);
+struct Belfry<B: Binding>(SiloHandle<Tower<B>>);
 
 impl<B: Binding> Deref for Belfry<B> {
-    type Target = Held<Tower<B>>;
+    type Target = SiloHandle<Tower<B>>;
 
-    fn deref(&self) -> &Held<Tower<B>> {
+    fn deref(&self) -> &SiloHandle<Tower<B>> {
         &self.0
     }
 }

@@ -16,7 +16,7 @@ use crate::backlog::Glance;
 use crate::binding::Binding as _;
 use crate::binding::Silo;
 use crate::config::DrainConfig;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Ask;
 use crate::host::Asker;
 use crate::host::Awaited;
@@ -114,7 +114,7 @@ pub struct Running<S: Silo> {
     /// Where the tasks beside the silo hear that they are to end.
     pub(super) companions: Vec<Stopper<S>>,
     // Last, so that the silo outlives what the rest tells it as it goes.
-    pub(super) silo: Held<S>,
+    pub(super) silo: SiloHandle<S>,
 }
 
 /// How a [drain](Running::drain) ended: what stopping the process now would
@@ -200,19 +200,12 @@ impl<S: Silo> Running<S> {
         crate::silo::Client::new(&self.silo)
     }
 
-    /// A handle of the silo, for what serves it from outside, such as a
-    /// listener.
+    /// A handle of the silo, for what serves it from outside, such as a server
+    /// that other processes connect to. Call grains with
+    /// [`client`](Self::client).
     #[must_use]
-    pub fn handle(&self) -> Held<S> {
+    pub fn handle(&self) -> SiloHandle<S> {
         self.silo.clone()
-    }
-
-    /// The silo itself, for what serves it from outside, such as a server that
-    /// other processes connect to. It keeps the silo's memory. Call grains
-    /// with [`client`](Self::client).
-    #[must_use]
-    pub const fn handle(&self) -> &'static S {
-        self.silo
     }
 
     /// Retire the silo's virtual grains, let what it took in finish or leave,
@@ -344,6 +337,10 @@ impl<S: Silo> Running<S> {
     /// future before it ends: the silo would go on running, with nothing left
     /// to stop it.
     ///
+    /// The silo's memory is not given back yet: a silo of a few grains keeps
+    /// about 11 KB, 11,300 bytes on embassy on a 64-bit host, each time one is
+    /// started and stopped.
+    ///
     /// See [stopping a silo](crate::lifecycle#stopping-a-silo).
     pub async fn stop(self, config: DrainConfig) -> Drained {
         let silo = &self.silo;
@@ -380,7 +377,7 @@ impl<S: Silo> Running<S> {
 /// Retire the activations of every interface by `until`, if given, for the
 /// `last` time before the lease ends or not.
 async fn retire<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     retiring: &[Retire<S>],
     until: Option<Duration>,
     last: bool,
@@ -402,7 +399,7 @@ async fn retire<S: Silo>(
 /// So nothing is claimed as the lease ends, nor does an activation run that the
 /// membership did not hear of.
 async fn wake_and_retire<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     retiring: &[Retire<S>],
     (activators, pinned): (&[Asker<S>], &[Asker<S>]),
     firsts: &mut [Glance<S>],
@@ -445,7 +442,7 @@ async fn wake_and_retire<S: Silo>(
 /// Whether an outcome woke an activation since the activators last told, as
 /// `firsts` has it.
 async fn any_woke<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     activators: &[Asker<S>],
     firsts: &mut [Glance<S>],
 ) -> bool {
@@ -458,7 +455,7 @@ async fn any_woke<S: Silo>(
 #[derive_where(Clone)]
 pub struct Fencer<S: Silo> {
     fences: Vec<Fence<S>>,
-    silo: Held<S>,
+    silo: SiloHandle<S>,
 }
 
 impl<S: Silo> fmt::Debug for Fencer<S> {
@@ -470,7 +467,7 @@ impl<S: Silo> fmt::Debug for Fencer<S> {
 }
 
 impl<S: Silo> Fencer<S> {
-    pub(crate) fn new(silo: &Held<S>, fences: Vec<Fence<S>>) -> Self {
+    pub(crate) fn new(silo: &SiloHandle<S>, fences: Vec<Fence<S>>) -> Self {
         let silo = silo.clone();
         Self { fences, silo }
     }

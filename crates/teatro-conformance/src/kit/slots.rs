@@ -27,9 +27,9 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
-use teatro_silo::Held;
 use teatro_silo::LocalTask;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 
 use super::links::KitFrame;
@@ -108,7 +108,7 @@ where
             return Ok(Err(Refused));
         }
         if self.queue.is_none() {
-            let silo = cx.share_silo();
+            let silo = cx.silo_handle();
             let (queue, queued) = B::Channels::channel(Capacity::Unbounded);
             let (from, peers) = (self.link.me, self.link.peers.clone());
             let pumping: LocalTask = Box::pin(pump(silo.clone(), from, peers, self.slots, queued));
@@ -132,7 +132,7 @@ where
 
 /// Send the frames of `queued` as slots come free, and settle each.
 async fn pump<B, S>(
-    silo: Held<S>,
+    silo: SiloHandle<S>,
     from: KitPeer,
     peers: Vec<(KitPeer, KitFrames<B>)>,
     slots: Slots,
@@ -221,7 +221,7 @@ fn take_off(header: &mut Header, waited: Duration) {
 
 /// Hand back `frame`, which was answered with a reply or fared as said.
 async fn settle<B, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     to: KitPeer,
     frame: KitFrame,
     answered: Result<Box<KitFrame>, Fate>,

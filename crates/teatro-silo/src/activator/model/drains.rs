@@ -39,7 +39,7 @@ use super::*;
 use crate::backlog::Backlog;
 use crate::backlog::Glance;
 use crate::backlog::look;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Ask;
 use crate::host::Asker;
 
@@ -171,7 +171,7 @@ struct Ran {
 }
 
 struct Overlap {
-    silo: Held<Node>,
+    silo: SiloHandle<Node>,
     now: Duration,
     activator: Activator<ModelApi, Node, (), u32>,
     backlog: Backlog<ModelApi, Node, u32>,
@@ -255,7 +255,7 @@ fn ended(finished: &mut Finished<Node>) -> bool {
 impl Overlap {
     /// An activation that runs, and two drains to begin.
     fn new(
-        silo: &Held<Node>,
+        silo: &SiloHandle<Node>,
         windows: [Option<Duration>; 2],
         (asks, drops): (u32, u8),
         messages: Traits,

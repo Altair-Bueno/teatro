@@ -51,7 +51,7 @@ use crate::flavor::Makes;
 use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::Activate;
 use crate::host::Asker;
@@ -264,7 +264,12 @@ where
 
     /// Have a task of the silo's spawner tell the activator of a
     /// [`Relocation`], without waiting.
-    fn relocate(silo: &Held<S>, from: PeerOf<S>, key: BufferOf<S>, peers: Vec<PeerOf<S>>) -> bool {
+    fn relocate(
+        silo: &SiloHandle<S>,
+        from: PeerOf<S>,
+        key: BufferOf<S>,
+        peers: Vec<PeerOf<S>>,
+    ) -> bool {
         let Some(activator) = <S as Route<I>>::host(silo).activator().cloned() else {
             return false;
         };
@@ -281,7 +286,7 @@ where
     /// Tell the activator how the silo's lease stands: it reads it before its
     /// next turn, and is woken for one unless its mailbox already holds the
     /// message that starts it.
-    fn fence(silo: &Held<S>, standing: Standing) {
+    fn fence(silo: &SiloHandle<S>, standing: Standing) {
         let host = <S as Route<I>>::host(silo);
         let (Some(fencing), Some(activator)) = (host.fencing(), host.activator()) else {
             return;
@@ -291,7 +296,12 @@ where
         let _busy_or_gone = ChannelsOf::<S>::try_send(activator, wake);
     }
 
-    fn never(_: &Held<S>, _: I::Key, _: Inbox<I, S, Mail<I, S>>, _: Lineage<S>) -> F::Boxed<()> {
+    fn never(
+        _: &SiloHandle<S>,
+        _: I::Key,
+        _: Inbox<I, S, Mail<I, S>>,
+        _: Lineage<S>,
+    ) -> F::Boxed<()> {
         F::task(Never)
     }
 }

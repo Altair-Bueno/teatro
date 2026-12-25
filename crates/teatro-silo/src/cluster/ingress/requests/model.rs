@@ -37,7 +37,7 @@ use crate::activator::model::node_at;
 use crate::binding::Capacity;
 use crate::binding::Channels;
 use crate::cluster::ingress::receipts::took;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Finished;
@@ -186,7 +186,7 @@ impl Wake for Woken {
 }
 
 struct World {
-    silos: Arc<[Held<Node>]>,
+    silos: Arc<[SiloHandle<Node>]>,
     ends: Ends,
     requests: Requests<Node>,
     waker: Waker,
@@ -201,7 +201,7 @@ struct World {
 }
 
 impl World {
-    fn new(budget: Budget, silos: Arc<[Held<Node>]>) -> Self {
+    fn new(budget: Budget, silos: Arc<[SiloHandle<Node>]>) -> Self {
         let (ends, requests) = ingress(Capacity::from_const(budget.limit));
         let (wakes, woken) = Wires::channel(Capacity::ONE);
         let mut world = Self {
@@ -518,7 +518,7 @@ impl World {
 /// order goes on as from there.
 struct Explorer {
     budget: Budget,
-    silos: Arc<[Held<Node>]>,
+    silos: Arc<[SiloHandle<Node>]>,
     seen: HashMap<String, u64>,
     events: Vec<Event>,
 }

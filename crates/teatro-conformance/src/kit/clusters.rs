@@ -18,11 +18,11 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
-use teatro_silo::Held;
 use teatro_silo::LocalTask;
 use teatro_silo::Loss;
 use teatro_silo::Running;
 use teatro_silo::Silo as _;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Undeliverable;
 
@@ -109,7 +109,7 @@ pub const FULL: u32 = 92;
 /// up for a full grain in [`FULL`], for a fence in [`FENCED`], and for a drain
 /// in [`LOST_TO_DRAIN`].
 pub(crate) fn lost<B: Binding + SpawnLocal>(
-    silo: &Held<Kit<B>>,
+    silo: &SiloHandle<Kit<B>>,
     undeliverable: &Undeliverable<KitPeer>,
 ) {
     let tally = match undeliverable.loss {
@@ -138,7 +138,7 @@ pub(crate) fn lost<B: Binding + SpawnLocal>(
 }
 
 /// Count one more in `tally` of `silo`.
-pub(crate) fn tallied<B: Binding + SpawnLocal>(silo: &Held<Kit<B>>, tally: u32) {
+pub(crate) fn tallied<B: Binding + SpawnLocal>(silo: &SiloHandle<Kit<B>>, tally: u32) {
     let client = Client::new(silo);
     let tallied: LocalTask = Box::pin(async move {
         let _uncounted = client
@@ -163,10 +163,10 @@ pub(crate) fn cluster<H: Harness>(
 }
 
 /// The suite's two silos.
-pub(crate) type Both<B> = (Held<Kit<B>>, Held<Kit<B>>);
+pub(crate) type Both<B> = (SiloHandle<Kit<B>>, SiloHandle<Kit<B>>);
 
 /// The suite's two silos, and the handle that drains [`RIGHT`].
-pub(crate) type Pair<B> = (Held<Kit<B>>, Held<Kit<B>>, Running<Kit<B>>);
+pub(crate) type Pair<B> = (SiloHandle<Kit<B>>, SiloHandle<Kit<B>>, Running<Kit<B>>);
 
 /// [`cluster`], keeping the handle that drains [`RIGHT`].
 pub(crate) fn draining_cluster<H: Harness>(
@@ -340,8 +340,8 @@ type Holds<B> = (Option<Holding<B>>, Option<Holding<B>>);
 /// The suite's two silos, both hosting counters and the grains of
 /// [`Ticks`](crate::Ticks) laid out as [`TickLayout::Sourced`].
 pub(crate) struct SourcedCluster<B: Binding> {
-    pub(crate) left: Held<Kit<B>>,
-    pub(crate) right: Held<Kit<B>>,
+    pub(crate) left: SiloHandle<Kit<B>>,
+    pub(crate) right: SiloHandle<Kit<B>>,
     /// Drains [`RIGHT`]. [`LEFT`] holds the claims and the stores, so it is
     /// never drained.
     pub(crate) running: Running<Kit<B>>,

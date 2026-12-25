@@ -8,7 +8,7 @@ use teatro::system::Kind;
 use crate::binding::Binding as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Sink;
 
 /// What a delivery does when the silo it runs on is fenced and claims no
@@ -68,7 +68,11 @@ pub(crate) enum Whereabouts {
 /// is longer, or without a network its
 /// [`delivery_retry_every`](crate::SiloConfig::delivery_retry_every), but not
 /// past `until`; whether `until` is still ahead then.
-pub(crate) async fn wait_out<S: Silo>(silo: &Held<S>, lapse_in: Duration, until: Duration) -> bool {
+pub(crate) async fn wait_out<S: Silo>(
+    silo: &SiloHandle<S>,
+    lapse_in: Duration,
+    until: Duration,
+) -> bool {
     use crate::binding::Binding as _;
     let floor = silo.network().map_or_else(
         || silo.config().delivery_retry_every,
@@ -90,7 +94,7 @@ pub(crate) async fn wait_out<S: Silo>(silo: &Held<S>, lapse_in: Duration, until:
 /// what is left again, until the caller hears nothing in time. `None` once
 /// nobody waits any more, as nobody hears of it either way.
 pub(super) fn gives_up<S: Silo>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     origin: &PeerOf<S>,
     ends: Duration,
     came_back: bool,
@@ -141,7 +145,7 @@ impl Times {
     /// Those of a frame with `header`, sent first by `origin`, that this silo
     /// takes in now, or that `came_back` to it after it had sent it.
     pub(crate) fn of<S: Silo>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         header: &Header,
         origin: &PeerOf<S>,
         came_back: bool,
@@ -201,7 +205,7 @@ impl Times {
 /// The instant until which a request with `deadline` may wait
 /// for room: its deadline, or the response timeout from now if
 /// that comes first.
-pub(crate) fn until<S: Silo>(silo: &Held<S>, deadline: Option<Duration>) -> Duration {
+pub(crate) fn until<S: Silo>(silo: &SiloHandle<S>, deadline: Option<Duration>) -> Duration {
     let timeout = silo
         .binding()
         .now()

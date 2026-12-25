@@ -115,12 +115,12 @@
 //! use teatro_router::authorize::{AttributeTable, AttributesApi, ReplaceAttributes};
 //! use teatro_router::border::{Reauthenticate, RouterConfig, SessionsApi, reauthenticate};
 //! use teatro_router::front::{ChannelsOf, Reach};
-//! use teatro_silo::Held;
+//! use teatro_silo::SiloHandle;
 //!
 //! struct Plant;
 //!
 //! async fn replace<S>(
-//!     silo: &Held<S>,
+//!     silo: &SiloHandle<S>,
 //!     router: &RouterConfig,
 //!     table: AttributeTable<Plant>,
 //!     changed: Identity,

@@ -31,7 +31,7 @@ use crate::delivery::times::until;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Reaches;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
@@ -48,7 +48,7 @@ impl<F> Delivery<F> {
     /// A message for a grain that this silo neither hosts nor reaches is
     /// refused, as without a channel: every attempt to run it would fail.
     pub(super) async fn keep<S, J, M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         channel: Option<Mailbox<ChannelApi<S>, S>>,
         deadline: Option<Duration>,
         key: J::Key,
@@ -90,7 +90,7 @@ impl<F> Delivery<F> {
     /// there is room or until `until`: where the answers come, or
     /// `None` when it was not queued.
     pub(crate) async fn ask<S, T>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         channel: Mailbox<ChannelApi<S>, S>,
         until: Duration,
         msg: impl FnOnce(ReplySender<S>) -> T,
@@ -122,7 +122,7 @@ impl<F> Delivery<F> {
     /// Have the persistent channel of `J` delete the message it keeps
     /// for the grain `key` at `position`, if it has it.
     pub(crate) async fn delete_entry<S, J>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: J::Key,
         position: u64,
     ) -> Result<bool, CallError>

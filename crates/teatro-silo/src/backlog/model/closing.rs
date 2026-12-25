@@ -115,20 +115,20 @@ struct Hearing {
 }
 
 impl Hearing {
-    fn new(told: &<Wires as Channels>::Sender<Told>) -> Held<Self> {
+    fn new(told: &<Wires as Channels>::Sender<Told>) -> SiloHandle<Self> {
         Self::on(Sleepy(None), told)
     }
 
     /// Such a silo, whose sleeps end once what comes with it is dropped.
     fn timed(
         told: &<Wires as Channels>::Sender<Told>,
-    ) -> (Held<Self>, <Wires as Channels>::Receiver<()>) {
+    ) -> (SiloHandle<Self>, <Wires as Channels>::Receiver<()>) {
         let (asleep, sleeping) = Wires::channel(Capacity::ONE);
         (Self::on(Sleepy(Some(asleep)), told), sleeping)
     }
 
-    fn on(binding: Sleepy, told: &<Wires as Channels>::Sender<Told>) -> Held<Self> {
-        Held::share(Self::unshared(binding, told))
+    fn on(binding: Sleepy, told: &<Wires as Channels>::Sender<Told>) -> SiloHandle<Self> {
+        SiloHandle::share(Self::unshared(binding, told))
     }
 
     fn unshared(binding: Sleepy, told: &<Wires as Channels>::Sender<Told>) -> Self {
@@ -153,7 +153,7 @@ impl Silo for Hearing {
         &self.config
     }
 
-    fn undelivered(silo: &Held<Self>, _: &Undeliverable<crate::cluster::PeerOf<Self>>) {
+    fn undelivered(silo: &SiloHandle<Self>, _: &Undeliverable<crate::cluster::PeerOf<Self>>) {
         let _model_gone = Wires::try_send(&silo.told, Told::Lost);
     }
 }

@@ -43,7 +43,6 @@ use teatro_silo::DrainConfig;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
 use teatro_silo::HandedOut;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Loss;
@@ -55,6 +54,7 @@ use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Spawn;
 use teatro_silo::Standalone;
 use teatro_silo::Stream;
@@ -208,7 +208,7 @@ impl Silo for Lone {
         &self.config
     }
 
-    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<PeerOf<Self>>) {
+    fn undelivered(silo: &SiloHandle<Self>, lost: &Undeliverable<PeerOf<Self>>) {
         let _nobody_listens = TokioChannels::try_send(&silo.given_up, lost.loss);
     }
 }
@@ -239,7 +239,7 @@ fn keep<I: GrainInterface>(
 
 /// A started silo, with the stores of `before` when given, as after a
 /// restart of a silo whose stores are durable.
-fn lone(before: Option<&Lone>) -> Held<Lone> {
+fn lone(before: Option<&Lone>) -> SiloHandle<Lone> {
     lone_with(
         before,
         Fanout::<Chatter, Lone, Shared>::default().knowing::<ListenerApi, Heard>(),
@@ -247,7 +247,7 @@ fn lone(before: Option<&Lone>) -> Held<Lone> {
 }
 
 /// [`lone`], whose fanout is `fanout`.
-fn lone_with(before: Option<&Lone>, fanout: Fanout<Chatter, Lone, Shared>) -> Held<Lone> {
+fn lone_with(before: Option<&Lone>, fanout: Fanout<Chatter, Lone, Shared>) -> SiloHandle<Lone> {
     let per_task = SiloConfig::default().deliveries_per_task;
     lone_spawning(
         before,
@@ -267,7 +267,7 @@ fn lone_spawning(
     spawner: HostConfig,
     per_task: Capacity,
     spawn_timeout: Option<Duration>,
-) -> Held<Lone> {
+) -> SiloHandle<Lone> {
     lone_hosting(before, fanout, per_task, spawn_timeout, |boot| {
         shared::spawner(boot, spawner)
     })
@@ -280,7 +280,7 @@ fn lone_hosting(
     per_task: Capacity,
     spawn_timeout: Option<Duration>,
     spawner: impl FnOnce(&mut Boot<Lone>) -> Host<SpawnApi<SendTask>, Lone>,
-) -> Held<Lone> {
+) -> SiloHandle<Lone> {
     let (given_up, _nobody_listens) = TokioChannels::channel(Capacity::Unbounded);
     let (silo, _running) =
         lone_reporting(before, fanout, per_task, spawn_timeout, spawner, given_up);
@@ -295,7 +295,7 @@ fn lone_reporting(
     spawn_timeout: Option<Duration>,
     spawner: impl FnOnce(&mut Boot<Lone>) -> Host<SpawnApi<SendTask>, Lone>,
     given_up: <TokioChannels as Channels>::Sender<Loss>,
-) -> (Held<Lone>, Running<Lone>) {
+) -> (SiloHandle<Lone>, Running<Lone>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let listener_store = keep(before.map(|silo| &silo.listener_store), || {
@@ -507,7 +507,7 @@ impl Handle<Run<SendTask>, Cx<Lone, SpawnApi<SendTask>>> for Gated {
 /// `spawn_timeout` for it, and the gate that shuts and opens the spawner.
 fn lone_gated(
     spawn_timeout: Option<Duration>,
-) -> (Held<Lone>, <TokioChannels as Channels>::Sender<Gate>) {
+) -> (SiloHandle<Lone>, <TokioChannels as Channels>::Sender<Gate>) {
     let (gate, held) = TokioChannels::channel(Capacity::Unbounded);
     let silo = lone_hosting(
         None,
@@ -611,7 +611,7 @@ async fn every_subscriber_hears_every_item(client: &Client<Lone>) {
 
 /// A started silo handing out items of its own, and why it gave messages up.
 fn lone_source() -> (
-    Held<Lone>,
+    SiloHandle<Lone>,
     Running<Lone>,
     <TokioChannels as Channels>::Receiver<Loss>,
 ) {
@@ -629,7 +629,11 @@ fn lone_source() -> (
 }
 
 /// Hand `item` of `stream` out to the listeners.
-fn hand_out(silo: &Held<Lone>, stream: u32, item: u32) -> impl Future<Output = HandedOut> + Send {
+fn hand_out(
+    silo: &SiloHandle<Lone>,
+    stream: u32,
+    item: u32,
+) -> impl Future<Output = HandedOut> + Send {
     shared::hand_out::<Chatter, ListenerApi, Heard, _>(silo, stream, item)
 }
 

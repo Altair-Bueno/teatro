@@ -24,7 +24,7 @@ use crate::delivery::place::Place;
 use crate::delivery::times::until;
 use crate::delivery::turn::Turn;
 use crate::flavor::Crosses;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::ReplyReceiver;
@@ -34,7 +34,7 @@ use crate::host::recv_until;
 /// grain to leave. Dropped before it heard that it may, it gives back the turn
 /// or the place it may have been granted meanwhile.
 struct Asking<'a, S: Silo> {
-    silo: &'a Held<S>,
+    silo: &'a SiloHandle<S>,
     toward: Option<Toward<PeerOf<S>>>,
     granted: ReplyReceiver<S>,
 }
@@ -118,7 +118,7 @@ impl<F> Delivery<F> {
     /// `deadline`. [`Refusal::Other`] when it had no place until then,
     /// or the silo awaits as many replies as it may.
     pub(super) async fn expect<S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         to: Callee<BufferOf<S>>,
         sort: Sort<S>,
         deadline: Option<Duration>,
@@ -166,7 +166,7 @@ impl<F> Delivery<F> {
     }
 
     /// Expect the reply of the call `id` no more: it did not leave.
-    pub(super) async fn forget<S>(silo: &Held<S>, id: u64)
+    pub(super) async fn forget<S>(silo: &SiloHandle<S>, id: u64)
     where
         S: Silo,
         F: Crosses<S>,

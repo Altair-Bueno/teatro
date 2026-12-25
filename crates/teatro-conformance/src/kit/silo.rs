@@ -30,7 +30,6 @@ use teatro_silo::ClockApi;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
 use teatro_silo::FiringConfig;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
@@ -47,6 +46,7 @@ use teatro_silo::ScanConfig;
 use teatro_silo::Sends;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Sourced;
 use teatro_silo::SpawnLocal;
 use teatro_silo::StoredConfig;
@@ -139,7 +139,7 @@ pub struct Kit<B: Binding> {
 }
 
 /// Hears of a message a suite silo gave up.
-pub(crate) type Hook<B> = fn(&Held<Kit<B>>, &Undeliverable<KitPeer>);
+pub(crate) type Hook<B> = fn(&SiloHandle<Kit<B>>, &Undeliverable<KitPeer>);
 
 /// Who hears of the messages a suite silo gave up, besides its counts.
 pub(crate) enum Ear<B: Binding> {
@@ -335,7 +335,7 @@ impl<B: Binding> Silo for Kit<B> {
         self.network.as_ref()
     }
 
-    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<KitPeer>) {
+    fn undelivered(silo: &SiloHandle<Self>, lost: &Undeliverable<KitPeer>) {
         if let Some(count) = silo.lost {
             count(silo, lost);
         }
@@ -421,13 +421,13 @@ impl Tight {
 impl<B: Binding + SpawnLocal> Kit<B> {
     /// A silo hosting every suite grain on `binding`. Counters retire after
     /// `idle` without requests, when given.
-    pub fn start(binding: B, idle: Option<Duration>) -> Held<Self> {
+    pub fn start(binding: B, idle: Option<Duration>) -> SiloHandle<Self> {
         Self::build(binding, idle, Tight::LOOSE)
     }
 
     /// A silo hosting every suite grain on `binding`, with the capacities
     /// of `tight` for counters.
-    pub fn build(binding: B, idle: Option<Duration>, tight: Tight) -> Held<Self> {
+    pub fn build(binding: B, idle: Option<Duration>, tight: Tight) -> SiloHandle<Self> {
         let counters = HostConfig::builder()
             .idle(idle)
             .mailbox(tight.mailbox)
@@ -447,7 +447,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
 
     /// A silo hosting every suite grain on `binding`, with `counters` for
     /// counters and `counter_store` for their store.
-    pub fn with(binding: B, counters: HostConfig, counter_store: HostConfig) -> Held<Self> {
+    pub fn with(binding: B, counters: HostConfig, counter_store: HostConfig) -> SiloHandle<Self> {
         Self::running(binding, counters, counter_store).0
     }
 
@@ -456,7 +456,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         binding: B,
         counters: HostConfig,
         counter_store: HostConfig,
-    ) -> (Held<Self>, Running<Self>) {
+    ) -> (SiloHandle<Self>, Running<Self>) {
         let spawner = HostConfig::default();
         Self::assembled(
             binding,
@@ -476,7 +476,7 @@ impl<B: Binding + SpawnLocal> Kit<B> {
         counter_store: HostConfig,
         spawner: HostConfig,
         (gate, config, ear): (Option<SaveGate<B>>, SiloConfig, Option<Ear<B>>),
-    ) -> (Held<Self>, Running<Self>) {
+    ) -> (SiloHandle<Self>, Running<Self>) {
         let mut boot = Boot::new();
         let rest = (gate, config, ear);
         let silo = Self::lone(&mut boot, binding, counters, counter_store, spawner, rest);

@@ -15,7 +15,7 @@ use crate::cluster::calls;
 use crate::delivery::Delivery;
 use crate::delivery::turn::nudge;
 use crate::flavor::Crosses;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -59,7 +59,7 @@ impl<S: Silo> Place<S> {
     /// wait for the frame: it goes back only once the ingress has what is sent
     /// again, and the silo was told of what is lost, as `returned` says of the
     /// frame.
-    pub(crate) fn settling(silo: &Held<S>, berth: Berth<PeerOf<S>>, returned: bool) -> Self {
+    pub(crate) fn settling(silo: &SiloHandle<S>, berth: Berth<PeerOf<S>>, returned: bool) -> Self {
         Self {
             silo: silo.waiting(),
             berth: Some(berth),
@@ -107,7 +107,7 @@ impl<S: Silo> Drop for Place<S> {
 /// grain is woken to read it unless its mailbox is full, which already holds
 /// its next turn. `returned` tells whether what held it came back to the silo,
 /// to be sent again through its ingress or to be told as lost.
-pub(crate) fn give_back<S: Silo>(silo: &Held<S>, berth: Berth<PeerOf<S>>, returned: bool) {
+pub(crate) fn give_back<S: Silo>(silo: &SiloHandle<S>, berth: Berth<PeerOf<S>>, returned: bool) {
     let Some(network) = silo.network() else {
         return;
     };
@@ -121,7 +121,7 @@ impl<F> Delivery<F> {
     /// those on their way to `peer`, until `until`. `None` when no place came
     /// in time.
     pub(super) async fn board<S>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         peer: PeerOf<S>,
         rider: Rider,
         until: Duration,
@@ -171,7 +171,7 @@ impl<F> Delivery<F> {
     /// sees one of the two all the while. It waits without limit, for
     /// the calls grain alone, unless as many outcomes are on their way
     /// as the binding has room for: then for one of them to land.
-    pub(crate) async fn turn<S>(silo: &Held<S>, peer: PeerOf<S>, offered: bool) -> Place<S>
+    pub(crate) async fn turn<S>(silo: &SiloHandle<S>, peer: PeerOf<S>, offered: bool) -> Place<S>
     where
         S: Silo,
         F: Crosses<S>,
@@ -231,7 +231,7 @@ impl<F> Delivery<F> {
 
     /// Wait until `place` is granted, or until `until`. `None` when
     /// no grant came in time, or the grant closed unheard.
-    async fn seat<S>(silo: &Held<S>, mut place: Place<S>, until: Duration) -> Option<Place<S>>
+    async fn seat<S>(silo: &SiloHandle<S>, mut place: Place<S>, until: Duration) -> Option<Place<S>>
     where
         S: Silo,
         F: Crosses<S>,

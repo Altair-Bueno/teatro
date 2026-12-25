@@ -63,7 +63,7 @@ use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::flavor::Told;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
@@ -211,7 +211,7 @@ fn oversized<B>(attempt: &Attempt<B>) -> Option<Progress> {
 /// take here. It may begin for its limit and a response timeout from then:
 /// whoever keeps the messages hands them over again by the end of that.
 pub(crate) fn decode<J, S, B>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     attempt: &Attempt<B>,
     arrived: Duration,
 ) -> Attempted<Mail<J, S>>
@@ -245,7 +245,10 @@ where
 /// The route of `J` through the silo's persistent channel, if it has one,
 /// whose attempts `carry` hands over. Without `carry`, a silo with such a
 /// channel is refused.
-fn routed_by<J, S>(silo: &Held<S>, carry: Option<Carry<S>>) -> Result<Option<Routed<S>>, NotStarted>
+fn routed_by<J, S>(
+    silo: &SiloHandle<S>,
+    carry: Option<Carry<S>>,
+) -> Result<Option<Routed<S>>, NotStarted>
 where
     J: GrainInterface,
     S: Route<J>,
@@ -264,7 +267,7 @@ where
 
 /// Refuse to start a silo that sends to grains of `J` through a persistent
 /// channel, as it hosts one that keeps nothing of what it settled.
-pub(crate) fn unsettled<J, S>(silo: &Held<S>) -> Result<Option<Routed<S>>, NotStarted>
+pub(crate) fn unsettled<J, S>(silo: &SiloHandle<S>) -> Result<Option<Routed<S>>, NotStarted>
 where
     J: GrainInterface,
     S: Route<J>,
@@ -273,7 +276,7 @@ where
 }
 
 /// Reads an attempt for grains that this silo runs, as [`decode`] does.
-type Decoder<J, S, B> = fn(&Held<S>, &Attempt<B>, Duration) -> Attempted<Mail<J, S>>;
+type Decoder<J, S, B> = fn(&SiloHandle<S>, &Attempt<B>, Duration) -> Attempted<Mail<J, S>>;
 
 /// Hands attempts to grains of `J` from silos `S` of flavour `F`.
 pub(crate) struct Attempts<F, J, S>(PhantomData<(F, J, S)>);
@@ -290,7 +293,7 @@ where
     /// the grain lives, or would once it got a message, can tell that it can
     /// never run them.
     async fn undecodable(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: J::Key,
         asker: Option<PeerOf<S>>,
         first: (u64, Option<Duration>),
@@ -341,7 +344,7 @@ where
     /// grain on that of `asker`, which sent the attempt here, it asks again
     /// where the grain lives.
     pub(crate) async fn offer(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         mut key: J::Key,
         mut attempted: Attempted<Mail<J, S>>,
         asker: Option<PeerOf<S>>,
@@ -401,7 +404,7 @@ where
     /// `asked`, also while the task that runs this waits for room. A silo that
     /// runs no grains of `J` has no `decoder` for their messages.
     async fn hand<B: AsRef<[u8]>>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: J::Key,
         attempt: Attempt<B>,
         asked: Duration,
@@ -448,7 +451,7 @@ where
     /// no silo may host the grain `key`, which this one only reaches. Of a
     /// grain that this silo may host, or once it drains, nobody can tell: a
     /// fence or its own drain may be why the directory names no silo.
-    async fn is_nowhere(silo: &Held<S>, key: J::Key, asked: Duration) -> bool
+    async fn is_nowhere(silo: &SiloHandle<S>, key: J::Key, asked: Duration) -> bool
     where
         F: Crosses<S> + Carries<Told<S>, ChannelsOf<S>>,
         CodecOf<S>: Encode<J::Key>,
@@ -471,7 +474,7 @@ where
     /// Hand `attempt`, made at `asked`, to the grain `key` on the silo
     /// `holder`.
     async fn hand_on<B: AsRef<[u8]>>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         holder: PeerOf<S>,
         key: J::Key,
         mut attempt: Attempt<B>,
@@ -582,7 +585,7 @@ fn tell<S: Silo>(answer: &ReplySender<S>, progress: Progress) {
 /// `route`, the one of `J`, unless the silo has a persistent channel for it but
 /// no spawner of flavour `F`: its attempts would never run.
 fn spawned<F, J, S>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     route: Option<Routed<S>>,
 ) -> Result<Option<Routed<S>>, NotStarted>
 where
@@ -611,7 +614,7 @@ where
     /// time that nobody waits for the answer any more: a response timeout after
     /// the attempt's limit.
     fn carry(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: &[u8],
         attempt: Attempt<Vec<u8>>,
         answer: ReplySender<S>,
@@ -639,7 +642,7 @@ where
 
     /// How the attempts for grains of `J`, some of which this silo runs, reach
     /// them, if it sends to them through a persistent channel.
-    pub(crate) fn carried(silo: &Held<S>) -> Result<Option<Routed<S>>, NotStarted>
+    pub(crate) fn carried(silo: &SiloHandle<S>) -> Result<Option<Routed<S>>, NotStarted>
     where
         <S as Route<J>>::Implements: DecodeMail<CodecOf<S>>,
     {
@@ -654,7 +657,7 @@ where
 
     /// [`carried`](Self::carried), on a silo that runs no grains of `J` and so
     /// decodes none of their messages.
-    pub(crate) fn carried_away(silo: &Held<S>) -> Result<Option<Routed<S>>, NotStarted> {
+    pub(crate) fn carried_away(silo: &SiloHandle<S>) -> Result<Option<Routed<S>>, NotStarted> {
         let route = routed_by::<J, S>(
             silo,
             Some(|silo, key, attempt, answer| Self::carry(silo, &key, attempt, answer, None)),

@@ -36,7 +36,6 @@ use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::Flavor;
-use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::ReminderHosts;
 use teatro_silo::Responder;
@@ -44,6 +43,7 @@ use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Shared;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Slots;
 use teatro_silo::Told;
 use teatro_silo::Wake;
@@ -211,7 +211,7 @@ fn rung(grain: u32, at: Duration) -> (WakeAt<Shared>, Ringing) {
 
 /// A silo whose clock holds one request and can be kept from its turns.
 struct Held1 {
-    silo: Held<Tower>,
+    silo: SiloHandle<Tower>,
     running: Running<Tower>,
     keep: mpsc::Sender<mpsc::UnboundedReceiver<()>>,
 }
@@ -261,13 +261,13 @@ fn hold(keep: &mpsc::Sender<mpsc::UnboundedReceiver<()>>) -> mpsc::UnboundedSend
 
 /// Send the clock of `silo` a request it does not need, which takes the room
 /// in its mailbox: `false` when it had none within the response timeout.
-async fn fill(silo: &Held<Tower>) -> bool {
+async fn fill(silo: &SiloHandle<Tower>) -> bool {
     let clock = GrainId::<ClockApi<Shared>>::new(());
     Client::new(silo).post(&clock, Slots).await.is_ok()
 }
 
 /// Ask the clock of `silo` to wake a grain.
-async fn ask(silo: &Held<Tower>, wake: WakeAt<Shared>) {
+async fn ask(silo: &SiloHandle<Tower>, wake: WakeAt<Shared>) {
     let clock = GrainId::<ClockApi<Shared>>::new(());
     let asked = Client::new(silo).request(&clock, wake).await;
     let taken = asked.expect("the clock had no room").reply().await;
@@ -275,7 +275,7 @@ async fn ask(silo: &Held<Tower>, wake: WakeAt<Shared>) {
 }
 
 /// How many grains the clock of `silo` holds an entry for.
-async fn slots(silo: &Held<Tower>) -> usize {
+async fn slots(silo: &SiloHandle<Tower>) -> usize {
     let clock = GrainId::<ClockApi<Shared>>::new(());
     let asked = Client::new(silo).request(&clock, Slots).await;
     let slots = asked.expect("the clock had no room").reply().await;

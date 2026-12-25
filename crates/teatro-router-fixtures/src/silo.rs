@@ -59,7 +59,6 @@ use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Route;
@@ -68,6 +67,7 @@ use teatro_silo::SendTask;
 use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::Spawn;
 use teatro_silo::Standalone;
 use teatro_silo::part::Part;
@@ -452,7 +452,7 @@ pub fn exports() -> Exports<Edge> {
 /// A started border, and what its counters saw.
 pub struct Started {
     /// The silo.
-    pub silo: Held<Edge>,
+    pub silo: SiloHandle<Edge>,
     /// Drains the silo.
     pub running: Rc<Running<Edge>>,
     /// What reached a counter, in order.

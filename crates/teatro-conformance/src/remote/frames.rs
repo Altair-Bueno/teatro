@@ -26,8 +26,8 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Fired;
-use teatro_silo::Held;
 use teatro_silo::Running;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 
 use crate::Add;
@@ -132,14 +132,14 @@ pub(crate) type KitInbox<B> =
 /// frames it sends to [`RIGHT`], which no silo reads.
 pub(crate) fn lone<H: Harness>(
     binding: H::Binding,
-) -> (Held<Kit<H::Binding>>, KitInbox<H::Binding>) {
+) -> (SiloHandle<Kit<H::Binding>>, KitInbox<H::Binding>) {
     let (left, right_frames, _) = watched::<H>(binding);
     (left, right_frames)
 }
 
 /// The suite's [`LEFT`] silo, the frames it sends to [`RIGHT`], and those
 /// it sends to [`THIRD`].
-pub(crate) type Watched<B> = (Held<Kit<B>>, KitInbox<B>, KitInbox<B>);
+pub(crate) type Watched<B> = (SiloHandle<Kit<B>>, KitInbox<B>, KitInbox<B>);
 
 /// [`lone`], also reaching [`THIRD`]: the frames [`LEFT`] sends to
 /// [`RIGHT`], then those it sends to [`THIRD`], which no silo reads either.
@@ -253,7 +253,10 @@ pub(crate) fn raw<I: GrainInterface>(
 }
 
 /// Hand `frame` to `silo` as if [`RIGHT`] had sent it.
-pub(crate) async fn from_right<B: Binding>(silo: &Held<Kit<B>>, frame: Frame<Vec<u8>, KitPeer>) {
+pub(crate) async fn from_right<B: Binding>(
+    silo: &SiloHandle<Kit<B>>,
+    frame: Frame<Vec<u8>, KitPeer>,
+) {
     let received = Client::new(silo).receive_local(RIGHT, frame).await;
     assert!(received.is_ok(), "the ingress refused the frame");
 }
@@ -369,7 +372,7 @@ pub(crate) const GONE: KitPeer = 3;
 
 /// Have [`LEFT`] receive the one-way frame adding 1 to counter `key` that
 /// it sent on, as its link to `from` hands it back for not reaching it.
-pub(crate) async fn came_back<B: Binding>(silo: &Held<Kit<B>>, from: KitPeer, key: u32) {
+pub(crate) async fn came_back<B: Binding>(silo: &SiloHandle<Kit<B>>, from: KitPeer, key: u32) {
     let mut payload = alloc::vec![0; 4];
     assert_eq!(Add(1).write(&mut payload), Some(4));
     let mut frame = raw::<CounterApi>(key, Fingerprint::message::<Add>(), Kind::Send, payload);
@@ -537,7 +540,7 @@ pub(crate) fn reply_to(call: &KitFrame, shift: u64, value: u32) -> Option<KitFra
 /// `value`, from the peer it went to, and tell which peer that was.
 pub(crate) async fn answer_next<B: Binding>(
     binding: &B,
-    left: &Held<Kit<B>>,
+    left: &SiloHandle<Kit<B>>,
     (right, third): (&mut KitInbox<B>, &mut KitInbox<B>),
     value: u32,
 ) -> Option<KitPeer> {
@@ -551,7 +554,7 @@ pub(crate) async fn answer_next<B: Binding>(
 /// [`RIGHT`], and the frame it crossed in.
 pub(crate) async fn calling<B: Binding + SpawnLocal>(
     binding: &B,
-    left: &Held<Kit<B>>,
+    left: &SiloHandle<Kit<B>>,
     (right, third): (&mut KitInbox<B>, &mut KitInbox<B>),
     key: u32,
 ) -> (teatro_silo::Awaiting<Kit<B>, u32>, KitFrame) {
@@ -569,7 +572,7 @@ pub(crate) async fn calling<B: Binding + SpawnLocal>(
 /// `silo`, and a moment for the silo to act on it.
 pub(crate) async fn moved_notice<B: Binding>(
     binding: &B,
-    silo: &Held<Kit<B>>,
+    silo: &SiloHandle<Kit<B>>,
     from: KitPeer,
     key: u32,
     holder: KitPeer,
@@ -586,7 +589,7 @@ pub(crate) async fn moved_notice<B: Binding>(
 /// the directory names for it, so that it knows where the counter lives.
 pub(crate) async fn located_on_right<B: Binding + SpawnLocal>(
     binding: &B,
-    left: &Held<Kit<B>>,
+    left: &SiloHandle<Kit<B>>,
     wires: (&mut KitInbox<B>, &mut KitInbox<B>),
     key: u32,
 ) {

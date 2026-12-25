@@ -6,7 +6,7 @@ use core::future::Future;
 use teatro::GrainInterface;
 
 use crate::binding::Silo;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::host::Envelope;
 
 /// The message every activation handles first, when its grain asks to.
@@ -16,7 +16,7 @@ const ACTIVATED: &str = <teatro::Activated as teatro::Message>::NAME;
 /// span.
 #[cfg(feature = "tracing")]
 fn in_span<I: GrainInterface, S: Silo, R, T: Future>(
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     mut envelope: Envelope<I, S, R>,
     run: impl FnOnce(Envelope<I, S, R>) -> T,
 ) -> tracing::instrument::Instrumented<T> {
@@ -27,7 +27,7 @@ fn in_span<I: GrainInterface, S: Silo, R, T: Future>(
 /// The turn that `run` makes of the request in `envelope`, which has no span.
 #[cfg(not(feature = "tracing"))]
 fn in_span<I: GrainInterface, S: Silo, R, T: Future>(
-    _: &Held<S>,
+    _: &SiloHandle<S>,
     envelope: Envelope<I, S, R>,
     run: impl FnOnce(Envelope<I, S, R>) -> T,
 ) -> T {

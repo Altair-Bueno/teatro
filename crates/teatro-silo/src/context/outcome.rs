@@ -41,7 +41,7 @@ use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Continue;
@@ -105,11 +105,11 @@ pub(crate) trait Carried<S: Silo, K: GrainInterface>: Send {
     /// The frame that brings the outcome to its grain on another silo, for
     /// this silo's ingress to send on: the reply encoded, or why there is
     /// none; one that cannot be encoded is no reply.
-    fn frame(&self, silo: &Held<S>) -> Option<Frame<BufferOf<S>, PeerOf<S>>>;
+    fn frame(&self, silo: &SiloHandle<S>) -> Option<Frame<BufferOf<S>, PeerOf<S>>>;
 
     /// Tell the silo that it gave the outcome up for `loss`; not an
     /// acknowledgement, which its grain does without.
-    fn lose(&self, silo: &Held<S>, loss: Loss);
+    fn lose(&self, silo: &SiloHandle<S>, loss: Loss);
 }
 
 /// The continuation of a [`CallInto`](teatro::CallInto): the outcome of the call becomes a
@@ -151,7 +151,12 @@ where
     R: Outcome<M, Context: Send>,
     CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
 {
-    fn proceed(mut self: Box<Self>, silo: &Held<S>, outcome: Result<Reply, CallError>, _: Owed<S>) {
+    fn proceed(
+        mut self: Box<Self>,
+        silo: &SiloHandle<S>,
+        outcome: Result<Reply, CallError>,
+        _: Owed<S>,
+    ) {
         self.outcome = outcome.and_then(|reply| Ok(downcast(reply)?));
         let wanted = self.reply.wanted;
         let carry = |outcome, underway| {
@@ -181,7 +186,7 @@ where
 
     /// Where the outcome goes when the call crosses silos: message `R` of
     /// grain `reply_to` of `K`, with the caller's `context`, encoded.
-    fn continuation(&self, silo: &Held<S>) -> Option<Continuation<BufferOf<S>>> {
+    fn continuation(&self, silo: &SiloHandle<S>) -> Option<Continuation<BufferOf<S>>> {
         let network = silo.network()?;
         Some(Continuation {
             interface: Fingerprint::interface::<K>(),
@@ -229,7 +234,7 @@ where
         Envelope::message(reply_to, R::from((context, outcome)), sink, None)
     }
 
-    fn frame(&self, silo: &Held<S>) -> Option<Frame<BufferOf<S>, PeerOf<S>>> {
+    fn frame(&self, silo: &SiloHandle<S>) -> Option<Frame<BufferOf<S>, PeerOf<S>>> {
         let network = silo.network()?;
         let continuation = self.continuation(silo)?;
         let encoded = |reply| (self.reply.encode)(&network.codec, reply, silo.config().into());
@@ -245,7 +250,7 @@ where
         ))
     }
 
-    fn lose(&self, silo: &Held<S>, loss: Loss) {
+    fn lose(&self, silo: &SiloHandle<S>, loss: Loss) {
         if self.reply.wanted == Wanted::Acknowledgement {
             return;
         }

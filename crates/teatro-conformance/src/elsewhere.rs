@@ -74,7 +74,6 @@ use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
-use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -92,6 +91,7 @@ use teatro_silo::Running;
 use teatro_silo::Seed;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Stored;
 use teatro_silo::StoredConfig;
@@ -671,7 +671,7 @@ impl<B: Binding> Silo for Depot<B> {
         self.network.as_ref()
     }
 
-    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<KitPeer>) {
+    fn undelivered(silo: &SiloHandle<Self>, lost: &Undeliverable<KitPeer>) {
         let _test_gone = B::Channels::try_send(&silo.lost, lost.loss);
     }
 }
@@ -801,7 +801,7 @@ struct Yard<B: Binding> {
     seed: Seed,
     wires: Vec<(KitPeer, KitFrames<B>)>,
     frames: Vec<(KitPeer, KitInbox<B>)>,
-    first: Option<Held<Depot<B>>>,
+    first: Option<SiloHandle<Depot<B>>>,
     /// What the next silos do with stateless grains.
     kiosks: Kiosks,
     /// Whether the next silos claim the virtual ones they send to.
@@ -1180,7 +1180,7 @@ async fn answering<B: Binding, F: Future>(
 
 /// Hand every frame arriving on `frames` to `silo`, each in a task of its
 /// own that tells its sender whether the silo took it.
-fn read<B: Binding + SpawnLocal>(silo: &Held<Depot<B>>, mut frames: KitInbox<B>) {
+fn read<B: Binding + SpawnLocal>(silo: &SiloHandle<Depot<B>>, mut frames: KitInbox<B>) {
     let reader = silo.clone();
     let reading: LocalTask = Box::pin(async move {
         while let Some((Receive { from, frame }, receipt)) = B::Channels::recv(&mut frames).await {

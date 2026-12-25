@@ -46,7 +46,7 @@ use crate::delivery::turn::Turn;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Reaches;
-use crate::handle::Held;
+use crate::handle::SiloHandle;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -63,7 +63,7 @@ fn on_turn<S: Silo>(turn: Option<&Turn<S>>, leaves_by: Duration) -> (Option<Dura
 }
 
 /// What the first try of a message for a grain of `J` may rest on.
-fn trust_at_first<J: GrainInterface, S: Route<J>>(silo: &Held<S>) -> Trust {
+fn trust_at_first<J: GrainInterface, S: Route<J>>(silo: &SiloHandle<S>) -> Trust {
     if named::<J, S>(silo).is_some() {
         Trust::ByName
     } else {
@@ -96,7 +96,7 @@ impl<F> Delivery<F> {
     /// gets no reply, and only a one-way message is handed back. The
     /// loss tells why it is.
     async fn post<S, J, M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         mut key: J::Key,
         msg: M,
         sink: Sink<S>,
@@ -214,7 +214,7 @@ impl<F> Delivery<F> {
     /// it by its name. When nobody knows whether it arrived, the activator
     /// hears so, and the next messages to the grain ask the directory.
     async fn address<S, J, M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         key: J::Key,
         msg: M,
         sink: Sink<S>,
@@ -262,7 +262,7 @@ impl<F> Delivery<F> {
                 ),
             ))]
     pub(crate) async fn send<S, J, M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         deadline: Option<Duration>,
         key: J::Key,
         msg: M,
@@ -306,7 +306,7 @@ impl<F> Delivery<F> {
                 ),
             ))]
     pub(crate) async fn attempt<S, J, M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         deadline: Option<Duration>,
         key: J::Key,
         msg: M,
@@ -332,7 +332,7 @@ impl<F> Delivery<F> {
 
     /// [`attempt`](Self::attempt), without telling why `msg` went nowhere.
     pub(crate) fn call<S, J, M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         deadline: Option<Duration>,
         key: J::Key,
         msg: M,
@@ -363,7 +363,7 @@ impl<F> Delivery<F> {
                 ),
             ))]
     pub(crate) async fn call_then<S, J, M>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         deadline: Option<Duration>,
         key: J::Key,
         msg: M,
@@ -397,7 +397,7 @@ impl<F> Delivery<F> {
     /// it on from a silo that lost the grain, the activator then forgets that
     /// `peer` holds it, so that the next attempt asks the directory.
     pub(crate) async fn attempt_encoded<S, J>(
-        silo: &Held<S>,
+        silo: &SiloHandle<S>,
         peer: PeerOf<S>,
         (key, encoded): (J::Key, BufferOf<S>),
         attempt: BufferOf<S>,

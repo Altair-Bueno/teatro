@@ -29,7 +29,7 @@ Rejected: a weak `Client`, which costs an upgrade for each call and a new error;
 
 ## Code outside a grain
 
-`Running::handle` and `Cx::share_silo` give an owned, strong handle. What serves a silo from outside takes such a handle, where it took a `&'static S`:
+`Running::handle` and `Cx::silo_handle` give an owned, strong handle. What serves a silo from outside takes such a handle, where it took a `&'static S`:
 
 - `serve` and `serve_local` of `Listener` in teatro-tonic.
 - `serve` and `serve_local` of `NatsListener` and of the topic `HandOut`, and `Upkeep::run`, in teatro-nats.

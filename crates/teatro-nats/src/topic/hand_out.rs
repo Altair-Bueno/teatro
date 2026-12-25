@@ -39,11 +39,11 @@ use teatro::runtime::Decode;
 use teatro::system::Topic;
 use teatro_silo::Flavor;
 use teatro_silo::HandedOut;
-use teatro_silo::Held;
 use teatro_silo::Local;
 use teatro_silo::Shared;
 use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 use teatro_silo::fatal;
 
 use super::item;
@@ -136,7 +136,7 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
     /// # Panics
     ///
     /// A panic while it runs ends the process, as one in a grain does.
-    pub async fn serve<S>(self, silo: Held<S>, shutdown: impl Future<Output = ()> + Send)
+    pub async fn serve<S>(self, silo: SiloHandle<S>, shutdown: impl Future<Output = ()> + Send)
     where
         S: SharedSilo,
         C: Decode<T::Key> + Decode<T::Item>,
@@ -149,7 +149,7 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
     /// thread.
     ///
     /// A panic while it runs ends the process here too.
-    pub async fn serve_local<S>(self, silo: Held<S>, shutdown: impl Future<Output = ()>)
+    pub async fn serve_local<S>(self, silo: SiloHandle<S>, shutdown: impl Future<Output = ()>)
     where
         S: Silo,
         C: Decode<T::Key> + Decode<T::Item>,
@@ -158,7 +158,7 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
         self.run::<S, Local>(silo, shutdown).await;
     }
 
-    async fn run<S, F>(self, silo: Held<S>, shutdown: impl Future<Output = ()>)
+    async fn run<S, F>(self, silo: SiloHandle<S>, shutdown: impl Future<Output = ()>)
     where
         S: Silo,
         F: Flavor,
@@ -210,7 +210,7 @@ impl<T: Topic, C, L> HandOut<T, C, L> {
 /// resolves, and end once all that were begun are over.
 async fn serve_type<T, S, F, C, D>(
     serving: &Serving<C>,
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     hand_out: HandOutTo<T, S, F>,
     subscribers: SubscriberType,
     consumer: Consumer<pull::Config>,
@@ -436,7 +436,7 @@ async fn asked(
 /// with `hand_out`, and tell the servers how it goes until it is over.
 async fn work<T, S, F, C>(
     serving: &Serving<C>,
-    silo: &Held<S>,
+    silo: &SiloHandle<S>,
     hand_out: HandOutTo<T, S, F>,
     subscribers: &str,
     message: Message,

@@ -17,10 +17,10 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
-use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::Running;
 use teatro_silo::Silo as _;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 
 use crate::Add;
@@ -67,7 +67,9 @@ pub(crate) fn counters(
 
 /// A silo whose counters never retire and defer up to ten turns, with the
 /// handle that drains it.
-pub(crate) fn drainable<B: Binding + SpawnLocal>(binding: B) -> (Held<Kit<B>>, Running<Kit<B>>) {
+pub(crate) fn drainable<B: Binding + SpawnLocal>(
+    binding: B,
+) -> (SiloHandle<Kit<B>>, Running<Kit<B>>) {
     Kit::running(binding, counters(None, 10, None), HostConfig::default())
 }
 

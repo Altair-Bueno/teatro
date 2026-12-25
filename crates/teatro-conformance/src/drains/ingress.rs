@@ -29,9 +29,9 @@ use teatro_silo::ClusterConfig;
 use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
-use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::SiloConfig;
+use teatro_silo::SiloHandle;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Undeliverable;
 
@@ -333,7 +333,7 @@ pub(crate) const FLOOD: usize = 200;
 
 /// Queue all the frames of peers that the ingress of `silo` has room for, as
 /// the silo tells its hooks of a frame it dropped. The silo ignores them.
-pub(crate) fn flood<B: Binding>(silo: &Held<Kit<B>>, _: &Undeliverable<KitPeer>) {
+pub(crate) fn flood<B: Binding>(silo: &SiloHandle<Kit<B>>, _: &Undeliverable<KitPeer>) {
     for _ in 0..FLOOD {
         let frame = add_one(0, Kind::NoReply(u64::MAX, CallError::NoReply));
         let client = Client::new(silo);
@@ -402,7 +402,7 @@ pub(crate) async fn fill_up<B: Binding + SpawnLocal>(client: &Client<Kit<B>>) {
 
 /// A silo without a network, telling the test what it gives up, whose
 /// counters' mailboxes hold one message and whose items are offered once.
-pub(crate) fn lone_hearing<B: Binding + SpawnLocal>(binding: B) -> (Held<Kit<B>>, Told<B>) {
+pub(crate) fn lone_hearing<B: Binding + SpawnLocal>(binding: B) -> (SiloHandle<Kit<B>>, Told<B>) {
     let (ear, hearing) = <B::Channels as Channels>::channel(Capacity::Unbounded);
     let config = SiloConfig::builder()
         .response_timeout(RESPONSE_TIMEOUT)
