@@ -562,6 +562,9 @@ teatro_silo::routes!(Keeper {
     SpawnApi<SendTask> => spawner,
     LogApi => logs,
 });
+teatro_silo::tasks!(Keeper {
+    pinned MessageLog,
+});
 
 /// Append to the log in `file` through a silo, and abort once answered.
 async fn append_and_die(file: &str) {

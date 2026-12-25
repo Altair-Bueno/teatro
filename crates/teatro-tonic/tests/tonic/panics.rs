@@ -173,6 +173,11 @@ macro_rules! silo {
 }
 
 silo!(Shared, Tokio, SendTask);
+teatro_silo::tasks!(Shared {
+    pinned TonicLink,
+    pinned Always,
+    stateless Notes,
+});
 silo!(Single, TokioLocal, LocalTask);
 
 fn settings() -> TonicConfig {

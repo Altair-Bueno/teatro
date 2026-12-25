@@ -333,6 +333,12 @@ teatro_silo::routes!(Shop {
     DatabaseApi => databases,
     LogApi => log,
 });
+teatro_silo::tasks!(Shop {
+    virtual Ledger,
+    pinned Shelf,
+    pinned Database,
+    pinned Journal,
+});
 
 /// The files of a silo, which the next one opens again.
 fn file(dir: &str, name: &str) -> String {

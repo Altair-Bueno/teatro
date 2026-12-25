@@ -329,6 +329,15 @@ teatro_silo::routes!(Node {
     StoreApi<Told> => told_state,
     RegistryApi => registry,
 });
+teatro_silo::tasks!(Node {
+    pinned Registry,
+    pinned Kept,
+    pool Pooled,
+    stateless Hired,
+    pinned TonicLink,
+    pinned View,
+    virtual Told,
+});
 
 /// What a silo hosts, and how.
 #[derive(Debug, Clone)]

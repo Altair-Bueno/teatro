@@ -169,6 +169,13 @@ teatro_silo::routes!(Node {
     DatabaseApi => databases,
     Dir => directory,
 });
+teatro_silo::tasks!(Node {
+    pinned TonicLink,
+    pinned Etcd,
+    virtual Tally,
+    pinned teatro_turso::StoreGrain<Tally, Postcard>,
+    pinned Database,
+});
 
 /// How long a silo waits for a reply.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);

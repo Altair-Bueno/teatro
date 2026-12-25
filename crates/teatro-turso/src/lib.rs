@@ -93,6 +93,11 @@
 //!     stored CounterApi = Counter => counters,
 //!     DatabaseApi => database,
 //! });
+//! teatro_silo::tasks!(Node {
+//!     virtual Counter,
+//!     pinned teatro_turso::StoreGrain<Counter, Postcard>,
+//!     pinned Database,
+//! });
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -301,6 +306,12 @@
 //!     through outbox: stored OrderApi = Order => orders,
 //!     DatabaseApi => databases,
 //!     LogApi => log,
+//! });
+//! teatro_silo::tasks!(Shop {
+//!     virtual Order,
+//!     pinned teatro_turso::StoreGrain<Order, Postcard>,
+//!     pinned Database,
+//!     pinned MessageLog,
 //! });
 //!
 //! async fn shop(

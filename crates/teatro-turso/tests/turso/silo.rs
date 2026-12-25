@@ -188,6 +188,14 @@ teatro_silo::routes!(Orchard {
     DatabaseApi => databases,
     ScanApi<Tally<Apples>> => scanned_apples,
 });
+teatro_silo::tasks!(Orchard {
+    virtual Tally<Apples>,
+    virtual Tally<Pears>,
+    pinned teatro_turso::StoreGrain<Tally<Apples>, Postcard>,
+    pinned teatro_turso::StoreGrain<Tally<Pears>, Postcard>,
+    pinned teatro_turso::ScanGrain<Tally<Apples>, Postcard>,
+    pinned Database,
+});
 
 #[expect(clippy::expect_used, reason = "a failed setup fails the test")]
 async fn orchard(idle: Option<Duration>) -> Client<Orchard> {

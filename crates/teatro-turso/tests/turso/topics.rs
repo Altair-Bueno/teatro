@@ -199,6 +199,13 @@ teatro_silo::routes!(Lone {
     SubscribersApi<Chatter, ListenerApi, Heard> => chatter_subscribers,
     StoreApi<Subscribers<Chatter, ListenerApi, Heard>> => chatter_subscriber_store,
 });
+teatro_silo::tasks!(Lone {
+    pinned Database,
+    virtual Listener,
+    pinned teatro_turso::StoreGrain<Listener, Postcard>,
+    pinned teatro_turso::StoreGrain<Stream<Chatter>, Postcard>,
+    pinned teatro_turso::StoreGrain<Subscribers<Chatter, ListenerApi, Heard>, Postcard>,
+});
 
 /// A started silo keeping its grains in the SQLite file at `path`.
 async fn lone(path: &str) -> (&'static Lone, Running<Lone>) {

@@ -759,6 +759,12 @@ teatro_silo::routes!(Node {
     StoreApi<Subscribers<Chatter, TallyApi, Heard>> => chatter_subscriber_store,
     RegistryApi => registry,
 });
+teatro_silo::tasks!(Node {
+    pinned Registry,
+    pinned TonicLink,
+    pinned View,
+    virtual Tally,
+});
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
