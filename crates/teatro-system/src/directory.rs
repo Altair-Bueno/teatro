@@ -33,7 +33,8 @@
 //!     C: LocalOnSilo<DirectoryApi<Vec<u8>, u32>, Claim<Vec<u8>, u32>>,
 //! {
 //!     let claim = Claim::new(interface, key, number);
-//!     let holder = cx.call_on_silo(&(), claim).await?.err();
+//!     let mut directory = cx.grain::<DirectoryApi<Vec<u8>, u32>>(());
+//!     let holder = directory.claim(claim).await?.err();
 //!     Ok(holder.map(|Claimed(peer)| peer))
 //! }
 //! ```

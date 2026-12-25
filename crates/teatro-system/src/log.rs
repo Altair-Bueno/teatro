@@ -20,7 +20,7 @@
 //!     C: LocalOnSilo<LogApi, Append>,
 //! {
 //!     let messages = vec![message];
-//!     cx.call_on_silo(&(), Append { messages }).await
+//!     cx.grain::<LogApi>(()).append(Append { messages }).await
 //! }
 //! ```
 //!

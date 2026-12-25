@@ -26,7 +26,8 @@
 //! where
 //!     C: LocalOnSilo<LinkApi<Vec<u8>, u32>, Transmit<Vec<u8>, u32>>,
 //! {
-//!     Ok(cx.call_on_silo(&peer, Transmit(frame)).await?.is_ok())
+//!     let mut link = cx.grain::<LinkApi<Vec<u8>, u32>>(peer);
+//!     Ok(link.transmit(Transmit(frame)).await?.is_ok())
 //! }
 //! ```
 //!
