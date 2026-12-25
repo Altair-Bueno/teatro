@@ -39,6 +39,7 @@ use teatro_tokio::Tokio;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
+use teatro_turso::StoreGrain;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
 use tokio::net::TcpListener;
@@ -93,6 +94,17 @@ teatro_silo::routes!(Node {
     stored ProductApi = Product => products,
     stored UserApi = User => users,
     stored SessionApi = Session => sessions,
+});
+teatro_silo::tasks!(Node {
+    pinned Database,
+    virtual Cart,
+    virtual Product,
+    virtual User,
+    virtual Session,
+    pinned StoreGrain<Cart, Postcard>,
+    pinned StoreGrain<Product, Postcard>,
+    pinned StoreGrain<User, Postcard>,
+    pinned StoreGrain<Session, Postcard>,
 });
 
 /// Start the silo, with its grains kept in the database file at `path`.

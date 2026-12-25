@@ -98,6 +98,7 @@ use teatro_silo::Network;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::StoredConfig;
+use teatro_silo::Stream;
 use teatro_silo::Subscribers;
 use teatro_silo::TopicConfig;
 use teatro_silo::Undeliverable;
@@ -110,6 +111,7 @@ use teatro_tonic::Peer;
 use teatro_tonic::TonicConfig;
 use teatro_tonic::TonicLink;
 use teatro_turso::DatabaseApi;
+use teatro_turso::StoreGrain;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
 use tokio::runtime::Handle;
@@ -155,6 +157,30 @@ silo! {
         table: RoutesApi<Peer>,
     }
 }
+teatro_silo::tasks!(Cloud {
+    pinned EtcdRows,
+    stateless Gateway,
+    virtual Installation,
+    virtual Climate,
+    virtual Support,
+    virtual Fleet,
+    pinned StoreGrain<Installation, Postcard>,
+    pinned StoreGrain<Climate, Postcard>,
+    pinned StoreGrain<Support, Postcard>,
+    pinned StoreGrain<Fleet, Postcard>,
+    pinned StoreGrain<Stream<Telemetry>, Postcard>,
+    pinned StoreGrain<Stream<DeadLetters>, Postcard>,
+    pinned StoreGrain<Stream<Silos<Peer>>, Postcard>,
+    pinned StoreGrain<Subscribers<Telemetry, ClimateApi, TemperatureRead>, Postcard>,
+    pinned StoreGrain<Subscribers<DeadLetters, SupportApi, CommandLost>, Postcard>,
+    pinned StoreGrain<Subscribers<Silos<Peer>, FleetApi, SiloSeen>, Postcard>,
+    pinned CertificateAuthenticator<Publishers>,
+    pinned RulePolicy<Publishers>,
+    pinned AttributeTable<Publishers>,
+    pinned RouteTable<Peer>,
+    pinned TonicLink,
+    pinned Beyond<EtcdDirectory<Bytes, Peer, Postcard>>,
+});
 
 /// Names the one border of a cloud silo, the one its edges publish through, in
 /// the plugs and sessions of [`Cloud`].

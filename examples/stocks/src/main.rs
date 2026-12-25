@@ -77,6 +77,10 @@ teatro_silo::routes!(Node {
     SetReminderApi<StockApi, _> => reminders,
     ClockApi<teatro_silo::binding::Shared> => clock,
 });
+teatro_silo::tasks!(Node {
+    pinned Exchange,
+    virtual Stock,
+});
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {

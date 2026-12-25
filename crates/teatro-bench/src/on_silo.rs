@@ -443,6 +443,13 @@ teatro_silo::routes!(Node {
     SetReminderApi<PinnedApi> => reminders,
     ClockApi<Shared> => clock,
 });
+teatro_silo::tasks!(Node {
+    virtual Counter,
+    virtual Tally,
+    pinned Fixed,
+    stateless Reader,
+    stateless Driver,
+});
 
 #[must_use]
 pub fn multi_thread(workers: usize) -> Runtime {

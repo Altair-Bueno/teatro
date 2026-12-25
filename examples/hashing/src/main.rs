@@ -82,6 +82,12 @@ teatro_silo::routes!(Node {
     PooledHasherApi => pooled_hashers,
     PulseApi => pulse,
 });
+teatro_silo::tasks!(Node {
+    virtual VirtualHasher,
+    stateless StatelessHasher,
+    pool PooledHasher,
+    pinned Pulse,
+});
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {

@@ -125,6 +125,10 @@ teatro_silo::routes!(Node {
     topic Chat => chat,
     stored UserSubscribers = Subscribers<Chat, UserApi, Heard> => listeners,
 });
+teatro_silo::tasks!(Node {
+    virtual User,
+    pinned Terminal,
+});
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {

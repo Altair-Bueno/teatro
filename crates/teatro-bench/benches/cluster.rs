@@ -480,6 +480,11 @@ teatro_silo::routes!(SharedNode {
     SpawnApi<SendTask> => spawner,
     DoublerApi => doublers,
 });
+teatro_silo::tasks!(SharedNode {
+    stateless Doubler,
+    pinned TonicLink,
+    pinned Always,
+});
 
 /// [`start`], for a silo whose grains are `Send`.
 fn start_shared(

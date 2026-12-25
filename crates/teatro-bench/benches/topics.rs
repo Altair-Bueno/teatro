@@ -33,6 +33,8 @@ use teatro_fixtures::Nats;
 use teatro_fixtures::NatsSetup;
 use teatro_nats::store::NatsStore;
 use teatro_nats::store::StoreConfig;
+use teatro_nats::store::StoreGrain;
+use teatro_nats::topic::NatsTopic;
 use teatro_nats::topic::NatsTopicConfig;
 use teatro_nats::topic::TopicStream;
 use teatro_nats::topic::TopicStreamConfig;
@@ -150,6 +152,11 @@ teatro_silo::routes!(Streamed {
     stored ListenerApi = Listener => listeners,
     sourced Chatter => chatter,
     stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard, Sourced> => listening,
+});
+teatro_silo::tasks!(Streamed {
+    virtual Listener,
+    pinned NatsTopic<Chatter, Postcard>,
+    pinned StoreGrain<Subscribers<Chatter, ListenerApi, Heard, Sourced>, Postcard>,
 });
 
 /// Start a silo that hands out the items of the stream on `nats`. Its listeners

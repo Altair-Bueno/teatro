@@ -31,6 +31,7 @@ macro_rules! flavour {
         $start:path,
         $drive:path,
         { $($routes:tt)* } $(,)?
+        $({ $($made:tt)* } $(,)?)?
     ) => {
         fn $module(criterion: &mut Criterion, config: &BenchConfig) {
             use core::future::Future;
@@ -216,6 +217,7 @@ macro_rules! flavour {
                 stored ListenerApi = Listener => listeners,
                 $($routes)*
             });
+            $($($made)*)?
 
             fn start_node(binding: $binding, sink: Sink) -> &'static Node {
                 let mut boot = Boot::new();
@@ -448,6 +450,12 @@ flavour!(
         topic Chatter => chatter,
         stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
     },
+    {
+        teatro_silo::tasks!(Node {
+            virtual Echo,
+            virtual Listener,
+        });
+    },
 );
 
 flavour!(
@@ -486,6 +494,12 @@ flavour!(
         topic Chatter => chatter,
         stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
     },
+    {
+        teatro_silo::tasks!(Node {
+            virtual Echo,
+            virtual Listener,
+        });
+    },
 );
 
 flavour!(
@@ -504,6 +518,12 @@ flavour!(
     {
         topic Chatter => chatter,
         stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
+    },
+    {
+        teatro_silo::tasks!(Node {
+            virtual Echo,
+            virtual Listener,
+        });
     },
 );
 

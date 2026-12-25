@@ -56,6 +56,9 @@ teatro_silo::routes!(Node {
     SpawnApi<SendTask> => spawner,
     stored HelloApi = Hello => hellos,
 });
+teatro_silo::tasks!(Node {
+    virtual Hello,
+});
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {

@@ -115,6 +115,9 @@ teatro_silo::routes!(Node {
     SetReminderApi<TickApi, _> => reminders,
     ClockApi<Shared> => clock,
 });
+teatro_silo::tasks!(Node {
+    pinned Ticks,
+});
 
 fn names(count: usize) -> Vec<&'static str> {
     (0..count)

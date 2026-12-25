@@ -32,6 +32,7 @@ use teatro_bench::links::LEFT;
 use teatro_bench::links::PoolCluster;
 use teatro_bench::on_silo::multi_thread;
 use teatro_conformance::KitLink;
+use teatro_conformance::KitPeer;
 use teatro_fixtures::Scratch;
 use teatro_fixtures::ScratchSetup;
 use teatro_postcard::Postcard;
@@ -195,6 +196,13 @@ teatro_silo::routes!(Node {
     stored DirectApi = DirectCounter => direct,
     through outbox: stored LoggedApi = LoggedCounter => logged,
     LogApi => log,
+});
+teatro_silo::tasks!(Node {
+    virtual DirectCounter,
+    virtual LoggedCounter,
+    pinned MessageLog,
+    pinned KitLink<Tokio>,
+    pinned Alone<Vec<u8>, KitPeer>,
 });
 
 fn start(binding: Tokio, sink: Sink, log: MessageLog) -> (Client<Node>, Running<Node>) {

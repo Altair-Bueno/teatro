@@ -165,6 +165,9 @@ teatro_silo::routes!(Node {
     topic Chatter => chatter,
     stored SubscribersApi<Chatter, ListenerApi, Heard> = Subscribers<Chatter, ListenerApi, Heard> => listening,
 });
+teatro_silo::tasks!(Node {
+    virtual Listener,
+});
 
 pub fn start(binding: Tokio, sink: Sink) -> Client<Node> {
     let mut boot = Boot::new();

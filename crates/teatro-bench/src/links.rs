@@ -197,6 +197,12 @@ teatro_silo::routes!(Pool {
     StoreApi<Tally> => store,
     KitClaimsApi => claims,
 });
+teatro_silo::tasks!(Pool {
+    virtual Tally,
+    pinned KitClaims,
+    pinned KitLink<Tokio>,
+    pinned KitDirectory,
+});
 
 type Receipt = teatro_conformance::KitReceipt<Tokio>;
 type Frames = <TokioChannels as Channels>::Sender<(Receive<Vec<u8>, KitPeer>, Receipt)>;

@@ -47,6 +47,7 @@ use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
 use teatro_turso::LogConfig;
 use teatro_turso::MessageLog;
+use teatro_turso::StoreGrain;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
 use tracing::error;
@@ -122,6 +123,12 @@ teatro_silo::routes!(Node {
     through outbox: stored StockApi = Stock => stocks,
     DatabaseApi => database,
     LogApi => log,
+});
+teatro_silo::tasks!(Node {
+    virtual Stock,
+    pinned StoreGrain<Stock, Postcard>,
+    pinned Database,
+    pinned MessageLog,
 });
 
 #[tokio::main]

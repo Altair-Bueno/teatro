@@ -8,6 +8,7 @@ use core::net::Ipv4Addr;
 use core::net::SocketAddr;
 use core::time::Duration;
 
+use bytes::Bytes;
 use cloud_to_things_api::ClimateApi;
 use cloud_to_things_api::DeviceApi;
 use cloud_to_things_api::DeviceId;
@@ -471,6 +472,11 @@ silo! {
         table: RoutesApi<Peer>,
     }
 }
+teatro_silo::tasks!(Intruder {
+    pinned RouteTable<Peer>,
+    pinned TonicLink,
+    pinned Beyond<Alone<Bytes, Peer>>,
+});
 
 /// A silo presenting `certified`, which calls installations at `cloud`, and
 /// the device of `edge` there.
