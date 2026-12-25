@@ -150,7 +150,7 @@ teatro_silo::silo! {
     pub struct Cloud on Tokio in CloudCluster {
         /// The rows of the state in etcd.
         database: pinned DatabaseApi => EtcdRows,
-        /// The gateways that devices report to.
+        /// Take the API's requests about an installation.
         gateways: stateless GatewayApi => Gateway,
         /// The installations.
         installations: stored InstallationApi => Installation in TursoStore<Postcard>,
@@ -168,7 +168,7 @@ teatro_silo::silo! {
         telemetry: topic Telemetry to [ClimateApi with TemperatureRead] in TursoStore<Postcard>,
         /// The streams of dead letters.
         letters: topic DeadLetters to [SupportApi with CommandLost] in TursoStore<Postcard>,
-        /// The streams of what silos come and go.
+        /// The streams that tell which silos joined and left.
         silos: topic Silos<Peer> to [FleetApi with SiloSeen] in TursoStore<Postcard>,
         /// Tells who publishes, by certificate.
         authenticate: pinned AuthenticateApi<Publishers> => CertificateAuthenticator<Publishers>,

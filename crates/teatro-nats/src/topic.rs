@@ -44,8 +44,12 @@
 //!
 //! A `sourced` field of [`silo!`](teatro_silo::silo!) hosts the topic.
 //! [`OpenTopic::split`] gives the grain that publishes, for
-//! [`Sourced::new`](teatro_silo::part::Sourced::new), and a [`HandOut`]. The
-//! field's `to` names each type passed to
+//! [`Sourced::new`](teatro_silo::part::Sourced::new), and a [`HandOut`]. Give
+//! the field the settings that the configuration has for its hosts,
+//! `publisher` with [`Sourced::with`](teatro_silo::part::Sourced::with) and
+//! `subscribers` with
+//! [`Sourced::subscribers`](teatro_silo::part::Sourced::subscribers), or it
+//! takes their defaults. The field's `to` names each type passed to
 //! [`subscriber`](NatsTopicBuilder::subscriber): without one, handing out does
 //! not compile, and one more is handed nothing.
 //!

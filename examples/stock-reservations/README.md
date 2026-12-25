@@ -47,9 +47,10 @@ The second run sends nothing, and finishes the orders the first one left:
  INFO books product="pears" accepted=75 rejected=25 units_left=0
  INFO books product="plums" accepted=75 rejected=25 units_left=0
  INFO every order counted exactly once sent=300
+ INFO silo drained
 ```
 
-The numbers on the way differ from run to run. The last four lines do not. If
+The numbers on the way differ from run to run. The last five lines do not. If
 an order were missing or counted twice, the program would end with an error that
 starts with `MISMATCH`.
 

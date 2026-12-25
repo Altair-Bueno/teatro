@@ -6,55 +6,18 @@
 //! # Host the clock
 //!
 //! In [`silo!`](crate::silo!), it is the field `clock: clock`, filled with a
-//! [`part::Clock`](crate::part::Clock). It stands for what follows, which you
-//! write for a silo of your own.
-//!
-//! Host it with [`local::clock`] or
-//! [`shared::clock`], and route
-//! [`ClockApi<Local>`](crate::clock::ClockApi) or `ClockApi<Shared>`, after the
-//! flavour of the silo's grains.
+//! [`part::Clock`](crate::part::Clock).
 //!
 //! ```
-//! use teatro::system::spawn::SpawnApi;
-//! use teatro_silo::lifecycle::Boot;
-//! use teatro_silo::clock::ClockApi;
-//! use teatro_silo::clock::ClockConfig;
 //! use teatro_silo::lifecycle::DrainConfig;
-//! use teatro_silo::host::Host;
-//! use teatro_silo::host::HostConfig;
-//! use teatro_silo::binding::Local;
-//! use teatro_silo::binding::LocalTask;
-//! use teatro_silo::silo::Silo;
-//! use teatro_silo::silo::SiloConfig;
-//! use teatro_silo::cluster::Standalone;
-//! use teatro_silo::local;
+//! use teatro_silo::part::Clock;
 //! use teatro_tokio::TokioLocal;
 //!
-//! struct Node {
-//!     binding: TokioLocal,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<LocalTask>, Self>,
-//!     clock: Host<ClockApi<Local>, Self>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = TokioLocal;
-//!     type Flavor = teatro_silo::binding::Local;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &TokioLocal {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
+//! teatro_silo::silo! {
+//!     struct Node on TokioLocal {
+//!         clock: clock,
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<LocalTask> => spawner,
-//!     ClockApi<Local> => clock,
-//! });
 //!
 //! fn main() -> Result<(), Box<dyn core::error::Error>> {
 //!     tokio::runtime::Builder::new_current_thread()
@@ -65,22 +28,23 @@
 //!
 //! async fn run() -> Result<(), Box<dyn core::error::Error>> {
 //!     let binding = TokioLocal::current()?;
-//!     let mut boot = Boot::new();
-//!     let node: &'static Node = Box::leak(Box::new(Node {
-//!         spawner: local::spawner(&mut boot, HostConfig::default()),
-//!         clock: local::clock(&mut boot, ClockConfig::default()),
-//!         config: SiloConfig::default(),
-//!         binding: binding.clone(),
-//!     }));
+//!     let node = Node {
+//!         clock: Clock::default(),
+//!     };
+//!     let running = node.start(binding.clone())?;
 //!     binding
 //!         .run_until(async {
-//!             let running = boot.start(node)?;
 //!             assert!(running.drain(DrainConfig::default()).await.is_clean());
 //!             Ok(())
 //!         })
 //!         .await
 //! }
 //! ```
+//!
+//! A silo [written by hand](crate::part#on-a-silo-written-by-hand) hosts it
+//! with [`local::clock`] or [`shared::clock`], and routes
+//! [`ClockApi<Local>`](crate::clock::ClockApi) or `ClockApi<Shared>`, after the
+//! flavour of its grains.
 //!
 //! # What it does
 //!

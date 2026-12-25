@@ -123,7 +123,9 @@ teatro_silo::silo! {
         sensor_reminders: reminders SensorApi in TursoStore<Postcard>,
         /// The clock of the reminders.
         clock: clock,
-        /// Publishes to the streams of the cloud.
+        /// Publishes to the streams of the cloud. `hosted`, not `pinned`:
+        /// `Publisher` is a grain of teatro's own, whose task teatro makes
+        /// already, and a `pinned` field would make it a second time (E0119).
         telemetry: hosted TopicApi<Telemetry> => Publisher<Telemetry>
             by Pinned<Publisher<Telemetry>>,
         /// The streams of the cloud.

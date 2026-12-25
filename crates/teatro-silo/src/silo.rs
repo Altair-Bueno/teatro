@@ -42,8 +42,10 @@
 //! the program does not compile. [`Cx`] is what the silo gives each turn to
 //! send with.
 //!
-//! teatro takes a silo as `&'static`: leak a `Box`, or use a `static` cell
-//! where there is no heap. It keeps its memory also once it was
+//! teatro takes a silo as `&'static`, and the `start` that
+//! [`silo!`](crate::silo!) writes leaks yours to make one. A silo written by
+//! hand leaks a `Box` itself, or uses a `static` cell where there is no heap.
+//! Either way it keeps its memory also once it was
 //! [stopped](crate::lifecycle#stopping-a-silo).
 //!
 //! # Calling grains from outside
