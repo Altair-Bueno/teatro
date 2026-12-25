@@ -181,6 +181,11 @@ teatro_silo::routes!(Lone {
     Peers => feed,
     SpawnApi<SendTask> => spawner,
 });
+teatro_silo::tasks!(Lone {
+    pinned KitClaims,
+    pinned KitDirectory,
+    pinned Watcher,
+});
 
 async fn ask<M>(client: Client<Lone>, msg: M) -> Result<M::Reply, CallError>
 where

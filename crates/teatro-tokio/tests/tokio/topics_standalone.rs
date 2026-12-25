@@ -223,6 +223,10 @@ teatro_silo::routes!(Lone {
     SubscribersApi<Chatter, ListenerApi, Heard> => chatter_subscribers,
     StoreApi<Subscribers<Chatter, ListenerApi, Heard>> => chatter_subscriber_store,
 });
+teatro_silo::tasks!(Lone {
+    virtual Listener,
+    pinned Gated,
+});
 
 /// A host of pinned grains `before` already started, or new ones.
 fn keep<I: GrainInterface>(

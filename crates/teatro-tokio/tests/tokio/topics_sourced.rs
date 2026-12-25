@@ -352,6 +352,10 @@ suite!(
     Subscriptions,
     request,
     post,
+    teatro_silo::tasks!(Fed {
+        virtual Listener,
+        pinned Unconfirmed,
+    });,
     #[tokio::test]
     async fn a_silo_without_streams_hands_items_to_its_subscribers() {
         hands_out(teatro_tokio::Tokio::current().unwrap()).await;

@@ -239,6 +239,11 @@ teatro_silo::routes!(Counting {
     StoreApi<Counter> => store,
     PoolApi => pool,
 });
+teatro_silo::tasks!(Counting {
+    stateless Front,
+    virtual Counter,
+    pool Tally,
+});
 
 fn counting(idle: Option<Duration>) -> &'static Counting {
     configured(SiloConfig::default(), idle)

@@ -53,6 +53,8 @@ use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Spawn;
 use teatro_silo::local;
+use teatro_silo::part::MakesTask;
+use teatro_silo::part::PinnedJob;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioChannels;
@@ -238,6 +240,15 @@ route!(StoreApi<Reminders<TickApi>> => reminders.reminders.store);
 route!(ScanApi<Reminders<TickApi>> => reminders.scanner);
 route!(LookoutApi<TickApi> => reminders.lookout);
 route!(ClockApi<K> => clock);
+
+impl<B> MakesTask<PinnedJob<Ticks, Self>, Shared> for Clocks<B, Shared>
+where
+    B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> + Send + Sync,
+{
+    fn task(job: PinnedJob<Ticks, Self>) -> SendTask {
+        Box::pin(job.run())
+    }
+}
 
 fn local_clocks(
     binding: TokioLocal,

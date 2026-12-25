@@ -323,6 +323,12 @@ teatro_silo::routes!(Pool {
     StoreApi<Subscribers<Peers, ListenerApi, Seen>> => peer_subscriber_store,
     KitClaimsApi => claims,
 });
+teatro_silo::tasks!(Pool {
+    virtual Listener,
+    pinned KitClaims,
+    pinned KitLink<Tokio>,
+    pinned KitDirectory,
+});
 
 type Frames = KitFrames<Tokio>;
 type Inbox = <TokioChannels as Channels>::Receiver<(Receive<Vec<u8>, KitPeer>, KitReceipt<Tokio>)>;

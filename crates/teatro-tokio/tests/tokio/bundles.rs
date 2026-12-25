@@ -410,6 +410,10 @@ suite!(
         stored SubscribersApi<Chatter, ListenerApi, Echoed> = Subscribers<Chatter, ListenerApi, Echoed> => echoing,
         topic Quiet => quiet,
     },
+    teatro_silo::tasks!(Node {
+        virtual Listener,
+        virtual Lamp,
+    });,
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_topic_delivers_and_its_grains_are_stored() {
         exercise(node(teatro_tokio::Tokio::current().unwrap())).await;

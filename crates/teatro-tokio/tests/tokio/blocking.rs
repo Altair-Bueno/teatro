@@ -150,6 +150,9 @@ teatro_silo::routes!(Mines {
     BlockingApi => pool,
     stored MinerApi = Miner => miners,
 });
+teatro_silo::tasks!(Mines {
+    virtual Miner,
+});
 
 fn pool(members: usize, mailbox: Capacity) -> PoolConfig {
     PoolConfig::builder()

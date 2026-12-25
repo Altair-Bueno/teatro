@@ -446,6 +446,16 @@ teatro_silo::routes!(Node {
     DudMemberApi => dud_pool,
     ClockApi<Shared> => clock,
 });
+teatro_silo::tasks!(Node {
+    virtual Kept,
+    pinned Ledger,
+    pinned Plug,
+    pool Member,
+    stateless Spark,
+    virtual Dud,
+    stateless DudSpark,
+    pool DudMember,
+});
 
 /// Start a silo on the runtime of the current context.
 fn node(tasks: Option<mpsc::UnboundedSender<AbortHandle>>) -> Client<Node> {
@@ -534,6 +544,11 @@ impl Silo for Hooked {
 teatro_silo::routes!(Hooked {
     SpawnApi<SendTask> => spawner,
     KitClaimsApi => claims,
+});
+teatro_silo::tasks!(Hooked {
+    pinned KitClaims,
+    pinned KitLink<Tokio>,
+    pinned KitDirectory,
 });
 
 /// Start a silo of a cluster whose undelivered hook panics.
