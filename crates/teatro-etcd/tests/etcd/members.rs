@@ -24,7 +24,6 @@ use teatro_fixtures::Etcd as EtcdServer;
 use teatro_fixtures::etcd;
 use teatro_postcard::Postcard;
 use teatro_silo::ClusterConfig;
-use teatro_test::Local;
 use teatro_test::Stage;
 use teatro_tokio::Tokio;
 use tokio::net::TcpListener;
@@ -58,7 +57,7 @@ async fn refusing() -> String {
 /// not on those of watches.
 pub(crate) async fn renew(stage: &mut Stage<Etcd>) -> Result<Term, NoReply> {
     let lease = Duration::from_secs(30);
-    let renewed = Box::pin(stage.on(Renew { lease }).run_async::<Local>()).await;
+    let renewed = Box::pin(stage.on(Renew { lease }).run_async()).await;
     renewed.result.map(Result::unwrap)
 }
 
@@ -372,7 +371,7 @@ pub(crate) async fn advertise(stage: &mut Stage<Etcd>, key: u8) -> Result<(), No
         hosting: Hosting::Open,
         sharing: Sharing::One,
     };
-    Box::pin(stage.on(advert).run_async::<Local>()).await.result
+    Box::pin(stage.on(advert).run_async()).await.result
 }
 
 /// etcd carries an advertisement out, but its answer is lost: the directory

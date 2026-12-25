@@ -49,7 +49,7 @@ use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
 use teatro_silo::lifecycle::NotStarted;
 use teatro_silo::part;
-use teatro_silo::part::Blocking;
+use teatro_silo::part::Blocking as BlockingPart;
 use teatro_silo::part::Clock;
 use teatro_silo::part::Part;
 use teatro_silo::part::Reminders;
@@ -543,11 +543,11 @@ teatro_silo::silo! {
 async fn a_silo_has_a_pool_for_blocking_work() {
     let mine = Mine {
         clock: Clock::default(),
-        work: Blocking::new(NonZeroUsize::MIN),
+        work: BlockingPart::new(NonZeroUsize::MIN),
     };
     let running = mine.start(Tokio::current().unwrap()).unwrap();
     let mut client = running.client();
-    let dug = teatro::messaging::Blocking::blocking(&mut client, || 7).await;
+    let dug = LocalBlocking::blocking(&mut client, || 7).await;
     assert_eq!(dug, Ok(7));
     assert!(running.drain(DrainConfig::default()).await.is_clean());
 }
@@ -556,7 +556,7 @@ async fn a_silo_has_a_pool_for_blocking_work() {
 async fn a_generic_silo_has_a_pool_for_blocking_work() {
     let binding = TokioLocal::current().unwrap();
     let mine = LocalMine {
-        work: Blocking::new(NonZeroUsize::MIN),
+        work: BlockingPart::new(NonZeroUsize::MIN),
     };
     let running = mine.start(binding.clone()).unwrap();
     let used = async {

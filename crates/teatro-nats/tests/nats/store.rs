@@ -13,6 +13,7 @@ use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
+use teatro::runtime::LocalDispatch;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -41,8 +42,6 @@ use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::shared;
-use teatro_test::Drive;
-use teatro_test::Local;
 use teatro_test::Slot;
 use teatro_test::Stage;
 use teatro_test::StageCx;
@@ -109,15 +108,14 @@ where
     M: Message,
     <StoreApi<G> as GrainInterface>::Request: From<M>,
     Store<G>: Grain<Interface = StoreApi<G>, Error = StoreError>
-        + Drive<
+        + LocalDispatch<
             StageCx<Store<G>>,
             Slot,
-            Local,
             Mailbox: From<<StoreApi<G> as GrainInterface>::Request>,
         >,
 {
     let mut stage = Stage::with(store.grain::<G>(), GrainId::new(key));
-    stage.on(msg).only_reads().run_async::<Local>().await.result
+    stage.on(msg).only_reads().run_async().await.result
 }
 
 async fn load(store: &NatsStore<Postcard>, key: u32) -> Option<(Counter, ETag)> {
@@ -676,7 +674,7 @@ where
     <G::Interface as GrainInterface>::Key: Send + for<'de> Deserialize<'de>,
 {
     let mut stage = Stage::with(store.scanner::<G>(), ());
-    let turn = Box::pin(stage.on(scan).only_reads().run_async::<Local>());
+    let turn = Box::pin(stage.on(scan).only_reads().run_async());
     answered(turn).await.result
 }
 
@@ -793,7 +791,7 @@ async fn scans_find_a_grain_whose_encoded_key_is_empty(#[future(awt)] nats: Opti
         grain: Single(5),
         expected: None,
     };
-    let saved = stage.on(msg).only_reads().run_async::<Local>().await;
+    let saved = stage.on(msg).only_reads().run_async().await;
     saved.result.unwrap().outcome.unwrap();
     let five = Scan::new(NonZeroUsize::MIN, |Single(n)| *n == 5);
     let found = page(&store, five).await.unwrap();

@@ -35,8 +35,6 @@ use teatro::system::ScanCursor;
 use teatro::system::ScanPage;
 use teatro::system::StoreApi;
 use teatro_postcard::Postcard;
-use teatro_test::Drive;
-use teatro_test::Local;
 use teatro_test::Slot;
 use teatro_test::Stage;
 use teatro_test::StageCx;
@@ -283,13 +281,13 @@ where
     M: Message,
     StoreRequest<G>: From<M>,
     StoreOf<G>: Grain<Interface = StoreApi<G>, Error = Failure>
-        + Drive<StageCx<StoreOf<G>>, Slot, Local, Mailbox: From<StoreRequest<G>>>,
+        + LocalDispatch<StageCx<StoreOf<G>>, Slot, Mailbox: From<StoreRequest<G>>>,
 {
     store
         .stage(key)
         .on(msg)
         .persists(Persistence::Save)
-        .run::<Local>()
+        .run()
         .result
 }
 
@@ -409,12 +407,9 @@ fn every_request_is_a_write_turn_and_query_hands_it_back() {
         .stage(1)
         .on(Load::new())
         .persists(Persistence::Save)
-        .run::<Local>();
-    store.stage(1).on(Load::new()).hands_back::<Local>();
-    store
-        .stage(1)
-        .on(Clear::new(Some(ETag(1))))
-        .hands_back::<Local>();
+        .run();
+    store.stage(1).on(Load::new()).hands_back();
+    store.stage(1).on(Clear::new(Some(ETag(1)))).hands_back();
 }
 
 #[test]
@@ -1067,7 +1062,7 @@ where
 {
     let mut stage = Stage::with(fixture.store.scanner::<G>(), ());
     stage.hosts((), Remote(fixture.database.jobs.clone()));
-    let page: Result<_, Failure> = stage.on(scan).run::<Local>().result;
+    let page: Result<_, Failure> = stage.on(scan).run().result;
     page.expect("the page is read")
 }
 
@@ -1126,7 +1121,7 @@ fn a_scan_of_an_empty_store_ends_at_once() {
     let mut stage = Stage::with(fixture.store.scanner::<Counter>(), ());
     stage.hosts((), Remote(fixture.database.jobs.clone()));
     let all = Scan::new(NonZeroUsize::MIN, |_: &Counter| true);
-    let page: Result<_, Failure> = stage.on(all).run::<Local>().result;
+    let page: Result<_, Failure> = stage.on(all).run().result;
     assert_eq!(page.expect("read").next, None);
 }
 

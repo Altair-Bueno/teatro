@@ -39,7 +39,6 @@ use teatro_nats::directory::NatsDirectory;
 use teatro_nats::link::Peer;
 use teatro_postcard::Postcard;
 use teatro_silo::ClusterConfig;
-use teatro_test::Local;
 use teatro_test::Stage;
 use tokio::sync::mpsc;
 
@@ -82,7 +81,7 @@ impl Member {
         M: Message,
         <DirectoryApi<Bytes, Peer> as GrainInterface>::Request: From<M>,
     {
-        self.directory.on(msg).run_async::<Local>().await.result
+        self.directory.on(msg).run_async().await.result
     }
 
     async fn claim(&mut self, key: &[u8]) -> Result<Result<(), Claimed<Peer>>, NoReply> {

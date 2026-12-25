@@ -18,7 +18,6 @@ use teatro_etcd::Credentials;
 use teatro_etcd::EtcdConfig;
 use teatro_fixtures::Etcd as EtcdServer;
 use teatro_fixtures::EtcdSetup;
-use teatro_test::Local;
 use teatro_test::Stage;
 use tokio::sync::mpsc;
 use tokio::time::sleep;
@@ -97,7 +96,7 @@ async fn requests_log_in_again_once_the_token_expired(#[case] first: First) {
         First::Advertise => assert_eq!(advertise(&mut stage, 1).await, Ok(())),
         First::Renew => {
             let lease = Duration::from_secs(30);
-            let renewed = Box::pin(stage.on(Renew { lease }).run_async::<Local>()).await;
+            let renewed = Box::pin(stage.on(Renew { lease }).run_async()).await;
             assert_eq!(renewed.result, Ok(Ok(Term::OPENING)));
         }
         First::Revoke => {}

@@ -356,7 +356,6 @@ mod tests {
     use teatro::system::Save;
     use teatro::system::Scan;
     use teatro::system::ScanPage;
-    use teatro_test::Local;
     use teatro_test::Stage;
 
     use super::GrainId;
@@ -382,20 +381,19 @@ mod tests {
     #[test]
     fn clears_expecting_nothing_stored_conflict_with_a_stored_grain() {
         let mut store = Stage::with(MemoryStores.grain(), GrainId::new(7));
-        let clear =
-            |store: &mut Stage<_>, expected| store.on(Clear::new(expected)).run::<Local>().reply();
+        let clear = |store: &mut Stage<_>, expected| store.on(Clear::new(expected)).run().reply();
         assert_eq!(clear(&mut store, None), Ok(()));
         let save = Save {
             grain: Note(1),
             expected: None,
         };
-        let tag = store.on(save).run::<Local>().reply().outcome.unwrap();
+        let tag = store.on(save).run().reply().outcome.unwrap();
         assert_eq!(clear(&mut store, None), Err(Conflict));
-        let kept = store.on(Load::new()).run::<Local>().reply();
+        let kept = store.on(Load::new()).run().reply();
         assert_eq!(kept, Some((Note(1), tag)));
         assert_eq!(clear(&mut store, Some(tag)), Ok(()));
         assert_eq!(clear(&mut store, None), Ok(()));
-        assert_eq!(store.on(Load::new()).run::<Local>().reply(), None);
+        assert_eq!(store.on(Load::new()).run().reply(), None);
     }
 
     #[test]
@@ -406,8 +404,8 @@ mod tests {
             grain: Note(1),
             expected: None,
         };
-        store.on(save).run::<Local>().reply().outcome.unwrap();
-        assert!(store.on(Load::new()).run::<Local>().reply().is_some());
+        store.on(save).run().reply().outcome.unwrap();
+        assert!(store.on(Load::new()).run().reply().is_some());
 
         let mut scanner = Stage::with(stores.scanner(), ());
         let all = || Scan::new(NonZeroUsize::MIN, |_: &Note| true);
@@ -415,6 +413,6 @@ mod tests {
             ids: Vec::new(),
             next: None,
         };
-        assert_eq!(scanner.on(all()).run::<Local>().reply(), nothing);
+        assert_eq!(scanner.on(all()).run().reply(), nothing);
     }
 }

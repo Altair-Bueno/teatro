@@ -38,7 +38,6 @@ use teatro_postcard::Postcard;
 use teatro_silo::Binding;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Seed;
-use teatro_test::Local;
 use teatro_test::Stage;
 use teatro_tokio::Tokio;
 
@@ -96,9 +95,7 @@ impl Member {
         M: Message,
         <DirectoryApi<Vec<u8>, u8> as GrainInterface>::Request: From<M>,
     {
-        Box::pin(self.directory.on(msg).run_async::<Local>())
-            .await
-            .result
+        Box::pin(self.directory.on(msg).run_async()).await.result
     }
 }
 

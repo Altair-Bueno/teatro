@@ -15,7 +15,6 @@ use futures_util::future::join;
 use futures_util::future::join3;
 use futures_util::future::poll_immediate;
 use teatro::Anywhere;
-use teatro::Blocking;
 use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
@@ -186,7 +185,7 @@ async fn work<T: Send + 'static>(
     mut client: Client<Mines>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, CallError> {
-    Blocking::blocking(&mut client, work).await
+    LocalBlocking::blocking(&mut client, work).await
 }
 
 async fn mine(
