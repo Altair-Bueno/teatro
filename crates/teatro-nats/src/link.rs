@@ -62,8 +62,8 @@
 //! the reply comes in that time, the answer is the reply: the call takes 2
 //! messages. Otherwise it takes 4: the receipt, and the reply as a frame with
 //! a receipt of its own. A sender hears that such a call was taken, and gets
-//! its place back, later by at most that time. A call that is declined is told
-//! at once.
+//! back the turn or place it held, if any, later by at most that time. A call
+//! that is declined is told at once.
 //!
 //! A reply also travels as a frame when it is too large for an answer, when the
 //! peer is not connected to NATS as it comes, and when the call was forwarded,

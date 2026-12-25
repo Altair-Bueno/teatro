@@ -285,8 +285,7 @@ impl Answers {
     /// Answer `sender` with the reply `replying` holds. While the client is
     /// not connected, or when the reply is too large, drop it, which has the
     /// silo send it as a frame of its own, and answer that the call was
-    /// taken. When the client does not take the answer, send none: the silo
-    /// sends the reply as a frame then too.
+    /// taken. When the client does not take the answer, do the same.
     async fn reply<S>(&self, sender: Subject, replying: Replying<S>)
     where
         S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
@@ -298,9 +297,15 @@ impl Answers {
             drop(replying);
             return self.receipt(sender, Receipt::Accepted).await;
         };
-        let published = self.nats.publish_with_headers(sender, headers, body);
+        let published = self
+            .nats
+            .publish_with_headers(sender.clone(), headers, body);
         if published.await.is_ok() {
             replying.sent();
+        } else {
+            // As when the server takes less in a message than the link does.
+            drop(replying);
+            self.receipt(sender, Receipt::Accepted).await;
         }
     }
 }

@@ -10,6 +10,9 @@ use futures_util::StreamExt as _;
 use rstest::rstest;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro_fixtures::NatsSetup;
+use teatro_fixtures::Scratch;
+use teatro_fixtures::ScratchSetup;
 use teatro_nats::link::LinkConfig;
 use teatro_nats::link::Peer;
 use tokio::sync::oneshot;
@@ -28,6 +31,7 @@ use crate::silo::Started;
 use crate::silo::ask;
 use crate::silo::start;
 use crate::tally::Bump;
+use crate::tally::Haul;
 use crate::tally::TallyApi;
 
 /// Longer than a test may take.
@@ -35,6 +39,9 @@ const LONG: Duration = Duration::from_secs(120);
 
 /// How long a test may take.
 const PATIENCE: Duration = Duration::from_secs(30);
+
+/// How long a message that should not come has to show up.
+const ROOM: Duration = Duration::from_secs(1);
 
 /// A subject of the spy's own, behind which it has seen all that crossed.
 const MARK: &str = "spy.mark";
@@ -125,6 +132,31 @@ async fn quick_calls_take_two_messages(#[future(awt)] nats: Option<Server>) {
         let failing = Bump { by: 1, failures: 1 };
         assert_eq!(ask(left.client, 7, failing).await, Err(CallError::NoReply));
         assert_eq!(spy.crossed(2).await, ["call", "unreplied"]);
+        let again = tokio::time::timeout(ROOM, spy.crossed(1)).await;
+        assert!(again.is_err(), "the reply came as a frame too: {again:?}");
+    };
+    tokio::time::timeout(PATIENCE, test).await.unwrap();
+}
+
+/// A server that takes less in one message than the link may send refuses the
+/// answer with the reply: the caller's silo still hears that its call was
+/// taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn calls_whose_answer_the_server_refuses_were_taken() {
+    let dir = Scratch::new("small", &ScratchSetup::default()).unwrap();
+    let config = dir.path().join("nats.conf");
+    std::fs::write(&config, "max_payload: 16384").unwrap();
+    let flags = vec!["--config".to_owned(), config.display().to_string()];
+    let setup = NatsSetup::builder().flags(flags).build();
+    let Some(server) = Server::start(setup).await else {
+        return;
+    };
+    let (left, _right) = pair(&server, Some(LONG), hosting()).await;
+    let mut spy = Spy::new(&server).await;
+    let test = async {
+        let tally = GrainId::<TallyApi>::new(7);
+        let _awaiting = left.client.request(&tally, Haul { len: 32_768 }).await;
+        assert_eq!(spy.crossed(2).await, ["call", "accepted"]);
     };
     tokio::time::timeout(PATIENCE, test).await.unwrap();
 }

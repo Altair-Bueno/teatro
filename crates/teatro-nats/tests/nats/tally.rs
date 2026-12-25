@@ -45,6 +45,8 @@ pub(crate) trait TallyApi {
     fn nap(millis: u64);
     /// Carry bytes to nowhere.
     fn ballast(bytes: Vec<u8>);
+    /// As many bytes as `len` says.
+    fn haul(len: usize) -> Vec<u8>;
     /// Be reminded of `chime`, and tell whether the silo took the reminder.
     fn arm_chime(schedule: Schedule, by: u32, failures: u32) -> bool;
     /// Delete the stored tally, and tell the count the activation keeps.
@@ -151,6 +153,16 @@ impl<C: Persist> handle_trait<Erase, C> for Tally {
 impl<C> handle_trait<Ballast, C> for Tally {
     fn handle(&mut self, _: Ballast, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
+    }
+}
+
+impl<C> handle_trait<Haul, C> for Tally {
+    fn handle(
+        &mut self,
+        Haul { len }: Haul,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Vec<u8>, NoReply>> {
+        ready(Ok(vec![0; len]))
     }
 }
 

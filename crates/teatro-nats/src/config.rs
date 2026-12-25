@@ -34,9 +34,10 @@ pub struct LinkConfig {
     pub timeout: Duration,
     /// How long a silo that takes a call holds back its receipt, to send it
     /// with the reply in one message, 5 ms by default; `None` never does. A
-    /// peer hears that a call whose reply takes longer was taken, and gets
-    /// its [place](teatro_silo::ClusterConfig::in_flight) back, later by at
-    /// most this. Keep it well below the peers' [`timeout`](Self::timeout),
+    /// peer hears that a call whose reply takes longer was taken later by at
+    /// most this, and only then gives the
+    /// [turn](teatro_silo::ClusterConfig::offers) or place the call held, if
+    /// any, to the next one. Keep it well below the peers' [`timeout`](Self::timeout),
     /// past which they give up on an answer.
     #[builder(required, default = Some(Duration::from_millis(5)))]
     pub answer_within: Option<Duration>,
