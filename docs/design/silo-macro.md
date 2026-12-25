@@ -152,9 +152,8 @@ Built (210): see "The reply to a call may travel in the transport's own answer t
 Each piece lands alone, and `sweep` stays whole after each.
 
 1. The rest of `silo!` over today's engine (203).
-2. [One handler trait](#what-is-left-of-one-handler-trait), up to dropping the `Send` halves (201).
-3. The steps of [silo-memory.md](silo-memory.md) (202). The largest and least certain piece.
-4. Delete the `Send` traits and give the local ones the plain names (201). It may also come before 3.
+2. The steps of [silo-memory.md](silo-memory.md) (202). The largest and least certain piece.
+3. [What is left of one handler trait](#what-is-left-of-one-handler-trait) (201). It may also come before 2.
 
 The two-core parts work on today's engine; a second silo that gives its memory back needs 202.
 
@@ -162,13 +161,7 @@ The two-core parts work on today's engine; a second silo that gives its memory b
 
 ## What is left of one handler trait
 
-In this order.
-
-1. **Every silo of several threads written by hand lists its grains** in `tasks!`, those of our other crates included, and leaves out those of teatro-silo. Written on `201-tasks`, not compiled. Silos that came to `sweep` since d37e5b64 are missing, and probably `pinned Cruncher` for `Node` in teatro-tokio's `two_executors.rs`.
-   - A library function that hosts a grain of its crate on any silo makes the task itself, with `shared::pin_by` or `shared::pin_all_by`: `pin_sessions` of teatro-router, whose grain is private, and `OpenTopic::host` of teatro-nats.
-   - Other test crates choose the plugs of `Edge` in teatro-router-fixtures. They pass the same function with the plug.
-2. **Drop the `Send` halves**, crate by crate and side by side: one `LocalHandle` for each `duplicate!` over both, `LocalDispatch` alone, the `Local` context traits, and `async fn` where it reads better (212). Library code that spawns tasks itself, such as the links of teatro-tonic and teatro-nats, keeps its `SharedSilo` bounds. Grains on silos of several threads then get references and a test of one (205).
-3. **Delete** `Handle`, `Query`, `Dispatch`, `Serve`, `Caller` and the rest of the `Send` family, **then rename** the `Local` traits to the plain names. It touches every crate, so nothing else may be unlanded.
+**Delete** `Handle`, `Query`, `Dispatch`, `Serve`, `Caller` and the rest of the `Send` family, **then rename** the `Local` traits to the plain names. With the family go the derive `Dispatch`, what teatro-test implements for it, and the tests of teatro-macros that are about it. It touches every crate, so nothing else may be unlanded.
 
 ## What this rests on
 
