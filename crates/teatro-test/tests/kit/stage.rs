@@ -7,16 +7,16 @@ use core::future::ready;
 
 use teatro::Activation;
 use teatro::Anywhere;
-use teatro::Blocking;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
-use teatro::Messenger;
+use teatro::LocalBlocking;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalMessenger;
+use teatro::LocalQuery;
 use teatro::Persist;
 use teatro::Persistence;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::Virtual;
 use teatro_test::Kind;
@@ -45,7 +45,7 @@ trait BellApi {
     fn rings() -> u32;
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Dispatch)]
+#[derive(Debug, Default, PartialEq, Eq, LocalDispatch)]
 struct Bell {
     rings: u32,
 }
@@ -60,9 +60,9 @@ impl Grain for Bell {
 
 impl Virtual for Bell {}
 
-impl<C> Handle<Ring, C> for Bell
+impl<C> LocalHandle<Ring, C> for Bell
 where
-    C: Activation<Interface = BellApi> + Messenger<BellApi, Count> + Send,
+    C: Activation<Interface = BellApi> + LocalMessenger<BellApi, Count>,
 {
     async fn handle(&mut self, Ring { to }: Ring, cx: &mut C) -> Result<u32, Broken> {
         cx.send(&GrainId::new(to), Count)
@@ -73,31 +73,23 @@ where
     }
 }
 
-impl<C: Persist + Send> Handle<Count, C> for Bell {
-    fn handle(
-        &mut self,
-        Count: Count,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<(), Broken>> + Send {
+impl<C: Persist> LocalHandle<Count, C> for Bell {
+    fn handle(&mut self, Count: Count, cx: &mut C) -> impl Future<Output = Result<(), Broken>> {
         self.rings += 1;
         cx.persist(Persistence::Skip);
         ready(Ok(()))
     }
 }
 
-impl<C: Persist + Send> Handle<Silence, C> for Bell {
-    fn handle(
-        &mut self,
-        Silence: Silence,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<(), Broken>> + Send {
+impl<C: Persist> LocalHandle<Silence, C> for Bell {
+    fn handle(&mut self, Silence: Silence, cx: &mut C) -> impl Future<Output = Result<(), Broken>> {
         self.rings = 0;
         cx.persist(Persistence::Clear);
         ready(Ok(()))
     }
 }
 
-impl<C: Blocking + Send> Handle<Recount, C> for Bell {
+impl<C: LocalBlocking> LocalHandle<Recount, C> for Bell {
     async fn handle(&mut self, Recount { rings }: Recount, cx: &mut C) -> Result<u32, Broken> {
         let counted = cx.blocking(move || (0..rings).map(|_| 1).sum::<u32>());
         self.rings += counted.await.map_err(|_| Broken)?;
@@ -105,14 +97,14 @@ impl<C: Blocking + Send> Handle<Recount, C> for Bell {
     }
 }
 
-impl<C: Send> Handle<Hang, C> for Bell {
-    fn handle(&mut self, Hang: Hang, _: &mut C) -> impl Future<Output = Result<(), Broken>> + Send {
+impl<C> LocalHandle<Hang, C> for Bell {
+    fn handle(&mut self, Hang: Hang, _: &mut C) -> impl Future<Output = Result<(), Broken>> {
         pending()
     }
 }
 
-impl<C: Send> Query<Rings, C> for Bell {
-    fn query(&self, Rings: Rings, _: &mut C) -> impl Future<Output = Result<u32, Broken>> + Send {
+impl<C> LocalQuery<Rings, C> for Bell {
+    fn query(&self, Rings: Rings, _: &mut C) -> impl Future<Output = Result<u32, Broken>> {
         ready(Ok(self.rings))
     }
 }

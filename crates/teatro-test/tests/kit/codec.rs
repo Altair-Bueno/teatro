@@ -10,19 +10,19 @@ use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use teatro::Anywhere;
-use teatro::Caller;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::Interfaces;
-use teatro::Messenger;
+use teatro::LocalCaller;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalMessenger;
 use teatro::NoReply;
 use teatro::SiloOnly;
 use teatro::Virtual;
+use teatro::system::LocalSetReminder;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
-use teatro::system::SetReminder;
 use teatro::system::SetReminderApi;
 use teatro::system::Start;
 use teatro_postcard::Postcard;
@@ -68,7 +68,7 @@ trait CrierApi {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Scrap(String);
 
-#[derive(Debug, Default, Dispatch, Interfaces)]
+#[derive(Debug, Default, LocalDispatch, Interfaces)]
 #[interfaces]
 struct Crier {
     heard: String,
@@ -81,7 +81,7 @@ impl Grain for Crier {
 
 impl Virtual for Crier {}
 
-impl<C: Messenger<CrierApi, Hear> + Send> Handle<Cry, C> for Crier {
+impl<C: LocalMessenger<CrierApi, Hear>> LocalHandle<Cry, C> for Crier {
     async fn handle(&mut self, Cry { to, times }: Cry, cx: &mut C) -> Result<(), NoReply> {
         let words = "hear ye ".repeat(usize::from(times));
         cx.send(&GrainId::new(to), Hear { words })
@@ -90,43 +90,43 @@ impl<C: Messenger<CrierApi, Hear> + Send> Handle<Cry, C> for Crier {
     }
 }
 
-impl<C: Send> Handle<Hear, C> for Crier {
+impl<C> LocalHandle<Hear, C> for Crier {
     fn handle(
         &mut self,
         Hear { words }: Hear,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         self.heard.push_str(&words);
         ready(Ok(()))
     }
 }
 
-impl<C: Send> Handle<Repeat, C> for Crier {
+impl<C> LocalHandle<Repeat, C> for Crier {
     fn handle(
         &mut self,
         Repeat: Repeat,
         _: &mut C,
-    ) -> impl Future<Output = Result<String, NoReply>> + Send {
+    ) -> impl Future<Output = Result<String, NoReply>> {
         ready(Ok(self.heard.clone()))
     }
 }
 
-impl<C: Send> Handle<Post, C> for Crier {
+impl<C> LocalHandle<Post, C> for Crier {
     fn handle(
         &mut self,
         Post { .. }: Post,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl<C: Send> Handle<Note, C> for Crier {
+impl<C> LocalHandle<Note, C> for Crier {
     fn handle(
         &mut self,
         Note { scrap }: Note,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         self.heard.push_str(&scrap.0);
         ready(Ok(()))
     }
@@ -218,7 +218,7 @@ fn silo_only_messages_are_not_checked() {
         .run();
 }
 
-impl<C: Caller<CrierApi, Repeat> + Send> Handle<Ask, C> for Crier {
+impl<C: LocalCaller<CrierApi, Repeat>> LocalHandle<Ask, C> for Crier {
     async fn handle(&mut self, Ask { to }: Ask, cx: &mut C) -> Result<(), NoReply> {
         let pending = cx
             .call(&GrainId::new(to), Repeat)
@@ -231,7 +231,7 @@ impl<C: Caller<CrierApi, Repeat> + Send> Handle<Ask, C> for Crier {
 
 const LETTER: ReminderName = ReminderName::new("letter");
 
-impl<C: SetReminder<Self> + Send> Handle<Remember, C> for Crier {
+impl<C: LocalSetReminder<Self>> LocalHandle<Remember, C> for Crier {
     async fn handle(&mut self, Remember: Remember, cx: &mut C) -> Result<(), NoReply> {
         cx.remind(
             LETTER,
@@ -302,7 +302,7 @@ trait LanternApi {
 #[derive(Debug)]
 struct Flame(&'static str);
 
-#[derive(Debug, Default, Dispatch)]
+#[derive(Debug, Default, LocalDispatch)]
 struct Lantern;
 
 impl Grain for Lantern {
@@ -310,12 +310,12 @@ impl Grain for Lantern {
     type Error = NoReply;
 }
 
-impl<C: Send> Handle<Light, C> for Lantern {
+impl<C> LocalHandle<Light, C> for Lantern {
     fn handle(
         &mut self,
         Light { flame }: Light,
         _: &mut C,
-    ) -> impl Future<Output = Result<u8, NoReply>> + Send {
+    ) -> impl Future<Output = Result<u8, NoReply>> {
         ready(Ok(u8::try_from(flame.0.len()).unwrap_or(u8::MAX)))
     }
 }
