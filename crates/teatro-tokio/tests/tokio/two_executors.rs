@@ -64,6 +64,8 @@ use teatro::SiloOnly;
 use teatro::Virtual;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+use teatro::system::Work;
+use teatro::system::Worked;
 use teatro_silo::Awaiting;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
@@ -114,6 +116,10 @@ impl Binding for Cores {
 
     fn since_epoch(&self) -> Option<Duration> {
         self.0.since_epoch()
+    }
+
+    fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
+        self.0.block(work)
     }
 }
 

@@ -4,6 +4,8 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use derive_where::derive_where;
+use teatro::system::Work;
+use teatro::system::Worked;
 use teatro_silo::Binding;
 use teatro_silo::Channels;
 use teatro_silo::LocalTask;
@@ -58,6 +60,10 @@ impl<B: Binding, C: Channels> Binding for Rechanneled<B, C> {
 
     fn since_epoch(&self) -> Option<Duration> {
         self.inner.since_epoch()
+    }
+
+    fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
+        self.inner.block(work)
     }
 }
 

@@ -156,6 +156,7 @@ pub mod activator;
 mod attempt;
 mod backlog;
 pub mod binding;
+mod blocking;
 pub mod channel;
 pub mod clock;
 pub mod cluster;
@@ -233,6 +234,8 @@ pub use activator::Settled;
 pub use activator::Settlement;
 #[doc(hidden)]
 pub use binding::Binding;
+#[doc(hidden)]
+pub use binding::Blocker;
 #[doc(hidden)]
 pub use binding::Channels;
 #[doc(hidden)]

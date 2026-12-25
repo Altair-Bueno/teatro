@@ -8,6 +8,7 @@
 //! | to tell a grain something        | [`send`](#sending-one-way) of [`LocalMessenger`]               |
 //! | to wait for its reply            | [`call`](#waiting-for-a-reply) of [`LocalCaller`]              |
 //! | its reply as a message, later on | [`call_into`](#getting-the-outcome-later) of [`LocalCallInto`] |
+//! | to do work that holds its thread | [`blocking`](#work-that-holds-its-thread) of [`LocalBlocking`] |
 //!
 //! Name the interface and the message in the bound on the context, such as
 //! `C: LocalMessenger<LampApi, Switch>`. [`Messenger`], [`Caller`] and
@@ -80,6 +81,66 @@
 //! The response timeout is `SiloConfig::response_timeout` of teatro-silo, 30
 //! seconds by default. It runs from when the call was made, so its wait for
 //! room in a full mailbox counts.
+//!
+//! # Work that holds its thread
+//!
+//! A turn that computes for long, or reads a file, holds its thread, and with
+//! it the other grains there. Hand such work to `blocking` as a closure, and
+//! await its value. The silo must host the pool that runs it, `local::blocking`
+//! or `shared::blocking` of teatro-silo. What the closure needs moves into it.
+//!
+//! ```
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::{Grain, Stateless};
+//! # use teatro::placement::Worker;
+//! # #[teatro::interface(name = "doc.sums", version = 1, key = (), placement = Worker)]
+//! # pub trait SumsApi {
+//! #     #[query]
+//! #     fn sum(up_to: u64) -> u64;
+//! # }
+//! # impl Grain for Sums { type Interface = SumsApi; type Error = NoReply; }
+//! # impl Stateless for Sums {}
+//! use teatro::grain::LocalQuery;
+//! use teatro::messaging::{LocalBlocking, NoReply};
+//!
+//! #[derive(Default, LocalDispatch)]
+//! pub struct Sums;
+//!
+//! impl<C: LocalBlocking> LocalQuery<Sum, C> for Sums {
+//!     async fn query(&self, Sum { up_to }: Sum, cx: &mut C) -> Result<u64, NoReply> {
+//!         let sum = cx.blocking(move || (0..up_to).sum()).await?;
+//!         Ok(sum)
+//!     }
+//! }
+//! ```
+//!
+//! - **The limit** on how much runs at once is `PoolConfig::members` of the
+//!   pool, and `PoolConfig::mailbox` how much may queue behind that. While the
+//!   mailbox is full, `blocking` waits for room, for the response timeout at
+//!   most, and then fails with [`CallError::Refused`].
+//! - **No timeout** applies once the work is queued, though whoever called the
+//!   grain waits no longer for that. If the message that the turn handles has a
+//!   [time to live](Message::TTL), work still queued when that passed never
+//!   runs, and fails with [`CallError::Refused`].
+//! - **It can wait for ever** if the closure itself waits for other work of the
+//!   same pool while all members do so, or if nothing drives the silo's
+//!   executor any more.
+//! - **It cannot be cancelled.** Dropping the future of work that is queued or
+//!   running only ignores its value.
+//! - **A panic** in the closure is [`CallError::NoReply`] for its caller where
+//!   the executor catches it, as tokio does. Elsewhere it is a panic in a
+//!   grain, which ends the process.
+//! - **A drain** of the silo waits for the turn that awaits the work, and so
+//!   for the work, as long as it waits for any turn of that kind of grain: for
+//!   a virtual grain until the window passes, and for the others, and for work
+//!   of a client, without a window only while something ends within each
+//!   response timeout.
+//! - **On embassy it runs on the same thread**, as with any binding of
+//!   teatro-silo that keeps the provided `Binding::block`. Nothing warns of it.
+//!   Until the closure returns, it holds up every grain and timer of that
+//!   executor, and the renewals of the silo's lease: a silo in a cluster can
+//!   lose its lease that way. Keep such work shorter than the lease, or cut it
+//!   into pieces.
 //!
 //! # Getting the outcome later
 //!
@@ -458,4 +519,37 @@ where
         reply_to: &GrainId<J>,
         context: R::Context,
     ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send;
+}
+
+/// Context: do work that holds its thread, away from the grains where the
+/// silo's executor can.
+///
+/// See [work that holds its thread](crate::messaging#work-that-holds-its-thread),
+/// also for what it holds up on embassy. [`Blocking`] is the same with `Send`
+/// futures.
+pub trait LocalBlocking {
+    /// Run `work` once the silo has room for it, and give its value.
+    ///
+    /// # Errors
+    ///
+    /// [`CallError::Refused`] when it never ran, as when the silo had no room
+    /// for it in time. [`CallError::NoReply`] when it gave no value and may
+    /// have run, as when it panicked.
+    fn blocking<T, W>(&mut self, work: W) -> impl Future<Output = Result<T, CallError>>
+    where
+        T: Send + 'static,
+        W: FnOnce() -> T + Send + 'static;
+}
+
+/// [`LocalBlocking`] with `Send` futures, for an executor of several threads.
+pub trait Blocking {
+    /// Run `work`, as [`LocalBlocking::blocking`].
+    ///
+    /// # Errors
+    ///
+    /// As [`LocalBlocking::blocking`].
+    fn blocking<T, W>(&mut self, work: W) -> impl Future<Output = Result<T, CallError>> + Send
+    where
+        T: Send + 'static,
+        W: FnOnce() -> T + Send + 'static;
 }

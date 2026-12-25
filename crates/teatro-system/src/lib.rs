@@ -46,6 +46,7 @@
 //! - [`link`], to carry frames between silos.
 //! - [`log`], to keep the messages of persistent channels.
 //! - [`spawn`], to run tasks on a silo's executor.
+//! - [`blocking`], to run work that holds its thread.
 //!
 //! The feature `serde` derives `Serialize` and `Deserialize` for the types
 //! that may cross silos or be stored.
@@ -55,6 +56,7 @@ extern crate alloc;
 
 #[doc(hidden)]
 pub mod attempt;
+pub mod blocking;
 #[cfg(feature = "serde")]
 mod call_error;
 pub mod directory;
@@ -81,6 +83,12 @@ pub use attempt::Held;
 pub use attempt::Progress;
 #[doc(hidden)]
 pub use attempt::Unrunnable;
+#[doc(hidden)]
+pub use blocking::BlockingApi;
+#[doc(hidden)]
+pub use blocking::Work;
+#[doc(hidden)]
+pub use blocking::Worked;
 #[doc(hidden)]
 pub use directory::Advertise;
 #[doc(hidden)]

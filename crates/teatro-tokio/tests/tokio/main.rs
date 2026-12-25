@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod blocking;
 mod bundles;
 mod cluster;
 mod crashes;

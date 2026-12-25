@@ -62,11 +62,15 @@ pub use grain::Stateless;
 #[doc(hidden)]
 pub use grain::Virtual;
 #[doc(hidden)]
+pub use messaging::Blocking;
+#[doc(hidden)]
 pub use messaging::CallError;
 #[doc(hidden)]
 pub use messaging::CallInto;
 #[doc(hidden)]
 pub use messaging::Caller;
+#[doc(hidden)]
+pub use messaging::LocalBlocking;
 #[doc(hidden)]
 pub use messaging::LocalCallInto;
 #[doc(hidden)]

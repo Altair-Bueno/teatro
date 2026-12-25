@@ -368,6 +368,11 @@ macro_rules! conformance_tests {
             leftovers_their_link_never_confirmed_are_lost,
             expired_calls_are_refused_by_every_kind_of_grain,
         );
+        $crate::conformance_tests!(@blocking $harness;
+            blocking_work_gives_its_value,
+            blocking_work_beyond_the_pool_waits_its_turn,
+            blocking_work_goes_on_while_its_silo_drains,
+        );
         $crate::conformance_tests!(@full $harness;
             calls_to_a_full_grain_are_told_so,
             replies_pass_requests_offered_over_a_link_with_few_slots,
@@ -780,6 +785,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::answers::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@blocking $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::blocking::$scenario::<$harness>,
                 );
             }
         )*

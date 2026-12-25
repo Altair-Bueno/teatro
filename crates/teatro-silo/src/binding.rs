@@ -23,6 +23,7 @@
 //!
 //! ```
 //! use core::time::Duration;
+//! use teatro::system::{Work, Worked};
 //! use teatro_silo::binding::{Binding, LocalTask, SpawnLocal};
 //!
 //! struct Counted<B> {
@@ -48,6 +49,10 @@
 //!
 //!     fn since_epoch(&self) -> Option<Duration> {
 //!         self.inner.since_epoch()
+//!     }
+//!
+//!     fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
+//!         self.inner.block(work)
 //!     }
 //! }
 //!
@@ -85,6 +90,8 @@
 //!   know the time. The silo then refuses reminders in a store that outlives
 //!   it. It also refuses messages with a time to live that go through a
 //!   persistent channel.
+//! - **Work that holds its thread:** where the executor has threads for it,
+//!   override [`block`](Binding::block). The provided one holds up the silo.
 //! - **Panics:** a panic in any grain [ends the
 //!   process](crate::lifecycle#when-a-grain-panics). Run a loop of your own
 //!   that the silo cannot do without under [`fatal`], so that a panic in it
@@ -98,6 +105,10 @@ use core::task::Context;
 use core::task::Poll;
 use core::time::Duration;
 
+use teatro::system::Work;
+use teatro::system::Worked;
+
+pub use crate::blocking::Blocker;
 pub use crate::crash::fatal;
 pub use crate::driver::LocalDriver;
 pub use crate::driver::LocalTasks;
@@ -156,6 +167,30 @@ pub trait Binding: 'static {
     /// A binding that wraps another passes it on.
     fn since_epoch(&self) -> Option<Duration> {
         None
+    }
+
+    /// Do `work`, which may hold its thread for long, and give its value:
+    /// `None` when it panicked and the executor caught that, or when the
+    /// executor is gone. The pool that [`local::blocking`](crate::local::blocking)
+    /// or [`shared::blocking`](crate::shared::blocking) hosts calls it, as many
+    /// times at once as the pool has members.
+    ///
+    /// By default the work runs right here, one piece after the other. **It
+    /// then holds up everything on this thread** until it is done: every grain
+    /// and timer of the executor, and the renewals of the silo's lease, so that
+    /// a silo in a cluster can lose its lease. A panic in it is one in a pinned
+    /// grain, which [ends the process](crate::lifecycle#when-a-grain-panics).
+    /// A binding whose executor has threads for such work overrides it. A
+    /// binding that wraps another passes it on.
+    ///
+    /// Work that began cannot be cancelled: where it runs on another thread,
+    /// dropping the future only ignores its value.
+    ///
+    /// The future is `Send` also where the binding is not [`Sync`], so an
+    /// implementation takes what it needs from `self` before the future it
+    /// returns.
+    fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
+        async move { Some(work.run()) }
     }
 }
 

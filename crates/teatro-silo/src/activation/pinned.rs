@@ -1,5 +1,5 @@
 //! Pinned grains: one grain for a key or for every key, pools of them, and
-//! the silo's spawner.
+//! the silo's own: its spawner, and its pool for work that holds its thread.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -21,6 +21,7 @@ use teatro::GrainInterface;
 use teatro::Pinned;
 use teatro::runtime::Access;
 use teatro::runtime::Dispatch;
+use teatro::system::BlockingApi;
 use teatro::system::SpawnApi;
 use teatro::system::Unrunnable;
 
@@ -31,6 +32,7 @@ use crate::activation::in_span;
 use crate::activation::turns::Turn;
 use crate::activation::turns::Turns;
 use crate::backlog::Backlog;
+use crate::binding::Blocker;
 use crate::binding::Capacity;
 use crate::binding::SendTask;
 use crate::binding::Silo;
@@ -537,6 +539,24 @@ pub(super) mod shared {
     {
         Spawner::default().pin_all(boot, config, "the spawner")
     }
+
+    /// Host the silo's pool for work that holds its thread, which grains and
+    /// clients hand it through
+    /// [`Blocking`](teatro::messaging::Blocking); a silo routes
+    /// [`BlockingApi`] to it. The page of
+    /// [messages](teatro::messaging#work-that-holds-its-thread) says how to use
+    /// it, and what it holds up on embassy.
+    ///
+    /// Up to [`PoolConfig::members`] pieces of work run at once, on the threads
+    /// the binding [has for them](crate::binding::Binding::block), and
+    /// [`PoolConfig::mailbox`] more wait. An executor may have a limit of its
+    /// own, such as tokio's `max_blocking_threads`.
+    pub fn blocking<S: Silo>(boot: &mut Boot<S>, config: PoolConfig) -> Host<BlockingApi, S>
+    where
+        Blocker: Pools<S, Shared>,
+    {
+        pool::<Blocker, S>(boot, config, [()])
+    }
 }
 
 pub(super) mod local {
@@ -592,5 +612,15 @@ pub(super) mod local {
         Spawner<LocalTask>: PinsAll<S, Local>,
     {
         Spawner::default().pin_all(boot, config, "the spawner")
+    }
+
+    /// [`shared::blocking`](crate::shared::blocking), for a silo running
+    /// local grains, which use
+    /// [`LocalBlocking`](teatro::messaging::LocalBlocking).
+    pub fn blocking<S: Silo>(boot: &mut Boot<S>, config: PoolConfig) -> Host<BlockingApi, S>
+    where
+        Blocker: Pools<S, Local>,
+    {
+        pool::<Blocker, S>(boot, config, [()])
     }
 }

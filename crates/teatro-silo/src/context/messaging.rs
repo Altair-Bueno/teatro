@@ -4,6 +4,7 @@ use core::future::Future;
 use core::hash::Hash;
 
 use teatro::Accepts;
+use teatro::Blocking;
 use teatro::CallError;
 use teatro::CallInto;
 use teatro::Caller;
@@ -11,6 +12,7 @@ use teatro::Capability;
 use teatro::ForKey;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::LocalBlocking;
 use teatro::LocalCallInto;
 use teatro::LocalCaller;
 use teatro::LocalForKey;
@@ -25,7 +27,9 @@ use teatro::Receives;
 use teatro::Remote;
 use teatro::Undelivered;
 use teatro::runtime::Encode;
+use teatro::system::BlockingApi;
 use teatro::system::SpawnApi;
+use teatro::system::Work;
 
 use crate::binding::LocalTask;
 use crate::binding::Route;
@@ -171,6 +175,36 @@ macro_rules! messaging {
                     EncodeReply::replied::<J>(),
                 );
                 Delivery::<Shared>::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)
+            }
+        }
+
+        impl<S, $($param,)*> LocalBlocking for $ty<S, $($param),*>
+        where
+            S: Route<BlockingApi>,
+            $($param: GrainInterface,)*
+        {
+            fn blocking<T, W>(&mut self, work: W) -> impl Future<Output = Result<T, CallError>>
+            where
+                T: Send + 'static,
+                W: FnOnce() -> T + Send + 'static,
+            {
+                let worked = Delivery::<Local>::block::<S>(self.silo, $deadline(&*self), Work::new(work));
+                async move { worked.await?.downcast().map_err(|_mismatch| CallError::NoReply) }
+            }
+        }
+
+        impl<S, $($param,)*> Blocking for $ty<S, $($param),*>
+        where
+            S: SharedRoute<BlockingApi>,
+            $($param: GrainInterface,)*
+        {
+            fn blocking<T, W>(&mut self, work: W) -> impl Future<Output = Result<T, CallError>> + Send
+            where
+                T: Send + 'static,
+                W: FnOnce() -> T + Send + 'static,
+            {
+                let worked = Delivery::<Shared>::block::<S>(self.silo, $deadline(&*self), Work::new(work));
+                async move { worked.await?.downcast().map_err(|_mismatch| CallError::NoReply) }
             }
         }
     };

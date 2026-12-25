@@ -16,6 +16,11 @@
 //!   driving task stay on one executor. Grains implement
 //!   [`LocalDispatch`](teatro::runtime::LocalDispatch) and
 //!   [`local`](teatro_silo::local) hosts them.
+//! - **Work that holds its thread runs in place.** There is no other thread for
+//!   what grains hand to
+//!   [`blocking`](teatro::messaging#work-that-holds-its-thread), so until it is
+//!   done it holds up every grain and timer of the executor, and the renewals
+//!   of the silo's lease.
 //! - **Sizes are fixed.** Channels hold `N` values and the queue of new tasks
 //!   `T`, both const parameters of [`Embassy`]; see [capacity](#capacity).
 //! - **The silo is `'static`.** An embassy task cannot borrow it, so leak it or

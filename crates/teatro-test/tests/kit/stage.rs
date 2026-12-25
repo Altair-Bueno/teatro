@@ -7,6 +7,7 @@ use core::future::ready;
 
 use teatro::Activation;
 use teatro::Anywhere;
+use teatro::Blocking;
 use teatro::CallError;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -35,6 +36,8 @@ trait BellApi {
     fn count();
     /// Forget every ring, and the stored bell.
     fn silence();
+    /// Count as many rings more as a slow count comes to.
+    fn recount(rings: u32) -> u32;
     /// Wait for ever.
     fn hang();
     /// Rings counted.
@@ -94,6 +97,14 @@ impl<C: Persist + Send> Handle<Silence, C> for Bell {
     }
 }
 
+impl<C: Blocking + Send> Handle<Recount, C> for Bell {
+    async fn handle(&mut self, Recount { rings }: Recount, cx: &mut C) -> Result<u32, Broken> {
+        let counted = cx.blocking(move || (0..rings).map(|_| 1).sum::<u32>());
+        self.rings += counted.await.map_err(|_| Broken)?;
+        Ok(self.rings)
+    }
+}
+
 impl<C: Send> Handle<Hang, C> for Bell {
     fn handle(&mut self, Hang: Hang, _: &mut C) -> impl Future<Output = Result<(), Broken>> + Send {
         pending()
@@ -108,6 +119,13 @@ impl<C: Send> Query<Rings, C> for Bell {
 
 fn bell(key: u8) -> GrainId<BellApi> {
     GrainId::new(key)
+}
+
+#[test]
+fn blocking_work_runs_in_place() {
+    let mut stage = Stage::<Bell>::new(1);
+    let _ran = stage.on(Recount { rings: 3 }).replies(3).run();
+    assert_eq!(stage.grain().rings, 3);
 }
 
 #[test]

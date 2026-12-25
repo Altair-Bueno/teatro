@@ -61,6 +61,7 @@ pub(crate) use self::virtual_grain::stored;
 pub mod local {
     pub use crate::activation::activators::local::host_remote;
     pub use crate::activation::pinned::local::PinAll;
+    pub use crate::activation::pinned::local::blocking;
     pub use crate::activation::pinned::local::pin;
     pub use crate::activation::pinned::local::pin_all;
     pub use crate::activation::pinned::local::pool;
@@ -82,6 +83,7 @@ pub mod local {
 pub mod shared {
     pub use crate::activation::activators::shared::host_remote;
     pub use crate::activation::pinned::shared::PinAll;
+    pub use crate::activation::pinned::shared::blocking;
     pub use crate::activation::pinned::shared::pin;
     pub use crate::activation::pinned::shared::pin_all;
     pub use crate::activation::pinned::shared::pool;

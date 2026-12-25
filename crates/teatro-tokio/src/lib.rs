@@ -195,6 +195,8 @@ use std::time::UNIX_EPOCH;
 
 pub use channels::MAX_BOUNDED;
 pub use channels::TokioChannels;
+use teatro::system::Work;
+use teatro::system::Worked;
 use teatro_silo::Binding;
 use teatro_silo::Local;
 use teatro_silo::LocalTask;
@@ -372,6 +374,17 @@ impl Binding for Tokio {
     fn since_epoch(&self) -> Option<Duration> {
         self.clock.since_epoch()
     }
+
+    /// Do `work` on one of the runtime's threads for blocking work. A panic in
+    /// it gives `None`.
+    ///
+    /// Dropping the runtime waits for work that runs, however long it takes,
+    /// also after a drain that was cut short;
+    /// [`Runtime::shutdown_background`](tokio::runtime::Runtime::shutdown_background)
+    /// does not.
+    fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
+        block(self.clock.handle.clone(), work)
+    }
 }
 
 impl Threading for Tokio {
@@ -387,6 +400,10 @@ impl Spawn for Tokio {
     fn offer(&self, task: SendTask) -> impl Future<Output = Result<(), SendTask>> + Send {
         ready(Spawn::spawn(self, task))
     }
+}
+
+async fn block(runtime: Handle, work: Work) -> Option<Worked> {
+    runtime.spawn_blocking(|| work.run()).await.ok()
 }
 
 /// Runs activations on a [`LocalSet`] owned by the binding, on the thread
@@ -484,6 +501,17 @@ impl Binding for TokioLocal {
 
     fn since_epoch(&self) -> Option<Duration> {
         self.clock.since_epoch()
+    }
+
+    /// Do `work` on one of the runtime's threads for blocking work. A panic in
+    /// it gives `None`.
+    ///
+    /// Dropping the runtime waits for work that runs, however long it takes,
+    /// also after a drain that was cut short;
+    /// [`Runtime::shutdown_background`](tokio::runtime::Runtime::shutdown_background)
+    /// does not.
+    fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
+        block(self.clock.handle.clone(), work)
     }
 }
 

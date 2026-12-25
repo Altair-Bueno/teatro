@@ -19,6 +19,7 @@
 //! | one pinned grain for every key                | [`pin_all`](crate::shared::pin_all)                                                    |
 //! | several equal pinned grains for each key      | [`pool`](crate::shared::pool)                                                          |
 //! | what starts the grains of the silo            | [`spawner`](crate::shared::spawner)                                                    |
+//! | what runs work that holds its thread          | [`blocking`](crate::shared::blocking)                                                  |
 //! | no grain, but reach those of other silos      | [`host_remote`](crate::shared::host_remote)                                            |
 //! | reminders and the clock they need             | [`host_reminders`](crate::shared::host_reminders), [`clock`](crate::shared::clock)     |
 //! | a topic                                       | [`topic`](crate::shared::topic)                                                        |

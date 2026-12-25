@@ -10,6 +10,7 @@ use derive_where::derive_where;
 use duplicate::duplicate;
 use teatro_core::Accepts;
 use teatro_core::Activation;
+use teatro_core::Blocking;
 use teatro_core::CallError;
 use teatro_core::CallInto;
 use teatro_core::Caller;
@@ -19,6 +20,7 @@ use teatro_core::ForKey;
 use teatro_core::Grain;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
+use teatro_core::LocalBlocking;
 use teatro_core::LocalCallInto;
 use teatro_core::LocalCaller;
 use teatro_core::LocalForKey;
@@ -307,6 +309,24 @@ pub(crate) fn subscribe_effect<T: Topic, R: Message>(stream: &T::Key) -> Effect 
 
 pub(crate) fn unsubscribe_effect<T: Topic, R: Message>(stream: &T::Key) -> Effect {
     Effect::new(Kind::Unsubscribe, T::NAMESPACE, R::NAME, stream)
+}
+
+duplicate! {
+    [
+        blocks maybe_send;
+        [LocalBlocking] [];
+        [Blocking] [+ Send];
+    ]
+    /// The work runs in place, at the call.
+    impl<G: Grain, T, W> blocks for StageCx<G, T, W> {
+        fn blocking<V, F>(&mut self, work: F) -> impl Future<Output = Result<V, CallError>> maybe_send
+        where
+            V: Send + 'static,
+            F: FnOnce() -> V + Send + 'static,
+        {
+            ready(Ok(work()))
+        }
+    }
 }
 
 duplicate! {

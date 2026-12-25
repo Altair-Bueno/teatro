@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod blocking;
 mod capacity;
 mod channels;
 #[path = "../harness/clock.rs"]
