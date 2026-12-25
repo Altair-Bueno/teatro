@@ -13,17 +13,14 @@ use async_nats::jetstream::ErrorCode;
 use async_nats::jetstream::context::PublishErrorKind;
 use async_nats::jetstream::message::PublishMessage;
 use bytes::Bytes;
-use duplicate::duplicate;
 use futures_util::future::Either;
 use futures_util::future::select;
 use teatro::Activation as _;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::LocalDispatch;
 use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::runtime::Encode;
 use teatro::system::Publish;
 use teatro::system::Topic;
@@ -50,7 +47,7 @@ const PUBLISHING: &str = "publishing an item";
 /// publishes several items at once.
 ///
 /// See [publishing](crate::topic#publishing).
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct NatsTopic<T, C> {
     jetstream: JetStream,
     codec: C,
@@ -146,23 +143,17 @@ impl<T: Topic, C: Encode<T::Key> + Encode<T::Item>> NatsTopic<T, C> {
     }
 }
 
-duplicate! {
-[
-    query_trait  maybe_send silo_bounds    codec_bounds;
-    [LocalQuery] []         [Silo]         [];
-    [Query]      [+ Send]   [Silo + Sync]  [+ Send + Sync];
-]
-impl<T, C, S> query_trait<Publish<T>, Cx<S, TopicApi<T>>> for NatsTopic<T, C>
+impl<T, C, S> LocalQuery<Publish<T>, Cx<S, TopicApi<T>>> for NatsTopic<T, C>
 where
     T: Topic,
-    C: Encode<T::Key> + Encode<T::Item> + 'static codec_bounds,
-    S: silo_bounds,
+    C: Encode<T::Key> + Encode<T::Item> + 'static,
+    S: Silo,
 {
     fn query(
         &self,
         Publish(item): Publish<T>,
         cx: &mut Cx<S, TopicApi<T>>,
-    ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         let silo = cx.silo();
         // Fixed before the first attempt, so that none starts the time anew.
         let until = self.timer.now().saturating_add(self.resend_for);
@@ -172,7 +163,10 @@ where
                 let attempt = || self.attempt(letter);
                 insist(&self.timer, self.resend_every, until, attempt).await
             } else {
-                trace::grain(PUBLISHING, "it or its key cannot be encoded within the limits");
+                trace::grain(
+                    PUBLISHING,
+                    "it or its key cannot be encoded within the limits",
+                );
                 Err(Loss::Undecodable)
             };
             published.map_err(|loss| {
@@ -181,7 +175,6 @@ where
             })
         }
     }
-}
 }
 
 /// The span an item is published from.

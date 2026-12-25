@@ -59,15 +59,14 @@
 //!
 //! ```no_run
 //! # use async_nats::jetstream;
-//! # use teatro::grain::{Activation, Grain, Handle, Virtual};
+//! # use teatro::grain::{Activation, Grain, LocalHandle, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! # use teatro::system::spawn::SpawnApi;
-//! # use teatro::system::topic::{Delivery, Subscriptions, Topic};
+//! # use teatro::system::topic::{Delivery, LocalSubscriptions, Topic};
 //! use teatro_nats::store::{NatsStore, StoreConfig};
 //! use teatro_nats::topic::{NatsTopicConfig, TopicStream, TopicStreamConfig};
 //! # use teatro_nats::store::StoreGrain;
-//! # use teatro_nats::topic::NatsTopic;
 //! # use teatro_postcard::Postcard;
 //! # use teatro_silo::binding::SendTask;
 //! # use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
@@ -102,23 +101,23 @@
 //! # impl Delivery<News> for Heard {
 //! #     type Context = u32;
 //! # }
-//! # #[derive(Default, Clone, serde::Serialize, serde::Deserialize, teatro::Dispatch)]
+//! # #[derive(Default, Clone, serde::Serialize, serde::Deserialize, teatro::LocalDispatch)]
 //! # struct Reader;
 //! # impl Grain for Reader {
 //! #     type Interface = ReaderApi;
 //! #     type Error = NoReply;
 //! # }
 //! # impl Virtual for Reader {}
-//! # impl<C> Handle<Follow, C> for Reader
+//! # impl<C> LocalHandle<Follow, C> for Reader
 //! # where
-//! #     C: Activation<Interface = ReaderApi> + Subscriptions<News, ReaderApi, Heard> + Send,
+//! #     C: Activation<Interface = ReaderApi> + LocalSubscriptions<News, ReaderApi, Heard>,
 //! # {
 //! #     async fn handle(&mut self, follow: Follow, cx: &mut C) -> Result<(), NoReply> {
 //! #         let me = cx.id().clone();
 //! #         cx.subscribe(&follow.stream, &me, follow.stream).await.map_err(|_| NoReply)
 //! #     }
 //! # }
-//! # impl<C: Send> Handle<Heard, C> for Reader {
+//! # impl<C> LocalHandle<Heard, C> for Reader {
 //! #     async fn handle(&mut self, _: Heard, _: &mut C) -> Result<(), NoReply> {
 //! #         Ok(())
 //! #     }
@@ -152,7 +151,6 @@
 //! teatro_silo::tasks!(Node {
 //!     virtual Reader,
 //!     pinned StoreGrain<Reader, Postcard>,
-//!     pinned NatsTopic<News, Postcard>,
 //!     pinned StoreGrain<Subscribers<News, ReaderApi, Heard, Sourced>, Postcard>,
 //! });
 //! #
@@ -302,6 +300,7 @@ mod publisher;
 mod types;
 mod wire;
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString as _;
@@ -325,11 +324,12 @@ use async_nats::jetstream::stream::DiscardPolicy;
 use async_nats::jetstream::stream::PersistenceMode;
 use async_nats::jetstream::stream::RetentionPolicy;
 use async_nats::jetstream::stream::StorageType;
-use duplicate::duplicate;
 pub use hand_out::HandOut;
 #[doc(hidden)]
 pub use publisher::NatsTopic;
+use teatro::Anywhere;
 use teatro::Receives;
+use teatro::runtime::Encode;
 use teatro::system::Delivery;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
@@ -339,9 +339,12 @@ use teatro_silo::Capacity;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
 use teatro_silo::Prepend;
+use teatro_silo::Serves;
 use teatro_silo::Shared;
+use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::SourcedHosts;
+use teatro_silo::Spawn;
 use teatro_silo::StoredConfig;
 use teatro_silo::local;
 use teatro_silo::shared;
@@ -630,33 +633,46 @@ pub type NatsTopicHosts<T, S, F, P, L> =
 type Hosted<T, C, S, F, P, L> = (NatsTopicHosts<T, S, F, P, L>, HandOut<T, C, L>);
 
 impl<T: Topic, C, L> OpenTopic<T, C, L> {
-    duplicate! {
-    [
-        method flavor hosting note;
-        [host] [Shared] [shared] ["Host the grain that publishes the topic and those keeping its subscribers, in the stores `stores` hands out, which must outlive the silo."];
-        [host_local] [Local] [local] ["[`host`](Self::host), for grains that stay on the current thread."];
-    ]
-    #[doc = note]
+    /// Host the grain that publishes the topic and those keeping its
+    /// subscribers, in the stores `stores` hands out, which must outlive the
+    /// silo.
     ///
     /// Returns the hosts to route, as
     /// [`shared::sourced`] says, and what hands
     /// the items out once the silo runs. Until that is served, items of the
     /// topic wait for the other silos.
-    pub fn method<S, P>(
-        self,
-        boot: &mut Boot<S>,
-        stores: P,
-    ) -> Hosted<T, C, S, flavor, P, L>
+    pub fn host<S, P>(self, boot: &mut Boot<S>, stores: P) -> Hosted<T, C, S, Shared, P, L>
     where
-        S: Silo,
-        NatsTopic<T, C>: hosting::PinAll<S, Interface = TopicApi<T>>,
-        L: HostsTypes<T, S, flavor, P>,
+        T: Topic<Key: Send + Sync, Item: Send>,
+        C: Encode<T::Key> + Encode<T::Item> + Send + Sync + 'static,
+        S: SharedRoute<TopicApi<T>> + Silo<Binding: Spawn>,
+        Anywhere: Serves<S, TopicApi<T>, Shared>,
+        L: HostsTypes<T, S, Shared, P>,
         L::Hosts: Prepend<SourcedHosts<T, S>>,
     {
-        let publisher = hosting::PinAll::hosted(self.publisher, boot, self.publishing);
-        let topic = hosting::sourced::<T, S, P>(boot, publisher, stores);
+        let publisher = shared::pin_all_by(boot, self.publishing, self.publisher, |job| {
+            Box::pin(job.run())
+        });
+        let topic = shared::sourced::<T, S, P>(boot, publisher, stores);
         (L::host(topic, self.subscribers).finish(), self.hand_out)
     }
+
+    /// [`host`](Self::host), for grains that stay on the current thread.
+    ///
+    /// Returns the hosts to route, as
+    /// [`shared::sourced`] says, and what hands
+    /// the items out once the silo runs. Until that is served, items of the
+    /// topic wait for the other silos.
+    pub fn host_local<S, P>(self, boot: &mut Boot<S>, stores: P) -> Hosted<T, C, S, Local, P, L>
+    where
+        S: Silo,
+        NatsTopic<T, C>: local::PinAll<S, Interface = TopicApi<T>>,
+        L: HostsTypes<T, S, Local, P>,
+        L::Hosts: Prepend<SourcedHosts<T, S>>,
+    {
+        let publisher = local::PinAll::hosted(self.publisher, boot, self.publishing);
+        let topic = local::sourced::<T, S, P>(boot, publisher, stores);
+        (L::host(topic, self.subscribers).finish(), self.hand_out)
     }
 }
 

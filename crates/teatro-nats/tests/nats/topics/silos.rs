@@ -24,12 +24,12 @@ use teatro::runtime::Fingerprint;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
 use teatro::system::LinkApi;
+use teatro::system::LocalSubscriptions;
 use teatro::system::Loss;
 use teatro::system::Publish;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::SubscribersApi;
-use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::Undeliverable;
@@ -42,7 +42,6 @@ use teatro_nats::store::NatsStore;
 use teatro_nats::store::StoreConfig;
 use teatro_nats::store::StoreGrain;
 use teatro_nats::topic::HandOut;
-use teatro_nats::topic::NatsTopic;
 use teatro_nats::topic::NatsTopicConfig;
 use teatro_nats::topic::OpenTopic;
 use teatro_nats::topic::TopicError;
@@ -156,7 +155,7 @@ macro_rules! subscriber {
                 type Context = u32;
             }
 
-            #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, teatro::Dispatch)]
+            #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, teatro::LocalDispatch)]
             pub(crate) struct Subscriber;
 
             impl Grain for Subscriber {
@@ -168,7 +167,7 @@ macro_rules! subscriber {
 
             type Cx = teatro_silo::Cx<Paper, $api>;
 
-            impl teatro::Handle<Listen, Cx> for Subscriber {
+            impl teatro::LocalHandle<Listen, Cx> for Subscriber {
                 async fn handle(
                     &mut self,
                     Listen { stream }: Listen,
@@ -176,13 +175,13 @@ macro_rules! subscriber {
                 ) -> Result<bool, NoReply> {
                     let me = cx.id().clone();
                     let done =
-                        Subscriptions::<News, $api, Heard>::subscribe(cx, &stream, &me, stream)
+                        LocalSubscriptions::<News, $api, Heard>::subscribe(cx, &stream, &me, stream)
                             .await;
                     Ok(done.is_ok())
                 }
             }
 
-            impl teatro::Handle<Heard, Cx> for Subscriber {
+            impl teatro::LocalHandle<Heard, Cx> for Subscriber {
                 async fn handle(
                     &mut self,
                     Heard { context, item }: Heard,
@@ -207,11 +206,11 @@ macro_rules! subscriber {
                     if item == CHURN {
                         let next = context + ELSEWHERE;
                         let subscribed =
-                            Subscriptions::<News, $api, Heard>::subscribe(cx, &next, &me, next)
+                            LocalSubscriptions::<News, $api, Heard>::subscribe(cx, &next, &me, next)
                                 .await
                                 .is_ok();
                         let unsubscribed =
-                            Subscriptions::<News, $api, Heard>::unsubscribe(cx, &context, &me)
+                            LocalSubscriptions::<News, $api, Heard>::unsubscribe(cx, &context, &me)
                                 .await
                                 .is_ok();
                         let published = publish(Client::new(silo), next, CHAINED).await;
@@ -299,7 +298,6 @@ teatro_silo::tasks!(Paper {
     virtual second::Subscriber,
     pinned StoreGrain<first::Subscriber, Postcard>,
     pinned StoreGrain<second::Subscriber, Postcard>,
-    pinned NatsTopic<News, Postcard>,
     pinned StoreGrain<Subscribers<News, FirstApi, first::Heard, Sourced>, Postcard>,
     pinned StoreGrain<Subscribers<News, SecondApi, second::Heard, Sourced>, Postcard>,
     pinned NatsLink,
