@@ -474,7 +474,7 @@ fn turn_away<S: Silo>(
 ) -> bool {
     let Envelope { request, sink, .. } = envelope;
     let (from, frame, loss) = match request {
-        IngressApiRequest::Receive(_) if sink.awaited().is_some() => {
+        IngressApiRequest::Receive(_) if sink.waiter().is_some() => {
             decline(sink, Declined::Busy);
             return false;
         }
@@ -558,6 +558,7 @@ pub(super) mod tests {
     use crate::binding::Capacity;
     use crate::binding::Channels;
     use crate::cluster::Loss;
+    use crate::context::WORDS_AND_REPLY;
     use crate::context::downcast;
     use crate::delivery::Need;
     use crate::delivery::Times;
@@ -567,8 +568,10 @@ pub(super) mod tests {
     use crate::host::Hold;
     use crate::host::Mailbox;
     use crate::host::Owed;
+    use crate::host::Receipt;
     use crate::host::Sink;
     use crate::host::Stopper;
+    use crate::host::Waiter;
 
     type Wires = ChannelsOf<Node>;
 
@@ -807,6 +810,40 @@ pub(super) mod tests {
         Wires::send(second, from_a_peer(Sink::nobody()));
         assert!(requests.poll_next(node(), cx).is_pending());
         assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(Some(())));
+        assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(None));
+    }
+
+    /// A link that takes the reply in its answer hears too, and once, that the
+    /// stopping silo did not take its frame. The stop is told of no loss, as
+    /// the silo that sent the frame tells of it.
+    #[rstest]
+    #[case::a_call(Kind::Call(7))]
+    #[case::a_message(Kind::Send)]
+    fn a_stop_declines_what_a_link_awaits_the_reply_to(#[case] kind: Kind) {
+        let (ends, mut requests) = ingress(Capacity::Unbounded);
+        let cx = &mut Context::from_waker(Waker::noop());
+        let Some(room) = Wires::try_reserve(&ends.link) else {
+            panic!("the mailbox has no room");
+        };
+        let (told, mut lost) = Wires::channel(Capacity::Unbounded);
+        assert!(Wires::try_send(&ends.shutters[2], told).is_ok());
+        assert!(requests.poll_next(node(), cx).is_pending());
+
+        let (sender, mut words) = Wires::channel(WORDS_AND_REPLY);
+        let sink = Sink::telling(Waiter::Answer(sender));
+        let frame = frame(kind);
+        let brought = Envelope::new((), Receive { from: 2, frame }.into(), sink, None);
+        Wires::send(room, brought);
+        assert!(requests.poll_next(node(), cx).is_pending());
+        let Some(Receipt::Told(Ok(declined))) = Wires::try_recv(&mut words) else {
+            panic!("the link does not hear whether the silo took the frame");
+        };
+        let declined = downcast::<Declined>(declined);
+        assert!(matches!(declined, Ok(Declined::Busy)));
+        assert!(matches!(
+            Wires::poll_recv(&mut words, cx),
+            Poll::Ready(None)
+        ));
         assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(None));
     }
 
