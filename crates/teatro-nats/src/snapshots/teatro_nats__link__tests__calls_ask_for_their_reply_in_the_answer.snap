@@ -1,0 +1,24 @@
+---
+source: crates/teatro-nats/src/link.rs
+expression: "written(&sent.subject, &sent.headers.unwrap(), &sent.payload)"
+---
+teatro.link.right.0000000000000002.left.0000000000000001
+  Teatro-Answer: reply
+  Teatro-Continuation-Context: -_-_AA0KgA
+  Teatro-Continuation-Interface: 0000000000000007
+  Teatro-Continuation-Key: a2V5
+  Teatro-Continuation-Message: 0000000000000009
+  Teatro-Continuation-Version: 8
+  Teatro-Continuation-Wanted: acknowledgement
+  Teatro-Correlation: 9
+  Teatro-Hops: 255
+  Teatro-Interface: 0123456789abcdef
+  Teatro-Key: -_-_AA0KgA
+  Teatro-Kind: call
+  Teatro-Leave: 18446744073709551615
+  Teatro-Message: 0edcba9876543210
+  Teatro-Ttl: 30000000005
+  Teatro-Version: 65535
+  Teatro-Waits: 0
+  traceparent: 00-00000000000000000000000001020305-0000000011121315-01
+  fbffbf000d0a80

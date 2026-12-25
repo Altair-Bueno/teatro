@@ -7,14 +7,21 @@ use core::time::Duration;
 
 use async_nats::HeaderMap;
 use async_nats::header::HeaderName;
+use bytes::Bytes;
 use serde::Deserialize;
 use serde::Serialize;
+use teatro::CallError;
 use teatro::runtime::Encode;
+use teatro::system::Frame;
+use teatro::system::Kind;
 
 use crate::headers::digits;
 use crate::headers::duration;
+use crate::headers::error_in;
+use crate::headers::error_words;
 use crate::headers::nanos;
 use crate::headers::single;
+use crate::headers::wire_len;
 
 /// Address of a silo reached over NATS: the name it goes by and the random
 /// number it drew when it started, which together name the subjects it
@@ -87,7 +94,7 @@ pub(crate) fn named(name: &str) -> bool {
 }
 
 /// What a silo answers a frame with, in the header `Teatro-Receipt` of a
-/// message without a body.
+/// message without a body, unless it is [`Replied`](Self::Replied).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Receipt {
     /// It took the frame: the mailbox of the grain it is for holds it, or
@@ -107,6 +114,11 @@ pub(crate) enum Receipt {
     Unreadable,
     /// The subject of the frame names no sender.
     Refused,
+    /// It took the call, and the body is the payload of its reply.
+    Replied,
+    /// It took the call, which got no reply for this reason: written in
+    /// the headers that a frame says it in.
+    Unreplied(CallError),
 }
 
 /// The header a [`Receipt`] travels in.
@@ -126,9 +138,16 @@ impl From<Receipt> for HeaderMap {
             Receipt::Unknown => "unknown",
             Receipt::Unreadable => "unreadable",
             Receipt::Refused => "refused",
+            Receipt::Replied => "replied",
+            Receipt::Unreplied(_) => "unreplied",
         };
         let mut headers = Self::new();
         headers.insert(HeaderName::from_static(RECEIPT), word);
+        if let Receipt::Unreplied(error) = receipt {
+            for (name, word) in error_words(error) {
+                headers.insert(HeaderName::from_static(name), word);
+            }
+        }
         headers
     }
 }
@@ -145,12 +164,62 @@ impl From<Option<&HeaderMap>> for Receipt {
             Some("full") => Self::Full,
             Some("refused") => Self::Refused,
             Some("unknown") => Self::Unknown,
+            Some("replied") => Self::Replied,
+            Some("unreplied") => Self::Unreplied(headers.map_or(CallError::NoReply, error_in)),
             Some(word) => word
                 .strip_prefix(FENCED)
                 .and_then(duration)
                 .map_or(Self::Unreadable, Self::Fenced),
             None => Self::Unreadable,
         }
+    }
+}
+
+/// The headers and body of an answer that carries `frame`, the reply to a
+/// call or why there is none; `None` when `frame` is neither, or the answer
+/// would be larger than `max_message`.
+pub(crate) fn carried(
+    frame: &Frame<Bytes, Peer>,
+    max_message: usize,
+) -> Option<(HeaderMap, Bytes)> {
+    let (receipt, body) = match frame.header.kind {
+        Kind::Reply(_) => (Receipt::Replied, frame.payload.clone()),
+        Kind::NoReply(_, error) => (Receipt::Unreplied(error), Bytes::new()),
+        Kind::Send | Kind::Call(_) | Kind::Outcome | Kind::NoOutcome(_) | Kind::Moved => {
+            return None;
+        }
+    };
+    let headers = HeaderMap::from(receipt);
+    (wire_len(&headers).saturating_add(body.len()) <= max_message).then_some((headers, body))
+}
+
+/// The frame that an answer with `receipt` and `body` carries back to the
+/// silo that sent `sent`, a call, as [`carried`] wrote it; `None` when the
+/// answer carries none, or `sent` is no call.
+pub(crate) fn answer_to(
+    sent: &Frame<Bytes, Peer>,
+    receipt: Receipt,
+    body: Bytes,
+) -> Option<Frame<Bytes, Peer>> {
+    let Kind::Call(id) = sent.header.kind else {
+        return None;
+    };
+    let unreplied = |error| Frame::no_reply(sent.header, id, error, Bytes::new());
+    match receipt {
+        Receipt::Replied => {
+            let mut frame = unreplied(CallError::NoReply);
+            frame.header.kind = Kind::Reply(id);
+            frame.payload = body;
+            Some(frame)
+        }
+        Receipt::Unreplied(error) => Some(unreplied(error)),
+        Receipt::Accepted
+        | Receipt::Busy
+        | Receipt::Full
+        | Receipt::Fenced(_)
+        | Receipt::Unknown
+        | Receipt::Unreadable
+        | Receipt::Refused => None,
     }
 }
 
@@ -170,17 +239,28 @@ mod tests {
     use core::time::Duration;
 
     use async_nats::HeaderMap;
+    use bytes::Bytes;
     use rstest::rstest;
+    use teatro::CallError;
+    use teatro::messaging::Refusal;
+    use teatro::system::Frame;
+    use teatro::system::Header;
+    use teatro::system::Kind;
     use teatro_postcard::Postcard;
 
     use super::Peer;
     use super::Receipt;
+    use super::answer_to;
+    use super::carried;
     use super::encode;
     use super::named;
     use crate::golden::written;
+    use crate::headers::tests::frames;
+    use crate::headers::tests::full;
+    use crate::headers::wire_len;
     use crate::link::LinkConfig;
 
-    const RECEIPTS: [Receipt; 7] = [
+    const RECEIPTS: [Receipt; 11] = [
         Receipt::Accepted,
         Receipt::Busy,
         Receipt::Full,
@@ -188,6 +268,10 @@ mod tests {
         Receipt::Unknown,
         Receipt::Unreadable,
         Receipt::Refused,
+        Receipt::Replied,
+        Receipt::Unreplied(CallError::Refused(Refusal::Full)),
+        Receipt::Unreplied(CallError::Refused(Refusal::Other)),
+        Receipt::Unreplied(CallError::NoReply),
     ];
 
     #[test]
@@ -219,7 +303,7 @@ mod tests {
         insta::assert_snapshot!(format!("frame: {subject}\ninbox: {}", to.inbox(&prefix)));
     }
 
-    /// What a silo answers a frame with, in a message without a body. A sender
+    /// What a silo answers a frame with, in the header of a message. A sender
     /// that does not know an answer reads it as unreadable, and cannot tell
     /// whether its frame arrived.
     #[test]
@@ -286,6 +370,82 @@ mod tests {
             headers.append("Teatro-Receipt", *value);
         }
         assert_eq!(Receipt::from(Some(&headers)), Receipt::Unreadable);
+    }
+
+    #[rstest]
+    #[case::none(&[])]
+    #[case::later(&["shed"])]
+    fn errors_of_a_later_version_read_as_no_reply(#[case] values: &[&str]) {
+        let mut headers = HeaderMap::new();
+        headers.append("Teatro-Receipt", "unreplied");
+        for value in values {
+            headers.append("Teatro-Error", *value);
+        }
+        assert_eq!(
+            Receipt::from(Some(&headers)),
+            Receipt::Unreplied(CallError::NoReply)
+        );
+    }
+
+    /// What the caller's silo makes of the answer that carries `reply`.
+    fn rebuilt(
+        sent: &Frame<Bytes, Peer>,
+        reply: &Frame<Bytes, Peer>,
+    ) -> Option<Frame<Bytes, Peer>> {
+        let (headers, body) = carried(reply, 1_024)?;
+        answer_to(sent, Receipt::from(Some(&headers)), body)
+    }
+
+    /// The reply an answer carries reads as the frame the peer would have
+    /// sent, but for what only the call said.
+    #[rstest]
+    #[case::replied(Kind::Reply(9), Bytes::from_static(b"reply"))]
+    #[case::full(Kind::NoReply(9, CallError::Refused(Refusal::Full)), Bytes::new())]
+    #[case::refused(Kind::NoReply(9, CallError::Refused(Refusal::Other)), Bytes::new())]
+    #[case::no_reply(Kind::NoReply(9, CallError::NoReply), Bytes::new())]
+    fn replies_are_rebuilt_from_the_call(#[case] kind: Kind, #[case] payload: Bytes) {
+        let sent = full(Kind::Call(9));
+        let mut reply = full(kind);
+        reply.payload = payload.clone();
+        let expected = Frame {
+            header: Header {
+                kind,
+                ttl: None,
+                waits: None,
+                leave: None,
+                hops: 0,
+                ..sent.header
+            },
+            key: Bytes::new(),
+            payload,
+            continuation: None,
+            peer: None,
+            id: None,
+        };
+        assert_eq!(rebuilt(&sent, &reply), Some(expected));
+    }
+
+    #[test]
+    fn answers_carry_only_replies_to_calls() {
+        for frame in frames() {
+            let replies = matches!(frame.header.kind, Kind::Reply(_) | Kind::NoReply(..));
+            assert_eq!(carried(&frame, 1_024).is_some(), replies, "{frame:?}");
+            let call = matches!(frame.header.kind, Kind::Call(_));
+            let answer = answer_to(&frame, Receipt::Replied, Bytes::new());
+            assert_eq!(answer.is_some(), call, "{frame:?}");
+        }
+        for receipt in &RECEIPTS[..7] {
+            let answer = answer_to(&full(Kind::Call(1)), *receipt, Bytes::new());
+            assert_eq!(answer, None, "{receipt:?}");
+        }
+    }
+
+    #[test]
+    fn replies_too_large_for_an_answer_are_not_carried() {
+        let reply = full(Kind::Reply(1));
+        let size = wire_len(&Receipt::Replied.into()) + reply.payload.len();
+        assert!(carried(&reply, size).is_some());
+        assert!(carried(&reply, size - 1).is_none());
     }
 
     #[test]

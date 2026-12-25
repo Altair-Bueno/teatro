@@ -23,3 +23,19 @@ Unreadable
 Refused
   Teatro-Receipt: refused
   (empty)
+Replied
+  Teatro-Receipt: replied
+  (empty)
+Unreplied(Refused(Full))
+  Teatro-Error: refused
+  Teatro-Receipt: unreplied
+  Teatro-Refusal: full
+  (empty)
+Unreplied(Refused(Other))
+  Teatro-Error: refused
+  Teatro-Receipt: unreplied
+  (empty)
+Unreplied(NoReply)
+  Teatro-Error: no-reply
+  Teatro-Receipt: unreplied
+  (empty)

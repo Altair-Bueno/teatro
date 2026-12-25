@@ -8,6 +8,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString as _;
+use core::iter;
 use core::str::FromStr;
 use core::time::Duration;
 
@@ -47,6 +48,10 @@ const LEAVE: &str = "Teatro-Leave";
 /// How often the frame was forwarded, unless it never was.
 const HOPS: &str = "Teatro-Hops";
 const PEER: &str = "Teatro-Peer";
+/// Says that the sender of a call takes its reply in the answer to the frame.
+const ANSWER: &str = "Teatro-Answer";
+/// What [`ask_reply`] adds to a message's size, as [`wire_len`] counts it.
+pub(crate) const ASKING: usize = "Teatro-Answer: reply\r\n".len();
 /// The span the frame was sent from, by the name W3C Trace Context gives it.
 pub(crate) const TRACE: &str = "traceparent";
 const CONTINUATION_INTERFACE: &str = "Teatro-Continuation-Interface";
@@ -108,13 +113,8 @@ pub(crate) fn write(frame: &Frame<Bytes, Peer>) -> Option<HeaderMap> {
         set(CORRELATION, id.to_string());
     }
     if let Some(error) = error {
-        let word = match error {
-            CallError::Refused(_) => "refused",
-            CallError::NoReply => "no-reply",
-        };
-        set(ERROR, word.into());
-        if error == CallError::Refused(Refusal::Full) {
-            set(REFUSAL, "full".into());
+        for (name, word) in error_words(error) {
+            set(name, word.into());
         }
     }
     for (name, time) in [(TTL, ttl), (WAITS, waits), (LEAVE, leave)] {
@@ -180,23 +180,49 @@ pub(crate) fn read(headers: &HeaderMap, payload: Bytes) -> Result<Frame<Bytes, P
 
 fn kind(headers: &HeaderMap) -> Result<Kind, Unreadable> {
     let id = || required(headers, CORRELATION, decimal);
-    let error = || match single(headers, ERROR) {
+    Ok(match single(headers, KIND)? {
+        Some("send") => Kind::Send,
+        Some("call") => Kind::Call(id()?),
+        Some("reply") => Kind::Reply(id()?),
+        Some("no-reply") => Kind::NoReply(id()?, error_in(headers)),
+        Some("outcome") => Kind::Outcome,
+        Some("no-outcome") => Kind::NoOutcome(error_in(headers)),
+        Some("moved") => Kind::Moved,
+        Some(_) | None => return Err(Unreadable),
+    })
+}
+
+/// The headers that say `error`, by name, with what they hold.
+pub(crate) fn error_words(error: CallError) -> impl Iterator<Item = (&'static str, &'static str)> {
+    let (word, reason) = match error {
+        CallError::Refused(Refusal::Full) => ("refused", Some("full")),
+        CallError::Refused(Refusal::Other) => ("refused", None),
+        CallError::NoReply => ("no-reply", None),
+    };
+    iter::once((ERROR, word)).chain(reason.map(|reason| (REFUSAL, reason)))
+}
+
+/// The error that `headers` say, as [`error_words`] gives them;
+/// [`CallError::NoReply`] when they say none known: the call may have run.
+pub(crate) fn error_in(headers: &HeaderMap) -> CallError {
+    match single(headers, ERROR) {
         Ok(Some("refused")) => CallError::Refused(match single(headers, REFUSAL) {
             Ok(Some("full")) => Refusal::Full,
             _ => Refusal::Other,
         }),
         _ => CallError::NoReply,
-    };
-    Ok(match single(headers, KIND)? {
-        Some("send") => Kind::Send,
-        Some("call") => Kind::Call(id()?),
-        Some("reply") => Kind::Reply(id()?),
-        Some("no-reply") => Kind::NoReply(id()?, error()),
-        Some("outcome") => Kind::Outcome,
-        Some("no-outcome") => Kind::NoOutcome(error()),
-        Some("moved") => Kind::Moved,
-        Some(_) | None => return Err(Unreadable),
-    })
+    }
+}
+
+/// Ask in `headers`, those of a call, for its reply in the answer.
+pub(crate) fn ask_reply(headers: &mut HeaderMap) {
+    headers.insert(HeaderName::from_static(ANSWER), "reply");
+}
+
+/// Whether `headers` ask for the reply in the answer. Anything else the header
+/// says, or saying it twice, only means that they do not.
+pub(crate) fn asks_reply(headers: &HeaderMap) -> bool {
+    matches!(single(headers, ANSWER), Ok(Some("reply")))
 }
 
 /// The continuation of a message that has any header of one.
@@ -326,7 +352,10 @@ pub(crate) mod tests {
     use teatro::system::TraceContext;
     use teatro::system::Wanted;
 
+    use super::ASKING;
     use super::Unreadable;
+    use super::ask_reply;
+    use super::asks_reply;
     use super::read;
     use super::wire_len;
     use super::write;
@@ -678,6 +707,28 @@ pub(crate) mod tests {
     fn unknown_headers_are_ignored() {
         let frame = refusal();
         let headers = with("Teatro-Later", &["1", "2"]);
+        assert_eq!(read(&headers, frame.payload.clone()), Ok(frame));
+    }
+
+    #[test]
+    fn asking_for_a_reply_adds_what_it_is_counted_as() {
+        let mut headers = write(&refusal()).unwrap();
+        assert!(!asks_reply(&headers));
+        let without = wire_len(&headers);
+        ask_reply(&mut headers);
+        assert!(asks_reply(&headers));
+        assert_eq!(wire_len(&headers), without + ASKING);
+    }
+
+    /// A frame stays readable, and only goes without its reply in the answer.
+    #[rstest]
+    #[case::missing(&[])]
+    #[case::later(&["outcome"])]
+    #[case::twice(&["reply", "reply"])]
+    fn answers_in_doubt_ask_for_no_reply(#[case] values: &[&str]) {
+        let headers = with("Teatro-Answer", values);
+        assert!(!asks_reply(&headers));
+        let frame = refusal();
         assert_eq!(read(&headers, frame.payload.clone()), Ok(frame));
     }
 

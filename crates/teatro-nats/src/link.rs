@@ -37,8 +37,9 @@
 //! # What becomes of a frame
 //!
 //! Every frame is a NATS request, which the peer answers once it took the
-//! frame: once the mailbox of the grain the frame is for holds it. A task
-//! awaits that answer, and the turn that sent it ends as soon as the task
+//! frame: once the mailbox of the grain the frame is for holds it, or, for a
+//! quick call, [with the reply](#replies-in-the-answer). A task awaits that
+//! answer, and the turn that sent it ends as soon as the task
 //! started. Nothing is stored on the way: `JetStream` is not used.
 //!
 //! - A frame is refused before it leaves while the silo is not connected to
@@ -53,6 +54,26 @@
 //!
 //! A silo that restarts listens on new subjects, so nobody answers frames
 //! meant for its earlier run.
+//!
+//! # Replies in the answer
+//!
+//! A call that a silo made itself asks for its reply in the answer. The peer
+//! holds its receipt back for at most [`LinkConfig::answer_within`], and if
+//! the reply comes in that time, the answer is the reply: the call takes 2
+//! messages. Otherwise it takes 4: the receipt, and the reply as a frame with
+//! a receipt of its own. A sender hears that such a call was taken, and gets
+//! its place back, later by at most that time. A call that is declined is told
+//! at once.
+//!
+//! A reply also travels as a frame when it is too large for an answer, when the
+//! peer is not connected to NATS as it comes, and when the call was forwarded,
+//! or has no room left in [`LinkConfig::max_message`] to ask. A silo of an
+//! earlier version neither asks nor answers with a reply.
+//!
+//! A drain of the replying silo takes a reply for gone once its NATS client
+//! took the answer: nobody confirms that it arrived. A caller whose answer was
+//! lost hears [`CallError::NoReply`](teatro::messaging::CallError::NoReply)
+//! within its timeout, and the call is not sent again, as it may have run.
 //!
 //! # Holding frames back
 //!
@@ -87,11 +108,19 @@
 //!
 //! Everything a frame says besides its payload is in the headers of its
 //! message, `Teatro-Interface` and so on, and its trace in the standard
-//! `traceparent`. The body is the encoded message or reply alone. The answer to
-//! a frame has no body, only the header `Teatro-Receipt`. A frame with a header
-//! that is not understood, or given twice, is not taken, with two exceptions. A
-//! trace that does not parse is only left out, and an error that is missing,
-//! unknown or given twice reads as
+//! `traceparent`. The body is the encoded message or reply alone.
+//!
+//! The answer to a frame has the header `Teatro-Receipt` and, unless that says
+//! `replied`, no body. A call asks for its reply with `Teatro-Answer: reply`,
+//! and then its answer may say `replied`, with the payload of the reply as its
+//! body, or `unreplied`, with the headers that say why in a frame,
+//! `Teatro-Error` and `Teatro-Refusal`. Nothing else of the reply travels: the
+//! sender knows the rest from its call.
+//!
+//! A frame with a header that is not understood, or given twice, is not taken,
+//! with three exceptions. A trace that does not parse is only left out, a
+//! `Teatro-Answer` that says anything else only means no reply in the answer,
+//! and an error that is missing, unknown or given twice reads as
 //! [`CallError::NoReply`](teatro::messaging::CallError::NoReply): the call may
 //! have run. Headers with unknown names are ignored.
 
@@ -115,6 +144,7 @@ use teatro::LocalHandle;
 use teatro::Pinned;
 use teatro::system::Fate;
 use teatro::system::Frame;
+use teatro::system::Kind;
 use teatro::system::LinkApi;
 use teatro::system::Refused;
 use teatro::system::Transmit;
@@ -133,6 +163,7 @@ pub use crate::listener::ListenError;
 pub use crate::listener::NatsListener;
 pub use crate::wire::Peer;
 use crate::wire::Receipt;
+use crate::wire::answer_to;
 
 /// The links of a silo to its peers over NATS: one pinned grain serving
 /// every peer. It answers [`Transmit`] as soon as the frame is on its way, and
@@ -174,38 +205,64 @@ struct Shipment {
     timeout: Duration,
 }
 
+/// A frame that left, and what became of it.
+struct Landed {
+    frame: Frame<Bytes, Peer>,
+    fate: Fate,
+    /// The reply to the frame, if the answer carried it.
+    reply: Option<Frame<Bytes, Peer>>,
+}
+
 impl Shipment {
-    /// Send the frame, and tell how it fared, and the frame.
-    async fn send(self) -> (Fate, Frame<Bytes, Peer>) {
+    /// Send the frame, and tell how it fared.
+    async fn send(self) -> Landed {
+        let asks = headers::asks_reply(&self.headers);
         let request = Request::new()
             .headers(self.headers)
             .payload(self.frame.payload.clone())
             .timeout(Some(self.timeout));
-        let fate = match self.nats.send_request(self.subject, request).await {
-            Ok(answer) => match Receipt::from(answer.headers.as_ref()) {
-                Receipt::Accepted => Fate::Arrived,
-                Receipt::Busy => Fate::Declined,
-                Receipt::Full => Fate::Full,
-                Receipt::Fenced(lapse_in) => Fate::Fenced(lapse_in),
-                Receipt::Unknown | Receipt::Unreadable | Receipt::Refused => Fate::Unknown,
-            },
-            Err(error) => match error.kind() {
-                RequestErrorKind::NoResponders => Fate::Gone,
-                RequestErrorKind::TimedOut
-                | RequestErrorKind::InvalidSubject
-                | RequestErrorKind::MaxPayloadExceeded
-                | RequestErrorKind::Other => Fate::Unknown,
-            },
+        let (fate, reply) = match self.nats.send_request(self.subject, request).await {
+            Ok(answer) => {
+                let receipt = Receipt::from(answer.headers.as_ref());
+                let reply = answer_to(&self.frame, receipt, answer.payload).filter(|_| asks);
+                let fate = match receipt {
+                    _ if reply.is_some() => Fate::Arrived,
+                    Receipt::Accepted => Fate::Arrived,
+                    Receipt::Busy => Fate::Declined,
+                    Receipt::Full => Fate::Full,
+                    Receipt::Fenced(lapse_in) => Fate::Fenced(lapse_in),
+                    // A reply nobody asked for says nothing about the frame.
+                    Receipt::Replied
+                    | Receipt::Unreplied(_)
+                    | Receipt::Unknown
+                    | Receipt::Unreadable
+                    | Receipt::Refused => Fate::Unknown,
+                };
+                (fate, reply)
+            }
+            Err(error) => {
+                let fate = match error.kind() {
+                    RequestErrorKind::NoResponders => Fate::Gone,
+                    RequestErrorKind::TimedOut
+                    | RequestErrorKind::InvalidSubject
+                    | RequestErrorKind::MaxPayloadExceeded
+                    | RequestErrorKind::Other => Fate::Unknown,
+                };
+                (fate, None)
+            }
         };
-        (fate, self.frame)
+        Landed {
+            frame: self.frame,
+            fate,
+            reply,
+        }
     }
 
-    /// Deliver the frame, and tell how it fared, the frame, and how long
-    /// that took.
-    async fn deliver<B: Binding>(self, binding: &B) -> (Fate, Frame<Bytes, Peer>, Duration) {
+    /// Deliver the frame, and tell how it fared and how long that took.
+    async fn deliver<B: Binding>(self, binding: &B) -> (Landed, Duration) {
         let started = binding.now();
-        let (fate, frame) = self.send().await;
-        (fate, frame, binding.now().saturating_sub(started))
+        let landed = self.send().await;
+        (landed, binding.now().saturating_sub(started))
     }
 }
 
@@ -237,9 +294,18 @@ impl NatsLink {
         if self.nats.connection_state() != State::Connected {
             return Err(Refused);
         }
-        let headers = headers::write(&frame).ok_or(Refused)?;
-        if headers::wire_len(&headers).saturating_add(frame.payload.len()) > self.max_message {
+        let mut headers = headers::write(&frame).ok_or(Refused)?;
+        let len = headers::wire_len(&headers).saturating_add(frame.payload.len());
+        if len > self.max_message {
             return Err(Refused);
+        }
+        // Only of a call this silo made does it await the reply itself. One
+        // with no room to ask still leaves, and its reply comes as a frame.
+        let asks = matches!(frame.header.kind, Kind::Call(_))
+            && frame.peer.as_ref().is_none_or(|origin| *origin == self.me)
+            && len.saturating_add(headers::ASKING) <= self.max_message;
+        if asks {
+            headers::ask_reply(&mut headers);
         }
         let wait = frame.header.ttl.unwrap_or(wait);
         let shipment = Shipment {
@@ -260,9 +326,9 @@ impl NatsLink {
 
 duplicate! {
 [
-    handle_trait spawn_trait spawn_method settle_method maybe_send shared_bounds;
-    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [] [];
-    [Handle] [Spawn] [spawn] [settle] [+ Send] [
+    handle_trait spawn_trait spawn_method settle_method answered_method maybe_send shared_bounds;
+    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [settle_answered_local] [] [];
+    [Handle] [Spawn] [spawn] [settle] [settle_answered] [+ Send] [
         S: SharedSilo,
         S::Binding: Sync,
     ];
@@ -287,8 +353,13 @@ where
         let sent = self.transmit(to, frame, wait, |shipment| {
             let task = Box::pin(async move {
                 let to = shipment.to.clone();
-                let (fate, frame, elapsed) = shipment.deliver(binding).await;
-                Client::new(silo).settle_method(to, frame, fate, elapsed).await;
+                let (Landed { frame, fate, reply }, elapsed) = shipment.deliver(binding).await;
+                let client = Client::new(silo);
+                match reply {
+                    // Apart, so that no other frame makes room for it.
+                    Some(reply) => Box::pin(client.answered_method(to, frame, reply)).await,
+                    None => client.settle_method(to, frame, fate, elapsed).await,
+                }
             });
             binding.spawn_method(task).is_ok()
         });
@@ -316,9 +387,11 @@ mod tests {
     use teatro_fixtures::Nats;
     use teatro_fixtures::nats;
 
+    use super::Landed;
     use super::NatsLink;
     use super::Shipment;
     use crate::golden::written;
+    use crate::headers;
     use crate::headers::read;
     use crate::headers::tests::frames;
     use crate::headers::tests::full;
@@ -331,6 +404,13 @@ mod tests {
             name: name.into(),
             incarnation,
         }
+    }
+
+    /// A call of the silo `left`'s own.
+    fn own_call() -> Frame<Bytes, Peer> {
+        let mut call = full(Kind::Call(9));
+        call.peer = None;
+        call
     }
 
     /// A link of the silo `left` that sends at most `max_message` bytes, and
@@ -363,17 +443,29 @@ mod tests {
         inbox: &mut Subscriber,
         receipt: Receipt,
     ) -> (Fate, Message) {
-        let ((fate, _), sent) = join(shipment.send(), async {
+        let (landed, sent) = exchanged(shipment, peers, inbox, receipt, Bytes::new()).await;
+        (landed.fate, sent)
+    }
+
+    /// Send `shipment`, and have its receiver answer with `receipt` and
+    /// `body`: what landed, and the message as it arrived.
+    async fn exchanged(
+        shipment: Shipment,
+        peers: &Client,
+        inbox: &mut Subscriber,
+        receipt: Receipt,
+        body: Bytes,
+    ) -> (Landed, Message) {
+        join(shipment.send(), async {
             let sent = inbox.next().await.unwrap();
             let reply = sent.reply.clone().unwrap();
             peers
-                .publish_with_headers(reply, receipt.into(), Bytes::new())
+                .publish_with_headers(reply, receipt.into(), body)
                 .await
                 .unwrap();
             sent
         })
-        .await;
-        (fate, sent)
+        .await
     }
 
     /// A frame crosses as one message: its subject, its headers, and the
@@ -396,6 +488,119 @@ mod tests {
             &sent.headers.unwrap(),
             &sent.payload
         ));
+    }
+
+    /// A call of this silo's asks for its reply in the answer. A silo of a
+    /// version that does not know the header ignores it.
+    #[rstest]
+    #[tokio::test]
+    async fn calls_ask_for_their_reply_in_the_answer(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let (link, peers, mut inbox) = linked(&server, 1_024).await;
+        let shipment = shipped(&link, own_call()).unwrap();
+        let (_, sent) = answered(shipment, &peers, &mut inbox, Receipt::Accepted).await;
+
+        insta::assert_snapshot!(written(
+            &sent.subject,
+            &sent.headers.unwrap(),
+            &sent.payload
+        ));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn only_calls_the_silo_made_ask_for_a_reply(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let (link, ..) = linked(&server, 1_024).await;
+        let asks = |frame| {
+            let shipment = shipped(&link, frame).unwrap();
+            headers::asks_reply(&shipment.headers)
+        };
+        let mut forwarded = own_call();
+        forwarded.peer = Some(peer("edge-7", 3));
+        let mut named = own_call();
+        named.peer = Some(peer("left", 1));
+        assert!(asks(own_call()));
+        assert!(asks(named));
+        assert!(!asks(forwarded));
+        for frame in frames() {
+            if !matches!(frame.header.kind, Kind::Call(_)) {
+                assert!(!asks(frame.clone()), "{frame:?}");
+            }
+        }
+    }
+
+    /// Asking makes no frame too large that was not.
+    #[rstest]
+    #[tokio::test]
+    async fn calls_with_no_room_to_ask_leave_without(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let frame = own_call();
+        let plain = headers::write(&frame).unwrap();
+        let size = headers::wire_len(&plain) + frame.payload.len();
+        for (max_message, asks) in [
+            (size, false),
+            (size + headers::ASKING - 1, false),
+            (size + headers::ASKING, true),
+        ] {
+            let (link, ..) = linked(&server, max_message).await;
+            let shipment = shipped(&link, frame.clone()).unwrap();
+            assert_eq!(
+                headers::asks_reply(&shipment.headers),
+                asks,
+                "{max_message}"
+            );
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn answers_with_a_reply_settle_the_call_with_it(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let (link, peers, mut inbox) = linked(&server, 1_024).await;
+        for (receipt, body, kind) in [
+            (Receipt::Replied, &b"reply"[..], Kind::Reply(9)),
+            (
+                Receipt::Unreplied(CallError::Refused(Refusal::Full)),
+                &b""[..],
+                Kind::NoReply(9, CallError::Refused(Refusal::Full)),
+            ),
+            (
+                Receipt::Unreplied(CallError::Refused(Refusal::Other)),
+                &b""[..],
+                Kind::NoReply(9, CallError::Refused(Refusal::Other)),
+            ),
+        ] {
+            let call = own_call();
+            let shipment = shipped(&link, call.clone()).unwrap();
+            let body = Bytes::from_static(body);
+            let (landed, _) = exchanged(shipment, &peers, &mut inbox, receipt, body.clone()).await;
+            assert_eq!(landed.fate, Fate::Arrived);
+            assert_eq!(landed.frame, call);
+            let reply = landed.reply.unwrap();
+            assert_eq!(reply.header.kind, kind);
+            assert_eq!(reply.payload, body);
+        }
+    }
+
+    /// An answer that carries a reply to what did not ask for one says nothing
+    /// about the frame.
+    #[rstest]
+    #[tokio::test]
+    async fn replies_nobody_asked_for_leave_the_fate_unknown(#[future(awt)] nats: Option<Nats>) {
+        let Some(server) = nats else { return };
+        let (link, peers, mut inbox) = linked(&server, 1_024).await;
+        let mut forwarded = own_call();
+        forwarded.peer = Some(peer("edge-7", 3));
+        for frame in [full(Kind::Send), full(Kind::Reply(9)), forwarded] {
+            for receipt in [Receipt::Replied, Receipt::Unreplied(CallError::NoReply)] {
+                let shipment = shipped(&link, frame.clone()).unwrap();
+                let (landed, _) =
+                    exchanged(shipment, &peers, &mut inbox, receipt, Bytes::new()).await;
+                assert_eq!(landed.fate, Fate::Unknown, "{receipt:?} {frame:?}");
+                assert!(landed.reply.is_none(), "{receipt:?} {frame:?}");
+            }
+        }
     }
 
     /// The client reads headers its own way, trimming them for one, and so

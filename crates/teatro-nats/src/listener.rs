@@ -1,20 +1,26 @@
 use core::fmt;
 use core::future::Future;
+use core::time::Duration;
 
 use async_nats::Client as Nats;
 use async_nats::Message;
+use async_nats::Subject;
 use async_nats::Subscriber;
+use async_nats::connection::State;
 use bytes::Bytes;
+use futures_util::FutureExt as _;
 use futures_util::Stream;
 use futures_util::StreamExt as _;
 use futures_util::future;
 use futures_util::future::Either;
 use futures_util::stream;
 use teatro::system::Frame;
+use teatro_silo::Answering;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Declined;
 use teatro_silo::Domain;
+use teatro_silo::Replying;
 use teatro_silo::Seed;
 use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
@@ -25,6 +31,7 @@ use crate::headers;
 use crate::headers::Unreadable;
 use crate::wire::Peer;
 use crate::wire::Receipt;
+use crate::wire::carried;
 use crate::wire::named;
 
 /// Why a silo could not listen for its peers.
@@ -71,6 +78,8 @@ pub struct NatsListener {
     nats: Nats,
     frames: Subscriber,
     me: Peer,
+    max_message: usize,
+    answer_within: Option<Duration>,
 }
 
 impl fmt::Debug for NatsListener {
@@ -103,7 +112,13 @@ impl NatsListener {
             .await
             .map_err(ListenError::Subscribe)?;
         nats.flush().await.map_err(ListenError::Flush)?;
-        Ok(Self { nats, frames, me })
+        Ok(Self {
+            nats,
+            frames,
+            me,
+            max_message: settings.max_message,
+            answer_within: settings.answer_within,
+        })
     }
 
     /// The address of this silo, as its peers reach it.
@@ -125,8 +140,15 @@ impl NatsListener {
     where
         S: SharedSilo + Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
-        self.run(shutdown, |from, frame| {
-            Client::new(silo).receive(from, frame)
+        self.run(shutdown, |from, frame, answering| {
+            let client = Client::new(silo);
+            if answering {
+                let taken = client.receive_answering(from, frame);
+                Either::Left(taken.map(|taken| taken.map(Some)))
+            } else {
+                let taken = client.receive(from, frame);
+                Either::Right(taken.map(|taken| taken.map(|()| None)))
+            }
         })
         .await;
     }
@@ -141,23 +163,43 @@ impl NatsListener {
     where
         S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
-        self.run(shutdown, |from, frame| {
-            Client::new(silo).receive_local(from, frame)
+        self.run(shutdown, |from, frame, answering| {
+            let client = Client::new(silo);
+            if answering {
+                let taken = client.receive_answering_local(from, frame);
+                Either::Left(taken.map(|taken| taken.map(Some)))
+            } else {
+                let taken = client.receive_local(from, frame);
+                Either::Right(taken.map(|taken| taken.map(|()| None)))
+            }
         })
         .await;
     }
 
-    /// Hand every frame to `receive`, as [`serve`](Self::serve) says.
-    async fn run<F>(
+    /// Hand every frame to `receive`, as [`serve`](Self::serve) says, telling
+    /// it whether to answer with the reply.
+    async fn run<S, F>(
         self,
         shutdown: impl Future<Output = ()>,
-        receive: impl Fn(Peer, Frame<Bytes, Peer>) -> F,
+        receive: impl Fn(Peer, Frame<Bytes, Peer>, bool) -> F,
     ) where
-        F: Future<Output = Result<(), Declined>>,
+        S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+        F: Future<Output = Result<Option<Answering<S>>, Declined>>,
     {
-        let Self { nats, frames, .. } = self;
+        let Self {
+            nats,
+            frames,
+            max_message,
+            answer_within,
+            ..
+        } = self;
+        let answers = Answers {
+            nats,
+            max_message,
+            within: answer_within,
+        };
         let taking = arriving(frames, shutdown)
-            .for_each_concurrent(None, |message| take(&nats, &receive, message));
+            .for_each_concurrent(None, |message| answers.take(&receive, message));
         fatal("the NATS listener", taking).await;
     }
 }
@@ -180,28 +222,85 @@ fn arriving(frames: Subscriber, shutdown: impl Future<Output = ()>) -> impl Stre
     })
 }
 
-/// Hand the frame of `message` to `receive`, from the sender its subject
-/// names, and answer how that went.
-async fn take<F>(nats: &Nats, receive: &impl Fn(Peer, Frame<Bytes, Peer>) -> F, message: Message)
-where
-    F: Future<Output = Result<(), Declined>>,
-{
-    let read = |headers: Option<_>| headers::read(&headers.ok_or(Unreadable)?, message.payload);
-    let receipt = match Peer::sender(&message.subject) {
-        None => Receipt::Refused,
-        Some(from) => match read(message.headers) {
-            Err(Unreadable) => Receipt::Unreadable,
-            Ok(frame) => match receive(from, frame).await {
-                Ok(()) => Receipt::Accepted,
-                Err(Declined::Busy) => Receipt::Busy,
-                Err(Declined::Full) => Receipt::Full,
-                Err(Declined::Fenced(lapse_in)) => Receipt::Fenced(lapse_in),
-                Err(Declined::Unknown) => Receipt::Unknown,
+/// What a listener answers frames with.
+struct Answers {
+    nats: Nats,
+    /// The largest answer that may carry a reply.
+    max_message: usize,
+    /// How long the receipt of a call may wait for the reply, if it does.
+    within: Option<Duration>,
+}
+
+impl Answers {
+    /// Hand the frame of `message` to `receive`, from the sender its subject
+    /// names, and answer how that went, with the reply if the frame asks for
+    /// it and it comes in time.
+    async fn take<S, F>(
+        &self,
+        receive: &impl Fn(Peer, Frame<Bytes, Peer>, bool) -> F,
+        message: Message,
+    ) where
+        S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+        F: Future<Output = Result<Option<Answering<S>>, Declined>>,
+    {
+        let asks = message.headers.as_ref().is_some_and(headers::asks_reply);
+        let asked = self
+            .within
+            .filter(|_| asks)
+            .and_then(|within| Some((within, message.reply.clone()?)));
+        let read = |headers: Option<_>| headers::read(&headers.ok_or(Unreadable)?, message.payload);
+        let receipt = match Peer::sender(&message.subject) {
+            None => Receipt::Refused,
+            Some(from) => match read(message.headers) {
+                Err(Unreadable) => Receipt::Unreadable,
+                Ok(frame) => match receive(from, frame, asked.is_some()).await {
+                    Ok(taken) => {
+                        if let Some((taken, (within, sender))) = taken.zip(asked)
+                            && let Some(replying) = taken.reply(within).await
+                        {
+                            return self.reply(sender, replying).await;
+                        }
+                        Receipt::Accepted
+                    }
+                    Err(Declined::Busy) => Receipt::Busy,
+                    Err(Declined::Full) => Receipt::Full,
+                    Err(Declined::Fenced(lapse_in)) => Receipt::Fenced(lapse_in),
+                    Err(Declined::Unknown) => Receipt::Unknown,
+                },
             },
-        },
-    };
-    if let Some(sender) = message.reply {
-        let answer = nats.publish_with_headers(sender, receipt.into(), Bytes::new());
+        };
+        if let Some(sender) = message.reply {
+            self.receipt(sender, receipt).await;
+        }
+    }
+
+    /// Answer `sender` with `receipt` alone.
+    async fn receipt(&self, sender: Subject, receipt: Receipt) {
+        let answer = self
+            .nats
+            .publish_with_headers(sender, receipt.into(), Bytes::new());
         let _client_closed = answer.await;
+    }
+
+    /// Answer `sender` with the reply `replying` holds. While the client is
+    /// not connected, or when the reply is too large, drop it, which has the
+    /// silo send it as a frame of its own, and answer that the call was
+    /// taken. When the client does not take the answer, send none: the silo
+    /// sends the reply as a frame then too.
+    async fn reply<S>(&self, sender: Subject, replying: Replying<S>)
+    where
+        S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+    {
+        let answer = (self.nats.connection_state() == State::Connected)
+            .then(|| carried(replying.frame(), self.max_message))
+            .flatten();
+        let Some((headers, body)) = answer else {
+            drop(replying);
+            return self.receipt(sender, Receipt::Accepted).await;
+        };
+        let published = self.nats.publish_with_headers(sender, headers, body);
+        if published.await.is_ok() {
+            replying.sent();
+        }
     }
 }
