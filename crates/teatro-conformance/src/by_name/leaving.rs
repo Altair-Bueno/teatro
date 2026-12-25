@@ -37,6 +37,7 @@ use super::pin;
 use super::runs;
 use super::sent_by;
 use super::to;
+use crate::Hang;
 
 /// After how long without a message the notes of these scenarios retire.
 const IDLE: Duration = Duration::from_millis(100);
@@ -245,7 +246,7 @@ pub async fn by_name_stops_of_a_sender_end_its_frames_under_way<H: Harness>(bind
     assert!(occupied.is_ok(), "the note was not occupied");
     let release = heard(&town.binding, &mut town.busy.1).await;
     holder.rig(Rig::HoldReceipts(true)).await;
-    let (called, drained, sent) = stopped(&town, &holder, sender).await;
+    let (called, drained, sent) = stopped(&town, &holder, sender, PATIENCE / 2).await;
     assert_eq!(called, Err(CallError::NoReply));
     assert!(drained.cut_short, "the stop hid a loss: {drained:?}");
     let held = Verdict::To {
@@ -260,14 +261,36 @@ pub async fn by_name_stops_of_a_sender_end_its_frames_under_way<H: Harness>(bind
     assert_eq!((runs(&turns, 1), runs(&turns, 2)), (1, 1), "{turns:?}");
 }
 
+/// So does one that stops while its directory does not answer where the grain
+/// lives that nobody listens for: the frames had come back from the link. Such
+/// a directory holds up any stop for one response timeout.
+pub async fn by_name_stops_of_a_sender_end_its_frames_on_their_way_back<H: Harness>(
+    binding: H::Binding,
+) {
+    let mut town = Town::new::<H>(binding);
+    let holder = town.start(RIGHT, HOLDER).await;
+    let sender = town.start(LEFT, CALLER).await;
+    town.advertised(&sender, &[RIGHT]).await;
+    holder.directory(Hang(LEFT)).await;
+    // The directory hangs once it leaves a renewal unanswered.
+    town.binding.sleep(town.cluster.renew_every).await;
+    let (called, drained, sent) = stopped(&town, &holder, sender, PATIENCE * 2).await;
+    assert_eq!(called, Err(CallError::NoReply));
+    assert!(drained.cut_short, "the stop hid a loss: {drained:?}");
+    assert_eq!(sent, [Verdict::Nobody; 2]);
+    town.settle().await;
+    assert_eq!(sent_by(&holder.log().await, LEFT), []);
+    assert_eq!(town.turns(), []);
+}
+
 /// Have `sender` call the note and post to it, and stop it once both frames
-/// left by name: what the caller hears, which must come before the call gives
-/// up by itself, what the stop reports, and where the frames went. The silo
-/// `other` goes on.
+/// left by name: what the caller hears, what the stop reports, and where the
+/// frames went. All of it must end within `limit`. The silo `other` goes on.
 async fn stopped<B: Binding + SpawnLocal + Clone>(
     town: &Town<B>,
     other: &Site<B>,
     sender: Site<B>,
+    limit: Duration,
 ) -> (Result<u32, CallError>, Drained, Vec<Verdict>) {
     let Site {
         client, running, ..
@@ -292,8 +315,7 @@ async fn stopped<B: Binding + SpawnLocal + Clone>(
         (running.stop(WINDOW).await, sent)
     };
     let ended = join3(calling, posting, stopping);
-    let Some((called, (), (drained, sent))) =
-        ended_within(&town.binding, PATIENCE / 2, ended).await
+    let Some((called, (), (drained, sent))) = ended_within(&town.binding, limit, ended).await
     else {
         unreachable!("somebody waits although the silo stopped");
     };

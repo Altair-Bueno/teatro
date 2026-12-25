@@ -118,6 +118,7 @@ pub use leaving::by_name_drains_of_a_sender_lose_no_message_on_its_way;
 pub use leaving::by_name_messages_across_idle_ends_run_at_most_once;
 pub use leaving::by_name_messages_follow_a_grain_that_moved;
 pub use leaving::by_name_pools_are_found_through_the_directory;
+pub use leaving::by_name_stops_of_a_sender_end_its_frames_on_their_way_back;
 pub use leaving::by_name_stops_of_a_sender_end_its_frames_under_way;
 pub use reaching::by_name_a_silo_takes_its_own_frame;
 pub use reaching::by_name_messages_need_no_lookup;

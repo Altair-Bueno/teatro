@@ -788,6 +788,7 @@ macro_rules! conformance_tests {
             by_name_drains_of_a_holder_wait_for_the_replies_of_calls,
             by_name_drains_of_a_sender_lose_no_message_on_its_way,
             by_name_stops_of_a_sender_end_its_frames_under_way,
+            by_name_stops_of_a_sender_end_its_frames_on_their_way_back,
             by_name_pools_are_found_through_the_directory,
             by_name_fenced_holders_decline_until_their_claims_lapse,
             by_name_a_silent_holder_holds_up_no_other_grain,
