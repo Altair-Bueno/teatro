@@ -120,7 +120,7 @@ where
 /// The context of a turn of a grain of interface `I` on silo `S`.
 ///
 /// It offers every capability and messaging trait for which `S` routes the
-/// target interface, in both their local and `Send` variants.
+/// target interface.
 pub struct Cx<S: Silo, I: GrainInterface> {
     silo: &'static S,
     id: GrainId<I>,
@@ -271,8 +271,9 @@ impl<S: Silo> Client<S> {
     /// future is `Send` where the type of the silo is named and it is a shared
     /// one, so it can be spawned on an executor of several threads. Code
     /// generic over a [`SharedRoute`](crate::SharedRoute) can't rely on that: use
-    /// [`request`](Self::request) there. On a local silo, spawn it with
-    /// something like tokio's `spawn_local`.
+    /// [`request`](Self::request), [`request_into`](Self::request_into) or
+    /// [`request_blocking`](Self::request_blocking) there. On a local silo, spawn
+    /// it with something like tokio's `spawn_local`.
     #[must_use = "a reference sends nothing by itself"]
     pub fn grain<J: Referable>(&self, key: impl Into<J::Key>) -> J::Ref<Self>
     where

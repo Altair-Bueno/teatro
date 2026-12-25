@@ -89,7 +89,8 @@
 //! message waits for the answer: see [`messaging`](teatro::messaging). On a
 //! shared silo the future of such a call is `Send`, so a web server on several
 //! threads can await it in its handlers. Code generic over the silo needs the
-//! client's own `request` for that, described below the example.
+//! client's own `request`, `request_into` or `request_blocking` for that: see
+//! below the example.
 //!
 //! ```
 //! # use teatro::LocalDispatch;
@@ -154,6 +155,9 @@
 //! sends one way, and `Client::request_local` sends a request and gives back an
 //! [`Awaiting`], whose `reply` waits for the answer. `Client::post` and
 //! `Client::request` do the same with futures that may move between threads.
+//! `Client::request_into` sends a request whose outcome goes to a grain, and
+//! `Client::request_blocking` runs work in the pool for blocking work, both
+//! also from code generic over the silo.
 //! The `deliver_*` methods are for grains on this silo only, and go past the
 //! grain's persistent channel. What the errors mean is on the page of
 //! [`messaging`](teatro::messaging#what-a-failure-means).

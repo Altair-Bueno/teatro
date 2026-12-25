@@ -36,6 +36,7 @@ use teatro::SiloOnly;
 use teatro::Stateless;
 use teatro::Virtual;
 use teatro::Worker;
+use teatro::system::BlockingApi;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro_silo::Binding as _;
@@ -45,10 +46,13 @@ use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::PoolConfig;
 use teatro_silo::SendTask;
+use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::Standalone;
 use teatro_silo::part;
 use teatro_silo::shared;
+use teatro_silo::silo::Route;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
 use tokio::sync::mpsc;
@@ -457,6 +461,7 @@ teatro_silo::silo! {
         counters: virtual CounterApi => Counter,
         store: hosted StoreApi<Counter> => MemoryStore<Counter> by part::Pinned<MemoryStore<Counter>>,
         asker: pinned AskerApi => Asker,
+        work: blocking,
     }
 }
 
@@ -467,6 +472,7 @@ async fn outcomes_asked_for_by_code_without_send_bounds_reach_their_grain() {
         counters: part::Virtual::default(),
         store: part::Pinned::new(MemoryStore::default()),
         asker: part::Pinned::new(Asker(tells)),
+        work: part::Blocking::new(NonZeroUsize::MIN),
     };
     let running = asking.start(Tokio::current().unwrap()).unwrap();
     let asker = GrainId::new(());
@@ -485,4 +491,48 @@ async fn outcomes_asked_for_by_code_without_send_bounds_reach_their_grain() {
     let second = told.recv().await.unwrap();
     assert_eq!(second.counter, 2);
     assert_eq!(second.counted, Ok(Counted { total: 1, turns: 1 }));
+}
+
+/// Have counter 1 count one more and tell `asker`, from code that does not
+/// know the silo.
+fn count_from_outside<S>(
+    client: Client<S>,
+    asker: GrainId<AskerApi>,
+) -> impl Future<Output = Result<(), CallError>> + Send
+where
+    S: SharedRoute<CounterApi> + SharedRoute<AskerApi> + Route<SpawnApi<SendTask>>,
+    S: Silo<Cluster = Standalone>,
+{
+    let to = GrainId::<CounterApi>::new(1);
+    let called = client.request_into::<_, _, _, Told>(&to, Add { n: 1 }, &asker, 1);
+    async move { called.await.map_err(|undelivered| undelivered.error()) }
+}
+
+/// Run `work` in the pool of a silo this code does not know.
+fn work_from_outside<S>(client: Client<S>) -> impl Future<Output = Result<u32, CallError>> + Send
+where
+    S: SharedRoute<BlockingApi>,
+{
+    client.request_blocking(|| 7)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn code_generic_over_a_shared_silo_asks_for_outcomes_and_blocking_work() {
+    let (tells, mut told) = mpsc::unbounded_channel();
+    let asking = Asking {
+        counters: part::Virtual::default(),
+        store: part::Pinned::new(MemoryStore::default()),
+        asker: part::Pinned::new(Asker(tells)),
+        work: part::Blocking::new(NonZeroUsize::MIN),
+    };
+    let running = asking.start(Tokio::current().unwrap()).unwrap();
+
+    let counted = tokio::spawn(count_from_outside(running.client(), GrainId::new(())));
+    assert_eq!(counted.await.unwrap(), Ok(()));
+    let first = told.recv().await.unwrap();
+    assert_eq!(first.counter, 1);
+    assert_eq!(first.counted, Ok(Counted { total: 1, turns: 1 }));
+
+    let worked = tokio::spawn(work_from_outside(running.client()));
+    assert_eq!(worked.await.unwrap(), Ok(7));
 }

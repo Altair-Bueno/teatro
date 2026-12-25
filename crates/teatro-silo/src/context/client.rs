@@ -5,25 +5,35 @@ use core::hash::Hash;
 use core::time::Duration;
 
 use futures_util::TryFutureExt as _;
+use teatro::Accepts;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
+use teatro::Outcome;
 use teatro::Receives;
+use teatro::Remote;
 use teatro::Undelivered;
 use teatro::runtime::Encode;
+use teatro::system::BlockingApi;
+use teatro::system::SpawnApi;
+use teatro::system::Work;
 
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Route;
+use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::cluster::Awaits;
 use crate::cluster::BufferOf;
 use crate::cluster::CodecOf;
+use crate::cluster::Replies;
 use crate::cluster::Sends;
 use crate::context::Awaiting;
 use crate::context::Client;
 use crate::context::deadline_of;
+use crate::context::outcome::EncodeReply;
+use crate::context::outcome::reply_into;
 use crate::delivery;
 use crate::delivery::Delivery;
 use crate::flavor::Local;
@@ -377,6 +387,68 @@ impl<S: Silo> Client<S> {
         J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
     {
         Delivery::<Shared>::call::<S, J, M>(self.silo, None, to.key().clone(), msg)
+    }
+
+    /// Send `msg` to `to`, and its outcome to `reply_to` as message `R` built
+    /// with `context`, as a future that moves between threads.
+    ///
+    /// This is [`call_into`](teatro::messaging::LocalCallInto::call_into), for
+    /// code generic over the silo that spawns the future.
+    ///
+    /// # Errors
+    ///
+    /// Hands `msg` back when teatro cannot take charge of the call: an outcome
+    /// then follows only if [`Undelivered::error`] is [`CallError::NoReply`],
+    /// and perhaps not even then.
+    pub fn request_into<J, M, K, R>(
+        &self,
+        to: &GrainId<J>,
+        msg: M,
+        reply_to: &GrainId<K>,
+        context: R::Context,
+    ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send + use<S, J, M, K, R>
+    where
+        S: SharedRoute<J> + SharedRoute<K> + Route<SpawnApi<SendTask>>,
+        J: Accepts<M>
+            + GrainInterface<Placement: Remote + Sends<S, J, M> + Replies<S, J, M>, Key: Hash + Send>,
+        K: Receives<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
+        M: Message<Reply: Send> + Send,
+        R: Outcome<M, Context: Send> + Send,
+        CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
+    {
+        let then = reply_into::<S, M, K, R, Shared>(
+            reply_to.key().clone(),
+            context,
+            EncodeReply::replied::<J>(),
+        );
+        Delivery::<Shared>::call_then::<S, J, M>(self.silo, None, to.key().clone(), msg, then)
+    }
+
+    /// Run `work` in the silo's pool for blocking work, as a future that moves
+    /// between threads.
+    ///
+    /// This is [`blocking`](teatro::messaging::LocalBlocking::blocking), for
+    /// code generic over the silo that spawns the future.
+    ///
+    /// # Errors
+    ///
+    /// As [`blocking`](teatro::messaging::LocalBlocking::blocking).
+    pub fn request_blocking<T, W>(
+        &self,
+        work: W,
+    ) -> impl Future<Output = Result<T, CallError>> + Send + use<S, T, W>
+    where
+        T: Send + 'static,
+        W: FnOnce() -> T + Send + 'static,
+        S: SharedRoute<BlockingApi>,
+    {
+        let worked = Delivery::<Shared>::block::<S>(self.silo, None, Work::new(work));
+        async move {
+            worked
+                .await?
+                .downcast()
+                .map_err(|_mismatch| CallError::NoReply)
+        }
     }
 }
 
