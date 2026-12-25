@@ -73,6 +73,7 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
@@ -103,6 +104,7 @@ struct Cores(Tokio);
 
 impl Binding for Cores {
     type Channels = TokioChannels;
+    type Handles = <Tokio as Binding>::Handles;
     type Sleep = <Tokio as Binding>::Sleep;
 
     fn now(&self) -> Duration {
@@ -378,13 +380,13 @@ fn start(
     fast: runtime::Handle,
     slow: runtime::Handle,
     draining: tokio::sync::mpsc::UnboundedSender<()>,
-) -> (&'static Node, Running<Node>) {
+) -> (Held<Node>, Running<Node>) {
     let mut boot = Boot::new();
     boot.on_drain(move |_| {
         let draining = draining.clone();
         async move { draining.send(()).unwrap() }
     });
-    let silo: &'static Node = Box::leak(Box::new(Node {
+    let silo = Node {
         binding: Cores(Tokio::new(fast)),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
@@ -402,9 +404,9 @@ fn start(
             MemoryStore::<Gauge>::default(),
         ),
         crunchers: shared::pin_all(&mut boot, HostConfig::default(), Cruncher { slow, jobs: 0 }),
-    }));
+    };
     let running = boot.start(silo).unwrap();
-    (silo, running)
+    (running.handle(), running)
 }
 
 /// A silo running on two executors, as a test sees it.
@@ -444,7 +446,7 @@ fn on_two_executors<F: Future<Output = ()>>(workers: usize, scenario: impl FnOnc
             let serving = async {
                 let (silo, running) = start(fast_handle.clone(), slow_handle, began);
                 let handed = started.send(Started {
-                    client: Client::new(silo),
+                    client: Client::new(&silo),
                     second: thread::current().id(),
                     fast,
                     slow,

@@ -51,6 +51,7 @@ use teatro_conformance::directory::DirectoryMember;
 use teatro_conformance::directory::LEASE;
 use teatro_silo::Boot;
 use teatro_silo::Client;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Running;
@@ -201,7 +202,7 @@ async fn lapse(client: &Client<Lone>, peer: KitPeer) {
 struct Cluster {
     binding: Tokio,
     silos: Vec<(u8, Member, Running<Lone>)>,
-    claims: Option<&'static Lone>,
+    claims: Option<Held<Lone>>,
     seen: Option<UnboundedSender<Presence<KitPeer>>>,
 }
 
@@ -279,14 +280,14 @@ impl DirectoryHarness for Cluster {
     }
 
     async fn lapse(&mut self) {
-        let Some(first) = self.claims else { return };
+        let Some(first) = &self.claims else { return };
         for (_, member, _) in &self.silos {
             lapse(&Client::new(first), member.me).await;
         }
     }
 
     async fn leases(&mut self) -> Option<usize> {
-        let first = self.claims?;
+        let first = self.claims.as_ref()?;
         let asking = self.silos.first()?.1.me;
         let awaiting = Client::new(first)
             .request(&GrainId::<KitClaimsApi>::new(asking), Leases)
@@ -313,9 +314,10 @@ impl Cluster {
         let watched = seen.is_some();
         let claims = self
             .claims
+            .as_ref()
             .and_then(|first| first.claims.share())
             .unwrap_or_else(|| shared::pin_all(&mut boot, config(), KitClaims::default()));
-        let silo_host: &'static Lone = Box::leak(Box::new(Lone {
+        let silo_host = Lone {
             binding: Tokio::new(tokio::runtime::Handle::current()),
             config: SiloConfig::builder()
                 .response_timeout(Duration::from_secs(2))
@@ -324,14 +326,14 @@ impl Cluster {
             directory: shared::pin_all(&mut boot, config(), KitDirectory::new(me)),
             feed: shared::pin_all(&mut boot, config(), Watcher { seen }),
             spawner: shared::spawner(&mut boot, config()),
-        }));
+        };
         let running = boot.start(silo_host).unwrap();
         if watched {
             let publisher = KitPresence::new(me, KitPresenceConfig::builder().build());
-            tokio::spawn(publisher.publish(silo_host));
+            tokio::spawn(publisher.publish(running.handle()));
         }
-        self.claims.get_or_insert(silo_host);
-        let client = &Client::new(silo_host);
+        self.claims.get_or_insert_with(|| running.handle());
+        let client = &running.client();
         let join = Join {
             name: Some(format!("silo-{silo}")),
             lease,

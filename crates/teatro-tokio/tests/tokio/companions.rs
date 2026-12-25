@@ -66,10 +66,10 @@ async fn run_beside(task: impl Accompanies<Node, Local>) {
     let running = async {
         let mut boot = Boot::new();
         local::accompany(&mut boot, task);
-        let node: &'static Node = Box::leak(Box::new(Node {
+        let node = Node {
             binding: binding.clone(),
             config: SiloConfig::default(),
-        }));
+        };
         let running = boot.start(node).unwrap();
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(running.drain(DrainConfig::default()).await.is_clean());

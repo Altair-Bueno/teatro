@@ -42,6 +42,7 @@ use teatro::system::StoreApi;
 use teatro_silo::Binding as _;
 use teatro_silo::Boot;
 use teatro_silo::Client;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::PoolConfig;
@@ -254,13 +255,13 @@ teatro_silo::tasks!(Counting {
     pool Tally,
 });
 
-fn counting(idle: Option<Duration>) -> &'static Counting {
+fn counting(idle: Option<Duration>) -> Held<Counting> {
     configured(SiloConfig::default(), idle)
 }
 
-fn configured(config: SiloConfig, idle: Option<Duration>) -> &'static Counting {
+fn configured(config: SiloConfig, idle: Option<Duration>) -> Held<Counting> {
     let mut boot = Boot::new();
-    let silo: &'static Counting = Box::leak(Box::new(Counting {
+    let silo = Counting {
         binding: Tokio::current().unwrap(),
         config,
         spawner: shared::spawner(&mut boot, HostConfig::default()),
@@ -279,9 +280,9 @@ fn configured(config: SiloConfig, idle: Option<Duration>) -> &'static Counting {
             PoolConfig::builder().members(MEMBERS).build(),
             [1],
         ),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    silo
+    };
+    let running = boot.start(silo).unwrap();
+    running.handle()
 }
 
 async fn add(client: &Client<Counting>, key: u32, n: u32) -> Result<Counted, CallError> {
@@ -296,7 +297,7 @@ async fn add(client: &Client<Counting>, key: u32, n: u32) -> Result<Counted, Cal
 async fn stateless_grains_call_virtual_ones_at_once_and_lose_nothing() {
     const KEYS: u32 = 8;
     const ROUNDS: u32 = 16;
-    let client = &Client::new(counting(None));
+    let client = &Client::new(&counting(None));
     let replies = join_all((0..KEYS * ROUNDS).map(|i| add(client, i % KEYS, 1))).await;
     assert!(replies.iter().all(Result::is_ok), "{replies:?}");
     for key in 0..KEYS {
@@ -318,7 +319,7 @@ where
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replies_awaited_by_code_without_send_bounds_may_change_threads() {
-    let added = add_locally(Client::new(counting(None)), 1, 2);
+    let added = add_locally(Client::new(&counting(None)), 1, 2);
     let added: Pin<Box<dyn Future<Output = Result<Counted, CallError>> + Send>> = Box::pin(added);
     let added = tokio::spawn(added).await.unwrap();
     assert_eq!(added, Ok(Counted { total: 2, turns: 1 }));
@@ -326,7 +327,7 @@ async fn replies_awaited_by_code_without_send_bounds_may_change_threads() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_by_reference_are_awaited_in_spawned_tasks() {
-    let client = Client::new(counting(None));
+    let client = Client::new(&counting(None));
     let first = client.clone();
     let counted = tokio::spawn(async move { first.grain::<CounterApi>(1_u32).add(2).await }).await;
     assert_eq!(counted.unwrap(), Ok(Counted { total: 2, turns: 1 }));
@@ -341,7 +342,7 @@ async fn calls_by_reference_are_awaited_in_spawned_tasks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grains_call_grains_by_reference_and_lose_nothing() {
-    let client = &Client::new(counting(None));
+    let client = &Client::new(&counting(None));
     let toured = client.grain::<FrontApi>(1_u32).tour().await;
     assert_eq!(toured, Ok(1), "the pool answered");
     assert_eq!(add(client, 1, 0).await, Ok(Counted { total: 7, turns: 4 }));
@@ -352,7 +353,7 @@ async fn requests_are_offered_to_an_activation_with_a_single_attempt() {
     let config = SiloConfig::builder()
         .resolve_attempts(NonZeroU32::MIN)
         .build();
-    let client = &Client::new(configured(config, None));
+    let client = &Client::new(&configured(config, None));
     assert_eq!(add(client, 1, 2).await, Ok(Counted { total: 2, turns: 1 }));
 }
 
@@ -360,7 +361,7 @@ async fn requests_are_offered_to_an_activation_with_a_single_attempt() {
 async fn retired_grains_reload_from_the_memory_store() {
     let idle = Duration::from_millis(50);
     let silo = counting(Some(idle));
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     assert_eq!(add(client, 1, 2).await, Ok(Counted { total: 2, turns: 1 }));
     silo.binding().sleep(idle * 6).await;
     assert_eq!(
@@ -373,7 +374,7 @@ async fn retired_grains_reload_from_the_memory_store() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pools_serve_requests_from_many_threads_with_their_members() {
     const REQUESTS: usize = 64;
-    let client = &Client::new(counting(None));
+    let client = &Client::new(&counting(None));
     let take = || async {
         let awaiting = client
             .request(&GrainId::<PoolApi>::new(1), Take { ms: 1 })

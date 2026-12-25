@@ -39,7 +39,6 @@ use teatro_embassy::Embassy;
 use teatro_embassy::Tasks;
 use teatro_embassy::drive;
 use teatro_silo::Boot;
-use teatro_silo::Client;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::Host;
@@ -186,7 +185,7 @@ async fn restart(spawner: Spawner) {
     spawner.spawn(silo(tasks, returning).expect("the last silo's task still runs"));
     let mut boot = Boot::new();
     let members = NonZeroUsize::new(2).unwrap();
-    let node: &'static Node = Box::leak(Box::new(Node {
+    let node = Node {
         spawner: local::spawner(&mut boot, HostConfig::default()),
         lamps: local::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
         bells: local::pin_all(&mut boot, HostConfig::default(), Bell),
@@ -197,9 +196,9 @@ async fn restart(spawner: Spawner) {
         ),
         config: SiloConfig::default(),
         binding,
-    }));
+    };
     let running = boot.start(node).unwrap();
-    let client = &Client::new(node);
+    let client = &running.client();
     let lamp = GrainId::<LampApi>::new(1);
     let asked = client.request_local(&lamp, Switch { on: true }).await;
     assert_eq!(asked.unwrap().reply().await, Ok(()));

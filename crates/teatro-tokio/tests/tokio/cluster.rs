@@ -10,7 +10,6 @@ use core::num::NonZeroU64;
 use core::num::NonZeroU128;
 use core::time::Duration;
 
-use futures_util::FutureExt as _;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::trace::InMemorySpanExporter;
 use opentelemetry_sdk::trace::SdkTracerProvider;
@@ -64,6 +63,7 @@ use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -209,10 +209,10 @@ fn member(
     binding: Tokio,
     me: KitPeer,
     hosts: bool,
-    shared: Option<&'static Pool>,
+    shared: Option<&Pool>,
     peers: Vec<(KitPeer, Frames)>,
     spawns: bool,
-) -> (&'static Pool, Boot<Pool>) {
+) -> (Pool, Boot<Pool>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let store = shared
@@ -237,7 +237,7 @@ fn member(
         directory,
     };
     let network = shared::network(&mut boot, joining);
-    let silo: &'static Pool = Box::leak(Box::new(Pool {
+    let silo = Pool {
         binding,
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
@@ -251,18 +251,20 @@ fn member(
         store,
         claims,
         network: Some(network),
-    }));
+    };
     (silo, boot)
 }
 
 /// Deliver every frame arriving on `frames` to `silo`.
-fn read(silo: &'static Pool, mut frames: Inbox) {
+fn read(silo: &Held<Pool>, mut frames: Inbox) {
+    let silo = silo.clone();
     tokio::spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =
             poll_fn(|cx| TokioChannels::poll_recv(&mut frames, cx)).await
         {
+            let client = Client::new(&silo);
             tokio::spawn(async move {
-                let taken = Client::new(silo).receive(from, frame).await;
+                let taken = client.receive(from, frame).await;
                 let _sender_gone = TokioChannels::try_send(&receipt, taken.map(|()| None));
             });
         }
@@ -277,12 +279,12 @@ fn pool(left_hosts: bool, right_hosts: bool) -> (Client<Pool>, Client<Pool>) {
     let (to_right, right_frames) = TokioChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
     let (left, left_boot) = member(binding.clone(), LEFT, left_hosts, None, peers(), true);
-    let (right, right_boot) = member(binding, RIGHT, right_hosts, Some(left), peers(), true);
-    let _left_running = left_boot.start(left).unwrap();
-    let _right_running = right_boot.start(right).unwrap();
-    read(left, left_frames);
-    read(right, right_frames);
-    (Client::new(left), Client::new(right))
+    let (right, right_boot) = member(binding, RIGHT, right_hosts, Some(&left), peers(), true);
+    let left = left_boot.start(left).unwrap();
+    let right = right_boot.start(right).unwrap();
+    read(&left.handle(), left_frames);
+    read(&right.handle(), right_frames);
+    (left.client(), right.client())
 }
 
 async fn ask<M>(client: &Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
@@ -393,7 +395,8 @@ async fn replies_carry_the_trace_context_of_their_call() {
     let binding = Tokio::new(tokio::runtime::Handle::current());
     let (to_left, mut left_frames) = TokioChannels::channel(Capacity::Unbounded);
     let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)], true);
-    let _running = boot.start(silo).unwrap();
+    let running = boot.start(silo).unwrap();
+    let silo = &running.handle();
     let mut buf = [0; 16];
     let written = Encode::<u32>::encode(&Postcard, &7, &mut buf).unwrap();
     let key = buf[..written].to_vec();
@@ -452,7 +455,8 @@ async fn calls_with_silo_only_messages_from_other_silos_are_refused() {
     let binding = Tokio::new(tokio::runtime::Handle::current());
     let (to_left, mut left_frames) = TokioChannels::channel(Capacity::Unbounded);
     let (silo, boot) = member(binding, RIGHT, true, None, vec![(LEFT, to_left)], true);
-    let _running = boot.start(silo).unwrap();
+    let running = boot.start(silo).unwrap();
+    let silo = &running.handle();
     let mut buf = [0; 16];
     let written = Encode::<u32>::encode(&Postcard, &7, &mut buf).unwrap();
     let call = Frame {
@@ -571,11 +575,10 @@ async fn turns_on_other_silos_continue_the_trace_of_their_message() {
 async fn a_send_silo_in_a_cluster_needs_a_spawner() {
     let binding = Tokio::new(tokio::runtime::Handle::current());
     let (silo, boot) = member(binding.clone(), LEFT, true, None, Vec::new(), false);
+    let metrics = tokio::runtime::Handle::current().metrics();
+    let before = metrics.num_alive_tasks();
     assert_eq!(boot.start(silo).err(), Some(NotStarted::NoSpawner));
-    let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, Vec::new());
-    let claims = GrainId::<KitClaimsApi>::new(LEFT);
-    let asked = Client::new(silo).request(&claims, locate).now_or_never();
-    assert!(matches!(asked, Some(Err(_))), "a grain started");
+    assert_eq!(metrics.num_alive_tasks(), before, "a grain started");
 
     let (silo, boot) = member(binding, LEFT, true, None, Vec::new(), true);
     assert!(boot.start(silo).is_ok());

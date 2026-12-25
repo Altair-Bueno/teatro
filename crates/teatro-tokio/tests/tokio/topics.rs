@@ -56,6 +56,7 @@ use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -398,9 +399,9 @@ fn member(
     binding: Tokio,
     me: KitPeer,
     role: Role,
-    shared: Option<&'static Pool>,
+    shared: Option<&Pool>,
     peers: Vec<(KitPeer, Frames)>,
-) -> (&'static Pool, Boot<Pool>) {
+) -> (Pool, Boot<Pool>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let listener_store = share(shared.map(|other| &other.listener_store), || {
@@ -446,7 +447,7 @@ fn member(
     };
     let chatter = ChatterHosts::new(&mut boot, role);
     let network = shared::network(&mut boot, joining);
-    let silo: &'static Pool = Box::leak(Box::new(Pool {
+    let silo = Pool {
         binding,
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
@@ -480,19 +481,21 @@ fn member(
         peer_subscriber_store,
         claims,
         network: Some(network),
-    }));
+    };
     (silo, boot)
 }
 
 /// Deliver every frame arriving on `frames` to `silo`. Aborting the task cuts
 /// the silo off, as when its process exits: links to it refuse frames.
-fn read(silo: &'static Pool, mut frames: Inbox) -> JoinHandle<()> {
+fn read(silo: &Held<Pool>, mut frames: Inbox) -> JoinHandle<()> {
+    let silo = silo.clone();
     tokio::spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =
             poll_fn(|cx| TokioChannels::poll_recv(&mut frames, cx)).await
         {
+            let client = Client::new(&silo);
             tokio::spawn(async move {
-                let taken = Client::new(silo).receive(from, frame).await;
+                let taken = client.receive(from, frame).await;
                 let _sender_gone = TokioChannels::try_send(&receipt, taken.map(|()| None));
             });
         }
@@ -506,12 +509,12 @@ fn pool() -> (Client<Pool>, Client<Pool>) {
     let (to_right, right_frames) = TokioChannels::channel(Capacity::Unbounded);
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
     let (left, left_boot) = member(binding.clone(), LEFT, Role::Whole, None, peers());
-    let (right, right_boot) = member(binding, RIGHT, Role::Whole, Some(left), peers());
-    let _left_running = left_boot.start(left).unwrap();
-    let _right_running = right_boot.start(right).unwrap();
-    read(left, left_frames);
-    read(right, right_frames);
-    (Client::new(left), Client::new(right))
+    let (right, right_boot) = member(binding, RIGHT, Role::Whole, Some(&left), peers());
+    let left = left_boot.start(left).unwrap();
+    let right = right_boot.start(right).unwrap();
+    read(&left.handle(), left_frames);
+    read(&right.handle(), right_frames);
+    (left.client(), right.client())
 }
 
 async fn ask<M>(client: &Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
@@ -611,16 +614,15 @@ async fn silos_pass_items_on_to_types_of_subscriber_they_do_not_know() {
     let peers = || vec![(LEFT, to_left.clone()), (RIGHT, to_right.clone())];
 
     let (old, old_boot) = member(binding.clone(), RIGHT, Role::Streaming, None, peers());
-    let _old_running = old_boot.start(old).unwrap();
-    read(old, right_frames);
-    let old_silo = old;
-    let old = &Client::new(old);
+    let old_silo = old_boot.start(old).unwrap().handle();
+    read(&old_silo, right_frames);
+    let old = &Client::new(&old_silo);
     say(old, 7, 1).await;
 
-    let (new, new_boot) = member(binding, LEFT, Role::Listening, Some(old_silo), peers());
-    let _new_running = new_boot.start(new).unwrap();
-    read(new, left_frames);
-    let new = &Client::new(new);
+    let (new, new_boot) = member(binding, LEFT, Role::Listening, Some(&old_silo), peers());
+    let new_running = new_boot.start(new).unwrap();
+    read(&new_running.handle(), left_frames);
+    let new = &new_running.client();
     assert!(eventually(|| async { ask(new, 1, Listen { stream: 7 }).await == Ok(true) }).await);
 
     say(old, 7, 2).await;
@@ -677,13 +679,18 @@ async fn items_published_while_no_silo_runs_their_subscribers_arrive_later() {
         ]
     };
     let (left, left_boot) = member(binding.clone(), LEFT, Role::Relaying, None, peers());
-    let (right, right_boot) = member(binding.clone(), RIGHT, Role::Listening, Some(left), peers());
-    let _left_running = left_boot.start(left).unwrap();
+    let (right, right_boot) = member(
+        binding.clone(),
+        RIGHT,
+        Role::Listening,
+        Some(&left),
+        peers(),
+    );
+    let shared = left_boot.start(left).unwrap().handle();
     let right_running = right_boot.start(right).unwrap();
-    read(left, left_frames);
-    let right_reading = read(right, right_frames);
-    let shared = left;
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    read(&shared, left_frames);
+    let right_reading = read(&right_running.handle(), right_frames);
+    let (left, right) = (&Client::new(&shared), &right_running.client());
     assert!(eventually(|| async { ask(right, 1, Listen { stream: 9 }).await == Ok(true) }).await);
     say(left, 9, 1).await;
     assert!(eventually(|| async { heard(right, 1).await == [(10, 1)] }).await);
@@ -694,10 +701,10 @@ async fn items_published_while_no_silo_runs_their_subscribers_arrive_later() {
     say(left, 9, 2).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let (third, third_boot) = member(binding, THIRD, Role::Listening, Some(shared), peers());
-    let _third_running = third_boot.start(third).unwrap();
-    read(third, third_frames);
-    let third = &Client::new(third);
+    let (third, third_boot) = member(binding, THIRD, Role::Listening, Some(&shared), peers());
+    let third_running = third_boot.start(third).unwrap();
+    read(&third_running.handle(), third_frames);
+    let third = &third_running.client();
     assert!(eventually(|| async { heard(third, 1).await.contains(&(10, 1)) }).await);
     let mut arrived = false;
     for _ in 0..4 {

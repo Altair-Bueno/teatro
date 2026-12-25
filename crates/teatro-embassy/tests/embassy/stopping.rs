@@ -48,7 +48,7 @@ async fn scenario(spawner: Spawner, done: Sender<()>) {
         let host = HostConfig::default;
         let (kit, running) = Kit::running(binding, host(), host());
         let grain = GrainId::<CounterApi>::new(1);
-        let asked = Client::new(kit).request_local(&grain, Add(turn)).await;
+        let asked = Client::new(&kit).request_local(&grain, Add(turn)).await;
         assert_eq!(asked.unwrap().reply().await, Ok(turn));
         let drained = running.stop(DrainConfig::default()).await;
         assert_eq!(drained, Drained::default());

@@ -123,9 +123,9 @@ macro_rules! suite {
             use teatro_silo::Boot;
             use teatro_silo::Capacity;
             use teatro_silo::Channels;
-            use teatro_silo::Client;
             use teatro_silo::Cx;
             use teatro_silo::HandedOut;
+            use teatro_silo::Held;
             use teatro_silo::Host;
             use teatro_silo::HostConfig;
             use teatro_silo::Loss;
@@ -201,7 +201,7 @@ macro_rules! suite {
                     _: Publish<Chatter>,
                     cx: &mut PublisherCx,
                 ) -> impl Future<Output = Result<(), NoReply>> {
-                    given_up::<TopicApi<Chatter>, Publish<Chatter>, _>(cx.share_silo(), Loss::Lost);
+                    given_up::<TopicApi<Chatter>, Publish<Chatter>, _>(&cx.share_silo(), Loss::Lost);
                     ready(Err(NoReply))
                 }
             }
@@ -239,9 +239,9 @@ macro_rules! suite {
                     &self.config
                 }
 
-                fn undelivered(&'static self, lost: &Undeliverable<PeerOf<Self>>) {
+                fn undelivered(silo: &Held<Self>, lost: &Undeliverable<PeerOf<Self>>) {
                     let told = (lost.header.interface, lost.header.message, lost.loss);
-                    let _nobody_listens = TokioChannels::try_send(&self.told, told);
+                    let _nobody_listens = TokioChannels::try_send(&silo.told, told);
                 }
             }
 
@@ -260,14 +260,14 @@ macro_rules! suite {
                 host: impl FnOnce(&mut Boot<Fed>, Host<TopicApi<Chatter>, Fed>) -> Hosts,
             ) -> (
                 Boot<Fed>,
-                &'static Fed,
+                Fed,
                 <TokioChannels as Channels>::Receiver<Told>,
             ) {
                 let (told, hears) = TokioChannels::channel(Capacity::Unbounded);
                 let mut boot = Boot::new();
                 let publisher = $flavor::pin_all(&mut boot, HostConfig::default(), Unconfirmed);
                 let (chatter, listening) = host(&mut boot, publisher);
-                let silo: &'static Fed = Box::leak(Box::new(Fed {
+                let silo = Fed {
                     told,
                     binding,
                     config: SiloConfig::default(),
@@ -279,7 +279,7 @@ macro_rules! suite {
                     ),
                     chatter,
                     listening,
-                }));
+                };
                 (boot, silo, hears)
             }
 
@@ -292,8 +292,8 @@ macro_rules! suite {
 
             async fn hands_out(binding: $binding) {
                 let (boot, silo, _hears) = fed(binding, lasting);
-                let _running = boot.start(silo).unwrap();
-                let client = Client::new(silo);
+                let running = boot.start(silo).unwrap();
+                let (silo, client) = (&running.handle(), running.client());
                 let listener = GrainId::<ListenerApi>::new(1);
                 let listen = client.$request(&listener, Listen { stream: 5 }).await.unwrap();
                 assert_eq!(listen.reply().await, Ok(true));
@@ -319,9 +319,9 @@ macro_rules! suite {
 
             async fn reports_what_the_source_did_not_take(binding: $binding) {
                 let (boot, silo, mut hears) = fed(binding, lasting);
-                let _running = boot.start(silo).unwrap();
+                let running = boot.start(silo).unwrap();
                 let stream = GrainId::<TopicApi<Chatter>>::new(5);
-                let posted = Client::new(silo).$post(&stream, Publish(42)).await;
+                let posted = running.client().$post(&stream, Publish(42)).await;
                 assert!(posted.is_ok());
                 let told = TokioChannels::recv(&mut hears);
                 let told = tokio::time::timeout(Duration::from_secs(10), told).await;

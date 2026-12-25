@@ -14,8 +14,9 @@ use crate::pool;
 fn blocking_work_runs_on_the_thread_of_the_silo() {
     let (binding, tasks) = Embassy::<4, 16>::new();
     let config = PoolConfig::builder().members(NonZeroUsize::MIN).build();
-    let (mut client, _running) = Quarry::start(binding, config);
+    let running = Quarry::start(binding, config).unwrap();
     pool::run(tasks, async move {
+        let mut client = running.client();
         let here = thread::current().id();
         let there = client.blocking(|| thread::current().id()).await;
         assert_eq!(there, Ok(here));

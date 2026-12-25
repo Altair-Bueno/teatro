@@ -129,6 +129,7 @@ where
             return Ok(Err(Refused));
         }
         let started = silo.binding().now();
+        let held = silo.clone();
         let settled = Box::pin(async move {
             let fate = match answer.await {
                 Ok(Ok(())) => Fate::Arrived,
@@ -137,8 +138,8 @@ where
                 Ok(Err(Declined::Fenced(lapse_in))) => Fate::Fenced(lapse_in),
                 Ok(Err(Declined::Unknown)) | Err(_) => Fate::Unknown,
             };
-            let elapsed = silo.binding().now().saturating_sub(started);
-            Client::new(silo).settle(to, kept, fate, elapsed).await;
+            let elapsed = held.binding().now().saturating_sub(started);
+            Client::new(&held).settle(to, kept, fate, elapsed).await;
         });
         Ok(silo.binding().offer(settled).await.map_err(|_task| Refused))
     }

@@ -145,6 +145,7 @@ macro_rules! suite {
             use teatro::system::TopicApi;
             use teatro_silo::Boot;
             use teatro_silo::Client;
+            use teatro_silo::Held;
             use teatro_silo::Host;
             use teatro_silo::Silo;
             use teatro_silo::SiloConfig;
@@ -300,7 +301,7 @@ macro_rules! suite {
                 $($routes)*
             });
 
-            fn node(binding: $binding) -> &'static Node {
+            fn node(binding: $binding) -> Held<Node> {
                 let mut boot = Boot::new();
                 let stored = StoredConfig::default;
                 let (chatter, listening, echoing) =
@@ -309,7 +310,7 @@ macro_rules! suite {
                         .subscriber::<ListenerApi, Echoed>(stored())
                         .finish();
                 let quiet = $flavor::topic(&mut boot, TopicConfig::default(), MemoryStores).finish();
-                let node: &'static Node = Box::leak(Box::new(Node {
+                let node = Node {
                     binding,
                     config: SiloConfig::default(),
                     spawner: $flavor::spawner(&mut boot, Default::default()),
@@ -321,12 +322,12 @@ macro_rules! suite {
                     lamps: $flavor::host_stored(&mut boot, stored(), MemoryStores),
                     lamp_reminders: $flavor::host_reminders(&mut boot, RemindersConfig::default(), teatro_silo::MemoryStores),
                     clock: $flavor::clock(&mut boot, teatro_silo::ClockConfig::default()),
-                }));
-                assert!(boot.start(node).is_ok(), "the binding refused a grain");
-                node
+                };
+                let running = boot.start(node).unwrap();
+                running.handle()
             }
 
-            async fn exercise(node: &'static Node) {
+            async fn exercise(node: &Held<Node>) {
                 let client = Client::new(node);
                 let listen = client
                     .$request(&GrainId::<ListenerApi>::new(1), Listen { stream: 5 })
@@ -363,7 +364,7 @@ macro_rules! suite {
                 assert!(eventually(stored).await, "the grain was never stored");
             }
 
-            async fn dim(node: &'static Node) {
+            async fn dim(node: &Held<Node>) {
                 let client = Client::new(node);
                 let lamp = GrainId::<LampApi>::new(3);
                 let lit = client.$request(&lamp, Light).await.unwrap();
@@ -407,11 +408,11 @@ suite!(
     });,
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_topic_delivers_and_its_grains_are_stored() {
-        exercise(node(teatro_tokio::Tokio::current().unwrap())).await;
+        exercise(&node(teatro_tokio::Tokio::current().unwrap())).await;
     },
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_stored_grain_with_a_private_interface_takes_its_reminder() {
-        dim(node(teatro_tokio::Tokio::current().unwrap())).await;
+        dim(&node(teatro_tokio::Tokio::current().unwrap())).await;
     }
 );
 
@@ -442,12 +443,12 @@ suite!(
     async fn a_topic_delivers_and_its_grains_are_stored() {
         let binding = teatro_tokio::TokioLocal::current().unwrap();
         let node = node(binding.clone());
-        binding.run_until(exercise(node)).await;
+        binding.run_until(exercise(&node)).await;
     },
     #[tokio::test]
     async fn a_stored_grain_with_a_private_interface_takes_its_reminder() {
         let binding = teatro_tokio::TokioLocal::current().unwrap();
         let node = node(binding.clone());
-        binding.run_until(dim(node)).await;
+        binding.run_until(dim(&node)).await;
     }
 );

@@ -36,6 +36,7 @@ use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::Flavor;
+use teatro_silo::Held;
 use teatro_silo::HostConfig;
 use teatro_silo::ReminderHosts;
 use teatro_silo::Responder;
@@ -71,19 +72,19 @@ type Answer = Responder<Tower, ClockApi<Shared>>;
 /// A [`Clock`] that a test can keep from its turns: once it was sent a
 /// channel, it waits for a word on it before each turn and after it, from the
 /// next turn on, until that channel closes.
-struct Held {
+struct HeldClock {
     clock: Clock<Shared, TokioChannels>,
     holds: mpsc::Receiver<mpsc::UnboundedReceiver<()>>,
     until: Option<mpsc::UnboundedReceiver<()>>,
 }
 
-impl fmt::Debug for Held {
+impl fmt::Debug for HeldClock {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.clock.fmt(f)
     }
 }
 
-impl Held {
+impl HeldClock {
     async fn wait(&mut self) {
         if let Some(until) = &mut self.until
             && until.recv().await.is_none()
@@ -93,18 +94,18 @@ impl Held {
     }
 }
 
-impl Grain for Held {
+impl Grain for HeldClock {
     type Interface = ClockApi<Shared>;
     type Error = NoReply;
 }
 
-impl Pinned for Held {}
+impl Pinned for HeldClock {}
 
 teatro_silo::tasks!(Tower {
-    pinned Held,
+    pinned HeldClock,
 });
 
-impl Dispatch<Turn, Answer> for Held {
+impl Dispatch<Turn, Answer> for HeldClock {
     type Mailbox = <ClockApi<Shared> as GrainInterface>::Request;
 
     fn access(request: &Self::Mailbox) -> Access {
@@ -210,7 +211,7 @@ fn rung(grain: u32, at: Duration) -> (WakeAt<Shared>, Ringing) {
 
 /// A silo whose clock holds one request and can be kept from its turns.
 struct Held1 {
-    silo: &'static Tower,
+    silo: Held<Tower>,
     running: Running<Tower>,
     keep: mpsc::Sender<mpsc::UnboundedReceiver<()>>,
 }
@@ -222,24 +223,24 @@ impl Held1 {
         let (keep, holds) = mpsc::channel(1);
         let mut boot = Boot::new();
         shared::drain_clock::<Tower>(&mut boot, config.retry);
-        let clock = Held {
+        let clock = HeldClock {
             clock: Clock::new(&config),
             holds,
             until: None,
         };
         let (ticks, _) = ticks();
-        let silo: &'static Tower = Box::leak(Box::new(Clocks {
+        let silo = Clocks {
             binding: Tokio::current().unwrap(),
             config: SiloConfig::builder().response_timeout(RESPONSE).build(),
             spawner: shared::spawner(&mut boot, HostConfig::default()),
             ticks: shared::pin_all(&mut boot, HostConfig::default(), ticks),
             clock: shared::pin_all(&mut boot, config.host, clock),
             reminders: ReminderHosts::nothing(),
-        }));
+        };
         let running = boot.start(silo);
         let running = running.expect("the binding refused a grain");
         Self {
-            silo,
+            silo: running.handle(),
             running,
             keep,
         }
@@ -260,13 +261,13 @@ fn hold(keep: &mpsc::Sender<mpsc::UnboundedReceiver<()>>) -> mpsc::UnboundedSend
 
 /// Send the clock of `silo` a request it does not need, which takes the room
 /// in its mailbox: `false` when it had none within the response timeout.
-async fn fill(silo: &'static Tower) -> bool {
+async fn fill(silo: &Held<Tower>) -> bool {
     let clock = GrainId::<ClockApi<Shared>>::new(());
     Client::new(silo).post(&clock, Slots).await.is_ok()
 }
 
 /// Ask the clock of `silo` to wake a grain.
-async fn ask(silo: &'static Tower, wake: WakeAt<Shared>) {
+async fn ask(silo: &Held<Tower>, wake: WakeAt<Shared>) {
     let clock = GrainId::<ClockApi<Shared>>::new(());
     let asked = Client::new(silo).request(&clock, wake).await;
     let taken = asked.expect("the clock had no room").reply().await;
@@ -274,7 +275,7 @@ async fn ask(silo: &'static Tower, wake: WakeAt<Shared>) {
 }
 
 /// How many grains the clock of `silo` holds an entry for.
-async fn slots(silo: &'static Tower) -> usize {
+async fn slots(silo: &Held<Tower>) -> usize {
     let clock = GrainId::<ClockApi<Shared>>::new(());
     let asked = Client::new(silo).request(&clock, Slots).await;
     let slots = asked.expect("the clock had no room").reply().await;
@@ -284,7 +285,7 @@ async fn slots(silo: &'static Tower) -> usize {
 /// Drain the silo, ending every telling of the grains behind `ringing`, and
 /// check that nothing is left behind.
 async fn drained_clean(held: Held1, mut ringing: Vec<Ringing>) {
-    let silo = held.silo;
+    let silo = held.silo.clone();
     let drain = pin!(held.running.drain(DrainConfig::default()));
     let answering = pin!(async {
         for ringing in &mut ringing {
@@ -298,7 +299,7 @@ async fn drained_clean(held: Held1, mut ringing: Vec<Ringing>) {
     let drain = drain.expect("the drain left the clock's grains behind");
     let drained = timeout(RESPONSE * 10, drain).await.ok();
     assert_eq!(drained, Some(Drained::default()), "the clock held it up");
-    assert_eq!(slots(silo).await, 0, "the clock kept a grain");
+    assert_eq!(slots(&silo).await, 0, "the clock kept a grain");
 }
 
 /// The shared clock whose mailbox stayed full for longer than the response
@@ -307,21 +308,21 @@ async fn drained_clean(held: Held1, mut ringing: Vec<Ringing>) {
 #[tokio::test(start_paused = true)]
 async fn a_shared_clock_whose_mailbox_stayed_full_wakes_its_grains() {
     let held = Held1::start();
-    let silo = held.silo;
+    let silo = held.silo.clone();
     let far = held.now() + RESPONSE * 1_000;
     let (wake, first) = rung(1, far);
-    ask(silo, wake).await;
+    ask(&silo, wake).await;
     // The grain of `asleep` keeps its entry: it is told again by the drain.
     let (wake, mut asleep) = rung(0, held.now());
-    ask(silo, wake).await;
+    ask(&silo, wake).await;
     drop(asleep.rings().await);
 
     let turns = hold(&held.keep);
     let clock = GrainId::<ClockApi<Shared>>::new(());
     let (wake, mut due) = rung(2, held.now());
-    assert!(Client::new(silo).post(&clock, wake).await.is_ok());
+    assert!(Client::new(&silo).post(&clock, wake).await.is_ok());
     // It has room once the clock took the deadline, which waits for its turn.
-    assert!(fill(silo).await);
+    assert!(fill(&silo).await);
     turns.send(()).expect("the clock is gone");
     // The sleeper, poked, asks what is due and finds no room.
     sleep(RESPONSE * 2).await;
@@ -329,7 +330,7 @@ async fn a_shared_clock_whose_mailbox_stayed_full_wakes_its_grains() {
     drop(due.rings().await);
 
     let (wake, mut later) = rung(3, held.now() + RETRY);
-    ask(silo, wake).await;
+    ask(&silo, wake).await;
     drop(later.rings().await);
 
     drained_clean(held, vec![asleep, first, due, later]).await;
@@ -353,17 +354,17 @@ enum Unheard {
 async fn drains_with_a_full_clock(unheard: Unheard) {
     for window in [None, Some(RESPONSE * 20)] {
         let held = Held1::start();
-        let silo = held.silo;
+        let silo = held.silo.clone();
         let (wake, mut ringing) = rung(1, held.now() + RESPONSE * 1_000);
-        ask(silo, wake).await;
+        ask(&silo, wake).await;
         // Once a second grain rang, the sleeper sleeps until the first is due.
         let (wake, mut asleep) = rung(0, held.now());
-        ask(silo, wake).await;
+        ask(&silo, wake).await;
         drop(asleep.rings().await);
         let turns = hold(&held.keep);
         if unheard == Unheard::Flush {
-            assert!(fill(silo).await);
-            assert!(fill(silo).await);
+            assert!(fill(&silo).await);
+            assert!(fill(&silo).await);
         }
 
         let drain = pin!(held.running.drain(DrainConfig { window }));
@@ -372,7 +373,7 @@ async fn drains_with_a_full_clock(unheard: Unheard) {
             if unheard != Unheard::Flush {
                 // It has room once the clock took what the drain sent it,
                 // which waits for its turn.
-                assert!(fill(silo).await);
+                assert!(fill(&silo).await);
                 turns.send(()).expect("the clock is gone");
                 told = Some((ringing.rings().await, asleep.rings().await));
             }
@@ -393,7 +394,7 @@ async fn drains_with_a_full_clock(unheard: Unheard) {
         let drain = waiting.expect("the drain left the clock's grains behind");
         let drained = timeout(RESPONSE * 10, drain).await.ok();
         assert_eq!(drained, Some(Drained::default()), "the clock held it up");
-        assert_eq!(slots(silo).await, 0, "the clock kept a grain");
+        assert_eq!(slots(&silo).await, 0, "the clock kept a grain");
     }
 }
 

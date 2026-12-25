@@ -452,6 +452,7 @@ const HOUR: Duration = Duration::from_secs(3600);
 
 impl Binding for Late {
     type Channels = TokioChannels;
+    type Handles = <TokioLocal as Binding>::Handles;
     type Sleep = <TokioLocal as Binding>::Sleep;
 
     fn now(&self) -> Duration {

@@ -65,6 +65,7 @@ use teatro_silo::ClockConfig;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -368,6 +369,7 @@ struct Dropping {
 
 impl Binding for Dropping {
     type Channels = TokioChannels;
+    type Handles = <Tokio as Binding>::Handles;
     type Sleep = <Tokio as Binding>::Sleep;
 
     fn now(&self) -> Duration {
@@ -458,15 +460,15 @@ teatro_silo::tasks!(Node {
 
 /// Start a silo on the runtime of the current context.
 fn node(tasks: Option<mpsc::UnboundedSender<AbortHandle>>) -> Client<Node> {
-    Client::new(started(tasks).0)
+    started(tasks).client()
 }
 
 /// [`node`], with what drains it.
-fn started(tasks: Option<mpsc::UnboundedSender<AbortHandle>>) -> (&'static Node, Running<Node>) {
+fn started(tasks: Option<mpsc::UnboundedSender<AbortHandle>>) -> Running<Node> {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let members = || PoolConfig::builder().members(NonZeroUsize::MIN).build();
-    let silo: &'static Node = Box::leak(Box::new(Node {
+    let silo = Node {
         binding: Dropping {
             tokio: Tokio::current().unwrap(),
             tasks,
@@ -483,8 +485,8 @@ fn started(tasks: Option<mpsc::UnboundedSender<AbortHandle>>) -> (&'static Node,
         dud_sparks: shared::host_stateless::<DudSpark, _>(&mut boot, config()),
         dud_pool: shared::pool::<DudMember, _>(&mut boot, members(), [KEY]),
         clock: shared::clock(&mut boot, ClockConfig::default()),
-    }));
-    (silo, boot.start(silo).unwrap())
+    };
+    boot.start(silo).unwrap()
 }
 
 async fn ask<I, M>(client: &Client<Node>, msg: M) -> Result<M::Reply, CallError>
@@ -535,7 +537,7 @@ impl Silo for Hooked {
         Some(&self.network)
     }
 
-    fn undelivered(&'static self, _: &Undeliverable<KitPeer>) {
+    fn undelivered(_: &Held<Self>, _: &Undeliverable<KitPeer>) {
         panic!("{PANIC}");
     }
 }
@@ -565,15 +567,15 @@ fn hooked() -> Client<Hooked> {
         directory: shared::pin_all(&mut boot, config(), KitDirectory::new(ME)),
     };
     let network = shared::network(&mut boot, joining);
-    let silo: &'static Hooked = Box::leak(Box::new(Hooked {
+    let silo = Hooked {
         binding: Tokio::current().unwrap(),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, config()),
         claims,
         network,
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    Client::new(silo)
+    };
+    let running = boot.start(silo).unwrap();
+    running.client()
 }
 
 /// The header of a message to a grain that no silo here hosts.
@@ -673,8 +675,9 @@ async fn drain() {
         at: Some(Duration::from_secs(3600)),
         wake: Box::new(Bomb),
     };
-    let (silo, running) = started(None);
-    let asked = Client::new(silo)
+    let running = started(None);
+    let asked = running
+        .client()
         .request_local(&GrainId::<ClockApi<Shared>>::new(()), wake)
         .await;
     let Ok(kept) = asked else {

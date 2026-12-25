@@ -170,15 +170,15 @@ fn pool(members: usize, mailbox: Capacity) -> PoolConfig {
 
 fn start(config: SiloConfig, pool: PoolConfig) -> (Client<Mines>, Running<Mines>) {
     let mut boot = Boot::new();
-    let silo: &'static Mines = Box::leak(Box::new(Mines {
+    let silo = Mines {
         binding: Tokio::current().unwrap(),
         config,
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         pool: shared::blocking(&mut boot, pool),
         miners: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-    }));
-    let running = boot.start(silo);
-    (Client::new(silo), running.unwrap())
+    };
+    let running = boot.start(silo).unwrap();
+    (running.client(), running)
 }
 
 async fn work<T: Send + 'static>(
@@ -257,7 +257,8 @@ async fn as_many_pieces_of_work_run_at_once_on_a_local_silo_too() {
     let binding = TokioLocal::current().unwrap();
     let driver = binding.clone();
     let test = async move {
-        let (client, _running) = Quarry::start(binding, pool(2, Capacity::Unbounded));
+        let running = Quarry::start(binding, pool(2, Capacity::Unbounded)).unwrap();
+        let client = running.client();
         let (events, heard) = unbounded_channel();
         let [(a, one), (b, two), (c, three)] = [0, 1, 2].map(|n| held(n, &events));
         let [mut first, mut second, mut third] = [client.clone(), client.clone(), client];

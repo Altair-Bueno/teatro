@@ -156,7 +156,7 @@ async fn greet_until_refused(client: &Client<Inn>, first: u8) -> CallError {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stopped_silos_drop_grains_on_every_thread_and_refuse_every_client() {
     let mut boot = Boot::new();
-    let silo: &'static Inn = Box::leak(Box::new(Inn {
+    let silo = Inn {
         binding: Tokio::current().unwrap(),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
@@ -166,9 +166,9 @@ async fn stopped_silos_drop_grains_on_every_thread_and_refuse_every_client() {
             HostConfig::default(),
             MemoryStore::<Guest>::default(),
         ),
-    }));
+    };
     let running = boot.start(silo).unwrap();
-    let client = &Client::new(silo);
+    let client = &running.client();
     let (dropping, drops) = mpsc::channel();
     let kept = (0..=LINGERING).map(|key| {
         let trace = Trace(dropping.clone());

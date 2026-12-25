@@ -33,6 +33,7 @@ use teatro_silo::Client;
 use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
 use teatro_silo::ClockFlavor;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
@@ -233,20 +234,18 @@ route!(ClockApi<K> => clock);
 
 impl<B> MakesTask<PinnedJob<Ticks, Self>, Shared> for Clocks<B, Shared>
 where
-    B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> + Send + Sync,
+    B: Spawn + Send + Sync,
+    B: Binding<Channels = TokioChannels, Handles = <Tokio as Binding>::Handles, Sleep: Send>,
 {
     fn task(job: PinnedJob<Ticks, Self>) -> SendTask {
         Box::pin(job.run())
     }
 }
 
-fn local_clocks(
-    binding: TokioLocal,
-    reminders: bool,
-) -> (&'static Clocks<TokioLocal, Local>, Seen) {
+fn local_clocks(binding: TokioLocal, reminders: bool) -> (Held<Clocks<TokioLocal, Local>>, Seen) {
     let (ticks, seen) = ticks();
     let mut boot = Boot::new();
-    let silo = Box::leak(Box::new(Clocks {
+    let silo = Clocks {
         binding,
         config: SiloConfig::default(),
         spawner: local::spawner(&mut boot, HostConfig::default()),
@@ -257,22 +256,26 @@ fn local_clocks(
         } else {
             ReminderHosts::nothing()
         },
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    (silo, seen)
+    };
+    let running = boot.start(silo).unwrap();
+    (running.handle(), seen)
 }
 
-fn shared_clocks(binding: Tokio, reminders: bool) -> (&'static Clocks<Tokio, Shared>, Seen) {
+fn shared_clocks(binding: Tokio, reminders: bool) -> (Held<Clocks<Tokio, Shared>>, Seen) {
     shared_clocks_with(binding, reminders.then(RemindersConfig::default).as_ref())
 }
 
-fn shared_clocks_with<B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> + Send + Sync>(
+fn shared_clocks_with<B>(
     binding: B,
     reminders: Option<&RemindersConfig>,
-) -> (&'static Clocks<B, Shared>, Seen) {
+) -> (Held<Clocks<B, Shared>>, Seen)
+where
+    B: Spawn + Send + Sync,
+    B: Binding<Channels = TokioChannels, Handles = <Tokio as Binding>::Handles, Sleep: Send>,
+{
     let (ticks, seen) = ticks();
     let mut boot = Boot::new();
-    let silo = Box::leak(Box::new(Clocks {
+    let silo = Clocks {
         binding,
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
@@ -281,9 +284,9 @@ fn shared_clocks_with<B: Spawn + Binding<Channels = TokioChannels, Sleep: Send> 
         reminders: reminders.map_or_else(ReminderHosts::nothing, |reminders| {
             shared::host_reminders(&mut boot, *reminders, MemoryStores)
         }),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    (silo, seen)
+    };
+    let running = boot.start(silo).unwrap();
+    (running.handle(), seen)
 }
 
 fn reminder(name: &'static str) -> GrainId<SetReminderApi<TickApi>> {
@@ -319,7 +322,7 @@ async fn wait(secs: f64) {
 #[tokio::test(start_paused = true)]
 async fn local_reminders_fire_until_replaced_or_stopped() {
     let (silo, mut seen) = local_clocks(TokioLocal::current().unwrap(), true);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     silo.binding()
         .run_until(async {
             start(client, "beat", every(1, Some(1))).await;
@@ -345,7 +348,7 @@ async fn local_reminders_fire_until_replaced_or_stopped() {
 #[tokio::test(start_paused = true)]
 async fn shared_reminders_fire_until_stopped() {
     let (silo, mut seen) = shared_clocks(Tokio::current().unwrap(), true);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     start(client, "beat", every(1, Some(1))).await;
     start(client, "once", every(2, None)).await;
     wait(3.5).await;
@@ -358,7 +361,7 @@ async fn shared_reminders_fire_until_stopped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_reminders_fire_on_a_multi_thread_runtime() {
     let (silo, mut seen) = shared_clocks(Tokio::current().unwrap(), true);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     let fast = Start::new(Schedule::every(Duration::from_millis(10)), Tick.into());
     start(client, "beat", fast).await;
     let mut waited = 0;
@@ -377,7 +380,7 @@ async fn shared_reminders_fire_on_a_multi_thread_runtime() {
 #[tokio::test(start_paused = true)]
 async fn missed_ticks_collapse_into_one_delivery() {
     let (silo, mut seen) = shared_clocks(Tokio::current().unwrap(), true);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     start(client, "beat", every(1, Some(1))).await;
     tokio::time::advance(Duration::from_secs(10)).await;
     wait(0.5).await;
@@ -393,7 +396,7 @@ fn local_silos_are_built_and_called_before_the_set_runs() {
         .build()
         .unwrap();
     let (silo, _seen) = local_clocks(TokioLocal::new(runtime.handle().clone()), false);
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     let called = client.request_local(&GrainId::<TickApi>::new(1), Tick);
     let reply = runtime.block_on(
         silo.binding()
@@ -410,7 +413,7 @@ fn clients_outside_the_runtime_await_replies() {
         .build()
         .unwrap();
     let (silo, _seen) = shared_clocks(Tokio::new(runtime.handle().clone()), false);
-    let client = Client::new(silo);
+    let client = Client::new(&silo);
     let replies = std::thread::spawn(move || {
         (0..3)
             .map(|_| {
@@ -434,6 +437,7 @@ struct Lagging {
 
 impl Binding for Lagging {
     type Channels = TokioChannels;
+    type Handles = <Tokio as Binding>::Handles;
     type Sleep = tokio::time::Sleep;
 
     fn now(&self) -> Duration {
@@ -470,7 +474,7 @@ async fn ticks_by_the_clock(pacing: Pacing) -> u32 {
     };
     let reminders = RemindersConfig::builder().pacing(pacing).build();
     let (silo, mut seen) = shared_clocks_with(binding, Some(&reminders));
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     start(client, "beat", every(10, Some(10))).await;
     wait(35.0).await;
     seen.now()
