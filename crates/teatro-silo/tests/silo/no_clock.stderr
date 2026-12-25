@@ -1,0 +1,13 @@
+error: reminders wait on the clock of the silo: give it the field `clock: clock`, or `clock: clock by` a part that hosts your own
+ --> tests/silo/no_clock.rs:9:30
+  |
+9 |         greetings: reminders HelloApi in MemoryStores,
+  |                              ^^^^^^^^
+
+warning: unused import: `grains::*`
+ --> tests/silo/no_clock.rs:4:5
+  |
+4 | use grains::*;
+  |     ^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

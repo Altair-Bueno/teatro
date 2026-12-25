@@ -1,0 +1,373 @@
+//! Silos of `silo!` with topics, reminders, a clock and a pool for blocking
+//! work.
+
+use alloc::rc::Rc;
+use core::future::Future;
+use core::future::ready;
+use core::num::NonZeroUsize;
+use core::time::Duration;
+use std::sync::mpsc;
+
+use teatro::Activation;
+use teatro::Anywhere;
+use teatro::Grain;
+use teatro::Interfaces;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
+use teatro::NoReply;
+use teatro::messaging::LocalBlocking;
+use teatro::system::Delivery;
+use teatro::system::LocalSetReminder;
+use teatro::system::LocalSubscriptions;
+use teatro::system::Loss;
+use teatro::system::Publish;
+use teatro::system::ReminderName;
+use teatro::system::Schedule;
+use teatro::system::Topic;
+use teatro::system::TopicApi;
+use teatro_fixtures::eventually;
+use teatro_silo::Cx;
+use teatro_silo::binding::Flavor;
+use teatro_silo::binding::SpawnLocal;
+use teatro_silo::lifecycle::Boot;
+use teatro_silo::lifecycle::DrainConfig;
+use teatro_silo::part;
+use teatro_silo::part::Blocking;
+use teatro_silo::part::Clock;
+use teatro_silo::part::Part;
+use teatro_silo::part::Reminders;
+use teatro_silo::part::Sourced;
+use teatro_silo::part::Stored;
+use teatro_silo::part::Undelivered;
+use teatro_silo::silo::Route;
+use teatro_silo::silo::Silo;
+use teatro_silo::store::MemoryStore;
+use teatro_silo::store::MemoryStores;
+use teatro_silo::store::Stores;
+use teatro_silo::topic::given_up;
+use teatro_tokio::Tokio;
+use teatro_tokio::TokioLocal;
+
+use super::ask;
+
+/// A topic of numbers, about a number.
+macro_rules! topic {
+    ($topic:ident $namespace:literal) => {
+        enum $topic {}
+
+        impl Topic for $topic {
+            const NAMESPACE: &'static str = $namespace;
+            type Key = u32;
+            type Item = u32;
+        }
+    };
+}
+
+topic!(Chatter "described.chatter");
+topic!(Quiet "described.quiet");
+topic!(News "described.news");
+
+/// Hears what is said, and dims itself some time after it is lit.
+#[teatro::interface(
+    name = "described.listener",
+    version = 1,
+    key = u32,
+    placement = Anywhere,
+    derive(Clone),
+    mailbox(derive(Clone)),
+)]
+trait ListenerApi {
+    fn listen(stream: u32) -> bool;
+    fn light();
+    #[query]
+    fn heard_all() -> Vec<(&'static str, u32)>;
+    #[callback]
+    fn heard(context: (), item: u32);
+    #[callback]
+    fn echoed(context: (), item: u32);
+}
+
+#[teatro::interface(private, derive(Clone), mailbox(derive(Clone)))]
+trait ListenerReminders {
+    #[message(name = "described.listener.dim")]
+    fn dim();
+}
+
+#[derive(Debug, Default, Clone, LocalDispatch, Interfaces)]
+#[interfaces(ListenerReminders)]
+struct Listener(Vec<(&'static str, u32)>);
+
+impl Grain for Listener {
+    type Interface = ListenerApi;
+    type Error = NoReply;
+}
+
+impl teatro::Virtual for Listener {}
+
+impl Listener {
+    fn note(&mut self, how: &'static str, item: u32) {
+        self.0.push((how, item));
+        self.0.sort_unstable();
+    }
+}
+
+/// Declares a message that brings the items of topics, and how it is noted.
+macro_rules! delivered {
+    ($message:ident $how:literal: $($topic:ident)*) => {
+        impl From<((), u32)> for $message {
+            fn from((context, item): ((), u32)) -> Self {
+                Self { context, item }
+            }
+        }
+
+        $(impl Delivery<$topic> for $message {
+            type Context = ();
+        })*
+
+        impl<C> LocalHandle<$message, C> for Listener {
+            fn handle(
+                &mut self,
+                message: $message,
+                _: &mut C,
+            ) -> impl Future<Output = Result<(), NoReply>> {
+                self.note($how, message.item);
+                ready(Ok(()))
+            }
+        }
+    };
+}
+
+delivered!(Heard "heard": Chatter News);
+delivered!(Echoed "echoed": Chatter);
+
+impl<C> LocalHandle<Listen, C> for Listener
+where
+    C: Activation<Interface = ListenerApi>
+        + LocalSubscriptions<Chatter, ListenerApi, Heard>
+        + LocalSubscriptions<Chatter, ListenerApi, Echoed>,
+{
+    async fn handle(&mut self, Listen { stream }: Listen, cx: &mut C) -> Result<bool, NoReply> {
+        let me = cx.id().clone();
+        let heard =
+            LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, ())
+                .await;
+        let echoed =
+            LocalSubscriptions::<Chatter, ListenerApi, Echoed>::subscribe(cx, &stream, &me, ())
+                .await;
+        Ok(heard.is_ok() && echoed.is_ok())
+    }
+}
+
+impl<C: LocalSetReminder<Self>> LocalHandle<Light, C> for Listener {
+    async fn handle(&mut self, _: Light, cx: &mut C) -> Result<(), NoReply> {
+        let soon = Schedule::once(Duration::from_millis(1));
+        cx.remind(ReminderName::new("dim"), soon, Dim).await?;
+        Ok(())
+    }
+}
+
+impl<C> LocalHandle<Dim, C> for Listener {
+    fn handle(&mut self, _: Dim, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        self.note("dimmed", 0);
+        ready(Ok(()))
+    }
+}
+
+impl<C> LocalQuery<HeardAll, C> for Listener {
+    fn query(
+        &self,
+        _: HeardAll,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Vec<(&'static str, u32)>, NoReply>> {
+        ready(Ok(self.0.clone()))
+    }
+}
+
+/// Publishes to a source that takes nothing, and has the silo report it.
+#[derive(Debug, Clone, LocalDispatch)]
+struct Unconfirmed;
+
+impl Grain for Unconfirmed {
+    type Interface = TopicApi<News>;
+    type Error = NoReply;
+}
+
+impl teatro::Pinned for Unconfirmed {}
+
+impl<S: Route<TopicApi<News>>> LocalQuery<Publish<News>, Cx<S, TopicApi<News>>> for Unconfirmed {
+    fn query(
+        &self,
+        _: Publish<News>,
+        cx: &mut Cx<S, TopicApi<News>>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        given_up::<TopicApi<News>, Publish<News>, _>(cx.silo(), Loss::Lost);
+        ready(Err(NoReply))
+    }
+}
+
+/// Stores that say they outlive the silo, as those on a server do.
+#[derive(Debug, Clone, Copy)]
+struct Lasting;
+
+impl<G: teatro::Virtual> Stores<G> for Lasting
+where
+    MemoryStore<G>: Default,
+{
+    type Grain = MemoryStore<G>;
+
+    fn grain(&self) -> MemoryStore<G> {
+        MemoryStore::default()
+    }
+}
+
+/// A part of the test's own that opens the clock.
+#[derive(Debug)]
+struct Ticking;
+
+impl<S: Silo, F: Flavor> Part<S, F> for Ticking
+where
+    Clock: Part<S, F>,
+{
+    type Grain = ();
+    type Hosted = <Clock as Part<S, F>>::Hosted;
+
+    fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
+        Part::<S, F>::open(Clock::default(), boot)
+    }
+}
+
+teatro_silo::silo! {
+    /// A field of every kind that a silo alone can use, and one that is not
+    /// there, whose codec does not exist.
+    #[derive(Debug)]
+    struct House on Tokio {
+        clock: clock by Ticking,
+        listeners: stored ListenerApi as Listener in MemoryStores,
+        dimming: reminders ListenerApi in MemoryStores,
+        chatter: topic Chatter to [ListenerApi with Heard, ListenerApi with Echoed] in MemoryStores,
+        quiet: topic Quiet in MemoryStores,
+        news: sourced News => Unconfirmed to [ListenerApi with Heard] in Lasting,
+        lost: undelivered,
+        #[cfg(any())]
+        outbox: channel in NoSuchCodec,
+    }
+}
+
+teatro_silo::silo! {
+    /// The same on a binding in a type parameter, without the last field.
+    struct Cabin<B> where B: SpawnLocal, on local B {
+        clock: clock by Ticking,
+        listeners: stored ListenerApi as Listener in MemoryStores,
+        dimming: reminders ListenerApi in MemoryStores,
+        chatter: topic Chatter to [ListenerApi with Heard, ListenerApi with Echoed] in MemoryStores,
+        quiet: topic Quiet in MemoryStores,
+        news: sourced News => Unconfirmed to [ListenerApi with Heard] in Lasting,
+        lost: undelivered,
+    }
+}
+
+/// Fills a silo with those fields.
+macro_rules! filled {
+    ($silo:ident, $tell:ident) => {
+        $silo {
+            clock: Ticking,
+            listeners: Stored::new(MemoryStores),
+            dimming: Reminders::new(MemoryStores),
+            chatter: part::Topic::new(MemoryStores),
+            quiet: part::Topic::new(MemoryStores),
+            news: Sourced::new(Unconfirmed, Lasting),
+            lost: Undelivered::new(move |lost| {
+                let _hung_up = $tell.send(lost.loss);
+            }),
+        }
+    };
+}
+
+/// Uses every field of such a silo.
+macro_rules! exercise {
+    ($client:expr, $told:ident) => {
+        let client = $client;
+        assert_eq!(client.grain::<ListenerApi>(1_u32).listen(5).await, Ok(true));
+        let said = ask::<TopicApi<Chatter>, _, _>(client, 5, Publish(42)).await;
+        assert_eq!(said, Ok(()));
+        let unheard = ask::<TopicApi<Quiet>, _, _>(client, 5, Publish(7)).await;
+        assert_eq!(unheard, Ok(()));
+        assert_eq!(client.grain::<ListenerApi>(1_u32).light().await, Ok(()));
+        let all = || async {
+            let heard = client.grain::<ListenerApi>(1_u32).heard_all().await;
+            heard == Ok(vec![("dimmed", 0), ("echoed", 42), ("heard", 42)])
+        };
+        assert!(eventually(all).await, "an item or the reminder never came");
+
+        assert!($told.try_recv().is_err(), "nothing was lost yet");
+        let refused = ask::<TopicApi<News>, _, _>(client, 5, Publish(1)).await;
+        assert!(refused.is_err(), "the source took nothing");
+        assert_eq!($told.try_recv(), Ok(Loss::Lost));
+    };
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silo_has_topics_reminders_and_a_clock() {
+    let (tell, told) = mpsc::channel();
+    let house = filled!(House, tell);
+    let running = house.start(Tokio::current().unwrap()).unwrap();
+    exercise!(running.client(), told);
+    assert!(running.drain(DrainConfig::default()).await.is_clean());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_generic_silo_has_topics_reminders_and_a_clock() {
+    let binding = TokioLocal::current().unwrap();
+    let (tell, told) = mpsc::channel();
+    // Neither `Send` nor `Sync`, as the channels of a binding may be.
+    let tell = Rc::new(tell);
+    let cabin = filled!(Cabin, tell);
+    let running = cabin.start(binding.clone()).unwrap();
+    let used = async {
+        exercise!(running.client(), told);
+        running.drain(DrainConfig::default()).await
+    };
+    assert!(binding.run_until(used).await.is_clean());
+}
+
+teatro_silo::silo! {
+    struct Mine on Tokio {
+        clock: clock,
+        work: blocking,
+    }
+}
+
+teatro_silo::silo! {
+    struct LocalMine<B> where B: SpawnLocal, on local B {
+        work: blocking,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silo_has_a_pool_for_blocking_work() {
+    let mine = Mine {
+        clock: Clock::default(),
+        work: Blocking::new(NonZeroUsize::MIN),
+    };
+    let running = mine.start(Tokio::current().unwrap()).unwrap();
+    let mut client = running.client();
+    let dug = teatro::messaging::Blocking::blocking(&mut client, || 7).await;
+    assert_eq!(dug, Ok(7));
+    assert!(running.drain(DrainConfig::default()).await.is_clean());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_generic_silo_has_a_pool_for_blocking_work() {
+    let binding = TokioLocal::current().unwrap();
+    let mine = LocalMine {
+        work: Blocking::new(NonZeroUsize::MIN),
+    };
+    let running = mine.start(binding.clone()).unwrap();
+    let used = async {
+        let mut client = running.client();
+        assert_eq!(LocalBlocking::blocking(&mut client, || 7).await, Ok(7));
+        running.drain(DrainConfig::default()).await
+    };
+    assert!(binding.run_until(used).await.is_clean());
+}

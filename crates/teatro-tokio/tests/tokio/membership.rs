@@ -1,10 +1,13 @@
 //! Two silos in a cluster whose links, directory and listener are all written
 //! here, joined through a `Membership` by silos written with `silo!`.
 
+mod orders;
+
 use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
 use core::pin::Pin;
+use std::sync::mpsc as std_mpsc;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -21,22 +24,29 @@ use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::Virtual;
+use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Fate;
 use teatro::system::Frame;
+use teatro::system::Header;
+use teatro::system::Kind;
 use teatro::system::Leave;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
 use teatro::system::Located;
+use teatro::system::LogApi;
+use teatro::system::Loss;
 use teatro::system::Refused;
 use teatro::system::Release;
 use teatro::system::Renew;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro::system::Transmit;
+use teatro::system::Undeliverable;
+use teatro_fixtures::eventually;
 use teatro_postcard::Postcard;
 use teatro_silo::Binding as _;
 use teatro_silo::Client;
@@ -56,12 +66,20 @@ use teatro_silo::cluster::Cluster;
 use teatro_silo::cluster::Companion;
 use teatro_silo::cluster::CompanionResult;
 use teatro_silo::cluster::Membership;
+use teatro_silo::part;
+use teatro_silo::part::Channel;
 use teatro_silo::part::Remote;
 use teatro_silo::part::Stored;
+use teatro_silo::part::Undelivered;
 use teatro_silo::store::MemoryStores;
 use teatro_tokio::Tokio;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+
+use self::orders::Journal;
+use self::orders::Order;
+use self::orders::OrderApi;
+use self::orders::Pay;
 
 type Peer = u8;
 type Buffer = Vec<u8>;
@@ -317,4 +335,71 @@ async fn silos_join_with_parts_of_their_own_and_a_drain_ends_their_listeners() {
     assert!(!to_left.is_closed());
     assert!(left.drain(DrainConfig::default()).await.is_clean());
     assert!(to_left.is_closed(), "it still listens");
+}
+
+teatro_silo::silo! {
+    /// Its channel names no codec: it has that of the cluster.
+    struct Till on Tokio in Mine {
+        orders: stored OrderApi => Order in MemoryStores through outbox,
+        outbox: channel,
+        log: pinned LogApi => Journal,
+        lost: undelivered,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silo_of_a_cluster_has_a_channel_and_hears_of_losses() {
+    let (_open, frames) = mpsc::unbounded_channel();
+    let (kept, appended) = std_mpsc::channel();
+    let (report, reports) = std_mpsc::channel();
+    let till = Till {
+        cluster: Mine {
+            me: RIGHT,
+            codec: Postcard,
+            seed: teatro_tokio::seed().unwrap(),
+            config: ClusterConfig::default(),
+            host: HostConfig::default(),
+            links: Wires {
+                me: RIGHT,
+                peers: Vec::new(),
+            },
+            directory: Fixed { me: RIGHT },
+            listener: Reader(frames),
+            upkeep: (),
+        },
+        orders: Stored::new(MemoryStores),
+        outbox: Channel::default(),
+        log: part::Pinned::new(Journal::new(kept)),
+        lost: Undelivered::new(move |lost: &Undeliverable<Peer>| {
+            let _hung_up = report.send(lost.clone());
+        }),
+    };
+    let running = till.start(Tokio::current().unwrap()).unwrap();
+    let client = running.client();
+    let sent = client.grain::<OrderApi>(1_u8).post(Pay { cents: 5 }).await;
+    assert!(sent.is_ok());
+    assert_eq!(appended.try_iter().sum::<usize>(), 1, "the log had it not");
+    let paid = || async { client.grain::<OrderApi>(1_u8).paid().await == Ok(5) };
+    assert!(eventually(paid).await, "the order never came");
+
+    // What a link reports that took a frame and could not carry it.
+    let lost = Undeliverable {
+        header: Header {
+            interface: Fingerprint::interface::<CounterApi>(),
+            version: 1,
+            message: Fingerprint::message::<Add>(),
+            kind: Kind::Send,
+            ttl: None,
+            waits: None,
+            leave: None,
+            hops: 0,
+            trace: None,
+        },
+        origin: Some(LEFT),
+        loss: Loss::Lost,
+        position: None,
+    };
+    client.undelivered(&lost);
+    assert_eq!(reports.try_recv(), Ok(lost));
+    assert!(running.drain(DrainConfig::default()).await.is_clean());
 }

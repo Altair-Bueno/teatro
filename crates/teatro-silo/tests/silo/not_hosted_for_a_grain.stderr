@@ -16,15 +16,14 @@ help: `NodeSilo` implements trait `Route<I>`
 28 | / teatro_silo::silo! {
 29 | |     struct Node on TokioLocal {
 30 | |         hellos: stored HelloApi => Hello in MemoryStores,
-   | |                        ^^^^^^^^ `Route<grains::HelloApi>`
+   | |                        ^^^^^^^^    ^^^^^ `Route<StoreApi<grains::Hello>>`
+   | |                        |
+   | |                        `Route<grains::HelloApi>`
 31 | |         askers: pinned AskerApi => Asker,
    | |                        ^^^^^^^^ `Route<AskerApi>`
 32 | |     }
 33 | | }
-   | | ^
-   | | |
-   | |_`Route<SpawnApi<Pin<Box<dyn Future<Output = ()>>>>>`
-   |   `Route<StoreApi<grains::Hello>>`
+   | |_^ `Route<SpawnApi<Pin<Box<dyn Future<Output = ()>>>>>`
    = note: required for `Cx<NodeSilo, AskerApi>` to implement `LocalCaller<grains::FarApi, grains::Ring>`
 note: required for `Asker` to implement `teatro::grain::LocalHandle<Ask, Cx<NodeSilo, AskerApi>>`
   --> tests/silo/not_hosted_for_a_grain.rs:22:36

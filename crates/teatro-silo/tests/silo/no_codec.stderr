@@ -1,0 +1,13 @@
+error: the channel of a silo that stands alone names the codec of what it keeps: write `channel in <Codec>`, such as `channel in Postcard`
+ --> tests/silo/no_codec.rs:8:17
+  |
+8 |         outbox: channel,
+  |                 ^^^^^^^
+
+warning: unused import: `grains::*`
+ --> tests/silo/no_codec.rs:4:5
+  |
+4 | use grains::*;
+  |     ^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

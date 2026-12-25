@@ -14,12 +14,22 @@
 //! | `pinned`     | [`Pinned`]    | [`Pinned::new(grain)`](Pinned::new)                   |
 //! | `pool`       | [`Pool`]      | [`Pool::new(members, keys)`](Pool::new)               |
 //! | `remote`     | [`Remote`]    | [`Remote::default()`](Remote::default)                |
+//! | `topic`      | [`Topic`]     | [`Topic::new(stores)`](Topic::new)                    |
+//! | `sourced`    | [`Sourced`]   | [`Sourced::new(publisher, stores)`](Sourced::new)     |
+//! | `reminders`  | [`Reminders`] | [`Reminders::new(stores)`](Reminders::new)            |
+//! | `clock`      | [`Clock`]     | [`Clock::default()`](Clock::default)                  |
+//! | `channel`    | [`Channel`]   | [`Channel::new(codec)`](Channel::new), or `Channel::default()` in a cluster |
+//! | `blocking`   | [`Blocking`]  | [`Blocking::new(members)`](Blocking::new)             |
+//! | `undelivered` | [`Undelivered`] | [`Undelivered::new(hear)`](Undelivered::new)        |
 //!
 //! A field can name another part, after `by`. [`Keyed`] is one for a `pinned`
 //! field, built with [`Keyed::new(grains)`](Keyed::new).
 //!
-//! Each part of this module has a method `with` for the settings its hosting
-//! function takes. The settings of the silo itself are in [`StartConfig`].
+//! Each part of this module but [`Undelivered`], which hosts nothing, has a
+//! method `with` for the settings its hosting function takes; the subscribers
+//! of a topic have theirs in [`Topic::subscribers`] and
+//! [`Sourced::subscribers`]. The settings of the silo itself are in
+//! [`StartConfig`].
 //!
 //! # Writing a part
 //!
@@ -90,11 +100,13 @@
 //! [`silo!`](crate::silo!) makes the task of the grain that the field names, as
 //! the kind of the field says: see [`MakesTask`]. A part that hosts
 //! with the traits of [`host`] does not use that task, and nothing checks that
-//! it hosts as the kind says. Two fields need such a part:
+//! it hosts as the kind says. Three fields need such a part:
 //!
 //! - The macro cannot name the store of a `stored` field that ends in `by`, so
 //!   the part pins it with [`PinsAll`].
 //! - The word `hosted` says no kind, so the macro makes no task for the field.
+//! - A `clock` field that ends in `by` names no grain, so the macro makes no
+//!   task for it either.
 //!
 //! # On a silo written by hand
 //!
@@ -175,6 +187,9 @@
 //! # }
 //! ```
 
+mod services;
+mod topics;
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::hash::Hash;
@@ -187,6 +202,20 @@ use teatro::GrainInterface;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 
+pub use self::services::Blocking;
+pub use self::services::Channel;
+pub use self::services::Clock;
+#[doc(hidden)]
+pub use self::services::Heeds;
+pub use self::services::Reminders;
+pub use self::services::Undelivered;
+pub use self::topics::Sourced;
+pub use self::topics::Subscriber;
+#[doc(hidden)]
+pub use self::topics::Subscribes;
+#[doc(hidden)]
+pub use self::topics::SubscribesSourced;
+pub use self::topics::Topic;
 use crate::activation::Activates;
 pub use crate::activation::PinnedJob;
 pub use crate::activation::PoolJob;
@@ -235,7 +264,8 @@ type Key<G> = <Of<G> as GrainInterface>::Key;
 ///
 /// The page of [`part`](crate::part#writing-a-part) shows one written by hand.
 pub trait Part<S: Silo, F: Flavor> {
-    /// The grain it hosts, which its field names, or `()` when it hosts none.
+    /// The grain it hosts, which its field names, or `()` when it hosts none
+    /// that a field names.
     type Grain;
     /// What the silo then holds: a [`Host`], or a [`Stored`](host::Stored)
     /// for a `stored` field.
@@ -287,6 +317,9 @@ pub fn open<S: Silo, F: Flavor, G, P: Part<S, F, Grain = G>>(
 /// | [`Stateless`]           | [`StatelessJob<G, Self>`](StatelessJob)                        |
 /// | [`Pinned`] and [`Keyed`] | [`PinnedJob<G, Self>`](PinnedJob)                             |
 /// | [`Pool`]                | [`PoolJob<G, Self>`](PoolJob)                                  |
+/// | [`Sourced`]             | [`PinnedJob<G, Self>`](PinnedJob) for its publisher            |
+///
+/// The other parts host grains of teatro-silo, and need no job.
 ///
 /// The page of [`part`](crate::part#on-a-silo-written-by-hand) has a whole
 /// silo.

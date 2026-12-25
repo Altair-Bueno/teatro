@@ -1,0 +1,13 @@
+error: the channel of a silo in a cluster uses the codec of the cluster: write `channel` alone
+ --> tests/silo/codec_in_a_cluster.rs:8:28
+  |
+8 |         outbox: channel in Postcard,
+  |                            ^^^^^^^^
+
+warning: unused import: `grains::*`
+ --> tests/silo/codec_in_a_cluster.rs:4:5
+  |
+4 | use grains::*;
+  |     ^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

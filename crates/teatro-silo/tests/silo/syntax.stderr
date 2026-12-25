@@ -1,10 +1,10 @@
-error: no kind of field is called `persisted`: expected one of `stored`, `virtual`, `stateless`, `pinned`, `pool`, `remote`, `hosted`
+error: no kind of field is called `persisted`: expected one of `stored`, `virtual`, `stateless`, `pinned`, `pool`, `remote`, `hosted`, `topic`, `sourced`, `reminders`, `clock`, `channel`, `blocking`, `undelivered`
  --> tests/silo/syntax.rs:5:17
   |
 5 |         hellos: persisted HelloApi => Hello in MemoryStores,
   |                 ^^^^^^^^^
 
-error: no kind of field is called `Host`: expected one of `stored`, `virtual`, `stateless`, `pinned`, `pool`, `remote`, `hosted`
+error: no kind of field is called `Host`: expected one of `stored`, `virtual`, `stateless`, `pinned`, `pool`, `remote`, `hosted`, `topic`, `sourced`, `reminders`, `clock`, `channel`, `blocking`, `undelivered`
   --> tests/silo/syntax.rs:11:17
    |
 11 |         hellos: Host<HelloApi, Self>,
@@ -87,3 +87,15 @@ error: the silo is in a cluster, and `cluster` is the field for what joins it: g
    |
 90 |         cluster: pinned NodesApi => Nodes,
    |         ^^^^^^^
+
+error: a `blocking` field runs as the silo does: leave `on` out
+  --> tests/silo/syntax.rs:96:24
+   |
+96 |         work: blocking on local,
+   |                        ^^
+
+error: a `blocking` field has a part of its own, and takes no other
+   --> tests/silo/syntax.rs:102:24
+    |
+102 |         work: blocking by Mine,
+    |                        ^^

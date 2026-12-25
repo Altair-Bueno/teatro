@@ -113,7 +113,11 @@ type HostsOf<T, S, F, J, R> = Stored<
 
 impl<'b, T: Topic, S: Silo, F, P> SourcedBuilder<'b, T, S, F, P> {
     /// A topic without subscribers yet, published to through `publisher`.
-    const fn new(boot: &'b mut Boot<S>, publisher: Host<TopicApi<T>, S>, stores: P) -> Self {
+    pub(crate) const fn new(
+        boot: &'b mut Boot<S>,
+        publisher: Host<TopicApi<T>, S>,
+        stores: P,
+    ) -> Self {
         Self {
             boot,
             stores,

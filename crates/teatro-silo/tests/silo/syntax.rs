@@ -91,4 +91,16 @@ teatro_silo::silo! {
     }
 }
 
+teatro_silo::silo! {
+    struct BlockingOnLocal on TokioLocal {
+        work: blocking on local,
+    }
+}
+
+teatro_silo::silo! {
+    struct PartOfBlocking on TokioLocal {
+        work: blocking by Mine,
+    }
+}
+
 fn main() {}

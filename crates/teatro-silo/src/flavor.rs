@@ -19,6 +19,7 @@ use teatro::runtime::LocalDispatch;
 use teatro::system::DirectoryApi;
 use teatro::system::IngressApi;
 use teatro::system::LinkApi;
+use teatro::system::Undeliverable;
 
 use crate::activator::ActivatorApi;
 use crate::activator::Parked;
@@ -210,6 +211,9 @@ pub trait Flavor: sealed::Sealed + Sized + 'static {
     /// A boxed future that ends with a `T`. One that ends with nothing is a
     /// task the silo hands to its binding.
     type Boxed<T: 'static>: Future<Output = T> + Unpin + 'static;
+    /// What hears of the messages given up, where the address of a peer is a
+    /// `P`, boxed in a [`part::Undelivered`](crate::part::Undelivered).
+    type Hears<P: 'static>: ?Sized + Fn(&Undeliverable<P>);
 }
 
 /// The kind of grains a clock wakes: [`Local`](crate::binding::Local) or
@@ -236,10 +240,12 @@ pub enum Shared {}
 
 impl Flavor for Local {
     type Boxed<T: 'static> = Pin<Box<dyn Future<Output = T>>>;
+    type Hears<P: 'static> = dyn Fn(&Undeliverable<P>);
 }
 
 impl Flavor for Shared {
     type Boxed<T: 'static> = Pin<Box<dyn Future<Output = T> + Send>>;
+    type Hears<P: 'static> = dyn Fn(&Undeliverable<P>) + Send + Sync;
 }
 
 impl ClockFlavor for Local {

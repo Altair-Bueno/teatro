@@ -1,5 +1,7 @@
 //! Silos written with `silo!`.
 
+mod services;
+
 use core::error::Error;
 use core::future::Future;
 use core::future::ready;

@@ -1,0 +1,13 @@
+error: the silo has no channel `outbox`: give it the field `outbox: channel in Postcard`, with the codec of your choice
+ --> tests/silo/no_channel.rs:8:66
+  |
+8 |         hellos: stored HelloApi => Hello in MemoryStores through outbox,
+  |                                                                  ^^^^^^
+
+warning: unused import: `grains::*`
+ --> tests/silo/no_channel.rs:4:5
+  |
+4 | use grains::*;
+  |     ^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

@@ -1,0 +1,25 @@
+error[E0277]: the silo `NodeSilo` hosts no grain of `LogApi`
+  --> tests/silo/no_log.rs:8:17
+   |
+ 8 |         outbox: channel in teatro_silo::cluster::Unencoded,
+   |                 ^^^^^^^ needs a silo that hosts `LogApi`
+   |
+   = note: give the silo a field for `LogApi` in `silo!`, or a line in `routes!`
+help: the trait `Route<LogApi>` is not implemented for `NodeSilo`
+      but trait `Route<SpawnApi<Pin<Box<(dyn Future<Output = ()> + 'static)>>>>` is implemented for it
+  --> tests/silo/no_log.rs:6:1
+   |
+ 6 | / teatro_silo::silo! {
+ 7 | |     struct Node on TokioLocal {
+ 8 | |         outbox: channel in teatro_silo::cluster::Unencoded,
+ 9 | |     }
+10 | | }
+   | |_^
+   = help: for that trait implementation, expected `SpawnApi<Pin<Box<(dyn Future<Output = ()> + 'static)>>>`, found `LogApi`
+   = note: required for `teatro_silo::part::Channel<Unencoded>` to implement `Part<NodeSilo, Local>`
+note: required by a bound in `teatro_silo::part::open`
+  --> src/part.rs
+   |
+   | pub fn open<S: Silo, F: Flavor, G, P: Part<S, F, Grain = G>>(
+   |                                       ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `open`
+   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)

@@ -18,13 +18,12 @@ help: `NodeSilo` implements trait `Route<I>`
  6 | / teatro_silo::silo! {
  7 | |     struct Node on TokioLocal {
  8 | |         hellos: stored HelloApi => Hello in MemoryStores,
-   | |                        ^^^^^^^^ `Route<grains::HelloApi>`
+   | |                        ^^^^^^^^    ^^^^^ `Route<StoreApi<grains::Hello>>`
+   | |                        |
+   | |                        `Route<grains::HelloApi>`
  9 | |     }
 10 | | }
-   | | ^
-   | | |
-   | |_`Route<SpawnApi<Pin<Box<dyn Future<Output = ()>>>>>`
-   |   `Route<StoreApi<grains::Hello>>`
+   | |_^ `Route<SpawnApi<Pin<Box<dyn Future<Output = ()>>>>>`
 note: required by a bound in `teatro_silo::context::client::<impl Client<S>>::request_local`
   --> src/context/client.rs
    |

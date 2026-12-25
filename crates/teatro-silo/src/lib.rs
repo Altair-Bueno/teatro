@@ -180,6 +180,7 @@ pub mod reexport {
     pub use teatro::GrainInterface;
     pub use teatro::Interfaces;
     pub use teatro::runtime::Also;
+    pub use teatro::system::BlockingApi;
     pub use teatro::system::DirectoryApi;
     pub use teatro::system::LinkApi;
     pub use teatro::system::ScanApi;
@@ -187,6 +188,7 @@ pub mod reexport {
     pub use teatro::system::SpawnApi;
     pub use teatro::system::StoreApi;
     pub use teatro::system::StreamApi;
+    pub use teatro::system::SubscribersApi;
     pub use teatro::system::TopicApi;
 }
 pub mod reminder;
@@ -673,11 +675,8 @@ pub use teatro::system::Undeliverable;
 ///
 /// [`SiloOf<Node>`](part::SiloOf) names the silo that `Node` becomes, as in
 /// `Client<SiloOf<Node>>`. The silo stands alone unless it says
-/// [which cluster it is in](#a-cluster). Write one by hand, as
-/// [the module `silo`](mod@silo) shows, for topics, reminders or persistent
-/// channels, or to implement a hook of [`Silo`]. Without [`Silo::undelivered`]
-/// nobody hears of a one-way message that the silo gives up, such as one that
-/// expired in a mailbox.
+/// [which cluster it is in](#a-cluster). [The module `silo`](mod@silo) shows how
+/// to write one by hand, as to replace how it keeps distributed traces.
 ///
 /// # Fields
 ///
@@ -693,6 +692,13 @@ pub use teatro::system::Undeliverable;
 /// | `pool Api => Grain`               | several equal grains for a key                           | [`part::Pool`]      |
 /// | `remote Api`                      | nothing: it only sends to grains of other silos          | [`part::Remote`]    |
 /// | `hosted Api by Part`              | whatever `Part` does                                     | `Part`              |
+/// | `topic T to [Api with Message] in Stores` | a [topic], and who subscribes to it              | [`part::Topic`]     |
+/// | `sourced T => Grain to [Api with Message] in Stores` | a topic that a [source](topic#keep-the-items-outside-the-cluster) outside the cluster keeps, which `Grain` publishes to | [`part::Sourced`] |
+/// | `reminders Api in Stores`         | the [reminders](reminder) of the grains of `Api`         | [`part::Reminders`] |
+/// | `clock`                           | the [clock] that reminders wait on                       | [`part::Clock`]     |
+/// | `channel in Codec`                | the [persistent channel](channel) of the silo            | [`part::Channel`]   |
+/// | `blocking`                        | the pool for [work that holds its thread](shared::blocking) | [`part::Blocking`] |
+/// | `undelivered`                     | nothing: it hears of the one-way messages the silo gives up | [`part::Undelivered`] |
 ///
 /// - `as` in place of `=>` is for a grain with interfaces besides its own: its
 ///   mailbox takes the messages of them all, as `stored Api as Grain` does in
@@ -707,14 +713,31 @@ pub use teatro::system::Undeliverable;
 ///   [`part`]. One that hosts with the functions of [`shared`] or [`local`], or
 ///   the traits behind them, is not checked for its kind. In a `stored` field,
 ///   `by Part` takes the place of `in Stores`, as the part brings the store
-///   itself. A `remote` field takes no `by`.
+///   itself. Of `remote` and the kinds below it in the table, only `hosted` and
+///   `clock` take `by`: the latter for a clock of your own. The macro makes no
+///   task for that grain, so its part hosts it with [`local::pin_all`] or
+///   [`shared::pin_all`]. The part also opens a [`part::Clock`] and drops what
+///   that returns, or a drain neither tells the grains of your clock nor counts
+///   them.
 /// - `hosted` is for a part that hosts no grain, `hosted Api by Part`, or that
 ///   makes the task of its grain itself, `hosted Api => Grain by Part`.
 /// - `on local` after the grain and its store keeps the grain on one thread
 ///   although the silo is `shared`, as `pinned Api => Grain on local` does. The
 ///   binding must spawn both ways, and the grain must be one that runs beside
 ///   `Send` ones: pinned or pooled, and placed
-///   [`SiloOnly`](teatro::placement::SiloOnly).
+///   [`SiloOnly`](teatro::placement::SiloOnly). The kinds from `topic` to
+///   `undelivered` run as the silo does, and take no `on local`.
+/// - `to [..]` lists each type of grain that subscribes, with the message that
+///   brings it an item: `to [LampApi with Heard, LogApi with Line]`. There may
+///   be up to eight. Leave it out for a topic without subscribers.
+/// - `through field` at the end sends the one-way messages for the interface
+///   through the persistent channel in `field`, as `through` in [`routes!`]
+///   does. The channel needs a field for
+///   [`LogApi`](teatro::system::log::LogApi). `in Codec` says how it encodes
+///   what it keeps, and becomes [`Silo::codec`]. In a silo of a cluster write
+///   `channel` alone: it uses the codec of the cluster.
+/// - Without an `undelivered` field no code of yours hears of the messages the
+///   silo gives up, as [`Silo::undelivered`] says.
 /// - An interface has one field. Attributes and documentation of the struct and
 ///   its fields stay on them, and `#[cfg(..)]` removes a field from the silo
 ///   too.
@@ -767,7 +790,11 @@ pub use teatro::system::Undeliverable;
 /// [`LocalQuery`](teatro::grain::LocalQuery), whatever the threads: the silo
 /// makes their tasks, through [`MakesTask`](part::MakesTask). Where the part
 /// makes the task itself, a shared silo needs [`Handle`](teatro::grain::Handle)
-/// and [`Query`](teatro::grain::Query). On a shared silo
+/// and [`Query`](teatro::grain::Query). So do the grains of a store of your own
+/// that a `topic`, `sourced` or `reminders` field names. Those of
+/// [`MemoryStores`] need nothing more, but a `sourced` field with subscribers
+/// takes only a store that [outlives its silo](Stores::outlives_silo), which
+/// they do not. On a shared silo
 /// the grain must be `Send` and `Sync`, and what a handler holds while it waits
 /// `Send`. The compiler names the grain and the value where it is not.
 ///
@@ -789,7 +816,7 @@ pub use teatro::system::Undeliverable;
 /// ```
 ///
 /// The struct then has one more field, `cluster`, for a value of that type, and
-/// no grain's field may have that name. The silo returns its network, and
+/// no other field may have that name. The silo returns its network, and
 /// routes the links and the directory, so that its grains can ask them too. Its
 /// drain also ends the [tasks of the backend](lifecycle#tasks-beside-the-silo).
 ///

@@ -15,9 +15,9 @@ help: the trait `LocalHandle<Switch, Cx<NodeSilo, LampApi>>` is not implemented 
              `Blocker` implements `LocalHandle<Run, Cx<S, BlockingApi>>`
              `Calls<S>` implements `LocalHandle<Answer<<<S as Silo>::Cluster as Cluster>::Buffer>, Cx<S, CallsApi<S>>>`
              `Calls<S>` implements `LocalHandle<M, Cx<S, CallsApi<S>>>`
-             `Channel<S>` implements `LocalHandle<M, Cx<S, ChannelApi<S>>>`
              `Lookout<I, Q>` implements `LocalHandle<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>>`
              `Lookout<I, Q>` implements `LocalHandle<Rest, Cx<S, LookoutApi<I, Q>>>`
+             `Lookout<I, Q>` implements `LocalHandle<Woken, Cx<S, LookoutApi<I, Q>>>`
            and $N others
 note: required for `LampApi` to implement `LocalServe<Lamp, Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
   --> tests/silo/no_handler.rs:6:1
