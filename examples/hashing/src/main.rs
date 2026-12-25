@@ -22,21 +22,14 @@ use hashing::VirtualHasher;
 use hashing::VirtualHasherApi;
 use hashing::most_at_once;
 use hashing::slow_hash;
-use teatro::system::blocking::BlockingApi;
-use teatro::system::spawn::SpawnApi;
-use teatro_silo::binding::SendTask;
-use teatro_silo::cluster::Standalone;
-use teatro_silo::host::Host;
-use teatro_silo::host::HostConfig;
-use teatro_silo::host::PoolConfig;
-use teatro_silo::host::Stored;
-use teatro_silo::host::StoredConfig;
-use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
-use teatro_silo::shared;
+use teatro_silo::part::Blocking;
+use teatro_silo::part::Pinned;
+use teatro_silo::part::Pool;
+use teatro_silo::part::SiloOf;
+use teatro_silo::part::Stateless;
+use teatro_silo::part::Stored;
 use teatro_silo::silo::Client;
-use teatro_silo::silo::Silo;
-use teatro_silo::silo::SiloConfig;
 use teatro_silo::store::MemoryStores;
 use teatro_tokio::Tokio;
 use tokio::task::JoinSet;
@@ -47,47 +40,17 @@ const BATCH: u32 = 64;
 
 type Failure = Box<dyn Error + Send + Sync>;
 
-struct Node {
-    binding: Tokio,
-    config: SiloConfig,
-    spawner: Host<SpawnApi<SendTask>, Self>,
-    // Runs the hashing of all of them.
-    blocking: Host<BlockingApi, Self>,
-    // The three ways of hosting a hasher.
-    virtual_hasher: Stored<VirtualHasher, Self>,
-    stateless_hashers: Host<StatelessHasherApi, Self>,
-    pooled_hashers: Host<PooledHasherApi, Self>,
-    pulse: Host<PulseApi, Self>,
-}
-
-impl Silo for Node {
-    type Binding = Tokio;
-    type Flavor = teatro_silo::binding::Shared;
-    type Cluster = Standalone;
-
-    fn binding(&self) -> &Tokio {
-        &self.binding
-    }
-
-    fn config(&self) -> &SiloConfig {
-        &self.config
+teatro_silo::silo! {
+    struct Node on Tokio {
+        // Runs the hashing of all of them.
+        blocking: blocking,
+        // The three ways of hosting a hasher.
+        virtual_hasher: stored VirtualHasherApi => VirtualHasher in MemoryStores,
+        stateless_hashers: stateless StatelessHasherApi => StatelessHasher,
+        pooled_hashers: pool PooledHasherApi => PooledHasher,
+        pulse: pinned PulseApi => Pulse,
     }
 }
-
-teatro_silo::routes!(Node {
-    SpawnApi<SendTask> => spawner,
-    BlockingApi => blocking,
-    stored VirtualHasherApi = VirtualHasher => virtual_hasher,
-    StatelessHasherApi => stateless_hashers,
-    PooledHasherApi => pooled_hashers,
-    PulseApi => pulse,
-});
-teatro_silo::tasks!(Node {
-    virtual VirtualHasher,
-    stateless StatelessHasher,
-    pool PooledHasher,
-    pinned Pulse,
-});
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
@@ -103,27 +66,14 @@ async fn main() -> Result<(), Failure> {
     // so that its own limit shows.
     let members = NonZeroUsize::new(cores.get() / 2).unwrap_or(NonZeroUsize::MIN);
 
-    let mut boot = Boot::new();
-    // A silo lives as long as the program, so it is leaked on purpose.
-    let node: &'static Node = Box::leak(Box::new(Node {
-        binding: Tokio::current()?,
-        config: SiloConfig::default(),
-        spawner: shared::spawner(&mut boot, HostConfig::default()),
-        blocking: shared::blocking(&mut boot, PoolConfig::builder().members(cores).build()),
-        virtual_hasher: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-        stateless_hashers: shared::host_stateless::<StatelessHasher, _>(
-            &mut boot,
-            HostConfig::default(),
-        ),
-        pooled_hashers: shared::pool::<PooledHasher, _>(
-            &mut boot,
-            PoolConfig::builder().members(members).build(),
-            [()],
-        ),
-        pulse: shared::pin_all(&mut boot, HostConfig::default(), Pulse),
-    }));
-    let running = boot.start(node)?;
-    let client = Client::new(node);
+    let node = Node {
+        blocking: Blocking::new(cores),
+        virtual_hasher: Stored::new(MemoryStores),
+        stateless_hashers: Stateless::default(),
+        pooled_hashers: Pool::new(members, [()]),
+        pulse: Pinned::new(Pulse),
+    };
+    let running = node.start(Tokio::current()?)?;
 
     let asked = Instant::now();
     let _digest = slow_hash("warm-up");
@@ -133,18 +83,24 @@ async fn main() -> Result<(), Failure> {
         "one hash"
     );
     info!(cores, blocking = cores, members, "silo started");
-    info!(hashes = BATCH, "asking each of the three at once");
 
-    measure(client, "one virtual grain", ask_virtual).await?;
-    measure(client, "stateless grains", ask_stateless).await?;
-    measure(client, "pool", ask_pool).await?;
+    let ran = run(running.client()).await;
 
     let drained = running.drain(DrainConfig::default()).await;
+    ran?;
     if !drained.is_clean() {
         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
     }
     info!("silo drained");
     Ok(())
+}
+
+// Send the batch to each of the three hashers in turn.
+async fn run(client: Client<SiloOf<Node>>) -> Result<(), Failure> {
+    info!(hashes = BATCH, "asking each of the three at once");
+    measure(client, "one virtual grain", ask_virtual).await?;
+    measure(client, "stateless grains", ask_stateless).await?;
+    measure(client, "pool", ask_pool).await
 }
 
 // One request to each of the three hashers. Their code is the same: only the
@@ -155,7 +111,7 @@ async fn main() -> Result<(), Failure> {
     [ask_stateless] [StatelessHasherApi];
     [ask_pool]      [PooledHasherApi];
 )]
-async fn ask(client: Client<Node>, data: String) -> Result<Hashed, Failure> {
+async fn ask(client: Client<SiloOf<Node>>, data: String) -> Result<Hashed, Failure> {
     // The first await hands the message over, the second waits for the reply.
     let pending = client.grain::<Api>(()).request(Digest { data }).await?;
     Ok(pending.await?)
@@ -164,9 +120,9 @@ async fn ask(client: Client<Node>, data: String) -> Result<Hashed, Failure> {
 // Send the batch through `ask`, keep asking the small grain until every hash
 // is back, and log what was measured.
 async fn measure<F>(
-    client: Client<Node>,
+    client: Client<SiloOf<Node>>,
     label: &str,
-    ask: impl Fn(Client<Node>, String) -> F,
+    ask: impl Fn(Client<SiloOf<Node>>, String) -> F,
 ) -> Result<(), Failure>
 where
     F: Future<Output = Result<Hashed, Failure>> + Send + 'static,

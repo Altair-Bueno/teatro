@@ -5,10 +5,10 @@ hash (500000 rounds of SHA-256) is hosted three ways, and each is asked for 64
 hashes at once. All three hand the hashing to the silo's pool for blocking
 work, which here runs as many at once as the CPU has cores:
 
-| hasher            | what the silo runs                            | hosted with      |
+| hasher            | what the silo runs                            | field of `silo!` |
 | ----------------- | --------------------------------------------- | ---------------- |
-| one virtual grain | a single activation, which takes them in turn | `host_stored`    |
-| stateless grains  | a new activation for every request            | `host_stateless` |
+| one virtual grain | a single activation, which takes them in turn | `stored`         |
+| stateless grains  | a new activation for every request            | `stateless`      |
 | pool              | at most N members, here half as many as cores | `pool`           |
 
 Meanwhile the program keeps asking a small grain that has nothing to do with
@@ -25,8 +25,8 @@ cargo run --release -p hashing
 
 Nothing else has to be installed or running. Keep `--release`: without it one
 hash takes so long that the virtual grain's callers outwait the silo's
-response timeout, and the program ends with `Error: NoReply` (see "Things to
-try"). One run, on a machine with 10 cores that was also busy with other work,
+response timeout, and the program drains its silo and ends with
+`Error: NoReply` (see "Things to try"). One run, on a machine with 10 cores that was also busy with other work,
 with the times rounded:
 
 ```text
@@ -86,13 +86,13 @@ Run each with `--release`.
 - **A larger pool**: set it to `cores.saturating_mul(cores)`, or any number
   above 64. No more hashes run at once than there are cores: the silo's own
   limit now applies.
-- **A higher limit of the silo**: give `shared::blocking` 64 members instead of
+- **A higher limit of the silo**: give `Blocking::new` 64 members instead of
   `cores`. The stateless grains now have far more hashes at once than there are
   cores, which share the cores and finish no sooner.
 - **Too long a queue**: set `BATCH` to 2000. Where one hash takes more than
   15 ms, the virtual grain's last callers wait longer than the silo's response
-  timeout, 30 s by default, and get no reply: the program ends with
-  `Error: NoReply`.
+  timeout, 30 s by default, and get no reply: the program drains its silo and
+  ends with `Error: NoReply`.
 - **A query on the virtual grain**: mark `digest` of `VirtualHasherApi` with
   `#[query]`, and implement `Query` instead of `Handle` for
   `VirtualHasher` (`async fn query(&self, ..)`). Queries of one grain run alongside each
