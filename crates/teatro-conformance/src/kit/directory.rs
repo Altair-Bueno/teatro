@@ -229,7 +229,9 @@ where
     ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> {
         let me = self.me;
         async move {
-            if LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, Hung(me, Asked::Renewal))
+            if cx
+                .grain::<KitClaimsApi>(me)
+                .hung(Hung(me, Asked::Renewal))
                 .await?
             {
                 pending::<()>().await;
@@ -254,9 +256,7 @@ where
         async move {
             let asked = Asked::from(&msg);
             let answer = LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await;
-            if answer.is_err()
-                && LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, Hung(me, asked)).await?
-            {
+            if answer.is_err() && cx.grain::<KitClaimsApi>(me).hung(Hung(me, asked)).await? {
                 pending::<()>().await;
             }
             answer.map_err(NoReply::from)
