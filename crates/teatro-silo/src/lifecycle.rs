@@ -297,6 +297,11 @@
 //! A call that waits here because its grain on another silo is full hears
 //! `NoReply` too.
 //!
+//! A message that comes back from another silo while this one stops is told to
+//! [`Silo::undelivered`], but `unfinished` may not count it. One whose loss was
+//! told before, or whose caller stopped waiting, may be told once more, and
+//! counted if it was sent one way, when the silo stops before it let go of it.
+//!
 //! [`Drained`] then says what the stop lost rather than what still runs:
 //! `unfinished` counts the one-way messages that will not run any more, or
 //! whose turn was cut off. None of it can be waited for by draining again. A
