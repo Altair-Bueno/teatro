@@ -99,8 +99,7 @@
 //! [`unsubscribe`](LocalSubscriptions::unsubscribe) takes the same stream and
 //! subscriber. Subscribing again replaces the context. Subscriptions are kept
 //! for each message type, so a grain may receive one stream as several
-//! messages. Every delivery takes a clone of the context. A grain with `Send`
-//! futures uses [`Subscriptions`].
+//! messages. Every delivery takes a clone of the context.
 //!
 //! # What may be lost, repeated or reordered
 //!
@@ -417,28 +416,4 @@ where
         stream: &T::Key,
         subscriber: &GrainId<J>,
     ) -> impl Future<Output = Result<(), Undelivered<()>>>;
-}
-
-/// [`LocalSubscriptions`] for work-stealing executors.
-pub trait Subscriptions<T, J, R>
-where
-    T: Topic,
-    J: Receives<R> + GrainInterface<Placement: Remote>,
-    R: Delivery<T>,
-{
-    /// Deliver every later item of `stream` to `subscriber`, as `R` built
-    /// with `context`. Subscribing again replaces the context.
-    fn subscribe(
-        &mut self,
-        stream: &T::Key,
-        subscriber: &GrainId<J>,
-        context: R::Context,
-    ) -> impl Future<Output = Result<(), Undelivered<R::Context>>> + Send;
-
-    /// Stop delivering items of `stream` to `subscriber`.
-    fn unsubscribe(
-        &mut self,
-        stream: &T::Key,
-        subscriber: &GrainId<J>,
-    ) -> impl Future<Output = Result<(), Undelivered<()>>> + Send;
 }

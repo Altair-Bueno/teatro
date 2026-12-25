@@ -73,47 +73,6 @@
 //! Only an `Ok` answer to `remind` means the reminder is kept, and that it
 //! comes before your later calls about it.
 //!
-//! # Several threads
-//!
-//! A grain with `Send` futures bounds its context by [`SetReminder<Self>`]
-//! instead, and derives `Dispatch` and implements `Handle`. The methods are
-//! the same.
-//!
-//! ```
-//! # use core::time::Duration;
-//! # use teatro::Dispatch;
-//! # use teatro::grain::{Grain, Handle};
-//! # use teatro::messaging::NoReply;
-//! # use teatro::placement::Anywhere;
-//! # use teatro::system::reminder::{ReminderName, Schedule};
-//! use teatro::system::reminder::SetReminder;
-//!
-//! # #[teatro::interface(name = "doc.pot", version = 1, key = u8, placement = Anywhere)]
-//! # pub trait PotApi {
-//! #     fn plant();
-//! #     fn water();
-//! # }
-//! # #[derive(Default, Dispatch, teatro::Interfaces)]
-//! # #[interfaces]
-//! # pub struct Pot;
-//! # impl Grain for Pot {
-//! #     type Interface = PotApi;
-//! #     type Error = NoReply;
-//! # }
-//! # impl<C: Send> Handle<Water, C> for Pot {
-//! #     async fn handle(&mut self, _: Water, _: &mut C) -> Result<(), NoReply> {
-//! #         Ok(())
-//! #     }
-//! # }
-//! impl<C: SetReminder<Self>> Handle<Plant, C> for Pot {
-//!     async fn handle(&mut self, _: Plant, cx: &mut C) -> Result<(), NoReply> {
-//!         let soon = Schedule::once(Duration::from_secs(5));
-//!         cx.remind(ReminderName::new("first"), soon, Water).await?;
-//!         Ok(())
-//!     }
-//! }
-//! ```
-//!
 //! # Stopping
 //!
 //! [`forget`](LocalSetReminder::forget) does not catch everything:
@@ -210,12 +169,10 @@ use core::future::Future;
 use core::time::Duration;
 
 use teatro_core::grain::Activation;
-use teatro_core::grain::GrainInterface;
 use teatro_core::grain::Interfaces;
 use teatro_core::grain::Message;
 use teatro_core::messaging::CallError;
 use teatro_core::placement::LocalOnSilo;
-use teatro_core::placement::OnSilo;
 use teatro_core::runtime::Decodes;
 use teatro_core::runtime::Embed;
 use teatro_core::runtime::Pick;
@@ -313,8 +270,7 @@ type StartOf<G> = Start<<G as teatro_core::grain::Grain>::Interface, <G as Inter
 ///
 /// That includes messages of interfaces only `G` implements, which no other
 /// grain can send. Every context that reaches the reminders of `G`'s mailbox
-/// has it. [`SetReminder`] is the same for `Send` futures. See
-/// [setting a reminder](crate::reminder#setting-a-reminder).
+/// has it. See [setting a reminder](crate::reminder#setting-a-reminder).
 pub trait LocalSetReminder<G: Interfaces>:
     Activation<Interface = G::Interface>
     + LocalOnSilo<RemindersOf<G>, StartOf<G>>
@@ -359,58 +315,6 @@ where
     C: Activation<Interface = G::Interface>
         + LocalOnSilo<RemindersOf<G>, StartOf<G>>
         + LocalOnSilo<RemindersOf<G>, Stop>,
-{
-}
-
-/// [`LocalSetReminder`] for work-stealing executors.
-///
-/// See [several threads](crate::reminder#several-threads).
-pub trait SetReminder<G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key: Send>>>:
-    Activation<Interface = G::Interface>
-    + OnSilo<RemindersOf<G>, StartOf<G>>
-    + OnSilo<RemindersOf<G>, Stop>
-    + Send
-{
-    /// Deliver `msg` to this grain on `schedule`, replacing any reminder of
-    /// this grain with the same name.
-    ///
-    /// Only an `Ok` answer means the reminder is kept, and that it comes
-    /// before later calls about it: one that got no reply may still take
-    /// effect later (see [stopping](crate::reminder#stopping)).
-    fn remind<M, N>(
-        &mut self,
-        name: ReminderName,
-        schedule: Schedule,
-        msg: M,
-    ) -> impl Future<Output = Result<(), CallError>> + Send
-    where
-        M: Message,
-        G::Implements: Pick<M, N, Interface: Decodes<M>>,
-        G::Mailbox: Embed<<G::Implements as Pick<M, N>>::Request, N>,
-    {
-        let reminder = (self.id().clone(), name);
-        let start = StartOf::<G>::new(schedule, G::mail(msg)).with_ttl(M::TTL);
-        async move { OnSilo::<RemindersOf<G>, _>::call_on_silo(self, &reminder, start).await }
-    }
-
-    /// Forget the reminder of this grain called `name`, if there is one.
-    ///
-    /// A delivery already on its way may still arrive, and a reminder still
-    /// being set may be kept after it: see
-    /// [stopping](crate::reminder#stopping).
-    fn forget(&mut self, name: ReminderName) -> impl Future<Output = Result<(), CallError>> + Send {
-        let reminder = (self.id().clone(), name);
-        async move { OnSilo::<RemindersOf<G>, _>::call_on_silo(self, &reminder, Stop).await }
-    }
-}
-
-impl<G, C> SetReminder<G> for C
-where
-    G: Interfaces<Mailbox: Send, Interface: GrainInterface<Key: Send>>,
-    C: Activation<Interface = G::Interface>
-        + OnSilo<RemindersOf<G>, StartOf<G>>
-        + OnSilo<RemindersOf<G>, Stop>
-        + Send,
 {
 }
 

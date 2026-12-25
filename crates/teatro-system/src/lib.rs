@@ -209,8 +209,6 @@ pub use reminder::ReminderName;
 #[doc(hidden)]
 pub use reminder::Schedule;
 #[doc(hidden)]
-pub use reminder::SetReminder;
-#[doc(hidden)]
 pub use reminder::SetReminderApi;
 #[doc(hidden)]
 pub use reminder::Start;
@@ -262,8 +260,6 @@ pub use topic::Subscribe;
 pub use topic::SubscriberType;
 #[doc(hidden)]
 pub use topic::SubscribersApi;
-#[doc(hidden)]
-pub use topic::Subscriptions;
 #[doc(hidden)]
 pub use topic::Topic;
 #[doc(hidden)]
