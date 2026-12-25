@@ -329,8 +329,10 @@ impl<J: Job<Self>> Makes<J, J::Output> for Local {
 ///   the grain and the silo can say that the task is `Send`. [`silo!`] and
 ///   [`tasks!`] write that. The grains of this crate need nothing.
 ///
-/// There is nothing to implement. Code generic over the silo names it as a
-/// bound where it hosts a grain:
+/// There is nothing to implement. Code generic over the silo asks for a trait
+/// on the grain instead, such as [`shared::PinAll`](crate::shared::PinAll),
+/// which includes this. Only a [`Part`](crate::part::Part) of your own that is
+/// generic over the grain may have to name it:
 ///
 /// ```
 /// use teatro_silo::binding::{MakesOn, Shared, Spawn};

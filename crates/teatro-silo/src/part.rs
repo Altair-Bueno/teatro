@@ -106,15 +106,15 @@
 //!
 //! For some grains of a part the silo makes no task:
 //!
-//! - The macro cannot name the stores of a `stored`, `topic`, `sourced` or
-//!   `reminders` field that ends in `by`.
+//! - The macro cannot name the store of a `stored` field that ends in `by`.
 //! - The word `hosted` says no kind.
 //! - A `clock` field that ends in `by` names no grain.
 //!
 //! On several threads such a part makes the task itself, with
-//! [`shared::pin_all_by`](crate::shared::pin_all_by). It need not for a grain
-//! of this crate, such as [`MemoryStore`](crate::MemoryStore), whose task needs
-//! nothing of the silo. So a field that names such a grain is `hosted`:
+//! [`shared::pin_all_by`](crate::shared::pin_all_by), or the grain is named in
+//! [`tasks!`](crate::tasks) beside the macro. It need not for a grain of this
+//! crate, such as [`MemoryStore`](crate::MemoryStore), whose task needs nothing
+//! of the silo. So a field that names such a grain is `hosted`:
 //!
 //! ```ignore
 //! kept: hosted StoreApi<Lamp> => MemoryStore<Lamp> by Pinned<MemoryStore<Lamp>>,
@@ -351,6 +351,7 @@ pub fn open<S: Silo, F: Flavor, G, P: Part<S, F, Grain = G>>(
     message = "the silo `{Self}` does not make the task of `{J}`",
     label = "needs a silo that makes the task of this grain",
     note = "`silo!` writes it for the grains that its fields name, as the kind of the field says: `hosted` says none, and a `stored` field with `by` names no store",
+    note = "a silo of several threads written by hand names its grains in `teatro_silo::tasks!`",
     note = "by hand, write `impl MakesTask<{J}, {F}> for {Self}`, whose `task(job)` is `Box::pin(job.run())`"
 )]
 pub trait MakesTask<J, F: Flavor>: Silo {

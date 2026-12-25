@@ -145,8 +145,9 @@
 //!   Activations run while the set is driven with [`TokioLocal::run_until`].
 //! - [`Tokio`] runs grains on any thread of a runtime, and
 //!   [`shared`](teatro_silo::shared) hosts them. Their state and the futures of
-//!   their handlers must be `Send`. A silo written by hand names the grains it
-//!   hosts with [`tasks!`](teatro_silo::tasks).
+//!   their handlers must be `Send`. A silo written by hand names with
+//!   [`tasks!`](teatro_silo::tasks) the grains it hosts that are not
+//!   teatro-silo's own.
 //!
 //! Neither binding owns a runtime: build one with `#[tokio::main]` or
 //! [`tokio::runtime::Builder`], with its timer enabled.

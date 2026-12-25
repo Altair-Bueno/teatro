@@ -801,9 +801,10 @@ pub use teatro::system::Undeliverable;
 /// the grain must be `Send` and `Sync`, and what a handler holds while it waits
 /// `Send`. The compiler names the grain and the value where it is not.
 ///
-/// The macro does not know the grain of a `hosted` field, nor that of a `clock`
-/// with `by`. On a shared silo, a part of yours that hosts one with
-/// [`shared::pin_all`] needs its task from the silo: write
+/// The macro does not know the grain of a `hosted` field, that of a `clock`
+/// with `by`, nor the store of a `stored` field with `by`. On a shared silo, a
+/// part of yours that hosts one with [`shared::pin_all`] needs its task from
+/// the silo: write
 /// `tasks!(SiloOf<Node> { pinned Clock })` beside the macro, or host the grain
 /// with [`shared::pin_all_by`], which takes the task from the part.
 ///

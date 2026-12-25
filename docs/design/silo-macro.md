@@ -83,7 +83,7 @@ silo! {
 }
 ```
 
-What the macro writes can be written by hand, and stays public and documented: also the task of each grain, one line of `MakesTask`. A silo that hosts pinned grains on a second executor says `on local` in their fields, and its `stop` ends the tasks on both.
+What the macro writes can be written by hand, and stays public and documented: also the tasks of the grains, which `tasks!` writes. A silo that hosts pinned grains on a second executor says `on local` in their fields, and its `stop` ends the tasks on both.
 
 Three limits:
 
@@ -166,7 +166,7 @@ The two-core parts work on today's engine; a second silo that gives its memory b
 ## What this rests on
 
 - **Run in a miniature of the engine**, which has no spawner grain, on stable Rust: points 1 to 4 and 6 together, on tokio, on one thread, and on embassy. 200 silos started, used and stopped on each, some with a turn that never ends; the heap did not grow over the last 180.
-- **Run in the real engine:** grains with only the local handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. The virtual ones also set reminders, subscribe to topics and take messages of a persistent channel. A pinned one sends the outcome of a call on with `LocalCallInto`. The engine's own grains, among them those of reminders, topics and channels, have only that trait too. A user's store for reminders or topics that has only it was not tried on several threads.
+- **Run in the real engine:** grains with only the local handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. The virtual ones also set reminders, subscribe to topics and take messages of a persistent channel. A pinned one sends the outcome of a call on with `LocalCallInto`. The engine's own grains, among them those of reminders, topics and channels, have only that trait too.
 - **Run in the real engine:** two silos on two threads as in the two-core case, over a pair of rings with four slots and the fixed directory. The second was started and drained three times, still leaked, and calls went both ways each time. It knew the other's run from a shared word instead of a greeting, and what is said above of its end was not run. Embassy's channels need room for as many calls as are made at once: with the default of 8, some of a first burst of 64 were refused.
 - **Not run:** the UART, the examples above as written.
 
