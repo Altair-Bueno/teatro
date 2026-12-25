@@ -694,6 +694,7 @@ dependencies = [
  "pin-project-lite",
  "siphasher",
  "teatro",
+ "teatro-macros",
 ]
 
 [[package]]
