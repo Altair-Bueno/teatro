@@ -138,8 +138,9 @@ arrive.
   example leaves empty. The attempts are kept in memory. `/quit` drains the
   silo, which waits for the lines it is still offering, and the program ends
   with an error, not `silo drained`, when the drain gave some up or was cut
-  short. Lines are lost without a report when the program dies, or stops on a
-  command that no grain answered, which skips the drain.
+  short. Lines are lost without a report when the program dies, or stops
+  before the drain, as on a command that no grain answered or when the prompt
+  cannot read or print.
 - **`/say` returning means little.** The line is on its way, not received.
 - **Joining and leaving are not instants in the conversation.** A user who has
   joined or left when `/say` runs does or does not get that line. A line said
