@@ -30,6 +30,7 @@ use teatro_silo::Boot;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Cx;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::SendTask;
@@ -267,7 +268,7 @@ enum Finding<K: Channels> {
 
 /// Takes the report of one task to the shard that spawned it.
 struct Reporter<S: Silo, B: 'static> {
-    silo: &'static S,
+    silo: Held<S>,
     shard: GrainId<SessionsApi<ChannelsOf<S>, B>>,
     reports: <ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>,
 }
@@ -290,7 +291,7 @@ impl<S: Border<B>, B: 'static> Reporter<S, B> {
             reports,
         } = self;
         drop(reports);
-        let _shard_busy = silo.tell(shard, Reported).await;
+        let _shard_busy = S::tell(&silo, shard, Reported).await;
     }
 }
 
@@ -311,6 +312,11 @@ struct Unanswered<S: Border<B>, B: 'static> {
 }
 
 impl<S: Border<B>, B: 'static> Admitted<S, B> {
+    /// The silo it runs on, until it ended.
+    fn silo(&self) -> Option<&Held<S>> {
+        self.0.as_ref().map(|unanswered| &unanswered.reporter.silo)
+    }
+
     /// Answer the peer with `answer`, or tell it that there is none, unless
     /// that was done, and hand back the reporter to wake the shard with.
     fn end(&mut self, answer: Option<Answer>) -> Option<Reporter<S, B>> {
@@ -445,14 +451,14 @@ impl<S, B: 'static> Border<B> for S where
 }
 
 /// A frame held until its session can admit it.
-struct Held<K: Channels> {
+struct HeldFrame<K: Channels> {
     frame: OutsideFrame,
     /// Whether the caller waits for a person.
     interactive: bool,
     answer: K::Sender<Answer>,
 }
 
-impl<K: Channels> Held<K> {
+impl<K: Channels> HeldFrame<K> {
     fn answer(self, answer: Answer) {
         let _peer_gone = K::try_send(&self.answer, answer);
     }
@@ -463,7 +469,7 @@ enum Known<K: Channels> {
     /// The plug is being asked; frames wait.
     Asking {
         ticket: u64,
-        held: Vec<Held<K>>,
+        held: Vec<HeldFrame<K>>,
         /// Ends the task that asks the plug when dropped.
         _task: K::Sender<Infallible>,
     },
@@ -472,11 +478,11 @@ enum Known<K: Channels> {
 }
 
 /// A frame waiting for a decision about it alone. If it is
-/// [interactive](Held::interactive), a person may be deciding: it is never
+/// [interactive](HeldFrame::interactive), a person may be deciding: it is never
 /// asked about again, as that would prompt twice.
 struct Alone<K: Channels> {
     used: Use,
-    held: Held<K>,
+    held: HeldFrame<K>,
     /// Ends the task that asks the plug when dropped.
     _task: K::Sender<Infallible>,
 }
@@ -528,7 +534,7 @@ struct Opening<K: Channels> {
     /// When the authentication began, on the binding's clock.
     since: Duration,
     /// Frames held until the session opens.
-    held: Vec<Held<K>>,
+    held: Vec<HeldFrame<K>>,
     /// Ends the task that authenticates the session when dropped.
     _task: K::Sender<Infallible>,
 }
@@ -551,7 +557,7 @@ struct Session<K: Channels> {
     question: Option<Question<K>>,
     /// Frames held since the session is stale, until it authenticated
     /// again. While there are any, the plug is being asked.
-    held: Vec<Held<K>>,
+    held: Vec<HeldFrame<K>>,
     /// While anything waits, what the peer goes by now: the newest
     /// credentials that a frame brought, or an accepted refresh that extends
     /// the session. The session may have to authenticate again before what
@@ -661,7 +667,7 @@ impl<K: Channels> Session<K> {
 
     /// Drop every decision, refuse the frames that a person is asked about,
     /// and hand back the others that waited for one.
-    fn undecided(&mut self) -> Vec<Held<K>> {
+    fn undecided(&mut self) -> Vec<HeldFrame<K>> {
         self.refuse_prompted();
         let mut waiting = Vec::new();
         for (_, known) in self.decisions.drain() {
@@ -934,7 +940,7 @@ where
     boot.on_drain(move |silo| {
         let drained: Vec<_> = reports
             .iter()
-            .map(|(key, reports)| drain::<S, B>(silo.leaked(), *key, reports, config.plug_timeout))
+            .map(|(key, reports)| drain::<S, B>(silo.clone(), *key, reports, config.plug_timeout))
             .collect();
         async move {
             join_all(drained).await;
@@ -975,7 +981,7 @@ where
 /// When a shard did not answer. The others were told, but sessions of that
 /// shard may go on as before, so call it again.
 pub async fn reauthenticate<B: 'static, S>(
-    silo: &'static S,
+    silo: &Held<S>,
     router: &RouterConfig,
     who: Reauthenticate,
 ) -> Result<(), CallError>
@@ -984,7 +990,7 @@ where
 {
     let told = (0..router.session_shards.get()).map(|shard| {
         let shard = GrainId::<SessionsApi<ChannelsOf<S>, B>>::new(shard);
-        silo.ask(shard, who.clone())
+        S::ask(silo, shard, who.clone())
     });
     join_all(told).await.into_iter().collect()
 }
@@ -993,7 +999,7 @@ where
 /// `reports`, and wait until it owes no answer, or is gone. Messages that a
 /// person has to confirm wait for no longer than `patience`.
 fn drain<S: Border<B>, B: 'static>(
-    silo: &'static S,
+    silo: Held<S>,
     key: u16,
     reports: &<ChannelsOf<S> as Channels>::Sender<Report<ChannelsOf<S>>>,
     patience: Duration,
@@ -1008,7 +1014,7 @@ fn drain<S: Border<B>, B: 'static>(
         // at `until`, which only a turn notices.
         let waking = async {
             loop {
-                let _shard_busy = silo.tell(GrainId::new(key), Reported).await;
+                let _shard_busy = S::tell(&silo, GrainId::new(key), Reported).await;
                 let every = silo.config().response_timeout;
                 let left = until.saturating_sub(silo.binding().now());
                 let next = if left.is_zero() {
@@ -1026,7 +1032,7 @@ fn drain<S: Border<B>, B: 'static>(
 /// Whether `ask` finished within `timeout` on `silo`'s binding, and what it
 /// returned.
 pub(crate) async fn within<S: Silo, F: Future>(
-    silo: &'static S,
+    silo: &S,
     timeout: Duration,
     ask: F,
 ) -> Option<F::Output> {
@@ -1218,7 +1224,7 @@ where
             interactive,
             answer,
         } = msg;
-        let held = Held {
+        let held = HeldFrame {
             frame,
             interactive,
             answer,
@@ -1257,7 +1263,7 @@ where
 
     /// Authenticate the new session `key` with `credentials`, holding its
     /// first frame `held`, if there is a place for it.
-    fn open(&mut self, key: SessionKey, credentials: Credentials, held: Held<ChannelsOf<S>>) {
+    fn open(&mut self, key: SessionKey, credentials: Credentials, held: HeldFrame<ChannelsOf<S>>) {
         let config = self.shard.config;
         let yielding = if room(config.authenticating_per_shard, self.shard.opening.len()) {
             None
@@ -1307,16 +1313,17 @@ where
         credentials: Credentials,
     ) -> Option<(u64, <ChannelsOf<S> as Channels>::Sender<Infallible>)> {
         let ticket = self.shard.mint();
-        let (silo, reporter, session) = (self.cx.share_silo(), self.reporter(), session.clone());
+        let (reporter, session) = (self.reporter(), session.clone());
         let timeout = self.shard.config.plug_timeout;
         let max = self.shard.config.max_identity_len;
         let (task, left) = ChannelsOf::<S>::channel(Capacity::ONE);
         let asking = async move {
-            let asked = silo.ask(
+            let asked = S::ask(
+                &reporter.silo,
                 GrainId::<AuthenticateApi<B>>::new(()),
                 Authenticate { credentials },
             );
-            let subject = within(silo, timeout, asked)
+            let subject = within(&*reporter.silo, timeout, asked)
                 .await
                 .and_then(Result::ok)
                 .and_then(Result::ok)
@@ -1463,7 +1470,7 @@ where
     /// One that came `bare`, without any, is refused in that case.
     /// A retired session closes instead: its peer was given other credentials
     /// to go on with, and those that name it would win back what they grant.
-    fn hold(&mut self, key: &SessionKey, held: Held<ChannelsOf<S>>, bare: bool) {
+    fn hold(&mut self, key: &SessionKey, held: HeldFrame<ChannelsOf<S>>, bare: bool) {
         let backlog = self.shard.config.admission_backlog;
         let Some(session) = self.shard.open.get_mut(key) else {
             return held.answer(Answer::Refused(Refusal::Closed));
@@ -1611,7 +1618,7 @@ where
     }
 
     /// Admit `held` for the open session `key`, or refuse it.
-    fn admit(&mut self, key: &SessionKey, held: Held<ChannelsOf<S>>) {
+    fn admit(&mut self, key: &SessionKey, held: HeldFrame<ChannelsOf<S>>) {
         let header = held.frame.header;
         let Some(action) = Action::asked(header.kind, held.frame.continuation.is_some()) else {
             return held.answer(Answer::Refused(Refusal::NotAccepted));
@@ -1709,7 +1716,7 @@ where
         ticket: u64,
         question: Decide,
     ) {
-        let (silo, reporter) = (self.cx.share_silo(), self.reporter());
+        let reporter = self.reporter();
         let config = self.shard.config;
         let timeout = if question.context.interactive {
             config.person_timeout
@@ -1718,8 +1725,14 @@ where
         };
         let key = session.clone();
         let task = async move {
-            let asked = silo.ask(GrainId::<AuthorizeApi<B>>::new(()), question);
-            let decision = within(silo, timeout, asked).await.and_then(Result::ok);
+            let asked = S::ask(
+                &reporter.silo,
+                GrainId::<AuthorizeApi<B>>::new(()),
+                question,
+            );
+            let decision = within(&*reporter.silo, timeout, asked)
+                .await
+                .and_then(Result::ok);
             let finding = Finding::Decided {
                 session,
                 ticket,
@@ -1783,7 +1796,7 @@ where
         key: &SessionKey,
         used: Use,
         verdict: Result<(), Refusal>,
-        held: Held<ChannelsOf<S>>,
+        held: HeldFrame<ChannelsOf<S>>,
     ) {
         let size = self.shard.config.reply_size;
         let call = self.shard.mint();
@@ -1795,22 +1808,26 @@ where
         }
         session.pending.insert(call);
         self.shard.answering += 1;
-        let Held { frame, answer, .. } = held;
+        let HeldFrame { frame, answer, .. } = held;
         let admitted = Admitted(Some(Unanswered {
             reporter: self.reporter(),
             session: key.clone(),
             call,
             answer,
         }));
-        let (silo, exports) = (self.cx.share_silo(), Arc::clone(&self.shard.exports));
+        let exports = Arc::clone(&self.shard.exports);
         let _refused_task_settles = self.spawn(Box::pin(async move {
             // Not in the shard's turn: a codec that panics there would end
             // the process.
-            let proxied = exports.proxy(silo, used, &frame.key, &frame.payload, size);
-            drop((exports, frame));
-            let answered = match proxied {
-                Some(proxied) => proxied.await,
-                None => Answer::Refused(Refusal::Denied),
+            let answered = {
+                let proxied = admitted
+                    .silo()
+                    .and_then(|silo| exports.proxy(silo, used, &frame.key, &frame.payload, size));
+                drop((exports, frame));
+                match proxied {
+                    Some(proxied) => proxied.await,
+                    None => Answer::Refused(Refusal::Denied),
+                }
             };
             admitted.answer(answered).await;
         }));

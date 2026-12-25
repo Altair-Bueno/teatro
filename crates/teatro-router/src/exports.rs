@@ -24,8 +24,10 @@ use teatro_silo::Awaits;
 use teatro_silo::Binding;
 use teatro_silo::Client;
 use teatro_silo::FrameSize;
+use teatro_silo::Held;
 use teatro_silo::Sends;
 use teatro_silo::SharedRoute;
+use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
 use teatro_silo::encode_growing;
 
@@ -37,18 +39,18 @@ pub type ChannelsOf<S> = <<S as Silo>::Binding as Binding>::Channels;
 /// Silo `S` can call message `M` of grains of `J` from any thread, as a
 /// [`Client`] does. Every silo on a work-stealing binding that routes `J`
 /// has it; it gathers the bounds of [`Client::request`] in one place.
-pub trait Reach<J: GrainInterface, M: Message>: Silo + Sync {
-    /// Call `to` with `msg` and await its reply. A call the silo hands back
-    /// fails as its [`Undelivered::error`] says.
+pub trait Reach<J: GrainInterface, M: Message>: SharedSilo {
+    /// Call `to` with `msg` through `silo` and await its reply. A call the silo
+    /// hands back fails as its [`Undelivered::error`] says.
     fn ask(
-        &'static self,
+        silo: &Held<Self>,
         to: GrainId<J>,
         msg: M,
     ) -> impl Future<Output = Result<M::Reply, CallError>> + Send;
 
-    /// Send `msg` one way to `to`.
+    /// Send `msg` one way to `to` through `silo`.
     fn tell(
-        &'static self,
+        silo: &Held<Self>,
         to: GrainId<J>,
         msg: M,
     ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send;
@@ -61,14 +63,14 @@ where
     S: SharedRoute<J>,
     J: GrainInterface<Key: Hash + Send, Placement: Sends<S, J, M> + Awaits<S, J, M>>,
 {
-    async fn ask(&'static self, to: GrainId<J>, msg: M) -> Result<M::Reply, CallError> {
-        let called = Client::new(self).request(&to, msg).await;
+    async fn ask(silo: &Held<Self>, to: GrainId<J>, msg: M) -> Result<M::Reply, CallError> {
+        let called = Client::new(silo).request(&to, msg).await;
         let awaiting = called.map_err(|undelivered| undelivered.error())?;
         awaiting.reply().await
     }
 
-    async fn tell(&'static self, to: GrainId<J>, msg: M) -> Result<(), Undelivered<M>> {
-        Client::new(self).post(&to, msg).await
+    async fn tell(silo: &Held<Self>, to: GrainId<J>, msg: M) -> Result<(), Undelivered<M>> {
+        Client::new(silo).post(&to, msg).await
     }
 }
 
@@ -126,13 +128,14 @@ pub enum Refusal {
     Malformed,
 }
 
-/// The future of one proxied message.
-type Proxied = Pin<Box<dyn Future<Output = Answer> + Send>>;
+/// The future of one proxied message, which borrows the handle of the silo.
+type Proxied<'a> = Pin<Box<dyn Future<Output = Answer> + Send + 'a>>;
 
 /// Proxies one exported message: decodes the key and the payload, calls or
 /// sends it from the silo as a client, and encodes the reply within the
 /// size given.
-type Proxy<S> = Box<dyn Fn(&'static S, &[u8], &[u8], FrameSize) -> Proxied + Send + Sync>;
+type Proxy<S> =
+    Box<dyn for<'a> Fn(&'a Held<S>, &[u8], &[u8], FrameSize) -> Proxied<'a> + Send + Sync>;
 
 /// Whether the interface called `name` is one of teatro's own.
 const fn is_teatros(name: &str) -> bool {
@@ -314,7 +317,7 @@ where
         let decoded = decoded::<J, M, D>(&codec, key, payload);
         Box::pin(async move {
             match decoded {
-                Some((to, msg)) => taken(silo.tell(to, msg).await),
+                Some((to, msg)) => taken(S::tell(silo, to, msg).await),
                 None => Answer::Refused(Refusal::Malformed),
             }
         })
@@ -370,7 +373,7 @@ impl<S: Silo> Exports<S> {
                 let Some((to, msg)) = decoded else {
                     return Answer::Refused(Refusal::Malformed);
                 };
-                replied(&codec, silo.ask(to, msg).await, size)
+                replied(&codec, S::ask(silo, to, msg).await, size)
             })
         });
         Self(self.0.with::<J, M>(Action::Call, proxy))
@@ -438,14 +441,14 @@ impl<S: Silo> Exports<S> {
     /// Proxy the message and action `used` names, with key and payload as
     /// the peer encoded them; `None` when it is not
     /// exported.
-    pub(crate) fn proxy(
+    pub(crate) fn proxy<'a>(
         &self,
-        silo: &'static S,
+        silo: &'a Held<S>,
         used: Use,
         key: &[u8],
         payload: &[u8],
         size: FrameSize,
-    ) -> Option<Proxied> {
+    ) -> Option<Proxied<'a>> {
         let proxy = self.0.get(used)?;
         Some(proxy(silo, key, payload, size))
     }

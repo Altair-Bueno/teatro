@@ -63,13 +63,14 @@
 //! use teatro::messaging::CallError;
 //! use teatro_router::beyond::{ReplaceRoutes, Routes, RoutesApi};
 //! use teatro_router::front::Reach;
+//! use teatro_silo::Held;
 //!
-//! async fn change<S, P>(silo: &'static S, routes: Routes<P>) -> Result<(), CallError>
+//! async fn change<S, P>(silo: &Held<S>, routes: Routes<P>) -> Result<(), CallError>
 //! where
 //!     S: Reach<RoutesApi<P>, ReplaceRoutes<P>>,
 //!     P: Send + 'static,
 //! {
-//!     silo.ask(GrainId::new(()), ReplaceRoutes(routes)).await
+//!     S::ask(silo, GrainId::new(()), ReplaceRoutes(routes)).await
 //! }
 //! # fn main() {}
 //! ```

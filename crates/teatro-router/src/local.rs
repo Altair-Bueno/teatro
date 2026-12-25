@@ -218,11 +218,12 @@ use crate::identity::Credentials;
 use crate::session::OutsideFrame;
 use crate::session::within;
 
-/// The future of one proxied message, on the silo's own thread.
-type Proxied = Pin<Box<dyn Future<Output = Answer>>>;
+/// The future of one proxied message, on the silo's own thread. It borrows the
+/// client.
+type Proxied<'a> = Pin<Box<dyn Future<Output = Answer> + 'a>>;
 
 /// Proxies one exported message, as in [`Exports`](crate::border::Exports).
-type Proxy<S> = Box<dyn Fn(&'static S, &[u8], &[u8], FrameSize) -> Proxied>;
+type Proxy<S> = Box<dyn for<'a> Fn(&'a Client<S>, &[u8], &[u8], FrameSize) -> Proxied<'a>>;
 
 /// [`Exports`](crate::border::Exports) of a silo that keeps its grains on one
 /// thread, for its [`LocalBorder`]. The same messages can be exported, but for
@@ -263,14 +264,14 @@ impl<S: Silo> LocalExports<S> {
         M: Crosses<J> + Message<Reply: Send>,
         D: Decode<J::Key> + Decode<M> + Encode<M::Reply> + Clone + 'static,
     {
-        let proxy: Proxy<S> = Box::new(move |silo, key, payload, size| {
+        let proxy: Proxy<S> = Box::new(move |client, key, payload, size| {
             let codec = codec.clone();
             let decoded = decoded::<J, M, D>(&codec, key, payload);
             Box::pin(async move {
                 let Some((to, msg)) = decoded else {
                     return Answer::Refused(Refusal::Malformed);
                 };
-                match Client::new(silo).deliver_call_local(&to, msg).await {
+                match client.deliver_call_local(&to, msg).await {
                     Ok(awaiting) => replied(&codec, awaiting.reply().await, size),
                     Err(undelivered) => failed(undelivered.error()),
                 }
@@ -289,11 +290,11 @@ impl<S: Silo> LocalExports<S> {
         M: Crosses<J>,
         D: Decode<J::Key> + Decode<M> + 'static,
     {
-        let proxy: Proxy<S> = Box::new(move |silo, key, payload, _| {
+        let proxy: Proxy<S> = Box::new(move |client, key, payload, _| {
             let decoded = decoded::<J, M, D>(&codec, key, payload);
             Box::pin(async move {
                 match decoded {
-                    Some((to, msg)) => taken(Client::new(silo).deliver_post_local(&to, msg).await),
+                    Some((to, msg)) => taken(client.deliver_post_local(&to, msg).await),
                     None => Answer::Refused(Refusal::Malformed),
                 }
             })
@@ -393,7 +394,8 @@ impl<S: Silo, B: 'static> LocalBorder<S, B> {
     /// Proxy `frame` for the peer with `credentials`, or say why not.
     async fn answer(
         &self,
-        silo: &'static S,
+        silo: &S,
+        client: &Client<S>,
         credentials: Credentials,
         frame: OutsideFrame,
     ) -> Result<Answer, Refusal>
@@ -418,7 +420,7 @@ impl<S: Silo, B: 'static> LocalBorder<S, B> {
         };
         let authenticate = Authenticate { credentials };
         let subject = self
-            .ask::<AuthenticateApi<B>, _>(silo, authenticate)
+            .ask::<AuthenticateApi<B>, _>(silo, client, authenticate)
             .await
             .and_then(Result::ok)
             .filter(|subject| subject.renew_after != Some(Duration::ZERO))
@@ -443,7 +445,7 @@ impl<S: Silo, B: 'static> LocalBorder<S, B> {
             action,
             context,
         };
-        self.ask::<AuthorizeApi<B>, _>(silo, question)
+        self.ask::<AuthorizeApi<B>, _>(silo, client, question)
             .await
             .ok_or(Refusal::Denied)?
             .admit(&frame.key, &attributes)?;
@@ -452,7 +454,7 @@ impl<S: Silo, B: 'static> LocalBorder<S, B> {
         if self.drains() {
             return Err(Refusal::Draining);
         }
-        let proxied = proxy(silo, &frame.key, &frame.payload, self.config.reply_size);
+        let proxied = proxy(client, &frame.key, &frame.payload, self.config.reply_size);
         drop(frame);
         Ok(proxied.await)
     }
@@ -460,7 +462,7 @@ impl<S: Silo, B: 'static> LocalBorder<S, B> {
     /// What the plug `J` of this silo answers to `question`: `None` when it
     /// gives no answer within
     /// [`plug_timeout`](LocalBorderConfig::plug_timeout).
-    async fn ask<J, M>(&self, silo: &'static S, question: M) -> Option<M::Reply>
+    async fn ask<J, M>(&self, silo: &S, client: &Client<S>, question: M) -> Option<M::Reply>
     where
         S: Route<J>,
         J: Receives<M> + GrainInterface<Key = (), Placement: Awaits<S, J, M>>,
@@ -469,23 +471,23 @@ impl<S: Silo, B: 'static> LocalBorder<S, B> {
         within(
             silo,
             self.config.plug_timeout,
-            called::<S, J, M>(silo, question),
+            called::<S, J, M>(client, question),
         )
         .await
         .flatten()
     }
 }
 
-/// What the grain `J` of this silo, which keeps its grains on one thread,
-/// answers to `question`, or `None` when it gives no answer.
-pub(crate) async fn called<S, J, M>(silo: &'static S, question: M) -> Option<M::Reply>
+/// What the grain `J` of the silo of `client`, which keeps its grains on one
+/// thread, answers to `question`, or `None` when it gives no answer.
+async fn called<S, J, M>(client: &Client<S>, question: M) -> Option<M::Reply>
 where
     S: Silo + Route<J>,
     J: Receives<M> + GrainInterface<Key = (), Placement: Awaits<S, J, M>>,
     M: Message<Reply: Send>,
 {
     let to = GrainId::<J>::new(());
-    let taken = Client::new(silo).deliver_call_local(&to, question).await;
+    let taken = client.deliver_call_local(&to, question).await;
     taken.ok()?.reply().await.ok()
 }
 
@@ -503,7 +505,8 @@ where
         }: Arrived<ChannelsOf<S>>,
         cx: &mut Cx<S, LocalBorderApi<ChannelsOf<S>, B>>,
     ) -> Result<(), Infallible> {
-        let answered = self.answer(cx.share_silo(), credentials, frame).await;
+        let client = Client::new(&cx.share_silo());
+        let answered = self.answer(cx.silo(), &client, credentials, frame).await;
         let answered = answered.unwrap_or_else(Answer::Refused);
         let _peer_gone = ChannelsOf::<S>::try_send(&answer, answered);
         Ok(())

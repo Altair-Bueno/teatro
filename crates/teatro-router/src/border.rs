@@ -218,10 +218,11 @@
 //! use teatro_router::authenticate::Identity;
 //! use teatro_router::border::{Reauthenticate, RouterConfig, SessionsApi, reauthenticate};
 //! use teatro_router::front::{ChannelsOf, Reach};
+//! use teatro_silo::Held;
 //!
 //! struct Home;
 //!
-//! async fn cut_off<S>(silo: &'static S, router: &RouterConfig, peer: Identity) -> Result<(), CallError>
+//! async fn cut_off<S>(silo: &Held<S>, router: &RouterConfig, peer: Identity) -> Result<(), CallError>
 //! where
 //!     S: Reach<SessionsApi<ChannelsOf<S>, Home>, Reauthenticate>,
 //! {
