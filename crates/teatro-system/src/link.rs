@@ -90,12 +90,16 @@
 //! ([`Kind::Reply`] and [`Kind::NoReply`]), [`Kind::Moved`] and calls that are
 //! not offered. A peer may hold back its answer to a frame of the first two
 //! kinds until it has room, and the turn that would make room may be awaiting
-//! a reply: behind them, that reply would wait until the call timed out. For
-//! the same reason the link does not wait for room within its turn, as the
-//! frame behind may be that reply. `ClusterConfig::in_flight` and
-//! `ClusterConfig::offers` do not replace this. A call that a turn makes to a
-//! full grain is offered too, and can still wait for room on the link.
-//! `teatro-conformance/src/kit/slots.rs` has such a link.
+//! a reply: behind them, that reply would wait until the call timed out. A call
+//! that is not offered is answered once the peer has a mailbox for its grain,
+//! which may take as long as its directory does, but never waits for room.
+//!
+//! Nor does the link wait for room within its turn, as the frame behind may be
+//! that reply. A frame that waits for room is still on its way: the link takes
+//! that wait off the frame's `ttl`, `waits` and `leave`.
+//! `ClusterConfig::in_flight` and `ClusterConfig::offers` do not replace this.
+//! A call that a turn makes to a full grain is offered too, and can still wait
+//! for room on the link. `teatro-conformance/src/kit/slots.rs` has such a link.
 //!
 //! # Outcomes of one-way requests
 //!

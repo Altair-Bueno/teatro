@@ -97,6 +97,7 @@ mod links;
 pub(crate) mod mailboxes;
 pub(crate) mod spawner;
 
+pub use links::messages_that_expire_waiting_for_a_slot_of_a_link_never_run;
 pub use links::replies_pass_outcomes_for_a_full_grain_over_a_link_with_few_slots;
 pub use links::replies_pass_requests_offered_over_a_link_with_few_slots;
 

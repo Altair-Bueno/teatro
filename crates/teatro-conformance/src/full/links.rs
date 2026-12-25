@@ -13,7 +13,9 @@ use teatro_silo::DrainConfig;
 use teatro_silo::Running;
 use teatro_silo::SpawnLocal;
 
+use crate::Add;
 use crate::CounterApi;
+use crate::Expiring;
 use crate::Harness;
 use crate::Holding;
 use crate::Kit;
@@ -22,6 +24,7 @@ use crate::Plod;
 use crate::RESPONSE_TIMEOUT;
 use crate::Ring;
 use crate::Role;
+use crate::SETTLE;
 use crate::Slots;
 use crate::Survey;
 use crate::Tight;
@@ -127,9 +130,9 @@ pub async fn replies_pass_outcomes_for_a_full_grain_over_a_link_with_few_slots<H
     // The surveyed counters answer while the turn that rings is waiting, and
     // the counter it calls only after them.
     let plods = SURVEYED
-        .map(|key| (key, RESPONSE_TIMEOUT / 20))
+        .map(|key| (key, RESPONSE_TIMEOUT / 10))
         .into_iter()
-        .chain([(CALLED, RESPONSE_TIMEOUT / 10)]);
+        .chain([(CALLED, RESPONSE_TIMEOUT / 5)]);
     for (key, duration) in plods {
         assert_eq!(count(right, key).await, Ok(0));
         let plodding = right.post_local(&GrainId::<CounterApi>::new(key), Plod { duration });
@@ -151,4 +154,37 @@ pub async fn replies_pass_outcomes_for_a_full_grain_over_a_link_with_few_slots<H
     assert!(surveyed.iter().all(Result::is_ok), "{surveyed:?}");
     assert_eq!(answered, Ok(()));
     ended_early(&binding, started, running).await;
+}
+
+/// A message that outlives its time to live while it waits for a slot of the
+/// link does not run: the link takes the wait off the frame's times. Fails
+/// with the frame sent as it was queued.
+pub async fn messages_that_expire_waiting_for_a_slot_of_a_link_never_run<H: Harness>(
+    binding: H::Binding,
+) {
+    const FULL: u32 = 183;
+    const OTHER: u32 = 184;
+    const CALLS: usize = 4;
+    let (left, right, running) = few_slots::<H>(&binding).await;
+    assert_eq!(count(right, FULL).await, Ok(0));
+    assert_eq!(count(right, OTHER).await, Ok(0));
+    let full = GrainId::<CounterApi>::new(FULL);
+    let duration = RESPONSE_TIMEOUT / 5;
+    assert!(right.post_local(&full, Plod { duration }).await.is_ok());
+    assert!(right.post_local(&full, Add(1)).await.is_ok());
+    // These are offered, and hold the slots until the counter has room.
+    let calls = join_all((0..CALLS).map(|_| ask::<H::Binding, CounterApi, _>(left, FULL, Add(1))));
+    let posting = async {
+        binding.sleep(SETTLE).await;
+        let other = GrainId::<CounterApi>::new(OTHER);
+        assert!(left.post_local(&other, Expiring).await.is_ok());
+    };
+    let both = join(calls, posting);
+    let (asked, ()) = in_time(&binding, "the calls", both).await;
+    assert!(asked.iter().all(Result::is_ok), "{asked:?}");
+    binding.sleep(SETTLE).await;
+    assert_eq!(count(right, OTHER).await, Ok(0), "an expired message ran");
+    let drained = running.drain(DrainConfig::default());
+    let drained = in_time(&binding, "the drain", drained).await;
+    assert!(drained.is_clean(), "{drained:?}");
 }

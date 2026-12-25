@@ -371,6 +371,7 @@ macro_rules! conformance_tests {
         $crate::conformance_tests!(@full $harness;
             calls_to_a_full_grain_are_told_so,
             replies_pass_requests_offered_over_a_link_with_few_slots,
+            messages_that_expire_waiting_for_a_slot_of_a_link_never_run,
             replies_pass_outcomes_for_a_full_grain_over_a_link_with_few_slots,
             calls_a_silo_cannot_take_are_told_so,
             calls_to_a_grain_that_never_starts_are_told_so,

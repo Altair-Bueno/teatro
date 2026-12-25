@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::future::poll_fn;
 use core::task::Poll;
+use core::time::Duration;
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
@@ -14,6 +15,7 @@ use teatro::Activation as _;
 use teatro::Grain;
 use teatro::LocalHandle;
 use teatro::Pinned;
+use teatro::system::Fate;
 use teatro::system::Kind;
 use teatro::system::link::Header;
 use teatro::system::link::LinkApi;
@@ -43,8 +45,8 @@ pub(crate) struct Slots {
     pub(crate) requests: usize,
     /// Outcomes, which wait at a full grain for room.
     pub(crate) outcomes: usize,
-    /// All others, which a peer answers at once: replies, and calls that are
-    /// not offered.
+    /// All others, which a peer answers without waiting for room: replies, and
+    /// calls that are not offered.
     pub(crate) replies: usize,
 }
 
@@ -59,7 +61,10 @@ const fn kind_of(header: &Header) -> usize {
     }
 }
 
-type Queued<B> = <<B as Binding>::Channels as Channels>::Sender<(KitPeer, KitFrame)>;
+type Queued<B> = <<B as Binding>::Channels as Channels>::Sender<Waiting>;
+
+/// A frame, the silo it is for, and since when it waits.
+type Waiting = (KitPeer, KitFrame, Duration);
 
 /// A [`KitLink`] with few [`Slots`]. Its turn only queues the frame for a
 /// task of its own, which waits for a slot.
@@ -119,7 +124,8 @@ where
         let Some(room) = B::Channels::reserve(queue).await else {
             return Ok(Err(Refused));
         };
-        B::Channels::send(room, (to, frame));
+        let since = cx.silo().binding().now();
+        B::Channels::send(room, (to, frame, since));
         Ok(Ok(()))
     }
 }
@@ -130,31 +136,34 @@ async fn pump<B, S>(
     from: KitPeer,
     peers: Vec<(KitPeer, KitFrames<B>)>,
     slots: Slots,
-    mut queued: <B::Channels as Channels>::Receiver<(KitPeer, KitFrame)>,
+    mut queued: <B::Channels as Channels>::Receiver<Waiting>,
 ) where
     B: Binding + SpawnLocal,
     S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
 {
     let limits = [slots.requests, slots.outcomes, slots.replies];
-    let mut waiting = [VecDeque::new(), VecDeque::new(), VecDeque::new()];
+    let mut waiting: [VecDeque<Waiting>; 3] = [VecDeque::new(), VecDeque::new(), VecDeque::new()];
     let mut taken = [0; 3];
     let mut flying = FuturesUnordered::new();
     let mut settling = FuturesUnordered::new();
     loop {
         for (kind, limit) in limits.into_iter().enumerate() {
             while taken[kind] < limit {
-                let Some((to, frame)) = waiting[kind].pop_front() else {
+                let Some((to, mut frame, since)) = waiting[kind].pop_front() else {
                     break;
                 };
                 let wire = peers.iter().find(|(peer, _)| *peer == to);
+                let started = silo.binding().now();
+                take_off(&mut frame.header, started.saturating_sub(since));
+                let refused = frame.clone();
                 let Ok((answer, kept)) =
                     KitLink::<B>::transmit(from, wire.map(|(_, wire)| wire), frame)
                 else {
                     // The peer's reader is gone, with its silo.
+                    settling.push(settle(silo, to, refused, Fate::Unknown, Duration::ZERO));
                     continue;
                 };
                 taken[kind] += 1;
-                let started = silo.binding().now();
                 flying.push(async move {
                     let fate = kit_fate::<B>(answer).await;
                     let elapsed = silo.binding().now().saturating_sub(started);
@@ -180,8 +189,8 @@ async fn pump<B, S>(
         })
         .await;
         match came {
-            Some(Some((to, frame))) => {
-                waiting[kind_of(&frame.header)].push_back((to, frame));
+            Some(Some((to, frame, since))) => {
+                waiting[kind_of(&frame.header)].push_back((to, frame, since));
             }
             // The silo is gone, and the link with it.
             Some(None) => return,
@@ -190,11 +199,25 @@ async fn pump<B, S>(
         if let Some((kind, to, kept, fate, elapsed)) = answered {
             taken[kind] -= 1;
             // Settling may wait, and no slot is to be kept meanwhile.
-            settling.push(async move {
-                Client::new(silo)
-                    .settle_local(to, kept, fate, elapsed)
-                    .await;
-            });
+            settling.push(settle(silo, to, kept, fate, elapsed));
         }
     }
+}
+
+/// Take `waited` off the times of a frame that waited that long for a slot.
+fn take_off(header: &mut Header, waited: Duration) {
+    let rest = |time: Duration| time.saturating_sub(waited);
+    header.ttl = header.ttl.map(rest);
+    header.waits = header.waits.map(rest);
+    header.leave = header.leave.map(rest);
+}
+
+async fn settle<B, S>(silo: &'static S, to: KitPeer, frame: KitFrame, fate: Fate, elapsed: Duration)
+where
+    B: Binding + SpawnLocal,
+    S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
+{
+    Client::new(silo)
+        .settle_local(to, frame, fate, elapsed)
+        .await;
 }
