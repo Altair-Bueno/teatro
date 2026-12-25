@@ -6,13 +6,13 @@ use core::convert::Infallible;
 use core::future::Future;
 use core::future::ready;
 
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface as _;
+use teatro::LocalDispatch;
+use teatro::LocalQuery;
 use teatro::Message as _;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::runtime::Fingerprint;
 use teatro::system::Frame;
 use teatro::system::Header;
@@ -119,7 +119,7 @@ fn by_broker() -> Credentials {
 /// The authentication plug of a border behind a bus and a broker, which also
 /// takes requests signed for STS. It believes the bus and the broker about
 /// their own peers only, and checks a signed request itself.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 struct Fronted;
 
 impl Grain for Fronted {
@@ -141,18 +141,18 @@ fn fronted(credentials: &Credentials) -> Result<Subject, Refused> {
     Ok(subject(name, 7, device_grants(), None))
 }
 
-impl<C: Send> Query<Authenticate, C> for Fronted {
+impl<C> LocalQuery<Authenticate, C> for Fronted {
     fn query(
         &self,
         msg: Authenticate,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
+    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> {
         ready(Ok(fronted(&msg.credentials)))
     }
 }
 
 /// Permits everything, and tells the test what it was told of the session.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 struct Watching(mpsc::UnboundedSender<Context>);
 
 impl Grain for Watching {
@@ -162,12 +162,8 @@ impl Grain for Watching {
 
 impl Pinned for Watching {}
 
-impl<C: Send> Query<Decide, C> for Watching {
-    fn query(
-        &self,
-        msg: Decide,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+impl<C> LocalQuery<Decide, C> for Watching {
+    fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         let _test_gone = self.0.send(msg.context);
         ready(Ok(Decision::Permit(KeyRule::Any)))
     }
@@ -282,15 +278,11 @@ fn nobody_vouches_for_a_bearer_token() {
 
 /// Permits what its table of names lists, and tells the test what it was
 /// asked about.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 pub(crate) struct ByNames(pub mpsc::UnboundedSender<(&'static str, &'static str, Action)>);
 
-impl<C: Send> Query<Decide, C> for ByNames {
-    fn query(
-        &self,
-        msg: Decide,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+impl<C> LocalQuery<Decide, C> for ByNames {
+    fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         let resource = msg.resource;
         let asked = (resource.interface_name, resource.message_name, msg.action);
         let _test_gone = self.0.send(asked);

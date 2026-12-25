@@ -199,13 +199,11 @@ use core::time::Duration;
 use derive_where::derive_where;
 use hashbrown::HashSet;
 use teatro::Clock;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::LocalDispatch;
 use teatro::LocalQuery;
 use teatro::Pinned;
-use teatro::Query;
 use teatro_router::authenticate::Attributes;
 use teatro_router::authenticate::Authenticate;
 use teatro_router::authenticate::AuthenticateApi;
@@ -218,7 +216,6 @@ use teatro_router::authenticate::Subject;
 use teatro_router::authenticate::Vouched;
 use teatro_router::authorize::AttributesApi;
 use teatro_router::authorize::FindAttributes;
-use teatro_router::front::Reach;
 use teatro_silo::Client;
 use teatro_silo::Cx;
 use teatro_silo::Route;
@@ -254,7 +251,7 @@ pub struct CertificateAuthenticatorConfig {
 /// time since the Unix epoch. The [crate page](crate) says what a peer must
 /// present and what it may then do.
 #[derive_where(Debug, Clone, Default, PartialEq, Eq)]
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct CertificateAuthenticator<B> {
     config: CertificateAuthenticatorConfig,
     border: PhantomData<fn() -> B>,
@@ -320,21 +317,6 @@ impl<B> CertificateAuthenticator<B> {
     }
 }
 
-impl<S, B: 'static> Query<Authenticate, Cx<S, AuthenticateApi<B>>> for CertificateAuthenticator<B>
-where
-    S: Reach<AttributesApi<B>, FindAttributes> + Clock<Instant: Into<Duration>>,
-{
-    fn query(
-        &self,
-        msg: Authenticate,
-        cx: &mut Cx<S, AuthenticateApi<B>>,
-    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
-        let silo = cx.silo();
-        let subject = self.subject(&msg.credentials, Clock::now(silo).into());
-        async move { Ok(listed::<S, B>(silo, subject).await) }
-    }
-}
-
 impl<S, B: 'static> LocalQuery<Authenticate, Cx<S, AuthenticateApi<B>>>
     for CertificateAuthenticator<B>
 where
@@ -350,7 +332,9 @@ where
             Ok(subject) => subject,
             Err(refused) => return Ok(Err(refused)),
         };
-        let find = sought(&subject);
+        let find = FindAttributes {
+            identity: subject.identity.clone(),
+        };
         let table = GrainId::<AttributesApi<B>>::new(());
         let taken = Client::new(silo).deliver_call_local(&table, find).await;
         let found = match taken.ok() {
@@ -358,28 +342,6 @@ where
             None => None,
         };
         Ok(with_attributes(subject, found.flatten()))
-    }
-}
-
-/// `subject` with the attributes that the table of `silo` lists for it, unless
-/// it is revoked or the table gives no answer.
-async fn listed<S, B: 'static>(
-    silo: &'static S,
-    subject: Result<Subject, Refused>,
-) -> Result<Subject, Refused>
-where
-    S: Reach<AttributesApi<B>, FindAttributes>,
-{
-    let subject = subject?;
-    let find = sought(&subject);
-    let found = silo.ask(GrainId::<AttributesApi<B>>::new(()), find).await;
-    with_attributes(subject, found.ok().flatten())
-}
-
-/// What to ask the table about `subject`.
-fn sought(subject: &Subject) -> FindAttributes {
-    FindAttributes {
-        identity: subject.identity.clone(),
     }
 }
 

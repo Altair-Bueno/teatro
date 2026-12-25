@@ -13,14 +13,14 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface as _;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Encode;
@@ -91,7 +91,7 @@ trait TallyApi {
     fn bump(by: u32) -> u32;
 }
 
-#[derive(Debug, Default, Clone, Dispatch)]
+#[derive(Debug, Default, Clone, LocalDispatch)]
 struct Tally(u32);
 
 impl Grain for Tally {
@@ -101,12 +101,12 @@ impl Grain for Tally {
 
 impl Virtual for Tally {}
 
-impl<C> Handle<Bump, C> for Tally {
+impl<C> LocalHandle<Bump, C> for Tally {
     fn handle(
         &mut self,
         Bump { by }: Bump,
         _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+    ) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += by;
         ready(Ok(self.0))
     }
@@ -116,7 +116,7 @@ impl<C> Handle<Bump, C> for Tally {
 struct Plant;
 
 /// Accepts every bearer token as `outsider`, who may bump every tally.
-#[derive(Debug, Dispatch)]
+#[derive(Debug, LocalDispatch)]
 struct Anyone;
 
 impl Grain for Anyone {
@@ -126,12 +126,12 @@ impl Grain for Anyone {
 
 impl Pinned for Anyone {}
 
-impl<C: Send> Query<Authenticate, C> for Anyone {
+impl<C> LocalQuery<Authenticate, C> for Anyone {
     fn query(
         &self,
         _: Authenticate,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
+    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> {
         ready(Ok(Ok(Subject {
             identity: Identity(b"outsider".to_vec()),
             attributes: Attributes::default(),

@@ -23,9 +23,9 @@
 //!
 //! use serde::Deserialize;
 //! use serde::Serialize;
-//! use teatro::Dispatch;
+//! use teatro::LocalDispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::Handle;
+//! use teatro::grain::LocalHandle;
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
@@ -82,7 +82,7 @@
 //!     fn add(n: u32) -> u32;
 //! }
 //!
-//! #[derive(Clone, Default, Dispatch)]
+//! #[derive(Clone, Default, LocalDispatch)]
 //! struct Counter {
 //!     total: u32,
 //! }
@@ -94,7 +94,7 @@
 //!
 //! impl Virtual for Counter {}
 //!
-//! impl<C: Send> Handle<Add, C> for Counter {
+//! impl<C> LocalHandle<Add, C> for Counter {
 //!     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
 //!         self.total += add.n;
 //!         Ok(self.total)

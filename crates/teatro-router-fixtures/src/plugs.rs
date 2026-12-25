@@ -6,10 +6,10 @@ use core::future::Future;
 use core::time::Duration;
 use std::collections::HashMap;
 
-use teatro::Dispatch;
 use teatro::Grain;
+use teatro::LocalDispatch;
+use teatro::LocalQuery;
 use teatro::Pinned;
-use teatro::Query;
 use teatro_router::authenticate::Attributes;
 use teatro_router::authenticate::Authenticate;
 use teatro_router::authenticate::AuthenticateApi;
@@ -35,7 +35,7 @@ use crate::silo::encoded;
 
 /// An authenticator answering from a table of tokens; a token it does not
 /// know is refused, and the token `"silent"` is never answered.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Table(pub HashMap<Vec<u8>, Subject>);
 
 impl Grain for Table {
@@ -45,12 +45,12 @@ impl Grain for Table {
 
 impl Pinned for Table {}
 
-impl<C: Send> Query<Authenticate, C> for Table {
+impl<C> LocalQuery<Authenticate, C> for Table {
     fn query(
         &self,
         msg: Authenticate,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
+    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> {
         let silent = msg.credentials.presented == b"silent";
         let subject = self
             .0
@@ -70,7 +70,7 @@ impl<C: Send> Query<Authenticate, C> for Table {
 pub type Asked = (Vec<u8>, oneshot::Sender<Result<Subject, Refused>>);
 
 /// An authenticator that hands every token to the test, which answers it.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Steered(pub mpsc::UnboundedSender<Asked>);
 
 impl Grain for Steered {
@@ -80,12 +80,12 @@ impl Grain for Steered {
 
 impl Pinned for Steered {}
 
-impl<C: Send> Query<Authenticate, C> for Steered {
+impl<C> LocalQuery<Authenticate, C> for Steered {
     fn query(
         &self,
         msg: Authenticate,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
+    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> {
         let (answer, answered) = oneshot::channel();
         let _test_gone = self.0.send((msg.credentials.presented, answer));
         async move { Ok(answered.await.unwrap_or(Err(Refused))) }
@@ -150,7 +150,7 @@ pub fn table() -> Table {
 pub type Question = (Option<Vec<u8>>, oneshot::Sender<Decision>);
 
 /// An authoriser that hands every question to the test, which answers it.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Every(pub mpsc::UnboundedSender<Question>);
 
 impl Grain for Every {
@@ -160,12 +160,8 @@ impl Grain for Every {
 
 impl Pinned for Every {}
 
-impl<C: Send> Query<Decide, C> for Every {
-    fn query(
-        &self,
-        msg: Decide,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+impl<C> LocalQuery<Decide, C> for Every {
+    fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         let (answer, answered) = oneshot::channel();
         let _test_gone = self.0.send((msg.resource.key, answer));
         async move { Ok(answered.await.unwrap_or(Decision::Deny)) }
@@ -174,7 +170,7 @@ impl<C: Send> Query<Decide, C> for Every {
 
 /// An authoriser that answers [`Decision::Challenge`]: at once, or only once
 /// it is asked about one message.
-#[derive(Debug, Dispatch)]
+#[derive(Debug, LocalDispatch)]
 pub struct Challenging {
     pub keyed: bool,
 }
@@ -186,12 +182,8 @@ impl Grain for Challenging {
 
 impl Pinned for Challenging {}
 
-impl<C: Send> Query<Decide, C> for Challenging {
-    fn query(
-        &self,
-        msg: Decide,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+impl<C> LocalQuery<Decide, C> for Challenging {
+    fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         let decision = if self.keyed && msg.resource.key.is_none() {
             Decision::AskEach
         } else {
@@ -203,7 +195,7 @@ impl<C: Send> Query<Decide, C> for Challenging {
 
 /// Asks to be asked about every message; what it decides about one is the
 /// test's to answer.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 pub struct PerKey(pub mpsc::UnboundedSender<oneshot::Sender<Decision>>);
 
 impl Grain for PerKey {
@@ -213,12 +205,8 @@ impl Grain for PerKey {
 
 impl Pinned for PerKey {}
 
-impl<C: Send> Query<Decide, C> for PerKey {
-    fn query(
-        &self,
-        msg: Decide,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+impl<C> LocalQuery<Decide, C> for PerKey {
+    fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         let (answer, answered) = oneshot::channel();
         if msg.resource.key.is_some() {
             let _test_gone = self.0.send(answer);
@@ -230,7 +218,7 @@ impl<C: Send> Query<Decide, C> for PerKey {
 }
 
 /// An authoriser that never answers.
-#[derive(Debug, Dispatch)]
+#[derive(Debug, LocalDispatch)]
 pub struct Mute;
 
 impl Grain for Mute {
@@ -240,18 +228,14 @@ impl Grain for Mute {
 
 impl Pinned for Mute {}
 
-impl<C: Send> Query<Decide, C> for Mute {
-    fn query(
-        &self,
-        _: Decide,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+impl<C> LocalQuery<Decide, C> for Mute {
+    fn query(&self, _: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         core::future::pending()
     }
 }
 
 /// Knows every peer as alice; the token `"ask"` is the test's to answer.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Known(pub mpsc::UnboundedSender<oneshot::Sender<Result<Subject, Refused>>>);
 
 impl Grain for Known {
@@ -261,12 +245,12 @@ impl Grain for Known {
 
 impl Pinned for Known {}
 
-impl<C: Send> Query<Authenticate, C> for Known {
+impl<C> LocalQuery<Authenticate, C> for Known {
     fn query(
         &self,
         msg: Authenticate,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
+    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> {
         let (answer, answered) = oneshot::channel();
         if msg.credentials.presented == b"ask" {
             let _test_gone = self.0.send(answer);
@@ -278,7 +262,7 @@ impl<C: Send> Query<Authenticate, C> for Known {
 }
 
 /// Permits everything; whether `add` is permitted is the test's to answer.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Permitting(pub mpsc::UnboundedSender<oneshot::Sender<Decision>>);
 
 impl Grain for Permitting {
@@ -288,12 +272,8 @@ impl Grain for Permitting {
 
 impl Pinned for Permitting {}
 
-impl<C: Send> Query<Decide, C> for Permitting {
-    fn query(
-        &self,
-        msg: Decide,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+impl<C> LocalQuery<Decide, C> for Permitting {
+    fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         let (answer, answered) = oneshot::channel();
         if msg.resource.message == call(7, &Add { n: 1 }).header.message {
             let _test_gone = self.0.send(answer);
@@ -309,7 +289,7 @@ pub type Check = (Decide, oneshot::Sender<Decision>);
 
 /// An authoriser that stands for a bus with polkit: the test is the policy,
 /// and the person it asks.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Polkit(pub mpsc::UnboundedSender<Check>);
 
 impl Grain for Polkit {
@@ -319,12 +299,8 @@ impl Grain for Polkit {
 
 impl Pinned for Polkit {}
 
-impl<C: Send> Query<Decide, C> for Polkit {
-    fn query(
-        &self,
-        msg: Decide,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
+impl<C> LocalQuery<Decide, C> for Polkit {
+    fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         let (answer, answered) = oneshot::channel();
         let _test_gone = self.0.send((msg, answer));
         async move { Ok(answered.await.unwrap_or(Decision::Deny)) }

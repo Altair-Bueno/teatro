@@ -9,13 +9,13 @@ use core::time::Duration;
 use rcgen::CustomExtension;
 use rcgen::SanType;
 use rcgen::date_time_ymd;
-use teatro::Dispatch;
 use teatro::Grain;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message as _;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::system::Kind;
 use teatro_router::authenticate::Attributes;
 use teatro_router::authenticate::AuthenticateApi;
@@ -548,7 +548,7 @@ async fn a_replaced_table_holds_for_every_session_once_the_period_passed() {
 }
 
 /// A table that gives no answer, and lets its caller know at once.
-#[derive(Debug, Dispatch)]
+#[derive(Debug, LocalDispatch)]
 struct Silent;
 
 impl Grain for Silent {
@@ -558,22 +558,22 @@ impl Grain for Silent {
 
 impl Pinned for Silent {}
 
-impl<C: Send> Handle<ReplaceAttributes<Plant>, C> for Silent {
+impl<C> LocalHandle<ReplaceAttributes<Plant>, C> for Silent {
     fn handle(
         &mut self,
         _: ReplaceAttributes<Plant>,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         core::future::ready(Err(NoReply))
     }
 }
 
-impl<C: Send> Query<FindAttributes, C> for Silent {
+impl<C> LocalQuery<FindAttributes, C> for Silent {
     fn query(
         &self,
         _: FindAttributes,
         _: &mut C,
-    ) -> impl Future<Output = Result<Option<Attributes>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Option<Attributes>, NoReply>> {
         core::future::ready(Err(NoReply))
     }
 }

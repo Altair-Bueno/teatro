@@ -140,17 +140,14 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use duplicate::duplicate;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::runtime::Access;
 use teatro::runtime::Holds;
 use teatro::runtime::Respond;
@@ -173,7 +170,6 @@ use teatro_silo::Route;
 use teatro_silo::Seed;
 use teatro_silo::Silo;
 
-use crate::exports::Reach;
 pub use crate::routes::FindRoute;
 pub use crate::routes::ReplaceRoutes;
 pub use crate::routes::RouteTable;
@@ -264,16 +260,6 @@ where
     asked.reply().await.map_err(NoReply::from)
 }
 
-/// [`find_local`], as a future that moves between threads.
-async fn find_shared<S, P>(silo: &'static S, find: FindRoute<P>) -> Result<Option<P>, NoReply>
-where
-    S: Reach<RoutesApi<P>, FindRoute<P>>,
-    P: Send + 'static,
-{
-    let found = silo.ask(GrainId::new(()), find).await;
-    found.map_err(NoReply::from)
-}
-
 impl<D: Grain> Grain for Beyond<D> {
     type Interface = D::Interface;
     type Error = D::Error;
@@ -286,21 +272,14 @@ type Asked<B, P> = <DirectoryApi<B, P> as GrainInterface>::Request;
 
 // Written out rather than derived: whether a request runs alongside others is
 // for the directory inside to say.
-duplicate! {
-[
-    dispatch_trait find shared_bounds;
-    [teatro::runtime::LocalDispatch] [find_local] [S: Route<RoutesApi<P>>,];
-    [teatro::runtime::Dispatch] [find_shared] [B: Send + Sync, P: Sync, S: Reach<RoutesApi<P>, FindRoute<P>>, R: Send, Asked<B, P>: Send,];
-]
-impl<D, B, P, S, R> dispatch_trait<Cx<S, DirectoryApi<B, P>>, R> for Beyond<D>
+impl<D, B, P, S, R> teatro::runtime::LocalDispatch<Cx<S, DirectoryApi<B, P>>, R> for Beyond<D>
 where
     D: Grain<Interface = DirectoryApi<B, P>>
-        + dispatch_trait<Cx<S, DirectoryApi<B, P>>, R, Mailbox = Asked<B, P>>,
+        + teatro::runtime::LocalDispatch<Cx<S, DirectoryApi<B, P>>, R, Mailbox = Asked<B, P>>,
     B: AsRef<[u8]> + 'static,
     P: Send + 'static,
-    S: Silo,
+    S: Silo + Route<RoutesApi<P>>,
     R: Respond<Locate<B, P>> + Respond<Claim<B, P>>,
-    shared_bounds
 {
     type Mailbox = Asked<B, P>;
 
@@ -323,7 +302,7 @@ where
             Ok(asking) => asking,
             Err(request) => return self.inner.dispatch(request, cx, responder).await,
         };
-        match find(cx.silo(), sought).await {
+        match find_local(cx.silo(), sought).await {
             Ok(Some(peer)) => asking.routed(peer, responder),
             Ok(None) => {
                 let request = asking.unrouted();
@@ -346,7 +325,7 @@ where
             Ok(asking) => asking,
             Err(request) => return self.inner.query(request, cx, responder).await,
         };
-        match find(cx.silo(), sought).await {
+        match find_local(cx.silo(), sought).await {
             Ok(Some(peer)) => asking.routed(peer, responder),
             Ok(None) => {
                 let request = asking.unrouted();
@@ -357,8 +336,6 @@ where
         }
         Ok(Ok(()))
     }
-
-}
 }
 
 /// The directory of a domain of one silo, such as an edge: whatever the silo
@@ -366,7 +343,7 @@ where
 /// Behind a [`Beyond`], the silo still reaches grains of other domains.
 ///
 /// Once the silo [left](Leave), it gets no reply, as from any directory.
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Alone<B, P> {
     left: bool,
     names: PhantomData<fn() -> (B, P)>,
@@ -411,60 +388,37 @@ impl<B: 'static, P: 'static> Pinned for Alone<B, P> {}
 
 duplicate! {
 [
-    handle_trait maybe_send message reply agreed;
-    [LocalHandle] [] [Renew] [Result<Term, Superseded>] [Ok(Term::OPENING)];
-    [LocalHandle] [] [Advertise<B>] [()] [()];
-    [Handle] [+ Send] [Renew] [Result<Term, Superseded>] [Ok(Term::OPENING)];
-    [Handle] [+ Send] [Advertise<B>] [()] [()];
+    message reply agreed;
+    [Renew] [Result<Term, Superseded>] [Ok(Term::OPENING)];
+    [Advertise<B>] [()] [()];
 ]
-impl<B: 'static, P: 'static, C> handle_trait<message, C> for Alone<B, P> {
+impl<B: 'static, P: 'static, C> LocalHandle<message, C> for Alone<B, P> {
     fn handle(
         &mut self,
         _: message,
         _: &mut C,
-    ) -> impl Future<Output = Result<reply, NoReply>> maybe_send {
+    ) -> impl Future<Output = Result<reply, NoReply>> {
         ready(self.here(agreed))
     }
 }
 }
 
-duplicate! {
-[
-    handle_trait maybe_send;
-    [LocalHandle] [];
-    [Handle] [+ Send];
-]
-impl<B: 'static, P: 'static, C> handle_trait<Leave, C> for Alone<B, P> {
-    fn handle(
-        &mut self,
-        _: Leave,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+impl<B: 'static, P: 'static, C> LocalHandle<Leave, C> for Alone<B, P> {
+    fn handle(&mut self, _: Leave, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.left = true;
         ready(Ok(()))
     }
 }
-}
 
 duplicate! {
 [
-    query_trait maybe_send message reply agreed bounds;
-    [LocalQuery] [] [Claim<B, P>] [Result<(), Claimed<P>>] [Ok(())] [];
-    [LocalQuery] [] [Release<B>] [()] [()] [];
-    [LocalQuery] [] [Locate<B, P>] [Located<P>] [Located::Nowhere] [];
-    [Query] [+ Send] [Claim<B, P>] [Result<(), Claimed<P>>] [Ok(())] [P: Send];
-    [Query] [+ Send] [Release<B>] [()] [()] [];
-    [Query] [+ Send] [Locate<B, P>] [Located<P>] [Located::Nowhere] [P: Send];
+    message reply agreed;
+    [Claim<B, P>] [Result<(), Claimed<P>>] [Ok(())];
+    [Release<B>] [()] [()];
+    [Locate<B, P>] [Located<P>] [Located::Nowhere];
 ]
-impl<B: 'static, P: 'static, C> query_trait<message, C> for Alone<B, P>
-where
-    bounds
-{
-    fn query(
-        &self,
-        _: message,
-        _: &mut C,
-    ) -> impl Future<Output = Result<reply, NoReply>> maybe_send {
+impl<B: 'static, P: 'static, C> LocalQuery<message, C> for Alone<B, P> {
+    fn query(&self, _: message, _: &mut C) -> impl Future<Output = Result<reply, NoReply>> {
         ready(self.here(agreed))
     }
 }

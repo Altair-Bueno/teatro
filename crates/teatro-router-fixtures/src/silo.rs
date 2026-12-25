@@ -14,14 +14,14 @@ use serde::Serialize;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Clock;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::runtime::Also;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
@@ -100,7 +100,7 @@ pub trait CounterApi {
 pub type Seen = (u32, &'static str);
 
 /// Every counter, in one pinned grain that tells the test what reaches it.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Counters {
     counts: HashMap<u32, u32>,
     seen: mpsc::UnboundedSender<Seen>,
@@ -132,12 +132,8 @@ impl Counters {
     }
 }
 
-impl<C: Activation<Interface = CounterApi> + Send> Handle<Add, C> for Counters {
-    fn handle(
-        &mut self,
-        msg: Add,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<u32, Infallible>> + Send {
+impl<C: Activation<Interface = CounterApi>> LocalHandle<Add, C> for Counters {
+    fn handle(&mut self, msg: Add, cx: &mut C) -> impl Future<Output = Result<u32, Infallible>> {
         let key = self.saw(cx, Add::NAME);
         let count = self.counts.entry(key).or_default();
         *count += msg.n;
@@ -145,30 +141,22 @@ impl<C: Activation<Interface = CounterApi> + Send> Handle<Add, C> for Counters {
     }
 }
 
-impl<C: Activation<Interface = CounterApi> + Send> Query<Get, C> for Counters {
-    fn query(&self, _: Get, cx: &mut C) -> impl Future<Output = Result<u32, Infallible>> + Send {
+impl<C: Activation<Interface = CounterApi>> LocalQuery<Get, C> for Counters {
+    fn query(&self, _: Get, cx: &mut C) -> impl Future<Output = Result<u32, Infallible>> {
         let key = self.saw(cx, Get::NAME);
         core::future::ready(Ok(self.counts.get(&key).copied().unwrap_or_default()))
     }
 }
 
-impl<C: Activation<Interface = CounterApi> + Send> Handle<Hold, C> for Counters {
-    fn handle(
-        &mut self,
-        _: Hold,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<u32, Infallible>> + Send {
+impl<C: Activation<Interface = CounterApi>> LocalHandle<Hold, C> for Counters {
+    fn handle(&mut self, _: Hold, cx: &mut C) -> impl Future<Output = Result<u32, Infallible>> {
         self.saw(cx, Hold::NAME);
         async move { Ok(self.gate.recv().await.unwrap_or_default()) }
     }
 }
 
-impl<C: Activation<Interface = CounterApi> + Send> Handle<Reset, C> for Counters {
-    fn handle(
-        &mut self,
-        _: Reset,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+impl<C: Activation<Interface = CounterApi>> LocalHandle<Reset, C> for Counters {
+    fn handle(&mut self, _: Reset, cx: &mut C) -> impl Future<Output = Result<(), Infallible>> {
         let key = self.saw(cx, Reset::NAME);
         self.counts.remove(&key);
         core::future::ready(Ok(()))

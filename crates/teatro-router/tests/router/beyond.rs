@@ -11,13 +11,11 @@ use duplicate::duplicate;
 use teatro::Anywhere;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
@@ -75,7 +73,7 @@ const KEYED: Peer = 7;
 
 /// The domain's own directory: tells the test what it is asked, and names
 /// [`HOLDER`] for every grain. It takes every message as a write.
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 #[dispatch(writes)]
 struct Domain(mpsc::UnboundedSender<&'static str>);
 
@@ -88,26 +86,20 @@ impl Pinned for Domain {}
 
 duplicate! {
 [
-    handle_trait maybe_send message reply answer;
-    [LocalHandle] [] [Renew] [Result<Term, Superseded>] [Err(Superseded)];
-    [LocalHandle] [] [Leave] [()] [()];
-    [LocalHandle] [] [Advertise<Vec<u8>>] [()] [()];
-    [LocalHandle] [] [Release<Vec<u8>>] [()] [()];
-    [LocalHandle] [] [Claim<Vec<u8>, Peer>] [Result<(), Claimed<Peer>>] [Err(Claimed(HOLDER))];
-    [LocalHandle] [] [Locate<Vec<u8>, Peer>] [Located<Peer>] [Located::At(HOLDER)];
-    [Handle] [+ Send] [Renew] [Result<Term, Superseded>] [Err(Superseded)];
-    [Handle] [+ Send] [Leave] [()] [()];
-    [Handle] [+ Send] [Advertise<Vec<u8>>] [()] [()];
-    [Handle] [+ Send] [Release<Vec<u8>>] [()] [()];
-    [Handle] [+ Send] [Claim<Vec<u8>, Peer>] [Result<(), Claimed<Peer>>] [Err(Claimed(HOLDER))];
-    [Handle] [+ Send] [Locate<Vec<u8>, Peer>] [Located<Peer>] [Located::At(HOLDER)];
+    message reply answer;
+    [Renew] [Result<Term, Superseded>] [Err(Superseded)];
+    [Leave] [()] [()];
+    [Advertise<Vec<u8>>] [()] [()];
+    [Release<Vec<u8>>] [()] [()];
+    [Claim<Vec<u8>, Peer>] [Result<(), Claimed<Peer>>] [Err(Claimed(HOLDER))];
+    [Locate<Vec<u8>, Peer>] [Located<Peer>] [Located::At(HOLDER)];
 ]
-impl<C> handle_trait<message, C> for Domain {
+impl<C> LocalHandle<message, C> for Domain {
     fn handle(
         &mut self,
         _: message,
         _: &mut C,
-    ) -> impl Future<Output = Result<reply, Infallible>> maybe_send {
+    ) -> impl Future<Output = Result<reply, Infallible>> {
         let _test_gone = self.0.send(<message as Message>::NAME);
         ready(Ok(answer))
     }
@@ -135,7 +127,7 @@ fn routed<D>(inner: D) -> Beyond<D> {
 }
 
 /// A table of routes that answers no lookup.
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 struct Mute;
 
 impl teatro::Grain for Mute {
@@ -145,31 +137,24 @@ impl teatro::Grain for Mute {
 
 impl Pinned for Mute {}
 
-duplicate! {
-[
-    handle_trait query_trait maybe_send;
-    [LocalHandle] [LocalQuery] [];
-    [Handle] [Query] [+ Send];
-]
-impl<C> handle_trait<ReplaceRoutes<Peer>, C> for Mute {
+impl<C> LocalHandle<ReplaceRoutes<Peer>, C> for Mute {
     fn handle(
         &mut self,
         _: ReplaceRoutes<Peer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         ready(Err(NoReply))
     }
 }
 
-impl<C> query_trait<FindRoute<Peer>, C> for Mute {
+impl<C> LocalQuery<FindRoute<Peer>, C> for Mute {
     fn query(
         &self,
         _: FindRoute<Peer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Option<Peer>, NoReply>> maybe_send {
+    ) -> impl Future<Output = Result<Option<Peer>, NoReply>> {
         ready(Err(NoReply))
     }
-}
 }
 
 /// Runs a scenario where the grains of its silo run too.

@@ -9,15 +9,12 @@ use core::marker::PhantomData;
 use derive_where::derive_where;
 use hashbrown::HashMap;
 use hashbrown::HashSet;
-use teatro::Dispatch;
 use teatro::Grain;
-use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
-use teatro::Query;
 
 use crate::identity::Attributes;
 use crate::identity::Identity;
@@ -30,7 +27,7 @@ use crate::identity::Identity;
 /// [attributes of a peer](crate::authorize#attributes-of-a-peer) and
 /// [changing the table](crate::authorize#changing-the-table).
 #[derive_where(Debug, Clone, Default, PartialEq, Eq)]
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct AttributeTable<B> {
     attributes: HashMap<Identity, Attributes>,
     revoked: HashSet<Identity>,
@@ -119,27 +116,6 @@ impl<B: 'static> Grain for AttributeTable<B> {
 }
 
 impl<B: 'static> Pinned for AttributeTable<B> {}
-
-impl<B: 'static, C: Send> Handle<ReplaceAttributes<B>, C> for AttributeTable<B> {
-    fn handle(
-        &mut self,
-        msg: ReplaceAttributes<B>,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        *self = msg.table;
-        ready(Ok(()))
-    }
-}
-
-impl<B: 'static, C: Send> Query<FindAttributes, C> for AttributeTable<B> {
-    fn query(
-        &self,
-        msg: FindAttributes,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Option<Attributes>, Infallible>> + Send {
-        ready(Ok(self.attributes(&msg.identity)))
-    }
-}
 
 impl<B: 'static, C> LocalHandle<ReplaceAttributes<B>, C> for AttributeTable<B> {
     fn handle(

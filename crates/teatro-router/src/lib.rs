@@ -23,8 +23,8 @@
 //! use teatro_router::authorize::{AuthorizeApi, Grant, GrantsFromSubject, KeyRule};
 //! use teatro_router::border::{Exports, RouterConfig, SessionsApi, pin_sessions};
 //! use teatro_router_token::{GrantTable, TokenAuthenticator, TokenAuthenticatorConfig, TokenKey};
-//! # use teatro::Dispatch;
-//! # use teatro::grain::{Grain, Query, Stateless};
+//! # use teatro::LocalDispatch;
+//! # use teatro::grain::{Grain, LocalQuery, Stateless};
 //! # use teatro::system::SpawnApi;
 //! use teatro::time::Clock;
 //! # use teatro_silo::{Boot, Host, HostConfig, SendTask, Silo, SiloConfig, Standalone, shared};
@@ -35,15 +35,15 @@
 //!     #[query]
 //!     fn temperature() -> i32;
 //! }
-//! # #[derive(Default, Dispatch)]
+//! # #[derive(Default, LocalDispatch)]
 //! # struct Thermometer;
 //! # impl Grain for Thermometer {
 //! #     type Interface = ThermometerApi;
 //! #     type Error = Infallible;
 //! # }
 //! # impl Stateless for Thermometer {}
-//! # impl<C: Send> Query<Temperature, C> for Thermometer {
-//! #     fn query(&self, _: Temperature, _: &mut C) -> impl Future<Output = Result<i32, Infallible>> + Send {
+//! # impl<C> LocalQuery<Temperature, C> for Thermometer {
+//! #     fn query(&self, _: Temperature, _: &mut C) -> impl Future<Output = Result<i32, Infallible>> {
 //! #         std::future::ready(Ok(21))
 //! #     }
 //! # }

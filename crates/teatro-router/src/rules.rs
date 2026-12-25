@@ -5,12 +5,10 @@ use core::future::ready;
 use core::marker::PhantomData;
 
 use derive_where::derive_where;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::LocalDispatch;
 use teatro::LocalQuery;
 use teatro::Pinned;
-use teatro::Query;
 
 use crate::authorize::Action;
 use crate::authorize::AuthorizeApi;
@@ -58,7 +56,7 @@ pub struct RulePolicyConfig {
 /// [`GrantsFromSubject`](crate::authorize::GrantsFromSubject) enforces. See
 /// [rules over attributes](crate::authorize#rules-over-attributes).
 #[derive_where(Debug, Clone, Default, PartialEq, Eq)]
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct RulePolicy<B> {
     config: RulePolicyConfig,
     border: PhantomData<fn() -> B>,
@@ -91,16 +89,6 @@ impl<B> RulePolicy<B> {
 
 impl<B: 'static, C> LocalQuery<Decide, C> for RulePolicy<B> {
     fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
-        ready(Ok(self.decision(&msg.subject, &msg.resource, msg.action)))
-    }
-}
-
-impl<B: 'static, C> Query<Decide, C> for RulePolicy<B> {
-    fn query(
-        &self,
-        msg: Decide,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Decision, Infallible>> + Send {
         ready(Ok(self.decision(&msg.subject, &msg.resource, msg.action)))
     }
 }

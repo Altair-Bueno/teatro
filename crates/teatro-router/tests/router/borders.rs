@@ -11,11 +11,11 @@ use core::time::Duration;
 
 use derive_where::derive_where;
 use teatro::Clock;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::LocalDispatch;
+use teatro::LocalQuery;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::system::SpawnApi;
 use teatro_postcard::Postcard;
 use teatro_router::authenticate::Attributes;
@@ -149,7 +149,7 @@ teatro_silo::tasks!(Two {
 });
 
 /// An authentication plug that takes whoever asks for this subject.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 #[derive_where(Clone)]
 struct Says<K>(Subject, PhantomData<fn() -> K>);
 
@@ -160,12 +160,12 @@ impl<K: 'static> Grain for Says<K> {
 
 impl<K: 'static> Pinned for Says<K> {}
 
-impl<K: 'static, C: Send> Query<Authenticate, C> for Says<K> {
+impl<K: 'static, C> LocalQuery<Authenticate, C> for Says<K> {
     fn query(
         &self,
         _: Authenticate,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> + Send {
+    ) -> impl Future<Output = Result<Result<Subject, Refused>, Infallible>> {
         ready(Ok(Ok(self.0.clone())))
     }
 }

@@ -24,13 +24,11 @@ use teatro::Accepts;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::CallInto;
 use teatro::Clock;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
+use teatro::LocalCallInto;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
@@ -47,6 +45,7 @@ use teatro::system::Enlist;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
+use teatro::system::LocalSubscriptions;
 use teatro::system::Loss;
 use teatro::system::Publish;
 use teatro::system::SpawnApi;
@@ -54,7 +53,6 @@ use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::SubscriberType;
 use teatro::system::SubscribersApi;
-use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::Undeliverable;
@@ -744,7 +742,7 @@ async fn arrive(
 }
 
 /// Every depot of the cloud.
-#[derive(Debug, Dispatch)]
+#[derive(Debug, LocalDispatch)]
 struct Depots;
 
 impl Grain for Depots {
@@ -756,22 +754,22 @@ impl Pinned for Depots {}
 
 type DepotCx = Cx<Cloud, DepotApi>;
 
-impl Handle<Draw, DepotCx> for Depots {
+impl LocalHandle<Draw, DepotCx> for Depots {
     fn handle(
         &mut self,
         Draw { n }: Draw,
         cx: &mut DepotCx,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+    ) -> impl Future<Output = Result<u32, NoReply>> {
         cx.silo().tell(Told::Drew(*cx.id().key(), n));
         ready(Ok(n))
     }
 }
 
-impl Handle<Steer, DepotCx> for Depots {
+impl LocalHandle<Steer, DepotCx> for Depots {
     async fn handle(&mut self, Steer { target }: Steer, cx: &mut DepotCx) -> Result<(), NoReply> {
         let me = cx.id().clone();
         let device = GrainId::<DeviceApi>::new(*me.key());
-        CallInto::<DeviceApi, Set, DepotApi, Steered>::call_into(
+        LocalCallInto::<DeviceApi, Set, DepotApi, Steered>::call_into(
             cx,
             &device,
             Set { target },
@@ -783,33 +781,33 @@ impl Handle<Steer, DepotCx> for Depots {
     }
 }
 
-impl Handle<Scrub, DepotCx> for Depots {
+impl LocalHandle<Scrub, DepotCx> for Depots {
     async fn handle(&mut self, _: Scrub, cx: &mut DepotCx) -> Result<(), NoReply> {
         let me = cx.id().clone();
         let device = GrainId::<DeviceApi>::new(*me.key());
-        CallInto::<DeviceApi, Wipe, DepotApi, Scrubbed>::call_into(cx, &device, Wipe, &me, ())
+        LocalCallInto::<DeviceApi, Wipe, DepotApi, Scrubbed>::call_into(cx, &device, Wipe, &me, ())
             .await
             .map_err(|_undelivered| NoReply)
     }
 }
 
-impl Handle<Steered, DepotCx> for Depots {
+impl LocalHandle<Steered, DepotCx> for Depots {
     fn handle(
         &mut self,
         Steered(outcome): Steered,
         cx: &mut DepotCx,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         cx.silo().tell(Told::Steered(*cx.id().key(), outcome));
         ready(Ok(()))
     }
 }
 
-impl Handle<Scrubbed, DepotCx> for Depots {
+impl LocalHandle<Scrubbed, DepotCx> for Depots {
     fn handle(
         &mut self,
         Scrubbed(outcome): Scrubbed,
         cx: &mut DepotCx,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         cx.silo().tell(Told::Scrubbed(*cx.id().key(), outcome));
         ready(Ok(()))
     }
@@ -817,7 +815,7 @@ impl Handle<Scrubbed, DepotCx> for Depots {
 
 /// A device that its domain activates only where no route names it. It answers
 /// zero.
-#[derive(Debug, Default, Clone, LocalDispatch, Dispatch)]
+#[derive(Debug, Default, Clone, LocalDispatch)]
 struct Twin;
 
 impl Grain for Twin {
@@ -829,28 +827,24 @@ impl Virtual for Twin {}
 
 duplicate! {
 [
-    handle_trait maybe_send bounds message reply answer;
-    [LocalHandle] [] [C] [Set] [u32] [0];
-    [LocalHandle] [] [C] [Hold] [u32] [0];
-    [LocalHandle] [] [C] [Wipe] [()] [()];
-    [LocalHandle] [] [C] [Nudge] [()] [()];
-    [Handle] [+ Send] [C: Send] [Set] [u32] [0];
-    [Handle] [+ Send] [C: Send] [Hold] [u32] [0];
-    [Handle] [+ Send] [C: Send] [Wipe] [()] [()];
-    [Handle] [+ Send] [C: Send] [Nudge] [()] [()];
+    message reply answer;
+    [Set] [u32] [0];
+    [Hold] [u32] [0];
+    [Wipe] [()] [()];
+    [Nudge] [()] [()];
 ]
-impl<bounds> handle_trait<message, C> for Twin {
+impl<C> LocalHandle<message, C> for Twin {
     fn handle(
         &mut self,
         _: message,
         _: &mut C,
-    ) -> impl Future<Output = Result<reply, NoReply>> maybe_send {
+    ) -> impl Future<Output = Result<reply, NoReply>> {
         ready(Ok(answer))
     }
 }
 }
 
-#[derive(Debug, Default, Clone, Dispatch)]
+#[derive(Debug, Default, Clone, LocalDispatch)]
 struct Listening;
 
 impl Grain for Listening {
@@ -860,21 +854,21 @@ impl Grain for Listening {
 
 impl Virtual for Listening {}
 
-impl Handle<Listen, Cx<Cloud, ListenerApi>> for Listening {
+impl LocalHandle<Listen, Cx<Cloud, ListenerApi>> for Listening {
     async fn handle(&mut self, _: Listen, cx: &mut Cx<Cloud, ListenerApi>) -> Result<(), NoReply> {
         let me = cx.id().clone();
-        Subscriptions::<Reports, ListenerApi, Heard>::subscribe(cx, me.key(), &me, ())
+        LocalSubscriptions::<Reports, ListenerApi, Heard>::subscribe(cx, me.key(), &me, ())
             .await
             .map_err(|_undelivered| NoReply)
     }
 }
 
-impl Handle<Heard, Cx<Cloud, ListenerApi>> for Listening {
+impl LocalHandle<Heard, Cx<Cloud, ListenerApi>> for Listening {
     fn handle(
         &mut self,
         Heard { item }: Heard,
         cx: &mut Cx<Cloud, ListenerApi>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         cx.silo().tell(Told::Heard(*cx.id().key(), item));
         ready(Ok(()))
     }

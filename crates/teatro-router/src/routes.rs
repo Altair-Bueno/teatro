@@ -4,18 +4,14 @@ use core::future::Future;
 use core::future::ready;
 use core::marker::PhantomData;
 
-use duplicate::duplicate;
 use hashbrown::HashMap;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::Remote;
 use teatro::runtime::Fingerprint;
 
@@ -182,7 +178,7 @@ impl<P: Send + 'static> Message for FindRoute<P> {
 /// [`Beyond`](crate::beyond::Beyond), with the routes the silo starts with.
 ///
 /// The table lives as long as the silo and is saved nowhere.
-#[derive(Debug, Clone, LocalDispatch, Dispatch)]
+#[derive(Debug, Clone, LocalDispatch)]
 pub struct RouteTable<P>(Routes<P>);
 
 impl<P> RouteTable<P> {
@@ -201,37 +197,18 @@ impl<P: Send + 'static> Grain for RouteTable<P> {
 
 impl<P: Send + 'static> Pinned for RouteTable<P> {}
 
-duplicate! {
-[
-    handle_trait maybe_send bounds;
-    [LocalHandle] [] [P: Send + 'static];
-    [Handle] [+ Send] [P: Send + Sync + 'static, C: Send];
-]
-impl<P, C> handle_trait<ReplaceRoutes<P>, C> for RouteTable<P>
-where
-    bounds
-{
+impl<P: Send + 'static, C> LocalHandle<ReplaceRoutes<P>, C> for RouteTable<P> {
     fn handle(
         &mut self,
         ReplaceRoutes(routes): ReplaceRoutes<P>,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+    ) -> impl Future<Output = Result<(), Infallible>> {
         self.0 = routes;
         ready(Ok(()))
     }
 }
-}
 
-duplicate! {
-[
-    query_trait maybe_send bounds;
-    [LocalQuery] [] [P: Clone + Send + 'static];
-    [Query] [+ Send] [P: Clone + Send + Sync + 'static, C: Send];
-]
-impl<P, C> query_trait<FindRoute<P>, C> for RouteTable<P>
-where
-    bounds
-{
+impl<P: Clone + Send + 'static, C> LocalQuery<FindRoute<P>, C> for RouteTable<P> {
     fn query(
         &self,
         FindRoute {
@@ -241,8 +218,7 @@ where
             ..
         }: FindRoute<P>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Option<P>, Infallible>> maybe_send {
+    ) -> impl Future<Output = Result<Option<P>, Infallible>> {
         ready(Ok(self.0.peer(interface, &key, draw).cloned()))
     }
-}
 }
