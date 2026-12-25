@@ -124,8 +124,6 @@ What is left are the steps of [silo-memory.md](silo-memory.md) (202), the larges
 
 On today's engine a silo that starts again and again, as one of two cores does, needs 202 to give all its memory back.
 
-**For existing users**, `Box::leak` goes with 202, and what serves a silo from outside then takes a handle instead of a `&'static` silo.
-
 ## What this rests on
 
 - **Run in a miniature of the engine**, which has no spawner grain, on stable Rust: points 1 to 4 and 6 together, on tokio, on one thread, and on embassy. 200 silos started, used and stopped on each, some with a turn that never ends; the heap did not grow over the last 180.

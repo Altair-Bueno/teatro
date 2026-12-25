@@ -1,6 +1,6 @@
 # A stopped silo gives its memory back
 
-Backlog item 202. The silo's memory is to come back once it is stopped and the last client and handle are dropped. Built: `Running::stop` ends every task of the silo ([lifecycle.rs](../../crates/teatro-silo/src/lifecycle.rs), "Stopping a silo"). `Boot::start` takes the silo by value, and the engine counts it through handles, `Held` for what runs and `Waiting` for what waits ([handle.rs](../../crates/teatro-silo/src/handle.rs)). One line in `Boot::start` still keeps each silo in memory for good, until the ends of a stopped silo are tested.
+Backlog item 202. `Boot::start` takes the silo by value and counts it through handles ([handle.rs](../../crates/teatro-silo/src/handle.rs)): `SiloHandle`, strong, in what runs, and `Waiting`, weak, in what waits. `Running::stop` ends every task of the silo ([lifecycle.rs](../../crates/teatro-silo/src/lifecycle.rs), "Stopping a silo"). A `ManuallyDrop` in `Boot::start` still keeps each silo in memory for good. Why the binding brings the handles is in [decisions.md](../decisions.md).
 
 ## What stays allocated today
 
@@ -17,41 +17,17 @@ Backlog item 202. The silo's memory is to come back once it is stopped and the l
 
 With every feature of the workspace a restart leaves 16,180 bytes, which were not broken down. Not measured: a 32-bit target or a board, tokio, a cluster, reminders, topics and persistent channels.
 
-## The plan
+## The rule to keep
 
-`Binding` gets associated types `Ref<T>` and `Weak<T>`, with share, weaken and upgrade: `Arc` in teatro-tokio, `Rc` in teatro-embassy. The engine names neither for the silo (the `Rc` of [driver.rs](../../crates/teatro-silo/src/driver.rs) counts tasks), so chips without compare-and-swap need nothing more. Every other binding needs the two types too, `TokioLocal` and the wrappers in tests included, as stable Rust has no default for them.
-
-- **Strong:** running tasks, `Cx`, `Running`, `Client`.
-- **Weak:** all that can wait in a mailbox: queued spawner jobs, sinks and places. Otherwise a stop cut short by a silent grain leaves a cycle: the silo, its senders, a queue, an envelope, the silo.
-- A queued job takes its strong handle when it first runs. If it can't, it is dropped and its sender told over the reply channel. Today `Underway` in [spawner.rs](../../crates/teatro-silo/src/spawner.rs) tells on drop, and reads the silo's clock to do it.
+Whatever can wait in a mailbox holds the silo weakly: queued spawner jobs, sinks and places. Otherwise a stop cut short by a silent grain leaves a cycle: the silo, its senders, a queue, an envelope, the silo. A job takes its strong handle when it first runs. One that can't is dropped, and its sender hears so over the reply channel.
 
 Rejected: a weak `Client`, which costs an upgrade for each call and a new error; a slot that invalidates a `&'static`, which needs a lock or `unsafe`; a scoped borrow, as executors want `'static` tasks; freeing a leaked box, which is `unsafe`; and ending a silo's tasks as its `Running` is dropped, as a drop can't wait for them to end, and a `Running` dropped by mistake would kill a running silo. One dropped without `stop` therefore keeps its memory while its tasks run.
 
-## Code outside a grain
+## Left to build
 
-`Running::handle` and `Cx::silo_handle` give an owned, strong handle. What serves a silo from outside takes such a handle, where it took a `&'static S`:
-
-- `serve` and `serve_local` of `Listener` in teatro-tonic.
-- `serve` and `serve_local` of `NatsListener` and of the topic `HandOut`, and `Upkeep::run`, in teatro-nats.
-- The `front` of teatro-router-http, and `serve` and `serve_local` of teatro-router-tonic.
-- `topic::given_up` and `hand_out` of teatro-silo.
-- `Accompanied::silo` in [companion.rs](../../crates/teatro-silo/src/cluster/companion.rs), which hands the silo to the listeners of a silo that joins a cluster.
-
-## Cost, and what users notice
-
-**Cost.** One clone for each activation and task, a weak clone and an upgrade for each queued job or continued outcome, none for an awaited local call through a `Cx` or a reference already made. A call from another silo costs one clone more for its `Responder`, and one for its `Answering` where the link may answer with the reply. A clone in each turn would have every core write one counter for each message, so an activation keeps one `Cx`, and only reads side by side make their own. `mise run bench-save` before and `bench-compare` after, on several threads, must show no loss per message.
-
-**What users notice.** A silo in a `static` cell goes, which costs nothing as the engine needs `alloc` anyway. What a store kept in memory is gone with the silo. Blocking work that outlasts the stop must hold nothing of it. The memory comes back only once what [serves the silo from outside](#code-outside-a-grain) has shut down too.
-
-## Not settled
-
-The plan does not cover these, which the code has:
-
-- `Awaiting` and `Fencer` own a handle too, and a user can keep both.
-- A stateless grain has an activation for each request, so there one clone for each activation is one for each message.
-- `Silo::undelivered` is public and takes `&'static self`.
-
-## Left to build, in order
-
-1. `Ref` and `Weak` on `Binding`, the types switched, `Running::handle` added, what [serves a silo from outside](#code-outside-a-grain) taking a handle, `start` by value and the `Box::leak`s gone. Tests count the silo's drop after a clean stop, after one cut short with room still taken, with a client left, where the drop waits for the client, and after 100 restarts, where the bound of `silo_memory` becomes zero.
-2. The documents, the rustdoc of `Silo` and of teatro-embassy on leaking and `static` cells among them.
+1. Read every place where `Waiting::hold` can give `None`, which none does while the line keeps each silo: who hears of what ends there, and whether anyone can wait for ever.
+2. In `allowed`, `inbound` and `attempted` of [inbound.rs](../../crates/teatro-silo/src/cluster/ingress/inbound.rs), captured values drop after the local handle. One that needs the silo in its drop must go before the handle.
+3. A silo whose `Running` is dropped before the first poll of its tasks, with no client or handle left, would vanish without having run, as a queued task holds it weakly. Prevent that, or say it at `Running`.
+4. Remove the `ManuallyDrop` from `Boot::start`. Tests count the silo's drop after a clean stop, after one cut short with room still taken, with a client left, where the drop waits for the client, after a start that a full executor refused midway, companions included, and after 100 restarts, where the bound of `silo_memory` becomes zero.
+5. `Upkeep::run` and the presence publisher of teatro-nats keep the silo until they are dropped, also after a drain. Say so, or end them.
+6. The text of lifecycle.rs, `Boot::start` and `Running::stop`: when the memory comes back, which is once the last client, handle, `Awaiting`, `Fencer` and server outside is gone, and that what a store kept in memory goes with the silo.

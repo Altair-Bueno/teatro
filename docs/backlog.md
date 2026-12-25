@@ -4,9 +4,9 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 ## API and examples
 
-Wanted by the owner, and done before items 31 and 179. The owner judges the design of item 202 before any of it is built.
+Wanted by the owner, and done before items 31 and 179.
 
-- **202. A stopped silo keeps its memory.** `Running::stop` ends a silo's tasks, but the engine takes the silo as `&'static`, so it stays allocated, and starting another leaks one more: 11,300 bytes for each restart of a silo of a few grains on embassy on a 64-bit host, and 16,180 with every feature of the workspace. A silo is to give its memory back, as for a second silo on the performance core of a microcontroller that runs only while the device is active. The plan, and where the bytes are, is in [design/silo-memory.md](design/silo-memory.md).
+- **202. A stopped silo keeps its memory.** The engine counts the silo, but a line in `Boot::start` keeps each one for good, so another leaks with each restart: 11,300 bytes for a silo of a few grains on embassy on a 64-bit host, and 16,180 with every feature of the workspace. A silo is to give its memory back, as for a second silo on the performance core of a microcontroller that runs only while the device is active. What is left to build is in [design/silo-memory.md](design/silo-memory.md).
 
 ## Delivery, drains and fences
 
