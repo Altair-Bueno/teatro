@@ -2,6 +2,8 @@
 //! whoever supports the installations: the subscriber of the dead letters.
 
 use alloc::vec::Vec;
+use core::future::Future;
+use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -48,24 +50,24 @@ where
 }
 
 impl<C> LocalHandle<CommandLost, C> for Support {
-    async fn handle(
+    fn handle(
         &mut self,
         CommandLost { letter }: CommandLost,
         _: &mut C,
-    ) -> Result<(), NotSubscribed> {
+    ) -> impl Future<Output = Result<(), NotSubscribed>> {
         if !self.lost.contains(&letter) {
             self.lost.push(letter);
         }
-        Ok(())
+        ready(Ok(()))
     }
 }
 
 impl<C> LocalQuery<GetLostCommands, C> for Support {
-    async fn query(
+    fn query(
         &self,
         _: GetLostCommands,
         _: &mut C,
-    ) -> Result<Vec<DeviceDisconnected>, NotSubscribed> {
-        Ok(self.lost.clone())
+    ) -> impl Future<Output = Result<Vec<DeviceDisconnected>, NotSubscribed>> {
+        ready(Ok(self.lost.clone()))
     }
 }

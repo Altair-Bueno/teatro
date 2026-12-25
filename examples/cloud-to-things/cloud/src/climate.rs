@@ -3,6 +3,8 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
+use core::future::Future;
+use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -84,11 +86,11 @@ impl<C> LocalHandle<TemperatureRead, C> for Climate
 where
     C: Persist + Activation<Interface = ClimateApi>,
 {
-    async fn handle(
+    fn handle(
         &mut self,
         TemperatureRead { device, reading }: TemperatureRead,
         cx: &mut C,
-    ) -> Result<(), NotSubscribed> {
+    ) -> impl Future<Output = Result<(), NotSubscribed>> {
         let newer = self
             .devices
             .get_mut(&device)
@@ -100,20 +102,20 @@ where
             }
             None => Persistence::Skip,
         });
-        Ok(())
+        ready(Ok(()))
     }
 }
 
 impl<C> LocalQuery<GetClimate, C> for Climate {
-    async fn query(
+    fn query(
         &self,
         _: GetClimate,
         _: &mut C,
-    ) -> Result<Vec<(DeviceId, Reading)>, NotSubscribed> {
-        Ok(self
+    ) -> impl Future<Output = Result<Vec<(DeviceId, Reading)>, NotSubscribed>> {
+        ready(Ok(self
             .devices
             .iter()
             .filter_map(|(device, reading)| reading.map(|reading| (*device, reading)))
-            .collect())
+            .collect()))
     }
 }

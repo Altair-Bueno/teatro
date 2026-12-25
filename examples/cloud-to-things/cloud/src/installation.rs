@@ -2,6 +2,8 @@
 //! work-stealing executor.
 
 use alloc::collections::BTreeMap;
+use core::future::Future;
+use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -134,12 +136,12 @@ where
 }
 
 impl<C> LocalQuery<GetDevicePower, C> for Installation {
-    async fn query(
+    fn query(
         &self,
         msg: GetDevicePower,
         _cx: &mut C,
-    ) -> Result<Option<Power>, InstallationError> {
-        Ok(self.devices.get(&msg.device).copied())
+    ) -> impl Future<Output = Result<Option<Power>, InstallationError>> {
+        ready(Ok(self.devices.get(&msg.device).copied()))
     }
 }
 
@@ -157,11 +159,11 @@ where
 }
 
 impl<C> LocalHandle<PowerReported, C> for Installation {
-    async fn handle(
+    fn handle(
         &mut self,
         PowerReported { device, power }: PowerReported,
         _cx: &mut C,
-    ) -> Result<(), InstallationError> {
+    ) -> impl Future<Output = Result<(), InstallationError>> {
         match power {
             Ok(Some(power)) => {
                 self.devices.insert(device, power);
@@ -170,6 +172,6 @@ impl<C> LocalHandle<PowerReported, C> for Installation {
                 self.devices.remove(&device);
             }
         }
-        Ok(())
+        ready(Ok(()))
     }
 }

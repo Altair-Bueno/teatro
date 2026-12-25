@@ -9,6 +9,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use core::convert::Infallible;
 use core::fmt;
+use core::future::Future;
+use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -231,19 +233,23 @@ impl<C> LocalHandle<Reserve, C> for Product
 where
     C: Activation<Interface = ProductApi>,
 {
-    async fn handle(&mut self, _: Reserve, cx: &mut C) -> Result<bool, Infallible> {
+    fn handle(&mut self, _: Reserve, cx: &mut C) -> impl Future<Output = Result<bool, Infallible>> {
         let free = available(cx.id().key(), self.reserved) > 0;
         if free {
             self.reserved += 1;
         }
-        Ok(free)
+        ready(Ok(free))
     }
 }
 
 impl<C> LocalHandle<Release, C> for Product {
-    async fn handle(&mut self, Release { quantity }: Release, _: &mut C) -> Result<(), Infallible> {
+    fn handle(
+        &mut self,
+        Release { quantity }: Release,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), Infallible>> {
         self.reserved = self.reserved.saturating_sub(quantity);
-        Ok(())
+        ready(Ok(()))
     }
 }
 
@@ -251,8 +257,8 @@ impl<C> LocalQuery<Available, C> for Product
 where
     C: Activation<Interface = ProductApi>,
 {
-    async fn query(&self, _: Available, cx: &mut C) -> Result<u32, Infallible> {
-        Ok(available(cx.id().key(), self.reserved))
+    fn query(&self, _: Available, cx: &mut C) -> impl Future<Output = Result<u32, Infallible>> {
+        ready(Ok(available(cx.id().key(), self.reserved)))
     }
 }
 
@@ -280,41 +286,57 @@ where
 }
 
 impl<C> LocalHandle<Remove, C> for Cart {
-    async fn handle(&mut self, Remove { product }: Remove, _: &mut C) -> Result<u32, CallError> {
-        Ok(self.lines.remove(&product).unwrap_or(0))
+    fn handle(
+        &mut self,
+        Remove { product }: Remove,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, CallError>> {
+        ready(Ok(self.lines.remove(&product).unwrap_or(0)))
     }
 }
 
 impl<C> LocalQuery<Lines, C> for Cart {
-    async fn query(&self, _: Lines, _: &mut C) -> Result<BTreeMap<String, u32>, CallError> {
-        Ok(self.lines.clone())
+    fn query(
+        &self,
+        _: Lines,
+        _: &mut C,
+    ) -> impl Future<Output = Result<BTreeMap<String, u32>, CallError>> {
+        ready(Ok(self.lines.clone()))
     }
 }
 
 impl<C> LocalHandle<Register, C> for User {
-    async fn handle(
+    fn handle(
         &mut self,
         Register { password }: Register,
         _: &mut C,
-    ) -> Result<bool, Infallible> {
+    ) -> impl Future<Output = Result<bool, Infallible>> {
         let free = self.password.is_none();
         if free {
             self.password = Some(password);
         }
-        Ok(free)
+        ready(Ok(free))
     }
 }
 
 impl<C> LocalQuery<Password, C> for User {
-    async fn query(&self, _: Password, _: &mut C) -> Result<Option<PasswordHash>, Infallible> {
-        Ok(self.password.clone())
+    fn query(
+        &self,
+        _: Password,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<PasswordHash>, Infallible>> {
+        ready(Ok(self.password.clone()))
     }
 }
 
 impl<C> LocalHandle<Open, C> for Session {
-    async fn handle(&mut self, Open { user, expires }: Open, _: &mut C) -> Result<(), Infallible> {
+    fn handle(
+        &mut self,
+        Open { user, expires }: Open,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), Infallible>> {
         self.login.get_or_insert(Login { user, expires });
-        Ok(())
+        ready(Ok(()))
     }
 }
 
@@ -322,16 +344,20 @@ impl<C> LocalHandle<Close, C> for Session
 where
     C: Persist + Activation<Interface = SessionApi>,
 {
-    async fn handle(&mut self, _: Close, cx: &mut C) -> Result<(), Infallible> {
+    fn handle(&mut self, _: Close, cx: &mut C) -> impl Future<Output = Result<(), Infallible>> {
         self.login = None;
         cx.persist(Persistence::Clear);
-        Ok(())
+        ready(Ok(()))
     }
 }
 
 impl<C> LocalQuery<Whose, C> for Session {
-    async fn query(&self, Whose { now }: Whose, _: &mut C) -> Result<Option<String>, Infallible> {
+    fn query(
+        &self,
+        Whose { now }: Whose,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<String>, Infallible>> {
         let login = self.login.as_ref().filter(|login| now < login.expires);
-        Ok(login.map(|login| login.user.clone()))
+        ready(Ok(login.map(|login| login.user.clone())))
     }
 }

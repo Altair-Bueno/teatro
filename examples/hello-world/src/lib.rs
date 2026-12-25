@@ -6,6 +6,8 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use core::future::Future;
+use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -57,17 +59,17 @@ where
     C: Activation<Interface = HelloApi>,
 {
     // `&mut self` needs no lock: a grain runs one such turn at a time.
-    async fn handle(&mut self, _: Greet, cx: &mut C) -> Result<String, NoReply> {
+    fn handle(&mut self, _: Greet, cx: &mut C) -> impl Future<Output = Result<String, NoReply>> {
         self.greetings += 1;
         let name = cx.id().key();
         let number = self.greetings;
-        Ok(format!("Hello, {name}! This is greeting #{number}."))
+        ready(Ok(format!("Hello, {name}! This is greeting #{number}.")))
     }
 }
 
 // The same for turns that only read, which take `&self`.
 impl<C> LocalQuery<Greetings, C> for Hello {
-    async fn query(&self, _: Greetings, _: &mut C) -> Result<u64, NoReply> {
-        Ok(self.greetings)
+    fn query(&self, _: Greetings, _: &mut C) -> impl Future<Output = Result<u64, NoReply>> {
+        ready(Ok(self.greetings))
     }
 }

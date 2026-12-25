@@ -1,6 +1,8 @@
 //! The `Stock` grain: the units left of one product, and which orders got
 //! some. It knows nothing about channels or crashes.
 
+use core::future::Future;
+use core::future::ready;
 use core::time::Duration;
 
 use serde::Deserialize;
@@ -107,8 +109,8 @@ impl<C> LocalHandle<Reserve, C> for Stock {
 }
 
 impl<C> LocalQuery<Books, C> for Stock {
-    async fn query(&self, _: Books, _: &mut C) -> Result<Ledger, NoReply> {
-        Ok(self.books.clone())
+    fn query(&self, _: Books, _: &mut C) -> impl Future<Output = Result<Ledger, NoReply>> {
+        ready(Ok(self.books.clone()))
     }
 }
 

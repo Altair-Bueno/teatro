@@ -1,6 +1,9 @@
 //! The chat: the topic of the rooms and the `User` grain that listens to
 //! them. There is no grain for a room: a room is one stream of the topic.
 
+use core::future::Future;
+use core::future::ready;
+
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::LocalDispatch;
@@ -153,7 +156,11 @@ where
 }
 
 impl<C> LocalQuery<Inbox, C> for User {
-    async fn query(&self, _: Inbox, _: &mut C) -> Result<Vec<(String, Line)>, NotSubscribed> {
-        Ok(self.inbox.clone())
+    fn query(
+        &self,
+        _: Inbox,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Vec<(String, Line)>, NotSubscribed>> {
+        ready(Ok(self.inbox.clone()))
     }
 }

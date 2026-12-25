@@ -1,6 +1,8 @@
 //! The two grains: a `Stock` per ticker symbol, which caches its price and
 //! wakes itself to refresh it, and the slow `Exchange` it asks.
 
+use core::future::Future;
+use core::future::ready;
 use core::time::Duration;
 
 use teatro::Interfaces;
@@ -172,7 +174,11 @@ where
 }
 
 impl<C> LocalHandle<Fetched, C> for Stock {
-    async fn handle(&mut self, Fetched(answer): Fetched, _: &mut C) -> Result<(), NoReply> {
+    fn handle(
+        &mut self,
+        Fetched(answer): Fetched,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
         // Without an answer the old quote stays. An answer that was overtaken
         // by a later one is dropped.
         if let Ok(quote) = answer
@@ -180,7 +186,7 @@ impl<C> LocalHandle<Fetched, C> for Stock {
         {
             self.quote = Some(quote);
         }
-        Ok(())
+        ready(Ok(()))
     }
 }
 

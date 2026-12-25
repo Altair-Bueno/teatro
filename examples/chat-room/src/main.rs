@@ -1,6 +1,8 @@
 //! A silo that hosts the chat, and a prompt to act as its users.
 
 use core::error::Error;
+use core::future::Future;
+use core::future::ready;
 use core::iter::once;
 use core::ops::ControlFlow;
 use core::time::Duration;
@@ -73,13 +75,13 @@ impl Grain for Terminal {
 impl Pinned for Terminal {}
 
 impl LocalHandle<Show, Cx<Node, TerminalApi>> for Terminal {
-    async fn handle(
+    fn handle(
         &mut self,
         Show { user, room, line }: Show,
         _: &mut Cx<Node, TerminalApi>,
-    ) -> Result<(), NoReply> {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         let sent = self.events.send(received(&user, &room, &line));
-        sent.map_err(|_closed| NoReply)
+        ready(sent.map_err(|_closed| NoReply))
     }
 }
 

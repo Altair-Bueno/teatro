@@ -2,6 +2,8 @@
 //! cluster's own presence topic.
 
 use alloc::vec::Vec;
+use core::future::Future;
+use core::future::ready;
 use std::collections::HashMap;
 
 use cloud_to_things_cloud::climate::NotSubscribed;
@@ -79,18 +81,22 @@ where
 }
 
 impl<C> LocalHandle<SiloSeen, C> for Fleet {
-    async fn handle(
+    fn handle(
         &mut self,
         SiloSeen { presence }: SiloSeen,
         _: &mut C,
-    ) -> Result<(), NotSubscribed> {
+    ) -> impl Future<Output = Result<(), NotSubscribed>> {
         self.see(presence);
-        Ok(())
+        ready(Ok(()))
     }
 }
 
 impl<C> LocalQuery<GetSilos, C> for Fleet {
-    async fn query(&self, GetSilos: GetSilos, _: &mut C) -> Result<Vec<Peer>, NotSubscribed> {
-        Ok(self.up())
+    fn query(
+        &self,
+        GetSilos: GetSilos,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Vec<Peer>, NotSubscribed>> {
+        ready(Ok(self.up()))
     }
 }

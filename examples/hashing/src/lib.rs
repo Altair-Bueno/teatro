@@ -5,6 +5,8 @@
 //! The hash is a demonstration of CPU-bound work, not a way to store
 //! passwords.
 
+use core::future::Future;
+use core::future::ready;
 use std::time::Instant;
 
 use sha2::Digest as _;
@@ -174,7 +176,7 @@ impl Grain for Pulse {
 impl Pinned for Pulse {}
 
 impl<C> LocalQuery<Beat, C> for Pulse {
-    async fn query(&self, _: Beat, _: &mut C) -> Result<(), NoReply> {
-        Ok(())
+    fn query(&self, _: Beat, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        ready(Ok(()))
     }
 }
