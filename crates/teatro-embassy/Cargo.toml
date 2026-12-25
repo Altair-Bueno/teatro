@@ -26,6 +26,8 @@ hashbrown = { workspace = true }
 teatro-fixtures = { workspace = true }
 teatro-conformance = { workspace = true }
 critical-section = { workspace = true, features = ["std"] }
+# Counts what a stopped silo still holds.
+dhat = { workspace = true }
 embassy-executor = { workspace = true, features = [
   "platform-std",
   "executor-thread",
