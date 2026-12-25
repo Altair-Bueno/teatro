@@ -84,7 +84,9 @@ impl Virtual for Crier {}
 impl<C: LocalMessenger<CrierApi, Hear>> LocalHandle<Cry, C> for Crier {
     async fn handle(&mut self, Cry { to, times }: Cry, cx: &mut C) -> Result<(), NoReply> {
         let words = "hear ye ".repeat(usize::from(times));
-        cx.send(&GrainId::new(to), Hear { words })
+        // `CrierRef::post` is that of the message `Post`.
+        (*cx.grain::<CrierApi>(to))
+            .post(Hear { words })
             .await
             .map_err(|_| NoReply)
     }
@@ -220,11 +222,7 @@ fn silo_only_messages_are_not_checked() {
 
 impl<C: LocalCaller<CrierApi, Repeat>> LocalHandle<Ask, C> for Crier {
     async fn handle(&mut self, Ask { to }: Ask, cx: &mut C) -> Result<(), NoReply> {
-        let pending = cx
-            .call(&GrainId::new(to), Repeat)
-            .await
-            .map_err(|_| NoReply)?;
-        self.heard = pending.await?;
+        self.heard = cx.grain::<CrierApi>(to).repeat().await?;
         Ok(())
     }
 }

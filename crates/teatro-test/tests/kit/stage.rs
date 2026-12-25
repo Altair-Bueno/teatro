@@ -65,7 +65,8 @@ where
     C: Activation<Interface = BellApi> + LocalMessenger<BellApi, Count>,
 {
     async fn handle(&mut self, Ring { to }: Ring, cx: &mut C) -> Result<u32, Broken> {
-        cx.send(&GrainId::new(to), Count)
+        cx.grain::<BellApi>(to)
+            .post(Count)
             .await
             .map_err(|_| Broken)?;
         self.rings += 1;

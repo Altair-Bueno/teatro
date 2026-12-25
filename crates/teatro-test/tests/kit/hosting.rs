@@ -120,7 +120,7 @@ impl Virtual for Room {}
 
 impl<C: LocalOnSilo<LampApi, Switch>> LocalHandle<Light, C> for Room {
     async fn handle(&mut self, Light { lamp }: Light, cx: &mut C) -> Result<bool, CallError> {
-        cx.call_on_silo(&lamp, Switch { on: true }).await
+        cx.grain::<LampApi>(lamp).switch(true).await
     }
 }
 
