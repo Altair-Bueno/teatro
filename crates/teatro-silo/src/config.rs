@@ -613,9 +613,11 @@ pub struct HostConfig {
     /// silo holds it, rather than asking the directory where to place it.
     ///
     /// When this is off, the silo still claims the grain of a message that
-    /// another silo sent on to it, or would not take from it. The directory
-    /// might otherwise name that other silo again, as it goes on doing until
-    /// it heard that the silo drains.
+    /// another silo sent on to it, or did not take from it, and of one that
+    /// came straight from the silo that the directory names for the grain, or
+    /// that this silo remembers there. The directory might otherwise name that
+    /// other silo again, as it goes on doing until it heard that the silo
+    /// drains.
     #[builder(default = true)]
     pub prefer_own_silo: bool,
 }

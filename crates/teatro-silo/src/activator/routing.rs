@@ -61,8 +61,8 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let now = silo.binding().now();
         let patience = silo.config().response_timeout;
         let ttl = self.locating.ttl;
-        // The directory drew this silo for the peer that sent the message on,
-        // and may name that one here until it heard of its drain.
+        // A peer sent the message on, or did not take it. The directory may
+        // name that one here until it heard of its drain.
         let sent_on = fresh && reply.from.is_some() && self.on_silo(silo, &key);
         match self.slots.get_mut(&key) {
             Some(Slot::Active(active))
