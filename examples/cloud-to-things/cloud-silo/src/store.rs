@@ -8,7 +8,6 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::future::Future;
 use core::time::Duration;
 
 use etcd_client::Client;
@@ -265,41 +264,25 @@ impl Grain for EtcdRows {
 impl Pinned for EtcdRows {}
 
 impl<C> LocalQuery<LoadRow, C> for EtcdRows {
-    fn query(
-        &self,
-        load: LoadRow,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Option<(Vec<u8>, ETag)>, NoReply>> {
-        self.load(load)
+    async fn query(&self, load: LoadRow, _: &mut C) -> Result<Option<(Vec<u8>, ETag)>, NoReply> {
+        self.load(load).await
     }
 }
 
 impl<C> LocalQuery<SaveRow, C> for EtcdRows {
-    fn query(
-        &self,
-        save: SaveRow,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Result<ETag, Conflict>, NoReply>> {
-        self.save(save)
+    async fn query(&self, save: SaveRow, _: &mut C) -> Result<Result<ETag, Conflict>, NoReply> {
+        self.save(save).await
     }
 }
 
 impl<C> LocalQuery<ScanRows, C> for EtcdRows {
-    fn query(
-        &self,
-        scan: ScanRows,
-        _: &mut C,
-    ) -> impl Future<Output = Result<ScannedRows, NoReply>> {
-        self.scan(scan)
+    async fn query(&self, scan: ScanRows, _: &mut C) -> Result<ScannedRows, NoReply> {
+        self.scan(scan).await
     }
 }
 
 impl<C> LocalQuery<ClearRow, C> for EtcdRows {
-    fn query(
-        &self,
-        clear: ClearRow,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Conflict>, NoReply>> {
-        self.clear(clear)
+    async fn query(&self, clear: ClearRow, _: &mut C) -> Result<Result<(), Conflict>, NoReply> {
+        self.clear(clear).await
     }
 }
