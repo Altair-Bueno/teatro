@@ -1457,6 +1457,37 @@ pub async fn ends_asked_for_twice_or_not_waited_for_hold<H: Harness>(binding: H:
     assert_eq!(watch.runs(), [], "a task ran after its end");
 }
 
+/// A closed channel hands out what is still sent into room that was taken
+/// before, and ends once none of it is left. It asks for channels whose senders
+/// go to other threads: a binding that has such names it itself.
+///
+/// # Panics
+///
+/// When a contract is broken.
+pub async fn closed_channels_wait_for_room_taken_before<H>(_binding: H::Binding)
+where
+    H: Harness,
+    <<H::Binding as Binding>::Channels as Channels>::Sender<u32>: Send,
+{
+    let (sender, mut receiver) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let used = <H::Binding as Binding>::Channels::try_reserve(&sender);
+    let dropped = <H::Binding as Binding>::Channels::try_reserve(&sender);
+    let (Some(used), Some(dropped)) = (used, dropped) else {
+        unreachable!("a new channel has no room");
+    };
+    <H::Binding as Binding>::Channels::close(&mut receiver);
+    assert!(<H::Binding as Binding>::Channels::try_reserve(&sender).is_none());
+
+    let mut next = pin!(<H::Binding as Binding>::Channels::recv(&mut receiver));
+    assert!(once(&mut next).await.is_pending());
+    <H::Binding as Binding>::Channels::send(used, 7);
+    assert_eq!(next.await, Some(7));
+
+    let last = async { drop(dropped) };
+    let ended = <H::Binding as Binding>::Channels::recv(&mut receiver);
+    assert_eq!(join(ended, last).await.0, None);
+}
+
 /// Tasks end although the queue of their [`LocalDriver`] has no room to say
 /// so, and none runs meanwhile, neither one that is due nor one still queued.
 pub async fn drivers_end_tasks_while_their_queue_is_full<H: Harness>(_binding: H::Binding) {

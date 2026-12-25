@@ -14,5 +14,6 @@ mod ends;
 mod pool;
 mod primitives;
 mod sleeps;
+mod stopping;
 mod waiting;
 mod waiting_model;

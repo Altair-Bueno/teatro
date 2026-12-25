@@ -12,4 +12,8 @@ mod conformance_paused {
     teatro_conformance::conformance_tests!(Harness, cluster);
 
     teatro_conformance::conformance_tests!(Harness, room);
+
+    teatro_conformance::conformance_tests!(@executor Harness;
+        closed_channels_wait_for_room_taken_before,
+    );
 }

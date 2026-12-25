@@ -15,6 +15,7 @@ mod reminders;
 mod seed;
 mod shared;
 mod sleeps;
+mod stopping;
 mod topics;
 mod topics_sourced;
 mod topics_standalone;

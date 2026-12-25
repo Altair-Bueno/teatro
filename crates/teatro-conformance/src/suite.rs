@@ -9,8 +9,10 @@ use crate::Harness;
 /// all of them names one instead, `($harness:ty, on_silo)`, `cluster`, `room`,
 /// `queues` or `recovery`, and other binaries take the rest. A new list goes
 /// inside one of these groups: a new group would have to be named by every
-/// such binary. No group runs on a real clock: the `live` tests of
-/// teatro-tokio list the scenarios that need one, and say which do.
+/// such binary. No group holds `closed_channels_wait_for_room_taken_before`,
+/// which only a binding whose channels cross threads can compile: name it with
+/// `(@executor $harness; ..)`. No group runs on a real clock: the `live` tests
+/// of teatro-tokio list the scenarios that need one, and say which do.
 #[macro_export]
 macro_rules! conformance_tests {
     ($harness:ty) => {
@@ -19,6 +21,24 @@ macro_rules! conformance_tests {
         $crate::conformance_tests!($harness, room);
         $crate::conformance_tests!($harness, queues);
         $crate::conformance_tests!($harness, recovery);
+        $crate::conformance_tests!($harness, stopping);
+    };
+    ($harness:ty, stopping) => {
+        $crate::conformance_tests!(@stopping $harness;
+            clean_stops_drop_every_grain,
+            stops_drop_turns_that_never_end,
+            stops_drop_reads_that_never_end,
+            stopped_silos_refuse_their_clients,
+            stops_refuse_callers_waiting_for_room,
+            stops_refuse_callers_waiting_for_a_claim,
+            silos_stop_after_an_abandoned_drain,
+            silos_stop_after_a_drain,
+            silos_that_stop_leave_others_on_their_binding,
+            silos_start_where_others_stopped,
+            stops_answer_everyone_who_calls_meanwhile,
+            stops_cut_short_let_their_claims_lapse,
+            clean_stops_free_their_grains_at_once,
+        );
     };
     ($harness:ty, on_silo) => {
         $crate::conformance_tests!(@tests $harness;

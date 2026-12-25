@@ -4347,6 +4347,7 @@ dependencies = [
  "bon",
  "derive-where",
  "duplicate",
+ "futures-channel",
  "futures-util",
  "hashbrown 0.17.2",
  "teatro",

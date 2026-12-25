@@ -1,5 +1,5 @@
-//! The conformance scenarios on a silo's own behaviour, its full grains, queues
-//! and refusals,
+//! The conformance scenarios on a silo's own behaviour, its full grains,
+//! queues, refusals and stops,
 //! on a real embassy executor.
 
 extern crate alloc;
@@ -17,4 +17,5 @@ mod conformance_executor {
     teatro_conformance::conformance_tests!(Harness, queues);
 
     teatro_conformance::fair_tests!(Harness);
+    teatro_conformance::conformance_tests!(Harness, stopping);
 }

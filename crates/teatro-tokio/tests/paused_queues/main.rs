@@ -1,5 +1,5 @@
-//! The conformance scenarios on a silo's own behaviour, its full grains, queues
-//! and refusals,
+//! The conformance scenarios on a silo's own behaviour, its full grains,
+//! queues, refusals and stops,
 //! on a tokio runtime with a paused clock.
 
 extern crate alloc;
@@ -13,4 +13,6 @@ mod conformance_paused {
     teatro_conformance::conformance_tests!(Harness, on_silo);
 
     teatro_conformance::conformance_tests!(Harness, queues);
+
+    teatro_conformance::conformance_tests!(Harness, stopping);
 }
