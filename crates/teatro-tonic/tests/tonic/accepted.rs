@@ -467,13 +467,14 @@ async fn one_way_frames_wait_unacknowledged_for_a_full_ingress() {
     }
     .start();
     let (mut site, turns) = host;
-    let caller = site.caller;
+    let client = site.caller.0.clone();
     let mut one = sender_to(&site.me).await;
     let mut other = sender_to(&site.me).await;
     // The first call fills the hook's room, and the second blocks it.
-    let filled = caller.0.receive(site.me.clone(), unserved()).await;
+    let filled = client.receive(site.me.clone(), unserved()).await;
     assert_eq!(filled, Err(Declined::Busy));
-    let blocking = tokio::spawn(caller.0.receive(site.me.clone(), unserved()));
+    let me = site.me.clone();
+    let blocking = tokio::spawn(async move { client.receive(me, unserved()).await });
     assert_eq!(timeout(PATIENCE, site.blocked.recv()).await, Ok(Some(())));
     let mut host = Receiver::from((site, turns));
     let firsts = [

@@ -201,7 +201,7 @@ teatro_silo::tasks!(Node {
     pinned Alone<Vec<u8>, KitPeer>,
 });
 
-fn start(binding: Tokio, sink: Sink, log: MessageLog) -> (Client<Node>, Running<Node>) {
+fn start(binding: Tokio, sink: Sink, log: MessageLog) -> (&'static Client<Node>, Running<Node>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let links = KitLink::<Tokio>::new(LEFT, Vec::new());
@@ -231,7 +231,7 @@ fn start(binding: Tokio, sink: Sink, log: MessageLog) -> (Client<Node>, Running<
         network: shared::network(&mut boot, joining),
     }));
     let running = boot.start(node).unwrap();
-    (Client::new(node), running)
+    (Box::leak(Box::new(Client::new(node))), running)
 }
 
 /// How a message gets to its grain.
@@ -249,7 +249,7 @@ impl Way {
         }
     }
 
-    async fn post(self, client: Client<Node>, key: usize, message: Count) {
+    async fn post(self, client: &Client<Node>, key: usize, message: Count) {
         let taken = match self {
             Self::Direct => client.post(&GrainId::<DirectApi>::new(key), message).await,
             Self::Channel => client.post(&GrainId::<LoggedApi>::new(key), message).await,
@@ -257,7 +257,7 @@ impl Way {
         taken.unwrap();
     }
 
-    async fn counted(self, client: Client<Node>, key: usize) -> u64 {
+    async fn counted(self, client: &Client<Node>, key: usize) -> u64 {
         let asked = match self {
             Self::Direct => {
                 client
@@ -297,7 +297,7 @@ impl Target {
     }
 }
 
-async fn total(way: Way, client: Client<Node>, senders: usize) -> u64 {
+async fn total(way: Way, client: &'static Client<Node>, senders: usize) -> u64 {
     join_all((0..senders).map(|key| way.counted(client, key)))
         .await
         .into_iter()
@@ -309,7 +309,7 @@ async fn total(way: Way, client: Client<Node>, senders: usize) -> u64 {
 async fn send(
     way: Way,
     target: Target,
-    client: Client<Node>,
+    client: &'static Client<Node>,
     inbox: &mut Inbox,
     senders: usize,
     messages: u64,

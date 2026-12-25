@@ -240,7 +240,7 @@ async fn lone(path: &str) -> (&'static Lone, Running<Lone>) {
     (silo, running)
 }
 
-async fn ask<M>(client: Client<Lone>, key: u32, msg: M) -> Result<M::Reply, CallError>
+async fn ask<M>(client: &Client<Lone>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send> + Send,
     ListenerApi: Accepts<M> + Decodes<M>,
@@ -252,7 +252,7 @@ where
     awaiting.reply().await
 }
 
-async fn say(client: Client<Lone>, stream: u32, item: u32) {
+async fn say(client: &Client<Lone>, stream: u32, item: u32) {
     let said = client
         .request(&GrainId::<TopicApi<Chatter>>::new(stream), Publish(item))
         .await
@@ -263,7 +263,7 @@ async fn say(client: Client<Lone>, stream: u32, item: u32) {
 /// Wait until listener `key` heard `expected`, for up to two seconds.
 async fn hears(silo: &'static Lone, key: u32, expected: &[(u32, u32)]) -> bool {
     for _ in 0..400 {
-        if ask(Client::new(silo), key, Logged).await.as_deref() == Ok(expected) {
+        if ask(&Client::new(silo), key, Logged).await.as_deref() == Ok(expected) {
             return true;
         }
         silo.binding().sleep(Duration::from_millis(5)).await;
@@ -276,16 +276,16 @@ async fn subscriptions_are_kept_in_the_database_across_restarts() {
     let path = std::env::temp_dir().join(format!("teatro-topics-{}.db", std::process::id()));
     let path = path.to_str().unwrap();
     let (silo, running) = lone(path).await;
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
     assert_eq!(ask(client, 2, Listen { stream: 5 }).await, Ok(true));
     assert_eq!(ask(client, 2, Unlisten { stream: 5 }).await, Ok(true));
     assert!(running.drain(DrainConfig::default()).await.is_clean());
 
     let (silo, _running) = lone(path).await;
-    say(Client::new(silo), 5, 42).await;
+    say(&Client::new(silo), 5, 42).await;
     assert!(hears(silo, 1, &[(10, 42)]).await);
-    assert_eq!(ask(Client::new(silo), 2, Logged).await, Ok(vec![]));
+    assert_eq!(ask(&Client::new(silo), 2, Logged).await, Ok(vec![]));
     for suffix in ["", "-wal", "-shm"] {
         let _removed = std::fs::remove_file(format!("{path}{suffix}"));
     }

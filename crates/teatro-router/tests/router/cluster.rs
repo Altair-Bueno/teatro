@@ -288,7 +288,7 @@ fn read(silo: &'static Node, mut frames: Inbox, tap: mpsc::UnboundedSender<Tappe
 }
 
 /// Whether the directory learnt of the member hosting tallies in time.
-async fn advertised(client: Client<Node>) -> bool {
+async fn advertised(client: &Client<Node>) -> bool {
     let mut buf = [0; 8];
     let written = Encode::<u32>::encode(&Postcard, &0, &mut buf).unwrap();
     let key = buf[..written].to_vec();
@@ -383,7 +383,7 @@ async fn calls_other_members_refuse_are_told_apart_from_no_reply() {
             }
         });
         assert!(
-            advertised(Client::new(border)).await,
+            advertised(&Client::new(border)).await,
             "the member never advertised tallies"
         );
         assert_eq!(
@@ -408,7 +408,7 @@ async fn calls_from_outside_reach_other_members_as_calls_of_the_border() {
     let (tap, mut tapped) = mpsc::unbounded_channel();
     read(member, member_frames, tap);
     assert!(
-        advertised(Client::new(border)).await,
+        advertised(&Client::new(border)).await,
         "the member never advertised tallies"
     );
 

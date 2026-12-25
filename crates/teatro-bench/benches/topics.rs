@@ -159,7 +159,7 @@ teatro_silo::tasks!(Streamed {
 
 /// Start a silo that hands out the items of the stream on `nats`. Its listeners
 /// are kept in memory, as those of the built-in topic are.
-async fn streamed(nats: async_nats::Client, sink: Sink) -> Client<Streamed> {
+async fn streamed(nats: async_nats::Client, sink: Sink) -> &'static Client<Streamed> {
     let context = jetstream::new(nats);
     let binding = Tokio::current().unwrap();
     let store = NatsStore::open(
@@ -196,11 +196,11 @@ async fn streamed(nats: async_nats::Client, sink: Sink) -> Client<Streamed> {
     tokio::spawn(async move {
         hand_out.serve(node, pending()).await;
     });
-    Client::new(node)
+    Box::leak(Box::new(Client::new(node)))
 }
 
 /// Publish an item to stream 1, and wait until the stream has it.
-async fn send(client: Client<Streamed>, item: u32) {
+async fn send(client: &Client<Streamed>, item: u32) {
     let asked = client
         .request(&GrainId::<TopicApi<Chatter>>::new(1), Publish(item))
         .await

@@ -342,7 +342,7 @@ fn lone_reporting(
     (silo, running)
 }
 
-async fn ask<M>(client: Client<Lone>, key: u32, msg: M) -> Result<M::Reply, CallError>
+async fn ask<M>(client: &Client<Lone>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send> + Send,
     ListenerApi: Accepts<M> + Decodes<M>,
@@ -354,7 +354,7 @@ where
     awaiting.reply().await
 }
 
-async fn say(client: Client<Lone>, stream: u32, item: u32) {
+async fn say(client: &Client<Lone>, stream: u32, item: u32) {
     let said = client
         .request(&GrainId::<TopicApi<Chatter>>::new(stream), Publish(item))
         .await
@@ -364,7 +364,7 @@ async fn say(client: Client<Lone>, stream: u32, item: u32) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_without_a_network_deliver_topics() {
-    let client = Client::new(lone(None));
+    let client = &Client::new(lone(None));
     assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
     assert_eq!(ask(client, 2, Listen { stream: 5 }).await, Ok(true));
     say(client, 5, 42).await;
@@ -383,10 +383,10 @@ async fn silos_without_a_network_deliver_topics() {
 async fn subscriptions_survive_restarts_without_a_network() {
     let first = lone(None);
     assert_eq!(
-        ask(Client::new(first), 1, Listen { stream: 5 }).await,
+        ask(&Client::new(first), 1, Listen { stream: 5 }).await,
         Ok(true)
     );
-    let client = Client::new(lone(Some(first)));
+    let client = &Client::new(lone(Some(first)));
     say(client, 5, 42).await;
     assert!(eventually(|| async { ask(client, 1, Logged).await == Ok(vec![(10, 42)]) }).await);
 }
@@ -394,12 +394,12 @@ async fn subscriptions_survive_restarts_without_a_network() {
 /// Without peers that may know a type, its items would be lost unnoticed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silos_without_a_network_refuse_types_of_subscriber_they_do_not_know() {
-    let client = Client::new(lone_with(None, Fanout::default()));
+    let client = &Client::new(lone_with(None, Fanout::default()));
     assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(false));
 }
 
 /// What the listeners `keys` heard, each as the items it logged.
-async fn heard_by(client: Client<Lone>, keys: &[u32]) -> Vec<Vec<(u32, u32)>> {
+async fn heard_by(client: &Client<Lone>, keys: &[u32]) -> Vec<Vec<(u32, u32)>> {
     let mut heard = Vec::new();
     for key in keys {
         let mut items = ask(client, *key, Logged).await.unwrap();
@@ -415,7 +415,7 @@ async fn a_slow_subscriber_does_not_hold_back_the_others() {
     const SLOW: u32 = 9;
     const STALL: Duration = Duration::from_secs(1);
     let fast = [1, 2, 3, 4];
-    let client = Client::new(lone(None));
+    let client = &Client::new(lone(None));
     assert_eq!(ask(client, SLOW, Stall { duration: STALL }).await, Ok(()));
     for key in fast.into_iter().chain([SLOW]) {
         assert_eq!(ask(client, key, Listen { stream: 5 }).await, Ok(true));
@@ -460,7 +460,7 @@ async fn a_full_spawner_delays_deliveries_to_subscribers_but_loses_none() {
         Capacity::from_const(3),
         SiloConfig::default().spawn_timeout,
     );
-    every_subscriber_hears_every_item(Client::new(silo)).await;
+    every_subscriber_hears_every_item(&Client::new(silo)).await;
 }
 
 /// What the test tells its [`Gated`] spawner.
@@ -538,7 +538,7 @@ fn lone_gated(
 /// waits for room to hand it the third. The publisher gets its answer
 /// at once: it does not wait for the deliveries.
 async fn publish_into_a_full_spawner(
-    client: Client<Lone>,
+    client: &Client<Lone>,
     gate: &<TokioChannels as Channels>::Sender<Gate>,
 ) {
     assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
@@ -555,7 +555,7 @@ async fn publish_into_a_full_spawner(
 async fn a_spawner_that_stays_full_costs_the_fanout_its_item_after_the_spawn_timeout() {
     const SPAWN_TIMEOUT: Duration = Duration::from_secs(1);
     let (silo, gate) = lone_gated(Some(SPAWN_TIMEOUT));
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     publish_into_a_full_spawner(client, &gate).await;
     tokio::time::sleep(SPAWN_TIMEOUT * 2).await;
     assert!(TokioChannels::try_send(&gate, Gate::Open).is_ok());
@@ -571,7 +571,7 @@ async fn a_spawner_that_stays_full_costs_the_fanout_its_item_after_the_spawn_tim
 #[tokio::test(start_paused = true)]
 async fn a_fanout_without_a_spawn_timeout_waits_for_a_full_spawner_without_limit() {
     let (silo, gate) = lone_gated(None);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     publish_into_a_full_spawner(client, &gate).await;
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert_eq!(heard_by(client, &[1]).await, [vec![]]);
@@ -589,10 +589,10 @@ async fn subscribers_split_across_tasks_still_hear_every_item() {
         Capacity::from_const(3),
         SiloConfig::default().spawn_timeout,
     );
-    every_subscriber_hears_every_item(Client::new(silo)).await;
+    every_subscriber_hears_every_item(&Client::new(silo)).await;
 }
 
-async fn every_subscriber_hears_every_item(client: Client<Lone>) {
+async fn every_subscriber_hears_every_item(client: &Client<Lone>) {
     const SUBSCRIBERS: u32 = 8;
     let keys: Vec<u32> = (1..=SUBSCRIBERS).collect();
     for key in &keys {
@@ -638,7 +638,7 @@ fn hand_out(silo: &'static Lone, stream: u32, item: u32) -> impl Future<Output =
 #[tokio::test(start_paused = true)]
 async fn an_item_handed_out_is_done_once_every_subscriber_answered() {
     let (silo, _running, mut given_up) = lone_source();
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     for key in [1, 2] {
         assert_eq!(ask(client, key, Listen { stream: 5 }).await, Ok(true));
     }
@@ -655,7 +655,7 @@ async fn an_item_handed_out_is_done_once_every_subscriber_answered() {
 async fn an_item_handed_out_is_done_once_a_silent_subscriber_was_given_up() {
     const SILENT: u32 = 9;
     let (silo, _running, mut given_up) = lone_source();
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     for key in [1, SILENT] {
         assert_eq!(ask(client, key, Listen { stream: 5 }).await, Ok(true));
     }
@@ -672,7 +672,7 @@ async fn an_item_handed_out_is_done_once_a_silent_subscriber_was_given_up() {
 #[tokio::test(start_paused = true)]
 async fn an_item_whose_roster_cannot_be_read_is_handed_out_again() {
     let (silo, running, mut given_up) = lone_source();
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     assert_eq!(ask(client, 1, Listen { stream: 5 }).await, Ok(true));
     assert!(running.drain(DrainConfig::default()).await.is_clean());
     assert_eq!(hand_out(silo, 5, 42).await, HandedOut::Again);

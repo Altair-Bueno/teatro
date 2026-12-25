@@ -105,7 +105,7 @@ async fn reminders_of_a_silo_that_died_fire_on_another(#[future(awt)] nats: Opti
     );
     for key in KEYS {
         let fired = eventually(|| async {
-            matches!(ask(survivor.client, key, Read {}).await, Ok((count, _)) if count > 0)
+            matches!(ask(&survivor.client, key, Read {}).await, Ok((count, _)) if count > 0)
         });
         assert!(fired.await, "the reminder of tally {key} did not fire");
     }
@@ -137,7 +137,7 @@ async fn reminders_survive_nats_crashing(#[future(awt)] nats: Option<Server>) {
     server.restart().await;
     let survivor = Box::pin(start(&server, plan())).await;
     let fired = eventually(|| async {
-        matches!(ask(survivor.client, KEYS[0], Read {}).await, Ok((count, _)) if count > 0)
+        matches!(ask(&survivor.client, KEYS[0], Read {}).await, Ok((count, _)) if count > 0)
     });
     assert!(fired.await, "the reminder did not survive");
 }
@@ -177,7 +177,7 @@ async fn a_running_silo_fires_its_reminders_after_nats_was_down(
     tokio::time::sleep(PERIOD * 5).await;
     server.restart().await;
 
-    let counted = async |key| match ask(silo.client, key, Read {}).await {
+    let counted = async |key| match ask(&silo.client, key, Read {}).await {
         Ok((count, _)) => count,
         Err(_) => 0,
     };

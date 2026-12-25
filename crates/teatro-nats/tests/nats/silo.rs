@@ -437,7 +437,7 @@ async fn tables(
 }
 
 /// Wait until the registry learnt of what the silo `me` hosts.
-async fn await_adverts(client: Client<Node>, me: &Peer, [tallies, gate, counters]: [bool; 3]) {
+async fn await_adverts(client: &Client<Node>, me: &Peer, [tallies, gate, counters]: [bool; 3]) {
     if tallies {
         let known = advertised::<TallyApi>(client, me).await;
         assert!(known, "{me:?} advertised no tallies");
@@ -623,7 +623,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     let serving = tokio::spawn(listener.serve(silo, hung_up(gone)));
     let client = Client::new(silo);
     let hosted = [hosts, gated, counts].map(|here| in_memory && here);
-    await_adverts(client, &me, hosted).await;
+    await_adverts(&client, &me, hosted).await;
     Started {
         silo,
         client,
@@ -636,7 +636,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     }
 }
 
-pub(crate) async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
+pub(crate) async fn ask<M>(client: &Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -666,7 +666,7 @@ pub(crate) fn encoded(key: u32) -> Bytes {
 }
 
 /// Whether the registry learnt in time of a silo hosting `I`.
-async fn advertised<I: GrainInterface<Key = u32>>(client: Client<Node>, me: &Peer) -> bool {
+async fn advertised<I: GrainInterface<Key = u32>>(client: &Client<Node>, me: &Peer) -> bool {
     eventually(|| async {
         let locate = Locate::new(Fingerprint::interface::<I>(), 1, encoded(0));
         let asked = client
@@ -685,7 +685,7 @@ async fn advertised<I: GrainInterface<Key = u32>>(client: Client<Node>, me: &Pee
 
 /// Make the registry forget that `silo` advertises or holds tally `key`, as
 /// when its lease ends.
-pub(crate) async fn forget(client: Client<Node>, silo: Peer, key: u32) {
+pub(crate) async fn forget(client: &Client<Node>, silo: Peer, key: u32) {
     let interface = Fingerprint::interface::<TallyApi>();
     let registry = GrainId::<RegistryApi>::new(silo);
     let release = Release {

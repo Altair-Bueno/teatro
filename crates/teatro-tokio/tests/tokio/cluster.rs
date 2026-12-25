@@ -285,7 +285,7 @@ fn pool(left_hosts: bool, right_hosts: bool) -> (Client<Pool>, Client<Pool>) {
     (Client::new(left), Client::new(right))
 }
 
-async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
+async fn ask<M>(client: &Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -298,7 +298,7 @@ where
 }
 
 /// Whether the directory learnt of a silo hosting tallies in time.
-async fn advertised(client: Client<Pool>) -> bool {
+async fn advertised(client: &Client<Pool>) -> bool {
     let mut buf = [0; 8];
     let written = Encode::<u32>::encode(&Postcard, &0, &mut buf).unwrap();
     let key = buf[..written].to_vec();
@@ -322,11 +322,11 @@ async fn advertised(client: Client<Pool>) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_reach_send_grains_on_other_silos() {
     let (left, right) = pool(false, true);
-    assert!(advertised(left).await, "no silo advertised tallies");
-    assert_eq!(ask(left, 7, Bump { by: 2 }).await, Ok(2));
-    assert_eq!(ask(left, 7, Bump { by: 3 }).await, Ok(5));
-    assert_eq!(ask(right, 7, Read).await, Ok((5, 1)));
-    assert_eq!(ask(left, 7, Read).await, Ok((5, 1)));
+    assert!(advertised(&left).await, "no silo advertised tallies");
+    assert_eq!(ask(&left, 7, Bump { by: 2 }).await, Ok(2));
+    assert_eq!(ask(&left, 7, Bump { by: 3 }).await, Ok(5));
+    assert_eq!(ask(&right, 7, Read).await, Ok((5, 1)));
+    assert_eq!(ask(&left, 7, Read).await, Ok((5, 1)));
 }
 
 /// An attempt handed over on any thread runs once, also when it comes again.
@@ -347,7 +347,8 @@ async fn attempts_run_once_from_any_thread() {
         }],
     };
     for _ in 0..2 {
-        let attempting = left.attempt(&GrainId::<TallyApi>::new(7), attempt.clone());
+        let (client, attempt) = (left.clone(), attempt.clone());
+        let attempting = async move { client.attempt(&GrainId::<TallyApi>::new(7), attempt).await };
         let progress = tokio::spawn(attempting).await.unwrap();
         let settled = Progress {
             settled: Some(1),
@@ -355,7 +356,7 @@ async fn attempts_run_once_from_any_thread() {
         };
         assert_eq!(progress, Some(settled));
     }
-    assert_eq!(ask(left, 7, Read).await, Ok((2, 1)));
+    assert_eq!(ask(&left, 7, Read).await, Ok((2, 1)));
 }
 
 /// A call that may not leave its silo reaches a grain there, and comes back
@@ -365,8 +366,8 @@ async fn attempts_run_once_from_any_thread() {
 async fn a_call_delivered_on_its_silo_never_leaves_it() {
     for left_hosts in [true, false] {
         let (left, right) = pool(left_hosts, true);
-        assert!(advertised(left).await, "no silo advertised tallies");
-        let bump = |silo: Client<Pool>, by| async move {
+        assert!(advertised(&left).await, "no silo advertised tallies");
+        let bump = async |silo: &Client<Pool>, by| {
             let tally = GrainId::<TallyApi>::new(7);
             let taken = silo.deliver_call(&tally, Bump { by }).await;
             match taken {
@@ -374,9 +375,9 @@ async fn a_call_delivered_on_its_silo_never_leaves_it() {
                 Err(undelivered) => Err(undelivered.into_message()),
             }
         };
-        assert_eq!(bump(right, 2).await, Ok(Ok(2)));
-        assert_eq!(bump(left, 3).await, Err(Bump { by: 3 }));
-        assert_eq!(bump(right, 4).await, Ok(Ok(6)));
+        assert_eq!(bump(&right, 2).await, Ok(Ok(2)));
+        assert_eq!(bump(&left, 3).await, Err(Bump { by: 3 }));
+        assert_eq!(bump(&right, 4).await, Ok(Ok(6)));
     }
 }
 
@@ -428,18 +429,18 @@ async fn replies_carry_the_trace_context_of_their_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn send_grains_have_one_activation_across_silos() {
     let (left, right) = pool(true, true);
-    assert!(advertised(left).await, "no silo advertised tallies");
+    assert!(advertised(&left).await, "no silo advertised tallies");
     for key in 0..16 {
         let (from_left, from_right) = tokio::join!(
-            ask(left, key, Bump { by: 1 }),
-            ask(right, key, Bump { by: 1 })
+            ask(&left, key, Bump { by: 1 }),
+            ask(&right, key, Bump { by: 1 })
         );
         assert!(
             from_left.is_ok() && from_right.is_ok(),
             "{from_left:?} {from_right:?}"
         );
-        assert_eq!(ask(left, key, Read).await, Ok((2, 1)));
-        assert_eq!(ask(right, key, Read).await, Ok((2, 1)));
+        assert_eq!(ask(&left, key, Read).await, Ok((2, 1)));
+        assert_eq!(ask(&right, key, Read).await, Ok((2, 1)));
     }
 }
 
@@ -532,11 +533,11 @@ async fn turns_on_other_silos_continue_the_trace_of_their_message() {
         .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("test")));
     tracing::subscriber::set_global_default(subscriber).unwrap();
     let (left, _right) = pool(false, true);
-    assert!(advertised(left).await, "no silo advertised tallies");
+    assert!(advertised(&left).await, "no silo advertised tallies");
 
     let caller = tracing::info_span!(parent: None, "caller");
     assert_eq!(
-        ask(left, 4001, Bump { by: 1 }).instrument(caller).await,
+        ask(&left, 4001, Bump { by: 1 }).instrument(caller).await,
         Ok(1)
     );
     let spans = exported(&exporter, 4001).await.unwrap();

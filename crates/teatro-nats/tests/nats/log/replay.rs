@@ -200,7 +200,7 @@ async fn start(address: &str) -> (Client<Shop>, Running<Shop>) {
 }
 
 /// Send the ledger each of `numbers`, once the log has the one before.
-async fn enter(client: Client<Shop>, numbers: impl IntoIterator<Item = u32>) {
+async fn enter(client: &Client<Shop>, numbers: impl IntoIterator<Item = u32>) {
     let ledger = GrainId::<LedgerApi>::new(KEY);
     for n in numbers {
         let sent = client.post(&ledger, Enter { n }).await;
@@ -209,7 +209,7 @@ async fn enter(client: Client<Shop>, numbers: impl IntoIterator<Item = u32>) {
 }
 
 /// How many entries the log of a running silo has.
-async fn left(client: Client<Shop>) -> usize {
+async fn left(client: &Client<Shop>) -> usize {
     let lines = Lines {
         after: None,
         limit: NonZeroUsize::MIN,
@@ -222,7 +222,7 @@ async fn left(client: Client<Shop>) -> usize {
 
 async fn accept_and_die(address: &str) {
     let (client, _running) = start(address).await;
-    enter(client, 1..=4).await;
+    enter(&client, 1..=4).await;
     tell(format_args!("accepted"));
     std::process::abort();
 }
@@ -246,9 +246,9 @@ async fn messages_of_a_dead_silo_run_once_and_in_order_in_the_next() {
     assert!(matches!(waiting[..], [3 | 4]), "{waiting:?} were left");
 
     let (client, _running) = start(&server.address()).await;
-    enter(client, [5]).await;
+    enter(&client, [5]).await;
     let settled = timeout(WITHIN, async {
-        while left(client).await > 0 {
+        while left(&client).await > 0 {
             sleep(Duration::from_millis(10)).await;
         }
     });

@@ -376,7 +376,7 @@ fn turns(criterion: &mut Criterion, config: &BenchConfig) {
     group.finish();
 }
 
-async fn bump_all(client: Client<Node>, keys: core::ops::Range<u32>, round: u64) {
+async fn bump_all(client: &Client<Node>, keys: core::ops::Range<u32>, round: u64) {
     let mut asking = Vec::new();
     for key in keys {
         let asked = client
@@ -393,7 +393,7 @@ async fn bump_all(client: Client<Node>, keys: core::ops::Range<u32>, round: u64)
 }
 
 async fn bump_each(
-    client: Client<Node>,
+    client: &Client<Node>,
     keys: core::ops::Range<u32>,
     round: u64,
     activations: Option<u64>,

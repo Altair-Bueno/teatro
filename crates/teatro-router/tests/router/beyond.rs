@@ -236,7 +236,8 @@ macro_rules! scenarios {
                 M: Message<Reply: Send> + Send,
                 Dir: teatro::Receives<M>,
             {
-                let asked = Client::new(silo).$request(&GrainId::<Dir>::new(()), msg);
+                let client = Client::new(silo);
+                let asked = client.$request(&GrainId::<Dir>::new(()), msg);
                 let Ok(asked) = asked.await else {
                     return Err(NoReply);
                 };
@@ -245,7 +246,8 @@ macro_rules! scenarios {
 
             async fn replace(silo: &'static Node, routes: Routes<Peer>) {
                 let table = GrainId::<RoutesApi<Peer>>::new(());
-                let sent = Client::new(silo).$request(&table, ReplaceRoutes(routes));
+                let client = Client::new(silo);
+                let sent = client.$request(&table, ReplaceRoutes(routes));
                 let replaced = sent.await.ok().unwrap();
                 assert_eq!(replaced.reply().await, Ok(()));
             }

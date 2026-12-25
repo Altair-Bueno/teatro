@@ -311,7 +311,7 @@ fn start(
     binding: &TokioLocal,
     elsewhere: Option<Peer>,
     response_timeout: Duration,
-) -> (Peer, Client<Node>) {
+) -> (Peer, &'static Client<Node>) {
     let settings = TonicConfig::builder()
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .build();
@@ -345,10 +345,10 @@ fn start(
     binding.spawn_local(async move {
         let _served = listener.serve_local(silo, core::future::pending()).await;
     });
-    (me, Client::new(silo))
+    (me, Box::leak(Box::new(Client::new(silo))))
 }
 
-async fn double(client: Client<Node>, value: u32) {
+async fn double(client: &Client<Node>, value: u32) {
     let asked = client
         .request_local(&GrainId::<DoublerApi>::new(1), Double(value))
         .await
@@ -356,7 +356,7 @@ async fn double(client: Client<Node>, value: u32) {
     assert_eq!(asked.reply().await, Ok(value * 2));
 }
 
-async fn blob(client: Client<Node>, payload: &[u8]) {
+async fn blob(client: &Client<Node>, payload: &[u8]) {
     let asked = client
         .request_local(&GrainId::<DoublerApi>::new(1), Blob(payload.to_vec()))
         .await
@@ -469,7 +469,7 @@ fn start_shared(
     runtime: &Runtime,
     elsewhere: Option<Peer>,
     response_timeout: Duration,
-) -> (Peer, Client<SharedNode>) {
+) -> (Peer, &'static Client<SharedNode>) {
     let settings = TonicConfig::builder()
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .build();
@@ -503,10 +503,10 @@ fn start_shared(
     runtime.spawn(async move {
         let _served = listener.serve(silo, core::future::pending()).await;
     });
-    (me, Client::new(silo))
+    (me, Box::leak(Box::new(Client::new(silo))))
 }
 
-async fn double_shared(client: Client<SharedNode>, value: u32) {
+async fn double_shared(client: &Client<SharedNode>, value: u32) {
     let asked = client
         .request(&GrainId::<DoublerApi>::new(1), Double(value))
         .await
@@ -514,7 +514,7 @@ async fn double_shared(client: Client<SharedNode>, value: u32) {
     assert_eq!(asked.reply().await, Ok(value * 2));
 }
 
-async fn blob_shared(client: Client<SharedNode>, payload: &[u8]) {
+async fn blob_shared(client: &Client<SharedNode>, payload: &[u8]) {
     let asked = client
         .request(&GrainId::<DoublerApi>::new(1), Blob(payload.to_vec()))
         .await

@@ -487,7 +487,7 @@ fn started(tasks: Option<mpsc::UnboundedSender<AbortHandle>>) -> (&'static Node,
     (silo, boot.start(silo).unwrap())
 }
 
-async fn ask<I, M>(client: Client<Node>, msg: M) -> Result<M::Reply, CallError>
+async fn ask<I, M>(client: &Client<Node>, msg: M) -> Result<M::Reply, CallError>
 where
     Node: Route<I>,
     I: Accepts<M> + GrainInterface<Key = u32>,
@@ -605,7 +605,8 @@ fn lose() {
         peer: None,
         id: None,
     };
-    tokio::spawn(hooked().receive(2, frame));
+    let client = hooked();
+    tokio::spawn(async move { client.receive(2, frame).await });
 }
 
 /// Hand the silo a message it cannot send on, so that the task relaying it
@@ -705,16 +706,16 @@ async fn play(part: &str) {
     let answer = match part {
         "virtual write" => {
             let client = node(None);
-            let counted = ask::<KeptApi, _>(client, Count).await;
+            let counted = ask::<KeptApi, _>(&client, Count).await;
             tell(format_args!("counted {counted:?}"));
-            ask::<KeptApi, _>(client, Write).await
+            ask::<KeptApi, _>(&client, Write).await
         }
-        "pinned write" => ask::<PlugApi, _>(node(None), Write).await,
-        "pinned read" => ask::<PlugApi, _>(node(None), Read).await,
-        "pool member" => ask::<MemberApi, _>(node(None), Write).await,
-        "stateless" => ask::<SparkApi, _>(node(None), Read).await,
-        "virtual default" => ask::<DudApi, _>(node(None), Read).await,
-        "stateless default" => ask::<DudSparkApi, _>(node(None), Read).await,
+        "pinned write" => ask::<PlugApi, _>(&node(None), Write).await,
+        "pinned read" => ask::<PlugApi, _>(&node(None), Read).await,
+        "pool member" => ask::<MemberApi, _>(&node(None), Write).await,
+        "stateless" => ask::<SparkApi, _>(&node(None), Read).await,
+        "virtual default" => ask::<DudApi, _>(&node(None), Read).await,
+        "stateless default" => ask::<DudSparkApi, _>(&node(None), Read).await,
         "pool member default" => {
             let client = node(None);
             let id = GrainId::<DudMemberApi>::new(KEY);
@@ -794,8 +795,8 @@ fn a_grain_that_panics_ends_the_process() {
 
 /// Begin a turn that never ends in a virtual grain, a pinned one and a member
 /// of a pool, and hand back what hears that each was dropped.
-async fn hanging(client: Client<Node>) -> [oneshot::Receiver<()>; 3] {
-    async fn hang<I>(client: Client<Node>) -> oneshot::Receiver<()>
+async fn hanging(client: &Client<Node>) -> [oneshot::Receiver<()>; 3] {
+    async fn hang<I>(client: &Client<Node>) -> oneshot::Receiver<()>
     where
         Node: Route<I>,
         I: Accepts<Hang> + GrainInterface<Key = u32>,
@@ -829,7 +830,7 @@ fn runtime() -> Runtime {
 fn dropped_activations_leave_the_process_alone() {
     let (tasks, mut running) = mpsc::unbounded_channel();
     runtime().block_on(async {
-        let turns = hanging(node(Some(tasks))).await;
+        let turns = hanging(&node(Some(tasks))).await;
         while let Ok(task) = running.try_recv() {
             task.abort();
         }
@@ -843,7 +844,7 @@ fn dropped_activations_leave_the_process_alone() {
 #[test]
 fn a_runtime_shut_down_leaves_the_process_alone() {
     let runtime = runtime();
-    let turns = runtime.block_on(async { hanging(node(None)).await });
+    let turns = runtime.block_on(async { hanging(&node(None)).await });
     drop(runtime);
     for dropped in turns {
         assert!(dropped.blocking_recv().is_err(), "a turn ended");
@@ -855,9 +856,9 @@ fn a_runtime_shut_down_leaves_the_process_alone() {
 fn a_panic_the_grain_catches_leaves_the_process_alone() {
     runtime().block_on(async {
         let client = node(None);
-        assert_eq!(ask::<KeptApi, _>(client, Catch).await, Ok(1));
-        assert_eq!(ask::<KeptApi, _>(client, Count).await, Ok(2));
-        assert_eq!(ask::<PlugApi, _>(client, Catch).await, Ok(1));
-        assert_eq!(ask::<PlugApi, _>(client, Count).await, Ok(2));
+        assert_eq!(ask::<KeptApi, _>(&client, Catch).await, Ok(1));
+        assert_eq!(ask::<KeptApi, _>(&client, Count).await, Ok(2));
+        assert_eq!(ask::<PlugApi, _>(&client, Catch).await, Ok(1));
+        assert_eq!(ask::<PlugApi, _>(&client, Count).await, Ok(2));
     });
 }

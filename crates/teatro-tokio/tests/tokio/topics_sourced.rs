@@ -201,7 +201,7 @@ macro_rules! suite {
                     _: Publish<Chatter>,
                     cx: &mut PublisherCx,
                 ) -> impl Future<Output = Result<(), NoReply>> {
-                    given_up::<TopicApi<Chatter>, Publish<Chatter>, _>(cx.silo(), Loss::Lost);
+                    given_up::<TopicApi<Chatter>, Publish<Chatter>, _>(cx.share_silo(), Loss::Lost);
                     ready(Err(NoReply))
                 }
             }

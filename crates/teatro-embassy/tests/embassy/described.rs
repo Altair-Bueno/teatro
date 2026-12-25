@@ -56,7 +56,8 @@ fn a_described_silo_runs_on_embassy() {
     pool::run(tasks, async move {
         let count = GrainId::<CountApi>::new(1);
         for sum in [2, 4] {
-            let asked = running.client().request_local(&count, Add { number: 2 });
+            let client = running.client();
+            let asked = client.request_local(&count, Add { number: 2 });
             let Ok(awaiting) = asked.await else {
                 panic!("the silo hosts counts");
             };

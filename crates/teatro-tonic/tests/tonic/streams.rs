@@ -71,7 +71,7 @@ async fn replies_cross_past_offered_requests_however_many() {
     );
     let _left = serve(left, left_boot, left_ear);
     let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let answered = timeout(Duration::from_secs(10), async {
         // Each grain lives where it is first called from.
         ask(left, BACK, Read).await.unwrap();
@@ -99,7 +99,7 @@ async fn replies_cross_past_offered_requests_however_many() {
 
 /// Count one on [`FULL`], again if that was refused, as the question of
 /// whether every place is taken may have had the last one.
-async fn bump(client: Client<Node>) -> Result<u32, CallError> {
+async fn bump(client: &Client<Node>) -> Result<u32, CallError> {
     loop {
         match ask(client, FULL, Bump { by: 1 }).await {
             Err(CallError::Refused(_)) => {}

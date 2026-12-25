@@ -83,8 +83,8 @@ fn narrow() -> ClusterConfig {
 /// `receiver` hosts, and wait until each arrived, came back or was reported
 /// on `lost`.
 async fn burst(
-    sender: Client<Node>,
-    receiver: Client<Node>,
+    sender: &Client<Node>,
+    receiver: &Client<Node>,
     key: u32,
     lost: &mut UnboundedReceiver<Undeliverable<Peer>>,
 ) -> Burst {
@@ -146,7 +146,7 @@ async fn senders_on_the_silo_wait_for_slow_grains(#[future(awt)] nats: Option<Se
     let Some(server) = nats else { return };
     let (tx, mut rx) = unbounded_channel();
     let only = start(&server, plan(true, &tx)).await;
-    let burst = burst(only.client, only.client, 1, &mut rx).await;
+    let burst = burst(&only.client, &only.client, 1, &mut rx).await;
     eprintln!("on the silo: {burst:?}");
     assert_eq!(burst.delivered, POSTS, "{burst:?}");
     assert_eq!(burst.handed_back, 0, "{burst:?}");
@@ -178,7 +178,8 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply(
     .await;
     let bump = |by| Bump { by, failures: 0 };
     let nap = u64::try_from(RESPONSE_TIMEOUT.as_millis()).unwrap() + 2_000;
-    let napping = tokio::spawn(ask(left.client, 1, Nap { millis: nap }));
+    let napper = left.client.clone();
+    let napping = tokio::spawn(async move { ask(&napper, 1, Nap { millis: nap }).await });
     tokio::time::sleep(Duration::from_millis(500)).await;
     let to = GrainId::<TallyApi>::new(1);
     for _ in 0..2 {
@@ -186,14 +187,14 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply(
     }
     let asked = Instant::now();
     let full = CallError::Refused(Refusal::Full);
-    assert_eq!(ask(left.client, 1, bump(10)).await, Err(full));
+    assert_eq!(ask(&left.client, 1, bump(10)).await, Err(full));
     assert!(
         asked.elapsed() > RESPONSE_TIMEOUT / 2,
         "{:?}",
         asked.elapsed()
     );
     assert_eq!(napping.await.unwrap(), Err(CallError::NoReply));
-    let handled = || async { ask(right.client, 1, Read {}).await.map(|(count, _)| count) };
+    let handled = || async { ask(&right.client, 1, Read {}).await.map(|(count, _)| count) };
     assert!(eventually(|| async { handled().await == Ok(3) }).await);
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(handled().await, Ok(3), "the refused call was handled");
@@ -215,7 +216,7 @@ async fn remote_senders_wait_for_slow_grains(#[future(awt)] nats: Option<Server>
         },
     ))
     .await;
-    let burst = burst(left.client, right.client, 1, &mut rx).await;
+    let burst = burst(&left.client, &right.client, 1, &mut rx).await;
     eprintln!("remote: {burst:?}");
     assert_eq!(burst.delivered, POSTS, "{burst:?}");
     assert_eq!(burst.handed_back, 0, "{burst:?}");
@@ -289,10 +290,10 @@ async fn idle_grain_answers(server: &Server) {
     spy.flush().await.unwrap();
 
     let bump = Bump { by: 1, failures: 0 };
-    assert_eq!(ask(left.client, 2, bump.clone()).await, Ok(1));
+    assert_eq!(ask(&left.client, 2, bump.clone()).await, Ok(1));
     // The naps still wait: the tally has no room.
     let full = CallError::Refused(Refusal::Full);
-    assert_eq!(ask(left.client, 1, bump).await, Err(full));
+    assert_eq!(ask(&left.client, 1, bump).await, Err(full));
     spy.flush().await.unwrap();
     let mut taken = 0;
     while let Some(answer) = receipts.next().now_or_never() {

@@ -960,7 +960,7 @@ fn pair(left_hosts: bool, right_hosts: bool) -> (Client<Node>, Client<Node>) {
     (Client::new(left), Client::new(right))
 }
 
-pub(super) async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
+pub(super) async fn ask<M>(client: &Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -973,7 +973,7 @@ where
 }
 
 /// Whether the registry learnt of a silo hosting tallies in time.
-async fn advertised(client: Client<Node>, asking: &Peer) -> bool {
+async fn advertised(client: &Client<Node>, asking: &Peer) -> bool {
     let mut buf = [0; 8];
     let written = Encode::<u32>::encode(&Postcard, &0, &mut buf).unwrap();
     let key = Bytes::copy_from_slice(&buf[..written]);
@@ -1005,47 +1005,47 @@ pub(super) fn anyone() -> Peer {
 async fn calls_reach_grains_on_other_silos() {
     let (left, right) = pair(false, true);
     assert!(
-        advertised(left, &anyone()).await,
+        advertised(&left, &anyone()).await,
         "no silo advertised tallies"
     );
-    assert_eq!(ask(left, 7, Bump { by: 2 }).await, Ok(2));
-    assert_eq!(ask(left, 7, Bump { by: 3 }).await, Ok(5));
-    assert_eq!(ask(right, 7, Read).await, Ok((5, 1)));
-    assert_eq!(ask(left, 7, Read).await, Ok((5, 1)));
+    assert_eq!(ask(&left, 7, Bump { by: 2 }).await, Ok(2));
+    assert_eq!(ask(&left, 7, Bump { by: 3 }).await, Ok(5));
+    assert_eq!(ask(&right, 7, Read).await, Ok((5, 1)));
+    assert_eq!(ask(&left, 7, Read).await, Ok((5, 1)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_way_messages_reach_other_silos() {
     let (left, right) = pair(false, true);
     assert!(
-        advertised(left, &anyone()).await,
+        advertised(&left, &anyone()).await,
         "no silo advertised tallies"
     );
     let sent = left
         .post(&GrainId::<TallyApi>::new(8), Bump { by: 3 })
         .await;
     assert!(sent.is_ok(), "the message was not delivered");
-    assert!(eventually(|| async { ask(right, 8, Read).await == Ok((3, 1)) }).await);
+    assert!(eventually(|| async { ask(&right, 8, Read).await == Ok((3, 1)) }).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grains_have_one_activation_across_silos() {
     let (left, right) = pair(true, true);
     assert!(
-        advertised(left, &anyone()).await,
+        advertised(&left, &anyone()).await,
         "no silo advertised tallies"
     );
     for key in 0..16 {
         let (from_left, from_right) = tokio::join!(
-            ask(left, key, Bump { by: 1 }),
-            ask(right, key, Bump { by: 1 })
+            ask(&left, key, Bump { by: 1 }),
+            ask(&right, key, Bump { by: 1 })
         );
         assert!(
             from_left.is_ok() && from_right.is_ok(),
             "{from_left:?} {from_right:?}"
         );
-        assert_eq!(ask(left, key, Read).await, Ok((2, 1)));
-        assert_eq!(ask(right, key, Read).await, Ok((2, 1)));
+        assert_eq!(ask(&left, key, Read).await, Ok((2, 1)));
+        assert_eq!(ask(&right, key, Read).await, Ok((2, 1)));
     }
 }
 
@@ -1062,7 +1062,7 @@ async fn replies_for_an_earlier_incarnation_never_answer_a_call() {
     let (right, right_boot) = node(right_ear.me().clone(), true, Some(left));
     let _left = serve(left, left_boot, left_ear);
     let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert!(
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
@@ -1117,7 +1117,7 @@ async fn frames_for_an_earlier_incarnation_are_refused() {
     let (right, right_boot) = node(earlier, true, Some(left));
     let _left = serve(left, left_boot, left_ear);
     let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert!(
         advertised(right, &anyone()).await,
         "no silo advertised tallies"
@@ -1133,20 +1133,20 @@ async fn frames_for_an_earlier_incarnation_are_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outcomes_cross_silos() {
     let (left, right) = pair(true, true);
-    assert_eq!(ask(left, 21, Bump { by: 1 }).await, Ok(1));
-    assert_eq!(ask(right, 22, Bump { by: 5 }).await, Ok(5));
-    assert_eq!(ask(left, 21, Survey { other: 22 }).await, Ok(()));
+    assert_eq!(ask(&left, 21, Bump { by: 1 }).await, Ok(1));
+    assert_eq!(ask(&right, 22, Bump { by: 5 }).await, Ok(5));
+    assert_eq!(ask(&left, 21, Survey { other: 22 }).await, Ok(()));
     assert!(
-        eventually(|| async { ask(left, 21, LastReport).await == Ok(Some(Ok((5, 1)))) }).await,
+        eventually(|| async { ask(&left, 21, LastReport).await == Ok(Some(Ok((5, 1)))) }).await,
         "{:?}",
-        ask(left, 21, LastReport).await
+        ask(&left, 21, LastReport).await
     );
-    assert_eq!(ask(left, 21, Read).await, Ok((1, 1)));
-    assert_eq!(ask(right, 22, Read).await, Ok((5, 1)));
+    assert_eq!(ask(&left, 21, Read).await, Ok((1, 1)));
+    assert_eq!(ask(&right, 22, Read).await, Ok((5, 1)));
 }
 
 /// The silo the registry says holds tally `key`.
-async fn holder(client: Client<Node>, key: u32) -> Option<Peer> {
+async fn holder(client: &Client<Node>, key: u32) -> Option<Peer> {
     let mut buf = [0; 8];
     let written = Encode::<u32>::encode(&Postcard, &key, &mut buf).unwrap();
     let key = Bytes::copy_from_slice(&buf[..written]);
@@ -1169,7 +1169,7 @@ async fn failed_outcomes_cross_silos() {
     let (right, right_boot) = node(there.clone(), true, Some(left));
     let _left = serve(left, left_boot, left_ear);
     let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert_eq!(ask(left, 23, Bump { by: 1 }).await, Ok(1));
     assert_eq!(ask(right, 24, Bump { by: 5 }).await, Ok(5));
     assert_eq!(holder(left, 23).await, Some(here));
@@ -1190,7 +1190,7 @@ async fn failed_outcomes_cross_silos() {
     assert_eq!(ask(left, 23, Read).await, Ok((1, 1)));
 }
 
-async fn say(client: Client<Node>, stream: u32, item: u32) {
+async fn say(client: &Client<Node>, stream: u32, item: u32) {
     let said = client
         .request(&GrainId::<TopicApi<Chatter>>::new(stream), Publish(item))
         .await
@@ -1201,11 +1201,11 @@ async fn say(client: Client<Node>, stream: u32, item: u32) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribers_hear_items_from_other_silos() {
     let (left, right) = pair(true, true);
-    assert_eq!(ask(left, 47, Listen { stream: 11 }).await, Ok(true));
-    assert_eq!(ask(right, 48, Listen { stream: 11 }).await, Ok(true));
-    say(right, 11, 4).await;
-    say(left, 11, 1).await;
-    let counts = || async { (ask(left, 47, Read).await, ask(right, 48, Read).await) };
+    assert_eq!(ask(&left, 47, Listen { stream: 11 }).await, Ok(true));
+    assert_eq!(ask(&right, 48, Listen { stream: 11 }).await, Ok(true));
+    say(&right, 11, 4).await;
+    say(&left, 11, 1).await;
+    let counts = || async { (ask(&left, 47, Read).await, ask(&right, 48, Read).await) };
     assert!(
         eventually(|| async { counts().await == (Ok((5, 1)), Ok((5, 1))) }).await,
         "{:?}",
@@ -1217,22 +1217,22 @@ async fn subscribers_hear_items_from_other_silos() {
 async fn items_reach_subscribers_their_stream_does_not_know() {
     let (left, right) = pair(false, true);
     assert!(
-        advertised(left, &anyone()).await,
+        advertised(&left, &anyone()).await,
         "no silo advertised tallies"
     );
-    say(left, 12, 1).await;
-    assert_eq!(ask(right, 49, Listen { stream: 12 }).await, Ok(true));
-    say(left, 12, 2).await;
-    say(right, 12, 4).await;
+    say(&left, 12, 1).await;
+    assert_eq!(ask(&right, 49, Listen { stream: 12 }).await, Ok(true));
+    say(&left, 12, 2).await;
+    say(&right, 12, 4).await;
     assert!(
-        eventually(|| async { ask(right, 49, Read).await == Ok((6, 1)) }).await,
+        eventually(|| async { ask(&right, 49, Read).await == Ok((6, 1)) }).await,
         "{:?}",
-        ask(right, 49, Read).await
+        ask(&right, 49, Read).await
     );
 }
 
 /// Make the registry forget that `silo` advertises or holds tally `key`.
-async fn forget(client: Client<Node>, silo: &Peer, key: u32) {
+async fn forget(client: &Client<Node>, silo: &Peer, key: u32) {
     let mut buf = [0; 8];
     let written = Encode::<u32>::encode(&Postcard, &key, &mut buf).unwrap();
     let interface = Fingerprint::interface::<TallyApi>();
@@ -1267,7 +1267,7 @@ async fn one_way_messages_follow_grains_whose_silo_went_away() {
     let server = tokio::spawn(right_ear.serve(right, async {
         let _stopped = stopped.await;
     }));
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert!(
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
@@ -1394,7 +1394,7 @@ async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
     drop(right_ear);
     let _left = serve(left, left_boot, left_ear);
     let _right = right_boot.start(right).unwrap();
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert!(
         advertised(right, &anyone()).await,
         "no silo advertised tallies"
@@ -1475,8 +1475,8 @@ struct Burst {
 /// `receiver` hosts, and wait until each arrived, came back or was reported
 /// on `lost`.
 async fn burst(
-    sender: Client<Node>,
-    receiver: Client<Node>,
+    sender: &Client<Node>,
+    receiver: &Client<Node>,
     key: u32,
     lost: &mut tokio::sync::mpsc::UnboundedReceiver<Undeliverable<Peer>>,
 ) -> Burst {
@@ -1548,7 +1548,7 @@ async fn senders_on_the_silo_wait_for_slow_grains() {
         narrow(),
     );
     let _running = serve(silo, boot, ear);
-    let only = Client::new(silo);
+    let only = &Client::new(silo);
     let burst = burst(only, only, 1, &mut rx).await;
     eprintln!("on the silo: {burst:?}");
     assert_eq!(burst.delivered, POSTS, "{burst:?}");
@@ -1586,7 +1586,7 @@ async fn remote_senders_wait_for_slow_grains() {
     );
     let _left = serve(left, left_boot, left_ear);
     let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert!(
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
@@ -1620,13 +1620,14 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply() {
     );
     let _left = serve(left, left_boot, left_ear);
     let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert!(
         advertised(right, &anyone()).await,
         "no silo advertised tallies"
     );
     let nap = u64::try_from(HASTY.as_millis()).unwrap() + 2_000;
-    let napping = tokio::spawn(ask(left, 1, Nap { millis: nap }));
+    let napper = left.clone();
+    let napping = tokio::spawn(async move { ask(&napper, 1, Nap { millis: nap }).await });
     tokio::time::sleep(Duration::from_millis(500)).await;
     let to = GrainId::<TallyApi>::new(1);
     for _ in 0..2 {
@@ -1668,7 +1669,7 @@ async fn calls_beyond_those_a_silo_may_await_are_handed_back() {
     let (right, right_boot) = node(right_ear.me().clone(), true, Some(left));
     let _left = serve(left, left_boot, left_ear);
     let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert!(
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
@@ -1902,7 +1903,7 @@ mod tls {
             "a frame naming LEFT as its sender was taken from MALLORY"
         );
         transmit(mallory, &to, bump_frame(9)).await;
-        let right = Client::new(right);
+        let right = &Client::new(right);
         assert!(
             eventually(|| async { ask(right, 9, Read).await.is_ok_and(|(count, _)| count > 0) })
                 .await,
@@ -1939,7 +1940,7 @@ mod tls {
             refused(&mut heard, Kind::Send).await,
             "a frame from a client without a certificate was taken"
         );
-        assert_eq!(ask(Client::new(right), 4, Read).await, Ok((0, 1)));
+        assert_eq!(ask(&Client::new(right), 4, Read).await, Ok((0, 1)));
     }
 
     /// A server told to believe the senders frames name takes frames from
@@ -1960,7 +1961,7 @@ mod tls {
         let _left = serve(left, left_boot, left_ear);
         let _right = serve(right, right_boot, right_ear);
         transmit(left, &to, bump_frame(4)).await;
-        let right = Client::new(right);
+        let right = &Client::new(right);
         assert!(
             eventually(|| async { ask(right, 4, Read).await == Ok((1, 1)) }).await,
             "the frame was not taken"
@@ -1982,7 +1983,7 @@ mod tls {
         let (right, right_boot) = node_with(holder.clone(), true, Some(left), &right_settings);
         let _left = serve(left, left_boot, left_ear);
         let _right = serve(right, right_boot, right_ear);
-        let left = Client::new(left);
+        let left = &Client::new(left);
         assert!(
             advertised(left, &anyone()).await,
             "no silo advertised tallies"
@@ -2027,11 +2028,11 @@ mod tls {
         let trusted = authority();
         let (left, right) = pair(&trusted, &trusted);
         assert!(
-            advertised(left, &anyone()).await,
+            advertised(&left, &anyone()).await,
             "no silo advertised tallies"
         );
-        assert_eq!(ask(left, 7, Bump { by: 2 }).await, Ok(2));
-        assert_eq!(ask(right, 7, Bump { by: 3 }).await, Ok(5));
+        assert_eq!(ask(&left, 7, Bump { by: 2 }).await, Ok(2));
+        assert_eq!(ask(&right, 7, Bump { by: 3 }).await, Ok(5));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2039,17 +2040,17 @@ mod tls {
         let (trusted, rogue) = (authority(), authority());
         let (left, right) = pair(&trusted, &rogue);
         assert!(
-            advertised(left, &anyone()).await,
+            advertised(&left, &anyone()).await,
             "no silo advertised tallies"
         );
         let asked = Instant::now();
-        assert_eq!(ask(left, 7, Bump { by: 2 }).await, Err(CallError::NoReply));
+        assert_eq!(ask(&left, 7, Bump { by: 2 }).await, Err(CallError::NoReply));
         assert!(
             asked.elapsed() < RESPONSE_TIMEOUT / 2,
             "{:?}",
             asked.elapsed()
         );
-        assert_eq!(ask(right, 7, Bump { by: 3 }).await, Ok(3));
+        assert_eq!(ask(&right, 7, Bump { by: 3 }).await, Ok(3));
     }
 }
 
@@ -2087,7 +2088,7 @@ async fn calls_to_a_fenced_silo_wait_for_the_next_activation() {
     );
     let _left = serve(left, left_boot, left_ear);
     let right = serve(right, right_boot, right_ear);
-    let left = Client::new(left);
+    let left = &Client::new(left);
     assert!(
         advertised(left, &anyone()).await,
         "no silo advertised tallies"

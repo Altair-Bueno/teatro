@@ -188,7 +188,7 @@ macro_rules! subscriber {
                     cx: &mut Cx,
                 ) -> Result<(), NoReply> {
                     let me = cx.id().clone();
-                    let silo: &'static Paper = cx.silo();
+                    let silo = cx.share_silo();
                     let told = Told {
                         at: silo.at,
                         kind: $kind,
@@ -213,7 +213,7 @@ macro_rules! subscriber {
                             Subscriptions::<News, $api, Heard>::unsubscribe(cx, &context, &me)
                                 .await
                                 .is_ok();
-                        let published = publish(Client::new(silo), next, CHAINED).await;
+                        let published = publish(&Client::new(silo), next, CHAINED).await;
                         let _test_over = silo.told.send(Told {
                             churned: Some(subscribed && unsubscribed && published),
                             ..told
@@ -525,7 +525,7 @@ async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
     }
 }
 
-pub(crate) async fn subscribe(client: Client<Paper>, kind: Kind, key: u32, stream: u32) {
+pub(crate) async fn subscribe(client: &Client<Paper>, kind: Kind, key: u32, stream: u32) {
     let done = eventually(|| async {
         let asked = match kind {
             Kind::First => {
@@ -549,12 +549,12 @@ pub(crate) async fn subscribe(client: Client<Paper>, kind: Kind, key: u32, strea
 }
 
 /// Publish, and tell whether the publisher was answered.
-pub(crate) async fn publish(client: Client<Paper>, stream: u32, item: u32) -> bool {
+pub(crate) async fn publish(client: &Client<Paper>, stream: u32, item: u32) -> bool {
     published(client, stream, item).await.is_ok()
 }
 
 /// Publish, and return what the publisher hears.
-async fn published(client: Client<Paper>, stream: u32, item: u32) -> Result<(), CallError> {
+async fn published(client: &Client<Paper>, stream: u32, item: u32) -> Result<(), CallError> {
     let id = GrainId::<TopicApi<News>>::new(stream);
     match client.request(&id, Publish(item)).await {
         Ok(awaiting) => awaiting.reply().await,
@@ -624,13 +624,13 @@ async fn an_item_reaches_subscribers_of_two_types_on_two_silos(
     let here = start(server.connect().await, Plan::new(1, &told)).await;
     let there = start(server.connect().await, Plan::new(2, &told)).await;
     let mut wanted = Vec::new();
-    for (client, key) in [(here.client, 1), (there.client, 2)] {
+    for (client, key) in [(&here.client, 1), (&there.client, 2)] {
         for kind in [Kind::First, Kind::Second] {
             subscribe(client, kind, key, 5).await;
             wanted.push((kind, key, 7));
         }
     }
-    assert!(publish(here.client, 5, 7).await);
+    assert!(publish(&here.client, 5, 7).await);
     let all = until_heard(&mut heard, &wanted).await;
     for at in [1, 2] {
         assert!(all.iter().any(|told| told.at == at), "silo {at}: {all:?}");
@@ -650,8 +650,8 @@ async fn an_answered_item_survives_nats_crashing(#[future(awt)] nats: Option<Ser
         ..Plan::new(1, &told)
     };
     let publisher = start(server.connect().await, idle).await;
-    subscribe(publisher.client, Kind::First, 1, 1).await;
-    assert!(publish(publisher.client, 1, 3).await);
+    subscribe(&publisher.client, Kind::First, 1, 1).await;
+    assert!(publish(&publisher.client, 1, 3).await);
     publisher.stop().await;
     server.crash().await;
     server.restart().await;
@@ -674,7 +674,7 @@ async fn more_keys_than_a_stream_takes_consumers(#[future(awt)] nats: Option<Ser
         ..Plan::new(1, &told)
     };
     let silo = start(server.connect().await, plan).await;
-    let client = silo.client;
+    let client = &silo.client;
     futures_util::stream::iter(0..KEYS)
         .for_each_concurrent(32, |stream| subscribe(client, Kind::First, 1, stream))
         .await;
@@ -701,9 +701,9 @@ async fn a_subscriber_that_subscribes_and_publishes_in_its_turn_holds_nobody_up(
     let Some(server) = nats else { return };
     let (told, mut heard) = mpsc::unbounded_channel();
     let silo = start(server.connect().await, Plan::new(1, &told)).await;
-    subscribe(silo.client, Kind::First, 1, 1).await;
-    subscribe(silo.client, Kind::Second, 2, 1).await;
-    assert!(publish(silo.client, 1, CHURN).await);
+    subscribe(&silo.client, Kind::First, 1, 1).await;
+    subscribe(&silo.client, Kind::Second, 2, 1).await;
+    assert!(publish(&silo.client, 1, CHURN).await);
     let wanted = [
         (Kind::First, 1, CHURN),
         (Kind::Second, 2, CHURN),
@@ -747,9 +747,9 @@ async fn an_item_being_handed_out_for_long_is_not_repeated(#[future(awt)] nats: 
         ..Plan::new(1, &told)
     };
     let silo = start(server.connect().await, plan).await;
-    subscribe(silo.client, Kind::First, 1, 1).await;
-    subscribe(silo.client, Kind::Second, 2, 1).await;
-    assert!(publish(silo.client, 1, 1).await);
+    subscribe(&silo.client, Kind::First, 1, 1).await;
+    subscribe(&silo.client, Kind::Second, 2, 1).await;
+    assert!(publish(&silo.client, 1, 1).await);
     until_heard(&mut heard, &[(Kind::First, 1, 1), (Kind::Second, 2, 1)]).await;
     let more = timeout(LONG * 3, heard.recv()).await;
     assert!(more.is_err(), "heard {more:?}");
@@ -784,8 +784,8 @@ async fn an_item_its_subscriber_does_not_answer_is_reported_and_settled(
         ..Plan::new(1, &told)
     };
     let silo = start(server.connect().await, plan).await;
-    subscribe(silo.client, Kind::First, 1, 1).await;
-    assert!(publish(silo.client, 1, 1).await);
+    subscribe(&silo.client, Kind::First, 1, 1).await;
+    assert!(publish(&silo.client, 1, 1).await);
     until_heard(&mut heard, &[(Kind::First, 1, 1)]).await;
     let expected = (Fingerprint::message::<first::Heard>(), Loss::Lost);
     assert_eq!(given_up(&mut losses).await, expected);
@@ -815,10 +815,10 @@ async fn a_clean_stop_repeats_nothing(#[future(awt)] nats: Option<Server>) {
     };
     let mut leaving = start(server.connect().await, plan).await;
     for stream in 0..KEYS {
-        subscribe(leaving.client, Kind::First, stream, stream).await;
+        subscribe(&leaving.client, Kind::First, stream, stream).await;
     }
     for stream in 0..KEYS {
-        assert!(publish(leaving.client, stream, stream).await);
+        assert!(publish(&leaving.client, stream, stream).await);
     }
     let begun = next(&mut heard).await;
     // There is room for one at once.
@@ -874,8 +874,8 @@ async fn items_that_arrive_as_a_silo_stops_are_given_back(#[future(awt)] nats: O
         ..Plan::new(1, &told)
     };
     let mut leaving = start(server.connect().await, plan).await;
-    subscribe(leaving.client, Kind::First, 1, 1).await;
-    subscribe(leaving.client, Kind::Second, 2, 1).await;
+    subscribe(&leaving.client, Kind::First, 1, 1).await;
+    subscribe(&leaving.client, Kind::Second, 2, 1).await;
     let hand_out = leaving.hand_out.take().unwrap();
     let (stop, stopping) = oneshot::channel();
     let (blocked, blocks) = oneshot::channel();
@@ -891,7 +891,7 @@ async fn items_that_arrive_as_a_silo_stops_are_given_back(#[future(awt)] nats: O
     stop.send(()).unwrap();
     blocks.await.unwrap();
     for item in 0..ITEMS {
-        assert!(publish(leaving.client, 1, item).await);
+        assert!(publish(&leaving.client, 1, item).await);
     }
     consumers_are(&server, |info| {
         info.num_ack_pending == usize::try_from(ITEMS).unwrap()
@@ -938,10 +938,10 @@ async fn a_full_stream_refuses_items_and_keeps_the_old_ones(#[future(awt)] nats:
         ..Plan::new(1, &told)
     };
     let full = start(server.connect().await, plan).await;
-    subscribe(full.client, Kind::First, 1, 1).await;
+    subscribe(&full.client, Kind::First, 1, 1).await;
     let mut taken = Vec::new();
     for item in 0..200 {
-        if !publish(full.client, 1, item).await {
+        if !publish(&full.client, 1, item).await {
             break;
         }
         taken.push((Kind::First, 1, item));
@@ -979,8 +979,8 @@ async fn an_item_too_large_to_publish_is_reported(#[future(awt)] nats: Option<Se
         ..Plan::new(1, &told)
     };
     let silo = start(server.connect().await, plan).await;
-    assert!(publish(silo.client, 1, LARGE - 1).await);
-    let answer = published(silo.client, 1, LARGE).await;
+    assert!(publish(&silo.client, 1, LARGE - 1).await);
+    let answer = published(&silo.client, 1, LARGE).await;
     assert_eq!(answer, Err(CallError::NoReply));
     let expected = (Fingerprint::message::<Publish<News>>(), Loss::Undecodable);
     assert_eq!(given_up(&mut losses).await, expected);
@@ -1007,7 +1007,7 @@ async fn an_item_published_while_nats_is_away_is_reported(#[future(awt)] nats: O
     };
     let silo = start(server.connect().await, plan).await;
     server.crash().await;
-    let answer = published(silo.client, 1, 1).await;
+    let answer = published(&silo.client, 1, 1).await;
     assert_eq!(answer, Err(CallError::NoReply));
     let expected = (Fingerprint::message::<Publish<News>>(), Loss::Lost);
     assert_eq!(given_up(&mut losses).await, expected);
@@ -1052,7 +1052,7 @@ async fn retiring_a_type_frees_what_was_kept_for_it(#[future(awt)] nats: Option<
     };
     let silo = start(server.connect().await, plan).await;
     for item in 0..3 {
-        assert!(publish(silo.client, 1, item).await);
+        assert!(publish(&silo.client, 1, item).await);
     }
     silo.stop().await;
     let context = jetstream::new(server.connect().await);
@@ -1235,12 +1235,12 @@ async fn handing_out_goes_on_after_nats_was_away(#[future(awt)] nats: Option<Ser
     let Some(mut server) = nats else { return };
     let (told, mut heard) = mpsc::unbounded_channel();
     let silo = start(server.connect().await, Plan::new(1, &told)).await;
-    subscribe(silo.client, Kind::First, 1, 1).await;
-    assert!(publish(silo.client, 1, 1).await);
+    subscribe(&silo.client, Kind::First, 1, 1).await;
+    assert!(publish(&silo.client, 1, 1).await);
     until_heard(&mut heard, &[(Kind::First, 1, 1)]).await;
     server.crash().await;
     server.restart().await;
-    let published = eventually(|| publish(silo.client, 1, 2)).await;
+    let published = eventually(|| publish(&silo.client, 1, 2)).await;
     assert!(published, "nothing could be published any more");
     until_heard(&mut heard, &[(Kind::First, 1, 2)]).await;
     silo.stop().await;

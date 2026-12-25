@@ -706,7 +706,8 @@ impl StartedEdge {
     /// Have the border's authenticator know its peers by `table`.
     async fn knowing(&self, table: AttributeTable<Plant>) {
         let to = GrainId::<AttributesApi<Plant>>::new(());
-        let replaced = Client::new(self.silo).request_local(&to, ReplaceAttributes { table });
+        let client = Client::new(self.silo);
+        let replaced = client.request_local(&to, ReplaceAttributes { table });
         assert_eq!(replaced.await.ok().unwrap().reply().await, Ok(()));
     }
 
@@ -718,7 +719,8 @@ impl StartedEdge {
         M: teatro::runtime::Crosses<J>,
         Edge: teatro_silo::Route<J>,
     {
-        let called = Client::new(self.silo).request_local(&GrainId::<J>::new(key), msg);
+        let client = Client::new(self.silo);
+        let called = client.request_local(&GrainId::<J>::new(key), msg);
         match called.await {
             Ok(awaiting) => awaiting.reply().await,
             Err(_undelivered) => Err(CallError::Refused(teatro::messaging::Refusal::Other)),
@@ -1081,7 +1083,8 @@ impl StartedCloud {
     /// Replace the routes of the cloud, as its operator's code would.
     async fn replace(&self, routes: Routes<Peer>) {
         let table = GrainId::<RoutesApi<Peer>>::new(());
-        let sent = Client::new(self.silo).request(&table, ReplaceRoutes(routes));
+        let client = Client::new(self.silo);
+        let sent = client.request(&table, ReplaceRoutes(routes));
         let replaced = sent.await.ok().unwrap();
         assert_eq!(replaced.reply().await, Ok(()));
     }
@@ -1098,8 +1101,9 @@ impl StartedCloud {
         M: teatro::runtime::Crosses<J>,
         Cloud: teatro_silo::Route<J>,
     {
-        let called = Client::new(self.silo).request_local(&GrainId::<J>::new(key), msg);
+        let client = Client::new(self.silo);
         async move {
+            let called = client.request_local(&GrainId::<J>::new(key), msg);
             match called.await {
                 Ok(awaiting) => awaiting.reply().await,
                 Err(_undelivered) => Err(CallError::Refused(teatro::messaging::Refusal::Other)),
@@ -1143,7 +1147,8 @@ async fn a_cloud_calls_sends_and_hears_a_device_of_an_edge() {
         assert_eq!(next(&mut edge.told).await, Told::Set(7, 1));
 
         let device = GrainId::<DeviceApi>::new(7);
-        let sent = Client::new(cloud.silo).post_local(&device, Set { target: 2 });
+        let client = Client::new(cloud.silo);
+        let sent = client.post_local(&device, Set { target: 2 });
         assert!(sent.await.is_ok());
         assert_eq!(next(&mut edge.told).await, Told::Set(7, 2));
 
@@ -1355,7 +1360,8 @@ async fn a_message_does_not_go_round_between_two_domains_that_route_it_to_each_o
             );
 
             let to = GrainId::<DeviceApi>::new(7);
-            let sent = Client::new(cloud.silo).post_local(&to, Set { target: 2 });
+            let client = Client::new(cloud.silo);
+            let sent = client.post_local(&to, Set { target: 2 });
             assert!(sent.await.is_ok());
             assert_eq!(next(&mut cloud.losses).await.loss, Loss::Refused);
             assert!(cloud.losses.try_recv().is_err());

@@ -236,7 +236,7 @@ macro_rules! flavour {
                 node
             }
 
-            async fn ping(client: Client<Node>, key: u32, n: u64) {
+            async fn ping(client: &Client<Node>, key: u32, n: u64) {
                 let asked = client
                     .$request(&GrainId::<EchoApi>::new(key), Ping { n })
                     .await
@@ -244,7 +244,7 @@ macro_rules! flavour {
                 assert_eq!(asked.reply().await, Ok(n));
             }
 
-            async fn listen(client: Client<Node>, key: u32, stream: u32) {
+            async fn listen(client: &Client<Node>, key: u32, stream: u32) {
                 let asked = client
                     .$request(&GrainId::<ListenerApi>::new(key), Listen { stream })
                     .await
@@ -252,7 +252,7 @@ macro_rules! flavour {
                 assert_eq!(asked.reply().await, Ok(true));
             }
 
-            async fn publish(client: Client<Node>, stream: u32, item: u32) {
+            async fn publish(client: &Client<Node>, stream: u32, item: u32) {
                 let asked = client
                     .$request(&GrainId::<TopicApi<Chatter>>::new(stream), Publish(item))
                     .await
@@ -270,7 +270,7 @@ macro_rules! flavour {
             fn delivery(criterion: &mut Criterion, config: &BenchConfig, binding: &$binding, env: &$env) {
                 let (sink, receiver) = TokioChannels::channel::<()>(Capacity::Unbounded);
                 let node = start_node(binding.clone(), sink);
-                let client = Client::new(node);
+                let client = &Client::new(node);
 
                 let mut delivery = criterion.benchmark_group(concat!("delivery/", $name));
                 delivery.measurement_time(config.measurement_time);
@@ -324,7 +324,7 @@ macro_rules! flavour {
                 for &subscribers in &config.subscribers {
                     let (sink, mut receiver) = TokioChannels::channel::<()>(Capacity::Unbounded);
                     let node = start_node(binding.clone(), sink);
-                    let client = Client::new(node);
+                    let client = &Client::new(node);
                     $drive(env, binding, async {
                         for key in 0..u32::try_from(subscribers).unwrap() {
                             listen(client, key, 1).await;

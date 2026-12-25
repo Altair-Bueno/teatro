@@ -216,7 +216,7 @@ impl<S: Route<TopicApi<News>>> Query<Publish<News>, Cx<S, TopicApi<News>>> for U
         _: Publish<News>,
         cx: &mut Cx<S, TopicApi<News>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        given_up::<TopicApi<News>, Publish<News>, _>(cx.silo(), Loss::Lost);
+        given_up::<TopicApi<News>, Publish<News>, _>(cx.share_silo(), Loss::Lost);
         ready(Err(NoReply))
     }
 }
@@ -442,9 +442,9 @@ macro_rules! filled {
 /// Has a listener of the silo hear an item and be reminded.
 macro_rules! hear {
     ($client:ident) => {
-        let client = $client;
+        let client = &$client;
         assert_eq!(client.grain::<ListenerApi>(1_u32).listen(5).await, Ok(true));
-        let said = ask::<TopicApi<Chatter>, _, _>(client, 5, Publish(42)).await;
+        let said = ask::<TopicApi<Chatter>, _, _>(&client, 5, Publish(42)).await;
         assert_eq!(said, Ok(()));
         assert_eq!(client.grain::<ListenerApi>(1_u32).light().await, Ok(()));
         let all = || async {
@@ -459,12 +459,12 @@ macro_rules! hear {
 macro_rules! exercise {
     ($client:expr, $told:ident) => {
         let client = $client;
-        let unheard = ask::<TopicApi<Quiet>, _, _>(client, 5, Publish(7)).await;
+        let unheard = ask::<TopicApi<Quiet>, _, _>(&client, 5, Publish(7)).await;
         assert_eq!(unheard, Ok(()));
         hear!(client);
 
         assert!($told.try_recv().is_err(), "nothing was lost yet");
-        let refused = ask::<TopicApi<News>, _, _>(client, 5, Publish(1)).await;
+        let refused = ask::<TopicApi<News>, _, _>(&client, 5, Publish(1)).await;
         assert!(refused.is_err(), "the source took nothing");
         assert_eq!($told.try_recv(), Ok(Loss::Lost));
     };

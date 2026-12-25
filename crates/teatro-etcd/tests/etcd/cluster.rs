@@ -649,7 +649,7 @@ async fn pair_on(
     )
 }
 
-async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
+async fn ask<M>(client: &Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -661,7 +661,7 @@ where
     awaiting.reply().await
 }
 
-async fn directory<M>(client: Client<Pool>, msg: M) -> Result<M::Reply, CallError>
+async fn directory<M>(client: &Client<Pool>, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send> + Send,
     Dir: Accepts<M>,
@@ -693,7 +693,7 @@ fn claim(interface: Fingerprint, key: &[u8]) -> Claim<Vec<u8>, KitPeer> {
     Claim::new(interface, key.to_vec(), ClaimNumber(1))
 }
 
-async fn advertised(client: Client<Pool>) -> bool {
+async fn advertised(client: &Client<Pool>) -> bool {
     for _ in 0..400 {
         if matches!(
             directory(client, locate(tallies(), 1, &encoded(0))).await,
@@ -716,7 +716,7 @@ async fn lapsed_leases_drop_their_claims(#[future(awt)] etcd: Option<EtcdServer>
     let Some((pair, cut)) = pair_with(etcd, setup).await else {
         return;
     };
-    let (left, right) = (pair.left.client, pair.right.client);
+    let (left, right) = (&pair.left.client, &pair.right.client);
     assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
     assert_eq!(
         directory(right, claim(other(), b"k")).await,
@@ -780,7 +780,7 @@ async fn grains_have_one_activation_across_silos(#[future(awt)] etcd: Option<Etc
     let Some((pair, _)) = pair(etcd, true, true, ClusterConfig::default()).await else {
         return;
     };
-    let (left, right) = (pair.left.client, pair.right.client);
+    let (left, right) = (&pair.left.client, &pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
     for key in 0..16 {
         let (from_left, from_right) = tokio::join!(
@@ -802,7 +802,7 @@ async fn calls_reach_grains_through_the_directory(#[future(awt)] etcd: Option<Et
     let Some((pair, _)) = pair(etcd, false, true, ClusterConfig::default()).await else {
         return;
     };
-    let (left, right) = (pair.left.client, pair.right.client);
+    let (left, right) = (&pair.left.client, &pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 7, Bump { by: 2 }).await, Ok(2));
     assert_eq!(ask(left, 7, Bump { by: 3 }).await, Ok(5));
@@ -815,7 +815,7 @@ async fn drained_silos_hand_their_grains_over(#[future(awt)] etcd: Option<EtcdSe
     let Some((pair, _)) = pair(etcd, true, true, ClusterConfig::default()).await else {
         return;
     };
-    let (left, right) = (pair.left.client, pair.right.client);
+    let (left, right) = (&pair.left.client, &pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 6, Bump { by: 4 }).await, Ok(4));
     assert_eq!(
@@ -853,7 +853,7 @@ async fn silos_cut_off_from_etcd_fence_before_their_claims_lapse(
     let Some((pair, cut)) = pair_with(etcd, setup).await else {
         return;
     };
-    let (left, right) = (pair.left.client, pair.right.client);
+    let (left, right) = (&pair.left.client, &pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
     let mut etcd = etcd_client::Client::connect([&pair.endpoint], None)
@@ -894,7 +894,7 @@ async fn silos_whose_etcd_hangs_fence_before_their_claims_lapse(
     let Some((pair, _proxy)) = pair_with(etcd, setup).await else {
         return;
     };
-    let (left, right) = (pair.left.client, pair.right.client);
+    let (left, right) = (&pair.left.client, &pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 1);
@@ -979,7 +979,7 @@ async fn claims_through(etcd: &mut etcd_client::Client, cluster: &str) -> usize 
         .len()
 }
 
-async fn takes_over(right: Client<Pool>) -> Result<u32, CallError> {
+async fn takes_over(right: &Client<Pool>) -> Result<u32, CallError> {
     let started = Instant::now();
     loop {
         let bumped = ask(right, 9, Bump { by: 1 }).await;
@@ -1008,7 +1008,7 @@ impl Probed {
     }
 }
 
-async fn probe_until_lapsed(left: Client<Pool>, endpoint: &str, cluster: &str) -> Probed {
+async fn probe_until_lapsed(left: &Client<Pool>, endpoint: &str, cluster: &str) -> Probed {
     let mut etcd = etcd_client::Client::connect([endpoint], None)
         .await
         .unwrap();
@@ -1018,8 +1018,9 @@ async fn probe_until_lapsed(left: Client<Pool>, endpoint: &str, cluster: &str) -
     let mut after = 0;
     while after < 25 {
         let (answers, asked) = (answers.clone(), started.elapsed());
+        let left = left.clone();
         tokio::spawn(async move {
-            let served = ask(left, 9, Read).await.is_ok();
+            let served = ask(&left, 9, Read).await.is_ok();
             let _test_gone = answers.send((asked, started.elapsed(), served));
         });
         if lapsed.is_none() {
@@ -1061,7 +1062,7 @@ async fn silos_whose_lease_was_revoked_fence_at_once(#[future(awt)] etcd: Option
     let Some((pair, _)) = pair(etcd, true, true, config).await else {
         return;
     };
-    let left = pair.left.client;
+    let left = &pair.left.client;
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
     assert_eq!(ask(left, 9, Read).await, Ok((1, 1)));
@@ -1086,7 +1087,7 @@ async fn silos_that_advertise_nothing_keep_their_lease(#[future(awt)] etcd: Opti
     let Some((pair, _)) = pair(etcd, false, false, config.clone()).await else {
         return;
     };
-    let left = pair.left.client;
+    let left = &pair.left.client;
     assert_eq!(directory(left, claim(other(), b"k")).await, Ok(Ok(())));
     tokio::time::sleep(config.lease * 2).await;
     assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 2);
@@ -1142,7 +1143,7 @@ async fn earlier_incarnation() {
     );
     let _running = boot.start(silo).unwrap();
     read(silo, frames);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     assert!(
         advertised(client).await,
         "the silo never advertised tallies"
@@ -1202,7 +1203,7 @@ async fn restarted_silos_supersede_their_earlier_incarnation(
     };
     let (pair, _) = Box::pin(pair_on(server, cluster, setup)).await;
     assert_eq!(claims(&pair.endpoint, &pair.cluster).await, 0);
-    let right = pair.right.client;
+    let right = &pair.right.client;
     assert!(advertised(right).await, "no silo advertised tallies");
     assert_eq!(ask(right, 5, Bump { by: 1 }).await, Ok(1));
     assert_eq!(
@@ -1217,7 +1218,7 @@ async fn drained_silos_revoke_their_lease(#[future(awt)] etcd: Option<EtcdServer
     let Some((pair, _)) = pair(etcd, true, true, ClusterConfig::default()).await else {
         return;
     };
-    let left = pair.left.client;
+    let left = &pair.left.client;
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 6, Bump { by: 1 }).await, Ok(1));
     assert_eq!(leases(&pair.endpoint, &pair.cluster).await.len(), 2);
@@ -1571,7 +1572,7 @@ async fn silos_fence_as_soon_as_etcd_drops_their_lease(#[future(awt)] etcd: Opti
     let Some((pair, _)) = pair_with(etcd, setup).await else {
         return;
     };
-    let (left, right) = (pair.left.client, pair.right.client);
+    let (left, right) = (&pair.left.client, &pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
     assert_eq!(ask(left, 9, Read).await, Ok((1, 1)));
@@ -1599,7 +1600,7 @@ async fn drained_silos_are_not_fenced(#[future(awt)] etcd: Option<EtcdServer>) {
     let Some((mut pair, _)) = pair_with(etcd, setup).await else {
         return;
     };
-    let left = pair.left.client;
+    let left = &pair.left.client;
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 9, Bump { by: 1 }).await, Ok(1));
     assert!(

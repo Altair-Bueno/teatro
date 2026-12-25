@@ -299,7 +299,7 @@ fn every(due: u64, period: Option<u64>) -> Start<TickApi> {
 }
 
 async fn start<B: Binding, K: ClockFlavor>(
-    client: Client<Clocks<B, K>>,
+    client: &Client<Clocks<B, K>>,
     name: &'static str,
     start: Start<TickApi>,
 ) {
@@ -307,7 +307,7 @@ async fn start<B: Binding, K: ClockFlavor>(
     assert_eq!(awaiting.reply().await, Ok(()));
 }
 
-async fn stop<B: Binding, K: ClockFlavor>(client: Client<Clocks<B, K>>, name: &'static str) {
+async fn stop<B: Binding, K: ClockFlavor>(client: &Client<Clocks<B, K>>, name: &'static str) {
     let awaiting = client.request_local(&reminder(name), Stop).await.unwrap();
     assert_eq!(awaiting.reply().await, Ok(()));
 }
@@ -319,7 +319,7 @@ async fn wait(secs: f64) {
 #[tokio::test(start_paused = true)]
 async fn local_reminders_fire_until_replaced_or_stopped() {
     let (silo, mut seen) = local_clocks(TokioLocal::current().unwrap(), true);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     silo.binding()
         .run_until(async {
             start(client, "beat", every(1, Some(1))).await;
@@ -345,7 +345,7 @@ async fn local_reminders_fire_until_replaced_or_stopped() {
 #[tokio::test(start_paused = true)]
 async fn shared_reminders_fire_until_stopped() {
     let (silo, mut seen) = shared_clocks(Tokio::current().unwrap(), true);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     start(client, "beat", every(1, Some(1))).await;
     start(client, "once", every(2, None)).await;
     wait(3.5).await;
@@ -358,7 +358,7 @@ async fn shared_reminders_fire_until_stopped() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shared_reminders_fire_on_a_multi_thread_runtime() {
     let (silo, mut seen) = shared_clocks(Tokio::current().unwrap(), true);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let fast = Start::new(Schedule::every(Duration::from_millis(10)), Tick.into());
     start(client, "beat", fast).await;
     let mut waited = 0;
@@ -377,7 +377,7 @@ async fn shared_reminders_fire_on_a_multi_thread_runtime() {
 #[tokio::test(start_paused = true)]
 async fn missed_ticks_collapse_into_one_delivery() {
     let (silo, mut seen) = shared_clocks(Tokio::current().unwrap(), true);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     start(client, "beat", every(1, Some(1))).await;
     tokio::time::advance(Duration::from_secs(10)).await;
     wait(0.5).await;
@@ -393,7 +393,7 @@ fn local_silos_are_built_and_called_before_the_set_runs() {
         .build()
         .unwrap();
     let (silo, _seen) = local_clocks(TokioLocal::new(runtime.handle().clone()), false);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let called = client.request_local(&GrainId::<TickApi>::new(1), Tick);
     let reply = runtime.block_on(
         silo.binding()
@@ -470,7 +470,7 @@ async fn ticks_by_the_clock(pacing: Pacing) -> u32 {
     };
     let reminders = RemindersConfig::builder().pacing(pacing).build();
     let (silo, mut seen) = shared_clocks_with(binding, Some(&reminders));
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     start(client, "beat", every(10, Some(10))).await;
     wait(35.0).await;
     seen.now()

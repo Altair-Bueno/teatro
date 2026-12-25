@@ -127,10 +127,10 @@ async fn quick_calls_take_two_messages(#[future(awt)] nats: Option<Server>) {
     let (left, _right) = pair(&server, Some(LONG), hosting()).await;
     let mut spy = Spy::new(&server).await;
     let test = async {
-        assert_eq!(ask(left.client, 7, bump(2)).await, Ok(2));
+        assert_eq!(ask(&left.client, 7, bump(2)).await, Ok(2));
         assert_eq!(spy.crossed(2).await, ["call", "replied"]);
         let failing = Bump { by: 1, failures: 1 };
-        assert_eq!(ask(left.client, 7, failing).await, Err(CallError::NoReply));
+        assert_eq!(ask(&left.client, 7, failing).await, Err(CallError::NoReply));
         assert_eq!(spy.crossed(2).await, ["call", "unreplied"]);
         let again = tokio::time::timeout(ROOM, spy.crossed(1)).await;
         assert!(again.is_err(), "the reply came as a frame too: {again:?}");
@@ -198,7 +198,7 @@ async fn silos_that_hold_no_receipt_back_send_replies_as_frames(
     let (left, _right) = pair(&server, None, hosting()).await;
     let mut spy = Spy::new(&server).await;
     let test = async {
-        assert_eq!(ask(left.client, 7, bump(2)).await, Ok(2));
+        assert_eq!(ask(&left.client, 7, bump(2)).await, Ok(2));
         // The receipt of the call and the reply may cross either way round.
         let mut crossed = spy.crossed(4).await;
         crossed.sort_unstable();
@@ -255,7 +255,7 @@ async fn receivers_that_do_not_answer_with_replies_still_reply(
     let Some(server) = nats else { return };
     let (left, mut right) = pair(&server, None, hosting()).await;
     let test = async {
-        assert_eq!(ask(left.client, 5, bump(1)).await, Ok(1));
+        assert_eq!(ask(&left.client, 5, bump(1)).await, Ok(1));
         right.hang_up();
         right.served().await;
         // Answer in the right silo's place, as an earlier version would.
@@ -282,7 +282,7 @@ async fn receivers_that_do_not_answer_with_replies_still_reply(
             let answer = old.request_with_headers(to, reply, body(&42_u32));
             assert_eq!(receipt(&answer.await.unwrap()), Some("accepted"));
         };
-        let (replied, ()) = tokio::join!(ask(left.client, 5, bump(1)), answering);
+        let (replied, ()) = tokio::join!(ask(&left.client, 5, bump(1)), answering);
         assert_eq!(replied, Ok(42));
     };
     tokio::time::timeout(PATIENCE, test).await.unwrap();

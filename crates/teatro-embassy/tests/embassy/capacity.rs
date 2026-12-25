@@ -52,6 +52,7 @@ fn activations_a_full_task_queue_has_no_room_for_start_later() {
     let (binding, tasks) = Embassy::<64, 16>::new();
     let client = Client::new(Kit::start(binding, None));
     pool::run(tasks, async move {
+        let client = &client;
         let asked = (100..160).map(|key| async move {
             let grain = GrainId::<CounterApi>::new(key);
             let asked = client.request_local(&grain, Add(1)).await;

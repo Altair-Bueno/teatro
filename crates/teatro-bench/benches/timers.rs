@@ -138,7 +138,7 @@ fn of_many_targets(count: usize) -> Vec<GrainId<SetReminderApi<TickApi>>> {
 }
 
 async fn start_all(
-    client: Client<Node>,
+    client: &Client<Node>,
     reminders: &[GrainId<SetReminderApi<TickApi>>],
     due: Duration,
 ) {
@@ -152,7 +152,7 @@ async fn start_all(
     }
 }
 
-async fn stop_all(client: Client<Node>, reminders: &[GrainId<SetReminderApi<TickApi>>]) {
+async fn stop_all(client: &Client<Node>, reminders: &[GrainId<SetReminderApi<TickApi>>]) {
     for reminder in reminders {
         let asked = client.request(reminder, Stop).await.unwrap();
         assert_eq!(asked.reply().await, Ok(()));
@@ -183,7 +183,7 @@ fn reminders(criterion: &mut Criterion, config: &BenchConfig) {
         clock: shared::clock(&mut boot, ClockConfig::default()),
     }));
     assert!(boot.start(node).is_ok(), "the binding refused a grain");
-    let client = Client::new(node);
+    let client: &Client<Node> = Box::leak(Box::new(Client::new(node)));
     let mut inbox = Some(inbox);
     let due = config.reminder_due;
     let far = config.reminder_far;

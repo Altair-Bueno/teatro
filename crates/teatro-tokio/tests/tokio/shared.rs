@@ -284,7 +284,7 @@ fn configured(config: SiloConfig, idle: Option<Duration>) -> &'static Counting {
     silo
 }
 
-async fn add(client: Client<Counting>, key: u32, n: u32) -> Result<Counted, CallError> {
+async fn add(client: &Client<Counting>, key: u32, n: u32) -> Result<Counted, CallError> {
     let awaiting = client
         .request(&GrainId::<FrontApi>::new(key), Add { n })
         .await
@@ -296,7 +296,7 @@ async fn add(client: Client<Counting>, key: u32, n: u32) -> Result<Counted, Call
 async fn stateless_grains_call_virtual_ones_at_once_and_lose_nothing() {
     const KEYS: u32 = 8;
     const ROUNDS: u32 = 16;
-    let client = Client::new(counting(None));
+    let client = &Client::new(counting(None));
     let replies = join_all((0..KEYS * ROUNDS).map(|i| add(client, i % KEYS, 1))).await;
     assert!(replies.iter().all(Result::is_ok), "{replies:?}");
     for key in 0..KEYS {
@@ -327,7 +327,8 @@ async fn replies_awaited_by_code_without_send_bounds_may_change_threads() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_by_reference_are_awaited_in_spawned_tasks() {
     let client = Client::new(counting(None));
-    let counted = tokio::spawn(async move { client.grain::<CounterApi>(1_u32).add(2).await }).await;
+    let first = client.clone();
+    let counted = tokio::spawn(async move { first.grain::<CounterApi>(1_u32).add(2).await }).await;
     assert_eq!(counted.unwrap(), Ok(Counted { total: 2, turns: 1 }));
     let asked = tokio::spawn(async move {
         let mut second = client.grain::<CounterApi>(2_u32);
@@ -340,7 +341,7 @@ async fn calls_by_reference_are_awaited_in_spawned_tasks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grains_call_grains_by_reference_and_lose_nothing() {
-    let client = Client::new(counting(None));
+    let client = &Client::new(counting(None));
     let toured = client.grain::<FrontApi>(1_u32).tour().await;
     assert_eq!(toured, Ok(1), "the pool answered");
     assert_eq!(add(client, 1, 0).await, Ok(Counted { total: 7, turns: 4 }));
@@ -351,7 +352,7 @@ async fn requests_are_offered_to_an_activation_with_a_single_attempt() {
     let config = SiloConfig::builder()
         .resolve_attempts(NonZeroU32::MIN)
         .build();
-    let client = Client::new(configured(config, None));
+    let client = &Client::new(configured(config, None));
     assert_eq!(add(client, 1, 2).await, Ok(Counted { total: 2, turns: 1 }));
 }
 
@@ -359,7 +360,7 @@ async fn requests_are_offered_to_an_activation_with_a_single_attempt() {
 async fn retired_grains_reload_from_the_memory_store() {
     let idle = Duration::from_millis(50);
     let silo = counting(Some(idle));
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     assert_eq!(add(client, 1, 2).await, Ok(Counted { total: 2, turns: 1 }));
     silo.binding().sleep(idle * 6).await;
     assert_eq!(
@@ -372,7 +373,7 @@ async fn retired_grains_reload_from_the_memory_store() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pools_serve_requests_from_many_threads_with_their_members() {
     const REQUESTS: usize = 64;
-    let client = Client::new(counting(None));
+    let client = &Client::new(counting(None));
     let take = || async {
         let awaiting = client
             .request(&GrainId::<PoolApi>::new(1), Take { ms: 1 })
@@ -495,7 +496,7 @@ async fn outcomes_asked_for_by_code_without_send_bounds_reach_their_grain() {
 
 /// Have counter 1 count one more and tell `asker`, from code that does not
 /// know the silo.
-fn count_from_outside<S>(client: Client<S>) -> impl Future<Output = Result<(), CallError>> + Send
+fn count_from_outside<S>(client: &Client<S>) -> impl Future<Output = Result<(), CallError>> + Send
 where
     S: SharedRoute<CounterApi> + SharedRoute<AskerApi> + Route<SpawnApi<SendTask>>,
     S: Silo<Cluster = Standalone>,
@@ -507,7 +508,7 @@ where
 }
 
 /// Run `work` in the pool of a silo this code does not know.
-fn work_from_outside<S>(client: Client<S>) -> impl Future<Output = Result<u32, CallError>> + Send
+fn work_from_outside<S>(client: &Client<S>) -> impl Future<Output = Result<u32, CallError>> + Send
 where
     S: SharedRoute<BlockingApi>,
 {
@@ -525,12 +526,14 @@ async fn code_generic_over_a_shared_silo_asks_for_outcomes_and_blocking_work() {
     };
     let running = asking.start(Tokio::current().unwrap()).unwrap();
 
-    let counted = tokio::spawn(count_from_outside(running.client()));
+    let client = running.client();
+    let counted = tokio::spawn(async move { count_from_outside(&client).await });
     assert_eq!(counted.await.unwrap(), Ok(()));
     let first = told.recv().await.unwrap();
     assert_eq!(first.counter, 1);
     assert_eq!(first.counted, Ok(Counted { total: 1, turns: 1 }));
 
-    let worked = tokio::spawn(work_from_outside(running.client()));
+    let client = running.client();
+    let worked = tokio::spawn(async move { work_from_outside(&client).await });
     assert_eq!(worked.await.unwrap(), Ok(7));
 }

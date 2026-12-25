@@ -169,7 +169,7 @@ teatro_silo::tasks!(Node {
     virtual Listener,
 });
 
-pub fn start(binding: Tokio, sink: Sink) -> Client<Node> {
+pub fn start(binding: Tokio, sink: Sink) -> &'static Client<Node> {
     let mut boot = Boot::new();
     let (chatter, listening) = shared::topic(&mut boot, TopicConfig::default(), MemoryStores)
         .subscriber::<ListenerApi, Heard>(StoredConfig::default())
@@ -184,7 +184,7 @@ pub fn start(binding: Tokio, sink: Sink) -> Client<Node> {
         listening,
     }));
     assert!(boot.start(node).is_ok(), "the binding refused a grain");
-    Client::new(node)
+    Box::leak(Box::new(Client::new(node)))
 }
 
 pub async fn heard(inbox: &mut Inbox, count: usize) {
@@ -194,7 +194,7 @@ pub async fn heard(inbox: &mut Inbox, count: usize) {
     }
 }
 
-pub async fn listen(client: Client<Node>, key: u32, stream: u32) {
+pub async fn listen(client: &Client<Node>, key: u32, stream: u32) {
     let asked = client
         .request(&GrainId::<ListenerApi>::new(key), Listen { stream })
         .await
@@ -202,7 +202,7 @@ pub async fn listen(client: Client<Node>, key: u32, stream: u32) {
     assert_eq!(asked.reply().await, Ok(true));
 }
 
-pub async fn publish(client: Client<Node>, stream: u32, item: u32) {
+pub async fn publish(client: &Client<Node>, stream: u32, item: u32) {
     let asked = client
         .request(&GrainId::<TopicApi<Chatter>>::new(stream), Publish(item))
         .await

@@ -364,7 +364,8 @@ fn start_as(
 
 /// [`ask`] in a task of its own.
 fn asking(silo: &'static Node, key: u32) -> JoinHandle<Result<u32, CallError>> {
-    tokio::spawn(ask(Client::new(silo), key, Bump { by: 1 }))
+    let client = Client::new(silo);
+    tokio::spawn(async move { ask(&client, key, Bump { by: 1 }).await })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -946,7 +947,7 @@ async fn outcomes_reach_the_grain_that_waits_for_them_and_no_other() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
     let (silo, _losses) = start(true, &settings, ClusterConfig::default());
-    let silo = Client::new(silo);
+    let silo = &Client::new(silo);
     let registry = GrainId::<RegistryApi>::new(border.me.clone());
     let claim = Claim::<Bytes, Peer>::new(
         Fingerprint::interface::<TallyApi>(),
@@ -980,7 +981,7 @@ async fn outcomes_reach_the_grain_that_waits_for_them_and_no_other() {
 
 /// Say that the registry of `silo`, a silo outside, names `border` for
 /// tally `key`.
-async fn claimed_by(silo: Client<Node>, border: &Peer, key: u32) {
+async fn claimed_by(silo: &Client<Node>, border: &Peer, key: u32) {
     let registry = GrainId::<RegistryApi>::new(border.clone());
     let claim = Claim::<Bytes, Peer>::new(
         Fingerprint::interface::<TallyApi>(),
@@ -1013,7 +1014,7 @@ async fn an_outcome_that_arrives_while_its_silo_is_fenced_reaches_the_grain_once
         .build();
     let (silo, mut losses, running) =
         start_running(true, &settings, HostConfig::default(), cluster);
-    let silo = Client::new(silo);
+    let silo = &Client::new(silo);
     claimed_by(silo, &border.me, 22).await;
 
     assert_eq!(ask(silo, 21, Survey { other: 22 }).await, Ok(()));
@@ -1051,7 +1052,7 @@ async fn an_outcome_sent_again_gives_back_no_place_of_another_message() {
         .fenced_retry(Duration::from_millis(20))
         .build();
     let (silo, _losses, running) = start_running(true, &settings, HostConfig::default(), cluster);
-    let silo = Client::new(silo);
+    let silo = &Client::new(silo);
     claimed_by(silo, &border.me, 22).await;
 
     let other = GrainId::<TallyApi>::new(22);
@@ -1085,14 +1086,15 @@ async fn outcomes_that_wait_for_their_grain_hold_up_no_request_of_its_turn() {
     let cluster = ClusterConfig::builder().in_flight(one).build();
     let host = HostConfig::builder().mailbox(one).build();
     let (silo, mut losses, _running) = start_running(true, &settings, host, cluster);
-    let silo = Client::new(silo);
+    let silo = &Client::new(silo);
     claimed_by(silo, &border.me, 22).await;
 
     let canvass = Canvass {
         other: 22,
         times: TIMES,
     };
-    let turn = tokio::spawn(ask(silo, 21, canvass));
+    let client = silo.clone();
+    let turn = tokio::spawn(async move { ask(&client, 21, canvass).await });
     for _time in 0..TIMES {
         let asked = border.next().await;
         let outcome = surveyed(&asked);
@@ -1116,7 +1118,7 @@ async fn drains_wait_for_the_outcomes_a_border_owes() {
     let settings = border.peer("outside.test");
     let host = HostConfig::default();
     let (silo, _losses, running) = start_running(true, &settings, host, ClusterConfig::default());
-    let silo = Client::new(silo);
+    let silo = &Client::new(silo);
     claimed_by(silo, &border.me, 22).await;
     assert_eq!(ask(silo, 21, Survey { other: 22 }).await, Ok(()));
     let asked = border.next().await;
@@ -1137,7 +1139,7 @@ async fn an_outcome_comes_back_after_the_time_to_live_of_its_message() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
     let (silo, mut losses) = start(true, &settings, ClusterConfig::default());
-    let silo_client = Client::new(silo);
+    let silo_client = &Client::new(silo);
     claimed_by(silo_client, &border.me, 22).await;
     assert_eq!(ask(silo_client, 21, Survey { other: 22 }).await, Ok(()));
     let first = border.next().await;
@@ -1233,7 +1235,8 @@ async fn a_status_that_does_not_decode_is_only_a_frame_not_taken() {
     let tally = GrainId::<TallyApi>::new(1);
     // Each leaves only once the one before it gave its place back.
     for loss in [Loss::Lost, Loss::Lost, Loss::Refused] {
-        let posted = Client::new(silo).post(&tally, Bump { by: 1 });
+        let client = Client::new(silo);
+        let posted = client.post(&tally, Bump { by: 1 });
         assert!(timeout(PATIENCE, posted).await.unwrap().is_ok());
         let lost = timeout(PATIENCE, losses.recv()).await.unwrap().unwrap();
         assert_eq!((lost.loss, lost.header.kind), (loss, Kind::Send));

@@ -76,19 +76,19 @@ fn plan(shares: Shares) -> Plan {
 async fn silos_share_grains(server: &Server, shares: impl Fn() -> Shares) {
     let left = Box::pin(start(server, plan(shares()))).await;
     let right = Box::pin(start(server, plan(shares()))).await;
-    assert!(eventually(|| async { ask(left.client, 99, Read {}).await.is_ok() }).await);
-    assert!(eventually(|| async { ask(right.client, 99, Read {}).await.is_ok() }).await);
+    assert!(eventually(|| async { ask(&left.client, 99, Read {}).await.is_ok() }).await);
+    assert!(eventually(|| async { ask(&right.client, 99, Read {}).await.is_ok() }).await);
     for key in 0..16 {
         let (from_left, from_right) = tokio::join!(
-            ask(left.client, key, bump(1)),
-            ask(right.client, key, bump(1))
+            ask(&left.client, key, bump(1)),
+            ask(&right.client, key, bump(1))
         );
         assert!(
             from_left.is_ok() && from_right.is_ok(),
             "{from_left:?} {from_right:?}"
         );
-        assert_eq!(ask(left.client, key, Read {}).await, Ok((2, 0)));
-        assert_eq!(ask(right.client, key, Read {}).await, Ok((2, 0)));
+        assert_eq!(ask(&left.client, key, Read {}).await, Ok((2, 0)));
+        assert_eq!(ask(&right.client, key, Read {}).await, Ok((2, 0)));
     }
 }
 
@@ -120,7 +120,7 @@ async fn callers_wait_while_the_only_host_drains(server: &Server, shares: impl F
     };
     let left = Box::pin(start(server, caller)).await;
     let right = Box::pin(start(server, plan(shares()))).await;
-    assert!(eventually(|| async { ask(left.client, 99, Read {}).await.is_ok() }).await);
+    assert!(eventually(|| async { ask(&left.client, 99, Read {}).await.is_ok() }).await);
     let hosted = || async {
         let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, encoded(2));
         let view = GrainId::<DirectoryApi<Bytes, Peer>>::new(());
@@ -134,7 +134,7 @@ async fn callers_wait_while_the_only_host_drains(server: &Server, shares: impl F
         assert!(eventually(|| async { !hosted().await }).await);
         let asked = Instant::now();
         assert_eq!(
-            ask(left.client, 2, bump(1)).await,
+            ask(&left.client, 2, bump(1)).await,
             Err(CallError::Refused(Refusal::Other))
         );
         asked.elapsed()
@@ -146,7 +146,7 @@ async fn callers_wait_while_the_only_host_drains(server: &Server, shares: impl F
     );
     let asked = Instant::now();
     assert_eq!(
-        ask(left.client, 3, bump(1)).await,
+        ask(&left.client, 3, bump(1)).await,
         Err(CallError::Refused(Refusal::Other))
     );
     assert!(
@@ -197,17 +197,17 @@ fn doomed(
     runtime.block_on(async {
         let nats = connect(nats).await;
         let silo = Box::pin(start_on(nats, plan(shares))).await;
-        assert!(eventually(|| async { ask(silo.client, key, Read {}).await == Ok((0, 0)) }).await);
+        assert!(eventually(|| async { ask(&silo.client, key, Read {}).await == Ok((0, 0)) }).await);
         let counted = eventually(|| async {
-            ask(silo.client, key, Read {}).await == Ok((2, 0))
-                || ask(silo.client, key, bump(2)).await == Ok(2)
+            ask(&silo.client, key, Read {}).await == Ok((2, 0))
+                || ask(&silo.client, key, bump(2)).await == Ok(2)
         });
         assert!(counted.await);
         let arm = || Arm {
             schedule: Schedule::once(DUE),
             bump: bump(10),
         };
-        assert!(eventually(|| async { ask(silo.client, key, arm()).await == Ok(true) }).await);
+        assert!(eventually(|| async { ask(&silo.client, key, arm()).await == Ok(true) }).await);
         ready.send(silo.me).unwrap();
         die.await.unwrap();
     });
@@ -311,7 +311,7 @@ async fn dies(server: &Server, shares: impl Fn() -> Shares, survivor: &Started, 
     let dying = std::thread::spawn(move || doomed(address, theirs, key, ready, die));
     let dead = set_up.await.unwrap();
     let armed = Instant::now();
-    assert!(eventually(|| async { ask(survivor.client, key, Read {}).await == Ok((2, 0)) }).await);
+    assert!(eventually(|| async { ask(&survivor.client, key, Read {}).await == Ok((2, 0)) }).await);
     kill.send(()).unwrap();
     tokio::task::spawn_blocking(|| dying.join().unwrap())
         .await
@@ -326,12 +326,12 @@ async fn dies(server: &Server, shares: impl Fn() -> Shares, survivor: &Started, 
             "the silo let go of tally {key} {:?} after it started",
             born.elapsed()
         );
-        assert!(eventually(|| async { ask(survivor.client, key, Read {}).await.is_ok() }).await);
+        assert!(eventually(|| async { ask(&survivor.client, key, Read {}).await.is_ok() }).await);
         return false;
     };
     let asked = Instant::now();
     loop {
-        if let Ok(read) = ask(survivor.client, key, Read {}).await {
+        if let Ok(read) = ask(&survivor.client, key, Read {}).await {
             assert!(
                 !stands(server, hold).await,
                 "tally {key} was served while the silo that died still held it"
@@ -361,22 +361,22 @@ async fn survives(server: &Server, shares: impl Fn() -> Shares) -> (Started, u32
     }
     let reminded = |read| matches!(read, Ok((count, 0)) if count >= 12 && count % 10 == 2);
     assert!(
-        eventually(|| async { reminded(ask(survivor.client, key, Read {}).await) }).await,
+        eventually(|| async { reminded(ask(&survivor.client, key, Read {}).await) }).await,
         "{:?}",
-        ask(survivor.client, key, Read {}).await
+        ask(&survivor.client, key, Read {}).await
     );
     let counted = |count| matches!(count, Ok(count) if count > 12 && count % 10 == 3);
     let bumped = eventually(|| async {
         counted(
-            ask(survivor.client, key, Read {})
+            ask(&survivor.client, key, Read {})
                 .await
                 .map(|(count, _)| count),
-        ) || counted(ask(survivor.client, key, bump(1)).await)
+        ) || counted(ask(&survivor.client, key, bump(1)).await)
     });
     assert!(
         bumped.await,
         "{:?}",
-        ask(survivor.client, key, Read {}).await
+        ask(&survivor.client, key, Read {}).await
     );
     (survivor, key, key - 3)
 }
@@ -429,19 +429,19 @@ async fn silos_cut_off_from_nats_fence_before_their_claims_lapse(
     let Some(server) = nats else { return };
     let (way, wire) = proxy(&server.address()).await;
     let cut_off = Box::pin(start_on(connect(way).await, plan(Shares::Nats(1)))).await;
-    assert!(eventually(|| async { ask(cut_off.client, 9, bump(1)).await.is_ok() }).await);
+    assert!(eventually(|| async { ask(&cut_off.client, 9, bump(1)).await.is_ok() }).await);
     let other = Box::pin(start(&server, plan(Shares::Nats(1)))).await;
-    assert!(eventually(|| async { ask(other.client, 9, Read {}).await == Ok((1, 0)) }).await);
+    assert!(eventually(|| async { ask(&other.client, 9, Read {}).await == Ok((1, 0)) }).await);
     wire.abort();
     let started = Instant::now();
     let (answers, mut answered) = mpsc::unbounded_channel();
     let mut taken = None;
     let mut after = 0;
     while after < 25 {
-        let (client, answers) = (cut_off.client, answers.clone());
+        let (client, answers) = (cut_off.client.clone(), answers.clone());
         let at = started.elapsed();
         tokio::spawn(async move {
-            let served = ask(client, 9, Read {}).await.is_ok();
+            let served = ask(&client, 9, Read {}).await.is_ok();
             let _test_gone = answers.send((at, started.elapsed(), served));
         });
         if taken.is_none() {
@@ -449,7 +449,7 @@ async fn silos_cut_off_from_nats_fence_before_their_claims_lapse(
                 started.elapsed() < Duration::from_secs(30),
                 "nobody took the grain"
             );
-            if ask(other.client, 9, Read {}).await.is_ok() {
+            if ask(&other.client, 9, Read {}).await.is_ok() {
                 taken = Some(started.elapsed());
             }
         } else {
@@ -471,7 +471,7 @@ async fn silos_cut_off_from_nats_fence_before_their_claims_lapse(
     }
     eprintln!("refused from {first_refused:?}, taken after {taken:?}");
     assert!(first_refused.is_some(), "the cut-off silo never refused");
-    assert!(eventually(|| async { ask(other.client, 9, bump(1)).await == Ok(2) }).await);
+    assert!(eventually(|| async { ask(&other.client, 9, bump(1)).await == Ok(2) }).await);
 }
 
 /// Whether the record at `session` of the directory in NATS expired. Fails
@@ -514,7 +514,7 @@ async fn silos_whose_nats_hangs_stop_serving_before_their_session_ends(
     };
     let way = server.detour().await;
     let hung = Box::pin(start_on(connect(way.address()).await, hasty())).await;
-    assert!(eventually(|| async { ask(hung.client, 9, bump(1)).await.is_ok() }).await);
+    assert!(eventually(|| async { ask(&hung.client, 9, bump(1)).await.is_ok() }).await);
     let ledger = ledger(&server).await;
     let sessions: Vec<String> = ledger
         .info_with_subjects("teatro.directory.session.>")
@@ -533,10 +533,10 @@ async fn silos_whose_nats_hangs_stop_serving_before_their_session_ends(
     let mut lapsed = None;
     let mut after = 0;
     while after < 25 {
-        let (client, answers) = (hung.client, answers.clone());
+        let (client, answers) = (hung.client.clone(), answers.clone());
         let at = started.elapsed();
         tokio::spawn(async move {
-            let served = ask(client, 9, Read {}).await == Ok((1, 0));
+            let served = ask(&client, 9, Read {}).await == Ok((1, 0));
             let _test_gone = answers.send((at, started.elapsed(), served));
         });
         if lapsed.is_none() {
@@ -562,7 +562,7 @@ async fn silos_whose_nats_hangs_stop_serving_before_their_session_ends(
         }
     }
     eprintln!("served until {last_served:?}, session ended after {lapsed:?}");
-    assert!(eventually(|| async { ask(other.client, 9, bump(1)).await == Ok(2) }).await);
+    assert!(eventually(|| async { ask(&other.client, 9, bump(1)).await == Ok(2) }).await);
 }
 
 /// A drained silo hands its grains over at once, not when its session ends.
@@ -571,12 +571,12 @@ async fn silos_whose_nats_hangs_stop_serving_before_their_session_ends(
 async fn drained_silos_hand_their_grains_over(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let leaving = Box::pin(start(&server, plan(Shares::Nats(1)))).await;
-    assert!(eventually(|| async { ask(leaving.client, 3, bump(4)).await.is_ok() }).await);
+    assert!(eventually(|| async { ask(&leaving.client, 3, bump(4)).await.is_ok() }).await);
     let staying = Box::pin(start(&server, plan(Shares::Nats(1)))).await;
-    assert!(eventually(|| async { ask(staying.client, 3, Read {}).await == Ok((4, 0)) }).await);
+    assert!(eventually(|| async { ask(&staying.client, 3, Read {}).await == Ok((4, 0)) }).await);
     let started = Instant::now();
     leaving.vanish().await;
-    assert!(eventually(|| async { ask(staying.client, 3, bump(1)).await == Ok(5) }).await);
+    assert!(eventually(|| async { ask(&staying.client, 3, bump(1)).await == Ok(5) }).await);
     assert!(
         started.elapsed() < session(),
         "handed over after {:?}",
@@ -595,14 +595,14 @@ async fn confirmed_turns_survive_nats_losing_its_leaders(
     let left = Box::pin(start_on(trio.connect().await, plan(Shares::Nats(3)))).await;
     let right = Box::pin(start_on(trio.connect().await, plan(Shares::Nats(3)))).await;
     let until = Instant::now() + Duration::from_secs(14);
-    let counting = [left.client, right.client].map(|client| {
+    let counting = [left.client.clone(), right.client].map(|client| {
         tokio::spawn(async move {
             let (mut asked, mut confirmed) = ([0_u32; 4], [0_u32; 4]);
             while Instant::now() < until {
                 for key in 0..4_u8 {
                     let at = usize::from(key);
                     asked[at] += 1;
-                    if ask(client, key.into(), bump(1)).await.is_ok() {
+                    if ask(&client, key.into(), bump(1)).await.is_ok() {
                         confirmed[at] += 1;
                     }
                 }
@@ -624,7 +624,7 @@ async fn confirmed_turns_survive_nats_losing_its_leaders(
         // latest.
         let asked = Instant::now();
         let count = loop {
-            if let Ok(count) = ask(left.client, key.into(), bump(0)).await {
+            if let Ok(count) = ask(&left.client, key.into(), bump(0)).await {
                 break count;
             }
             assert!(

@@ -212,7 +212,7 @@ async fn orchard(idle: Option<Duration>) -> Client<Orchard> {
 }
 
 #[expect(clippy::expect_used, reason = "an undelivered request fails the test")]
-async fn add<F: Fruit>(client: Client<Orchard>, key: u32, n: u64) -> Awaiting<Orchard, u64>
+async fn add<F: Fruit>(client: &Client<Orchard>, key: u32, n: u64) -> Awaiting<Orchard, u64>
 where
     Orchard: Route<TallyApi<F>>,
     teatro_silo::Mail<TallyApi<F>, Orchard>: Send,
@@ -223,7 +223,7 @@ where
         .expect("delivered")
 }
 
-async fn tally_concurrently(client: Client<Orchard>) {
+async fn tally_concurrently(client: &Client<Orchard>) {
     const KEYS: u32 = 16;
     const ROUNDS: u64 = 8;
     let mut apples = Vec::new();
@@ -253,19 +253,19 @@ async fn tally_concurrently(client: Client<Orchard>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grains_of_two_types_save_at_once_through_one_database_grain() {
-    tally_concurrently(orchard(None).await).await;
+    tally_concurrently(&orchard(None).await).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn activations_retiring_on_many_threads_lose_no_saves() {
-    tally_concurrently(orchard(Some(Duration::from_millis(1))).await).await;
+    tally_concurrently(&orchard(Some(Duration::from_millis(1))).await).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_silo_is_asked_which_grains_its_database_holds() {
     let client = orchard(None).await;
     for (key, n) in [(1, 5), (2, 7)] {
-        let total = add::<Apples>(client, key, n).await.reply().await;
+        let total = add::<Apples>(&client, key, n).await.reply().await;
         assert_eq!(total, Ok(n));
     }
     let scan = Scan::new(NonZeroUsize::MAX, |tally: &Tally<Apples>| tally.total > 5);
@@ -309,7 +309,7 @@ teatro_silo::routes!(Grove {
     DatabaseApi => databases,
 });
 
-async fn ask<M>(client: Client<Grove>, msg: M) -> Result<M::Reply, CallError>
+async fn ask<M>(client: &Client<Grove>, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send>,
     TallyApi<Apples>: Accepts<M> + Decodes<M>,
@@ -322,7 +322,7 @@ where
 }
 
 /// The total SQLite holds for apple tally 1, if any.
-async fn stored(client: Client<Grove>) -> Option<u64> {
+async fn stored(client: &Client<Grove>) -> Option<u64> {
     let store = GrainId::<StoreApi<Tally<Apples>>>::new(GrainId::new(1));
     let awaiting = client.request_local(&store, Load::new()).await.ok()?;
     let loaded = awaiting.reply().await;
@@ -360,7 +360,7 @@ async fn grove() -> &'static Grove {
 #[tokio::test]
 async fn a_grain_that_clears_itself_leaves_nothing_in_sqlite_to_reload() {
     let silo = grove().await;
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
 
     silo.binding()
         .run_until(async {
@@ -383,7 +383,7 @@ async fn a_grain_that_clears_itself_leaves_nothing_in_sqlite_to_reload() {
 #[tokio::test]
 async fn a_retired_grain_on_a_local_silo_reloads_from_sqlite() {
     let silo = grove().await;
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
 
     silo.binding()
         .run_until(async {

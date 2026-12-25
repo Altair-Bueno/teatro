@@ -178,7 +178,7 @@ teatro_silo::tasks!(Lone {
     pinned Watcher,
 });
 
-async fn ask<M>(client: Client<Lone>, msg: M) -> Result<M::Reply, CallError>
+async fn ask<M>(client: &Client<Lone>, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send> + Send,
     Dir: Accepts<M>,
@@ -190,7 +190,7 @@ where
     awaiting.reply().await
 }
 
-async fn lapse(client: Client<Lone>, peer: KitPeer) {
+async fn lapse(client: &Client<Lone>, peer: KitPeer) {
     let awaiting = client
         .request(&GrainId::<KitClaimsApi>::new(peer), Lapse(peer))
         .await
@@ -227,7 +227,7 @@ impl Cluster {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Member {
     me: KitPeer,
     client: Client<Lone>,
@@ -239,7 +239,7 @@ impl Member {
         M: Message<Reply: Send> + Send,
         Dir: Accepts<M>,
     {
-        Ok(ask(self.client, msg).await?)
+        Ok(ask(&self.client, msg).await?)
     }
 }
 
@@ -260,7 +260,7 @@ impl DirectoryHarness for Cluster {
         let me = KitPeer::try_from(self.silos.len() + 1).unwrap();
         let (member, running, joined) = self.join_as(me, silo, lease, renew_every).await;
         joined.unwrap();
-        self.silos.push((silo, member, running));
+        self.silos.push((silo, member.clone(), running));
         member
     }
 
@@ -274,14 +274,14 @@ impl DirectoryHarness for Cluster {
             .me;
         let (member, running, joined) = self.join_as(me, silo, LEASE, Duration::ZERO).await;
         joined.ok()?;
-        self.silos.push((silo, member, running));
+        self.silos.push((silo, member.clone(), running));
         Some(member)
     }
 
     async fn lapse(&mut self) {
         let Some(first) = self.claims else { return };
         for (_, member, _) in &self.silos {
-            lapse(Client::new(first), member.me).await;
+            lapse(&Client::new(first), member.me).await;
         }
     }
 
@@ -331,7 +331,7 @@ impl Cluster {
             tokio::spawn(publisher.publish(silo_host));
         }
         self.claims.get_or_insert(silo_host);
-        let client = Client::new(silo_host);
+        let client = &Client::new(silo_host);
         let join = Join {
             name: Some(format!("silo-{silo}")),
             lease,
@@ -342,7 +342,14 @@ impl Cluster {
             .await
             .unwrap();
         let joined = joined.reply().await.map_err(NoReply::from);
-        (Member { me, client }, running, joined)
+        (
+            Member {
+                me,
+                client: client.clone(),
+            },
+            running,
+            joined,
+        )
     }
 }
 

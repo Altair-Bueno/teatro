@@ -279,7 +279,7 @@ async fn silos_that_left_tell_no_failure(#[future(awt)] nats: Option<Server>) {
     let leaving = Box::pin(start(&server, plan(1, None))).await;
     let _staying = Box::pin(start(&server, plan(1, None))).await;
     let bump = || Bump { by: 1, failures: 0 };
-    assert!(eventually(|| async { ask(leaving.client, 3, bump()).await.is_ok() }).await);
+    assert!(eventually(|| async { ask(&leaving.client, 3, bump()).await.is_ok() }).await);
     leaving.leave().await;
     let _before: Vec<String> = events.try_iter().collect();
     tokio::time::sleep(LEASE).await;
@@ -298,7 +298,7 @@ async fn silos_that_leave_end_their_session_at_once(#[future(awt)] nats: Option<
     let leaving = Box::pin(start(&server, plan(1, None))).await;
     let _staying = Box::pin(start(&server, plan(1, None))).await;
     let bump = || Bump { by: 1, failures: 0 };
-    assert!(eventually(|| async { ask(leaving.client, 3, bump()).await.is_ok() }).await);
+    assert!(eventually(|| async { ask(&leaving.client, 3, bump()).await.is_ok() }).await);
     assert_eq!(standing(&server, "session").await, 2);
     leaving.leave().await;
     assert_eq!(standing(&server, "session").await, 1, "the session lingers");

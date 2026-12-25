@@ -204,7 +204,7 @@ async fn open(server: &Server) -> NatsStore<Postcard> {
 async fn bundled_grains_save_to_nats_and_load_from_it(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let first = node(&open(&server).await);
-    let client = Client::new(first);
+    let client = &Client::new(first);
     let listen = client
         .request(&GrainId::<ListenerApi>::new(1), Listen { stream: 5 })
         .await

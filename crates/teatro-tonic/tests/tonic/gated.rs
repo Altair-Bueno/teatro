@@ -482,7 +482,7 @@ impl Losses {
 }
 
 /// Whoever sends messages from a silo.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct Caller(pub(super) Client<Node>);
 
 /// A started silo.
@@ -621,12 +621,12 @@ pub(super) enum Learnt {
 impl Caller {
     /// Call the grain `key`, for turn `id`.
     pub(super) fn call(
-        self,
+        &self,
         hosting: Hosting,
         key: u32,
         id: u32,
-    ) -> impl Future<Output = Learnt> + Send {
-        let Self(client) = self;
+    ) -> impl Future<Output = Learnt> + Send + use<> {
+        let client = self.0.clone();
         async move {
             let awaiting = match hosting {
                 Hosting::Kept => {
@@ -655,12 +655,12 @@ impl Caller {
     /// Send the grain `key` one way what makes it run turn `id`; `false`
     /// when the message was handed back.
     pub(super) fn post(
-        self,
+        &self,
         hosting: Hosting,
         key: u32,
         id: u32,
-    ) -> impl Future<Output = bool> + Send {
-        let Self(client) = self;
+    ) -> impl Future<Output = bool> + Send + use<> {
+        let client = self.0.clone();
         async move {
             match hosting {
                 Hosting::Kept => client.post(&GrainId::<KeptApi>::new(key), Pass(id)).await,
@@ -672,19 +672,19 @@ impl Caller {
     }
 
     /// Wait until the directory names a silo for the grain `key`.
-    pub(super) async fn finds(self, hosting: Hosting, key: u32) {
+    pub(super) async fn finds(&self, hosting: Hosting, key: u32) {
         let says = |located: &_| matches!(located, Located::At(_) | Located::Among(_));
         self.finds_where(hosting, key, says).await;
     }
 
     /// Wait until the directory names `silo` among those that serve the grain
     /// `key`. The caller's silo does not learn of it.
-    pub(super) async fn finds_at(self, hosting: Hosting, key: u32, silo: &Peer) {
+    pub(super) async fn finds_at(&self, hosting: Hosting, key: u32, silo: &Peer) {
         let says = |located: &_| matches!(located, Located::Among(silos) if silos.contains(silo));
         self.finds_where(hosting, key, says).await;
     }
 
-    async fn finds_where(self, hosting: Hosting, key: u32, says: impl Fn(&Located<Peer>) -> bool) {
+    async fn finds_where(&self, hosting: Hosting, key: u32, says: impl Fn(&Located<Peer>) -> bool) {
         let mut buf = [0; 8];
         let written = Encode::<u32>::encode(&Postcard, &key, &mut buf).unwrap();
         let key = Bytes::copy_from_slice(&buf[..written]);

@@ -306,7 +306,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     }));
     let client = Client::new(silo);
     if holder.is_none() {
-        assert!(eventually(|| async { ask(client, 0, Read {}).await.is_ok() }).await);
+        assert!(eventually(|| async { ask(&client, 0, Read {}).await.is_ok() }).await);
     }
     Started {
         client,
@@ -318,7 +318,7 @@ async fn edge(server: &Server, binding: &TokioLocal, holder: Option<Peer>) -> St
     }
 }
 
-async fn ask<M>(client: Client<Edge>, key: u32, msg: M) -> Result<M::Reply, CallError>
+async fn ask<M>(client: &Client<Edge>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -347,11 +347,11 @@ async fn silos_on_one_thread_reach_each_other(#[future(awt)] nats: Option<Server
         .run_until(async {
             let host = Box::pin(edge(&server, &binding, None)).await;
             let caller = Box::pin(edge(&server, &binding, Some(host.me))).await;
-            assert_eq!(ask(caller.client, 7, bump(2)).await, Ok(2));
+            assert_eq!(ask(&caller.client, 7, bump(2)).await, Ok(2));
             let to = GrainId::<TallyApi>::new(7);
             assert!(caller.client.post_local(&to, bump(3)).await.is_ok());
             assert!(
-                eventually(|| async { ask(host.client, 7, Read {}).await == Ok((5, 0)) }).await
+                eventually(|| async { ask(&host.client, 7, Read {}).await == Ok((5, 0)) }).await
             );
         })
         .await;
@@ -395,8 +395,8 @@ async fn silos_on_one_thread_reach_those_on_many(#[future(awt)] nats: Option<Ser
     binding
         .run_until(async {
             let one = Box::pin(edge(&server, &binding, Some(many.me))).await;
-            assert_eq!(ask(one.client, 7, bump(2)).await, Ok(2));
-            assert_eq!(crate::silo::ask(many.client, 7, Read {}).await, Ok((2, 0)));
+            assert_eq!(ask(&one.client, 7, bump(2)).await, Ok(2));
+            assert_eq!(crate::silo::ask(&many.client, 7, Read {}).await, Ok((2, 0)));
         })
         .await;
 }
@@ -410,10 +410,10 @@ async fn silos_on_one_thread_notice_peers_that_went_away(#[future(awt)] nats: Op
         .run_until(async {
             let host = Box::pin(edge(&server, &binding, None)).await;
             let caller = Box::pin(edge(&server, &binding, Some(host.me))).await;
-            assert_eq!(ask(caller.client, 7, bump(1)).await, Ok(1));
+            assert_eq!(ask(&caller.client, 7, bump(1)).await, Ok(1));
             host.hang_up.send(()).unwrap();
             host.serving.await.unwrap();
-            let failed = ask(caller.client, 7, bump(1)).await;
+            let failed = ask(&caller.client, 7, bump(1)).await;
             assert!(
                 matches!(failed, Err(CallError::Refused(_) | CallError::NoReply)),
                 "{failed:?}"
@@ -434,11 +434,11 @@ async fn silos_on_one_thread_are_reminded_until_they_forget(#[future(awt)] nats:
                 schedule: Schedule::every(Duration::from_secs(1)),
                 bump: Bump { by: 1, failures: 1 },
             };
-            assert_eq!(ask(silo, 1, arm).await, Ok(true));
-            assert!(eventually(|| async { ask(silo, 1, Read {}).await == Ok((2, 1)) }).await);
-            assert_eq!(ask(silo, 1, Disarm {}).await, Ok(true));
+            assert_eq!(ask(&silo, 1, arm).await, Ok(true));
+            assert!(eventually(|| async { ask(&silo, 1, Read {}).await == Ok((2, 1)) }).await);
+            assert_eq!(ask(&silo, 1, Disarm {}).await, Ok(true));
             tokio::time::sleep(Duration::from_millis(1_500)).await;
-            assert_eq!(ask(silo, 1, Read {}).await, Ok((2, 1)));
+            assert_eq!(ask(&silo, 1, Read {}).await, Ok((2, 1)));
         })
         .await;
 }
@@ -458,8 +458,8 @@ async fn silos_on_one_thread_deliver_messages_only_their_grain_takes(
                 by: 2,
                 failures: 1,
             };
-            assert_eq!(ask(silo, 1, arm).await, Ok(true));
-            assert!(eventually(|| async { ask(silo, 1, Read {}).await == Ok((2, 1)) }).await);
+            assert_eq!(ask(&silo, 1, arm).await, Ok(true));
+            assert!(eventually(|| async { ask(&silo, 1, Read {}).await == Ok((2, 1)) }).await);
         })
         .await;
 }

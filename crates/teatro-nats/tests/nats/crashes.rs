@@ -178,13 +178,12 @@ async fn publish(nats: async_nats::Client, local: bool) {
     .await
     .unwrap();
     let publisher = directory.publisher();
-    let client = Client::new(bare(false));
     let ended = if local {
         let tasks = LocalSet::new();
-        let publishing = tasks.spawn_local(publisher.publish_local(client));
+        let publishing = tasks.spawn_local(publisher.publish_local(Client::new(bare(false))));
         tasks.run_until(publishing).await
     } else {
-        tokio::spawn(publisher.publish(client)).await
+        tokio::spawn(publisher.publish(Client::new(bare(false)))).await
     };
     tell(format_args!("went on {ended:?}"));
 }
@@ -287,9 +286,9 @@ fn doomed_paper(address: String, plan: silos::Plan, die: oneshot::Receiver<()>) 
     runtime.block_on(async {
         let silo = Box::pin(silos::start(connect(address).await, plan)).await;
         for key in [1, 2] {
-            silos::subscribe(silo.client, Kind::First, key, 1).await;
+            silos::subscribe(&silo.client, Kind::First, key, 1).await;
         }
-        assert!(silos::publish(silo.client, 1, 4).await);
+        assert!(silos::publish(&silo.client, 1, 4).await);
         die.await.unwrap();
     });
     drop(runtime);

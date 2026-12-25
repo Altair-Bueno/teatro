@@ -71,10 +71,10 @@ impl Pair {
         Self { host, other, turns }
     }
 
-    const fn caller(&self, from: From) -> Caller {
+    fn caller(&self, from: From) -> Caller {
         match from {
-            From::TheGrainsSilo => self.host.caller,
-            From::AnotherSilo => self.other.caller,
+            From::TheGrainsSilo => self.host.caller.clone(),
+            From::AnotherSilo => self.other.caller.clone(),
         }
     }
 
@@ -127,7 +127,7 @@ async fn silos_pinning_a_grain_reach_those_pinned_elsewhere() {
     for hosting in [Hosting::Kept, Hosting::Pooled] {
         neither.caller.finds(hosting, 2).await;
         let mut learnt = Vec::new();
-        for caller in [two.caller, neither.caller, one.caller] {
+        for caller in [&two.caller, &neither.caller, &one.caller] {
             let called = turns.passing(caller.call(hosting, 2, 7)).await;
             learnt.push((called, caller.post(hosting, 2, 8).await));
         }
@@ -159,7 +159,7 @@ async fn one_way_messages_wait_for_room_from_any_silo() {
 /// `None` when it waits, and what it learns once the grain goes on.
 async fn call_a_full_grain(hosting: Hosting, from: From) -> (Option<Learnt>, Learnt) {
     let mut pair = Pair::start(tight(hosting), hosting).await;
-    let own = pair.host.caller;
+    let own = pair.host.caller.clone();
     assert!(own.post(hosting, KEY, 1).await);
     let first = pair.turns.next().await;
     assert!(own.post(hosting, KEY, 2).await);
@@ -302,14 +302,14 @@ async fn workers_answer_on_their_own_silo_and_for_those_without() {
 }
 
 /// Post messages `ids` for the grain [`KEY`] at once; how many left.
-async fn post_all(caller: Caller, hosting: Hosting, ids: Range<u32>) -> usize {
+async fn post_all(caller: &Caller, hosting: Hosting, ids: Range<u32>) -> usize {
     let posts = ids.map(|id| caller.post(hosting, KEY, id));
     let sent = join_all(posts).await;
     sent.into_iter().filter(|sent| *sent).count()
 }
 
 /// Call the grain [`KEY`] for turns `ids` at once.
-async fn call_all(caller: Caller, hosting: Hosting, ids: Range<u32>) -> Vec<Learnt> {
+async fn call_all(caller: &Caller, hosting: Hosting, ids: Range<u32>) -> Vec<Learnt> {
     join_all(ids.map(|id| caller.call(hosting, KEY, id))).await
 }
 
@@ -324,7 +324,7 @@ fn answers(ids: Range<u32>) -> Vec<Learnt> {
 async fn occupy(
     host: &Site,
     turns: &mut Turns,
-    caller: Caller,
+    caller: &Caller,
     hosting: Hosting,
 ) -> (Turn, JoinHandle<Learnt>) {
     let held = tokio::spawn(caller.call(hosting, KEY, 0));
@@ -339,7 +339,7 @@ async fn occupy(
 async fn drain_under_load(
     host: &Site,
     turns: &mut Turns,
-    caller: Caller,
+    caller: &Caller,
     hosting: Hosting,
     (first, held): (Turn, JoinHandle<Learnt>),
 ) {
@@ -364,18 +364,18 @@ async fn drain_under_load(
 async fn callers_of_workers_move_on_from_a_silo_that_stopped() {
     let hired = Hosting::Hired;
     let mut pair = Pair::start(hosts(hired), hired).await;
-    let caller = pair.other.caller;
-    let busy = occupy(&pair.host, &mut pair.turns, caller, hired).await;
+    let caller = pair.other.caller.clone();
+    let busy = occupy(&pair.host, &mut pair.turns, &caller, hired).await;
     let mut next = hosts(hired).join(&pair.host);
     caller.finds_at(hired, KEY, &next.me).await;
-    drain_under_load(&pair.host, &mut pair.turns, caller, hired, busy).await;
+    drain_under_load(&pair.host, &mut pair.turns, &caller, hired, busy).await;
     pair.turns.pass(9).await;
     assert_eq!(pair.turns.numbers(), (0..9).collect::<Vec<_>>());
     pair.host.server.stop().await;
     let load = async {
         tokio::join!(
-            post_all(caller, hired, 9..12),
-            call_all(caller, hired, 12..15)
+            post_all(&caller, hired, 9..12),
+            call_all(&caller, hired, 12..15)
         )
     };
     assert_eq!(pair.turns.passing(load).await, (3, answers(12..15)));
@@ -392,11 +392,11 @@ async fn callers_of_workers_move_on_from_a_silo_that_stopped() {
 async fn callers_of_workers_move_on_from_a_drained_silo() {
     let hired = Hosting::Hired;
     let mut pair = Pair::start(hosts(hired), hired).await;
-    let caller = pair.other.caller;
-    let busy = occupy(&pair.host, &mut pair.turns, caller, hired).await;
+    let caller = pair.other.caller.clone();
+    let busy = occupy(&pair.host, &mut pair.turns, &caller, hired).await;
     let next = hosts(hired).join(&pair.host);
     caller.finds_at(hired, KEY, &next.me).await;
-    drain_under_load(&pair.host, &mut pair.turns, caller, hired, busy).await;
+    drain_under_load(&pair.host, &mut pair.turns, &caller, hired, busy).await;
     pair.turns.pass(9).await;
     assert_eq!(pair.turns.numbers(), (0..9).collect::<Vec<_>>());
     let learnt = pair.turns.passing(caller.call(hired, KEY, 9)).await;
@@ -413,9 +413,9 @@ async fn callers_of_workers_move_on_from_a_drained_silo() {
 async fn senders_to_a_pinned_grain_hear_of_all_a_drain_costs() {
     let kept = Hosting::Kept;
     let mut pair = Pair::start(hosts(kept), kept).await;
-    let caller = pair.other.caller;
-    let busy = occupy(&pair.host, &mut pair.turns, caller, kept).await;
-    drain_under_load(&pair.host, &mut pair.turns, caller, kept, busy).await;
+    let caller = pair.other.caller.clone();
+    let busy = occupy(&pair.host, &mut pair.turns, &caller, kept).await;
+    drain_under_load(&pair.host, &mut pair.turns, &caller, kept, busy).await;
     let mut refused = 0;
     while pair.turns.began.len() + refused < 9 {
         tokio::select! {
@@ -486,7 +486,7 @@ const ASKER: u32 = 5;
     [call_for_a_virtual] [ToldApi];
 )]
 async fn call(site: &Site, turns: &mut Turns) -> Turn {
-    let Caller(mut client) = site.caller;
+    let Caller(mut client) = site.caller.clone();
     let called = CallInto::<KeptApi, Pass, interface, Passed>::call_into(
         &mut client,
         &GrainId::new(KEY),
@@ -515,7 +515,7 @@ async fn outcomes_answered_across_threads_are_reported_for_a_drain() {
         ..hosts(Hosting::Kept)
     };
     let (mut site, mut turns) = plan.start();
-    let Caller(client) = site.caller;
+    let Caller(client) = &site.caller;
     let draining = Advertise {
         interface: Fingerprint::interface::<PooledApi>(),
         version: PooledApi::VERSION,

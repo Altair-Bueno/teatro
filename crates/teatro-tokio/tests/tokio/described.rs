@@ -246,7 +246,7 @@ fn node() -> Node {
 }
 
 /// Asks the grain `key` of `I`, and hands its answer over.
-async fn ask<I, M, S>(client: Client<S>, key: I::Key, message: M) -> Result<M::Reply, CallError>
+async fn ask<I, M, S>(client: &Client<S>, key: I::Key, message: M) -> Result<M::Reply, CallError>
 where
     I: Receives<M>
         + GrainInterface<Key: core::hash::Hash, Placement: Sends<S, I, M> + Awaits<S, I, M>>,
@@ -265,24 +265,24 @@ async fn a_silo_hosts_a_field_of_every_kind() {
     let running = node().start(Tokio::current().unwrap()).unwrap();
     let client: Client<SiloOf<Node>> = running.client();
 
-    assert_eq!(ask::<KeptApi, _, _>(client, 1, Add(2)).await, Ok(2));
-    assert_eq!(ask::<KeptApi, _, _>(client, 1, Add(2)).await, Ok(4));
-    assert_eq!(ask::<BellApi, _, _>(client, 1, Strike).await, Ok(1));
-    assert_eq!(ask::<LoggedApi, _, _>(client, 1, Add(3)).await, Ok(3));
+    assert_eq!(ask::<KeptApi, _, _>(&client, 1, Add(2)).await, Ok(2));
+    assert_eq!(ask::<KeptApi, _, _>(&client, 1, Add(2)).await, Ok(4));
+    assert_eq!(ask::<BellApi, _, _>(&client, 1, Strike).await, Ok(1));
+    assert_eq!(ask::<LoggedApi, _, _>(&client, 1, Add(3)).await, Ok(3));
     assert_eq!(
-        ask::<HashApi, _, _>(client, 1, Double { number: 4 }).await,
+        ask::<HashApi, _, _>(&client, 1, Double { number: 4 }).await,
         Ok(8)
     );
-    assert_eq!(ask::<SumApi, _, _>(client, 9, Add(5)).await, Ok(15));
-    assert_eq!(ask::<LampApi, _, _>(client, 2, Add(6)).await, Ok(206));
-    assert_eq!(ask::<WorkApi, _, _>(client, 7, Add(7)).await, Ok(7));
+    assert_eq!(ask::<SumApi, _, _>(&client, 9, Add(5)).await, Ok(15));
+    assert_eq!(ask::<LampApi, _, _>(&client, 2, Add(6)).await, Ok(206));
+    assert_eq!(ask::<WorkApi, _, _>(&client, 7, Add(7)).await, Ok(7));
     // A silo that stands alone reaches no other, nor other keys of its own.
     assert_eq!(
-        ask::<FarApi, _, _>(client, 1, Ring).await,
+        ask::<FarApi, _, _>(&client, 1, Ring).await,
         Err(CallError::Refused(Refusal::Other))
     );
     assert_eq!(
-        ask::<LampApi, _, _>(client, 3, Add(6)).await,
+        ask::<LampApi, _, _>(&client, 3, Add(6)).await,
         Err(CallError::Refused(Refusal::Other))
     );
 
@@ -306,7 +306,7 @@ async fn a_remote_field_can_have_the_mailbox_of_a_grain() {
     let running = ringer.start(Tokio::current().unwrap()).unwrap();
     let client = running.client();
     assert_eq!(
-        ask::<BellApi, _, _>(client, 1, Strike).await,
+        ask::<BellApi, _, _>(&client, 1, Strike).await,
         Err(CallError::Refused(Refusal::Other))
     );
     assert!(running.drain(DrainConfig::default()).await.is_clean());
@@ -366,10 +366,10 @@ async fn a_field_can_name_its_part() {
     };
     let running = belfry.start(Tokio::current().unwrap()).unwrap();
     let client = running.client();
-    assert_eq!(ask::<BellApi, _, _>(client, 1, Strike).await, Ok(1));
-    assert_eq!(ask::<KeptApi, _, _>(client, 1, Add(2)).await, Ok(2));
+    assert_eq!(ask::<BellApi, _, _>(&client, 1, Strike).await, Ok(1));
+    assert_eq!(ask::<KeptApi, _, _>(&client, 1, Add(2)).await, Ok(2));
     assert_eq!(
-        ask::<FarApi, _, _>(client, 1, Ring).await,
+        ask::<FarApi, _, _>(&client, 1, Ring).await,
         Err(CallError::Refused(Refusal::Other))
     );
     assert!(running.drain(DrainConfig::default()).await.is_clean());
@@ -397,15 +397,15 @@ async fn a_generic_silo_runs_on_the_binding_it_is_given() {
     let running = kit.start(binding.clone()).unwrap();
     let asked = async {
         let client = running.client();
-        assert_eq!(ask::<KeptApi, _, _>(client, 1, Add(2)).await, Ok(2));
-        assert_eq!(ask::<SumApi, _, _>(client, 1, Add(2)).await, Ok(3));
+        assert_eq!(ask::<KeptApi, _, _>(&client, 1, Add(2)).await, Ok(2));
+        assert_eq!(ask::<SumApi, _, _>(&client, 1, Add(2)).await, Ok(3));
         running.drain(DrainConfig::default()).await
     };
     assert!(binding.run_until(asked).await.is_clean());
 }
 
 /// Whether the grain `key` of `I` has room for `message` in its mailbox now.
-fn fits<I, M, S>(client: Client<S>, key: I::Key, message: M) -> bool
+fn fits<I, M, S>(client: &Client<S>, key: I::Key, message: M) -> bool
 where
     I: Receives<M> + GrainInterface<Key: core::hash::Hash, Placement: Sends<S, I, M>>,
     M: Message,
@@ -428,12 +428,16 @@ async fn the_settings_of_a_part_and_of_the_spawner_reach_their_hosts() {
     let config = StartConfig::builder().spawner(one).build();
     let running = kit.start_with(binding.clone(), config).unwrap();
     let client = running.client();
-    assert!(fits::<SumApi, _, _>(client, 1, Add(1)));
-    assert!(!fits::<SumApi, _, _>(client, 1, Add(1)));
+    assert!(fits::<SumApi, _, _>(&client, 1, Add(1)));
+    assert!(!fits::<SumApi, _, _>(&client, 1, Add(1)));
     let task = || -> LocalTask { Box::pin(ready(())) };
-    assert!(fits::<SpawnApi<LocalTask>, _, _>(client, (), Spawn(task())));
+    assert!(fits::<SpawnApi<LocalTask>, _, _>(
+        &client,
+        (),
+        Spawn(task())
+    ));
     assert!(!fits::<SpawnApi<LocalTask>, _, _>(
-        client,
+        &client,
         (),
         Spawn(task())
     ));
@@ -573,8 +577,8 @@ async fn a_silo_takes_parts_a_binding_and_a_store_of_the_users_own() {
     let running = own.start_with(Late(binding.clone()), config).unwrap();
     let asked = async {
         let client = running.client();
-        assert_eq!(ask::<KeptApi, _, _>(client, 1, Add(2)).await, Ok(42));
-        assert_eq!(ask::<SumApi, _, _>(client, 1, Add(2)).await, Ok(9));
+        assert_eq!(ask::<KeptApi, _, _>(&client, 1, Add(2)).await, Ok(42));
+        assert_eq!(ask::<SumApi, _, _>(&client, 1, Add(2)).await, Ok(9));
         running.drain(DrainConfig::default()).await
     };
     assert!(binding.run_until(asked).await.is_clean());
@@ -782,29 +786,29 @@ async fn grains_with_local_handlers_run_on_several_threads() {
     };
     // Each blocks its thread until the other runs too.
     let (first, second) = tokio::join!(
-        ask::<BoothApi, _, _>(client, 1, first),
-        ask::<BoothApi, _, _>(client, 2, second),
+        ask::<BoothApi, _, _>(&client, 1, first),
+        ask::<BoothApi, _, _>(&client, 2, second),
     );
     assert_ne!(first.unwrap(), second.unwrap());
 
     let through = Through { number: 2 };
-    assert_eq!(ask::<FrontApi, _, _>(client, "a", through).await, Ok(14));
-    let lines = ask::<TallyApi, _, _>(client, "a".to_owned(), Lines).await;
+    assert_eq!(ask::<FrontApi, _, _>(&client, "a", through).await, Ok(14));
+    let lines = ask::<TallyApi, _, _>(&client, "a".to_owned(), Lines).await;
     assert_eq!(lines, Ok(vec!["4".to_owned()]));
     let fail = Fail {
         why: "on purpose".into(),
     };
     assert_eq!(
-        ask::<BoothApi, _, _>(client, 1, fail).await,
+        ask::<BoothApi, _, _>(&client, 1, fail).await,
         Err(CallError::NoReply)
     );
     let work = Work {
         job: Box::new(|| 5),
     };
-    let worked = ask::<BoothApi, _, _>(client, 1, work).await.unwrap();
+    let worked = ask::<BoothApi, _, _>(&client, 1, work).await.unwrap();
     assert_eq!(worked.to_string(), "5");
-    assert_eq!(ask::<BoothApi, _, _>(client, 1, Aside).await, Ok(true));
-    assert_eq!(ask::<WorkApi, _, _>(client, 7, Add(7)).await, Ok(7));
+    assert_eq!(ask::<BoothApi, _, _>(&client, 1, Aside).await, Ok(true));
+    assert_eq!(ask::<WorkApi, _, _>(&client, 7, Add(7)).await, Ok(7));
 
     assert!(running.drain(DrainConfig::default()).await.is_clean());
 }
@@ -848,8 +852,8 @@ async fn a_generic_silo_moves_grains_between_threads() {
     };
     let running = chest.start(Tokio::current().unwrap()).unwrap();
     let client = running.client();
-    assert_eq!(ask::<KeptApi, _, _>(client, 1, Add(2)).await, Ok(2));
-    assert_eq!(ask::<LampApi, _, _>(client, 1, Add(2)).await, Ok(3));
+    assert_eq!(ask::<KeptApi, _, _>(&client, 1, Add(2)).await, Ok(2));
+    assert_eq!(ask::<LampApi, _, _>(&client, 1, Add(2)).await, Ok(3));
     assert!(running.drain(DrainConfig::default()).await.is_clean());
 }
 

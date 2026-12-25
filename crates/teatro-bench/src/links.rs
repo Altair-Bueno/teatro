@@ -255,7 +255,7 @@ fn read_frames(runtime: &tokio::runtime::Runtime, silo: &'static Pool, mut frame
     });
 }
 
-pub async fn advertised(client: Client<Pool>, config: &BenchConfig) -> bool {
+pub async fn advertised(client: &Client<Pool>, config: &BenchConfig) -> bool {
     let mut buf = [0; 8];
     let written = Encode::<u32>::encode(&Postcard, &0, &mut buf).unwrap();
     let key = buf[..written].to_vec();
@@ -277,7 +277,7 @@ pub async fn advertised(client: Client<Pool>, config: &BenchConfig) -> bool {
     false
 }
 
-pub async fn bump(client: Client<Pool>, key: u32, by: u32) -> u32 {
+pub async fn bump(client: &Client<Pool>, key: u32, by: u32) -> u32 {
     let asked = client
         .request(&GrainId::<TallyApi>::new(key), Bump(by))
         .await
@@ -285,7 +285,7 @@ pub async fn bump(client: Client<Pool>, key: u32, by: u32) -> u32 {
     asked.reply().await.unwrap()
 }
 
-pub async fn read(client: Client<Pool>, key: u32) -> (u32, u32) {
+pub async fn read(client: &Client<Pool>, key: u32) -> (u32, u32) {
     let asked = client
         .request(&GrainId::<TallyApi>::new(key), Read)
         .await
@@ -293,7 +293,7 @@ pub async fn read(client: Client<Pool>, key: u32) -> (u32, u32) {
     asked.reply().await.unwrap()
 }
 
-pub async fn echo(client: Client<Pool>, key: u32, payload: &[u8]) {
+pub async fn echo(client: &Client<Pool>, key: u32, payload: &[u8]) {
     let asked = client
         .request(&GrainId::<TallyApi>::new(key), Echo(payload.to_vec()))
         .await
@@ -302,7 +302,7 @@ pub async fn echo(client: Client<Pool>, key: u32, payload: &[u8]) {
 }
 
 pub async fn counted(
-    client: Client<Pool>,
+    client: &Client<Pool>,
     key: u32,
     expected: u32,
     every: Duration,
@@ -328,8 +328,8 @@ pub fn payload(len: usize) -> Vec<u8> {
 
 pub struct Links {
     pub runtime: tokio::runtime::Runtime,
-    pub remote: Client<Pool>,
-    pub on_silo: Client<Pool>,
+    pub remote: &'static Client<Pool>,
+    pub on_silo: &'static Client<Pool>,
     _left: teatro_silo::Running<Pool>,
     _right: teatro_silo::Running<Pool>,
 }
@@ -361,7 +361,8 @@ impl Links {
         let right_running = right_boot.start(right).unwrap();
         read_frames(&runtime, left, left_frames);
         read_frames(&runtime, right, right_frames);
-        let (remote, on_silo) = (Client::new(left), Client::new(right));
+        let remote: &Client<Pool> = Box::leak(Box::new(Client::new(left)));
+        let on_silo: &Client<Pool> = Box::leak(Box::new(Client::new(right)));
         assert!(
             runtime.block_on(advertised(remote, config)),
             "no silo advertised tallies"

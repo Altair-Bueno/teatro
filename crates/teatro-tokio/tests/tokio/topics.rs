@@ -514,7 +514,7 @@ fn pool() -> (Client<Pool>, Client<Pool>) {
     (Client::new(left), Client::new(right))
 }
 
-async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
+async fn ask<M>(client: &Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     ListenerApi: Accepts<M> + Decodes<M>,
@@ -526,7 +526,7 @@ where
     awaiting.reply().await
 }
 
-async fn say(client: Client<Pool>, stream: u32, item: u32) {
+async fn say(client: &Client<Pool>, stream: u32, item: u32) {
     let said = client
         .request(&GrainId::<TopicApi<Chatter>>::new(stream), Publish(item))
         .await
@@ -536,7 +536,7 @@ async fn say(client: Client<Pool>, stream: u32, item: u32) {
 
 /// What listener `key` heard, sorted: topics do not keep the order of their
 /// items.
-async fn heard(client: Client<Pool>, key: u32) -> Vec<(u32, u32)> {
+async fn heard(client: &Client<Pool>, key: u32) -> Vec<(u32, u32)> {
     let mut heard = ask(client, key, Logged)
         .await
         .map_or_default(|(heard, _)| heard);
@@ -547,33 +547,33 @@ async fn heard(client: Client<Pool>, key: u32) -> Vec<(u32, u32)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribers_on_every_silo_hear_what_any_silo_publishes() {
     let (left, right) = pool();
-    assert_eq!(ask(left, 1, Listen { stream: 5 }).await, Ok(true));
-    assert_eq!(ask(right, 2, Listen { stream: 5 }).await, Ok(true));
-    say(right, 5, 42).await;
-    assert!(eventually(|| async { heard(left, 1).await == [(10, 42)] }).await);
-    assert!(eventually(|| async { heard(right, 2).await == [(20, 42)] }).await);
-    say(left, 5, 43).await;
-    assert!(eventually(|| async { heard(right, 2).await == [(20, 42), (20, 43)] }).await);
+    assert_eq!(ask(&left, 1, Listen { stream: 5 }).await, Ok(true));
+    assert_eq!(ask(&right, 2, Listen { stream: 5 }).await, Ok(true));
+    say(&right, 5, 42).await;
+    assert!(eventually(|| async { heard(&left, 1).await == [(10, 42)] }).await);
+    assert!(eventually(|| async { heard(&right, 2).await == [(20, 42)] }).await);
+    say(&left, 5, 43).await;
+    assert!(eventually(|| async { heard(&right, 2).await == [(20, 42), (20, 43)] }).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unsubscribed_grains_hear_nothing_more() {
     let (left, right) = pool();
-    assert_eq!(ask(left, 1, Listen { stream: 6 }).await, Ok(true));
-    assert_eq!(ask(right, 2, Listen { stream: 6 }).await, Ok(true));
-    say(left, 6, 1).await;
-    assert!(eventually(|| async { heard(right, 2).await == [(20, 1)] }).await);
-    assert_eq!(ask(right, 2, Unlisten { stream: 6 }).await, Ok(true));
-    say(right, 6, 2).await;
-    assert!(eventually(|| async { heard(left, 1).await == [(10, 1), (10, 2)] }).await);
+    assert_eq!(ask(&left, 1, Listen { stream: 6 }).await, Ok(true));
+    assert_eq!(ask(&right, 2, Listen { stream: 6 }).await, Ok(true));
+    say(&left, 6, 1).await;
+    assert!(eventually(|| async { heard(&right, 2).await == [(20, 1)] }).await);
+    assert_eq!(ask(&right, 2, Unlisten { stream: 6 }).await, Ok(true));
+    say(&right, 6, 2).await;
+    assert!(eventually(|| async { heard(&left, 1).await == [(10, 1), (10, 2)] }).await);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(heard(right, 2).await, [(20, 1)]);
+    assert_eq!(heard(&right, 2).await, [(20, 1)]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grains_hear_silos_join_and_leave() {
     let (left, right) = pool();
-    assert_eq!(ask(left, 3, Watch).await, Ok(true));
+    assert_eq!(ask(&left, 3, Watch).await, Ok(true));
     let changes = [
         Presence::Joined {
             silo: RIGHT,
@@ -592,7 +592,7 @@ async fn grains_hear_silos_join_and_leave() {
         assert_eq!(published.reply().await, Ok(()));
     }
     let seen = || async {
-        ask(left, 3, Logged).await.map(|(_, mut seen)| {
+        ask(&left, 3, Logged).await.map(|(_, mut seen)| {
             seen.sort_by_key(Presence::revision);
             seen
         })
@@ -614,13 +614,13 @@ async fn silos_pass_items_on_to_types_of_subscriber_they_do_not_know() {
     let _old_running = old_boot.start(old).unwrap();
     read(old, right_frames);
     let old_silo = old;
-    let old = Client::new(old);
+    let old = &Client::new(old);
     say(old, 7, 1).await;
 
     let (new, new_boot) = member(binding, LEFT, Role::Listening, Some(old_silo), peers());
     let _new_running = new_boot.start(new).unwrap();
     read(new, left_frames);
-    let new = Client::new(new);
+    let new = &Client::new(new);
     assert!(eventually(|| async { ask(new, 1, Listen { stream: 7 }).await == Ok(true) }).await);
 
     say(old, 7, 2).await;
@@ -632,30 +632,30 @@ async fn silos_pass_items_on_to_types_of_subscriber_they_do_not_know() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn items_their_subscriber_fails_are_delivered_again() {
     let (left, right) = pool();
-    assert_eq!(ask(left, 1, Listen { stream: 8 }).await, Ok(true));
-    assert_eq!(ask(right, 2, Listen { stream: 8 }).await, Ok(true));
-    assert_eq!(ask(left, 1, Deafen { deaf: true }).await, Ok(()));
-    say(right, 8, 42).await;
+    assert_eq!(ask(&left, 1, Listen { stream: 8 }).await, Ok(true));
+    assert_eq!(ask(&right, 2, Listen { stream: 8 }).await, Ok(true));
+    assert_eq!(ask(&left, 1, Deafen { deaf: true }).await, Ok(()));
+    say(&right, 8, 42).await;
     assert!(
-        eventually(|| async { ask(left, 1, Missed).await.is_ok_and(|missed| missed > 0) }).await
+        eventually(|| async { ask(&left, 1, Missed).await.is_ok_and(|missed| missed > 0) }).await
     );
-    assert_eq!(ask(left, 1, Deafen { deaf: false }).await, Ok(()));
+    assert_eq!(ask(&left, 1, Deafen { deaf: false }).await, Ok(()));
     assert!(
-        eventually(|| async { heard(left, 1).await == [(10, 42)] }).await,
+        eventually(|| async { heard(&left, 1).await == [(10, 42)] }).await,
         "the item the listener failed was lost"
     );
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(heard(left, 1).await, [(10, 42)]);
-    assert_eq!(heard(right, 2).await, [(20, 42)]);
+    assert_eq!(heard(&left, 1).await, [(10, 42)]);
+    assert_eq!(heard(&right, 2).await, [(20, 42)]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn items_their_subscriber_always_fails_are_dropped_in_the_end() {
     let (left, _right) = pool();
-    assert_eq!(ask(left, 1, Listen { stream: 10 }).await, Ok(true));
-    assert_eq!(ask(left, 1, Deafen { deaf: true }).await, Ok(()));
-    say(left, 10, 42).await;
-    let missed = || async { ask(left, 1, Missed).await };
+    assert_eq!(ask(&left, 1, Listen { stream: 10 }).await, Ok(true));
+    assert_eq!(ask(&left, 1, Deafen { deaf: true }).await, Ok(()));
+    say(&left, 10, 42).await;
+    let missed = || async { ask(&left, 1, Missed).await };
     assert!(eventually(|| async { missed().await == Ok(DELIVERY_ATTEMPTS) }).await);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(missed().await, Ok(DELIVERY_ATTEMPTS));
@@ -683,7 +683,7 @@ async fn items_published_while_no_silo_runs_their_subscribers_arrive_later() {
     read(left, left_frames);
     let right_reading = read(right, right_frames);
     let shared = left;
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert!(eventually(|| async { ask(right, 1, Listen { stream: 9 }).await == Ok(true) }).await);
     say(left, 9, 1).await;
     assert!(eventually(|| async { heard(right, 1).await == [(10, 1)] }).await);
@@ -697,7 +697,7 @@ async fn items_published_while_no_silo_runs_their_subscribers_arrive_later() {
     let (third, third_boot) = member(binding, THIRD, Role::Listening, Some(shared), peers());
     let _third_running = third_boot.start(third).unwrap();
     read(third, third_frames);
-    let third = Client::new(third);
+    let third = &Client::new(third);
     assert!(eventually(|| async { heard(third, 1).await.contains(&(10, 1)) }).await);
     let mut arrived = false;
     for _ in 0..4 {

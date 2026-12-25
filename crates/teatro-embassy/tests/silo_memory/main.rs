@@ -199,7 +199,7 @@ async fn restart(spawner: Spawner) {
         binding,
     }));
     let running = boot.start(node).unwrap();
-    let client = Client::new(node);
+    let client = &Client::new(node);
     let lamp = GrainId::<LampApi>::new(1);
     let asked = client.request_local(&lamp, Switch { on: true }).await;
     assert_eq!(asked.unwrap().reply().await, Ok(()));

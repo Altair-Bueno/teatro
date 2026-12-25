@@ -131,11 +131,11 @@ async fn messages_addressed_by_name_reach_the_grain_on_another_silo(
     let link = GrainId::<Links>::new(());
     let sent = left.client.request(&link, Address(frame)).await.unwrap();
     assert_eq!(sent.reply().await, Ok(Ok(())));
-    assert!(eventually(|| async { ask(right.client, 7, Read {}).await == Ok((3, 0)) }).await);
+    assert!(eventually(|| async { ask(&right.client, 7, Read {}).await == Ok((3, 0)) }).await);
 }
 
 /// What `client` hears when it has counter `key` count one more.
-async fn count(client: Client<Node>, key: u32) -> Result<u32, CallError> {
+async fn count(client: &Client<Node>, key: u32) -> Result<u32, CallError> {
     let counter = GrainId::<CounterApi>::new(key);
     let awaiting = client.request(&counter, Add { by: 1 }).await;
     awaiting
@@ -189,18 +189,18 @@ async fn calls_by_name_follow_a_grain_that_moved(#[future(awt)] nats: Option<Ser
     let (grain, _) = named.split_once(".sender.").unwrap();
     let by_name = [format!("{grain}.{}", token(&caller.me))];
 
-    assert_eq!(count(old.client, 5).await, Ok(1));
+    assert_eq!(count(&old.client, 5).await, Ok(1));
     assert!(eventually(|| listened::<CounterApi>(&spy, 5)).await);
-    let (counted, calls) = overhearing(&spy, count(caller.client, 5)).await;
+    let (counted, calls) = overhearing(&spy, count(&caller.client, 5)).await;
     assert_eq!((counted, calls.as_slice()), (Ok(2), by_name.as_slice()));
     // The server forgot the spy once this passed.
     assert!(listened::<CounterApi>(&spy, 5).await);
 
     let new = Box::pin(start(&server, host())).await;
     old.vanish().await;
-    assert_eq!(count(new.client, 5).await, Ok(3));
+    assert_eq!(count(&new.client, 5).await, Ok(3));
     assert!(eventually(|| listened::<CounterApi>(&spy, 5)).await);
-    let (counted, calls) = overhearing(&spy, count(caller.client, 5)).await;
+    let (counted, calls) = overhearing(&spy, count(&caller.client, 5)).await;
     assert_eq!((counted, calls.as_slice()), (Ok(4), by_name.as_slice()));
 }
 
@@ -227,7 +227,7 @@ async fn silos_answer_for_the_grains_they_listen_for(#[future(awt)] nats: Option
     assert_eq!(receipt(&answer), Some("accepted"));
     let by = answer.headers.as_ref().unwrap().get("Teatro-Peer").unwrap();
     assert_eq!(by.as_str(), token(&right.me));
-    assert!(eventually(|| async { ask(right.client, 4, Read {}).await == Ok((1, 0)) }).await);
+    assert!(eventually(|| async { ask(&right.client, 4, Read {}).await == Ok((1, 0)) }).await);
 
     let cease = Cease {
         interface: Fingerprint::interface::<TallyApi>(),

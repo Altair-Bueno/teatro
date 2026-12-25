@@ -206,7 +206,7 @@ async fn frames_whose_subject_names_no_sender_are_refused(#[future(awt)] nats: O
         let receipt = bump(&hostile, format!("{inbox}.{sender}"), 9).await;
         assert_eq!(receipt.as_deref(), Some("refused"), "{sender}");
     }
-    assert_eq!(ask(right.client, 9, Read {}).await, Ok((0, 0)));
+    assert_eq!(ask(&right.client, 9, Read {}).await, Ok((0, 0)));
 }
 
 /// A notice that a grain moved, from a silo that does not hold it, changes
@@ -219,7 +219,7 @@ async fn moved_notices_of_others_than_the_holder_are_ignored(#[future(awt)] nats
     let Some(server) = nats else { return };
     let (left, _right) = pair(&server).await;
     let one = Bump { by: 1, failures: 0 };
-    assert_eq!(ask(left.client, 5, one.clone()).await, Ok(1));
+    assert_eq!(ask(&left.client, 5, one.clone()).await, Ok(1));
     let hostile = server.connect().await;
     let mallory = mallory();
     let mut inbox = hostile.subscribe(listening(&mallory)).await.unwrap();
@@ -228,7 +228,7 @@ async fn moved_notices_of_others_than_the_holder_are_ignored(#[future(awt)] nats
     notice.insert("Teatro-Peer", token(&mallory));
     let receipt = send(&hostile, subject(&left.me, &mallory), notice).await;
     assert_eq!(receipt.as_deref(), Some("accepted"));
-    assert_eq!(ask(left.client, 5, one).await, Ok(2));
+    assert_eq!(ask(&left.client, 5, one).await, Ok(2));
     hostile.flush().await.unwrap();
     assert!(inbox.next().now_or_never().is_none());
 }
@@ -250,7 +250,7 @@ async fn users_cannot_send_as_another_silo() {
     );
     let receipt = bump(&hostile, subject(&right.me, &mallory()), 9).await;
     assert_eq!(receipt.as_deref(), Some("accepted"));
-    assert_eq!(ask(right.client, 9, Read {}).await, Ok((1, 0)));
+    assert_eq!(ask(&right.client, 9, Read {}).await, Ok((1, 0)));
 }
 
 /// A user cannot subscribe to the frames of another silo: the server
@@ -265,7 +265,7 @@ async fn users_cannot_read_another_silos_frames() {
     let mut overheard = hostile.subscribe(listening(&right.me)).await.unwrap();
     hostile.flush().await.unwrap();
     assert_eq!(
-        ask(left.client, 3, Bump { by: 1, failures: 0 }).await,
+        ask(&left.client, 3, Bump { by: 1, failures: 0 }).await,
         Ok(1)
     );
     let heard = tokio::time::timeout(RECEIPT, overheard.next()).await;

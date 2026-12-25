@@ -477,17 +477,17 @@ async fn grains_that_clear_themselves_leave_nothing_in_the_bucket_to_reload(
     let node = Box::pin(start(&server, plan)).await;
     let store = counters(&server).await;
     let bump = |by| Bump { by, failures: 0 };
-    assert_eq!(ask(node.client, 7, bump(2)).await, Ok(2));
+    assert_eq!(ask(&node.client, 7, bump(2)).await, Ok(2));
     assert!(holds_tally(&store, 7).await);
-    assert_eq!(ask(node.client, 7, Erase {}).await, Ok(2));
+    assert_eq!(ask(&node.client, 7, Erase {}).await, Ok(2));
     assert!(!holds_tally(&store, 7).await);
-    assert_eq!(ask(node.client, 7, bump(3)).await, Ok(5), "saved again");
+    assert_eq!(ask(&node.client, 7, bump(3)).await, Ok(5), "saved again");
     assert!(holds_tally(&store, 7).await);
-    assert_eq!(ask(node.client, 7, Erase {}).await, Ok(5));
+    assert_eq!(ask(&node.client, 7, Erase {}).await, Ok(5));
     assert!(!holds_tally(&store, 7).await);
     tokio::time::sleep(idle * 3).await;
     assert!(!holds_tally(&store, 7).await);
-    assert_eq!(ask(node.client, 7, Read {}).await, Ok((0, 0)));
+    assert_eq!(ask(&node.client, 7, Read {}).await, Ok((0, 0)));
 }
 
 /// A request that writes to the bucket.

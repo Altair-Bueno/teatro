@@ -459,7 +459,7 @@ pub fn key(n: usize) -> u32 {
 
 pub struct Rig {
     pub runtime: Runtime,
-    pub client: Client<Node>,
+    pub client: &'static Client<Node>,
 }
 
 impl Rig {
@@ -493,7 +493,7 @@ impl Rig {
         assert!(boot.start(node).is_ok(), "the binding refused a grain");
         Self {
             runtime,
-            client: Client::new(node),
+            client: Box::leak(Box::new(Client::new(node))),
         }
     }
 
@@ -511,7 +511,7 @@ macro_rules! verbs {
         pub struct $module;
 
         impl $module {
-            pub async fn ping(client: Client<Node>, key: u32, n: u64) {
+            pub async fn ping(client: &Client<Node>, key: u32, n: u64) {
                 let asked = client
                     .request(&GrainId::<$api>::new(key), Ping(n))
                     .await
@@ -519,11 +519,11 @@ macro_rules! verbs {
                 assert_eq!(asked.reply().await, Ok(n));
             }
 
-            pub async fn poke(client: Client<Node>, key: u32) {
+            pub async fn poke(client: &Client<Node>, key: u32) {
                 client.post(&GrainId::<$api>::new(key), Poke).await.unwrap();
             }
 
-            pub async fn read(client: Client<Node>, key: u32) -> u64 {
+            pub async fn read(client: &Client<Node>, key: u32) -> u64 {
                 let asked = client
                     .request(&GrainId::<$api>::new(key), Read)
                     .await
@@ -531,7 +531,7 @@ macro_rules! verbs {
                 asked.reply().await.unwrap()
             }
 
-            pub async fn hold(client: Client<Node>, key: u32, wait: Duration) {
+            pub async fn hold(client: &Client<Node>, key: u32, wait: Duration) {
                 let asked = client
                     .request(&GrainId::<$api>::new(key), Hold(wait))
                     .await
@@ -539,7 +539,7 @@ macro_rules! verbs {
                 assert!(asked.reply().await.is_ok());
             }
 
-            pub async fn pause(client: Client<Node>, key: u32, wait: Duration) {
+            pub async fn pause(client: &Client<Node>, key: u32, wait: Duration) {
                 let asked = client
                     .request(&GrainId::<$api>::new(key), Pause(wait))
                     .await
@@ -547,7 +547,7 @@ macro_rules! verbs {
                 assert!(asked.reply().await.is_ok());
             }
 
-            pub async fn read_all(client: Client<Node>, key: u32, count: usize) {
+            pub async fn read_all(client: &Client<Node>, key: u32, count: usize) {
                 let mut asking = Vec::with_capacity(count);
                 for _ in 0..count {
                     let asked = client
@@ -561,7 +561,7 @@ macro_rules! verbs {
                 }
             }
 
-            pub async fn ping_all(client: Client<Node>, key: u32, count: usize, from: u64) {
+            pub async fn ping_all(client: &Client<Node>, key: u32, count: usize, from: u64) {
                 let mut asking = Vec::with_capacity(count);
                 for n in from..from + u64::try_from(count).unwrap() {
                     let asked = client

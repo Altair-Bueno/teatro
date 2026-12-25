@@ -375,7 +375,7 @@ impl Drop for Tasks {
     }
 }
 
-async fn ask<M>(client: Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
+async fn ask<M>(client: &Client<Pool>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     WatcherApi: Accepts<M> + Decodes<M>,
@@ -414,7 +414,7 @@ fn changes(heard: &[Presence<KitPeer>]) -> Vec<Change> {
     changes
 }
 
-async fn heard(client: Client<Pool>, count: usize) -> Vec<Presence<KitPeer>> {
+async fn heard(client: &Client<Pool>, count: usize) -> Vec<Presence<KitPeer>> {
     for _ in 0..1000 {
         if ask(client, 3, Logged).await.unwrap().len() >= count {
             break;
@@ -448,7 +448,7 @@ async fn subscribers_hear_every_silo_join_and_leave_once(#[future(awt)] etcd: Op
     let _right_running: Running<Pool> = right_boot.start(right).unwrap();
     read(left, left_frames);
     read(right, right_frames);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let mut watched = false;
     for _ in 0..400 {
         if ask(left, 3, Watch).await == Ok(true) {
@@ -458,7 +458,7 @@ async fn subscribers_hear_every_silo_join_and_leave_once(#[future(awt)] etcd: Op
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(watched, "the watcher could not subscribe");
-    for (publisher, client) in publishers.into_iter().zip([left, right]) {
+    for (publisher, client) in publishers.into_iter().zip([left.clone(), right.clone()]) {
         tasks.0.push(tokio::spawn(publisher.publish(client)));
     }
     let _third = connect(THIRD, server.endpoint(), &cluster).await;

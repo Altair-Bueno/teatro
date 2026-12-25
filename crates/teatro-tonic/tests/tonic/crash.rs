@@ -329,7 +329,7 @@ async fn start_crashable(plan: Plan) -> (Started, Crash) {
     (starting.await.unwrap(), Crash { stop, stopped })
 }
 
-async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
+async fn ask<M>(client: &Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -342,7 +342,7 @@ where
 }
 
 /// The silo the directory says holds tally `key`, or would start it.
-async fn holder(client: Client<Node>, key: u32) -> Option<Peer> {
+async fn holder(client: &Client<Node>, key: u32) -> Option<Peer> {
     let encoded = Bytes::from(postcard::to_allocvec(&key).unwrap());
     let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, encoded);
     let awaiting = client
@@ -404,11 +404,11 @@ async fn crashed(server: EtcdServer) -> Crashed {
     };
     let (first, crash) = start_crashable(edge()).await;
     assert!(
-        eventually(|| async { holder(cloud.client, TALLY).await.is_some() }).await,
+        eventually(|| async { holder(&cloud.client, TALLY).await.is_some() }).await,
         "no silo advertised tallies"
     );
-    assert_eq!(ask(cloud.client, TALLY, Bump { by: 1 }).await, Ok(1));
-    assert_eq!(holder(cloud.client, TALLY).await, Some(first.me.clone()));
+    assert_eq!(ask(&cloud.client, TALLY, Bump { by: 1 }).await, Ok(1));
+    assert_eq!(holder(&cloud.client, TALLY).await, Some(first.me.clone()));
 
     crash.now().await;
 
@@ -417,7 +417,7 @@ async fn crashed(server: EtcdServer) -> Crashed {
         .post(&GrainId::<TallyApi>::new(TALLY), Bump { by: 2 })
         .await;
     assert!(sent.is_ok(), "the command was handed back");
-    assert_eq!(holder(cloud.client, TALLY).await, Some(first.me.clone()));
+    assert_eq!(holder(&cloud.client, TALLY).await, Some(first.me.clone()));
     Crashed {
         cloud,
         edge: first,
@@ -467,7 +467,7 @@ async fn commands_from_a_host_to_a_crashed_silo_nobody_replaces_are_reported_unr
         response_timeout: RESPONSE_TIMEOUT,
     })
     .await;
-    assert_eq!(ask(first.client, TALLY, Bump { by: 1 }).await, Ok(1));
+    assert_eq!(ask(&first.client, TALLY, Bump { by: 1 }).await, Ok(1));
     let (reports, mut losses) = unbounded_channel();
     let host = start(Plan {
         endpoint: server.endpoint().to_owned(),
@@ -477,7 +477,7 @@ async fn commands_from_a_host_to_a_crashed_silo_nobody_replaces_are_reported_unr
         response_timeout: HASTY,
     })
     .await;
-    let holds = || async { holder(host.client, TALLY).await == Some(first.me.clone()) };
+    let holds = || async { holder(&host.client, TALLY).await == Some(first.me.clone()) };
     assert!(eventually(holds).await, "the host does not see the claim");
 
     crash.now().await;
@@ -512,19 +512,19 @@ async fn commands_reach_the_silo_that_replaces_a_crashed_one(
 
     assert_ne!(second.me, crashed.edge.me);
     assert!(
-        eventually(|| async { ask(cloud, TALLY, Read).await == Ok(3) }).await,
+        eventually(|| async { ask(&cloud, TALLY, Read).await == Ok(3) }).await,
         "the command sent while the silo was down did not reach the next one: {:?}",
-        ask(cloud, TALLY, Read).await
+        ask(&cloud, TALLY, Read).await
     );
-    assert_eq!(holder(cloud, TALLY).await, Some(second.me.clone()));
+    assert_eq!(holder(&cloud, TALLY).await, Some(second.me.clone()));
     let sent = cloud
         .post(&GrainId::<TallyApi>::new(TALLY), Bump { by: 4 })
         .await;
     assert!(sent.is_ok(), "the command was handed back");
     assert!(
-        eventually(|| async { ask(cloud, TALLY, Read).await == Ok(7) }).await,
+        eventually(|| async { ask(&cloud, TALLY, Read).await == Ok(7) }).await,
         "{:?}",
-        ask(cloud, TALLY, Read).await
+        ask(&cloud, TALLY, Read).await
     );
     assert!(crashed.losses.try_recv().is_err(), "another frame was lost");
 }

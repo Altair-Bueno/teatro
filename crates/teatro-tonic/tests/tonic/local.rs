@@ -266,7 +266,7 @@ fn start_with(
     (me, Client::new(silo), losses)
 }
 
-async fn double(client: Client<Node>, value: u32) -> Result<u32, CallError> {
+async fn double(client: &Client<Node>, value: u32) -> Result<u32, CallError> {
     client
         .request_local(&GrainId::<DoublerApi>::new(1), Double(value))
         .await
@@ -291,7 +291,7 @@ async fn calls_reach_grains_on_other_silos() {
         .run_until(async {
             let (host, _, _losses) = start(&binding, None);
             let (_, client, _losses) = start(&binding, Some(host));
-            assert_eq!(double(client, 21).await, Ok(42));
+            assert_eq!(double(&client, 21).await, Ok(42));
         })
         .await;
 }
@@ -308,7 +308,7 @@ async fn calls_to_an_earlier_incarnation_wait_until_their_time_ran_out() {
             };
             let (_, client, _losses) = start_with(&binding, Some(earlier), HASTY);
             let asked = Instant::now();
-            let failed = double(client, 21).await;
+            let failed = double(&client, 21).await;
             assert!(
                 matches!(failed, Err(CallError::Refused(_) | CallError::NoReply)),
                 "{failed:?}"
@@ -325,7 +325,7 @@ async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
         .run_until(async {
             let (_, client, _losses) = start_with(&binding, Some(nobody()), HASTY);
             let asked = Instant::now();
-            let failed = double(client, 21).await;
+            let failed = double(&client, 21).await;
             assert!(
                 matches!(failed, Err(CallError::Refused(_) | CallError::NoReply)),
                 "{failed:?}"

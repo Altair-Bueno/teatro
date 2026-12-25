@@ -185,7 +185,7 @@ fn on_silo(config: &BenchConfig, rows: &mut Vec<Row>) {
 /// Start the reminder `name` of pinned grain `key`, due long after the
 /// benchmark ends.
 async fn start_reminder(
-    client: teatro_silo::Client<teatro_bench::on_silo::Node>,
+    client: &teatro_silo::Client<teatro_bench::on_silo::Node>,
     key: u32,
     name: &'static str,
 ) {
@@ -198,7 +198,7 @@ async fn start_reminder(
 
 /// Stop the reminder `name` of pinned grain `key`.
 async fn stop_reminder(
-    client: teatro_silo::Client<teatro_bench::on_silo::Node>,
+    client: &teatro_silo::Client<teatro_bench::on_silo::Node>,
     key: u32,
     name: &'static str,
 ) {
@@ -345,7 +345,7 @@ fn remote(config: &BenchConfig, rows: &mut Vec<Row>) {
 }
 
 async fn publish_all(
-    client: teatro_silo::Client<topic::Node>,
+    client: &teatro_silo::Client<topic::Node>,
     inbox: &mut topic::Inbox,
     subscribers: usize,
     count: u64,

@@ -296,7 +296,7 @@ async fn pair(etcd: Option<EtcdServer>, left_hosts: bool, right_hosts: bool) -> 
     })
 }
 
-async fn ask<S, M>(client: Client<S>, key: u32, msg: M) -> Result<M::Reply, CallError>
+async fn ask<S, M>(client: &Client<S>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     S: SharedRoute<TallyApi> + Silo<Cluster = Grpc>,
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
@@ -309,7 +309,7 @@ where
     awaiting.reply().await
 }
 
-async fn holder<S>(client: Client<S>, key: u32) -> Option<Peer>
+async fn holder<S>(client: &Client<S>, key: u32) -> Option<Peer>
 where
     S: SharedRoute<Dir> + Silo<Cluster = Grpc>,
 {
@@ -325,7 +325,7 @@ where
     }
 }
 
-async fn advertised(client: Client<Node>) -> bool {
+async fn advertised(client: &Client<Node>) -> bool {
     for _ in 0..400 {
         if holder(client, u32::MAX).await.is_some() {
             return true;
@@ -341,7 +341,7 @@ async fn calls_reach_grains_on_other_silos(#[future(awt)] etcd: Option<EtcdServe
     let Some(pair) = pair(etcd, false, true).await else {
         return;
     };
-    let (left, right) = (pair.left.client, pair.right.client);
+    let (left, right) = (&pair.left.client, &pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(left, 7, Bump { by: 2 }).await, Ok(2));
     assert_eq!(ask(left, 7, Bump { by: 3 }).await, Ok(5));
@@ -355,7 +355,7 @@ async fn grains_have_one_activation_across_silos(#[future(awt)] etcd: Option<Etc
     let Some(pair) = pair(etcd, true, true).await else {
         return;
     };
-    let (left, right) = (pair.left.client, pair.right.client);
+    let (left, right) = (&pair.left.client, &pair.right.client);
     assert!(advertised(left).await, "no silo advertised tallies");
     for key in 0..16 {
         let (from_left, from_right) = tokio::join!(
@@ -377,7 +377,7 @@ async fn drained_silos_hand_their_grains_over(#[future(awt)] etcd: Option<EtcdSe
     let Some(pair) = pair(etcd, true, true).await else {
         return;
     };
-    let (left, right) = (pair.left.client, pair.right.client);
+    let (left, right) = (&pair.left.client, &pair.right.client);
     let key = 3;
     assert!(advertised(left).await, "no silo advertised tallies");
     assert_eq!(ask(right, key, Bump { by: 4 }).await, Ok(4));
@@ -442,16 +442,16 @@ async fn silos_join_with_one_call_and_stop_listening_once_drained(
     let (left, left_peer, _) = joined(&server, ClusterConfig::default()).await;
     let (right, right_peer, _) = joined(&server, ClusterConfig::default()).await;
 
-    assert_eq!(ask(right.client(), 1, Bump { by: 2 }).await, Ok(2));
-    assert_eq!(ask(left.client(), 1, Bump { by: 3 }).await, Ok(5));
-    assert_eq!(holder(left.client(), 1).await, Some(right_peer.clone()));
+    assert_eq!(ask(&right.client(), 1, Bump { by: 2 }).await, Ok(2));
+    assert_eq!(ask(&left.client(), 1, Bump { by: 3 }).await, Ok(5));
+    assert_eq!(holder(&left.client(), 1).await, Some(right_peer.clone()));
 
     assert!(!is_free(&right_peer));
     assert!(right.drain(DrainConfig::default()).await.is_clean());
     assert!(is_free(&right_peer), "a drained silo still listens");
     // Each keeps its counts in its own memory.
-    assert_eq!(ask(left.client(), 1, Bump { by: 1 }).await, Ok(1));
-    assert_eq!(holder(left.client(), 1).await, Some(left_peer.clone()));
+    assert_eq!(ask(&left.client(), 1, Bump { by: 1 }).await, Ok(1));
+    assert_eq!(holder(&left.client(), 1).await, Some(left_peer.clone()));
     assert!(!is_free(&left_peer));
     assert!(left.drain(DrainConfig::default()).await.is_clean());
 }
@@ -469,14 +469,14 @@ async fn a_silo_that_joined_with_one_call_watches_its_lease(
         .build();
     let (silo, _, revoker) = joined(&server, config).await;
     let client = silo.client();
-    assert_eq!(ask(client, 1, Bump { by: 2 }).await, Ok(2));
-    assert_eq!(ask(client, 1, Read).await, Ok((2, 1)));
+    assert_eq!(ask(&client, 1, Bump { by: 2 }).await, Ok(2));
+    assert_eq!(ask(&client, 1, Read).await, Ok((2, 1)));
     revoker.revoke().await.unwrap();
     let fenced = Patience::builder()
         .within(Duration::from_secs(20))
         .every(Duration::from_millis(20))
         .build()
-        .eventually(|| async { ask(client, 1, Read).await != Ok((2, 1)) })
+        .eventually(|| async { ask(&client, 1, Read).await != Ok((2, 1)) })
         .await;
     assert!(fenced, "the silo did not hear that its lease ended");
 }

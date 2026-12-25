@@ -120,7 +120,7 @@ where
         Transmit(frame): Transmit<Buffer, Peer>,
         cx: &mut Cx<S, LinkApi<Buffer, Peer>>,
     ) -> Result<Result<(), Refused>, Infallible> {
-        let (silo, to) = (cx.silo(), *cx.id().key());
+        let (silo, to) = (cx.share_silo(), *cx.id().key());
         let (taken, answer) = oneshot::channel();
         let kept = frame.clone();
         let wire = self.peers.iter().find(|(peer, _)| *peer == to);
@@ -225,6 +225,7 @@ where
             let client = silo.client();
             let reading = async {
                 while let Some((from, frame, taken)) = self.0.recv().await {
+                    let client = client.clone();
                     tokio::spawn(async move {
                         let _sender_gone = taken.send(client.receive(from, frame).await);
                     });
@@ -282,7 +283,7 @@ teatro_silo::silo! {
     }
 }
 
-async fn add<S>(client: Client<S>, n: u32) -> Result<u32, CallError>
+async fn add<S>(client: &Client<S>, n: u32) -> Result<u32, CallError>
 where
     S: SharedRoute<CounterApi> + Silo<Cluster = <Mine as Backend>::Cluster>,
 {
@@ -324,9 +325,9 @@ async fn silos_join_with_parts_of_their_own_and_a_drain_ends_their_listeners() {
     let right = keeper.start(binding.clone()).unwrap();
     let left = caller.start(binding).unwrap();
 
-    assert_eq!(add(left.client(), 2).await, Ok(2));
-    assert_eq!(add(right.client(), 3).await, Ok(5));
-    assert_eq!(add(left.client(), 1).await, Ok(6));
+    assert_eq!(add(&left.client(), 2).await, Ok(2));
+    assert_eq!(add(&right.client(), 3).await, Ok(5));
+    assert_eq!(add(&left.client(), 1).await, Ok(6));
 
     assert!(!to_right.is_closed());
     assert!(right.drain(DrainConfig::default()).await.is_clean());

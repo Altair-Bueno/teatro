@@ -72,9 +72,9 @@ pub(crate) async fn pair(server: &Server, left_hosts: bool) -> (Started, Started
 async fn calls_reach_grains_on_other_silos(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let (left, right) = pair(&server, false).await;
-    assert_eq!(ask(left.client, 7, bump(2)).await, Ok(2));
-    assert_eq!(ask(left.client, 7, bump(3)).await, Ok(5));
-    assert_eq!(ask(right.client, 7, Read {}).await, Ok((5, 0)));
+    assert_eq!(ask(&left.client, 7, bump(2)).await, Ok(2));
+    assert_eq!(ask(&left.client, 7, bump(3)).await, Ok(5));
+    assert_eq!(ask(&right.client, 7, Read {}).await, Ok((5, 0)));
 }
 
 #[rstest]
@@ -87,7 +87,7 @@ async fn one_way_messages_reach_other_silos(#[future(awt)] nats: Option<Server>)
         .post(&GrainId::<TallyApi>::new(8), bump(3))
         .await;
     assert!(sent.is_ok(), "the message was not delivered");
-    assert!(eventually(|| async { ask(right.client, 8, Read {}).await == Ok((3, 0)) }).await);
+    assert!(eventually(|| async { ask(&right.client, 8, Read {}).await == Ok((3, 0)) }).await);
 }
 
 #[rstest]
@@ -97,15 +97,15 @@ async fn grains_have_one_activation_across_silos(#[future(awt)] nats: Option<Ser
     let (left, right) = pair(&server, true).await;
     for key in 0..16 {
         let (from_left, from_right) = tokio::join!(
-            ask(left.client, key, bump(1)),
-            ask(right.client, key, bump(1))
+            ask(&left.client, key, bump(1)),
+            ask(&right.client, key, bump(1))
         );
         assert!(
             from_left.is_ok() && from_right.is_ok(),
             "{from_left:?} {from_right:?}"
         );
-        assert_eq!(ask(left.client, key, Read {}).await, Ok((2, 0)));
-        assert_eq!(ask(right.client, key, Read {}).await, Ok((2, 0)));
+        assert_eq!(ask(&left.client, key, Read {}).await, Ok((2, 0)));
+        assert_eq!(ask(&right.client, key, Read {}).await, Ok((2, 0)));
     }
 }
 
@@ -114,17 +114,17 @@ async fn grains_have_one_activation_across_silos(#[future(awt)] nats: Option<Ser
 async fn one_way_messages_follow_grains_whose_silo_went_away(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let (left, right) = pair(&server, true).await;
-    assert_eq!(ask(right.client, 4, bump(1)).await, Ok(1));
-    assert_eq!(ask(left.client, 4, Read {}).await, Ok((1, 0)));
+    assert_eq!(ask(&right.client, 4, bump(1)).await, Ok(1));
+    assert_eq!(ask(&left.client, 4, Read {}).await, Ok((1, 0)));
     let gone = right.me.clone();
     right.vanish().await;
-    forget(left.client, gone, 4).await;
+    forget(&left.client, gone, 4).await;
     let sent = left
         .client
         .post(&GrainId::<TallyApi>::new(4), bump(3))
         .await;
     assert!(sent.is_ok(), "the message was refused");
-    assert!(eventually(|| async { ask(left.client, 4, Read {}).await == Ok((4, 0)) }).await);
+    assert!(eventually(|| async { ask(&left.client, 4, Read {}).await == Ok((4, 0)) }).await);
 }
 
 #[rstest]
@@ -153,7 +153,7 @@ async fn one_way_messages_to_a_silo_that_crashed_wait_until_their_time_ran_out(
         },
     ))
     .await;
-    assert_eq!(ask(right.client, 4, bump(1)).await, Ok(1));
+    assert_eq!(ask(&right.client, 4, bump(1)).await, Ok(1));
     let gone = right.me.clone();
     right.vanish().await;
     let claim = Claim::<Bytes, Peer>::new(
@@ -199,7 +199,7 @@ async fn calls_to_silos_that_went_away_are_refused_early(#[future(awt)] nats: Op
     right.vanish().await;
     let asked = Instant::now();
     assert_eq!(
-        ask(left.client, 3, bump(1)).await,
+        ask(&left.client, 3, bump(1)).await,
         Err(CallError::Refused(Refusal::Other))
     );
     assert!(
@@ -217,11 +217,11 @@ async fn calls_to_silos_that_went_away_are_refused_early(#[future(awt)] nats: Op
 async fn calls_to_remembered_silos_that_went_away_fail_early(#[future(awt)] nats: Option<Server>) {
     let Some(server) = nats else { return };
     let (left, right) = pair(&server, false).await;
-    assert_eq!(ask(left.client, 5, bump(1)).await, Ok(1));
+    assert_eq!(ask(&left.client, 5, bump(1)).await, Ok(1));
     right.vanish().await;
     let asked = Instant::now();
     assert_eq!(
-        ask(left.client, 5, bump(1)).await,
+        ask(&left.client, 5, bump(1)).await,
         Err(CallError::Refused(Refusal::Other))
     );
     assert!(
@@ -323,7 +323,7 @@ async fn links_recover_from_losing_nats(#[future(awt)] nats: Option<Server>) {
         return;
     };
     let (left, right) = pair(&server, false).await;
-    assert_eq!(ask(left.client, 5, bump(1)).await, Ok(1));
+    assert_eq!(ask(&left.client, 5, bump(1)).await, Ok(1));
     server.crash().await;
     let to = GrainId::<TallyApi>::new(5);
     assert!(
@@ -333,9 +333,9 @@ async fn links_recover_from_losing_nats(#[future(awt)] nats: Option<Server>) {
     tokio::time::sleep(Duration::from_millis(200)).await;
     server.restart().await;
     assert!(
-        eventually(|| async { ask(left.client, 5, bump(0)).await == Ok(1) }).await,
+        eventually(|| async { ask(&left.client, 5, bump(0)).await == Ok(1) }).await,
         "{:?}",
-        ask(right.client, 5, Read {}).await
+        ask(&right.client, 5, Read {}).await
     );
 }
 
@@ -374,16 +374,16 @@ async fn calls_to_a_fenced_silo_wait_for_the_next_activation(#[future(awt)] nats
         },
     ))
     .await;
-    assert!(eventually(|| async { ask(left.client, 3, bump(1)).await == Ok(1) }).await);
+    assert!(eventually(|| async { ask(&left.client, 3, bump(1)).await == Ok(1) }).await);
     right.fencer().fence();
     let asked = Instant::now();
-    assert_eq!(ask(left.client, 3, bump(1)).await, Ok(2));
+    assert_eq!(ask(&left.client, 3, bump(1)).await, Ok(2));
     assert!(
         asked.elapsed() >= Duration::from_millis(20),
         "the call was not refused: {:?}",
         asked.elapsed()
     );
-    assert_eq!(ask(left.client, 3, Read {}).await, Ok((2, 0)));
+    assert_eq!(ask(&left.client, 3, Read {}).await, Ok((2, 0)));
 }
 
 #[rstest]
@@ -451,7 +451,7 @@ async fn replies_for_an_earlier_incarnation_never_answer_a_call(
         }
     };
     let asked = Instant::now();
-    let (napped, ()) = tokio::join!(ask(left.client, 3, Nap { millis: 500 }), stale);
+    let (napped, ()) = tokio::join!(ask(&left.client, 3, Nap { millis: 500 }), stale);
     assert_eq!(napped, Ok(()));
     assert!(
         asked.elapsed() >= Duration::from_millis(400),

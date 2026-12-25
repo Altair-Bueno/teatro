@@ -465,7 +465,7 @@ fn on_two_executors<F: Future<Output = ()>>(workers: usize, scenario: impl FnOnc
     });
 }
 
-async fn ask<I, M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
+async fn ask<I, M>(client: &Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     Node: teatro_silo::Route<I>,
     I: Accepts<M> + teatro::GrainInterface<Key = u32>,
@@ -500,7 +500,8 @@ fn a_described_silo_runs_on_two_executors() {
         let binding = Cores(Tokio::new(fast.handle().clone()));
         let running = described.start(binding).unwrap();
         let gauge = GrainId::<GaugeApi>::new(1);
-        let asked = running.client().request_local(&gauge, Read { raw: 2 });
+        let client = running.client();
+        let asked = client.request_local(&gauge, Read { raw: 2 });
         let Ok(awaiting) = asked.await else {
             panic!("the silo hosts gauges");
         };
@@ -533,7 +534,8 @@ fn a_described_silo_can_keep_its_grains_on_one_of_two_executors() {
         let binding = Cores(Tokio::new(fast.handle().clone()));
         let running = still.start(binding).unwrap();
         let sensor = GrainId::<SensorApi>::new(1);
-        let asked = running.client().request_local(&sensor, Measure { raw: 2 });
+        let client = running.client();
+        let asked = client.request_local(&sensor, Measure { raw: 2 });
         let Ok(awaiting) = asked.await else {
             panic!("the silo hosts sensors");
         };
@@ -552,7 +554,7 @@ fn grains_on_the_two_executors_call_each_other() {
         let raws = 0..KEYS * ROUNDS;
         let asked = raws
             .clone()
-            .map(|raw| ask::<GaugeApi, _>(silo.client, raw % KEYS, Read { raw }));
+            .map(|raw| ask::<GaugeApi, _>(&silo.client, raw % KEYS, Read { raw }));
         let readings: Vec<_> = join_all(asked)
             .await
             .into_iter()
@@ -569,7 +571,7 @@ fn grains_on_the_two_executors_call_each_other() {
         let each_once_per_key = (1..=ROUNDS).flat_map(|read| (0..KEYS).map(move |_| read));
         assert!(reads.into_iter().eq(each_once_per_key));
         for gauge in 0..KEYS {
-            let surveyed = ask::<SensorApi, _>(silo.client, 0, Survey { gauge }).await;
+            let surveyed = ask::<SensorApi, _>(&silo.client, 0, Survey { gauge }).await;
             assert_eq!(surveyed, Ok(ROUNDS));
         }
     });
@@ -592,7 +594,7 @@ fn a_grain_blocking_its_thread_holds_up_none_on_the_runtime() {
             .await
             .unwrap();
         blocked.await.unwrap();
-        let counts = (0..8).map(|key| ask::<GaugeApi, _>(silo.client, key, Count));
+        let counts = (0..8).map(|key| ask::<GaugeApi, _>(&silo.client, key, Count));
         assert_eq!(join_all(counts).await, [Ok(0); 8]);
         release
             .send(())
@@ -607,7 +609,7 @@ fn a_turn_hands_heavy_work_to_another_runtime_and_keeps_its_state() {
         for jobs in 1..=3 {
             let numbers = vec![jobs; 100];
             assert_eq!(
-                ask::<CruncherApi, _>(silo.client, 0, Crunch { numbers }).await,
+                ask::<CruncherApi, _>(&silo.client, 0, Crunch { numbers }).await,
                 Ok(Crunched {
                     sum: jobs * 100,
                     jobs,

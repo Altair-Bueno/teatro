@@ -182,14 +182,14 @@ fn start(config: SiloConfig, pool: PoolConfig) -> (Client<Mines>, Running<Mines>
 }
 
 async fn work<T: Send + 'static>(
-    mut client: Client<Mines>,
+    client: &Client<Mines>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, CallError> {
-    Blocking::blocking(&mut client, work).await
+    Blocking::blocking(&mut client.clone(), work).await
 }
 
 async fn mine(
-    client: Client<Mines>,
+    client: &Client<Mines>,
     key: u32,
     began: UnboundedSender<()>,
     work: impl FnOnce() -> u32 + Send + 'static,
@@ -247,7 +247,7 @@ async fn as_many_pieces_of_work_run_at_once_as_the_pool_has_members() {
     let (client, _running) = start(SiloConfig::default(), pool(2, Capacity::Unbounded));
     let (events, heard) = unbounded_channel();
     let [(a, one), (b, two), (c, three)] = [0, 1, 2].map(|n| held(n, &events));
-    let dug = join3(work(client, a), work(client, b), work(client, c));
+    let dug = join3(work(&client, a), work(&client, b), work(&client, c));
     let (dug, ()) = join(dug, steer(heard, [one, two, three])).await;
     assert_eq!(dug, (Ok(0), Ok(1), Ok(2)));
 }
@@ -260,7 +260,7 @@ async fn as_many_pieces_of_work_run_at_once_on_a_local_silo_too() {
         let (client, _running) = Quarry::start(binding, pool(2, Capacity::Unbounded));
         let (events, heard) = unbounded_channel();
         let [(a, one), (b, two), (c, three)] = [0, 1, 2].map(|n| held(n, &events));
-        let [mut first, mut second, mut third] = [client; 3];
+        let [mut first, mut second, mut third] = [client.clone(), client.clone(), client];
         let dug = join3(
             Blocking::blocking(&mut first, a),
             Blocking::blocking(&mut second, b),
@@ -288,7 +288,7 @@ async fn grains_answer_while_work_holds_its_thread() {
         release.send(()).unwrap();
     };
     let (began, _turns) = unbounded_channel();
-    let (dug, ()) = join(mine(client, 1, began, piece), steer).await;
+    let (dug, ()) = join(mine(&client, 1, began, piece), steer).await;
     assert_eq!(dug, Ok(0));
 }
 
@@ -297,10 +297,10 @@ async fn work_that_panics_gives_no_reply_and_the_pool_goes_on() {
     let (client, _running) = start(SiloConfig::default(), pool(1, Capacity::Unbounded));
     // A `()` too, which an empty reply could be taken for.
     assert_eq!(
-        work(client, || panic!("as the test wants")).await,
+        work(&client, || panic!("as the test wants")).await,
         Err::<(), _>(CallError::NoReply)
     );
-    assert_eq!(work(client, || 3).await, Ok(3));
+    assert_eq!(work(&client, || 3).await, Ok(3));
 }
 
 /// Nobody waits for room, as the response timeout is zero.
@@ -312,13 +312,13 @@ async fn work_that_finds_the_mailbox_full_is_told_so() {
     let (client, _running) = start(config, pool(1, Capacity::ONE));
     let (events, mut heard) = unbounded_channel();
     let (piece, release) = held(0, &events);
-    let mut running = pin!(work(client, piece));
+    let mut running = pin!(work(&client, piece));
     let started = join(poll_immediate(&mut running), heard.recv()).await;
     assert_eq!(started, (None, Some(Event::Started(0))));
 
-    let mut queued = pin!(work(client, || 1));
+    let mut queued = pin!(work(&client, || 1));
     assert_eq!(poll_immediate(&mut queued).await, None);
-    let refused = work(client, || 2).await;
+    let refused = work(&client, || 2).await;
     assert_eq!(refused, Err(CallError::Refused(Refusal::Full)));
 
     release.send(()).unwrap();
@@ -339,7 +339,7 @@ async fn work_may_outlast_the_response_timeout() {
         tokio::time::sleep(Duration::from_millis(5)).await;
         release.send(()).unwrap();
     };
-    assert_eq!(join(work(client, piece), steer).await, (Ok(0), ()));
+    assert_eq!(join(work(&client, piece), steer).await, (Ok(0), ()));
 }
 
 /// The clock moves only when the test moves it, as a runtime with blocking
@@ -358,9 +358,9 @@ async fn queued_work_whose_message_expired_is_refused_but_not_as_full() {
             tokio::time::advance(TTL).await;
             release.send(()).unwrap();
         };
-        join(mine(client, 1, began, second), expire).await.0
+        join(mine(&client, 1, began, second), expire).await.0
     };
-    let (dug, late) = join(work(client, first), late).await;
+    let (dug, late) = join(work(&client, first), late).await;
     assert_eq!(
         (dug, late),
         (Ok(0), Err(CallError::Refused(Refusal::Other)))
@@ -388,8 +388,8 @@ async fn drains_wait_for_turns_that_await_running_and_queued_work() {
         assert_eq!(ended, [Event::Ended(0), Event::Started(1), Event::Ended(1)]);
     };
     let digs = async {
-        let first = mine(client, 1, began.clone(), first);
-        let second = mine(client, 2, began.clone(), second);
+        let first = mine(&client, 1, began.clone(), first);
+        let second = mine(&client, 2, began.clone(), second);
         join(first, second).await
     };
     assert_eq!(join(digs, steer).await, ((Ok(0), Ok(1)), ()));
@@ -414,7 +414,7 @@ async fn drains_wait_for_running_and_queued_work_of_clients() {
         assert_eq!(ended, [Event::Ended(0), Event::Started(1), Event::Ended(1)]);
     };
     // Polled in this order, so both are in the mailbox before `steer` hears.
-    let digs = join(work(client, first), work(client, second));
+    let digs = join(work(&client, first), work(&client, second));
     assert_eq!(join(digs, steer).await, ((Ok(0), Ok(1)), ()));
 }
 
@@ -439,7 +439,7 @@ async fn a_stop_leaves_work_that_began_running() {
         assert!(heard.try_recv().is_err(), "the work ended");
     };
     // Polled in this order, so both are in the mailbox before `stop` hears.
-    let digs = join(work(client, first), work(client, second));
+    let digs = join(work(&client, first), work(&client, second));
     let queued = Err(CallError::Refused(Refusal::Other));
     let (dug, ()) = join(digs, stop).await;
     assert_eq!(dug, (Err(CallError::NoReply), queued));

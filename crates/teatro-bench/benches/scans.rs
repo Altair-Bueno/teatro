@@ -208,7 +208,7 @@ where
 
 /// Keep the table of a grain with one reminder, not due for long, for each of
 /// the grains `from..to`.
-async fn fill(client: Client<Node>, from: u32, to: u32) {
+async fn fill(client: &Client<Node>, from: u32, to: u32) {
     let reminder = GrainId::<SetReminderApi<ChimeApi, ChimeMail>>::new((
         GrainId::new(u32::MAX),
         ReminderName::new("chime"),
@@ -252,7 +252,7 @@ struct Cost {
 
 /// Read every table, `limit` at a time, as a look does that finds nothing
 /// due.
-async fn look(client: Client<Node>, limit: NonZeroUsize) -> Cost {
+async fn look(client: &Client<Node>, limit: NonZeroUsize) -> Cost {
     let scanner = GrainId::<ScanApi<Tables>>::new(());
     let thread = spent(ClockId::ThreadCPUTime);
     let process = spent(ClockId::ProcessCPUTime);
@@ -275,7 +275,7 @@ async fn look(client: Client<Node>, limit: NonZeroUsize) -> Cost {
     }
 }
 
-async fn measure(store: &str, client: Client<Node>, config: &BenchConfig) -> Vec<Vec<String>> {
+async fn measure(store: &str, client: &Client<Node>, config: &BenchConfig) -> Vec<Vec<String>> {
     let mut rows = Vec::new();
     let mut filled = 0;
     for &tables in &config.scanned {
@@ -323,7 +323,7 @@ fn main() {
             .unwrap();
         let store = TursoStore::new(Postcard, &TursoConfig::default());
         let node = node(binding, Some(database), &store);
-        measure("turso", Client::new(node), &config).await
+        measure("turso", &Client::new(node), &config).await
     });
     rows.extend(on_a_thread(async |binding| {
         let Some(server) = teatro_fixtures::nats().await else {
@@ -335,7 +335,7 @@ fn main() {
             .await
             .unwrap();
         let node = node(binding, None, &store);
-        measure("nats", Client::new(node), &config).await
+        measure("nats", &Client::new(node), &config).await
     }));
     let head = ["scan", "pages", "elapsed", "thread", "process"];
     println!("{}", table(&head, &rows));

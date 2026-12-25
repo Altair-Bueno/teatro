@@ -137,7 +137,7 @@ const GUESTS: u8 = 32;
 const LINGERING: u32 = 32;
 
 /// Greet guests until one is refused.
-async fn greet_until_refused(client: Client<Inn>, first: u8) -> CallError {
+async fn greet_until_refused(client: &Client<Inn>, first: u8) -> CallError {
     for key in (0..GUESTS).cycle().skip(first.into()) {
         let greeted = match client
             .request(&GrainId::<GuestApi>::new(key.into()), Greet)
@@ -168,7 +168,7 @@ async fn stopped_silos_drop_grains_on_every_thread_and_refuse_every_client() {
         ),
     }));
     let running = boot.start(silo).unwrap();
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let (dropping, drops) = mpsc::channel();
     let kept = (0..=LINGERING).map(|key| {
         let trace = Trace(dropping.clone());
@@ -186,7 +186,10 @@ async fn stopped_silos_drop_grains_on_every_thread_and_refuse_every_client() {
         .await
         .unwrap();
     let callers: Vec<_> = (0..8)
-        .map(|first| tokio::spawn(greet_until_refused(client, first)))
+        .map(|first| {
+            let client = client.clone();
+            tokio::spawn(async move { greet_until_refused(&client, first).await })
+        })
         .collect();
     let window = DrainConfig::builder()
         .window(Some(Duration::from_secs(1)))
