@@ -27,20 +27,24 @@ use core::time::Duration;
 use hashbrown::HashMap;
 use rstest::rstest;
 use teatro::CallError;
+use teatro::system::CallId;
 use teatro::system::Continuation;
 use teatro::system::Frame;
 use teatro::system::IngressApi;
 use teatro::system::IngressApiRequest;
 use teatro::system::Kind;
+use teatro::system::Receive;
 use teatro::system::Respond;
 
 use super::decline;
 use super::respond;
 use super::took;
+use crate::Client;
 use crate::Declined;
 use crate::activator::model::NOW;
 use crate::activator::model::Node;
 use crate::activator::model::node_with_aside;
+use crate::activator::model::node_with_ends;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo as _;
@@ -625,4 +629,32 @@ fn a_reply_handed_back_leaves_once_in_a_frame(#[case] events: &[Event]) {
     };
     assert_eq!((world.copies, world.drains), (1, heard));
     assert_eq!(world.finish(), None);
+}
+
+/// A call whose answer brought the reply gives its turn at a full grain back
+/// although the silo has no room yet for the reply.
+#[test]
+fn a_call_gives_its_turn_back_before_its_reply_has_room() {
+    let (silo, mut ends) = node_with_ends(NOW);
+    let filler = Receive {
+        from: PEER,
+        frame: frame(Kind::Send),
+    };
+    let filler = Envelope::new((), filler.into(), Sink::ignore(), None);
+    let queued = silo
+        .network()
+        .is_some_and(|network| Wires::try_send(&network.overflow, filler).is_ok());
+    assert!(queued, "the filler found no room");
+    let mut call = frame(Kind::Call(CALL));
+    call.header.leave = Some(Duration::from_secs(1));
+    let reply = frame(Kind::Reply(CALL));
+    let mut settling = Box::pin(Client::new(silo).settle_answered_local(PEER, call, reply));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert_eq!(settling.as_mut().poll(&mut cx), Poll::Pending);
+    let own = CallId {
+        origin: None,
+        id: CALL,
+    };
+    assert_eq!(Wires::try_recv(&mut ends.turns), Some((own, false)));
+    assert!(Wires::try_recv(&mut ends.overflow).is_some());
 }

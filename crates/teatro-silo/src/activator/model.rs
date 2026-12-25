@@ -33,6 +33,7 @@ use core::time::Duration;
 
 use hashbrown::HashMap;
 use rstest::rstest;
+use teatro::system::CallId;
 use teatro::system::ClaimNumber;
 use teatro::system::IngressApi;
 
@@ -138,17 +139,33 @@ pub(crate) fn node_at(now: Duration) -> &'static Node {
     node_with_aside(now).0
 }
 
+type Ingress = Inbox<IngressApi<Vec<u8>, u8>, Node>;
+
+/// The far ends of what a silo writes, each with room for one at a time.
+pub(crate) struct Ends {
+    /// What the silo hands to its ingress itself.
+    pub(crate) aside: Ingress,
+    /// The frames that found the ingress's mailbox full.
+    pub(crate) overflow: Ingress,
+    /// The turns given back, each with whether it was lost.
+    pub(crate) turns: <Wires as Channels>::Receiver<(CallId<u8>, bool)>,
+}
+
 /// A silo whose clock stands at `now`, and what it hands to its ingress itself,
 /// for which there is room for one at a time.
-pub(crate) fn node_with_aside(
-    now: Duration,
-) -> (&'static Node, Inbox<IngressApi<Vec<u8>, u8>, Node>) {
+pub(crate) fn node_with_aside(now: Duration) -> (&'static Node, Ingress) {
+    let (node, ends) = node_with_ends(now);
+    (node, ends.aside)
+}
+
+/// A silo whose clock stands at `now`, and the far ends of what it writes.
+pub(crate) fn node_with_ends(now: Duration) -> (&'static Node, Ends) {
     let (alarm, _) = Wires::channel(Capacity::ONE);
-    let (landing, _, _) = crate::cluster::Landing::open(Capacity::ONE);
+    let (landing, _, turns) = crate::cluster::Landing::open(Capacity::ONE);
     let (serving, _) = Wires::channel(Capacity::ONE);
     let (outlasted, _) = Wires::channel(Capacity::ONE);
     let (aside, handed) = Wires::channel(Capacity::ONE);
-    let (overflow, _) = Wires::channel(Capacity::ONE);
+    let (overflow, overflowing) = Wires::channel(Capacity::ONE);
     let node = Box::leak(Box::new(Node {
         binding: Still(now),
         config: SiloConfig::default(),
@@ -172,7 +189,12 @@ pub(crate) fn node_with_aside(
             overflow,
         }),
     }));
-    (node, handed)
+    let ends = Ends {
+        aside: handed,
+        overflow: overflowing,
+        turns,
+    };
+    (node, ends)
 }
 
 /// A silo without a network.
