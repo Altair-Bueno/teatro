@@ -70,7 +70,6 @@ pub use crate::dispatch::Pick;
 pub use crate::dispatch::Reads;
 pub use crate::dispatch::Respond;
 #[doc(hidden)]
-#[doc(hidden)]
 pub use crate::dispatch::Writes;
 use crate::grain::Activated;
 use crate::grain::GrainId;
