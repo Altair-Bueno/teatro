@@ -109,11 +109,10 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
 
 pin_project_lite::pin_project! {
     /// The future of a reply, as [`Awaiting::reply`] describes it, which
-    /// [`LocalCaller`](teatro::LocalCaller) and [`Caller`](teatro::Caller)
-    /// give on every silo.
+    /// [`LocalCaller`](teatro::LocalCaller) gives on every silo.
     ///
-    /// It is `Send` on a [`SharedSilo`](crate::SharedSilo), whichever of the
-    /// two gave it. Once it gave the reply it stays pending.
+    /// It is `Send` on a [`SharedSilo`](crate::SharedSilo). Once it gave the
+    /// reply it stays pending.
     ///
     /// # Examples
     ///

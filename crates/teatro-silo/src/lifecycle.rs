@@ -148,7 +148,7 @@
 //! ## Outcomes of calls
 //!
 //! In a cluster, the outcome of a
-//! [`CallInto`](teatro::messaging::CallInto) goes to the grain's next silo.
+//! [`LocalCallInto`](teatro::messaging::LocalCallInto) goes to the grain's next silo.
 //! Where no other silo hosts the grain, as on the last one of a cluster or
 //! without a network, it starts the grain here again when the grain retired
 //! for the drain or was not active. The drain has it retire once
@@ -200,7 +200,7 @@
 //!
 //! Before it waits for pinned and stateless grains, the silo stops taking
 //! one-way messages from its peers for them, a
-//! [`CallInto`](teatro::messaging::CallInto) included, so that a busy peer
+//! [`LocalCallInto`](teatro::messaging::LocalCallInto) included, so that a busy peer
 //! cannot hold up the drain. Just before it returns, it refuses outcomes of
 //! calls too. Calls go on being served. Once the drain ended the
 //! [tasks beside the silo](#tasks-beside-the-silo), a listener among them, peers

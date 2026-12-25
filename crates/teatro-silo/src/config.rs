@@ -425,7 +425,7 @@ pub struct ClusterConfig {
     /// are also bounded by what an unbounded channel of the binding holds,
     /// such as `N` values on embassy, so that every place can come back.
     ///
-    /// The outcome of a [`CallInto`](teatro::CallInto) takes a place too, but
+    /// The outcome of a [`LocalCallInto`](teatro::LocalCallInto) takes a place too, but
     /// does not count here, so that no answer waits behind messages, nor a
     /// message behind answers. Outcomes to all peers together are bounded by
     /// an unbounded channel of their own, and one waits only while as many as
@@ -569,7 +569,7 @@ pub struct HostConfig {
     pub idle: Option<Duration>,
     /// Mailbox of each activation or pinned grain. While it is full, senders
     /// wait for room; those on other silos do so there, but for outcomes
-    /// of a [`CallInto`](teatro::CallInto) and what is
+    /// of a [`LocalCallInto`](teatro::LocalCallInto) and what is
     /// [offered](ClusterConfig::offers), which wait here. While the silo drains,
     /// it also bounds how many messages to a virtual grain are taken in
     /// while its activation retires, the others' senders waiting for room

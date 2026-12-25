@@ -399,7 +399,7 @@
 //!   messages on through a bounded channel, give it room for the burst or count
 //!   what it refuses. On embassy, unbounded channels are bounded too.
 //!
-//! The outcome of a [`call_into`](teatro::messaging::CallInto) answered on this
+//! The outcome of a [`call_into`](teatro::messaging::LocalCallInto) answered on this
 //! silo waits until the binding has room for a task to carry it. It is given up
 //! for want of room only when neither a pinned grain here nor the ingress of a
 //! silo in a cluster takes it either, and only on a binding that bounds its

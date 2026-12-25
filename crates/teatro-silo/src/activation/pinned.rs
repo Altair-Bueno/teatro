@@ -686,7 +686,7 @@ pub(super) mod shared {
 
     /// Host the silo's pool for work that holds its thread, which grains and
     /// clients hand it through
-    /// [`Blocking`](teatro::messaging::Blocking); a silo routes
+    /// [`LocalBlocking`](teatro::messaging::LocalBlocking); a silo routes
     /// [`BlockingApi`] to it. The page of
     /// [messages](teatro::messaging#work-that-holds-its-thread) says how to use
     /// it, and what it holds up on embassy.

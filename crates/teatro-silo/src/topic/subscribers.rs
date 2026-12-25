@@ -18,7 +18,6 @@ use futures_util::stream::FuturesUnordered;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Caller;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
@@ -44,7 +43,6 @@ use teatro::system::StreamApi;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
 use teatro::system::SubscribersApi;
-use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::Unsubscribe;
 
@@ -499,50 +497,6 @@ where
         };
         async move {
             let outcome = replied(LocalCaller::call(self, &subscribers, unsubscribe)).await;
-            outcome.map_err(|error| Undelivered::new((), error))
-        }
-    }
-}
-
-impl<S, I, T, J, R> Subscriptions<T, J, R> for Cx<S, I>
-where
-    S: Silo + Sync,
-    I: GrainInterface,
-    T: Topic<Key: Send + Sync>,
-    J: Receives<R> + GrainInterface<Key: Send, Placement: Remote>,
-    R: Delivery<T, Context: Send>,
-    Self: Send
-        + Caller<SubscribersApi<T, J, R>, Subscribe<J::Key, R::Context>>
-        + Caller<SubscribersApi<T, J, R>, Unsubscribe<J::Key>>,
-{
-    fn subscribe(
-        &mut self,
-        stream: &T::Key,
-        subscriber: &GrainId<J>,
-        context: R::Context,
-    ) -> impl Future<Output = Result<(), Undelivered<R::Context>>> + Send {
-        let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream.clone());
-        let subscribe = Subscribe {
-            subscriber: subscriber.key().clone(),
-            context: context.clone(),
-        };
-        async move {
-            let outcome = replied(Caller::call(self, &subscribers, subscribe)).await;
-            outcome.map_err(|error| Undelivered::new(context, error))
-        }
-    }
-
-    fn unsubscribe(
-        &mut self,
-        stream: &T::Key,
-        subscriber: &GrainId<J>,
-    ) -> impl Future<Output = Result<(), Undelivered<()>>> + Send {
-        let subscribers = GrainId::<SubscribersApi<T, J, R>>::new(stream.clone());
-        let unsubscribe = Unsubscribe {
-            subscriber: subscriber.key().clone(),
-        };
-        async move {
-            let outcome = replied(Caller::call(self, &subscribers, unsubscribe)).await;
             outcome.map_err(|error| Undelivered::new((), error))
         }
     }
