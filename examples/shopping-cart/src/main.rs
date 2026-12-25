@@ -26,6 +26,7 @@ use teatro_silo::lifecycle::Running;
 use teatro_silo::part::Pinned;
 use teatro_silo::part::SiloOf;
 use teatro_silo::part::Stored;
+use teatro_silo::silo::Client;
 use teatro_tokio::Tokio;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
@@ -74,6 +75,26 @@ async fn start(path: &str) -> Result<Running<SiloOf<Node>>, Box<dyn Error + Send
     Ok(node.start(Tokio::current()?)?)
 }
 
+/// Show the shop on `listener` until Ctrl-C.
+async fn serve(
+    client: Client<SiloOf<Node>>,
+    listener: TcpListener,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let router = web::router(client).await?;
+    info!(address = %listener.local_addr()?, "Shop open");
+
+    // On Ctrl-C the server takes no new requests and finishes those it has.
+    axum::serve(listener, router)
+        .with_graceful_shutdown(async {
+            // If the signal cannot be waited for, close the shop.
+            if let Err(error) = ctrl_c().await {
+                error!(%error, "cannot wait for Ctrl-C");
+            }
+        })
+        .await?;
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     tracing_subscriber::fmt()
@@ -90,23 +111,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         fs::create_dir_all(directory)?;
     }
     let running = start(DATABASE).await?;
-    let router = web::router(running.client()).await?;
-
-    let address = listener.local_addr()?;
-    info!(%address, "Shop open");
-
-    // On Ctrl-C the server takes no new requests and finishes those it has.
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            // If the signal cannot be waited for, close the shop.
-            if let Err(error) = ctrl_c().await {
-                error!(%error, "cannot wait for Ctrl-C");
-            }
-        })
-        .await?;
+    // Nothing between here and the drain may return.
+    let served = serve(running.client(), listener).await;
 
     // Draining lets every grain finish and save before the program ends.
     let drained = running.drain(DrainConfig::default()).await;
+    served?;
     if !drained.is_clean() {
         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
     }
