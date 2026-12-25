@@ -1195,7 +1195,9 @@ where
                 after: scan.cursor().map(|cursor| cursor.as_bytes().to_vec()),
                 limit: scan.limit(),
             };
-            let scanned = LocalOnSilo::<DatabaseApi, ScanRows>::call_on_silo(cx, &(), rows)
+            let scanned = cx
+                .grain::<DatabaseApi>(())
+                .scan(rows)
                 .await
                 .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
             Ok(store.page(&scan, scanned))
@@ -1276,7 +1278,9 @@ where
         let store = &*self;
         async move {
             let row = store.row(cx)?;
-            let stored = LocalOnSilo::<DatabaseApi, LoadRow>::call_on_silo(cx, &(), LoadRow(row))
+            let stored = cx
+                .grain::<DatabaseApi>(())
+                .load(LoadRow(row))
                 .await
                 .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
             store.decode(stored)
@@ -1304,7 +1308,9 @@ where
                 value,
                 expected,
             };
-            let outcome = LocalOnSilo::<DatabaseApi, SaveRow>::call_on_silo(cx, &(), save)
+            let outcome = cx
+                .grain::<DatabaseApi>(())
+                .save(save)
                 .await
                 .map_err(|unanswered| StoreError::Database(unanswered.into()))?;
             Ok(Saved { grain, outcome })
@@ -1327,7 +1333,8 @@ where
         async move {
             let row = store.row(cx)?;
             let clear = ClearRow { row, expected };
-            LocalOnSilo::<DatabaseApi, ClearRow>::call_on_silo(cx, &(), clear)
+            cx.grain::<DatabaseApi>(())
+                .clear(clear)
                 .await
                 .map_err(|unanswered| StoreError::Database(unanswered.into()))
         }
