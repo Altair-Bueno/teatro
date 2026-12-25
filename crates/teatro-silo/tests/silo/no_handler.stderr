@@ -30,7 +30,7 @@ note: required for `Lamp` to implement `Dispatch<Cx<NodeSilo, LampApi>, Responde
   --> tests/silo/no_handler.rs:12:8
    |
 11 | #[derive(Clone, Default, teatro::Dispatch)]
-   |                          --------------------- type parameter would need to implement `Dispatch<Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
+   |                          ---------------- type parameter would need to implement `Dispatch<Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
 12 | struct Lamp;
    |        ^^^^
    = note: this error originates in the macro `teatro_silo::silo` which comes from the expansion of the attribute macro `teatro::interface` (in Nightly builds, run with -Z macro-backtrace for more info)
@@ -67,7 +67,7 @@ note: required for `Lamp` to implement `Dispatch<Cx<NodeSilo, LampApi>, Responde
   --> tests/silo/no_handler.rs:12:8
    |
 11 | #[derive(Clone, Default, teatro::Dispatch)]
-   |                          --------------------- type parameter would need to implement `Dispatch<Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
+   |                          ---------------- type parameter would need to implement `Dispatch<Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
 12 | struct Lamp;
    |        ^^^^
    = note: required for `VirtualJob<Lamp, NodeSilo>` to implement `teatro_silo::flavor::Job<Local>`
