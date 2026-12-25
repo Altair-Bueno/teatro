@@ -9,6 +9,7 @@ use core::pin::Pin;
 use core::time::Duration;
 
 use duplicate::duplicate;
+use duplicate::duplicate_item;
 use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainInterface;
@@ -315,19 +316,26 @@ impl<T: 'static, C: Channels> Carries<T, C> for Local {
     }
 }
 
-impl<T: Send + 'static, C: SendChannels> Carries<T, C> for Shared {
+/// What a job of [`Shared`] runs as when its grain has only [`LocalDispatch`],
+/// as the virtual grains of the engine do. It runs turns as [`Local`] does, and
+/// waits for room as [`Shared`] does: where any silo may run the job, the
+/// compiler knows no other way of waiting to be `Send`.
+pub(crate) enum Moving {}
+
+#[duplicate_item(carrier; [Shared]; [Moving])]
+impl<T: Send + 'static, C: SendChannels> Carries<T, C> for carrier {
     fn reserve(sender: &C::Sender<T>) -> impl Future<Output = Option<C::Permit<'_, T>>> {
         C::reserve_send(sender)
     }
 }
 
-/// A flavour that runs the turns of `G` on silos `S`: through
-/// [`LocalDispatch`] for [`Local`], and through [`Dispatch`] for [`Shared`].
+/// What runs the turns of `G` on silos `S`: through [`LocalDispatch`] for
+/// [`Local`] and [`Moving`], and through [`Dispatch`] for [`Shared`].
 ///
 /// Its futures say nothing of `Send`, and need not: where the flavour is
 /// known, which is wherever a task is made, the compiler sees through them to
-/// those of [`Dispatch`], which are.
-pub(crate) trait Runs<G: Grain, S: Silo>: Flavor {
+/// those of [`Dispatch`], which are, or to those of the handlers.
+pub(crate) trait Runs<G: Grain, S: Silo>: 'static {
     /// The requests `G` takes.
     type Mailbox: From<<G::Interface as GrainInterface>::Request> + 'static;
 
@@ -355,7 +363,8 @@ pub(crate) trait Runs<G: Grain, S: Silo>: Flavor {
     ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Mailbox>>;
 }
 
-impl<G, S: Silo> Runs<G, S> for Local
+#[duplicate_item(runner; [Local]; [Moving])]
+impl<G, S: Silo> Runs<G, S> for runner
 where
     G: LocalDispatch<Cx<S, <G as Grain>::Interface>, Responder<S, <G as Grain>::Interface>>,
 {

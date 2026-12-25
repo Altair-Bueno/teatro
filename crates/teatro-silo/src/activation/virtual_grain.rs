@@ -364,7 +364,7 @@ where
 }
 
 /// The task of one activation of a virtual grain `G`.
-struct Activation<G: Grain, S: Route<Of<G>>> {
+pub(crate) struct Activation<G: Grain, S: Route<Of<G>>> {
     silo: &'static S,
     key: Key<G>,
     inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
@@ -566,8 +566,7 @@ pub trait HostsVirtual<S: Silo, F: Flavor>: Sized {
 
 impl<F, G, S> HostsVirtual<S, F> for G
 where
-    F: Runs<G, S, Mailbox = Mail<Of<G>, S>>
-        + Activates<Of<G>, S>
+    F: Activates<Of<G>, S>
         + Makes<Activation<G, S>>
         + Reaches<Of<G>, S, Mail<Of<G>, S>>
         + Crosses<S>
