@@ -15,6 +15,7 @@ use rstest::rstest;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro_core::CallError;
+use teatro_core::Refusal;
 use teatro_core::runtime::Codec;
 use teatro_core::runtime::Decode;
 use teatro_core::runtime::Encode;
@@ -77,7 +78,7 @@ fn frame(trace: Option<TraceContext>) -> Frame<Vec<u8>, u32> {
             interface: Fingerprint::from(11),
             version: 12,
             message: Fingerprint::from(13),
-            kind: Kind::NoReply(14, CallError::Refused),
+            kind: Kind::NoReply(14, CallError::Refused(Refusal::Other)),
             ttl: Some(Duration::new(15, 16)),
             waits: Some(Duration::new(17, 18)),
             leave: Some(Duration::new(19, 20)),

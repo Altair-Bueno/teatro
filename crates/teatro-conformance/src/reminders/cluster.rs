@@ -7,6 +7,7 @@ use teatro::CallError;
 use teatro::GrainId;
 use teatro::Interfaces as _;
 use teatro::Message;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Load;
 use teatro::system::ReminderName;
@@ -62,7 +63,7 @@ where
     let reminder = GrainId::<CounterFront>::new((GrainId::new(key), ReminderName::new(name)));
     let reply = match client.request_local(&reminder, msg).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
+        Err(_) => Err(CallError::Refused(Refusal::Other)),
     };
     assert_eq!(reply, Ok(()), "the reminder grain did not answer");
 }
@@ -331,7 +332,7 @@ pub(crate) async fn reminders_stored<B: Binding>(client: Client<Kit<B>>, key: u3
     let table = GrainId::<StoreApi<Reminders<CounterApi, CounterMail>>>::new(GrainId::new(key));
     let loaded = match client.request_local(&table, Load::new()).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
+        Err(_) => Err(CallError::Refused(Refusal::Other)),
     };
     assert!(loaded.is_ok(), "the reminder grains' store did not answer");
     loaded.is_ok_and(|loaded| loaded.is_some())
@@ -342,7 +343,7 @@ pub(crate) async fn clock_slots<B: Binding>(client: Client<Kit<B>>) -> Result<us
     let clock = GrainId::<ClockApi<Local>>::new(());
     match client.request_local(&clock, Slots).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
+        Err(_) => Err(CallError::Refused(Refusal::Other)),
     }
 }
 

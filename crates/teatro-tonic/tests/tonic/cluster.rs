@@ -32,6 +32,7 @@ use teatro::OnSilo;
 use teatro::Outcome;
 use teatro::Pinned;
 use teatro::Query;
+use teatro::Refusal;
 use teatro::SiloOnly;
 use teatro::Virtual;
 use teatro::runtime::Also;
@@ -949,7 +950,7 @@ where
     let awaiting = client
         .request(&GrainId::<TallyApi>::new(key), msg)
         .await
-        .map_err(|_| CallError::Refused)?;
+        .map_err(|_| CallError::Refused(Refusal::Other))?;
     awaiting.reply().await
 }
 
@@ -965,7 +966,7 @@ async fn advertised(client: Client<Node>, asking: &Peer) -> bool {
             .await
         {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(CallError::Refused),
+            Err(_) => Err(CallError::Refused(Refusal::Other)),
         };
         if matches!(found, Ok(Located::At(_))) {
             return true;
@@ -1105,7 +1106,7 @@ async fn frames_for_an_earlier_incarnation_are_refused() {
     );
     let failed = ask(left, 3, Bump { by: 1 }).await;
     assert!(
-        matches!(failed, Err(CallError::Refused | CallError::NoReply)),
+        matches!(failed, Err(CallError::Refused(_) | CallError::NoReply)),
         "{failed:?}"
     );
     assert_eq!(ask(right, 3, Read).await, Ok((0, 1)));
@@ -1320,7 +1321,7 @@ async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
     let asked = Instant::now();
     let failed = ask(left, 3, Bump { by: 1 }).await;
     assert!(
-        matches!(failed, Err(CallError::Refused | CallError::NoReply)),
+        matches!(failed, Err(CallError::Refused(_) | CallError::NoReply)),
         "{failed:?}"
     );
     assert!(asked.elapsed() >= HASTY / 2, "{:?}", asked.elapsed());
@@ -1551,7 +1552,10 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply() {
         assert!(right.post(&to, Bump { by: 1 }).await.is_ok());
     }
     let asked = Instant::now();
-    assert_eq!(ask(left, 1, Bump { by: 10 }).await, Err(CallError::Refused));
+    assert_eq!(
+        ask(left, 1, Bump { by: 10 }).await,
+        Err(CallError::Refused(Refusal::Other))
+    );
     assert!(asked.elapsed() > HASTY / 2, "{:?}", asked.elapsed());
     assert_eq!(napping.await.unwrap(), Err(CallError::NoReply));
     let handled = || async { ask(right, 1, Read).await.map(|(count, _)| count) };

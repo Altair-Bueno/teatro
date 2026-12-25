@@ -12,6 +12,7 @@ use futures_util::StreamExt as _;
 use rstest::rstest;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::runtime::Encode as _;
 use teatro::runtime::Fingerprint;
 use teatro::system::DirectoryApi;
@@ -132,7 +133,10 @@ async fn callers_wait_while_the_only_host_drains(server: &Server, shares: impl F
     let ((), waited) = tokio::join!(right.leave(), async {
         assert!(eventually(|| async { !hosted().await }).await);
         let asked = Instant::now();
-        assert_eq!(ask(left.client, 2, bump(1)).await, Err(CallError::Refused));
+        assert_eq!(
+            ask(left.client, 2, bump(1)).await,
+            Err(CallError::Refused(Refusal::Other))
+        );
         asked.elapsed()
     });
     assert_eq!(napping.reply().await, Ok(()));
@@ -141,7 +145,10 @@ async fn callers_wait_while_the_only_host_drains(server: &Server, shares: impl F
         "{waited:?}"
     );
     let asked = Instant::now();
-    assert_eq!(ask(left.client, 3, bump(1)).await, Err(CallError::Refused));
+    assert_eq!(
+        ask(left.client, 3, bump(1)).await,
+        Err(CallError::Refused(Refusal::Other))
+    );
     assert!(
         asked.elapsed() < RESPONSE_TIMEOUT / 2,
         "{:?}",

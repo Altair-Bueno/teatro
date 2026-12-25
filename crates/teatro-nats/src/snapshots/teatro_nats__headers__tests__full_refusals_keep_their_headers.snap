@@ -1,0 +1,12 @@
+---
+source: crates/teatro-nats/src/headers.rs
+expression: lines.concat()
+---
+Teatro-Correlation: 4
+Teatro-Error: refused
+Teatro-Interface: 0000000000000000
+Teatro-Key: 
+Teatro-Kind: no-reply
+Teatro-Message: ffffffffffffffff
+Teatro-Refusal: full
+Teatro-Version: 0

@@ -7,6 +7,7 @@ use teatro::CallError;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::Receives;
+use teatro::Refusal;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
 use teatro::system::Line;
@@ -127,7 +128,7 @@ impl<F> Delivery<F> {
             encode::<BufferOf<S>, _, _>(&network.codec, &key, network.frame(silo))
         });
         let (Some(channel), Some(key)) = (channel, key) else {
-            return Err(CallError::Refused);
+            return Err(CallError::Refused(Refusal::Other));
         };
         let line = Line {
             interface: Fingerprint::interface::<J>(),
@@ -142,7 +143,7 @@ impl<F> Delivery<F> {
             answer,
         });
         let Some(deleted) = asked.await else {
-            return Err(CallError::Refused);
+            return Err(CallError::Refused(Refusal::Other));
         };
         told::<S, _>(deleted).await.map_err(CallError::from)
     }

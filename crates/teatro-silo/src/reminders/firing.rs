@@ -237,7 +237,7 @@ impl<I: GrainInterface, Q: Clone> Reminders<I, Q> {
         let (delivered, ran) = match outcome {
             Ok(Acknowledgement::Handled) => (true, true),
             Ok(Acknowledgement::Failed) => (false, true),
-            Err(CallError::Refused) => (false, false),
+            Err(CallError::Refused(_)) => (false, false),
             Err(CallError::NoReply) => return Change::Nothing,
         };
         let Some(entry) = self

@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Continuation;
 use teatro::system::Delist;
@@ -146,10 +147,10 @@ fn frames_keep_their_encoding() {
         Kind::Send,
         Kind::Call(1),
         Kind::Reply(1),
-        Kind::NoReply(1, CallError::Refused),
+        Kind::NoReply(1, CallError::Refused(Refusal::Other)),
         Kind::NoReply(1, CallError::NoReply),
         Kind::Outcome,
-        Kind::NoOutcome(CallError::Refused),
+        Kind::NoOutcome(CallError::Refused(Refusal::Other)),
         Kind::NoOutcome(CallError::NoReply),
         Kind::Moved,
     ]

@@ -340,7 +340,7 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
         }
     );
     assert!(
-        matches!(added, Err(CallError::Refused | CallError::NoReply)),
+        matches!(added, Err(CallError::Refused(_) | CallError::NoReply)),
         "{added:?}"
     );
     assert!(

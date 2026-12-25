@@ -78,6 +78,7 @@ use super::Node;
 use super::Peer;
 use super::Postcard;
 use super::RESPONSE_TIMEOUT;
+use super::Refusal;
 use super::RegistryApi;
 use super::Reports;
 use super::Running;
@@ -777,10 +778,10 @@ async fn an_answer_that_is_no_reply_to_its_call_completes_no_call() {
     let mut tricked = Vec::new();
     for kind in [
         Kind::Reply(awaited),
-        Kind::NoReply(awaited, CallError::Refused),
+        Kind::NoReply(awaited, CallError::Refused(Refusal::Other)),
         Kind::Moved,
         Kind::Outcome,
-        Kind::NoOutcome(CallError::Refused),
+        Kind::NoOutcome(CallError::Refused(Refusal::Other)),
         Kind::Send,
         Kind::Call(awaited),
     ] {
@@ -860,7 +861,7 @@ async fn callers_hear_soon_why_a_border_did_not_take_their_message() {
     for (why, learnt, loss) in [
         (
             NotTaken::Refused("denied"),
-            CallError::Refused,
+            CallError::Refused(Refusal::Other),
             Loss::Refused,
         ),
         (NotTaken::Unknown, CallError::NoReply, Loss::Lost),
@@ -899,7 +900,7 @@ async fn a_draining_border_is_asked_again_at_a_pace_until_the_deadline() {
         }
     };
     assert!(
-        matches!(learnt, Err(CallError::Refused | CallError::NoReply)),
+        matches!(learnt, Err(CallError::Refused(_) | CallError::NoReply)),
         "{learnt:?}"
     );
     let most = HASTY.as_millis() / pace.as_millis() + 1;

@@ -11,6 +11,7 @@ use core::time::Duration;
 use futures_util::future::join;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
@@ -114,7 +115,7 @@ pub(crate) async fn reply<B: Binding, T: 'static>(
 ) -> Result<T, CallError> {
     match asked {
         Some(awaiting) => awaiting.reply().await,
-        None => Err(CallError::Refused),
+        None => Err(CallError::Refused(Refusal::Other)),
     }
 }
 
@@ -337,7 +338,7 @@ pub async fn activations_fenced_while_starting_serve_nothing<H: Harness>(binding
     running.fencer().fence();
     let counted = count(right, STARTING).await;
     assert!(
-        matches!(counted, Err(CallError::Refused | CallError::NoReply)),
+        matches!(counted, Err(CallError::Refused(_) | CallError::NoReply)),
         "{counted:?}"
     );
     drop(release);
@@ -346,7 +347,7 @@ pub async fn activations_fenced_while_starting_serve_nothing<H: Harness>(binding
         None => Ok(0),
     };
     assert!(
-        matches!(added, Err(CallError::Refused | CallError::NoReply)),
+        matches!(added, Err(CallError::Refused(_) | CallError::NoReply)),
         "{added:?}"
     );
     assert!(
@@ -391,7 +392,10 @@ pub async fn fences_pass_full_mailboxes<H: Harness>(binding: H::Binding) {
     let asked = asking.poll(&mut Context::from_waker(Waker::noop()));
     assert!(asked.is_pending(), "the activator was not asked");
     running.fencer().fence();
-    assert_eq!(count(right, 12).await, Err(CallError::Refused));
+    assert_eq!(
+        count(right, 12).await,
+        Err(CallError::Refused(Refusal::Other))
+    );
 }
 
 /// A fenced activation serves the requests and one-way messages queued

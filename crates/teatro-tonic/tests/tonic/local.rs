@@ -24,6 +24,7 @@ use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::Stateless;
 use teatro::Worker;
 use teatro::runtime::Fingerprint;
@@ -278,7 +279,7 @@ async fn double(client: Client<Node>, value: u32) -> Result<u32, CallError> {
     client
         .request_local(&GrainId::<DoublerApi>::new(1), Double(value))
         .await
-        .map_err(|_undelivered| CallError::Refused)?
+        .map_err(|_undelivered| CallError::Refused(Refusal::Other))?
         .reply()
         .await
 }
@@ -318,7 +319,7 @@ async fn calls_to_an_earlier_incarnation_wait_until_their_time_ran_out() {
             let asked = Instant::now();
             let failed = double(client, 21).await;
             assert!(
-                matches!(failed, Err(CallError::Refused | CallError::NoReply)),
+                matches!(failed, Err(CallError::Refused(_) | CallError::NoReply)),
                 "{failed:?}"
             );
             assert!(asked.elapsed() >= HASTY / 2, "{:?}", asked.elapsed());
@@ -335,7 +336,7 @@ async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
             let asked = Instant::now();
             let failed = double(client, 21).await;
             assert!(
-                matches!(failed, Err(CallError::Refused | CallError::NoReply)),
+                matches!(failed, Err(CallError::Refused(_) | CallError::NoReply)),
                 "{failed:?}"
             );
             assert!(asked.elapsed() >= HASTY / 2, "{:?}", asked.elapsed());

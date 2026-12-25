@@ -12,6 +12,7 @@ use futures_util::future::join3;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Continuation;
 use teatro::system::Kind;
@@ -365,7 +366,7 @@ pub async fn drains_do_not_tell_of_firings_for_a_grain_that_does_not_load<H: Har
         let received = dock.right.receive_local(LEFT, firing).await;
         assert_eq!(received, Ok(()), "the ingress refused the firing");
         let reported = Fingerprint::message::<Reported>();
-        let refused = Kind::NoOutcome(CallError::Refused);
+        let refused = Kind::NoOutcome(CallError::Refused(Refusal::Other));
         let mut outcome = raw::<CounterApi>(UNREADABLE, reported, refused, Vec::new());
         outcome.continuation = Some(Continuation {
             interface: Fingerprint::interface::<CounterApi>(),

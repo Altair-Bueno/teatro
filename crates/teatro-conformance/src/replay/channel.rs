@@ -23,6 +23,7 @@ use teatro::GrainId;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::system::Append;
 use teatro::system::Attempt;
 use teatro::system::DEFAULT_FRAME_LIMIT;
@@ -1082,7 +1083,7 @@ pub async fn a_failing_log_tells_what_it_stored<H: Harness>(binding: H::Binding)
     let life = books.start::<H>(Terms::of(LEFT));
     books.store([Storing::Fail, Storing::Unheard]);
     let refused = life.send(KEY, Enter(1, How::Save)).await;
-    assert_eq!(refused, Err(CallError::Refused));
+    assert_eq!(refused, Err(CallError::Refused(Refusal::Other)));
     life.enter([2, 3]).await;
     books.holds(0).await;
     assert_eq!(books.told(), (Vec::from([2, 3]), Vec::new()));
@@ -1181,7 +1182,7 @@ pub async fn a_silo_without_a_wall_clock_stores_nothing_that_expires<H: Harness>
         ..Terms::of(LEFT)
     });
     let refused = life.send(KEY, Fleeting(1)).await;
-    assert_eq!(refused, Err(CallError::Refused));
+    assert_eq!(refused, Err(CallError::Refused(Refusal::Other)));
     life.enter([2]).await;
     books.holds(0).await;
     assert_eq!(books.told(), (Vec::from([2]), Vec::new()));
@@ -1244,7 +1245,7 @@ pub async fn a_full_line_refuses_the_next_message<H: Harness>(binding: H::Bindin
     assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
     let relief = books.reading.pausing().await;
     let refused = life.send(KEY, Enter(2, How::Save)).await;
-    assert_eq!(refused, Err(CallError::Refused));
+    assert_eq!(refused, Err(CallError::Refused(Refusal::Other)));
     assert_eq!(life.send(OTHER, Enter(3, How::Save)).await, Ok(()));
     books.holds(1).await;
     drop(relief);

@@ -14,6 +14,7 @@ use futures_util::future::join;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::system::Loss;
 use teatro::system::Undeliverable;
 use teatro_silo::Binding;
@@ -230,7 +231,7 @@ async fn queued_for_a_grain_that_cannot_start<H: Harness>(binding: H::Binding, k
     }
     let asked = right.request_local(&grain, Add(1)).await.ok();
     drop(release);
-    assert_eq!(reply(asked).await, Err(CallError::Refused));
+    assert_eq!(reply(asked).await, Err(CallError::Refused(Refusal::Other)));
     let reported = eventually(
         &binding,
         || async move { count(right, REFUSED).await == Ok(2) },
@@ -494,7 +495,13 @@ pub async fn drains_of_a_lone_silo_give_up_what_a_refused_save_left<H: Harness>(
     let ended = join(answers, running.drain(DrainConfig::default()));
     let ended = in_time(silo.binding(), "the drain of a lone silo", ended).await;
     let ((answers, waited), drained) = ended;
-    assert_eq!(answers, (Err(CallError::NoReply), Err(CallError::Refused)));
+    assert_eq!(
+        answers,
+        (
+            Err(CallError::NoReply),
+            Err(CallError::Refused(Refusal::Other))
+        )
+    );
     let cut_short = Drained {
         cut_short: true,
         ..Drained::default()
@@ -640,7 +647,7 @@ pub async fn requests_behind_a_refused_save_outlast_activations_that_never_start
     drop(release);
     assert_eq!(
         reply(first).await,
-        Err(CallError::Refused),
+        Err(CallError::Refused(Refusal::Other)),
         "the activation that could not load the grain gives up its queue"
     );
     assert_eq!(reply(second).await, Ok(100));

@@ -31,6 +31,7 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::Remote;
 use teatro::Stateless;
 use teatro::Virtual;
@@ -1651,7 +1652,7 @@ pub async fn drains_are_cut_short_by_calls_no_silo_takes<H: Harness>(binding: H:
     })
     .await;
     assert!(asked.is_some(), "the call was refused at once");
-    assert_eq!(reply(asked).await, Err(CallError::Refused));
+    assert_eq!(reply(asked).await, Err(CallError::Refused(Refusal::Other)));
     assert_eq!(drained, cut_short(0));
 }
 
@@ -1756,7 +1757,10 @@ async fn drained_while_reminders_retire<H: Harness>(
             let due = silo.request_local(&reminders, Due).await;
             assert!(due.is_ok(), "the retiring grain was not told");
             drop(release);
-            assert_eq!(reply(due.ok()).await, Err(CallError::Refused));
+            assert_eq!(
+                reply(due.ok()).await,
+                Err(CallError::Refused(Refusal::Other))
+            );
         } else {
             drop(release);
         }

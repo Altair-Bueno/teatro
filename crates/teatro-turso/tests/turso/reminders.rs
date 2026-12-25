@@ -21,6 +21,7 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::NoReply;
+use teatro::Refusal;
 use teatro::Virtual;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
@@ -258,7 +259,7 @@ impl Tower {
         let awaiting = Client::new(self)
             .request_local(&reminder, start)
             .await
-            .map_err(|_| CallError::Refused)
+            .map_err(|_| CallError::Refused(Refusal::Other))
             .unwrap();
         assert_eq!(awaiting.reply().await, Ok(()), "the reminder was refused");
     }
@@ -268,7 +269,7 @@ impl Tower {
         let awaiting = Client::new(self)
             .request_local(&gong, Struck { n })
             .await
-            .map_err(|_| CallError::Refused)
+            .map_err(|_| CallError::Refused(Refusal::Other))
             .unwrap();
         awaiting.reply().await.unwrap()
     }

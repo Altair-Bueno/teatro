@@ -166,14 +166,19 @@
 //!
 //! # What a failure means
 //!
-//! You learn whether a message may have run, and not why it failed.
-//! `Silo::undelivered` tells the silo why a one-way message was lost.
+//! You learn whether a message may have run and, of one that did not, whether
+//! the reason was a grain without room. `Silo::undelivered` tells the silo why
+//! a one-way message was lost.
 //!
 //! | You get                | It ran                                | What to do                              |
 //! | ---------------------- | ------------------------------------- | --------------------------------------- |
 //! | [`CallError::Refused`] | no, nor will it                       | send it again if it still matters       |
 //! | [`CallError::NoReply`] | perhaps                               | send it again only if twice is harmless |
 //! | [`Undelivered`]        | see its [`error`](Undelivered::error) | the same; it holds the message          |
+//!
+//! To decide whether to send it again, ask [`CallError::never_ran`] instead of
+//! comparing with one value: it holds whatever the [`Refusal`] says. A
+//! [`Refusal::Full`] adds that waiting before sending again helps.
 //!
 //! [`Undelivered`] can come at once, or after a wait: for room at the grain,
 //! for a silo to host it during a drain, or for the link to another silo to
@@ -186,9 +191,10 @@
 //! A message that must take effect once although it is sent twice needs an id
 //! of your own, by which its receiver recognises it.
 //!
-//! The answer is the same wherever the grain lives, but it is the word of the
-//! silo that hosts it. A silo outside your cluster may claim that it refused a
-//! call which ran.
+//! Whether it may have run is told the same wherever the grain lives, but it
+//! is the word of the silo that hosts it. A silo outside your cluster may claim
+//! that it refused a call which ran. Why it was refused is told only as far as
+//! whoever carries the answer says it.
 //!
 //! In a handler, turn a failed call into the failure of the turn: `?` makes a
 //! [`NoReply`] of a [`CallError`]. It is never passed on as `Refused`, since
@@ -237,7 +243,8 @@ impl<M> Undelivered<M> {
 
     /// Whether the message may have run.
     ///
-    /// [`CallError::Refused`] means that it did not and never will.
+    /// [`CallError::Refused`] means that it did not and never will, and
+    /// [`CallError::never_ran`] says whether this is one.
     /// [`CallError::NoReply`] means that nobody can tell, as when the link to
     /// another silo never said whether it took a one-way message.
     pub const fn error(&self) -> CallError {
@@ -297,17 +304,40 @@ pub enum CallError {
     /// The call never ran and never will, so it is safe to make it again. For
     /// example, its grain had no room, no silo could host it, or it expired
     /// before its turn.
-    Refused,
+    Refused(Refusal),
     /// The call may have run. Its turn failed, its reply was lost or late, or
     /// nobody can tell whether it reached its grain. In doubt it is this one.
     /// Make the call again only if it may run twice.
     NoReply,
 }
 
+impl CallError {
+    /// Whether the call certainly never ran and never will, whatever refused
+    /// it. This is what decides whether it is safe to make it again.
+    #[must_use]
+    pub const fn never_ran(self) -> bool {
+        matches!(self, Self::Refused(_))
+    }
+}
+
+/// Why a call was [refused](CallError::Refused). Either way it never ran and
+/// never will.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Refusal {
+    /// The grain, or the persistent channel that keeps its messages, had no
+    /// room for it until the sender's time ran out. Waiting before sending
+    /// again helps.
+    Full,
+    /// Anything else, which includes that nobody said that it was for want of
+    /// room, as of a full ingress or executor of a peer, or of an older peer.
+    Other,
+}
+
 impl fmt::Display for CallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Refused => "call refused",
+            Self::Refused(Refusal::Full) => "call refused: no room",
+            Self::Refused(Refusal::Other) => "call refused",
             Self::NoReply => "no reply",
         })
     }

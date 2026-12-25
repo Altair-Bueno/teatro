@@ -21,6 +21,7 @@ use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Query;
+use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -289,7 +290,7 @@ async fn advertised(client: Client<Node>) -> bool {
             .await
         {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(CallError::Refused),
+            Err(_) => Err(CallError::Refused(Refusal::Other)),
         };
         if matches!(found, Ok(Located::At(_))) {
             return true;

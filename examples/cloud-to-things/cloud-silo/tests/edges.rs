@@ -48,6 +48,7 @@ use etcd_client::ConnectOptions;
 use rstest::rstest;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Loss;
 use teatro::system::Publish;
@@ -588,12 +589,15 @@ async fn an_edge_does_nothing_but_what_its_certificate_is_granted(
             ..certify(&other, identity)
         };
         let two = (2, world.two.port);
-        let nothing = (Err(CallError::Refused), Err(CallError::Refused));
+        let nothing = (
+            Err(CallError::Refused(Refusal::Other)),
+            Err(CallError::Refused(Refusal::Other)),
+        );
 
         // The control: the cloud's certificate reaches the device, though not
         // an installation, which the cloud's border exports to nobody.
         let (installation, device) = intrude(&cloud, &world.border, two).await;
-        assert_eq!(installation, Err(CallError::Refused));
+        assert_eq!(installation, Err(CallError::Refused(Refusal::Other)));
         assert!(device.is_ok(), "{device:?}");
 
         assert_eq!(intrude(&one, &world.border, two).await, nothing);
@@ -659,7 +663,10 @@ async fn an_edge_added_or_moved_while_the_cloud_runs_is_reached(#[future(awt)] e
     };
     Box::pin(together(&server, async |mut world| {
         let mut three = world.edge(3, 0).await;
-        assert_eq!(world.power(3).await, Err(CallError::Refused));
+        assert_eq!(
+            world.power(3).await,
+            Err(CallError::Refused(Refusal::Other))
+        );
 
         let taken = EdgeSpec::new(
             "edge-3",

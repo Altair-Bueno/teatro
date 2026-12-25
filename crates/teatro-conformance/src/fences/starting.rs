@@ -153,7 +153,7 @@ pub async fn leftovers_given_up_while_cut_off_are_reported<H: Harness>(binding: 
     assert_eq!(reply(plodding).await, Err(CallError::NoReply));
     let asked = reply(asked).await;
     assert!(
-        matches!(asked, Err(CallError::Refused | CallError::NoReply)),
+        matches!(asked, Err(CallError::Refused(_) | CallError::NoReply)),
         "{asked:?}"
     );
     let reported = eventually(&binding, || async move {

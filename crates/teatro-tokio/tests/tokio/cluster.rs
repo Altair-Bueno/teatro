@@ -32,6 +32,7 @@ use teatro::LifecycleApi;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
+use teatro::Refusal;
 use teatro::Settled;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
@@ -293,7 +294,7 @@ where
     let awaiting = client
         .request(&GrainId::<TallyApi>::new(key), msg)
         .await
-        .map_err(|_| CallError::Refused)?;
+        .map_err(|_| CallError::Refused(Refusal::Other))?;
     awaiting.reply().await
 }
 
@@ -309,7 +310,7 @@ async fn advertised(client: Client<Pool>) -> bool {
             .await
         {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(CallError::Refused),
+            Err(_) => Err(CallError::Refused(Refusal::Other)),
         };
         if matches!(found, Ok(Located::At(_))) {
             return true;
@@ -478,7 +479,10 @@ async fn calls_with_silo_only_messages_from_other_silos_are_refused() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(frame.header.kind, Kind::NoReply(9, CallError::Refused));
+    assert_eq!(
+        frame.header.kind,
+        Kind::NoReply(9, CallError::Refused(Refusal::Other))
+    );
 }
 
 fn is_bump(span: &SpanData) -> bool {

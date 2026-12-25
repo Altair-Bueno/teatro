@@ -30,6 +30,7 @@ use teatro::LifecycleApi;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
+use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -271,7 +272,7 @@ pub async fn advertised(client: Client<Pool>, config: &BenchConfig) -> bool {
             .await
         {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(CallError::Refused),
+            Err(_) => Err(CallError::Refused(Refusal::Other)),
         };
         if matches!(found, Ok(Located::At(_))) {
             return true;

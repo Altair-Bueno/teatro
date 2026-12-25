@@ -13,6 +13,7 @@ use core::time::Duration;
 
 use hashbrown::HashMap;
 use teatro::CallError;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Allow;
 use teatro::system::CallId;
@@ -559,7 +560,8 @@ impl<S: Silo> Calls<S> {
         if call.origin.is_none()
             && let Some(pending) = self.pending.remove(&call.id)
         {
-            let _caller_gone = ChannelsOf::<S>::try_send(&pending.reply, Err(CallError::Refused));
+            let _caller_gone =
+                ChannelsOf::<S>::try_send(&pending.reply, Err(CallError::Refused(Refusal::Other)));
         }
     }
 

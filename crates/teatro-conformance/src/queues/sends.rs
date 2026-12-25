@@ -14,6 +14,7 @@ use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::LocalCallInto;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Fate;
 use teatro::system::OneWayId;
@@ -661,7 +662,7 @@ pub async fn calls_into_a_grain_that_stays_full_end_refused<H: Harness>(binding:
         }
     }));
     let Either::Left((report, _)) = select(hearing, refusing).await;
-    assert_eq!(report, Err(CallError::Refused));
+    assert_eq!(report, Err(CallError::Refused(Refusal::Other)));
     let waited = binding.now().saturating_sub(started);
     assert!(waited >= RESPONSE_TIMEOUT, "it ended after {waited:?}");
     let reported = eventually(&binding, || async { count(left, REFUSED).await == Ok(1) });

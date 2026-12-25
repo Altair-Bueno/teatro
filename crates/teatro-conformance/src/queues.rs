@@ -24,6 +24,7 @@ pub use sends::*;
 use teatro::CallError;
 use teatro::ChannelId;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::ATTEMPT;
 use teatro::system::Attempt;
@@ -283,7 +284,7 @@ pub async fn calls_to_a_grain_elsewhere_that_stays_full_are_refused_at_the_end<H
     let started = binding.now();
     let asked = all_ask(full.left, HELD, 3).await;
     let waited = binding.now().saturating_sub(started);
-    assert_eq!(asked, [Err(CallError::Refused); 3]);
+    assert_eq!(asked, [Err(CallError::Refused(Refusal::Other)); 3]);
     assert!(
         waited >= RESPONSE_TIMEOUT,
         "the calls were refused after {waited:?}"
@@ -657,7 +658,13 @@ pub async fn calls_that_time_out_hear_whether_they_were_away<H: Harness>(binding
     };
     let (mut asked, (offer, mut right)) = join(asked, offering).await;
     asked.sort_unstable_by_key(|asked| *asked == Err(CallError::NoReply));
-    assert_eq!(asked, [Err(CallError::Refused), Err(CallError::NoReply)]);
+    assert_eq!(
+        asked,
+        [
+            Err(CallError::Refused(Refusal::Other)),
+            Err(CallError::NoReply)
+        ]
+    );
     told::<H::Binding>(offer, Err(Declined::Full));
     binding.sleep(RESPONSE_TIMEOUT).await;
     assert!(
@@ -681,7 +688,7 @@ pub async fn offered_calls_a_fence_holds_back_are_refused_and_never_sent<H: Harn
         right
     };
     let (asked, mut right) = join(asked, playing).await;
-    assert_eq!(asked, [Err(CallError::Refused)]);
+    assert_eq!(asked, [Err(CallError::Refused(Refusal::Other))]);
     binding.sleep(RESPONSE_TIMEOUT * 3).await;
     assert!(
         stays_quiet(&binding, &mut right).await,
@@ -756,7 +763,7 @@ pub async fn waiting_calls_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
         if served {
             assert_eq!(asked, [Ok(3)]);
         } else {
-            assert_eq!(asked, [Err(CallError::Refused)]);
+            assert_eq!(asked, [Err(CallError::Refused(Refusal::Other))]);
             assert_eq!(count(left, HELD).await, Ok(2), "the refused call ran");
         }
     }
@@ -786,7 +793,10 @@ pub async fn calls_waiting_for_a_grain_whose_silo_crashed_end_in_time<H: Harness
     let waited = binding.now().saturating_sub(started);
     let heard = |error| asked.iter().filter(|asked| **asked == Err(error)).count();
     assert_eq!(
-        (heard(CallError::NoReply), heard(CallError::Refused)),
+        (
+            heard(CallError::NoReply),
+            heard(CallError::Refused(Refusal::Other))
+        ),
         (2, 3),
         "{asked:?}"
     );
@@ -955,7 +965,7 @@ pub async fn calls_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them<H: Ha
     };
     let Either::Left((asked, _)) = select(asked, pin!(refusing)).await;
     let waited = binding.now().saturating_sub(started);
-    assert_eq!(asked, [Err(CallError::Refused); 2]);
+    assert_eq!(asked, [Err(CallError::Refused(Refusal::Other)); 2]);
     assert!(
         waited >= RESPONSE_TIMEOUT / 2 && waited < RESPONSE_TIMEOUT.saturating_sub(MARGIN / 2),
         "the calls were refused after {waited:?}"
@@ -1042,7 +1052,7 @@ pub async fn drains_wait_for_offers_whose_receipt_is_late<H: Harness>(binding: H
         let heard = if silent {
             CallError::NoReply
         } else {
-            CallError::Refused
+            CallError::Refused(Refusal::Other)
         };
         assert_eq!(asked, [Err(heard)], "the peer is silent: {silent}");
     }

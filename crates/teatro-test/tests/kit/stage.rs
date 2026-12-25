@@ -16,6 +16,7 @@ use teatro::Messenger;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::Query;
+use teatro::Refusal;
 use teatro::Virtual;
 use teatro_test::Kind;
 use teatro_test::Stage;
@@ -137,7 +138,7 @@ fn a_grain_starts_from_the_value_given() {
 fn an_undelivered_message_reaches_the_grain_as_such() {
     let error = Stage::<Bell>::new(1)
         .on(Ring { to: 2 })
-        .sends_undelivered(&bell(2), Count, CallError::Refused)
+        .sends_undelivered(&bell(2), Count, CallError::Refused(Refusal::Other))
         .fails(Broken)
         .persists(Persistence::Save)
         .run()

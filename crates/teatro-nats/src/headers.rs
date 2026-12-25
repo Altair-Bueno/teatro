@@ -18,6 +18,7 @@ use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use teatro::CallError;
+use teatro::messaging::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Continuation;
 use teatro::system::Frame;
@@ -36,6 +37,10 @@ const KEY: &str = "Teatro-Key";
 const CORRELATION: &str = "Teatro-Correlation";
 /// Why a call got no reply.
 const ERROR: &str = "Teatro-Error";
+/// Why a call was refused, if that was for want of room. It is a header of its
+/// own, as a silo of an older version takes a new word in [`ERROR`] for no
+/// reply.
+const REFUSAL: &str = "Teatro-Refusal";
 const TTL: &str = "Teatro-Ttl";
 const WAITS: &str = "Teatro-Waits";
 const LEAVE: &str = "Teatro-Leave";
@@ -104,10 +109,13 @@ pub(crate) fn write(frame: &Frame<Bytes, Peer>) -> Option<HeaderMap> {
     }
     if let Some(error) = error {
         let word = match error {
-            CallError::Refused => "refused",
+            CallError::Refused(_) => "refused",
             CallError::NoReply => "no-reply",
         };
         set(ERROR, word.into());
+        if error == CallError::Refused(Refusal::Full) {
+            set(REFUSAL, "full".into());
+        }
     }
     for (name, time) in [(TTL, ttl), (WAITS, waits), (LEAVE, leave)] {
         if let Some(time) = time {
@@ -173,7 +181,10 @@ pub(crate) fn read(headers: &HeaderMap, payload: Bytes) -> Result<Frame<Bytes, P
 fn kind(headers: &HeaderMap) -> Result<Kind, Unreadable> {
     let id = || required(headers, CORRELATION, decimal);
     let error = || match single(headers, ERROR) {
-        Ok(Some("refused")) => CallError::Refused,
+        Ok(Some("refused")) => CallError::Refused(match single(headers, REFUSAL) {
+            Ok(Some("full")) => Refusal::Full,
+            _ => Refusal::Other,
+        }),
         _ => CallError::NoReply,
     };
     Ok(match single(headers, KIND)? {
@@ -306,6 +317,7 @@ pub(crate) mod tests {
     use bytes::Bytes;
     use rstest::rstest;
     use teatro::CallError;
+    use teatro::messaging::Refusal;
     use teatro::runtime::Fingerprint;
     use teatro::system::Continuation;
     use teatro::system::Frame;
@@ -330,10 +342,10 @@ pub(crate) mod tests {
         Kind::Call(0),
         Kind::Call(u64::MAX),
         Kind::Reply(1),
-        Kind::NoReply(2, CallError::Refused),
+        Kind::NoReply(2, CallError::Refused(Refusal::Other)),
         Kind::NoReply(3, CallError::NoReply),
         Kind::Outcome,
-        Kind::NoOutcome(CallError::Refused),
+        Kind::NoOutcome(CallError::Refused(Refusal::Other)),
         Kind::NoOutcome(CallError::NoReply),
         Kind::Moved,
     ];
@@ -410,7 +422,7 @@ pub(crate) mod tests {
 
     /// A frame that needs every header there is.
     fn refusal() -> Frame<Bytes, Peer> {
-        full(Kind::NoReply(4, CallError::Refused))
+        full(Kind::NoReply(4, CallError::Refused(Refusal::Other)))
     }
 
     /// The headers of the [`refusal`], but for `name`, which holds `values`.
@@ -599,6 +611,53 @@ pub(crate) mod tests {
     fn errors_in_doubt_read_as_no_reply(#[case] values: &[&str]) {
         let read = read(&with("Teatro-Error", values), Bytes::new()).unwrap();
         assert_eq!(read.header.kind, Kind::NoReply(4, CallError::NoReply));
+    }
+
+    /// A frame refused for want of room adds one header to a plain refusal,
+    /// which a silo of an older version ignores.
+    #[test]
+    fn full_refusals_keep_their_headers() {
+        let frame = bare(Kind::NoReply(4, CallError::Refused(Refusal::Full)));
+        assert_eq!(crossed(&frame).as_ref(), Ok(&frame));
+        let headers = write(&frame).unwrap();
+        let mut lines: Vec<String> = headers
+            .iter()
+            .flat_map(|(name, values)| {
+                values
+                    .iter()
+                    .map(move |value| format!("{name}: {}\n", value.as_str()))
+            })
+            .collect();
+        lines.sort();
+
+        insta::assert_snapshot!(lines.concat());
+    }
+
+    #[test]
+    fn full_refusals_of_an_outcome_cross() {
+        let frame = full(Kind::NoOutcome(CallError::Refused(Refusal::Full)));
+        assert_eq!(crossed(&frame), Ok(frame));
+    }
+
+    /// Whoever cannot tell that there was no room says only that the call was
+    /// refused, and one that does not say it was refused says nothing by it.
+    #[rstest]
+    #[case::missing("refused", &[], CallError::Refused(Refusal::Other))]
+    #[case::unknown("refused", &["later"], CallError::Refused(Refusal::Other))]
+    #[case::capital("refused", &["Full"], CallError::Refused(Refusal::Other))]
+    #[case::twice("refused", &["full", "full"], CallError::Refused(Refusal::Other))]
+    #[case::full("refused", &["full"], CallError::Refused(Refusal::Full))]
+    #[case::not_refused("no-reply", &["full"], CallError::NoReply)]
+    #[case::unknown_error("later", &["full"], CallError::NoReply)]
+    fn reasons_in_doubt_read_as_other(
+        #[case] error: &str,
+        #[case] values: &[&str],
+        #[case] read_as: CallError,
+    ) {
+        let mut headers = with("Teatro-Refusal", values);
+        headers.insert("Teatro-Error", error);
+        let read = read(&headers, Bytes::new()).unwrap();
+        assert_eq!(read.header.kind, Kind::NoReply(4, read_as));
     }
 
     #[rstest]

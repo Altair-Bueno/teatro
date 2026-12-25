@@ -30,6 +30,7 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Query;
+use teatro::Refusal;
 use teatro::Stateless;
 use teatro::Virtual;
 use teatro::Worker;
@@ -479,7 +480,7 @@ where
 {
     match client.request_local(&GrainId::<I>::new(KEY), msg).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_undelivered) => Err(CallError::Refused),
+        Err(_undelivered) => Err(CallError::Refused(Refusal::Other)),
     }
 }
 

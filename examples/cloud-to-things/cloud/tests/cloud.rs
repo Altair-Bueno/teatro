@@ -36,6 +36,7 @@ use cloud_to_things_cloud::support::Support;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::Persistence;
+use teatro::Refusal;
 use teatro::system::Publish;
 use teatro::system::TopicApi;
 use teatro_postcard::Postcard;
@@ -98,7 +99,7 @@ fn an_installation_publishes_a_dead_letter_and_keeps_its_state_when_the_device_i
         .sends_undelivered(
             &device(KITCHEN),
             SetPower { power: Power::On },
-            CallError::Refused,
+            CallError::Refused(Refusal::Other),
         )
         .sends(
             &GrainId::<TopicApi<DeadLetters>>::new(KITCHEN),
@@ -121,7 +122,7 @@ fn an_installation_fails_differently_when_the_dead_letter_is_lost_too() {
         .sends_undelivered(
             &device(KITCHEN),
             SetPower { power: Power::On },
-            CallError::Refused,
+            CallError::Refused(Refusal::Other),
         )
         .sends_undelivered(
             &GrainId::<TopicApi<DeadLetters>>::new(KITCHEN),

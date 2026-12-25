@@ -44,6 +44,7 @@ use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
 use teatro::runtime::Fingerprint;
@@ -935,7 +936,7 @@ impl<B: Binding> Tower<B> {
         ));
         match Client::new(self).request_local(&reminder, msg).await {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(CallError::Refused),
+            Err(_) => Err(CallError::Refused(Refusal::Other)),
         }
     }
 
@@ -966,7 +967,7 @@ impl<B: Binding> Tower<B> {
         };
         let saved = match Client::new(self).request_local(&store, save).await {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(CallError::Refused),
+            Err(_) => Err(CallError::Refused(Refusal::Other)),
         };
         assert!(
             saved.is_ok_and(|saved| saved.outcome.is_ok()),
@@ -978,7 +979,7 @@ impl<B: Binding> Tower<B> {
         let table = GrainId::<StoreApi<BellReminders>>::new(GrainId::new(bell));
         let loaded = match Client::new(self).request_local(&table, Load::new()).await {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(CallError::Refused),
+            Err(_) => Err(CallError::Refused(Refusal::Other)),
         };
         assert!(loaded.is_ok(), "the reminder grains' store did not answer");
         loaded.ok().flatten()
@@ -994,7 +995,7 @@ impl<B: Binding> Tower<B> {
         let clock = GrainId::<ClockApi<Local>>::new(());
         let slots = match Client::new(self).request_local(&clock, Slots).await {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(CallError::Refused),
+            Err(_) => Err(CallError::Refused(Refusal::Other)),
         };
         assert!(slots.is_ok(), "the clock did not answer");
         slots.unwrap_or_default()
@@ -1049,7 +1050,7 @@ impl<B: Binding> Tower<B> {
             .await
         {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(CallError::Refused),
+            Err(_) => Err(CallError::Refused(Refusal::Other)),
         }
     }
 
@@ -2022,7 +2023,7 @@ where
     let clock = GrainId::<ClockApi<Local>>::new(());
     match Client::new(silo).request_local(&clock, msg).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
+        Err(_) => Err(CallError::Refused(Refusal::Other)),
     }
 }
 
@@ -2470,7 +2471,7 @@ pub async fn reminders_kept_longer_than_the_silo_must_be_encodable<H: ReminderHa
         let start = Start::new(Schedule::once(SETTLED * 100), mail);
         match Client::new(silo).request_local(&reminder, start).await {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_) => Err(CallError::Refused),
+            Err(_) => Err(CallError::Refused(Refusal::Other)),
         }
     };
     assert_eq!(start(Counter::mail(Add(1))).await, Ok(()));

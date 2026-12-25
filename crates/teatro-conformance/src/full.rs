@@ -20,6 +20,7 @@ use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::LocalCallInto;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Kind;
 use teatro_silo::Binding;
@@ -422,7 +423,7 @@ pub async fn calls_sent_on_are_refused_while_their_caller_still_waits<H: Harness
         attempts += 1;
     }
     assert!(attempts > 1, "the call was not sent on again");
-    assert_eq!(asked, Err(CallError::Refused));
+    assert_eq!(asked, Err(CallError::Refused(Refusal::Other)));
     // However often the call came back, what is left is not halved again.
     assert!(
         waited < RESPONSE_TIMEOUT.saturating_sub(MARGIN / 2),
@@ -522,7 +523,7 @@ pub async fn messages_a_silo_could_not_send_on_are_refused_once<H: Harness>(bind
     let (asked, refused) = join(asked, refusing(&mut stale.held)).await;
     let waited = binding.now().saturating_sub(started);
     assert!(refused, "the call never reached the link");
-    assert_eq!(asked, Err(CallError::Refused));
+    assert_eq!(asked, Err(CallError::Refused(Refusal::Other)));
     assert!(waited < RESPONSE_TIMEOUT / 2, "the refusal took {waited:?}");
 
     let received = async {
@@ -540,7 +541,7 @@ pub async fn messages_a_silo_could_not_send_on_are_refused_once<H: Harness>(bind
     assert_eq!(received, Ok(()), "the silo that sent it on answers for it");
     let heard = eventually(&binding, || async {
         ask::<_, CounterApi, _>(stale.right, waiting, LastReport).await
-            == Ok(Some(Err(CallError::Refused)))
+            == Ok(Some(Err(CallError::Refused(Refusal::Other))))
     });
     assert!(
         heard.await,
@@ -568,7 +569,7 @@ pub async fn calls_tell_how_long_their_caller_waits<H: Harness>(binding: H::Bind
         Some((first.header, again.header))
     };
     let (called, met) = join(ask::<_, CounterApi, _>(client, asked, Add(1)), met).await;
-    assert_eq!(called, Err(CallError::Refused));
+    assert_eq!(called, Err(CallError::Refused(Refusal::Other)));
     let Some((first, again)) = met else {
         unreachable!("the call never came twice");
     };
@@ -684,7 +685,7 @@ pub async fn calls_handed_over_tell_how_long_their_caller_waits<H: Harness>(bind
     }
     origins.sort_unstable();
     assert_eq!(origins, [None, Some(LEFT)]);
-    assert_eq!(reply(asked).await, Err(CallError::Refused));
+    assert_eq!(reply(asked).await, Err(CallError::Refused(Refusal::Other)));
 }
 
 /// A call of another silo that a fenced silo cannot hand on is refused
@@ -705,7 +706,10 @@ pub async fn calls_nobody_takes_over_are_refused_while_their_caller_waits<H: Har
     let told = <H::Binding as Binding>::Channels::recv(&mut taken.third).await;
     let waited = binding.now().saturating_sub(started);
     let told = told.map(|(received, _)| received.frame.header.kind);
-    assert_eq!(told, Some(Kind::NoReply(7, CallError::Refused)));
+    assert_eq!(
+        told,
+        Some(Kind::NoReply(7, CallError::Refused(Refusal::Other)))
+    );
     assert!(waited < waits, "the caller heard after {waited:?}");
     let _alive = taken.right;
 }

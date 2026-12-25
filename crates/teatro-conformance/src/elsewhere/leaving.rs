@@ -167,7 +167,7 @@ pub async fn callers_of_stateless_grains_are_served_despite_a_silent_directory<H
     let calls = (1..4).map(async |item| {
         let to = GrainId::<KioskApi>::new(UNHEARD);
         let Ok(asked) = client.request_local(&to, Linger(item)).await else {
-            return Err(CallError::Refused);
+            return Err(CallError::Refused(Refusal::Other));
         };
         asked.reply().await
     });

@@ -20,6 +20,7 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::system::CallId;
 use teatro::system::SpawnApi;
 
@@ -399,7 +400,7 @@ impl<S: Silo> Calls<S> {
                 return true;
             }
             if pending.waiting {
-                let refused = Err(CallError::Refused);
+                let refused = Err(CallError::Refused(Refusal::Other));
                 let _caller_gone = ChannelsOf::<S>::try_send(&pending.reply, refused);
                 queues.expire(id);
             }

@@ -53,7 +53,7 @@ impl Sent {
         match self {
             Self::Post | Self::Hurry | Self::Outcome => None,
             Self::Call | Self::PeerCall if served => Some(Ok(ITEM)),
-            Self::Call | Self::PeerCall => Some(Err(CallError::Refused)),
+            Self::Call | Self::PeerCall => Some(Err(CallError::Refused(Refusal::Other))),
         }
     }
 

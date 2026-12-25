@@ -10,6 +10,7 @@ use futures_util::future::join;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
@@ -125,7 +126,7 @@ pub async fn callers_on_other_silos_of_the_last_host_fail_only_at_the_deadline<H
         }
     );
     assert!(
-        matches!(added, Err(CallError::Refused | CallError::NoReply)),
+        matches!(added, Err(CallError::Refused(_) | CallError::NoReply)),
         "{added:?}"
     );
     assert!(
@@ -168,7 +169,7 @@ pub(crate) async fn fails_at_once<B: Binding + SpawnLocal>(
     key: u32,
 ) {
     let (added, waited) = timed(binding, ask::<_, CounterApi, _>(client, key, Add(1))).await;
-    assert_eq!(added, Err(CallError::Refused));
+    assert_eq!(added, Err(CallError::Refused(Refusal::Other)));
     assert!(
         waited < RESPONSE_TIMEOUT / 2,
         "the caller waited {waited:?}"
@@ -195,7 +196,7 @@ pub async fn senders_to_grains_nothing_ever_hosted_fail_at_once<H: Harness>(bind
         fails_at_once(&binding, client, 70).await;
         let (measured, waited) =
             timed(&binding, ask::<_, MeterApi, _>(client, BUS + 1, Measure)).await;
-        assert_eq!(measured, Err(CallError::Refused));
+        assert_eq!(measured, Err(CallError::Refused(Refusal::Other)));
         assert!(
             waited < RESPONSE_TIMEOUT / 2,
             "the caller waited {waited:?}"
@@ -341,7 +342,7 @@ pub async fn callers_wait_out_an_unreachable_holder_the_directory_still_names<H:
     let key = 79;
     claim_as(left, GONE, key).await;
     let (added, waited) = timed(&binding, ask::<_, CounterApi, _>(left, key, Add(1))).await;
-    assert_eq!(added, Err(CallError::Refused));
+    assert_eq!(added, Err(CallError::Refused(Refusal::Other)));
     assert!(
         waited >= RESPONSE_TIMEOUT.saturating_sub(Duration::from_millis(50)),
         "the caller gave up after {waited:?}"
@@ -393,7 +394,7 @@ pub async fn new_callers_of_a_draining_last_host_fail_only_at_the_deadline<H: Ha
         drain_fully(&running),
     )
     .await;
-    assert_eq!(added, Err(CallError::Refused));
+    assert_eq!(added, Err(CallError::Refused(Refusal::Other)));
     assert_eq!(
         posted.map_err(teatro::Undelivered::into_message),
         Err(Add(1))
@@ -514,7 +515,7 @@ pub async fn senders_waiting_out_a_drain_fail_only_at_the_deadline<H: Harness>(
     );
     let ((added, asking), (posted, telling)) =
         outlive_a_drain(&binding, pair, gated, [called, told], sending, async || {}).await;
-    assert_eq!(added, Err(CallError::Refused));
+    assert_eq!(added, Err(CallError::Refused(Refusal::Other)));
     assert_eq!(
         posted.map_err(teatro::Undelivered::into_message),
         Err(Add(1))
@@ -678,7 +679,7 @@ pub(crate) async fn declined_calls_wait<H: Harness>(
 /// refused well before its deadline.
 pub(crate) async fn declined_calls_fail<H: Harness>(binding: H::Binding, role: Role, then: Left) {
     let (error, waited) = declined_by_a_host_that_left::<H>(binding, role, FENCED_PEER, then).await;
-    assert_eq!(error, CallError::Refused);
+    assert_eq!(error, CallError::Refused(Refusal::Other));
     assert!(
         waited < RESPONSE_TIMEOUT / 2,
         "the caller waited {waited:?}"

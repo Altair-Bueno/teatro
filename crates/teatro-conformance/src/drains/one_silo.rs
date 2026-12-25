@@ -7,6 +7,7 @@ use futures_util::future::join;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Hosting;
 use teatro_silo::Binding;
@@ -294,11 +295,11 @@ pub async fn drained_grains_refuse_requests<B: Binding + SpawnLocal>(binding: B)
     drain_fully(&running).await;
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Add(1)).await,
-        Err(CallError::Refused)
+        Err(CallError::Refused(Refusal::Other))
     );
     assert_eq!(
         ask::<B, CounterApi, _>(client, 2, Add(1)).await,
-        Err(CallError::Refused)
+        Err(CallError::Refused(Refusal::Other))
     );
     assert_eq!(stored(client, 1).await, Some(1));
     assert_eq!(stored(client, 2).await, None);

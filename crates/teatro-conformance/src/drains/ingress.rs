@@ -16,6 +16,7 @@ use futures_util::future::maybe_done;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Fate;
 use teatro::system::Kind;
@@ -363,7 +364,7 @@ pub async fn outcomes_meeting_a_full_ingress_are_not_lost<H: Harness>(binding: H
         assert_eq!(right.receive_local(LEFT, unreadable).await, Ok(()));
         let heard = eventually(&binding, || async {
             ask::<_, CounterApi, _>(left, asker, LastReport).await
-                == Ok(Some(Err(CallError::Refused)))
+                == Ok(Some(Err(CallError::Refused(Refusal::Other))))
         });
         assert!(heard.await, "the grain never heard that its request failed");
     };

@@ -167,9 +167,15 @@ async fn a_grain_outside_hears_the_outcome_of_what_it_asked() {
     let mut gate = Gate::open(RouterConfig::default());
     let mut seven = gate.outsider(SEVEN);
     assert_eq!(seven.call_into(7, 2).await, Ok(2));
-    assert_eq!(seven.call_into(8, 2).await, Err(CallError::Refused));
+    assert_eq!(
+        seven.call_into(8, 2).await,
+        Err(CallError::Refused(teatro::messaging::Refusal::Other))
+    );
     let mut stranger = gate.outsider(STRANGER);
-    assert_eq!(stranger.call_into(7, 2).await, Err(CallError::Refused));
+    assert_eq!(
+        stranger.call_into(7, 2).await,
+        Err(CallError::Refused(teatro::messaging::Refusal::Other))
+    );
     assert_eq!(gate.border.seen(), [(7, Add::NAME)]);
     assert!(seven.losses.try_recv().is_err());
 }
@@ -180,8 +186,14 @@ async fn a_key_outside_its_rule_is_refused_and_the_caller_hears_it_soon() {
     let mut eight = gate.outsider(EIGHT);
     let stranger = gate.outsider(STRANGER);
     let refused = async {
-        assert_eq!(eight.call(7, Add { n: 1 }).await, Err(CallError::Refused));
-        assert_eq!(stranger.call(7, Get).await, Err(CallError::Refused));
+        assert_eq!(
+            eight.call(7, Add { n: 1 }).await,
+            Err(CallError::Refused(teatro::messaging::Refusal::Other))
+        );
+        assert_eq!(
+            stranger.call(7, Get).await,
+            Err(CallError::Refused(teatro::messaging::Refusal::Other))
+        );
         eight
             .transmit(&gate.me, linked(7, Kind::Send, &Add { n: 1 }))
             .await;
@@ -208,7 +220,10 @@ async fn a_challenged_peer_hears_that_its_message_was_refused() {
         });
         let mut gate = Gate::serving(Arc::new(authority()), router, border);
         let mut seven = gate.outsider(SEVEN);
-        assert_eq!(seven.call(7, Get).await, Err(CallError::Refused));
+        assert_eq!(
+            seven.call(7, Get).await,
+            Err(CallError::Refused(teatro::messaging::Refusal::Other))
+        );
         seven
             .transmit(&gate.me, linked(7, Kind::Send, &Add { n: 1 }))
             .await;
@@ -242,7 +257,10 @@ async fn a_border_connects_to_no_address_a_peer_names() {
     let settings = settings(&gate.trusted, Some(identity));
     let mut seven = Outsider::start(&endpoint, &settings, vec![gate.me.clone()]);
     assert_eq!(seven.call(7, Add { n: 1 }).await, Ok(1));
-    assert_eq!(seven.call(8, Add { n: 1 }).await, Err(CallError::Refused));
+    assert_eq!(
+        seven.call(8, Add { n: 1 }).await,
+        Err(CallError::Refused(teatro::messaging::Refusal::Other))
+    );
     let mut sent = linked(7, Kind::Send, &Add { n: 1 });
     sent.peer = Some(Peer {
         endpoint,
@@ -266,7 +284,7 @@ async fn a_border_connects_to_no_address_a_peer_names() {
     seven.transmit(&gate.me, sent).await;
     assert_eq!(
         seven.lost().await.header.kind,
-        Kind::NoOutcome(CallError::Refused)
+        Kind::NoOutcome(CallError::Refused(teatro::messaging::Refusal::Other))
     );
     let nobody = trap.accept().map(|(_, from)| from);
     let nobody = nobody.map_err(|error| error.kind());
@@ -314,11 +332,17 @@ async fn a_peer_that_disconnects_gives_its_place_back_once_its_call_ran() {
     };
     until_seen(&mut gate.border, Hold::NAME).await;
     let stays = Outsider::start(NOWHERE, &settings, to);
-    assert_eq!(stays.call(7, Get).await, Err(CallError::Refused));
+    assert_eq!(
+        stays.call(7, Get).await,
+        Err(CallError::Refused(teatro::messaging::Refusal::Other))
+    );
     runtime.shutdown_background();
     assert!(gone.await.is_err(), "the silo is still there");
     // The call runs on, and holds the place, though nobody waits for it.
-    assert_eq!(stays.call(7, Get).await, Err(CallError::Refused));
+    assert_eq!(
+        stays.call(7, Get).await,
+        Err(CallError::Refused(teatro::messaging::Refusal::Other))
+    );
     gate.border.gate.send(1).unwrap();
     assert!(
         eventually(|| async { stays.call(7, Get).await == Ok(0) }).await,
@@ -385,7 +409,7 @@ async fn malformed_and_extreme_frames_do_no_harm() {
         Kind::Reply(u64::MAX),
         Kind::NoReply(0, CallError::NoReply),
         Kind::Outcome,
-        Kind::NoOutcome(CallError::Refused),
+        Kind::NoOutcome(CallError::Refused(teatro::messaging::Refusal::Other)),
         Kind::Moved,
     ];
     let mut refused: Vec<_> = kinds
@@ -443,7 +467,10 @@ async fn a_revoked_silo_is_cut_off_over_its_open_connection() {
     let admitted = tokio::spawn(seven.call(7, Hold));
     until_seen(&mut gate.border, Hold::NAME).await;
     change(&gate.border, known().revoke(SEVEN), SEVEN).await;
-    assert_eq!(seven.call(7, Get).await, Err(CallError::Refused));
+    assert_eq!(
+        seven.call(7, Get).await,
+        Err(CallError::Refused(teatro::messaging::Refusal::Other))
+    );
     gate.border.gate.send(5).unwrap();
     assert_eq!(admitted.await.unwrap(), Ok(5));
     assert_eq!(gate.border.seen(), []);

@@ -172,7 +172,7 @@ impl<C: Send> Handle<PowerReported, C> for Installation {
             Ok(Some(power)) => {
                 self.devices.insert(device, power);
             }
-            Ok(None) | Err(CallError::Refused | CallError::NoReply) => {
+            Ok(None) | Err(CallError::Refused(_) | CallError::NoReply) => {
                 self.devices.remove(&device);
             }
         }

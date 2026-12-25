@@ -31,6 +31,7 @@ use teatro::LocalHandle;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Enlist;
 use teatro::system::Fate;
@@ -536,7 +537,7 @@ pub async fn calls_handed_back_have_no_outcome<H: Harness>(binding: H::Binding) 
     )
     .await;
     let error = called.map_err(|undelivered| undelivered.error());
-    assert_eq!(error, Err(CallError::Refused));
+    assert_eq!(error, Err(CallError::Refused(Refusal::Other)));
     let heard = match client.request_local(&asker, LastNamed).await {
         Ok(awaiting) => awaiting.reply().await,
         Err(undelivered) => Err(undelivered.error()),
@@ -664,7 +665,7 @@ pub async fn drains_return_although_the_executor_is_gone<H: Harness>(binding: H:
     assert!(
         matches!(
             ask::<_, CounterApi, _>(client, 200, Add(1)).await,
-            Err(CallError::Refused | CallError::NoReply)
+            Err(CallError::Refused(_) | CallError::NoReply)
         ),
         "a grain was activated without an executor"
     );
@@ -990,7 +991,7 @@ pub async fn returned_frames_overdue_in_the_spawner_reach_no_grain<H: Harness>(
         ..Overdue::default()
     };
     let answered = Overdue {
-        to_right: alloc::vec![Kind::NoReply(1, CallError::Refused)],
+        to_right: alloc::vec![Kind::NoReply(1, CallError::Refused(Refusal::Other))],
         ..given_up()
     };
     assert_eq!(became, [given_up(), given_up(), answered]);
@@ -1105,7 +1106,7 @@ pub async fn refusals_waiting_at_a_full_link_hold_up_no_frame<H: Harness>(bindin
     let answer = in_time(&binding, "the refusal", answer).await;
     assert_eq!(
         answer.map(|(received, _)| received.frame.header.kind),
-        Some(Kind::NoReply(3, CallError::Refused))
+        Some(Kind::NoReply(3, CallError::Refused(Refusal::Other)))
     );
 }
 

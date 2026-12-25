@@ -4,6 +4,7 @@ use teatro::CallError;
 use teatro::GrainId;
 use teatro::LocalCallInto;
 use teatro::Outcome;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Kind;
 use teatro::system::Publish;
@@ -160,7 +161,7 @@ pub async fn lone_silos_hear_of_writes_to_stateless_grains<B: Binding + SpawnLoc
     let (silo, mut hearing) = lone_hearing(binding);
     let client = Client::new(silo);
     let called = ask::<B, WorkerApi, _>(client, 1, Mutate).await;
-    assert_eq!(called, Err(CallError::Refused));
+    assert_eq!(called, Err(CallError::Refused(Refusal::Other)));
     assert!(<B::Channels as Channels>::try_recv(&mut hearing).is_none());
     let worker = GrainId::<WorkerApi>::new(1);
     assert!(client.post_local(&worker, Mutate).await.is_ok());

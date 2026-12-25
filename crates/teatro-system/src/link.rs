@@ -147,6 +147,7 @@ use core::time::Duration;
 use derive_where::derive_where;
 use teatro_core::CallError;
 use teatro_core::Message;
+use teatro_core::Refusal;
 use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
 
@@ -777,7 +778,7 @@ impl From<Loss> for CallError {
             | Loss::Forwarded
             | Loss::Unreachable
             | Loss::Fenced
-            | Loss::Drained => Self::Refused,
+            | Loss::Drained => Self::Refused(Refusal::Other),
             Loss::Lost | Loss::Held => Self::NoReply,
         }
     }
@@ -927,6 +928,7 @@ mod tests {
     use core::time::Duration;
 
     use teatro_core::CallError;
+    use teatro_core::Refusal;
     use teatro_core::runtime::Fingerprint;
 
     use super::Aftermath;
@@ -1127,11 +1129,15 @@ mod tests {
     fn attempts_are_never_retried() {
         let lapse = Duration::from_secs(5);
         for (fate, error, forgets) in [
-            (Fate::Fenced(lapse), CallError::Refused, false),
-            (Fate::Unreachable, CallError::Refused, false),
-            (Fate::Gone, CallError::Refused, true),
-            (Fate::Full, CallError::Refused, false),
-            (Fate::Declined, CallError::Refused, false),
+            (
+                Fate::Fenced(lapse),
+                CallError::Refused(Refusal::Other),
+                false,
+            ),
+            (Fate::Unreachable, CallError::Refused(Refusal::Other), false),
+            (Fate::Gone, CallError::Refused(Refusal::Other), true),
+            (Fate::Full, CallError::Refused(Refusal::Other), false),
+            (Fate::Declined, CallError::Refused(Refusal::Other), false),
             (Fate::Unknown, CallError::NoReply, true),
         ] {
             let mut sent = frame(Kind::Call(7), None, None);
@@ -1174,7 +1180,8 @@ mod tests {
         for (waits, left) in [(3, Some(2)), (1, None)] {
             let mut sent = frame(Kind::Call(7), None, None);
             sent.header.waits = Some(Duration::from_secs(waits));
-            let refused = Frame::no_reply(sent.header, 7, CallError::Refused, EMPTY);
+            let refused =
+                Frame::no_reply(sent.header, 7, CallError::Refused(Refusal::Other), EMPTY);
             let Aftermath {
                 retry, unanswered, ..
             } = aftermath(Fate::Unreachable, sent);
@@ -1190,14 +1197,17 @@ mod tests {
     fn answers_say_nothing_of_who_waited() {
         let mut call = header(Kind::Call(7), None);
         call.waits = Some(Duration::from_secs(1));
-        let none = Frame::<_, u8>::no_reply(call, 7, CallError::Refused, EMPTY);
+        let none = Frame::<_, u8>::no_reply(call, 7, CallError::Refused(Refusal::Other), EMPTY);
         let moved = Frame::moved(call, EMPTY, EMPTY, PEER);
         assert_eq!((none.header.waits, moved.header.waits), (None, None));
     }
 
     #[test]
     fn outcomes_a_full_grain_gave_back_are_not_sent_again() {
-        for kind in [Kind::Outcome, Kind::NoOutcome(CallError::Refused)] {
+        for kind in [
+            Kind::Outcome,
+            Kind::NoOutcome(CallError::Refused(Refusal::Other)),
+        ] {
             let sent = frame(kind, None, Some(ORIGIN));
             let full = aftermath(Fate::Full, sent.clone());
             assert_eq!((&full.retry, &full.forget), (&None, &None), "{kind:?}");
@@ -1254,20 +1264,36 @@ mod tests {
     /// Every fate a request does not survive once its time ran out, and
     /// what whoever waits for its outcome hears.
     const GIVEN_UP: [(Fate, Loss, CallError); 7] = [
-        (Fate::Unreachable, Loss::Unreachable, CallError::Refused),
-        (Fate::Gone, Loss::Unreachable, CallError::Refused),
+        (
+            Fate::Unreachable,
+            Loss::Unreachable,
+            CallError::Refused(Refusal::Other),
+        ),
+        (
+            Fate::Gone,
+            Loss::Unreachable,
+            CallError::Refused(Refusal::Other),
+        ),
         (
             Fate::Fenced(Duration::from_secs(4)),
             Loss::Fenced,
-            CallError::Refused,
+            CallError::Refused(Refusal::Other),
         ),
         (
             Fate::Fenced(Duration::ZERO),
             Loss::Drained,
-            CallError::Refused,
+            CallError::Refused(Refusal::Other),
         ),
-        (Fate::Declined, Loss::Refused, CallError::Refused),
-        (Fate::Full, Loss::Refused, CallError::Refused),
+        (
+            Fate::Declined,
+            Loss::Refused,
+            CallError::Refused(Refusal::Other),
+        ),
+        (
+            Fate::Full,
+            Loss::Refused,
+            CallError::Refused(Refusal::Other),
+        ),
         (Fate::Unknown, Loss::Lost, CallError::NoReply),
     ];
 
@@ -1324,7 +1350,10 @@ mod tests {
     /// one.
     #[test]
     fn outcomes_given_up_have_no_outcome() {
-        for kind in [Kind::Outcome, Kind::NoOutcome(CallError::Refused)] {
+        for kind in [
+            Kind::Outcome,
+            Kind::NoOutcome(CallError::Refused(Refusal::Other)),
+        ] {
             let sent = Frame::outcome(
                 Continuation {
                     interface: Fingerprint::message::<crate::link::Retry<&'static [u8], u8>>(),
@@ -1420,7 +1449,11 @@ mod tests {
             Loss::Drained,
         ];
         for loss in never_ran {
-            assert_eq!(CallError::from(loss), CallError::Refused, "{loss:?}");
+            assert_eq!(
+                CallError::from(loss),
+                CallError::Refused(Refusal::Other),
+                "{loss:?}"
+            );
         }
         assert_eq!(CallError::from(Loss::Lost), CallError::NoReply);
     }

@@ -12,6 +12,7 @@ use teatro::CallError;
 use teatro::GrainId;
 use teatro::LocalCallInto;
 use teatro::Message;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Claim;
 use teatro::system::ClaimNumber;
@@ -77,7 +78,7 @@ where
         .await
     {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
+        Err(_) => Err(CallError::Refused(Refusal::Other)),
     }
 }
 
@@ -175,7 +176,7 @@ pub async fn frames_forwarded_too_often_are_reported<H: Harness>(binding: H::Bin
     assert_eq!(directory(left, claim).await, Ok(Ok(())));
     assert_eq!(
         ask::<_, CounterApi, _>(left, 11, Add(1)).await,
-        Err(CallError::Refused)
+        Err(CallError::Refused(Refusal::Other))
     );
     assert!(eventually(&binding, || async { count(right, LOST).await == Ok(1) }).await);
 }
@@ -203,7 +204,7 @@ pub(crate) async fn claims_of<B: Binding>(
         .await
     {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
+        Err(_) => Err(CallError::Refused(Refusal::Other)),
     }
 }
 
@@ -247,7 +248,8 @@ pub async fn calls_into_grains_that_cannot_start_elsewhere_are_refused<H: Harnes
     );
     assert!(
         eventually(&binding, || async {
-            ask::<_, CounterApi, _>(left, 23, LastReport).await == Ok(Some(Err(CallError::Refused)))
+            ask::<_, CounterApi, _>(left, 23, LastReport).await
+                == Ok(Some(Err(CallError::Refused(Refusal::Other))))
         })
         .await
     );

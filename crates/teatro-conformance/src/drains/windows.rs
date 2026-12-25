@@ -10,6 +10,7 @@ use futures_util::future::join_all;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Eligible;
@@ -428,7 +429,7 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
     );
     assert!(drained < WINDOW * 2, "the drain returned after {drained:?}");
     assert!(posted, "the one-way message was refused at once");
-    assert_eq!(asked, Err(CallError::Refused));
+    assert_eq!(asked, Err(CallError::Refused(Refusal::Other)));
     assert!(
         answered < WINDOW * 2,
         "the caller waited {answered:?} for its answer"

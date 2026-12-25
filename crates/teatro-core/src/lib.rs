@@ -80,6 +80,8 @@ pub use messaging::NoReply;
 #[doc(hidden)]
 pub use messaging::Outcome;
 #[doc(hidden)]
+pub use messaging::Refusal;
+#[doc(hidden)]
 pub use messaging::Undelivered;
 #[doc(hidden)]
 pub use persistence::ChannelId;

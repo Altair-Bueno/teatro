@@ -10,6 +10,7 @@ use futures_util::future::join;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Leave;
 use teatro::system::Locate;
@@ -237,7 +238,7 @@ pub async fn silos_whose_renewals_hang_fence_in_time<H: Harness>(binding: H::Bin
     assert!(lease * 3 < RESPONSE_TIMEOUT);
     assert_eq!(
         ask::<_, CounterApi, _>(right, 12, Add(1)).await,
-        Err(CallError::Refused)
+        Err(CallError::Refused(Refusal::Other))
     );
 }
 
@@ -649,7 +650,7 @@ pub async fn superseded_silos_stay_fenced_until_the_later_run_left<H: Harness>(
     for key in [12, 22] {
         assert_eq!(
             ask::<_, CounterApi, _>(right, key, Add(1)).await,
-            Err(CallError::Refused)
+            Err(CallError::Refused(Refusal::Other))
         );
     }
     assert_eq!(count(left, 12).await, Ok(2));
@@ -725,7 +726,7 @@ pub async fn fenced_silos_serve_nothing_more<H: Harness>(binding: H::Binding) {
         },
     )
     .await;
-    let refused = Err(CallError::Refused);
+    let refused = Err(CallError::Refused(Refusal::Other));
     assert_eq!(asked, (refused, refused));
 }
 
@@ -778,5 +779,5 @@ pub async fn fenced_silos_claim_again_before_following_closed_activations<H: Har
         drop(release);
     })
     .await;
-    assert_eq!(asked, Err(CallError::Refused));
+    assert_eq!(asked, Err(CallError::Refused(Refusal::Other)));
 }

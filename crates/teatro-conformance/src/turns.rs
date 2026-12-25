@@ -10,6 +10,7 @@ use futures_util::future::join_all;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Kind;
 use teatro_silo::Binding;
@@ -207,7 +208,7 @@ pub async fn pools_start_members_again_after_failed_starts<B: Binding + SpawnLoc
     let client = Client::new(Kit::start(binding, None));
     let ping = || ask::<B, FlakyPoolApi, _>(client, POOL, Ping);
     for _ in 0..=MEMBERS.get() {
-        assert_eq!(ping().await, Err(CallError::Refused));
+        assert_eq!(ping().await, Err(CallError::Refused(Refusal::Other)));
     }
     assert_eq!(ask::<B, CounterApi, _>(client, SWITCH, Add(1)).await, Ok(1));
     assert_eq!(ping().await, Ok(()));

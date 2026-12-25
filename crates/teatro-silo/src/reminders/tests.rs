@@ -4,6 +4,7 @@ use rstest::rstest;
 use siphasher::sip::SipHasher24;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Refusal;
 use teatro::runtime::Acknowledgement;
 #[cfg(feature = "serde")]
 use teatro::runtime::Fingerprint;
@@ -232,7 +233,7 @@ fn the_kept_deadline_is_the_earliest_of_the_table() {
                 let outcome = match dice.below(4) {
                     0 => Ok(Acknowledgement::Handled),
                     1 => Ok(Acknowledgement::Failed),
-                    2 => Err(CallError::Refused),
+                    2 => Err(CallError::Refused(Refusal::Other)),
                     _ => Err(CallError::NoReply),
                 };
                 reminders.fired(Fired { firing, outcome }, Some(now));
@@ -274,7 +275,7 @@ fn due_at_once() -> Timed {
 fn a_one_shot_that_may_still_run_is_not_sent_again_before_its_ack_wait() {
     let at = |ms| TableTime::at(Duration::from_millis(ms));
     for (outcome, again) in [
-        (Err(CallError::Refused), 11),
+        (Err(CallError::Refused(Refusal::Other)), 11),
         (Ok(Acknowledgement::Failed), 11),
         (Err(CallError::NoReply), 110),
     ] {

@@ -32,6 +32,7 @@ use teatro_core::Outcome;
 use teatro_core::Persist;
 use teatro_core::Persistence;
 use teatro_core::Receives;
+use teatro_core::Refusal;
 use teatro_core::Remote;
 use teatro_core::SingleActivation;
 use teatro_core::Undelivered;
@@ -333,7 +334,7 @@ duplicate! {
                 &effect,
                 (to.clone(), msg),
                 |_| Ok(()),
-                |(_, msg)| Err(Undelivered::new(msg, CallError::Refused)),
+                |(_, msg)| Err(Undelivered::new(msg, CallError::Refused(Refusal::Other))),
             ))
         }
     }
@@ -359,7 +360,7 @@ duplicate! {
                 &effect,
                 (to.clone(), msg),
                 |_| Ok(ready(unit().ok_or(CallError::NoReply))),
-                |(_, msg)| Err(Undelivered::new(msg, CallError::Refused)),
+                |(_, msg)| Err(Undelivered::new(msg, CallError::Refused(Refusal::Other))),
             );
             ready(answer.map(|pending| {
                 ready(pending.into_inner().map(|reply| self.carry("the reply", reply)))
@@ -392,7 +393,7 @@ duplicate! {
                 &effect,
                 (to.clone(), msg, reply_to.clone(), context),
                 |_| Ok(()),
-                |(_, msg, _, _)| Err(Undelivered::new(msg, CallError::Refused)),
+                |(_, msg, _, _)| Err(Undelivered::new(msg, CallError::Refused(Refusal::Other))),
             ))
         }
     }
@@ -422,7 +423,7 @@ duplicate! {
                 &effect,
                 (stream.clone(), subscriber.clone(), context, PhantomData),
                 |_| Ok(()),
-                |(_, _, context, _)| Err(Undelivered::new(context, CallError::Refused)),
+                |(_, _, context, _)| Err(Undelivered::new(context, CallError::Refused(Refusal::Other))),
             ))
         }
 
@@ -441,7 +442,7 @@ duplicate! {
                 &effect,
                 (stream.clone(), subscriber.clone(), PhantomData),
                 |_| Ok(()),
-                |_| Err(Undelivered::new((), CallError::Refused)),
+                |_| Err(Undelivered::new((), CallError::Refused(Refusal::Other))),
             ))
         }
     }

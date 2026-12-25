@@ -32,6 +32,7 @@ use teatro::NoReply;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::SameAs;
 use teatro::SiloOnly;
 use teatro::Stateless;
@@ -248,7 +249,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Ring, Cx<Kit<B>, CounterApi>> for Coun
     ) -> Result<(), ()> {
         let me = *cx.id().key();
         let to = GrainId::<CounterApi>::new(other);
-        let refused = Err(CallError::Refused);
+        let refused = Err(CallError::Refused(Refusal::Other));
         self.report = Some(if back {
             let (other, back) = (me, false);
             match LocalCaller::call(cx, &to, Ring { other, back }).await {

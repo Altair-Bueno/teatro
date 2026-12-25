@@ -30,6 +30,7 @@ use teatro::NoReply;
 use teatro::Persist as _;
 use teatro::Persistence;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::Settled;
 use teatro::Stateless;
 use teatro::Virtual;
@@ -1996,7 +1997,10 @@ pub async fn unreadable_attempts_are_answered_and_not_reported<H: Harness>(bindi
     for frame in [asking(7, &key, cut), asking(7, &key[1..], payload.clone())] {
         assert_eq!(site.receive(frame).await, Ok(()));
         let told = reading.told().await.header;
-        assert_eq!(told.kind, Kind::NoReply(7, CallError::Refused));
+        assert_eq!(
+            told.kind,
+            Kind::NoReply(7, CallError::Refused(Refusal::Other))
+        );
     }
     let mut unserved = asking(8, &key, payload);
     unserved.header.interface = Fingerprint::interface::<super::CounterApi>();

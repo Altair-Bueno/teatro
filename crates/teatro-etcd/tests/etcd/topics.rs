@@ -25,6 +25,7 @@ use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
+use teatro::Refusal;
 use teatro::runtime::Decodes;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
@@ -376,7 +377,7 @@ where
     let awaiting = client
         .request(&GrainId::<WatcherApi>::new(key), msg)
         .await
-        .map_err(|_| CallError::Refused)?;
+        .map_err(|_| CallError::Refused(Refusal::Other))?;
     awaiting.reply().await
 }
 

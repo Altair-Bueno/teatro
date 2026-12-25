@@ -308,6 +308,7 @@ mod tests {
     use futures_util::future::join;
     use rstest::rstest;
     use teatro::CallError;
+    use teatro::Refusal;
     use teatro::system::Fate;
     use teatro::system::Frame;
     use teatro::system::Kind;
@@ -385,7 +386,7 @@ mod tests {
     async fn frames_keep_their_subject_headers_and_payload(#[future(awt)] nats: Option<Nats>) {
         let Some(server) = nats else { return };
         let (link, peers, mut inbox) = linked(&server, 1_024).await;
-        let frame = full(Kind::NoReply(9, CallError::Refused));
+        let frame = full(Kind::NoReply(9, CallError::Refused(Refusal::Other)));
         let shipment = shipped(&link, frame).unwrap();
         let (fate, sent) = answered(shipment, &peers, &mut inbox, Receipt::Accepted).await;
         assert_eq!(fate, Fate::Arrived);

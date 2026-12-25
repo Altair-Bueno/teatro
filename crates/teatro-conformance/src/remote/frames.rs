@@ -8,6 +8,7 @@ use futures_util::future::join;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::ClaimNumber;
 use teatro::system::Continuation;
@@ -118,7 +119,7 @@ pub async fn grains_no_silo_hosts_are_undelivered<H: Harness>(binding: H::Bindin
         .await;
     assert_eq!(
         sent.map_err(|undelivered| (undelivered.error(), undelivered.into_message())),
-        Err((CallError::Refused, Add(1)))
+        Err((CallError::Refused(Refusal::Other), Add(1)))
     );
 }
 
@@ -273,7 +274,10 @@ pub async fn undecodable_calls_are_refused<H: Harness>(binding: H::Binding) {
     })
     .await;
     assert!(answered, "the call was never answered");
-    assert_eq!(answers, [(LEFT, Kind::NoReply(7, CallError::Refused))]);
+    assert_eq!(
+        answers,
+        [(LEFT, Kind::NoReply(7, CallError::Refused(Refusal::Other)))]
+    );
     assert!(
         eventually(&binding, || async {
             count(client, UNDECODABLE).await == Ok(1)
@@ -660,7 +664,7 @@ pub(crate) async fn release_as<B: Binding>(client: Client<Kit<B>>, holder: KitPe
         .await
     {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
+        Err(_) => Err(CallError::Refused(Refusal::Other)),
     };
     assert_eq!(released, Ok(()));
 }

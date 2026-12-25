@@ -33,6 +33,7 @@ use teatro::OnSilo;
 use teatro::Outcome;
 use teatro::Persistence;
 use teatro::Query;
+use teatro::Refusal;
 use teatro::Worker;
 use teatro::runtime;
 use teatro::runtime::Access;
@@ -239,7 +240,7 @@ fn outcomes_are_decoded_from_their_context_and_reply() {
         }
         .into())
     );
-    for error in [CallError::Refused, CallError::NoReply] {
+    for error in [CallError::Refused(Refusal::Other), CallError::NoReply] {
         assert_eq!(
             decode(got, Err(error)),
             Ok(Got {
@@ -291,7 +292,10 @@ fn an_acknowledged_outcome_needs_no_codec_for_its_reply() {
         (Ok(&[3, 4, 5][..]), Err(CallError::NoReply)),
         (Ok(&[]), Err(CallError::NoReply)),
         (Err(CallError::NoReply), Err(CallError::NoReply)),
-        (Err(CallError::Refused), Err(CallError::Refused)),
+        (
+            Err(CallError::Refused(Refusal::Other)),
+            Err(CallError::Refused(Refusal::Other)),
+        ),
     ] {
         assert_eq!(
             PollerApi::decode_outcome(&Bytes, answered, &[7], reply),

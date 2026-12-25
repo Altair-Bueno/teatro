@@ -29,6 +29,7 @@ use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
 use teatro::Receives;
+use teatro::Refusal;
 use teatro::SiloOnly;
 use teatro::Stateless;
 use teatro::Virtual;
@@ -1310,7 +1311,11 @@ pub async fn silos_in_a_cluster_need_a_spawner<H: Harness>(binding: H::Binding) 
     let shelf = GrainId::<ShelfApi>::new(HERE);
     let called = client.request_local(&shelf, Stow(7)).now_or_never();
     let refused = called.map(|called| called.err().map(|undelivered| undelivered.error()));
-    assert_eq!(refused, Some(Some(CallError::Refused)), "a grain started");
+    assert_eq!(
+        refused,
+        Some(Some(CallError::Refused(Refusal::Other))),
+        "a grain started"
+    );
 
     let site = yard.start(ONE, &[HERE], None).await;
     for hosting in BOTH {
@@ -1376,7 +1381,7 @@ pub async fn items_reach_grains_pinned_elsewhere<H: Harness>(binding: H::Binding
 /// questions to the directory.
 pub async fn grains_nobody_pins_are_refused_alike<H: Harness>(binding: H::Binding) {
     let (mut yard, [one, _, none]) = Yard::open::<H>(binding).await;
-    let refused = CallError::Refused;
+    let refused = CallError::Refused(Refusal::Other);
     for hosting in BOTH {
         let mut asked = Vec::new();
         for site in [&one, &none] {
@@ -1425,7 +1430,7 @@ pub async fn capabilities_pinned_elsewhere_are_not_looked_for<H: Harness>(bindin
     let safe = GrainId::<SafeApi>::new(THERE);
     let posted = one.client.post_local(&safe, Stow(7)).now_or_never();
     let refused = posted.map(|posted| posted.map_err(|undelivered| undelivered.error()));
-    assert_eq!(refused, Some(Err(CallError::Refused)));
+    assert_eq!(refused, Some(Err(CallError::Refused(Refusal::Other))));
     assert_eq!(yard.questions(), []);
 }
 
@@ -1441,9 +1446,13 @@ pub async fn lone_silos_refuse_grains_they_do_not_pin_at_once<H: Harness>(bindin
     for hosting in BOTH {
         assert_eq!(site.call(hosting, HERE, 7).await, Learnt::Told(Ok(7)));
         let posted = site.post(hosting, THERE, 8).now_or_never();
-        assert_eq!(posted, Some(Err(CallError::Refused)), "{hosting:?}");
+        assert_eq!(
+            posted,
+            Some(Err(CallError::Refused(Refusal::Other))),
+            "{hosting:?}"
+        );
         let called = site.call(hosting, THERE, 9).now_or_never();
-        let refused = Learnt::HandedBack(CallError::Refused);
+        let refused = Learnt::HandedBack(CallError::Refused(Refusal::Other));
         assert_eq!(called, Some(refused), "{hosting:?}");
     }
     let drained = site.running.drain(DrainConfig::default()).await;
@@ -1465,7 +1474,7 @@ pub async fn silos_naming_each_other_for_a_grain_end_its_messages<H: Harness>(bi
                 let case = (forwards, keys, hosting);
                 for site in &sites {
                     let called = site.call(hosting, ASTRAY, 7).await;
-                    let refused = Learnt::Told(Err(CallError::Refused));
+                    let refused = Learnt::Told(Err(CallError::Refused(Refusal::Other)));
                     assert_eq!(called, refused, "{case:?}");
                     assert_eq!(yard.loss().await, refusal, "{case:?}");
                     assert_eq!(site.post(hosting, ASTRAY, 8).await, Ok(()), "{case:?}");
@@ -1491,7 +1500,7 @@ pub async fn grains_remembered_on_a_silo_that_pins_others_are_found<H: Harness>(
         let claim = Claim::new(interface, counter_key(MOVED), number);
         assert_eq!(claims(&one, TWO, claim).await, Ok(()));
         let called = one.call(hosting, MOVED, 7).await;
-        let refused = Learnt::Told(Err(CallError::Refused));
+        let refused = Learnt::Told(Err(CallError::Refused(Refusal::Other)));
         assert_eq!(called, refused, "{hosting:?}");
         let release = Release {
             interface,
@@ -1548,7 +1557,7 @@ pub async fn silos_that_reached_grains_pinned_elsewhere_drain_cleanly<H: Harness
     let (_yard, [one, two, _none]) = Yard::open::<H>(binding).await;
     for hosting in BOTH {
         assert_eq!(one.call(hosting, THERE, 7).await, Learnt::Told(Ok(7)));
-        let refused = Learnt::HandedBack(CallError::Refused);
+        let refused = Learnt::HandedBack(CallError::Refused(Refusal::Other));
         assert_eq!(one.call(hosting, NOBODYS, 7).await, refused);
     }
     for site in [&one, &two] {

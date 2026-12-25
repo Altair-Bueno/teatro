@@ -5,6 +5,7 @@ use core::time::Duration;
 
 use teatro::CallError;
 use teatro::GrainInterface;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Header;
 use teatro::system::Kind;
@@ -52,7 +53,7 @@ where
         let loss = Loss::Refused;
         report(silo, to, loss, Some((J::NAME, &envelope.key)));
     }
-    envelope.sink.fail(CallError::Refused);
+    envelope.sink.fail(CallError::Refused(Refusal::Other));
 }
 
 /// The interface of a grain, its version, and a message to it.

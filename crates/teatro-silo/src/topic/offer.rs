@@ -53,7 +53,7 @@ pub(super) fn addressee<J: GrainInterface, M: Message>() -> Addressee {
 pub(super) async fn confirmed<S: Silo, R: 'static>(asked: Awaiting<S, R>) -> Result<(), Loss> {
     match asked.reply().await {
         Ok(_reply) => Ok(()),
-        Err(CallError::Refused) => Err(Loss::Refused),
+        Err(CallError::Refused(_)) => Err(Loss::Refused),
         Err(CallError::NoReply) => Err(Loss::Lost),
     }
 }

@@ -414,7 +414,7 @@ async fn silos_on_one_thread_notice_peers_that_went_away(#[future(awt)] nats: Op
             host.serving.await.unwrap();
             let failed = ask(caller.client, 7, bump(1)).await;
             assert!(
-                matches!(failed, Err(CallError::Refused | CallError::NoReply)),
+                matches!(failed, Err(CallError::Refused(_) | CallError::NoReply)),
                 "{failed:?}"
             );
         })

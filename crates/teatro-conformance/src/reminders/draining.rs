@@ -7,6 +7,7 @@ use core::time::Duration;
 use futures_util::future::join;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Hosting;
 use teatro::system::Stop;
@@ -148,7 +149,7 @@ pub(crate) async fn clock_sleeping<B: Binding>(client: Client<Kit<B>>) -> Result
     let clock = GrainId::<ClockApi<Local>>::new(());
     match client.request_local(&clock, Sleeping).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
+        Err(_) => Err(CallError::Refused(Refusal::Other)),
     }
 }
 

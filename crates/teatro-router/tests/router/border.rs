@@ -394,7 +394,10 @@ async fn replies_from_outside_complete_no_call() {
     let held = border.post("a", Some("alice"), call(7, &Hold)).await;
     until_seen(&mut border, Hold::NAME).await;
     for id in 0..32 {
-        for kind in [Kind::Reply(id), Kind::NoReply(id, CallError::Refused)] {
+        for kind in [
+            Kind::Reply(id),
+            Kind::NoReply(id, CallError::Refused(teatro::messaging::Refusal::Other)),
+        ] {
             let mut forged = frame(7, kind, &Hold);
             forged.payload = encoded(&99_u32);
             assert_eq!(
@@ -416,7 +419,7 @@ async fn outcomes_and_moved_notices_from_outside_are_refused() {
     let mut border = border(RouterConfig::default());
     for kind in [
         Kind::Outcome,
-        Kind::NoOutcome(CallError::Refused),
+        Kind::NoOutcome(CallError::Refused(teatro::messaging::Refusal::Other)),
         Kind::Moved,
     ] {
         let mut forged = frame(7, kind, &Add { n: 42 });

@@ -2,6 +2,7 @@ use core::time::Duration;
 
 use bytes::Bytes;
 use teatro::CallError;
+use teatro::messaging::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Continuation;
 use teatro::system::Frame;
@@ -159,19 +160,22 @@ fn kind(kind: Kind) -> (proto::Kind, u64) {
     }
 }
 
-/// Whether the call that `kind` answers was refused.
-const fn refused(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::NoReply(_, CallError::Refused) | Kind::NoOutcome(CallError::Refused)
-    )
+/// Why the call that `kind` answers was refused, if it was.
+const fn refusal(kind: Kind) -> Option<Refusal> {
+    if let Kind::NoReply(_, CallError::Refused(why)) | Kind::NoOutcome(CallError::Refused(why)) =
+        kind
+    {
+        Some(why)
+    } else {
+        None
+    }
 }
 
-fn unkind(kind: i32, id: u64, refused: bool) -> Result<Kind, Status> {
-    let error = if refused {
-        CallError::Refused
-    } else {
-        CallError::NoReply
+fn unkind(kind: i32, id: u64, refused: bool, no_room: bool) -> Result<Kind, Status> {
+    let error = match (refused, no_room) {
+        (true, true) => CallError::Refused(Refusal::Full),
+        (true, false) => CallError::Refused(Refusal::Other),
+        (false, _) => CallError::NoReply,
     };
     let kind = proto::Kind::try_from(kind).map_err(|_| Status::invalid_argument("unknown kind"))?;
     Ok(match kind {
@@ -205,6 +209,7 @@ pub(crate) fn frame(frame: Frame<Bytes, Peer>) -> proto::Frame {
         peer,
         ..
     } = frame;
+    let refusal = refusal(header.kind);
     let (kind, correlation) = kind(header.kind);
     proto::Frame {
         interface: header.interface.get(),
@@ -227,7 +232,8 @@ pub(crate) fn frame(frame: Frame<Bytes, Peer>) -> proto::Frame {
             acknowledge: continuation.wanted == Wanted::Acknowledgement,
         }),
         peer: peer.map(proto::Peer::from),
-        refused: refused(header.kind),
+        refused: refusal.is_some(),
+        no_room: refusal == Some(Refusal::Full),
     }
 }
 
@@ -255,7 +261,7 @@ fn unframe(frame: proto::Frame, trace: Option<TraceContext>) -> Result<Frame<Byt
             interface: Fingerprint::from(frame.interface),
             version: version(frame.version)?,
             message: Fingerprint::from(frame.message),
-            kind: unkind(frame.kind, frame.correlation, frame.refused)?,
+            kind: unkind(frame.kind, frame.correlation, frame.refused, frame.no_room)?,
             ttl: frame.ttl_nanos.map(Duration::from_nanos),
             waits: frame.waits_nanos.map(Duration::from_nanos),
             leave: frame.leave_nanos.map(Duration::from_nanos),
@@ -281,7 +287,13 @@ pub(crate) fn answer_to(
     answer: proto::Frame,
     me: &Peer,
 ) -> Option<Frame<Bytes, Peer>> {
-    let answered = unkind(answer.kind, answer.correlation, answer.refused).ok()?;
+    let answered = unkind(
+        answer.kind,
+        answer.correlation,
+        answer.refused,
+        answer.no_room,
+    )
+    .ok()?;
     let header = sent.header;
     let replied = match (header.kind, &sent.continuation, answered) {
         (Kind::Call(id), _, Kind::Reply(of)) if of == id => true,
@@ -337,6 +349,7 @@ mod tests {
     use bytes::Bytes;
     use prost::Message as _;
     use teatro::CallError;
+    use teatro::messaging::Refusal;
     use teatro::runtime::Fingerprint;
     use teatro::system::Continuation;
     use teatro::system::Frame;
@@ -451,12 +464,14 @@ mod tests {
             Kind::Send,
             Kind::Call(9),
             Kind::Reply(9),
-            Kind::NoReply(9, CallError::Refused),
+            Kind::NoReply(9, CallError::Refused(Refusal::Other)),
             Kind::NoReply(9, CallError::NoReply),
             Kind::Outcome,
-            Kind::NoOutcome(CallError::Refused),
+            Kind::NoOutcome(CallError::Refused(Refusal::Other)),
             Kind::NoOutcome(CallError::NoReply),
             Kind::Moved,
+            Kind::NoReply(9, CallError::Refused(Refusal::Full)),
+            Kind::NoOutcome(CallError::Refused(Refusal::Full)),
         ];
         let samples = kinds.into_iter().flat_map(|kind| {
             [
@@ -618,12 +633,14 @@ mod tests {
             Kind::Send,
             Kind::Call(u64::MAX),
             Kind::Reply(6),
-            Kind::NoReply(7, CallError::Refused),
+            Kind::NoReply(7, CallError::Refused(Refusal::Other)),
             Kind::NoReply(7, CallError::NoReply),
             Kind::Outcome,
-            Kind::NoOutcome(CallError::Refused),
+            Kind::NoOutcome(CallError::Refused(Refusal::Other)),
             Kind::NoOutcome(CallError::NoReply),
             Kind::Moved,
+            Kind::NoReply(7, CallError::Refused(Refusal::Full)),
+            Kind::NoOutcome(CallError::Refused(Refusal::Full)),
         ];
         for kind in kinds {
             let sent = sent(kind, None);
@@ -637,19 +654,46 @@ mod tests {
     fn answers_that_say_nothing_more_are_no_reply() {
         for (kind, read) in [
             (
-                Kind::NoReply(7, CallError::Refused),
+                Kind::NoReply(7, CallError::Refused(Refusal::Other)),
                 Kind::NoReply(7, CallError::NoReply),
             ),
             (
-                Kind::NoOutcome(CallError::Refused),
+                Kind::NoOutcome(CallError::Refused(Refusal::Other)),
                 Kind::NoOutcome(CallError::NoReply),
             ),
         ] {
-            let silent = proto::Frame {
-                refused: false,
-                ..frame(sent(kind, None))
+            for no_room in [false, true] {
+                let silent = proto::Frame {
+                    refused: false,
+                    no_room,
+                    ..frame(sent(kind, None))
+                };
+                assert_eq!(unframe(silent, None).unwrap().header.kind, read);
+            }
+        }
+    }
+
+    /// A silo of an older version skips the field that says there was no
+    /// room, and reads a plain refusal. One that reads its frames finds that
+    /// field unset, and so does not claim to know why.
+    #[test]
+    fn old_peers_hear_a_refusal_without_its_reason() {
+        for kind in [
+            Kind::NoReply(7, CallError::Refused(Refusal::Full)),
+            Kind::NoOutcome(CallError::Refused(Refusal::Full)),
+        ] {
+            let written = frame(sent(kind, None));
+            assert!(written.refused && written.no_room, "{kind:?}");
+            let old = proto::Frame {
+                no_room: false,
+                ..written
             };
-            assert_eq!(unframe(silent, None).unwrap().header.kind, read);
+            let read = unframe(old, None).unwrap().header.kind;
+            assert!(matches!(
+                read,
+                Kind::NoReply(7, CallError::Refused(Refusal::Other))
+                    | Kind::NoOutcome(CallError::Refused(Refusal::Other))
+            ));
         }
     }
 
@@ -672,7 +716,10 @@ mod tests {
             (Kind::Send, Wanted::Reply),
             (Kind::Send, Wanted::Acknowledgement),
             (Kind::Outcome, Wanted::Reply),
-            (Kind::NoOutcome(CallError::Refused), Wanted::Acknowledgement),
+            (
+                Kind::NoOutcome(CallError::Refused(Refusal::Other)),
+                Wanted::Acknowledgement,
+            ),
         ] {
             let sent = Frame {
                 continuation: Some(Continuation {
@@ -785,7 +832,7 @@ mod tests {
         assert_eq!(outcome.peer.as_ref(), Some(&me));
         assert_eq!(outcome.header.message, own.message);
         assert_eq!(outcome.payload, Bytes::from_static(b"payload"));
-        for error in [CallError::Refused, CallError::NoReply] {
+        for error in [CallError::Refused(Refusal::Other), CallError::NoReply] {
             let none = answer_to(&into, answer(Kind::NoOutcome(error)), &me).unwrap();
             assert_eq!(none.header.kind, Kind::NoOutcome(error));
             assert_eq!(none.continuation, Some(own.clone()));
@@ -799,10 +846,10 @@ mod tests {
             Kind::Send,
             Kind::Call(7),
             Kind::Reply(7),
-            Kind::NoReply(7, CallError::Refused),
+            Kind::NoReply(7, CallError::Refused(Refusal::Other)),
             Kind::NoReply(7, CallError::NoReply),
             Kind::Outcome,
-            Kind::NoOutcome(CallError::Refused),
+            Kind::NoOutcome(CallError::Refused(Refusal::Other)),
             Kind::NoOutcome(CallError::NoReply),
             Kind::Moved,
         ];

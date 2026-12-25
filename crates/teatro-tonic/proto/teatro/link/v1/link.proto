@@ -58,6 +58,10 @@ message Frame {
   // silo gives it back as full. Without it, a full grain gives it back at
   // once.
   optional uint64 leave_nanos = 15;
+  // Set only together with `refused`: the call was refused because its grain,
+  // or the channel that keeps its messages, had no room for it until the
+  // sender's time ran out. Without `refused` it means nothing.
+  bool no_room = 16;
 }
 
 // The trace context of the frame, if it has one, is `traceparent` metadata of

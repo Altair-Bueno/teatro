@@ -9,6 +9,7 @@ use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::Receives;
+use teatro::Refusal;
 use teatro::Undelivered;
 use teatro::runtime::Encode;
 
@@ -45,7 +46,7 @@ macro_rules! to_this_silo {
             |key, (msg, sink)| Envelope::message(key, msg, sink, $deadline),
         )
         .await
-        .map_err(|(msg, _sink)| Undelivered::new(msg, CallError::Refused))
+        .map_err(|(msg, _sink)| Undelivered::new(msg, CallError::Refused(Refusal::Other)))
     };
 }
 

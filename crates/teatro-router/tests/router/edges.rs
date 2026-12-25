@@ -718,7 +718,7 @@ impl StartedEdge {
         let called = Client::new(self.silo).request_local(&GrainId::<J>::new(key), msg);
         match called.await {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_undelivered) => Err(CallError::Refused),
+            Err(_undelivered) => Err(CallError::Refused(teatro::messaging::Refusal::Other)),
         }
     }
 }
@@ -1091,7 +1091,7 @@ impl StartedCloud {
         async move {
             match called.await {
                 Ok(awaiting) => awaiting.reply().await,
-                Err(_undelivered) => Err(CallError::Refused),
+                Err(_undelivered) => Err(CallError::Refused(teatro::messaging::Refusal::Other)),
             }
         }
     }
@@ -1153,7 +1153,10 @@ async fn a_cloud_calls_sends_and_hears_a_device_of_an_edge() {
 async fn an_edge_refuses_what_it_does_not_export_and_a_grain_hears_it() {
     together(async |mut cloud: StartedCloud, mut edge: StartedEdge| {
         let refused = cloud.call::<DeviceApi, _>(7, Wipe).await;
-        assert_eq!(refused, Err(CallError::Refused));
+        assert_eq!(
+            refused,
+            Err(CallError::Refused(teatro::messaging::Refusal::Other))
+        );
         let device = GrainId::<DeviceApi>::new(7);
         assert!(
             Client::new(cloud.silo)
@@ -1165,7 +1168,13 @@ async fn an_edge_refuses_what_it_does_not_export_and_a_grain_hears_it() {
         assert_eq!(lost.loss, Loss::Refused);
         assert_eq!(cloud.call::<DepotApi, _>(7, Scrub).await, Ok(()));
         let heard = next(&mut cloud.told).await;
-        assert_eq!(heard, Told::Scrubbed(7, Err(CallError::Refused)));
+        assert_eq!(
+            heard,
+            Told::Scrubbed(
+                7,
+                Err(CallError::Refused(teatro::messaging::Refusal::Other))
+            )
+        );
         assert_eq!(already(&mut edge.told), []);
     })
     .await;
@@ -1176,10 +1185,16 @@ async fn an_edge_reaches_the_grains_of_its_own_key_in_the_cloud() {
     together(async |mut cloud: StartedCloud, edge: StartedEdge| {
         assert_eq!(edge.call::<DepotApi, _>(7, Draw { n: 5 }).await, Ok(5));
         let refused = edge.call::<DepotApi, _>(8, Draw { n: 5 }).await;
-        assert_eq!(refused, Err(CallError::Refused));
+        assert_eq!(
+            refused,
+            Err(CallError::Refused(teatro::messaging::Refusal::Other))
+        );
         // Not exported, whatever the key.
         let refused = edge.call::<DepotApi, _>(7, Steer { target: 5 }).await;
-        assert_eq!(refused, Err(CallError::Refused));
+        assert_eq!(
+            refused,
+            Err(CallError::Refused(teatro::messaging::Refusal::Other))
+        );
         assert_eq!(already(&mut cloud.told), [Told::Drew(7, 5)]);
     })
     .await;
@@ -1206,9 +1221,15 @@ async fn an_edge_publishes_on_the_stream_of_its_own_key() {
         // Nothing else of its own stream.
         let subscribers = SubscriberType::of::<Reports, ListenerApi, Heard>();
         let enlisted = edge.call::<StreamApi<Reports>, _>(7, Enlist(subscribers));
-        assert_eq!(enlisted.await, Err(CallError::Refused));
+        assert_eq!(
+            enlisted.await,
+            Err(CallError::Refused(teatro::messaging::Refusal::Other))
+        );
         let called = edge.call::<StreamApi<Reports>, _>(7, Publish(98)).await;
-        assert_eq!(called, Err(CallError::Refused));
+        assert_eq!(
+            called,
+            Err(CallError::Refused(teatro::messaging::Refusal::Other))
+        );
 
         let published = edge.call::<TopicApi<Reports>, _>(7, Publish(22)).await;
         assert_eq!(published, Ok(()));
@@ -1225,7 +1246,10 @@ async fn a_device_nobody_routes_is_undelivered_at_once() {
             DEADLINE / 2,
             cloud.call::<DeviceApi, _>(8, Set { target: 1 }),
         );
-        assert_eq!(soon.await, Ok(Err(CallError::Refused)));
+        assert_eq!(
+            soon.await,
+            Ok(Err(CallError::Refused(teatro::messaging::Refusal::Other)))
+        );
         assert_eq!(already(&mut edge.told), []);
     })
     .await;
@@ -1242,7 +1266,10 @@ async fn a_device_routed_while_the_cloud_runs_is_reached_without_a_restart() {
             let _edge = StartedEdge::start(&binding, edge, 70, ROOM, &address);
             let cloud = StartedCloud::start(cloud, Routes::new(), Twins::None, DEADLINE);
             let set = || cloud.call::<DeviceApi, _>(7, Set { target: 1 });
-            assert_eq!(set().await, Err(CallError::Refused));
+            assert_eq!(
+                set().await,
+                Err(CallError::Refused(teatro::messaging::Refusal::Other))
+            );
             cloud.replace(routes).await;
             assert_eq!(set().await, Ok(70));
         }))
@@ -1269,7 +1296,10 @@ async fn a_route_taken_out_is_not_used_once_the_remembered_location_ran_out() {
             // The location is trusted no longer than this, however slow the
             // machine.
             tokio::time::sleep(remembered * 2).await;
-            assert_eq!(set().await, Err(CallError::Refused));
+            assert_eq!(
+                set().await,
+                Err(CallError::Refused(teatro::messaging::Refusal::Other))
+            );
             assert_eq!(already(&mut edge.told), []);
         }))
         .await;
@@ -1308,7 +1338,10 @@ async fn a_message_does_not_go_round_between_two_domains_that_route_it_to_each_o
             let mut cloud = StartedCloud::start(cloud, routes, Twins::None, DEADLINE);
             let called = cloud.call::<DeviceApi, _>(7, Set { target: 1 });
             let soon = tokio::time::timeout(DEADLINE / 2, called).await;
-            assert_eq!(soon, Ok(Err(CallError::Refused)));
+            assert_eq!(
+                soon,
+                Ok(Err(CallError::Refused(teatro::messaging::Refusal::Other)))
+            );
 
             let to = GrainId::<DeviceApi>::new(7);
             let sent = Client::new(cloud.silo).post_local(&to, Set { target: 2 });
@@ -1371,7 +1404,10 @@ async fn an_edge_refuses_a_peer_its_authoriser_does_not_permit() {
             let mut edge = StartedEdge::start(&binding, edge, 70, ROOM, &address);
             let stranger = StartedCloud::start(stranger, routes, Twins::None, DEADLINE);
             let refused = stranger.call::<DeviceApi, _>(7, Set { target: 1 }).await;
-            assert_eq!(refused, Err(CallError::Refused));
+            assert_eq!(
+                refused,
+                Err(CallError::Refused(teatro::messaging::Refusal::Other))
+            );
             assert_eq!(already(&mut edge.told), []);
         }))
         .await;
@@ -1503,7 +1539,10 @@ async fn an_edge_takes_no_more_frames_at_once_than_it_has_places() {
             let held = binding.spawn_local(cloud.call::<DeviceApi, _>(7, Hold));
             assert_eq!(next(&mut edge.told).await, Told::Holding(7));
             let set = || cloud.call::<DeviceApi, _>(7, Set { target: 1 });
-            assert_eq!(set().await, Err(CallError::Refused));
+            assert_eq!(
+                set().await,
+                Err(CallError::Refused(teatro::messaging::Refusal::Other))
+            );
             edge.gate.send(9).unwrap();
             assert_eq!(held.await.unwrap(), Ok(9));
             assert_eq!(set().await, Ok(70));

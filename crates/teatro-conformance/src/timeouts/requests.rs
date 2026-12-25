@@ -4,6 +4,7 @@ use core::time::Duration;
 
 use futures_util::future::join;
 use teatro::CallError;
+use teatro::Refusal;
 use teatro_silo::Binding;
 use teatro_silo::Client;
 use teatro_silo::Silo as _;
@@ -34,7 +35,7 @@ pub async fn expired_requests_are_never_handled<B: Binding + SpawnLocal>(binding
     };
     let (busy, expiring) = join(busy, expiring).await;
     assert_eq!(busy, Ok(()));
-    assert_eq!(expiring, Err(CallError::Refused));
+    assert_eq!(expiring, Err(CallError::Refused(Refusal::Other)));
     assert_eq!(count(client, 1).await, Ok(0));
 }
 

@@ -108,7 +108,7 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
             "outcome",
             match reply {
                 Ok(_) => "ok",
-                Err(CallError::Refused) => "refused",
+                Err(CallError::Refused(_)) => "refused",
                 Err(CallError::NoReply) => "no reply",
             },
         );

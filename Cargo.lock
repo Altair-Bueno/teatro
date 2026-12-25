@@ -4543,6 +4543,7 @@ version = "0.1.0"
 dependencies = [
  "derive-where",
  "insta",
+ "postcard",
  "serde",
  "teatro",
  "teatro-core",

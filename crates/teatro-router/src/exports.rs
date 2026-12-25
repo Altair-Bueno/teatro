@@ -301,9 +301,13 @@ pub(crate) fn taken<M>(sent: Result<(), Undelivered<M>>) -> Answer {
 
 /// The answer to a peer whose message came to nothing, `error` telling
 /// whether it may have run.
+///
+/// Why it was refused stays inside the domain, as a peer that is not trusted
+/// is not to learn whether a grain was full: the answer is the same whatever
+/// the refusal says.
 pub(crate) const fn failed(error: CallError) -> Answer {
     match error {
-        CallError::Refused => Answer::Undelivered,
+        CallError::Refused(_) => Answer::Undelivered,
         CallError::NoReply => Answer::NoReply,
     }
 }
@@ -454,5 +458,25 @@ impl<S: Silo> Exports<S> {
     ) -> Option<Proxied> {
         let proxy = self.0.get(used)?;
         Some(proxy(silo, key, payload, size))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use teatro::CallError;
+    use teatro::messaging::Refusal;
+
+    use super::Answer;
+    use super::failed;
+
+    /// A peer outside learns that its message never ran, not that a grain of
+    /// the domain was full.
+    #[test]
+    fn peers_are_not_told_why_a_message_was_refused() {
+        for why in [Refusal::Full, Refusal::Other] {
+            let answer = failed(CallError::Refused(why));
+            assert!(matches!(answer, Answer::Undelivered), "{why:?}");
+        }
+        assert!(matches!(failed(CallError::NoReply), Answer::NoReply));
     }
 }

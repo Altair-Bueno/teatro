@@ -16,6 +16,7 @@ use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
 use teatro::system::Clear;
@@ -181,7 +182,7 @@ pub async fn a_panicking_write_turn<H: Harness>(binding: H::Binding, tell: Tell)
     {
         match client.request_local(&GrainId::<FuseApi>::new(1), msg).await {
             Ok(awaiting) => awaiting.reply().await,
-            Err(_undelivered) => Err(CallError::Refused),
+            Err(_undelivered) => Err(CallError::Refused(Refusal::Other)),
         }
     }
     let mut boot = Boot::new();

@@ -7,6 +7,7 @@ use core::time::Duration;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::Interfaces as _;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Hosting;
 use teatro::system::Kind;
@@ -451,6 +452,6 @@ pub async fn grains_placed_as_others_live_only_where_those_may<H: Harness>(bindi
     assert_eq!(ask::<_, GaugeApi, _>(left, BUS, Get).await, Ok(1));
     assert_eq!(
         ask::<_, GaugeApi, _>(left, BUS + 1, Get).await,
-        Err(CallError::Refused)
+        Err(CallError::Refused(Refusal::Other))
     );
 }

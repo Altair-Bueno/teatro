@@ -59,6 +59,7 @@ use teatro::LocalHandle;
 use teatro::NextTo;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::SiloOnly;
 use teatro::Virtual;
 use teatro::system::SpawnApi;
@@ -459,7 +460,7 @@ where
     let awaiting = client
         .request_local(&GrainId::<I>::new(key), msg)
         .await
-        .map_err(|_| CallError::Refused)?;
+        .map_err(|_| CallError::Refused(Refusal::Other))?;
     awaiting.reply().await
 }
 

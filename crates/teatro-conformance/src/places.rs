@@ -13,6 +13,7 @@ use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::LocalCallInto;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Kind;
 use teatro::system::Receive;
@@ -279,7 +280,7 @@ pub async fn calls_beyond_those_awaited_are_refused_on_their_silo<H: Harness>(bi
     drop(place);
     let replied = match slow {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
+        Err(_) => Err(CallError::Refused(Refusal::Other)),
     };
     assert_eq!(replied, Ok(()), "the first call");
     assert_eq!(count(host, 54).await, Ok(1), "the call refused was handled");
@@ -800,7 +801,7 @@ pub async fn calls_to_a_full_grain_elsewhere_are_refused_at_the_response_timeout
     let (called, waited, _) = called_while_busy::<H>(binding, 70).await;
     assert_eq!(
         called,
-        Err(CallError::Refused),
+        Err(CallError::Refused(Refusal::Other)),
         "the call to the full grain"
     );
     assert!(
@@ -817,7 +818,7 @@ pub async fn calls_refused_by_a_full_grain_elsewhere_are_never_handled<H: Harnes
     let (called, _, total) = called_while_busy::<H>(binding, 71).await;
     assert_eq!(
         called,
-        Err(CallError::Refused),
+        Err(CallError::Refused(Refusal::Other)),
         "the call to the full grain"
     );
     assert_eq!(total, Ok(2), "the refused call was handled");
@@ -862,7 +863,7 @@ pub async fn calls_to_a_full_grain_here_are_handed_back_and_never_handled<
 pub async fn calls_to_a_capability_the_silo_lacks_are_refused<B: Binding + SpawnLocal>(binding: B) {
     let client = Client::new(Kit::start(binding, None));
     let lacking = ask::<_, EchoApi, _>(client, 1, Feel { bus: BUS + 1 }).await;
-    assert_eq!(lacking, Ok(Err(CallError::Refused)));
+    assert_eq!(lacking, Ok(Err(CallError::Refused(Refusal::Other))));
     let reached = ask::<_, EchoApi, _>(client, 1, Feel { bus: BUS }).await;
     assert_eq!(reached, Ok(Ok(BUS * 10)));
 }
@@ -923,7 +924,7 @@ pub async fn calls_refused_once_sent_again_are_refused<H: Harness>(binding: H::B
     };
     let (asked, met) = join(asked, met).await;
     assert_eq!(met, (true, true), "the call was not sent again");
-    assert_eq!(asked, Err(CallError::Refused));
+    assert_eq!(asked, Err(CallError::Refused(Refusal::Other)));
 }
 
 /// A call [`LEFT`] sent on for a third silo to the silo holding the grain,
@@ -960,7 +961,7 @@ pub async fn calls_sent_on_and_then_refused_answer_their_first_sender<H: Harness
     let Some((Kind::Call(id), told)) = met else {
         unreachable!("a frame never came: {met:?}, {asked:?}");
     };
-    let refused = Kind::NoReply(id, CallError::Refused);
+    let refused = Kind::NoReply(id, CallError::Refused(Refusal::Other));
     assert_eq!(told, refused, "what the first sender was told");
     assert_eq!(asked, Ok(7), "the call under the same id");
 }

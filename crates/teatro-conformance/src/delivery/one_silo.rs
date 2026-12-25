@@ -5,6 +5,7 @@ use core::time::Duration;
 use futures_util::future::join_all;
 use teatro::CallError;
 use teatro::GrainId;
+use teatro::Refusal;
 use teatro::system::Publish;
 use teatro::system::TopicApi;
 use teatro_silo::Binding;
@@ -66,7 +67,7 @@ pub async fn outcomes_arrive_as_messages<B: Binding + SpawnLocal>(binding: B) {
     silo.binding().sleep(Duration::from_millis(50)).await;
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, LastReport).await,
-        Ok(Some(Err(CallError::Refused)))
+        Ok(Some(Err(CallError::Refused(Refusal::Other))))
     );
 }
 
@@ -77,7 +78,7 @@ pub(crate) async fn tick<B: Binding>(client: Client<Kit<B>>, stream: u32, item: 
         .await
     {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
+        Err(_) => Err(CallError::Refused(Refusal::Other)),
     };
     assert_eq!(published, Ok(()), "the item was refused");
 }
@@ -90,7 +91,7 @@ pub async fn stateless_workers_only_read<B: Binding + SpawnLocal>(binding: B) {
     assert_eq!(ask::<B, WorkerApi, _>(client, 3, Total).await, Ok(9));
     assert_eq!(
         ask::<B, WorkerApi, _>(client, 3, Mutate).await,
-        Err(CallError::Refused)
+        Err(CallError::Refused(Refusal::Other))
     );
 }
 

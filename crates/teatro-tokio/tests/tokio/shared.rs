@@ -26,6 +26,7 @@ use teatro::LifecycleApi;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Query;
+use teatro::Refusal;
 use teatro::SiloOnly;
 use teatro::Stateless;
 use teatro::Virtual;
@@ -254,7 +255,7 @@ async fn add(client: Client<Counting>, key: u32, n: u32) -> Result<Counted, Call
     let awaiting = client
         .request(&GrainId::<FrontApi>::new(key), Add { n })
         .await
-        .map_err(|_| CallError::Refused)?;
+        .map_err(|_| CallError::Refused(Refusal::Other))?;
     awaiting.reply().await
 }
 
@@ -304,7 +305,7 @@ async fn pools_serve_requests_from_many_threads_with_their_members() {
         let awaiting = client
             .request(&GrainId::<PoolApi>::new(1), Take { ms: 1 })
             .await
-            .map_err(|_| CallError::Refused)?;
+            .map_err(|_| CallError::Refused(Refusal::Other))?;
         awaiting.reply().await
     };
     let turns = join_all((0..REQUESTS).map(|_| take())).await;

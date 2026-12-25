@@ -587,9 +587,10 @@ fn verdict(
             answered(Kind::Outcome, handled.to_vec())
         }
         // A grain waits for the outcome: it hears here why there is none.
-        (Waits::Outcome(_), Some(Answer::Refused(_) | Answer::Undelivered)) => {
-            answered(Kind::NoOutcome(CallError::Refused), Vec::new())
-        }
+        (Waits::Outcome(_), Some(Answer::Refused(_) | Answer::Undelivered)) => answered(
+            Kind::NoOutcome(CallError::Refused(teatro::messaging::Refusal::Other)),
+            Vec::new(),
+        ),
         (Waits::Outcome(_), Some(Answer::Taken | Answer::NoReply) | None) => {
             answered(Kind::NoOutcome(CallError::NoReply), Vec::new())
         }

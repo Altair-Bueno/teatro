@@ -24,6 +24,7 @@ use teatro::LocalHandle;
 use teatro::Message;
 use teatro::Persist;
 use teatro::Persistence;
+use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
 use teatro::system::Load;
@@ -223,7 +224,7 @@ where
 {
     let sent = client.request(&GrainId::<TallyApi<F>>::new(key), Add { n });
     sent.await
-        .map_err(|_| CallError::Refused)
+        .map_err(|_| CallError::Refused(Refusal::Other))
         .expect("delivered")
 }
 
@@ -275,7 +276,9 @@ async fn a_silo_is_asked_which_grains_its_database_holds() {
     let scan = Scan::new(NonZeroUsize::MAX, |tally: &Tally<Apples>| tally.total > 5);
     let scanner = GrainId::<ScanApi<Tally<Apples>>>::new(());
     let sent = client.request_local(&scanner, scan).await;
-    let page = sent.map_err(|_| CallError::Refused).expect("delivered");
+    let page = sent
+        .map_err(|_| CallError::Refused(Refusal::Other))
+        .expect("delivered");
     let page = page.reply().await.expect("scanned");
     assert_eq!(page.ids, [GrainId::new(2)]);
     assert_eq!(page.next, None);
@@ -318,7 +321,7 @@ where
     let awaiting = client
         .request_local(&GrainId::<TallyApi<Apples>>::new(1), msg)
         .await
-        .map_err(|_| CallError::Refused)?;
+        .map_err(|_| CallError::Refused(Refusal::Other))?;
     awaiting.reply().await
 }
 

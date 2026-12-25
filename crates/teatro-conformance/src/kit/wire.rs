@@ -4,6 +4,7 @@ use alloc::vec::Vec;
 use core::time::Duration;
 
 use teatro::CallError;
+use teatro::Refusal;
 use teatro::runtime::Codec;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
@@ -132,7 +133,8 @@ impl KitWire for Option<Result<u32, CallError>> {
             None => (0, 0),
             Some(Ok(count)) => (1, *count),
             Some(Err(CallError::NoReply)) => (2, 0),
-            Some(Err(CallError::Refused)) => (3, 0),
+            Some(Err(CallError::Refused(Refusal::Other))) => (3, 0),
+            Some(Err(CallError::Refused(Refusal::Full))) => (4, 0),
         };
         *out.first_mut()? = tag;
         Some(1 + count.write(out.get_mut(1..)?)?)
@@ -144,7 +146,8 @@ impl KitWire for Option<Result<u32, CallError>> {
             0 => Some(None),
             1 => Some(Some(Ok(u32::read(count)?))),
             2 => Some(Some(Err(CallError::NoReply))),
-            3 => Some(Some(Err(CallError::Refused))),
+            3 => Some(Some(Err(CallError::Refused(Refusal::Other)))),
+            4 => Some(Some(Err(CallError::Refused(Refusal::Full)))),
             _ => None,
         }
     }

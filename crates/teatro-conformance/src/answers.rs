@@ -24,6 +24,7 @@ use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::Stateless;
 use teatro::Worker;
 use teatro::runtime::Fingerprint;
@@ -100,11 +101,14 @@ const ASKER: u32 = 88;
 /// Every fate of a frame whose time ran out as its silo learnt it, and what
 /// its caller hears.
 const GIVEN_UP: [(Fate, CallError); 6] = [
-    (Fate::Unreachable, CallError::Refused),
-    (Fate::Gone, CallError::Refused),
-    (Fate::Fenced(Duration::from_secs(1)), CallError::Refused),
-    (Fate::Declined, CallError::Refused),
-    (Fate::Full, CallError::Refused),
+    (Fate::Unreachable, CallError::Refused(Refusal::Other)),
+    (Fate::Gone, CallError::Refused(Refusal::Other)),
+    (
+        Fate::Fenced(Duration::from_secs(1)),
+        CallError::Refused(Refusal::Other),
+    ),
+    (Fate::Declined, CallError::Refused(Refusal::Other)),
+    (Fate::Full, CallError::Refused(Refusal::Other)),
     (Fate::Unknown, CallError::NoReply),
 ];
 
@@ -180,8 +184,14 @@ pub async fn grains_hear_what_became_of_calls_their_peer_did_not_take<H: Harness
     };
     let mut frame = None;
     for (taken, error) in [
-        (Some(Err(Declined::Busy)), CallError::Refused),
-        (Some(Err(Declined::Full)), CallError::Refused),
+        (
+            Some(Err(Declined::Busy)),
+            CallError::Refused(Refusal::Other),
+        ),
+        (
+            Some(Err(Declined::Full)),
+            CallError::Refused(Refusal::Other),
+        ),
         (None, CallError::NoReply),
     ] {
         let mut from = client;
@@ -293,7 +303,7 @@ pub async fn drains_wait_for_the_outcome_of_a_call_a_peer_declines<H: Harness>(
     }
     assert_eq!(
         told,
-        [Kind::NoOutcome(CallError::Refused)],
+        [Kind::NoOutcome(CallError::Refused(Refusal::Other))],
         "what had left as the drain returned"
     );
 }
@@ -508,7 +518,7 @@ pub async fn expired_calls_are_refused_by_every_kind_of_grain<H: Harness>(bindin
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
     let client = Client::new(silo);
-    let refused = Err(CallError::Refused);
+    let refused = Err(CallError::Refused(Refusal::Other));
     assert_eq!(stale::<_, PinnedApi>(client).await, refused);
     assert_eq!(stale::<_, PooledApi>(client).await, refused);
     assert_eq!(stale::<_, StatelessApi>(client).await, refused);

@@ -19,6 +19,8 @@ xxhash-rust = { workspace = true, features = ["const_xxh64"] }
 
 [dev-dependencies]
 insta = { workspace = true }
+# The bytes of a `CallError` as a link a user writes may send them.
+postcard = { workspace = true, features = ["alloc"] }
 # The examples of the documentation are written against `teatro`.
 teatro = { workspace = true }
 

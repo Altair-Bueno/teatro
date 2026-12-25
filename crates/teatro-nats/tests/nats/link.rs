@@ -6,6 +6,7 @@ use rstest::rstest;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface as _;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Claim;
 use teatro::system::ClaimNumber;
@@ -197,7 +198,10 @@ async fn calls_to_silos_that_went_away_are_refused_early(#[future(awt)] nats: Op
     let (left, right) = pair(&server, false).await;
     right.vanish().await;
     let asked = Instant::now();
-    assert_eq!(ask(left.client, 3, bump(1)).await, Err(CallError::Refused));
+    assert_eq!(
+        ask(left.client, 3, bump(1)).await,
+        Err(CallError::Refused(Refusal::Other))
+    );
     assert!(
         asked.elapsed() < RESPONSE_TIMEOUT / 2,
         "{:?}",
@@ -216,7 +220,10 @@ async fn calls_to_remembered_silos_that_went_away_fail_early(#[future(awt)] nats
     assert_eq!(ask(left.client, 5, bump(1)).await, Ok(1));
     right.vanish().await;
     let asked = Instant::now();
-    assert_eq!(ask(left.client, 5, bump(1)).await, Err(CallError::Refused));
+    assert_eq!(
+        ask(left.client, 5, bump(1)).await,
+        Err(CallError::Refused(Refusal::Other))
+    );
     assert!(
         asked.elapsed() < RESPONSE_TIMEOUT / 2,
         "{:?}",

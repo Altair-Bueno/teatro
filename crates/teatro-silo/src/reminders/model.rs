@@ -26,6 +26,7 @@ use std::collections::HashSet;
 
 use rstest::rstest;
 use teatro::CallError;
+use teatro::Refusal;
 use teatro::runtime::Acknowledgement;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
@@ -334,7 +335,7 @@ impl World {
                 [
                     Ok(Acknowledgement::Handled),
                     Ok(Acknowledgement::Failed),
-                    Err(CallError::Refused),
+                    Err(CallError::Refused(Refusal::Other)),
                     Err(CallError::NoReply),
                 ]
                 .map(|outcome| Event::Outcome(place, outcome)),
@@ -532,7 +533,7 @@ impl World {
         if !ours {
             return;
         }
-        self.may_have_run |= outcome != Err(CallError::Refused);
+        self.may_have_run |= !outcome.is_err_and(CallError::never_ran);
         if outcome == Err(CallError::NoReply) {
             return;
         }

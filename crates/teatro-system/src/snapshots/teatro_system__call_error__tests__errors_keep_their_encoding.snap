@@ -1,0 +1,7 @@
+---
+source: crates/teatro-system/src/call_error.rs
+expression: written.concat()
+---
+NoReply: [00]
+Refused(Other): [01]
+Refused(Full): [02]

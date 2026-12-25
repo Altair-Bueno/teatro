@@ -46,6 +46,7 @@ use teatro::Accepts;
 use teatro::CallError;
 use teatro::GrainInterface;
 use teatro::Message;
+use teatro::Refusal;
 use teatro_silo::Awaits;
 use teatro_silo::Client;
 use teatro_silo::Route;
@@ -499,7 +500,8 @@ async fn lines(
                 match run(&line).await {
                     Ok(Ok(Next::Say(answer))) => screen.print(&answer)?,
                     Ok(Ok(Next::End(exit))) => return Ok(exit),
-                    Ok(Err(CallError::Refused)) => screen.print(&"refused: no silo took it, so it did not run")?,
+                    Ok(Err(CallError::Refused(Refusal::Full))) => screen.print(&"refused: no room, so it did not run; wait and try again")?,
+                    Ok(Err(CallError::Refused(Refusal::Other))) => screen.print(&"refused: no silo took it, so it did not run")?,
                     Ok(Err(CallError::NoReply)) => screen.print(&"no reply: it failed, or may still run")?,
                     Err(usage) => screen.print(&usage.trim_end())?,
                 }

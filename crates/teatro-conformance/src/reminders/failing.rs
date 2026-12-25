@@ -5,6 +5,7 @@ use core::time::Duration;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::Interfaces as _;
+use teatro::Refusal;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::Start;
@@ -147,7 +148,7 @@ pub async fn stops_from_another_silo_win_while_the_reminder_s_grain_is_busy<H: H
     let asked = binding.now();
     let stopped = match right.request_local(&reminder, Stop).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused),
+        Err(_) => Err(CallError::Refused(Refusal::Other)),
     };
     assert_eq!(stopped, Ok(()), "the reminder grain did not take the stop");
     assert!(
