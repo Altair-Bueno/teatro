@@ -23,7 +23,7 @@ use teatro_etcd::EtcdConfig;
 use teatro_fixtures::Etcd as EtcdServer;
 use teatro_fixtures::EtcdSetup;
 use teatro_fixtures::etcd;
-use teatro_test::Shared;
+use teatro_test::Local;
 use teatro_test::Stage;
 use tokio::time::timeout;
 
@@ -37,7 +37,7 @@ const LEASE: Duration = Duration::from_secs(30);
 const SILOS: &str = "/teatro/default/silos/";
 
 async fn renew(stage: &mut Stage<Etcd>) -> Result<Result<Term, Superseded>, NoReply> {
-    Box::pin(stage.on(Renew { lease: LEASE }).run_async::<Shared>())
+    Box::pin(stage.on(Renew { lease: LEASE }).run_async::<Local>())
         .await
         .result
 }

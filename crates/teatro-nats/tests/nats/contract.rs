@@ -36,7 +36,7 @@ use teatro_postcard::Postcard;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Domain;
 use teatro_silo::Seed;
-use teatro_test::Shared;
+use teatro_test::Local;
 use teatro_test::Stage;
 use teatro_tokio::Tokio;
 
@@ -140,7 +140,7 @@ impl Member {
         M: Message,
         <DirectoryApi<Bytes, Peer> as GrainInterface>::Request: From<M>,
     {
-        self.directory.on(msg).run_async::<Shared>().await.result
+        self.directory.on(msg).run_async::<Local>().await.result
     }
 }
 

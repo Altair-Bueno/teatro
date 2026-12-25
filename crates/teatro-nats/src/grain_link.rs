@@ -668,6 +668,8 @@ where
 /// What the handlers do differently on silos of each flavour, out of reach of
 /// other crates.
 mod sealed {
+    use core::fmt;
+
     use teatro_silo::silo::Silo;
 
     /// A subscription that is about to start.
@@ -677,12 +679,24 @@ mod sealed {
     )]
     pub struct Subscription(pub(super) super::Listening);
 
+    impl fmt::Debug for Subscription {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Subscription").finish_non_exhaustive()
+        }
+    }
+
     /// A frame that is about to leave.
     #[expect(
         unnameable_types,
         reason = "only `Departs`, which nobody outside this crate can name, takes it"
     )]
     pub struct Departure(pub(super) super::Shipment);
+
+    impl fmt::Debug for Departure {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Departure").finish_non_exhaustive()
+        }
+    }
 
     /// How the grain links of a silo of one flavour start their tasks: the
     /// tasks and what they hand on to the silo differ with the flavour, the

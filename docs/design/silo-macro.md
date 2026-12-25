@@ -170,6 +170,6 @@ The two-core parts work on today's engine; a second silo that gives its memory b
 - **Run in the real engine:** two silos on two threads as in the two-core case, over a pair of rings with four slots and the fixed directory. The second was started and drained three times, still leaked, and calls went both ways each time. It knew the other's run from a shared word instead of a greeting, and what is said above of its end was not run. Embassy's channels need room for as many calls as are made at once: with the default of 8, some of a first burst of 64 were refused.
 - **Not run:** the UART, the examples above as written.
 
-rustc can fail to prove a generic future `Send` ("implementation of `Send` is not general enough") when a type such as `Box<dyn FnOnce()>` is itself a type parameter there. Wrapping it in a struct cures it. The miniature met this; the engine has not so far.
+rustc can fail to prove a generic future `Send` ("implementation of `Send` is not general enough") when a type such as `Box<dyn FnOnce()>` is itself a type parameter there. Wrapping it in a struct cures it. The miniature met this, and so did the engine: a virtual grain on a silo of several threads cannot hand such a box to `cx.blocking`, nor a closure that holds one, but can hand over a closure that holds the struct.
 
 Whether `silo!` lowers rustc's memory for a test binary (item 215) was not measured. The engine is still compiled for each silo type, so little should change either way.

@@ -37,7 +37,6 @@ use teatro::system::StoreApi;
 use teatro_postcard::Postcard;
 use teatro_test::Drive;
 use teatro_test::Local;
-use teatro_test::Shared;
 use teatro_test::Slot;
 use teatro_test::Stage;
 use teatro_test::StageCx;
@@ -277,7 +276,7 @@ impl<G: Virtual<Interface: GrainInterface<Key = u32>>> Store<G> {
     }
 }
 
-/// A store turn about grain `key`, on a local executor.
+/// A store turn about grain `key`.
 fn turn<G, M>(store: &Store<G>, key: u32, msg: M) -> Result<M::Reply, Failure>
 where
     G: Virtual<Interface: GrainInterface<Key = u32>>,
@@ -292,18 +291,6 @@ where
         .persists(Persistence::Save)
         .run::<Local>()
         .result
-}
-
-/// A store turn about grain `key`, on a work-stealing executor.
-fn send_turn<G, M>(store: &Store<G>, key: u32, msg: M) -> Result<M::Reply, Failure>
-where
-    G: Virtual<Interface: GrainInterface<Key = u32>>,
-    M: Message,
-    StoreRequest<G>: From<M>,
-    StoreOf<G>: Grain<Interface = StoreApi<G>, Error = Failure>
-        + Drive<StageCx<StoreOf<G>>, Slot, Shared, Mailbox: From<StoreRequest<G>>>,
-{
-    store.stage(key).on(msg).run::<Shared>().result
 }
 
 #[expect(clippy::expect_used, reason = "a failed turn fails the test")]
@@ -424,7 +411,6 @@ fn every_request_is_a_write_turn_and_query_hands_it_back() {
         .persists(Persistence::Save)
         .run::<Local>();
     store.stage(1).on(Load::new()).hands_back::<Local>();
-    store.stage(1).on(Load::new()).hands_back::<Shared>();
     store
         .stage(1)
         .on(Clear::new(Some(ETag(1))))
@@ -806,17 +792,6 @@ fn grains_beyond_the_maximum_length_fail_the_turn() {
     assert!(matches!(outcome, Err(StoreError::Encode(_))));
 }
 
-#[test]
-fn turns_run_on_work_stealing_executors() {
-    let store = memory().grain::<Counter>();
-    let request = Save {
-        grain: Counter(5),
-        expected: None,
-    };
-    let saved = send_turn(&store, 3, request).expect("saved");
-    assert!(saved.outcome.is_ok());
-}
-
 struct DatabaseFile(String);
 
 impl DatabaseFile {
@@ -884,8 +859,7 @@ fn store_grains_of_different_types_save_in_parallel() {
                     grain: Counter(n),
                     expected: tag,
                 };
-                let saved: Saved<Counter> =
-                    send_turn(&counters, 1, request).expect("the turn succeeds");
+                let saved: Saved<Counter> = turn(&counters, 1, request).expect("the turn succeeds");
                 tag = Some(saved.outcome.expect("no other writer"));
             }
             tag
@@ -900,7 +874,7 @@ fn store_grains_of_different_types_save_in_parallel() {
                     expected: tag,
                 };
                 let saved: Saved<Thermostat> =
-                    send_turn(&thermostats, 1, request).expect("the turn succeeds");
+                    turn(&thermostats, 1, request).expect("the turn succeeds");
                 tag = Some(saved.outcome.expect("no other writer"));
             }
             tag
@@ -936,7 +910,7 @@ fn racing_saves_of_one_new_grain_admit_exactly_one(fixture: &Fixture) {
                 grain: Counter(n),
                 expected: None,
             };
-            send_turn(store, key, request)
+            turn(store, key, request)
                 .expect("the turn succeeds")
                 .outcome
         };
@@ -990,14 +964,14 @@ fn racing_compare_and_set_loses_no_update(fixture: &Fixture) {
                     let mut done = 0;
                     while done < INCREMENTS {
                         let request = Load::new();
-                        let (Counter(n), tag) = send_turn(&store, 1, request)
+                        let (Counter(n), tag) = turn(&store, 1, request)
                             .expect("the load succeeds")
                             .expect("stored");
                         let request = Save {
                             grain: Counter(n + 1),
                             expected: Some(tag),
                         };
-                        let saved = send_turn(&store, 1, request).expect("the save succeeds");
+                        let saved = turn(&store, 1, request).expect("the save succeeds");
                         match saved.outcome {
                             Ok(_) => done += 1,
                             Err(Conflict) => conflicts += 1,
@@ -1093,7 +1067,7 @@ where
 {
     let mut stage = Stage::with(fixture.store.scanner::<G>(), ());
     stage.hosts((), Remote(fixture.database.jobs.clone()));
-    let page: Result<_, Failure> = stage.on(scan).run::<Shared>().result;
+    let page: Result<_, Failure> = stage.on(scan).run::<Local>().result;
     page.expect("the page is read")
 }
 

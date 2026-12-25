@@ -34,6 +34,7 @@ use teatro_silo::LocalTask;
 use teatro_silo::SendChannels;
 use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
+use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 use teatro_silo::binding::Local;
 use teatro_silo::binding::Shared;
@@ -262,7 +263,7 @@ duplicate! {
     [
         flavor spawn_trait offer_method settle_method answered_method shared_bounds;
         [Local] [SpawnLocal] [offer_local] [settle_local] [settle_answered_local] [];
-        [Shared] [teatro_silo::Spawn] [offer] [settle] [settle_answered] [
+        [Shared] [Spawn] [offer] [settle] [settle_answered] [
             S: SharedSilo,
             S::Binding: Sync,
             <S::Binding as Binding>::Channels: SendChannels,

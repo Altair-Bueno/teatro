@@ -192,7 +192,6 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::convert::Infallible;
-use core::future::Future;
 use core::marker::PhantomData;
 use core::time::Duration;
 

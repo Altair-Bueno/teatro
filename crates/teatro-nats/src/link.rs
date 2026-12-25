@@ -246,6 +246,8 @@ where
 /// What the handler does differently on silos of each flavour, out of reach of
 /// other crates.
 mod sealed {
+    use core::fmt;
+
     use teatro_silo::Silo;
 
     /// A frame that is about to leave.
@@ -256,6 +258,14 @@ mod sealed {
     pub struct Departure {
         pub(super) to: super::Peer,
         pub(super) shipment: super::Shipment,
+    }
+
+    impl fmt::Debug for Departure {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Departure")
+                .field("to", &self.to)
+                .finish_non_exhaustive()
+        }
     }
 
     /// How the links of a silo of one flavour start the task that delivers a

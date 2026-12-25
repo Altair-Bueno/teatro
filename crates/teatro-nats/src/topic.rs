@@ -336,6 +336,7 @@ use teatro::system::TopicApi;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
+use teatro_silo::Cluster;
 use teatro_silo::HostConfig;
 use teatro_silo::Local;
 use teatro_silo::Prepend;
@@ -645,7 +646,7 @@ impl<T: Topic, C, L> OpenTopic<T, C, L> {
     where
         T: Topic<Key: Send + Sync, Item: Send>,
         C: Encode<T::Key> + Encode<T::Item> + Send + Sync + 'static,
-        S: SharedRoute<TopicApi<T>> + Silo<Binding: Spawn>,
+        S: SharedRoute<TopicApi<T>> + Silo<Binding: Spawn, Cluster: Cluster<Codec: Encode<()>>>,
         Anywhere: Serves<S, TopicApi<T>, Shared>,
         L: HostsTypes<T, S, Shared, P>,
         L::Hosts: Prepend<SourcedHosts<T, S>>,

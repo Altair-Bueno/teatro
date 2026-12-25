@@ -28,7 +28,6 @@ use teatro_router::authenticate::Subject;
 use teatro_router::authorize::AttributeTable;
 use teatro_router::authorize::AttributesApi;
 use teatro_router::authorize::AuthorizeApi;
-use teatro_router::authorize::FindAttributes;
 use teatro_router::authorize::Grant;
 use teatro_router::authorize::GrantsFromSubject;
 use teatro_router::authorize::KeyRule;
@@ -63,6 +62,7 @@ use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
+use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Standalone;
@@ -185,7 +185,7 @@ fn says<K: 'static>(boot: &mut Boot<Two>, subject: Subject) -> Plugs<K> {
 /// The plugs of border `K` for certificates, with `rules`.
 fn certificates<K: 'static>(boot: &mut Boot<Two>, rules: Vec<Rule>) -> Plugs<K>
 where
-    Two: Reach<AttributesApi<K>, FindAttributes>,
+    Two: SharedRoute<AttributesApi<K>>,
 {
     let config = HostConfig::default;
     let policy = RulePolicyConfig::builder().rules(rules).build();

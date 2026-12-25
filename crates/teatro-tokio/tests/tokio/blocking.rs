@@ -54,7 +54,15 @@ use tokio::sync::mpsc::unbounded_channel;
 /// How long a [`Mine`] is worth handling.
 const TTL: Duration = Duration::from_secs(1);
 
-type Closure = Box<dyn FnOnce() -> u32 + Send>;
+/// Boxed work, in a struct: rustc cannot prove the grain's task `Send` when the
+/// type of the work it hands over names a `Box<dyn FnOnce()>`.
+struct Closure(Box<dyn FnOnce() -> u32 + Send>);
+
+impl Closure {
+    fn run(self) -> u32 {
+        (self.0)()
+    }
+}
 
 /// Tell that the turn began, have the silo's pool do the work, and tell what
 /// came of it. It never leaves its silo, so it goes one way.
@@ -112,7 +120,7 @@ impl<C: LocalBlocking> LocalHandle<Mine, C> for Miner {
         cx: &mut C,
     ) -> Result<(), NoReply> {
         let _ = began.send(());
-        let _ = outcome.send(cx.blocking(work).await);
+        let _ = outcome.send(cx.blocking(move || work.run()).await);
         Ok(())
     }
 }
@@ -191,7 +199,7 @@ async fn mine(
     let (outcome, mut outcomes) = unbounded_channel();
     let mine = Mine {
         began,
-        work: Box::new(work),
+        work: Closure(Box::new(work)),
         outcome,
     };
     client.deliver_post(&miner, mine).await.unwrap();
