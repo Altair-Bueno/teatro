@@ -21,10 +21,8 @@ use teatro::system::Fate;
 use teatro::system::Frame;
 use teatro::system::Kind;
 use teatro::system::LinkApi;
-use teatro::system::Loss;
 use teatro::system::Refused;
 use teatro::system::Transmit;
-use teatro::system::Undeliverable;
 use teatro_silo::Binding;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
@@ -227,7 +225,8 @@ struct Settled {
     fate: Fate,
     frame: Frame<Bytes, Peer>,
     elapsed: Duration,
-    /// The reply the peer's answer brought to this silo's call.
+    /// The reply the peer's answer brought to this silo's call, or the
+    /// outcome it brought to its one-way message.
     reply: Option<Frame<Bytes, Peer>>,
 }
 
@@ -375,9 +374,9 @@ fn never_connected(status: &Status) -> bool {
 
 duplicate! {
 [
-    handle_trait spawn_trait spawn_method settle_method answered_method receive_method maybe_send shared_bounds;
-    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [settle_answered_local] [receive_local] [] [];
-    [Handle] [Spawn] [spawn] [settle] [settle_answered] [receive] [+ Send] [
+    handle_trait spawn_trait spawn_method settle_method answered_method maybe_send shared_bounds;
+    [LocalHandle] [SpawnLocal] [spawn_local] [settle_local] [settle_answered_local] [] [];
+    [Handle] [Spawn] [spawn] [settle] [settle_answered] [+ Send] [
         S: SharedSilo,
         S::Binding: Sync,
     ];
@@ -400,20 +399,9 @@ where
                 let settled = departure.deliver(silo.binding(), silo.config().response_timeout).await;
                 let Settled { fate, frame, elapsed, reply } = settled;
                 let silo = Client::new(silo);
-                let reply = match reply {
-                    Some(outcome) if matches!(outcome.header.kind, Kind::Outcome | Kind::NoOutcome(_)) => {
-                        return silo.answered_method(to, frame, outcome).await;
-                    }
-                    reply => reply,
-                };
-                silo.settle_method(to.clone(), frame, fate, elapsed).await;
-                let Some(reply) = reply else {
-                    return;
-                };
-                let header = reply.header;
-                if silo.receive_method(to.clone(), reply).await.is_err() {
-                    let undeliverable = Undeliverable { header, origin: Some(to), loss: Loss::Refused, position: None };
-                    silo.undelivered(&undeliverable);
+                match reply {
+                    Some(answer) => silo.answered_method(to, frame, answer).await,
+                    None => silo.settle_method(to, frame, fate, elapsed).await,
                 }
             });
             silo.binding().spawn_method(task).is_ok()

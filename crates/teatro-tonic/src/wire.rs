@@ -1,6 +1,7 @@
 use core::time::Duration;
 
 use bytes::Bytes;
+use prost::Message as _;
 use teatro::CallError;
 use teatro::messaging::Refusal;
 use teatro::runtime::Fingerprint;
@@ -277,6 +278,16 @@ fn unframe(frame: proto::Frame, trace: Option<TraceContext>) -> Result<Frame<Byt
     })
 }
 
+/// The answer to a call that brings its `reply`, unless that is too large a
+/// message: tonic would fail the answer only after the server let go of the
+/// reply.
+pub(crate) fn accepted(reply: Frame<Bytes, Peer>, max_message: usize) -> Option<proto::Accepted> {
+    let accepted = proto::Accepted {
+        reply: Some(frame(reply)),
+    };
+    (accepted.encoded_len() <= max_message).then_some(accepted)
+}
+
 /// What `answer` brings to the frame `sent` by the silo `me`, if that waits
 /// for it: the reply to that very call, or the outcome for the grain that
 /// frame names. Nothing of what the peer wrote is kept but whether there is
@@ -348,6 +359,7 @@ mod tests {
 
     use bytes::Bytes;
     use prost::Message as _;
+    use rstest::rstest;
     use teatro::CallError;
     use teatro::messaging::Refusal;
     use teatro::runtime::Fingerprint;
@@ -361,6 +373,7 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     use super::Peer;
+    use super::accepted;
     use super::answer_to;
     use super::fenced;
     use super::frame;
@@ -516,9 +529,10 @@ mod tests {
         insta::assert_snapshot!(samples.concat());
     }
 
-    /// The answer to a `Deliver` the peer took. Only a border writes a
-    /// reply: a caller of another version that does not find it there takes
-    /// its frame as delivered and never sees the reply.
+    /// The answer to a `Deliver` the peer took. A silo writes the reply to a
+    /// quick call there, and a border to every call: a caller of another
+    /// version that does not find it there takes its frame as delivered and
+    /// never sees the reply.
     #[test]
     fn answers_keep_their_encoding() {
         let samples = [
@@ -793,6 +807,21 @@ mod tests {
             assert!(answer.header.trace.is_some());
             assert_eq!(answer.header.trace, sent.header.trace, "{answered:?}");
         }
+    }
+
+    /// Why a call got no reply is the same to its caller whether it comes in
+    /// the answer or in a frame.
+    #[rstest]
+    #[case::full(CallError::Refused(Refusal::Full))]
+    #[case::refused(CallError::Refused(Refusal::Other))]
+    #[case::no_reply(CallError::NoReply)]
+    fn answers_say_why_there_is_no_reply(#[case] error: CallError) {
+        let call = sent(Kind::Call(7), None);
+        let reply = bare_frame(Kind::NoReply(7, error));
+        let written = accepted(reply, usize::MAX).unwrap().encode_to_vec();
+        let read = proto::Accepted::decode(written.as_slice()).unwrap();
+        let brought = answer_to(&call, read.reply.unwrap(), &me()).unwrap();
+        assert_eq!(brought.header.kind, Kind::NoReply(7, error));
     }
 
     /// Whatever else a border writes, an answer goes where the frame it

@@ -88,12 +88,19 @@ pub(super) struct Pass(pub(super) u32);
 #[message(name = "grpc.gated.fleeting", reply = u32, ttl = Duration::from_secs(1))]
 pub(super) struct Fleeting(pub(super) u32);
 
+/// A reply of so many bytes, told at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Message)]
+#[message(name = "grpc.gated.swell", reply = Vec<u8>)]
+pub(super) struct Swell(pub(super) u32);
+
 #[teatro::interface(name = "grpc.kept", version = 1, key = u32, placement = Anywhere)]
 pub(super) trait KeptApi {
     #[accepts]
     fn pass(_: Pass);
     #[accepts]
     fn fleeting(_: Fleeting);
+    #[accepts]
+    fn swell(_: Swell);
 }
 
 /// The outcome of a [`Pass`], told to a pooled grain or a virtual one.
@@ -222,6 +229,16 @@ impl Handle<message, Cx<Node, interface>> for grain {
     }
 }
 
+impl Handle<Swell, Cx<Node, KeptApi>> for Kept {
+    fn handle(
+        &mut self,
+        Swell(length): Swell,
+        _: &mut Cx<Node, KeptApi>,
+    ) -> impl Future<Output = Result<Vec<u8>, NoReply>> + Send {
+        ready(Ok(vec![0; usize::try_from(length).unwrap()]))
+    }
+}
+
 #[duplicate_item(
     grain    interface;
     [Pooled] [PooledApi];
@@ -329,6 +346,8 @@ pub(super) struct Plan {
     pub(super) grains: Option<Runtime>,
     /// Where its server runs, if not on the runtime of the test.
     pub(super) server: Option<Runtime>,
+    /// The settings of its server and its links.
+    pub(super) settings: TonicConfig,
 }
 
 impl Default for Plan {
@@ -344,6 +363,7 @@ impl Default for Plan {
             losses: 1024,
             grains: None,
             server: None,
+            settings: localhost(),
         }
     }
 }
@@ -458,6 +478,8 @@ pub(super) struct Caller(pub(super) Client<Node>);
 /// A started silo.
 pub(super) struct Site {
     pub(super) me: Peer,
+    /// Where its server listens, which `me` need not name.
+    pub(super) address: SocketAddr,
     pub(super) caller: Caller,
     node: &'static Node,
     pub(super) running: Running<Node>,
@@ -474,10 +496,6 @@ pub(super) fn localhost() -> TonicConfig {
         .build()
 }
 
-pub(super) fn listener() -> Listener {
-    Listener::bind(&localhost(), teatro_tokio::seed().unwrap()).unwrap()
-}
-
 impl Plan {
     /// Start a silo of a cluster of its own.
     pub(super) fn start(self) -> (Site, Turns) {
@@ -491,8 +509,9 @@ impl Plan {
     }
 
     fn launch(self, turns: mpsc::UnboundedSender<Turn>, other: Option<&'static Node>) -> Site {
-        let ear = listener();
+        let ear = Listener::bind(&self.settings, teatro_tokio::seed().unwrap()).unwrap();
         let me = ear.me().clone();
+        let address = ear.local_addr().unwrap();
         let mut boot = Boot::new();
         let config = HostConfig::default;
         let bounded = HostConfig::builder().mailbox(self.mailbox).build();
@@ -530,7 +549,7 @@ impl Plan {
             links: shared::pin_all(
                 &mut boot,
                 config(),
-                TonicLink::new(me.clone(), &localhost()),
+                TonicLink::new(me.clone(), &self.settings),
             ),
             directory: shared::pin_all(&mut boot, config(), View { me: me.clone() }),
         };
@@ -563,6 +582,7 @@ impl Plan {
         };
         Site {
             me,
+            address,
             caller: Caller(Client::new(silo)),
             node: silo,
             running,

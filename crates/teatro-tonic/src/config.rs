@@ -48,6 +48,14 @@ pub struct TonicConfig {
     /// Kubernetes; by default, `http://` (or `https://` with TLS) followed
     /// by the address the server listens on.
     pub advertise: Option<String>,
+    /// How long the server holds back the answer to a call to send its reply
+    /// with it, so that a quick call costs one request instead of two; `None`
+    /// to answer as soon as the call is taken. A peer hears that a slow call
+    /// was taken later by at most this. Keep it well below how long callers
+    /// wait: a peer that stops waiting for the answer cannot tell whether its
+    /// call was taken.
+    #[builder(required, default = Some(Duration::from_millis(5)))]
+    pub answer_within: Option<Duration>,
     /// The largest message the silo sends or accepts, in bytes.
     #[builder(default = 4_194_304)]
     pub max_message: usize,

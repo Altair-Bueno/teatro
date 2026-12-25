@@ -23,11 +23,14 @@ use futures_util::future::select;
 #[cfg(feature = "tls")]
 use futures_util::stream::FuturesUnordered;
 use teatro::system::Frame;
+use teatro::system::Kind;
+use teatro_silo::Answering;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Declined;
 use teatro_silo::Domain;
+use teatro_silo::Replying;
 use teatro_silo::Seed;
 use teatro_silo::SharedSilo;
 use teatro_silo::Silo;
@@ -119,6 +122,7 @@ pub struct Listener {
     me: Peer,
     reporter: HealthReporter,
     max_message: usize,
+    answer_within: Option<Duration>,
     keepalive: Option<Duration>,
     #[cfg(feature = "tls")]
     tls: Option<tonic::transport::ServerTlsConfig>,
@@ -131,6 +135,7 @@ impl fmt::Debug for Listener {
             .field("socket", &self.socket)
             .field("me", &self.me)
             .field("max_message", &self.max_message)
+            .field("answer_within", &self.answer_within)
             .field("keepalive", &self.keepalive)
             .finish_non_exhaustive()
     }
@@ -175,6 +180,7 @@ impl Listener {
             },
             reporter,
             max_message: settings.max_message,
+            answer_within: settings.answer_within,
             keepalive: settings.keepalive,
             #[cfg(feature = "tls")]
             tls: settings.tls.as_ref().map(|tls| tls.server.clone()),
@@ -226,12 +232,19 @@ impl Listener {
     /// whose client presented no certificate are answered with
     /// `UNAUTHENTICATED`, and frames naming a sender the certificate is not
     /// valid for with `PERMISSION_DENIED`. Every other frame is answered once
-    /// the silo took it, as [`Client::receive`] says: once the mailbox of the
-    /// grain it is for holds it, with `RESOURCE_EXHAUSTED` when the silo
+    /// the silo took it, a call possibly later as said below, as
+    /// [`Client::receive`] says: once the mailbox of the grain it is for holds
+    /// it, with `RESOURCE_EXHAUSTED` when the silo
     /// [declined](teatro_silo::Declined::Busy) it, saying so when it is
-    /// [full](teatro_silo::Declined::Full), or with `ABORTED` and
-    /// how long until its claims lapse when it is
+    /// [full](teatro_silo::Declined::Full), or with `ABORTED` and how long
+    /// until its claims lapse when it is
     /// [fenced](teatro_silo::Declined::Fenced).
+    ///
+    /// The answer to a call brings its reply when that comes within
+    /// [`TonicConfig::answer_within`] of the silo taking it, and fits a
+    /// message; otherwise the answer is empty, and the reply is a request of
+    /// its own to the caller's silo, as it is when the peer stopped waiting
+    /// for the answer. A frame the silo declines is answered at once.
     ///
     /// A codec that panics on the key or the payload of a frame does not end
     /// the process, as the frame comes from a peer: the silo decodes each in
@@ -252,11 +265,14 @@ impl Listener {
     where
         S: SharedSilo + Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
-        let gate = self.gate;
+        let ingress = Ingress {
+            silo,
+            gate: self.gate,
+            answers: self.answers(),
+        };
         // No limit on streams: offers to full grains keep theirs, and replies
         // need one.
-        self.run(Ingress { silo, gate }, None, shutdown, identity)
-            .await
+        self.run(ingress, None, shutdown, identity).await
     }
 
     /// [`serve`](Self::serve), for a silo keeping its grains on the current
@@ -278,11 +294,10 @@ impl Listener {
     {
         let (arrivals, mut arrived) = unbounded_channel();
         let gate = self.gate;
+        let answers = self.answers();
         let hand_over = async {
-            while let Some(Arrival { from, frame, taken }) = arrived.recv().await {
-                let receiving = Box::pin(async move {
-                    let _peer_gone = taken.send(Client::new(silo).receive_local(from, frame).await);
-                });
+            while let Some(arrival) = arrived.recv().await {
+                let receiving = Box::pin(take_local(silo, arrival, answers));
                 let _executor_gone_is_cancelled = silo.binding().offer_local(receiving).await;
             }
         };
@@ -441,6 +456,13 @@ impl Listener {
         }
     }
 
+    const fn answers(&self) -> Answers {
+        Answers {
+            within: self.answer_within,
+            max_message: self.max_message,
+        }
+    }
+
     async fn run<I, T>(
         self,
         link: impl Link,
@@ -484,6 +506,15 @@ struct Gate {
     /// for.
     #[cfg(feature = "tls")]
     certified: bool,
+}
+
+/// How a silo's server answers a frame it took.
+#[derive(Debug, Clone, Copy)]
+struct Answers {
+    /// How long the answer to a call waits for the reply, if it does.
+    within: Option<Duration>,
+    /// The largest answer the server can send.
+    max_message: usize,
 }
 
 /// The sender and the frame of `request`, when `gate` lets it through.
@@ -542,12 +573,69 @@ fn declined(declined: Declined) -> Status {
     }
 }
 
-/// A frame for a silo on another task, which answers on `taken` once its
-/// ingress took it, or why it did not.
+/// A frame for a silo on another task, which says on `taken` what to answer
+/// once its ingress took it, or why it did not.
 struct Arrival {
     from: Peer,
     frame: Frame<Bytes, Peer>,
-    taken: oneshot::Sender<Result<(), Declined>>,
+    taken: oneshot::Sender<Result<Accepted, Declined>>,
+}
+
+impl Answers {
+    /// How long the answer to `frame` waits for a reply: only a call has one.
+    fn wait(self, frame: &Frame<Bytes, Peer>) -> Option<Duration> {
+        self.within
+            .filter(|_| matches!(frame.header.kind, Kind::Call(_)))
+    }
+
+    /// The reply that comes `within` that time, and the answer that brings it.
+    /// One that does not fit is dropped here, and so sent on its own.
+    async fn replied<S>(
+        self,
+        answering: Answering<S>,
+        within: Duration,
+    ) -> Option<(Replying<S>, Accepted)>
+    where
+        S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+    {
+        let replying = answering.reply(within).await?;
+        let accepted = wire::accepted(replying.frame().clone(), self.max_message)?;
+        Some((replying, accepted))
+    }
+}
+
+/// Hand the frame that arrived to the ingress of `silo`, which is on this
+/// thread, and tell the server what to answer.
+async fn take_local<S>(silo: &'static S, arrival: Arrival, answers: Answers)
+where
+    S: Silo<Binding: SpawnLocal, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+{
+    let Arrival { from, frame, taken } = arrival;
+    let client = Client::new(silo);
+    let empty = Accepted { reply: None };
+    let Some(within) = answers.wait(&frame) else {
+        let received = client.receive_local(from, frame).await;
+        let _peer_gone = taken.send(received.map(|()| empty));
+        return;
+    };
+    let answering = match client.receive_answering_local(from, frame).await {
+        Ok(answering) => answering,
+        Err(declined) => {
+            let _peer_gone = taken.send(Err(declined));
+            return;
+        }
+    };
+    match answers.replied(answering, within).await {
+        // Dropped, and so sent on its own, when the server no longer waits.
+        Some((replying, accepted)) => {
+            if taken.send(Ok(accepted)).is_ok() {
+                replying.sent();
+            }
+        }
+        None => {
+            let _peer_gone = taken.send(Ok(empty));
+        }
+    }
 }
 
 /// A frame from outside for a handler on another task, which says on `answer`
@@ -573,11 +661,11 @@ impl Link for Forwarder {
         self.arrivals
             .send(Arrival { from, frame, taken })
             .map_err(|_arrival| busy())?;
-        accepted
+        let accepted = accepted
             .await
             .map_err(|_untold| Status::cancelled("the silo stopped taking the frame"))?
             .map_err(declined)?;
-        Ok(Response::new(Accepted { reply: None }))
+        Ok(Response::new(accepted))
     }
 }
 
@@ -585,6 +673,7 @@ impl Link for Forwarder {
 struct Ingress<S: 'static> {
     silo: &'static S,
     gate: Gate,
+    answers: Answers,
 }
 
 #[tonic::async_trait]
@@ -594,11 +683,24 @@ where
 {
     async fn deliver(&self, request: Request<Delivery>) -> Result<Response<Accepted>, Status> {
         let (from, frame) = open(request, self.gate)?;
-        Client::new(self.silo)
-            .receive(from, frame)
+        let client = Client::new(self.silo);
+        let empty = Accepted { reply: None };
+        let Some(within) = self.answers.wait(&frame) else {
+            client.receive(from, frame).await.map_err(declined)?;
+            return Ok(Response::new(empty));
+        };
+        // Should the peer stop waiting, tonic drops this future, and with it
+        // what would have brought the reply, which is then sent on its own.
+        let answering = client
+            .receive_answering(from, frame)
             .await
             .map_err(declined)?;
-        Ok(Response::new(Accepted { reply: None }))
+        let replied = self.answers.replied(answering, within).await;
+        let accepted = replied.map_or(empty, |(replying, accepted)| {
+            replying.sent();
+            accepted
+        });
+        Ok(Response::new(accepted))
     }
 }
 

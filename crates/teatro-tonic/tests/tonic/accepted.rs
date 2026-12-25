@@ -4,6 +4,8 @@
 
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
+use core::future::ready;
+use core::net::SocketAddr;
 use core::time::Duration;
 
 use bytes::Bytes;
@@ -36,7 +38,9 @@ use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::local;
 use teatro_tokio::TokioLocal;
+use teatro_tonic::Listener;
 use teatro_tonic::Peer;
+use teatro_tonic::TonicConfig;
 use teatro_tonic::TonicLink;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
@@ -55,10 +59,10 @@ use super::gated::Pass;
 use super::gated::Plan;
 use super::gated::Server;
 use super::gated::Site;
+use super::gated::Swell;
 use super::gated::Turn;
 use super::gated::Turns;
 use super::gated::gate;
-use super::gated::listener;
 use super::gated::localhost;
 use super::local::Always;
 
@@ -69,7 +73,7 @@ const KEY: u32 = 1;
 const NOBODYS: u32 = 9;
 
 /// How long a receiving silo lets a frame wait for room.
-const ROOM: Duration = Duration::from_secs(1);
+pub(super) const ROOM: Duration = Duration::from_secs(1);
 
 /// A silo keeping its grains on one thread, pinning [`KEY`] with room for
 /// one queued message.
@@ -129,11 +133,31 @@ impl LocalHandle<Fleeting, Cx<LocalNode, KeptApi>> for Kept {
     }
 }
 
+impl LocalHandle<Swell, Cx<LocalNode, KeptApi>> for Kept {
+    fn handle(
+        &mut self,
+        Swell(length): Swell,
+        _: &mut Cx<LocalNode, KeptApi>,
+    ) -> impl Future<Output = Result<Vec<u8>, NoReply>> {
+        ready(Ok(vec![0; usize::try_from(length).unwrap()]))
+    }
+}
+
 /// Start a [`LocalNode`] on `binding`, served by
 /// [`Listener::serve_local`](teatro_tonic::Listener::serve_local).
 fn start_local(binding: &TokioLocal) -> Receiver {
-    let ear = listener();
+    start_local_with(binding, &localhost()).0
+}
+
+/// [`start_local`] a silo with these `settings`, and tell where its server
+/// listens.
+pub(super) fn start_local_with(
+    binding: &TokioLocal,
+    settings: &TonicConfig,
+) -> (Receiver, SocketAddr) {
+    let ear = Listener::bind(settings, teatro_tokio::seed().unwrap()).unwrap();
     let me = ear.me().clone();
+    let address = ear.local_addr().unwrap();
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let tight = HostConfig::builder().mailbox(Capacity::ONE).build();
@@ -142,11 +166,7 @@ fn start_local(binding: &TokioLocal) -> Receiver {
         codec: Postcard,
         seed: teatro_tokio::seed().unwrap(),
         config: ClusterConfig::default(),
-        links: local::pin_all(
-            &mut boot,
-            config(),
-            TonicLink::new(me.clone(), &localhost()),
-        ),
+        links: local::pin_all(&mut boot, config(), TonicLink::new(me.clone(), settings)),
         directory: local::pin_all(&mut boot, config(), Always(None)),
     };
     let (turns, begun) = Turns::channel();
@@ -167,20 +187,21 @@ fn start_local(binding: &TokioLocal) -> Receiver {
         });
         served.await.unwrap();
     };
-    Receiver {
+    let receiver = Receiver {
         me,
         losses: Losses(losses),
         server: Server::start(serve, |server| binding.spawn_local(server)),
         turns: begun,
-    }
+    };
+    (receiver, address)
 }
 
 /// A silo that receives frames, whichever thread its grains are on.
-struct Receiver {
-    me: Peer,
+pub(super) struct Receiver {
+    pub(super) me: Peer,
     losses: Losses,
     server: Server,
-    turns: Turns,
+    pub(super) turns: Turns,
 }
 
 impl From<(Site, Turns)> for Receiver {
@@ -196,7 +217,7 @@ impl From<(Site, Turns)> for Receiver {
 
 /// A silo pinning [`KEY`] as [`LocalNode`] does, with grains on any
 /// thread.
-fn tight() -> Plan {
+pub(super) fn tight() -> Plan {
     Plan {
         keeps: &[KEY],
         mailbox: Capacity::ONE,
@@ -228,7 +249,7 @@ fn one_by_one() -> Plan {
 }
 
 /// A silo whose directory names `peer` for every grain of [`KeptApi`].
-async fn sender(peer: &Peer, plan: Plan) -> Site {
+pub(super) async fn sender(peer: &Peer, plan: Plan) -> Site {
     let site = plan.start().0;
     let hosts = Advertise::<Bytes> {
         interface: Fingerprint::interface::<KeptApi>(),

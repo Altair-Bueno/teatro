@@ -72,9 +72,11 @@ message Delivery {
   fixed64 to = 3;
 }
 
-// The peer took the frame. A border, which serves peers outside its cluster,
-// answers a call with its reply here instead of sending the reply to an
-// address the peer named.
+// The peer took the frame. The reply to a call is here when the server had it
+// in time, as a silo does for a quick call, and sends it as a frame of its own
+// otherwise. A border, which serves peers outside its cluster, always answers
+// a call with its reply here instead of sending the reply to an address the
+// peer named.
 message Accepted {
   optional Frame reply = 1;
 }

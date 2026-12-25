@@ -218,10 +218,23 @@
 //! The link hands each frame to a task that delivers it. Frames are refused
 //! for a while after a peer could not be reached. The silo hears how a frame
 //! fared once the peer answered, which it does once the grain's mailbox took
-//! it. A frame is sent again only when connecting to the peer failed, or the
-//! peer said it did not take it; one whose connection broke may have arrived.
+//! it, or for a call a little later, as below. A frame is sent again only when
+//! connecting to the peer failed, or the peer said it did not take it; one
+//! whose connection broke may have arrived.
 //! When the peer restarted since the frame was addressed, the silo also
 //! forgets that the grain lived there.
+//!
+//! The answer to a call brings its reply when the server has it within
+//! [`TonicConfig::answer_within`] of the call being taken, so that a quick call
+//! costs one request. Otherwise the answer is empty, and the reply is a request
+//! of its own to the caller's server, as it is when the caller gave up on the
+//! request. A reply too large for an answer goes that way too, and fails there.
+//! A call another silo sent on for its caller is answered empty. A reply that
+//! left in an answer counts as sent once the server has it for tonic to write:
+//! nobody confirms that it arrived, not even to a
+//! [drain](teatro_silo::Running::drain). A caller whose response was lost
+//! hears that there is [no reply](teatro::messaging::CallError::NoReply) within
+//! its timeout, and the call is not sent again.
 //!
 //! The [trace context](teatro::system::link::TraceContext) of a frame
 //! travels as `traceparent` metadata of its request.

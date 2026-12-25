@@ -18,6 +18,7 @@ use h2::client::ResponseFuture;
 use prost::Message as _;
 use rcgen::CertificateParams;
 use rcgen::KeyPair;
+use rstest::rstest;
 use teatro::system::ClaimNumber;
 use teatro::system::Hosting;
 use teatro::system::Sharing;
@@ -410,11 +411,19 @@ async fn a_listener_without_tls_serves_nobody_outside() {
     assert!(matches!(served, Err(ServeError::Insecure)), "{served:?}");
 }
 
-/// Silos of one cluster go on sending replies as frames of their own.
+/// A silo of one cluster answers a call with its reply too, unless told not
+/// to: the reply is then a frame of its own.
+#[rstest]
+#[case::it_waits_for_the_reply(Some(PATIENCE), Some((7, encoded(1))))]
+#[case::it_does_not_wait(None, None)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_answers_a_call_without_its_reply() {
+async fn a_member_answers_a_call_with_its_reply_if_it_waits_for_it(
+    #[case] answer_within: Option<Duration>,
+    #[case] expected: Option<(u64, Bytes)>,
+) {
     let trusted = authority();
-    let settings = settings(&trusted, &trusted);
+    let mut settings = settings(&trusted, &trusted);
+    settings.answer_within = answer_within;
     let ear = Listener::bind(&settings, teatro_tokio::seed().unwrap()).unwrap();
     let me = ear.me().clone();
     let (member, boot) = node_with(me.clone(), true, None, &settings);
@@ -425,7 +434,9 @@ async fn a_member_answers_a_call_without_its_reply() {
         incarnation: 1,
     });
     let accepted = client(&me, &settings).deliver(call).await.unwrap();
-    assert_eq!(accepted.into_inner(), proto::Accepted { reply: None });
+    let reply = accepted.into_inner().reply;
+    let brought = reply.map(|reply| (reply.correlation, reply.payload));
+    assert_eq!(brought, expected);
 }
 
 /// Whatever a peer writes into a frame, the server answers, and the next
