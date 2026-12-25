@@ -1,8 +1,8 @@
 //! Allocations per message of the main paths, counted by `dhat`:
 //! request-reply and one-way delivery on one silo to virtual stored, pinned and
-//! stateless grains, a request-reply and one-way messages across the in-memory
-//! links of two silos, one topic publish to many subscribers, and starting,
-//! stopping and firing a reminder.
+//! stateless grains, `call` and `call_into` of a pinned one, a request-reply
+//! and one-way messages across the in-memory links of two silos, one topic
+//! publish to many subscribers, and starting, stopping and firing a reminder.
 
 #![expect(clippy::unwrap_used, reason = "benchmarks fail loudly")]
 #![expect(clippy::print_stdout, reason = "the harness prints its table")]
@@ -13,6 +13,8 @@ use core::time::Duration;
 use dhat::Alloc;
 use dhat::HeapStats;
 use dhat::Profiler;
+use teatro::CallInto;
+use teatro::Caller;
 use teatro::GrainId;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
@@ -26,8 +28,10 @@ use teatro_bench::links::TallyApi;
 use teatro_bench::links::bump;
 use teatro_bench::links::counted as settled;
 use teatro_bench::links::read as read_remote;
+use teatro_bench::on_silo::Ping;
 use teatro_bench::on_silo::PinnedApi;
 use teatro_bench::on_silo::Poke;
+use teatro_bench::on_silo::Ponged;
 use teatro_bench::on_silo::Read;
 use teatro_bench::on_silo::Rig;
 use teatro_bench::on_silo::ViaPinned;
@@ -142,6 +146,40 @@ fn on_silo(config: &BenchConfig, rows: &mut Vec<Row>) {
         .await
     });
     rows.push(window.row("local/stateless/request_reply"));
+    let window = rig.inside(async move {
+        counted(warmup, messages, |count| async move {
+            let pinged = GrainId::new(0);
+            let mut client = client;
+            for n in 0..count {
+                let pong = Caller::<PinnedApi, _>::call(&mut client, &pinged, Ping(n)).await;
+                assert_eq!(pong.unwrap().await, Ok(n));
+            }
+        })
+        .await
+    });
+    rows.push(window.row("local/pinned/call"));
+    let window = rig.inside(async move {
+        counted(warmup, messages, |count| async move {
+            let (pinged, told) = (GrainId::new(0), GrainId::new(1));
+            let mut client = client;
+            let before = ViaPinned::read(client, 1).await;
+            for n in 0..count {
+                let called = CallInto::<PinnedApi, _, PinnedApi, Ponged>::call_into(
+                    &mut client,
+                    &pinged,
+                    Ping(n),
+                    &told,
+                    n,
+                );
+                called.await.unwrap();
+            }
+            while ViaPinned::read(client, 1).await < before + count {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+    });
+    rows.push(window.row("local/pinned/call_into"));
 }
 
 /// Start the reminder `name` of pinned grain `key`, due long after the

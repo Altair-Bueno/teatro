@@ -18,6 +18,7 @@ use core::time::Duration;
 
 use teatro::Activated;
 use teatro::Anywhere;
+use teatro::CallError;
 use teatro::Caller;
 use teatro::Dispatch;
 use teatro::Grain;
@@ -28,6 +29,7 @@ use teatro::LifecycleApi;
 use teatro::Message;
 use teatro::Messenger;
 use teatro::NoReply;
+use teatro::Outcome;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::Stateless;
@@ -140,6 +142,9 @@ pub trait PinnedApi {
     #[accepts]
     #[query]
     fn hold(_: Hold);
+    #[outcome(Ping)]
+    #[message(name = "bench.ponged")]
+    fn ponged(n: u64, ponged: Result<u64, CallError>);
 }
 
 #[teatro::interface(
@@ -260,6 +265,27 @@ macro_rules! counter_turns {
 
 counter_turns!(Counter, NoReply);
 counter_turns!(Fixed, Infallible);
+
+impl Outcome<Ping> for Ponged {
+    type Context = u64;
+}
+
+impl From<(u64, Result<u64, CallError>)> for Ponged {
+    fn from((n, ponged): (u64, Result<u64, CallError>)) -> Self {
+        Self { n, ponged }
+    }
+}
+
+impl<C> Handle<Ponged, C> for Fixed {
+    fn handle(
+        &mut self,
+        Ponged { n, ponged }: Ponged,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+        self.count += u64::from(ponged == Ok(n));
+        ready(Ok(()))
+    }
+}
 
 #[derive(Debug, Default, Clone, Dispatch, Interfaces)]
 #[interfaces(LifecycleApi)]

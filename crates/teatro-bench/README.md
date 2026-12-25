@@ -299,11 +299,12 @@ of dhat wrapping the system allocator, not of jemalloc.
 | `bytes/msg`      | Bytes allocated per message, freed or not                                             |
 | `retained bytes` | Live bytes after the scenario minus before: state that grew, not a per-message figure |
 
-Scenarios: `local/{virtual_stored,pinned}/{request_reply,one_way}` and
-`local/stateless/request_reply` (a stateless grain is read-only, so it has no
-one-way message); `cluster_channels/remote/request_reply` over the in-memory
-links of two silos; `topic/<n>_subscribers/per_publish` and `per_delivery`
-(the same publishes counted per publish and per delivery to a subscriber).
+Scenarios: `local/{virtual_stored,pinned}/{request_reply,one_way}`,
+`local/pinned/{call,call_into}` and `local/stateless/request_reply` (a
+stateless grain is read-only, so it has no one-way message);
+`cluster_channels/remote/request_reply` over the in-memory links of two silos;
+`topic/<n>_subscribers/per_publish` and `per_delivery` (the same publishes
+counted per publish and per delivery to a subscriber).
 One-way scenarios count their closing request too, and every scenario fails
 when a reply or a delivery is missing. The line under the table is the peak of
 live bytes of the whole process so far, not of one scenario.
