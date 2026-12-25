@@ -85,7 +85,7 @@ async fn replies_cross_past_offered_requests_however_many() {
         assert!(right.post_local(&full, Bump { by: 1 }).await.is_ok());
         let asked = join_all((0..OFFERED).map(|_| bump(left)));
         let releasing = async {
-            while ask(left, IDLE, Read).await != Err(CallError::Refused) {}
+            while !matches!(ask(left, IDLE, Read).await, Err(CallError::Refused(_))) {}
             open.send(()).unwrap();
         };
         let (asked, ()) = join(asked, releasing).await;
@@ -102,7 +102,7 @@ async fn replies_cross_past_offered_requests_however_many() {
 async fn bump(client: Client<Node>) -> Result<u32, CallError> {
     loop {
         match ask(client, FULL, Bump { by: 1 }).await {
-            Err(CallError::Refused) => {}
+            Err(CallError::Refused(_)) => {}
             answered => return answered,
         }
     }

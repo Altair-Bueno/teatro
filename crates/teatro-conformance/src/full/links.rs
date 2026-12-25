@@ -169,7 +169,7 @@ pub async fn messages_that_expire_waiting_for_a_slot_of_a_link_never_run<H: Harn
     assert_eq!(count(right, FULL).await, Ok(0));
     assert_eq!(count(right, OTHER).await, Ok(0));
     let full = GrainId::<CounterApi>::new(FULL);
-    let duration = RESPONSE_TIMEOUT / 5;
+    let duration = RESPONSE_TIMEOUT * 2 / 5;
     assert!(right.post_local(&full, Plod { duration }).await.is_ok());
     assert!(right.post_local(&full, Add(1)).await.is_ok());
     // These are offered, and hold the slots until the counter has room.
