@@ -33,6 +33,7 @@ use teatro_silo::Subscribers;
 use teatro_silo::local;
 
 use crate::BUS;
+use crate::BoundedLink;
 use crate::Bus;
 use crate::Counter;
 use crate::CounterApi;
@@ -72,6 +73,7 @@ use crate::RESPONSE_TIMEOUT;
 use crate::RIGHT;
 use crate::Reader;
 use crate::SaveGate;
+use crate::Slots;
 use crate::THIRD;
 use crate::Tallies;
 use crate::TickHosts;
@@ -93,6 +95,9 @@ pub(crate) enum Holding<B: Binding> {
     Abreast(<B::Channels as Channels>::Sender<Held<B>>),
     /// Passed on at once, as [`FailingLink`] does.
     Failing(<B::Channels as Channels>::Sender<()>),
+    /// Through a link that bounds its unanswered frames, as [`BoundedLink`]
+    /// does.
+    Bounded(Slots),
 }
 
 /// Whether a silo of the suite's cluster runs counters or reaches them on
@@ -487,6 +492,9 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
             Some(Holding::Failing(seen)) => {
                 let seen = seen.clone();
                 local::pin_all(boot, config, FailingLink { link, seen })
+            }
+            Some(&Holding::Bounded(slots)) => {
+                local::pin_all(boot, config, BoundedLink::new(link, slots))
             }
             None => local::pin_all(boot, config, link),
         }

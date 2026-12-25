@@ -81,6 +81,22 @@
 //! [declined](Fate::Declined) or met a [full](Fate::Full) grain only when the
 //! peer did.
 //!
+//! # Bounded links
+//!
+//! A link that bounds how many frames are unanswered at once gives each of
+//! three kinds room of its own, which the others cannot take: one-way requests
+//! and offered ones, those with a [`Header::leave`]; outcomes,
+//! [`Kind::Outcome`] and [`Kind::NoOutcome`]; and the rest, which are replies
+//! ([`Kind::Reply`] and [`Kind::NoReply`]), [`Kind::Moved`] and calls that are
+//! not offered. A peer may hold back its answer to a frame of the first two
+//! kinds until it has room, and the turn that would make room may be awaiting
+//! a reply: behind them, that reply would wait until the call timed out. For
+//! the same reason the link does not wait for room within its turn, as the
+//! frame behind may be that reply. `ClusterConfig::in_flight` and
+//! `ClusterConfig::offers` do not replace this. A call that a turn makes to a
+//! full grain is offered too, and can still wait for room on the link.
+//! `teatro-conformance/src/kit/slots.rs` has such a link.
+//!
 //! # Outcomes of one-way requests
 //!
 //! Where the answer to a one-way request may bring the outcome for the grain

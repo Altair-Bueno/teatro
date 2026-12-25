@@ -146,8 +146,8 @@ pub type KitHold<B> = <<B as Binding>::Channels as Channels>::Sender<KitDecision
 /// tells whether the peer took it.
 #[derive(teatro::LocalDispatch, teatro::Dispatch)]
 pub struct KitLink<B: Binding> {
-    me: KitPeer,
-    peers: Vec<(KitPeer, KitFrames<B>)>,
+    pub(crate) me: KitPeer,
+    pub(crate) peers: Vec<(KitPeer, KitFrames<B>)>,
     hold: Option<KitHold<B>>,
     every: bool,
 }
@@ -204,7 +204,7 @@ impl<B: Binding> KitLink<B> {
 
     /// Send `frame` from `from` down `wire`, and return where its reader
     /// tells whether the peer took it, and the frame to settle.
-    fn transmit(
+    pub(crate) fn transmit(
         from: KitPeer,
         wire: Option<&KitFrames<B>>,
         frame: Frame<Vec<u8>, KitPeer>,

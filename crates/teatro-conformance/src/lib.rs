@@ -379,6 +379,8 @@ use kit::silo::ask;
 use kit::silo::count;
 use kit::silo::kit_reminders;
 use kit::silo::started;
+use kit::slots::BoundedLink;
+use kit::slots::Slots;
 pub use kit::stores::HELD;
 pub use kit::stores::HeldStore;
 pub use kit::stores::HeldTables;

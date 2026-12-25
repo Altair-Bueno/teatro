@@ -7,6 +7,7 @@ pub(crate) mod grains;
 pub(crate) mod interfaces;
 pub(crate) mod links;
 pub(crate) mod silo;
+pub(crate) mod slots;
 pub(crate) mod stores;
 pub(crate) mod tuning;
 pub(crate) mod wire;

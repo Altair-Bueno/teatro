@@ -93,8 +93,12 @@ use super::watched_in;
 use super::watched_with;
 use super::wired_cluster;
 
+mod links;
 pub(crate) mod mailboxes;
 pub(crate) mod spawner;
+
+pub use links::replies_pass_outcomes_for_a_full_grain_over_a_link_with_few_slots;
+pub use links::replies_pass_requests_offered_over_a_link_with_few_slots;
 
 /// How long the counters of the scenarios may idle.
 const IDLE: Duration = Duration::from_millis(10);
