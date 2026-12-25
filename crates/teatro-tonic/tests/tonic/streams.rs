@@ -64,14 +64,14 @@ async fn replies_cross_past_offered_requests_however_many() {
     let (right, right_boot) = build_as(
         right_ear.me().clone(),
         true,
-        Some(left),
+        Some(&left),
         &localhost(),
         None,
         setup,
     );
-    let _left = serve(left, left_boot, left_ear);
-    let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let left_running = serve(left, left_boot, left_ear);
+    let right_running = serve(right, right_boot, right_ear);
+    let (left, right) = (&left_running.client(), &right_running.client());
     let answered = timeout(Duration::from_secs(10), async {
         // Each grain lives where it is first called from.
         ask(left, BACK, Read).await.unwrap();

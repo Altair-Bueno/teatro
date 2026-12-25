@@ -49,6 +49,7 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -157,8 +158,8 @@ impl Silo for Node {
     }
 
     /// Tell the test of a frame the silo reports undelivered.
-    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
-        let _test_gone = self.lost.send(undeliverable.clone());
+    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+        let _test_gone = silo.lost.send(undeliverable.clone());
     }
 }
 
@@ -272,7 +273,7 @@ async fn start(plan: Plan) -> Started {
     };
     let network = shared::network(&mut boot, joining);
     let store = TursoStore::new(Postcard, &TursoConfig::default());
-    let silo: &'static Node = Box::leak(Box::new(Node {
+    let silo = Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
             .response_timeout(plan.response_timeout)
@@ -284,12 +285,12 @@ async fn start(plan: Plan) -> Started {
         directory,
         lost: plan.lost,
         network: Some(network),
-    }));
-    let _running = boot.start(silo).unwrap();
-    tokio::spawn(listener.serve(silo, pending()));
+    };
+    let running = boot.start(silo).unwrap();
+    tokio::spawn(listener.serve(running.handle(), pending()));
     Started {
         me,
-        client: Client::new(silo),
+        client: running.client(),
     }
 }
 

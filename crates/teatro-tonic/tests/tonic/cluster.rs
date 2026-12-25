@@ -81,6 +81,7 @@ use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Fanout;
 use teatro_silo::FanoutApi;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -723,8 +724,8 @@ impl Silo for Node {
     }
 
     /// Tell the test of a frame the silo reports undelivered.
-    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
-        if let Some(lost) = &self.lost {
+    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+        if let Some(lost) = &silo.lost {
             let _test_gone = lost.send(undeliverable.clone());
         }
     }
@@ -786,7 +787,7 @@ pub(super) fn listener() -> Listener {
 
 /// A silo known to its cluster as `me`, not yet started, sharing the store
 /// and registry of `shared` when given.
-fn node(me: Peer, hosts: bool, shared: Option<&'static Node>) -> (&'static Node, Boot<Node>) {
+fn node(me: Peer, hosts: bool, shared: Option<&Node>) -> (Node, Boot<Node>) {
     node_with(me, hosts, shared, &localhost())
 }
 
@@ -794,20 +795,20 @@ fn node(me: Peer, hosts: bool, shared: Option<&'static Node>) -> (&'static Node,
 fn node_with(
     me: Peer,
     hosts: bool,
-    shared: Option<&'static Node>,
+    shared: Option<&Node>,
     settings: &TonicConfig,
-) -> (&'static Node, Boot<Node>) {
+) -> (Node, Boot<Node>) {
     build(me, hosts, shared, settings, None)
 }
 
 /// [`node`], telling `lost` of every frame it reports undelivered.
-fn reporting(me: Peer, lost: UnboundedSender<Undeliverable<Peer>>) -> (&'static Node, Boot<Node>) {
+fn reporting(me: Peer, lost: UnboundedSender<Undeliverable<Peer>>) -> (Node, Boot<Node>) {
     build(me, false, None, &localhost(), Some(lost))
 }
 
 /// A [`node`] that hosts nothing and gives up after [`HASTY`], with a pause
 /// before a retry that fits several times in that.
-fn hasty(me: Peer) -> (&'static Node, Boot<Node>) {
+fn hasty(me: Peer) -> (Node, Boot<Node>) {
     let setup = Setup {
         cluster: ClusterConfig::builder().fenced_retry(HASTY / 5).build(),
         response_timeout: HASTY,
@@ -819,10 +820,10 @@ fn hasty(me: Peer) -> (&'static Node, Boot<Node>) {
 fn build(
     me: Peer,
     hosts: bool,
-    shared: Option<&'static Node>,
+    shared: Option<&Node>,
     settings: &TonicConfig,
     lost: Option<UnboundedSender<Undeliverable<Peer>>>,
-) -> (&'static Node, Boot<Node>) {
+) -> (Node, Boot<Node>) {
     build_with(
         me,
         hosts,
@@ -839,12 +840,12 @@ fn build(
 fn build_with(
     me: Peer,
     hosts: bool,
-    shared: Option<&'static Node>,
+    shared: Option<&Node>,
     settings: &TonicConfig,
     lost: Option<UnboundedSender<Undeliverable<Peer>>>,
     tally_host: HostConfig,
     cluster: ClusterConfig,
-) -> (&'static Node, Boot<Node>) {
+) -> (Node, Boot<Node>) {
     let setup = Setup {
         tally_host,
         cluster,
@@ -857,11 +858,11 @@ fn build_with(
 pub(super) fn build_as(
     me: Peer,
     hosts: bool,
-    shared: Option<&'static Node>,
+    shared: Option<&Node>,
     settings: &TonicConfig,
     lost: Option<UnboundedSender<Undeliverable<Peer>>>,
     setup: Setup,
-) -> (&'static Node, Boot<Node>) {
+) -> (Node, Boot<Node>) {
     let Setup {
         tally_host,
         cluster,
@@ -919,7 +920,7 @@ pub(super) fn build_as(
         directory,
     };
     let network = shared::network(&mut boot, joining);
-    let silo: &'static Node = Box::leak(Box::new(Node {
+    let silo = Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         gate,
         config: SiloConfig::builder()
@@ -938,14 +939,14 @@ pub(super) fn build_as(
         links: link_host,
         lost,
         network: Some(network),
-    }));
+    };
     (silo, boot)
 }
 
 /// Start `silo` and serve its frames over gRPC.
-pub(super) fn serve(silo: &'static Node, boot: Boot<Node>, listener: Listener) -> Running<Node> {
+pub(super) fn serve(silo: Node, boot: Boot<Node>, listener: Listener) -> Running<Node> {
     let running = boot.start(silo).unwrap();
-    tokio::spawn(listener.serve(silo, core::future::pending()));
+    tokio::spawn(listener.serve(running.handle(), core::future::pending()));
     running
 }
 
@@ -954,10 +955,10 @@ pub(super) fn serve(silo: &'static Node, boot: Boot<Node>, listener: Listener) -
 fn pair(left_hosts: bool, right_hosts: bool) -> (Client<Node>, Client<Node>) {
     let (left_ear, right_ear) = (listener(), listener());
     let (left, left_boot) = node(left_ear.me().clone(), left_hosts, None);
-    let (right, right_boot) = node(right_ear.me().clone(), right_hosts, Some(left));
-    let _left = serve(left, left_boot, left_ear);
-    let _right = serve(right, right_boot, right_ear);
-    (Client::new(left), Client::new(right))
+    let (right, right_boot) = node(right_ear.me().clone(), right_hosts, Some(&left));
+    let left_running = serve(left, left_boot, left_ear);
+    let right_running = serve(right, right_boot, right_ear);
+    (left_running.client(), right_running.client())
 }
 
 pub(super) async fn ask<M>(client: &Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
@@ -1059,10 +1060,10 @@ async fn replies_for_an_earlier_incarnation_never_answer_a_call() {
     let mut earlier = left_ear.me().clone();
     earlier.incarnation = earlier.incarnation.wrapping_add(1);
     let (left, left_boot) = node(left_ear.me().clone(), false, None);
-    let (right, right_boot) = node(right_ear.me().clone(), true, Some(left));
-    let _left = serve(left, left_boot, left_ear);
-    let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (right, right_boot) = node(right_ear.me().clone(), true, Some(&left));
+    let left_running = serve(left, left_boot, left_ear);
+    let right_running = serve(right, right_boot, right_ear);
+    let (left, right) = (&left_running.client(), &right_running.client());
     assert!(
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
@@ -1114,10 +1115,10 @@ async fn frames_for_an_earlier_incarnation_are_refused() {
     let mut earlier = right_ear.me().clone();
     earlier.incarnation = earlier.incarnation.wrapping_add(1);
     let (left, left_boot) = hasty(left_ear.me().clone());
-    let (right, right_boot) = node(earlier, true, Some(left));
-    let _left = serve(left, left_boot, left_ear);
-    let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (right, right_boot) = node(earlier, true, Some(&left));
+    let left_running = serve(left, left_boot, left_ear);
+    let right_running = serve(right, right_boot, right_ear);
+    let (left, right) = (&left_running.client(), &right_running.client());
     assert!(
         advertised(right, &anyone()).await,
         "no silo advertised tallies"
@@ -1166,10 +1167,10 @@ async fn failed_outcomes_cross_silos() {
     let (left_ear, right_ear) = (listener(), listener());
     let (here, there) = (left_ear.me().clone(), right_ear.me().clone());
     let (left, left_boot) = node(here.clone(), true, None);
-    let (right, right_boot) = node(there.clone(), true, Some(left));
-    let _left = serve(left, left_boot, left_ear);
-    let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (right, right_boot) = node(there.clone(), true, Some(&left));
+    let left_running = serve(left, left_boot, left_ear);
+    let right_running = serve(right, right_boot, right_ear);
+    let (left, right) = (&left_running.client(), &right_running.client());
     assert_eq!(ask(left, 23, Bump { by: 1 }).await, Ok(1));
     assert_eq!(ask(right, 24, Bump { by: 5 }).await, Ok(5));
     assert_eq!(holder(left, 23).await, Some(here));
@@ -1260,14 +1261,14 @@ async fn one_way_messages_follow_grains_whose_silo_went_away() {
     let (left_ear, right_ear) = (listener(), listener());
     let gone = right_ear.me().clone();
     let (left, left_boot) = node(left_ear.me().clone(), true, None);
-    let (right, right_boot) = node(gone.clone(), true, Some(left));
-    let _left = serve(left, left_boot, left_ear);
-    let _right = right_boot.start(right).unwrap();
+    let (right, right_boot) = node(gone.clone(), true, Some(&left));
+    let left_running = serve(left, left_boot, left_ear);
+    let right_running = right_boot.start(right).unwrap();
     let (stop, stopped) = oneshot::channel::<()>();
-    let server = tokio::spawn(right_ear.serve(right, async {
+    let server = tokio::spawn(right_ear.serve(right_running.handle(), async {
         let _stopped = stopped.await;
     }));
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (left, right) = (&left_running.client(), &right_running.client());
     assert!(
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
@@ -1305,7 +1306,7 @@ async fn health(address: &str, service: &str) -> Option<ServingStatus> {
 
 /// A silo whose server runs beside it, and a watch on the health of `service`,
 /// which is served.
-async fn watched(service: &str) -> (&'static Node, Running<Node>, Streaming<HealthCheckResponse>) {
+async fn watched(service: &str) -> (Running<Node>, Streaming<HealthCheckResponse>) {
     let ear = listener();
     ear.health()
         .set_service_status("mine", tonic_health::ServingStatus::Serving)
@@ -1324,14 +1325,14 @@ async fn watched(service: &str) -> (&'static Node, Running<Node>, Streaming<Heal
     let mut watch = watching.unwrap().into_inner();
     let told = watch.message().await.unwrap().unwrap();
     assert_eq!(told.status(), ServingStatus::Serving);
-    (silo, running, watch)
+    (running, watch)
 }
 
 /// A stop drops a listener that its cut-short drain never asked to end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn watches_end_when_a_listener_is_dropped_unasked() {
-    let (silo, _running, mut watch) = watched("").await;
-    silo.binding().end().await;
+    let (running, mut watch) = watched("").await;
+    running.handle().binding().end().await;
     let ended = async {
         while watch.message().await?.is_some() {}
         Ok::<_, tonic::Status>(())
@@ -1343,7 +1344,7 @@ async fn watches_end_when_a_listener_is_dropped_unasked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clients_that_watch_the_health_of_a_silo_hear_of_its_drain_and_do_not_hold_it_up() {
     for service in ["", "teatro.link.v1.Link"] {
-        let (_, running, mut watch) = watched(service).await;
+        let (running, mut watch) = watched(service).await;
         assert!(running.drain(DrainConfig::default()).await.is_clean());
         let told = watch.message().await.unwrap().unwrap();
         assert_eq!(told.status(), ServingStatus::NotServing);
@@ -1357,7 +1358,7 @@ async fn clients_that_watch_the_health_of_a_silo_hear_of_its_drain_and_do_not_ho
 /// Only the user knows what a service of theirs has left to tell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clients_that_watch_a_service_of_the_users_hold_a_drain_up_until_its_window_ends() {
-    let (_, running, watch) = watched("mine").await;
+    let (running, watch) = watched("mine").await;
     let window = DrainConfig::builder()
         .window(Some(Duration::from_millis(500)))
         .build();
@@ -1390,11 +1391,11 @@ async fn drained_silos_report_not_serving() {
 async fn calls_to_unreachable_silos_wait_until_their_time_ran_out() {
     let (left_ear, right_ear) = (listener(), listener());
     let (left, left_boot) = hasty(left_ear.me().clone());
-    let (right, right_boot) = node(right_ear.me().clone(), true, Some(left));
+    let (right, right_boot) = node(right_ear.me().clone(), true, Some(&left));
     drop(right_ear);
-    let _left = serve(left, left_boot, left_ear);
-    let _right = right_boot.start(right).unwrap();
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let left_running = serve(left, left_boot, left_ear);
+    let right_running = right_boot.start(right).unwrap();
+    let (left, right) = (&left_running.client(), &right_running.client());
     assert!(
         advertised(right, &anyone()).await,
         "no silo advertised tallies"
@@ -1415,7 +1416,7 @@ async fn frames_links_could_not_carry_are_reported() {
     let (silo, boot) = reporting(ear.me().clone(), tx);
     let dead = gone.me().clone();
     drop(gone);
-    let _running = serve(silo, boot, ear);
+    let running = serve(silo, boot, ear);
     let header = Header {
         interface: Fingerprint::interface::<TallyApi>(),
         version: TallyApi::VERSION,
@@ -1436,7 +1437,8 @@ async fn frames_links_could_not_carry_are_reported() {
         id: None,
     };
     let link = GrainId::<LinkApi<Bytes, Peer>>::new(dead);
-    let taken = Client::new(silo)
+    let taken = running
+        .client()
         .request(&link, Transmit(frame))
         .await
         .unwrap()
@@ -1451,7 +1453,7 @@ async fn frames_links_could_not_carry_are_reported() {
     assert_eq!(lost.loss, Loss::Lost);
     assert_eq!(
         lost.origin.as_ref(),
-        Some(silo.network.as_ref().unwrap().me())
+        Some(running.handle().network.as_ref().unwrap().me())
     );
 }
 
@@ -1547,8 +1549,8 @@ async fn senders_on_the_silo_wait_for_slow_grains() {
         tight(),
         narrow(),
     );
-    let _running = serve(silo, boot, ear);
-    let only = &Client::new(silo);
+    let running = serve(silo, boot, ear);
+    let only = &running.client();
     let burst = burst(only, only, 1, &mut rx).await;
     eprintln!("on the silo: {burst:?}");
     assert_eq!(burst.delivered, POSTS, "{burst:?}");
@@ -1578,15 +1580,15 @@ async fn remote_senders_wait_for_slow_grains() {
     let (right, right_boot) = build_with(
         right_ear.me().clone(),
         true,
-        Some(left),
+        Some(&left),
         &localhost(),
         Some(tx),
         tight(),
         narrow(),
     );
-    let _left = serve(left, left_boot, left_ear);
-    let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let left_running = serve(left, left_boot, left_ear);
+    let right_running = serve(right, right_boot, right_ear);
+    let (left, right) = (&left_running.client(), &right_running.client());
     assert!(
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
@@ -1612,15 +1614,15 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply() {
     let (right, right_boot) = build_with(
         right_ear.me().clone(),
         true,
-        Some(left),
+        Some(&left),
         &localhost(),
         None,
         tight(),
         ClusterConfig::default(),
     );
-    let _left = serve(left, left_boot, left_ear);
-    let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let left_running = serve(left, left_boot, left_ear);
+    let right_running = serve(right, right_boot, right_ear);
+    let (left, right) = (&left_running.client(), &right_running.client());
     assert!(
         advertised(right, &anyone()).await,
         "no silo advertised tallies"
@@ -1666,10 +1668,10 @@ async fn calls_beyond_those_a_silo_may_await_are_handed_back() {
         HostConfig::default(),
         single(),
     );
-    let (right, right_boot) = node(right_ear.me().clone(), true, Some(left));
-    let _left = serve(left, left_boot, left_ear);
-    let _right = serve(right, right_boot, right_ear);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (right, right_boot) = node(right_ear.me().clone(), true, Some(&left));
+    let left_running = serve(left, left_boot, left_ear);
+    let right_running = serve(right, right_boot, right_ear);
+    let (left, right) = (&left_running.client(), &right_running.client());
     assert!(
         advertised(left, &anyone()).await,
         "no silo advertised tallies"
@@ -1698,6 +1700,7 @@ mod tls {
     use rcgen::CertifiedIssuer;
     use rcgen::IsCa;
     use rcgen::KeyPair;
+    use teatro_silo::Held;
     use teatro_tonic::Senders;
     use teatro_tonic::Tls;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -1814,7 +1817,7 @@ mod tls {
         me: Peer,
         hosts: bool,
         lost: UnboundedSender<Undeliverable<Peer>>,
-    ) -> (&'static Node, Boot<Node>, TonicConfig) {
+    ) -> (Node, Boot<Node>, TonicConfig) {
         let settings = settings_for(trusted, trusted, Some(&[MALLORY]));
         let (silo, boot) = build(me, hosts, None, &settings, Some(lost));
         (silo, boot, settings)
@@ -1847,7 +1850,7 @@ mod tls {
     }
 
     /// Hand `frame` to the links of `silo` for `to`.
-    pub(super) async fn transmit(silo: &'static Node, to: &Peer, frame: Frame<Bytes, Peer>) {
+    pub(super) async fn transmit(silo: &Held<Node>, to: &Peer, frame: Frame<Bytes, Peer>) {
         let taken = Client::new(silo)
             .request(
                 &GrainId::<LinkApi<Bytes, Peer>>::new(to.clone()),
@@ -1885,25 +1888,25 @@ mod tls {
         let victim = left_ear.me().clone();
         let to = right_ear.me().clone();
         let (left, left_boot) = node_with(victim.clone(), false, None, &left_settings);
-        let (right, right_boot) = node_with(to.clone(), true, Some(left), &right_settings);
-        let _left = serve(left, left_boot, left_ear);
-        let _right = serve(right, right_boot, right_ear);
+        let (right, right_boot) = node_with(to.clone(), true, Some(&left), &right_settings);
+        let _left_running = serve(left, left_boot, left_ear);
+        let right_running = serve(right, right_boot, right_ear);
         let (lost, mut heard) = unbounded_channel();
         let (forger, forger_boot, _) = hostile(&trusted, victim, false, lost.clone());
-        let _forger = forger_boot.start(forger).unwrap();
+        let forger_running = forger_boot.start(forger).unwrap();
         let honest = Peer {
             endpoint: format!("https://{MALLORY}:1"),
             incarnation: 1,
         };
         let (mallory, mallory_boot, _) = hostile(&trusted, honest, false, lost);
-        let _mallory = mallory_boot.start(mallory).unwrap();
-        transmit(forger, &to, bump_frame(9)).await;
+        let mallory_running = mallory_boot.start(mallory).unwrap();
+        transmit(&forger_running.handle(), &to, bump_frame(9)).await;
         assert!(
             refused(&mut heard, Kind::Send).await,
             "a frame naming LEFT as its sender was taken from MALLORY"
         );
-        transmit(mallory, &to, bump_frame(9)).await;
-        let right = &Client::new(right);
+        transmit(&mallory_running.handle(), &to, bump_frame(9)).await;
+        let right = &right_running.client();
         assert!(
             eventually(|| async { ask(right, 9, Read).await.is_ok_and(|(count, _)| count > 0) })
                 .await,
@@ -1933,14 +1936,14 @@ mod tls {
             Some(lost),
         );
         let (right, right_boot) = node_with(to.clone(), true, None, &right_settings);
-        let _left = serve(left, left_boot, left_ear);
-        let _right = serve(right, right_boot, right_ear);
-        transmit(left, &to, bump_frame(4)).await;
+        let left_running = serve(left, left_boot, left_ear);
+        let right_running = serve(right, right_boot, right_ear);
+        transmit(&left_running.handle(), &to, bump_frame(4)).await;
         assert!(
             refused(&mut heard, Kind::Send).await,
             "a frame from a client without a certificate was taken"
         );
-        assert_eq!(ask(&Client::new(right), 4, Read).await, Ok((0, 1)));
+        assert_eq!(ask(&right_running.client(), 4, Read).await, Ok((0, 1)));
     }
 
     /// A server told to believe the senders frames name takes frames from
@@ -1958,10 +1961,10 @@ mod tls {
         let to = right_ear.me().clone();
         let (left, left_boot) = node_with(left_ear.me().clone(), false, None, &left_settings);
         let (right, right_boot) = node_with(to.clone(), true, None, &right_settings);
-        let _left = serve(left, left_boot, left_ear);
-        let _right = serve(right, right_boot, right_ear);
-        transmit(left, &to, bump_frame(4)).await;
-        let right = &Client::new(right);
+        let left_running = serve(left, left_boot, left_ear);
+        let right_running = serve(right, right_boot, right_ear);
+        transmit(&left_running.handle(), &to, bump_frame(4)).await;
+        let right = &right_running.client();
         assert!(
             eventually(|| async { ask(right, 4, Read).await == Ok((1, 1)) }).await,
             "the frame was not taken"
@@ -1980,10 +1983,10 @@ mod tls {
         let right_ear = Listener::bind(&right_settings, teatro_tokio::seed().unwrap()).unwrap();
         let (to, holder) = (left_ear.me().clone(), right_ear.me().clone());
         let (left, left_boot) = node_with(to.clone(), false, None, &left_settings);
-        let (right, right_boot) = node_with(holder.clone(), true, Some(left), &right_settings);
-        let _left = serve(left, left_boot, left_ear);
-        let _right = serve(right, right_boot, right_ear);
-        let left = &Client::new(left);
+        let (right, right_boot) = node_with(holder.clone(), true, Some(&left), &right_settings);
+        let left_running = serve(left, left_boot, left_ear);
+        let _right_running = serve(right, right_boot, right_ear);
+        let left = &left_running.client();
         assert!(
             advertised(left, &anyone()).await,
             "no silo advertised tallies"
@@ -1993,11 +1996,11 @@ mod tls {
         let (forger, forger_boot, forger_settings) = hostile(&trusted, holder, true, lost);
         let forger_ear = Listener::bind(&forger_settings, teatro_tokio::seed().unwrap()).unwrap();
         let elsewhere = forger_ear.me().clone();
-        let _forger = serve(forger, forger_boot, forger_ear);
+        let forger_running = serve(forger, forger_boot, forger_ear);
         let header = bump_frame(5).header;
         let key = bump_frame(5).key;
         let notice = Frame::moved(header, key, Bytes::new(), elsewhere);
-        transmit(forger, &to, notice).await;
+        transmit(&forger_running.handle(), &to, notice).await;
         let notice_refused = refused(&mut heard, Kind::Moved).await;
         assert_eq!(
             ask(left, 5, Bump { by: 1 }).await,
@@ -2017,10 +2020,10 @@ mod tls {
         assert!(right_ear.me().endpoint.starts_with("https://"));
         let (left, left_boot) = node_with(left_ear.me().clone(), false, None, &left_settings);
         let (right, right_boot) =
-            node_with(right_ear.me().clone(), true, Some(left), &right_settings);
-        let _left = serve(left, left_boot, left_ear);
-        let _right = serve(right, right_boot, right_ear);
-        (Client::new(left), Client::new(right))
+            node_with(right_ear.me().clone(), true, Some(&left), &right_settings);
+        let left_running = serve(left, left_boot, left_ear);
+        let right_running = serve(right, right_boot, right_ear);
+        (left_running.client(), right_running.client())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2080,15 +2083,15 @@ async fn calls_to_a_fenced_silo_wait_for_the_next_activation() {
     let (right, right_boot) = build_with(
         right_ear.me().clone(),
         true,
-        Some(left),
+        Some(&left),
         &localhost(),
         None,
         HostConfig::default(),
         cluster(),
     );
-    let _left = serve(left, left_boot, left_ear);
+    let left_running = serve(left, left_boot, left_ear);
     let right = serve(right, right_boot, right_ear);
-    let left = &Client::new(left);
+    let left = &left_running.client();
     assert!(
         advertised(left, &anyone()).await,
         "no silo advertised tallies"

@@ -43,6 +43,7 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -195,8 +196,8 @@ impl Silo for Node {
         Some(&self.network)
     }
 
-    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
-        let _test_gone = self.lost.send(undeliverable.clone());
+    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+        let _test_gone = silo.lost.send(undeliverable.clone());
     }
 }
 
@@ -249,7 +250,7 @@ fn start_with(
         directory: local::pin_all(&mut boot, config(), Always(elsewhere)),
     };
     let (lost, losses) = unbounded_channel();
-    let silo: &'static Node = Box::leak(Box::new(Node {
+    let silo = Node {
         binding: binding.clone(),
         config: SiloConfig::builder()
             .response_timeout(response_timeout)
@@ -258,12 +259,13 @@ fn start_with(
         spawner: local::spawner(&mut boot, config()),
         doublers,
         lost,
-    }));
-    let _running = boot.start(silo).unwrap();
+    };
+    let running = boot.start(silo).unwrap();
+    let silo = running.handle();
     binding.spawn_local(async move {
         let _served = listener.serve_local(silo, core::future::pending()).await;
     });
-    (me, Client::new(silo), losses)
+    (me, running.client(), losses)
 }
 
 async fn double(client: &Client<Node>, value: u32) -> Result<u32, CallError> {

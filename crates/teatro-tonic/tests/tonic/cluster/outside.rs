@@ -25,6 +25,7 @@ use teatro::system::Sharing;
 use teatro::system::TraceContext;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
+use teatro_silo::Held;
 use teatro_tonic::ClientCertificates;
 use teatro_tonic::NotTaken;
 use teatro_tonic::Outside;
@@ -283,7 +284,7 @@ async fn outsider(
     to: &Peer,
     settings: &TonicConfig,
     cluster: ClusterConfig,
-) -> (&'static Node, UnboundedReceiver<Undeliverable<Peer>>) {
+) -> (Held<Node>, UnboundedReceiver<Undeliverable<Peer>>) {
     let setup = Setup {
         cluster,
         ..Setup::default()
@@ -296,7 +297,7 @@ async fn outsider_as(
     to: &Peer,
     settings: &TonicConfig,
     setup: Setup,
-) -> (&'static Node, UnboundedReceiver<Undeliverable<Peer>>) {
+) -> (Held<Node>, UnboundedReceiver<Undeliverable<Peer>>) {
     let (silo, losses, _running) = start_as(false, settings, setup);
     let hosts = Advertise::<Bytes> {
         interface: Fingerprint::interface::<TallyApi>(),
@@ -306,7 +307,7 @@ async fn outsider_as(
         sharing: Sharing::One,
     };
     let registry = GrainId::<RegistryApi>::new(to.clone());
-    let advertised = Client::new(silo).request(&registry, hosts).await.unwrap();
+    let advertised = Client::new(&silo).request(&registry, hosts).await.unwrap();
     assert_eq!(advertised.reply().await, Ok(()));
     (silo, losses)
 }
@@ -316,7 +317,7 @@ fn start(
     hosts: bool,
     settings: &TonicConfig,
     cluster: ClusterConfig,
-) -> (&'static Node, UnboundedReceiver<Undeliverable<Peer>>) {
+) -> (Held<Node>, UnboundedReceiver<Undeliverable<Peer>>) {
     let host = HostConfig::default();
     let (silo, losses, _running) = start_running(hosts, settings, host, cluster);
     (silo, losses)
@@ -330,7 +331,7 @@ fn start_running(
     host: HostConfig,
     cluster: ClusterConfig,
 ) -> (
-    &'static Node,
+    Held<Node>,
     UnboundedReceiver<Undeliverable<Peer>>,
     Running<Node>,
 ) {
@@ -348,7 +349,7 @@ fn start_as(
     settings: &TonicConfig,
     setup: Setup,
 ) -> (
-    &'static Node,
+    Held<Node>,
     UnboundedReceiver<Undeliverable<Peer>>,
     Running<Node>,
 ) {
@@ -359,11 +360,11 @@ fn start_as(
     let (lost, losses) = unbounded_channel();
     let (silo, boot): (_, Boot<Node>) = build_as(me, hosts, None, settings, Some(lost), setup);
     let running = boot.start(silo).unwrap();
-    (silo, losses, running)
+    (running.handle(), losses, running)
 }
 
 /// [`ask`] in a task of its own.
-fn asking(silo: &'static Node, key: u32) -> JoinHandle<Result<u32, CallError>> {
+fn asking(silo: &Held<Node>, key: u32) -> JoinHandle<Result<u32, CallError>> {
     let client = Client::new(silo);
     tokio::spawn(async move { ask(&client, key, Bump { by: 1 }).await })
 }
@@ -537,7 +538,7 @@ async fn links_send_the_trace_of_a_frame_and_keep_it() {
     let trace = Some(TRACEPARENT.parse::<TraceContext>().unwrap());
     let mut frame = bump_frame(1);
     frame.header.trace = trace;
-    transmit(silo, &border.me, frame).await;
+    transmit(&silo, &border.me, frame).await;
     let asked = border.next().await;
     assert_eq!(asked.outside.frame.header.trace, trace);
     asked.answer(Err(NotTaken::Unknown));
@@ -743,7 +744,7 @@ async fn calls_of_a_silo_outside_take_their_replies_from_the_answers() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
     let (silo, mut losses) = outsider(&border.me, &settings, ClusterConfig::default()).await;
-    let calls = [asking(silo, 1), asking(silo, 2)];
+    let calls = [asking(&silo, 1), asking(&silo, 2)];
     let (one, other) = (border.next().await, border.next().await);
     // The last first, so that neither gets the reply of the other.
     for asked in [other, one] {
@@ -759,14 +760,14 @@ async fn calls_of_a_silo_outside_take_their_replies_from_the_answers() {
     assert_eq!(second.await.unwrap(), Ok(20));
 
     let tally = GrainId::<TallyApi>::new(3);
-    let sent = Client::new(silo).post(&tally, Bump { by: 1 }).await;
+    let sent = Client::new(&silo).post(&tally, Bump { by: 1 }).await;
     assert!(sent.is_ok());
     let sent = border.next().await;
     assert_eq!(sent.outside.frame.header.kind, Kind::Send);
     sent.answer(Ok(None));
 
     let asked_at = Instant::now();
-    let unanswered = asking(silo, 4);
+    let unanswered = asking(&silo, 4);
     let asked = border.next().await;
     let none = asked.carrying(Kind::NoReply(asked.call(), CallError::NoReply), 0);
     asked.answer(Ok(Some(none)));
@@ -784,7 +785,7 @@ async fn an_answer_that_is_no_reply_to_its_call_completes_no_call() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
     let (silo, _losses) = outsider_as(&border.me, &settings, hasty()).await;
-    let honest = asking(silo, 1);
+    let honest = asking(&silo, 1);
     let honest_asked = border.next().await;
     let awaited = honest_asked.call();
     let mut tricked = Vec::new();
@@ -797,7 +798,7 @@ async fn an_answer_that_is_no_reply_to_its_call_completes_no_call() {
         Kind::Send,
         Kind::Call(awaited),
     ] {
-        tricked.push(asking(silo, 2));
+        tricked.push(asking(&silo, 2));
         let asked = border.next().await;
         let mut lie = asked.carrying(kind, 666);
         lie.peer = Some(Peer {
@@ -809,12 +810,17 @@ async fn an_answer_that_is_no_reply_to_its_call_completes_no_call() {
     }
     // A reply to a one-way message, under the id of a call.
     let tally = GrainId::<TallyApi>::new(2);
-    assert!(Client::new(silo).post(&tally, Bump { by: 1 }).await.is_ok());
+    assert!(
+        Client::new(&silo)
+            .post(&tally, Bump { by: 1 })
+            .await
+            .is_ok()
+    );
     let asked = border.next().await;
     let lie = asked.carrying(Kind::Reply(awaited), 666);
     asked.answer(Ok(Some(lie)));
     // A reply that does not decode, with every other field at its limit.
-    tricked.push(asking(silo, 2));
+    tricked.push(asking(&silo, 2));
     let asked = border.next().await;
     let mut garbage = asked.carrying(Kind::Reply(asked.call()), 0);
     garbage.payload = Bytes::from_static(&[255; 64]);
@@ -828,7 +834,7 @@ async fn an_answer_that_is_no_reply_to_its_call_completes_no_call() {
     for call in tricked {
         assert_eq!(call.await.unwrap(), Err(CallError::NoReply));
     }
-    let next = asking(silo, 2);
+    let next = asking(&silo, 2);
     border.next().await.reply(9);
     assert_eq!(next.await.unwrap(), Ok(9), "the link does not go on");
 }
@@ -840,7 +846,7 @@ async fn the_reply_to_a_call_sent_on_for_another_silo_is_not_filed_here() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
     let (silo, _losses) = outsider(&border.me, &settings, ClusterConfig::default()).await;
-    let own = asking(silo, 1);
+    let own = asking(&silo, 1);
     let own_asked = border.next().await;
     // The silo that made the call, played by the border's server as well.
     let origin = Peer {
@@ -850,7 +856,7 @@ async fn the_reply_to_a_call_sent_on_for_another_silo_is_not_filed_here() {
     let mut sent_on = bump_frame(2);
     sent_on.header.kind = Kind::Call(own_asked.call());
     sent_on.peer = Some(origin);
-    transmit(silo, &border.me, sent_on).await;
+    transmit(&silo, &border.me, sent_on).await;
     border.next().await.reply(666);
     let told = border.next().await;
     assert_eq!(
@@ -878,10 +884,10 @@ async fn callers_hear_soon_why_a_border_did_not_take_their_message() {
         ),
         (NotTaken::Unknown, CallError::NoReply, Loss::Lost),
     ] {
-        let call = asking(silo, 1);
+        let call = asking(&silo, 1);
         border.next().await.answer(Err(why));
         assert_eq!(call.await.unwrap(), Err(learnt), "{why:?}");
-        let sent = Client::new(silo).post(&tally, Bump { by: 1 }).await;
+        let sent = Client::new(&silo).post(&tally, Bump { by: 1 }).await;
         assert!(sent.is_ok());
         border.next().await.answer(Err(why));
         let lost = timeout(PATIENCE, losses.recv()).await.unwrap().unwrap();
@@ -899,7 +905,7 @@ async fn a_draining_border_is_asked_again_at_a_pace_until_the_deadline() {
     let setup = hasty();
     let pace = setup.cluster.fenced_retry;
     let (silo, _losses) = outsider_as(&border.me, &settings, setup).await;
-    let mut call = asking(silo, 1);
+    let mut call = asking(&silo, 1);
     let mut attempts = 0_u32;
     let learnt = loop {
         tokio::select! {
@@ -918,7 +924,7 @@ async fn a_draining_border_is_asked_again_at_a_pace_until_the_deadline() {
     let most = HASTY.as_millis() / pace.as_millis() + 1;
     assert!(attempts > 1, "it was not asked again");
     assert!(u128::from(attempts) <= most, "asked {attempts} times");
-    let next = asking(silo, 1);
+    let next = asking(&silo, 1);
     border.next().await.reply(3);
     assert_eq!(next.await.unwrap(), Ok(3));
 }
@@ -931,7 +937,7 @@ async fn a_frame_with_the_longest_time_to_live_arrives() {
     let (silo, _losses) = outsider(&border.me, &settings, ClusterConfig::default()).await;
     let mut frame = bump_frame(1);
     frame.header.ttl = Some(Duration::MAX);
-    transmit(silo, &border.me, frame).await;
+    transmit(&silo, &border.me, frame).await;
     let asked = border.next().await;
     assert_eq!(
         asked.outside.frame.header.ttl,
@@ -947,7 +953,7 @@ async fn outcomes_reach_the_grain_that_waits_for_them_and_no_other() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
     let (silo, _losses) = start(true, &settings, ClusterConfig::default());
-    let silo = &Client::new(silo);
+    let silo = &Client::new(&silo);
     let registry = GrainId::<RegistryApi>::new(border.me.clone());
     let claim = Claim::<Bytes, Peer>::new(
         Fingerprint::interface::<TallyApi>(),
@@ -1014,7 +1020,7 @@ async fn an_outcome_that_arrives_while_its_silo_is_fenced_reaches_the_grain_once
         .build();
     let (silo, mut losses, running) =
         start_running(true, &settings, HostConfig::default(), cluster);
-    let silo = &Client::new(silo);
+    let silo = &Client::new(&silo);
     claimed_by(silo, &border.me, 22).await;
 
     assert_eq!(ask(silo, 21, Survey { other: 22 }).await, Ok(()));
@@ -1052,7 +1058,7 @@ async fn an_outcome_sent_again_gives_back_no_place_of_another_message() {
         .fenced_retry(Duration::from_millis(20))
         .build();
     let (silo, _losses, running) = start_running(true, &settings, HostConfig::default(), cluster);
-    let silo = &Client::new(silo);
+    let silo = &Client::new(&silo);
     claimed_by(silo, &border.me, 22).await;
 
     let other = GrainId::<TallyApi>::new(22);
@@ -1086,7 +1092,7 @@ async fn outcomes_that_wait_for_their_grain_hold_up_no_request_of_its_turn() {
     let cluster = ClusterConfig::builder().in_flight(one).build();
     let host = HostConfig::builder().mailbox(one).build();
     let (silo, mut losses, _running) = start_running(true, &settings, host, cluster);
-    let silo = &Client::new(silo);
+    let silo = &Client::new(&silo);
     claimed_by(silo, &border.me, 22).await;
 
     let canvass = Canvass {
@@ -1118,7 +1124,7 @@ async fn drains_wait_for_the_outcomes_a_border_owes() {
     let settings = border.peer("outside.test");
     let host = HostConfig::default();
     let (silo, _losses, running) = start_running(true, &settings, host, ClusterConfig::default());
-    let silo = &Client::new(silo);
+    let silo = &Client::new(&silo);
     claimed_by(silo, &border.me, 22).await;
     assert_eq!(ask(silo, 21, Survey { other: 22 }).await, Ok(()));
     let asked = border.next().await;
@@ -1139,7 +1145,7 @@ async fn an_outcome_comes_back_after_the_time_to_live_of_its_message() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
     let (silo, mut losses) = start(true, &settings, ClusterConfig::default());
-    let silo_client = &Client::new(silo);
+    let silo_client = &Client::new(&silo);
     claimed_by(silo_client, &border.me, 22).await;
     assert_eq!(ask(silo_client, 21, Survey { other: 22 }).await, Ok(()));
     let first = border.next().await;
@@ -1148,14 +1154,14 @@ async fn an_outcome_comes_back_after_the_time_to_live_of_its_message() {
 
     let ttl = Duration::from_millis(200);
     hurried.header.ttl = Some(ttl);
-    transmit(silo, &border.me, hurried).await;
+    transmit(&silo, &border.me, hurried).await;
     let held = border.next().await;
     assert_eq!(held.outside.frame.header.ttl, Some(ttl));
     // A request with a longer timeout of its own: once the border gave it
     // up, the time of the first passed.
     let mut clock = bump_frame(1);
     clock.header.ttl = Some(3 * ttl);
-    transmit(silo, &border.me, clock).await;
+    transmit(&silo, &border.me, clock).await;
     let mut clock = border.next().await;
     assert_eq!(timeout(PATIENCE, clock.answer.closed()).await, Ok(()));
     assert!(
@@ -1235,7 +1241,7 @@ async fn a_status_that_does_not_decode_is_only_a_frame_not_taken() {
     let tally = GrainId::<TallyApi>::new(1);
     // Each leaves only once the one before it gave its place back.
     for loss in [Loss::Lost, Loss::Lost, Loss::Refused] {
-        let client = Client::new(silo);
+        let client = Client::new(&silo);
         let posted = client.post(&tally, Bump { by: 1 });
         assert!(timeout(PATIENCE, posted).await.unwrap().is_ok());
         let lost = timeout(PATIENCE, losses.recv()).await.unwrap().unwrap();
@@ -1250,7 +1256,7 @@ async fn a_call_that_a_border_never_answers_is_given_up() {
     let mut border = Border::start(OutsideConfig::default());
     let settings = border.peer("outside.test");
     let (silo, _losses) = outsider_as(&border.me, &settings, hasty()).await;
-    let mute = asking(silo, 1);
+    let mute = asking(&silo, 1);
     let mut held = border.next().await;
     assert_eq!(mute.await.unwrap(), Err(CallError::NoReply));
     assert_eq!(timeout(PATIENCE, held.answer.closed()).await, Ok(()));
@@ -1265,9 +1271,14 @@ async fn a_message_that_a_border_never_answers_gives_its_place_back_once_expired
         .build();
     let (silo, mut losses) = outsider(&border.me, &settings, one).await;
     let tally = GrainId::<TallyApi>::new(1);
-    assert!(Client::new(silo).post(&tally, Glance).await.is_ok());
+    assert!(Client::new(&silo).post(&tally, Glance).await.is_ok());
     let held = border.next().await;
-    assert!(Client::new(silo).post(&tally, Bump { by: 1 }).await.is_ok());
+    assert!(
+        Client::new(&silo)
+            .post(&tally, Bump { by: 1 })
+            .await
+            .is_ok()
+    );
     let lost = timeout(PATIENCE, losses.recv()).await.unwrap().unwrap();
     assert_eq!(
         (lost.loss, lost.header.message),

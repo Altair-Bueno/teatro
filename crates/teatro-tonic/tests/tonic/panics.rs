@@ -190,15 +190,15 @@ macro_rules! start {
             links: $flavor::pin_all(&mut boot, config(), TonicLink::new(me.clone(), &settings())),
             directory: $flavor::pin_all(&mut boot, config(), Always(None)),
         };
-        let silo: &'static $node = Box::leak(Box::new($node {
+        let silo = $node {
             binding: $binding,
             config: SiloConfig::default(),
             network: $flavor::network(&mut boot, joining),
             spawner: $flavor::spawner(&mut boot, config()),
             sinks: $flavor::host_stateless::<Notes, _>(&mut boot, config()),
-        }));
-        let _running = boot.start(silo).unwrap();
-        (listener, me, silo)
+        };
+        let running = boot.start(silo).unwrap();
+        (listener, me, running.handle())
     }};
 }
 

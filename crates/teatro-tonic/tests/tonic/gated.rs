@@ -47,6 +47,7 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -311,11 +312,11 @@ impl Silo for Node {
     /// Tell the test of a message the silo gave up. While the test leaves no
     /// room for it, whatever gave it up stands still, which the test hears
     /// first.
-    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
-        if let Err(TrySendError::Full(undeliverable)) = self.lost.try_send(undeliverable.clone()) {
-            let _test_gone = self.blocking.send(());
+    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+        if let Err(TrySendError::Full(undeliverable)) = silo.lost.try_send(undeliverable.clone()) {
+            let _test_gone = silo.blocking.send(());
             let _test_listens =
-                tokio::task::block_in_place(|| self.lost.blocking_send(undeliverable).is_ok());
+                tokio::task::block_in_place(|| silo.lost.blocking_send(undeliverable).is_ok());
         }
     }
 }
@@ -491,7 +492,7 @@ pub(super) struct Site {
     /// Where its server listens, which `me` need not name.
     pub(super) address: SocketAddr,
     pub(super) caller: Caller,
-    node: &'static Node,
+    node: Held<Node>,
     pub(super) running: Running<Node>,
     pub(super) losses: Losses,
     /// Hears that the silo's ingress stands still, for want of room for a
@@ -515,10 +516,10 @@ impl Plan {
 
     /// Start a silo of the cluster of `other`.
     pub(super) fn join(self, other: &Site) -> Site {
-        self.launch(other.node.turns.clone(), Some(other.node))
+        self.launch(other.node.turns.clone(), Some(&other.node))
     }
 
-    fn launch(self, turns: mpsc::UnboundedSender<Turn>, other: Option<&'static Node>) -> Site {
+    fn launch(self, turns: mpsc::UnboundedSender<Turn>, other: Option<&Node>) -> Site {
         let ear = Listener::bind(&self.settings, teatro_tokio::seed().unwrap()).unwrap();
         let me = ear.me().clone();
         let address = ear.local_addr().unwrap();
@@ -565,7 +566,7 @@ impl Plan {
         };
         let (lost, losses) = mpsc::channel(self.losses);
         let (blocking, blocked) = mpsc::unbounded_channel();
-        let silo: &'static Node = Box::leak(Box::new(Node {
+        let silo = Node {
             binding: Tokio::new(self.grains.unwrap_or_else(Runtime::current)),
             config: SiloConfig::builder()
                 .response_timeout(self.response_timeout)
@@ -581,8 +582,9 @@ impl Plan {
             lost,
             blocking,
             network: shared::network(&mut boot, joining),
-        }));
+        };
         let running = boot.start(silo).unwrap();
+        let silo = running.handle();
         let runtime = self.server.unwrap_or_else(Runtime::current);
         let serve = |stopped| async move {
             let served = ear.serve(silo, async {
@@ -593,8 +595,8 @@ impl Plan {
         Site {
             me,
             address,
-            caller: Caller(Client::new(silo)),
-            node: silo,
+            caller: Caller(running.client()),
+            node: running.handle(),
             running,
             losses: Losses(losses),
             blocked,

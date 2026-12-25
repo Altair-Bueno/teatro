@@ -29,6 +29,7 @@ use teatro_silo::Capacity;
 use teatro_silo::ClusterConfig;
 use teatro_silo::Cx;
 use teatro_silo::Declined;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -104,8 +105,8 @@ impl Silo for LocalNode {
         Some(&self.network)
     }
 
-    fn undelivered(&'static self, undeliverable: &Undeliverable<Peer>) {
-        self.lost.try_send(undeliverable.clone()).unwrap();
+    fn undelivered(silo: &Held<Self>, undeliverable: &Undeliverable<Peer>) {
+        silo.lost.try_send(undeliverable.clone()).unwrap();
     }
 }
 
@@ -172,7 +173,7 @@ pub(super) fn start_local_with(
     };
     let (turns, begun) = Turns::channel();
     let (lost, losses) = mpsc::channel(1024);
-    let silo: &'static LocalNode = Box::leak(Box::new(LocalNode {
+    let silo = LocalNode {
         binding: binding.clone(),
         config: SiloConfig::builder().response_timeout(ROOM).build(),
         spawner: local::spawner(&mut boot, config()),
@@ -180,8 +181,9 @@ pub(super) fn start_local_with(
         turns,
         lost,
         network: local::network(&mut boot, joining),
-    }));
-    let _running = boot.start(silo).unwrap();
+    };
+    let running = boot.start(silo).unwrap();
+    let silo = running.handle();
     let serve = |stopped: oneshot::Receiver<()>| async move {
         let served = ear.serve_local(silo, async {
             let _stopped = stopped.await;
