@@ -2,9 +2,12 @@
 
 use futures_util::future::join;
 use futures_util::future::join_all;
+use futures_util::future::join3;
 use teatro_silo::DrainConfig;
+use teatro_silo::Drained;
 
-use super::Binding as _;
+use super::Add;
+use super::Binding;
 use super::CALLER;
 use super::CallError;
 use super::Duration;
@@ -16,9 +19,12 @@ use super::KEY;
 use super::LEFT;
 use super::NoteApi;
 use super::Occupy;
+use super::PATIENCE;
 use super::RETRY;
 use super::RIGHT;
 use super::Rig;
+use super::Site;
+use super::SpawnLocal;
 use super::THIRD;
 use super::TillApi;
 use super::Town;
@@ -34,6 +40,9 @@ use super::to;
 
 /// After how long without a message the notes of these scenarios retire.
 const IDLE: Duration = Duration::from_millis(100);
+
+/// How long the drain of a stop may take.
+const WINDOW: DrainConfig = DrainConfig { window: Some(IDLE) };
 
 /// Calls and one-way messages sent while the note keeps retiring run at most
 /// once, and each is answered, or its sender is told.
@@ -219,4 +228,74 @@ pub async fn by_name_pools_are_found_through_the_directory<H: Harness>(binding: 
     assert_eq!(town.lookups(&caller), 1, "the location was not remembered");
     assert_eq!(sent_by(&caller.log().await, LEFT), [Verdict::Nobody]);
     assert_eq!(caller.listeners::<TillApi>().await, []);
+}
+
+/// A silo that stops while nobody has said how its frames by name fared does
+/// not wait for the link to give up on them: the caller hears that it gets no
+/// reply, and the report that the stop was cut short. The grain runs each
+/// message once, as nothing is sent again.
+pub async fn by_name_stops_of_a_sender_end_its_frames_under_way<H: Harness>(binding: H::Binding) {
+    let mut town = Town::new::<H>(binding);
+    let holder = town.start(RIGHT, HOLDER).await;
+    let sender = town.start(LEFT, CALLER).await;
+    town.advertised(&sender, &[RIGHT]).await;
+    town.activate(&holder).await;
+    let note = GrainId::<NoteApi>::new(KEY);
+    let occupied = holder.client.post_local(&note, Occupy).await;
+    assert!(occupied.is_ok(), "the note was not occupied");
+    let release = heard(&town.binding, &mut town.busy.1).await;
+    holder.rig(Rig::HoldReceipts(true)).await;
+    let (called, drained, sent) = stopped(&town, &holder, sender).await;
+    assert_eq!(called, Err(CallError::NoReply));
+    assert!(drained.cut_short, "the stop hid a loss: {drained:?}");
+    let held = Verdict::To {
+        peer: RIGHT,
+        held: true,
+    };
+    assert_eq!(sent, [held; 2]);
+    drop(release);
+    town.settle().await;
+    assert_eq!(sent_by(&holder.log().await, LEFT), []);
+    let turns = town.turns();
+    assert_eq!((runs(&turns, 1), runs(&turns, 2)), (1, 1), "{turns:?}");
+}
+
+/// Have `sender` call the note and post to it, and stop it once both frames
+/// left by name: what the caller hears, which must come before the call gives
+/// up by itself, what the stop reports, and where the frames went. The silo
+/// `other` goes on.
+async fn stopped<B: Binding + SpawnLocal + Clone>(
+    town: &Town<B>,
+    other: &Site<B>,
+    sender: Site<B>,
+) -> (Result<u32, CallError>, Drained, Vec<Verdict>) {
+    let Site {
+        client, running, ..
+    } = sender;
+    let note = GrainId::<NoteApi>::new(KEY);
+    let calling = async {
+        match client.request_local(&note, Add(1)).await {
+            Ok(asked) => asked.reply().await,
+            Err(undelivered) => Err(undelivered.error()),
+        }
+    };
+    let posting = async {
+        let _taken_or_back = client.post_local(&note, Add(2)).await;
+    };
+    let stopping = async {
+        let mut sent = Vec::new();
+        while sent.len() < 2 {
+            town.binding.sleep(RETRY / 10).await;
+            sent.extend(sent_by(&other.log().await, LEFT));
+        }
+        town.binding.sleep(RETRY).await;
+        (running.stop(WINDOW).await, sent)
+    };
+    let ended = join3(calling, posting, stopping);
+    let Some((called, (), (drained, sent))) =
+        ended_within(&town.binding, PATIENCE / 2, ended).await
+    else {
+        unreachable!("somebody waits although the silo stopped");
+    };
+    (called, drained, sent)
 }
