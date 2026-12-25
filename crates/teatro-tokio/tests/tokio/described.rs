@@ -197,7 +197,7 @@ teatro_silo::silo! {
         kept: stored KeptApi => Kept in MemoryStores,
         bells: stored BellApi as Bell in MemoryStores,
         logged: virtual LoggedApi => Logged,
-        logs: pinned StoreApi<Logged> => MemoryStore<Logged> by Fresh,
+        logs: hosted StoreApi<Logged> => MemoryStore<Logged> by Fresh,
         hashers: stateless HashApi => Hasher,
         sum: pinned SumApi => Sum,
         lamps: pinned LampApi => Lamp by Keyed<Lamp>,
@@ -345,7 +345,7 @@ teatro_silo::silo! {
     /// Names the part of every grain but one.
     struct Belfry on Tokio {
         bells: virtual BellApi as Bell by Virtual<Bell>,
-        rung: pinned StoreApi<Bell> => MemoryStore<Bell>,
+        rung: hosted StoreApi<Bell> => MemoryStore<Bell> by Pinned<MemoryStore<Bell>>,
         kept: stored KeptApi => Kept by Beside,
         far: hosted FarApi by Elsewhere,
     }
@@ -747,7 +747,7 @@ teatro_silo::silo! {
         sum: pinned SumApi => Sum,
         booths: pinned BoothApi => Booth by Keyed<Booth>,
         workers: pool WorkApi => Worker,
-        blocking: pool BlockingApi => Blocker,
+        blocking: hosted BlockingApi => Blocker by Pool<Blocker>,
     }
 }
 

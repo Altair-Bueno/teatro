@@ -425,7 +425,7 @@ where
 teatro_silo::silo! {
     struct Asking on Tokio {
         counters: virtual CounterApi => Counter,
-        store: pinned StoreApi<Counter> => MemoryStore<Counter>,
+        store: hosted StoreApi<Counter> => MemoryStore<Counter> by part::Pinned<MemoryStore<Counter>>,
         asker: pinned AskerApi => Asker,
     }
 }
