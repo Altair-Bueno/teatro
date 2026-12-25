@@ -47,11 +47,9 @@ use crate::host::call;
 /// The wait for the tasks of [`pinned`](Self::pinned) does not count for that:
 /// an item that no subscriber takes costs other messages no wait.
 ///
-/// Before the lease ends, the drain has the activations that outcomes of calls
-/// started retire too, and waits anew for [`activators`](Self::activators) and
-/// [`pinned`](Self::pinned), until no outcome started one, see
-/// [`wake_and_retire`]. If one did, it waits for [`landed`](Self::landed) once
-/// more, as such an activation may have sent something to other silos.
+/// Before the lease ends come the rounds of [`wake_and_retire`]. If an outcome
+/// started an activation, the drain waits for [`landed`](Self::landed) once
+/// more, as that may have sent something to other silos.
 ///
 /// Each drain asks everything anew: a further one waits for the same
 /// activations, those still handing on what they never ran included, and
