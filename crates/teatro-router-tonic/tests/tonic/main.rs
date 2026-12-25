@@ -98,7 +98,7 @@ impl Gate {
         let (stop, stopped) = oneshot::channel();
         let serving = serve::<Plant, _>(
             listener,
-            border.silo,
+            border.silo.clone(),
             router,
             OutsideConfig::default(),
             async {

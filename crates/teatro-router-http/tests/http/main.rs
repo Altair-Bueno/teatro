@@ -102,7 +102,7 @@ fn border_with(router: RouterConfig, hosted: HostConfig) -> (Started, Router) {
         )
     });
     let http = front::<Plant, _>(
-        started.silo,
+        started.silo.clone(),
         router,
         Arc::clone(&started.exports),
         HttpConfig::default(),
@@ -620,7 +620,7 @@ async fn a_replaced_token_ends_when_sessions_authenticate_again() {
         assert_eq!(send(&http, refresh).await, ok(1));
         if told {
             let done =
-                reauthenticate::<Plant, _>(border.silo, &router, Reauthenticate::Everyone).await;
+                reauthenticate::<Plant, _>(&border.silo, &router, Reauthenticate::Everyone).await;
             assert_eq!(done, Ok(()));
         } else {
             tokio::time::advance(every).await;
