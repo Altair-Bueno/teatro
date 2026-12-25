@@ -36,14 +36,24 @@ jobs:
       cancel-in-progress: false
     steps:
       # GitHub creates an environment that doesn't exist, without rules, and the
-      # job would then publish without asking anybody.
-      - name: Require an approval
+      # job would then publish without asking anybody. With trusted publishing
+      # there is no token, so its check goes then.
+      - name: Require an approval and a token
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        shell: bash
         run: |
-          reviewers="$(gh api "repos/$GITHUB_REPOSITORY/environments/release" \
-            --jq '[.protection_rules[] | select(.type == "required_reviewers")] | length')"
-          [ "$reviewers" -gt 0 ]
+          if ! reviewers="$(gh api "repos/$GITHUB_REPOSITORY/environments/release" \
+            --jq '[.protection_rules[] | select(.type == "required_reviewers")] | length')" ||
+            ! [ "$reviewers" -gt 0 ]; then
+            echo '::error::Nothing is published: the environment `release` requires no reviewer, or could not be read. Under Settings, Environments, `release`, turn on "Required reviewers" and name one.'
+            exit 1
+          fi
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo '::error::Nothing is published: the secret `CARGO_REGISTRY_TOKEN` is missing in the environment `release`. Add it under Settings, Environments, `release`, Environment secrets.'
+            exit 1
+          fi
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
