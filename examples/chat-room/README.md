@@ -135,10 +135,11 @@ arrive.
 - **Not exactly once.** A line may arrive twice, when a user took it but did not
   reply in time. It may also not arrive: the topic tries ten times by default
   and then gives it up, telling only the silo's `undelivered` hook, which this
-  example leaves empty. The attempts are kept in memory and no drain waits for
-  them, so a line still on its way when the program ends, as after `/say` and
-  `/quit` with no `/wait`, may be lost without a report, although the program
-  logs `silo drained`.
+  example leaves empty. The attempts are kept in memory. `/quit` drains the
+  silo, which waits for the lines it is still offering, and the program ends
+  with an error, not `silo drained`, when the drain gave some up or was cut
+  short. Lines are lost without a report when the program dies, or stops on a
+  command that no grain answered, which skips the drain.
 - **`/say` returning means little.** The line is on its way, not received.
 - **Joining and leaving are not instants in the conversation.** A user who has
   joined or left when `/say` runs does or does not get that line. A line said

@@ -1340,7 +1340,7 @@ async fn caller_leaves<H: Harness>(binding: H::Binding, keys: (u32, u32), late: 
 
 /// Expands the scenario of a full grain whose callers on the silo never stop,
 /// for a [`Harness`] whose channels serve those who wait for room in order, as
-/// tokio's do. Embassy's promise no order, so it holds there only by chance.
+/// those of tokio and embassy do.
 #[macro_export]
 macro_rules! fair_tests {
     ($harness:ty) => {
