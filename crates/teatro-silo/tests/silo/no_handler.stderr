@@ -15,9 +15,9 @@ help: the trait `Handle<Switch, Cx<NodeSilo, LampApi>>` is not implemented for `
              `Blocker` implements `Handle<Run, Cx<S, BlockingApi>>`
              `Calls<S>` implements `Handle<Answer<<<S as Silo>::Cluster as Cluster>::Buffer>, Cx<S, CallsApi<S>>>`
              `Calls<S>` implements `Handle<M, Cx<S, CallsApi<S>>>`
-             `Lookout<I, Q>` implements `Handle<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>>`
-             `Lookout<I, Q>` implements `Handle<Rest, Cx<S, LookoutApi<I, Q>>>`
-             `Lookout<I, Q>` implements `Handle<Woken, Cx<S, LookoutApi<I, Q>>>`
+             `FixedDirectory<B, P, F>` implements `Handle<Advertise<B>, X>`
+             `FixedDirectory<B, P, F>` implements `Handle<Leave, X>`
+             `FixedDirectory<B, P, F>` implements `Handle<Renew, X>`
            and $N others
 note: required for `LampApi` to implement `Serve<Lamp, Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
   --> tests/silo/no_handler.rs:6:1
@@ -52,9 +52,9 @@ help: the trait `Handle<Switch, Cx<NodeSilo, LampApi>>` is not implemented for `
              `Blocker` implements `Handle<Run, Cx<S, BlockingApi>>`
              `Calls<S>` implements `Handle<Answer<<<S as Silo>::Cluster as Cluster>::Buffer>, Cx<S, CallsApi<S>>>`
              `Calls<S>` implements `Handle<M, Cx<S, CallsApi<S>>>`
-             `Lookout<I, Q>` implements `Handle<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>>`
-             `Lookout<I, Q>` implements `Handle<Rest, Cx<S, LookoutApi<I, Q>>>`
-             `Lookout<I, Q>` implements `Handle<Woken, Cx<S, LookoutApi<I, Q>>>`
+             `FixedDirectory<B, P, F>` implements `Handle<Advertise<B>, X>`
+             `FixedDirectory<B, P, F>` implements `Handle<Leave, X>`
+             `FixedDirectory<B, P, F>` implements `Handle<Renew, X>`
            and $N others
 note: required for `LampApi` to implement `Serve<Lamp, Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
   --> tests/silo/no_handler.rs:6:1
