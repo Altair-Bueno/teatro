@@ -432,6 +432,14 @@ enum Setup {
 /// The setups with which a silo that no other one joins keeps messages.
 const SINGLE: [Setup; 2] = [Setup::Networked, Setup::Alone];
 
+/// What a silo of a scenario does with ledgers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ledgers {
+    Hosted,
+    /// It only reaches those of others.
+    Reached,
+}
+
 /// How a silo of a scenario is set up.
 #[derive(Debug, Clone, Copy)]
 struct Terms {
@@ -446,8 +454,7 @@ struct Terms {
     channels: usize,
     /// Whether it hosts [`Slate`], which settles nothing.
     slates: bool,
-    /// Whether it hosts ledgers, and otherwise only reaches those of others.
-    ledgers: bool,
+    ledgers: Ledgers,
     replay: ReplayConfig,
     patience: Duration,
     frame_limit: usize,
@@ -471,7 +478,7 @@ impl Terms {
             spawns: true,
             channels: 1,
             slates: false,
-            ledgers: true,
+            ledgers: Ledgers::Hosted,
             replay: replay.build(),
             patience: PATIENCE,
             frame_limit: DEFAULT_FRAME_LIMIT,
@@ -720,10 +727,9 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             no_slates()
         };
         let hosting = HostConfig::builder().mailbox(terms.mailbox).build();
-        let ledgers = if terms.ledgers {
-            local::host_virtual::<Ledger, _>(&mut boot, hosting)
-        } else {
-            local::host_remote::<LedgerApi, _>(&mut boot, hosting)
+        let ledgers = match terms.ledgers {
+            Ledgers::Hosted => local::host_virtual::<Ledger, _>(&mut boot, hosting),
+            Ledgers::Reached => local::host_remote::<LedgerApi, _>(&mut boot, hosting),
         };
         let silo: &'static Office<B> = Box::leak(Box::new(Office {
             binding,
@@ -1482,7 +1488,7 @@ pub async fn messages_for_grains_no_longer_hosted_are_held<H: Harness>(binding: 
     books.reading.order([Order::Refuse]);
 
     let terms = Terms {
-        ledgers: false,
+        ledgers: Ledgers::Reached,
         ..Terms::single(NEXT, Setup::Alone)
     };
     let without = books.start::<H>(terms);
@@ -1508,7 +1514,7 @@ pub async fn messages_for_grains_no_longer_hosted_are_held<H: Harness>(binding: 
 pub async fn a_message_runs_once_a_silo_hosts_its_grain_again<H: Harness>(binding: H::Binding) {
     let mut books = Books::open(binding);
     let terms = Terms {
-        ledgers: false,
+        ledgers: Ledgers::Reached,
         ..Terms::joining(LEFT).hasty()
     };
     let hosting = |me| Terms {
@@ -1537,7 +1543,7 @@ pub async fn a_silo_that_hosts_a_grain_in_time_has_nothing_told<H: Harness>(bind
     let mut books = Books::open(binding.clone());
     let terms = Terms::joining(LEFT);
     let life = books.start::<H>(Terms {
-        ledgers: false,
+        ledgers: Ledgers::Reached,
         replay: ReplayConfig {
             // Longer than the scenario may take, however slow the machine is.
             retry_max: PATIENCE * 100,
@@ -1567,7 +1573,7 @@ pub async fn attempts_during_a_drain_elsewhere_stay_open<H: Harness>(binding: H:
         ..Terms::joining(RIGHT)
     });
     let life = books.start::<H>(Terms {
-        ledgers: false,
+        ledgers: Ledgers::Reached,
         ..Terms::joining(LEFT).hasty()
     });
     assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
@@ -1603,7 +1609,7 @@ pub async fn attempts_for_grains_no_longer_hosted_say_so<H: Harness>(binding: H:
     for setup in SINGLE {
         let mut books = Books::open(binding.clone());
         let life = books.start::<H>(Terms {
-            ledgers: false,
+            ledgers: Ledgers::Reached,
             ..Terms::single(LEFT, setup)
         });
         let unhosted = held(None, 1, Unrunnable::Unhosted);
