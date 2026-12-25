@@ -1,10 +1,10 @@
-error: no kind of field is called `persisted`: expected one of `stored`, `virtual`, `stateless`, `pinned`, `pool`, `remote`, `hosted`, `topic`, `sourced`, `reminders`, `clock`, `channel`, `blocking`, `undelivered`
+error: no kind of field is called `persisted`: expected one of `stored`, `virtual`, `stateless`, `pinned`, `pool`, `remote`, `hosted`, `topic`, `sourced`, `reminders`, `clock`, `channel`, `blocking`, `undelivered`, `traces`
  --> tests/silo/syntax.rs:5:17
   |
 5 |         hellos: persisted HelloApi => Hello in MemoryStores,
   |                 ^^^^^^^^^
 
-error: no kind of field is called `Host`: expected one of `stored`, `virtual`, `stateless`, `pinned`, `pool`, `remote`, `hosted`, `topic`, `sourced`, `reminders`, `clock`, `channel`, `blocking`, `undelivered`
+error: no kind of field is called `Host`: expected one of `stored`, `virtual`, `stateless`, `pinned`, `pool`, `remote`, `hosted`, `topic`, `sourced`, `reminders`, `clock`, `channel`, `blocking`, `undelivered`, `traces`
   --> tests/silo/syntax.rs:11:17
    |
 11 |         hellos: Host<HelloApi, Self>,
@@ -99,3 +99,39 @@ error: a `blocking` field has a part of its own, and takes no other
     |
 102 |         work: blocking by Mine,
     |                        ^^
+
+error: expected `in` and the type that keeps the traces, such as `in MyTraces`
+   --> tests/silo/syntax.rs:108:23
+    |
+108 |         traces: traces,
+    |                       ^
+
+error: a `traces` field names its type after `in`: write `traces in MyTraces`
+   --> tests/silo/syntax.rs:114:24
+    |
+114 |         traces: traces by Mine,
+    |                        ^^
+
+error: `ours` already keeps the distributed traces, and a silo has one field for each
+   --> tests/silo/syntax.rs:121:17
+    |
+121 |         theirs: traces in Mine,
+    |                 ^^^^^^
+
+error: a `pinned` field goes over no grain link: only `stored`, `virtual`, `remote` and `hosted` ones do
+   --> tests/silo/syntax.rs:127:42
+    |
+127 |         hellos: pinned HelloApi => Hello over by_name,
+    |                                          ^^^^
+
+error: the silo has no channel `outbox`: give it the field `outbox: channel in Postcard`, with the codec of your choice
+   --> tests/silo/syntax.rs:133:64
+    |
+133 |         hellos: virtual HelloApi => Hello over by_name through outbox,
+    |                                                                ^^^^^^
+
+error: the silo has no grain link `by_name`: give it the field `by_name: pinned GrainLinkApi<Buffer, Peer> => MyLink`
+   --> tests/silo/syntax.rs:133:48
+    |
+133 |         hellos: virtual HelloApi => Hello over by_name through outbox,
+    |                                                ^^^^^^^

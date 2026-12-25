@@ -75,6 +75,9 @@ enum Names {
     Blocking,
     /// Nothing: its part hears of the messages given up.
     Undelivered,
+    /// The type after `in`, whose value keeps the distributed traces. It is no
+    /// part: the silo holds it as it is.
+    Traces,
 }
 
 impl Names {
@@ -82,7 +85,7 @@ impl Names {
     const fn subject(self) -> bool {
         !matches!(
             self,
-            Self::Clock | Self::Channel | Self::Blocking | Self::Undelivered
+            Self::Clock | Self::Channel | Self::Blocking | Self::Undelivered | Self::Traces
         )
     }
 
@@ -135,6 +138,7 @@ impl Names {
             Self::Channel => "is the persistent channel",
             Self::Blocking => "runs the work that holds its thread",
             Self::Undelivered => "hears of what is not delivered",
+            Self::Traces => "keeps the distributed traces",
         }
     }
 }
@@ -159,6 +163,7 @@ const KINDS: &[Kind] = &[
     Kind::new("channel", Some("Channel"), None, Names::Channel),
     Kind::new("blocking", Some("Blocking"), None, Names::Blocking),
     Kind::new("undelivered", Some("Undelivered"), None, Names::Undelivered),
+    Kind::new("traces", None, None, Names::Traces),
 ];
 
 impl Kind {
@@ -202,15 +207,18 @@ enum Filled {
 
 impl Filled {
     /// What a field of `kind` says of its part after everything else but
-    /// `through`. A field that is `stored` names a store, which only the part
-    /// of its kind takes.
-    fn parse(input: ParseStream<'_>, kind: &Kind, stored: bool) -> syn::Result<Self> {
+    /// `through` and `over`. A field that is `stored` names a store, which only
+    /// the part of its kind takes. A `traces` field is filled with the type
+    /// after `in` itself.
+    fn parse(input: ParseStream<'_>, kind: &Kind, stored: Option<&Type>) -> syn::Result<Self> {
         let names = kind.names;
         if peek_word(input, "by") {
             let by: Ident = input.parse()?;
             if !names.replaceable() {
                 let instead = if names == Names::Nothing {
                     "hosts nothing: write `hosted` to name a part"
+                } else if names == Names::Traces {
+                    "names its type after `in`: write `traces in MyTraces`"
                 } else {
                     "has a part of its own, and takes no other"
                 };
@@ -219,7 +227,7 @@ impl Filled {
                     format!("a `{}` field {instead}", kind.word),
                 ));
             }
-            if stored {
+            if stored.is_some() {
                 return Err(syn::Error::new(
                     by.span(),
                     "the part after `by` brings its own store: leave `in` out",
@@ -227,7 +235,15 @@ impl Filled {
             }
             return Ok(Self::By(input.parse()?));
         }
-        if names.store() && !stored {
+        if names == Names::Traces {
+            let held = stored.map(|held| Self::By(Box::new(held.clone())));
+            return held.ok_or_else(|| {
+                input.error(
+                    "expected `in` and the type that keeps the traces, such as `in MyTraces`",
+                )
+            });
+        }
+        if names.store() && stored.is_none() {
             return Err(input
                 .error("expected `in` and where the grain is stored, such as `in MemoryStores`"));
         }
@@ -270,7 +286,8 @@ struct Scope<'a> {
 }
 
 /// `name: kind Api => Grain to [Api with Message] in Store on local by Part
-/// through field`, each clause where its kind takes it.
+/// through field over field`, each clause where its kind takes it, and the last
+/// two in either order.
 struct Field {
     attrs: Vec<Attribute>,
     name: Ident,
@@ -290,6 +307,8 @@ struct Field {
     part: Filled,
     /// The field with the channel for its one-way messages.
     through: Option<Ident>,
+    /// The field with the link that finds its grains by name.
+    over: Option<Ident>,
 }
 
 impl Parse for Field {
@@ -331,7 +350,7 @@ impl Parse for Field {
         };
         let store = input.peek(Token![in]).then(|| {
             let within: Token![in] = input.parse()?;
-            if names.store() || names == Names::Channel {
+            if names.store() || matches!(names, Names::Channel | Names::Traces) {
                 input.parse::<Type>()
             } else {
                 Err(syn::Error::new(
@@ -360,22 +379,8 @@ impl Parse for Field {
         } else {
             Threads::Own
         };
-        let part = Filled::parse(input, kind, store.is_some())?;
-        let through = if peek_word(input, "through") {
-            let through: Ident = input.parse()?;
-            if !names.addressed() {
-                return Err(syn::Error::new(
-                    through.span(),
-                    format!(
-                        "nothing sent to a `{}` field goes through a channel",
-                        kind.word
-                    ),
-                ));
-            }
-            Some(input.parse()?)
-        } else {
-            None
-        };
+        let part = Filled::parse(input, kind, store.as_ref())?;
+        let (through, over) = Self::links(input, kind)?;
         Ok(Self {
             attrs,
             name,
@@ -389,11 +394,50 @@ impl Parse for Field {
             threads,
             part,
             through,
+            over,
         })
     }
 }
 
 impl Field {
+    /// The fields named after `through` and `over`, in either order.
+    fn links(input: ParseStream<'_>, kind: &Kind) -> syn::Result<(Option<Ident>, Option<Ident>)> {
+        let (mut through, mut over) = (None, None);
+        loop {
+            if through.is_none() && peek_word(input, "through") {
+                let word: Ident = input.parse()?;
+                if !kind.names.addressed() {
+                    return Err(syn::Error::new(
+                        word.span(),
+                        format!(
+                            "nothing sent to a `{}` field goes through a channel",
+                            kind.word
+                        ),
+                    ));
+                }
+                through = Some(input.parse()?);
+            } else if over.is_none() && peek_word(input, "over") {
+                let word: Ident = input.parse()?;
+                // `stored` and `virtual`, whose grains are activated one for
+                // each key, and `remote` and `hosted`, which send to them.
+                let sends = matches!(kind.names, Names::Nothing | Names::Hosted);
+                if !sends && kind.job != Some("VirtualJob") {
+                    return Err(syn::Error::new(
+                        word.span(),
+                        format!(
+                            "a `{}` field goes over no grain link: \
+                             only `stored`, `virtual`, `remote` and `hosted` ones do",
+                            kind.word
+                        ),
+                    ));
+                }
+                over = Some(input.parse()?);
+            } else {
+                return Ok((through, over));
+            }
+        }
+    }
+
     /// The type of the field's value, in a silo whose grains are of `flavor`
     /// and whose peers are those of `cluster`.
     fn part(&self, krate: &Path, cluster: &TokenStream, flavor: &TokenStream) -> TokenStream {
@@ -481,6 +525,7 @@ impl Field {
                 } = scope;
                 quote!(#krate::part::Undelivered<#cluster, #flavor>)
             }
+            Names::Traces => self.store.to_token_stream(),
         };
         quote_spanned!(at=> #(#cfgs)* #name: #hosted)
     }
@@ -514,6 +559,9 @@ impl Field {
     fn opened(&self, krate: &Path) -> TokenStream {
         let (cfgs, name, local) = (cfgs(&self.attrs), &self.name, self.local());
         let at = self.blamed();
+        if self.kind.names == Names::Traces {
+            return quote_spanned!(at=> #(#cfgs)* let #local = self.#name;);
+        }
         let krate = placed(krate, at);
         let hosts = self.hosts();
         let flavor = self
@@ -565,7 +613,8 @@ impl Field {
             | Names::Clock
             | Names::Channel
             | Names::Blocking
-            | Names::Undelivered => {}
+            | Names::Undelivered
+            | Names::Traces => {}
         }
         if self.kind.names.topic() {
             tasks.extend(self.subscribers.iter().map(|subscriber| {
@@ -641,6 +690,7 @@ impl Field {
         let addressed = |host| Route {
             whole: grain.clone().filter(|_| self.whole),
             through: self.through.as_ref(),
+            over: self.over.as_ref(),
             ..route(subject.to_token_stream(), host)
         };
         match self.kind.names {
@@ -669,7 +719,7 @@ impl Field {
                 let pool = quote_spanned!(at=> #krate::reexport::BlockingApi);
                 vec![route(pool, quote!(#name))]
             }
-            Names::Channel | Names::Undelivered => Vec::new(),
+            Names::Channel | Names::Undelivered | Names::Traces => Vec::new(),
         }
     }
 
@@ -767,11 +817,12 @@ impl Field {
             api,
             whole: None,
             through: None,
+            over: None,
             host,
         }
     }
 
-    /// The method of the silo that it becomes, if it is one.
+    /// The methods of the silo that it becomes, if it is any.
     fn hook(&self, scope: &Scope<'_>) -> Option<TokenStream> {
         let (cfgs, name) = (cfgs(&self.attrs), &self.name);
         let at = self.blamed();
@@ -790,6 +841,24 @@ impl Field {
                 #(#cfgs)*
                 fn codec(&self) -> ::core::option::Option<&#krate::cluster::CodecOf<Self>> {
                     ::core::option::Option::Some(&self.#name.1)
+                }
+            }),
+            (Names::Traces, _) => Some(quote_spanned! {at=>
+                #(#cfgs)*
+                fn trace_context(
+                    &self,
+                    span: &#krate::reexport::Span,
+                ) -> ::core::option::Option<#krate::reexport::TraceContext> {
+                    #krate::part::Traces::context(&self.#name, span)
+                }
+
+                #(#cfgs)*
+                fn continue_trace(
+                    &self,
+                    span: &#krate::reexport::Span,
+                    sender: #krate::reexport::TraceContext,
+                ) {
+                    #krate::part::Traces::adopt(&self.#name, span, sender);
                 }
             }),
             _ => None,
@@ -820,6 +889,8 @@ struct Route<'a> {
     whole: Option<Type>,
     /// The field with the channel for its one-way messages.
     through: Option<&'a Ident>,
+    /// The field with the link that finds its grains by name.
+    over: Option<&'a Ident>,
     /// Where the silo holds the host.
     host: TokenStream,
 }
@@ -837,6 +908,7 @@ impl Route<'_> {
             api,
             whole,
             through,
+            over,
             host,
             ..
         } = self;
@@ -886,6 +958,16 @@ impl Route<'_> {
                 }
             }
         });
+        let grain_link = over.map(|field| {
+            let at = self::at(field);
+            quote_spanned! {at=>
+                fn grain_link(
+                    &self,
+                ) -> ::core::option::Option<&#krate::cluster::GrainLinks<Self>> {
+                    ::core::option::Option::Some(#krate::cluster::over::<#api, _>(&self.#field))
+                }
+            }
+        });
         quote_spanned! {at=>
             #mail
 
@@ -894,6 +976,8 @@ impl Route<'_> {
             }
 
             #channel
+
+            #grain_link
         }
     }
 }
@@ -1095,6 +1179,7 @@ impl Joins<'_> {
             api,
             whole: None,
             through: None,
+            over: None,
             host,
         };
         Self {
@@ -1140,6 +1225,7 @@ impl Description {
                 Self::repeated(field, before),
                 self.without_clock(field),
                 self.without_channel(field),
+                self.without_grain_link(field),
                 self.codec_misplaced(field),
             ]
         });
@@ -1220,6 +1306,22 @@ impl Description {
         })
     }
 
+    /// That `field` goes over a grain link which no field holds.
+    fn without_grain_link(&self, field: &Field) -> Option<syn::Error> {
+        let over = field.over.as_ref()?;
+        let mut names = self.fields.iter().map(|field| field.name.unraw());
+        let missing = !names.any(|name| name == over.unraw());
+        missing.then(|| {
+            syn::Error::new(
+                over.span(),
+                format!(
+                    "the silo has no grain link `{over}`: give it the field \
+                     `{over}: pinned GrainLinkApi<Buffer, Peer> => MyLink`"
+                ),
+            )
+        })
+    }
+
     /// That `field` is a channel which does not say how it encodes what it
     /// keeps, in a silo that stands alone, or which says it in one of a
     /// cluster: other silos decode it, with the codec of the cluster.
@@ -1281,6 +1383,7 @@ impl Description {
             api: quote!(#krate::reexport::SpawnApi<<#flavor as #krate::binding::Flavor>::Boxed<()>>),
             whole: None,
             through: None,
+            over: None,
             host: quote!(__base.spawner),
         };
         let Joins {

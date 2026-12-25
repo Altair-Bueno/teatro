@@ -193,6 +193,10 @@ pub mod reexport {
     pub use teatro::system::StreamApi;
     pub use teatro::system::SubscribersApi;
     pub use teatro::system::TopicApi;
+    #[cfg(feature = "tracing")]
+    pub use teatro::system::TraceContext;
+    #[cfg(feature = "tracing")]
+    pub use tracing::Span;
 }
 pub mod reminder;
 mod reminders;
@@ -682,8 +686,9 @@ pub use teatro::system::Undeliverable;
 ///
 /// [`SiloOf<Node>`](part::SiloOf) names the silo that `Node` becomes, as in
 /// `Client<SiloOf<Node>>`. The silo stands alone unless it says
-/// [which cluster it is in](#a-cluster). [The module `silo`](mod@silo) shows how
-/// to write one by hand, as to replace how it keeps distributed traces.
+/// [which cluster it is in](#a-cluster). What the macro does not write, such as
+/// a silo in a `static` cell, is for [a silo written by
+/// hand](part#on-a-silo-written-by-hand).
 ///
 /// # Fields
 ///
@@ -706,6 +711,7 @@ pub use teatro::system::Undeliverable;
 /// | `channel in Codec`                | the [persistent channel](channel) of the silo            | [`part::Channel`]   |
 /// | `blocking`                        | the pool for [work that holds its thread](shared::blocking) | [`part::Blocking`] |
 /// | `undelivered`                     | nothing: it hears of the one-way messages the silo gives up | [`part::Undelivered`] |
+/// | `traces in MyTraces`              | nothing: it keeps the distributed traces, with the `tracing` feature | a `MyTraces`, which implements [`part::Traces`] |
 ///
 /// - `as` in place of `=>` is for a grain with interfaces besides its own: its
 ///   mailbox takes the messages of them all, as `stored Api as Grain` does in
@@ -737,7 +743,7 @@ pub use teatro::system::Undeliverable;
 ///   binding must spawn both ways, and the grain must be one that runs beside
 ///   `Send` ones: pinned or pooled, and placed
 ///   [`SiloOnly`](teatro::placement::SiloOnly). The kinds from `topic` to
-///   `undelivered` run as the silo does, and take no `on local`.
+///   `traces` run as the silo does, and take no `on local`.
 /// - `to [..]` lists each type of grain that subscribes, with the message that
 ///   brings it an item: `to [LampApi with Heard, LogApi with Line]`. There may
 ///   be up to eight. Leave it out for a topic without subscribers.
@@ -747,6 +753,13 @@ pub use teatro::system::Undeliverable;
 ///   [`LogApi`](teatro::system::log::LogApi). `in Codec` says how it encodes
 ///   what it keeps, and becomes [`Silo::codec`]. In a silo of a cluster write
 ///   `channel` alone: it uses the codec of the cluster.
+/// - `over field` at the end of a `stored`, `virtual`, `remote` or `hosted`
+///   field finds its grains [by their names](cluster#finding-grains-by-name),
+///   over the link in `field`, as `over` in [`routes!`] does: `pinned
+///   GrainLinkApi<Buffer, Peer> => MyLink`, filled with `Pinned::new(link)`. It
+///   may come before or after `through`.
+/// - `traces in MyTraces` replaces [`Silo::trace_context`] and
+///   [`Silo::continue_trace`] with the methods of [`part::Traces`].
 /// - Without an `undelivered` field no code of yours hears of the messages the
 ///   silo gives up, as [`Silo::undelivered`] says.
 /// - An interface has one field. Attributes and documentation of the struct and

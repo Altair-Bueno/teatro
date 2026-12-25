@@ -23,16 +23,20 @@ use teatro::Pinned;
 use teatro::Query;
 use teatro::Virtual;
 use teatro::runtime::Fingerprint;
+use teatro::system::Address;
 use teatro::system::Advertise;
+use teatro::system::Cease;
 use teatro::system::Claim;
 use teatro::system::Claimed;
 use teatro::system::DirectoryApi;
 use teatro::system::Fate;
 use teatro::system::Frame;
+use teatro::system::GrainLinkApi;
 use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::Leave;
 use teatro::system::LinkApi;
+use teatro::system::Listen;
 use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::LogApi;
@@ -53,6 +57,7 @@ use teatro_silo::Cx;
 use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
 use teatro_silo::HostConfig;
+use teatro_silo::Route;
 use teatro_silo::Shared;
 use teatro_silo::SharedRoute;
 use teatro_silo::SharedSilo;
@@ -395,5 +400,102 @@ async fn a_silo_of_a_cluster_has_a_channel_and_hears_of_losses() {
     };
     client.undelivered(&lost);
     assert_eq!(reports.try_recv(), Ok(lost));
+    assert!(running.drain(DrainConfig::default()).await.is_clean());
+}
+
+/// A grain link that tells of which interfaces it is to listen for a grain.
+#[derive(Dispatch)]
+struct Listener(mpsc::UnboundedSender<Fingerprint>);
+
+impl Grain for Listener {
+    type Interface = GrainLinkApi<Buffer, Peer>;
+    type Error = NoReply;
+}
+
+impl Pinned for Listener {}
+
+impl<C> Handle<Listen<Buffer>, C> for Listener {
+    fn handle(
+        &mut self,
+        Listen { interface, .. }: Listen<Buffer>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        let _test_gone = self.0.send(interface);
+        ready(Ok(()))
+    }
+}
+
+impl<C> Handle<Cease<Buffer>, C> for Listener {
+    fn handle(&mut self, _: Cease<Buffer>, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        ready(Ok(()))
+    }
+}
+
+impl<C> Handle<Address<Buffer, Peer>, C> for Listener {
+    fn handle(
+        &mut self,
+        _: Address<Buffer, Peer>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Refused>, NoReply>> {
+        ready(Ok(Err(Refused)))
+    }
+}
+
+/// Grains that only other silos host.
+#[teatro::interface(name = "membership.far", version = 1, key = u32, placement = Anywhere)]
+trait FarApi {
+    fn ping();
+}
+
+teatro_silo::silo! {
+    /// Finds counters and orders by name.
+    struct Finder on Tokio in Mine {
+        counters: stored CounterApi => Counter in MemoryStores over by_name,
+        orders: stored OrderApi => Order in MemoryStores through outbox over by_name,
+        far: remote FarApi over by_name,
+        outbox: channel,
+        log: pinned LogApi => Journal,
+        by_name: pinned GrainLinkApi<Buffer, Peer> => Listener,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_field_over_a_grain_link_has_it_listen_for_its_grains() {
+    let (_open, frames) = mpsc::unbounded_channel();
+    let (kept, _appended) = std_mpsc::channel();
+    let (listened, mut listens) = mpsc::unbounded_channel();
+    let finder = Finder {
+        cluster: Mine {
+            me: RIGHT,
+            codec: Postcard,
+            seed: teatro_tokio::seed().unwrap(),
+            config: ClusterConfig::default(),
+            host: HostConfig::default(),
+            links: Wires {
+                me: RIGHT,
+                peers: Vec::new(),
+            },
+            directory: Fixed { me: RIGHT },
+            listener: Reader(frames),
+            upkeep: (),
+        },
+        counters: Stored::new(MemoryStores),
+        orders: Stored::new(MemoryStores),
+        far: Remote::default(),
+        outbox: Channel::default(),
+        log: part::Pinned::new(Journal::new(kept)),
+        by_name: part::Pinned::new(Listener(listened)),
+    };
+    let running = finder.start(Tokio::current().unwrap()).unwrap();
+    // A `remote` field sends over the link too.
+    assert!(Route::<FarApi>::grain_link(running.handle()).is_some());
+
+    assert_eq!(add(running.client(), 1).await, Ok(1));
+    let counters = Fingerprint::interface::<CounterApi>();
+    assert_eq!(listens.recv().await, Some(counters));
+    let mut order = running.client().grain::<OrderApi>(1_u8);
+    assert_eq!(order.paid().await, Ok(0));
+    let orders = Fingerprint::interface::<OrderApi>();
+    assert_eq!(listens.recv().await, Some(orders));
     assert!(running.drain(DrainConfig::default()).await.is_clean());
 }

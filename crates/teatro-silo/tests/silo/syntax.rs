@@ -103,4 +103,35 @@ teatro_silo::silo! {
     }
 }
 
+teatro_silo::silo! {
+    struct NoTraces on TokioLocal {
+        traces: traces,
+    }
+}
+
+teatro_silo::silo! {
+    struct PartOfTraces on TokioLocal {
+        traces: traces by Mine,
+    }
+}
+
+teatro_silo::silo! {
+    struct TwoTraces on TokioLocal {
+        ours: traces in Mine,
+        theirs: traces in Mine,
+    }
+}
+
+teatro_silo::silo! {
+    struct OverOfPinned on TokioLocal {
+        hellos: pinned HelloApi => Hello over by_name,
+    }
+}
+
+teatro_silo::silo! {
+    struct NoGrainLink on TokioLocal {
+        hellos: virtual HelloApi => Hello over by_name through outbox,
+    }
+}
+
 fn main() {}

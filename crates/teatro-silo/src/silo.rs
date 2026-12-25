@@ -1,27 +1,21 @@
 //! Declare a silo, say what it serves, and call its grains.
 //!
-//! You have a grain and want to run it. A silo is a struct of your own that
-//! has one field for each kind of grain it hosts. You implement [`Silo`] for
-//! it, list its fields in [`routes!`](crate::routes), fill them with the
-//! functions of [`host`](crate::host), start it with a
-//! [`Boot`](crate::lifecycle::Boot), and call its grains with a [`Client`].
+//! You have a grain and want to run it. [`silo!`](crate::silo!) takes the list
+//! of your grains and writes the silo that hosts them: a struct with a field
+//! for each, and a method that starts it. Call its grains with a [`Client`].
 //! The [crate page](crate) shows all of it in one program.
 //!
 //! # Declaring a silo
 //!
-//! This silo hosts lamps and their store. Its spawner starts the lamps when
-//! they are first called:
+//! This silo hosts lamps and their store, and starts the lamps when they are
+//! first called:
 //!
 //! ```
 //! # use teatro::Dispatch;
 //! # use teatro::grain::{Grain, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
-//! use teatro::system::spawn::SpawnApi;
-//! use teatro_silo::Standalone;
-//! use teatro_silo::binding::LocalTask;
-//! use teatro_silo::host::{Host, Stored};
-//! use teatro_silo::silo::{Silo, SiloConfig};
+//! use teatro_silo::store::MemoryStores;
 //! use teatro_tokio::TokioLocal;
 //! #
 //! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
@@ -31,47 +25,17 @@
 //! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 //! # impl Virtual for Lamp {}
 //!
-//! struct Node {
-//!     binding: TokioLocal,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<LocalTask>, Self>,
-//!     lamps: Stored<Lamp, Self>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = TokioLocal;
-//!     type Flavor = teatro_silo::binding::Local;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &TokioLocal {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
-//!     }
-//! }
-//!
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<LocalTask> => spawner,
-//!     stored LampApi = Lamp => lamps,
-//! });
-//! ```
-//!
-//! A silo whose grains move between threads also names each of them in
-//! [`tasks!`](crate::tasks), which makes their tasks.
-//!
-//! [`silo!`](crate::silo!) writes all of this, and the start, from a list of the
-//! grains. It is the shorter way to a silo, alone or [in a
-//! cluster](crate::silo!#a-cluster):
-//!
-//! ```ignore
 //! teatro_silo::silo! {
 //!     struct Node on TokioLocal {
 //!         lamps: stored LampApi => Lamp in MemoryStores,
 //!     }
 //! }
 //! ```
+//!
+//! The silo may be alone or [in a cluster](crate::silo!#a-cluster). It
+//! implements [`Silo`], with a [`Route`] for each interface it serves. [A silo
+//! written by hand](crate::part#on-a-silo-written-by-hand) does that itself,
+//! with [`routes!`](crate::routes) and the functions of [`host`](crate::host).
 //!
 //! A grain can send to an interface, or use a capability, only on a silo that
 //! has a [`Route`] for it. If one is missing, the silo cannot host the grain:

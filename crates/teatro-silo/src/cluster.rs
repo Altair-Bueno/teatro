@@ -193,10 +193,11 @@
 //! Over a transport where receivers subscribe to names, a message can go to
 //! whichever silo listens for its grain, without asking the directory first.
 //! Choose that per interface, by returning the host of such a link from
-//! [`Route::grain_link`](crate::silo::Route::grain_link), when these lookups
-//! were measured to cost too much, as with many grains that each get few
-//! messages. The silo still needs its directory and its links. What it costs is
-//! on the page of [`grain_link`](teatro::system::grain_link#what-choosing-one-costs).
+//! [`Route::grain_link`](crate::silo::Route::grain_link), as `over` in
+//! [`silo!`](crate::silo!) and [`routes!`](crate::routes) does, when these
+//! lookups were measured to cost too much, as with many grains that each get
+//! few messages. The silo still needs its directory and its links. What it
+//! costs is on the page of [`grain_link`](teatro::system::grain_link#what-choosing-one-costs).
 //!
 //! A silo sends a message this way when it neither runs the grain nor remembers
 //! where it lives. One that hosts the interface's virtual grains does not while

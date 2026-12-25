@@ -22,6 +22,9 @@
 //! | `blocking`   | [`Blocking`]  | [`Blocking::new(members)`](Blocking::new)             |
 //! | `undelivered` | [`Undelivered`] | [`Undelivered::new(hear)`](Undelivered::new)        |
 //!
+//! A `traces` field takes no part: it is filled with a value of the type after
+//! `in`, which implements `Traces`, with the `tracing` feature.
+//!
 //! A field can name another part, after `by`. [`Keyed`] is one for a `pinned`
 //! field, built with [`Keyed::new(grains)`](Keyed::new).
 //!
@@ -127,7 +130,11 @@
 //!
 //! # On a silo written by hand
 //!
-//! A silo without [`silo!`](crate::silo!) can host with these parts too. Its
+//! [`silo!`](crate::silo!) writes a silo whole. Write one by hand for what it
+//! does not: a silo in memory of your own choosing, as a `static` cell in
+//! place of the `Box` that `start` leaks, a route it does not write, such as
+//! one over a grain link that another silo of the same type leaves out, or data
+//! of your own in the silo. Such a silo can host with these parts too. Its
 //! grains are written the same, for several threads as well, and the silo says
 //! how to make their tasks:
 //!
@@ -216,6 +223,10 @@ use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+#[cfg(feature = "tracing")]
+use teatro::system::TraceContext;
+#[cfg(feature = "tracing")]
+use tracing::Span;
 
 pub use self::services::Blocking;
 pub use self::services::Channel;
@@ -292,6 +303,21 @@ pub trait Part<S: Silo, F: Flavor> {
 
     /// Host it on the silo that `boot` starts.
     fn open(self, boot: &mut Boot<S>) -> Self::Hosted;
+}
+
+/// Keeps the distributed traces of a silo written with
+/// [`silo!`](crate::silo!), in place of [`Silo::trace_context`] and
+/// [`Silo::continue_trace`]: write the field `traces: traces in MyTraces` and
+/// fill it with a value of `MyTraces`.
+#[cfg(feature = "tracing")]
+pub trait Traces: 'static {
+    /// The distributed trace `span` is part of, as
+    /// [`Silo::trace_context`] says.
+    fn context(&self, span: &Span) -> Option<TraceContext>;
+
+    /// Make `span` part of the distributed trace of `context`, as
+    /// [`Silo::continue_trace`] says.
+    fn adopt(&self, span: &Span, context: TraceContext);
 }
 
 /// Open the part of a field that names the grain `G`, or `()` when it names

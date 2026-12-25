@@ -5,6 +5,8 @@ mod services;
 use core::error::Error;
 use core::future::Future;
 use core::future::ready;
+use core::num::NonZeroU64;
+use core::num::NonZeroU128;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::sync::mpsc;
@@ -39,6 +41,7 @@ use teatro::system::Saved;
 use teatro::system::Spawn;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+use teatro::system::TraceContext;
 use teatro_silo as renamed;
 use teatro_silo::Awaits;
 use teatro_silo::Capacity;
@@ -67,6 +70,7 @@ use teatro_silo::part::SiloOf;
 use teatro_silo::part::StartConfig;
 use teatro_silo::part::Stateless;
 use teatro_silo::part::Stored;
+use teatro_silo::part::Traces;
 use teatro_silo::part::Virtual;
 use teatro_silo::silo::Client;
 use teatro_silo::silo::Route;
@@ -78,6 +82,7 @@ use teatro_silo::store::Stores;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioChannels;
 use teatro_tokio::TokioLocal;
+use tracing::Span;
 
 /// Adds to the number a grain keeps, and tells the sum.
 #[derive(Debug, Clone, Copy, teatro::Message)]
@@ -846,4 +851,47 @@ async fn a_generic_silo_moves_grains_between_threads() {
     assert_eq!(ask::<KeptApi, _, _>(client, 1, Add(2)).await, Ok(2));
     assert_eq!(ask::<LampApi, _, _>(client, 1, Add(2)).await, Ok(3));
     assert!(running.drain(DrainConfig::default()).await.is_clean());
+}
+
+/// Says of every span that it is part of one trace, and tells what it adopts.
+struct Tracer(TraceContext, mpsc::Sender<TraceContext>);
+
+impl Traces for Tracer {
+    fn context(&self, _: &Span) -> Option<TraceContext> {
+        Some(self.0)
+    }
+
+    fn adopt(&self, _: &Span, context: TraceContext) {
+        let _test_gone = self.1.send(context);
+    }
+}
+
+teatro_silo::silo! {
+    /// Keeps its distributed traces itself.
+    struct Traced on TokioLocal {
+        traces: traces in Tracer,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_traces_field_keeps_the_traces_of_the_silo() {
+    let binding = TokioLocal::current().unwrap();
+    let (told, adopted) = mpsc::channel();
+    let own = TraceContext {
+        trace: NonZeroU128::MIN,
+        span: NonZeroU64::MIN,
+        flags: 1,
+    };
+    let running = Traced {
+        traces: Tracer(own, told),
+    }
+    .start(binding.clone())
+    .unwrap();
+
+    let silo = running.handle();
+    assert_eq!(silo.trace_context(&Span::none()), Some(own));
+    silo.continue_trace(&Span::none(), own);
+    assert_eq!(adopted.try_iter().collect::<Vec<_>>(), [own]);
+    let drained = binding.run_until(running.drain(DrainConfig::default()));
+    assert!(drained.await.is_clean());
 }

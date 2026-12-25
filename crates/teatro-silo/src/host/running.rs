@@ -198,6 +198,14 @@ impl<S: Silo> Running<S> {
         crate::silo::Client::new(self.silo)
     }
 
+    /// The silo itself, for what serves it from outside, such as a server that
+    /// other processes connect to. It keeps the silo's memory. Call grains
+    /// with [`client`](Self::client).
+    #[must_use]
+    pub const fn handle(&self) -> &'static S {
+        self.silo
+    }
+
     /// Retire the silo's virtual grains, let what it took in finish or leave,
     /// and tell what stopping now would lose. `config` may bound the wait with
     /// a window.

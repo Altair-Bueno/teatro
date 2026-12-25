@@ -35,35 +35,28 @@
 //!
 //! # Routing an interface over it
 //!
-//! Open the link with the address that the silo's
-//! [`NatsListener`](crate::link::NatsListener) tells, pin it, and write `over`
-//! and its field before the route of the interface. A silo without that still
-//! reaches the grains, and is reached, through the directory, so you can change
-//! the silos of a cluster one after the other.
+//! Open the link with the address that the silo's cluster gives it, host it in
+//! a `pinned` field, and end the field of the grain with `over` and the name of
+//! that field. A silo without that still reaches the grains, and is reached,
+//! through the directory, so you can change the silos of a cluster one after
+//! the other.
 //!
 //! ```no_run
 //! # use async_nats::jetstream;
-//! # use bytes::Bytes;
 //! # use serde::{Deserialize, Serialize};
 //! # use teatro::grain::{Grain, Handle, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
-//! # use teatro::system::directory::DirectoryApi;
-//! # use teatro::system::spawn::SpawnApi;
-//! # use teatro_nats::directory::{DirectoryConfig, NatsDirectory};
+//! use bytes::Bytes;
+//! use teatro::system::GrainLinkApi;
 //! use teatro_nats::grain_link::{GrainLinkConfig, NatsGrainLink};
-//! # use teatro_nats::link::{LinkConfig, NatsLink, NatsListener, Peer};
-//! # use teatro_nats::store::{NatsStore, StoreConfig, StoreGrain};
+//! use teatro_nats::link::Peer;
+//! # use teatro_nats::store::{NatsStore, StoreConfig};
+//! use teatro_nats::{NatsCluster, NatsConfig};
 //! # use teatro_postcard::Postcard;
-//! # use teatro_silo::binding::SendTask;
-//! use teatro_silo::cluster::GrainLinks;
-//! # use teatro_silo::cluster::{Cluster, ClusterConfig, Joining, Network};
-//! # use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
-//! # use teatro_silo::lifecycle::{Boot, DrainConfig};
-//! # use teatro_silo::shared;
-//! # use teatro_silo::silo::{Silo, SiloConfig};
+//! # use teatro_silo::lifecycle::DrainConfig;
+//! use teatro_silo::part::{Pinned, Stored};
 //! # use teatro_tokio::Tokio;
-//! # use tokio::sync::oneshot;
 //! # #[teatro::interface(
 //! #     name = "doc.order",
 //! #     version = 1,
@@ -87,50 +80,13 @@
 //! #         Ok(self.0)
 //! #     }
 //! # }
-//! # enum Lan {}
-//! # impl Cluster for Lan {
-//! #     type Codec = Postcard;
-//! #     type Buffer = Bytes;
-//! #     type Peer = Peer;
-//! # }
 //!
-//! struct Node {
-//!     orders: Stored<Order, Self>,
-//!     by_name: GrainLinks<Self>,
-//!     // and what every silo of a cluster has
-//! #     binding: Tokio,
-//! #     config: SiloConfig,
-//! #     spawner: Host<SpawnApi<SendTask>, Self>,
-//! #     directory: Host<DirectoryApi<Bytes, Peer>, Self>,
-//! #     network: Network<Self>,
+//! teatro_silo::silo! {
+//!     struct Node on Tokio in NatsCluster<Postcard> {
+//!         orders: stored OrderApi => Order in NatsStore<Postcard> over by_name,
+//!         by_name: pinned GrainLinkApi<Bytes, Peer> => NatsGrainLink,
+//!     }
 //! }
-//! # impl Silo for Node {
-//! #     type Binding = Tokio;
-//! #     type Flavor = teatro_silo::binding::Shared;
-//! #     type Cluster = Lan;
-//! #     fn binding(&self) -> &Tokio {
-//! #         &self.binding
-//! #     }
-//! #     fn config(&self) -> &SiloConfig {
-//! #         &self.config
-//! #     }
-//! #     fn network(&self) -> Option<&Network<Self>> {
-//! #         Some(&self.network)
-//! #     }
-//! # }
-//!
-//! teatro_silo::routes!(Node {
-//!     over by_name: stored OrderApi = Order => orders,
-//! #     SpawnApi<SendTask> => spawner,
-//! #     DirectoryApi<Bytes, Peer> => directory,
-//! });
-//! teatro_silo::tasks!(Node {
-//!     virtual Order,
-//!     pinned NatsGrainLink,
-//! #     pinned StoreGrain<Order, Postcard>,
-//! #     pinned NatsLink,
-//! #     pinned NatsDirectory<Peer, Postcard>,
-//! });
 //!
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -138,61 +94,25 @@
 //! # let nats = async_nats::connect("nats://localhost").await?;
 //! # let js = jetstream::new(nats.clone());
 //! # let binding = Tokio::new(tokio::runtime::Handle::current());
-//! # let link = LinkConfig::default();
-//! # let listener = NatsListener::bind(nats.clone(), &link, seed).await?;
-//! # let me = listener.me().clone();
 //! # let store = NatsStore::open(&js, &binding, Postcard, &StoreConfig::default()).await?;
-//! # let cluster = ClusterConfig::default();
-//! # let settings = DirectoryConfig::default();
-//! # let directory =
-//! #     NatsDirectory::open(js, &me, &binding, Postcard, seed, &cluster, &settings).await?;
-//! # let upkeep = directory.upkeep();
-//! # let mut boot: Boot<Node> = Boot::new();
-//! # let host = HostConfig::default;
-//! // Where the silo boots, with the `NatsListener` in `listener`:
+//! # let config = NatsConfig::default();
+//! let cluster = teatro_nats::join(nats.clone(), &binding, Postcard, seed, config).await?;
 //! let settings = GrainLinkConfig::default();
-//! let (by_name, subscriptions) =
-//!     NatsGrainLink::open(nats.clone(), listener.me(), &settings);
-//! let by_name = shared::pin_all(&mut boot, HostConfig::default(), by_name);
-//! # let links = shared::pin_all(&mut boot, host(), NatsLink::new(nats, me.clone(), &link));
-//! # let directory = shared::pin_all(&mut boot, host(), directory);
-//! # let joining = Joining {
-//! #     me,
-//! #     codec: Postcard,
-//! #     seed,
-//! #     config: cluster,
-//! #     links,
-//! #     directory: directory.share().ok_or("the directory is not shared")?,
-//! # };
-//! # let network = shared::network(&mut boot, joining);
-//! # let silo: &'static Node = Box::leak(Box::new(Node {
-//! #     binding,
-//! #     config: SiloConfig::default(),
-//! #     spawner: shared::spawner(&mut boot, host()),
-//! #     orders: shared::host_stored(&mut boot, StoredConfig::default(), store),
-//! #     by_name,
-//! #     directory,
-//! #     network,
-//! # }));
-//! # let running = boot.start(silo)?;
-//! # tokio::spawn(upkeep.run(silo));
-//! # let (stop, stopped) = oneshot::channel::<()>();
-//! # let serving = tokio::spawn(listener.serve(silo, async {
-//! #     let _ = stopped.await;
-//! # }));
+//! let (link, subscriptions) = NatsGrainLink::open(nats, &cluster.me, &settings);
+//! let node = Node {
+//!     cluster,
+//!     orders: Stored::new(store),
+//!     by_name: Pinned::new(link),
+//! };
+//! let running = node.start(binding)?;
 //!
 //! // Where it stops:
 //! let drained = running.drain(DrainConfig::default()).await;
 //! subscriptions.end().await;
-//! # let _ = stop.send(());
-//! # serving.await?;
 //! # drop(drained);
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! Write the silo by hand: [`silo!`](teatro_silo::silo!) has no route over such
-//! a link.
 //!
 //! Keep the [`Subscriptions`] for as long as the silo runs: without them the
 //! link listens for nothing. End them after
