@@ -29,7 +29,6 @@ use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::Silo as _;
 use teatro_silo::Told;
-use teatro_silo::Wake as _;
 use teatro_silo::clock::Asking;
 use teatro_silo::clock::ClockFull;
 use teatro_silo::clock::Ended;
