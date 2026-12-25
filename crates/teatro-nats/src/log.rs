@@ -28,7 +28,7 @@
 //! ```
 //! use async_nats::jetstream;
 //! use serde::{Deserialize, Serialize};
-//! use teatro::grain::{Grain, Handle, Virtual};
+//! use teatro::grain::{Grain, LocalHandle, Virtual};
 //! use teatro::messaging::NoReply;
 //! use teatro::persistence::Settled;
 //! use teatro::placement::Anywhere;
@@ -58,7 +58,7 @@
 //!     fn add(item: u32);
 //! }
 //!
-//! #[derive(Default, Clone, Serialize, Deserialize, teatro::Dispatch)]
+//! #[derive(Default, Clone, Serialize, Deserialize, teatro::LocalDispatch)]
 //! struct Order {
 //!     items: Vec<u32>,
 //!     // Saved with the items, so that a message handed over again adds nothing.
@@ -76,7 +76,7 @@
 //!     }
 //! }
 //!
-//! impl<C: Send> Handle<Add, C> for Order {
+//! impl<C> LocalHandle<Add, C> for Order {
 //!     async fn handle(&mut self, Add { item }: Add, _: &mut C) -> Result<(), NoReply> {
 //!         self.items.push(item);
 //!         Ok(())
@@ -281,7 +281,6 @@ use futures_util::future::Either;
 use futures_util::future::select;
 use futures_util::future::try_join;
 use teatro::grain::Grain;
-use teatro::grain::Handle;
 use teatro::grain::LocalHandle;
 use teatro::grain::Message;
 use teatro::grain::Pinned;
@@ -474,7 +473,7 @@ async fn within<T>(
 ///
 /// Every silo needs a stream of its own, see
 /// [keeping a channel](crate::log#keeping-a-channel).
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 pub struct NatsLog {
     jetstream: JetStream,
     stream: Stream,
@@ -979,24 +978,19 @@ impl NatsLog {
 
 duplicate! {
     [
-        handle_trait  maybe_send message         method;
-        [LocalHandle] []         [Identify]      [identify];
-        [LocalHandle] []         [Append]        [append];
-        [LocalHandle] []         [Lines]         [lines];
-        [LocalHandle] []         [Read]          [read];
-        [LocalHandle] []         [ForgetEntries] [forget];
-        [Handle]      [+ Send]   [Identify]      [identify];
-        [Handle]      [+ Send]   [Append]        [append];
-        [Handle]      [+ Send]   [Lines]         [lines];
-        [Handle]      [+ Send]   [Read]          [read];
-        [Handle]      [+ Send]   [ForgetEntries] [forget];
+        message         method;
+        [Identify]      [identify];
+        [Append]        [append];
+        [Lines]         [lines];
+        [Read]          [read];
+        [ForgetEntries] [forget];
     ]
-    impl<C> handle_trait<message, C> for NatsLog {
+    impl<C> LocalHandle<message, C> for NatsLog {
         fn handle(
             &mut self,
             msg: message,
             _: &mut C,
-        ) -> impl Future<Output = Result<<message as Message>::Reply, LogError>> maybe_send {
+        ) -> impl Future<Output = Result<<message as Message>::Reply, LogError>> {
             self.method(msg)
         }
     }

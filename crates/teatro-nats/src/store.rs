@@ -63,7 +63,7 @@
 //! # use teatro_tokio::Tokio;
 //! # #[teatro::interface(name = "doc.counter", version = 1, key = u32, placement = Anywhere)]
 //! # trait CounterApi {}
-//! # #[derive(Default, Clone, Serialize, Deserialize, teatro::Dispatch)]
+//! # #[derive(Default, Clone, Serialize, Deserialize, teatro::LocalDispatch)]
 //! # struct Counter(u32);
 //! # impl Grain for Counter {
 //! #     type Interface = CounterApi;
@@ -201,7 +201,6 @@ use futures_util::StreamExt as _;
 use futures_util::future::Either;
 use futures_util::future::select;
 use teatro::Activation;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
@@ -209,7 +208,6 @@ use teatro::LocalDispatch;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::Virtual;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
@@ -492,7 +490,7 @@ impl<G: Virtual, D> teatro_silo::Stores<G> for NatsStore<D> {
 /// silo serves every grain of type `G`, several at once.
 ///
 /// See [failures and cost](crate::store#failures-and-cost).
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 #[dispatch(reads)]
 pub struct StoreGrain<G, D> {
     shared: Arc<Shared<D>>,
@@ -520,7 +518,7 @@ type KeyOf<G> = <<G as Grain>::Interface as GrainInterface>::Key;
 /// `G` that the store grain of [`NatsStore::grain`] saved, in pages.
 ///
 /// See [finding stored grains](crate::store#finding-stored-grains).
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 #[dispatch(reads)]
 pub struct ScanGrain<G, D> {
     shared: Arc<Shared<D>>,
@@ -881,26 +879,22 @@ where
 
 duplicate! {
 [
-    query_trait maybe_send shared_bounds message binding method;
-    [LocalQuery] [] [] [Load<G>] [_] [load(entry)];
-    [LocalQuery] [] [] [Save<G>] [msg] [save(entry, msg)];
-    [LocalQuery] [] [] [Clear<G>] [msg] [clear(entry, msg)];
-    [Query] [+ Send] [G: Send, D: Send + Sync, C: Send,] [Load<G>] [_] [load(entry)];
-    [Query] [+ Send] [G: Send, D: Send + Sync, C: Send,] [Save<G>] [msg] [save(entry, msg)];
-    [Query] [+ Send] [G: Send, D: Send + Sync, C: Send,] [Clear<G>] [msg] [clear(entry, msg)];
+    message binding method;
+    [Load<G>] [_] [load(entry)];
+    [Save<G>] [msg] [save(entry, msg)];
+    [Clear<G>] [msg] [clear(entry, msg)];
 ]
-impl<G, D, C> query_trait<message, C> for StoreGrain<G, D>
+impl<G, D, C> LocalQuery<message, C> for StoreGrain<G, D>
 where
     G: Virtual,
     D: Encode<G> + Decode<G> + Encode<KeyOf<G>> + 'static,
     C: Activation<Interface = StoreApi<G>>,
-    shared_bounds
 {
     fn query(
         &self,
         binding: message,
         cx: &mut C,
-    ) -> impl Future<Output = Result<<message as Message>::Reply, StoreError>> maybe_send {
+    ) -> impl Future<Output = Result<<message as Message>::Reply, StoreError>> {
         let entry = self.shared.entry::<G>(cx.id().key().key());
         self.method
     }
@@ -961,26 +955,19 @@ where
     }
 }
 
-duplicate! {
-[
-    query_trait maybe_send shared_bounds;
-    [LocalQuery] [] [];
-    [Query] [+ Send] [G: Send, D: Send + Sync, C: Send, KeyOf<G>: Send,];
-]
-impl<G, D, C> query_trait<Scan<G>, C> for ScanGrain<G, D>
+impl<G, D, C> LocalQuery<Scan<G>, C> for ScanGrain<G, D>
 where
     G: Virtual,
     D: Decode<G> + Decode<KeyOf<G>> + 'static,
-    shared_bounds
 {
     fn query(
         &self,
         msg: Scan<G>,
         _: &mut C,
-    ) -> impl Future<Output = Result<ScanPage<G::Interface>, StoreError>> maybe_send {
+    ) -> impl Future<Output = Result<ScanPage<G::Interface>, StoreError>> {
         self.scan(msg)
     }
-}}
+}
 
 #[cfg(test)]
 mod tests {

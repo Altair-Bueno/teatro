@@ -234,16 +234,13 @@ use core::time::Duration;
 
 use async_nats::jetstream::Context as JetStream;
 use bytes::Bytes;
-use duplicate::duplicate;
 use futures_util::future::Either;
 use futures_util::future::select;
 use teatro::Grain;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -456,7 +453,7 @@ impl Ages {
 /// [sessions](crate::directory#sessions) for when claims are void, and
 /// [what survives a failure](crate::directory#what-survives-a-failure) for
 /// what a grain may see twice.
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 pub struct NatsDirectory<P, C> {
     ledger: Ledger,
     session: Session,
@@ -1042,84 +1039,67 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     }
 }
 
-duplicate! {
-    [
-        handle_trait query_trait shared_bounds;
-        [LocalHandle] [LocalQuery] [];
-        [Handle] [Query] [P: Send + Sync, C: Send + Sync, X: Send,];
-    ]
-    impl<P, C, X> handle_trait<Renew, X> for NatsDirectory<P, C>
-    where
-        P: 'static,
-        C: 'static,
-        shared_bounds
-    {
-        async fn handle(&mut self, _: Renew, _: &mut X) -> Result<Result<Term, Superseded>, NoReply> {
-            self.renew().await
-        }
+impl<P, C, X> LocalHandle<Renew, X> for NatsDirectory<P, C>
+where
+    P: 'static,
+    C: 'static,
+{
+    async fn handle(&mut self, _: Renew, _: &mut X) -> Result<Result<Term, Superseded>, NoReply> {
+        self.renew().await
     }
+}
 
-    impl<P, C, X> handle_trait<Leave, X> for NatsDirectory<P, C>
-    where
-        P: 'static,
-        C: 'static,
-        shared_bounds
-    {
-        async fn handle(&mut self, _: Leave, _: &mut X) -> Result<(), NoReply> {
-            self.leave().await.map_err(unconfirmed)
-        }
+impl<P, C, X> LocalHandle<Leave, X> for NatsDirectory<P, C>
+where
+    P: 'static,
+    C: 'static,
+{
+    async fn handle(&mut self, _: Leave, _: &mut X) -> Result<(), NoReply> {
+        self.leave().await.map_err(unconfirmed)
     }
+}
 
-    impl<P, C, X> handle_trait<Advertise<Bytes>, X> for NatsDirectory<P, C>
-    where
-        P: 'static,
-        C: 'static,
-        shared_bounds
-    {
-        async fn handle(
-            &mut self,
-            advert: Advertise<Bytes>,
-            _: &mut X,
-        ) -> Result<(), NoReply> {
-            self.advertise(advert).await
-        }
+impl<P, C, X> LocalHandle<Advertise<Bytes>, X> for NatsDirectory<P, C>
+where
+    P: 'static,
+    C: 'static,
+{
+    async fn handle(&mut self, advert: Advertise<Bytes>, _: &mut X) -> Result<(), NoReply> {
+        self.advertise(advert).await
     }
+}
 
-    impl<P, C, X> query_trait<Claim<Bytes, P>, X> for NatsDirectory<P, C>
-    where
-        P: 'static,
-        C: Decode<P> + 'static,
-        shared_bounds
-    {
-        async fn query(
-            &self,
-            claim: Claim<Bytes, P>,
-            _: &mut X,
-        ) -> Result<Result<(), Claimed<P>>, NoReply> {
-            self.within(self.claim(claim)).await
-        }
+impl<P, C, X> LocalQuery<Claim<Bytes, P>, X> for NatsDirectory<P, C>
+where
+    P: 'static,
+    C: Decode<P> + 'static,
+{
+    async fn query(
+        &self,
+        claim: Claim<Bytes, P>,
+        _: &mut X,
+    ) -> Result<Result<(), Claimed<P>>, NoReply> {
+        self.within(self.claim(claim)).await
     }
+}
 
-    impl<P, C, X> query_trait<Release<Bytes>, X> for NatsDirectory<P, C>
-    where
-        P: 'static,
-        C: 'static,
-        shared_bounds
-    {
-        async fn query(&self, release: Release<Bytes>, _: &mut X) -> Result<(), NoReply> {
-            self.within(self.release(release)).await
-        }
+impl<P, C, X> LocalQuery<Release<Bytes>, X> for NatsDirectory<P, C>
+where
+    P: 'static,
+    C: 'static,
+{
+    async fn query(&self, release: Release<Bytes>, _: &mut X) -> Result<(), NoReply> {
+        self.within(self.release(release)).await
     }
+}
 
-    impl<P, C, X> query_trait<Locate<Bytes, P>, X> for NatsDirectory<P, C>
-    where
-        P: 'static,
-        C: Decode<P> + 'static,
-        shared_bounds
-    {
-        async fn query(&self, locate: Locate<Bytes, P>, _: &mut X) -> Result<Located<P>, NoReply> {
-            self.within(self.locate(locate)).await
-        }
+impl<P, C, X> LocalQuery<Locate<Bytes, P>, X> for NatsDirectory<P, C>
+where
+    P: 'static,
+    C: Decode<P> + 'static,
+{
+    async fn query(&self, locate: Locate<Bytes, P>, _: &mut X) -> Result<Located<P>, NoReply> {
+        self.within(self.locate(locate)).await
     }
 }
 

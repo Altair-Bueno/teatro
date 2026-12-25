@@ -45,7 +45,7 @@
 //! # use async_nats::jetstream;
 //! # use bytes::Bytes;
 //! # use serde::{Deserialize, Serialize};
-//! # use teatro::grain::{Grain, Handle, Virtual};
+//! # use teatro::grain::{Grain, LocalHandle, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! # use teatro::system::directory::DirectoryApi;
@@ -74,14 +74,14 @@
 //! # trait OrderApi {
 //! #     fn add(n: u32) -> u32;
 //! # }
-//! # #[derive(Default, Clone, Serialize, Deserialize, teatro::Dispatch)]
+//! # #[derive(Default, Clone, Serialize, Deserialize, teatro::LocalDispatch)]
 //! # struct Order(u32);
 //! # impl Grain for Order {
 //! #     type Interface = OrderApi;
 //! #     type Error = NoReply;
 //! # }
 //! # impl Virtual for Order {}
-//! # impl<C: Send> Handle<Add, C> for Order {
+//! # impl<C> LocalHandle<Add, C> for Order {
 //! #     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
 //! #         self.0 += add.n;
 //! #         Ok(self.0)
@@ -333,7 +333,6 @@ use bytes::Bytes;
 use duplicate::duplicate;
 use futures_util::future;
 use teatro::grain::Grain;
-use teatro::grain::Handle;
 use teatro::grain::LocalHandle;
 use teatro::grain::Pinned;
 use teatro::runtime::Fingerprint;
@@ -343,6 +342,8 @@ use teatro::system::grain_link::GrainLinkApi;
 use teatro::system::grain_link::Listen;
 use teatro::system::link::Frame;
 use teatro::system::link::Refused;
+use teatro_silo::Local;
+use teatro_silo::Shared;
 use teatro_silo::binding::Spawn;
 use teatro_silo::binding::SpawnLocal;
 use teatro_silo::binding::fatal;
@@ -374,7 +375,7 @@ const GROUP: &str = "holder";
 /// later how it fared.
 ///
 /// See [routing an interface over it](crate::grain_link#routing-an-interface-over-it).
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 pub struct NatsGrainLink {
     /// How frames and answers name this silo; `None` when its name is not one
     /// subject token.
@@ -615,86 +616,128 @@ impl NatsGrainLink {
     }
 }
 
-duplicate! {
-[
-    handle_trait spawn_trait spawn_method receive_method settle_method maybe_send shared_bounds;
-    [LocalHandle] [SpawnLocal] [spawn_local] [receive_local] [settle_addressed_local] [] [];
-    [Handle] [Spawn] [spawn] [receive] [settle_addressed] [+ Send] [
-        S: SharedSilo,
-        S::Binding: Sync,
-    ];
-]
-impl<S> handle_trait<Listen<Bytes>, Cx<S, GrainLinkApi<Bytes, Peer>>> for NatsGrainLink
+impl<S> LocalHandle<Listen<Bytes>, Cx<S, GrainLinkApi<Bytes, Peer>>> for NatsGrainLink
 where
-    S: Silo<
-        Binding: spawn_trait,
-        Cluster: Cluster<Buffer = Bytes, Peer = Peer>,
-    >,
-    shared_bounds
+    S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+    <S as Silo>::Flavor: sealed::Departs<S>,
 {
     fn handle(
         &mut self,
         Listen { interface, key }: Listen<Bytes>,
         cx: &mut Cx<S, GrainLinkApi<Bytes, Peer>>,
-    ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+    ) -> impl Future<Output = Result<(), Infallible>> {
         let silo = cx.silo();
         self.listen(interface, &key, |listening| {
-            let serving = listening.run(move |from, frame| {
-                Client::new(silo).receive_method(from, frame)
-            });
-            let task = Box::pin(fatal("a subscription of the NATS grain link", serving));
-            silo.binding().spawn_method(task).is_ok()
+            <<S as Silo>::Flavor as sealed::Departs<S>>::listen(
+                silo,
+                sealed::Subscription(listening),
+            )
         });
         ready(Ok(()))
     }
 }
 
-impl<S> handle_trait<Address<Bytes, Peer>, Cx<S, GrainLinkApi<Bytes, Peer>>> for NatsGrainLink
+impl<S> LocalHandle<Address<Bytes, Peer>, Cx<S, GrainLinkApi<Bytes, Peer>>> for NatsGrainLink
 where
-    S: Silo<
-        Binding: spawn_trait,
-        Cluster: Cluster<Buffer = Bytes, Peer = Peer>,
-    >,
-    shared_bounds
+    S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+    <S as Silo>::Flavor: sealed::Departs<S>,
 {
     fn handle(
         &mut self,
         Address(frame): Address<Bytes, Peer>,
         cx: &mut Cx<S, GrainLinkApi<Bytes, Peer>>,
-    ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> maybe_send {
+    ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> {
         let silo = cx.silo();
-        let binding = silo.binding();
         let wait = silo.config().response_timeout;
         let sent = self.pack(frame, wait).and_then(|shipment| {
-            let task = Box::pin(async move {
-                let (landed, elapsed) = shipment.deliver(binding).await;
-                let Landed {
-                    frame, fate, by, ..
-                } = landed;
-                Client::new(silo).settle_method(frame, by, fate, elapsed).await;
-            });
-            binding.spawn_method(task).or(Err(Refused))
+            let departure = sealed::Departure(shipment);
+            let departed = <<S as Silo>::Flavor as sealed::Departs<S>>::depart(silo, departure);
+            departed.then_some(()).ok_or(Refused)
         });
         ready(Ok(sent))
     }
-}}
+}
+
+/// What the handlers do differently on silos of each flavour, out of reach of
+/// other crates.
+mod sealed {
+    use teatro_silo::silo::Silo;
+
+    /// A subscription that is about to start.
+    #[expect(
+        unnameable_types,
+        reason = "only `Departs`, which nobody outside this crate can name, takes it"
+    )]
+    pub struct Subscription(pub(super) super::Listening);
+
+    /// A frame that is about to leave.
+    #[expect(
+        unnameable_types,
+        reason = "only `Departs`, which nobody outside this crate can name, takes it"
+    )]
+    pub struct Departure(pub(super) super::Shipment);
+
+    /// How the grain links of a silo of one flavour start their tasks: the
+    /// tasks and what they hand on to the silo differ with the flavour, the
+    /// handlers do not.
+    #[expect(
+        unnameable_types,
+        reason = "nobody outside this crate can name it, which seals it"
+    )]
+    pub trait Departs<S: Silo> {
+        /// Run `subscription` on `silo`, and tell whether the executor took it.
+        fn listen(silo: &'static S, subscription: Subscription) -> bool;
+
+        /// Run the delivery of `departure` on `silo`, and tell whether the
+        /// executor took it.
+        fn depart(silo: &'static S, departure: Departure) -> bool;
+    }
+}
 
 duplicate! {
 [
-    handle_trait maybe_send any_context;
-    [LocalHandle] [] [C];
-    [Handle] [+ Send] [C: Send];
+    flavor spawn_trait spawn_method receive_method settle_method shared_bounds;
+    [Local] [SpawnLocal] [spawn_local] [receive_local] [settle_addressed_local] [];
+    [Shared] [Spawn] [spawn] [receive] [settle_addressed] [
+        S: SharedSilo,
+        S::Binding: Sync,
+    ];
 ]
-impl<any_context> handle_trait<Cease<Bytes>, C> for NatsGrainLink {
+impl<S> sealed::Departs<S> for flavor
+where
+    S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
+    shared_bounds
+{
+    fn listen(silo: &'static S, sealed::Subscription(listening): sealed::Subscription) -> bool {
+        let serving =
+            listening.run(move |from, frame| Client::new(silo).receive_method(from, frame));
+        let task = Box::pin(fatal("a subscription of the NATS grain link", serving));
+        silo.binding().spawn_method(task).is_ok()
+    }
+
+    fn depart(silo: &'static S, sealed::Departure(shipment): sealed::Departure) -> bool {
+        let binding = silo.binding();
+        let task = Box::pin(async move {
+            let (landed, elapsed) = shipment.deliver(binding).await;
+            let Landed {
+                frame, fate, by, ..
+            } = landed;
+            Client::new(silo).settle_method(frame, by, fate, elapsed).await;
+        });
+        binding.spawn_method(task).is_ok()
+    }
+}}
+
+impl<C> LocalHandle<Cease<Bytes>, C> for NatsGrainLink {
     fn handle(
         &mut self,
         Cease { interface, key }: Cease<Bytes>,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
+    ) -> impl Future<Output = Result<(), Infallible>> {
         self.cease(interface, &key);
         ready(Ok(()))
     }
-}}
+}
 
 #[cfg(test)]
 mod tests;
