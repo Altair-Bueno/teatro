@@ -82,7 +82,8 @@ pub const UNSERVED: u32 = 97;
 pub const NEVER_RECEIVED: u32 = 96;
 
 /// The counter that counts the frames the suite's silos dropped because
-/// their grain had no room for them until their deadline.
+/// their grain had no room for them until their deadline, or could not take
+/// them for another reason: [`FULL`] tells the two apart.
 pub const REFUSED: u32 = 95;
 
 /// The tally of each silo that counts the messages it gave up because the
@@ -95,12 +96,17 @@ pub const FENCED: u32 = 94;
 /// silo hosted their grain for a drain in time, kept as [`FENCED`] is.
 pub const LOST_TO_DRAIN: u32 = 93;
 
+/// The tally of each silo that counts those of the messages in [`REFUSED`] that
+/// their grain was full for, kept as [`FENCED`] is.
+pub const FULL: u32 = 92;
+
 /// Count every frame dropped for having been forwarded too often in counter
 /// [`LOST`], for failing to decode in [`UNDECODABLE`], for an interface the
 /// silo does not serve in [`UNSERVED`], for never reaching the silo
-/// holding its grain in [`NEVER_RECEIVED`], and for finding no room in its
-/// grain in [`REFUSED`]; tally every message given up for a fence in
-/// [`FENCED`], and for a drain in [`LOST_TO_DRAIN`].
+/// holding its grain in [`NEVER_RECEIVED`], and for finding its grain full or
+/// being refused for another reason in [`REFUSED`]; tally every message given
+/// up for a full grain in [`FULL`], for a fence in [`FENCED`], and for a drain
+/// in [`LOST_TO_DRAIN`].
 pub(crate) fn lost<B: Binding + SpawnLocal>(
     silo: &'static Kit<B>,
     undeliverable: &Undeliverable<KitPeer>,
@@ -110,13 +116,20 @@ pub(crate) fn lost<B: Binding + SpawnLocal>(
         Loss::Undecodable => UNDECODABLE,
         Loss::Unserved => UNSERVED,
         Loss::Lost => NEVER_RECEIVED,
-        Loss::Refused => REFUSED,
+        Loss::Refused | Loss::Full => REFUSED,
         Loss::Unreachable | Loss::Held => return,
         Loss::Fenced => return tallied(silo, FENCED),
         Loss::Drained => return tallied(silo, LOST_TO_DRAIN),
     };
+    let full = undeliverable.loss == Loss::Full;
     let counted: LocalTask = Box::pin(async move {
-        let _uncounted = Client::new(silo)
+        let client = Client::new(silo);
+        if full {
+            let _uncounted = client
+                .post_local(&GrainId::<TallyApi>::new(FULL), Bump)
+                .await;
+        }
+        let _uncounted = client
             .post_local(&GrainId::<CounterApi>::new(tally), Add(1))
             .await;
     });

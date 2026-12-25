@@ -2,6 +2,8 @@
 
 use core::time::Duration;
 
+use teatro::Refusal;
+
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
@@ -10,6 +12,7 @@ use crate::cluster::BufferOf;
 use crate::cluster::Callee;
 use crate::cluster::Expect;
 use crate::cluster::Forget;
+use crate::cluster::InLine;
 use crate::cluster::PeerOf;
 use crate::cluster::Rider;
 use crate::cluster::Sort;
@@ -97,20 +100,24 @@ impl<F> Delivery<F> {
     /// while that grain has a queue and it `queues`, once it has a
     /// turn, in the `order` it got when it asked before, if it did,
     /// and a one-way message without a turn once it has a place.
-    /// `None` when the silo awaits as many replies as it may, or
-    /// neither came until `deadline`.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Full`] when it was in the queue of its grain at the
+    /// `deadline`. [`Refusal::Other`] when it had no place until then,
+    /// or the silo awaits as many replies as it may.
     pub(super) async fn expect<S>(
         silo: &'static S,
         to: Callee<BufferOf<S>>,
         sort: Sort<S>,
         deadline: Option<Duration>,
         (queues, order): (bool, Option<u64>),
-    ) -> Option<Leaving<S>>
+    ) -> Result<Leaving<S>, Refusal>
     where
         S: Silo,
         F: Crosses<S>,
     {
-        let (grant, granted) = ChannelsOf::<S>::channel(Capacity::from_const(2));
+        let (grant, granted) = ChannelsOf::<S>::channel(Capacity::from_const(3));
         let peer = match &sort {
             Sort::Call { .. } => None,
             Sort::OneWay { peer } => Some(peer.clone()),
@@ -133,12 +140,18 @@ impl<F> Delivery<F> {
             Envelope::internal(key, msg.into())
         })
         .await
-        .ok()?;
-        let mut answer = ChannelsOf::<S>::recv(&mut asking.granted).await?.ok()?;
-        if answer.0.is::<Waits>() {
-            answer = recv_until(silo, &mut asking.granted, until).await?.ok()?;
+        .map_err(|_calls_gone| Refusal::Other)?;
+        let mut stuck = Refusal::Other;
+        let mut answer = ChannelsOf::<S>::recv(&mut asking.granted).await;
+        while let Some(Ok(reply)) = answer {
+            if reply.0.is::<InLine>() {
+                stuck = Refusal::Full;
+            } else if !reply.0.is::<Waits>() {
+                return asking.leaving(reply).ok_or(Refusal::Other);
+            }
+            answer = recv_until(silo, &mut asking.granted, until).await;
         }
-        asking.leaving(answer)
+        Err(stuck)
     }
 
     /// Expect the reply of the call `id` no more: it did not leave.

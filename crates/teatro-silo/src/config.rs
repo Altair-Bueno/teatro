@@ -470,7 +470,8 @@ pub struct ClusterConfig {
     /// may wait for one to go on, and requests for that grain.
     ///
     /// At the limit, a call is refused at once, an offered one too, and its
-    /// caller hears [`CallError::Refused`](teatro::CallError::Refused). A
+    /// caller hears [`Refusal::Other`](teatro::Refusal::Other), since it is
+    /// not its grain that is full. A
     /// one-way message or an outcome waits until fewer are held, in the order
     /// it came, for as long as it would have waited for its grain, both waits
     /// together: its sender does not hear before that it arrived, so the
@@ -706,12 +707,13 @@ pub struct ReplayConfig {
     /// these places until its attempt counts as failed.
     #[builder(default = Capacity::from_const(64))]
     pub under_way: Capacity,
-    /// How many entries one line holds. A message beyond them is refused, so
-    /// that a grain that is stuck leaves room for the others.
+    /// How many entries one line holds. A message beyond them is refused as
+    /// [`Full`](teatro::Refusal::Full), so that a grain that is stuck leaves
+    /// room for the others.
     #[builder(default = Capacity::from_const(1024))]
     pub line: Capacity,
     /// How many entries the channel holds for all grains together. A message
-    /// beyond them is refused.
+    /// beyond them is refused in the same way.
     #[builder(default = Capacity::from_const(65_536))]
     pub room: Capacity,
     /// How many messages the channel has its log store in one

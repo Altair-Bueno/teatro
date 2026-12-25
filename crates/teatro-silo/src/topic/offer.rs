@@ -8,6 +8,7 @@ use core::time::Duration;
 use teatro::CallError;
 use teatro::GrainInterface;
 use teatro::Message;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
@@ -53,7 +54,8 @@ pub(super) fn addressee<J: GrainInterface, M: Message>() -> Addressee {
 pub(super) async fn confirmed<S: Silo, R: 'static>(asked: Awaiting<S, R>) -> Result<(), Loss> {
     match asked.reply().await {
         Ok(_reply) => Ok(()),
-        Err(CallError::Refused(_)) => Err(Loss::Refused),
+        Err(CallError::Refused(Refusal::Full)) => Err(Loss::Full),
+        Err(CallError::Refused(Refusal::Other)) => Err(Loss::Refused),
         Err(CallError::NoReply) => Err(Loss::Lost),
     }
 }

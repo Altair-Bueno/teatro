@@ -1577,10 +1577,8 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply() {
         assert!(right.post(&to, Bump { by: 1 }).await.is_ok());
     }
     let asked = Instant::now();
-    assert_eq!(
-        ask(left, 1, Bump { by: 10 }).await,
-        Err(CallError::Refused(Refusal::Other))
-    );
+    let full = CallError::Refused(Refusal::Full);
+    assert_eq!(ask(left, 1, Bump { by: 10 }).await, Err(full));
     assert!(asked.elapsed() > HASTY / 2, "{:?}", asked.elapsed());
     assert_eq!(napping.await.unwrap(), Err(CallError::NoReply));
     let handled = || async { ask(right, 1, Read).await.map(|(count, _)| count) };

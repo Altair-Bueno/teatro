@@ -239,6 +239,7 @@ pub use calls::Expect;
 pub use calls::Forget;
 #[doc(hidden)]
 pub use calls::GivenBack;
+pub(crate) use calls::InLine;
 #[doc(hidden)]
 pub use calls::Landed;
 pub(crate) use calls::Landing;

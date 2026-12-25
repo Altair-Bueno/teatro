@@ -164,8 +164,8 @@ impl<F> Delivery<F> {
     /// where that is, or is given up once its own deadline, the
     /// response timeout from now, `cutoff`, or the time to [give
     /// up](crate::delivery::times::gives_up) a call of another silo passed first: as
-    /// [fenced](Loss::Fenced), [drained](Loss::Drained) or
-    /// [refused](Loss::Refused), whichever kept it back
+    /// [fenced](Loss::Fenced), [drained](Loss::Drained),
+    /// [full](Loss::Full) or [refused](Loss::Refused), whichever kept it back
     /// last; or as [lost](Loss::Lost) when its link
     /// never told whether it took it, as it may have run then.
     /// Tells when the last of those given up was, if any was, but for
@@ -273,7 +273,10 @@ impl<F> Delivery<F> {
                 (Err(Refusal::Fenced(lapse_in, _, envelope)), _) => {
                     (envelope, Loss::held_back(lapse_in))
                 }
-                (Err(refusal), _) => (refusal.into_value(), kept.loss(Loss::Refused)),
+                (Err(refusal), _) => {
+                    let loss = refusal.loss(kept);
+                    (refusal.into_value(), loss)
+                }
             };
             if nowhere || !wait_out(silo, Duration::ZERO, until).await {
                 give_up_queued::<J, S>(silo, &key, envelope, loss);

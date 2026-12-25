@@ -4,12 +4,12 @@ use core::future::Future;
 use core::hash::Hash;
 use core::time::Duration;
 
+use futures_util::TryFutureExt as _;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::Receives;
-use teatro::Refusal;
 use teatro::Undelivered;
 use teatro::runtime::Encode;
 
@@ -29,6 +29,7 @@ use crate::delivery::Delivery;
 use crate::flavor::Local;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
+use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
@@ -46,7 +47,11 @@ macro_rules! to_this_silo {
             |key, (msg, sink)| Envelope::message(key, msg, sink, $deadline),
         )
         .await
-        .map_err(|(msg, _sink)| Undelivered::new(msg, CallError::Refused(Refusal::Other)))
+        .map_err(|refusal| {
+            let error = CallError::from(refusal.loss(HeldBack::default()));
+            let (msg, _sink) = refusal.into_value();
+            Undelivered::new(msg, error)
+        })
     };
 }
 
@@ -148,6 +153,7 @@ impl<S: Silo> Client<S> {
         J: GrainInterface<Key: Hash>,
     {
         Delivery::<Local>::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
+            .map_err(delivery::Refusal::into_value)
     }
 
     /// [`deliver_local`](Self::deliver_local), for a call: hand `msg` to `to`
@@ -283,6 +289,7 @@ impl<S: Silo> Client<S> {
         J: GrainInterface<Key: Hash + Send>,
     {
         Delivery::<Shared>::deliver::<J, S, _>(self.silo, to.key().clone(), request, None, ignored)
+            .map_err(delivery::Refusal::into_value)
     }
 
     /// [`deliver_call_local`](Self::deliver_call_local), as a future that

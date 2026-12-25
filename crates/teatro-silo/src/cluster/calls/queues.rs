@@ -76,8 +76,12 @@ pub(crate) struct Departure<B> {
     pub(crate) waited: bool,
 }
 
-/// The first answer to a call that has to wait for a turn, or to a one-way
-/// message that has to wait for a turn or a place.
+/// The first answer to a call or a one-way message that has to wait in the
+/// queue of its grain for a turn, which had no room.
+pub(crate) struct InLine;
+
+/// The first answer to a one-way message that has to wait for a place among the
+/// requests on their way to its peer. [`InLine`] may still follow.
 pub(crate) struct Waits;
 
 /// The one word that settles a turn: whose it is, and whether the call may
@@ -124,6 +128,16 @@ struct Kept<S: Silo> {
     /// Its place in the order of all calls.
     order: u64,
     stage: Stage,
+}
+
+impl<S: Silo> Kept<S> {
+    /// Why it is refused if it is given up now.
+    const fn refusal(&self) -> Refusal {
+        match self.stage {
+            Stage::Rests(_) => Refusal::Other,
+            Stage::InLine | Stage::Spent => Refusal::Full,
+        }
+    }
 }
 
 /// Where a call that came back stands.
@@ -232,9 +246,9 @@ pub(crate) struct Queues<S: Silo> {
     freed: Turns<S>,
     /// How many turns there may be, of all grains together.
     room: usize,
-    /// Calls given up that the ingress still has to hear of, and whether
-    /// their time ran out.
-    ended: Vec<(CallId<PeerOf<S>>, bool)>,
+    /// Calls given up that the ingress still has to hear of, and why they are
+    /// refused if their time ran out.
+    ended: Vec<(CallId<PeerOf<S>>, Option<Refusal>)>,
     /// The earliest instant at which something here ends or may leave.
     next: Option<Duration>,
     /// The instant the ingress was asked to wake the grain at.
@@ -324,9 +338,9 @@ impl<S: Silo> Queues<S> {
         ChannelsOf::<S>::try_send(&self.words, word).is_ok()
     }
 
-    /// The call `call`, which the ingress keeps, is given up, as its time ran
-    /// out if `expired`.
-    fn end(&mut self, call: CallId<PeerOf<S>>, expired: bool) {
+    /// The call `call`, which the ingress keeps, is given up: `expired` says
+    /// why it is refused if its time ran out.
+    fn end(&mut self, call: CallId<PeerOf<S>>, expired: Option<Refusal>) {
         let word = Allow::End {
             call: call.clone(),
             expired,
@@ -337,11 +351,15 @@ impl<S: Silo> Queues<S> {
         }
     }
 
-    /// The time of call `id` of this silo ran out, which its caller heard.
-    pub(super) fn expire(&mut self, id: u64) {
+    /// The time of call `id` of this silo ran out: have its caller `told` why
+    /// it is refused, and then the ingress, if that keeps it.
+    pub(super) fn expire(&mut self, id: u64, told: impl FnOnce(Refusal)) {
         let call = CallId { origin: None, id };
-        if self.kept.remove(&call).is_some() {
-            self.end(call, true);
+        let kept = self.kept.remove(&call);
+        let refusal = kept.as_ref().map_or(Refusal::Other, Kept::refusal);
+        told(refusal);
+        if kept.is_some() {
+            self.end(call, Some(refusal));
         }
     }
 
@@ -493,9 +511,12 @@ impl<S: Silo> Calls<S> {
             self.end_leave(now, &call);
         }
         for (_, call) in expired {
-            self.queues.kept.remove(&call);
-            self.refuse(&call);
-            self.queues.end(call, true);
+            let Some(kept) = self.queues.kept.remove(&call) else {
+                continue;
+            };
+            let refusal = kept.refusal();
+            self.refuse(&call, refusal);
+            self.queues.end(call, Some(refusal));
         }
         for (_, call) in rested {
             if !self.go_on(now, call) {
@@ -555,19 +576,21 @@ impl<S: Silo> Calls<S> {
         self.queues.next = turns.chain(kept).chain(callers).chain(away).min();
     }
 
-    /// Tell the caller of `call`, if this silo made it, that it was refused.
-    fn refuse(&mut self, call: &CallId<PeerOf<S>>) {
+    /// Tell the caller of `call`, if this silo made it, that it was refused,
+    /// and why.
+    fn refuse(&mut self, call: &CallId<PeerOf<S>>, refusal: Refusal) {
         if call.origin.is_none()
             && let Some(pending) = self.pending.remove(&call.id)
         {
-            let _caller_gone =
-                ChannelsOf::<S>::try_send(&pending.reply, Err(CallError::Refused(Refusal::Other)));
+            let refused = Err(CallError::Refused(refusal));
+            let _caller_gone = ChannelsOf::<S>::try_send(&pending.reply, refused);
         }
     }
 
     /// A call that did not leave yet, with its place in the `order`, waits for
     /// a turn of the queue of its grain, unless one is free that nobody waits
-    /// for. It knows that it has to wait if it `waited` already.
+    /// for. It hears that it is in line, also if it `waited` already, for a
+    /// place.
     pub(super) fn wait_in_line(
         &mut self,
         now: Duration,
@@ -583,7 +606,7 @@ impl<S: Silo> Calls<S> {
         {
             return self.let_leave(now, expect, order, waited);
         }
-        if !waited && !Self::must_wait(&expect.grant) {
+        if !Self::must_wait(&expect.grant, InLine) {
             return;
         }
         let to = expect.to.clone();
@@ -681,7 +704,7 @@ impl<S: Silo> Calls<S> {
             if pending.is_none_or(|pending| ChannelsOf::<S>::room(&pending.reply).is_none()) {
                 self.pending.remove(&call.id);
                 self.queues.kept.remove(&call);
-                self.queues.end(call, false);
+                self.queues.end(call, None);
                 return true;
             }
         }
@@ -743,6 +766,7 @@ impl<S: Silo> Calls<S> {
             offered,
         } = back;
         self.returned = self.returned.wrapping_add(1);
+        let refusal = if full { Refusal::Full } else { Refusal::Other };
         let one_way = self.queues.is_one_way(&call);
         let turn = self.queues.turns.get(&call);
         // Whoever made it went away, and may have told that it was lost.
@@ -763,11 +787,11 @@ impl<S: Silo> Calls<S> {
             self.settle_turn(now, &call, false);
         }
         if lost || another {
-            return self.queues.end(call, another);
+            return self.queues.end(call, another.then_some(refusal));
         }
         if call.origin.is_none() {
             let Some(pending) = self.pending.get_mut(&call.id) else {
-                return self.queues.end(call, false);
+                return self.queues.end(call, None);
             };
             pending.waiting = true;
             until = until.min(pending.until);
@@ -777,8 +801,8 @@ impl<S: Silo> Calls<S> {
             until = ends.map_or(until, |ends| until.min(ends));
         }
         if until <= now {
-            self.refuse(&call);
-            return self.queues.end(call, true);
+            self.refuse(&call, refusal);
+            return self.queues.end(call, Some(refusal));
         }
         let order = order.unwrap_or_else(|| self.queues.place());
         let stage = match (full, offered) {
@@ -838,7 +862,7 @@ impl<S: Silo> Calls<S> {
     pub(super) fn let_go(&mut self, id: u64) {
         let call = CallId { origin: None, id };
         if self.queues.kept.remove(&call).is_some() {
-            self.queues.end(call, false);
+            self.queues.end(call, None);
         }
     }
 }
@@ -854,6 +878,8 @@ mod tests {
     use core::num::NonZeroUsize;
     use core::time::Duration;
 
+    use teatro::CallError;
+    use teatro::Refusal;
     use teatro::runtime::Fingerprint;
     use teatro::system::Allow;
     use teatro::system::CallId;
@@ -1027,7 +1053,7 @@ mod tests {
             place: Option<u64>,
             (now, until): (Duration, Duration),
         ) -> ReplyReceiver<Probe> {
-            let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::from_const(2));
+            let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::from_const(3));
             let expect = Expect {
                 to: grain(to),
                 queues,
@@ -1068,7 +1094,7 @@ mod tests {
         ) -> (ReplyReceiver<Probe>, ReplyReceiver<Probe>) {
             let (reply, replies): (ReplySender<Probe>, _) =
                 ChannelsOf::<Probe>::channel(Capacity::ONE);
-            let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::from_const(2));
+            let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::from_const(3));
             let expect = Expect {
                 to: grain(to),
                 queues: true,
@@ -1251,7 +1277,7 @@ mod tests {
         on.calls.catch_up(SOON);
         let given_up = Allow::End {
             call: offer,
-            expired: true,
+            expired: Some(Refusal::Full),
         };
         assert_eq!(on.read_all(SOON), [given_up]);
     }
@@ -1291,8 +1317,77 @@ mod tests {
         };
         on.calls.catch_up(END);
         let mut told: Vec<_> = on.read_all(END).into_iter().map(ended).collect();
-        told.sort_unstable();
-        assert_eq!(told, [(2, true), (3, true), (4, true)]);
+        told.sort_unstable_by_key(|(id, _)| *id);
+        assert_eq!(told, [2, 3, 4].map(|id| (id, Some(Refusal::Full))));
+    }
+
+    /// The caller and the ingress hear the same reason, whether the grain
+    /// looks at the calls awaited first or at those that came back.
+    #[test]
+    fn a_call_given_up_was_refused_for_what_kept_it_back_last() {
+        type Keep = fn(&mut Fixture);
+        fn offered_in_vain(on: &mut Fixture, full: bool) {
+            on.full(own(0), 1);
+            let back = GivenBack {
+                call: own(0),
+                to: grain(1),
+                until: END,
+                rests: LATER,
+                full,
+                offered: true,
+            };
+            on.calls.take_back(START, back);
+        }
+        let kept: [(&str, Keep, Refusal); 5] = [
+            (
+                "in line",
+                |on| {
+                    on.full(sent_on(1), 1);
+                    on.full(own(0), 1);
+                },
+                Refusal::Full,
+            ),
+            (
+                "offered in vain",
+                |on| offered_in_vain(on, true),
+                Refusal::Full,
+            ),
+            (
+                "fenced, then in line",
+                |on| {
+                    on.full(sent_on(1), 1);
+                    on.fenced(own(0), 1);
+                    on.calls.catch_up(LATER);
+                },
+                Refusal::Full,
+            ),
+            ("fenced", |on| on.fenced(own(0), 1), Refusal::Other),
+            (
+                "full, then fenced",
+                |on| offered_in_vain(on, false),
+                Refusal::Other,
+            ),
+        ];
+        let looks: [fn(&mut Calls<Probe>); 2] =
+            [|calls| calls.expire(END), |calls| calls.catch_up(END)];
+        for (what, keep, refusal) in kept {
+            for look in looks {
+                let mut on = Fixture::new(Capacity::Unbounded);
+                let (mut replies, _granted) = on.ask(1);
+                keep(&mut on);
+                look(&mut on.calls);
+                let heard = ChannelsOf::<Probe>::try_recv(&mut replies);
+                let heard = heard.map(|reply| reply.map(drop));
+                assert_eq!(heard, Some(Err(CallError::Refused(refusal))), "{what}");
+                let mut told = on.read_all(END);
+                told.retain(|word| matches!(word, Allow::End { .. }));
+                let ended = Allow::End {
+                    call: own(0),
+                    expired: Some(refusal),
+                };
+                assert_eq!(told, [ended], "{what}");
+            }
+        }
     }
 
     /// A silo that started again counts its calls from 0 anew, so that one of
@@ -1305,7 +1400,7 @@ mod tests {
         on.full(sent_on(7), 1);
         let given_up = Allow::End {
             call: sent_on(7),
-            expired: true,
+            expired: Some(Refusal::Full),
         };
         assert_eq!(on.read_all(START), [given_up]);
         assert_eq!(

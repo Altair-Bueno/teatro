@@ -78,9 +78,11 @@ impl<S: Silo, T: 'static> Awaiting<S, T> {
     ///
     /// # Errors
     ///
-    /// [`CallError::Refused`] when the call was given up and never ran, as
-    /// when a grain on another silo had no room for it until the response
-    /// timeout passed, or it expired before its turn. [`CallError::NoReply`]
+    /// [`CallError::Refused`] when the call was given up and never ran: with
+    /// [`Refusal::Full`](teatro::Refusal::Full) when a grain on another silo
+    /// had no room for it until the response timeout passed, and with
+    /// [`Refusal::Other`](teatro::Refusal::Other) otherwise, as when it
+    /// expired before its turn. [`CallError::NoReply`]
     /// when the turn failed, the reply was lost, the response timeout passed
     /// while the call was on its way to its grain or there, or nobody knows
     /// whether the call ran.

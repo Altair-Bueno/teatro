@@ -84,9 +84,10 @@ pub trait CallsApi<S: Silo> {
 /// already: that call must not leave. While it has to wait, `grant` hears that
 /// first: for a turn, while the grain `to` has a queue, or, for a one-way
 /// message without a turn, for a place among the requests on their way to its
-/// peer. A sender gives back the turn or the place it does not use, and closes
-/// `grant` as it stops waiting. The silo's own calls take no place, and those
-/// it sends on for another silo ask for theirs with a [`Board`].
+/// peer, and then again if it goes on to wait for a turn. A sender gives back
+/// the turn or the place it does not use, and closes `grant` as it stops
+/// waiting. The silo's own calls take no place, and those it sends on for
+/// another silo ask for theirs with a [`Board`].
 ///
 /// The id of a call is the next value of the silo's counter that no awaited
 /// call has. It is unique among the calls its silo awaits, and only there:
@@ -108,7 +109,7 @@ pub struct Expect<S: Silo> {
     pub sort: Sort<S>,
     /// When its sender stops waiting.
     pub until: Duration,
-    /// Where it hears that it may leave: room for two answers.
+    /// Where it hears that it may leave: room for three answers.
     pub grant: ReplySender<S>,
 }
 

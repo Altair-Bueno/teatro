@@ -120,8 +120,9 @@ impl<F> Delivery<F> {
                             continue;
                         }
                         Err(refusal) => {
+                            let loss = refusal.loss(kept);
                             value = refusal.into_value();
-                            break kept.loss(Loss::Refused);
+                            break loss;
                         }
                     }
                 }
@@ -173,8 +174,7 @@ impl<F> Delivery<F> {
             tracing::Span::current().record("outcome", "undelivered");
             crate::trace::undelivered::<J>(&to, Some(M::NAME));
         }
-        let (msg, sink) = value;
-        Err((msg, sink, loss))
+        Err((value.0, value.1, loss))
     }
 
     /// Send `msg` one way to the grain `key`, through the persistent

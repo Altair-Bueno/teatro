@@ -291,7 +291,7 @@ where
                 });
             match spawning.await {
                 Ok(()) => return,
-                Err(waited) if silo.binding().now() >= until => task = waited,
+                Err(waited) if silo.binding().now() >= until => task = waited.into_value(),
                 Err(_spawner_gone) => return,
             }
         }

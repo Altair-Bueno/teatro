@@ -12,7 +12,6 @@ use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
-use teatro::Refusal;
 use teatro::system::DirectoryApi;
 use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
@@ -558,7 +557,7 @@ where
 {
     match client.request_local(&GrainId::<I>::new(key), msg).await {
         Ok(awaiting) => awaiting.reply().await,
-        Err(_) => Err(CallError::Refused(Refusal::Other)),
+        Err(undelivered) => Err(undelivered.error()),
     }
 }
 

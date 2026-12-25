@@ -218,8 +218,9 @@
 //! # Room
 //!
 //! [`ReplayConfig`] bounds what the channel keeps in memory and asks at once.
-//! A send that finds no room is refused. So once the line of a grain that does
-//! not settle its messages is full, further ones for it are refused.
+//! A send that finds no room is refused as [`Full`](teatro::Refusal::Full). So
+//! once the line of a grain that does not settle its messages is full, further
+//! ones for it are refused.
 //!
 //! # Drains and restarts
 //!

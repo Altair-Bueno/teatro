@@ -73,7 +73,9 @@ pub(crate) enum Stored {
 pub(crate) enum Step<S, D> {
     /// Have the log or a grain do this.
     Do(Order),
-    /// Tell a sender what became of its message.
+    /// Tell a sender what became of its message: [`Loss::Full`] when there was
+    /// no room for it, and [`Loss::Refused`] when it was not stored for any
+    /// other reason.
     Answer(S, Result<(), Loss>),
     /// Tell whoever asked whether the entry was deleted: the log forgot it, or
     /// had none to delete. With [`Loss::Refused`] nothing was done, and with
@@ -286,7 +288,7 @@ impl<S, D> Machine<S, D> {
     /// is answered by then in any case.
     pub(crate) fn send(&mut self, message: Unsettled, until: Duration, sender: S) {
         if self.schedule.reserve(&message.line).is_err() {
-            let refused = Err(Loss::Refused);
+            let refused = Err(Loss::Full);
             return self.steps.push_back(Step::Answer(sender, refused));
         }
         let number = self.number();
@@ -705,7 +707,7 @@ impl<S, D> Machine<S, D> {
             |_: &u64, waiting: &mut Waiting<S>| schedule.reserve(&waiting.message.line).is_err();
         for (number, waiting) in self.waiting.extract_if(.., full) {
             self.ends.remove(&(waiting.until, number));
-            let refused = Step::Answer(waiting.sender, Err(Loss::Refused));
+            let refused = Step::Answer(waiting.sender, Err(Loss::Full));
             self.steps.push_back(refused);
         }
     }

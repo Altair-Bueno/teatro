@@ -14,6 +14,7 @@ use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Route;
 use crate::binding::Silo;
+use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::cluster::Reach;
 use crate::cluster::routed;
@@ -151,8 +152,19 @@ impl<J: GrainInterface, S: Silo, T> Refusal<J, S, T> {
         }
     }
 
+    /// The loss of the value if it is given up now: its grain was full, or
+    /// what `kept` it back last.
+    pub(crate) fn loss(&self, kept: HeldBack) -> Loss {
+        match self {
+            Self::Full(_) => Loss::Full,
+            Self::Refused(_) | Self::Ended(_) | Self::Remote(..) | Self::Fenced(..) => {
+                kept.loss(Loss::Refused)
+            }
+        }
+    }
+
     /// The value handed back.
-    pub(super) fn into_value(self) -> T {
+    pub(crate) fn into_value(self) -> T {
         match self {
             Self::Refused(value)
             | Self::Full(value)
@@ -323,8 +335,8 @@ impl<F> Delivery<F> {
 
     /// Queue `value`, wrapped into an envelope, for the grain `key`,
     /// waiting while its mailbox is full until the response timeout
-    /// or `deadline`. Hands `value` back when the silo cannot take
-    /// it: no grain serves the key, its placement forbids it here,
+    /// or `deadline`. Hands `value` back, with the reason, when the silo cannot
+    /// take it: no grain serves the key, its placement forbids it here,
     /// no activation could be started for it, its mailbox stayed
     /// full, or it lives on another silo.
     pub(crate) async fn deliver<J, S, T>(
@@ -333,7 +345,7 @@ impl<F> Delivery<F> {
         value: T,
         deadline: Option<Duration>,
         wrap: impl FnOnce(J::Key, T) -> Envelope<J, S>,
-    ) -> Result<(), T>
+    ) -> Result<(), Refusal<J, S, T>>
     where
         J: GrainInterface<Key: Hash>,
         S: Route<J>,
@@ -359,7 +371,7 @@ impl<F> Delivery<F> {
         if delivered.is_err() {
             crate::trace::undelivered::<J>(&to, None);
         }
-        delivered.map_err(Refusal::into_value)
+        delivered
     }
 
     /// [`deliver`](Self::deliver), for a request already in what the mailboxes of
@@ -424,8 +436,8 @@ impl<F> Delivery<F> {
             .await;
     }
 
-    /// [`deliver`](Self::deliver), telling why `value` came back, and waiting
-    /// for a host as `need` says.
+    /// [`deliver`](Self::deliver), without a deadline, and waiting for a host
+    /// as `need` says.
     pub(crate) async fn deliver_told<J, S, T>(
         silo: &'static S,
         key: J::Key,

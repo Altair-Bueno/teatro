@@ -5,6 +5,7 @@ use core::time::Duration;
 use teatro::GrainInterface;
 use teatro::Message;
 use teatro::Receives;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Frame;
 use teatro::system::Header;
@@ -104,7 +105,7 @@ impl<F> Delivery<F> {
                     (Some(sent), None) => sent.until,
                     (Some(_), Some(ttl)) => self::until(silo, Some(stamped.saturating_add(ttl))),
                 };
-                let Some(leaving) = Self::expect(silo, to, sort, Some(until), (false, order)).await
+                let Ok(leaving) = Self::expect(silo, to, sort, Some(until), (false, order)).await
                 else {
                     return Handed::Busy;
                 };
@@ -363,8 +364,10 @@ impl<F> Delivery<F> {
                 (terms.queues, order),
             )
             .await;
-            let Some(leaving) = asked else {
-                return Offered::Failed((), sink, stuck);
+            let leaving = match asked {
+                Ok(leaving) => leaving,
+                Err(Refusal::Full) => return Offered::Failed((), sink, Loss::Full),
+                Err(Refusal::Other) => return Offered::Failed((), sink, stuck),
             };
             if one_way {
                 terms.place = Some(leaving.order);

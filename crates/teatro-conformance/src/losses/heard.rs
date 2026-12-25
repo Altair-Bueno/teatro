@@ -67,7 +67,7 @@ pub async fn lone_silos_hear_of_items_they_give_up<B: Binding + SpawnLocal>(bind
         Fingerprint::interface::<CounterApi>()
     );
     assert_eq!(lost.header.kind, Kind::Send);
-    assert_eq!(lost.loss, Loss::Refused);
+    assert_eq!(lost.loss, Loss::Full);
 }
 
 /// Have `client`'s counter `other` call counter [`HELD`] for its outcome,
@@ -96,7 +96,7 @@ pub(crate) fn assert_outcome_dropped(lost: &Undeliverable<KitPeer>) {
     );
     assert_eq!(lost.header.message, Fingerprint::message::<Reported>());
     assert_eq!(lost.header.kind, Kind::Outcome);
-    assert_eq!(lost.loss, Loss::Refused);
+    assert_eq!(lost.loss, Loss::Full);
 }
 
 /// A silo without a network tells of the outcome of a call that the grain

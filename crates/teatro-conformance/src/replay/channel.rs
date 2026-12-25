@@ -1297,8 +1297,9 @@ pub async fn messages_out_of_a_fenced_mailbox_take_effect_once<H: Harness>(bindi
     assert_eq!(life.numbers(KEY).await, Ok((1..=5).collect()));
 }
 
-/// A line of messages that is full refuses the next one, and holds up no other
-/// grain.
+/// A line of messages that is full refuses the next one for want of room, and
+/// holds up no other grain. A channel that is full as a whole refuses one for
+/// another grain so too.
 pub async fn a_full_line_refuses_the_next_message<H: Harness>(binding: H::Binding) {
     for setup in SINGLE {
         let mut books = Books::open(binding.clone());
@@ -1308,7 +1309,7 @@ pub async fn a_full_line_refuses_the_next_message<H: Harness>(binding: H::Bindin
         assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
         let relief = books.reading.pausing().await;
         let refused = life.send(KEY, Enter(2, How::Save)).await;
-        assert_eq!(refused, Err(CallError::Refused(Refusal::Other)));
+        assert_eq!(refused, Err(CallError::Refused(Refusal::Full)));
         assert_eq!(life.send(OTHER, Enter(3, How::Save)).await, Ok(()));
         books.holds(1).await;
         drop(relief);
@@ -1320,6 +1321,18 @@ pub async fn a_full_line_refuses_the_next_message<H: Harness>(binding: H::Bindin
         in_time_for(&binding, "room in the line", again).await;
         books.holds(0).await;
         assert_eq!(books.told(), (Vec::from([1, 3, 4]), Vec::new()));
+
+        let mut books = Books::open(binding.clone());
+        let mut terms = Terms::single(LEFT, setup);
+        terms.replay.room = Capacity::ONE;
+        let life = books.start::<H>(terms);
+        assert_eq!(life.send(KEY, Enter(1, How::Pause)).await, Ok(()));
+        let relief = books.reading.pausing().await;
+        let refused = life.send(OTHER, Enter(2, How::Save)).await;
+        assert_eq!(refused, Err(CallError::Refused(Refusal::Full)));
+        drop(relief);
+        books.holds(0).await;
+        assert_eq!(books.told(), (Vec::from([1]), Vec::new()));
     }
 }
 

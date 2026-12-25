@@ -36,6 +36,7 @@ use super::Enlist;
 use super::FENCE_MARGIN;
 use super::FENCED;
 use super::FENCED_PEER;
+use super::FULL;
 use super::Harness;
 use super::Heard;
 use super::Kit;
@@ -87,17 +88,26 @@ use super::watched_as;
 
 /// How a peer declines a message at first, then until its time runs out, and
 /// the tally that counts its loss.
-const DECLINES: [([Declined; 2], u32); 4] = [
+const DECLINES: [([Declined; 2], u32); 6] = [
     ([DRAINING_PEER, DRAINING_PEER], LOST_TO_DRAIN),
     ([FENCED_PEER, FENCED_PEER], FENCED),
     ([DRAINING_PEER, FENCED_PEER], FENCED),
     ([FENCED_PEER, DRAINING_PEER], LOST_TO_DRAIN),
+    ([FENCED_PEER, Declined::Full], FULL),
+    ([DRAINING_PEER, Declined::Full], FULL),
 ];
 
-/// What `client` tallied for fences and for drains.
-async fn tallies<B: Binding + SpawnLocal>(client: Client<Kit<B>>) -> [u32; 2] {
-    let mut tallies = [0; 2];
-    for (tally, kept) in tallies.iter_mut().zip([FENCED, LOST_TO_DRAIN]) {
+/// The same for a grain that is full at first, which an outcome does not
+/// outlast.
+const FULL_FIRST: [([Declined; 2], u32); 2] = [
+    ([Declined::Full, FENCED_PEER], FENCED),
+    ([Declined::Full, DRAINING_PEER], LOST_TO_DRAIN),
+];
+
+/// What `client` tallied for fences, for drains and for full grains.
+async fn tallies<B: Binding + SpawnLocal>(client: Client<Kit<B>>) -> [u32; 3] {
+    let mut tallies = [0; 3];
+    for (tally, kept) in tallies.iter_mut().zip([FENCED, LOST_TO_DRAIN, FULL]) {
         let answer = ask::<_, TallyApi, _>(client, kept, Tallied).await;
         assert!(answer.is_ok(), "tally {kept} answers {answer:?}");
         *tally = answer.unwrap_or_default();
@@ -108,11 +118,15 @@ async fn tallies<B: Binding + SpawnLocal>(client: Client<Kit<B>>) -> [u32; 2] {
 /// Check that the silo of `client` reports one loss, in `tally`, once the time
 /// of what it sent runs out.
 async fn reported<B: Binding + SpawnLocal>(binding: &B, client: Client<Kit<B>>, tally: u32) {
-    let expected = [FENCED, LOST_TO_DRAIN].map(|kept| u32::from(kept == tally));
+    let expected = [FENCED, LOST_TO_DRAIN, FULL].map(|kept| u32::from(kept == tally));
     binding.sleep(RESPONSE_TIMEOUT).await;
-    let heard = eventually(binding, || async { tallies(client).await != [0; 2] }).await;
+    let heard = eventually(binding, || async { tallies(client).await != [0; 3] }).await;
     assert!(heard, "no loss was tallied");
-    assert_eq!(tallies(client).await, expected, "fences and drains");
+    assert_eq!(
+        tallies(client).await,
+        expected,
+        "fences, drains, full grains"
+    );
 }
 
 /// [`reported`], while a peer declines all that comes down `wire`: first as
@@ -149,7 +163,7 @@ fn declined<H: Harness>(binding: &H::Binding, role: Role) -> super::Watched<H::B
 /// on one that only sends to it.
 pub async fn posts_peers_decline_are_reported_by_the_last_answer<H: Harness>(binding: H::Binding) {
     for role in [Role::Host, Role::Remote] {
-        for declines in DECLINES {
+        for declines in DECLINES.into_iter().chain(FULL_FIRST) {
             let (left, mut right, _third) = declined::<H>(&binding, role);
             let client = Client::new(left);
             claim_as(client, RIGHT, 750).await;
@@ -166,7 +180,7 @@ pub async fn posts_peers_decline_are_reported_by_the_last_answer<H: Harness>(bin
 /// sends it on.
 pub async fn messages_sent_on_are_reported_by_the_last_answer<H: Harness>(binding: H::Binding) {
     for role in [Role::Host, Role::Remote] {
-        for declines in DECLINES {
+        for declines in DECLINES.into_iter().chain(FULL_FIRST) {
             let (left, _right, mut third) = declined::<H>(&binding, role);
             let client = Client::new(left);
             claim_as(client, THIRD, 751).await;
@@ -278,7 +292,7 @@ pub async fn items_for_unknown_types_wait_out_a_fence_of_their_silo<H: Harness>(
         // The one attempt would be reported lost once its reply is this late.
         binding.sleep(RESPONSE_TIMEOUT * 2).await;
         assert_eq!(count(right, 61).await, Ok(3), "the item was heard twice");
-        assert_eq!(tallies(right).await, [0; 2], "fences and drains");
+        assert_eq!(tallies(right).await, [0; 3], "fences, drains, full grains");
         for tally in [UNSERVED, UNDECODABLE, REFUSED, NEVER_RECEIVED, LOST] {
             assert_eq!(count(right, tally).await, Ok(0), "counter {tally}");
         }
@@ -292,11 +306,11 @@ pub async fn items_for_unknown_types_wait_out_a_fence_of_their_silo<H: Harness>(
 pub async fn losses_keep_their_name_while_the_directory_is_silent<H: Harness>(binding: H::Binding) {
     let unknown = unknown_continuation();
     let ends: [(&[Declined], _); 5] = [
-        (&[FENCED_PEER], [1, 0]),
-        (&[DRAINING_PEER], [0, 1]),
-        (&[DRAINING_PEER, FENCED_PEER], [1, 0]),
-        (&[DRAINING_PEER, Declined::Busy], [0, 0]),
-        (&[DRAINING_PEER, Declined::Full], [0, 0]),
+        (&[FENCED_PEER], [1, 0, 0]),
+        (&[DRAINING_PEER], [0, 1, 0]),
+        (&[DRAINING_PEER, FENCED_PEER], [1, 0, 0]),
+        (&[DRAINING_PEER, Declined::Busy], [0, 0, 0]),
+        (&[DRAINING_PEER, Declined::Full], [0, 0, 1]),
     ];
     for continuation in [reported_to(752, 753), unknown] {
         for (declines, expected) in ends {

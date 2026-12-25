@@ -185,10 +185,8 @@ async fn calls_a_full_grain_refused_are_told_apart_from_no_reply(
         assert!(right.client.post(&to, bump(1)).await.is_ok());
     }
     let asked = Instant::now();
-    assert_eq!(
-        ask(left.client, 1, bump(10)).await,
-        Err(CallError::Refused(Refusal::Other))
-    );
+    let full = CallError::Refused(Refusal::Full);
+    assert_eq!(ask(left.client, 1, bump(10)).await, Err(full));
     assert!(
         asked.elapsed() > RESPONSE_TIMEOUT / 2,
         "{:?}",
@@ -293,10 +291,8 @@ async fn idle_grain_answers(server: &Server) {
     let bump = Bump { by: 1, failures: 0 };
     assert_eq!(ask(left.client, 2, bump.clone()).await, Ok(1));
     // The naps still wait: the tally has no room.
-    assert_eq!(
-        ask(left.client, 1, bump).await,
-        Err(CallError::Refused(Refusal::Other))
-    );
+    let full = CallError::Refused(Refusal::Full);
+    assert_eq!(ask(left.client, 1, bump).await, Err(full));
     spy.flush().await.unwrap();
     let mut taken = 0;
     while let Some(answer) = receipts.next().now_or_never() {

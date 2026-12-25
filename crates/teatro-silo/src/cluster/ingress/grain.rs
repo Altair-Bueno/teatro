@@ -18,6 +18,7 @@ use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::Pinned;
+use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Allow;
 use teatro::system::CallId;
@@ -645,7 +646,7 @@ where
         // may rest until it expires, and then waits as long as one
         // that is sent. One that found no room waits for that no
         // longer than when it was sent, however long it may live.
-        let until = if frame.header.kind == Kind::Send && loss != Loss::Refused {
+        let until = if frame.header.kind == Kind::Send && loss != Loss::Full {
             let patient = rests.saturating_add(silo.config().response_timeout);
             until.map_or(patient, |until| until.min(patient))
         } else {
@@ -657,7 +658,7 @@ where
             to,
             until,
             rests,
-            full: loss == Loss::Refused,
+            full: loss == Loss::Full,
             offered,
         };
         let kept = Kept {
@@ -679,15 +680,13 @@ where
         if offered {
             drop(Turn::of(silo, call.clone(), Duration::ZERO));
         }
-        self.allow(
-            silo,
-            keeping,
-            Allow::End {
-                call,
-                expired: true,
-            },
-        )
-        .await
+        let expired = Some(if loss == Loss::Full {
+            Refusal::Full
+        } else {
+            Refusal::Other
+        });
+        self.allow(silo, keeping, Allow::End { call, expired })
+            .await
     }
 
     /// Do with what is kept as the calls grain says, and wake it
@@ -754,14 +753,16 @@ where
                     ..
                 } = keeping.calls.remove(&call)?;
                 let own = call.origin.is_none();
-                if !expired {
-                    return None;
-                }
+                // Its grain may have been full since `loss`.
+                let loss = match expired? {
+                    Refusal::Full => Loss::Full,
+                    Refusal::Other => loss,
+                };
                 let need = need_of::<S>(&frame);
                 let origin = frame.peer.unwrap_or(from);
                 // Whoever made a call here heard that its grain had
                 // no room, and nobody else has to.
-                if !own || loss != Loss::Refused {
+                if !own || loss != Loss::Full {
                     lose(silo, frame.header, Some(origin.clone()), (need, loss), None);
                 }
                 if own {

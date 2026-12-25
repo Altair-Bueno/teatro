@@ -487,11 +487,16 @@ impl World {
                 let sent = &mut self.sent[number];
                 assert_eq!((sent.answer, sent.life), (None, self.life));
                 sent.answer = Some(answer);
-                if answer == Err(Loss::Lost) {
-                    let late = self.now >= sent.until;
-                    let replaced = sent.asked != self.machine.channel;
-                    let perhaps = sent.asked.is_some() && (late || replaced);
-                    assert!(perhaps, "{number} was certainly refused");
+                let (asked, late) = (sent.asked.is_some(), self.now >= sent.until);
+                match answer {
+                    Err(Loss::Lost) => {
+                        let replaced = sent.asked != self.machine.channel;
+                        let perhaps = asked && (late || replaced);
+                        assert!(perhaps, "{number} was certainly refused");
+                    }
+                    Err(Loss::Full) => assert!(!asked, "{number} had room"),
+                    Err(Loss::Refused) => assert!(asked || late, "{number} had no room"),
+                    _ => {}
                 }
                 return;
             }
@@ -653,7 +658,7 @@ impl World {
                     let kept = sent.is_over() || stored.contains(&number);
                     assert!(kept, "{number} is lost unseen: {sent:?}");
                 }
-                Some(Err(Loss::Refused)) => {
+                Some(Err(Loss::Refused | Loss::Full)) => {
                     let runs = sent.tried == Tried::Ran || stored.contains(&number);
                     assert!(!runs, "{number} was refused, and runs: {sent:?}");
                 }
@@ -1027,7 +1032,8 @@ impl World {
             let sent = &mut self.sent[number];
             let twice = sent.saved.contains(&attempt.channel);
             assert!(!twice, "{number} takes effect twice");
-            assert_ne!(sent.answer, Some(Err(Loss::Refused)), "{number} runs");
+            let refused = matches!(sent.answer, Some(Err(Loss::Refused | Loss::Full)));
+            assert!(!refused, "{number} runs");
             assert_ne!(sent.lost, Some(Loss::Refused), "{number} runs after all");
             // An attempt from before may still be on its way.
             let gone = sent.deleted.is_some_and(|before| asked > before);
@@ -1564,6 +1570,26 @@ fn one_by_one(first: Duration, second: Duration) -> (Machine<usize, ()>, u64) {
     let (batch, messages) = asked.expect("two wait");
     assert_eq!(messages, [fingerprint(0)]);
     (machine, batch)
+}
+
+#[test]
+fn only_a_message_without_room_is_refused_as_full() {
+    let mut machine = machine(config(1), 0);
+    for number in 0..=LINE {
+        arrive(&mut machine, number, 0, SECOND);
+    }
+    let answers = |asked: Vec<Step<usize, ()>>| -> Vec<_> {
+        let mut answers = Vec::new();
+        for step in asked {
+            if let Step::Answer(number, answer) = step {
+                answers.push((number, answer));
+            }
+        }
+        answers
+    };
+    assert_eq!(answers(steps(&mut machine)), [(LINE, Err(Loss::Full))]);
+    let late = answers(steps_at(&mut machine, SECOND));
+    assert_eq!(late, [0, 1, 2].map(|number| (number, Err(Loss::Refused))));
 }
 
 #[test]

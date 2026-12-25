@@ -10,7 +10,6 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Refusal;
 use teatro::system::BlockingApi;
 use teatro::system::Work;
 use teatro::system::Worked;
@@ -26,6 +25,7 @@ use crate::context::deadline_of;
 use crate::context::downcast;
 use crate::delivery::Delivery;
 use crate::flavor::Reaches;
+use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
@@ -86,7 +86,7 @@ impl<F> Delivery<F> {
             Envelope::message(key, msg, sink, deadline)
         })
         .await
-        .map_err(|_never_ran| CallError::Refused(Refusal::Other))?;
+        .map_err(|refusal| CallError::from(refusal.loss(HeldBack::default())))?;
         let gone = Route::<BlockingApi>::host(silo)
             .mailbox(silo, &())
             .is_none_or(|pool| ChannelsOf::<S>::room(pool).is_none());

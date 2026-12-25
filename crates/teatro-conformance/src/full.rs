@@ -20,6 +20,7 @@ use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainId;
 use teatro::LocalCallInto;
+use teatro::Outcome;
 use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Kind;
@@ -34,6 +35,7 @@ use teatro_silo::SpawnLocal;
 
 use super::Add;
 use super::CounterApi;
+use super::Expiring;
 use super::FENCE_MARGIN;
 use super::Get;
 use super::HELD;
@@ -142,8 +144,15 @@ async fn keep_busy<B: Binding + SpawnLocal>(
     assert_eq!(saving, Some(HELD), "the turn never saved");
 }
 
-/// A silo tells whoever sends it a call for a grain whose mailbox has no
-/// room that the grain is full, and the call never runs.
+impl Outcome<Expiring> for Reported {
+    type Context = u32;
+}
+
+/// A silo tells whoever sends it a message for a grain whose mailbox has no
+/// room that the grain is full, whether it is another silo or a sender on it,
+/// and the message never runs. The grain may be busy, or still load its state.
+/// The senders on the silo wait for less time than the save and the load may
+/// take, after which the grain ends.
 pub async fn calls_to_a_full_grain_are_told_so<H: Harness>(binding: H::Binding) {
     let (saves, mut entering, release) = held_saves::<H::Binding>();
     let tuning = Tuning {
@@ -157,15 +166,43 @@ pub async fn calls_to_a_full_grain_are_told_so<H: Harness>(binding: H::Binding) 
     let (left, _right, _third) = watched_with::<H>(binding.clone(), tuning, gates);
     let client = Client::new(left);
     keep_busy(client, &mut entering).await;
-    let held = GrainId::<CounterApi>::new(HELD);
-    assert!(client.post_local(&held, Add(1)).await.is_ok());
-    let told = client
-        .receive_local(RIGHT, add_one(HELD, Kind::Call(7)))
-        .await;
-    assert_eq!(told, Err(Declined::Full));
+    // The store saves nothing of the one, so it does not load the other.
+    let loads = 2;
+    for key in [HELD, loads] {
+        let grain = GrainId::<CounterApi>::new(key);
+        assert!(client.post_local(&grain, Add(1)).await.is_ok());
+        let received = client.receive_local(RIGHT, add_one(key, Kind::Call(7)));
+        let sent = async {
+            client
+                .post_local(&grain, Expiring)
+                .await
+                .map_err(|left| left.error())
+        };
+        let called = ask::<_, CounterApi, _>(client, key, Expiring);
+        let into = async {
+            let mut from = client;
+            let asker = GrainId::new(key);
+            LocalCallInto::<CounterApi, Expiring, CounterApi, Reported>::call_into(
+                &mut from, &grain, Expiring, &asker, key,
+            )
+            .await
+            .map_err(|left| left.error())
+        };
+        let ((received, sent), (called, into)) =
+            join(join(received, sent), join(called, into)).await;
+        assert_eq!(received, Err(Declined::Full), "counter {key}");
+        let full = CallError::Refused(Refusal::Full);
+        assert_eq!(sent, Err(full), "sent to counter {key}");
+        assert_eq!(called, Err(full), "called counter {key}");
+        assert_eq!(into, Err(full), "called counter {key} for its outcome");
+    }
     drop(release);
-    let served = eventually(&binding, || async { count(client, HELD).await == Ok(2) });
-    assert!(served.await, "what the full mailbox held was not served");
+    for (key, expected) in [(HELD, 2), (loads, 1)] {
+        let served = eventually(&binding, || async {
+            count(client, key).await == Ok(expected)
+        });
+        assert!(served.await, "counter {key} did not serve what it held");
+    }
 }
 
 /// A silo tells whoever sends it a call for a grain it cannot take, as it

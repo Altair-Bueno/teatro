@@ -20,7 +20,6 @@ use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::Pinned;
-use teatro::Refusal;
 use teatro::system::CallId;
 use teatro::system::SpawnApi;
 
@@ -44,6 +43,7 @@ use self::places::Turns;
 pub use self::queues::Callee;
 pub(crate) use self::queues::Departure;
 pub(crate) use self::queues::Freed;
+pub(crate) use self::queues::InLine;
 pub(crate) use self::queues::Queues;
 pub(crate) use self::queues::Waits;
 use super::BufferOf;
@@ -230,7 +230,7 @@ impl<S: Silo> Calls<S> {
         let (all_out, most) = (self.requests.all_out(), self.in_flight);
         let lane = self.lanes.entry(peer.clone()).or_insert_with(Lane::new);
         if all_out || lane.is_full(most) {
-            if Self::must_wait(&expect.grant) {
+            if Self::must_wait(&expect.grant, Waits) {
                 let at = lane.waiting.partition_point(|(other, _)| *other < order);
                 lane.waiting.insert(at, (order, expect));
             }
@@ -244,9 +244,10 @@ impl<S: Silo> Calls<S> {
         }
     }
 
-    /// Tell a sender that it has to wait; whether it is still there.
-    fn must_wait(grant: &ReplySender<S>) -> bool {
-        ChannelsOf::<S>::try_send(grant, Ok(Reply(Box::new(Waits)))).is_ok()
+    /// Tell a sender that it has to wait, [`InLine`] or [for a place](Waits);
+    /// whether it is still there.
+    fn must_wait(grant: &ReplySender<S>, word: impl Send + 'static) -> bool {
+        ChannelsOf::<S>::try_send(grant, Ok(Reply(Box::new(word)))).is_ok()
     }
 
     /// Give the outcomes waiting a place, while not all of theirs are out. One
@@ -428,7 +429,8 @@ impl<S: Silo> Calls<S> {
     }
 
     /// Await no more what was to end by `now`: the caller of a call that is
-    /// waiting hears that it was refused, and that of any other nothing.
+    /// waiting hears that it was refused, and why, and that of any other
+    /// nothing.
     fn expire(&mut self, now: Duration) {
         let queues = &mut self.queues;
         self.pending.retain(|&id, pending| {
@@ -436,9 +438,10 @@ impl<S: Silo> Calls<S> {
                 return true;
             }
             if pending.waiting {
-                let refused = Err(CallError::Refused(Refusal::Other));
-                let _caller_gone = ChannelsOf::<S>::try_send(&pending.reply, refused);
-                queues.expire(id);
+                queues.expire(id, |refusal| {
+                    let refused = Err(CallError::Refused(refusal));
+                    let _caller_gone = ChannelsOf::<S>::try_send(&pending.reply, refused);
+                });
             }
             false
         });
@@ -736,6 +739,7 @@ pub(crate) mod tests {
     use core::time::Duration;
 
     use teatro::runtime::Fingerprint;
+    use teatro::system::CallId;
 
     use super::Berth;
     use super::Board;
@@ -743,6 +747,8 @@ pub(crate) mod tests {
     use super::Calls;
     use super::Departure;
     use super::Expect;
+    use super::GivenBack;
+    use super::InLine;
     use super::Landing;
     use super::Lane;
     use super::Load;
@@ -826,7 +832,7 @@ pub(crate) mod tests {
     /// Ask for the place of a one-way message to a grain on `peer`, and hand
     /// back where it is granted.
     fn request(calls: &mut Calls<Probe>, peer: u8) -> ReplyReceiver<Probe> {
-        let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::from_const(2));
+        let (grant, granted) = ChannelsOf::<Probe>::channel(Capacity::from_const(3));
         let expect = Expect {
             to: grain(peer),
             queues: true,
@@ -849,7 +855,7 @@ pub(crate) mod tests {
     fn granted(place: &mut ReplyReceiver<Probe>) -> bool {
         core::iter::from_fn(|| ChannelsOf::<Probe>::try_recv(place))
             .flatten()
-            .any(|reply| !reply.0.is::<Waits>())
+            .any(|reply| !reply.0.is::<Waits>() && !reply.0.is::<InLine>())
     }
 
     /// Give back the place of a request to `peer`.
@@ -873,6 +879,38 @@ pub(crate) mod tests {
     /// How many places are out, to all peers together.
     fn flying(calls: &Calls<Probe>) -> usize {
         calls.lanes.values().map(Lane::flying).sum()
+    }
+
+    /// Whether the next answer to a sender is the word `T`.
+    fn heard<T: 'static>(place: &mut ReplyReceiver<Probe>) -> bool {
+        let answer = ChannelsOf::<Probe>::try_recv(place);
+        answer.is_some_and(|answer| answer.is_ok_and(|reply| reply.0.is::<T>()))
+    }
+
+    /// A message that waited for a place hears that it waits for its grain
+    /// from then on, as one does that has to wait there at once.
+    #[test]
+    fn senders_hear_that_they_wait_in_the_queue_of_their_grain() {
+        let mut calls = places(8);
+        assert!(granted(&mut request(&mut calls, 1)));
+        let mut waiting = request(&mut calls, 1);
+        assert!(heard::<Waits>(&mut waiting));
+        let back = GivenBack {
+            call: CallId {
+                origin: Some(2),
+                id: 1,
+            },
+            to: grain(1),
+            until: Duration::MAX,
+            rests: Duration::ZERO,
+            full: true,
+            offered: false,
+        };
+        calls.take_back(Duration::ZERO, back);
+        assert!(heard::<InLine>(&mut request(&mut calls, 1)));
+        assert!(!heard::<InLine>(&mut waiting), "it waits for its place");
+        land(&mut calls, 1);
+        assert!(heard::<InLine>(&mut waiting));
     }
 
     #[test]

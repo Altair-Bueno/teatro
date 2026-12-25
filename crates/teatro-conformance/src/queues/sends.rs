@@ -39,6 +39,7 @@ use super::answered;
 use super::comes;
 use super::decided;
 use super::fill_at_home;
+use super::full;
 use super::offering;
 use super::outcome;
 use super::reaches_link;
@@ -308,6 +309,10 @@ pub async fn waiting_sends_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
         assert!(ended.await, "served: {served}");
         binding.sleep(SETTLE).await;
         assert_eq!(count(left, HELD).await, expected, "served: {served}");
+        // The fence came before the full grain.
+        let given_up = Ok(u32::from(!served));
+        assert_eq!(count(left, REFUSED).await, given_up, "served: {served}");
+        assert_eq!(super::full(left).await, given_up, "served: {served}");
     }
 }
 
@@ -429,6 +434,7 @@ pub async fn sends_whose_receipt_is_late_are_reported_once<H: Harness>(binding: 
         assert!(reported.await, "nobody heard that it was refused");
         assert!(stays_quiet(&binding, &mut right).await, "it left again");
         assert_eq!(count(left, REFUSED).await, Ok(1));
+        assert_eq!(full(left).await, Ok(1), "not for its full grain");
         assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
         let drained = in_time(&binding, "the drain", running.drain(DrainConfig::default())).await;
         assert!(!drained.cut_short, "{drained:?}");
@@ -579,7 +585,7 @@ pub async fn sends_with_time_left_outlast_a_fence_after_a_full_grain<H: Harness>
 pub async fn drains_wait_for_sends_their_links_still_have<H: Harness>(binding: H::Binding) {
     let fates = [
         (Ok(()), None),
-        (Err(Declined::Full), Some(Loss::Refused)),
+        (Err(Declined::Full), Some(Loss::Full)),
         (Err(Declined::Unknown), Some(Loss::Lost)),
     ];
     for (fate, loss) in fates {
@@ -630,8 +636,8 @@ pub async fn outcomes_for_a_full_grain_wait_there<H: Harness>(binding: H::Bindin
 }
 
 /// A call made with `call_into` to a grain that stays full is given up while it
-/// waits for its turn: the grain that waits hears that it was refused, and so
-/// does the silo.
+/// waits for its turn: the grain that waits hears that there was no room, and
+/// so does the silo.
 pub async fn calls_into_a_grain_that_stays_full_end_refused<H: Harness>(binding: H::Binding) {
     let key = 168;
     let (left, mut right, _third) = wired::<H>(&binding, Role::Host, offering(1), key).await;
@@ -662,11 +668,12 @@ pub async fn calls_into_a_grain_that_stays_full_end_refused<H: Harness>(binding:
         }
     }));
     let Either::Left((report, _)) = select(hearing, refusing).await;
-    assert_eq!(report, Err(CallError::Refused(Refusal::Other)));
+    assert_eq!(report, Err(CallError::Refused(Refusal::Full)));
     let waited = binding.now().saturating_sub(started);
     assert!(waited >= RESPONSE_TIMEOUT, "it ended after {waited:?}");
     let reported = eventually(&binding, || async { count(left, REFUSED).await == Ok(1) });
     assert!(reported.await, "the silo never heard of it");
+    assert_eq!(full(left).await, Ok(1), "not for its full grain");
     assert_eq!(count(left, NEVER_RECEIVED).await, Ok(0));
 }
 
@@ -853,4 +860,5 @@ pub async fn firings_a_full_grain_elsewhere_refuses_are_reported_once<H: Harness
     binding.sleep(RESPONSE_TIMEOUT).await;
     let told = eventually(&binding, async || reports().await == (2, 0)).await;
     assert!(told, "the one-way message: {:?}", reports().await);
+    assert_eq!(full(left).await, Ok(1), "not for its full grain");
 }

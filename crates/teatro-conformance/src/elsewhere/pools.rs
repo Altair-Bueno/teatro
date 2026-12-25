@@ -6,6 +6,7 @@
 //! a bounded number of times, or so often that a silo goes undrawn with a
 //! negligible chance.
 
+use teatro::Refusal;
 use teatro::system::Eligible;
 use teatro::system::Loss;
 use teatro::system::Sharing;
@@ -320,11 +321,8 @@ async fn fill<B: Binding + SpawnLocal + Clone>(
     let releases = occupy(yard, site, Hosting::Pooled, HERE).await;
     assert_eq!(site.post(Hosting::Pooled, HERE, item).await, Ok(()));
     let full = site.call(Hosting::Pooled, HERE, item + 1).await;
-    assert_eq!(
-        full,
-        Learnt::HandedBack(CallError::Refused(Refusal::Other)),
-        "not full"
-    );
+    let refused = CallError::Refused(Refusal::Full);
+    assert_eq!(full, Learnt::HandedBack(refused), "not full");
     releases
 }
 
@@ -377,13 +375,13 @@ pub async fn messages_that_every_pool_is_full_for_are_refused<H: Harness>(bindin
         assert!(
             matches!(
                 called,
-                Learnt::Told(Err(CallError::Refused(_)))
-                    | Learnt::HandedBack(CallError::Refused(_))
+                Learnt::Told(Err(CallError::Refused(Refusal::Full)))
+                    | Learnt::HandedBack(CallError::Refused(Refusal::Full))
             ),
             "{called:?}"
         );
         assert_eq!(none.post(Hosting::Pooled, HERE, 8).await, Ok(()));
-        assert_eq!(yard.loss().await, Loss::Refused);
+        assert_eq!(yard.loss().await, Loss::Full);
         drop((ones, twos));
         let mut queued = [yard.turn().await, yard.turn().await];
         queued.sort_unstable_by_key(|(at, ..)| *at);

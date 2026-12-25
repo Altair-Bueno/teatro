@@ -403,14 +403,13 @@ where
                     }
                     (sink, Duration::ZERO, Loss::Unreachable)
                 }
-                // Not as refused, which would say that its grain is full.
                 Refusal::Fenced(lapse_in, _, (_, sink)) => {
                     (sink, lapse_in, kept.loss(Loss::Unreachable))
                 }
                 Refusal::Full((_, sink)) => {
                     // Its leave ended: it is offered no more.
                     frame.header.leave = Some(Duration::ZERO);
-                    (sink, Duration::ZERO, Loss::Refused)
+                    (sink, Duration::ZERO, Loss::Full)
                 }
                 Refusal::Refused((_, sink)) | Refusal::Ended((_, sink)) => {
                     let why = (need, kept.loss(Loss::Refused));
@@ -572,10 +571,9 @@ where
                         }
                         (at, (request, sink))
                     }
-                    Refusal::Refused((_, sink))
-                    | Refusal::Full((_, sink))
-                    | Refusal::Ended((_, sink)) => {
-                        let loss = kept.loss(Loss::Refused);
+                    refusal @ (Refusal::Refused(_) | Refusal::Full(_) | Refusal::Ended(_)) => {
+                        let loss = refusal.loss(kept);
+                        let (_, sink) = refusal.into_value();
                         return terms.lost(silo, loss, sink, arrival.receipt);
                     }
                 };

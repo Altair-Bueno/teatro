@@ -272,6 +272,7 @@ pub use kit::claims::Sought;
 pub use kit::claims::Unanswered;
 pub use kit::claims::*;
 pub use kit::clusters::FENCED;
+pub use kit::clusters::FULL;
 use kit::clusters::Gates;
 pub use kit::clusters::LOST;
 pub use kit::clusters::LOST_TO_DRAIN;

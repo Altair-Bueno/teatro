@@ -210,7 +210,7 @@ impl<F> Delivery<F> {
             decode: answered::<S>(),
         };
         let expected = Self::expect(silo, to, sort, deadline, (false, place)).await;
-        let Leaving { to, id, .. } = expected.ok_or(Unrouted::Unasked)?;
+        let Leaving { to, id, .. } = expected.map_err(|_refusal| Unrouted::Unasked)?;
         let now = silo.binding().now();
         let frame = Frame {
             header: Header {
@@ -265,7 +265,7 @@ impl<F> Delivery<F> {
     /// being fenced or, when `wait` is zero, because of a drain, or
     /// that never reached it, once `wait` passed, or the silo's
     /// [`fenced_retry`](crate::ClusterConfig::fenced_retry) if that is
-    /// longer; or, with [`Loss::Refused`], one whose grain was full,
+    /// longer; or, with [`Loss::Full`], one whose grain was full,
     /// once it is its turn: through the silo's ingress, wherever its grain
     /// lives then. The ingress has it from now on, so that a drain waits for
     /// it. A frame whose time runs out first is given up: a call learns

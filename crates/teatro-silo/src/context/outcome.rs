@@ -357,9 +357,10 @@ where
                     }
                     (outcome, Loss::Refused)
                 }
-                Err(
-                    Refusal::Refused(outcome) | Refusal::Full(outcome) | Refusal::Ended(outcome),
-                ) => (outcome, Loss::Refused),
+                Err(Refusal::Full(outcome)) => (outcome, Loss::Full),
+                Err(Refusal::Refused(outcome) | Refusal::Ended(outcome)) => {
+                    (outcome, Loss::Refused)
+                }
                 Err(Refusal::Fenced(lapse_in, _, outcome)) => (outcome, Loss::held_back(lapse_in)),
             };
             outcome.lose(silo, loss);

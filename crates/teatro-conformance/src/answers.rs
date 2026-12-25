@@ -108,7 +108,7 @@ const GIVEN_UP: [(Fate, CallError); 6] = [
         CallError::Refused(Refusal::Other),
     ),
     (Fate::Declined, CallError::Refused(Refusal::Other)),
-    (Fate::Full, CallError::Refused(Refusal::Other)),
+    (Fate::Full, CallError::Refused(Refusal::Full)),
     (Fate::Unknown, CallError::NoReply),
 ];
 
@@ -188,10 +188,7 @@ pub async fn grains_hear_what_became_of_calls_their_peer_did_not_take<H: Harness
             Some(Err(Declined::Busy)),
             CallError::Refused(Refusal::Other),
         ),
-        (
-            Some(Err(Declined::Full)),
-            CallError::Refused(Refusal::Other),
-        ),
+        (Some(Err(Declined::Full)), CallError::Refused(Refusal::Full)),
         (None, CallError::NoReply),
     ] {
         let mut from = client;
@@ -204,8 +201,20 @@ pub async fn grains_hear_what_became_of_calls_their_peer_did_not_take<H: Harness
         assert!(called.is_ok(), "the call was handed back");
         assert!(met.is_some(), "the call never left");
         frame = met;
+        // A full grain is asked again.
+        let declining = pin!(async {
+            loop {
+                meet_call(&binding, &mut right, taken).await;
+            }
+        });
+        // The call may be given up a response timeout after it was made.
+        let hearing = pin!(async {
+            eventually(&binding, || heard(Err(error))).await
+                || eventually(&binding, || heard(Err(error))).await
+        });
+        let Either::Left((heard, _)) = select(hearing, declining).await;
         assert!(
-            eventually(&binding, || heard(Err(error))).await,
+            heard,
             "the grain never heard that its call failed with {error:?}"
         );
     }

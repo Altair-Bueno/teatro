@@ -294,7 +294,7 @@ async fn work_that_panics_gives_no_reply_and_the_pool_goes_on() {
 
 /// Nobody waits for room, as the response timeout is zero.
 #[tokio::test]
-async fn work_that_finds_the_mailbox_full_is_refused() {
+async fn work_that_finds_the_mailbox_full_is_told_so() {
     let config = SiloConfig::builder()
         .response_timeout(Duration::ZERO)
         .build();
@@ -308,7 +308,7 @@ async fn work_that_finds_the_mailbox_full_is_refused() {
     let mut queued = pin!(work(client, || 1));
     assert_eq!(poll_immediate(&mut queued).await, None);
     let refused = work(client, || 2).await;
-    assert!(matches!(refused, Err(CallError::Refused(_))), "{refused:?}");
+    assert_eq!(refused, Err(CallError::Refused(Refusal::Full)));
 
     release.send(()).unwrap();
     assert_eq!(join(running, queued).await, (Ok(0), Ok(1)));
@@ -334,7 +334,7 @@ async fn work_may_outlast_the_response_timeout() {
 /// The clock moves only when the test moves it, as a runtime with blocking
 /// work under way does not advance its paused clock.
 #[tokio::test(start_paused = true)]
-async fn queued_work_whose_message_expired_is_refused() {
+async fn queued_work_whose_message_expired_is_refused_but_not_as_full() {
     let (client, _running) = start(SiloConfig::default(), pool(1, Capacity::Unbounded));
     let (events, mut heard) = unbounded_channel();
     let (first, release) = held(0, &events);

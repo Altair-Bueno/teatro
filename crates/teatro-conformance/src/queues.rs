@@ -42,6 +42,7 @@ use teatro_silo::SpawnLocal;
 use super::Add;
 use super::Busy;
 use super::CounterApi;
+use super::FULL;
 use super::HELD;
 use super::Harness;
 use super::Held;
@@ -66,6 +67,8 @@ use super::SaveGate;
 use super::Stash;
 use super::Steer;
 use super::THIRD;
+use super::Tallied;
+use super::TallyApi;
 use super::Tight;
 use super::Tuning;
 use super::add_one;
@@ -224,6 +227,11 @@ async fn fill_at_home<B: Binding + SpawnLocal>(
     assert!(client.post_local(&held, Add(1)).await.is_ok());
 }
 
+/// How many messages the silo of `client` gave up for their full grain.
+async fn full<B: Binding + SpawnLocal>(client: Client<Kit<B>>) -> Result<u32, CallError> {
+    ask::<_, TallyApi, _>(client, FULL, Tallied).await
+}
+
 /// `calls` calls at once from `client` to counter `key`, each adding one.
 async fn all_ask<B: Binding + SpawnLocal>(
     client: Client<Kit<B>>,
@@ -284,7 +292,7 @@ pub async fn calls_to_a_grain_elsewhere_that_stays_full_are_refused_at_the_end<H
     let started = binding.now();
     let asked = all_ask(full.left, HELD, 3).await;
     let waited = binding.now().saturating_sub(started);
-    assert_eq!(asked, [Err(CallError::Refused(Refusal::Other)); 3]);
+    assert_eq!(asked, [Err(CallError::Refused(Refusal::Full)); 3]);
     assert!(
         waited >= RESPONSE_TIMEOUT,
         "the calls were refused after {waited:?}"
@@ -658,13 +666,8 @@ pub async fn calls_that_time_out_hear_whether_they_were_away<H: Harness>(binding
     };
     let (mut asked, (offer, mut right)) = join(asked, offering).await;
     asked.sort_unstable_by_key(|asked| *asked == Err(CallError::NoReply));
-    assert_eq!(
-        asked,
-        [
-            Err(CallError::Refused(Refusal::Other)),
-            Err(CallError::NoReply)
-        ]
-    );
+    let refused = CallError::Refused(Refusal::Full);
+    assert_eq!(asked, [Err(refused), Err(CallError::NoReply)]);
     told::<H::Binding>(offer, Err(Declined::Full));
     binding.sleep(RESPONSE_TIMEOUT).await;
     assert!(
@@ -674,7 +677,8 @@ pub async fn calls_that_time_out_hear_whether_they_were_away<H: Harness>(binding
 }
 
 /// A call that a fenced silo gave back while it was offered, whose time runs
-/// out before the fence is over, was refused, and is not sent once it is.
+/// out before the fence is over, was refused, not as for a full grain, and is
+/// not sent once it is.
 pub async fn offered_calls_a_fence_holds_back_are_refused_and_never_sent<H: Harness>(
     binding: H::Binding,
 ) {
@@ -763,7 +767,8 @@ pub async fn waiting_calls_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
         if served {
             assert_eq!(asked, [Ok(3)]);
         } else {
-            assert_eq!(asked, [Err(CallError::Refused(Refusal::Other))]);
+            // The fence came before the full grain.
+            assert_eq!(asked, [Err(CallError::Refused(Refusal::Full))]);
             assert_eq!(count(left, HELD).await, Ok(2), "the refused call ran");
         }
     }
@@ -771,7 +776,8 @@ pub async fn waiting_calls_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
 
 /// Calls that a silo which crashed held for its full grain end without a
 /// reply, and those that waited behind them as refused, none after its
-/// deadline.
+/// deadline: not as for a full grain, since they got their turn and then found
+/// nobody.
 pub async fn calls_waiting_for_a_grain_whose_silo_crashed_end_in_time<H: Harness>(
     binding: H::Binding,
 ) {
@@ -965,7 +971,7 @@ pub async fn calls_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them<H: Ha
     };
     let Either::Left((asked, _)) = select(asked, pin!(refusing)).await;
     let waited = binding.now().saturating_sub(started);
-    assert_eq!(asked, [Err(CallError::Refused(Refusal::Other)); 2]);
+    assert_eq!(asked, [Err(CallError::Refused(Refusal::Full)); 2]);
     assert!(
         waited >= RESPONSE_TIMEOUT / 2 && waited < RESPONSE_TIMEOUT.saturating_sub(MARGIN / 2),
         "the calls were refused after {waited:?}"
@@ -1052,7 +1058,7 @@ pub async fn drains_wait_for_offers_whose_receipt_is_late<H: Harness>(binding: H
         let heard = if silent {
             CallError::NoReply
         } else {
-            CallError::Refused(Refusal::Other)
+            CallError::Refused(Refusal::Full)
         };
         assert_eq!(asked, [Err(heard)], "the peer is silent: {silent}");
     }

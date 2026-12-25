@@ -15,6 +15,7 @@ use teatro::CallError;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Message;
+use teatro::Refusal;
 use teatro::system::SpawnApi;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
@@ -143,10 +144,9 @@ pub async fn mailboxes_that_stay_full_hand_messages_back<B: Binding + SpawnLocal
     let started = silo.binding().now();
     let refused = client.post_local(&counter, Add(2)).await;
     let waited = silo.binding().now().saturating_sub(started);
-    assert_eq!(
-        refused.map_err(teatro::Undelivered::into_message),
-        Err(Add(2))
-    );
+    let refused = refused.map_err(|left| (left.error(), left.into_message()));
+    let full = CallError::Refused(Refusal::Full);
+    assert_eq!(refused, Err((full, Add(2))));
     assert!(
         waited >= RESPONSE_TIMEOUT / 2,
         "the sender waited {waited:?}"

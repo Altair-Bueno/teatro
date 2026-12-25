@@ -112,8 +112,8 @@
 //!
 //! # Giving up
 //!
-//! A peer that declines a one-way frame as [`Loss::Refused`] leaves the report
-//! to the silo that sent it.
+//! A peer that declines a one-way frame as [`Loss::Refused`] or
+//! [`Loss::Full`] leaves the report to the silo that sent it.
 //!
 //! A persistent channel gives up a message whose time to live is over as
 //! [`Loss::Refused`] if it certainly never ran. It says so before its log
@@ -529,8 +529,8 @@ pub enum Fate {
     /// one-way messages, not of outcomes, which wait there for room. Like for
     /// [`Declined`](Self::Declined), the peer answers nobody. The request
     /// waits on this silo until it is its turn to be offered to the grain,
-    /// wherever that lives then, and is given up as
-    /// [refused](Loss::Refused) once its time ran out.
+    /// wherever that lives then, and is given up as [full](Loss::Full) if its
+    /// time runs out before anything else keeps it back.
     Full,
     /// The peer cannot be reached right now: the frame certainly never
     /// arrived, and is sent again.
@@ -570,7 +570,7 @@ pub struct Aftermath<B, P> {
     /// A request that certainly never reached its peer, or that a fenced
     /// peer refused, to deliver again wherever its grain lives once this
     /// long passed, until its time runs out; or one whose grain is full,
-    /// with [`Loss::Refused`], to deliver again once it is its turn. It names
+    /// with [`Loss::Full`], to deliver again once it is its turn. It names
     /// the peer, the frame, as the silo [retries](Retry) it, how long to wait,
     /// and what to report of a frame whose time ran out first.
     pub retry: Option<(P, Frame<B, P>, Duration, Loss)>,
@@ -589,7 +589,7 @@ impl Fate {
     /// never have received a request, so that the next one asks the
     /// directory. A call or one-way message whose grain is full there is
     /// retried as well, once it is its turn among those that wait for that
-    /// grain, and given up as [refused](Loss::Refused) once its time ran out.
+    /// grain, and given up as [full](Loss::Full) once its time ran out.
     /// Any other request `to` declined is given up as refused at once, and one
     /// that may have arrived as [lost](Loss::Lost).
     ///
@@ -624,9 +624,10 @@ impl Fate {
                 (Some(Duration::ZERO), Loss::Unreachable)
             }
             Self::Full if matches!(header.kind, Kind::Send | Kind::Call(_)) => {
-                (Some(Duration::ZERO), Loss::Refused)
+                (Some(Duration::ZERO), Loss::Full)
             }
-            Self::Declined | Self::Full | Self::Fenced(_) => (None, Loss::Refused),
+            Self::Full => (None, Loss::Full),
+            Self::Declined | Self::Fenced(_) => (None, Loss::Refused),
             Self::Unreachable | Self::Gone | Self::Unknown => (None, Loss::Lost),
         };
         if self == Self::Gone || (self == Self::Unknown && for_grain) {
@@ -736,9 +737,14 @@ pub enum Loss {
     /// The frame's key, message or continuation could not be decoded, or
     /// the silo sending the message could not encode it.
     Undecodable,
+    /// Its grain's open mailbox, or the persistent channel that was to keep it,
+    /// had no room for it until its time ran out, or it was still in line for
+    /// room at that grain then. Nothing else kept it back after that. A silo
+    /// that is too busy itself [refuses](Self::Refused) it instead.
+    Full,
     /// The grain could not take it, so its turn never began. Its silo may
-    /// not host it, no activation could start, it found no room or no next
-    /// activation in time, its deadline passed first, or it wrote to a
+    /// not host it or be too busy for it, no activation could start, it found
+    /// no next activation in time, its deadline passed first, or it wrote to a
     /// stateless grain. See [giving up](crate::link#giving-up).
     Refused,
     /// It was forwarded as often as the silo allows, chasing a grain that
@@ -792,6 +798,7 @@ impl Loss {
 impl From<Loss> for CallError {
     fn from(loss: Loss) -> Self {
         match loss {
+            Loss::Full => Self::Refused(Refusal::Full),
             Loss::Unserved
             | Loss::Undecodable
             | Loss::Refused
@@ -843,7 +850,7 @@ pub struct Retry<B, P> {
     /// for a drain.
     pub wait: Duration,
     /// Why the frame is given up when its time runs out before `wait`
-    /// passed. [`Loss::Refused`] for one whose grain is full, and
+    /// passed. [`Loss::Full`] for one whose grain is full, and
     /// [`Loss::Fenced`] or [`Loss::Drained`] for one that was kept back.
     pub loss: Loss,
     /// Whether a drain is known to leave the grain without a host, which the
@@ -896,10 +903,11 @@ pub enum Allow<P> {
     End {
         /// The call.
         call: CallId<P>,
-        /// Whether its time ran out, so that whoever made it hears that it
-        /// was refused, rather than nobody waiting for it any more. One-way
-        /// messages are reported then.
-        expired: bool,
+        /// Why it is refused, if its time ran out: [`Refusal::Full`] when it
+        /// was in line at its grain or was offered to it in vain. Whoever made
+        /// it hears so, and one-way messages are reported. `None` when nobody
+        /// waits for it any more.
+        expired: Option<Refusal>,
     },
     /// The grain wants to hear when this instant of the silo's clock comes.
     Wake(Duration),
@@ -1137,7 +1145,7 @@ mod tests {
                 lost,
                 retry,
             } = aftermath(Fate::Full, sent.clone());
-            let retried = Some((PEER, sent, Duration::ZERO, Loss::Refused));
+            let retried = Some((PEER, sent, Duration::ZERO, Loss::Full));
             assert_eq!(retry, retried, "{kind:?}");
             assert_eq!((forget, unanswered, lost), (None, None, None), "{kind:?}");
         }
@@ -1156,7 +1164,7 @@ mod tests {
             ),
             (Fate::Unreachable, CallError::Refused(Refusal::Other), false),
             (Fate::Gone, CallError::Refused(Refusal::Other), true),
-            (Fate::Full, CallError::Refused(Refusal::Other), false),
+            (Fate::Full, CallError::Refused(Refusal::Full), false),
             (Fate::Declined, CallError::Refused(Refusal::Other), false),
             (Fate::Unknown, CallError::NoReply, true),
         ] {
@@ -1231,7 +1239,11 @@ mod tests {
             let sent = frame(kind, None, Some(ORIGIN));
             let full = aftermath(Fate::Full, sent.clone());
             assert_eq!((&full.retry, &full.forget), (&None, &None), "{kind:?}");
-            assert_eq!(full, aftermath(Fate::Declined, sent), "{kind:?}");
+            let mut declined = aftermath(Fate::Declined, sent);
+            if let Some(lost) = &mut declined.lost {
+                lost.loss = Loss::Full;
+            }
+            assert_eq!(full, declined, "{kind:?}");
         }
     }
 
@@ -1309,11 +1321,7 @@ mod tests {
             Loss::Refused,
             CallError::Refused(Refusal::Other),
         ),
-        (
-            Fate::Full,
-            Loss::Refused,
-            CallError::Refused(Refusal::Other),
-        ),
+        (Fate::Full, Loss::Full, CallError::Refused(Refusal::Full)),
         (Fate::Unknown, Loss::Lost, CallError::NoReply),
     ];
 
@@ -1458,8 +1466,11 @@ mod tests {
     }
 
     #[test]
-    fn only_a_lost_request_may_have_run() {
-        let never_ran = [
+    fn only_a_lost_or_held_request_may_have_run_and_only_a_full_grain_says_so() {
+        let full = CallError::Refused(Refusal::Full);
+        assert_eq!(CallError::from(Loss::Full), full);
+        assert!(full.never_ran());
+        for loss in [
             Loss::Unserved,
             Loss::Undecodable,
             Loss::Refused,
@@ -1467,15 +1478,14 @@ mod tests {
             Loss::Unreachable,
             Loss::Fenced,
             Loss::Drained,
-        ];
-        for loss in never_ran {
-            assert_eq!(
-                CallError::from(loss),
-                CallError::Refused(Refusal::Other),
-                "{loss:?}"
-            );
+        ] {
+            let error = CallError::from(loss);
+            assert!(error.never_ran(), "{loss:?}");
+            assert_ne!(error, full, "{loss:?}");
         }
-        assert_eq!(CallError::from(Loss::Lost), CallError::NoReply);
+        for loss in [Loss::Lost, Loss::Held] {
+            assert!(!CallError::from(loss).never_ran(), "{loss:?}");
+        }
     }
 
     #[test]

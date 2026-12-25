@@ -335,6 +335,13 @@
 //! - a link never confirmed taking it, and it may then still arrive, which
 //!   [`Undelivered::error`](teatro::messaging::Undelivered::error) tells.
 //!
+//! That method also tells a mailbox that stayed full from the other reasons,
+//! as [`Refusal::Full`](teatro::Refusal::Full), and so does the
+//! [`Loss`](crate::Loss) of what was given up later, as
+//! [`Loss::Full`](crate::Loss::Full). Either names what kept the message back
+//! last: a grain that was full and is then fenced did not refuse it for want of
+//! room.
+//!
 //! A message to a virtual grain first asks for the grain's activation and then
 //! waits for room in its mailbox, so a busy activation slows only its own
 //! senders. An idle activation closes its mailbox, handles what was queued and

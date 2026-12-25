@@ -27,7 +27,9 @@
 //! - **Refusals.** A call ends with [`CallError::Refused`], or comes back as
 //!   [`Undelivered`] with it, only when its turn certainly never started and
 //!   never will, whichever silos it passed through. When the runtime cannot
-//!   tell, the call got no reply.
+//!   tell, the call got no reply. It is [`Refusal::Full`] only when the grain,
+//!   or the persistent channel that keeps its messages, was last known to have
+//!   no room for it.
 //! - **Time to live.** What is left of [`Message::TTL`] goes down while a
 //!   request waits, on the monotonic clock of its silo. A link bounds the
 //!   transit of a frame by it. The receiving silo counts on from what was left
@@ -40,6 +42,7 @@
 //!
 //! [`CallError::NoReply`]: crate::messaging::CallError::NoReply
 //! [`CallError::Refused`]: crate::messaging::CallError::Refused
+//! [`Refusal::Full`]: crate::messaging::Refusal::Full
 //! [`Message::TTL`]: crate::grain::Message::TTL
 //! [`Undelivered`]: crate::messaging::Undelivered
 

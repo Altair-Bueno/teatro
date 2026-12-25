@@ -13,6 +13,7 @@ use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
 
+use futures_util::TryFutureExt as _;
 use futures_util::future::Either;
 use teatro::GrainInterface;
 use teatro::Handle;
@@ -54,6 +55,7 @@ use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::context::Cx;
 use crate::delivery::Delivery;
+use crate::delivery::Refusal;
 use crate::delivery::give_up;
 use crate::flavor::Carries;
 use crate::flavor::Flavor;
@@ -212,6 +214,7 @@ where
             } = seed;
             Envelope::internal(key, Run(activate(silo, of, inbox, lineage)).into())
         })
+        .map_err(Refusal::into_value)
     }
 
     /// Wait until the spawner took the activation `active` of `key`, and

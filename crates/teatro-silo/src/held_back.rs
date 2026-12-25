@@ -126,7 +126,8 @@ impl HeldBack {
                 self.last = Some(lapse_in);
                 Ok(lapse_in)
             }
-            Unrouted::Here(Declined::Busy | Declined::Full) => Err(Loss::Refused),
+            Unrouted::Here(Declined::Full) => Err(Loss::Full),
+            Unrouted::Here(Declined::Busy) => Err(Loss::Refused),
             Unrouted::Here(Declined::Unknown) => Err(Loss::Lost),
             Unrouted::Nowhere if !self.drained => Err(Loss::Unserved),
             Unrouted::Draining | Unrouted::Nowhere => {
@@ -233,11 +234,13 @@ mod tests {
             (HeldBack::default(), Loss::Refused),
             (HeldBack::known(false, Loss::Unreachable), Loss::Refused),
             (HeldBack::known(false, Loss::Refused), Loss::Refused),
+            (HeldBack::known(false, Loss::Full), Loss::Refused),
             (HeldBack::known(false, Loss::Fenced), Loss::Fenced),
             (HeldBack::known(true, Loss::Fenced), Loss::Fenced),
             (HeldBack::known(true, Loss::Drained), Loss::Drained),
             (HeldBack::known(true, Loss::Unreachable), Loss::Refused),
             (HeldBack::known(true, Loss::Refused), Loss::Refused),
+            (HeldBack::known(true, Loss::Full), Loss::Refused),
         ];
         for (begin, known) in begins {
             for order in orders(&answers, 5) {
@@ -351,6 +354,7 @@ mod tests {
                 let expected = answers.last().filter(|_| given_up).map(|last| match last {
                     Some(Unrouted::Nowhere) if !drain_known(answers) => Loss::Unserved,
                     Some(Unrouted::Here(Declined::Unknown)) => Loss::Lost,
+                    Some(Unrouted::Here(Declined::Full)) => Loss::Full,
                     Some(Unrouted::Silent) => names(answers).unwrap_or(Loss::Unreachable),
                     _ => names(answers).unwrap_or(Loss::Refused),
                 });

@@ -801,7 +801,7 @@ pub async fn calls_to_a_full_grain_elsewhere_are_refused_at_the_response_timeout
     let (called, waited, _) = called_while_busy::<H>(binding, 70).await;
     assert_eq!(
         called,
-        Err(CallError::Refused(Refusal::Other)),
+        Err(CallError::Refused(Refusal::Full)),
         "the call to the full grain"
     );
     assert!(
@@ -818,7 +818,7 @@ pub async fn calls_refused_by_a_full_grain_elsewhere_are_never_handled<H: Harnes
     let (called, _, total) = called_while_busy::<H>(binding, 71).await;
     assert_eq!(
         called,
-        Err(CallError::Refused(Refusal::Other)),
+        Err(CallError::Refused(Refusal::Full)),
         "the call to the full grain"
     );
     assert_eq!(total, Ok(2), "the refused call was handled");

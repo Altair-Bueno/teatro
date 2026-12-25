@@ -255,7 +255,7 @@ async fn fill(sender: &Site, turns: &mut Turns) -> Turn {
 }
 
 /// A one-way message for a grain that stays full is not acknowledged: its
-/// sender hears that it was refused, and it never runs.
+/// sender hears that there was no room, and it never runs.
 async fn full_grains_refuse(mut host: Receiver) {
     let mut sender = sender_to(&host.me).await;
     let running = fill(&sender, &mut host.turns).await;
@@ -271,7 +271,7 @@ async fn full_grains_refuse(mut host: Receiver) {
     hasty.losses.next().await;
     assert!(hasty.caller.post(InKept, KEY, 3).await);
     let lost = hasty.losses.next().await;
-    assert_eq!((lost.loss, lost.header.kind), (Loss::Refused, Kind::Send));
+    assert_eq!((lost.loss, lost.header.kind), (Loss::Full, Kind::Send));
     assert_eq!(lost.header.message, Fingerprint::message::<Pass>());
     assert_eq!(lost.origin, Some(hasty.me));
     running.pass();
@@ -312,7 +312,10 @@ async fn time_runs_out(mut host: Receiver) {
     let to = GrainId::<KeptApi>::new(KEY);
     assert!(sender.caller.0.post(&to, Fleeting(3)).await.is_ok());
     let lost = sender.losses.next().await;
-    assert!(matches!(lost.loss, Loss::Lost | Loss::Refused), "{lost:?}");
+    assert!(
+        matches!(lost.loss, Loss::Lost | Loss::Refused | Loss::Full),
+        "{lost:?}"
+    );
     assert_eq!(lost.header.message, Fingerprint::message::<Fleeting>());
     running.pass();
     assert_eq!(host.turns.next().await.pass(), 2);
