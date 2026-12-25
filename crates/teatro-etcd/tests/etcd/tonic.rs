@@ -3,12 +3,12 @@
 
 #![expect(clippy::unwrap_used, reason = "tests fail loudly")]
 
-use core::future::Future;
 use core::future::ready;
 use core::net::SocketAddr;
 use core::time::Duration;
 
 use bytes::Bytes;
+use duplicate::duplicate_item;
 use rstest::rstest;
 use serde::Deserialize;
 use serde::Serialize;
@@ -23,6 +23,9 @@ use teatro::GrainId;
 use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Query;
@@ -35,25 +38,33 @@ use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
+use teatro_etcd::EtcdCluster;
 use teatro_etcd::EtcdConfig;
 use teatro_etcd::EtcdDirectory;
+use teatro_etcd::Revoker;
 use teatro_fixtures::Etcd as EtcdServer;
+use teatro_fixtures::Patience;
 use teatro_fixtures::etcd;
 use teatro_postcard::Postcard;
 use teatro_silo::Boot;
 use teatro_silo::Client;
-use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
+use teatro_silo::Framed;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
+use teatro_silo::SharedRoute;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::part::SiloOf;
+use teatro_silo::part::StartConfig;
+use teatro_silo::part::Stored;
 use teatro_silo::shared;
+use teatro_silo::store::MemoryStores;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
 use teatro_tonic::Listener;
@@ -76,7 +87,7 @@ trait TallyApi {
     fn read() -> (u32, u32);
 }
 
-#[derive(Debug, Default, Clone, Dispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Dispatch, LocalDispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 struct Tally {
     count: u32,
@@ -90,45 +101,34 @@ impl Grain for Tally {
 
 impl Virtual for Tally {}
 
-impl<C: Send> Handle<Bump, C> for Tally {
+#[duplicate_item(Handler; [Handle]; [LocalHandle])]
+impl<C: Send> Handler<Bump, C> for Tally {
     fn handle(
         &mut self,
         Bump { by }: Bump,
         _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+    ) -> impl Future<Output = Result<u32, NoReply>> {
         self.count += by;
         ready(Ok(self.count))
     }
 }
 
-impl<C: Send> Handle<Activated, C> for Tally {
-    fn handle(
-        &mut self,
-        _: Activated,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+#[duplicate_item(Handler; [Handle]; [LocalHandle])]
+impl<C: Send> Handler<Activated, C> for Tally {
+    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.activations += 1;
         ready(Ok(()))
     }
 }
 
-impl<C: Send> Query<Read, C> for Tally {
-    fn query(
-        &self,
-        _: Read,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(u32, u32), NoReply>> + Send {
+#[duplicate_item(Reads; [Query]; [LocalQuery])]
+impl<C: Send> Reads<Read, C> for Tally {
+    fn query(&self, _: Read, _: &mut C) -> impl Future<Output = Result<(u32, u32), NoReply>> {
         ready(Ok((self.count, self.activations)))
     }
 }
 
-enum Grpc {}
-
-impl Cluster for Grpc {
-    type Codec = Postcard;
-    type Buffer = Bytes;
-    type Peer = Peer;
-}
+type Grpc = Framed<Postcard, Bytes, Peer>;
 
 type Dir = DirectoryApi<Bytes, Peer>;
 type Etcd = EtcdDirectory<Bytes, Peer, Postcard>;
@@ -297,8 +297,9 @@ async fn pair(etcd: Option<EtcdServer>, left_hosts: bool, right_hosts: bool) -> 
     })
 }
 
-async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
+async fn ask<S, M>(client: Client<S>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
+    S: SharedRoute<TallyApi> + Silo<Cluster = Grpc>,
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     TallyApi: Accepts<M> + Decodes<M>,
 {
@@ -309,7 +310,10 @@ where
     awaiting.reply().await
 }
 
-async fn holder(client: Client<Node>, key: u32) -> Option<Peer> {
+async fn holder<S>(client: Client<S>, key: u32) -> Option<Peer>
+where
+    S: SharedRoute<Dir> + Silo<Cluster = Grpc>,
+{
     let encoded = Bytes::from(postcard::to_allocvec(&key).unwrap());
     let locate = Locate::new(Fingerprint::interface::<TallyApi>(), 1, encoded);
     let awaiting = client
@@ -389,4 +393,91 @@ async fn drained_silos_hand_their_grains_over(#[future(awt)] etcd: Option<EtcdSe
     assert_eq!(ask(left, key, Bump { by: 1 }).await, Ok(5));
     assert_eq!(ask(left, key, Read).await, Ok((5, 2)));
     assert_eq!(holder(left, key).await, Some(pair.left.me.clone()));
+}
+
+teatro_silo::silo! {
+    struct Joined on Tokio in EtcdCluster<Postcard, Bytes, Peer, TonicLink, Listener> {
+        tallies: stored TallyApi as Tally in MemoryStores,
+    }
+}
+
+/// A silo that joined with one call, its address, and what ends its lease in
+/// etcd.
+async fn joined(
+    server: &EtcdServer,
+    config: ClusterConfig,
+) -> (Running<SiloOf<Joined>>, Peer, Revoker) {
+    let binding = Tokio::current().unwrap();
+    let seed = teatro_tokio::seed().unwrap();
+    let etcd = EtcdConfig::builder()
+        .endpoints(vec![server.endpoint().to_owned()])
+        .build();
+    let links = teatro_tonic::listen(&tonic_config(), seed).unwrap();
+    let cluster = teatro_etcd::join(links, &binding, Postcard, seed, config, &etcd)
+        .await
+        .unwrap();
+    let (me, revoker) = (cluster.me.clone(), cluster.directory.revoker());
+    let node = Joined {
+        cluster,
+        tallies: Stored::new(MemoryStores),
+    };
+    let silo = SiloConfig::builder()
+        .response_timeout(Duration::from_secs(5))
+        .build();
+    let config = StartConfig::builder().silo(silo).build();
+    (node.start_with(binding, config).unwrap(), me, revoker)
+}
+
+/// Whether the address of `peer` can be listened on.
+fn is_free(peer: &Peer) -> bool {
+    let address = peer.endpoint.trim_start_matches("http://");
+    std::net::TcpListener::bind(address).is_ok()
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silos_join_with_one_call_and_stop_listening_once_drained(
+    #[future(awt)] etcd: Option<EtcdServer>,
+) {
+    let Some(server) = etcd else { return };
+    let (left, left_peer, _) = joined(&server, ClusterConfig::default()).await;
+    let (right, right_peer, _) = joined(&server, ClusterConfig::default()).await;
+
+    assert_eq!(ask(right.client(), 1, Bump { by: 2 }).await, Ok(2));
+    assert_eq!(ask(left.client(), 1, Bump { by: 3 }).await, Ok(5));
+    assert_eq!(holder(left.client(), 1).await, Some(right_peer.clone()));
+
+    assert!(!is_free(&right_peer));
+    assert!(right.drain(DrainConfig::default()).await.is_clean());
+    assert!(is_free(&right_peer), "a drained silo still listens");
+    // Each keeps its counts in its own memory.
+    assert_eq!(ask(left.client(), 1, Bump { by: 1 }).await, Ok(1));
+    assert_eq!(holder(left.client(), 1).await, Some(left_peer.clone()));
+    assert!(!is_free(&left_peer));
+    assert!(left.drain(DrainConfig::default()).await.is_clean());
+}
+
+/// The silo renews too rarely to learn it in time from a renewal.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silo_that_joined_with_one_call_watches_its_lease(
+    #[future(awt)] etcd: Option<EtcdServer>,
+) {
+    let Some(server) = etcd else { return };
+    let config = ClusterConfig::builder()
+        .lease(Duration::from_secs(600))
+        .renew_every(Duration::from_secs(200))
+        .build();
+    let (silo, _, revoker) = joined(&server, config).await;
+    let client = silo.client();
+    assert_eq!(ask(client, 1, Bump { by: 2 }).await, Ok(2));
+    assert_eq!(ask(client, 1, Read).await, Ok((2, 1)));
+    revoker.revoke().await.unwrap();
+    let fenced = Patience::builder()
+        .within(Duration::from_secs(20))
+        .every(Duration::from_millis(20))
+        .build()
+        .eventually(|| async { ask(client, 1, Read).await != Ok((2, 1)) })
+        .await;
+    assert!(fenced, "the silo did not hear that its lease ended");
 }

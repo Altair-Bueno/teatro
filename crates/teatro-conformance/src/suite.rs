@@ -391,6 +391,7 @@ macro_rules! conformance_tests {
         $crate::conformance_tests!(@starting $harness;
             lone_silos_run_no_task_to_find_grains_elsewhere,
             silos_without_room_for_an_activator_do_not_start,
+            silos_without_room_for_a_task_beside_them_do_not_start,
         );
     };
     ($harness:ty, queues) => {
@@ -666,6 +667,15 @@ macro_rules! conformance_tests {
             drains_wait_for_what_pinned_grains_queue,
             drains_past_their_window_report_what_pinned_grains_queue,
             drains_report_what_pinned_grains_send_after_they_counted,
+            drains_end_the_task_beside_their_silo_last,
+            drains_wait_for_the_task_beside_their_silo,
+            drains_wait_no_longer_than_they_may_for_a_task,
+            second_drains_find_the_task_beside_their_silo_ended,
+            drains_at_once_all_wait_for_the_task_beside_their_silo,
+            tasks_that_ended_hold_no_drain_up,
+            drains_cut_short_leave_the_task_beside_their_silo,
+            stops_drop_the_task_beside_their_silo_unasked,
+            tasks_beside_a_silo_that_is_not_drained_go_on,
             idle_silos_drain_cleanly,
             drains_wait_until_peers_took_what_links_carry,
             drains_send_again_what_peers_decline_meanwhile,

@@ -111,6 +111,8 @@ pub struct Running<S: Silo> {
     pub(super) retiring: Vec<Retire<S>>,
     pub(super) waits: Waits<S>,
     pub(super) fences: Vec<Fence<S>>,
+    /// Where the tasks beside the silo hear that they are to end.
+    pub(super) companions: Vec<Stopper<S>>,
 }
 
 /// How a [drain](Running::drain) ended: what stopping the process now would
@@ -184,6 +186,7 @@ impl<S: Silo> fmt::Debug for Running<S> {
             .field("retiring", &self.retiring.len())
             .field("drained", &self.waits.left.len())
             .field("fences", &self.fences.len())
+            .field("companions", &self.companions.len())
             .finish_non_exhaustive()
     }
 }
@@ -221,6 +224,7 @@ impl<S: Silo> Running<S> {
         let landed = call(&self.waits.landed, silo, until);
         let landed_again = call(&self.waits.landed, silo, until);
         let left = call(&self.waits.left, silo, until);
+        let companions = self.companions.clone();
         async move {
             #[cfg(feature = "tracing")]
             tracing::info!(target: crate::trace::CLUSTER, "silo draining");
@@ -285,7 +289,13 @@ impl<S: Silo> Running<S> {
             };
             let ((pinned, activators), drained) = join(looks, drained).await;
             let looks = pinned.into_iter().chain(activators);
-            let report = looks.fold(report.and(drained), Drained::and);
+            let mut report = looks.fold(report.and(drained), Drained::and);
+            // Turns that go on may still await replies, which a listener among
+            // the companions brings. What is unsaved or unwoken is lost
+            // already.
+            if !report.cut_short && report.unfinished == 0 {
+                report = report.and(crate::cluster::part(silo, companions, until).await);
+            }
             #[cfg(feature = "tracing")]
             if report.is_clean() {
                 tracing::info!(target: crate::trace::CLUSTER, "silo drained");
@@ -299,6 +309,12 @@ impl<S: Silo> Running<S> {
     /// [`drain`](Self::drain) the silo, then drop its grains and every other
     /// task it runs, and tell what that lost. Once this returns, the silo runs
     /// nothing, and its [`Binding`](crate::Binding) may run another silo.
+    ///
+    /// That includes the [tasks beside the
+    /// silo](crate::lifecycle#tasks-beside-the-silo): one that the drain left
+    /// running is dropped at its next `await`, maybe without having been asked
+    /// to end. What such a task started elsewhere, as with `tokio::spawn`, is
+    /// not the silo's, and goes on.
     ///
     /// Whoever still waits for a message hears what became of it. A message
     /// whose turn never began is refused, and one whose turn was cut off gets

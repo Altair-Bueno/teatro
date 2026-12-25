@@ -11,6 +11,16 @@
 //!
 //! # Join a cluster
 //!
+//! The crates with links and directories hand out a [`Membership`]: all a silo
+//! needs, opened by one call. [`shared::join`](crate::shared::join) or
+//! [`local::join`](crate::local::join) takes it and gives back the silo's [`Network`], and the
+//! silo's drain then ends the listener too. The first page of `teatro-nats`
+//! shows a whole silo, that of `teatro-etcd` one on gRPC and etcd. Any part can
+//! be your own, and [`Enters`] is there for a backend of another shape.
+//!
+//! What follows joins with the parts one by one, for a silo that wants to start
+//! its listener or handle its failures itself.
+//!
 //! The silo declares its [`Network`] and returns it from
 //! [`Silo::network`]. It also hosts a
 //! [spawner](teatro::system::spawn::SpawnApi), or it does not start:
@@ -209,8 +219,10 @@
 pub(crate) use calls::tests::Probe;
 
 mod calls;
+pub(crate) mod companion;
 mod ingress;
 mod lookup;
+pub(crate) mod membership;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -254,6 +266,13 @@ pub use calls::Sound;
 #[doc(hidden)]
 pub use calls::TimeOut;
 pub(crate) use calls::Waits;
+pub use companion::Accompanied;
+#[doc(hidden)]
+pub use companion::Accompanies;
+pub use companion::Companion;
+pub use companion::CompanionResult;
+pub(crate) use companion::Escort;
+pub(crate) use companion::part;
 use derive_where::derive_where;
 #[doc(hidden)]
 pub use ingress::Connects;
@@ -278,6 +297,12 @@ pub(crate) use ingress::undelivered;
 pub(crate) use lookup::Found;
 pub(crate) use lookup::found;
 pub use lookup::pick_advertiser;
+pub use membership::Backend;
+pub use membership::Enters;
+pub use membership::Framed;
+pub use membership::Joined;
+pub use membership::Linked;
+pub use membership::Membership;
 use teatro::Anywhere;
 use teatro::GrainInterface;
 use teatro::Message;

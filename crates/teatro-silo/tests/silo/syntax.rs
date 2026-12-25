@@ -78,4 +78,17 @@ teatro_silo::silo! {
     }
 }
 
+teatro_silo::silo! {
+    struct NoBackend on TokioLocal in {
+        hellos: pinned HelloApi => Hello,
+    }
+}
+
+teatro_silo::silo! {
+    struct TwoClusters on TokioLocal in Lan {
+        hellos: pinned HelloApi => Hello,
+        cluster: pinned NodesApi => Nodes,
+    }
+}
+
 fn main() {}

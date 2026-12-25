@@ -1,6 +1,6 @@
 # `silo!`, one handler trait, and silos that end
 
-How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 201 to 206 and 217 (two cores) build it; each stays there until it is built.
+How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 201 to 203, 205 and 217 (two cores) build what is left of it; each stays there until it is built.
 
 The owner decided the six points marked **decided**. The rest was settled from [vision.md](../vision.md) and may be changed until it is built.
 
@@ -10,8 +10,8 @@ The owner decided the six points marked **decided**. The rest was settled from [
 2. **Decided:** a silo is not leaked. It can be started, stopped and started again, and its memory comes back. (202)
 3. **Decided:** one handler trait and one query trait, written as `async fn`, instead of a `Send` and a local one. (201)
 4. **Decided:** a typed reference, the same outside a silo and inside a grain. (205)
-5. **Decided:** much less setup. A lone silo with a persistent channel names a codec and no network, and joining a cluster is one call for each backend. (204)
-6. **Decided:** a capability for blocking work, with a limit. On embassy it runs on the same thread, and its documentation says that this holds up everything there, lease renewals included. (206)
+5. **Decided:** much less setup. A lone silo with a persistent channel names a codec and no network, and joining a cluster is one call for each backend. (built)
+6. **Decided:** a capability for blocking work, with a limit. On embassy it runs on the same thread, and its documentation says that this holds up everything there, lease renewals included. (built)
 
 ## How it looks
 
@@ -47,14 +47,13 @@ Clustering:
 
 ```rust
 silo! {
-    struct Node on Tokio {
-        cluster: Nats<Postcard>,
+    struct Node on Tokio in NatsCluster<Postcard> {
         counters: stored CounterApi => Counter in NatsStore,
     }
 }
 
-let nats = Nats::join(client, Postcard, NatsConfig::default()).await?;
-let node = Node { counters: Stored::new(nats.store()), cluster: nats }.start(binding)?;
+let cluster = teatro_nats::join(client, &binding, Postcard, seed, NatsConfig::default()).await?;
+let node = Node { cluster, counters: Stored::new(store) }.start(binding)?;
 ```
 
 A grain names no executor and no `Send`:
@@ -157,8 +156,8 @@ Built (210): see "The reply to a call may travel in the transport's own answer t
 
 Each piece lands alone, and `sweep` stays whole after each.
 
-1. Side by side: `silo!` over today's engine (203); a stop that ends every task (202).
-2. After `silo!`: the silo also makes the tasks of reminders, topics and channels, and carries what `LocalCallInto` sends on several threads (201). Then the reference inside a grain (205), and joining in one call (204).
+1. The rest of `silo!` over today's engine (203).
+2. After `silo!`: the silo also makes the tasks of reminders, topics and channels, and carries what `LocalCallInto` sends on several threads (201). Then the reference inside a grain (205).
 3. Crate by crate: remove the `Send` half of each grain (201).
 4. The binding's pointer instead of `&'static`, in about 465 places of `teatro-silo` alone (202). The largest and least certain piece.
 5. Delete the `Send` traits and give the local ones the plain names (201). It touches every crate, so nothing else runs beside it.
@@ -172,7 +171,7 @@ The two-core parts work on today's engine; a second silo that gives its memory b
 - **Run in a miniature of the engine**, which has no spawner grain, on stable Rust: points 1 to 4 and 6 together, on tokio, on one thread, and on embassy. 200 silos started, used and stopped on each, some with a turn that never ends; the heap did not grow over the last 180.
 - **Run in the real engine:** grains with only the local handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. `call_into`, reminders, topics and channels were not tried.
 - **Run in the real engine:** two silos on two threads as in the two-core case, over a pair of rings with four slots and the fixed directory. The second was started and drained three times, still leaked, and calls went both ways each time. It knew the other's run from a shared word instead of a greeting, and what is said above of its end was not run. Embassy's channels need room for as many calls as are made at once: with the default of 8, some of a first burst of 64 were refused.
-- **Not run:** the UART, joining in one call, the examples above as written.
+- **Not run:** the UART, the examples above as written.
 
 rustc can fail to prove a generic future `Send` ("implementation of `Send` is not general enough") when a type such as `Box<dyn FnOnce()>` is itself a type parameter there. Wrapping it in a struct cures it. The miniature met this; the engine has not so far.
 

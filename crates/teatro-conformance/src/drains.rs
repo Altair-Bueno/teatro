@@ -157,6 +157,7 @@ use super::time;
 use super::tuned_cluster;
 use super::watched_draining;
 
+pub(crate) mod companions;
 pub(crate) mod cuts;
 pub(crate) mod handover;
 pub(crate) mod ingress;
@@ -168,6 +169,15 @@ pub(crate) mod releasing;
 pub(crate) mod retiring;
 pub(crate) mod windows;
 
+pub use companions::drains_at_once_all_wait_for_the_task_beside_their_silo;
+pub use companions::drains_cut_short_leave_the_task_beside_their_silo;
+pub use companions::drains_end_the_task_beside_their_silo_last;
+pub use companions::drains_wait_for_the_task_beside_their_silo;
+pub use companions::drains_wait_no_longer_than_they_may_for_a_task;
+pub use companions::second_drains_find_the_task_beside_their_silo_ended;
+pub use companions::stops_drop_the_task_beside_their_silo_unasked;
+pub use companions::tasks_beside_a_silo_that_is_not_drained_go_on;
+pub use companions::tasks_that_ended_hold_no_drain_up;
 pub use last_silo::last_silos_give_up_outcomes_past_their_window;
 pub use last_silo::last_silos_hand_outcomes_to_their_grains;
 pub use last_silo::last_silos_that_drain_at_once_hand_over_outcomes;
@@ -779,12 +789,13 @@ const LEGS: u32 = 500;
 
 /// A pinned grain that keeps sending to itself, or two that send to each
 /// other, hold no drain up, but it reports the message they had as it
-/// returned.
+/// returned. It leaves the task beside the silo running, through which their
+/// replies come, to a drain after their last message.
 pub async fn drains_report_what_pinned_grains_send_after_they_counted<H: Harness>(
     binding: H::Binding,
 ) {
     for there in [HERE, THERE] {
-        let mut port = Port::open(binding.clone());
+        let (mut port, mut pings) = Port::serving(binding.clone());
         let mut releases = Vec::new();
         let mut onward = None;
         for leg in (1..=LEGS).rev() {
@@ -811,6 +822,18 @@ pub async fn drains_report_what_pinned_grains_send_after_they_counted<H: Harness
         assert!(!drained.cut_short, "sent to {there}: {drained:?}");
         assert!(drained.unfinished > 0, "sent to {there}: {drained:?}");
         assert!(!drained.is_clean(), "sent to {there}: {drained:?}");
+        assert!(pings.answered().await, "the drain ended the task");
+        assert!(!pings.asked(), "the drain asked the task to end");
+
+        // The turns still to come wait for nobody then.
+        drop(releases);
+        let drained = || async {
+            let drained = port.running.drain(DrainConfig::default()).await;
+            drained.is_clean()
+        };
+        assert!(eventually(&binding, drained).await, "no drain was clean");
+        assert!(pings.asked(), "nobody asked the task to end");
+        assert!(!pings.answered().await, "the task goes on");
     }
 }
 

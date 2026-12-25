@@ -179,6 +179,8 @@ pub mod reexport {
     pub use teatro::GrainInterface;
     pub use teatro::Interfaces;
     pub use teatro::runtime::Also;
+    pub use teatro::system::DirectoryApi;
+    pub use teatro::system::LinkApi;
     pub use teatro::system::ScanApi;
     pub use teatro::system::SetReminderApi;
     pub use teatro::system::SpawnApi;
@@ -322,9 +324,15 @@ pub use clock::WakeAt;
 #[doc(hidden)]
 pub use cluster::Abandoned;
 #[doc(hidden)]
+pub use cluster::Accompanied;
+#[doc(hidden)]
+pub use cluster::Accompanies;
+#[doc(hidden)]
 pub use cluster::Answer;
 #[doc(hidden)]
 pub use cluster::Awaits;
+#[doc(hidden)]
+pub use cluster::Backend;
 #[doc(hidden)]
 pub use cluster::Board;
 #[doc(hidden)]
@@ -342,11 +350,17 @@ pub use cluster::ClusterConfig;
 #[doc(hidden)]
 pub use cluster::CodecOf;
 #[doc(hidden)]
+pub use cluster::Companion;
+#[doc(hidden)]
+pub use cluster::CompanionResult;
+#[doc(hidden)]
 pub use cluster::Connects;
 #[doc(hidden)]
 pub use cluster::Decoder;
 #[doc(hidden)]
 pub use cluster::Directory;
+#[doc(hidden)]
+pub use cluster::Enters;
 #[doc(hidden)]
 pub use cluster::Expect;
 #[doc(hidden)]
@@ -354,19 +368,27 @@ pub use cluster::Forget;
 #[doc(hidden)]
 pub use cluster::FrameSize;
 #[doc(hidden)]
+pub use cluster::Framed;
+#[doc(hidden)]
 pub use cluster::GivenBack;
 #[doc(hidden)]
 pub use cluster::Ingress;
 #[doc(hidden)]
 pub use cluster::Ingresses;
 #[doc(hidden)]
+pub use cluster::Joined;
+#[doc(hidden)]
 pub use cluster::Joining;
 #[doc(hidden)]
 pub use cluster::Landed;
 #[doc(hidden)]
+pub use cluster::Linked;
+#[doc(hidden)]
 pub use cluster::Links;
 #[doc(hidden)]
 pub use cluster::Load;
+#[doc(hidden)]
+pub use cluster::Membership;
 #[doc(hidden)]
 pub use cluster::Network;
 #[doc(hidden)]
@@ -649,11 +671,12 @@ pub use teatro::system::Undeliverable;
 /// ```
 ///
 /// [`SiloOf<Node>`](part::SiloOf) names the silo that `Node` becomes, as in
-/// `Client<SiloOf<Node>>`. The silo stands alone: write one of a cluster by
-/// hand, as [the module `silo`](mod@silo) shows, and also one with topics,
-/// reminders or persistent channels, or one that implements a hook of
-/// [`Silo`]. Without [`Silo::undelivered`] nobody hears of a one-way message
-/// that the silo gives up, such as one that expired in a mailbox.
+/// `Client<SiloOf<Node>>`. The silo stands alone unless it says
+/// [which cluster it is in](#a-cluster). Write one by hand, as
+/// [the module `silo`](mod@silo) shows, for topics, reminders or persistent
+/// channels, or to implement a hook of [`Silo`]. Without [`Silo::undelivered`]
+/// nobody hears of a one-way message that the silo gives up, such as one that
+/// expired in a mailbox.
 ///
 /// # Fields
 ///
@@ -695,9 +718,9 @@ pub use teatro::system::Undeliverable;
 ///   its fields stay on them, and `#[cfg(..)]` removes a field from the silo
 ///   too.
 ///
-/// A silo alone has no other silo to send to, so a call to a `remote` field
-/// ends in [`Refused`](teatro::messaging::CallError::Refused). The field is for a grain
-/// that asks for a route its silo has no use for.
+/// A silo that stands alone has no other silo to send to, so a call to a
+/// `remote` field ends in [`Refused`](teatro::messaging::CallError::Refused). There, the field is for
+/// a grain that asks for a route its silo has no use for.
 ///
 /// # The binding
 ///
@@ -748,6 +771,28 @@ pub use teatro::system::Undeliverable;
 /// `Send`. The compiler names the grain and the value where it is not. To send
 /// the outcome of a call to a grain, use [`CallInto`](teatro::messaging::CallInto) there:
 /// `LocalCallInto` asks for a silo whose own tasks are local.
+///
+/// # A cluster
+///
+/// `in` after the binding names what joins the silo to a cluster, a
+/// [`Backend`] such as the `NatsCluster` of `teatro-nats` or
+/// a [`Membership`] of parts of your own:
+///
+/// ```ignore
+/// teatro_silo::silo! {
+///     pub struct Node on Tokio in NatsCluster<Postcard> {
+///         lamps: stored LampApi => Lamp in NatsStore<Postcard>,
+///     }
+/// }
+///
+/// let cluster = teatro_nats::join(nats, &binding, Postcard, seed, config).await?;
+/// let running = Node { cluster, lamps: Stored::new(store) }.start(binding)?;
+/// ```
+///
+/// The struct then has one more field, `cluster`, for a value of that type, and
+/// no grain's field may have that name. The silo returns its network, and
+/// routes the links and the directory, so that its grains can ask them too. Its
+/// drain also ends the [tasks of the backend](lifecycle#tasks-beside-the-silo).
 ///
 /// # Starting it
 ///

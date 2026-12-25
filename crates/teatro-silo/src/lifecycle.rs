@@ -168,15 +168,46 @@
 //! and no outcome follows. A send through a [persistent channel](crate::channel)
 //! is [kept](#kept-messages) instead, and runs once the silo starts again.
 //!
+//! ## Tasks beside the silo
+//!
+//! A task registered with [`shared::accompany`](crate::shared::accompany), as
+//! the listener and the upkeep of a
+//! [`Membership`](crate::cluster::Membership) are, starts after the grains. The
+//! drain asks it to end last of all, once grains, replies and the lease are
+//! gone, and waits for it: until the window passes, or without a window for a
+//! response timeout. One that still runs by then makes the drain
+//! [cut short](#cut-short). The drain does not abort it: drain again to wait
+//! for it once more, or [stop](#stopping-a-silo) the silo, which drops it.
+//! Where the binding has no room for a task, it never runs, and
+//! [`Boot::start`] says [`NotStarted::Refused`].
+//!
+//! - A drain that was cut short before that, or that left messages
+//!   [unfinished](#unfinished-messages), leaves the tasks running, since turns
+//!   that still run may await replies from peers. Drain again to end them, or
+//!   [stop](#stopping-a-silo) the silo. A pinned grain that always sends to
+//!   itself therefore keeps them running until a stop.
+//! - They also run on while the silo is [fenced](#after-a-fence), and when
+//!   [`Running`] is dropped.
+//! - One that ends with an error before the drain is logged, as an error of the
+//!   target `teatro::cluster` with the feature `tracing`, and the silo goes on
+//!   without it. To handle the error yourself, run that part on your own, as
+//!   [`Joining`](crate::cluster::Joining) lets you.
+//! - A panic in one ends the process, as [one in a grain](#when-a-grain-panics)
+//!   does.
+//!
 //! ## Messages a drain refuses
 //!
 //! Before it waits for pinned and stateless grains, the silo stops taking
 //! one-way messages from its peers for them, a
 //! [`CallInto`](teatro::messaging::CallInto) included, so that a busy peer
 //! cannot hold up the drain. Just before it returns, it refuses outcomes of
-//! calls too. Calls go on being served. A refused peer looks for another host,
-//! and its silo [hears](crate::silo::Silo::undelivered) of the message as lost
-//! when it finds none by the deadline.
+//! calls too. Calls go on being served. Once the drain ended the
+//! [tasks beside the silo](#tasks-beside-the-silo), a listener among them, peers
+//! no longer reach the silo, and it hears no replies from them, so calls
+//! between it and its peers fail, and [kept messages](#kept-messages) for grains
+//! elsewhere stay in the log. A refused peer looks for another host, and its
+//! silo [hears](crate::silo::Silo::undelivered) of the message as lost when it
+//! finds none by the deadline.
 //!
 //! **A silo that goes on running after a drain keeps refusing those messages
 //! for good**, also when the window passed, and when the future was dropped
@@ -287,6 +318,18 @@
 //! end with the silo: one whose turn was cut off, or whose call was refused as
 //! the silo stopped, stops waiting at its own response timeout, as
 //! [after a crash](#after-a-crash).
+//!
+//! The [tasks beside the silo](#tasks-beside-the-silo) go last. Those that the
+//! drain asked to end are gone by then, unless they outlasted its window. One
+//! that the drain left running goes on while the stop refuses what was left, so
+//! a listener still brings frames in, and the silo declines those it cannot
+//! hand on any more. Then the task is dropped at its next `await`. A frame that
+//! a dropped listener held and had not answered fares as after a crash.
+//!
+//! A task that is dropped may never have been asked to end. So let go of what
+//! it holds when its future is dropped, and not only once the silo
+//! [drained](crate::cluster::Accompanied::drained). What it started outside the
+//! silo's binding, as with `tokio::spawn`, goes on after the stop.
 //!
 //! A message on its way to another silo as the tasks end, on a link or about to
 //! be handed to one, may have arrived there or not: its caller hears `NoReply`,
@@ -440,8 +483,8 @@
 //!
 //! A panic in [`Silo::undelivered`], or in a loop run under
 //! [`fatal`](crate::binding::fatal), ends the process too.
-//! One that the grain catches itself does not, nor does one in a task beside
-//! the grains, which on tokio ends only that task.
+//! One that the grain catches itself does not, nor does one in a task that you
+//! spawned yourself, which on tokio ends only that task.
 //!
 //! [`Running::stop`]: crate::host::running::Running::stop
 //! [`Silo::undelivered`]: crate::silo::Silo::undelivered

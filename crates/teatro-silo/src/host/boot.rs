@@ -17,6 +17,7 @@ use crate::binding::Silo;
 use crate::channel::Routed;
 use crate::channel::Routing;
 use crate::cluster::BufferOf;
+use crate::cluster::Escort;
 use crate::cluster::PeerOf;
 use crate::cluster::Served;
 use crate::host::Asker;
@@ -41,6 +42,7 @@ pub struct Boot<S: Silo> {
     routing: Vec<Routing<S>>,
     channels: Vec<Channel<S>>,
     store_ends: Option<&'static str>,
+    companions: Vec<Escort<S>>,
 }
 
 /// Tells the activator of one interface that the peer given first found
@@ -130,6 +132,7 @@ impl<S: Silo> fmt::Debug for Boot<S> {
             .field("routing", &self.routing.len())
             .field("channels", &self.channels.len())
             .field("store_ends", &self.store_ends)
+            .field("companions", &self.companions.len())
             .finish()
     }
 }
@@ -169,6 +172,7 @@ impl<S: Silo> Boot<S> {
             routing: Vec::new(),
             channels: Vec::new(),
             store_ends: None,
+            companions: Vec::new(),
         }
     }
 
@@ -228,6 +232,11 @@ impl<S: Silo> Boot<S> {
         if self.store_ends.is_none() {
             self.store_ends = Some(interface);
         }
+    }
+
+    /// Run a task beside the silo, once everything else started.
+    pub(crate) fn accompany(&mut self, companion: Escort<S>) {
+        self.companions.push(companion);
     }
 
     /// The interfaces the silo sends to through its persistent channel, each
@@ -389,7 +398,9 @@ impl<S: Silo> Boot<S> {
     /// # Errors
     ///
     /// [`NotStarted::Refused`] when the binding could not take one of their
-    /// tasks; the grains started before it keep running. Any other
+    /// tasks; the grains, and the
+    /// [tasks beside the silo](crate::lifecycle#tasks-beside-the-silo), started
+    /// before it keep running, and nothing can drain them. Any other
     /// [`NotStarted`] says what the silo lacks to join its cluster, such as a
     /// [spawner](NotStarted::NoSpawner), to run its
     /// [persistent channel](crate::local::channel), or to host the
@@ -413,19 +424,25 @@ impl<S: Silo> Boot<S> {
         if let Some(channel) = self.channels.into_iter().next() {
             channel(silo, routed)?;
         }
+        let mut running = Running {
+            silo,
+            drains: self.drains,
+            retiring: self.retiring,
+            waits: self.waits,
+            fences,
+            companions: Vec::new(),
+        };
+        for companion in self.companions {
+            let stopper = companion(silo, running.fencer())?;
+            running.companions.push(stopper);
+        }
         #[cfg(feature = "tracing")]
         tracing::info!(
             target: crate::trace::CLUSTER,
             me = silo.network().map(|network| tracing::field::debug(network.me())),
             "silo started"
         );
-        Ok(Running {
-            silo,
-            drains: self.drains,
-            retiring: self.retiring,
-            waits: self.waits,
-            fences,
-        })
+        Ok(running)
     }
 }
 

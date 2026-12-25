@@ -75,3 +75,15 @@ error: expected `local`
    |
 77 |         hellos: pinned HelloApi => Hello on TokioLocal,
    |                                             ^^^^^^^^^^
+
+error: expected one of: `for`, parentheses, `unsafe`, `fn`, `extern`, identifier, `::`, `<`, `dyn`, square brackets, `*`, `&`, `!`, `impl`, `_`, lifetime
+  --> tests/silo/syntax.rs:82:39
+   |
+82 |     struct NoBackend on TokioLocal in {
+   |                                       ^
+
+error: the silo is in a cluster, and `cluster` is the field for what joins it: give this one another name
+  --> tests/silo/syntax.rs:90:9
+   |
+90 |         cluster: pinned NodesApi => Nodes,
+   |         ^^^^^^^

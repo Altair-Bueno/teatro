@@ -1,9 +1,9 @@
 //! The directory of a cluster, kept in a `JetStream` stream.
 //!
-//! A [`NatsDirectory`] tells which silo holds each grain. Each silo opens one,
-//! pins it and hands it to
-//! [`Joining::directory`](teatro_silo::Joining), as the
-//! [silo of the crate page](crate#a-silo) does.
+//! A [`NatsDirectory`] tells which silo holds each grain. Each silo opens one:
+//! [`join`](crate::join) does, together with links over NATS, and
+//! [the parts](crate#the-parts) of the crate page show it alone, for links of
+//! another kind.
 //!
 //! What any directory must do is told in [`teatro::system::directory`]. This
 //! page says what NATS makes different.

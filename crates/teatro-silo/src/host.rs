@@ -25,7 +25,8 @@
 //! | a topic                                       | [`topic`](crate::shared::topic)                                                        |
 //! | a topic whose items an outside source keeps   | [`sourced`](crate::shared::sourced)                                                    |
 //! | a persistent channel                          | [`channel`](crate::shared::channel)                                                    |
-//! | the silo's part in a cluster                  | [`network`](crate::shared::network)                                                    |
+//! | the silo's part in a cluster                  | [`join`](crate::shared::join), or [`network`](crate::shared::network) for its parts    |
+//! | a task that ends with the silo's drain        | [`accompany`](crate::shared::accompany)                                                |
 //!
 //! A silo with virtual or stateless grains, or in a cluster, needs a spawner.
 //!

@@ -47,6 +47,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Request;
 use tonic::Response;
 use tonic::Status;
+use tonic::server::NamedService;
 use tonic::transport::Server;
 use tonic::transport::server::Connected;
 use tonic_health::ServingStatus;
@@ -494,6 +495,14 @@ impl Listener {
             .serve_with_incoming_shutdown(accepted(TcpListenerStream::new(listener)), shutdown)
             .await
             .map_err(ServeError::Transport)
+    }
+}
+
+/// End the watches on what [`Listener::report_drains`] reports, which a server
+/// that stops would wait for. What it reported last still reaches them.
+pub(crate) async fn end_watches(mut reporter: HealthReporter) {
+    for service in ["", <LinkServer<Forwarder> as NamedService>::NAME] {
+        reporter.clear_service_status(service).await;
     }
 }
 

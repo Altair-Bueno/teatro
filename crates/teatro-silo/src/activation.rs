@@ -83,7 +83,9 @@ pub mod local {
     pub use crate::activation::virtual_grain::local::host_virtual;
     pub use crate::channel::local::channel;
     pub use crate::clock::local::clock;
+    pub use crate::cluster::companion::local::accompany;
     pub use crate::cluster::local::network;
+    pub use crate::cluster::membership::local::join;
     pub use crate::reminders::local::host_reminders;
     pub use crate::topic::local::hand_out;
     pub use crate::topic::local::sourced;
@@ -105,6 +107,8 @@ pub mod shared {
     pub use crate::activation::virtual_grain::shared::host_virtual;
     pub use crate::channel::shared::channel;
     pub use crate::clock::shared::clock;
+    pub use crate::cluster::companion::shared::accompany;
+    pub use crate::cluster::membership::shared::join;
     pub use crate::cluster::shared::network;
     pub use crate::reminders::shared::host_reminders;
     pub use crate::topic::shared::hand_out;

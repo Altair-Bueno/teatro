@@ -1,9 +1,10 @@
 //! Links between silos, over core NATS.
 //!
 //! The silos of a cluster need no address of their own: each only dials the
-//! NATS server. A silo binds a [`NatsListener`], which tells its [`Peer`]
-//! address, pins a [`NatsLink`] as its links, and serves the listener once it
-//! started.
+//! NATS server. [`join`](crate::join) opens the links together with a
+//! directory. One by one, a silo binds a [`NatsListener`], which tells its
+//! [`Peer`] address, pins a [`NatsLink`] as its links, and serves the listener
+//! once it started.
 //!
 //! What any link must do is told in [`teatro::system::link`]. This page says
 //! what NATS makes different.
@@ -25,11 +26,12 @@
 //! }
 //! ```
 //!
-//! Pin the link, and name it in the
+//! Put both in a [`Membership`](teatro_silo::cluster::Membership), which serves
+//! the listener until the silo drained, as [the parts](crate#the-parts) of the
+//! crate page do. Or pin the link, and name it in the
 //! [`Joining`](teatro_silo::Joining) of the silo. Once the silo started, spawn
 //! [`NatsListener::serve`], or [`NatsListener::serve_local`] when its grains
-//! stay on one thread, as the [silo of the crate page](crate#a-silo) does.
-//! Resolve its shutdown after
+//! stay on one thread. Resolve its shutdown after
 //! [draining](teatro_silo::lifecycle::Running::drain) the silo, whose last
 //! turns may still await replies. Silos hosting grains on any thread and those
 //! keeping them on one reach each other.

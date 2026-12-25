@@ -5,6 +5,7 @@ use core::fmt;
 use core::future::Future;
 use core::future::ready;
 use core::num::NonZeroUsize;
+use core::pin::Pin;
 use core::time::Duration;
 
 use futures_util::future::lazy;
@@ -20,12 +21,16 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
+use teatro_silo::Local;
 use teatro_silo::LocalTask;
 use teatro_silo::NotStarted;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Standalone;
+use teatro_silo::cluster::Accompanied;
+use teatro_silo::cluster::Companion;
+use teatro_silo::cluster::CompanionResult;
 use teatro_silo::local;
 
 use crate::Harness;
@@ -200,4 +205,41 @@ pub fn silos_without_room_for_an_activator_do_not_start<H: Harness>(
         );
         assert_eq!(start(TWO), Ok(()), "with room for both");
     })
+}
+
+/// Tells the test that it runs.
+struct Runs<B: Binding>(<B::Channels as Channels>::Sender<()>);
+
+impl<B: Binding, S: Silo> Companion<S, Local> for Runs<B> {
+    fn run(self, silo: Accompanied<S>) -> Pin<Box<dyn Future<Output = CompanionResult>>> {
+        Box::pin(async move {
+            let _test_gone = B::Channels::try_send(&self.0, ());
+            silo.drained().await;
+            Ok(())
+        })
+    }
+}
+
+/// A silo does not start when its binding has no room for a task beside it,
+/// which then never runs, and does with room for one more.
+pub async fn silos_without_room_for_a_task_beside_them_do_not_start<H: Harness>(
+    binding: H::Binding,
+) {
+    let refused = Err(NotStarted::Refused);
+    for (tasks, starts, runs) in [(ONE, refused, None), (TWO, Ok(()), Some(()))] {
+        let (binding, _slots) = Rationed::new(binding.clone(), tasks);
+        let (tells, mut told) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+        let mut boot = Boot::new();
+        local::accompany(&mut boot, Runs::<H::Binding>(tells));
+        let silo: &'static Booth<H::Binding> = Box::leak(Box::new(Booth {
+            binding,
+            config: SiloConfig::default(),
+            spawner: local::spawner(&mut boot, HostConfig::default()),
+            lenders: Host::nothing(),
+            ushers: Host::nothing(),
+        }));
+        assert_eq!(boot.start(silo).map(drop), starts, "room for {tasks}");
+        let ran = <H::Binding as Binding>::Channels::recv(&mut told).await;
+        assert_eq!(ran, runs, "room for {tasks}");
+    }
 }

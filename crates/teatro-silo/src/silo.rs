@@ -58,8 +58,8 @@
 //! ```
 //!
 //! [`silo!`](crate::silo!) writes all of this, and the start, from a list of the
-//! grains. It is the shorter way to a silo that stands alone and has no topics,
-//! reminders or persistent channels:
+//! grains. It is the shorter way to a silo without topics, reminders or
+//! persistent channels, alone or [in a cluster](crate::silo!#a-cluster):
 //!
 //! ```ignore
 //! teatro_silo::silo! {

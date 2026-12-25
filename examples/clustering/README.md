@@ -86,9 +86,9 @@ on the other silo.
 ## Read it
 
 [`src/main.rs`](src/main.rs) is all the code. Compare it with that of
-[`hello-world`](../hello-world/src/main.rs): the silo gains a network (links and
-a directory) and swaps the memory store for a NATS one, while the calls behind
-`greet` and `count` are the same.
+[`hello-world`](../hello-world/src/main.rs): the silo gains a network, which
+one call opens, and swaps the memory store for a NATS one, while the calls
+behind `greet` and `count` are the same.
 
 ## Try
 

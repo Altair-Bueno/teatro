@@ -17,34 +17,21 @@
 //! use bytes::Bytes;
 //! use serde::Deserialize;
 //! use serde::Serialize;
-//! use teatro::Dispatch;
+//! use teatro::LocalDispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::Handle;
-//! use teatro::grain::Query;
+//! use teatro::grain::LocalHandle;
+//! use teatro::grain::LocalQuery;
 //! use teatro::grain::Virtual;
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
-//! use teatro::system::spawn::SpawnApi;
+//! use teatro_etcd::EtcdCluster;
 //! use teatro_etcd::EtcdConfig;
-//! use teatro_etcd::EtcdDirectory;
 //! use teatro_postcard::Postcard;
-//! use teatro_silo::Boot;
-//! use teatro_silo::Client;
-//! use teatro_silo::Cluster;
 //! use teatro_silo::ClusterConfig;
 //! use teatro_silo::DrainConfig;
-//! use teatro_silo::Host;
-//! use teatro_silo::HostConfig;
-//! use teatro_silo::Joining;
-//! use teatro_silo::MemoryStores;
-//! use teatro_silo::Network;
-//! use teatro_silo::SendTask;
-//! use teatro_silo::Silo;
-//! use teatro_silo::SiloConfig;
-//! use teatro_silo::Stored;
-//! use teatro_silo::StoredConfig;
-//! use teatro_silo::shared;
+//! use teatro_silo::part::Stored;
+//! use teatro_silo::store::MemoryStores;
 //! use teatro_tokio::Tokio;
 //! use teatro_tonic::Listener;
 //! use teatro_tonic::Peer;
@@ -66,7 +53,7 @@
 //!     fn lit() -> bool;
 //! }
 //!
-//! #[derive(Clone, Default, Dispatch)]
+//! #[derive(Clone, Default, LocalDispatch)]
 //! pub struct Lamp(bool);
 //!
 //! impl Grain for Lamp {
@@ -76,57 +63,27 @@
 //!
 //! impl Virtual for Lamp {}
 //!
-//! impl<C: Send> Handle<Switch, C> for Lamp {
+//! impl<C> LocalHandle<Switch, C> for Lamp {
 //!     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
 //!         self.0 = on;
 //!         Ok(())
 //!     }
 //! }
 //!
-//! impl<C: Send> Query<Lit, C> for Lamp {
+//! impl<C> LocalQuery<Lit, C> for Lamp {
 //!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
 //!         Ok(self.0)
 //!     }
 //! }
 //!
-//! // What the cluster puts on the wire.
-//! enum Grpc {}
+//! // Links over gRPC and a directory in etcd.
+//! type Grpc = EtcdCluster<Postcard, Bytes, Peer, TonicLink, Listener>;
 //!
-//! impl Cluster for Grpc {
-//!     type Codec = Postcard;
-//!     type Buffer = Bytes;
-//!     type Peer = Peer;
-//! }
-//!
-//! struct Node {
-//!     binding: Tokio,
-//!     config: SiloConfig,
-//!     network: Network<Self>,
-//!     spawner: Host<SpawnApi<SendTask>, Self>,
-//!     lamps: Stored<Lamp, Self>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = Tokio;
-//!     type Cluster = Grpc;
-//!
-//!     fn binding(&self) -> &Tokio {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
-//!     }
-//!
-//!     fn network(&self) -> Option<&Network<Self>> {
-//!         Some(&self.network)
+//! teatro_silo::silo! {
+//!     struct Node on Tokio in Grpc {
+//!         lamps: stored LampApi => Lamp in MemoryStores,
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<SendTask> => spawner,
-//!     stored LampApi = Lamp => lamps,
-//! });
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn core::error::Error>> {
@@ -135,52 +92,21 @@
 //!     let etcd_config = EtcdConfig::builder()
 //!         .endpoints(vec!["http://127.0.0.1:2379".to_owned()])
 //!         .build();
-//!     let cluster = ClusterConfig::builder().build();
 //!     let binding = Tokio::new(Runtime::current());
 //!     let seed = teatro_tokio::seed().map_err(|error| error.to_string())?;
 //!
 //!     // Listen first: the address names this silo to the cluster.
-//!     let listener = Listener::bind(&settings, seed)?;
-//!     let me = listener.me().clone();
-//!     let mut boot = Boot::new();
-//!     listener.report_drains(&mut boot);
+//!     let links = teatro_tonic::listen(&settings, seed)?;
+//!     let config = ClusterConfig::default();
+//!     let cluster =
+//!         teatro_etcd::join(links, &binding, Postcard, seed, config, &etcd_config).await?;
 //!
-//!     let mut etcd = EtcdDirectory::<Bytes, _, _>::connect(
-//!         &me,
-//!         &binding,
-//!         Postcard,
-//!         seed,
-//!         &cluster,
-//!         &etcd_config,
-//!     )
-//!     .await?;
-//!     let lease_watch = etcd.lease_watch();
-//!     let links = TonicLink::new(me.clone(), &settings);
-//!     let joining = Joining {
-//!         me,
-//!         codec: Postcard,
-//!         seed,
-//!         config: cluster,
-//!         links: shared::pin_all(&mut boot, HostConfig::default(), links),
-//!         directory: shared::pin_all(&mut boot, HostConfig::default(), etcd),
-//!     };
-//!     let network = shared::network(&mut boot, joining);
-//!     let node: &'static Node = Box::leak(Box::new(Node {
-//!         network,
-//!         spawner: shared::spawner(&mut boot, HostConfig::default()),
-//!         lamps: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-//!         config: SiloConfig::default(),
-//!         binding,
-//!     }));
+//!     let node = Node { cluster, lamps: Stored::new(MemoryStores) };
+//!     // Serves the other silos from here on, until it drained.
+//!     let running = node.start(binding)?;
 //!
-//!     let running = boot.start(node)?;
-//!     // Serve the other silos, and stop taking grains if the lease is lost.
-//!     tokio::spawn(listener.serve(node, core::future::pending()));
-//!     let fencer = running.fencer();
-//!     tokio::spawn(lease_watch.run(move || fencer.fence()));
-//!
-//!     let client = Client::new(node);
-//!     client.grain::<LampApi>(1_u8).switch(true).await?;
+//!     let mut lamp = running.client().grain::<LampApi>(1_u8);
+//!     lamp.switch(true).await?;
 //!
 //!     // Stay a member for a while, so that the other silo can join.
 //!     tokio::time::sleep(Duration::from_secs(60)).await;
@@ -197,18 +123,32 @@
 //!
 //! # The pieces
 //!
+//! [`listen`] opens the links and their listener with one call. What it returns
+//! is a [`Linked`](teatro_silo::cluster::Linked), half of a
+//! [`Membership`](teatro_silo::cluster::Membership), and any directory
+//! completes it. One by one:
+//!
 //! - Bind a [`Listener`] first. It tells the silo's own address as a [`Peer`]:
 //!   the URI it answers at and a random incarnation, so that peers still
 //!   addressing an earlier run of the silo are refused.
 //! - Pin a [`TonicLink`] as the links of the silo, and name the silo with that
 //!   peer when it joins.
-//! - Once started, serve with [`Listener::serve`], or [`Listener::serve_local`]
-//!   when the grains stay on one thread. Silos of both kinds reach each other.
+//! - A silo that joins with a `Membership` serves its listener [until it
+//!   drained](teatro_silo::lifecycle#tasks-beside-the-silo), and reports its
+//!   drains. To do that yourself, spawn [`Listener::serve`] once the silo
+//!   started, or [`Listener::serve_local`] when the grains stay on one thread.
+//!   Silos of both kinds reach each other.
 //! - Clusters using these links carry [`Bytes`](bytes::Bytes) buffers between
 //!   peers.
 //! - The server also answers the gRPC health service, and
 //!   [`Listener::report_drains`] makes it report not serving while the silo
-//!   drains.
+//!   drains. A server that stops waits for the requests still open. When it
+//!   runs beside the silo, the drain first ends the watches on the health of
+//!   the server and of its link service, so only a client that watches a
+//!   service you added through [`Listener::health`] holds up the end of a
+//!   drain: until the drain's window ends, or for a response timeout when it
+//!   has none. So does a peer that vanished without closing its connection,
+//!   until [`keepalive`](TonicConfig::keepalive) finds out.
 //! - [`TonicConfig`] sets addresses, sizes and timeouts. How many one-way
 //!   messages may be on their way to a peer at once is
 //!   [`ClusterConfig::in_flight`](teatro_silo::ClusterConfig::in_flight).
@@ -311,6 +251,7 @@ extern crate alloc;
 
 mod config;
 mod link;
+mod membership;
 #[cfg(feature = "tls")]
 mod outside;
 mod server;
@@ -339,6 +280,7 @@ pub use config::Senders;
 pub use config::Tls;
 pub use config::TonicConfig;
 pub use link::TonicLink;
+pub use membership::listen;
 #[cfg(feature = "tls")]
 pub use outside::ClientCertificates;
 #[cfg(feature = "tls")]

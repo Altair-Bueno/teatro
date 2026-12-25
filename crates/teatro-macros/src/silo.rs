@@ -479,6 +479,8 @@ pub(crate) struct Description {
     generics: Generics,
     threads: Threads,
     binding: Type,
+    /// What joins it to a cluster, unless it stands alone.
+    backend: Option<Type>,
     fields: Vec<Field>,
 }
 
@@ -512,6 +514,12 @@ impl Parse for Description {
         input.parse::<Ident>()?;
         let threads = Threads::parse(input)?;
         let binding = input.parse()?;
+        let backend = if input.peek(Token![in]) {
+            input.parse::<Token![in]>()?;
+            Some(input.parse()?)
+        } else {
+            None
+        };
         let content;
         braced!(content in input);
         let fields = Punctuated::<Field, Token![,]>::parse_terminated(&content)?;
@@ -523,6 +531,7 @@ impl Parse for Description {
             generics,
             threads,
             binding,
+            backend,
             fields: fields.into_iter().collect(),
         })
     }
@@ -580,11 +589,99 @@ fn placed(krate: &Path, span: Span) -> TokenStream {
     tokens.collect()
 }
 
+/// The field of the description that joins the silo to its cluster.
+const CLUSTER: &str = "cluster";
+
+/// What a silo has beside its fields for the cluster it is in: next to nothing
+/// when it stands alone.
+#[derive(Default)]
+struct Joins<'a> {
+    /// What it gives as `Silo::Cluster`.
+    cluster: TokenStream,
+    /// The field of the silo, which holds what joining gave.
+    held: TokenStream,
+    /// The statement that joins, once the grains are hosted.
+    opened: TokenStream,
+    filled: TokenStream,
+    /// The method of `Silo` that gives its network.
+    network: TokenStream,
+    /// Those of the links and of the directory.
+    routes: Vec<Route<'a>>,
+}
+
+impl Joins<'_> {
+    /// Standing alone, where `krate` is the path of teatro-silo.
+    fn none(krate: &TokenStream) -> Self {
+        Self {
+            cluster: quote!(#krate::Standalone),
+            ..Self::default()
+        }
+    }
+
+    /// Joining with a value of the type `backend`.
+    fn with(backend: &Type, krate: &Path) -> Self {
+        let at = at(backend);
+        let krate = placed(krate, at);
+        let cluster = Ident::new(CLUSTER, Span::call_site());
+        let joined = Ident::new(CLUSTER, Span::mixed_site());
+        let carries = quote!(<#backend as #krate::cluster::Backend>::Cluster);
+        let of = quote! {
+            <<#carries as #krate::cluster::Cluster>::Buffer,
+             <#carries as #krate::cluster::Cluster>::Peer>
+        };
+        let route = |api, host| Route {
+            cfgs: Vec::new(),
+            api,
+            whole: None,
+            host,
+        };
+        Self {
+            held: quote_spanned!(at=> __joined: #krate::cluster::Joined<Self>,),
+            opened: quote_spanned! {at=>
+                let #joined = #krate::cluster::Enters::<Self::Silo, Self::Flavor>::enter(
+                    self.#cluster,
+                    boot,
+                );
+            },
+            filled: quote_spanned!(at=> __joined: #joined,),
+            network: quote_spanned! {at=>
+                fn network(
+                    &self,
+                ) -> ::core::option::Option<&#krate::cluster::Network<Self>> {
+                    ::core::option::Option::Some(&self.__joined.network)
+                }
+            },
+            routes: vec![
+                route(
+                    quote_spanned!(at=> #krate::reexport::LinkApi #of),
+                    quote!(__joined.links),
+                ),
+                route(
+                    quote_spanned!(at=> #krate::reexport::DirectoryApi #of),
+                    quote!(__joined.directory),
+                ),
+            ],
+            cluster: carries,
+        }
+    }
+}
+
 impl Description {
-    /// Refuse a second field of one interface. The compiler refuses one named
-    /// in two ways, as it alone knows that they are the same.
+    /// Refuse a second field of one interface, and one called as that of the
+    /// cluster is. The compiler refuses an interface named in two ways, as it
+    /// alone knows that they are the same.
     fn check(&self) -> syn::Result<()> {
-        let mut errors: Option<syn::Error> = None;
+        let taken = self
+            .fields
+            .iter()
+            .find(|field| self.backend.is_some() && field.name.unraw() == CLUSTER);
+        let mut errors = taken.map(|field| {
+            syn::Error::new(
+                field.name.span(),
+                "the silo is in a cluster, and `cluster` is the field for what joins it: \
+                 give this one another name",
+            )
+        });
         for (at, field) in self.fields.iter().enumerate() {
             let api = field.api.to_token_stream().to_string();
             let first = self.fields.iter().take(at).find(|first| {
@@ -616,6 +713,7 @@ impl Description {
             name,
             generics,
             binding,
+            backend,
             fields,
             ..
         } = self;
@@ -642,7 +740,18 @@ impl Description {
             whole: None,
             host: quote!(__base.spawner),
         };
+        let Joins {
+            cluster,
+            held: joined_held,
+            opened: joins,
+            filled: joined,
+            network,
+            routes: joined_routes,
+        } = backend
+            .as_ref()
+            .map_or_else(|| Joins::none(&on), |backend| Joins::with(backend, krate));
         let routes = core::iter::once(spawner)
+            .chain(joined_routes)
             .chain(fields.iter().flat_map(|field| field.routes(krate)))
             .map(|route| {
                 let (header, items) = (route.header(krate), route.items(krate));
@@ -654,15 +763,7 @@ impl Description {
                     }
                 }
             });
-        let tasks = fields.iter().map(|field| {
-            field.tasks(krate, &flavor, |made, task| {
-                quote_spanned! {field.blamed()=>
-                    impl #impl_generics #made for #silo #ty_generics #bounds {
-                        #task
-                    }
-                }
-            })
-        });
+        let tasks = self.tasks(&silo, &flavor);
         // What is wrong with none of the fields is wrong with the binding.
         Ok(quote_spanned! {bound=>
             #description
@@ -671,12 +772,13 @@ impl Description {
             const _: () = {
                 #vis struct #silo #generics #bounds {
                     __base: #on::part::Base<Self, #flavor>,
+                    #joined_held
                     #(#held,)*
                 }
 
                 impl #impl_generics #on::silo::Silo for #silo #ty_generics #bounds {
                     type Binding = #binding;
-                    type Cluster = #on::Standalone;
+                    type Cluster = #cluster;
 
                     fn binding(&self) -> &Self::Binding {
                         &self.__base.binding
@@ -685,11 +787,13 @@ impl Description {
                     fn config(&self) -> &#on::silo::SiloConfig {
                         &self.__base.config
                     }
+
+                    #network
                 }
 
                 #(#routes)*
 
-                #(#tasks)*
+                #tasks
 
                 impl #impl_generics #on::part::Description for #name #ty_generics #bounds {
                     type Flavor = #threads;
@@ -701,8 +805,10 @@ impl Description {
                         boot: &mut #on::lifecycle::Boot<Self::Silo>,
                     ) -> Self::Silo {
                         #(#opened)*
+                        #joins
                         #silo {
                             __base: base,
+                            #joined
                             #(#filled,)*
                         }
                     }
@@ -711,6 +817,21 @@ impl Description {
                 #starts
             };
         })
+    }
+
+    /// What makes the tasks of the grains on `silo`, whose flavor is `flavor`.
+    fn tasks(&self, silo: &Ident, flavor: &TokenStream) -> TokenStream {
+        let (impl_generics, ty_generics, bounds) = self.generics.split_for_impl();
+        let tasks = self.fields.iter().map(|field| {
+            field.tasks(&self.krate, flavor, |made, task| {
+                quote_spanned! {field.blamed()=>
+                    impl #impl_generics #made for #silo #ty_generics #bounds {
+                        #task
+                    }
+                }
+            })
+        });
+        quote!(#(#tasks)*)
     }
 
     /// The methods that start the silo.
@@ -774,6 +895,13 @@ impl Description {
         } = self;
         let bounds = &generics.where_clause;
         let params: Vec<_> = generics.type_params().map(|param| &param.ident).collect();
+        let cluster = self.backend.as_ref().map(|backend| {
+            let name = Ident::new(CLUSTER, Span::call_site());
+            quote! {
+                /// What joins the silo to its cluster.
+                #vis #name: #backend,
+            }
+        });
         let fields = self.fields.iter().map(|field| {
             let Field { attrs, name, .. } = field;
             let part = field.part(krate);
@@ -794,6 +922,7 @@ impl Description {
             #(#attrs)*
             #vis struct #name #generics #bounds {
                 #(#fields,)*
+                #cluster
             }
         }
     }

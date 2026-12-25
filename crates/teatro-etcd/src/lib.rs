@@ -2,8 +2,8 @@
 //!
 //! The directory of a cluster says which silo holds each grain, which silos
 //! can take one, and which silos are there. Pick this crate when your silos
-//! can all reach an etcd: hand an [`EtcdDirectory`] to
-//! [`Joining::directory`](teatro_silo::Joining) of each.
+//! can all reach an etcd: [`join`] completes the links of each, such as those
+//! of `teatro-tonic`, with an [`EtcdDirectory`].
 //!
 //! # A silo
 //!
@@ -14,32 +14,19 @@
 //!
 //! ```no_run
 //! use bytes::Bytes;
-//! use teatro::Dispatch;
+//! use teatro::LocalDispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::Handle;
+//! use teatro::grain::LocalHandle;
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
-//! use teatro::system::directory::DirectoryApi;
-//! use teatro::system::spawn::SpawnApi;
+//! use teatro_etcd::EtcdCluster;
 //! use teatro_etcd::EtcdConfig;
-//! use teatro_etcd::EtcdDirectory;
 //! use teatro_postcard::Postcard;
-//! use teatro_silo::Boot;
-//! use teatro_silo::Cluster;
 //! use teatro_silo::ClusterConfig;
 //! use teatro_silo::DrainConfig;
-//! use teatro_silo::Host;
-//! use teatro_silo::HostConfig;
-//! use teatro_silo::Joining;
-//! use teatro_silo::MemoryStores;
-//! use teatro_silo::Network;
-//! use teatro_silo::SendTask;
-//! use teatro_silo::Silo;
-//! use teatro_silo::SiloConfig;
-//! use teatro_silo::Stored;
-//! use teatro_silo::StoredConfig;
-//! use teatro_silo::shared;
+//! use teatro_silo::part::Stored;
+//! use teatro_silo::store::MemoryStores;
 //! use teatro_tokio::Tokio;
 //! use teatro_tonic::Listener;
 //! use teatro_tonic::Peer;
@@ -57,7 +44,7 @@
 //!     fn add(n: u32) -> u32;
 //! }
 //!
-//! #[derive(Clone, Default, Dispatch)]
+//! #[derive(Clone, Default, LocalDispatch)]
 //! struct Counter(u32);
 //!
 //! impl Grain for Counter {
@@ -67,120 +54,62 @@
 //!
 //! impl Virtual for Counter {}
 //!
-//! impl<C: Send> Handle<Add, C> for Counter {
+//! impl<C> LocalHandle<Add, C> for Counter {
 //!     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
 //!         self.0 += add.n;
 //!         Ok(self.0)
 //!     }
 //! }
 //!
-//! // How the silos of this cluster talk to each other.
-//! enum Lan {}
+//! // Links over gRPC and a directory in etcd.
+//! type Lan = EtcdCluster<Postcard, Bytes, Peer, TonicLink, Listener>;
 //!
-//! impl Cluster for Lan {
-//!     type Codec = Postcard;
-//!     type Buffer = Bytes;
-//!     type Peer = Peer;
-//! }
-//!
-//! type Directory = DirectoryApi<Bytes, Peer>;
-//!
-//! struct Node {
-//!     binding: Tokio,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<SendTask>, Self>,
-//!     counters: Stored<Counter, Self>,
-//!     directory: Host<Directory, Self>,
-//!     network: Network<Self>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = Tokio;
-//!     type Cluster = Lan;
-//!
-//!     fn binding(&self) -> &Tokio {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
-//!     }
-//!
-//!     fn network(&self) -> Option<&Network<Self>> {
-//!         Some(&self.network)
+//! teatro_silo::silo! {
+//!     struct Node on Tokio in Lan {
+//!         counters: stored CounterApi => Counter in MemoryStores,
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<SendTask> => spawner,
-//!     stored CounterApi = Counter => counters,
-//!     Directory => directory,
-//! });
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     // Drawn once for this start of this silo.
 //!     let seed = teatro_tokio::seed()?;
 //!     let tonic = TonicConfig::builder().bind("10.0.0.7:7000".parse()?).build();
-//!     let listener = Listener::bind(&tonic, seed)?;
-//!     let me = listener.me().clone();
-//!     let binding = Tokio::new(tokio::runtime::Handle::current());
-//!     let cluster = ClusterConfig::default();
 //!     let etcd = EtcdConfig::builder()
 //!         .endpoints(vec!["http://etcd:2379".to_owned()])
 //!         .build();
-//!     let mut directory = EtcdDirectory::<Bytes, Peer, _>::connect(
-//!         &me, &binding, Postcard, seed, &cluster, &etcd,
-//!     )
-//!     .await?;
-//!     let lease_watch = directory.lease_watch();
+//!     let binding = Tokio::new(tokio::runtime::Handle::current());
+//!     let links = teatro_tonic::listen(&tonic, seed)?;
+//!     let config = ClusterConfig::default();
+//!     let cluster = teatro_etcd::join(links, &binding, Postcard, seed, config, &etcd).await?;
 //!
-//!     let mut boot = Boot::new();
-//!     let host = HostConfig::default;
-//!     let links = shared::pin_all(&mut boot, host(), TonicLink::new(me.clone(), &tonic));
-//!     let directory = shared::pin_all(&mut boot, host(), directory);
-//!     let joining = Joining {
-//!         me,
-//!         codec: Postcard,
-//!         seed,
-//!         config: cluster,
-//!         links,
-//!         directory: directory.share().ok_or("the directory is not shared")?,
-//!     };
-//!     let network = shared::network(&mut boot, joining);
-//!     let silo: &'static Node = Box::leak(Box::new(Node {
-//!         binding,
-//!         config: SiloConfig::default(),
-//!         spawner: shared::spawner(&mut boot, host()),
-//!         counters: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-//!         directory,
-//!         network,
-//!     }));
-//!     let running = boot.start(silo)?;
-//!     let serving = tokio::spawn(listener.serve(silo, std::future::pending()));
-//!     // Stop the grains if etcd ends the lease of this silo.
-//!     let fencer = running.fencer();
-//!     tokio::spawn(lease_watch.run(move || fencer.fence()));
+//!     let node = Node { cluster, counters: Stored::new(MemoryStores) };
+//!     let running = node.start(binding)?;
 //!
 //!     tokio::signal::ctrl_c().await?;
 //!     let drained = running.drain(DrainConfig::default()).await;
 //!     if !drained.is_clean() {
 //!         eprintln!("the drain was not clean: {drained:?}");
 //!     }
-//!     serving.abort();
 //!     Ok(())
 //! }
 //! ```
 //!
 //! # The pieces
 //!
+//! What [`join`] returns is a [`Membership`](teatro_silo::cluster::Membership),
+//! whose fields are yours to replace: any links whose addresses the codec
+//! encodes go with this directory. To open the directory alone,
 //! [`EtcdDirectory::connect`] takes the lease of the silo and announces it,
 //! before the silo starts. Three handles may be taken from the directory
 //! before it moves into the silo:
 //!
-//! - [`lease_watch`](EtcdDirectory::lease_watch): run it on every silo. It
-//!   tells the silo at once that etcd ended its lease, so the silo stops its
-//!   grains. Without it the silo finds out at its next renewal.
+//! - [`lease_watch`](EtcdDirectory::lease_watch): run it on every silo, as one
+//!   that joined with [`join`]
+//!   [does](teatro_silo::lifecycle#tasks-beside-the-silo). To run it yourself,
+//!   leave `()` in its field. It tells the silo at once that etcd ended its
+//!   lease, so the silo stops its grains. Without it the silo finds out at its
+//!   next renewal.
 //! - [`publisher`](EtcdDirectory::publisher): tells the grains of the cluster
 //!   which silos join and leave, over the topic
 //!   [`Silos`](teatro::system::directory::Silos). Run it on every silo; one of
@@ -315,6 +244,7 @@ extern crate alloc;
 mod config;
 mod directory;
 mod members;
+mod membership;
 mod timer;
 
 #[cfg(feature = "tls")]
@@ -329,3 +259,5 @@ pub use directory::LeaseWatch;
 pub use directory::Presences;
 pub use directory::Publisher;
 pub use directory::Revoker;
+pub use membership::EtcdCluster;
+pub use membership::join;

@@ -29,6 +29,7 @@ mod link;
 mod local;
 mod log;
 mod members;
+mod membership;
 mod presence;
 mod reminders;
 mod senders;

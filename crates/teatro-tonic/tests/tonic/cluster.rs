@@ -73,6 +73,7 @@ use teatro::system::Transmit;
 use teatro::system::Undeliverable;
 use teatro_fixtures::eventually;
 use teatro_postcard::Postcard;
+use teatro_silo::Binding as _;
 use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
@@ -105,8 +106,10 @@ use teatro_tonic::TonicLink;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::sync::oneshot;
+use tonic::Streaming;
 use tonic::transport::Endpoint;
 use tonic_health::pb::HealthCheckRequest;
+use tonic_health::pb::HealthCheckResponse;
 use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
 
@@ -1308,6 +1311,69 @@ async fn health(address: &str, service: &str) -> Option<ServingStatus> {
         .await
         .ok()?;
     Some(checked.into_inner().status())
+}
+
+/// A silo whose server runs beside it, and a watch on the health of `service`,
+/// which is served.
+async fn watched(service: &str) -> (&'static Node, Running<Node>, Streaming<HealthCheckResponse>) {
+    let ear = listener();
+    ear.health()
+        .set_service_status("mine", tonic_health::ServingStatus::Serving)
+        .await;
+    let address = format!("http://{}", ear.local_addr().unwrap());
+    let (silo, mut boot) = node(ear.me().clone(), true, None);
+    shared::accompany(&mut boot, ear);
+    let running = boot.start(silo).unwrap();
+    let channel = Endpoint::from_shared(address).unwrap();
+    let asked = HealthCheckRequest {
+        service: service.to_owned(),
+    };
+    let watching = HealthClient::new(channel.connect().await.unwrap())
+        .watch(asked)
+        .await;
+    let mut watch = watching.unwrap().into_inner();
+    let told = watch.message().await.unwrap().unwrap();
+    assert_eq!(told.status(), ServingStatus::Serving);
+    (silo, running, watch)
+}
+
+/// A stop drops a listener that its cut-short drain never asked to end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watches_end_when_a_listener_is_dropped_unasked() {
+    let (silo, _running, mut watch) = watched("").await;
+    silo.binding().end().await;
+    let ended = async {
+        while watch.message().await?.is_some() {}
+        Ok::<_, tonic::Status>(())
+    };
+    let ended = tokio::time::timeout(RESPONSE_TIMEOUT, ended).await;
+    assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_that_watch_the_health_of_a_silo_hear_of_its_drain_and_do_not_hold_it_up() {
+    for service in ["", "teatro.link.v1.Link"] {
+        let (_, running, mut watch) = watched(service).await;
+        assert!(running.drain(DrainConfig::default()).await.is_clean());
+        let told = watch.message().await.unwrap().unwrap();
+        assert_eq!(told.status(), ServingStatus::NotServing);
+        assert!(
+            watch.message().await.unwrap().is_none(),
+            "the watch goes on"
+        );
+    }
+}
+
+/// Only the user knows what a service of theirs has left to tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_that_watch_a_service_of_the_users_hold_a_drain_up_until_its_window_ends() {
+    let (_, running, watch) = watched("mine").await;
+    let window = DrainConfig::builder()
+        .window(Some(Duration::from_millis(500)))
+        .build();
+    assert!(running.drain(window).await.cut_short);
+    drop(watch);
+    assert!(running.drain(DrainConfig::default()).await.is_clean());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
