@@ -10,35 +10,36 @@ use core::hash::Hash;
 use core::marker::PhantomData;
 
 use derive_where::derive_where;
+use duplicate::duplicate;
 use futures_util::StreamExt as _;
 use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::stream::FuturesUnordered;
 use teatro::Activation as _;
+use teatro::Anywhere;
 use teatro::CallError;
 use teatro::Caller;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::LocalCaller;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::Query;
 use teatro::Receives;
 use teatro::Remote;
 use teatro::Undelivered;
 use teatro::Virtual;
+use teatro::runtime::Encode;
 use teatro::system::Delivery;
 use teatro::system::Enlist;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
 use teatro::system::Roster;
 use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
@@ -51,24 +52,26 @@ use super::offer::Starts;
 use super::offer::addressee;
 use super::offer::confirmed;
 use super::offer::insist;
+use crate::activation::Activation;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
-use crate::binding::LocalTask;
 use crate::binding::Route;
 use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::cluster::Awaits;
+use crate::cluster::CodecOf;
 use crate::cluster::Sends;
 use crate::context::Cx;
+use crate::context::ask;
 use crate::delivery::Delivery as Sending;
 use crate::delivery::until;
 use crate::flavor;
 use crate::flavor::Crosses;
 use crate::flavor::Flavor;
 use crate::flavor::Job;
-use crate::flavor::Local;
 use crate::flavor::Makes;
+use crate::flavor::Moving;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::host::ChannelsOf;
@@ -106,7 +109,7 @@ pub enum Sourced {}
         deserialize = "J::Key: serde::Deserialize<'de>, R::Context: serde::Deserialize<'de>"
     ))
 )]
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Subscribers<T: Topic, J: GrainInterface, R: Delivery<T>, E = Enlists> {
     subscribers: Vec<(J::Key, R::Context)>,
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -326,11 +329,12 @@ impl<T: Topic, J: Receives<M>, M: Delivery<T>, E: 'static> Subscribers<T, J, M, 
 impl<T, S, J, M> LocalHandle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
     for Subscribers<T, J, M>
 where
-    T: Topic,
-    S: Silo,
+    T: Topic<Key: Hash>,
+    S: Route<StreamApi<T>>,
+    S::Flavor: Crosses<S> + flavor::Reaches<StreamApi<T>, S, Mail<StreamApi<T>, S>>,
     J: Receives<M>,
     M: Delivery<T>,
-    Cx<S, SubscribersApi<T, J, M>>: LocalCaller<StreamApi<T>, Enlist>,
+    Anywhere: Sends<S, StreamApi<T>, Enlist> + Awaits<S, StreamApi<T>, Enlist>,
 {
     async fn handle(
         &mut self,
@@ -340,34 +344,11 @@ where
         }: Subscribe<J::Key, M::Context>,
         cx: &mut Cx<S, SubscribersApi<T, J, M>>,
     ) -> Result<(), NoReply> {
-        let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
+        let (silo, deadline, stream) = (cx.silo(), cx.deadline(), cx.id().key().clone());
         let enlist = Enlist(SubscriberType::of::<T, J, M>());
-        replied(LocalCaller::call(cx, &stream, enlist)).await?;
-        self.subscribe(subscriber, context);
-        Ok(())
-    }
-}
-
-impl<T, S, J, M> Handle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
-    for Subscribers<T, J, M>
-where
-    T: Topic<Key: Send + Sync>,
-    S: Silo + Sync,
-    J: Receives<M> + GrainInterface<Key: Send>,
-    M: Delivery<T, Context: Send>,
-    Cx<S, SubscribersApi<T, J, M>>: Caller<StreamApi<T>, Enlist>,
-{
-    async fn handle(
-        &mut self,
-        Subscribe {
-            subscriber,
-            context,
-        }: Subscribe<J::Key, M::Context>,
-        cx: &mut Cx<S, SubscribersApi<T, J, M>>,
-    ) -> Result<(), NoReply> {
-        let stream = GrainId::<StreamApi<T>>::new(cx.id().key().clone());
-        let enlist = Enlist(SubscriberType::of::<T, J, M>());
-        replied(Caller::call(cx, &stream, enlist)).await?;
+        let asked =
+            Sending::<S::Flavor>::call::<S, StreamApi<T>, _>(silo, deadline, stream, enlist);
+        ask(asked).await?;
         self.subscribe(subscriber, context);
         Ok(())
     }
@@ -394,27 +375,6 @@ where
     }
 }
 
-impl<T, S, J, M> Handle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
-    for Subscribers<T, J, M, Sourced>
-where
-    T: Topic,
-    S: Silo,
-    J: Receives<M> + GrainInterface<Key: Send>,
-    M: Delivery<T, Context: Send>,
-{
-    fn handle(
-        &mut self,
-        Subscribe {
-            subscriber,
-            context,
-        }: Subscribe<J::Key, M::Context>,
-        _: &mut Cx<S, SubscribersApi<T, J, M>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.subscribe(subscriber, context);
-        ready(Ok(()))
-    }
-}
-
 impl<T, S, J, M, E> LocalHandle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
     for Subscribers<T, J, M, E>
 where
@@ -434,33 +394,15 @@ where
     }
 }
 
-impl<T, S, J, M, E> Handle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
-    for Subscribers<T, J, M, E>
-where
-    T: Topic,
-    S: Silo,
-    J: Receives<M> + GrainInterface<Key: Send>,
-    M: Delivery<T, Context: Send>,
-    E: 'static,
-{
-    fn handle(
-        &mut self,
-        Unsubscribe { subscriber }: Unsubscribe<J::Key>,
-        _: &mut Cx<S, SubscribersApi<T, J, M>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.unsubscribe(&subscriber);
-        ready(Ok(()))
-    }
-}
-
 impl<T, S, J, M, E> LocalQuery<Publish<T>, Cx<S, SubscribersApi<T, J, M>>>
     for Subscribers<T, J, M, E>
 where
     T: Topic<Item: Clone>,
-    S: Route<SpawnApi<LocalTask>>,
+    S: Silo,
+    S::Flavor:
+        Starts<S> + Makes<Delivering<S, T, J, M>, bool> + Makes<SharingOut<S::Flavor, S>, bool>,
     J: Receives<M>,
     M: Delivery<T>,
-    Local: Makes<Delivering<S, T, J, M>, bool>,
     E: 'static,
 {
     fn query(
@@ -468,25 +410,7 @@ where
         Publish(item): Publish<T>,
         cx: &mut Cx<S, SubscribersApi<T, J, M>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        self.publish::<Local, S>(&item, cx)
-    }
-}
-
-impl<T, S, J, M, E> Query<Publish<T>, Cx<S, SubscribersApi<T, J, M>>> for Subscribers<T, J, M, E>
-where
-    T: Topic<Item: Clone>,
-    S: SharedRoute<SpawnApi<SendTask>>,
-    J: Receives<M> + GrainInterface<Key: Send + Sync>,
-    M: Delivery<T, Context: Send + Sync>,
-    Shared: Makes<Delivering<S, T, J, M>, bool>,
-    E: 'static,
-{
-    fn query(
-        &self,
-        Publish(item): Publish<T>,
-        cx: &mut Cx<S, SubscribersApi<T, J, M>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.publish::<Shared, S>(&item, cx)
+        self.publish::<S::Flavor, S>(&item, cx)
     }
 }
 
@@ -508,21 +432,32 @@ where
     }
 }
 
-impl<T, S, J, M, E> Query<Roster<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
-    for Subscribers<T, J, M, E>
-where
-    T: Topic,
-    S: Silo,
-    J: Receives<M> + GrainInterface<Key: Send + Sync>,
-    M: Delivery<T, Context: Send + Sync>,
-    E: 'static,
-{
-    fn query(
-        &self,
-        _: Roster<J::Key, M::Context>,
-        _: &mut Cx<S, SubscribersApi<T, J, M>>,
-    ) -> impl Future<Output = Result<Vec<(J::Key, M::Context)>, NoReply>> + Send {
-        ready(Ok(self.subscribers.clone()))
+duplicate! {
+    [
+        mark      enlisting;
+        [Enlists] [
+            S: SharedRoute<StreamApi<T>>,
+            Anywhere: Sends<S, StreamApi<T>, Enlist> + Awaits<S, StreamApi<T>, Enlist>,
+        ];
+        [Sourced] [];
+    ]
+    impl<T, S, J, M> Makes<Activation<Subscribers<T, J, M, mark>, S>> for Shared
+    where
+        T: Topic<Key: Hash + Send + Sync, Item: Clone + Send + Sync>,
+        S: Silo<Flavor = Self>
+            + Route<SubscribersApi<T, J, M>, Mail = <SubscribersApi<T, J, M> as GrainInterface>::Request>
+            + SharedRoute<SubscribersApi<T, J, M>>
+            + SharedRoute<StoreApi<Subscribers<T, J, M, mark>>>
+            + SharedRoute<SpawnApi<SendTask>>,
+        J: Receives<M> + GrainInterface<Key: Send + Sync>,
+        M: Delivery<T, Context: Send + Sync>,
+        Self: Makes<Delivering<S, T, J, M>, bool>,
+        CodecOf<S>: Encode<()> + Encode<Vec<(J::Key, M::Context)>>,
+        enlisting
+    {
+        fn task(job: Activation<Subscribers<T, J, M, mark>, S>) -> SendTask {
+            Box::pin(Job::<Moving>::run(job))
+        }
     }
 }
 

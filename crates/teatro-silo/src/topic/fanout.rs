@@ -12,16 +12,15 @@ use derive_where::derive_where;
 use hashbrown::HashMap;
 use teatro::Activation as _;
 use teatro::Anywhere;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::GrainInterface;
 use teatro::InterfaceId;
 use teatro::LocalDispatch;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::Receives;
 use teatro::SiloOnly;
 use teatro::runtime::Encode;
@@ -42,7 +41,8 @@ use super::offer::Starts;
 use super::offer::addressee;
 use super::offer::confirmed;
 use super::offer::insist;
-use crate::binding::LocalTask;
+use crate::activation::PinnedLoop;
+use crate::backlog::Backlog;
 use crate::binding::Route;
 use crate::binding::SendTask;
 use crate::binding::Silo;
@@ -127,7 +127,7 @@ type Forward<T, S, F> =
 /// subscribers of types its fanout does not know, as their items would go
 /// nowhere.
 #[derive_where(Default)]
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Fanout<T: Topic, S: Silo, F: Flavor> {
     types: HashMap<Fingerprint, Forward<T, S, F>>,
 }
@@ -393,7 +393,7 @@ impl<T: Topic, S: Silo, F: Flavor> Fanout<T, S, F> {
     }
 }
 
-impl<T: Topic, S: Silo> LocalQuery<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, Local> {
+impl<T: Topic, S: Silo, F: Flavor> LocalQuery<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, F> {
     fn query(
         &self,
         Reaches(subscribers): Reaches,
@@ -403,20 +403,11 @@ impl<T: Topic, S: Silo> LocalQuery<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S
     }
 }
 
-impl<T: Topic, S: Silo> Query<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, Shared> {
-    fn query(
-        &self,
-        Reaches(subscribers): Reaches,
-        cx: &mut Cx<S, FanoutApi<T>>,
-    ) -> impl Future<Output = Result<bool, NoReply>> + Send {
-        ready(Ok(self.reaches(cx.silo(), subscribers)))
-    }
-}
-
-impl<T, S> LocalQuery<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, Local>
+impl<T, S, F> LocalQuery<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, F>
 where
     T: Topic<Item: Clone>,
-    S: Route<SpawnApi<LocalTask>>,
+    S: Silo,
+    F: Starts<S> + Makes<HandingOver<S, T>, bool>,
     CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
 {
     async fn query(&self, spread: Spread<T>, cx: &mut Cx<S, FanoutApi<T>>) -> Result<(), NoReply> {
@@ -426,15 +417,14 @@ where
     }
 }
 
-impl<T, S> Query<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, Shared>
+impl<T, S> Makes<PinnedLoop<Fanout<T, S, Self>, S>> for Shared
 where
     T: Topic<Key: Send + Sync, Item: Clone + Send>,
     S: SharedRoute<SpawnApi<SendTask>>,
     CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
+    Backlog<FanoutApi<T>, S, <FanoutApi<T> as GrainInterface>::Request>: Send,
 {
-    async fn query(&self, spread: Spread<T>, cx: &mut Cx<S, FanoutApi<T>>) -> Result<(), NoReply> {
-        let stream = cx.id().key().clone();
-        self.spread(cx.silo(), stream, spread).await;
-        Ok(())
+    fn task(job: PinnedLoop<Fanout<T, S, Self>, S>) -> SendTask {
+        Box::pin(Job::<Local>::run(job))
     }
 }
