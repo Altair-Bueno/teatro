@@ -127,9 +127,9 @@
 //!
 //! # On a silo written by hand
 //!
-//! A silo without [`silo!`](crate::silo!) can host with these parts too. A
-//! grain then needs [`Handle`](teatro::grain::Handle) alone, on
-//! several threads as well, and the silo says how to make its task:
+//! A silo without [`silo!`](crate::silo!) can host with these parts too. Its
+//! grains are written the same, for several threads as well, and the silo says
+//! how to make their tasks:
 //!
 //! ```
 //! use teatro::grain::{Grain, Handle};
