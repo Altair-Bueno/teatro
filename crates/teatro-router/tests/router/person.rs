@@ -1,6 +1,7 @@
 //! Messages that a person has to confirm: the caller waits for that, and
 //! nobody is asked twice about one message.
 
+use alloc::rc::Rc;
 use core::future::Future;
 use core::num::NonZeroU16;
 use core::pin::Pin;
@@ -483,7 +484,8 @@ async fn a_drain_does_not_wait_for_a_slow_person() {
     let mut bus = Bus::open(router(), forever()).await;
     let (given_up, person) = bus.prompt(8).await;
     let began = Instant::now();
-    let drain = pin!(bus.border.running.drain(DrainConfig::default()));
+    let running = Rc::clone(&bus.border.running);
+    let drain = pin!(running.drain(DrainConfig::default()));
     let mut drain: Draining<'_> = drain;
     let limit = router().plug_timeout;
     waits(&mut drain, limit.saturating_sub(Duration::from_millis(1))).await;

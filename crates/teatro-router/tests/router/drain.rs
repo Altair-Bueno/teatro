@@ -1,6 +1,7 @@
 //! A drain of the border silo leaves no peer without the answer to what the
 //! shards took from it, and lets nothing new in.
 
+use alloc::rc::Rc;
 use core::future::Future;
 use core::pin::Pin;
 use core::pin::pin;
@@ -128,7 +129,8 @@ async fn a_draining_shard_refuses_everything_new() {
     let mut border = border(RouterConfig::default());
     let held = border.post("a", Some("alice"), call(7, &Hold)).await;
     let mut seen = until_seen(&mut border, Hold::NAME).await;
-    let mut drain = pin!(border.running.drain(DrainConfig::default()));
+    let running = Rc::clone(&border.running);
+    let mut drain = pin!(running.drain(DrainConfig::default()));
     waits(&mut drain).await;
     let get = || call(7, &Get);
     assert_eq!(

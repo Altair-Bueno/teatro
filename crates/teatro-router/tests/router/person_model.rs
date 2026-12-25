@@ -4,6 +4,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::collections::VecDeque;
+use alloc::rc::Rc;
 use core::future::Future;
 use core::future::poll_fn;
 use core::mem::take;
@@ -697,7 +698,8 @@ impl Replay {
                 if self.drains.len() == 2 {
                     return false;
                 }
-                let drain = self.bus.border.running.drain(DrainConfig::default());
+                let running = Rc::clone(&self.bus.border.running);
+                let drain = async move { running.drain(DrainConfig::default()).await };
                 self.drains.push((Box::pin(drain), false));
                 let limit = self.model.now + PLUG;
                 self.model.limit.get_or_insert(limit);

@@ -1,6 +1,7 @@
 //! A border silo for the scenarios: counters inside the domain, the
 //! router's plugs and session shards, on a work-stealing tokio binding.
 
+use alloc::rc::Rc;
 use alloc::sync::Arc;
 use core::convert::Infallible;
 use core::future::Future;
@@ -442,7 +443,7 @@ pub struct Started {
     /// The silo.
     pub silo: &'static Edge,
     /// Drains the silo.
-    pub running: Running<Edge>,
+    pub running: Rc<Running<Edge>>,
     /// What reached a counter, in order.
     pub seen: mpsc::UnboundedReceiver<Seen>,
     /// Opens the gate of `hold` once per value.
@@ -843,7 +844,7 @@ fn start_on(
     let running = boot.start(silo);
     Started {
         silo,
-        running: running.unwrap(),
+        running: Rc::new(running.unwrap()),
         seen: seen_rx,
         gate,
         exports,

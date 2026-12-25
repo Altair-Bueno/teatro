@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+use alloc::rc::Rc;
 use alloc::sync::Arc;
 use core::pin::pin;
 use core::time::Duration;
@@ -364,7 +365,8 @@ async fn a_draining_border_answers_what_it_took_and_leaves_the_rest_to_another()
         &settings(&gate.trusted, Some(identity)),
         vec![gate.me.clone(), other.me.clone()],
     );
-    let mut drain = pin!(gate.border.running.drain(DrainConfig::default()));
+    let running = Rc::clone(&gate.border.running);
+    let mut drain = pin!(running.drain(DrainConfig::default()));
     let (probe, border) = (certificate(SEVEN), &gate.border);
     let refusing = eventually(|| async {
         let probed = border.post_as("probe", Some(verified(probe.clone())), call(7, &Get));
