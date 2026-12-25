@@ -24,7 +24,6 @@ use teatro::LocalCallInto;
 use teatro::LocalCaller;
 use teatro::LocalForKey;
 use teatro::LocalHandle;
-use teatro::LocalMessenger;
 use teatro::LocalOnSilo;
 use teatro::LocalQuery;
 use teatro::NextTo;
@@ -221,7 +220,8 @@ impl<B: Binding + SpawnLocal> LocalHandle<Poke, Cx<Kit<B>, CounterApi>> for Coun
         Poke { other }: Poke,
         cx: &mut Cx<Kit<B>, CounterApi>,
     ) -> Result<(), ()> {
-        LocalMessenger::send(cx, &GrainId::<CounterApi>::new(other), Add(1))
+        cx.grain::<CounterApi>(other)
+            .post(Add(1))
             .await
             .map_err(|_| ())
     }
@@ -248,16 +248,16 @@ impl<B: Binding + SpawnLocal> LocalHandle<Ring, Cx<Kit<B>, CounterApi>> for Coun
         cx: &mut Cx<Kit<B>, CounterApi>,
     ) -> Result<(), ()> {
         let me = *cx.id().key();
-        let to = GrainId::<CounterApi>::new(other);
+        let mut to = cx.grain::<CounterApi>(other);
         let refused = Err(CallError::Refused(Refusal::Other));
         self.report = Some(if back {
             let (other, back) = (me, false);
-            match LocalCaller::call(cx, &to, Ring { other, back }).await {
+            match to.request(Ring { other, back }).await {
                 Ok(ringing) => ringing.await.map(|()| 0),
                 Err(_) => refused,
             }
         } else {
-            match LocalCaller::call(cx, &to, Get).await {
+            match to.request(Get).await {
                 Ok(asking) => asking.await,
                 Err(_) => refused,
             }
@@ -352,11 +352,10 @@ async fn react<B: Binding + SpawnLocal>(
     LocalSubscriptions::<Ticks, CounterApi, Heard>::unsubscribe(cx, &REACTOR_STREAM, &me)
         .await
         .map_err(|_| ())?;
-    let out = GrainId::<TopicApi<Ticks>>::new(REACTOR_OUT);
-    let publishing = LocalCaller::call(cx, &out, Publish(item))
+    cx.grain::<TopicApi<Ticks>>(REACTOR_OUT)
+        .publish(Publish(item))
         .await
-        .map_err(|_| ())?;
-    publishing.await.map_err(|_| ())
+        .map_err(|_| ())
 }
 
 /// The publisher of [`Ticks`] whose items a source outside the cluster keeps:
@@ -477,11 +476,8 @@ impl Stateless for Reader {}
 
 impl<B: Binding + SpawnLocal> LocalQuery<Total, Cx<Kit<B>, WorkerApi>> for Reader {
     async fn query(&self, Total: Total, cx: &mut Cx<Kit<B>, WorkerApi>) -> Result<u32, NoReply> {
-        let counter = GrainId::<CounterApi>::new(*cx.id().key());
-        let pending = LocalCaller::call(cx, &counter, Get)
-            .await
-            .map_err(|_| NoReply)?;
-        Ok(pending.await?)
+        let key = *cx.id().key();
+        Ok(cx.grain::<CounterApi>(key).get().await?)
     }
 }
 
@@ -627,7 +623,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Relay, Cx<Kit<B>, EchoApi>> for Echo {
         Relay { to, n }: Relay,
         cx: &mut Cx<Kit<B>, EchoApi>,
     ) -> Result<bool, Infallible> {
-        let sent = LocalMessenger::send(cx, &GrainId::<CounterApi>::new(to), Add(n)).await;
+        let sent = cx.grain::<CounterApi>(to).post(Add(n)).await;
         Ok(sent.is_ok())
     }
 }
@@ -638,7 +634,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Feel, Cx<Kit<B>, EchoApi>> for Echo {
         Feel { bus }: Feel,
         cx: &mut Cx<Kit<B>, EchoApi>,
     ) -> Result<Result<u32, CallError>, Infallible> {
-        Ok(LocalOnSilo::<BusApi, Sense>::call_on_silo(cx, &bus, Sense).await)
+        Ok(cx.grain::<BusApi>(bus).sense().await)
     }
 }
 
@@ -809,11 +805,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Activated, Cx<Kit<B>, FlakyPoolApi>> f
         _: Activated,
         cx: &mut Cx<Kit<B>, FlakyPoolApi>,
     ) -> Result<(), NoReply> {
-        let switch = GrainId::<CounterApi>::new(SWITCH);
-        let pending = LocalCaller::call(cx, &switch, Get)
-            .await
-            .map_err(|_| NoReply)?;
-        if pending.await? == 0 {
+        if cx.grain::<CounterApi>(SWITCH).get().await? == 0 {
             return Err(NoReply);
         }
         Ok(())

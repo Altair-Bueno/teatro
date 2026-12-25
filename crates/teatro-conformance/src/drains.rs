@@ -25,7 +25,6 @@ use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::LocalCallInto;
 use teatro::LocalHandle;
-use teatro::LocalMessenger;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
@@ -299,7 +298,8 @@ impl<B: Binding + SpawnLocal> LocalHandle<Moor, Cx<Quay<B>, DockApi>> for Dock {
         berth::<B>(ship, gate).await?;
         if let Some(onward) = onward {
             let (to, moor) = *onward;
-            LocalMessenger::send(cx, &GrainId::<DockApi>::new(to), moor)
+            cx.grain::<DockApi>(to)
+                .post(moor)
                 .await
                 .map_err(|_undelivered| NoReply)?;
         }
