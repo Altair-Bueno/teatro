@@ -310,6 +310,7 @@ use teatro_router::local::LocalBorderApi;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
+use teatro_silo::Held;
 use teatro_silo::Route;
 use teatro_tonic::ClientCertificates;
 use teatro_tonic::Listener;
@@ -340,13 +341,16 @@ pub fn session_of(leaf: &[u8]) -> SessionKey {
 /// The [crate page](crate) shows how to open a border, and says what a peer
 /// must present, what it hears and how to stop.
 ///
+/// It lets go of `silo` once it returned; if the future is dropped, as soon as
+/// the tasks of its connections notice, which waits for no peer.
+///
 /// # Errors
 ///
 /// [`ServeError::Insecure`] when the settings of `listener` hold no TLS: it
 /// then serves nobody. Otherwise when the socket or the server fails.
 pub async fn serve<B: 'static, S>(
     listener: Listener,
-    silo: &'static S,
+    silo: Held<S>,
     router: RouterConfig,
     config: OutsideConfig,
     shutdown: impl Future<Output = ()> + Send,
@@ -356,7 +360,7 @@ where
     <ChannelsOf<S> as Channels>::Sender<Answer>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Answer>: Send,
 {
-    let handler = move |outside| handle::<B, S>(silo, router, outside);
+    let handler = move |outside| handle::<B, S>(silo.clone(), router, outside);
     listener.serve_outside(handler, config, shutdown).await
 }
 
@@ -373,19 +377,22 @@ where
 /// those of all together. Stop as with [`serve`]: drain the silo while this
 /// still serves, then resolve `shutdown`.
 ///
+/// It lets go of `silo` as the returned future ends or is dropped.
+///
 /// # Errors
 ///
 /// As [`serve`].
 pub async fn serve_local<B: 'static, S>(
     listener: Listener,
-    silo: &'static S,
+    silo: Held<S>,
     config: OutsideConfig,
     shutdown: impl Future<Output = ()> + Send,
 ) -> Result<(), ServeError>
 where
     S: Route<LocalBorderApi<ChannelsOf<S>, B>> + Route<AuthenticateApi<B>> + Route<AuthorizeApi<B>>,
 {
-    let handler = move |outside| handle_local::<B, S>(silo, outside);
+    let client = &Client::new(&silo);
+    let handler = move |outside| handle_local::<B, S>(client, outside);
     listener
         .serve_outside_local(handler, config, shutdown)
         .await
@@ -394,7 +401,7 @@ where
 /// Hand a frame to the silo's [`LocalBorder`](teatro_router::local::LocalBorder), wait for
 /// what becomes of it, and say so.
 async fn handle_local<B: 'static, S>(
-    silo: &'static S,
+    client: &Client<S>,
     Outside {
         frame,
         certificates,
@@ -412,7 +419,7 @@ where
         answer,
     };
     let border = GrainId::<LocalBorderApi<ChannelsOf<S>, B>>::new(());
-    let answer = if Client::new(silo).post_local(&border, arrived).await.is_ok() {
+    let answer = if client.post_local(&border, arrived).await.is_ok() {
         ChannelsOf::<S>::recv(&mut answered).await
     } else {
         Some(Answer::Refused(Refusal::Busy))
@@ -432,7 +439,7 @@ fn presented(certificates: &ClientCertificates) -> Credentials {
 
 /// Hand a frame to its session, wait for what becomes of it, and say so.
 async fn handle<B: 'static, S>(
-    silo: &'static S,
+    silo: Held<S>,
     router: RouterConfig,
     Outside {
         frame,
@@ -457,7 +464,7 @@ where
         interactive: false,
         answer,
     };
-    let answer = if silo.tell(to, inbound).await.is_ok() {
+    let answer = if S::tell(&silo, to, inbound).await.is_ok() {
         ChannelsOf::<S>::recv(&mut answered).await
     } else {
         Some(Answer::Refused(Refusal::Busy))

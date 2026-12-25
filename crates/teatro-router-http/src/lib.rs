@@ -258,6 +258,7 @@ use teatro_router::front::SessionKey;
 use teatro_router::front::shard_of;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
+use teatro_silo::Held;
 use teatro_silo::Silo;
 
 /// The header naming the token a request's token replaces.
@@ -297,7 +298,7 @@ impl<S, B: 'static> Front<B> for S where
 }
 
 struct Shared<S: Silo> {
-    silo: &'static S,
+    silo: Held<S>,
     router: RouterConfig,
     exports: Arc<Exports<S>>,
 }
@@ -314,8 +315,13 @@ pub fn session_of(token: &[u8]) -> SessionKey {
 ///
 /// The [crate page](crate) shows how to open it, and says what it takes and
 /// what it answers.
+///
+/// The routes hold `silo` until the last clone of them is dropped: until the
+/// server is gone, and every connection it accepted, even an idle one. A server
+/// that ends once its connections did, as with `with_graceful_shutdown` of
+/// `axum::serve`, holds it no longer after that.
 pub fn front<B: 'static, S: Front<B>>(
-    silo: &'static S,
+    silo: Held<S>,
     router: RouterConfig,
     exports: Arc<Exports<S>>,
     config: HttpConfig,
@@ -425,7 +431,7 @@ where
         return unauthorized();
     };
     let shards = shared.router.session_shards;
-    let (silo, token) = (shared.silo, token.to_vec());
+    let (silo, token) = (&shared.silo, token.to_vec());
     if let Some(previous) = headers.get(REFRESHES) {
         let session = session_of(previous.as_bytes());
         let (answer, mut answered) = ChannelsOf::<S>::channel(Capacity::ONE);
@@ -436,7 +442,7 @@ where
             extends: false,
             answer,
         };
-        if silo.tell(to, refresh).await.is_err() {
+        if S::tell(silo, to, refresh).await.is_err() {
             return status(None);
         }
         match ChannelsOf::<S>::recv(&mut answered).await {
@@ -478,7 +484,7 @@ where
         interactive: false,
         answer,
     };
-    if silo.tell(to, inbound).await.is_err() {
+    if S::tell(silo, to, inbound).await.is_err() {
         return status(None);
     }
     let answer = ChannelsOf::<S>::recv(&mut answered).await;
