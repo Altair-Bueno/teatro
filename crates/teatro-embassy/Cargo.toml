@@ -29,10 +29,9 @@ futures-util = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
 
 [dev-dependencies]
-serde = { workspace = true, features = ["derive"] }
-teatro-postcard = { path = "../teatro-postcard" }
-teatro-fixtures = { workspace = true }
 teatro-conformance = { path = "../teatro-conformance" }
+teatro-fixtures = { workspace = true }
+teatro-postcard = { path = "../teatro-postcard" }
 critical-section = { workspace = true, features = ["std"] }
 # Counts what a stopped silo still holds.
 dhat = { workspace = true }
@@ -46,6 +45,7 @@ embassy-time = { workspace = true, features = ["mock-driver", "generic-queue-64"
 futures-executor = { workspace = true, features = ["std"] }
 futures-util = { workspace = true }
 send_wrapper = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 
 [lints]
 workspace = true

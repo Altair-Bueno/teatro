@@ -16,8 +16,8 @@ all-features = true
 
 [dependencies]
 teatro = { workspace = true }
-teatro-silo = { workspace = true }
 teatro-router = { workspace = true }
+teatro-silo = { workspace = true }
 bon = { workspace = true }
 derive-where = { workspace = true }
 hashbrown = { workspace = true }

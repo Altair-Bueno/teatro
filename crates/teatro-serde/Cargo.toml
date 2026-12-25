@@ -15,16 +15,16 @@ categories = ["encoding"]
 all-features = true
 
 [dependencies]
-serde = { workspace = true }
 teatro-core = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
 
 [dev-dependencies]
+teatro = { path = "../teatro" }
+teatro-system = { path = "../teatro-system", features = ["serde"] }
 rmp-serde = { workspace = true }
 rstest = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
-teatro = { path = "../teatro" }
-teatro-system = { path = "../teatro-system", features = ["serde"] }
 
 [lints]
 workspace = true

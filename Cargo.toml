@@ -24,6 +24,9 @@ authors = ["Altair Bueno"]
 repository = "https://github.com/Altair-Bueno/teatro"
 keywords = ["actor", "grain", "virtual-actor", "distributed"]
 
+# A published crate names teatro's crates by `path` in its dev-dependencies, not
+# by `workspace = true`. Many of them depend on each other in a circle there, and
+# cargo leaves a dev-dependency without a version out of what it publishes.
 [workspace.dependencies]
 # The crates share one version and are pinned to it exactly: the macros and
 # sibling crates name `#[doc(hidden)]` items, which any release may change. The

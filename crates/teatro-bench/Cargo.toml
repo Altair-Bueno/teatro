@@ -17,20 +17,18 @@ teatro-conformance = { workspace = true }
 teatro-postcard = { workspace = true }
 teatro-silo = { workspace = true }
 teatro-tokio = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+async-channel = { workspace = true }
 bon = { workspace = true, features = ["std"] }
 criterion = { workspace = true }
 derive-where = { workspace = true }
 futures-executor = { workspace = true, features = ["std"] }
 futures-util = { workspace = true }
-async-channel = { workspace = true }
 loole = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 tikv-jemallocator = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
-dhat = { workspace = true }
-hdrhistogram = { workspace = true }
 teatro-etcd = { workspace = true }
 teatro-fixtures = { workspace = true }
 teatro-nats = { workspace = true }
@@ -38,12 +36,14 @@ teatro-router = { workspace = true }
 teatro-silo = { workspace = true, features = ["serde"] }
 teatro-tonic = { workspace = true }
 teatro-turso = { workspace = true }
-duplicate = { workspace = true }
 async-nats = { workspace = true, features = ["jetstream"] }
+bytes = { workspace = true, features = ["std"] }
+dhat = { workspace = true }
+duplicate = { workspace = true }
+futures-util = { workspace = true, features = ["alloc"] }
+hdrhistogram = { workspace = true }
 rustix = { workspace = true, features = ["std", "time"] }
 turso = { workspace = true }
-bytes = { workspace = true, features = ["std"] }
-futures-util = { workspace = true, features = ["alloc"] }
 
 [[bench]]
 name = "silo"

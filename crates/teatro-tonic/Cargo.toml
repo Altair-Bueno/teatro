@@ -54,8 +54,8 @@ insta = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
 rcgen = { workspace = true }
 rstest = { workspace = true }
-tokio-rustls = { workspace = true, features = ["ring"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio-rustls = { workspace = true, features = ["ring"] }
 
 [lints]
 workspace = true

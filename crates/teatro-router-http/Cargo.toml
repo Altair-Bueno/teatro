@@ -16,19 +16,19 @@ all-features = true
 
 [dependencies]
 teatro = { workspace = true }
-teatro-silo = { workspace = true }
 teatro-router = { workspace = true }
+teatro-silo = { workspace = true }
 axum = { workspace = true }
 bon = { workspace = true }
 hex = { workspace = true, features = ["alloc"] }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-axum = { workspace = true, features = ["http1", "tokio"] }
 teatro-postcard = { path = "../teatro-postcard" }
-teatro-tokio = { path = "../teatro-tokio" }
 teatro-router-fixtures = { workspace = true }
 teatro-router-token = { path = "../teatro-router-token" }
+teatro-tokio = { path = "../teatro-tokio" }
+axum = { workspace = true, features = ["http1", "tokio"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }

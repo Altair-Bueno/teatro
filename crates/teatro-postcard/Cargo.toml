@@ -15,13 +15,13 @@ categories = ["encoding", "no-std"]
 all-features = true
 
 [dependencies]
+teatro-core = { workspace = true, features = ["serde"] }
 postcard = { workspace = true }
 serde = { workspace = true }
-teatro-core = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
-serde = { workspace = true, features = ["derive"] }
 teatro = { path = "../teatro" }
+serde = { workspace = true, features = ["derive"] }
 
 [lints]
 workspace = true

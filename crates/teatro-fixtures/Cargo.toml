@@ -8,15 +8,15 @@ publish = false
 description = "Private etcd and NATS servers for teatro's integration tests, one per test."
 
 [dependencies]
+teatro-silo = { workspace = true }
 async-nats = { workspace = true, features = ["jetstream", "ring"] }
 bon = { workspace = true }
+etcd-client = { workspace = true, features = ["raw-channel"] }
 futures-executor = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["alloc"] }
-etcd-client = { workspace = true, features = ["raw-channel"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 pathdiff = { workspace = true }
 rstest = { workspace = true }
-teatro-silo = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [
   "io-util",

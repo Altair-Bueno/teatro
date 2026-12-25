@@ -36,12 +36,12 @@ tracing = { workspace = true, features = ["attributes"], optional = true }
 tracing-opentelemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
-postcard = { workspace = true, features = ["alloc"] }
-rstest = { workspace = true }
 teatro-test = { path = "../teatro-test" }
 teatro-tokio = { path = "../teatro-tokio" }
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
 opentelemetry_sdk = { workspace = true, features = ["testing", "trace"] }
+postcard = { workspace = true, features = ["alloc"] }
+rstest = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing-subscriber = { workspace = true, features = ["registry", "std"] }
 trybuild = { workspace = true }
 

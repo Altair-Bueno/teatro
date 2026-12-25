@@ -28,19 +28,19 @@ turso = { workspace = true }
 
 [dev-dependencies]
 teatro = { path = "../teatro", features = ["serde"] }
-teatro-test = { path = "../teatro-test" }
 teatro-conformance = { path = "../teatro-conformance" }
-teatro-silo = { path = "../teatro-silo", features = ["serde"] }
-teatro-tokio = { path = "../teatro-tokio" }
 teatro-fixtures = { workspace = true }
 teatro-postcard = { path = "../teatro-postcard" }
+teatro-silo = { path = "../teatro-silo", features = ["serde"] }
+teatro-test = { path = "../teatro-test" }
+teatro-tokio = { path = "../teatro-tokio" }
+async-channel = { workspace = true }
 duplicate = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 insta = { workspace = true }
-rstest = { workspace = true }
-async-channel = { workspace = true }
 pollster = { workspace = true }
 postcard = { workspace = true, features = ["alloc"] }
+rstest = { workspace = true }
 serde = { workspace = true, features = ["derive", "std"] }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 

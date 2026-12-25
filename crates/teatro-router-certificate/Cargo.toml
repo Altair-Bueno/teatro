@@ -16,19 +16,19 @@ all-features = true
 
 [dependencies]
 teatro = { workspace = true }
-teatro-silo = { workspace = true }
 teatro-router = { workspace = true }
+teatro-silo = { workspace = true }
 bon = { workspace = true }
 derive-where = { workspace = true }
 hashbrown = { workspace = true }
 x509-parser = { workspace = true }
 
 [dev-dependencies]
+teatro-postcard = { path = "../teatro-postcard" }
 teatro-router-fixtures = { workspace = true }
+teatro-tokio = { path = "../teatro-tokio" }
 rcgen = { workspace = true }
 serde = { workspace = true }
-teatro-postcard = { path = "../teatro-postcard" }
-teatro-tokio = { path = "../teatro-tokio" }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util", "time"] }
 
 [lints]

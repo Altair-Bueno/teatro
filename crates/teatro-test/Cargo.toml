@@ -15,18 +15,18 @@ description = "Run one grain's turns against a scripted context"
 all-features = true
 
 [dependencies]
-bon = { workspace = true }
-derive-where = { workspace = true }
 teatro-core = { workspace = true }
 teatro-system = { workspace = true }
+bon = { workspace = true }
+derive-where = { workspace = true }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-insta = { workspace = true }
-pollster = { workspace = true }
-serde = { workspace = true, features = ["derive", "std"] }
 teatro = { path = "../teatro", features = ["serde"] }
 teatro-postcard = { path = "../teatro-postcard" }
 teatro-silo = { path = "../teatro-silo", features = ["serde"] }
+insta = { workspace = true }
+pollster = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }

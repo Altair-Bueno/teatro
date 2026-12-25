@@ -43,8 +43,8 @@ tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 teatro = { path = "../teatro", features = ["serde"] }
-teatro-fixtures = { workspace = true }
 teatro-conformance = { path = "../teatro-conformance", features = ["tracing"] }
+teatro-fixtures = { workspace = true }
 teatro-postcard = { path = "../teatro-postcard" }
 teatro-silo = { path = "../teatro-silo", features = ["opentelemetry", "serde"] }
 duplicate = { workspace = true }

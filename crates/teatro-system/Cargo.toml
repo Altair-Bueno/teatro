@@ -18,18 +18,18 @@ all-features = true
 serde = ["dep:serde", "teatro-core/serde"]
 
 [dependencies]
-derive-where = { workspace = true }
 teatro-core = { workspace = true }
 teatro-macros = { workspace = true }
+derive-where = { workspace = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 xxhash-rust = { workspace = true, features = ["const_xxh64"] }
 
 [dev-dependencies]
+# The examples of the documentation are written against `teatro`.
+teatro = { path = "../teatro" }
 insta = { workspace = true }
 # The bytes of a `CallError` as a link a user writes may send them.
 postcard = { workspace = true, features = ["alloc"] }
-# The examples of the documentation are written against `teatro`.
-teatro = { path = "../teatro" }
 
 [lints]
 workspace = true

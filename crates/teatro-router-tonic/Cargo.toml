@@ -16,20 +16,19 @@ all-features = true
 
 [dependencies]
 teatro = { workspace = true }
-teatro-silo = { workspace = true }
 teatro-router = { workspace = true }
+teatro-silo = { workspace = true }
 teatro-tonic = { workspace = true, features = ["tls"] }
 bytes = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
+teatro = { path = "../teatro", features = ["serde"] }
 teatro-fixtures = { workspace = true }
+teatro-postcard = { path = "../teatro-postcard" }
 teatro-router-certificate = { path = "../teatro-router-certificate" }
 teatro-router-fixtures = { workspace = true }
 teatro-router-http = { path = "../teatro-router-http" }
-teatro-postcard = { path = "../teatro-postcard" }
-teatro = { path = "../teatro", features = ["serde"] }
-tonic = { workspace = true, features = ["tls-ring", "transport"] }
 teatro-tokio = { path = "../teatro-tokio" }
 serde = { workspace = true }
 tokio = { workspace = true, features = [
@@ -40,6 +39,7 @@ tokio = { workspace = true, features = [
   "sync",
   "time",
 ] }
+tonic = { workspace = true, features = ["tls-ring", "transport"] }
 
 [lints]
 workspace = true
