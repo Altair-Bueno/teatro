@@ -1,6 +1,6 @@
-//! The grains of a small shop, a `Cart` per shopper and a `Product` per
-//! product, and the catalogue they sell. Nothing here knows about HTTP or
-//! where grains are stored.
+//! The grains of a small shop, a `Cart` per shopper, a `Product` per product,
+//! a `User` per name and a `Session` per login, and the catalogue they sell.
+//! Nothing here knows about HTTP or where grains are stored.
 #![no_std]
 
 extern crate alloc;
@@ -8,6 +8,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use core::convert::Infallible;
+use core::fmt;
 use core::future::Future;
 use core::future::ready;
 
@@ -22,6 +23,8 @@ use teatro::grain::Query;
 use teatro::grain::Virtual;
 use teatro::messaging::CallError;
 use teatro::messaging::Caller;
+use teatro::persistence::Persist;
+use teatro::persistence::Persistence;
 use teatro::placement::Anywhere;
 
 /// Something the shop sells.
@@ -112,6 +115,55 @@ pub trait CartApi {
     fn lines() -> BTreeMap<String, u32>;
 }
 
+/// A password as it is stored: its hash as a PHC string. `Debug` shows nothing
+/// of it, so that it does not end up in a log.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasswordHash(pub String);
+
+impl fmt::Debug for PasswordHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PasswordHash(..)")
+    }
+}
+
+/// A registered shopper. Its key is the shopper's name.
+#[teatro::interface(
+    name = "example.user",
+    version = 1,
+    key = String,
+    placement = Anywhere,
+    derive(Debug, Clone, Serialize, Deserialize),
+)]
+pub trait UserApi {
+    /// Take the name with this password; `false` if it is taken.
+    fn register(password: PasswordHash) -> bool;
+
+    /// The password of the user, if the name is taken.
+    #[query]
+    fn password() -> Option<PasswordHash>;
+}
+
+/// A login. Its key is the SHA-256 of the token the browser holds, in hex, so
+/// that the store never holds the token. Times are Unix seconds.
+#[teatro::interface(
+    name = "example.session",
+    version = 1,
+    key = String,
+    placement = Anywhere,
+    derive(Debug, Clone, Serialize, Deserialize),
+)]
+pub trait SessionApi {
+    /// Log `user` in until `expires`. An open session stays as it is.
+    fn open(user: String, expires: u64);
+
+    /// Log out, and delete what is stored of the session.
+    fn close();
+
+    /// Who is logged in at the time `now`, if anyone.
+    #[query]
+    fn whose(now: u64) -> Option<String>;
+}
+
 /// How many units of one product are in carts. It stores only that, so a
 /// product nobody touched needs no setting up.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
@@ -139,6 +191,38 @@ impl Grain for Cart {
 }
 
 impl Virtual for Cart {}
+
+/// The password of one name, once somebody took it.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+pub struct User {
+    password: Option<PasswordHash>,
+}
+
+impl Grain for User {
+    type Interface = UserApi;
+    type Error = Infallible;
+}
+
+impl Virtual for User {}
+
+/// Who one token logs in, and until when.
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+pub struct Session {
+    login: Option<Login>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Login {
+    user: String,
+    expires: u64,
+}
+
+impl Grain for Session {
+    type Interface = SessionApi;
+    type Error = Infallible;
+}
+
+impl Virtual for Session {}
 
 /// Units of the product with this id that no cart holds.
 fn available(id: &str, reserved: u32) -> u32 {
@@ -226,5 +310,66 @@ impl<C> Query<Lines, C> for Cart {
         _: &mut C,
     ) -> impl Future<Output = Result<BTreeMap<String, u32>, CallError>> + Send {
         ready(Ok(self.lines.clone()))
+    }
+}
+
+impl<C> Handle<Register, C> for User {
+    fn handle(
+        &mut self,
+        Register { password }: Register,
+        _: &mut C,
+    ) -> impl Future<Output = Result<bool, Infallible>> + Send {
+        let free = self.password.is_none();
+        if free {
+            self.password = Some(password);
+        }
+        ready(Ok(free))
+    }
+}
+
+impl<C> Query<Password, C> for User {
+    fn query(
+        &self,
+        _: Password,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<PasswordHash>, Infallible>> + Send {
+        ready(Ok(self.password.clone()))
+    }
+}
+
+impl<C> Handle<Open, C> for Session {
+    fn handle(
+        &mut self,
+        Open { user, expires }: Open,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+        self.login.get_or_insert(Login { user, expires });
+        ready(Ok(()))
+    }
+}
+
+impl<C> Handle<Close, C> for Session
+where
+    C: Persist + Activation<Interface = SessionApi>,
+{
+    fn handle(
+        &mut self,
+        _: Close,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+        self.login = None;
+        cx.persist(Persistence::Clear);
+        ready(Ok(()))
+    }
+}
+
+impl<C> Query<Whose, C> for Session {
+    fn query(
+        &self,
+        Whose { now }: Whose,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Option<String>, Infallible>> + Send {
+        let login = self.login.as_ref().filter(|login| now < login.expires);
+        ready(Ok(login.map(|login| login.user.clone())))
     }
 }

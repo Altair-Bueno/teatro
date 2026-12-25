@@ -1,4 +1,5 @@
-//! What `Product` and `Cart` do with their messages, each turn run on a stage.
+//! What the grains of the shop do with their messages, each turn run on a
+//! stage.
 
 extern crate alloc;
 
@@ -7,13 +8,22 @@ use alloc::collections::BTreeMap;
 use shopping_cart::Add;
 use shopping_cart::Available;
 use shopping_cart::Cart;
+use shopping_cart::Close;
 use shopping_cart::Lines;
+use shopping_cart::Open;
+use shopping_cart::Password;
+use shopping_cart::PasswordHash;
 use shopping_cart::Product;
 use shopping_cart::ProductApi;
+use shopping_cart::Register;
 use shopping_cart::Release;
 use shopping_cart::Remove;
 use shopping_cart::Reserve;
+use shopping_cart::Session;
+use shopping_cart::User;
+use shopping_cart::Whose;
 use teatro::grain::GrainId;
+use teatro::persistence::Persistence;
 use teatro_test::Shared;
 use teatro_test::Stage;
 
@@ -60,4 +70,58 @@ fn a_cart_takes_only_what_the_product_grants() {
     // Removing tells the caller how many units to release, and only once.
     stage.on(remove()).replies(2).run::<Shared>();
     stage.on(remove()).replies(0).run::<Shared>();
+}
+
+#[test]
+fn a_name_is_taken_once_and_keeps_its_first_password() {
+    let hash = |phc: &str| PasswordHash(phc.to_owned());
+    let mut stage = Stage::<User>::new("alice".to_owned());
+
+    for (password, registered) in [("first", true), ("second", false)] {
+        stage
+            .on(Register {
+                password: hash(password),
+            })
+            .replies(registered)
+            .run::<Shared>();
+    }
+    stage
+        .on(Password)
+        .replies(Some(hash("first")))
+        .only_reads()
+        .run::<Shared>();
+}
+
+#[test]
+fn a_session_ends_by_time_and_by_closing() {
+    let mut stage = Stage::<Session>::new("key".to_owned());
+
+    // The second open does not make it somebody else's.
+    for (user, expires) in [("alice", 100), ("bob", 500)] {
+        stage
+            .on(Open {
+                user: user.to_owned(),
+                expires,
+            })
+            .replies(())
+            .run::<Shared>();
+    }
+    for (now, user) in [(99, Some("alice")), (100, None)] {
+        stage
+            .on(Whose { now })
+            .replies(user.map(str::to_owned))
+            .only_reads()
+            .run::<Shared>();
+    }
+
+    stage
+        .on(Close)
+        .replies(())
+        .persists(Persistence::Clear)
+        .run::<Shared>();
+    stage
+        .on(Whose { now: 99 })
+        .replies(None)
+        .only_reads()
+        .run::<Shared>();
 }

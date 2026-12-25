@@ -1,20 +1,25 @@
-//! A silo that hosts carts and products, stored in a `SQLite` file, and a web
-//! server that shows them.
+//! A silo that hosts the grains of the shop, stored in a `SQLite` file, and a
+//! web server that shows them.
 
 pub mod web;
+
+#[cfg(test)]
+mod tests;
 
 use core::error::Error;
 use core::net::SocketAddr;
 use std::env;
 use std::fs;
-use std::io::Write as _;
-use std::io::stdout;
 use std::path::Path;
 
 use shopping_cart::Cart;
 use shopping_cart::CartApi;
 use shopping_cart::Product;
 use shopping_cart::ProductApi;
+use shopping_cart::Session;
+use shopping_cart::SessionApi;
+use shopping_cart::User;
+use shopping_cart::UserApi;
 use teatro::system::spawn::SpawnApi;
 use teatro_postcard::Postcard;
 use teatro_silo::binding::SendTask;
@@ -25,6 +30,7 @@ use teatro_silo::host::Stored;
 use teatro_silo::host::StoredConfig;
 use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
+use teatro_silo::lifecycle::Running;
 use teatro_silo::shared;
 use teatro_silo::silo::Client;
 use teatro_silo::silo::Silo;
@@ -37,11 +43,13 @@ use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
 use tokio::net::TcpListener;
 use tokio::signal::ctrl_c;
+use tracing::error;
+use tracing::info;
 
 // Where the web server listens, unless the first argument says otherwise.
 const ADDRESS: &str = "127.0.0.1:3000";
 
-// Where carts and stock are kept: in the repository's ignored `.data`, from
+// Where the grains are kept: in the repository's ignored `.data`, from
 // wherever the program is run.
 const DATABASE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../.data/shopping-cart.db");
 
@@ -58,6 +66,8 @@ pub struct Node {
     // The grains, each with the grain that stores its type.
     carts: Stored<Cart, Self>,
     products: Stored<Product, Self>,
+    users: Stored<User, Self>,
+    sessions: Stored<Session, Self>,
 }
 
 impl Silo for Node {
@@ -80,18 +90,13 @@ teatro_silo::routes!(Node {
     DatabaseApi => database,
     stored CartApi = Cart => carts,
     stored ProductApi = Product => products,
+    stored UserApi = User => users,
+    stored SessionApi = Session => sessions,
 });
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let address: SocketAddr = env::args().nth(1).as_deref().unwrap_or(ADDRESS).parse()?;
-    // Taken before anything starts, so that a busy port ends the program here.
-    let listener = TcpListener::bind(address).await?;
-
-    if let Some(directory) = Path::new(DATABASE).parent() {
-        fs::create_dir_all(directory)?;
-    }
-    let database = Database::open(DATABASE, &DatabaseConfig::default()).await?;
+/// Start the silo, with its grains kept in the database file at `path`.
+async fn start(path: &str) -> Result<(&'static Node, Running<Node>), Box<dyn Error + Send + Sync>> {
+    let database = Database::open(path, &DatabaseConfig::default()).await?;
     let store = TursoStore::new(Postcard, &TursoConfig::default());
 
     let mut boot = Boot::new();
@@ -103,19 +108,40 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         database: shared::pin_all(&mut boot, HostConfig::default(), database),
         carts: shared::host_stored(&mut boot, StoredConfig::default(), &store),
         products: shared::host_stored(&mut boot, StoredConfig::default(), &store),
+        users: shared::host_stored(&mut boot, StoredConfig::default(), &store),
+        sessions: shared::host_stored(&mut boot, StoredConfig::default(), &store),
     }));
     let running = boot.start(node)?;
+    Ok((node, running))
+}
 
-    let mut out = stdout();
-    writeln!(out, "Shop open at http://{}", listener.local_addr()?)?;
-    writeln!(out, "Press Ctrl-C to close it.")?;
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    tracing_subscriber::fmt()
+        .compact()
+        .without_time()
+        .with_target(false)
+        .init();
+
+    let address: SocketAddr = env::args().nth(1).as_deref().unwrap_or(ADDRESS).parse()?;
+    // Taken before anything starts, so that a busy port ends the program here.
+    let listener = TcpListener::bind(address).await?;
+
+    if let Some(directory) = Path::new(DATABASE).parent() {
+        fs::create_dir_all(directory)?;
+    }
+    let (node, running) = start(DATABASE).await?;
+    let router = web::router(Client::new(node)).await?;
+
+    let address = listener.local_addr()?;
+    info!(%address, "Shop open");
 
     // On Ctrl-C the server takes no new requests and finishes those it has.
-    axum::serve(listener, web::router(Client::new(node)))
+    axum::serve(listener, router)
         .with_graceful_shutdown(async {
             // If the signal cannot be waited for, close the shop.
             if let Err(error) = ctrl_c().await {
-                web::report(&error);
+                error!(%error, "cannot wait for Ctrl-C");
             }
         })
         .await?;
@@ -125,6 +151,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     if !drained.is_clean() {
         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
     }
-    writeln!(out, "Silo drained.")?;
+    info!("silo drained");
     Ok(())
 }

@@ -3,13 +3,13 @@
 //! The pages are [`maud`] templates, which are checked at compile time and
 //! escape the values put into them.
 
+mod account;
+mod session;
+
 use core::error::Error;
-use std::io::Write as _;
-use std::io::stderr;
 
 use axum::Form;
 use axum::Router;
-use axum::extract::Path;
 use axum::extract::Query;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -28,46 +28,52 @@ use shopping_cart::Available;
 use shopping_cart::CATALOGUE;
 use shopping_cart::CartApi;
 use shopping_cart::Lines;
+use shopping_cart::PasswordHash;
 use shopping_cart::ProductApi;
 use shopping_cart::Release;
 use shopping_cart::Remove;
 use shopping_cart::item;
 use teatro::grain::GrainId;
 use teatro_silo::silo::Client;
+use tower_http::csrf::CsrfLayer;
+use tracing::error;
 
+use self::session::Shopper;
 use crate::Node;
 
-/// The pages of the shop, asking the grains through `client`.
-pub fn router(client: Client<Node>) -> Router {
-    Router::new()
-        .route("/", get(async || Redirect::to("/alice")))
-        .route("/style.css", get(style))
-        .route("/{shopper}", get(shop))
-        .route("/{shopper}/cart", get(cart))
-        .route("/{shopper}/add", post(add))
-        .route("/{shopper}/remove", post(remove))
-        .with_state(client)
+/// What every request can reach.
+#[derive(Clone)]
+struct App {
+    client: Client<Node>,
+    // What a login with an unknown name is checked against, so that it does the
+    // same work as one with a wrong password.
+    decoy: PasswordHash,
 }
 
-/// Who is shopping, as the URL says. There is no login: whoever opens
-/// `/alice` is Alice.
+/// The pages of the shop, asking the grains through `client`.
 ///
-/// Only letters, digits and `-` are accepted, so that a name can go into a
-/// link or a redirect as it is.
-#[derive(Deserialize)]
-#[serde(try_from = "String")]
-struct Shopper(String);
-
-impl TryFrom<String> for Shopper {
-    type Error = &'static str;
-
-    fn try_from(name: String) -> Result<Self, Self::Error> {
-        if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            Ok(Self(name))
-        } else {
-            Err("a shopper's name is made of letters, digits and -")
-        }
-    }
+/// # Errors
+///
+/// When the system gives no random bytes, or hashing them fails.
+pub async fn router(client: Client<Node>) -> Result<Router, Box<dyn Error + Send + Sync>> {
+    let decoy = account::decoy().await?;
+    Ok(Router::new()
+        .route("/", get(shop))
+        .route("/cart", get(cart))
+        .route("/add", post(add))
+        .route("/remove", post(remove))
+        .route("/login", get(account::login_form).post(account::log_in))
+        .route(
+            "/register",
+            get(account::register_form).post(account::register),
+        )
+        .route("/logout", post(account::log_out))
+        .route("/style.css", get(style))
+        // Over every route above. It refuses what changes something and comes
+        // from another origin: `SameSite=Lax` on the cookie is not enough, as
+        // another port of a host is the same site.
+        .layer(CsrfLayer::new())
+        .with_state(App { client, decoy }))
 }
 
 #[derive(Deserialize)]
@@ -82,7 +88,7 @@ struct Chosen {
     product: String,
 }
 
-/// A grain could not be asked, or did not answer.
+/// Something a request needed failed, such as a grain that did not answer.
 struct Failed(Box<dyn Error + Send + Sync>);
 
 impl<E: Into<Box<dyn Error + Send + Sync>>> From<E> for Failed {
@@ -93,23 +99,17 @@ impl<E: Into<Box<dyn Error + Send + Sync>>> From<E> for Failed {
 
 impl IntoResponse for Failed {
     fn into_response(self) -> Response {
-        report(&*self.0);
+        error!(error = %self.0, "request failed");
         let body = "The shop could not do that. Please try again.";
         (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
     }
 }
 
-/// Write `error` to the terminal.
-pub fn report(error: &dyn Error) {
-    // Nothing is left to do if the terminal is gone.
-    let _gone = writeln!(stderr(), "error: {error}");
-}
-
 async fn shop(
-    State(client): State<Client<Node>>,
-    Path(Shopper(shopper)): Path<Shopper>,
+    shopper: Shopper,
+    State(App { client, .. }): State<App>,
     Query(notice): Query<Notice>,
-) -> Result<Html, Failed> {
+) -> Result<Response, Failed> {
     let mut products = Vec::new();
     for item in CATALOGUE {
         let product = GrainId::<ProductApi>::new(item.id.to_owned());
@@ -130,7 +130,7 @@ async fn shop(
                             h2 { (item.name) }
                             p { (money(item.cents)) " · " (left) " left" }
                         }
-                        form method="post" action={ "/" (shopper) "/add" } {
+                        form method="post" action="/add" {
                             input type="hidden" name="product" value=(item.id);
                             button disabled[left == 0] {
                                 @if left == 0 { "Sold out" } @else { "Add to cart" }
@@ -143,11 +143,8 @@ async fn shop(
     ))
 }
 
-async fn cart(
-    State(client): State<Client<Node>>,
-    Path(Shopper(shopper)): Path<Shopper>,
-) -> Result<Html, Failed> {
-    let cart = GrainId::<CartApi>::new(shopper.clone());
+async fn cart(shopper: Shopper, State(App { client, .. }): State<App>) -> Result<Response, Failed> {
+    let cart = GrainId::<CartApi>::new(shopper.name().to_owned());
     let lines = client.request(&cart, Lines).await?.reply().await?;
     // A product that left the catalogue is not shown.
     let lines: Vec<_> = lines
@@ -175,7 +172,7 @@ async fn cart(
                                     (money(item.cents * u64::from(*quantity)))
                                 }
                             }
-                            form method="post" action={ "/" (shopper) "/remove" } {
+                            form method="post" action="/remove" {
                                 input type="hidden" name="product" value=(item.id);
                                 button { "Remove" }
                             }
@@ -192,23 +189,23 @@ async fn cart(
 // does not send the form again.
 
 async fn add(
-    State(client): State<Client<Node>>,
-    Path(Shopper(shopper)): Path<Shopper>,
+    shopper: Shopper,
+    State(App { client, .. }): State<App>,
     Form(Chosen { product }): Form<Chosen>,
 ) -> Result<Redirect, Failed> {
-    let cart = GrainId::<CartApi>::new(shopper.clone());
+    let cart = GrainId::<CartApi>::new(shopper.name().to_owned());
     let msg = Add { product };
     let added = client.request(&cart, msg).await?.reply().await?;
-    let notice = if added { "" } else { "?sold_out=true" };
-    Ok(Redirect::to(&format!("/{shopper}{notice}")))
+    let shop = if added { "/" } else { "/?sold_out=true" };
+    Ok(Redirect::to(shop))
 }
 
 async fn remove(
-    State(client): State<Client<Node>>,
-    Path(Shopper(shopper)): Path<Shopper>,
+    shopper: Shopper,
+    State(App { client, .. }): State<App>,
     Form(Chosen { product }): Form<Chosen>,
 ) -> Result<Redirect, Failed> {
-    let cart = GrainId::<CartApi>::new(shopper.clone());
+    let cart = GrainId::<CartApi>::new(shopper.name().to_owned());
     let msg = Remove {
         product: product.clone(),
     };
@@ -221,27 +218,38 @@ async fn remove(
         let msg = Release { quantity };
         client.request(&product, msg).await?.reply().await?;
     }
-    Ok(Redirect::to(&format!("/{shopper}/cart")))
+    Ok(Redirect::to("/cart"))
 }
 
-fn page(shopper: &str, title: &str, body: &Html) -> Html {
+/// A page for a logged in shopper. No cache may keep it, so that it does not
+/// show again after logging out.
+fn page(shopper: &Shopper, title: &str, body: &Html) -> Response {
+    let nav = html! {
+        span { "Shopping as " strong { (shopper.name()) } }
+        a href="/" { "Shop" }
+        a href="/cart" { "Cart" }
+        form method="post" action="/logout" {
+            button { "Log out" }
+        }
+    };
+    let headers = [(header::CACHE_CONTROL, "no-store")];
+    (headers, document(title, &nav, body)).into_response()
+}
+
+fn document(title: &str, nav: &Html, body: &Html) -> Html {
     html! {
         (DOCTYPE)
         html lang="en" {
             head {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
-                title { (title) " · " (shopper) }
+                title { (title) " · Small shop" }
                 link rel="stylesheet" href="/style.css";
             }
             body {
                 header {
                     h1 { (title) }
-                    nav {
-                        span { "Shopping as " strong { (shopper) } }
-                        a href={ "/" (shopper) } { "Shop" }
-                        a href={ "/" (shopper) "/cart" } { "Cart" }
-                    }
+                    nav { (nav) }
                 }
                 main { (body) }
             }

@@ -27,12 +27,17 @@ h1 {
 nav {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 1rem;
   padding: 0.5rem 0 1rem;
 }
 
 nav span {
   margin-right: auto;
+}
+
+nav form {
+  margin: 0;
 }
 
 a {
@@ -91,4 +96,26 @@ button:disabled {
 .total {
   text-align: right;
   font-size: 1.2rem;
+}
+
+.account {
+  display: grid;
+  gap: 1rem;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: var(--card);
+}
+
+label {
+  display: grid;
+  gap: 0.25rem;
+}
+
+input {
+  min-height: 2.75rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  font: inherit;
 }
