@@ -187,7 +187,10 @@ impl<B: Binding> Wake<Local> for Rung<B> {
 }
 
 /// What wakes the grain `grain` at `at`, and where it rings.
-fn rung<B: Binding>(grain: u32, at: Duration) -> (WakeAt<Local>, Receiver<B, Sender<B, ()>>) {
+pub(super) fn rung<B: Binding>(
+    grain: u32,
+    at: Duration,
+) -> (WakeAt<Local>, Receiver<B, Sender<B, ()>>) {
     let (rings, ringing) = B::Channels::channel(Capacity::Unbounded);
     let wake: Box<dyn Wake<Local>> = Box::new(Rung::<B>(grain, rings));
     (WakeAt { at: Some(at), wake }, ringing)

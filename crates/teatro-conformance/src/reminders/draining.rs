@@ -23,6 +23,7 @@ use teatro_silo::Local;
 use teatro_silo::Sleeping;
 use teatro_silo::SpawnLocal;
 
+use super::clocks::rung;
 use crate::Advertises;
 use crate::Busy;
 use crate::CounterApi;
@@ -188,6 +189,34 @@ pub async fn one_shots_of_a_clock_written_from_scratch_fire_once_after_a_drain<H
         ..Tuning::LOOSE
     };
     one_shot_moves_at_a_drain::<H>(binding, tuning).await;
+}
+
+/// A `ListClock` of the kit, asked for a far deadline once its silo drained,
+/// tells the grain at once, as [`Clock`](teatro_silo::Clock) does, and lets go of
+/// it once it answered.
+pub async fn clocks_written_from_scratch_tell_grains_that_ask_after_a_drain<H: Harness>(
+    binding: H::Binding,
+) {
+    let tuning = Tuning {
+        own_clock: true,
+        ..Tuning::LOOSE
+    };
+    let (_left, right, running) = two_hosts::<H>(binding.clone(), tuning);
+    let right = Client::new(right);
+    drain_fully(&running).await;
+    let far = binding.now() + RESPONSE_TIMEOUT * 1_000;
+    let (wake, mut ringing) = rung::<H::Binding>(1, far);
+    let clock = GrainId::<ClockApi<Local>>::new(());
+    assert!(right.post_local(&clock, wake).await.is_ok());
+    let rings = <H::Binding as Binding>::Channels::recv(&mut ringing);
+    let told = ended_within(&binding, RESPONSE_TIMEOUT, rings).await;
+    assert_eq!(clock_slots(right).await, Ok(1), "it forgot the grain early");
+    // The grain answers as this ends.
+    assert!(told.flatten().is_some(), "the clock kept the deadline");
+    assert!(
+        eventually(&binding, || async { clock_slots(right).await == Ok(0) }).await,
+        "the clock kept a grain that answered"
+    );
 }
 
 /// The silos of a cluster tuned so, where both host counters.

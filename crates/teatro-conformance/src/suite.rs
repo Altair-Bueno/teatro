@@ -264,6 +264,7 @@ macro_rules! conformance_tests {
             reminders_whose_due_finds_their_silo_drained_still_fire,
             one_shots_armed_on_a_drained_silo_fire_once,
             one_shots_of_a_clock_written_from_scratch_fire_once_after_a_drain,
+            clocks_written_from_scratch_tell_grains_that_ask_after_a_drain,
             periodic_reminders_keep_their_schedule_across_a_drain,
             reminders_firing_while_their_silo_drains_keep_firing,
             stops_sent_after_a_drain_win,

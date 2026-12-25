@@ -519,6 +519,7 @@ use reminders::cluster::time;
 use reminders::draining::DRAINED;
 use reminders::draining::MANY;
 use reminders::draining::clock_handed_over;
+pub use reminders::draining::clocks_written_from_scratch_tell_grains_that_ask_after_a_drain;
 pub use reminders::draining::drains_count_no_reminders_that_ended_before;
 pub use reminders::draining::drains_count_the_grains_a_clock_written_from_scratch_lost;
 pub use reminders::draining::drains_count_the_wait_for_a_silo_from_when_the_directory_answers;
