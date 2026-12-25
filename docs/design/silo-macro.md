@@ -152,10 +152,9 @@ Built (210): see "The reply to a call may travel in the transport's own answer t
 Each piece lands alone, and `sweep` stays whole after each.
 
 1. The rest of `silo!` over today's engine (203).
-2. Stores of a user's own with only the local handler trait in the `reminders`, `topic` and `sourced` fields of a silo of several threads (201). Their parts take the task of such a store from the silo, as `Stored` does.
-3. [One handler trait](#what-is-left-of-one-handler-trait), up to dropping the `Send` halves (201).
-4. The steps of [silo-memory.md](silo-memory.md) (202). The largest and least certain piece.
-5. Delete the `Send` traits and give the local ones the plain names (201). It may also come before 4.
+2. [One handler trait](#what-is-left-of-one-handler-trait), up to dropping the `Send` halves (201).
+3. The steps of [silo-memory.md](silo-memory.md) (202). The largest and least certain piece.
+4. Delete the `Send` traits and give the local ones the plain names (201). It may also come before 3.
 
 The two-core parts work on today's engine; a second silo that gives its memory back needs 202.
 
@@ -170,8 +169,6 @@ In this order.
    - Other test crates choose the plugs of `Edge` in teatro-router-fixtures. They pass the same function with the plug.
 2. **Drop the `Send` halves**, crate by crate and side by side: one `LocalHandle` for each `duplicate!` over both, `LocalDispatch` alone, the `Local` context traits, and `async fn` where it reads better (212). Library code that spawns tasks itself, such as the links of teatro-tonic and teatro-nats, keeps its `SharedSilo` bounds. Grains on silos of several threads then get references and a test of one (205).
 3. **Delete** `Handle`, `Query`, `Dispatch`, `Serve`, `Caller` and the rest of the `Send` family, **then rename** the `Local` traits to the plain names. It touches every crate, so nothing else may be unlanded.
-
-For step 2 of the order of work, functions that host reminders and topics with the silo's tasks are written: `reminders_by` and `ScannerJob` in e934cd45 on `201-engine-reminders`, `topic_by` and `subscriber_by` in aa151302 on `201-engine-topics`. They land with the parts that use them.
 
 ## What this rests on
 

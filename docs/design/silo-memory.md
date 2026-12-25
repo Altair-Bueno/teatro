@@ -54,7 +54,7 @@ The plan does not cover these, which the code has:
 
 ## Left to build, in order
 
-It starts once the `Send` halves of item 201 are dropped (step 3 of the [order of work](silo-macro.md#order-of-work)), which edits the same jobs; the `Send` traits may be deleted before or after. Nothing else in `teatro-silo` runs beside steps 1 and 2. Each step compiles alone.
+It starts once the `Send` halves of item 201 are dropped (step 2 of the [order of work](silo-macro.md#order-of-work)), which edits the same jobs; the `Send` traits may be deleted before or after. Nothing else in `teatro-silo` runs beside steps 1 and 2. Each step compiles alone.
 
 1. A type for the handle in fields and jobs, `Clone` but not `Copy`, that holds the `&'static S` for now and still gives it out where later steps need it, so that the compiler names every place that copied one; and readers that take `&S`. `Client` stops being `Copy` here.
 2. A `Cx` for each activation, a lending `cx.silo()` and `Cx::share_silo`, which hands out the `&'static S` for now, with the router, NATS and tonic crates adapted, and every other caller of `cx.silo()`. Try one crate first, for about an hour, and stop if handlers get noticeably worse to write. The trial also tries a reference of `Client::grain` that borrows the client.
