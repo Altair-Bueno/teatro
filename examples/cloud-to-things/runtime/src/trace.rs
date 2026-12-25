@@ -1,9 +1,12 @@
-//! Showing what the silos do in an OpenTelemetry viewer, as they do it.
+//! What the silos log, and showing what they do in an OpenTelemetry viewer,
+//! as they do it.
 //!
-//! Every silo exports its spans and events over OTLP. Messages carry the
-//! trace they are part of, so a command shows as one trace, from the shell it
-//! was typed in to the unit it switched, whichever silos it crossed. Events,
-//! such as a grain being activated or a message being lost, show as logs.
+//! Every silo prints the events of the example's own crates, at info and above.
+//! When asked to trace, it also exports its spans and events over OTLP.
+//! Messages carry the trace they are part of, so a command shows as one trace,
+//! from the shell it was typed in to the unit it switched, whichever silos it
+//! crossed. Events, such as a grain being activated or a message being lost,
+//! show as logs.
 //!
 //! Any viewer that takes OTLP over gRPC will do, such as `otel-tui` or
 //! `otel-desktop-viewer`. Start it first, then each silo with:
@@ -28,6 +31,7 @@ use opentelemetry_sdk::logs::BatchLogProcessor;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::trace::BatchSpanProcessor;
 use opentelemetry_sdk::trace::SdkTracerProvider;
+use tracing::level_filters::LevelFilter;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -51,60 +55,85 @@ pub struct TraceArgs {
 }
 
 impl TraceArgs {
-    /// Start tracing the silo called `name`, when asked to. To be called
-    /// within a tokio runtime, which the exporters run on.
+    /// Start logging for the silo called `name`, and tracing it when asked to.
+    /// To be called within a tokio runtime, which the exporters run on.
     ///
     /// # Errors
     ///
     /// When the endpoint is not valid, or something else traces the process.
     pub fn start(self, name: &str) -> Result<Tracing, Box<dyn Error>> {
-        let Some(endpoint) = self.trace else {
-            return Ok(Tracing(None));
-        };
         let every = Duration::from_millis(self.trace_every_ms);
-        let silo = Resource::builder()
-            .with_service_name(String::from(name))
-            .build();
-        let spans = SpanExporter::builder()
-            .with_tonic()
-            .with_endpoint(endpoint.as_str())
-            .build()?;
-        let spans = BatchSpanProcessor::builder(spans)
-            .with_batch_config(
-                opentelemetry_sdk::trace::BatchConfigBuilder::default()
-                    .with_scheduled_delay(every)
-                    .build(),
-            )
-            .build();
-        let spans = SdkTracerProvider::builder()
-            .with_span_processor(spans)
-            .with_resource(silo.clone())
-            .build();
-        let events = LogExporter::builder()
-            .with_tonic()
-            .with_endpoint(endpoint)
-            .build()?;
-        let events = BatchLogProcessor::builder(events)
-            .with_batch_config(
-                opentelemetry_sdk::logs::BatchConfigBuilder::default()
-                    .with_scheduled_delay(every)
-                    .build(),
-            )
-            .build();
-        let events = SdkLoggerProvider::builder()
-            .with_log_processor(events)
-            .with_resource(silo)
-            .build();
+        let exporters = self
+            .trace
+            .map(|endpoint| otlp(endpoint, name, every))
+            .transpose()?;
+        // The example's crates, and its programs, which are crates of their
+        // own, named `cloud` and `edge`.
+        let own = Targets::new()
+            .with_target("cloud_to_things", LevelFilter::INFO)
+            .with_target("cloud", LevelFilter::INFO)
+            .with_target("edge", LevelFilter::INFO);
+        let print = tracing_subscriber::fmt::layer()
+            .compact()
+            .without_time()
+            .with_target(false)
+            .with_filter(own);
         tracing_subscriber::registry()
-            .with(
+            .with(print)
+            .with(exporters.as_ref().map(|(spans, _)| {
                 tracing_opentelemetry::layer()
                     .with_tracer(spans.tracer("teatro"))
-                    .with_filter(self.trace_filter.clone()),
-            )
-            .with(OpenTelemetryTracingBridge::new(&events).with_filter(self.trace_filter))
+                    .with_filter(self.trace_filter.clone())
+            }))
+            .with(exporters.as_ref().map(|(_, events)| {
+                OpenTelemetryTracingBridge::new(events).with_filter(self.trace_filter)
+            }))
             .try_init()?;
-        Ok(Tracing(Some((spans, events))))
+        Ok(Tracing(exporters))
     }
+}
+
+/// The exporters of the silo called `name` to `endpoint`, which send what
+/// waits `every` so often.
+fn otlp(
+    endpoint: String,
+    name: &str,
+    every: Duration,
+) -> Result<(SdkTracerProvider, SdkLoggerProvider), Box<dyn Error>> {
+    let silo = Resource::builder()
+        .with_service_name(String::from(name))
+        .build();
+    let spans = SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(endpoint.as_str())
+        .build()?;
+    let spans = BatchSpanProcessor::builder(spans)
+        .with_batch_config(
+            opentelemetry_sdk::trace::BatchConfigBuilder::default()
+                .with_scheduled_delay(every)
+                .build(),
+        )
+        .build();
+    let spans = SdkTracerProvider::builder()
+        .with_span_processor(spans)
+        .with_resource(silo.clone())
+        .build();
+    let events = LogExporter::builder()
+        .with_tonic()
+        .with_endpoint(endpoint)
+        .build()?;
+    let events = BatchLogProcessor::builder(events)
+        .with_batch_config(
+            opentelemetry_sdk::logs::BatchConfigBuilder::default()
+                .with_scheduled_delay(every)
+                .build(),
+        )
+        .build();
+    let events = SdkLoggerProvider::builder()
+        .with_log_processor(events)
+        .with_resource(silo)
+        .build();
+    Ok((spans, events))
 }
 
 /// The exporters of a silo.

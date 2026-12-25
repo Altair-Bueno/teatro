@@ -48,15 +48,15 @@ The first terminal shows:
 ```text
 silo-a: ready. Type `greet NAME`, `count NAME`, `quit` or `crash`.
 greet Alice
-grain activated grain="example.hello" key="Alice" new=true
+DEBUG grain activated grain="example.hello" key="Alice" new=true
 Hello, Alice! This is greeting #1.
 greet Bob
 Hello, Bob! This is greeting #2.
 count Alice
 Greetings received by Alice: 2
 quit
-grain retired grain="example.hello" key="Alice" handed_back=0
-silo-a: drained.
+DEBUG grain retired grain="example.hello" key="Alice" handed_back=0
+ INFO silo drained silo="silo-a"
 ```
 
 Meanwhile, in the second terminal:
@@ -66,10 +66,10 @@ silo-b: ready. Type `greet NAME`, `count NAME`, `quit` or `crash`.
 greet Alice
 Hello, Alice! This is greeting #2.
 greet Bob
-grain activated grain="example.hello" key="Bob" new=true
+DEBUG grain activated grain="example.hello" key="Bob" new=true
 Hello, Bob! This is greeting #1.
 greet Alice
-grain activated grain="example.hello" key="Alice" new=false
+DEBUG grain activated grain="example.hello" key="Alice" new=false
 Hello, Alice! This is greeting #3.
 ```
 
@@ -101,14 +101,15 @@ there:
 
 ```text
 silo-a: call refused
-frame lost grain=0x5cce7e49b0f6737e request=0xdddaaea03bd80185 kind=Call(0) ...
+ WARN frame lost grain=0x5cce7e49b0f6737e request=0xdddaaea03bd80185 kind=Call(0) ...
 ```
 
 Each greeting waits up to 30 seconds (the response timeout) and fails, until
-the lease of the dead silo lapses. Ask again. About 50 seconds after the crash:
+the lease of the dead silo lapses. Ask again. About a minute after the crash
+(57 seconds in one run):
 
 ```text
-grain activated grain="example.hello" key="Gina" new=false
+DEBUG grain activated grain="example.hello" key="Gina" new=false
 Hello, Gina! This is greeting #2.
 ```
 

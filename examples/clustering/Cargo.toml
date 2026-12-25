@@ -20,7 +20,7 @@ teatro-silo = { workspace = true, features = ["serde", "tracing"] }
 teatro-tokio = { workspace = true }
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "sync"] }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["fmt", "registry", "std"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 
 [lints]
 workspace = true

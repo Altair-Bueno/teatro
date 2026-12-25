@@ -79,6 +79,19 @@ the cloud silos find each other and the grains they host (cloud silos only),
 and the OpenTelemetry viewer, at <http://localhost:8000>. `mise daemons status`
 shows them and `mise daemons stop` stops them.
 
+A silo prints what the example logs as it goes, one event a line:
+
+```text
+ INFO cloud silo started endpoint=http://127.0.0.1:56780 cluster=hvac edges=https://127.0.0.1:7001
+ INFO edge silo started name=edge-1 endpoint=https://127.0.0.1:7101 database=/var/folders/jf/82bk2rgx1p75514p70njztnh0000gn/T/cloud-to-things/edges/edge-1.db
+```
+
+and `provision` one line for each certificate:
+
+```text
+ INFO wrote certificate=.data/certificates/ca.pem key=.data/certificates/ca.key
+```
+
 Each silo opens a shell, and `help` lists its commands. A cloud's shell reaches
 every grain of the cluster and of the edges; an edge's only its own devices.
 `quit` hands the silo's grains over and leaves; `crash` stops it at once, as if

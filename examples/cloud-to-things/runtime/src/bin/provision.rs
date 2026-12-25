@@ -9,8 +9,6 @@
 
 use core::error::Error;
 use core::time::Duration;
-use std::io::Write as _;
-use std::io::stdout;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -26,6 +24,7 @@ use etcd_client::Client;
 use etcd_client::ConnectOptions;
 use teatro_etcd::Credentials;
 use teatro_etcd::EtcdConfig;
+use tracing::info;
 
 /// Make certificates, and the etcd user of a cluster when its passwords are
 /// given. Run it again to add an edge or change a password: the authority
@@ -80,12 +79,13 @@ fn edge(written: &str) -> Result<(String, String), String> {
 }
 
 /// Say what became of the certificate called `name`.
-fn tell(directory: &Path, name: &str, provided: Provided) -> std::io::Result<()> {
+fn tell(directory: &Path, name: &str, provided: Provided) {
     let files = directory.join(name);
-    let files = files.display();
+    let certificate = format!("{}.pem", files.display());
+    let key = format!("{}.key", files.display());
     match provided {
-        Provided::Written => writeln!(stdout(), "wrote {files}.pem and {files}.key"),
-        Provided::Kept => writeln!(stdout(), "kept {files}.pem and {files}.key"),
+        Provided::Written => info!(%certificate, %key, "wrote"),
+        Provided::Kept => info!(%certificate, %key, "kept"),
     }
 }
 
@@ -95,6 +95,12 @@ fn credentials(user: &str, password: &str) -> Credentials {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    tracing_subscriber::fmt()
+        .compact()
+        .without_time()
+        .with_target(false)
+        .init();
+
     let provision = Provision::parse();
     let directory = &provision.certificates;
     let authority = Authority::open(directory)?;
@@ -103,7 +109,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     } else {
         Provided::Kept
     };
-    tell(directory, "ca", made)?;
+    tell(directory, "ca", made);
     let validity = Validity::builder()
         .lifetime(Duration::from_hours(provision.days.saturating_mul(24)))
         .build();
@@ -114,11 +120,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         &validity,
         provision.renew_cloud,
     )?;
-    tell(directory, "cloud", cloud)?;
+    tell(directory, "cloud", cloud);
     for (name, host) in &provision.edges {
         let identity = edge_identity(name);
         let edge = authority.provide(directory, name, (&identity, host), &validity, true)?;
-        tell(directory, name, edge)?;
+        tell(directory, name, edge);
     }
     let (Some(root), Some(user), Some(password)) = (
         &provision.root_password,

@@ -13,8 +13,6 @@
 
 use core::error::Error;
 use core::net::SocketAddr;
-use std::io::Write as _;
-use std::io::stdout;
 
 use clap::Parser;
 use cloud_to_things_cloud_silo::Border;
@@ -29,6 +27,7 @@ use cloud_to_things_runtime::trace::TraceArgs;
 use teatro_silo::Drained;
 use teatro_tonic::Listener;
 use tokio::sync::mpsc::unbounded_channel;
+use tracing::info;
 
 /// Run a cloud silo: it hosts the API, the installations and everything that
 /// follows their devices, sharing them with the other cloud silos.
@@ -74,13 +73,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .edges(edges)
         .build();
     let mut silo = CloudSilo::start(&deployment, border).await?;
-    writeln!(
-        stdout(),
-        "cloud silo at {} in cluster {}, serving edges at {}",
-        silo.me.endpoint,
-        cluster.cluster,
-        silo.border.endpoint
-    )?;
+    info!(
+        endpoint = %silo.me.endpoint,
+        cluster = %cluster.cluster,
+        edges = %silo.border.endpoint,
+        "cloud silo started"
+    );
     let (tell, events) = unbounded_channel();
     let mut undelivered = silo.undelivered.take().ok_or("already taken")?;
     tokio::spawn(async move {

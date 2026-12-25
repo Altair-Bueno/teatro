@@ -811,6 +811,7 @@ dependencies = [
  "teatro-tonic",
  "teatro-turso",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -839,6 +840,7 @@ dependencies = [
  "time",
  "tokio",
  "tonic",
+ "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
  "turso",

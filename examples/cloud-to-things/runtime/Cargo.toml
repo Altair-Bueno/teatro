@@ -37,8 +37,9 @@ serde = { workspace = true, features = ["derive", "std"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 time = { workspace = true, features = ["std"] }
 tonic = { workspace = true, features = ["tls-ring", "transport"] }
+tracing = { workspace = true }
 tracing-opentelemetry = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["registry", "std"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 turso = { workspace = true }
 
 [dev-dependencies]

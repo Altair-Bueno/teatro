@@ -15,8 +15,6 @@ use core::net::SocketAddr;
 use core::time::Duration;
 use std::env::temp_dir;
 use std::fs::create_dir_all;
-use std::io::Write as _;
-use std::io::stdout;
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -35,6 +33,7 @@ use teatro_tokio::TokioLocal;
 use teatro_tonic::Listener;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
+use tracing::info;
 
 /// Run an edge silo: it keeps the grains of the devices wired to it on one
 /// thread, stores them in a file of its own and is a domain of its own.
@@ -144,12 +143,12 @@ async fn run(binding: &TokioLocal, edge: Edge) -> Result<(), Box<dyn Error>> {
         units,
     )
     .await?;
-    writeln!(
-        stdout(),
-        "edge silo {name} at {}, storing in {}",
-        silo.me.endpoint,
-        database.display()
-    )?;
+    info!(
+        %name,
+        endpoint = %silo.me.endpoint,
+        database = %database.display(),
+        "edge silo started"
+    );
     let mut undelivered = silo.undelivered.take().ok_or("already taken")?;
     tokio::spawn(async move {
         while let Some(lost) = undelivered.recv().await {

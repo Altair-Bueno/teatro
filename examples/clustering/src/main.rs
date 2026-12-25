@@ -45,6 +45,7 @@ use tokio::io::AsyncBufReadExt as _;
 use tokio::io::BufReader;
 use tokio::io::stdin;
 use tokio::sync::oneshot;
+use tracing::info;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::Targets;
@@ -117,7 +118,7 @@ type Failure = Box<dyn Error + Send + Sync>;
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
     let args = Args::parse();
-    print_what_grains_do()?;
+    print_what_grains_do();
 
     let nats = async_nats::connect(&args.nats).await?;
     let jetstream = async_nats::jetstream::new(nats.clone());
@@ -185,23 +186,23 @@ async fn main() -> Result<(), Failure> {
     if !drained.is_clean() {
         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
     }
-    writeln!(stdout(), "{}: drained.", args.name)?;
+    info!(silo = args.name, "silo drained");
     Ok(())
 }
 
 // Teatro tells through `tracing` when a grain activates on this silo and when
-// it retires from it: print those, and any warning.
-fn print_what_grains_do() -> Result<(), Failure> {
+// it retires from it: print those, its warnings and what this program logs.
+fn print_what_grains_do() {
     let wanted = Targets::new()
+        .with_target("clustering", LevelFilter::INFO)
         .with_target("teatro", LevelFilter::WARN)
         .with_target("teatro::grain", LevelFilter::DEBUG);
     let print = tracing_subscriber::fmt::layer()
+        .compact()
         .without_time()
-        .with_level(false)
         .with_target(false)
         .with_filter(wanted);
-    tracing_subscriber::registry().with(print).try_init()?;
-    Ok(())
+    tracing_subscriber::registry().with(print).init();
 }
 
 // Read commands until `quit` or the end of the input.
