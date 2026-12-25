@@ -61,18 +61,18 @@ starts with `MISMATCH`.
    handler that takes 50 ms. It never asks whether it saw an order before. Its
    only part in that is the `settled` field, which `Virtual::settled` hands to
    the runtime to fill in, and which is saved with the books, in the same write.
-2. [`src/main.rs`](src/main.rs), the program. The channel is three lines of the
-   wiring: `through outbox:` in `routes!`, `shared::channel` and the grain that
-   holds its log. A channel keeps its messages encoded, so the silo also says
-   with which codec, in `Silo::codec` and as `Standalone<Postcard>`.
+2. [`src/main.rs`](src/main.rs), the program. The channel is three lines of
+   `silo!`: `through outbox` after the `stocks`, the `outbox` field, which also
+   says the codec, as a channel keeps its messages encoded, and the `log` field
+   with the grain that holds its log.
 3. [`tests/stock.rs`](tests/stock.rs), the grain's logic tested without a silo.
 
 ## Without the channel
 
 The same grain without it takes the same orders, and they wait in its mailbox,
 in memory. A crash loses every one that had not run, although its sender heard
-`Ok`. To see it, delete `through outbox:` from `routes!` in `src/main.rs`
-(cargo then warns that `outbox` is never read), then run:
+`Ok`. To see it, delete `through outbox` from the `stocks` field in
+`src/main.rs`, then run:
 
 ```sh
 cargo run -p stock-reservations -- --send 300
@@ -103,8 +103,9 @@ its sender goes on.
 - Run it once more after it finished: nothing is left to do, and the books are
   the same.
 - Send 3600 orders. A channel keeps 1024 messages for one grain unless told
-  otherwise, and refuses more: the program stops with `Error: Refused(Full)`. Those it
-  took still run when you start it again.
+  otherwise, and refuses more: the program drains its silo, which takes about 30 s
+  here, as the rest of the log cannot run meanwhile, and stops with
+  `Error: Refused(Full)`. Those it took still run when you start it again.
 - Set `ORDERS_PER_ATTEMPT` to 32 in `src/main.rs`: a grain then answers the
   program's questions less often, and the progress moves in larger steps.
 

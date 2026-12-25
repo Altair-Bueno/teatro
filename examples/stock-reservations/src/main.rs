@@ -21,33 +21,23 @@ use stock_reservations::Reserve;
 use stock_reservations::Stock;
 use stock_reservations::StockApi;
 use teatro::grain::GrainId;
-use teatro::system::link::Undeliverable;
 use teatro::system::log::Lines;
 use teatro::system::log::LogApi;
-use teatro::system::spawn::SpawnApi;
 use teatro_postcard::Postcard;
-use teatro_silo::binding::SendTask;
-use teatro_silo::channel::ChannelApi;
 use teatro_silo::channel::ReplayConfig;
-use teatro_silo::cluster::PeerOf;
-use teatro_silo::cluster::Standalone;
-use teatro_silo::host::Host;
-use teatro_silo::host::HostConfig;
-use teatro_silo::host::Stored;
-use teatro_silo::host::StoredConfig;
-use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
-use teatro_silo::shared;
+use teatro_silo::part::Channel;
+use teatro_silo::part::Pinned;
+use teatro_silo::part::SiloOf;
+use teatro_silo::part::Stored;
+use teatro_silo::part::Undelivered;
 use teatro_silo::silo::Client;
-use teatro_silo::silo::Silo;
-use teatro_silo::silo::SiloConfig;
 use teatro_tokio::Tokio;
 use teatro_turso::Database;
 use teatro_turso::DatabaseApi;
 use teatro_turso::DatabaseConfig;
 use teatro_turso::LogConfig;
 use teatro_turso::MessageLog;
-use teatro_turso::StoreGrain;
 use teatro_turso::TursoConfig;
 use teatro_turso::TursoStore;
 use tracing::error;
@@ -79,57 +69,21 @@ struct Args {
     crash_after: Option<usize>,
 }
 
-struct Node {
-    binding: Tokio,
-    config: SiloConfig,
-    spawner: Host<SpawnApi<SendTask>, Self>,
-    // The `Stock` grains and their state.
-    stocks: Stored<Stock, Self>,
-    // The SQLite database the state is stored in.
-    database: Host<DatabaseApi, Self>,
-    // The persistent channel, and the log it keeps messages in.
-    outbox: Host<ChannelApi<Self>, Self>,
-    log: Host<LogApi, Self>,
-}
-
-impl Silo for Node {
-    type Binding = Tokio;
-    type Flavor = teatro_silo::binding::Shared;
-    type Cluster = Standalone<Postcard>;
-
-    fn binding(&self) -> &Tokio {
-        &self.binding
-    }
-
-    fn config(&self) -> &SiloConfig {
-        &self.config
-    }
-
-    // A persistent channel keeps its messages encoded.
-    fn codec(&self) -> Option<&Postcard> {
-        Some(&Postcard)
-    }
-
-    // Told of a message that the channel cannot deliver.
-    fn undelivered(&'static self, lost: &Undeliverable<PeerOf<Self>>) {
-        error!(?lost, "undelivered");
+teatro_silo::silo! {
+    struct Node on Tokio {
+        // With `through outbox`, one-way messages for `Stock` grains are stored
+        // in the channel's log before their sender hears `Ok`.
+        stocks: stored StockApi => Stock in TursoStore<Postcard> through outbox,
+        // The SQLite database the state is stored in.
+        database: pinned DatabaseApi => Database,
+        // The persistent channel, which keeps its messages encoded, and the log
+        // it keeps them in.
+        outbox: channel in Postcard,
+        log: pinned LogApi => MessageLog,
+        // Told of a message that the channel cannot deliver.
+        lost: undelivered,
     }
 }
-
-// With `through outbox:`, one-way messages for `Stock` grains are stored in the
-// channel's log before their sender hears `Ok`.
-teatro_silo::routes!(Node {
-    SpawnApi<SendTask> => spawner,
-    through outbox: stored StockApi = Stock => stocks,
-    DatabaseApi => database,
-    LogApi => log,
-});
-teatro_silo::tasks!(Node {
-    virtual Stock,
-    pinned StoreGrain<Stock, Postcard>,
-    pinned Database,
-    pinned MessageLog,
-});
 
 #[tokio::main]
 async fn main() -> Result<(), Failure> {
@@ -154,25 +108,33 @@ async fn main() -> Result<(), Failure> {
     let log = MessageLog::open(&format!("{DATA}/log.db"), &LogConfig::default()).await?;
     let store = TursoStore::new(Postcard, &TursoConfig::default());
 
-    let mut boot = Boot::new();
-    let config = HostConfig::default;
     let replay = ReplayConfig::builder().entries(ORDERS_PER_ATTEMPT);
-    // A silo lives as long as the program, so it is leaked on purpose.
-    let node: &'static Node = Box::leak(Box::new(Node {
-        binding: Tokio::current()?,
-        config: SiloConfig::default(),
-        spawner: shared::spawner(&mut boot, config()),
-        stocks: shared::host_stored(&mut boot, StoredConfig::default(), &store),
-        database: shared::pin_all(&mut boot, config(), database),
-        outbox: shared::channel(&mut boot, replay.build()),
-        log: shared::pin_all(&mut boot, config(), log),
-    }));
-    let running = boot.start(node)?;
-    let client = Client::new(node);
+    let node = Node {
+        stocks: Stored::new(store),
+        database: Pinned::new(database),
+        outbox: Channel::new(Postcard).with(replay.build()),
+        log: Pinned::new(log),
+        lost: Undelivered::new(|lost| error!(?lost, "undelivered")),
+    };
+    let running = node.start(Tokio::current()?)?;
 
+    let ran = run(running.client(), &args).await;
+
+    let drained = running.drain(DrainConfig::default()).await;
+    ran?;
+    if !drained.is_clean() {
+        return Err(format!("the silo did not drain cleanly: {drained:?}").into());
+    }
+    info!("silo drained");
+    Ok(())
+}
+
+// Send the orders asked for, wait for the silo to work through them and check
+// the books.
+async fn run(client: Client<SiloOf<Node>>, args: &Args) -> Result<(), Failure> {
     // One byte for each order the channel said `Ok` to, so that the next run
     // knows how many there must be.
-    let notes = data.join("sent");
+    let notes = Path::new(DATA).join("sent");
     if let Some(orders) = args.send {
         info!(orders, "sending one way");
         send(client, orders, &notes).await?;
@@ -193,11 +155,6 @@ async fn main() -> Result<(), Failure> {
     }
     check(&books, sent)?;
     info!(sent, "every order counted exactly once");
-
-    let drained = running.drain(DrainConfig::default()).await;
-    if !drained.is_clean() {
-        return Err(format!("the silo did not drain cleanly: {drained:?}").into());
-    }
     Ok(())
 }
 
@@ -213,7 +170,7 @@ fn product_of(order: u32) -> &'static str {
 }
 
 /// Send `orders` orders, noting each one that was taken.
-async fn send(client: Client<Node>, orders: u32, notes: &Path) -> Result<(), Failure> {
+async fn send(client: Client<SiloOf<Node>>, orders: u32, notes: &Path) -> Result<(), Failure> {
     let mut notes = File::create(notes)?;
     for order in 1..=orders {
         let units = units_of(order);
@@ -231,7 +188,7 @@ async fn send(client: Client<Node>, orders: u32, notes: &Path) -> Result<(), Fai
 /// Report how far the silo is until the channel holds nothing more, and
 /// return the books.
 async fn follow(
-    client: Client<Node>,
+    client: Client<SiloOf<Node>>,
     sent: u32,
     crash_after: Option<usize>,
 ) -> Result<Vec<Ledger>, Failure> {
@@ -257,7 +214,7 @@ async fn follow(
 }
 
 /// How many messages the channel's log still holds.
-async fn waiting(client: Client<Node>) -> Result<usize, Failure> {
+async fn waiting(client: Client<SiloOf<Node>>) -> Result<usize, Failure> {
     // One line for each grain that has messages waiting.
     let lines = Lines {
         after: None,
@@ -269,7 +226,7 @@ async fn waiting(client: Client<Node>) -> Result<usize, Failure> {
 }
 
 /// The books of each product, in the order of `PRODUCTS`.
-async fn books(client: Client<Node>) -> Result<Vec<Ledger>, Failure> {
+async fn books(client: Client<SiloOf<Node>>) -> Result<Vec<Ledger>, Failure> {
     // Every grain is asked before any is awaited, as each answers only between
     // two attempts.
     let mut asked = Vec::new();
