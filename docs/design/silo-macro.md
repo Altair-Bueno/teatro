@@ -117,6 +117,7 @@ loop {
     let fast = Fast { cluster: Pair::fast(&RINGS), .. }.start(binding)?;
     device.idle().await;
     fast.stop(DrainConfig::builder().window(Duration::from_secs(1)).build()).await;
+    RINGS.left().await; // the link's task outlives the silo, and has taken its leave
     core.sleep();
 }
 ```
@@ -137,13 +138,14 @@ A link with few slots needs separate ones for requests, for outcomes and for rep
 
 Keys and messages are encoded in both. Passing them as values between two cores of one image needs typed doors between silos, which [silo-groups.md](silo-groups.md) plans.
 
-**Directory.** The smallest one is a fixed table: each interface belongs to one of the two silos, decided when the firmware is built. No claim crosses, and no lease can lapse, as no grain can live twice. Only the other silo's address changes, as it names the run: the link greets its peer at each start, and tells the directory. While the other silo is off, its grains are nowhere. Grains that either silo may host need a table of claims on the core that is always on: a later step, once somebody wants it.
+**Directory.** The smallest one is a fixed table: each interface belongs to one of the two silos, decided when the firmware is built. No claim crosses, and no lease can lapse, as no grain can live twice. Only the other silo's address changes, as it names the run: the link greets its peer at each start, the peer answers with its own run, and each tells its directory. While the other silo is off, its grains are nowhere. Grains that either silo may host need a table of claims on the core that is always on: a later step, once somebody wants it.
 
-**When the performance silo ends.** Each frame names the run it is for, and a run takes no other's, so a late reply never answers a call of a later run.
+**When the performance silo ends and starts again.** A run has a number that no earlier one had, drawn like the [seed](../../crates/teatro-silo/src/seed.rs). Each entry in a ring, a frame or a receipt, names the run it is for and the number of its frame, which a sender never uses twice in a run. A side skips entries for another run, and receipts for frames it settled already, without touching their slots. So a late reply or receipt never counts for a later run.
 
-- It stops by itself: it says that every frame it had not read is fenced for no time, so those certainly did not run, and wait for the next run within their own time. Then it takes its leave. The other side settles as fenced too what crossed with that, since a leave comes after every receipt.
-- It crashes or loses power: nothing in the ring tells. Whoever resets the core or cuts its power tells the link, which settles what is open as unknown. Until then those slots stay taken.
-- Slots are given back only by the side that sends, when it settles a frame. While the other silo is off, the link refuses, and calls fail within their timeout.
+- **It stops:** the link reads until the silo has ended, as the drain needs the replies. Then it reads no more, and gives the receipts it still owes: unknown where the silo ended without a word. Behind them it takes its leave, naming the last frame it read. The other side settles what is still open up to that frame as unknown. Later ones are fenced for no time: they certainly did not run, and wait for the next run within their own time.
+- **It crashes or loses power:** whoever resets the core or cuts its power tells the link which run is gone. The link settles what is open to that run as unknown, and ignores the word if a later run has greeted. If nobody tells, the next greeting does the same, and the slots stay taken until then.
+- **It starts again:** it greets once its silo has started, in a place of its own that a full ring cannot block. The other side settles what is open to earlier runs as unknown, reads what they had still put in the ring, moves out of their slots what still waits for a grain, and then answers. Only then are all slots free, and the new run sends.
+- While the other silo is off, the link refuses, and calls fail within their timeout.
 
 **What ships.** The fixed directory, and a link over a pair of rings that the user places, with a hook to wake the other core and a way to tell the link that it is gone. (217) Pins, DMA, interrupts and the UART link stay the user's.
 
