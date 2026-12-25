@@ -7,11 +7,9 @@ use std::time::Instant;
 
 use async_nats::jetstream;
 use async_nats::jetstream::stream::LastRawMessageErrorKind;
-use duplicate::duplicate;
 use futures_util::StreamExt as _;
 use rstest::rstest;
 use teatro::Grain;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -47,7 +45,7 @@ use crate::tally::Bump;
 ///
 /// Told of the silo in `holding` joining, it answers only once the test
 /// says so, or drops the sender it was handed.
-#[derive(Default, teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(Default, teatro::LocalDispatch)]
 #[dispatch(writes)]
 pub(crate) struct Watcher {
     pub(crate) seen: Option<UnboundedSender<Presence<Peer>>>,
@@ -72,18 +70,12 @@ impl Grain for Watcher {
 
 impl Pinned for Watcher {}
 
-duplicate! {
-[
-    handle_trait maybe_send;
-    [LocalHandle] [];
-    [Handle] [+ Send];
-]
-impl<C> handle_trait<Publish<Silos<Peer>>, C> for Watcher {
+impl<C> LocalHandle<Publish<Silos<Peer>>, C> for Watcher {
     fn handle(
         &mut self,
         Publish(presence): Publish<Silos<Peer>>,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         let held = match &self.holding {
             Some((silo, holds)) if joins(&presence) && presence.silo() == silo => {
                 let (go, gone) = oneshot::channel();
@@ -108,7 +100,7 @@ impl<C> handle_trait<Publish<Silos<Peer>>, C> for Watcher {
             answer
         }
     }
-}}
+}
 
 /// What the silos of a cluster published, in the order it arrived.
 pub(crate) struct Feed {

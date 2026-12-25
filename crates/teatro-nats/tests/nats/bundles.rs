@@ -10,20 +10,19 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation as _;
 use teatro::Anywhere;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::NoReply;
-use teatro::Query;
 use teatro::system::Delivery;
 use teatro::system::Load;
+use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::SubscribersApi;
-use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro_fixtures::eventually;
@@ -84,7 +83,7 @@ impl Delivery<Chatter> for Heard {
     type Context = u32;
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch, LocalDispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 struct Listener {
     heard: Vec<(u32, u32)>,
 }
@@ -98,7 +97,7 @@ impl teatro::Virtual for Listener {}
 
 type ListenerCx = teatro_silo::Cx<Node, ListenerApi>;
 
-impl Handle<Listen, ListenerCx> for Listener {
+impl LocalHandle<Listen, ListenerCx> for Listener {
     async fn handle(
         &mut self,
         Listen { stream }: Listen,
@@ -107,13 +106,13 @@ impl Handle<Listen, ListenerCx> for Listener {
         let me = cx.id().clone();
         let context = me.key() * 10;
         let heard =
-            Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
+            LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
                 .await;
         Ok(heard.is_ok())
     }
 }
 
-impl Handle<Heard, ListenerCx> for Listener {
+impl LocalHandle<Heard, ListenerCx> for Listener {
     fn handle(
         &mut self,
         heard: Heard,
@@ -124,7 +123,7 @@ impl Handle<Heard, ListenerCx> for Listener {
     }
 }
 
-impl Query<Logged, ListenerCx> for Listener {
+impl LocalQuery<Logged, ListenerCx> for Listener {
     fn query(
         &self,
         _: Logged,

@@ -10,11 +10,11 @@ use async_nats::jetstream;
 use rstest::rstest;
 use serde::Deserialize;
 use serde::Serialize;
-use teatro::Dispatch;
+use teatro::LocalDispatch;
 use teatro::grain::Grain;
 use teatro::grain::GrainId;
-use teatro::grain::Handle;
-use teatro::grain::Query;
+use teatro::grain::LocalHandle;
+use teatro::grain::LocalQuery;
 use teatro::grain::Virtual;
 use teatro::messaging::NoReply;
 use teatro::persistence::Settled;
@@ -82,7 +82,7 @@ trait LedgerApi {
     fn list() -> Vec<u32>;
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 struct Ledger {
     numbers: Vec<u32>,
     settled: Settled,
@@ -99,7 +99,7 @@ impl Virtual for Ledger {
     }
 }
 
-impl<C: Send> Handle<Enter, C> for Ledger {
+impl<C> LocalHandle<Enter, C> for Ledger {
     /// In the process that dies, the second one is never done with.
     async fn handle(&mut self, Enter { n }: Enter, _: &mut C) -> Result<(), NoReply> {
         self.numbers.push(n);
@@ -110,12 +110,8 @@ impl<C: Send> Handle<Enter, C> for Ledger {
     }
 }
 
-impl<C> Query<List, C> for Ledger {
-    fn query(
-        &self,
-        List: List,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Vec<u32>, NoReply>> + Send {
+impl<C> LocalQuery<List, C> for Ledger {
+    fn query(&self, List: List, _: &mut C) -> impl Future<Output = Result<Vec<u32>, NoReply>> {
         core::future::ready(Ok(self.numbers.clone()))
     }
 }

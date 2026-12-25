@@ -4,9 +4,9 @@ use core::future::ready;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
-use teatro::Dispatch;
 use teatro::Grain;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::NoReply;
 use teatro::Virtual;
 
@@ -24,7 +24,7 @@ pub(crate) trait CounterApi {
     fn add(by: u32) -> u32;
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 pub(crate) struct Counter(u32);
 
 impl Grain for Counter {
@@ -34,7 +34,7 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
-impl<C: Send> Handle<Add, C> for Counter {
+impl<C> LocalHandle<Add, C> for Counter {
     fn handle(&mut self, Add { by }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += by;
         ready(Ok(self.0))

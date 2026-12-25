@@ -1,13 +1,10 @@
 use core::future::Future;
 use core::future::ready;
 
-use duplicate::duplicate;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
-use teatro::Dispatch;
 use teatro::Grain;
-use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
@@ -15,12 +12,10 @@ use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Persist;
 use teatro::Persistence;
-use teatro::Query;
 use teatro::Virtual;
 use teatro::system::LocalSetReminder;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
-use teatro::system::SetReminder;
 
 /// A counter that reminds itself to count.
 #[teatro::interface(
@@ -71,7 +66,7 @@ pub(crate) type TallyMail = <Tally as Interfaces>::Mailbox;
 
 pub(crate) const WAKE: ReminderName = ReminderName::new("wake");
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Dispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
 #[interfaces(TallyReminders)]
 pub(crate) struct Tally {
     count: u32,
@@ -97,13 +92,7 @@ impl Tally {
     }
 }
 
-duplicate! {
-[
-    handle_trait set_reminder_trait maybe_send any_cx;
-    [LocalHandle] [LocalSetReminder] [] [C];
-    [Handle] [SetReminder] [+ Send] [C: Send];
-]
-impl<C> handle_trait<Bump, C> for Tally {
+impl<C> LocalHandle<Bump, C> for Tally {
     fn handle(
         &mut self,
         Bump { by, failures }: Bump,
@@ -113,7 +102,7 @@ impl<C> handle_trait<Bump, C> for Tally {
     }
 }
 
-impl<C> handle_trait<Chime, C> for Tally {
+impl<C> LocalHandle<Chime, C> for Tally {
     fn handle(
         &mut self,
         Chime { by, failures }: Chime,
@@ -123,19 +112,19 @@ impl<C> handle_trait<Chime, C> for Tally {
     }
 }
 
-impl<C: set_reminder_trait<Self> maybe_send> handle_trait<Arm, C> for Tally {
+impl<C: LocalSetReminder<Self>> LocalHandle<Arm, C> for Tally {
     async fn handle(&mut self, Arm { schedule, bump }: Arm, cx: &mut C) -> Result<bool, NoReply> {
         Ok(cx.remind(WAKE, schedule, bump).await.is_ok())
     }
 }
 
-impl<C: set_reminder_trait<Self> maybe_send> handle_trait<Disarm, C> for Tally {
+impl<C: LocalSetReminder<Self>> LocalHandle<Disarm, C> for Tally {
     async fn handle(&mut self, Disarm {}: Disarm, cx: &mut C) -> Result<bool, NoReply> {
         Ok(cx.forget(WAKE).await.is_ok())
     }
 }
 
-impl<any_cx> handle_trait<Nap, C> for Tally {
+impl<C> LocalHandle<Nap, C> for Tally {
     async fn handle(&mut self, Nap { millis }: Nap, _: &mut C) -> Result<(), NoReply> {
         tokio::time::sleep(core::time::Duration::from_millis(millis)).await;
         self.count += 1;
@@ -143,20 +132,24 @@ impl<any_cx> handle_trait<Nap, C> for Tally {
     }
 }
 
-impl<C: Persist> handle_trait<Erase, C> for Tally {
-    fn handle(&mut self, Erase {}: Erase, cx: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+impl<C: Persist> LocalHandle<Erase, C> for Tally {
+    fn handle(
+        &mut self,
+        Erase {}: Erase,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<u32, NoReply>> {
         cx.persist(Persistence::Clear);
         ready(Ok(self.count))
     }
 }
 
-impl<C> handle_trait<Ballast, C> for Tally {
+impl<C> LocalHandle<Ballast, C> for Tally {
     fn handle(&mut self, _: Ballast, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl<C> handle_trait<Haul, C> for Tally {
+impl<C> LocalHandle<Haul, C> for Tally {
     fn handle(
         &mut self,
         Haul { len }: Haul,
@@ -166,27 +159,23 @@ impl<C> handle_trait<Haul, C> for Tally {
     }
 }
 
-impl<C: set_reminder_trait<Self> maybe_send> handle_trait<ArmChime, C> for Tally {
+impl<C: LocalSetReminder<Self>> LocalHandle<ArmChime, C> for Tally {
     async fn handle(
         &mut self,
-        ArmChime { schedule, by, failures }: ArmChime,
+        ArmChime {
+            schedule,
+            by,
+            failures,
+        }: ArmChime,
         cx: &mut C,
     ) -> Result<bool, NoReply> {
         let chime = Chime { by, failures };
         Ok(cx.remind(WAKE, schedule, chime).await.is_ok())
     }
 }
-}
 
-duplicate! {
-[
-    query_trait;
-    [LocalQuery];
-    [Query];
-]
-impl<C> query_trait<Read, C> for Tally {
+impl<C> LocalQuery<Read, C> for Tally {
     fn query(&self, Read {}: Read, _: &mut C) -> impl Future<Output = Result<(u32, u32), NoReply>> {
         ready(Ok((self.count, self.failures)))
     }
-}
 }

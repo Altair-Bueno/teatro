@@ -3,10 +3,10 @@ use core::future::ready;
 
 use bytes::Bytes;
 use teatro::Grain;
-use teatro::Handle;
+use teatro::LocalHandle;
+use teatro::LocalOnSilo;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::OnSilo;
 use teatro::Pinned;
 use teatro::SiloOnly;
 use teatro::runtime::Fingerprint;
@@ -52,7 +52,7 @@ pub(crate) trait RegistryApi {
 
 /// The grains each silo advertises and the activations each holds, with the
 /// number of the claim. Every silo has an address of its own, for one run.
-#[derive(Debug, Default, teatro::Dispatch)]
+#[derive(Debug, Default, teatro::LocalDispatch)]
 pub(crate) struct Registry {
     advertised: Vec<(Peer, Advertise<Bytes>)>,
     claims: Vec<(Fingerprint, Bytes, Peer, ClaimNumber)>,
@@ -90,24 +90,24 @@ impl Registry {
     }
 }
 
-impl<C> Handle<Renew, C> for Registry
+impl<C> LocalHandle<Renew, C> for Registry
 where
-    C: teatro::Activation<Interface = RegistryApi> + Send,
+    C: teatro::Activation<Interface = RegistryApi>,
 {
     fn handle(
         &mut self,
         _: Renew,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Result<Term, Superseded>, NoReply>> {
         ready(Ok(Ok(Term::OPENING)))
     }
 }
 
-impl<C> Handle<Leave, C> for Registry
+impl<C> LocalHandle<Leave, C> for Registry
 where
-    C: teatro::Activation<Interface = RegistryApi> + Send,
+    C: teatro::Activation<Interface = RegistryApi>,
 {
-    fn handle(&mut self, _: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> + Send {
+    fn handle(&mut self, _: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         let asking = cx.id().key().clone();
         self.claims.retain(|(_, _, holder, _)| *holder != asking);
         self.advertised.retain(|(peer, _)| *peer != asking);
@@ -115,15 +115,15 @@ where
     }
 }
 
-impl<C> Handle<Advertise<Bytes>, C> for Registry
+impl<C> LocalHandle<Advertise<Bytes>, C> for Registry
 where
-    C: teatro::Activation<Interface = RegistryApi> + Send,
+    C: teatro::Activation<Interface = RegistryApi>,
 {
     fn handle(
         &mut self,
         advert: Advertise<Bytes>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         let asking = cx.id().key().clone();
         self.advertised.retain(|(peer, before)| {
             !(before.interface == advert.interface
@@ -137,15 +137,15 @@ where
     }
 }
 
-impl<C> Handle<Claim<Bytes, Peer>, C> for Registry
+impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Registry
 where
-    C: teatro::Activation<Interface = RegistryApi> + Send,
+    C: teatro::Activation<Interface = RegistryApi>,
 {
     fn handle(
         &mut self,
         claim: Claim<Bytes, Peer>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, NoReply>> {
         let asking = cx.id().key().clone();
         let held = self
             .claims
@@ -167,15 +167,15 @@ where
     }
 }
 
-impl<C> Handle<Release<Bytes>, C> for Registry
+impl<C> LocalHandle<Release<Bytes>, C> for Registry
 where
-    C: teatro::Activation<Interface = RegistryApi> + Send,
+    C: teatro::Activation<Interface = RegistryApi>,
 {
     fn handle(
         &mut self,
         release: Release<Bytes>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         let asking = cx.id().key().clone();
         self.claims.retain(|(at, key, holder, number)| {
             !(*at == release.interface
@@ -187,15 +187,15 @@ where
     }
 }
 
-impl<C> Handle<Locate<Bytes, Peer>, C> for Registry
+impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Registry
 where
-    C: teatro::Activation<Interface = RegistryApi> + Send,
+    C: teatro::Activation<Interface = RegistryApi>,
 {
     fn handle(
         &mut self,
         locate: Locate<Bytes, Peer>,
         _: &mut C,
-    ) -> impl Future<Output = Result<Located<Peer>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Located<Peer>, NoReply>> {
         ready(Ok(self.locate(
             locate.interface,
             locate.version,
@@ -205,7 +205,7 @@ where
 }
 
 /// A silo's view of the shared registry: it asks as the silo `me`.
-#[derive(Debug, teatro::Dispatch)]
+#[derive(Debug, teatro::LocalDispatch)]
 #[dispatch(writes)]
 pub(crate) struct View {
     pub(crate) me: Peer,
@@ -218,86 +218,82 @@ impl Grain for View {
 
 impl Pinned for View {}
 
-impl<C> Handle<Renew, C> for View
+impl<C> LocalHandle<Renew, C> for View
 where
-    C: OnSilo<RegistryApi, Renew> + Send,
+    C: LocalOnSilo<RegistryApi, Renew>,
 {
     fn handle(
         &mut self,
         msg: Renew,
         cx: &mut C,
-    ) -> impl Future<Output = Result<<Renew as Message>::Reply, NoReply>> + Send {
+    ) -> impl Future<Output = Result<<Renew as Message>::Reply, NoReply>> {
         let me = self.me.clone();
-        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
 
-impl<C> Handle<Leave, C> for View
+impl<C> LocalHandle<Leave, C> for View
 where
-    C: OnSilo<RegistryApi, Leave> + Send,
+    C: LocalOnSilo<RegistryApi, Leave>,
 {
-    fn handle(
-        &mut self,
-        msg: Leave,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    fn handle(&mut self, msg: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         let me = self.me.clone();
-        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
 
-impl<C> Handle<Advertise<Bytes>, C> for View
+impl<C> LocalHandle<Advertise<Bytes>, C> for View
 where
-    C: OnSilo<RegistryApi, Advertise<Bytes>> + Send,
+    C: LocalOnSilo<RegistryApi, Advertise<Bytes>>,
 {
     fn handle(
         &mut self,
         msg: Advertise<Bytes>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<<Advertise<Bytes> as Message>::Reply, NoReply>> + Send {
+    ) -> impl Future<Output = Result<<Advertise<Bytes> as Message>::Reply, NoReply>> {
         let me = self.me.clone();
-        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
 
-impl<C> Handle<Claim<Bytes, Peer>, C> for View
+impl<C> LocalHandle<Claim<Bytes, Peer>, C> for View
 where
-    C: OnSilo<RegistryApi, Claim<Bytes, Peer>> + Send,
+    C: LocalOnSilo<RegistryApi, Claim<Bytes, Peer>>,
 {
     fn handle(
         &mut self,
         msg: Claim<Bytes, Peer>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<<Claim<Bytes, Peer> as Message>::Reply, NoReply>> + Send {
+    ) -> impl Future<Output = Result<<Claim<Bytes, Peer> as Message>::Reply, NoReply>> {
         let me = self.me.clone();
-        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
 
-impl<C> Handle<Release<Bytes>, C> for View
+impl<C> LocalHandle<Release<Bytes>, C> for View
 where
-    C: OnSilo<RegistryApi, Release<Bytes>> + Send,
+    C: LocalOnSilo<RegistryApi, Release<Bytes>>,
 {
     fn handle(
         &mut self,
         msg: Release<Bytes>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<<Release<Bytes> as Message>::Reply, NoReply>> + Send {
+    ) -> impl Future<Output = Result<<Release<Bytes> as Message>::Reply, NoReply>> {
         let me = self.me.clone();
-        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
 
-impl<C> Handle<Locate<Bytes, Peer>, C> for View
+impl<C> LocalHandle<Locate<Bytes, Peer>, C> for View
 where
-    C: OnSilo<RegistryApi, Locate<Bytes, Peer>> + Send,
+    C: LocalOnSilo<RegistryApi, Locate<Bytes, Peer>>,
 {
     fn handle(
         &mut self,
         msg: Locate<Bytes, Peer>,
         cx: &mut C,
-    ) -> impl Future<Output = Result<<Locate<Bytes, Peer> as Message>::Reply, NoReply>> + Send {
+    ) -> impl Future<Output = Result<<Locate<Bytes, Peer> as Message>::Reply, NoReply>> {
         let me = self.me.clone();
-        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
