@@ -29,9 +29,10 @@
 //! the runtime. Put a `Send` grain in front instead, as [`Gauge`] is for
 //! [`Sensor`]: it can be virtual, and other silos can reach it.
 //!
-//! `LocalCallInto` needs that route too, so a grain on the second thread uses
-//! [`CallInto`](teatro::CallInto) instead. The outcome goes to a grain other
-//! silos could reach, as always, so not to one placed [`SiloOnly`].
+//! A grain on the second thread can use [`LocalCallInto`](teatro::LocalCallInto):
+//! the silo names the flavour of its spawner, which runs the task that brings
+//! the outcome. That goes to a grain other silos could reach, as always, so not
+//! to one placed [`SiloOnly`].
 //!
 //! For heavy work that is `Send`, or for several slow threads, use a second
 //! runtime rather than the second thread: a turn spawns the work there through
@@ -350,6 +351,7 @@ struct Node {
 
 impl Silo for Node {
     type Binding = Cores;
+    type Flavor = Shared;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Cores {

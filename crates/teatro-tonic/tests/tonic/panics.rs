@@ -149,6 +149,7 @@ macro_rules! silo {
 
         impl Silo for $node {
             type Binding = $binding;
+            type Flavor = <$binding as teatro_silo::binding::Threading>::Flavor;
             type Cluster = Grpc;
 
             fn binding(&self) -> &$binding {

@@ -257,6 +257,7 @@ pub(crate) struct Paper {
 
 impl Silo for Paper {
     type Binding = Tokio;
+    type Flavor = Shared;
     type Cluster = OverNats;
 
     fn binding(&self) -> &Tokio {

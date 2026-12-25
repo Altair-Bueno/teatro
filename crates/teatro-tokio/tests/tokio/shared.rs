@@ -24,8 +24,12 @@ use teatro::GrainId;
 use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
+use teatro::LocalCallInto;
 use teatro::LocalCaller;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::NoReply;
+use teatro::Outcome;
 use teatro::Pinned;
 use teatro::Query;
 use teatro::Refusal;
@@ -44,9 +48,11 @@ use teatro_silo::PoolConfig;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::part;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::Tokio;
+use tokio::sync::mpsc;
 
 /// What a [`Counter`] answers: its count, and how many turns this activation
 /// has run.
@@ -69,7 +75,7 @@ trait CounterApi {
     fn add(n: u32) -> Counted;
 }
 
-#[derive(Debug, Default, Dispatch)]
+#[derive(Debug, Default, LocalDispatch, Dispatch)]
 struct Counter {
     total: u32,
     turns: u32,
@@ -104,6 +110,16 @@ impl<C> Handle<Add, C> for Counter {
             total: self.total,
             turns: self.turns,
         }))
+    }
+}
+
+impl<C> LocalHandle<Add, C> for Counter {
+    fn handle(
+        &mut self,
+        add: Add,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Counted, Infallible>> {
+        Handle::handle(self, add, cx)
     }
 }
 
@@ -204,6 +220,7 @@ struct Counting {
 
 impl Silo for Counting {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Tokio {
@@ -348,4 +365,106 @@ async fn pools_serve_requests_from_many_threads_with_their_members() {
         (1..=MEMBERS.get()).contains(&started),
         "{started} members started"
     );
+}
+
+#[teatro::interface(
+    name = "test.shared.asker",
+    version = 1,
+    key = (),
+    placement = Anywhere,
+    derive(Debug, Clone, Copy),
+)]
+trait AskerApi {
+    /// Have `counter` count one more, and hear of it later.
+    #[message(name = "test.shared.ask")]
+    fn ask(counter: u32);
+    /// What the counter answered.
+    #[outcome(Add)]
+    fn told(counter: u32, counted: Result<Counted, CallError>);
+}
+
+impl Outcome<Add> for Told {
+    type Context = u32;
+}
+
+impl From<(u32, Result<Counted, CallError>)> for Told {
+    fn from((counter, answer): (u32, Result<Counted, CallError>)) -> Self {
+        Self {
+            counter,
+            counted: answer,
+        }
+    }
+}
+
+/// Passes on to the test every outcome it is told.
+#[derive(Debug, LocalDispatch)]
+struct Asker(mpsc::UnboundedSender<Told>);
+
+impl Grain for Asker {
+    type Interface = AskerApi;
+    type Error = NoReply;
+}
+
+impl Pinned for Asker {}
+
+impl<C> LocalHandle<Ask, C> for Asker
+where
+    C: Activation<Interface = AskerApi> + LocalCallInto<CounterApi, Add, AskerApi, Told>,
+{
+    async fn handle(&mut self, Ask { counter }: Ask, cx: &mut C) -> Result<(), NoReply> {
+        let me = cx.id().clone();
+        count_into(cx, counter, &me).await.map_err(|_| NoReply)
+    }
+}
+
+impl<C> LocalHandle<Told, C> for Asker {
+    fn handle(&mut self, told: Told, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
+        ready(self.0.send(told).map_err(|_| NoReply))
+    }
+}
+
+/// Have `counter` count one more and tell `asker`, in code that promises no
+/// `Send`.
+async fn count_into<C>(cx: &mut C, counter: u32, asker: &GrainId<AskerApi>) -> Result<(), CallError>
+where
+    C: LocalCallInto<CounterApi, Add, AskerApi, Told>,
+{
+    let to = GrainId::new(counter);
+    let called = cx.call_into(&to, Add { n: 1 }, asker, counter);
+    called.await.map_err(|undelivered| undelivered.error())
+}
+
+teatro_silo::silo! {
+    struct Asking on Tokio {
+        counters: virtual CounterApi => Counter,
+        store: pinned StoreApi<Counter> => MemoryStore<Counter>,
+        asker: pinned AskerApi => Asker,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outcomes_asked_for_by_code_without_send_bounds_reach_their_grain() {
+    let (tells, mut told) = mpsc::unbounded_channel();
+    let asking = Asking {
+        counters: part::Virtual::default(),
+        store: part::Pinned::new(MemoryStore::default()),
+        asker: part::Pinned::new(Asker(tells)),
+    };
+    let running = asking.start(Tokio::current().unwrap()).unwrap();
+    let asker = GrainId::new(());
+
+    let mut client = running.client();
+    let to = asker.clone();
+    let called: Pin<Box<dyn Future<Output = Result<(), CallError>> + Send>> =
+        Box::pin(async move { count_into(&mut client, 1, &to).await });
+    assert_eq!(tokio::spawn(called).await.unwrap(), Ok(()));
+    let first = told.recv().await.unwrap();
+    assert_eq!(first.counter, 1);
+    assert_eq!(first.counted, Ok(Counted { total: 1, turns: 1 }));
+
+    let sent = running.client().request(&asker, Ask { counter: 2 }).await;
+    assert_eq!(sent.unwrap().reply().await, Ok(()));
+    let second = told.recv().await.unwrap();
+    assert_eq!(second.counter, 2);
+    assert_eq!(second.counted, Ok(Counted { total: 1, turns: 1 }));
 }

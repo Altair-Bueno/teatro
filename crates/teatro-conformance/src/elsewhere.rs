@@ -654,6 +654,7 @@ impl<B: Binding> Depot<B> {
 
 impl<B: Binding> Silo for Depot<B> {
     type Binding = B;
+    type Flavor = Local;
     type Cluster = KitCluster;
 
     fn binding(&self) -> &B {

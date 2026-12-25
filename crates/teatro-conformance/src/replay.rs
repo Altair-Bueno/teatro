@@ -596,6 +596,7 @@ impl<B: Binding> Witness for Archive<B> {
 
 impl<B: Binding> Silo for Archive<B> {
     type Binding = B;
+    type Flavor = teatro_silo::binding::Local;
     type Cluster = KitCluster;
 
     fn binding(&self) -> &B {

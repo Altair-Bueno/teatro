@@ -140,6 +140,7 @@ impl<B: SpawnLocal> fmt::Debug for Booth<B> {
 
 impl<B: SpawnLocal> Silo for Booth<B> {
     type Binding = Rationed<B>;
+    type Flavor = Local;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Rationed<B> {

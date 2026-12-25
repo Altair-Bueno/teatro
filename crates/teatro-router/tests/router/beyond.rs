@@ -203,6 +203,7 @@ macro_rules! scenarios {
 
             impl Silo for Node {
                 type Binding = $binding;
+                type Flavor = <$binding as teatro_silo::binding::Threading>::Flavor;
                 type Cluster = Standalone;
 
                 fn binding(&self) -> &$binding {

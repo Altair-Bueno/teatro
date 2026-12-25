@@ -63,6 +63,7 @@
 //!
 //! impl Silo for Node {
 //!     type Binding = TokioLocal;
+//!     type Flavor = teatro_silo::binding::Local;
 //!     type Cluster = Standalone;
 //!
 //!     fn binding(&self) -> &TokioLocal {
@@ -768,9 +769,7 @@ pub use teatro::system::Undeliverable;
 /// makes the task itself, a shared silo needs [`Handle`](teatro::grain::Handle)
 /// and [`Query`](teatro::grain::Query). On a shared silo
 /// the grain must be `Send` and `Sync`, and what a handler holds while it waits
-/// `Send`. The compiler names the grain and the value where it is not. To send
-/// the outcome of a call to a grain, use [`CallInto`](teatro::messaging::CallInto) there:
-/// `LocalCallInto` asks for a silo whose own tasks are local.
+/// `Send`. The compiler names the grain and the value where it is not.
 ///
 /// # A cluster
 ///

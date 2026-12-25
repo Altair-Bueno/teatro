@@ -190,6 +190,7 @@ struct Pool {
 
 impl Silo for Pool {
     type Binding = Tokio;
+    type Flavor = Shared;
     type Cluster = PoolCluster;
 
     fn binding(&self) -> &Tokio {

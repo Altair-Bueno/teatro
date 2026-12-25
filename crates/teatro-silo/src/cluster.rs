@@ -101,6 +101,7 @@
 //!
 //! impl Silo for Node {
 //!     type Binding = TokioLocal;
+//!     type Flavor = teatro_silo::binding::Local;
 //!     type Cluster = Lan;
 //!
 //!     fn binding(&self) -> &TokioLocal {
@@ -413,6 +414,7 @@ use crate::host::Reply;
 ///
 /// impl Silo for Node {
 ///     type Binding = TokioLocal;
+///     type Flavor = teatro_silo::binding::Local;
 ///     type Cluster = Lan;
 ///
 ///     fn binding(&self) -> &TokioLocal {
@@ -507,6 +509,7 @@ use crate::host::Reply;
 ///
 /// impl Silo for Node {
 ///     type Binding = TokioLocal;
+///     type Flavor = teatro_silo::binding::Local;
 ///     type Cluster = Lan;
 ///
 ///     fn binding(&self) -> &TokioLocal {
@@ -567,6 +570,7 @@ pub trait Cluster: 'static {
 ///
 /// impl Silo for Node {
 ///     type Binding = TokioLocal;
+///     type Flavor = teatro_silo::binding::Local;
 ///     type Cluster = Standalone<Wire>;
 ///
 ///     fn binding(&self) -> &TokioLocal {

@@ -25,6 +25,7 @@ struct Bare {
 
 impl Silo for Bare {
     type Binding = TokioLocal;
+    type Flavor = teatro_silo::binding::Local;
     type Cluster = Standalone;
 
     fn binding(&self) -> &TokioLocal {

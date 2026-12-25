@@ -12,6 +12,7 @@ use teatro_silo::LocalTask;
 use teatro_silo::SendTask;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
+use teatro_silo::binding::Threading;
 
 /// A binding that behaves as `B` in everything but its [`Channels`], which
 /// are `C`.
@@ -79,6 +80,10 @@ impl<B: SpawnLocal, C: Channels> SpawnLocal for Rechanneled<B, C> {
     fn offer_local(&self, task: LocalTask) -> impl Future<Output = Result<(), LocalTask>> {
         self.inner.offer_local(task)
     }
+}
+
+impl<B: Threading, C: Channels> Threading for Rechanneled<B, C> {
+    type Flavor = B::Flavor;
 }
 
 impl<B: Spawn, C: Channels> Spawn for Rechanneled<B, C> {

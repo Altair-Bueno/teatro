@@ -40,6 +40,7 @@
 //!
 //! impl Silo for Node {
 //!     type Binding = TokioLocal;
+//!     type Flavor = teatro_silo::binding::Local;
 //!     type Cluster = Standalone;
 //!
 //!     fn binding(&self) -> &TokioLocal {
@@ -130,6 +131,7 @@
 //! # }
 //! # impl Silo for Node {
 //! #     type Binding = TokioLocal;
+//! #     type Flavor = teatro_silo::binding::Local;
 //! #     type Cluster = Standalone;
 //! #     fn binding(&self) -> &TokioLocal { &self.binding }
 //! #     fn config(&self) -> &SiloConfig { &self.config }
@@ -204,6 +206,7 @@
 //! #
 //! # impl Silo for Node {
 //! #     type Binding = TokioLocal;
+//! #     type Flavor = teatro_silo::binding::Local;
 //! #     type Cluster = Standalone;
 //! #     fn binding(&self) -> &TokioLocal { &self.binding }
 //! #     fn config(&self) -> &SiloConfig { &self.config }
@@ -266,6 +269,7 @@
 //! # }
 //! # impl Silo for Node {
 //! #     type Binding = TokioLocal;
+//! #     type Flavor = teatro_silo::binding::Local;
 //! #     type Cluster = Standalone;
 //! #     fn binding(&self) -> &TokioLocal { &self.binding }
 //! #     fn config(&self) -> &SiloConfig { &self.config }
@@ -414,6 +418,7 @@ use teatro::runtime::Mailboxes;
 use teatro::system::TraceContext;
 
 use crate::binding::Binding;
+use crate::binding::Flavor;
 use crate::channel::Through;
 use crate::cluster::Cluster;
 use crate::cluster::CodecOf;
@@ -441,6 +446,18 @@ pub use crate::host::answer::Replying;
 pub trait Silo: Sized + 'static {
     /// Primitives the silo runs on.
     type Binding: Binding;
+    /// Whether its tasks stay on their thread, [`Local`](crate::binding::Local),
+    /// or may move between threads, [`Shared`](crate::binding::Shared).
+    ///
+    /// Name the one whose tasks its [spawner](teatro::system::spawn::SpawnApi)
+    /// takes: `Local` with a route for `SpawnApi<LocalTask>`, `Shared` with one
+    /// for `SpawnApi<SendTask>`. If they do not match, its contexts and clients
+    /// do not implement [`LocalCallInto`](teatro::messaging::LocalCallInto),
+    /// and it cannot join a cluster or host topics with subscribers or
+    /// reminders: the compiler asks for the other flavour, or for a route to
+    /// the other spawner. A silo without a spawner names the flavour of its
+    /// grains.
+    type Flavor: Flavor;
     /// What its frames carry across links: [`Standalone`](crate::Standalone)
     /// for a silo without peers, with a codec if it has a
     /// [persistent channel](crate::channel).

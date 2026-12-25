@@ -170,6 +170,7 @@ struct Node {
 
 impl Silo for Node {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = Domain;
 
     fn binding(&self) -> &Tokio {

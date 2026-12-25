@@ -127,6 +127,7 @@ struct Streamed {
 
 impl Silo for Streamed {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Tokio {

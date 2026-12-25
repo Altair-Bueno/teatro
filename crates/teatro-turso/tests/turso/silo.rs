@@ -167,6 +167,7 @@ struct Orchard {
 
 impl Silo for Orchard {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Tokio {
@@ -295,6 +296,7 @@ struct Grove {
 
 impl Silo for Grove {
     type Binding = TokioLocal;
+    type Flavor = teatro_silo::binding::Local;
     type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &TokioLocal {

@@ -785,6 +785,7 @@ pub(crate) mod tests {
 
     impl Silo for Probe {
         type Binding = Still;
+        type Flavor = crate::binding::Local;
         type Cluster = Wire;
 
         fn binding(&self) -> &Still {

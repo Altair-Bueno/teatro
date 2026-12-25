@@ -410,6 +410,7 @@ struct Edge {
 
 impl Silo for Edge {
     type Binding = TokioLocal;
+    type Flavor = teatro_silo::binding::Local;
     type Cluster = Grpc;
 
     fn binding(&self) -> &TokioLocal {
@@ -910,6 +911,7 @@ impl Cloud {
 
 impl Silo for Cloud {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = Grpc;
 
     fn binding(&self) -> &Tokio {

@@ -136,6 +136,7 @@ struct Clocks<B: Binding, K: ClockFlavor> {
 
 impl<B: Binding, K: ClockFlavor> Silo for Clocks<B, K> {
     type Binding = B;
+    type Flavor = K;
     type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &B {

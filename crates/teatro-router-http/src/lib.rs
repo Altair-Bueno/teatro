@@ -106,6 +106,7 @@
 //!
 //! impl Silo for Edge {
 //!     type Binding = Tokio;
+//!     type Flavor = teatro_silo::binding::Shared;
 //!     type Cluster = Standalone;
 //!
 //!     fn binding(&self) -> &Tokio {

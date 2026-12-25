@@ -320,6 +320,7 @@ impl<B: Binding + SpawnLocal> TickHosts<B> {
 
 impl<B: Binding> Silo for Kit<B> {
     type Binding = B;
+    type Flavor = Local;
     type Cluster = KitCluster;
 
     fn binding(&self) -> &B {

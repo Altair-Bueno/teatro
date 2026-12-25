@@ -110,6 +110,7 @@ struct Two {
 
 impl Silo for Two {
     type Binding = Timed;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Timed {

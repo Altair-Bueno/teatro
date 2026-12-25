@@ -609,6 +609,7 @@ mod tests {
 
     impl Silo for Probe {
         type Binding = Napping;
+        type Flavor = Local;
         type Cluster = Standalone;
 
         fn binding(&self) -> &Napping {

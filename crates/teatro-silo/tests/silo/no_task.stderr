@@ -1,7 +1,7 @@
 error[E0277]: the silo `Node` does not make the task of `PinnedJob<Asker, Node>`
-  --> tests/silo/no_task.rs:60:32
+  --> tests/silo/no_task.rs:61:32
    |
-60 |     Part::<Node, Shared>::open(Pinned::new(Asker), boot)
+61 |     Part::<Node, Shared>::open(Pinned::new(Asker), boot)
    |     -------------------------- ^^^^^^^^^^^^^^^^^^ needs a silo that makes the task of this grain
    |     |
    |     required by a bound introduced by this call
@@ -27,9 +27,9 @@ help: the trait `Part<S, F>` is conditionally implemented for `teatro_silo::part
    = note: required for `teatro_silo::part::Pinned<Asker>` to implement `Part<Node, Shared>`
 
 error[E0277]: the silo `Node` does not make the task of `PinnedJob<Asker, Node>`
-  --> tests/silo/no_task.rs:60:5
+  --> tests/silo/no_task.rs:61:5
    |
-60 |     Part::<Node, Shared>::open(Pinned::new(Asker), boot)
+61 |     Part::<Node, Shared>::open(Pinned::new(Asker), boot)
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ needs a silo that makes the task of this grain
    |
 help: the trait `MakesTask<PinnedJob<Asker, Node>, Shared>` is not implemented for `Node`

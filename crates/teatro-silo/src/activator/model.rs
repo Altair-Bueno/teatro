@@ -113,6 +113,7 @@ pub(crate) struct Node {
 
 impl Silo for Node {
     type Binding = Still;
+    type Flavor = crate::binding::Local;
     type Cluster = Wire;
 
     fn binding(&self) -> &Still {

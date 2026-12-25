@@ -421,6 +421,7 @@ pub struct Node {
 
 impl Silo for Node {
     type Binding = Tokio;
+    type Flavor = Shared;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Tokio {

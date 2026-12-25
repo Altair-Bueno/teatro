@@ -153,6 +153,7 @@ struct Panel<B: Binding> {
 
 impl<B: Binding> Silo for Panel<B> {
     type Binding = B;
+    type Flavor = teatro_silo::binding::Local;
     type Cluster = Standalone;
 
     fn binding(&self) -> &B {

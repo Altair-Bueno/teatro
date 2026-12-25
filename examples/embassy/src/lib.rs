@@ -44,6 +44,7 @@ struct Node {
 
 impl Silo for Node {
     type Binding = Embassy;
+    type Flavor = teatro_silo::binding::Local;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Embassy {

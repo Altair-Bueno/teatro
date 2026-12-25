@@ -104,6 +104,7 @@ struct Bare {
 
 impl Silo for Bare {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = OverNats;
 
     fn binding(&self) -> &Tokio {

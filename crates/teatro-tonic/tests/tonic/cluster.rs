@@ -724,6 +724,7 @@ impl Route<LinkApi<Bytes, Peer>> for Node {
 
 impl Silo for Node {
     type Binding = Tokio;
+    type Flavor = Shared;
     type Cluster = Grpc;
 
     fn binding(&self) -> &Tokio {

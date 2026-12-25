@@ -75,6 +75,7 @@
 //! # }
 //! # impl Silo for Node {
 //! #     type Binding = Tokio;
+//! #     type Flavor = teatro_silo::binding::Shared;
 //! #     type Cluster = Standalone;
 //! #     fn binding(&self) -> &Tokio { &self.binding }
 //! #     fn config(&self) -> &SiloConfig { &self.config }
@@ -116,6 +117,7 @@
 //! # }
 //! # impl Silo for Node {
 //! #     type Binding = Tokio;
+//! #     type Flavor = teatro_silo::binding::Shared;
 //! #     type Cluster = Standalone;
 //! #     fn binding(&self) -> &Tokio { &self.binding }
 //! #     fn config(&self) -> &SiloConfig { &self.config }
@@ -142,6 +144,7 @@
 //! # }
 //! # impl Silo for Node {
 //! #     type Binding = Tokio;
+//! #     type Flavor = teatro_silo::binding::Shared;
 //! #     type Cluster = Standalone;
 //! #     fn binding(&self) -> &Tokio { &self.binding }
 //! #     fn config(&self) -> &SiloConfig { &self.config }
@@ -187,6 +190,7 @@
 //! # }
 //! # impl Silo for Node {
 //! #     type Binding = Tokio;
+//! #     type Flavor = teatro_silo::binding::Shared;
 //! #     type Cluster = Standalone;
 //! #     fn binding(&self) -> &Tokio { &self.binding }
 //! #     fn config(&self) -> &SiloConfig { &self.config }

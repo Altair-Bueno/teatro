@@ -281,6 +281,7 @@ pub struct Far {
 
 impl Silo for Far {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = Grpc;
 
     fn binding(&self) -> &Tokio {

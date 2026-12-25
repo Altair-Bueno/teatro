@@ -103,6 +103,7 @@
 //! # }
 //! # impl Silo for Node {
 //! #     type Binding = Tokio;
+//! #     type Flavor = teatro_silo::binding::Shared;
 //! #     type Cluster = Lan;
 //! #     fn binding(&self) -> &Tokio {
 //! #         &self.binding

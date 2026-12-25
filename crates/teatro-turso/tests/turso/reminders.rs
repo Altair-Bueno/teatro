@@ -146,6 +146,7 @@ struct Tower {
 
 impl Silo for Tower {
     type Binding = Binding;
+    type Flavor = Local;
     type Cluster = Wire;
 
     fn binding(&self) -> &Binding {

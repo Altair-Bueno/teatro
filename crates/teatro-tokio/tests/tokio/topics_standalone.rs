@@ -196,6 +196,7 @@ struct Lone {
 
 impl Silo for Lone {
     type Binding = Tokio;
+    type Flavor = Shared;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Tokio {

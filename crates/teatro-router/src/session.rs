@@ -383,6 +383,7 @@ impl<S: Border<B>, B: 'static> Drop for Admitted<S, B> {
 /// # }
 /// # impl Silo for App {
 /// #     type Binding = Tokio;
+/// #     type Flavor = teatro_silo::binding::Shared;
 /// #     type Cluster = Standalone;
 /// #     fn binding(&self) -> &Tokio { &self.binding }
 /// #     fn config(&self) -> &SiloConfig { &self.config }
@@ -419,6 +420,7 @@ impl<S: Border<B>, B: 'static> Drop for Admitted<S, B> {
 /// # }
 /// # impl Silo for App {
 /// #     type Binding = Tokio;
+/// #     type Flavor = teatro_silo::binding::Shared;
 /// #     type Cluster = Standalone;
 /// #     fn binding(&self) -> &Tokio { &self.binding }
 /// #     fn config(&self) -> &SiloConfig { &self.config }

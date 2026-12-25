@@ -778,6 +778,7 @@ impl Description {
 
                 impl #impl_generics #on::silo::Silo for #silo #ty_generics #bounds {
                     type Binding = #binding;
+                    type Flavor = #flavor;
                     type Cluster = #cluster;
 
                     fn binding(&self) -> &Self::Binding {

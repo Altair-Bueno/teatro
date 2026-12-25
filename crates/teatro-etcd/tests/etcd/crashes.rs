@@ -85,6 +85,7 @@ struct Bare {
 
 impl Silo for Bare {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = Wire;
 
     fn binding(&self) -> &Tokio {

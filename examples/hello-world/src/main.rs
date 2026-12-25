@@ -38,6 +38,7 @@ struct Node {
 
 impl Silo for Node {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     // This silo is on its own, without a cluster.
     type Cluster = Standalone;
 

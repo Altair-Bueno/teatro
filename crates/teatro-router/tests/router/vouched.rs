@@ -338,6 +338,7 @@ struct Noting {
 
 impl Silo for Noting {
     type Binding = Timed;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Timed {

@@ -157,7 +157,7 @@ Built (210): see "The reply to a call may travel in the transport's own answer t
 Each piece lands alone, and `sweep` stays whole after each.
 
 1. The rest of `silo!` over today's engine (203).
-2. After `silo!`: the silo also makes the tasks of reminders, topics and channels, and carries what `LocalCallInto` sends on several threads (201). Then the reference inside a grain (205).
+2. After `silo!`: the silo also makes the tasks of reminders, topics and channels (201). Then the reference inside a grain (205).
 3. Crate by crate: remove the `Send` half of each grain (201).
 4. The binding's pointer instead of `&'static`, in about 465 places of `teatro-silo` alone (202). The largest and least certain piece.
 5. Delete the `Send` traits and give the local ones the plain names (201). It touches every crate, so nothing else runs beside it.
@@ -169,7 +169,7 @@ The two-core parts work on today's engine; a second silo that gives its memory b
 ## What this rests on
 
 - **Run in a miniature of the engine**, which has no spawner grain, on stable Rust: points 1 to 4 and 6 together, on tokio, on one thread, and on embassy. 200 silos started, used and stopped on each, some with a turn that never ends; the heap did not grow over the last 180.
-- **Run in the real engine:** grains with only the local handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. `call_into`, reminders, topics and channels were not tried.
+- **Run in the real engine:** grains with only the local handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. So did a pinned grain that sends the outcome of a call on with `LocalCallInto`. Reminders, topics and channels were not tried.
 - **Run in the real engine:** two silos on two threads as in the two-core case, over a pair of rings with four slots and the fixed directory. The second was started and drained three times, still leaked, and calls went both ways each time. It knew the other's run from a shared word instead of a greeting, and what is said above of its end was not run. Embassy's channels need room for as many calls as are made at once: with the default of 8, some of a first burst of 64 were refused.
 - **Not run:** the UART, the examples above as written.
 

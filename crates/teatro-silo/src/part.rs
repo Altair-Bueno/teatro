@@ -100,9 +100,7 @@
 //!
 //! A silo without [`silo!`](crate::silo!) can host with these parts too. A
 //! grain then needs [`LocalHandle`](teatro::grain::LocalHandle) alone, on
-//! several threads as well, and the silo says how to make its task. On several
-//! threads, a handler sends the outcome of a call to a grain with
-//! [`CallInto`](teatro::messaging::CallInto) until `LocalCallInto` works there:
+//! several threads as well, and the silo says how to make its task:
 //!
 //! ```
 //! use teatro::grain::{Grain, LocalHandle};
@@ -156,6 +154,7 @@
 //! #
 //! # impl Silo for Node {
 //! #     type Binding = Tokio;
+//! #     type Flavor = Shared;
 //! #     type Cluster = Standalone;
 //! #     fn binding(&self) -> &Tokio { &self.binding }
 //! #     fn config(&self) -> &SiloConfig { &self.config }

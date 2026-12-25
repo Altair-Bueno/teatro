@@ -136,6 +136,7 @@ impl Hearing {
 
 impl Silo for Hearing {
     type Binding = Sleepy;
+    type Flavor = Local;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Sleepy {

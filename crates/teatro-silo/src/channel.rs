@@ -99,6 +99,7 @@
 //!
 //! impl Silo for Node {
 //!     type Binding = TokioLocal;
+//!     type Flavor = teatro_silo::binding::Local;
 //!     type Cluster = Standalone<Wire>;
 //!
 //!     fn binding(&self) -> &TokioLocal {

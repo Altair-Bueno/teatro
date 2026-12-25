@@ -139,6 +139,7 @@ struct Shop {
 
 impl Silo for Shop {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = Shops;
 
     fn binding(&self) -> &Tokio {

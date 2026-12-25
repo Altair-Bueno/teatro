@@ -89,6 +89,7 @@ struct LocalNode {
 
 impl Silo for LocalNode {
     type Binding = TokioLocal;
+    type Flavor = teatro_silo::binding::Local;
     type Cluster = Grpc;
 
     fn binding(&self) -> &TokioLocal {

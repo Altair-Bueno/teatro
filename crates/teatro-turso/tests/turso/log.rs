@@ -546,6 +546,7 @@ struct Keeper {
 
 impl Silo for Keeper {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = teatro_silo::Standalone;
 
     fn binding(&self) -> &Tokio {

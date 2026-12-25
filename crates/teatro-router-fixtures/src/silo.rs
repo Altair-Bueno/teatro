@@ -306,6 +306,7 @@ pub struct Edge {
 
 impl Silo for Edge {
     type Binding = Timed;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Timed {

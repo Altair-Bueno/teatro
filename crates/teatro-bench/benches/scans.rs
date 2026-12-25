@@ -135,6 +135,7 @@ struct Node {
 
 impl Silo for Node {
     type Binding = TokioLocal;
+    type Flavor = Local;
     type Cluster = Wire;
 
     fn binding(&self) -> &TokioLocal {

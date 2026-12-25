@@ -420,6 +420,7 @@ struct Node {
 
 impl Silo for Node {
     type Binding = Dropping;
+    type Flavor = Shared;
     type Cluster = Standalone;
 
     fn binding(&self) -> &Dropping {
@@ -509,6 +510,7 @@ struct Hooked {
 
 impl Silo for Hooked {
     type Binding = Tokio;
+    type Flavor = Shared;
     type Cluster = HookedCluster;
 
     fn binding(&self) -> &Tokio {

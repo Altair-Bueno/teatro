@@ -301,6 +301,7 @@ macro_rules! silo {
 
         impl $crate::reexports::teatro_silo::Silo for $name {
             type Binding = $binding;
+            type Flavor = <$binding as $crate::reexports::teatro_silo::binding::Threading>::Flavor;
             type Cluster = $crate::wire::Hvac;
 
             fn binding(&self) -> &$binding {

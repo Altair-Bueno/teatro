@@ -145,6 +145,7 @@ struct Node {
 
 impl Silo for Node {
     type Binding = Tokio;
+    type Flavor = teatro_silo::binding::Shared;
     type Cluster = Grpc;
 
     fn binding(&self) -> &Tokio {

@@ -374,6 +374,7 @@ impl<B: Binding> Witness for Office<B> {
 
 impl<B: Binding> Silo for Office<B> {
     type Binding = Mortal<B>;
+    type Flavor = teatro_silo::binding::Local;
     type Cluster = KitCluster;
 
     fn binding(&self) -> &Mortal<B> {

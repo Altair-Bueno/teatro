@@ -212,6 +212,7 @@ impl<B: Binding> fmt::Debug for Mill<B> {
 
 impl<B: Binding> Silo for Mill<B> {
     type Binding = B;
+    type Flavor = teatro_silo::binding::Local;
     type Cluster = Standalone;
 
     fn binding(&self) -> &B {

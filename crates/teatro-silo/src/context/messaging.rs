@@ -31,9 +31,9 @@ use teatro::system::BlockingApi;
 use teatro::system::SpawnApi;
 use teatro::system::Work;
 
-use crate::binding::LocalTask;
 use crate::binding::Route;
 use crate::binding::SendTask;
+use crate::binding::Silo;
 use crate::cluster::Awaits;
 use crate::cluster::CodecOf;
 use crate::cluster::Replies;
@@ -43,12 +43,18 @@ use crate::context::Client;
 use crate::context::Cx;
 use crate::context::Pending;
 use crate::context::awaiting::ask;
+use crate::context::outcome::Bringing;
 use crate::context::outcome::EncodeReply;
 use crate::context::outcome::reply_into;
 use crate::delivery::Delivery;
+use crate::flavor::Flavor;
 use crate::flavor::Local;
+use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
+
+/// The tasks that the spawner of `S` runs.
+type TaskOf<S> = <<S as Silo>::Flavor as Flavor>::Boxed<()>;
 
 macro_rules! messaging {
     ($ty:ident [$($param:ident),*], $deadline:expr) => {
@@ -126,7 +132,8 @@ macro_rules! messaging {
 
         impl<S, $($param,)* J, M, K, R> LocalCallInto<J, M, K, R> for $ty<S, $($param),*>
         where
-            S: Route<J> + Route<K> + Route<SpawnApi<LocalTask>>,
+            S: Route<J> + Route<K> + Route<SpawnApi<TaskOf<S>>>,
+            S::Flavor: Makes<Bringing<S, K>>,
             $($param: GrainInterface,)*
             J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M> + Replies<S, J, M>, Key: Hash>,
             K: Receives<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
@@ -141,7 +148,7 @@ macro_rules! messaging {
                 reply_to: &GrainId<K>,
                 context: R::Context,
             ) -> impl Future<Output = Result<(), Undelivered<M>>> {
-                let then = reply_into::<S, M, K, R, Local>(
+                let then = reply_into::<S, M, K, R, S::Flavor>(
                     reply_to.key().clone(),
                     context,
                     EncodeReply::replied::<J>(),

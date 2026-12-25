@@ -44,6 +44,7 @@
 //! # }
 //! # impl Silo for Node {
 //! #     type Binding = TokioLocal;
+//! #     type Flavor = teatro_silo::binding::Local;
 //! #     type Cluster = Standalone;
 //! #     fn binding(&self) -> &TokioLocal { &self.binding }
 //! #     fn config(&self) -> &SiloConfig { &self.config }
