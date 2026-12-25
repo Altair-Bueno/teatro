@@ -557,7 +557,15 @@ impl Field {
                 let scanner = quote!(#krate::part::ScannerJob<#tables, #store, Self>);
                 tasks.extend([stored(at, tables), self.task(scope, at, scanner)]);
             }
-            _ => {}
+            Names::Grain
+            | Names::Alone
+            | Names::Nothing
+            | Names::Hosted
+            | Names::Source
+            | Names::Clock
+            | Names::Channel
+            | Names::Blocking
+            | Names::Undelivered => {}
         }
         if self.kind.names.topic() {
             tasks.extend(self.subscribers.iter().map(|subscriber| {

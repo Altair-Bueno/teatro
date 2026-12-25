@@ -56,7 +56,7 @@
 //! # Changing routes
 //!
 //! The operator's code sends [`ReplaceRoutes`] to the table of each silo. On
-//! a work-stealing silo, [`Reach`] does:
+//! a work-stealing silo, [`Reach`](crate::front::Reach) does:
 //!
 //! ```
 //! use teatro::grain::GrainId;

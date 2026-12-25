@@ -108,7 +108,7 @@ where
 
     fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
         let keep = <P as Keeps<S, F, Stream<T>>>::keep;
-        let builder = topic_by::<T, S, F, P>(boot, self.config, self.stores, keep);
+        let builder = topic_by::<T, S, F, P>(boot, &self.config, self.stores, keep);
         L::subscribe(builder, self.subscribers).finish()
     }
 }

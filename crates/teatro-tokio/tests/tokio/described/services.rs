@@ -2,14 +2,11 @@
 //! work.
 
 use alloc::rc::Rc;
-use alloc::sync::Arc;
 use core::future::Future;
 use core::future::ready;
 use core::hash::Hash;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
-use core::sync::atomic::AtomicUsize;
-use core::sync::atomic::Ordering;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::sync::mpsc;
@@ -240,23 +237,16 @@ where
     }
 }
 
-/// Stores of the test's own, none of whose grains the engine knows, and how
-/// often they kept a grain.
-#[derive(Debug, Clone, Default)]
-struct Shelves(Arc<AtomicUsize>);
-
-impl Shelves {
-    fn kept(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
-    }
-}
+/// Stores of the test's own, none of whose grains the engine knows, which tell
+/// each time they kept a grain.
+struct Shelves(mpsc::Sender<()>);
 
 /// The store that [`Shelves`] hand out.
 #[derive(LocalDispatch)]
 struct Shelf<G: teatro::Virtual> {
     grains: HashMap<GrainId<G::Interface>, (G, ETag)>,
     issued: u64,
-    kept: Arc<AtomicUsize>,
+    kept: mpsc::Sender<()>,
 }
 
 /// The scanner that [`Shelves`] hand out, which finds nothing: no silo ran
@@ -271,7 +261,7 @@ impl<G: teatro::Virtual> Stores<G> for Shelves {
         Shelf {
             grains: HashMap::new(),
             issued: 0,
-            kept: Arc::clone(&self.0),
+            kept: self.0.clone(),
         }
     }
 }
@@ -327,7 +317,7 @@ where
             self.issued += 1;
             let tag = ETag(self.issued);
             self.grains.insert(key.clone(), (grain.clone(), tag));
-            self.kept.fetch_add(1, Ordering::Relaxed);
+            let _nobody_counts = self.kept.send(());
             Ok(tag)
         } else {
             Err(Conflict)
@@ -485,18 +475,19 @@ async fn a_silo_has_topics_reminders_and_a_clock() {
 
 #[tokio::test(start_paused = true)]
 async fn a_silo_of_several_threads_keeps_reminders_and_topics_in_a_users_stores() {
-    let (reminders, topics) = (Shelves::default(), Shelves::default());
+    let (reminders, reminders_kept) = mpsc::channel();
+    let (topics, topics_kept) = mpsc::channel();
     let library = Library {
         clock: Clock::default(),
         listeners: Stored::new(MemoryStores),
-        dimming: Reminders::new(reminders.clone()),
-        chatter: part::Topic::new(topics.clone()),
+        dimming: Reminders::new(Shelves(reminders)),
+        chatter: part::Topic::new(Shelves(topics)),
     };
     let running = library.start(Tokio::current().unwrap()).unwrap();
     let client = running.client();
     hear!(client);
-    assert!(reminders.kept() > 0, "the store never kept the reminder");
-    assert!(topics.kept() > 0, "the store never kept the subscriptions");
+    assert_eq!(reminders_kept.try_recv(), Ok(()), "no reminder was kept");
+    assert_eq!(topics_kept.try_recv(), Ok(()), "no subscription was kept");
     assert!(running.drain(DrainConfig::default()).await.is_clean());
 }
 

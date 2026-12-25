@@ -559,6 +559,12 @@ where
 pub trait LocalBlocking {
     /// Run `work` once the silo has room for it, and give its value.
     ///
+    /// On a silo of several threads a virtual grain cannot hand over a
+    /// `Box<dyn FnOnce()>`, nor a closure that holds one: rustc then says that
+    /// an "implementation of `Send` is not general enough" for the grain's
+    /// task. Put the box in a struct, and hand over a closure that holds the
+    /// struct.
+    ///
     /// # Errors
     ///
     /// [`CallError::Refused`] when it never ran, with [`Refusal::Full`] when

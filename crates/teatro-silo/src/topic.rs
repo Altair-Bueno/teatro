@@ -447,19 +447,19 @@ where
     P: Stores<Stream<T>, Grain: PinsAll<S, F, Interface = StoreApi<Stream<T>>>>,
 {
     fn topic(boot: &mut Boot<S>, config: TopicConfig, stores: P) -> TopicBuilder<'_, T, S, F, P> {
-        topic_by(boot, config, stores, |boot, config, store| {
+        topic_by(boot, &config, stores, |boot, config, store| {
             store.pin_all(boot, config, <StoreApi<Stream<T>>>::NAME)
         })
     }
 }
 
 /// Host a topic whose streams are kept in the store that `store` hosts.
-pub(crate) fn topic_by<T, S, F, P>(
-    boot: &mut Boot<S>,
-    config: TopicConfig,
+pub(crate) fn topic_by<'boot, T, S, F, P>(
+    boot: &'boot mut Boot<S>,
+    config: &TopicConfig,
     stores: P,
     store: impl FnOnce(&mut Boot<S>, HostConfig, P::Grain) -> Host<StoreApi<Stream<T>>, S>,
-) -> TopicBuilder<'_, T, S, F, P>
+) -> TopicBuilder<'boot, T, S, F, P>
 where
     T: Topic,
     S: Silo,
