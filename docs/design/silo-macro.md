@@ -156,20 +156,35 @@ Built (210): see "The reply to a call may travel in the transport's own answer t
 
 Each piece lands alone, and `sweep` stays whole after each.
 
-1. The rest of `silo!` over today's engine (203).
-2. After `silo!`: the silo also makes the tasks of reminders, topics and channels (201). Then the reference inside a grain (205).
-3. Crate by crate: remove the `Send` half of each grain (201).
+1. The rest of `silo!` over today's engine, but for the kinds of step 2 (203).
+2. The kinds of `silo!` for reminders and topics (203). Their parts take the task of a user's store from the silo, as `Stored` does.
+3. [One handler trait](#what-is-left-of-one-handler-trait), up to dropping the `Send` halves (201).
 4. The binding's pointer instead of `&'static`, in about 465 places of `teatro-silo` alone (202). The largest and least certain piece.
-5. Delete the `Send` traits and give the local ones the plain names (201). It touches every crate, so nothing else runs beside it.
+5. Delete the `Send` traits and give the local ones the plain names (201). It may also come before 4.
 
 The two-core parts work on today's engine; a second silo that gives its memory back needs 202.
 
 **For existing users**, handlers lose `+ Send` and `Local` names go; `Boot`, `routes!` and `Box::leak` give way to `silo!` and stay for silos written by hand; `&'static` silos become a running silo and its clients.
 
+## What is left of one handler trait
+
+In this order. Steps 1 to 3 land together, as the first two only add lines that step 3 needs.
+
+1. **`tasks!`**, a macro beside `routes!`: `tasks!(Node { virtual Counter, stateless Hello, pinned Sum, pool Worker })` writes `MakesTask` for a silo of several threads written by hand. So these silos need not become `silo!` first. Written on `201-tasks`, not compiled.
+2. **Every such silo lists its grains**, those of our other crates included, and leaves out those of teatro-silo. Written on `201-tasks`, not compiled. Silos that came to `sweep` since d37e5b64 are missing, and probably `pinned Cruncher` for `Node` in teatro-tokio's `two_executors.rs`.
+3. **The switch**, in teatro-silo. The hosting traits (`PinsAll`, `Pins`, `Pools`, `HostsVirtual`, `HostsStateless`) and `Activates` ask `F: MakesOn<S, J>` for the public job `J`: `Local` makes any, `Shared` asks `S: MakesTask<J, Shared>`. The `Makes` impls of the engine's grains become `impl<S> MakesTask<PinnedJob<G, S>, Shared> for S`, which cannot overlap a user's, as `G` is a grain of the engine. `Dispatch` then goes from the engine, and the kind of a part that hosts through these functions is checked too.
+   - A library function that hosts a grain of its crate on any silo cannot write such an impl, because of the orphan rule: `pin_sessions` of teatro-router, whose grain is private, and `OpenTopic::host` of teatro-nats. `shared` gets a `pin_all` that is also given the function making the task, `|job| Box::pin(job.run())`. There grain and bounds are known, so the library proves `Send` and its users list nothing.
+   - `Membership` has the same problem: it pins the links and the directory of a cluster, grains of any crate, through `PinsAll`, and `silo!` knows only the type of the backend, not of these grains. How their tasks are made is to be settled before the switch.
+   - Other test crates choose the plugs of `Edge` in teatro-router-fixtures. They pass the same function with the plug.
+4. **Drop the `Send` halves**, crate by crate and side by side: one `LocalHandle` for each `duplicate!` over both, `LocalDispatch` alone, the `Local` context traits, and `async fn` where it reads better (212). Library code that spawns tasks itself, such as the links of teatro-tonic and teatro-nats, keeps its `SharedSilo` bounds. Grains on silos of several threads then get references and a test of one (205).
+5. **Delete** `Handle`, `Query`, `Dispatch`, `Serve`, `Caller` and the rest of the `Send` family, **then rename** the `Local` traits to the plain names. It touches every crate, so nothing else may be unlanded.
+
+For step 2 of the order of work, functions that host reminders and topics with the silo's tasks are written: `reminders_by` and `ScannerJob` in e934cd45 on `201-engine-reminders`, `topic_by` and `subscriber_by` in aa151302 on `201-engine-topics`. They land with the kinds that use them.
+
 ## What this rests on
 
 - **Run in a miniature of the engine**, which has no spawner grain, on stable Rust: points 1 to 4 and 6 together, on tokio, on one thread, and on embassy. 200 silos started, used and stopped on each, some with a turn that never ends; the heap did not grow over the last 180.
-- **Run in the real engine:** grains with only the local handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. So did a pinned grain that sends the outcome of a call on with `LocalCallInto`. Reminders, topics and channels were not tried.
+- **Run in the real engine:** grains with only the local handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. So did a pinned grain that sends the outcome of a call on with `LocalCallInto`. The engine's own grains, among them those of reminders, topics and channels, have only that trait too. A user's store for reminders or topics that has only it was not tried on several threads.
 - **Run in the real engine:** two silos on two threads as in the two-core case, over a pair of rings with four slots and the fixed directory. The second was started and drained three times, still leaked, and calls went both ways each time. It knew the other's run from a shared word instead of a greeting, and what is said above of its end was not run. Embassy's channels need room for as many calls as are made at once: with the default of 8, some of a first burst of 64 were refused.
 - **Not run:** the UART, the examples above as written.
 
