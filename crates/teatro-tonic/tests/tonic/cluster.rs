@@ -25,7 +25,6 @@ use teatro::GrainInterface;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
 use teatro::LocalCallInto;
-use teatro::LocalCaller as _;
 use teatro::LocalHandle;
 use teatro::LocalOnSilo;
 use teatro::LocalQuery;
@@ -371,8 +370,8 @@ impl LocalHandle<Relay, TallyCx> for Tally {
             let _test_gone = gate.send(open);
             let _test_gone = opened.await;
         }
-        let to = GrainId::<TallyApi>::new(other);
-        let pending = cx.call(&to, Read).await.map_err(|_| NoReply)?;
+        let mut tally = cx.grain::<TallyApi>(other);
+        let pending = tally.request(Read).await.map_err(|_| NoReply)?;
         self.report = Some(pending.await.map_err(|_| ()));
         Ok(())
     }
