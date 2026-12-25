@@ -457,6 +457,25 @@ pub trait Caller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message>:
         to: &GrainId<I>,
         msg: M,
     ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>>;
+
+    /// Send `msg` and wait for its reply, as the methods of a reference do. A
+    /// context that can wait for less than [`call`](Self::call) and its future
+    /// take overrides it.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Pending`](Self::Pending), and what teatro says when it could
+    /// not take charge of `msg`.
+    fn ask(
+        &mut self,
+        to: &GrainId<I>,
+        msg: M,
+    ) -> impl Future<Output = Result<M::Reply, CallError>> {
+        async move {
+            let called = self.call(to, msg).await;
+            called.map_err(|undelivered| undelivered.error())?.await
+        }
+    }
 }
 
 /// A message that carries the outcome of a call of message `M`.

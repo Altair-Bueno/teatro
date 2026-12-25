@@ -147,9 +147,12 @@ where
     M: Message,
     C: Caller<I, M>,
 {
-    async fn ask(context: &mut C, to: &GrainId<I>, msg: M) -> Result<M::Reply, CallError> {
-        let called = context.call(to, msg).await;
-        called.map_err(|undelivered| undelivered.error())?.await
+    fn ask(
+        context: &mut C,
+        to: &GrainId<I>,
+        msg: M,
+    ) -> impl Future<Output = Result<M::Reply, CallError>> {
+        context.ask(to, msg)
     }
 }
 
@@ -212,6 +215,14 @@ where
         msg: M,
     ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>> {
         C::call(self, to, msg)
+    }
+
+    fn ask(
+        &mut self,
+        to: &GrainId<I>,
+        msg: M,
+    ) -> impl Future<Output = Result<M::Reply, CallError>> {
+        C::ask(self, to, msg)
     }
 }
 
