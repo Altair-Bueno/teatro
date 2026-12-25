@@ -39,7 +39,7 @@ Rejected: a weak `Client`, which costs an upgrade for each call and a new error;
 
 ## Cost, and what users notice
 
-**Cost.** One clone for each activation and task, a weak clone and an upgrade for each queued job or continued outcome, none for an awaited local call through a `Cx` or a reference already made. A clone in each turn would have every core write one counter for each message, so an activation keeps one `Cx`, and only reads side by side make their own. `mise run bench-save` before and `bench-compare` after, on several threads, must show no loss per message.
+**Cost.** One clone for each activation and task, a weak clone and an upgrade for each queued job or continued outcome, none for an awaited local call through a `Cx` or a reference already made. A call from another silo costs one clone more for its `Responder`, and one for its `Answering` where the link may answer with the reply. A clone in each turn would have every core write one counter for each message, so an activation keeps one `Cx`, and only reads side by side make their own. `mise run bench-save` before and `bench-compare` after, on several threads, must show no loss per message.
 
 **What users notice.** A silo in a `static` cell goes, which costs nothing as the engine needs `alloc` anyway. What a store kept in memory is gone with the silo. Blocking work that outlasts the stop must hold nothing of it. The memory comes back only once what [serves the silo from outside](#code-outside-a-grain) has shut down too.
 
