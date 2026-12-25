@@ -218,6 +218,20 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         self.slots.insert(key, Slot::Elsewhere { at, since });
     }
 
+    /// Remember the silos `peers` that serve `key`, as the directory told this
+    /// silo's ingress for a message that went by the grain's name to nobody,
+    /// if nothing else is known of it. The ingress sent the message on itself,
+    /// and without this the next would go by name again.
+    pub(super) fn learn(&mut self, silo: &'static S, key: I::Key, peers: Vec<PeerOf<S>>) {
+        if self.locating.by_name
+            && self.lapse.is_none()
+            && self.slots.get(&key).is_none()
+            && let Some(at) = Whereabouts::of(peers)
+        {
+            self.remember(key, at, silo.binding().now());
+        }
+    }
+
     /// Remember for as long as a location that a message to `key` went by the
     /// grain's name, or to the silo thought to serve it, and that nobody knows
     /// whether it arrived, if messages for the grain may go by its name and

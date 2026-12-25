@@ -46,12 +46,18 @@ pub struct Boot<S: Silo> {
 }
 
 /// Tells the activator of one interface that the peer given first found
-/// that the grain whose encoded key is given lives on the peer given last,
+/// that the grain whose encoded key is given lives on the peers given last,
 /// from a task, which decodes the key; `false` when the silo's spawner had no
-/// room for the task, or there is no activator. The silo's ingress has one for
-/// each interface whose grains the silo reaches through an activator, whether
-/// it hosts them or not.
-pub(crate) type Relocate<S> = fn(&'static S, PeerOf<S>, BufferOf<S>, PeerOf<S>) -> bool;
+/// room for the task, or there is no activator.
+pub(crate) type Relocate<S> = fn(&'static S, PeerOf<S>, BufferOf<S>, Vec<PeerOf<S>>) -> bool;
+
+/// What the silo's ingress has for each interface whose grains the silo reaches
+/// through an activator, whether it hosts them or not.
+pub(crate) struct Reached<S: Silo> {
+    pub(crate) relocate: Relocate<S>,
+    /// Whether messages find grains of the interface by name.
+    pub(crate) by_name: fn(&'static S) -> bool,
+}
 
 /// Tells the activator of one interface how the silo's lease stands: the
 /// silo may no longer hold its claims, so its activations stop serving
@@ -61,7 +67,7 @@ pub(crate) type Fence<S> = fn(&'static S, Standing);
 /// What a silo's hosts registered for its network, whatever order the silo
 /// built them in.
 pub(crate) struct Hooks<S: Silo> {
-    pub(crate) reached: Vec<(Fingerprint, Relocate<S>)>,
+    pub(crate) reached: Vec<(Fingerprint, Reached<S>)>,
     pub(crate) fences: Vec<Fence<S>>,
     pub(crate) served: Vec<Served<S>>,
 }
@@ -177,8 +183,8 @@ impl<S: Silo> Boot<S> {
     }
 
     /// Reach grains of `interface` as `reached` says.
-    pub(crate) fn reach(&mut self, interface: Fingerprint, relocate: Relocate<S>) {
-        self.hooks.reached.push((interface, relocate));
+    pub(crate) fn reach(&mut self, interface: Fingerprint, reached: Reached<S>) {
+        self.hooks.reached.push((interface, reached));
     }
 
     /// Tell `fence` how the silo's lease stands when it is fenced, and when

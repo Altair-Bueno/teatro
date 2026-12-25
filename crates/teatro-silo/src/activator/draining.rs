@@ -234,10 +234,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     pub(super) fn relocated(
         &mut self,
         silo: &'static S,
-        Relocated { key, peer, from }: Relocated<I, S>,
+        Relocated { key, peers, from }: Relocated<I, S>,
     ) {
+        let here = peers.iter().any(|peer| is_me(silo, peer));
         if is_me(silo, &from) {
-            return self.lose_track(silo, key);
+            return if here {
+                self.lose_track(silo, key);
+            } else {
+                self.learn(silo, key, peers);
+            };
         }
         // Only the holder is believed, and for no longer than what this silo
         // learnt itself: the holder may only remember where the grain is.
@@ -254,10 +259,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Some(_) | None => return,
         };
         self.slots.remove(&key);
-        if is_me(silo, &peer) {
+        if here {
             self.lose_track(silo, key);
-        } else {
-            self.remember(key, Whereabouts::One(peer), since);
+        } else if let Some(at) = Whereabouts::of(peers) {
+            self.remember(key, at, since);
         }
     }
 

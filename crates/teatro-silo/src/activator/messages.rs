@@ -302,22 +302,25 @@ pub struct Evict<I: GrainInterface, S: Silo> {
     pub peer: PeerOf<S>,
 }
 
-/// Silo `from` found that `peer` holds `key`: remember it, when this silo
-/// knows `key` to live on `from`, and forget where it lives when `peer` is
-/// this silo. The new location is trusted no longer than the one it
+/// Silo `from` found that `peers`, a single one, holds `key`: remember it, when
+/// this silo knows `key` to live on `from`, and forget where it lives when that
+/// one is this silo. The new location is trusted no longer than the one it
 /// replaces. When this silo knows several silos to serve `key`, only `from`
 /// is forgotten: it tells nothing of the others. A notice from any other silo
-/// is ignored, as is one for a grain that runs or is being placed here. One
-/// from this silo itself tells that a message that went by the grain's name
-/// may have been lost.
+/// is ignored, as is one for a grain that runs or is being placed here.
+///
+/// One from this silo itself is about a message that went by the grain's name.
+/// With this silo among `peers`, it may have been lost. Otherwise nobody
+/// listened, and the directory told the silo's ingress that `peers` serve the
+/// grain: remember them, when nothing is known of it.
 #[derive_where(Debug)]
 #[derive(Message)]
 #[message(name = "_teatro.activator.relocated", reply = ())]
 pub struct Relocated<I: GrainInterface, S: Silo> {
     /// The grain.
     pub key: I::Key,
-    /// The silo holding it.
-    pub peer: PeerOf<S>,
+    /// The silo holding it, or all that serve it.
+    pub peers: Vec<PeerOf<S>>,
     /// The silo that sent the notice.
     pub from: PeerOf<S>,
 }

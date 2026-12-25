@@ -155,10 +155,12 @@ pub async fn by_name_silos_with_the_route_find_those_without_it<H: Harness>(bind
     assert_eq!(holder.call(KEY, 0).await, Ok(0));
     town.forget(&holder).await;
     assert_eq!(caller.call(KEY, 1).await, Ok(1));
+    town.binding.sleep(RETRY).await;
+    assert_eq!(caller.call(KEY, 2).await, Ok(2));
     assert_eq!(caller.listeners::<NoteApi>().await, []);
     let log = caller.log().await;
     assert_eq!(sent_by(&log, LEFT), [Verdict::Nobody]);
-    assert!(town.lookups(&caller) > 0, "the directory was not asked");
-    assert_eq!(town.turns(), [(RIGHT, 1)]);
+    assert_eq!(town.lookups(&caller), 1, "the location was not remembered");
+    assert_eq!(town.turns(), [(RIGHT, 1), (RIGHT, 2)]);
     assert_eq!(town.losses(), []);
 }

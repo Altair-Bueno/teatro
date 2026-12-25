@@ -728,8 +728,14 @@ impl World {
         );
         let plan = if peer == THIS {
             let (key, from) = (GRAIN, THIS);
-            self.activator
-                .decide(self.silo, Relocated { key, peer, from })
+            self.activator.decide(
+                self.silo,
+                Relocated {
+                    key,
+                    peers: alloc::vec![peer],
+                    from,
+                },
+            )
         } else {
             self.activator.decide(self.silo, Evict { key: GRAIN, peer })
         };

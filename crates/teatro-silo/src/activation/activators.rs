@@ -61,6 +61,7 @@ use crate::host::Lineage;
 use crate::host::Mail;
 use crate::host::Mailbox;
 use crate::host::Places;
+use crate::host::Reached;
 use crate::host::Standing;
 use crate::host::StandingSender;
 use crate::placement::Placed;
@@ -78,7 +79,7 @@ type Started<I, S> = (Mailbox<Asked<I, S>, S>, (StandingSender<S>, Asker<S>));
 pub(crate) type Activating<F, I, S> = Activate<I, S, <F as Flavor>::Boxed<()>, Mail<I, S>>;
 
 /// Tells the activator of `I` that `from` found that the grain with the
-/// encoded key `key` lives on `peer`. A peer wrote the key, so this task
+/// encoded key `key` lives on `peers`. A peer wrote the key, so this task
 /// decodes it too: a codec that panics there costs the notice, not the silo
 /// its ingress.
 pub(crate) struct Relocation<I: GrainInterface, S: Route<I>> {
@@ -86,7 +87,7 @@ pub(crate) struct Relocation<I: GrainInterface, S: Route<I>> {
     activator: Mailbox<Asked<I, S>, S>,
     from: PeerOf<S>,
     key: BufferOf<S>,
-    peer: PeerOf<S>,
+    peers: Vec<PeerOf<S>>,
 }
 
 impl<F, I, S> Job<F> for Relocation<I, S>
@@ -104,7 +105,7 @@ where
             activator,
             from,
             key,
-            peer,
+            peers,
         } = self;
         let decoded = silo
             .network()
@@ -113,7 +114,7 @@ where
             return;
         };
         let until = delivery::until(silo, None);
-        let relocated = Relocated::<I, S> { key, peer, from };
+        let relocated = Relocated::<I, S> { key, peers, from };
         let _activator_gone = Delivery::<F>::offer(silo, activator, until, relocated, |msg| {
             Envelope::internal((), msg.into())
         })
@@ -225,7 +226,13 @@ where
             }
             Mode::Remote => {}
         }
-        boot.reach(Fingerprint::interface::<I>(), Self::relocate);
+        boot.reach(
+            Fingerprint::interface::<I>(),
+            Reached {
+                relocate: Self::relocate,
+                by_name: |silo| Route::<I>::grain_link(silo).is_some(),
+            },
+        );
         (mailbox, (fencing, asker))
     }
 
@@ -253,7 +260,12 @@ where
 
     /// Have a task of the silo's spawner tell the activator of a
     /// [`Relocation`], without waiting.
-    fn relocate(silo: &'static S, from: PeerOf<S>, key: BufferOf<S>, peer: PeerOf<S>) -> bool {
+    fn relocate(
+        silo: &'static S,
+        from: PeerOf<S>,
+        key: BufferOf<S>,
+        peers: Vec<PeerOf<S>>,
+    ) -> bool {
         let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
             return false;
         };
@@ -262,7 +274,7 @@ where
             activator,
             from,
             key,
-            peer,
+            peers,
         });
         spawn_detached(silo, telling)
     }

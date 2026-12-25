@@ -425,7 +425,7 @@ impl World {
                 self.left.news -= 1;
                 let relocated = Relocated {
                     key: GRAIN,
-                    peer: to,
+                    peers: alloc::vec![to],
                     from,
                 };
                 let plan = self.activator.decide(self.silo, relocated);

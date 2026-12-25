@@ -22,6 +22,16 @@ pub(super) enum Whereabouts<P> {
     Among(Vec<P>),
 }
 
+impl<P> Whereabouts<P> {
+    /// Where a grain lives that each of `peers` serves, if there is any.
+    pub(super) fn of(mut peers: Vec<P>) -> Option<Self> {
+        match peers.len() {
+            0 | 1 => peers.pop().map(Self::One),
+            _ => Some(Self::Among(peers)),
+        }
+    }
+}
+
 impl<P: PartialEq> Whereabouts<P> {
     /// Leave `gone` out, if it is among them. Tells whether no silo is left.
     pub(super) fn leave_out(&mut self, gone: &P) -> bool {

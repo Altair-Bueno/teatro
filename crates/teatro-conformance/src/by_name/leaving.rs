@@ -16,6 +16,7 @@ use super::KEY;
 use super::LEFT;
 use super::NoteApi;
 use super::Occupy;
+use super::RETRY;
 use super::RIGHT;
 use super::Rig;
 use super::THIRD;
@@ -207,8 +208,9 @@ pub async fn by_name_pools_are_found_through_the_directory<H: Harness>(binding: 
     town.forget(&caller).await;
     for item in 1..=4 {
         assert_eq!(caller.post_till(item).await, Ok(()));
-        town.settle().await;
+        town.binding.sleep(RETRY).await;
     }
+    town.settle().await;
     let turns = town.turns();
     for item in 1..=4 {
         assert_eq!(runs(&turns, item), 1, "item {item}: {turns:?}");

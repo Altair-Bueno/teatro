@@ -20,6 +20,7 @@ use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::LinkApi;
 use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::Retry;
 use teatro::system::SpawnApi;
 use teatro::system::Transmit;
@@ -70,6 +71,7 @@ use crate::host::Mail;
 use crate::host::Mailbox;
 use crate::host::Owed;
 use crate::host::ReceiptSender;
+use crate::host::Relocate;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::host::Sink;
@@ -85,6 +87,16 @@ pub(super) struct Kept<S: Silo> {
     pub(super) loss: Loss,
     pub(super) drained: bool,
     pub(super) held: Hold<S>,
+}
+
+/// The silos but `me` that `located` names.
+fn others<P: Clone + PartialEq>(located: &Located<P>, me: &P) -> Vec<P> {
+    let named = match located {
+        Located::At(peer) => core::slice::from_ref(peer),
+        Located::Among(peers) => peers,
+        Located::Draining | Located::Nowhere => &[],
+    };
+    named.iter().filter(|peer| *peer != me).cloned().collect()
 }
 
 /// The calls the ingress keeps, and the one timer that serves them all.
@@ -190,6 +202,7 @@ pub(super) struct Relaying<S: Silo> {
     frame: Frame<BufferOf<S>, PeerOf<S>>,
     receipt: Sink<S>,
     attempt: Attempt,
+    learns: Option<Relocate<S>>,
     times: Times,
     held: Hold<S>,
 }
@@ -204,10 +217,12 @@ impl<F: Joins<S>, S: Silo> Job<F> for Relaying<S> {
             frame,
             receipt,
             attempt,
+            learns,
             times,
             held,
         } = self;
-        Relay::<F, S>::relayed(silo, from, frame, receipt, (attempt, times), held)
+        let going = (attempt, times, learns);
+        Relay::<F, S>::relayed(silo, from, frame, receipt, going, held)
     }
 }
 
@@ -351,13 +366,14 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     }
 
     /// A task [sending on](Self::relayed) `frame`, whose time runs from now on,
-    /// however long the task waits for room before it runs.
+    /// however long the task waits for room before it runs. When this silo
+    /// retries it, `learns` hears where the directory says its grain is.
     pub(super) fn relay(
         silo: &'static S,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Sink<S>,
-        attempt: Attempt,
+        (attempt, learns): (Attempt, Option<Relocate<S>>),
         held: Hold<S>,
     ) -> F::Boxed<()>
     where
@@ -371,6 +387,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
             frame,
             receipt,
             attempt,
+            learns,
             times,
             held,
         })
@@ -400,7 +417,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
         receipt: Sink<S>,
-        (attempt, times): (Attempt, Times),
+        (attempt, times, learns): (Attempt, Times, Option<Relocate<S>>),
         held: Hold<S>,
     ) {
         if times.over(silo.binding().now()) {
@@ -422,7 +439,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
                 from.clone(),
                 frame.clone(),
                 times,
-                Some(&mut kept),
+                Some((&mut kept, learns)),
                 &mut turn,
             )
             .await
@@ -444,7 +461,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
                 }
             }
         } else {
-            Self::relay_to(silo, from, frame, (attempt, times)).await
+            Self::relay_to(silo, from, frame, (attempt, times, learns)).await
         };
         match relayed {
             Ok(()) => took(receipt),
@@ -539,7 +556,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
         silo: &'static S,
         from: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
-        (attempt, times): (Attempt, Times),
+        (attempt, times, learns): (Attempt, Times, Option<Relocate<S>>),
     ) -> Result<(), Loss> {
         if !attempt.again() {
             let relayed = Self::relay_once(silo, from, frame, times, None, &mut None).await;
@@ -554,7 +571,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
                 from.clone(),
                 frame.clone(),
                 times,
-                Some(&mut kept),
+                Some((&mut kept, learns)),
                 &mut None,
             )
             .await;
@@ -578,7 +595,8 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// run there, and is lost, however often it was forwarded. `kept`
     /// is given for a frame this silo retries, and takes note of
     /// what keeps it back, which names its loss while the directory
-    /// does not answer. Fails with
+    /// does not answer, beside what hears of the silos the directory named
+    /// once the frame left for one of them. Fails with
     /// why it did not leave, and whether it is worth trying again later:
     /// then the `turn` of what is offered is still there.
     async fn relay_once(
@@ -586,7 +604,7 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
         from: PeerOf<S>,
         mut frame: Frame<BufferOf<S>, PeerOf<S>>,
         times: Times,
-        kept: Option<&mut HeldBack>,
+        kept: Option<(&mut HeldBack, Option<Relocate<S>>)>,
         turn: &mut Option<Turn<S>>,
     ) -> Result<(), (Loss, bool)> {
         let header = frame.header;
@@ -599,13 +617,18 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
         };
         frame.peer = Some(origin);
         let locate = Locate::new(header.interface, header.version, frame.key.clone());
+        let learns = kept.as_ref().and_then(|(_, learns)| *learns);
+        let mut named = Vec::new();
         let asked = ask_directory::<F, _, _>(silo, locate, times.gives_up)
             .await
             .map(|located| {
+                if learns.is_some() {
+                    named = others(&located, &me);
+                }
                 let about = (header.interface.get(), frame.key.as_ref());
                 found(silo, located, about, &[&me, &from])
             });
-        let Some(kept) = kept else {
+        let Some((kept, _)) = kept else {
             let holder = match asked {
                 Some(Found::At(holder)) if holder != me => holder,
                 Some(Found::Draining) => return Err((Loss::Drained, false)),
@@ -648,8 +671,14 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
             }
         };
         kept.clear();
+        let learns = learns.map(|learns| (learns, frame.key.clone()));
         match Self::transmit(silo, holder, frame, times, turn).await {
-            Handed::Taken => Ok(()),
+            Handed::Taken => {
+                if let Some((learns, key)) = learns {
+                    let _spawner_full = learns(silo, me, key, named);
+                }
+                Ok(())
+            }
             Handed::Unconfirmed => Err((Loss::Lost, false)),
             Handed::Busy | Handed::Refused => Err((Loss::Unreachable, true)),
         }

@@ -89,6 +89,7 @@ use boot::DrainHook;
 pub(crate) use boot::Fence;
 pub(crate) use boot::Hooks;
 pub(crate) use boot::NotStarted;
+pub(crate) use boot::Reached;
 pub(crate) use boot::Relocate;
 use boot::Retire;
 use boot::RetireHook;

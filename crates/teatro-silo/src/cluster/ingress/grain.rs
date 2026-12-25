@@ -113,8 +113,8 @@ use crate::host::Host;
 use crate::host::Inbox;
 use crate::host::Mailbox;
 use crate::host::Owed;
+use crate::host::Reached;
 use crate::host::ReceiptSender;
-use crate::host::Relocate;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::host::Sink;
@@ -130,7 +130,7 @@ use crate::spawner::try_spawn_detached;
 /// deliver hears whether the call may have run.
 pub struct Ingress<S: Silo, F> {
     pub(crate) inbound: HashMap<Fingerprint, Inbound<S>>,
-    pub(crate) reached: HashMap<Fingerprint, Relocate<S>>,
+    pub(crate) reached: HashMap<Fingerprint, Reached<S>>,
     pub(crate) tasks: PhantomData<fn() -> F>,
 }
 
@@ -149,7 +149,7 @@ impl<S: Silo, F> Ingress<S, F> {
     fn open(
         silo: &'static S,
         served: Vec<Served<S>>,
-        reached: Vec<(Fingerprint, Relocate<S>)>,
+        reached: Vec<(Fingerprint, Reached<S>)>,
     ) -> (Vec<Advert<S>>, Self) {
         let adverts = served
             .iter()
@@ -509,8 +509,18 @@ where
                         Err(receipt)
                     }
                     None => {
-                        let relaying =
-                            Relay::<F, S>::relay(silo, from, frame, receipt, attempt, held.clone());
+                        let reached = self.ingress.reached.get(&header.interface);
+                        let learns = reached
+                            .filter(|reached| attempt.again() && (reached.by_name)(silo))
+                            .map(|reached| reached.relocate);
+                        let relaying = Relay::<F, S>::relay(
+                            silo,
+                            from,
+                            frame,
+                            receipt,
+                            (attempt, learns),
+                            held.clone(),
+                        );
                         Ok(start::<F, S>(silo, relaying))
                     }
                 };
@@ -543,8 +553,9 @@ where
             }
             Kind::Moved => {
                 let reached = self.ingress.reached.get(&frame.header.interface);
-                if let (Some(relocate), Some(holder)) = (reached, frame.peer) {
-                    let _spawner_full = relocate(silo, from, frame.key, holder);
+                if let (Some(reached), Some(holder)) = (reached, frame.peer) {
+                    let _spawner_full =
+                        (reached.relocate)(silo, from, frame.key, alloc::vec![holder]);
                 }
                 took(receipt);
                 return None;
