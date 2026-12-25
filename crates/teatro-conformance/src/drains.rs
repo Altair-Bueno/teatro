@@ -51,6 +51,7 @@ use teatro::system::Spawn;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::Wanted;
+use teatro::system::topic::Subscribe;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
@@ -119,6 +120,7 @@ use super::THIRD;
 use super::TIGHT_SPAWNER;
 use super::Tallied;
 use super::TallyApi;
+use super::TickCounters;
 use super::Tight;
 use super::Total;
 use super::Tuning;
@@ -842,6 +844,15 @@ type Outbound<B> = (Client<Kit<B>>, Running<Kit<B>>, KitInbox<B>, KitInbox<B>);
 /// A silo that knows counter [`AWAY`] to live on [`RIGHT`], and lets
 /// `in_flight` requests be on their way there at once.
 async fn outbound<H: Harness>(binding: &H::Binding, in_flight: Capacity) -> Outbound<H::Binding> {
+    outbound_with::<H>(binding, in_flight, Tuning::LOOSE).await
+}
+
+/// [`outbound`], the silo tuned as `tuning` says.
+async fn outbound_with<H: Harness>(
+    binding: &H::Binding,
+    in_flight: Capacity,
+    tuning: Tuning,
+) -> Outbound<H::Binding> {
     let config = ClusterConfig::builder()
         .in_flight(in_flight)
         .fenced_retry(Duration::from_millis(5))
@@ -849,7 +860,7 @@ async fn outbound<H: Harness>(binding: &H::Binding, in_flight: Capacity) -> Outb
     let gates = (None, None, None, None, None);
     let role = Role::Host;
     let ((left, right, third), running) =
-        watched_draining::<H>(binding.clone(), role, config, Tuning::LOOSE, gates);
+        watched_draining::<H>(binding.clone(), role, config, tuning, gates);
     let client = Client::new(left);
     claim_as(client, RIGHT, AWAY).await;
     (client, running, right, third)
@@ -928,6 +939,65 @@ pub async fn drains_send_again_what_peers_decline_meanwhile<H: Harness>(binding:
     }
     let drained = drain.await;
     assert_eq!(drained, Drained::default());
+}
+
+/// A silo drains while it offers an item to a subscriber that never answers,
+/// and a peer takes a one-way message only after the drain stopped waiting for
+/// the item: the drain still waited for the message.
+///
+/// Breaks when an item that cannot be delivered ends the wait for what links
+/// carry.
+pub async fn drains_wait_for_what_links_carry_despite_a_stuck_item<H: Harness>(
+    binding: H::Binding,
+) {
+    const STREAM: u32 = 62;
+    // Later than the drain stops waiting for the item, and sooner than it stops
+    // waiting for the message, which it begins to do only then.
+    let late = RESPONSE_TIMEOUT * 3 / 2;
+    let patient = Tuning {
+        delivery_attempts: Capacity::Unbounded,
+        ..Tuning::LOOSE
+    };
+    let (client, running, mut right, _third) =
+        outbound_with::<H>(&binding, Capacity::Unbounded, patient).await;
+    let subscribe = Subscribe {
+        subscriber: AWAY,
+        context: STREAM,
+    };
+    let kept = ask::<_, TickCounters, _>(client, STREAM, subscribe).await;
+    assert_eq!(kept, Ok(()));
+    tick(client, STREAM, 3).await;
+    let offer = <H::Binding as Binding>::Channels::recv(&mut right).await;
+    let Some((Receive { frame, .. }, taken)) = offer else {
+        unreachable!("the item was not offered");
+    };
+    assert!(matches!(frame.header.kind, FrameKind::Call(_)));
+    assert_eq!(
+        <H::Binding as Binding>::Channels::try_send(&taken, Ok(())),
+        Ok(())
+    );
+    let Some(receipt) = afloat(client, &mut right).await else {
+        unreachable!("no frame left");
+    };
+
+    let began = binding.now();
+    let peer = async {
+        // It takes every further offer at once, and answers none.
+        let offers = next_send::<H::Binding>(&mut right);
+        let message = async {
+            binding.sleep(late).await;
+            let _sender_gone = <H::Binding as Binding>::Channels::try_send(&receipt, Ok(()));
+        };
+        join(offers, message).await;
+    };
+    let drain = running.drain(DrainConfig::default());
+    let drained = match select(pin!(drain), pin!(peer)).await {
+        Either::Left((drained, _)) => drained,
+        Either::Right(((), _)) => unreachable!("another message left"),
+    };
+    let took = binding.now().saturating_sub(began);
+    assert_eq!(drained, cut_short(1));
+    assert!(took >= late, "the drain gave the message up after {took:?}");
 }
 
 /// A frame that its link never settles holds a drain up until its window, or

@@ -10,6 +10,7 @@ use core::pin::pin;
 use core::time::Duration;
 
 use futures_util::future::Either;
+use futures_util::future::join;
 use futures_util::future::select;
 use teatro::system::link::Undeliverable;
 use teatro::system::topic::Unsubscribe;
@@ -166,6 +167,17 @@ impl<B: Binding + SpawnLocal + Clone> Offering<B> {
         }
     }
 
+    /// Have [`RIGHT`] learn where counter `key` lives, by calling it.
+    async fn look_up(&mut self, key: u32) {
+        let passing = async {
+            let asked = B::Channels::recv(&mut self.decisions).await;
+            let passed = asked.map(|decide| B::Channels::try_send(&decide, true));
+            assert_eq!(passed, Some(Ok(())), "the link stopped asking");
+        };
+        let (found, ()) = join(count(self.right, key), passing).await;
+        assert_eq!(found, Ok(0));
+    }
+
     /// Publish an item, and wait until the link of [`RIGHT`] has the first
     /// offer of it to a subscriber. [`RIGHT`] makes the others too then, as
     /// the grain keeping the subscribers took the item there: a drain that
@@ -232,6 +244,11 @@ pub async fn clean_drains_wait_for_offers_started_after_they_counted<H: Harness>
         ..Tuning::LOOSE
     };
     let mut offering = Offering::to::<H>(binding.clone(), tuning, Some(gate), &LISTENERS).await;
+    // Looking a counter up takes the spawner, which is to hold only the tasks
+    // that offer the item.
+    for listener in LISTENERS {
+        offering.look_up(listener).await;
+    }
     let hold_next = || <H::Binding as Binding>::Channels::try_send(&holds, ());
     let next = || <H::Binding as Binding>::Channels::try_send(&release, ());
 
@@ -247,20 +264,24 @@ pub async fn clean_drains_wait_for_offers_started_after_they_counted<H: Harness>
 
     let drain = offering.running.drain(DrainConfig::default());
     let steps = async {
-        // The drain waits for the tasks of the second and the third.
+        // The spawner holds the task of the second and keeps that of the third:
+        // the drain waits until it handled both.
         binding.sleep(SETTLED).await;
         for _task in 0..2 {
             assert_eq!((hold_next(), next()), (Ok(()), Ok(())));
             held_up::<H::Binding>(&mut enters).await;
         }
-        // It counted those of the fourth and the fifth, and that which is yet
-        // to start the last.
+        // Now it counted the tasks of the fourth and the fifth, and that which
+        // is yet to start the last.
         binding.sleep(SETTLED).await;
         assert_eq!(next(), Ok(()));
-        let decisions = (None, &mut offering.decisions);
-        letting_through::<H::Binding>(decisions, offering.left, LISTENERS.len()).await;
     };
-    let drained = ended(drain, steps).await;
+    let decisions = (None, &mut offering.decisions);
+    let offers = letting_through::<H::Binding>(decisions, offering.left, LISTENERS.len());
+    let offered = async {
+        join(steps, offers).await;
+    };
+    let drained = ended(drain, offered).await;
     assert!(drained.is_clean(), "the drain ended {drained:?}");
     for listener in LISTENERS {
         let held = if listener == RELUCTANT { OPENED } else { 0 };
