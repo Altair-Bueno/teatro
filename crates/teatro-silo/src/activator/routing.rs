@@ -26,6 +26,8 @@ use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
+use crate::delivery::Need;
+use crate::host::Ask;
 use crate::host::ChannelsOf;
 use crate::host::Resolved;
 
@@ -41,15 +43,16 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             crosses,
             foreign,
             from,
-            expendable,
+            need,
         }: Resolve<I, S, Q>,
     ) -> Plan<I, S, Q> {
         let reply = Asking {
             reply,
             from,
-            expendable,
+            expendable: need == Need::Expendable,
         };
-        if self.stage.draining() {
+        let draining = self.stage.draining();
+        if draining && !(need == Need::Outcome && self.wakes(silo)) {
             return self.redirect(silo, key, reply, (fresh, crosses));
         }
         if self.stage == Stage::Leaving && self.on_silo(silo, &key) {
@@ -97,7 +100,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Self::refuse(silo, &reply, lapse);
             return Plan::Done;
         }
-        match self.slots.remove(&key) {
+        let plan = match self.slots.remove(&key) {
             Some(Slot::Active(active)) if active.fenced => {
                 let claim = active.claim;
                 self.place(silo, key, (reply, sent_on), (Some(active), claim))
@@ -112,7 +115,21 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Some(Slot::Elsewhere { .. }) | None => {
                 self.place(silo, key, (reply, sent_on), (None, None))
             }
+        };
+        if draining
+            && matches!(plan, Plan::Start(..))
+            && let Some(waking) = &self.waking
+        {
+            let _read_before_the_next_turn = ChannelsOf::<S>::try_send(waking, Ask::Woke);
         }
+        plan
+    }
+
+    /// Whether the outcome of a call starts an activation on this silo, which
+    /// drains: only where the grain can live nowhere else, and until a drain
+    /// gave up waiting for the activations.
+    fn wakes(&self, silo: &S) -> bool {
+        silo.network().is_none() && self.lapse.is_none() && self.stage == Stage::Draining
     }
 
     /// On a silo that drains or did: answer `reply`, for a message that a peer

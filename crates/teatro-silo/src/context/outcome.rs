@@ -411,11 +411,12 @@ where
     sending
 }
 
-/// Whether an outcome waits for a silo that can host its grain: not an
+/// Whether an outcome waits for a silo that can host its grain, or wakes it
+/// on one that drains alone: not an
 /// [acknowledgement](Wanted::Acknowledgement), which its grain does without.
 const fn need_for(wanted: Wanted) -> Need {
     match wanted {
-        Wanted::Reply => Need::Needed,
+        Wanted::Reply => Need::Outcome,
         Wanted::Acknowledgement => Need::Expendable,
     }
 }

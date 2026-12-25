@@ -190,7 +190,7 @@ where
     ) -> Started<I, S> {
         let (fencing, fences) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         let (asker, asks) = boot.activator_asks();
-        let (starting, started) = (mode == Mode::PerRequest)
+        let (own, heard) = (mode != Mode::Remote)
             .then(|| ChannelsOf::<S>::channel(Capacity::Unbounded))
             .unzip();
         let activator = Activator::new(
@@ -199,10 +199,10 @@ where
             mode,
             config.mailbox,
             Locating::of(config),
-            (fences, asker.clone(), starting),
+            (fences, asker.clone(), own),
         );
         let (mailbox, inbox) = ChannelsOf::<S>::channel(config.activator);
-        let backlog = Backlog::new(inbox, asks, config.activator).hearing(started);
+        let backlog = Backlog::new(inbox, asks, config.activator).hearing(heard);
         boot.defer(move |silo| {
             if mode == Mode::Remote && silo.network().is_none() {
                 return Ok(());

@@ -18,12 +18,14 @@ use crate::binding::Silo;
 use crate::config::DrainConfig;
 use crate::host::Ask;
 use crate::host::Asker;
+use crate::host::Awaited;
 #[cfg(doc)]
 use crate::host::Boot;
 use crate::host::DrainHook;
 use crate::host::Fence;
 #[cfg(doc)]
 use crate::host::Host;
+use crate::host::Retire;
 use crate::host::RetireHook;
 use crate::host::Shut;
 use crate::host::Standing;
@@ -44,6 +46,11 @@ use crate::host::call;
 /// short; it leaves out `landed` too when the waits before it were cut short.
 /// The wait for the tasks of [`pinned`](Self::pinned) does not count for that:
 /// an item that no subscriber takes costs other messages no wait.
+///
+/// On a silo without a network, the drain then has the activations that
+/// outcomes of calls started retire too, and waits anew for
+/// [`activators`](Self::activators) and [`pinned`](Self::pinned), until no
+/// outcome started one, see [`wake_and_retire`].
 ///
 /// Each drain asks everything anew: a further one waits for the same
 /// activations, those still handing on what they never ran included, and
@@ -97,7 +104,7 @@ pub(super) struct Waits<S: Silo> {
 pub struct Running<S: Silo> {
     pub(super) silo: &'static S,
     pub(super) drains: Vec<DrainHook<S>>,
-    pub(super) retiring: Vec<RetireHook<S>>,
+    pub(super) retiring: Vec<Retire<S>>,
     pub(super) waits: Waits<S>,
     pub(super) fences: Vec<Fence<S>>,
 }
@@ -182,11 +189,7 @@ impl<S: Silo> Running<S> {
         let silo = self.silo;
         let began = silo.binding().now();
         let until = config.window.map(|window| began.saturating_add(window));
-        let retiring: Vec<_> = self
-            .retiring
-            .iter()
-            .map(|retire| retire(silo, until))
-            .collect();
+        let retiring = self.retiring.clone();
         let draining: Vec<_> = self.drains.iter().map(|drain| drain(silo)).collect();
         let moved = call(&self.waits.moved, silo, until);
         let replied = call(&self.waits.replied, silo, until);
@@ -215,11 +218,10 @@ impl<S: Silo> Running<S> {
             let retired = async {
                 let firsts = activators.iter().map(|asked| Glance::at(silo, asked));
                 let firsts = join_all(firsts).await;
-                (firsts, join_all(retiring).await)
+                (firsts, retire(silo, &retiring, until).await)
             };
-            let ((firsts, retired), hooked) = join(retired, hooks).await;
-            let report = retired.into_iter().fold(hooked, Drained::and);
-            let report = report.and(moved.await);
+            let ((mut firsts, retired), hooked) = join(retired, hooks).await;
+            let report = hooked.and(retired).and(moved.await);
             let retired = silo.binding().now();
             let mut report = report.and(replied.await);
             let replied = silo.binding().now();
@@ -246,14 +248,26 @@ impl<S: Silo> Running<S> {
                 report.cut_short = true;
             }
             let report = report.and(left.await);
+            let report = if silo.network().is_none() {
+                let asked = (&*activators, &*pinned);
+                report.and(wake_and_retire(silo, &retiring, asked, &mut firsts, until).await)
+            } else {
+                report
+            };
             let shut = until.or_else(|| report.cut_short.then(|| silo.binding().now()));
             let shut = crate::backlog::shut(silo, &shutters, Shut::Outcomes, shut).await;
             let report = report.and(shut);
-            let activators = activators.into_iter().zip(firsts.into_iter().map(Some));
-            let looks = activators.chain(pinned.into_iter().map(|asked| (asked, None)));
-            let looks = looks.map(|(asked, first)| crate::backlog::look(silo, asked, first, began));
-            let (looks, drained) = join(join_all(looks), drained).await;
-            let report = looks.into_iter().fold(report.and(drained), Drained::and);
+            let looks = async {
+                let look = |(asked, first)| crate::backlog::look(silo, asked, first, began);
+                // A task that the spawner counts no more told the activators
+                // of its outcome before, so they are asked after it.
+                let pinned = join_all(pinned.into_iter().map(|asked| look((asked, None)))).await;
+                let activators = activators.into_iter().zip(firsts.into_iter().map(Some));
+                (pinned, join_all(activators.map(look)).await)
+            };
+            let ((pinned, activators), drained) = join(looks, drained).await;
+            let looks = pinned.into_iter().chain(activators);
+            let report = looks.fold(report.and(drained), Drained::and);
             #[cfg(feature = "tracing")]
             if report.is_clean() {
                 tracing::info!(target: crate::trace::CLUSTER, "silo drained");
@@ -271,6 +285,55 @@ impl<S: Silo> Running<S> {
         Fencer {
             silo: self.silo,
             fences: self.fences.clone(),
+        }
+    }
+}
+
+/// Retire the activations of every interface by `until`, if given.
+async fn retire<S: Silo>(
+    silo: &'static S,
+    retiring: &[Retire<S>],
+    until: Option<Duration>,
+) -> Drained {
+    let retired = join_all(retiring.iter().map(|retire| retire(silo, until))).await;
+    retired.into_iter().fold(Drained::default(), Drained::and)
+}
+
+/// Retire the activations that outcomes of calls woke on a silo without a
+/// network as it drained, and wait for what those had under way, round after
+/// round, until no outcome woke one since the round before: `firsts` is what
+/// the activators told before. The rounds end with the drain's window, or,
+/// without one, the response timeout after they begin. The activations woken by
+/// then are still asked to retire, and the drain is cut short.
+async fn wake_and_retire<S: Silo>(
+    silo: &'static S,
+    retiring: &[Retire<S>],
+    (activators, pinned): (&[Asker<S>], &[Asker<S>]),
+    firsts: &mut [Glance<S>],
+    until: Option<Duration>,
+) -> Drained {
+    let begun = silo.binding().now();
+    let until = until.unwrap_or_else(|| begun.saturating_add(silo.config().response_timeout));
+    let mut report = Drained::default();
+    loop {
+        let woke = firsts.iter_mut().zip(activators);
+        let woke = join_all(woke.map(|(first, asked)| first.woke(silo, asked))).await;
+        if !woke.contains(&true) {
+            return report;
+        }
+        let last = silo.binding().now() >= until;
+        report = report.and(retire(silo, retiring, Some(until)).await);
+        if last {
+            report.cut_short = true;
+            return report;
+        }
+        let waits: [(_, Awaited<S>); 3] = [
+            (activators, Ask::Wait),
+            (pinned, Ask::Wait),
+            (pinned, Ask::Carried),
+        ];
+        for (asked, ask) in waits {
+            report = report.and(crate::backlog::settle(silo, asked, ask, Some(until)).await);
         }
     }
 }

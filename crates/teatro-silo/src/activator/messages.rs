@@ -12,6 +12,7 @@ use teatro::system::ClaimNumber;
 
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
+use crate::delivery::Need;
 use crate::host::ChannelsOf;
 use crate::host::Done;
 use crate::host::Inbox;
@@ -63,9 +64,11 @@ pub struct Resolve<I: GrainInterface, S: Silo, Q: 'static = <I as GrainInterface
     /// virtual grain that it may run, instead of asking the directory where to
     /// place it.
     pub from: Option<PeerOf<S>>,
-    /// Whether giving the message up is no loss, so that no drain hears of its
-    /// sender when it is dropped.
-    pub expendable: bool,
+    /// What the message is to its grain. Giving an
+    /// [expendable](Need::Expendable) one up is no loss, so no drain hears of
+    /// its sender when that is dropped. For the [outcome](Need::Outcome) of a
+    /// call, a silo without a network starts an activation while it drains too.
+    pub(crate) need: Need,
 }
 
 impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
@@ -76,7 +79,7 @@ impl<I: GrainInterface, S: Silo, Q: 'static> fmt::Debug for Resolve<I, S, Q> {
             .field("crosses", &self.crosses)
             .field("foreign", &self.foreign)
             .field("from", &self.from)
-            .field("expendable", &self.expendable)
+            .field("need", &self.need)
             .finish_non_exhaustive()
     }
 }
@@ -155,17 +158,20 @@ impl<S: Silo> fmt::Debug for Handing<S> {
 /// Retire every activation and start no more: each activation holds a
 /// clone of `done` until it ends. Every later [`Resolve`] goes to the silo
 /// holding the grain, without claiming the grain; on a standalone silo it
-/// is dropped unanswered. Messages for an activation still retiring that
-/// can cross to another silo are taken into a mailbox kept for them, and
-/// [handed](Parked) to that activation once it ended, to send them to the
-/// grain's next one; the senders of others wait for it to end. Several
-/// drains may run at once, and each waits for all of this.
+/// is dropped unanswered, unless it is for the outcome of a call. The
+/// activation started for one is left to the next `Drain`, and the activator
+/// [tells](crate::host::Sight::woken) that there is one. Messages for an
+/// activation still retiring that can cross to another silo are taken into a
+/// mailbox kept for them, and [handed](Parked) to that activation once it
+/// ended, to send them to the grain's next one; the senders of others wait for
+/// it to end. Several drains may run at once, and each waits for all of this.
 #[derive(Message)]
 #[message(name = "_teatro.activator.drain", reply = ())]
 pub struct Drain<S: Silo> {
-    /// Dropped by the activator once no activation runs and no sender waits
-    /// for the directory, and by every activation once it ended and handed
-    /// on what it never ran and what was kept for its grain.
+    /// Dropped by the activator once no activation runs that was started by
+    /// now and no sender waits for the directory, and by every activation once
+    /// it ended and handed on what it never ran and what was kept for its
+    /// grain.
     pub done: Done<S>,
     /// When the drain's window passes, if it has one.
     pub until: Option<Duration>,

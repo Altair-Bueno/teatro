@@ -53,7 +53,6 @@ impl<F> Delivery<F> {
         F: Reaches<J, S, R>,
     {
         let foreign = foreign.then_some(until);
-        let expendable = need == Need::Expendable;
         let (reply, mut resolution) = ChannelsOf::<S>::channel(Capacity::ONE);
         let asked = Self::offer(silo, activator, until, (key, reply), |(key, reply)| {
             Envelope::internal(
@@ -65,7 +64,7 @@ impl<F> Delivery<F> {
                     crosses,
                     foreign,
                     from,
-                    expendable,
+                    need,
                 }
                 .into(),
             )

@@ -34,7 +34,7 @@ use crate::spawner::Refused;
 pub struct Boot<S: Silo> {
     starts: Vec<Start<S>>,
     drains: Vec<DrainHook<S>>,
-    retiring: Vec<RetireHook<S>>,
+    retiring: Vec<Retire<S>>,
     waits: Waits<S>,
     hooks: Hooks<S>,
     join: Option<(Spawns<S>, Join<S>)>,
@@ -79,10 +79,15 @@ pub(super) type Start<S> = Box<dyn FnOnce(&'static S) -> Result<(), Refused>>;
 /// Drains the activations of one interface.
 pub(super) type DrainHook<S> = Box<dyn Fn(&'static S) -> Pin<Box<dyn Future<Output = ()>>>>;
 
-/// Retires the activations of one interface, for a drain that may take
-/// until the instant given, and tells how that went.
+/// Waits for something, for a drain that may take until the instant given, and
+/// tells how that went.
 pub(super) type RetireHook<S> =
     Box<dyn Fn(&'static S, Option<Duration>) -> Pin<Box<dyn Future<Output = Drained>>>>;
+
+/// Retires the activations of one interface, as often as a drain asks, as a
+/// [`RetireHook`] waits.
+pub(super) type Retire<S> =
+    fn(&'static S, Option<Duration>) -> Pin<Box<dyn Future<Output = Drained>>>;
 
 /// What a silo's ingress takes from peers no more, for the pinned, pooled
 /// and stateless grains of the silo, once a drain says so.
@@ -258,14 +263,8 @@ impl<S: Silo> Boot<S> {
     /// Run `retire` whenever the silo drains, to retire the activations of
     /// one interface by the instant it is given, if any, and report how
     /// that went.
-    pub(crate) fn on_retire<F>(
-        &mut self,
-        retire: impl Fn(&'static S, Option<Duration>) -> F + 'static,
-    ) where
-        F: Future<Output = Drained> + 'static,
-    {
-        self.retiring
-            .push(Box::new(move |silo, until| Box::pin(retire(silo, until))));
+    pub(crate) fn on_retire(&mut self, retire: Retire<S>) {
+        self.retiring.push(retire);
     }
 
     /// Call `replied` as a drain begins, that may take until the instant

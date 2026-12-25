@@ -231,7 +231,7 @@ impl<F> Delivery<F> {
     {
         let handover = Route::<J>::host(silo).handover();
         let need = Need::of(&envelope.sink);
-        let gave_up = || (need == Need::Needed).then(|| silo.binding().now());
+        let gave_up = || (need != Need::Expendable).then(|| silo.binding().now());
         let mut envelope = envelope;
         let mut kept = HeldBack::default();
         loop {

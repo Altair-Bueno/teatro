@@ -16,6 +16,7 @@
 //! - what other silos tell of the grain ([`Evict`](super::Evict),
 //!   [`Relocated`](super::Relocated)), and keys that may not run here, which
 //!   are in [`sets`] for grains that are not virtual;
+//! - a silo without a network, whose drains are in [`outcomes`];
 //! - stateless and pooled grains, which are in [`sets`], and more grains than
 //!   one.
 
@@ -55,6 +56,7 @@ use crate::cluster::Network;
 use crate::cluster::Standalone;
 use crate::config::Locating;
 use crate::config::SiloConfig;
+use crate::delivery::Need;
 use crate::host::ChannelsOf;
 use crate::host::DeadlineReceiver;
 use crate::host::Done;
@@ -71,6 +73,7 @@ use crate::host::Stop;
 use crate::still::Still;
 
 mod drains;
+mod outcomes;
 mod sets;
 
 #[teatro::interface(
@@ -102,7 +105,7 @@ impl Cluster for Wire {
 pub(crate) struct Node {
     binding: Still,
     config: SiloConfig,
-    network: Network<Self>,
+    network: Option<Network<Self>>,
 }
 
 impl Silo for Node {
@@ -118,7 +121,7 @@ impl Silo for Node {
     }
 
     fn network(&self) -> Option<&Network<Self>> {
-        Some(&self.network)
+        self.network.as_ref()
     }
 }
 
@@ -139,7 +142,7 @@ pub(crate) fn node_at(now: Duration) -> &'static Node {
     Box::leak(Box::new(Node {
         binding: Still(now),
         config: SiloConfig::default(),
-        network: Network {
+        network: Some(Network {
             me: THIS,
             codec: Standalone,
             seed: crate::Seed::from_bytes([7; 16]),
@@ -158,7 +161,16 @@ pub(crate) fn node_at(now: Duration) -> &'static Node {
             ingress: Host::nothing(),
             aside,
             overflow,
-        },
+        }),
+    }))
+}
+
+/// A silo without a network.
+fn alone() -> &'static Node {
+    Box::leak(Box::new(Node {
+        binding: Still(NOW),
+        config: SiloConfig::default(),
+        network: None,
     }))
 }
 
@@ -540,7 +552,7 @@ impl World {
             crosses,
             foreign: None,
             from,
-            expendable: false,
+            need: Need::Needed,
         };
         let plan = self.activator.decide(self.silo, resolve);
         self.act(plan);
@@ -1266,7 +1278,7 @@ fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
         crosses: false,
         foreign: None,
         from: None,
-        expendable: false,
+        need: Need::Needed,
     };
     let Plan::Start(seed, active, _) = world.activator.decide(world.silo, resolve) else {
         panic!("no activation follows the one that closed");
@@ -1323,7 +1335,7 @@ fn sent(
         crosses: true,
         foreign,
         from: None,
-        expendable: false,
+        need: Need::Needed,
     };
     (activator.decide(silo, resolve), answer)
 }

@@ -331,7 +331,7 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     /// The drains that wait and when their windows pass, held until every
     /// activation ended and its claim's release reached the directory, and
     /// no sender waits for the directory to say where a grain lives.
-    drains: Vec<(Done<S>, Option<Duration>)>,
+    drains: Vec<Draining<S>>,
     /// Reaches the activations that ended but may still hand requests on,
     /// with the instant by which one gives up what was [`Parked`] for it.
     handing: Vec<(Stopper<S>, Option<Duration>)>,
@@ -343,7 +343,7 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     abandoned: Vec<Inbox<I, S, Q>>,
     /// Senders to drop by the end of the turn because the window of a drain
     /// passed. They then give their message up, and may be the silo's ingress,
-    /// which tells no drain. Those of [expendable](Resolve::expendable)
+    /// which tells no drain. Those of [expendable](Need::Expendable)
     /// messages are not among them.
     turned_away: Vec<Asking<I, S, Q>>,
     /// A drain whose window passed, let go at the end of the turn, once the
@@ -359,6 +359,19 @@ pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInte
     /// Where it tells its own loop of the stateless activations it starts,
     /// which the silo's drains wait for: `None` when it starts no such.
     starting: Option<Asker<S>>,
+    /// Where it tells its own loop of the virtual activations it starts while
+    /// the silo drains: `None` when it starts no virtual ones.
+    waking: Option<Asker<S>>,
+}
+
+/// A drain that waits for the activator.
+struct Draining<S: Silo> {
+    done: Done<S>,
+    /// When its window passes, if it has one.
+    until: Option<Duration>,
+    /// The generation of the last activation it asked to retire. One started
+    /// later is for a later drain, or a later round of this one.
+    asked: u64,
 }
 
 impl<I: GrainInterface, S: Silo, F, Q: 'static> fmt::Debug for Activator<I, S, F, Q> {
@@ -401,8 +414,12 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         mode: Mode,
         mailbox: Capacity,
         locating: Locating,
-        (fences, asker, starting): (StandingReceiver<S>, Asker<S>, Option<Asker<S>>),
+        (fences, asker, own): (StandingReceiver<S>, Asker<S>, Option<Asker<S>>),
     ) -> Self {
+        let (starting, waking) = match mode {
+            Mode::PerKey => (None, own),
+            Mode::PerRequest | Mode::Remote => (own, None),
+        };
         Self {
             slots: Slots::new(),
             activate,
@@ -425,6 +442,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             lapse: None,
             asker,
             starting,
+            waking,
         }
     }
 

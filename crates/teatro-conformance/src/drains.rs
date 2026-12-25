@@ -161,9 +161,19 @@ pub(crate) mod handover;
 pub(crate) mod ingress;
 pub(crate) mod last_host;
 pub(crate) mod one_silo;
+pub(crate) mod outcomes;
 pub(crate) mod releasing;
 pub(crate) mod retiring;
 pub(crate) mod windows;
+
+pub use outcomes::drains_after_one_cut_short_hand_over_its_outcomes;
+pub use outcomes::drains_end_although_outcomes_go_on_calling;
+pub use outcomes::drains_hand_outcomes_to_grains_gone_idle;
+pub use outcomes::drains_hand_outcomes_to_grains_other_than_the_caller;
+pub use outcomes::drains_hand_outcomes_to_grains_that_retired;
+pub use outcomes::drains_hand_over_the_outcomes_of_calls_outcomes_make;
+pub use outcomes::drains_past_their_window_give_up_later_outcomes;
+pub use outcomes::drains_report_turns_on_outcomes_the_store_refused;
 
 /// Suite message `kit.quay.moor`: tell the test that turn `ship` began,
 /// wait until it lets it end, then send `onward` one way to the pinned

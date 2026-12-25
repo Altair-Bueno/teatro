@@ -517,7 +517,7 @@ where
             })
         };
         let host = activated::<F, Of<G>, S>(boot, activate, Mode::PerKey, &config);
-        boot.on_retire(Ending::<F, Of<G>, S>::drain);
+        boot.on_retire(|silo, until| Box::pin(Ending::<F, Of<G>, S>::drain(silo, until)));
         host
     }
 }

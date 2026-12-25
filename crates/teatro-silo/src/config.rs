@@ -638,7 +638,9 @@ pub struct DrainConfig {
     /// response timeout at most until the replies to other silos left, and
     /// then as long as pinned and stateless grains finish something of what
     /// they had taken within each response timeout. The wait for those grains
-    /// is skipped when the replies used up the whole response timeout.
+    /// is skipped when the replies used up the whole response timeout. For
+    /// [outcomes](crate::lifecycle#outcomes-of-calls) that keep starting calls
+    /// it goes on for another response timeout at most.
     ///
     /// Once it passed, the drain gives up what still waits for a retiring
     /// grain: the messages taken in for it, and the senders waiting for

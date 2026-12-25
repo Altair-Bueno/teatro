@@ -9,6 +9,7 @@ use teatro::GrainInterface;
 use super::Activator;
 use super::Asking;
 use super::Drain;
+use super::Draining;
 use super::Evict;
 use super::Offer;
 use super::Overdue;
@@ -48,14 +49,15 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let handing = self.handing.iter();
         self.asking
             .extend(handing.map(|(stopper, _)| (stopper.clone(), done.clone())));
-        self.drains.push((done, until));
+        let asked = self.generations;
+        self.drains.push(Draining { done, until, asked });
     }
 
     /// Forget the drains that no longer wait, and the activations that
     /// handed everything on.
     fn forget_gone(&mut self) {
         self.drains
-            .retain(|(done, _)| ChannelsOf::<S>::room(done).is_some());
+            .retain(|drain| ChannelsOf::<S>::room(&drain.done).is_some());
         self.handing
             .retain(|(stopper, _)| ChannelsOf::<S>::room(stopper).is_some());
     }
@@ -67,27 +69,28 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         self.forget_gone();
         let drains = self.drains.iter();
         self.asking
-            .extend(drains.map(|(done, _)| (stopper.clone(), done.clone())));
+            .extend(drains.map(|drain| (stopper.clone(), drain.done.clone())));
         self.handing.push((stopper, window));
     }
 
-    /// Whether an activation runs here, as far as the activator heard.
-    pub(super) fn runs(&self) -> bool {
-        self.slots.values().any(|slot| {
-            matches!(
-                slot,
-                Slot::Active(_)
-                    | Slot::Pending {
-                        previous: Some(_),
-                        ..
-                    }
-            )
-        })
+    /// The generation of the oldest activation that is the last of its grain
+    /// here, if any runs, as far as the activator heard. One that another
+    /// follows holds the drains that asked it to retire by itself.
+    pub(super) fn oldest(&self) -> Option<u64> {
+        let running = self.slots.values().filter_map(|slot| match slot {
+            Slot::Active(active)
+            | Slot::Pending {
+                previous: Some(active),
+                ..
+            } => Some(active.generation),
+            Slot::Pending { previous: None, .. } | Slot::Elsewhere { .. } => None,
+        });
+        running.min()
     }
 
-    /// Let the drains finish once no activation runs here any more, and no
-    /// sender waits for the directory to say where a grain lives. One whose
-    /// window passed goes now.
+    /// Let each drain finish once no activation that it asked to retire runs
+    /// here any more, and no sender waits for the directory to say where a
+    /// grain lives. One whose window passed goes now.
     pub(super) fn settle_drain(&mut self) {
         self.letting_go = None;
         if self.drains.is_empty() {
@@ -97,8 +100,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             Slot::Pending { parked, .. } => parked.iter().any(Asking::waits),
             Slot::Active(_) | Slot::Elsewhere { .. } => false,
         });
-        if !asked && !self.runs() {
-            self.drains.clear();
+        if !asked {
+            let oldest = self.oldest();
+            self.drains
+                .retain(|drain| oldest.is_some_and(|oldest| oldest <= drain.asked));
         }
     }
 
@@ -117,7 +122,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             return;
         };
         self.forget_gone();
-        let windows = self.drains.iter().map(|(_, until)| *until);
+        let windows = self.drains.iter().map(|drain| drain.until);
         let until = windows.max_by_key(|until| (until.is_none(), *until));
         let until = until.flatten();
         let (stopper, stop) = ChannelsOf::<S>::channel(Capacity::Unbounded);
@@ -141,7 +146,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// activations still retiring, and drop every sender waiting for such an
     /// activation or for the directory.
     pub(super) fn overdue(&mut self, silo: &'static S, Overdue { done, until }: Overdue<S>) {
-        if self.runs()
+        if self.oldest().is_some()
             && let Some(network) = silo.network()
         {
             let _membership_gone = ChannelsOf::<S>::try_send(&network.outlasted, ());

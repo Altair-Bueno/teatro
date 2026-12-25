@@ -453,7 +453,7 @@ impl Overlap {
     /// what the window of another gives up here.
     fn awaited(&self) -> bool {
         let drains = &self.activator.drains;
-        drains.iter().any(|(done, _)| !done.is_closed())
+        drains.iter().any(|drain| !drain.done.is_closed())
     }
 
     fn end(&mut self, end: End) {
@@ -856,11 +856,11 @@ impl Overlap {
         let activator = &self.activator;
         let kept = (
             activator.stage,
-            activator.runs(),
+            activator.oldest().is_some(),
             activator
                 .drains
                 .iter()
-                .map(|(done, until)| (!done.is_closed(), *until))
+                .map(|drain| (!drain.done.is_closed(), drain.until))
                 .collect::<Vec<_>>(),
             activator
                 .handing
@@ -929,7 +929,11 @@ fn resolve(
         crosses,
         foreign: None,
         from,
-        expendable,
+        need: if expendable {
+            Need::Expendable
+        } else {
+            Need::Needed
+        },
     }
 }
 

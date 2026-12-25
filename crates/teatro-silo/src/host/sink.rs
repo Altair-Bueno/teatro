@@ -109,7 +109,7 @@ impl<S: Silo> Owed<S> {
 
 impl<S: Silo> Drop for Owed<S> {
     fn drop(&mut self) {
-        if let Self(Some(held), Need::Needed) = self {
+        if let Self(Some(held), Need::Needed | Need::Outcome) = self {
             let _told_already = ChannelsOf::<S>::try_send(held, Err(CallError::NoReply));
         }
     }

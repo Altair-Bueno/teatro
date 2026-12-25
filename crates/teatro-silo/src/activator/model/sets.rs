@@ -59,6 +59,7 @@ use crate::activator::whereabouts::Whereabouts;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::config::Locating;
+use crate::delivery::Need;
 use crate::host::Reply;
 use crate::host::Resolution;
 use crate::host::Resolved;
@@ -496,7 +497,7 @@ impl World {
             crosses: true,
             foreign: from.map(|_| NOW * 2),
             from,
-            expendable: false,
+            need: Need::Needed,
         };
         let plan = self.activator.decide(self.silo, resolve);
         self.hear(Some(plan))
@@ -800,7 +801,7 @@ fn a_set_counts_as_one_location() {
             crosses: true,
             foreign: None,
             from: None,
-            expendable: false,
+            need: Need::Needed,
         };
         let Plan::Locate(_, question) = activator.decide(silo, resolve) else {
             panic!("the directory is not asked");
@@ -838,7 +839,7 @@ fn virtual_grains_named_with_other_silos_are_claimed(
         crosses: true,
         foreign: None,
         from: None,
-        expendable: false,
+        need: Need::Needed,
     };
     let Plan::Locate(_, question) = activator.decide(silo, resolve) else {
         panic!("the directory is not asked");

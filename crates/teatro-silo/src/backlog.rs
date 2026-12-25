@@ -254,6 +254,9 @@ pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
     unsaved: usize,
     /// When the last of those did.
     turns_lost: Option<Duration>,
+    /// How many activations an activator started for outcomes while the silo
+    /// drained.
+    woken: usize,
 }
 
 /// Keeps in `latest` when a task last gave up its outcome or item, by what
@@ -296,6 +299,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
             gave_up: None,
             unsaved: 0,
             turns_lost: None,
+            woken: 0,
         }
     }
 
@@ -438,6 +442,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
                     gave_up: self.gave_up,
                     unsaved: self.unsaved,
                     turns_lost: self.turns_lost,
+                    woken: self.woken,
                 };
                 let _drain_gone = ChannelsOf::<S>::try_send(&told, sight);
             }
@@ -447,6 +452,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
                 self.unsaved += 1;
                 self.turns_lost = self.turns_lost.max(Some(at));
             }
+            Ask::Woke => self.woken += 1,
         }
     }
 
@@ -555,6 +561,9 @@ pub(crate) struct Glance<S: Silo> {
     /// Whether there was room to ask.
     asked: bool,
     answer: Ending<S, Sight>,
+    /// What it answered, and whether it said nothing in time, once
+    /// [read](Self::read).
+    told: Option<(Option<Sight>, bool)>,
 }
 
 impl<S: Silo> Glance<S> {
@@ -562,15 +571,34 @@ impl<S: Silo> Glance<S> {
     pub(crate) async fn at(silo: &'static S, asked: &Asker<S>) -> Self {
         let (told, answer) = ChannelsOf::<S>::channel(Capacity::ONE);
         let asked = put(silo, asked, Ask::Look(told), None).await;
-        Self { asked, answer }
+        Self {
+            asked,
+            answer,
+            told: None,
+        }
     }
 
     /// The grain's answer, `None` when it is gone, and whether it said
     /// nothing within the response timeout.
-    async fn read(mut self, silo: &'static S) -> (Option<Sight>, bool) {
+    async fn read(&mut self, silo: &'static S) -> (Option<Sight>, bool) {
+        if let Some(told) = self.told {
+            return told;
+        }
         let mut sight = None;
         let ended = outlast::<S, _>(silo, &mut self.answer, None, |seen| sight = Some(seen)).await;
-        (sight, !(ended && self.asked))
+        *self.told.insert((sight, !(ended && self.asked)))
+    }
+
+    /// Whether the activator that `asked` reaches started more activations for
+    /// outcomes since this glance, or since it was last asked this.
+    pub(crate) async fn woke(&mut self, silo: &'static S, asked: &Asker<S>) -> bool {
+        let last = async { Self::at(silo, asked).await.read(silo).await };
+        let ((last, _), _) = join(last, self.read(silo)).await;
+        let (Some((Some(first), _)), Some(last)) = (&mut self.told, last) else {
+            return false;
+        };
+        let before = core::mem::replace(&mut first.woken, last.woken);
+        before < last.woken
     }
 }
 
@@ -581,6 +609,8 @@ impl<S: Silo> Glance<S> {
 /// within the response timeout. It counts the activations that lost the turns
 /// they deferred since `first`, which an activator is asked as the drain is
 /// first polled, and one at least when the last did so since the drain `began`.
+/// It is cut short too when an activator started an activation for an outcome
+/// since `first` was last [asked](Glance::woke) for those.
 ///
 /// What is unfinished came after the drain counted what it waits for, or the
 /// drain was cut short. A stateless grain counts from when its activation
@@ -603,18 +633,18 @@ pub(crate) async fn look<S: Silo>(
     let last = async { Glance::at(silo, &asked).await.read(silo).await };
     let first = async {
         match first {
-            Some(first) => first.read(silo).await,
+            Some(mut first) => first.read(silo).await,
             None => (None, false),
         }
     };
     let ((last, silent), (first, unheard)) = join(last, first).await;
     let since = |lost: Option<Duration>| lost.is_some_and(|lost| lost >= began);
-    let more = first
-        .zip(last)
-        .map_or(0, |(first, last)| last.unsaved - first.unsaved);
+    let (more, woken) = first.zip(last).map_or((0, 0), |(first, last)| {
+        (last.unsaved - first.unsaved, last.woken - first.woken)
+    });
     let some = since(last.and_then(|sight| sight.turns_lost));
     Drained {
-        cut_short: silent || unheard || since(last.and_then(|sight| sight.gave_up)),
+        cut_short: silent || unheard || woken > 0 || since(last.and_then(|sight| sight.gave_up)),
         unfinished: last.map_or(0, |sight| sight.unfinished),
         unsaved: more.max(some.into()),
         ..Drained::default()

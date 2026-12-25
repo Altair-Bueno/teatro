@@ -134,6 +134,9 @@ pub enum Ask<S: Silo> {
     /// stop waiting for it: it ends without saving the turns it deferred, lost
     /// by this instant on the binding's clock.
     Unsaved(Duration),
+    /// What an activator tells itself, not a drain: it starts an activation for
+    /// the outcome of a call although the silo drains.
+    Woke,
 }
 
 /// Which of what a pinned grain or a pool has a drain waits for.
@@ -148,6 +151,7 @@ impl<S: Silo> fmt::Debug for Ask<S> {
             Self::Started(_) => "Started",
             Self::GaveUp(_) => "GaveUp",
             Self::Unsaved(_) => "Unsaved",
+            Self::Woke => "Woke",
         })
     }
 }
@@ -172,6 +176,10 @@ pub struct Sight {
     /// that began by then reports one at least, also when its first look came
     /// after.
     pub turns_lost: Option<Duration>,
+    /// How many activations an activator started for the outcomes of calls
+    /// while the silo drained, since it started. A drain has every one that
+    /// started since it last looked retire too.
+    pub woken: usize,
 }
 
 /// Where a pinned grain tells a drain what it has left.
