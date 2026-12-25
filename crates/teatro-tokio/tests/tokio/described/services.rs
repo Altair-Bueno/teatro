@@ -2,28 +2,46 @@
 //! work.
 
 use alloc::rc::Rc;
+use alloc::sync::Arc;
 use core::future::Future;
 use core::future::ready;
+use core::hash::Hash;
+use core::marker::PhantomData;
 use core::num::NonZeroUsize;
+use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::Ordering;
 use core::time::Duration;
+use std::collections::HashMap;
 use std::sync::mpsc;
 
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::Grain;
+use teatro::GrainId;
+use teatro::GrainInterface;
 use teatro::Interfaces;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::messaging::LocalBlocking;
+use teatro::system::Clear;
+use teatro::system::Conflict;
 use teatro::system::Delivery;
+use teatro::system::ETag;
+use teatro::system::Load;
 use teatro::system::LocalSetReminder;
 use teatro::system::LocalSubscriptions;
 use teatro::system::Loss;
 use teatro::system::Publish;
 use teatro::system::ReminderName;
+use teatro::system::Save;
+use teatro::system::Saved;
+use teatro::system::Scan;
+use teatro::system::ScanApi;
+use teatro::system::ScanPage;
 use teatro::system::Schedule;
+use teatro::system::StoreApi;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro_fixtures::eventually;
@@ -44,6 +62,7 @@ use teatro_silo::silo::Route;
 use teatro_silo::silo::Silo;
 use teatro_silo::store::MemoryStore;
 use teatro_silo::store::MemoryStores;
+use teatro_silo::store::Scans;
 use teatro_silo::store::Stores;
 use teatro_silo::topic::given_up;
 use teatro_tokio::Tokio;
@@ -221,6 +240,136 @@ where
     }
 }
 
+/// Stores of the test's own, none of whose grains the engine knows, and how
+/// often they kept a grain.
+#[derive(Debug, Clone, Default)]
+struct Shelves(Arc<AtomicUsize>);
+
+impl Shelves {
+    fn kept(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The store that [`Shelves`] hand out.
+#[derive(LocalDispatch)]
+struct Shelf<G: teatro::Virtual> {
+    grains: HashMap<GrainId<G::Interface>, (G, ETag)>,
+    issued: u64,
+    kept: Arc<AtomicUsize>,
+}
+
+/// The scanner that [`Shelves`] hand out, which finds nothing: no silo ran
+/// before.
+#[derive(LocalDispatch)]
+struct Unsearched<G>(PhantomData<fn() -> G>);
+
+impl<G: teatro::Virtual> Stores<G> for Shelves {
+    type Grain = Shelf<G>;
+
+    fn grain(&self) -> Shelf<G> {
+        Shelf {
+            grains: HashMap::new(),
+            issued: 0,
+            kept: Arc::clone(&self.0),
+        }
+    }
+}
+
+impl<G: teatro::Virtual> Scans<G> for Shelves {
+    type Scanner = Unsearched<G>;
+
+    fn scanner(&self) -> Unsearched<G> {
+        Unsearched(PhantomData)
+    }
+}
+
+impl<G: teatro::Virtual> Grain for Shelf<G> {
+    type Interface = StoreApi<G>;
+    type Error = NoReply;
+}
+
+impl<G: teatro::Virtual> teatro::Pinned for Shelf<G> {}
+
+impl<G: teatro::Virtual> Grain for Unsearched<G> {
+    type Interface = ScanApi<G>;
+    type Error = NoReply;
+}
+
+impl<G: teatro::Virtual> teatro::Pinned for Unsearched<G> {}
+
+impl<G, C> LocalHandle<Load<G>, C> for Shelf<G>
+where
+    G: teatro::Virtual<Interface: GrainInterface<Key: Hash>> + Clone,
+    C: Activation<Interface = StoreApi<G>>,
+{
+    fn handle(
+        &mut self,
+        _: Load<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Option<(G, ETag)>, NoReply>> {
+        ready(Ok(self.grains.get(cx.id().key()).cloned()))
+    }
+}
+
+impl<G, C> LocalHandle<Save<G>, C> for Shelf<G>
+where
+    G: teatro::Virtual<Interface: GrainInterface<Key: Hash>> + Clone,
+    C: Activation<Interface = StoreApi<G>>,
+{
+    fn handle(
+        &mut self,
+        Save { grain, expected }: Save<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Saved<G>, NoReply>> {
+        let key = cx.id().key();
+        let outcome = if self.grains.get(key).map(|(_, tag)| *tag) == expected {
+            self.issued += 1;
+            let tag = ETag(self.issued);
+            self.grains.insert(key.clone(), (grain.clone(), tag));
+            self.kept.fetch_add(1, Ordering::Relaxed);
+            Ok(tag)
+        } else {
+            Err(Conflict)
+        };
+        ready(Ok(Saved { grain, outcome }))
+    }
+}
+
+impl<G, C> LocalHandle<Clear<G>, C> for Shelf<G>
+where
+    G: teatro::Virtual<Interface: GrainInterface<Key: Hash>> + Clone,
+    C: Activation<Interface = StoreApi<G>>,
+{
+    fn handle(
+        &mut self,
+        clear: Clear<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Conflict>, NoReply>> {
+        let key = cx.id().key();
+        let outcome = if self.grains.get(key).map(|(_, tag)| *tag) == clear.expected {
+            self.grains.remove(key);
+            Ok(())
+        } else {
+            Err(Conflict)
+        };
+        ready(Ok(outcome))
+    }
+}
+
+impl<G: teatro::Virtual, C> LocalHandle<Scan<G>, C> for Unsearched<G> {
+    fn handle(
+        &mut self,
+        _: Scan<G>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<ScanPage<G::Interface>, NoReply>> {
+        ready(Ok(ScanPage {
+            ids: Vec::new(),
+            next: None,
+        }))
+    }
+}
+
 /// A part of the test's own that opens the clock.
 #[derive(Debug)]
 struct Ticking;
@@ -267,6 +416,16 @@ teatro_silo::silo! {
     }
 }
 
+teatro_silo::silo! {
+    /// Keeps its reminders and its topic in stores of the test's own.
+    struct Library on Tokio {
+        clock: clock,
+        listeners: stored ListenerApi as Listener in MemoryStores,
+        dimming: reminders ListenerApi in Shelves,
+        chatter: topic Chatter to [ListenerApi with Heard, ListenerApi with Echoed] in Shelves,
+    }
+}
+
 /// Fills a silo with those fields.
 macro_rules! filled {
     ($silo:ident, $tell:ident) => {
@@ -284,21 +443,29 @@ macro_rules! filled {
     };
 }
 
-/// Uses every field of such a silo.
-macro_rules! exercise {
-    ($client:expr, $told:ident) => {
+/// Has a listener of the silo hear an item and be reminded.
+macro_rules! hear {
+    ($client:ident) => {
         let client = $client;
         assert_eq!(client.grain::<ListenerApi>(1_u32).listen(5).await, Ok(true));
         let said = ask::<TopicApi<Chatter>, _, _>(client, 5, Publish(42)).await;
         assert_eq!(said, Ok(()));
-        let unheard = ask::<TopicApi<Quiet>, _, _>(client, 5, Publish(7)).await;
-        assert_eq!(unheard, Ok(()));
         assert_eq!(client.grain::<ListenerApi>(1_u32).light().await, Ok(()));
         let all = || async {
             let heard = client.grain::<ListenerApi>(1_u32).heard_all().await;
             heard == Ok(vec![("dimmed", 0), ("echoed", 42), ("heard", 42)])
         };
         assert!(eventually(all).await, "an item or the reminder never came");
+    };
+}
+
+/// Uses every field of such a silo.
+macro_rules! exercise {
+    ($client:expr, $told:ident) => {
+        let client = $client;
+        let unheard = ask::<TopicApi<Quiet>, _, _>(client, 5, Publish(7)).await;
+        assert_eq!(unheard, Ok(()));
+        hear!(client);
 
         assert!($told.try_recv().is_err(), "nothing was lost yet");
         let refused = ask::<TopicApi<News>, _, _>(client, 5, Publish(1)).await;
@@ -313,6 +480,23 @@ async fn a_silo_has_topics_reminders_and_a_clock() {
     let house = filled!(House, tell);
     let running = house.start(Tokio::current().unwrap()).unwrap();
     exercise!(running.client(), told);
+    assert!(running.drain(DrainConfig::default()).await.is_clean());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silo_of_several_threads_keeps_reminders_and_topics_in_a_users_stores() {
+    let (reminders, topics) = (Shelves::default(), Shelves::default());
+    let library = Library {
+        clock: Clock::default(),
+        listeners: Stored::new(MemoryStores),
+        dimming: Reminders::new(reminders.clone()),
+        chatter: part::Topic::new(topics.clone()),
+    };
+    let running = library.start(Tokio::current().unwrap()).unwrap();
+    let client = running.client();
+    hear!(client);
+    assert!(reminders.kept() > 0, "the store never kept the reminder");
+    assert!(topics.kept() > 0, "the store never kept the subscriptions");
     assert!(running.drain(DrainConfig::default()).await.is_clean());
 }
 

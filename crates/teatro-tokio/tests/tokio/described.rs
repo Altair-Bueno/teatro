@@ -342,7 +342,7 @@ where
 }
 
 teatro_silo::silo! {
-    /// Names the part of every grain but one.
+    /// Names the part of every field.
     struct Belfry on Tokio {
         bells: virtual BellApi as Bell by Virtual<Bell>,
         rung: hosted StoreApi<Bell> => MemoryStore<Bell> by Pinned<MemoryStore<Bell>>,

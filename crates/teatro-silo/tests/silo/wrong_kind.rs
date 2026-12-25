@@ -2,12 +2,13 @@
 #[path = "grains/mod.rs"]
 mod grains;
 use grains::*;
-use teatro_silo::part::Keyed;
+use teatro_silo::part::Pool;
+use teatro_tokio::Tokio;
 
 #[teatro::interface(name = "lamp", version = 1, key = u8, placement = Anywhere)]
 trait LampApi {}
 
-#[derive(teatro::LocalDispatch)]
+#[derive(Default, teatro::LocalDispatch)]
 struct Lamp;
 
 impl Grain for Lamp {
@@ -18,8 +19,8 @@ impl Grain for Lamp {
 impl teatro::grain::Pinned for Lamp {}
 
 teatro_silo::silo! {
-    struct Node on TokioLocal {
-        lamps: stateless LampApi => Lamp by Keyed<Lamp>,
+    struct Node on Tokio {
+        lamps: pinned LampApi => Lamp by Pool<Lamp>,
     }
 }
 
