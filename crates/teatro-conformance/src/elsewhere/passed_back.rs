@@ -273,18 +273,9 @@ async fn taken_over<H: Harness>(binding: H::Binding, sent: Sent, answers: &[KitP
     assert!(passed.yard.stays_quiet().await, "{case:?}: it ran twice");
 }
 
-/// A one-way message that comes back to a silo which drains, and would go
-/// where it came from, runs once on the silo that the directory names next.
-///
-/// Fails when the silo it came back to gives it up.
-pub async fn one_way_messages_passed_back_by_draining_silos_run_once<H: Harness>(
-    binding: H::Binding,
-) {
-    taken_over::<H>(binding, Sent::Post, Sent::Post.passed_back()).await;
-}
-
-/// So does any message, whichever of the two silos the directory names at each
-/// question, and however often.
+/// A message that comes back to a silo which drains, and would go where it
+/// came from, runs once on the silo that the directory names next, whichever
+/// of the two it named at each question before, and however often.
 ///
 /// Fails when one of them gives up what it may not send on.
 pub async fn messages_between_draining_silos_run_once_whatever_the_directory_names<H: Harness>(

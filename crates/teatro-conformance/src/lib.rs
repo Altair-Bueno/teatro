@@ -173,7 +173,6 @@ pub use elsewhere::passed_back::drains_wait_for_calls_sent_on_until_a_silo_took_
 pub use elsewhere::passed_back::drains_wait_for_the_notice_that_a_call_sent_on_failed;
 pub use elsewhere::passed_back::messages_between_draining_silos_run_once_whatever_the_directory_names;
 pub use elsewhere::passed_back::messages_between_the_last_silos_are_given_up_for_the_drain;
-pub use elsewhere::passed_back::one_way_messages_passed_back_by_draining_silos_run_once;
 pub use elsewhere::passed_back::outcomes_between_the_last_silos_run_on_one_of_them;
 pub use elsewhere::pools::drains_of_one_silo_serving_a_grain_lose_no_message;
 pub use elsewhere::pools::full_pools_pass_messages_on_to_pools_with_room;
