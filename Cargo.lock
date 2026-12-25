@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "chat-room"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "example-prompt",
  "serde",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-to-things-api"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "insta",
  "serde",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-to-things-cloud"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "cloud-to-things-api",
  "serde",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-to-things-cloud-silo"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "bon",
  "bytes",
@@ -822,7 +822,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-to-things-edge"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "bon",
  "cloud-to-things-api",
@@ -834,7 +834,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-to-things-edge-silo"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "bon",
  "bytes",
@@ -860,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-to-things-runtime"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "bon",
  "bytes",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "clustering"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "async-nats",
  "clap",
@@ -1624,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "example-prompt"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "rustyline",
  "tokio",
@@ -1947,7 +1947,7 @@ dependencies = [
 
 [[package]]
 name = "hashing"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "duplicate",
  "sha2",
@@ -1988,7 +1988,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hello-world"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "serde",
  "teatro",
@@ -4025,7 +4025,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "shopping-cart"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "argon2",
  "axum",
@@ -4165,7 +4165,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stock-reservations"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "clap",
  "serde",
@@ -4182,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "stocks"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "teatro",
  "teatro-silo",
@@ -4307,7 +4307,7 @@ dependencies = [
 
 [[package]]
 name = "teatro-bench"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "async-channel",
  "async-nats",
@@ -4423,7 +4423,7 @@ dependencies = [
 
 [[package]]
 name = "teatro-fixtures"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "async-nats",
  "bon",
@@ -4543,7 +4543,7 @@ dependencies = [
 
 [[package]]
 name = "teatro-router-fixtures"
-version = "0.1.0"
+version = "0.0.0"
 dependencies = [
  "bytes",
  "postcard",
