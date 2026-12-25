@@ -168,7 +168,12 @@ impl Attempt {
     /// Why the frame is given up when its time runs out before it is tried.
     const fn loss(self) -> Loss {
         match self {
-            Self::First { .. } | Self::Shut { .. } => Loss::Refused,
+            Self::First { .. }
+            | Self::Shut { .. }
+            // It had its turn since, and then waited for a task.
+            | Self::Allowed {
+                loss: Loss::Full, ..
+            } => Loss::Refused,
             Self::Again { loss, .. } | Self::Allowed { loss, .. } => loss,
         }
     }
@@ -181,5 +186,26 @@ impl Attempt {
                 HeldBack::known(drained, loss)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_that_got_its_turn_is_not_given_up_for_its_full_grain() {
+        let given_up = |loss| {
+            let until = Duration::ZERO;
+            let drained = false;
+            Attempt::Allowed {
+                until,
+                loss,
+                drained,
+            }
+            .loss()
+        };
+        assert_eq!(given_up(Loss::Full), Loss::Refused);
+        assert_eq!(given_up(Loss::Fenced), Loss::Fenced);
     }
 }

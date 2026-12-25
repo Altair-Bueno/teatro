@@ -745,7 +745,9 @@ pub enum Loss {
     /// The grain could not take it, so its turn never began. Its silo may
     /// not host it or be too busy for it, no activation could start, it found
     /// no next activation in time, its deadline passed first, or it wrote to a
-    /// stateless grain. See [giving up](crate::link#giving-up).
+    /// stateless grain. Also an outcome that found no room in the mailbox of
+    /// its grain on another silo, as that silo says only that it declined it.
+    /// See [giving up](crate::link#giving-up).
     Refused,
     /// It was forwarded as often as the silo allows, chasing a grain that
     /// kept moving. A silo that hosts such grains and drains hands it back to
