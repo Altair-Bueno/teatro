@@ -1,12 +1,13 @@
 //! What the silos log, and showing what they do in an OpenTelemetry viewer,
 //! as they do it.
 //!
-//! Every silo prints the events of the example's own crates, at info and above.
-//! When asked to trace, it also exports its spans and events over OTLP.
-//! Messages carry the trace they are part of, so a command shows as one trace,
-//! from the shell it was typed in to the unit it switched, whichever silos it
-//! crossed. Events, such as a grain being activated or a message being lost,
-//! show as logs.
+//! Every silo prints what the example's own crates log under their own names,
+//! at info and above. What they log under teatro's, as the cloud's store does,
+//! is not printed. When asked to trace, it also exports its spans and events
+//! over OTLP. Messages carry the trace they are part of, so a command shows as
+//! one trace, from the shell it was typed in to the unit it switched, whichever
+//! silos it crossed. Events, such as a grain being activated or a message being
+//! lost, show as logs.
 //!
 //! Any viewer that takes OTLP over gRPC will do, such as `otel-tui` or
 //! `otel-desktop-viewer`. Start it first, then each silo with:

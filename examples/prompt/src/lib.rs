@@ -19,8 +19,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 
-/// A line read, and where to tell that its answer was printed.
-type Typed = (String, oneshot::Sender<()>);
+/// A line read, or why it could not be, and where to tell that its answer was
+/// printed.
+type Typed = (io::Result<String>, oneshot::Sender<()>);
 
 /// Where the prompt prints: above the line being typed on a terminal.
 struct Screen(Option<Box<dyn ExternalPrinter + Send>>);
@@ -44,9 +45,9 @@ impl Screen {
 
 /// Send the lines `next` gives until it has no more, waiting for each to be
 /// answered before asking for the next. Blank lines are skipped.
-fn forward(mut next: impl FnMut() -> Option<String>, lines: &UnboundedSender<Typed>) {
+fn forward(mut next: impl FnMut() -> Option<io::Result<String>>, lines: &UnboundedSender<Typed>) {
     while let Some(line) = next() {
-        if line.trim().is_empty() {
+        if line.as_ref().is_ok_and(|line| line.trim().is_empty()) {
             continue;
         }
         let (answered, answer) = oneshot::channel();
@@ -86,14 +87,14 @@ fn read(prompt: String) -> io::Result<(Screen, UnboundedReceiver<Typed>)> {
             .ok()
             .map(|printer| -> Box<dyn ExternalPrinter + Send> { Box::new(printer) });
         let _detached =
-            thread.spawn(move || forward(|| typed_line(&mut editor, &prompt), &lines))?;
+            thread.spawn(move || forward(|| typed_line(&mut editor, &prompt).map(Ok), &lines))?;
         Screen(printer)
     } else {
         // Not through rustyline, which would print the prompt before each
         // line on a terminal it does not support, such as `TERM=dumb`.
         let _detached = thread.spawn(move || {
             let mut piped = io::stdin().lines();
-            forward(|| piped.next()?.ok(), &lines);
+            forward(|| piped.next(), &lines);
         })?;
         Screen(None)
     };
@@ -110,7 +111,7 @@ fn read(prompt: String) -> io::Result<(Screen, UnboundedReceiver<Typed>)> {
 ///
 /// # Errors
 ///
-/// When the terminal or the standard output fails.
+/// When the terminal, the standard input or the standard output fails.
 pub async fn run<T>(
     prompt: String,
     greeting: &str,
@@ -119,8 +120,9 @@ pub async fn run<T>(
 ) -> io::Result<Option<T>> {
     // A terminal shows what is typed by itself.
     let echo = !io::stdin().is_terminal();
+    // Before the reader starts, so that the first prompt comes after it.
+    writeln!(io::stdout(), "{greeting}")?;
     let (mut screen, mut typed) = read(prompt)?;
-    screen.print(greeting)?;
     loop {
         // Events first: what has happened is shown before the next line.
         let next = loop {
@@ -134,6 +136,7 @@ pub async fn run<T>(
             screen.print_arrived(events)?;
             return Ok(None);
         };
+        let line = line?;
         if echo {
             screen.print(&format!("> {line}"))?;
         }
@@ -157,5 +160,40 @@ pub async fn run<T>(
             return Ok(Some(end));
         }
         let _reader_gone = answered.send(());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_error_is_handed_over_and_ends_the_reading() {
+        let (lines, mut typed) = mpsc::unbounded_channel();
+        let reader = thread::spawn(move || {
+            let mut input = [
+                Ok(String::from("first")),
+                Ok(String::from("  ")),
+                Err(io::Error::from(io::ErrorKind::InvalidData)),
+                Ok(String::from("after")),
+            ]
+            .into_iter();
+            forward(|| input.next(), &lines);
+        });
+        let mut got = Vec::new();
+        while let Some((line, answered)) = typed.blocking_recv() {
+            match line {
+                Ok(line) => {
+                    got.push(Ok(line));
+                    let _reader_gone = answered.send(());
+                }
+                Err(error) => got.push(Err(error.kind())),
+            }
+        }
+        assert_eq!(
+            got,
+            [Ok(String::from("first")), Err(io::ErrorKind::InvalidData)]
+        );
+        assert!(reader.join().is_ok());
     }
 }
