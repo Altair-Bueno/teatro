@@ -43,7 +43,6 @@ use teatro_router::authorize::RulePolicy;
 use teatro_router::border::Exports;
 use teatro_router::border::RouterConfig;
 use teatro_router::border::SessionsApi;
-use teatro_router::border::pin_sessions;
 use teatro_router::front::Answer;
 use teatro_router::front::Border;
 use teatro_router::front::ChannelsOf;
@@ -54,6 +53,7 @@ use teatro_router::front::Refresh;
 use teatro_router::front::Report;
 use teatro_router::front::SessionKey;
 use teatro_router::front::shard_of;
+use teatro_router::part::Sessions;
 use teatro_silo::Binding;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
@@ -69,6 +69,7 @@ use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
 use teatro_silo::Spawn;
 use teatro_silo::Standalone;
+use teatro_silo::part::Part;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
 use teatro_tokio::TokioChannels;
@@ -808,7 +809,7 @@ where
     <ChannelsOf<S> as Channels>::Sender<Infallible>: Send + Sync,
     <ChannelsOf<S> as Channels>::Receiver<Infallible>: Send,
 {
-    pin_sessions::<Plant, _>(boot, hosted, router, exports)
+    Part::<S, S::Flavor>::open(Sessions::new(router, exports).with(hosted), boot)
 }
 
 fn start_on(

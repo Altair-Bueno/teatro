@@ -96,7 +96,7 @@ use teatro_router::local::Arrived;
 use teatro_router::local::LocalBorderApi;
 use teatro_router::local::LocalBorderConfig;
 use teatro_router::local::LocalExports;
-use teatro_router::local::pin_border;
+use teatro_router::part;
 use teatro_router_certificate::CertificateAuthenticator;
 use teatro_router_fixtures::peers::EIGHT;
 use teatro_router_fixtures::peers::SEVEN;
@@ -131,6 +131,7 @@ use teatro_silo::Subscribers;
 use teatro_silo::TopicConfig;
 use teatro_silo::TopicHosts;
 use teatro_silo::local;
+use teatro_silo::part::Part;
 use teatro_silo::shared;
 use teatro_tokio::MemoryStore;
 use teatro_tokio::MemoryStores;
@@ -664,7 +665,10 @@ impl StartedEdge {
             depots: local::host_remote(&mut boot, config()),
             publisher: local::pin_all(&mut boot, config(), Publisher::<Reports>::default()),
             streams: local::host_remote(&mut boot, config()),
-            border: pin_border(&mut boot, config(), border, exports),
+            border: Part::<Edge, teatro_silo::binding::Local>::open(
+                part::Border::new(exports).with(border).hosted(config()),
+                &mut boot,
+            ),
             authenticate,
             authorize,
             attributes: local::pin_all(&mut boot, config(), AttributeTable::new()),

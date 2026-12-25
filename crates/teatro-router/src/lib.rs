@@ -133,6 +133,7 @@
 //! - [`local`]: the border of a silo on one thread, such as an edge.
 //! - [`front`]: writing a front for another protocol.
 //! - [`beyond`]: reaching grains of another domain.
+//! - [`part`]: the borders as fields of a `silo!`.
 //!
 //! The plug for JSON Web Tokens is `teatro-router-token`, the one for client
 //! certificates `teatro-router-certificate`.
@@ -150,6 +151,7 @@ pub mod beyond;
 pub mod border;
 pub mod front;
 pub mod local;
+pub mod part;
 
 mod attributes;
 mod config;
