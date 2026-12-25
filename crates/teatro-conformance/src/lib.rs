@@ -163,6 +163,7 @@ pub use elsewhere::changing::one_way_messages_handed_back_to_a_silo_that_drains_
 pub use elsewhere::changing::one_way_messages_sent_on_do_not_go_back_to_a_silo_that_drains;
 pub use elsewhere::changing::one_way_messages_sent_on_go_where_their_grain_is_virtual;
 pub use elsewhere::changing::one_way_messages_sent_on_to_a_retiring_grain_run_once;
+pub use elsewhere::overtaken::messages_sent_on_overtake_the_answer_to_an_older_claim;
 pub use elsewhere::passed_back::draining_silos_rest_before_a_message_is_passed_again;
 pub use elsewhere::passed_back::drains_are_cut_short_when_the_notice_of_a_failed_call_is_lost;
 pub use elsewhere::passed_back::drains_passing_a_message_back_end_with_their_window;
@@ -301,6 +302,8 @@ use kit::clusters::steered_cluster;
 use kit::clusters::tight_cluster;
 use kit::clusters::tuned_cluster;
 use kit::clusters::wired_cluster;
+use kit::clusters::wired_lone_silo;
+pub use kit::directory::ANSWERED_LATE;
 pub use kit::directory::CLAIMED;
 pub use kit::directory::HeldDirectory;
 pub use kit::directory::KitDirectory;

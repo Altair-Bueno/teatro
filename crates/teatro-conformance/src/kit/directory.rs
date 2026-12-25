@@ -286,6 +286,10 @@ pub const STALLED: u32 = 21;
 /// Key of the counter whose lookups a [`HeldDirectory`] holds.
 pub const LOOKED_UP: u32 = 22;
 
+/// Key of the counter whose first claim a [`HeldDirectory`] makes at once, but
+/// answers late.
+pub const ANSWERED_LATE: u32 = 23;
+
 /// A [`KitDirectory`] that serves some counters badly when it has a
 /// [`SaveGate`], as a directory out of reach or serving requests side by side
 /// does:
@@ -293,6 +297,8 @@ pub const LOOKED_UP: u32 = 22;
 /// - claims of [`CLAIMED`] and [`STALLED`], those of [`HELD`], [`UNANSWERED`]
 ///   and [`REGAINED`] after the first, and lookups of [`LOOKED_UP`] wait at the
 ///   gate, telling it the key;
+/// - the first claim of [`ANSWERED_LATE`] is made, and then its answer waits at
+///   the gate, telling it the key;
 /// - the first claim of [`STALLED`] is not made then, and gets no reply;
 /// - those of [`UNANSWERED`] then stand, but get no reply;
 /// - after that of [`REGAINED`] renewals get no reply, and do not renew, until
@@ -376,6 +382,10 @@ where
         let answer = LocalHandle::handle(&mut self.directory, claim, cx).await;
         if let Some(release) = overtaken {
             LocalHandle::handle(&mut self.directory, release, cx).await?;
+        }
+        if counter == Some(ANSWERED_LATE) && !again {
+            let _test_gone = B::Channels::try_send(&gate.entered, ANSWERED_LATE);
+            let _released_or_gone = B::Channels::recv(&mut gate.release).await;
         }
         self.muted |= waits && counter == Some(REGAINED);
         if waits && counter == Some(UNANSWERED) {

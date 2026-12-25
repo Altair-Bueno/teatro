@@ -176,6 +176,15 @@ impl Times {
         self.leaves_by().into_iter().chain(self.leave).min()
     }
 
+    /// These, but with no wait for the grain past `until`.
+    pub(crate) fn within(self, until: Duration) -> Self {
+        let leave = self.leave.map_or(until, |leave| leave.min(until));
+        Self {
+            leave: Some(leave),
+            ..self
+        }
+    }
+
     /// Whether the message expired by `now`, or its caller stopped waiting:
     /// it must reach no grain any more.
     pub(crate) fn over(self, now: Duration) -> bool {

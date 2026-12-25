@@ -408,12 +408,14 @@ pub(crate) struct Late<B: Binding> {
 impl<B: Binding + SpawnLocal + Clone> Late<B> {
     /// Have it join.
     pub(crate) fn join(self) -> Client<Kit<B>> {
-        assert!(
-            self.boot.start(self.silo).is_ok(),
-            "the binding refused a suite grain"
-        );
+        self.join_draining().0
+    }
+
+    /// [`join`](Self::join), keeping the handle that drains it.
+    pub(crate) fn join_draining(self) -> (Client<Kit<B>>, Running<Kit<B>>) {
+        let running = started(self.boot.start(self.silo));
         Kit::read(self.silo, self.frames, None);
-        Client::new(self.silo)
+        (Client::new(self.silo), running)
     }
 }
 
@@ -451,6 +453,19 @@ pub(crate) fn gated_lone_silo<H: Harness>(
     gates: MemberGates<H::Binding>,
     steer: Option<Steer<H::Binding>>,
 ) -> Lone<H::Binding> {
+    wired_lone_silo::<H>(binding, tuning, config, gates, steer, None)
+}
+
+/// [`gated_lone_silo`], both silos also reaching [`THIRD`] through `third`,
+/// when given.
+pub(crate) fn wired_lone_silo<H: Harness>(
+    binding: H::Binding,
+    tuning: Tuning,
+    config: ClusterConfig,
+    gates: MemberGates<H::Binding>,
+    steer: Option<Steer<H::Binding>>,
+    third: Option<KitFrames<H::Binding>>,
+) -> Lone<H::Binding> {
     let (to_left, frames) =
         <<H::Binding as Binding>::Channels as Channels>::channel(Capacity::Unbounded);
     let (to_right, right_frames) =
@@ -458,7 +473,7 @@ pub(crate) fn gated_lone_silo<H: Harness>(
     let wires = Wires {
         left: to_left,
         right: to_right,
-        third: None,
+        third,
     };
     let joint = Joint {
         wires: &wires,

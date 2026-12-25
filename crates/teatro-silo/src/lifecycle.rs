@@ -304,10 +304,6 @@
 //!   then waits at one of them, which asks the directory again after each
 //!   [`fenced_retry`](crate::cluster::ClusterConfig::fenced_retry), until
 //!   another silo takes it or its deadline passes.
-//! - A silo that does not drain may give up a message that a draining one sent
-//!   on to it before its deadline, when it had claimed the grain before the
-//!   draining silo gave it back, and the answer, which names that silo, arrives
-//!   only after the message.
 //! - A [topic](crate::topic#what-happens-to-an-item) item that got no task, as
 //!   the spawner had no room for
 //!   [`spawn_timeout`](crate::silo::SiloConfig::spawn_timeout), is lost without

@@ -448,9 +448,12 @@ where
     /// this silo remembers on the silo it came from is not sent back there:
     /// this silo distrusts that location and asks again where the grain lives.
     /// A frame whose grain lives on a third silo is sent on, and the peer
-    /// hears before it leaves that this silo answers for it. Outside a drain, a
-    /// one-way message that was sent on and would go back to that peer is given
-    /// up as [lost](Loss::Lost), and a frame forwarded too often as
+    /// hears before it leaves that this silo answers for it. When a frame that
+    /// was sent on would go back to that peer, the directory is asked once
+    /// more, within the time the frame had: the peer gives a grain back before
+    /// it sends messages on, and this frame may have waited for the answer to
+    /// an older claim. Outside a drain, a one-way message that would still go
+    /// back is given up as [lost](Loss::Lost), and a frame forwarded too often as
     /// [`Forwarded`](Loss::Forwarded). While this silo drains, the peer
     /// [keeps](Terms::turned_back) both, as it does a frame whose grain no silo
     /// hosts because of the drain, and asks again until its time runs out: the
@@ -479,7 +482,7 @@ where
     where
         F: Reaches<I, S, Mail<I, S>>,
     {
-        let (silo, attempt, times) = (arrival.silo, arrival.attempt, arrival.times);
+        let (silo, attempt, mut times) = (arrival.silo, arrival.attempt, arrival.times);
         async move {
             if Self::shuts_out(&arrival) {
                 return decline(arrival.receipt, crate::Declined::Fenced(Duration::ZERO));
@@ -496,8 +499,10 @@ where
             let Some((mut key, request)) = Self::decoded(silo, &arrival.frame) else {
                 return terms.lost(silo, Loss::Undecodable, sink, arrival.receipt);
             };
-            let from = Some(&arrival.peer).filter(|peer| is_peer(silo, peer));
+            let peer = &arrival.peer;
+            let from = Some(peer).filter(|peer| is_peer(silo, peer));
             let mut fresh = terms.header.hops > 0 || attempt.again();
+            let mut doubted = from.filter(|_| terms.header.hops > 0);
             let (mut kept, mut value) = (attempt.held_back(), (request, sink));
             loop {
                 let to = (key, value);
@@ -509,7 +514,7 @@ where
                 if matches!(refusal, Refusal::Remote(..)) {
                     drop(arrival.passage.entering.take());
                 }
-                let refusal = match terms.declined(silo, refusal, (&arrival.peer, fresh)) {
+                let refusal = match terms.declined(silo, refusal, (peer, fresh)) {
                     Ok(refusal) => refusal,
                     Err((why, sink)) => {
                         sink.release();
@@ -540,9 +545,12 @@ where
                     Refusal::Remote(holder, at, value) if !fresh && holder == terms.origin => {
                         (at, value)
                     }
-                    Refusal::Remote(holder, _, (_, sink))
-                        if terms.returns(&holder, &arrival.peer) =>
-                    {
+                    Refusal::Remote(holder, at, value) if doubted == Some(&holder) => {
+                        doubted = None;
+                        times = times.within(until);
+                        (at, value)
+                    }
+                    Refusal::Remote(holder, _, (_, sink)) if terms.returns(&holder, peer) => {
                         return terms.lost(silo, Loss::Lost, sink, arrival.receipt);
                     }
                     Refusal::Remote(holder, at, (_, sink)) => {

@@ -737,6 +737,7 @@ macro_rules! conformance_tests {
             drains_are_cut_short_when_the_notice_of_a_failed_call_is_lost,
             draining_silos_rest_before_a_message_is_passed_again,
             messages_sent_on_by_a_draining_silo_run_where_they_arrive,
+            messages_sent_on_overtake_the_answer_to_an_older_claim,
         );
         $crate::conformance_tests!(@open $harness;
             calls_are_answered_only_to_their_sender =>
