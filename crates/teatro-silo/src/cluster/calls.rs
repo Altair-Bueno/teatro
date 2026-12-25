@@ -39,6 +39,7 @@ pub use self::messages::TimeOut;
 pub(crate) use self::places::Berth;
 pub(crate) use self::places::Landing;
 use self::places::Places;
+pub(crate) use self::places::Rider;
 use self::places::Turns;
 pub use self::queues::Callee;
 pub(crate) use self::queues::Departure;
@@ -75,13 +76,15 @@ struct Sounding<S: Silo> {
     told: Teller<S>,
 }
 
-/// The requests on their way to one peer, and the one-way messages waiting for
-/// a place among them, each with its place in the order of all.
+/// What is on its way to one peer, and the one-way messages waiting for a place
+/// among the requests, each with its place in the order of all.
 struct Lane<S: Silo> {
     /// How many places requests hold, which the silo bounds.
     requests: usize,
     /// How many places outcomes hold.
     outcomes: usize,
+    /// How many places calls sent on hold.
+    sent_on: usize,
     waiting: VecDeque<(u64, Expect<S>)>,
 }
 
@@ -107,10 +110,13 @@ pub struct Calls<S: Silo> {
     /// goes to or came from, whether it was brought, and where its place is
     /// granted.
     waiting: VecDeque<(PeerOf<S>, bool, ReplySender<S>)>,
+    /// The calls sent on that wait for a place, as every one is out.
+    stranded: VecDeque<(PeerOf<S>, ReplySender<S>)>,
     in_flight: Option<usize>,
     requests: Places<S>,
     outcomes: Places<S>,
-    /// How many requests came back to the silo so far.
+    sent_on: Places<S>,
+    /// How often something came back to the silo so far.
     returned: usize,
     soundings: Vec<Sounding<S>>,
     queues: Queues<S>,
@@ -121,13 +127,14 @@ impl<S: Silo> Lane<S> {
         Self {
             requests: 0,
             outcomes: 0,
+            sent_on: 0,
             waiting: VecDeque::new(),
         }
     }
 
     /// How many places are out, which drains wait for.
     const fn flying(&self) -> usize {
-        self.requests + self.outcomes
+        self.requests + self.outcomes + self.sent_on
     }
 
     /// Whether requests hold as many places as they may, which is `most`.
@@ -159,12 +166,12 @@ impl<S: Silo> Pinned for Calls<S> {}
 impl<S: Silo> Calls<S> {
     /// No call awaited yet, and at most `capacity` at once; nothing on its
     /// way to a peer yet, and at most `in_flight` requests to each at once.
-    /// `requests` and `outcomes` are the places of each kind. Correlation ids
-    /// count up from 0.
+    /// `requests`, `outcomes` and `sent_on` are the places of each kind.
+    /// Correlation ids count up from 0.
     pub(crate) fn new(
         capacity: Option<usize>,
         in_flight: Option<usize>,
-        [requests, outcomes]: [Places<S>; 2],
+        [requests, outcomes, sent_on]: [Places<S>; 3],
         queues: Queues<S>,
     ) -> Self {
         Self {
@@ -173,24 +180,47 @@ impl<S: Silo> Calls<S> {
             capacity,
             lanes: HashMap::new(),
             waiting: VecDeque::new(),
+            stranded: VecDeque::new(),
             in_flight,
             requests,
             outcomes,
+            sent_on,
             returned: 0,
             soundings: Vec::new(),
             queues,
         }
     }
 
-    /// Give a place to the outcome behind `grant`, unless it stopped waiting.
+    /// Give a place to what is behind `grant`, unless it stopped waiting.
     fn granted(grant: &ReplySender<S>) -> bool {
         ChannelsOf::<S>::try_send(grant, Ok(Reply(Box::new(())))).is_ok()
     }
 
-    /// Give an outcome a place, or queue it for one.
+    /// Give an outcome or a call sent on a place, or queue it for one.
     fn board(&mut self, now: Duration, Board { peer, load, grant }: Board<S>) {
-        self.waiting.push_back((peer, load == Load::Brought, grant));
-        self.seat_outcomes(now);
+        match load {
+            Load::Outcome | Load::Brought => {
+                self.waiting.push_back((peer, load == Load::Brought, grant));
+                self.seat_outcomes(now);
+            }
+            Load::SentOn => {
+                self.stranded.push_back((peer, grant));
+                self.seat_sent_on();
+            }
+        }
+    }
+
+    /// Give the calls sent on that wait a place, while not all of theirs are
+    /// out.
+    fn seat_sent_on(&mut self) {
+        while !self.sent_on.all_out()
+            && let Some((peer, grant)) = self.stranded.pop_front()
+        {
+            if Self::granted(&grant) {
+                self.sent_on.out += 1;
+                self.lanes.entry(peer).or_insert_with(Lane::new).sent_on += 1;
+            }
+        }
     }
 
     /// Give a one-way message without a turn a place among the requests on
@@ -294,13 +324,14 @@ impl<S: Silo> Calls<S> {
     fn absorb_places(&mut self, now: Duration) {
         while let Some((berth, returned)) = ChannelsOf::<S>::try_recv(&mut self.requests.landings)
             .or_else(|| ChannelsOf::<S>::try_recv(&mut self.outcomes.landings))
+            .or_else(|| ChannelsOf::<S>::try_recv(&mut self.sent_on.landings))
         {
             self.returned = self.returned.wrapping_add(usize::from(returned));
             self.land(now, &berth);
         }
     }
 
-    /// Answer a drain once every peer with requests on their way had none.
+    /// Answer a drain once every peer with places out had none.
     fn sound(&mut self, Sound { told }: Sound<S>) {
         let flying = |(_, lane): &(&PeerOf<S>, &Lane<S>)| lane.flying() > 0;
         let peers = self.lanes.iter().filter(flying);
@@ -351,24 +382,29 @@ impl<S: Silo> Calls<S> {
 
     /// A place among those to `peer` came back: give it to the next of its kind
     /// that waits for one.
-    fn land(&mut self, now: Duration, Berth { peer, outcome }: &Berth<PeerOf<S>>) {
+    fn land(&mut self, now: Duration, Berth { peer, rider }: &Berth<PeerOf<S>>) {
         let Some(lane) = self.lanes.get_mut(peer) else {
             return;
         };
-        let held = if *outcome {
-            &mut lane.outcomes
-        } else {
-            &mut lane.requests
+        let held = match rider {
+            Rider::Request => &mut lane.requests,
+            Rider::Outcome => &mut lane.outcomes,
+            Rider::SentOn => &mut lane.sent_on,
         };
         if *held == 0 {
             return;
         }
         *held -= 1;
-        if *outcome {
-            self.outcomes.out = self.outcomes.out.saturating_sub(1);
-            self.seat_outcomes(now);
-        } else {
-            self.seat_request(now, peer);
+        match rider {
+            Rider::Request => self.seat_request(now, peer),
+            Rider::Outcome => {
+                self.outcomes.out = self.outcomes.out.saturating_sub(1);
+                self.seat_outcomes(now);
+            }
+            Rider::SentOn => {
+                self.sent_on.out = self.sent_on.out.saturating_sub(1);
+                self.seat_sent_on();
+            }
         }
         if self.lanes.get(peer).is_some_and(Lane::is_empty) {
             self.lanes.remove(peer);
@@ -711,6 +747,7 @@ pub(crate) mod tests {
     use super::Lane;
     use super::Load;
     use super::Queues;
+    use super::Rider;
     use super::Sort;
     use super::Sound;
     use super::Waits;
@@ -763,7 +800,7 @@ pub(crate) mod tests {
     }
 
     /// A calls grain with `room` places for requests, one of them for each
-    /// peer, and as many for outcomes.
+    /// peer, and as many for each other kind.
     fn places(room: usize) -> Calls<Probe> {
         calls_with(None, Capacity::from_const(room))
     }
@@ -817,14 +854,20 @@ pub(crate) mod tests {
 
     /// Give back the place of a request to `peer`.
     fn land(calls: &mut Calls<Probe>, peer: u8) {
-        let outcome = false;
-        calls.land(Duration::ZERO, &Berth { peer, outcome });
+        let rider = Rider::Request;
+        calls.land(Duration::ZERO, &Berth { peer, rider });
     }
 
     /// Give back the place of an outcome on its way to `peer`.
     fn land_outcome(calls: &mut Calls<Probe>, peer: u8) {
-        let outcome = true;
-        calls.land(Duration::ZERO, &Berth { peer, outcome });
+        let rider = Rider::Outcome;
+        calls.land(Duration::ZERO, &Berth { peer, rider });
+    }
+
+    /// Give back the place of a call sent on to `peer`.
+    fn land_sent_on(calls: &mut Calls<Probe>, peer: u8) {
+        let rider = Rider::SentOn;
+        calls.land(Duration::ZERO, &Berth { peer, rider });
     }
 
     /// How many places are out, to all peers together.
@@ -915,6 +958,42 @@ pub(crate) mod tests {
         );
         land_outcome(&mut calls, 1);
         assert!(granted(&mut outcome));
+    }
+
+    /// A grain whose mailbox holds up every outcome may be waiting for such a
+    /// call.
+    #[test]
+    fn calls_sent_on_wait_for_no_other_kind_and_hold_up_none() {
+        let mut calls = places(1);
+        assert!(granted(&mut request(&mut calls, 1)));
+        assert!(granted(&mut board(&mut calls, 1, Load::Outcome)));
+        assert!(granted(&mut board(&mut calls, 1, Load::SentOn)));
+        let mut request = request(&mut calls, 2);
+        let mut outcome = board(&mut calls, 2, Load::Outcome);
+        let mut sent_on = board(&mut calls, 2, Load::SentOn);
+        let mut heard = || [&mut request, &mut outcome, &mut sent_on].map(granted);
+        assert_eq!(heard(), [false, false, false]);
+        land_sent_on(&mut calls, 1);
+        assert_eq!(heard(), [false, false, true]);
+        land_outcome(&mut calls, 1);
+        assert_eq!(heard(), [false, true, false]);
+        land(&mut calls, 1);
+        assert_eq!(heard(), [true, false, false]);
+        land(&mut calls, 2);
+        land_outcome(&mut calls, 2);
+        land_sent_on(&mut calls, 2);
+        assert_eq!((flying(&calls), calls.lanes.len()), (0, 0));
+    }
+
+    /// `in_flight` allows one request to each peer.
+    #[test]
+    fn calls_sent_on_are_not_bounded_as_requests_are() {
+        let mut calls = places(8);
+        for _ in 0..3 {
+            assert!(granted(&mut board(&mut calls, 1, Load::SentOn)));
+        }
+        assert!(granted(&mut request(&mut calls, 1)));
+        assert_eq!(flying(&calls), 4);
     }
 
     /// Until an outcome has a place, the request that brought it keeps its

@@ -295,8 +295,8 @@ impl<S: Silo> Boot<S> {
     }
 
     /// [`on_replied`](Self::on_replied), once pinned grains finished what
-    /// they had, to wait for the one-way requests and outcomes on their way to
-    /// other silos.
+    /// they had, to wait for the one-way requests, outcomes and calls sent
+    /// on that are on their way to other silos.
     pub(crate) fn on_landed<F>(
         &mut self,
         landed: impl Fn(&'static S, Option<Duration>) -> F + 'static,

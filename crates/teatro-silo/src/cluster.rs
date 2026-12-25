@@ -245,6 +245,7 @@ pub(crate) use calls::Landing;
 #[doc(hidden)]
 pub use calls::Load;
 pub(crate) use calls::Queues;
+pub(crate) use calls::Rider;
 #[doc(hidden)]
 pub use calls::Sort;
 #[doc(hidden)]
@@ -916,21 +917,26 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
     Some(crate::binding::Route::<J>::host(silo))
 }
 
-/// Whether a frame of `kind` that `silo` sends without a turn takes a place
-/// among the requests on their way to its peer: one-way messages and outcomes
-/// do, as a drain waits for their places, an [outcome](is_outcome) apart from
-/// the requests, so that none waits behind them; calls never, as whoever awaits
-/// them hears of them; replies never, as no silo sends one again. What is
-/// offered on a turn takes none, as a drain waits for the turn.
-pub(crate) fn boards<S: Silo>(silo: &S, kind: teatro::system::Kind) -> bool {
+/// As what `frame`, which `silo` sends without a turn, takes a place among
+/// those on their way to its peer, if it does: one-way messages, outcomes, and
+/// the calls whose [`Frame::peer`](teatro::system::Frame::peer) names their caller,
+/// as they are sent on, since a drain waits for their places. A call that this
+/// silo makes takes none: whoever awaits it hears of it, and a drain waits for
+/// the turn that does. Neither do replies, as no silo sends one again. What is
+/// offered on a turn takes none, as a drain waits for the turn. Whoever hands
+/// `frame` to a link and whoever settles it both ask here.
+pub(crate) fn boards<S: Silo>(
+    silo: &S,
+    frame: &teatro::system::Frame<BufferOf<S>, PeerOf<S>>,
+) -> Option<Rider> {
     use teatro::system::Kind;
-    (matches!(kind, Kind::Send) || is_outcome(kind)) && silo.network().is_some()
-}
-
-/// Whether a frame of `kind` carries the outcome of a request to a grain.
-pub(crate) const fn is_outcome(kind: teatro::system::Kind) -> bool {
-    use teatro::system::Kind;
-    matches!(kind, Kind::Outcome | Kind::NoOutcome(_))
+    silo.network()?;
+    match frame.header.kind {
+        Kind::Send => Some(Rider::Request),
+        Kind::Outcome | Kind::NoOutcome(_) => Some(Rider::Outcome),
+        Kind::Call(_) if frame.peer.is_some() => Some(Rider::SentOn),
+        Kind::Call(_) | Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved => None,
+    }
 }
 
 /// Whether a frame of `kind` is for a grain, rather than an answer to the

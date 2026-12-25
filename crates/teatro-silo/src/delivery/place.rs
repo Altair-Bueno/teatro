@@ -9,6 +9,7 @@ use crate::cluster::Berth;
 use crate::cluster::Board;
 use crate::cluster::Load;
 use crate::cluster::PeerOf;
+use crate::cluster::Rider;
 use crate::cluster::calls;
 use crate::delivery::Delivery;
 use crate::delivery::turn::nudge;
@@ -18,10 +19,10 @@ use crate::host::Envelope;
 use crate::host::ReplyReceiver;
 use crate::host::recv_until;
 
-/// A place a request or an outcome holds, or is about to be granted, among
-/// those on their way to a peer. Dropping it gives the place back, unless what
-/// holds it was handed to a link, whose answer gives it back unless the link
-/// took the frame, which gives it back once the peer answered.
+/// A place a request, an outcome or a call sent on holds, or is about to be
+/// granted, among those on their way to a peer. Dropping it gives the place
+/// back, unless what holds it was handed to a link, whose answer gives it back
+/// unless the link took the frame, which gives it back once the peer answered.
 pub(crate) struct Place<S: Silo> {
     silo: &'static S,
     berth: Option<Berth<PeerOf<S>>>,
@@ -88,7 +89,9 @@ impl<S: Silo> Drop for Place<S> {
             State::Asked(_) if !granted => return,
             State::Asked(_) => false,
             State::Turning(_) => {
-                berth.outcome = granted;
+                if granted {
+                    berth.rider = Rider::Outcome;
+                }
                 false
             }
             State::Held { returned } => returned,
@@ -112,11 +115,13 @@ pub(crate) fn give_back<S: Silo>(silo: &'static S, berth: Berth<PeerOf<S>>, retu
 }
 
 impl<F> Delivery<F> {
-    /// Take a place for an outcome among those on their way to `peer`,
-    /// until `until`. `None` when no place came in time.
+    /// Take a place for an outcome or a call sent on, as `rider` says, among
+    /// those on their way to `peer`, until `until`. `None` when no place came
+    /// in time.
     pub(super) async fn board<S>(
         silo: &'static S,
         peer: PeerOf<S>,
+        rider: Rider,
         until: Duration,
     ) -> Option<Place<S>>
     where
@@ -124,9 +129,14 @@ impl<F> Delivery<F> {
         F: Crosses<S>,
     {
         let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
+        let load = if rider == Rider::SentOn {
+            Load::SentOn
+        } else {
+            Load::Outcome
+        };
         let berth = Some(Berth {
             peer: peer.clone(),
-            outcome: true,
+            rider,
         });
         let place = Place {
             silo,
@@ -137,11 +147,7 @@ impl<F> Delivery<F> {
             silo,
             calls::<S>,
             (),
-            Board::<S> {
-                peer,
-                load: Load::Outcome,
-                grant,
-            },
+            Board::<S> { peer, load, grant },
             Some(until),
             |key, msg| Envelope::internal(key, msg.into()),
         )
@@ -166,7 +172,11 @@ impl<F> Delivery<F> {
         let (grant, granted) = ChannelsOf::<S>::channel(Capacity::ONE);
         let berth = Some(Berth {
             peer: peer.clone(),
-            outcome: offered,
+            rider: if offered {
+                Rider::Outcome
+            } else {
+                Rider::Request
+            },
         });
         let mut place = Place {
             silo,
@@ -200,7 +210,7 @@ impl<F> Delivery<F> {
         if ChannelsOf::<S>::recv(grant).await.is_some() {
             place.state = State::Held { returned: false };
             place.berth = place.berth.take().map(|berth| Berth {
-                outcome: true,
+                rider: Rider::Outcome,
                 ..berth
             });
         }

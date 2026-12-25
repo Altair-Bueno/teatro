@@ -128,12 +128,13 @@
 //! | [Persistent channels](crate::channel) | The drain waits while grains settle what was stored, for at most half of what is left of the window. The rest stays in the log. |
 //!
 //! It also waits for replies and requests of other silos to leave, a response
-//! timeout at most once the activations ended, and for the messages and
-//! outcomes on their way to them. Last, it asks the directory to end the silo's
-//! lease, so that other silos may take its grains at once. While the directory
-//! does not answer, the silo keeps asking for at most a `lease`, also after a
-//! drain whose window passed has returned. A lease it never heard end lapses a
-//! `lease` and a `renew_every` after the last renewal.
+//! timeout at most once the activations ended, and for the messages, the
+//! outcomes and the calls it sends on for them that are on their way. Last, it
+//! asks the directory to end the silo's lease, so that other silos may take its
+//! grains at once. While the directory does not answer, the silo keeps asking
+//! for at most a `lease`, also after a drain whose window passed has returned.
+//! A lease it never heard end lapses a `lease` and a `renew_every` after the
+//! last renewal.
 //!
 //! Without a window it waits for pinned and stateless grains while something
 //! of theirs finishes within each response timeout, so a drain awaited by one
@@ -285,10 +286,10 @@
 //!   may be lost uncounted.
 //! - Where channels are bounded, as on embassy, a drain may miss a lost burst
 //!   of messages from peers, or of the silo's own outcomes.
-//! - A drain does not wait for a call on its way to another silo, unless it
-//!   waits there for room in a full grain. One that the other silo declines
-//!   after the drain looked is kept here uncounted, and fails if the process
-//!   stops.
+//! - A drain does not wait for a call that a [`Client`](crate::silo::Client) of
+//!   the silo makes outside a grain's turn, unless the call waits for room in a
+//!   full grain elsewhere. One that the other silo declines after the drain
+//!   looked is kept here uncounted, and fails if the process stops.
 //! - Where no other silo can stand in, senders see more than a pause. A
 //!   standalone silo hands messages back, and senders to grains that cannot
 //!   leave their silo wait until their deadline.

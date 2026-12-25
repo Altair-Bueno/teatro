@@ -22,11 +22,11 @@ use crate::cluster::Callee;
 use crate::cluster::Decoder;
 use crate::cluster::Loss;
 use crate::cluster::PeerOf;
+use crate::cluster::Rider;
 use crate::cluster::Sends;
 use crate::cluster::Sort;
 use crate::cluster::boards;
 use crate::cluster::calls;
-use crate::cluster::is_outcome;
 use crate::cluster::links;
 use crate::delivery::Delivery;
 use crate::delivery::loss::refused;
@@ -46,7 +46,7 @@ use crate::host::recv_until;
 pub(crate) enum Handed {
     /// The link took it.
     Taken,
-    /// Too many requests stayed on their way to its peer until its
+    /// It got no place among what is on its way to its peer until its
     /// deadline.
     Busy,
     /// The link refused it, or it never reached the link: it did not
@@ -59,9 +59,9 @@ pub(crate) enum Handed {
 
 impl<F> Delivery<F> {
     /// Hand `frame` to the link to `peer` and wait until it took or
-    /// refused it, or until `until`: first, for a one-way message or an
-    /// outcome without a `turn`, until it has a place among those on
-    /// their way to `peer`, then until the link has room for it; then
+    /// refused it, or until `until`: first, for a one-way message, an
+    /// outcome or a call sent on, without a `turn`, until it has a place among
+    /// those on their way to `peer`, then until the link has room for it; then
     /// for the link's answer, until `ends`, when the caller who awaits
     /// the frame's outcome stops waiting, or without one until a
     /// response timeout from now. The link may still take the frame
@@ -83,35 +83,38 @@ impl<F> Delivery<F> {
     {
         let stamped = silo.binding().now();
         let ends = ends.unwrap_or_else(|| stamped.saturating_add(silo.config().response_timeout));
-        let place = if turn.is_some() || !boards(silo, frame.header.kind) {
-            None
-        } else if is_outcome(frame.header.kind) {
-            let Some(place) = Self::board(silo, peer.clone(), until).await else {
-                return Handed::Busy;
-            };
-            Some(place)
-        } else {
-            let to = Callee {
-                interface: frame.header.interface,
-                key: frame.key,
-            };
-            let sort = Sort::OneWay { peer: peer.clone() };
-            let order = frame.id.map(|sent| sent.id);
-            let gives_up = match (frame.id, frame.header.ttl) {
-                (None, _) => self::until(silo, Some(until)),
-                (Some(sent), None) => sent.until,
-                (Some(_), Some(ttl)) => self::until(silo, Some(stamped.saturating_add(ttl))),
-            };
-            let Some(leaving) = Self::expect(silo, to, sort, Some(until), (false, order)).await
-            else {
-                return Handed::Busy;
-            };
-            frame.key = leaving.to.key;
-            frame.id = Some(OneWayId {
-                id: leaving.id,
-                until: gives_up,
-            });
-            leaving.place
+        let rider = boards(silo, &frame).filter(|_| turn.is_none());
+        let place = match rider {
+            None => None,
+            Some(rider @ (Rider::Outcome | Rider::SentOn)) => {
+                let Some(place) = Self::board(silo, peer.clone(), rider, until).await else {
+                    return Handed::Busy;
+                };
+                Some(place)
+            }
+            Some(Rider::Request) => {
+                let to = Callee {
+                    interface: frame.header.interface,
+                    key: frame.key,
+                };
+                let sort = Sort::OneWay { peer: peer.clone() };
+                let order = frame.id.map(|sent| sent.id);
+                let gives_up = match (frame.id, frame.header.ttl) {
+                    (None, _) => self::until(silo, Some(until)),
+                    (Some(sent), None) => sent.until,
+                    (Some(_), Some(ttl)) => self::until(silo, Some(stamped.saturating_add(ttl))),
+                };
+                let Some(leaving) = Self::expect(silo, to, sort, Some(until), (false, order)).await
+                else {
+                    return Handed::Busy;
+                };
+                frame.key = leaving.to.key;
+                frame.id = Some(OneWayId {
+                    id: leaving.id,
+                    until: gives_up,
+                });
+                leaving.place
+            }
         };
         Self::depart(silo, peer, frame, stamped, until, ends, (place, turn)).await
     }

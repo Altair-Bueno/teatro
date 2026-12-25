@@ -422,14 +422,15 @@ pub struct ClusterConfig {
     /// does not count here, so that no answer waits behind messages, nor a
     /// message behind answers. Outcomes to all peers together are bounded by
     /// an unbounded channel of their own, and one waits only while as many as
-    /// that holds are on their way. On embassy, where a channel allocates all
-    /// its room at once, this second one takes `N` times the size of a peer's
-    /// address, two flags and a waker.
+    /// that holds are on their way. So are the calls that this silo sends on
+    /// for another. On embassy, where a channel allocates all its room at
+    /// once, each of these two takes `N` times the size of a peer's address,
+    /// two flags and a waker.
     ///
     /// Messages that a [persistent channel](ReplayConfig) keeps take no place
-    /// here. Every other one-way message or outcome to another silo takes one
-    /// exchange with the grain that counts them, also when this is
-    /// [`Capacity::Unbounded`], since a [drain](crate::Running::drain) waits
+    /// here. Every other one-way message or outcome to another silo, and every
+    /// call sent on for one, takes one exchange with the grain that counts
+    /// them, also when this is [`Capacity::Unbounded`], since a [drain](crate::Running::drain) waits
     /// until none is on its way. A link must therefore
     /// [settle](crate::Client::settle) every frame it took: each drain waits
     /// for one it never settles, and is cut short.

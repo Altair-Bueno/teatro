@@ -11,6 +11,7 @@ use crate::cluster::Callee;
 use crate::cluster::Expect;
 use crate::cluster::Forget;
 use crate::cluster::PeerOf;
+use crate::cluster::Rider;
 use crate::cluster::Sort;
 use crate::cluster::Waits;
 use crate::cluster::calls;
@@ -65,7 +66,7 @@ impl<S: Silo> Asking<S> {
         let place = self.peer.as_ref().filter(|_| turn.is_none()).map(|peer| {
             let berth = Berth {
                 peer: peer.clone(),
-                outcome: false,
+                rider: Rider::Request,
             };
             Place::settling(silo, berth, false)
         });

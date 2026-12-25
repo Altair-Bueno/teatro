@@ -14,8 +14,8 @@ use teatro::system::Header;
 use teatro::system::Kind;
 use teatro::system::Located;
 use teatro::system::Receive;
+use teatro::system::Respond;
 use teatro::system::Retry;
-use teatro::system::Transmit;
 
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
@@ -28,7 +28,6 @@ use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::cluster::Sort;
 use crate::cluster::found;
-use crate::cluster::links;
 use crate::context::Awaiting;
 use crate::context::deadline_of;
 use crate::delivery::Delivery;
@@ -299,25 +298,22 @@ impl<F> Delivery<F> {
     }
 
     /// Hand `frame`, which says that a call has no reply or no
-    /// outcome, to `origin`: to this silo's ingress when it is this
-    /// one, and to the link to it otherwise.
+    /// outcome, to this silo's ingress, for `origin`: it hands it to
+    /// the link to that silo if it is another one, and a drain waits
+    /// for that.
     pub(crate) async fn unanswered<S>(
         silo: &'static S,
         origin: PeerOf<S>,
         frame: Frame<BufferOf<S>, PeerOf<S>>,
     ) where
         S: Silo,
-        F: Crosses<S>,
         F: Carries<Incoming<S>, ChannelsOf<S>>,
     {
         if silo.network().is_some_and(|network| network.me == origin) {
             let _ingress_has_it = Self::reroute(silo, frame, Sink::ignore()).await;
         } else {
-            let _link_full =
-                Self::to_pinned(silo, links::<S>, origin, frame, None, |key, frame| {
-                    Envelope::internal(key, Transmit(frame).into())
-                })
-                .await;
+            let respond = Respond { to: origin, frame };
+            let _ingress_gone = Self::aside(silo, None, respond, internal).await;
         }
     }
 }

@@ -844,6 +844,8 @@ impl<S: Silo> Calls<S> {
 }
 
 #[cfg(test)]
+mod carried;
+#[cfg(test)]
 mod model;
 #[cfg(test)]
 mod tests {

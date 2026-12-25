@@ -856,6 +856,13 @@ where
                     }
                 }
                 IngressApiRequest::Respond(Respond { to, frame }) => {
+                    // The drains wait for an answer without a hold of its own
+                    // too.
+                    let sink = if sink.owes() {
+                        sink
+                    } else {
+                        Sink::owing(Owed::to(passage.held, Need::Needed))
+                    };
                     Some(Relay::<F, S>::send_frame(silo, to, frame, sink))
                 }
                 IngressApiRequest::Allow(word) => {
@@ -878,10 +885,10 @@ where
         .await;
     }
 
-    /// Wait until every one-way request or outcome that links carry was
-    /// taken by its peer, what came back of it was told as lost or, to be
-    /// sent again, handed on by the silo's ingress: by `until`, or,
-    /// without it, within the response timeout. Whether all that
+    /// Wait until every one-way request, outcome or call sent on for another
+    /// silo that links carry was taken by its peer, what came back of it was
+    /// told as lost or, to be sent again, handed on by the silo's ingress: by
+    /// `until`, or, without it, within the response timeout. Whether all that
     /// happened, which it did not when the calls grain gave no answer. A
     /// request that comes back takes to the air again, so it asks until
     /// nothing more did.
@@ -905,8 +912,8 @@ where
     }
 
     /// How many requests came back to the ingress so far, once nothing
-    /// that is on its way now is; `None` when the calls grain is gone or does
-    /// not answer.
+    /// that has a place on its way now is; `None` when the calls grain is gone
+    /// or does not answer.
     async fn sounded(silo: &'static S) -> Option<usize> {
         let (told, mut tells) = ChannelsOf::<S>::channel(Capacity::ONE);
         let asked = Delivery::<F>::to_pinned(

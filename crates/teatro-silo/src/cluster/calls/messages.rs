@@ -19,12 +19,14 @@ use crate::host::Teller;
 /// The calls a silo awaits from other silos, and the requests on their way
 /// to each peer: callers register each call before its frame leaves, and
 /// the silo's ingress files each reply here; senders of one-way messages and
-/// of outcomes take a place among the requests in flight to a peer before
-/// their frame leaves, and links give it back once the peer took the frame or
-/// did not. A one-way message gets its id with its place.
+/// of outcomes, and of the calls that this silo sends on for another, take a
+/// place among the requests in flight to a peer before their frame leaves, and
+/// links give it back once the peer took the frame or did not. A one-way
+/// message gets its id with its place.
 ///
-/// Places come back through two channels, one for those of requests and one for
-/// those of outcomes, so that neither takes room from the other. The grain
+/// Places come back through three channels, one for those of requests, one for
+/// those of outcomes and one for those of calls sent on, so that none takes
+/// room from another. The grain
 /// reads both before every turn, and each holds every place of its kind the
 /// grain hands out, so that no full mailbox drops one; a [`Landed`] wakes the
 /// grain to read them.
@@ -83,7 +85,8 @@ pub trait CallsApi<S: Silo> {
 /// first: for a turn, while the grain `to` has a queue, or, for a one-way
 /// message without a turn, for a place among the requests on their way to its
 /// peer. A sender gives back the turn or the place it does not use, and closes
-/// `grant` as it stops waiting. Calls take no place.
+/// `grant` as it stops waiting. The silo's own calls take no place, and those
+/// it sends on for another silo ask for theirs with a [`Board`].
 ///
 /// The id of a call is the next value of the silo's counter that no awaited
 /// call has. It is unique among the calls its silo awaits, and only there:
@@ -207,11 +210,12 @@ pub struct TimeOut {
     pub at: Duration,
 }
 
-/// The outcome of a request asks for a place among those on their way to
-/// `peer`, as `load` says, which it keeps until that is given back: `grant`
-/// hears once it has it. A sender that stops waiting closes `grant`, and one
-/// that was granted a place it does not use gives it back. Outcomes count apart
-/// from requests, and wait only while as many places of outcomes are out as can
+/// The outcome of a request, or a call sent on for another silo, asks for a
+/// place among those on their way to `peer`, as `load` says, which it keeps
+/// until that is given back: `grant` hears once it has it. A sender that stops
+/// waiting closes `grant`, and one that was granted a place it does not use
+/// gives it back. Outcomes and calls sent on count apart from requests and from
+/// each other, and wait only while as many places of their kind are out as can
 /// come back.
 #[derive(Message)]
 #[message(name = "_teatro.calls.board", reply = ())]
@@ -224,7 +228,7 @@ pub struct Board<S: Silo> {
     pub grant: ReplySender<S>,
 }
 
-/// How an outcome takes its place.
+/// How an outcome or a call sent on takes its place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Load {
     /// A new one, to go to the peer.
@@ -233,6 +237,9 @@ pub enum Load {
     /// place of that request, which then counts as an outcome's. While it
     /// waits, the request keeps its place.
     Brought,
+    /// A new one, for a call that this silo sends on to the peer for whoever
+    /// made it.
+    SentOn,
 }
 
 impl<S: Silo> fmt::Debug for Board<S> {

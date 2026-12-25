@@ -59,6 +59,7 @@ use crate::binding::Capacity;
 use crate::binding::Channels;
 use crate::cluster::calls::Berth;
 use crate::cluster::calls::Forget;
+use crate::cluster::calls::Rider;
 use crate::cluster::calls::Sound;
 use crate::cluster::calls::tests::Probe;
 use crate::host::ChannelsOf;
@@ -552,7 +553,7 @@ impl World {
     fn land(&mut self, returned: bool) {
         let berth = Berth {
             peer: PEER,
-            outcome: false,
+            rider: Rider::Request,
         };
         assert!(self.on.landing.give_back(berth, returned));
         self.on.calls.absorb_places(self.now);

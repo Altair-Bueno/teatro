@@ -10,6 +10,7 @@ use core::pin::pin;
 
 use futures_util::future::Either;
 use futures_util::future::select;
+use teatro_silo::Declined;
 
 use super::*;
 
@@ -335,12 +336,10 @@ pub async fn messages_between_the_last_silos_are_given_up_for_the_drain<H: Harne
 }
 
 /// The drains of these silos wait for such a message no longer than their
-/// window, and one of them says that it was cut short by a one-way message or
-/// an outcome.
+/// window, and one of them says that it was cut short.
 ///
-/// By a call it may say so or not: a drain does not wait for a call that a link
-/// carries, so one that comes back after the drain looked is kept without it.
-/// Whoever made the call hears that it was refused either way.
+/// Fails when a drain misses what a link carries as it looks, and comes back
+/// after that.
 pub async fn drains_passing_a_message_back_end_with_their_window<H: Harness>(binding: H::Binding) {
     const WINDOW: Duration = Duration::from_millis(100);
     for sent in [Sent::Post, Sent::Outcome, Sent::Call, Sent::PeerCall] {
@@ -353,11 +352,80 @@ pub async fn drains_passing_a_message_back_end_with_their_window<H: Harness>(bin
         for (_, took) in &passed.drained {
             assert!(*took <= WINDOW + RETRY, "{sent:?}: {took:?}");
         }
-        if matches!(sent, Sent::Post | Sent::Outcome) {
-            let mut drained = passed.drained.iter();
-            assert!(drained.any(|(drained, _)| drained.cut_short), "{sent:?}");
-        }
+        let mut drained = passed.drained.iter();
+        assert!(drained.any(|(drained, _)| drained.cut_short), "{sent:?}");
     }
+}
+
+/// Whether `drain` goes on for as long as a silo rests between a few attempts.
+async fn goes_on<B: Binding>(binding: &B, drain: impl Future<Output = Drained> + Unpin) -> bool {
+    let rested = pin!(binding.sleep(RETRY * 5));
+    matches!(select(drain, rested).await, Either::Right(_))
+}
+
+/// A silo that drains waits for a call that it sent on for another one, on its
+/// link as the drain first looked, until a silo took it: the first declines it,
+/// as it drains too.
+///
+/// Fails when the drain does not count what the link carries, or misses what
+/// comes back.
+pub async fn drains_wait_for_calls_sent_on_until_a_silo_took_them<H: Harness>(binding: H::Binding) {
+    let mut yard = Yard::new::<H>(binding.clone());
+    let _later = yard.start(LATER, &[ASTRAY], None).await;
+    let real = yard.wires.iter().find(|(at, _)| *at == LATER);
+    let Some(real) = real.map(|(_, wire)| wire.clone()) else {
+        unreachable!("every silo of a yard has a wire");
+    };
+    let (wire, mut declined) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    yard.taps.push((TWO, wire));
+    let (wire, mut taken) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    yard.taps.push((LATER, wire));
+    let (seeks, mut seeking) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    yard.seeks = Some(seeks);
+    let one = yard.start(ONE, &[HERE], None).await;
+    yard.seeks = None;
+    let none = yard.start(NONE, &[], Some(ONE)).await;
+    let calling = async {
+        let told = none.call(Hosting::Pinned, ASTRAY, ITEM).await;
+        assert_eq!(told, Learnt::Told(Ok(ITEM)));
+    };
+    let draining = async {
+        let (sent, receipt) = heard(&binding, &mut declined).await;
+        assert_eq!(sent.frame.peer, Some(NONE));
+        let mut drain = pin!(one.running.drain(DrainConfig::default()));
+        assert!(
+            goes_on(&binding, drain.as_mut()).await,
+            "the drain missed a call on its link"
+        );
+        let fenced = Err(Declined::Fenced(Duration::ZERO));
+        assert!(<H::Binding as Binding>::Channels::try_send(&receipt, fenced).is_ok());
+        let again = pin!(heard(&binding, &mut taken));
+        let Either::Right((again, _)) = select(drain.as_mut(), again).await else {
+            unreachable!("a drain that waits for the call it sends again");
+        };
+        assert!(
+            goes_on(&binding, drain.as_mut()).await,
+            "the drain missed a call that came back to it"
+        );
+        assert!(<H::Binding as Binding>::Channels::try_send(&real, again).is_ok());
+        assert_eq!(drain.await, Drained::default());
+    };
+    let mut answers = in_turn(&[TWO], Located::At(LATER));
+    let answering = async {
+        while let Some((by, answer)) = <H::Binding as Binding>::Channels::recv(&mut seeking).await {
+            let _asker_gone = <H::Binding as Binding>::Channels::try_send(&answer, answers(by));
+        }
+    };
+    let both = async {
+        matches!(
+            select(pin!(join(calling, draining)), pin!(answering)).await,
+            Either::Left(_)
+        )
+    };
+    let ended = ended_within(&binding, PATIENCE, both).await;
+    assert_eq!(ended, Some(true), "the scenario waited in vain");
+    assert_eq!(yard.turn().await, (LATER, ASTRAY, Ran::Stow(ITEM)));
+    assert!(yard.stays_quiet().await, "it ran twice");
 }
 
 /// While the directory names to each of the two silos the other, they rest

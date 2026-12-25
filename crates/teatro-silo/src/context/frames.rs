@@ -185,10 +185,11 @@ macro_rules! links_side {
             /// on their way to `to` to the next one, and the silo hears
             /// what [`Fate::aftermath`](teatro::system::Fate::aftermath)
             /// says it must. It does not wait until a request to be sent
-            /// again was. A one-way message or an outcome keeps its place
-            /// until the silo heard all that, so that a drain of the silo
-            /// misses none, and so does what was offered to a full grain with
-            /// its turn, which goes to the next one for that grain.
+            /// again was. A one-way message, an outcome or a call that the
+            /// silo sent on for another keeps its place until the silo heard
+            /// all that, so that a drain of the silo misses none, and so does
+            /// what was offered to a full grain with its turn, which goes to
+            /// the next one for that grain.
             ///
             /// A link whose peer's answer brought the outcome of the request
             /// calls [`settle_answered`](Self::settle_answered) instead.
@@ -260,15 +261,12 @@ where
     S: Silo,
     F: Crosses<S> + Carries<Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>, ChannelsOf<S>>,
 {
-    let kind = frame.header.kind;
     let mut frame = frame;
     let turn = turn_of_frame(silo, &frame);
-    let boarded = (turn.is_none() && crate::cluster::boards(silo, kind)).then(|| {
-        let outcome = crate::cluster::is_outcome(kind);
-        crate::cluster::Berth {
-            peer: to.clone(),
-            outcome,
-        }
+    let rider = crate::cluster::boards(silo, &frame).filter(|_| turn.is_none());
+    let boarded = rider.map(|rider| crate::cluster::Berth {
+        peer: to.clone(),
+        rider,
     });
     let retried = match fate {
         teatro::system::Fate::Fenced(_)
@@ -294,9 +292,9 @@ where
         fate.aftermath(network.me.clone(), to, frame, empty, elapsed)
     });
     async move {
-        let returned = aftermath
-            .as_ref()
-            .is_some_and(|aftermath| aftermath.retry.is_some() || aftermath.lost.is_some());
+        let returned = aftermath.as_ref().is_some_and(|aftermath| {
+            aftermath.retry.is_some() || aftermath.lost.is_some() || aftermath.unanswered.is_some()
+        });
         let _given_back_last =
             boarded.map(|berth| delivery::Place::settling(silo, berth, returned));
         let mut turn = turn;
