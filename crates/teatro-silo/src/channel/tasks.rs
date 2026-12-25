@@ -80,6 +80,7 @@ use crate::host::NotStarted;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::host::recv_within;
+use crate::seed::Seed;
 use crate::spawner::Refused;
 
 /// Hands an attempt to the grain with the encoded key given, from a task of
@@ -460,15 +461,21 @@ where
         move |silo, _| kept(silo, channel.clone())
     });
     boot.channel(move |silo, routed| {
-        let network = silo.network().ok_or(Refused)?;
         let mut config = config;
         let added = Attempt::<Vec<u8>>::added(config.entries.get());
-        config.bytes = config.bytes.min(network.frame_limit.saturating_sub(added));
+        config.bytes = config
+            .bytes
+            .min(silo.config().frame_limit.saturating_sub(added));
         // Drains ask the channel in turns of its own.
         let (_, asks) = ChannelsOf::<S>::channel(Capacity::ONE);
         let backlog = Backlog::new(inbox, asks, config.mailbox);
         let (poke, poked) = ChannelsOf::<S>::channel(Capacity::ONE);
-        let grain = Channel::new(config, network.seed, &routed, poke);
+        // The seed only spreads the retries of silos that share a store or a
+        // peer. A silo that is alone shares them with nobody.
+        let seed = silo
+            .network()
+            .map_or(Seed::from_bytes([0; 16]), |network| network.seed);
+        let grain = Channel::new(config, seed, &routed, poke);
         let grain = pinned(silo, ChannelApi::<S>::NAME, grain, backlog);
         let runner = F::task(Runner {
             silo,
@@ -489,7 +496,7 @@ pub(crate) mod shared {
 
     /// Host the persistent channel of the silo, as `config` says. Route the
     /// one-way messages of an interface `through` the host returned. A silo
-    /// without a network, or with a second channel, is
+    /// without a [codec](Silo::codec), or with a second channel, is
     /// [not started](crate::lifecycle::NotStarted). See
     /// [host a channel](crate::channel#host-a-channel).
     pub fn channel<S>(boot: &mut Boot<S>, config: ReplayConfig) -> Host<ChannelApi<S>, S>

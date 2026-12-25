@@ -77,6 +77,7 @@ use crate::eventually;
 use crate::lone;
 use crate::raw;
 use crate::reply;
+use crate::tuned_cluster;
 use crate::watched_as;
 use crate::wired_cluster;
 
@@ -210,10 +211,13 @@ pub async fn senders_to_grains_nothing_ever_hosted_fail_at_once<H: Harness>(bind
 pub async fn senders_to_grains_whose_key_fits_no_frame_fail_at_once<H: Harness>(
     binding: H::Binding,
 ) {
-    let config = ClusterConfig::builder()
-        .frame_limit(size_of::<u32>() - 1)
-        .build();
-    let (left, ..) = draining_cluster::<H>(binding.clone(), Role::Host, Role::Remote, None, config);
+    let tuning = Tuning {
+        frame_limit: size_of::<u32>() - 1,
+        ..Tuning::LOOSE
+    };
+    let roles = (Role::Host, Role::Remote);
+    let config = ClusterConfig::default();
+    let (left, ..) = tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
     let left = Client::new(left);
     fails_at_once(&binding, left, 71).await;
     fails_at_once(&binding, left, 71).await;

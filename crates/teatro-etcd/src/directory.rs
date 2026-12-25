@@ -570,8 +570,9 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
     ///
     /// # Errors
     ///
-    /// Fails if `me` cannot be encoded within the cluster's frame limit, if
-    /// etcd cannot be reached or refuses the lease on every try, or with
+    /// Fails if `me` cannot be encoded within
+    /// [`max_peer_len`](EtcdConfig::max_peer_len), if etcd cannot be reached
+    /// or refuses the lease on every try, or with
     /// [`Error::Held`] when another silo holds the name, or the address: one
     /// started from the same seed does. When reading or revoking the earlier
     /// silo's presence failed, that error is returned in place of
@@ -608,7 +609,7 @@ impl<B: 'static, P: 'static, C> EtcdDirectory<B, P, C> {
         T: Binding + Clone + Send + Sync,
         T::Sleep: Send + 'static,
     {
-        let mut me_bytes = vec![0; cluster.frame_limit];
+        let mut me_bytes = vec![0; config.max_peer_len];
         let written = codec
             .encode(me, &mut me_bytes)
             .map_err(|_unencodable| Error::Encode)?;

@@ -160,8 +160,8 @@ where
     CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
 {
     let network = silo.network()?;
-    let key = encode(&network.codec, key, network.frame(silo))?;
-    let item = encode(&network.codec, item, network.frame(silo))?;
+    let key = encode(&network.codec, key, silo.config().into())?;
+    let item = encode(&network.codec, item, silo.config().into())?;
     Some((key, item))
 }
 

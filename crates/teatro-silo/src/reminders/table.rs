@@ -34,8 +34,7 @@ impl<Q: Clone> Request<Q> {
         match self {
             Self::Typed(request) => Some(request.clone().into()),
             Self::Encoded(message, payload) => {
-                let network = silo.network()?;
-                <S as Route<I>>::Implements::decode_mail(&network.codec, *message, payload).ok()
+                <S as Route<I>>::Implements::decode_mail(silo.codec()?, *message, payload).ok()
             }
         }
     }

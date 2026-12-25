@@ -133,7 +133,7 @@ where
 {
     let network = silo.network()?;
     let continuation = sink.continuation()?;
-    let key = encode(&network.codec, key, network.frame(silo))?;
+    let key = encode(&network.codec, key, silo.config().into())?;
     let (message, payload) = encode_mail::<S, S::Implements>(silo, request)?;
     Some(Frame {
         header: Header {

@@ -49,30 +49,22 @@ use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
-use teatro_conformance::KitLink;
-use teatro_conformance::KitPeer;
-use teatro_conformance::LEFT;
 use teatro_fixtures::part;
 use teatro_fixtures::rerun;
 use teatro_fixtures::tell;
 use teatro_postcard::Postcard;
-use teatro_router::beyond::Alone;
 use teatro_silo::Awaiting;
 use teatro_silo::Boot;
 use teatro_silo::ChannelApi;
 use teatro_silo::Client;
-use teatro_silo::Cluster;
-use teatro_silo::ClusterConfig;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
-use teatro_silo::Joining;
-use teatro_silo::Network;
 use teatro_silo::ReplayConfig;
 use teatro_silo::Running;
-use teatro_silo::Seed;
 use teatro_silo::SendTask;
 use teatro_silo::Silo;
 use teatro_silo::SiloConfig;
+use teatro_silo::Standalone;
 use teatro_silo::shared;
 use teatro_tokio::Tokio;
 use teatro_turso::Database;
@@ -303,15 +295,7 @@ impl<C: Send> Handle<ForgetEntries, C> for Journal {
     }
 }
 
-/// A cluster of one silo.
-enum Shops {}
-
-impl Cluster for Shops {
-    type Codec = Postcard;
-    type Buffer = Vec<u8>;
-    type Peer = KitPeer;
-}
-
+/// A silo that is alone, and so has only a codec for what its log keeps.
 struct Shop {
     binding: Tokio,
     config: SiloConfig,
@@ -321,12 +305,12 @@ struct Shop {
     databases: Host<DatabaseApi, Self>,
     outbox: Host<ChannelApi<Self>, Self>,
     log: Host<LogApi, Self>,
-    network: Network<Self>,
+    codec: Postcard,
 }
 
 impl Silo for Shop {
     type Binding = Tokio;
-    type Cluster = Shops;
+    type Cluster = Standalone<Postcard>;
 
     fn binding(&self) -> &Tokio {
         &self.binding
@@ -336,8 +320,8 @@ impl Silo for Shop {
         &self.config
     }
 
-    fn network(&self) -> Option<&Network<Self>> {
-        Some(&self.network)
+    fn codec(&self) -> Option<&Postcard> {
+        Some(&self.codec)
     }
 }
 
@@ -391,15 +375,6 @@ impl Life {
         };
         let mut boot = Boot::new();
         let config = HostConfig::default;
-        let links = KitLink::<Tokio>::new(LEFT, Vec::new());
-        let joining = Joining {
-            me: LEFT,
-            codec: Postcard,
-            seed: Seed::from_bytes([3; 16]),
-            config: ClusterConfig::default(),
-            links: shared::pin_all(&mut boot, config(), links),
-            directory: shared::pin_all(&mut boot, config(), Alone::new()),
-        };
         let replay = ReplayConfig::builder().retry_every(Duration::from_millis(10));
         let silo: &'static Shop = Box::leak(Box::new(Shop {
             binding: Tokio::current().unwrap(),
@@ -410,7 +385,7 @@ impl Life {
             databases: shared::pin_all(&mut boot, config(), database),
             outbox: shared::channel(&mut boot, replay.build()),
             log: shared::pin_all(&mut boot, config(), journal),
-            network: shared::network(&mut boot, joining),
+            codec: Postcard,
         }));
         let running = boot.start(silo).expect("the silo starts");
         Self {

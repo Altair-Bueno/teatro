@@ -237,7 +237,7 @@ impl<S: Silo> Boot<S> {
             }
         }
         match self.channels.len() {
-            1 if silo.network().is_none() => Err(NotStarted::NoNetwork),
+            1 if silo.codec().is_none() => Err(NotStarted::NoCodec),
             0 | 1 => Ok(routed),
             _ => Err(NotStarted::SecondChannel),
         }
@@ -378,7 +378,7 @@ impl<S: Silo> Boot<S> {
     /// [`NotStarted::Refused`] when the binding could not take one of their
     /// tasks; the grains started before it keep running. Any other
     /// [`NotStarted`] says what the silo lacks to join its cluster, such as a
-    /// [spawner](NotStarted::NoSpawner), to have its
+    /// [spawner](NotStarted::NoSpawner), to run its
     /// [persistent channel](crate::local::channel), or to host the
     /// [subscribers](NotStarted::StoreEnds) of a topic, and then nothing was
     /// started.
@@ -430,17 +430,21 @@ pub enum NotStarted {
         /// The name of the interface.
         interface: &'static str,
     },
-    /// The silo hosts a persistent channel but has no network, whose codec
-    /// encodes what the channel keeps.
-    NoNetwork,
+    /// The silo hosts a persistent channel but has no codec to encode what the
+    /// channel keeps. A silo without a network names one in its
+    /// [`Standalone`](crate::Standalone) cluster and returns it from
+    /// [`Silo::codec`].
+    NoCodec,
     /// The silo hosts a second persistent channel, though it has one log.
     SecondChannel,
-    /// The silo joins a cluster but hosts no [spawner](teatro::system::SpawnApi),
-    /// which runs the tasks that bring its grains what other silos told of.
+    /// The silo joins a cluster or sends to grains through a persistent
+    /// channel, but hosts no [spawner](teatro::system::SpawnApi). It runs the
+    /// tasks that bring its grains what other silos told of, and those that
+    /// hand them the messages the channel keeps.
     /// Host one with [`local::spawner`](crate::local::spawner) or
     /// [`shared::spawner`](crate::shared::spawner), of the flavour of its
-    /// [`network`](crate::local::network). A silo without a network needs
-    /// none to start.
+    /// [`network`](crate::local::network), and of the grains it reaches through
+    /// the channel. A silo with neither needs none to start.
     NoSpawner,
     /// The silo hosts the subscribers of `interface` to a topic whose items an
     /// outside source keeps, with a store that
@@ -467,11 +471,14 @@ impl fmt::Display for NotStarted {
                 f,
                 "a grain of {interface} does not keep what it settled of its persistent channel"
             ),
-            Self::NoNetwork => f.write_str("a persistent channel needs a network"),
+            Self::NoCodec => f.write_str(
+                "a persistent channel needs a codec: without a network, name one in Standalone \
+                 and return it from Silo::codec",
+            ),
             Self::SecondChannel => f.write_str("a silo has one persistent channel at most"),
             Self::NoSpawner => f.write_str(
-                "a silo in a cluster needs a spawner: host one with local::spawner or \
-                 shared::spawner",
+                "a silo in a cluster or with a persistent channel needs a spawner: host one with \
+                 local::spawner or shared::spawner",
             ),
             Self::StoreEnds { interface } => write!(
                 f,

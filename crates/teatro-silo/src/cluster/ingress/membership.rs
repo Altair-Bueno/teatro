@@ -418,7 +418,7 @@ impl<F: Joins<S>, S: Silo> Membership<F, S> {
     ) {
         let eligible = silo
             .network()
-            .map_or_default(|network| eligibility(silo, &network.codec, network.frame(silo)));
+            .map_or_default(|network| eligibility(silo, &network.codec, silo.config().into()));
         let asked = eligible.into_iter().map(|eligible| {
             ask_directory::<F, _, _>(
                 silo,

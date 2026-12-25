@@ -118,7 +118,7 @@ where
     CodecOf<S>: Encode<I::Key>,
 {
     let network = silo.network()?;
-    encode(&network.codec, key, network.frame(silo))
+    encode(&network.codec, key, silo.config().into())
 }
 
 /// Send `msg` to the directory, waiting for room in its mailbox, and hand back

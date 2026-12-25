@@ -20,7 +20,6 @@ use teatro::system::Header;
 use teatro::system::Kind;
 use teatro_bench::BenchConfig;
 use teatro_postcard::Postcard;
-use teatro_silo::ClusterConfig;
 use teatro_silo::SiloConfig;
 use teatro_silo::encode_growing;
 
@@ -77,7 +76,7 @@ fn frame_of(key: &[u8], len: usize) -> Wire {
 
 fn codec(criterion: &mut Criterion, config: &BenchConfig) {
     let first = SiloConfig::default().encode_buffer_len;
-    let limit = ClusterConfig::default().frame_limit;
+    let limit = SiloConfig::default().frame_limit;
     let mut group = criterion.benchmark_group("codec/postcard");
     group.throughput(Throughput::Elements(1));
     group.bench_function("fingerprint_message", |bencher| {

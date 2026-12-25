@@ -4769,7 +4769,6 @@ dependencies = [
  "teatro-conformance",
  "teatro-fixtures",
  "teatro-postcard",
- "teatro-router",
  "teatro-silo",
  "teatro-test",
  "teatro-tokio",

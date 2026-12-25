@@ -138,9 +138,9 @@ pub struct Unchecked;
 /// with. See [checking on a stage](crate::wire#checking-on-a-stage).
 #[derive(Debug, Clone, bon::Builder)]
 pub struct CodecCheck<D> {
-    /// The codec the cluster encodes with.
+    /// The codec the silo encodes with.
     pub codec: D,
-    /// The largest encoded value in bytes: the frame limit of the cluster,
+    /// The largest encoded value in bytes: the frame limit of the silo,
     /// [`DEFAULT_FRAME_LIMIT`] unless set.
     #[builder(default = DEFAULT_FRAME_LIMIT)]
     pub frame_limit: usize,

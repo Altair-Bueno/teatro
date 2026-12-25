@@ -350,7 +350,6 @@ async fn calls_to_a_fenced_silo_wait_for_the_next_activation(#[future(awt)] nats
     let cluster = || {
         Some(
             ClusterConfig::builder()
-                .frame_limit(4 << 20)
                 .renew_every(Duration::from_millis(500))
                 .fence_margin(Duration::ZERO)
                 .fenced_retry(Duration::from_millis(20))

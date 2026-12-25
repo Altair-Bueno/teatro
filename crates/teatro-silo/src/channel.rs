@@ -15,8 +15,9 @@
 //! `through` in [`routes!`](crate::routes) sends the one-way messages for an
 //! interface through the channel.
 //!
-//! The silo needs a network, whose codec encodes the messages. A silo that is
-//! alone joins a cluster of one. Its grains keep what they settled, in
+//! The silo's [codec](crate::silo::Silo::codec) encodes the messages. That is
+//! the codec of its network, or for a silo that is alone the one it names in
+//! [`Standalone`](crate::cluster::Standalone). Its grains keep what they settled, in
 //! [`Virtual::settled`](teatro::grain::Virtual::settled), and store it with
 //! their state.
 //!
@@ -28,7 +29,7 @@
 //! use teatro::system::spawn::SpawnApi;
 //! use teatro_silo::binding::LocalTask;
 //! use teatro_silo::channel::{ChannelApi, ReplayConfig};
-//! use teatro_silo::cluster::{Cluster, Network};
+//! use teatro_silo::cluster::{CodecOf, Standalone};
 //! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
 //! use teatro_silo::lifecycle::Boot;
 //! use teatro_silo::local;
@@ -85,17 +86,11 @@
 //! #         Err(())
 //! #     }
 //! # }
-//! # struct Lan;
-//! # impl Cluster for Lan {
-//! #     type Codec = Wire;
-//! #     type Buffer = Vec<u8>;
-//! #     type Peer = u8;
-//! # }
 //!
 //! struct Node {
 //!     binding: TokioLocal,
 //!     config: SiloConfig,
-//!     network: Network<Self>,
+//!     codec: Wire,
 //!     spawner: Host<SpawnApi<LocalTask>, Self>,
 //!     log: Host<LogApi, Self>,
 //!     outbox: Host<ChannelApi<Self>, Self>,
@@ -104,7 +99,7 @@
 //!
 //! impl Silo for Node {
 //!     type Binding = TokioLocal;
-//!     type Cluster = Lan;
+//!     type Cluster = Standalone<Wire>;
 //!
 //!     fn binding(&self) -> &TokioLocal {
 //!         &self.binding
@@ -114,8 +109,8 @@
 //!         &self.config
 //!     }
 //!
-//!     fn network(&self) -> Option<&Network<Self>> {
-//!         Some(&self.network)
+//!     fn codec(&self) -> Option<&CodecOf<Self>> {
+//!         Some(&self.codec)
 //!     }
 //! }
 //!
@@ -128,13 +123,12 @@
 //! fn node(
 //!     boot: &mut Boot<Node>,
 //!     binding: TokioLocal,
-//!     network: Network<Node>,
 //!     log: Host<LogApi, Node>,
 //! ) -> Node {
 //!     Node {
 //!         binding,
 //!         config: SiloConfig::default(),
-//!         network,
+//!         codec: Wire,
 //!         log,
 //!         spawner: local::spawner(boot, HostConfig::default()),
 //!         outbox: local::channel(boot, ReplayConfig::default()),
@@ -163,8 +157,9 @@
 //! channel has its log store the messages that wait together, one request at a
 //! time, within [`ReplayConfig::append_entries`] and
 //! [`ReplayConfig::append_bytes`]. A send that fails as refused is not stored
-//! and never runs, as when the channel had no room or the sender's time ran out
-//! before the message went to the log. A send that fails as lost may be stored,
+//! and never runs, as when the channel had no room, the sender's time ran out
+//! before the message went to the log, or the silo neither hosts nor reaches
+//! grains of the interface. A send that fails as lost may be stored,
 //! and then runs. When the log fails at a request or does not answer it, the
 //! channel asks which log it is, and while it asks, it stores nothing.
 //!
@@ -276,6 +271,7 @@ pub(crate) use self::tasks::local;
 pub(crate) use self::tasks::shared;
 use crate::binding::Binding as _;
 use crate::binding::Silo;
+use crate::cluster::FrameSize;
 use crate::cluster::Sends;
 use crate::context::downcast;
 use crate::delivery;
@@ -424,15 +420,15 @@ where
     J: GrainInterface<Placement: Sends<S, J, M>>,
     M: Message,
 {
-    let network = silo.network()?;
+    let codec = silo.codec()?;
     let ttl = deadline.map(|deadline| deadline.saturating_sub(silo.binding().now()));
     let expires = match ttl {
         Some(ttl) => Some(silo.binding().since_epoch()?.saturating_add(ttl)),
         None => None,
     };
-    let mut size = network.frame(silo);
+    let mut size = FrameSize::from(silo.config());
     size.limit = size.limit.saturating_sub(Attempt::<Vec<u8>>::added(1));
-    let (key, payload) = <J::Placement as Sends<S, J, M>>::request(&network.codec, key, msg, size)?;
+    let (key, payload) = <J::Placement as Sends<S, J, M>>::request(codec, key, msg, size)?;
     Some(Unsettled {
         line: Line {
             interface: Fingerprint::interface::<J>(),

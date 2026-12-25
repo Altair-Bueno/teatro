@@ -197,8 +197,8 @@ where
     S: Route<J, Implements: DecodeMail<CodecOf<S>>>,
 {
     let entries = attempt.entries.iter().map(|entry| {
-        let decoded = silo.network().and_then(|network| {
-            S::Implements::decode_mail(&network.codec, entry.message, entry.payload.as_ref()).ok()
+        let decoded = silo.codec().and_then(|codec| {
+            S::Implements::decode_mail(codec, entry.message, entry.payload.as_ref()).ok()
         });
         Decoded {
             position: entry.position,
@@ -430,10 +430,10 @@ where
             *ttl = ttl.saturating_sub(waited);
         }
         let network = silo.network()?;
-        let encoded = encode(&network.codec, &key, network.frame(silo));
+        let encoded = encode(&network.codec, &key, silo.config().into());
         let bytes = attempt
             .to_bytes()
-            .filter(|bytes| bytes.len() <= network.frame_limit);
+            .filter(|bytes| bytes.len() <= silo.config().frame_limit);
         let (Some(encoded), Some(bytes)) = (encoded, bytes) else {
             return oversized(&attempt);
         };
@@ -511,6 +511,25 @@ fn tell<S: Silo>(answer: &ReplySender<S>, progress: Progress) {
     let _nobody_waits = ChannelsOf::<S>::try_send(answer, progress);
 }
 
+/// `route`, the one of `J`, unless the silo has a persistent channel for it but
+/// no spawner of flavour `F`: its attempts would never run.
+fn spawned<F, J, S>(
+    silo: &'static S,
+    route: Option<Routed<S>>,
+) -> Result<Option<Routed<S>>, NotStarted>
+where
+    F: Flavor,
+    J: GrainInterface,
+    S: Route<J> + Route<SpawnApi<F::Boxed<()>>>,
+{
+    let channel = Route::<J>::channel(silo).and_then(|it| it.mailbox());
+    let spawner = Route::<SpawnApi<F::Boxed<()>>>::host(silo).mailbox(silo, &());
+    if channel.is_some() && spawner.is_none() {
+        return Err(NotStarted::NoSpawner);
+    }
+    Ok(route)
+}
+
 impl<F, J, S> Attempts<F, J, S>
 where
     F: Makes<Carrying<J, S>>,
@@ -531,9 +550,7 @@ where
         decoder: Option<Decoder<J, S, Vec<u8>>>,
     ) -> bool {
         let asked = silo.binding().now();
-        let key = silo
-            .network()
-            .and_then(|network| network.codec.decode(key).ok());
+        let key = silo.codec().and_then(|codec| codec.decode(key).ok());
         let Some(key) = key else {
             let first = attempt.entries.first().map_or(0, |entry| entry.position);
             tell::<S>(&answer, held(first, Unrunnable::Undecodable));
@@ -558,21 +575,23 @@ where
     where
         <S as Route<J>>::Implements: DecodeMail<CodecOf<S>>,
     {
-        routed_by::<J, S>(
+        let route = routed_by::<J, S>(
             silo,
             Some(|silo, key, attempt, answer| {
                 Self::carry(silo, &key, attempt, answer, Some(decode::<J, S, _>))
             }),
-        )
+        )?;
+        spawned::<F, J, S>(silo, route)
     }
 
     /// [`carried`](Self::carried), on a silo that runs no grains of `J` and so
     /// decodes none of their messages.
     pub(crate) fn carried_away(silo: &'static S) -> Result<Option<Routed<S>>, NotStarted> {
-        routed_by::<J, S>(
+        let route = routed_by::<J, S>(
             silo,
             Some(|silo, key, attempt, answer| Self::carry(silo, &key, attempt, answer, None)),
-        )
+        )?;
+        spawned::<F, J, S>(silo, route)
     }
 }
 

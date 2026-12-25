@@ -497,7 +497,6 @@ async fn silos_whose_nats_hangs_stop_serving_before_their_session_ends(
     let hasty = || Plan {
         cluster: Some(
             ClusterConfig::builder()
-                .frame_limit(4 << 20)
                 .lease(lease)
                 .renew_every(Duration::from_millis(100))
                 .build(),

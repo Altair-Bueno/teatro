@@ -172,7 +172,7 @@ use teatro_core::SiloOnly;
 use teatro_core::runtime::Fingerprint;
 
 /// The largest encoded key, message or reply a silo sends unless configured
-/// otherwise: the default of a cluster's frame limit, and of every check
+/// otherwise: the default of a silo's frame limit, and of every check
 /// that a value fits one.
 pub const DEFAULT_FRAME_LIMIT: usize = 65_536;
 

@@ -102,7 +102,7 @@ where
             Some((silo, Some(network))) => <I::Placement as Replies<S, I, M>>::reply(
                 &network.codec,
                 &reply,
-                network.frame(silo),
+                silo.config().into(),
             )
             .map(|encoded| Reply(Box::new(Encoded(encoded)))),
         };

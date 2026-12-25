@@ -580,6 +580,8 @@ macro_rules! conformance_tests {
             a_silent_log_holds_up_no_drain,
             a_drain_does_not_vouch_for_an_unread_log,
             channels_that_cannot_work_start_no_silo,
+            a_silo_without_a_channel_needs_no_codec,
+            a_message_nothing_here_can_run_is_not_stored,
         );
         $crate::conformance_tests!(@topics $harness;
             clean_drains_leave_no_item_waiting_for_its_next_offer,

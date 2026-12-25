@@ -194,9 +194,12 @@ pub struct DirectoryConfig {
     #[builder(default = 256)]
     pub max_key_len: usize,
     /// Size of the first buffer the silo's address is encoded into, doubled
-    /// until it fits or reaches the cluster's frame limit.
+    /// until it fits or reaches [`max_peer_len`](Self::max_peer_len).
     #[builder(default = 64)]
     pub initial_buffer_len: usize,
+    /// Longest encoded address of a silo.
+    #[builder(default = teatro::system::DEFAULT_FRAME_LIMIT)]
+    pub max_peer_len: usize,
 }
 
 impl Default for DirectoryConfig {

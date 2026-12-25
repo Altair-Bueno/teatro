@@ -1,11 +1,10 @@
 //! Several silos serving grains together: what a silo needs to join them,
 //! where grains live, and what a message between silos can expect.
 //!
-//! A silo without a network uses [`Standalone`]. A
-//! [persistent channel](crate::channel) needs a network, even on a silo that
-//! is alone. A silo in a cluster names the types its frames carry in
-//! [`Cluster`], and joins with [`shared::network`] or
-//! [`local::network`]. Two things connect it to the
+//! A silo without a network uses [`Standalone`], with a codec if it keeps
+//! messages in a [persistent channel](crate::channel). A silo in a cluster
+//! names the types its frames carry in [`Cluster`], and joins with
+//! [`shared::network`] or [`local::network`]. Two things connect it to the
 //! others, and other crates of teatro provide them: links, which carry frames
 //! between silos, and a directory, which says which silos there are and which
 //! of them serve each grain.
@@ -218,6 +217,7 @@ use alloc::vec::Vec;
 use core::convert::Infallible;
 use core::fmt;
 use core::hash::Hash;
+use core::marker::PhantomData;
 
 #[doc(hidden)]
 pub use calls::Abandoned;
@@ -253,6 +253,7 @@ pub use calls::Sound;
 #[doc(hidden)]
 pub use calls::TimeOut;
 pub(crate) use calls::Waits;
+use derive_where::derive_where;
 #[doc(hidden)]
 pub use ingress::Connects;
 pub(crate) use ingress::Counted;
@@ -297,6 +298,7 @@ pub(crate) use teatro::system::Undeliverable;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
 pub use crate::config::ClusterConfig;
+use crate::config::SiloConfig;
 pub use crate::growing::encode_growing;
 use crate::host::ChannelsOf;
 use crate::host::Host;
@@ -304,9 +306,9 @@ use crate::host::Reply;
 
 /// The types a silo's frames carry across its links.
 ///
-/// A silo without peers uses [`Standalone`]. The codec of any other decodes
-/// the key and every message that may cross silos of the grains it serves to
-/// them, as [`Serves`] tells. See
+/// A silo without peers uses [`Standalone`]. Any codec but [`Unencoded`]
+/// decodes the key and every message that may cross silos of the grains the
+/// silo serves to others, or would if it had any, as [`Serves`] tells. See
 /// [join a cluster](crate::cluster#join-a-cluster).
 ///
 /// ```
@@ -512,42 +514,86 @@ pub trait Cluster: 'static {
 
 /// The cluster of a silo that has no peers.
 ///
-/// Its codec claims every type and encodes none, so a standalone silo never
-/// asks its grains' messages for an encoding, and never needs one.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub struct Standalone;
+/// Such a silo encodes nothing unless it keeps messages in a
+/// [persistent channel](crate::channel). Without one, `Standalone` is all it
+/// names, and asks its grains' messages for no encoding. With one, `C` is the
+/// codec of what the channel's log holds, which the silo returns from
+/// [`Silo::codec`]. It is asked for the messages of all grains that could live
+/// on another silo, as [`Cluster`] tells, and not only for those the channel
+/// keeps:
+///
+/// ```
+/// # use teatro::runtime::Codec;
+/// # struct Wire;
+/// # impl Codec for Wire {
+/// #     type Error = ();
+/// # }
+/// use teatro_silo::cluster::{CodecOf, Standalone};
+/// use teatro_silo::silo::{Silo, SiloConfig};
+/// use teatro_tokio::TokioLocal;
+///
+/// struct Node {
+///     binding: TokioLocal,
+///     config: SiloConfig,
+///     codec: Wire,
+/// }
+///
+/// impl Silo for Node {
+///     type Binding = TokioLocal;
+///     type Cluster = Standalone<Wire>;
+///
+///     fn binding(&self) -> &TokioLocal {
+///         &self.binding
+///     }
+///
+///     fn config(&self) -> &SiloConfig {
+///         &self.config
+///     }
+///
+///     fn codec(&self) -> Option<&CodecOf<Self>> {
+///         Some(&self.codec)
+///     }
+/// }
+/// ```
+#[derive_where(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Standalone<C = Unencoded>(PhantomData<fn() -> C>);
 
-/// A [`Standalone`] silo was asked to encode or decode a value.
+/// The codec of a [`Standalone`] silo that names none: it claims every type
+/// and encodes none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Unencoded;
+
+/// [`Unencoded`] was asked to encode or decode a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[doc(hidden)]
 pub struct Unencodable;
 
 impl fmt::Display for Unencodable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a standalone silo encodes nothing")
+        f.write_str("a standalone silo without a codec encodes nothing")
     }
 }
 
 impl core::error::Error for Unencodable {}
 
-impl Codec for Standalone {
+impl Codec for Unencoded {
     type Error = Unencodable;
 }
 
-impl<T: ?Sized> Encode<T> for Standalone {
+impl<T: ?Sized> Encode<T> for Unencoded {
     fn encode(&self, _: &T, _: &mut [u8]) -> Result<usize, Unencodable> {
         Err(Unencodable)
     }
 }
 
-impl<T> Decode<T> for Standalone {
+impl<T> Decode<T> for Unencoded {
     fn decode(&self, _: &[u8]) -> Result<T, Unencodable> {
         Err(Unencodable)
     }
 }
 
-impl Cluster for Standalone {
-    type Codec = Self;
+impl<C: Codec + Send + Sync + 'static> Cluster for Standalone<C> {
+    type Codec = C;
     type Buffer = Vec<u8>;
     type Peer = Infallible;
 }
@@ -580,6 +626,15 @@ pub struct FrameSize {
     pub first: usize,
     /// Largest encoded value.
     pub limit: usize,
+}
+
+impl From<&SiloConfig> for FrameSize {
+    fn from(config: &SiloConfig) -> Self {
+        Self {
+            first: config.encode_buffer_len,
+            limit: config.frame_limit,
+        }
+    }
 }
 
 /// Encode `value` with `codec` into a buffer of at most `size.limit` bytes,
@@ -617,7 +672,7 @@ where
 {
     let network = silo.network()?;
     let (message, _) = T::encode_mail(&network.codec, mail, &mut [])?;
-    let payload = encode_with(network.frame(silo), |buf| {
+    let payload = encode_with(silo.config().into(), |buf| {
         T::encode_mail(&network.codec, mail, buf)?.1.ok()
     })?;
     Some((message, payload))
@@ -647,7 +702,7 @@ where
 {
     let implemented = <S as crate::binding::Route<I>>::unmail(mail);
     let crossing = silo.network().and_then(|network| {
-        let key = encode(&network.codec, key, network.frame(silo))?;
+        let key = encode(&network.codec, key, silo.config().into())?;
         let implements = encode_mail::<S, <S as crate::binding::Route<I>>::Implements>;
         let (message, payload) = implements(silo, &implemented)?;
         Some((message, key, payload))
@@ -659,9 +714,9 @@ where
 /// another silo, as the interface's placement decides.
 ///
 /// A `#[silo_only]` message cannot be sent to a grain that may live on another
-/// silo, not even by a [`Standalone`] silo, whose codec meets every other
-/// requirement. So such a send does not compile, rather than fail once the
-/// grain lives elsewhere. See
+/// silo, not even by a [`Standalone`] silo without a codec, which meets every
+/// other requirement. So such a send does not compile, rather than fail once
+/// the grain lives elsewhere. See
 /// [messages between silos](crate::cluster#messages-between-silos).
 ///
 /// ```
@@ -837,7 +892,6 @@ pub struct Network<S: Silo> {
     pub(crate) me: PeerOf<S>,
     pub(crate) codec: CodecOf<S>,
     pub(crate) seed: crate::seed::Seed,
-    pub(crate) frame_limit: usize,
     pub(crate) max_forwards: u8,
     pub(crate) fence_margin: core::time::Duration,
     pub(crate) fenced_retry: core::time::Duration,
@@ -871,19 +925,11 @@ impl<S: Silo> fmt::Debug for Network<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Network")
             .field("me", &self.me)
-            .field("frame_limit", &self.frame_limit)
             .finish_non_exhaustive()
     }
 }
 
 impl<S: Silo> Network<S> {
-    pub(crate) fn frame(&self, silo: &S) -> FrameSize {
-        FrameSize {
-            first: silo.config().encode_buffer_len,
-            limit: self.frame_limit,
-        }
-    }
-
     /// Whether a drain of the silo began, as far as its ingress heard.
     pub(crate) fn drains(&self) -> bool {
         ChannelsOf::<S>::room(&self.serving).is_none()

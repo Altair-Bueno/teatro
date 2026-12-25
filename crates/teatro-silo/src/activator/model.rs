@@ -53,7 +53,7 @@ use crate::binding::Channels;
 use crate::binding::Silo;
 use crate::cluster::Cluster;
 use crate::cluster::Network;
-use crate::cluster::Standalone;
+use crate::cluster::Unencoded;
 use crate::config::Locating;
 use crate::config::SiloConfig;
 use crate::delivery::Need;
@@ -96,7 +96,7 @@ pub(crate) const NOW: Duration = Duration::from_secs(3_600);
 pub(crate) struct Wire;
 
 impl Cluster for Wire {
-    type Codec = Standalone;
+    type Codec = Unencoded;
     type Buffer = Vec<u8>;
     type Peer = u8;
 }
@@ -144,9 +144,8 @@ pub(crate) fn node_at(now: Duration) -> &'static Node {
         config: SiloConfig::default(),
         network: Some(Network {
             me: THIS,
-            codec: Standalone,
+            codec: Unencoded,
             seed: crate::Seed::from_bytes([7; 16]),
-            frame_limit: 1,
             max_forwards: 1,
             fence_margin: Duration::ZERO,
             fenced_retry: Duration::ZERO,

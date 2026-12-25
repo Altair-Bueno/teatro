@@ -190,9 +190,9 @@ where
         Some(Continuation {
             interface: Fingerprint::interface::<K>(),
             version: K::VERSION,
-            key: encode(&network.codec, &self.reply_to, network.frame(silo))?,
+            key: encode(&network.codec, &self.reply_to, silo.config().into())?,
             message: Fingerprint::message::<R>(),
-            context: encode(&network.codec, &self.context, network.frame(silo))?,
+            context: encode(&network.codec, &self.context, silo.config().into())?,
             wanted: self.reply.wanted,
         })
     }
@@ -236,7 +236,7 @@ where
     fn frame(&self, silo: &'static S) -> Option<Frame<BufferOf<S>, PeerOf<S>>> {
         let network = silo.network()?;
         let continuation = self.continuation(silo)?;
-        let encoded = |reply| (self.reply.encode)(&network.codec, reply, network.frame(silo));
+        let encoded = |reply| (self.reply.encode)(&network.codec, reply, silo.config().into());
         let reply = match &self.outcome {
             Ok(reply) => encoded(reply).ok_or(CallError::NoReply),
             Err(error) => Err(*error),

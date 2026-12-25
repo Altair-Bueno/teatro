@@ -85,6 +85,9 @@ pub struct EtcdConfig {
     /// take the lease and presence key; 3 by default, at least once.
     #[builder(default = 3)]
     pub connect_attempts: u32,
+    /// Longest encoded address of a silo; 64 KiB by default.
+    #[builder(default = teatro::system::DEFAULT_FRAME_LIMIT)]
+    pub max_peer_len: usize,
 }
 
 impl EtcdConfig {

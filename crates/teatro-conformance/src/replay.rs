@@ -571,6 +571,7 @@ pub struct Archive<B: Binding> {
     clerks: Host<ClerkApi, Self>,
     claims: Host<KitClaimsApi, Self>,
     network: Option<Network<Self>>,
+    codec: KitCodec,
     events: Sender<B, (u32, Event)>,
     paused: Sender<B, Relief<B>>,
 }
@@ -607,6 +608,10 @@ impl<B: Binding> Silo for Archive<B> {
 
     fn network(&self) -> Option<&Network<Self>> {
         self.network.as_ref()
+    }
+
+    fn codec(&self) -> Option<&KitCodec> {
+        Some(&self.codec)
     }
 
     fn undelivered(&'static self, lost: &Undeliverable<KitPeer>) {
@@ -765,6 +770,8 @@ struct Terms {
     /// Whether the first silo is of an older version, which cannot read
     /// [`Glance`].
     older: bool,
+    /// Whether the silos have a network, and not only a codec.
+    networked: bool,
 }
 
 impl Terms {
@@ -776,6 +783,7 @@ impl Terms {
         mailbox: None,
         gated: false,
         older: false,
+        networked: true,
     };
 
     /// Ordinary turns may defer their save for long.
@@ -789,6 +797,11 @@ impl Terms {
         idle: Some(IDLE),
         ..Self::PLAIN
     };
+
+    /// These terms, for a silo with a network and for one without.
+    fn single(self) -> [Self; 2] {
+        [true, false].map(|networked| Self { networked, ..self })
+    }
 
     /// The codec of a silo, which is the `first` or not.
     fn codec(self, first: bool) -> KitCodec {
@@ -823,7 +836,7 @@ struct Reading<B: Binding> {
 }
 
 impl<B: Binding + SpawnLocal + Clone> Reading<B> {
-    /// A silo that is a cluster of its own.
+    /// A silo that is a cluster of its own, or in none as `terms` say.
     fn alone<H: Harness<Binding = B>>(binding: B, terms: Terms) -> (Self, Site<B>) {
         let (reading, [site]) = Self::open::<H, 1>(binding, [LEFT], terms);
         (reading, site)
@@ -874,14 +887,22 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
             if terms.gated {
                 link = link.severing(gate.clone(), true);
             }
-            let joining = Joining {
-                me,
-                codec: terms.codec(first.is_none()),
-                seed: H::seed().child(u64::from(me)),
-                config,
-                links: local::pin_all(&mut boot, HostConfig::default(), link),
-                directory: local::pin_all(&mut boot, HostConfig::default(), KitDirectory::new(me)),
-            };
+            let codec = terms.codec(first.is_none());
+            let network = terms.networked.then(|| {
+                let joining = Joining {
+                    me,
+                    codec,
+                    seed: H::seed().child(u64::from(me)),
+                    config,
+                    links: local::pin_all(&mut boot, HostConfig::default(), link),
+                    directory: local::pin_all(
+                        &mut boot,
+                        HostConfig::default(),
+                        KitDirectory::new(me),
+                    ),
+                };
+                local::network(&mut boot, joining)
+            });
             let ledgers = HostConfig::builder()
                 .idle(terms.idle)
                 .defer_turns(terms.defer_turns)
@@ -893,7 +914,8 @@ impl<B: Binding + SpawnLocal + Clone> Reading<B> {
                 config: SiloConfig::builder()
                     .response_timeout(terms.patience)
                     .build(),
-                network: Some(local::network(&mut boot, joining)),
+                network,
+                codec,
                 spawner: local::spawner(&mut boot, HostConfig::default()),
                 ledgers: local::host_virtual::<Ledger, _>(&mut boot, ledgers),
                 vault,
@@ -1192,7 +1214,10 @@ pub async fn entries_run_in_order_and_share_saves<H: Harness>(binding: H::Bindin
             defer_turns: Capacity::ONE,
             ..Terms::PLAIN
         },
-        Terms::DEFERRING,
+        Terms {
+            networked: false,
+            ..Terms::DEFERRING
+        },
     ];
     for terms in hosts {
         let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
@@ -1226,23 +1251,25 @@ pub async fn entries_run_in_order_and_share_saves<H: Harness>(binding: H::Bindin
 /// and is answered as settled: also once the grain was `reset` by an ordinary
 /// message, or cleared, and loaded again.
 async fn settled_entries_stay_settled<H: Harness>(binding: H::Binding, reset: How) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::RETIRING);
-    let entries = || attempt([enter(1, How::Save), enter(2, How::Defer)]);
-    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
-    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
-    site.post(KEY, 9, reset).await;
-    while reading.next(KEY).await != Event::Ran(9) {}
-    let kept = if reset == How::Clear {
-        Vec::new()
-    } else {
-        alloc::vec![9]
-    };
-    reading.expect([Event::Saved(kept.clone())]).await;
-    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
-    reading.reloaded(&site).await;
-    assert_eq!(site.numbers(KEY).await, Some(kept));
-    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
-    assert!(reading.only_loaded(), "a settled entry ran again");
+    for terms in Terms::RETIRING.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let entries = || attempt([enter(1, How::Save), enter(2, How::Defer)]);
+        assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+        assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+        site.post(KEY, 9, reset).await;
+        while reading.next(KEY).await != Event::Ran(9) {}
+        let kept = if reset == How::Clear {
+            Vec::new()
+        } else {
+            alloc::vec![9]
+        };
+        reading.expect([Event::Saved(kept.clone())]).await;
+        assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+        reading.reloaded(&site).await;
+        assert_eq!(site.numbers(KEY).await, Some(kept));
+        assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+        assert!(reading.only_loaded(), "a settled entry ran again");
+    }
 }
 
 /// An ordinary message that sets the whole grain back leaves what it settled.
@@ -1257,286 +1284,308 @@ pub async fn entries_stay_settled_after_a_clear<H: Harness>(binding: H::Binding)
 
 /// A grain that settled nothing yet is deleted by a clear as any other is.
 pub async fn grains_that_settled_nothing_are_cleared<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    site.post(KEY, 1, How::Save).await;
-    site.post(KEY, 2, How::Clear).await;
-    reading
-        .expect([
-            Event::Loaded,
-            Event::Ran(1),
-            Event::Saved(alloc::vec![1]),
-            Event::Ran(2),
-            Event::Cleared,
-        ])
-        .await;
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        site.post(KEY, 1, How::Save).await;
+        site.post(KEY, 2, How::Clear).await;
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(1),
+                Event::Saved(alloc::vec![1]),
+                Event::Ran(2),
+                Event::Cleared,
+            ])
+            .await;
+    }
 }
 
 /// An entry that clears its grain, or sets it back, settles those before it
 /// and itself, and the entries behind it go on from the grain it left.
 pub async fn entries_that_clear_their_grain_are_settled<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    let entries = || {
-        attempt([
-            enter(1, How::Defer),
-            enter(2, How::Clear),
-            enter(3, How::Save),
-            enter(4, How::Reset),
-        ])
-    };
-    assert_eq!(site.attempt(entries()).await, Some(settled(4)));
-    reading
-        .expect([
-            Event::Loaded,
-            Event::Ran(1),
-            Event::Ran(2),
-            Event::Saved(Vec::new()),
-            Event::Ran(3),
-            Event::Saved(alloc::vec![1, 2, 3]),
-            Event::Ran(4),
-            Event::Saved(alloc::vec![4]),
-        ])
-        .await;
-    assert_eq!(site.attempt(entries()).await, Some(settled(4)));
-    assert!(reading.is_quiet());
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let entries = || {
+            attempt([
+                enter(1, How::Defer),
+                enter(2, How::Clear),
+                enter(3, How::Save),
+                enter(4, How::Reset),
+            ])
+        };
+        assert_eq!(site.attempt(entries()).await, Some(settled(4)));
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(1),
+                Event::Ran(2),
+                Event::Saved(Vec::new()),
+                Event::Ran(3),
+                Event::Saved(alloc::vec![1, 2, 3]),
+                Event::Ran(4),
+                Event::Saved(alloc::vec![4]),
+            ])
+            .await;
+        assert_eq!(site.attempt(entries()).await, Some(settled(4)));
+        assert!(reading.is_quiet());
+    }
 }
 
 /// Entries that only read, or skip their save, are settled by the one at the
 /// end of their attempt, and so do not run again.
 pub async fn entries_that_change_nothing_are_settled<H: Harness>(binding: H::Binding) {
-    for (at, entry) in [glance(1), enter(2, How::Skip)].into_iter().enumerate() {
-        let (mut reading, site) = Reading::alone::<H>(binding.clone(), Terms::RETIRING);
-        let position = u32::try_from(entry.position).ok();
-        let Some(position) = position else {
-            unreachable!("positions are small");
-        };
-        let entry = || attempt([entry.clone()]);
-        assert_eq!(site.attempt(entry()).await, Some(settled(position)));
-        let numbers = if at == 0 { Vec::new() } else { alloc::vec![2] };
-        let once = [Event::Loaded, Event::Ran(position), Event::Saved(numbers)];
-        reading.expect(once).await;
-        reading.reloaded(&site).await;
-        assert_eq!(site.attempt(entry()).await, Some(settled(position)));
-        assert!(reading.only_loaded(), "a settled entry ran again");
+    for terms in Terms::RETIRING.single() {
+        for (at, entry) in [glance(1), enter(2, How::Skip)].into_iter().enumerate() {
+            let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+            let position = u32::try_from(entry.position).ok();
+            let Some(position) = position else {
+                unreachable!("positions are small");
+            };
+            let entry = || attempt([entry.clone()]);
+            assert_eq!(site.attempt(entry()).await, Some(settled(position)));
+            let numbers = if at == 0 { Vec::new() } else { alloc::vec![2] };
+            let once = [Event::Loaded, Event::Ran(position), Event::Saved(numbers)];
+            reading.expect(once).await;
+            reading.reloaded(&site).await;
+            assert_eq!(site.attempt(entry()).await, Some(settled(position)));
+            assert!(reading.only_loaded(), "a settled entry ran again");
+        }
     }
 }
 
 /// An attempt that begins with a read does not join the reads that run
 /// already: it waits for them, and what comes behind it waits for all of it.
 pub async fn attempts_run_beside_no_other_read<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    let ledger = GrainId::<LedgerApi>::new(KEY);
-    let lingering = site.client.post_local(&ledger, Glance(LINGERING)).await;
-    assert!(lingering.is_ok());
-    let relief = reading.pausing().await;
-    let relieving = async {
-        assert!(site.client.post_local(&ledger, Glance(9)).await.is_ok());
-        reading.expect([Event::Loaded, Event::Ran(LINGERING)]).await;
-        reading.binding.sleep(SETTLE).await;
-        assert!(reading.is_quiet());
-        drop(relief);
-    };
-    let entries = attempt([glance(1), glance(2), enter(3, How::Defer)]);
-    let (progress, ()) = join(site.attempt(entries), relieving).await;
-    assert_eq!(progress, Some(settled(3)));
-    reading
-        .expect([
-            Event::Ran(1),
-            Event::Ran(2),
-            Event::Ran(3),
-            Event::Saved(alloc::vec![3]),
-            Event::Ran(9),
-        ])
-        .await;
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let ledger = GrainId::<LedgerApi>::new(KEY);
+        let lingering = site.client.post_local(&ledger, Glance(LINGERING)).await;
+        assert!(lingering.is_ok());
+        let relief = reading.pausing().await;
+        let relieving = async {
+            assert!(site.client.post_local(&ledger, Glance(9)).await.is_ok());
+            reading.expect([Event::Loaded, Event::Ran(LINGERING)]).await;
+            reading.binding.sleep(SETTLE).await;
+            assert!(reading.is_quiet());
+            drop(relief);
+        };
+        let entries = attempt([glance(1), glance(2), enter(3, How::Defer)]);
+        let (progress, ()) = join(site.attempt(entries), relieving).await;
+        assert_eq!(progress, Some(settled(3)));
+        reading
+            .expect([
+                Event::Ran(1),
+                Event::Ran(2),
+                Event::Ran(3),
+                Event::Saved(alloc::vec![3]),
+                Event::Ran(9),
+            ])
+            .await;
+    }
 }
 
 /// What a channel settled says nothing of another one's positions.
 pub async fn channels_settle_apart<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    assert_eq!(
-        site.attempt(attempt([enter(5, How::Save)])).await,
-        Some(settled(5))
-    );
-    let other = Attempt {
-        channel: OTHER_LOG,
-        ..attempt([enter(3, How::Save)])
-    };
-    assert_eq!(site.attempt(other).await, Some(settled(3)));
-    assert_eq!(site.attempt(attempt([])).await, Some(Progress::default()));
-    reading
-        .expect([
-            Event::Loaded,
-            Event::Ran(5),
-            Event::Saved(alloc::vec![5]),
-            Event::Ran(3),
-            Event::Saved(alloc::vec![5, 3]),
-        ])
-        .await;
-    assert!(reading.is_quiet());
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        assert_eq!(
+            site.attempt(attempt([enter(5, How::Save)])).await,
+            Some(settled(5))
+        );
+        let other = Attempt {
+            channel: OTHER_LOG,
+            ..attempt([enter(3, How::Save)])
+        };
+        assert_eq!(site.attempt(other).await, Some(settled(3)));
+        assert_eq!(site.attempt(attempt([])).await, Some(Progress::default()));
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(5),
+                Event::Saved(alloc::vec![5]),
+                Event::Ran(3),
+                Event::Saved(alloc::vec![5, 3]),
+            ])
+            .await;
+        assert!(reading.is_quiet());
+    }
 }
 
 /// Ordinary turns deferred before an attempt are saved with it, and are not
 /// lost by the drain that follows.
 pub async fn attempts_save_what_was_deferred_before<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::DEFERRING);
-    site.post(KEY, 1, How::Defer).await;
-    let entries = attempt([enter(2, How::Defer)]);
-    assert_eq!(site.attempt(entries).await, Some(settled(2)));
-    assert_eq!(
-        site.running.drain(DrainConfig::default()).await,
-        Drained::default()
-    );
-    reading
-        .expect([
-            Event::Loaded,
-            Event::Ran(1),
-            Event::Ran(2),
-            Event::Saved(alloc::vec![1, 2]),
-        ])
-        .await;
-    assert!(reading.is_quiet());
+    for terms in Terms::DEFERRING.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        site.post(KEY, 1, How::Defer).await;
+        let entries = attempt([enter(2, How::Defer)]);
+        assert_eq!(site.attempt(entries).await, Some(settled(2)));
+        assert_eq!(
+            site.running.drain(DrainConfig::default()).await,
+            Drained::default()
+        );
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(1),
+                Event::Ran(2),
+                Event::Saved(alloc::vec![1, 2]),
+            ])
+            .await;
+        assert!(reading.is_quiet());
+    }
 }
 
 /// Behind a save that the store refuses, nothing is settled, and the next
 /// attempt runs what is left from the state saved last.
 pub async fn entries_behind_a_refused_save_run_again<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    let entries = || {
-        attempt([
-            enter(1, How::Save),
-            enter(2, How::Defer),
-            enter(3, How::Save),
-            enter(4, How::Defer),
-        ])
-    };
-    reading.order([Order::Take, Order::Refuse]);
-    assert_eq!(site.attempt(entries()).await, Some(unsaved(Some(1), 3)));
-    reading
-        .expect([
-            Event::Loaded,
-            Event::Ran(1),
-            Event::Saved(alloc::vec![1]),
-            Event::Ran(2),
-            Event::Ran(3),
-            Event::Refused,
-        ])
-        .await;
-    reading.order([Order::Take, Order::Refuse]);
-    assert_eq!(site.attempt(entries()).await, Some(unsaved(Some(3), 4)));
-    reading
-        .expect([
-            Event::Loaded,
-            Event::Ran(2),
-            Event::Ran(3),
-            Event::Saved(alloc::vec![1, 2, 3]),
-            Event::Ran(4),
-            Event::Refused,
-        ])
-        .await;
-    assert_eq!(site.attempt(entries()).await, Some(settled(4)));
-    reading
-        .expect([
-            Event::Loaded,
-            Event::Ran(4),
-            Event::Saved(alloc::vec![1, 2, 3, 4]),
-        ])
-        .await;
-    assert!(reading.is_quiet());
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let entries = || {
+            attempt([
+                enter(1, How::Save),
+                enter(2, How::Defer),
+                enter(3, How::Save),
+                enter(4, How::Defer),
+            ])
+        };
+        reading.order([Order::Take, Order::Refuse]);
+        assert_eq!(site.attempt(entries()).await, Some(unsaved(Some(1), 3)));
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(1),
+                Event::Saved(alloc::vec![1]),
+                Event::Ran(2),
+                Event::Ran(3),
+                Event::Refused,
+            ])
+            .await;
+        reading.order([Order::Take, Order::Refuse]);
+        assert_eq!(site.attempt(entries()).await, Some(unsaved(Some(3), 4)));
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(2),
+                Event::Ran(3),
+                Event::Saved(alloc::vec![1, 2, 3]),
+                Event::Ran(4),
+                Event::Refused,
+            ])
+            .await;
+        assert_eq!(site.attempt(entries()).await, Some(settled(4)));
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(4),
+                Event::Saved(alloc::vec![1, 2, 3, 4]),
+            ])
+            .await;
+        assert!(reading.is_quiet());
+    }
 }
 
 /// A handler that fails is saved at once and settled like any other, and the
 /// next entry runs.
 pub async fn entries_that_fail_are_settled<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    let entries = || attempt([enter(1, How::Fail), enter(2, How::Defer)]);
-    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
-    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
-    reading
-        .expect([
-            Event::Loaded,
-            Event::Ran(1),
-            Event::Saved(alloc::vec![1]),
-            Event::Ran(2),
-            Event::Saved(alloc::vec![1, 2]),
-        ])
-        .await;
-    assert!(reading.is_quiet());
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let entries = || attempt([enter(1, How::Fail), enter(2, How::Defer)]);
+        assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+        assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(1),
+                Event::Saved(alloc::vec![1]),
+                Event::Ran(2),
+                Event::Saved(alloc::vec![1, 2]),
+            ])
+            .await;
+        assert!(reading.is_quiet());
+    }
 }
 
 /// An entry whose time ran out does not run, and ends its attempt after those
 /// before it settled: what the answer tells as settled does not pass it. Once
 /// it is handed over no more, those behind it run.
 pub async fn expired_entries_end_their_attempt<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    let entries = [enter(1, How::Defer), expired(2), enter(3, How::Defer)];
-    assert_eq!(site.attempt(attempt(entries)).await, Some(settled(1)));
-    assert_eq!(site.attempt(attempt([expired(2)])).await, Some(settled(1)));
-    reading
-        .expect([Event::Loaded, Event::Ran(1), Event::Saved(alloc::vec![1])])
-        .await;
-    assert!(reading.is_quiet());
-    let entries = attempt([enter(3, How::Defer)]);
-    assert_eq!(site.attempt(entries).await, Some(settled(3)));
-    reading
-        .expect([Event::Ran(3), Event::Saved(alloc::vec![1, 3])])
-        .await;
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let entries = [enter(1, How::Defer), expired(2), enter(3, How::Defer)];
+        assert_eq!(site.attempt(attempt(entries)).await, Some(settled(1)));
+        assert_eq!(site.attempt(attempt([expired(2)])).await, Some(settled(1)));
+        reading
+            .expect([Event::Loaded, Event::Ran(1), Event::Saved(alloc::vec![1])])
+            .await;
+        assert!(reading.is_quiet());
+        let entries = attempt([enter(3, How::Defer)]);
+        assert_eq!(site.attempt(entries).await, Some(settled(3)));
+        reading
+            .expect([Event::Ran(3), Event::Saved(alloc::vec![1, 3])])
+            .await;
+    }
 }
 
 /// An entry that expired in an attempt its channel gave up is passed over by
 /// no answer, so the channel that hears only the one to a later attempt still
 /// finds it.
 pub async fn attempts_given_up_pass_no_expired_entry<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    site.post(KEY, 9, How::Pause).await;
-    let relief = reading.pausing().await;
-    let entries = [enter(1, How::Defer), expired(2), enter(3, How::Defer)];
-    let later = async {
-        let relieving = async { drop(relief) };
-        join(site.attempt(attempt([enter(1, How::Defer)])), relieving)
-            .await
-            .0
-    };
-    let (given_up, later) = join(site.attempt(attempt(entries)), later).await;
-    assert_eq!(given_up, Some(settled(1)));
-    assert_eq!(later, Some(settled(1)));
-    reading
-        .expect([
-            Event::Loaded,
-            Event::Ran(9),
-            Event::Saved(alloc::vec![9]),
-            Event::Ran(1),
-            Event::Saved(alloc::vec![9, 1]),
-        ])
-        .await;
-    assert!(reading.is_quiet());
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        site.post(KEY, 9, How::Pause).await;
+        let relief = reading.pausing().await;
+        let entries = [enter(1, How::Defer), expired(2), enter(3, How::Defer)];
+        let later = async {
+            let relieving = async { drop(relief) };
+            join(site.attempt(attempt([enter(1, How::Defer)])), relieving)
+                .await
+                .0
+        };
+        let (given_up, later) = join(site.attempt(attempt(entries)), later).await;
+        assert_eq!(given_up, Some(settled(1)));
+        assert_eq!(later, Some(settled(1)));
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(9),
+                Event::Saved(alloc::vec![9]),
+                Event::Ran(1),
+                Event::Saved(alloc::vec![9, 1]),
+            ])
+            .await;
+        assert!(reading.is_quiet());
+    }
 }
 
 /// An entry the silo cannot decode ends its attempt after those before it
 /// settled, whether its message is unknown or its payload is not one, and says
 /// so alone as well.
 pub async fn undecodable_entries_hold_up_only_those_behind<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    let garbled = Entry {
-        payload: alloc::vec![1],
-        ..enter(2, How::Save)
-    };
-    let entries = [enter(1, How::Defer), garbled, enter(3, How::Save)];
-    assert_eq!(
-        site.attempt(attempt(entries)).await,
-        Some(held(Some(1), 2, Unrunnable::Undecodable))
-    );
-    let entries = [unknown(2), enter(3, How::Save)];
-    assert_eq!(
-        site.attempt(attempt(entries)).await,
-        Some(held(Some(1), 2, Unrunnable::Undecodable))
-    );
-    assert_eq!(
-        site.attempt(attempt([unknown(2)])).await,
-        Some(held(None, 2, Unrunnable::Undecodable))
-    );
-    reading
-        .expect([Event::Loaded, Event::Ran(1), Event::Saved(alloc::vec![1])])
-        .await;
-    assert!(reading.is_quiet());
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let garbled = Entry {
+            payload: alloc::vec![1],
+            ..enter(2, How::Save)
+        };
+        let entries = [enter(1, How::Defer), garbled, enter(3, How::Save)];
+        assert_eq!(
+            site.attempt(attempt(entries)).await,
+            Some(held(Some(1), 2, Unrunnable::Undecodable))
+        );
+        let entries = [unknown(2), enter(3, How::Save)];
+        assert_eq!(
+            site.attempt(attempt(entries)).await,
+            Some(held(Some(1), 2, Unrunnable::Undecodable))
+        );
+        assert_eq!(
+            site.attempt(attempt([unknown(2)])).await,
+            Some(held(None, 2, Unrunnable::Undecodable))
+        );
+        reading
+            .expect([Event::Loaded, Event::Ran(1), Event::Saved(alloc::vec![1])])
+            .await;
+        assert!(reading.is_quiet());
+    }
 }
 
 /// A fence ends an attempt between two entries: those that ran are saved and
@@ -1623,63 +1672,69 @@ pub async fn entries_whose_save_is_answered_late_are_not_claimed_as_settled<H: H
 /// An attempt that ran for as long as it may ends before its next entry, and
 /// says how far it got. What is settled already takes none of its time.
 pub async fn attempts_end_at_their_limit<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    let entries = || Attempt {
-        limit: Duration::ZERO,
-        ..attempt([enter(1, How::Defer), enter(2, How::Defer)])
-    };
-    assert_eq!(site.attempt(entries()).await, Some(settled(1)));
-    assert_eq!(site.attempt(entries()).await, Some(settled(2)));
-    reading
-        .expect([
-            Event::Loaded,
-            Event::Ran(1),
-            Event::Saved(alloc::vec![1]),
-            Event::Ran(2),
-            Event::Saved(alloc::vec![1, 2]),
-        ])
-        .await;
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let entries = || Attempt {
+            limit: Duration::ZERO,
+            ..attempt([enter(1, How::Defer), enter(2, How::Defer)])
+        };
+        assert_eq!(site.attempt(entries()).await, Some(settled(1)));
+        assert_eq!(site.attempt(entries()).await, Some(settled(2)));
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(1),
+                Event::Saved(alloc::vec![1]),
+                Event::Ran(2),
+                Event::Saved(alloc::vec![1, 2]),
+            ])
+            .await;
+    }
 }
 
 /// An attempt that waits behind a turn whose save the store refuses is not
 /// handed on with the ordinary message behind it, nor told as lost.
 pub async fn attempts_behind_a_refused_save_are_not_handed_on<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    reading.order([Order::Wait]);
-    site.post(KEY, 1, How::Save).await;
-    reading
-        .expect([Event::Loaded, Event::Ran(1), Event::Waiting])
-        .await;
-    let refusing = async {
-        site.post(KEY, 2, How::Save).await;
-        reading.order([Order::Refuse]);
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        reading.order([Order::Wait]);
+        site.post(KEY, 1, How::Save).await;
         reading
-            .expect([
-                Event::Refused,
-                Event::Loaded,
-                Event::Ran(2),
-                Event::Saved(alloc::vec![2]),
-            ])
+            .expect([Event::Loaded, Event::Ran(1), Event::Waiting])
             .await;
-    };
-    let entries = attempt([enter(3, How::Save)]);
-    let (progress, ()) = join(site.attempt(entries), refusing).await;
-    assert_eq!(progress, None);
-    assert_eq!(site.numbers(KEY).await, Some(alloc::vec![2]));
-    assert!(reading.is_quiet());
+        let refusing = async {
+            site.post(KEY, 2, How::Save).await;
+            reading.order([Order::Refuse]);
+            reading
+                .expect([
+                    Event::Refused,
+                    Event::Loaded,
+                    Event::Ran(2),
+                    Event::Saved(alloc::vec![2]),
+                ])
+                .await;
+        };
+        let entries = attempt([enter(3, How::Save)]);
+        let (progress, ()) = join(site.attempt(entries), refusing).await;
+        assert_eq!(progress, None);
+        assert_eq!(site.numbers(KEY).await, Some(alloc::vec![2]));
+        assert!(reading.is_quiet());
+    }
 }
 
 /// Whoever hands over an attempt for a grain that the store cannot load does
 /// not wait for ever: they hear that nobody can tell.
 pub async fn attempts_for_a_grain_that_cannot_be_loaded_end<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    let ledger = GrainId::<LedgerApi>::new(UNREADABLE);
-    let entries = attempt([enter(1, How::Save)]);
-    let attempting = site.client.attempt_local(&ledger, entries);
-    let progress = in_time_for(site.silo.binding(), "the attempt", attempting).await;
-    assert_eq!(progress, None);
-    assert_eq!(reading.next(UNREADABLE).await, Event::Loaded);
-    assert!(reading.is_quiet());
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let ledger = GrainId::<LedgerApi>::new(UNREADABLE);
+        let entries = attempt([enter(1, How::Save)]);
+        let attempting = site.client.attempt_local(&ledger, entries);
+        let progress = in_time_for(site.silo.binding(), "the attempt", attempting).await;
+        assert_eq!(progress, None);
+        assert_eq!(reading.next(UNREADABLE).await, Event::Loaded);
+        assert!(reading.is_quiet());
+    }
 }
 
 /// A drain that finds an attempt behind a refused save hands the ordinary
@@ -1761,35 +1816,37 @@ pub async fn messages_before_and_after_a_drain_outlast_a_refused_save<H: Harness
 /// one, and nothing of the attempt behind it runs, while an ordinary message
 /// still does. Both answer what is settled, and the drain waits for no more.
 pub async fn drains_end_attempts_between_entries<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::DEFERRING);
-    site.post(OTHER, 1, How::Defer).await;
-    let behind = async {
-        let relief = reading.pausing().await;
-        let draining = async {
-            site.post(KEY, 9, How::Save).await;
-            let relieving = async {
-                while !matches!(reading.next(OTHER).await, Event::Saved(_)) {}
-                drop(relief);
+    for terms in Terms::DEFERRING.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        site.post(OTHER, 1, How::Defer).await;
+        let behind = async {
+            let relief = reading.pausing().await;
+            let draining = async {
+                site.post(KEY, 9, How::Save).await;
+                let relieving = async {
+                    while !matches!(reading.next(OTHER).await, Event::Saved(_)) {}
+                    drop(relief);
+                };
+                join(site.running.drain(DrainConfig::default()), relieving)
+                    .await
+                    .0
             };
-            join(site.running.drain(DrainConfig::default()), relieving)
-                .await
-                .0
+            join(site.attempt(attempt([enter(3, How::Save)])), draining).await
         };
-        join(site.attempt(attempt([enter(3, How::Save)])), draining).await
-    };
-    let entries = attempt([enter(1, How::Pause), enter(2, How::Save)]);
-    let (progress, (queued, drained)) = join(site.attempt(entries), behind).await;
-    assert_eq!(progress, Some(settled(1)));
-    assert_eq!(queued, Some(settled(1)));
-    assert_eq!(drained, Drained::default());
-    reading
-        .expect([
-            Event::Saved(alloc::vec![1]),
-            Event::Ran(9),
-            Event::Saved(alloc::vec![1, 9]),
-        ])
-        .await;
-    assert!(reading.is_quiet());
+        let entries = attempt([enter(1, How::Pause), enter(2, How::Save)]);
+        let (progress, (queued, drained)) = join(site.attempt(entries), behind).await;
+        assert_eq!(progress, Some(settled(1)));
+        assert_eq!(queued, Some(settled(1)));
+        assert_eq!(drained, Drained::default());
+        reading
+            .expect([
+                Event::Saved(alloc::vec![1]),
+                Event::Ran(9),
+                Event::Saved(alloc::vec![1, 9]),
+            ])
+            .await;
+        assert!(reading.is_quiet());
+    }
 }
 
 /// An attempt that a draining silo is handed while its grain still runs there
@@ -1833,53 +1890,57 @@ pub async fn attempts_for_a_grain_that_a_drain_moves_run_there<H: Harness>(bindi
 /// Entries whose save is refused while their silo drains run again, so the
 /// drain does not count them as deferred turns that were lost.
 pub async fn unsaved_entries_are_not_lost_by_a_drain<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::DEFERRING);
-    let draining = async {
-        let relief = reading.pausing().await;
-        reading.order([Order::Refuse]);
-        let relieving = async { drop(relief) };
-        join(site.running.drain(DrainConfig::default()), relieving)
-            .await
-            .0
-    };
-    let entries = attempt([enter(1, How::Defer), enter(2, How::Pause)]);
-    let (progress, drained) = join(site.attempt(entries), draining).await;
-    assert_eq!(progress, Some(unsaved(None, 2)));
-    assert_eq!(drained, Drained::default());
-    reading
-        .expect([Event::Loaded, Event::Ran(1), Event::Ran(2), Event::Refused])
-        .await;
-    assert!(reading.is_quiet());
+    for terms in Terms::DEFERRING.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let draining = async {
+            let relief = reading.pausing().await;
+            reading.order([Order::Refuse]);
+            let relieving = async { drop(relief) };
+            join(site.running.drain(DrainConfig::default()), relieving)
+                .await
+                .0
+        };
+        let entries = attempt([enter(1, How::Defer), enter(2, How::Pause)]);
+        let (progress, drained) = join(site.attempt(entries), draining).await;
+        assert_eq!(progress, Some(unsaved(None, 2)));
+        assert_eq!(drained, Drained::default());
+        reading
+            .expect([Event::Loaded, Event::Ran(1), Event::Ran(2), Event::Refused])
+            .await;
+        assert!(reading.is_quiet());
+    }
 }
 
 /// A grain that keeps no [`Settled`], and one that is never saved, run no
 /// entry and say why.
 pub async fn grains_that_settle_nothing_say_why<H: Harness>(binding: H::Binding) {
-    let (mut reading, site) = Reading::alone::<H>(binding, Terms::PLAIN);
-    let entries = || attempt([enter(4, How::Save), enter(5, How::Save)]);
-    let client = site.client;
-    let answers = [
-        client
-            .attempt_local(&GrainId::<SlateApi>::new(KEY), entries())
-            .await,
-        client
-            .attempt_local(&GrainId::<DeskApi>::new(KEY), entries())
-            .await,
-        client
-            .attempt_local(&GrainId::<BenchApi>::new(KEY), entries())
-            .await,
-        client
-            .attempt_local(&GrainId::<ClerkApi>::new(KEY), attempt([glance(4)]))
-            .await,
-    ];
-    let reasons = [
-        Unrunnable::Unsettled,
-        Unrunnable::Unsaved,
-        Unrunnable::Unsaved,
-        Unrunnable::Unsaved,
-    ];
-    assert_eq!(answers, reasons.map(|why| Some(held(None, 4, why))));
-    assert!(reading.is_quiet());
+    for terms in Terms::PLAIN.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let entries = || attempt([enter(4, How::Save), enter(5, How::Save)]);
+        let client = site.client;
+        let answers = [
+            client
+                .attempt_local(&GrainId::<SlateApi>::new(KEY), entries())
+                .await,
+            client
+                .attempt_local(&GrainId::<DeskApi>::new(KEY), entries())
+                .await,
+            client
+                .attempt_local(&GrainId::<BenchApi>::new(KEY), entries())
+                .await,
+            client
+                .attempt_local(&GrainId::<ClerkApi>::new(KEY), attempt([glance(4)]))
+                .await,
+        ];
+        let reasons = [
+            Unrunnable::Unsettled,
+            Unrunnable::Unsaved,
+            Unrunnable::Unsaved,
+            Unrunnable::Unsaved,
+        ];
+        assert_eq!(answers, reasons.map(|why| Some(held(None, 4, why))));
+        assert!(reading.is_quiet());
+    }
 }
 
 /// An attempt that waited for its grain beyond its limit and a response timeout
@@ -1887,41 +1948,43 @@ pub async fn grains_that_settle_nothing_say_why<H: Harness>(binding: H::Binding)
 /// says what was settled before and nothing of its entries, which a further
 /// attempt runs once.
 pub async fn attempts_that_waited_too_long_run_nothing<H: Harness>(binding: H::Binding) {
-    let terms = Terms {
+    let hasty = Terms {
         patience: Duration::from_secs(1),
         ..Terms::PLAIN
     };
-    let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
-    let first = attempt([enter(1, How::Save)]);
-    assert_eq!(site.attempt(first).await, Some(settled(1)));
-    site.post(KEY, 9, How::Pause).await;
-    let relief = reading.pausing().await;
-    let entries = [enter(2, How::Defer), enter(3, How::Defer)];
-    let late = Attempt {
-        limit: Duration::ZERO,
-        ..attempt(entries.clone())
-    };
-    // The attempt is polled first, so its time runs before the pause does.
-    let relieving = async {
-        binding.sleep(terms.patience).await;
-        drop(relief);
-    };
-    let (progress, ()) = join(site.attempt(late), relieving).await;
-    assert_eq!(progress, Some(settled(1)));
-    assert_eq!(site.attempt(attempt(entries)).await, Some(settled(3)));
-    reading
-        .expect([
-            Event::Loaded,
-            Event::Ran(1),
-            Event::Saved(alloc::vec![1]),
-            Event::Ran(9),
-            Event::Saved(alloc::vec![1, 9]),
-            Event::Ran(2),
-            Event::Ran(3),
-            Event::Saved(alloc::vec![1, 9, 2, 3]),
-        ])
-        .await;
-    assert!(reading.is_quiet());
+    for terms in hasty.single() {
+        let (mut reading, site) = Reading::alone::<H>(binding.clone(), terms);
+        let first = attempt([enter(1, How::Save)]);
+        assert_eq!(site.attempt(first).await, Some(settled(1)));
+        site.post(KEY, 9, How::Pause).await;
+        let relief = reading.pausing().await;
+        let entries = [enter(2, How::Defer), enter(3, How::Defer)];
+        let late = Attempt {
+            limit: Duration::ZERO,
+            ..attempt(entries.clone())
+        };
+        // The attempt is polled first, so its time runs before the pause does.
+        let relieving = async {
+            binding.sleep(terms.patience).await;
+            drop(relief);
+        };
+        let (progress, ()) = join(site.attempt(late), relieving).await;
+        assert_eq!(progress, Some(settled(1)));
+        assert_eq!(site.attempt(attempt(entries)).await, Some(settled(3)));
+        reading
+            .expect([
+                Event::Loaded,
+                Event::Ran(1),
+                Event::Saved(alloc::vec![1]),
+                Event::Ran(9),
+                Event::Saved(alloc::vec![1, 9]),
+                Event::Ran(2),
+                Event::Ran(3),
+                Event::Saved(alloc::vec![1, 9, 2, 3]),
+            ])
+            .await;
+        assert!(reading.is_quiet());
+    }
 }
 
 /// An attempt another silo sends runs as one made here does, and its answer

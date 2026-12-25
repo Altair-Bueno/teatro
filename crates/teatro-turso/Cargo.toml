@@ -24,7 +24,6 @@ turso = { workspace = true }
 teatro = { workspace = true, features = ["serde"] }
 teatro-test = { workspace = true }
 teatro-conformance = { workspace = true }
-teatro-router = { workspace = true }
 teatro-silo = { workspace = true, features = ["serde"] }
 teatro-tokio = { workspace = true }
 teatro-fixtures = { workspace = true }

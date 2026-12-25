@@ -557,9 +557,14 @@ impl<P: 'static, C> NatsDirectory<P, C> {
         B: Binding + Clone + Send + Sync,
         B::Sleep: Send + 'static,
     {
-        let me: Bytes = encode(&codec, me, settings.initial_buffer_len, cluster.frame_limit)
-            .ok_or(DirectoryError::Encode)?
-            .into();
+        let me: Bytes = encode(
+            &codec,
+            me,
+            settings.initial_buffer_len,
+            settings.max_peer_len,
+        )
+        .ok_or(DirectoryError::Encode)?
+        .into();
         let mark = jetstream.client().new_inbox();
         let record = [&me[..], mark.as_bytes()].concat().into();
         let ledger = Ledger::open(jetstream, settings, Timer::new(binding)).await?;

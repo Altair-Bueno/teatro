@@ -393,6 +393,8 @@ pub use cluster::TimeOut;
 #[doc(hidden)]
 pub use cluster::Unencodable;
 #[doc(hidden)]
+pub use cluster::Unencoded;
+#[doc(hidden)]
 pub use cluster::encode_growing;
 #[doc(hidden)]
 pub use cluster::pick_advertiser;

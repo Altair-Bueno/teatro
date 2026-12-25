@@ -48,8 +48,8 @@ pub enum DirectoryError {
     /// The client is connected to a nats-server older than 2.14, which may
     /// lose claims it confirmed where the mark of a released one expires.
     OldServer,
-    /// The silo's address cannot be encoded within the cluster's frame
-    /// limit.
+    /// The silo's address cannot be encoded within
+    /// [`max_peer_len`](crate::directory::DirectoryConfig::max_peer_len).
     Encode,
     /// The silo's session could not be started.
     Session(async_nats::Error),

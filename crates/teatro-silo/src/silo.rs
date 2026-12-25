@@ -404,6 +404,7 @@ use teatro::system::TraceContext;
 use crate::binding::Binding;
 use crate::channel::Through;
 use crate::cluster::Cluster;
+use crate::cluster::CodecOf;
 use crate::cluster::Network;
 use crate::cluster::PeerOf;
 use crate::cluster::Undeliverable;
@@ -427,7 +428,8 @@ pub trait Silo: Sized + 'static {
     /// Primitives the silo runs on.
     type Binding: Binding;
     /// What its frames carry across links: [`Standalone`](crate::Standalone)
-    /// for a silo without peers.
+    /// for a silo without peers, with a codec if it has a
+    /// [persistent channel](crate::channel).
     type Cluster: Cluster;
 
     /// The silo's binding.
@@ -440,6 +442,18 @@ pub trait Silo: Sized + 'static {
     /// whose messages to grains it does not host are handed back.
     fn network(&self) -> Option<&Network<Self>> {
         None
+    }
+
+    /// What encodes the messages that the silo keeps in its
+    /// [persistent channel](crate::channel): by default the codec of its
+    /// [network](Self::network).
+    ///
+    /// A silo without a network that has such a channel overrides this, or it
+    /// does not start: [`NotStarted::NoCodec`](crate::NotStarted::NoCodec). One
+    /// with a network returns that network's codec, as other silos decode what
+    /// the channel keeps.
+    fn codec(&self) -> Option<&CodecOf<Self>> {
+        self.network().map(|network| &network.codec)
     }
 
     /// Hears of a message the silo gave up. By default, it does nothing.
@@ -714,4 +728,18 @@ macro_rules! routes {
     ($silo:ty { $($routes:tt)* }) => {
         $crate::routes!(@each [] $silo; $($routes)*);
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::activator::model::node;
+
+    /// A silo in a cluster names its codec once, for its network.
+    #[test]
+    fn a_silo_keeps_messages_in_the_codec_of_its_network() {
+        let silo = node();
+        assert!(silo.codec().is_some());
+        assert_eq!(silo.codec(), silo.network().map(|network| &network.codec));
+    }
 }

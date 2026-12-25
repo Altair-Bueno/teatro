@@ -275,7 +275,6 @@ where
             me,
             codec,
             seed,
-            frame_limit: config.frame_limit,
             max_forwards: config.max_forwards,
             fence_margin: config.fence_margin,
             fenced_retry: config.fenced_retry,

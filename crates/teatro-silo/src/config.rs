@@ -111,10 +111,17 @@ pub struct SiloConfig {
     #[builder(default = Capacity::from_const(16))]
     pub deliveries_per_task: Capacity,
     /// Size of the first buffer a key, message or reply is encoded into
-    /// for another silo. Encoding doubles the buffer after each failure
-    /// until it reaches the frame limit.
+    /// for another silo or a [persistent channel](crate::channel). Encoding
+    /// doubles the buffer after each failure until it reaches
+    /// [`frame_limit`](Self::frame_limit).
     #[builder(default = 64)]
     pub encode_buffer_len: usize,
+    /// The largest encoded key, message or reply the silo sends to another
+    /// one. A message for a [persistent channel](crate::channel) fits within
+    /// it together with what an attempt to run it adds, on a silo that is
+    /// alone too.
+    #[builder(default = teatro::system::DEFAULT_FRAME_LIMIT)]
+    pub frame_limit: usize,
 }
 
 impl Default for SiloConfig {
@@ -395,9 +402,6 @@ pub struct ClusterConfig {
     /// binding holds, such as `N` values on embassy.
     #[builder(default = NonZeroUsize::MIN.saturating_add(7))]
     pub offers: NonZeroUsize,
-    /// The largest encoded key, message or reply the silo sends.
-    #[builder(default = teatro::system::DEFAULT_FRAME_LIMIT)]
-    pub frame_limit: usize,
     /// How many calls to other silos may await their replies at once;
     /// a call beyond it does not leave and comes back to its caller. One that
     /// waits for its turn at a full grain, as [`offers`](Self::offers) says,
@@ -687,7 +691,7 @@ pub struct ReplayConfig {
     #[builder(default = NonZeroUsize::MIN.saturating_add(31))]
     pub entries: NonZeroUsize,
     /// How many bytes of messages an attempt carries at most, and never more
-    /// than fit in a frame of [`ClusterConfig::frame_limit`] together with
+    /// than fit in a frame of [`SiloConfig::frame_limit`] together with
     /// what the attempt adds. A larger message goes alone.
     #[builder(default = teatro::system::DEFAULT_FRAME_LIMIT)]
     pub bytes: usize,

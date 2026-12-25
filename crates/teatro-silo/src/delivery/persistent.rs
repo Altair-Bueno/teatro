@@ -37,11 +37,15 @@ use crate::host::Mail;
 use crate::host::Mailbox;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
+use crate::host::Target;
 
 impl<F> Delivery<F> {
     /// Have the persistent channel behind `channel` store `msg` for
     /// the grain `key`, and wait until it did. It answers by the time
     /// a request may wait for room.
+    ///
+    /// A message for a grain that this silo neither hosts nor reaches is
+    /// refused, as without a channel: every attempt to run it would fail.
     pub(super) async fn keep<S, J, M>(
         silo: &'static S,
         channel: Option<Mailbox<ChannelApi<S>, S>>,
@@ -57,6 +61,9 @@ impl<F> Delivery<F> {
         F: Crosses<S>,
         F: Carries<Envelope<ChannelApi<S>, S>, ChannelsOf<S>>,
     {
+        if matches!(Route::<J>::host(silo).target(silo, &key), Target::Refused) {
+            return Err((msg, Loss::Refused));
+        }
         let deadline = deadline_of::<S, M>(silo, deadline);
         let Some((channel, message)) = channel.zip(crate::channel::unsettled::<S, J, M>(
             silo, deadline, &key, &msg,
@@ -124,9 +131,9 @@ impl<F> Delivery<F> {
         F: Carries<Envelope<ChannelApi<S>, S>, ChannelsOf<S>>,
     {
         let channel = Route::<J>::channel(silo).and_then(|it| it.mailbox());
-        let key = silo.network().and_then(|network| {
-            encode::<BufferOf<S>, _, _>(&network.codec, &key, network.frame(silo))
-        });
+        let key = silo
+            .codec()
+            .and_then(|codec| encode::<BufferOf<S>, _, _>(codec, &key, silo.config().into()));
         let (Some(channel), Some(key)) = (channel, key) else {
             return Err(CallError::Refused(Refusal::Other));
         };

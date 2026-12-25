@@ -756,7 +756,7 @@ pub(crate) mod tests {
     use crate::binding::Channels as _;
     use crate::binding::Silo;
     use crate::cluster::Cluster;
-    use crate::cluster::Standalone;
+    use crate::cluster::Unencoded;
     use crate::config::SiloConfig;
     use crate::host::ChannelsOf;
     use crate::host::ReplyReceiver;
@@ -765,7 +765,7 @@ pub(crate) mod tests {
     pub(crate) struct Wire;
 
     impl Cluster for Wire {
-        type Codec = Standalone;
+        type Codec = Unencoded;
         type Buffer = Vec<u8>;
         type Peer = u8;
     }

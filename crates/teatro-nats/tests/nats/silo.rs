@@ -431,7 +431,6 @@ pub(crate) fn session() -> Duration {
 
 pub(crate) fn cluster() -> ClusterConfig {
     ClusterConfig::builder()
-        .frame_limit(4 << 20)
         .lease(LEASE)
         .renew_every(LEASE / 4)
         .build()
@@ -528,6 +527,7 @@ pub(crate) async fn start_on(nats: async_nats::Client, plan: Plan) -> Started {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
             .response_timeout(response_timeout.unwrap_or(RESPONSE_TIMEOUT))
+            .frame_limit(4 << 20)
             .build(),
         spawner: shared::spawner(&mut boot, config()),
         tallies,

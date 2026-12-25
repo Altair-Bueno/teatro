@@ -294,7 +294,7 @@ impl<F> Delivery<F> {
                 &network.codec,
                 &key,
                 &msg,
-                network.frame(silo),
+                silo.config().into(),
             )
         });
         let Some((key, payload)) = encoded else {

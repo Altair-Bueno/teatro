@@ -6,6 +6,7 @@ use core::time::Duration;
 
 use teatro::GrainInterface;
 use teatro::runtime::Fingerprint;
+use teatro::system::DEFAULT_FRAME_LIMIT;
 use teatro::system::DirectoryApi;
 use teatro::system::Kind;
 use teatro::system::LinkApi;
@@ -145,6 +146,8 @@ pub(crate) struct Tuning {
     pub(crate) ticks: TickLayout,
     /// How many times a topic item is offered.
     pub(crate) delivery_attempts: Capacity,
+    /// The largest encoded key, message or reply.
+    pub(crate) frame_limit: usize,
     /// How many subscribers a task delivers a topic item to, and how long
     /// the topic grains wait for the spawner to take one.
     pub(crate) deliveries: (Capacity, Duration),
@@ -188,6 +191,7 @@ impl Tuning {
         defer_for: None,
         ticks: TickLayout::Everywhere,
         delivery_attempts: Capacity::from_const(10),
+        frame_limit: DEFAULT_FRAME_LIMIT,
         deliveries: (Capacity::from_const(16), Duration::from_secs(30)),
         per_silo_stores: false,
         directory: Capacity::Unbounded,
@@ -240,6 +244,7 @@ impl Tuning {
         SiloConfig::builder()
             .response_timeout(self.response_timeout)
             .delivery_attempts(self.delivery_attempts)
+            .frame_limit(self.frame_limit)
             .deliveries_per_task(self.deliveries.0)
             .spawn_timeout(Some(self.deliveries.1))
             .delivery_retry_every(Duration::from_millis(10))

@@ -406,7 +406,7 @@ where
     silo.network().is_none_or(|network| {
         let host = Route::<Api<I, Q>>::host(silo);
         !host
-            .eligible(silo, &network.codec, network.frame(silo))
+            .eligible(silo, &network.codec, silo.config().into())
             .is_empty()
     })
 }

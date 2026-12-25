@@ -78,7 +78,7 @@ impl<B: AsRef<[u8]>> Attempt<B> {
 impl<B> Attempt<B> {
     /// How many bytes [`to_bytes`](Self::to_bytes) adds to the payloads of
     /// `entries` entries. An attempt reaches a grain on another silo only if
-    /// both together are within the cluster's frame limit.
+    /// both together are within the silo's frame limit.
     #[must_use]
     pub const fn added(entries: usize) -> usize {
         ENTRY.saturating_mul(entries).saturating_add(HEAD)
