@@ -707,6 +707,34 @@ pub async fn calls_a_draining_silo_declined_wait_on_silos_hosting_nothing<H: Har
     declined_calls_wait::<H>(binding, Role::Remote, DRAINING_PEER, Left::Nobody).await;
 }
 
+/// Whoever waits, on a silo that drained, for a silo that hosts the grain of
+/// its message hears that there is none as the tasks of its own silo end,
+/// rather than asking what is gone until its deadline.
+pub async fn senders_waiting_out_a_drain_hear_as_their_silo_ends<H: Harness>(binding: H::Binding) {
+    let config = ClusterConfig::builder()
+        .fenced_retry(RESPONSE_TIMEOUT / 10)
+        .build();
+    let (left, right, running) =
+        draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
+    advertised(&binding, Client::new(left)).await;
+    drain_fully(&running).await;
+    let started = binding.now();
+    let counter = GrainId::<CounterApi>::new(6);
+    let sending = Client::new(right).post_local(&counter, Add(1));
+    let ending = async {
+        binding.sleep(RESPONSE_TIMEOUT / 8).await;
+        right.binding.end().await;
+    };
+    let (sent, ()) = join(sending, ending).await;
+    assert!(sent.is_err(), "a silo that ended took a message");
+    let took = binding.now().saturating_sub(started);
+    assert!(took >= RESPONSE_TIMEOUT / 8, "the sender did not wait");
+    assert!(
+        took < RESPONSE_TIMEOUT / 2,
+        "the sender waited for {took:?}"
+    );
+}
+
 /// On a silo that only calls the grain's interface, a call whose frame a
 /// fenced silo declined waits until its deadline when the directory names
 /// a silo that drains once the frame is sent again.

@@ -19,7 +19,7 @@ use crate::clock;
 /// Runs `test` next to the driver of `tasks` until it ends, advancing the
 /// clock whenever both wait.
 pub(crate) fn run<const T: usize>(tasks: Tasks<T>, test: impl Future<Output = ()> + 'static) {
-    run_beside(async move { drive(tasks).await }, test);
+    run_beside(drive(tasks), test);
 }
 
 /// [`run`] with a future of the test's own as the driver.

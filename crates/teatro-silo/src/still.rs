@@ -3,6 +3,7 @@
 use core::future::Future;
 use core::future::Pending;
 use core::future::pending;
+use core::future::ready;
 use core::task::Context;
 use core::task::Poll;
 use core::time::Duration;
@@ -84,5 +85,10 @@ impl Binding for Still {
 
     fn sleep(&self, _: Duration) -> Pending<()> {
         pending()
+    }
+
+    /// It runs no tasks.
+    fn end(&self) -> impl Future<Output = ()> {
+        ready(())
     }
 }

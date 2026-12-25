@@ -381,6 +381,11 @@ impl Binding for Dropping {
     fn sleep(&self, duration: Duration) -> Self::Sleep {
         self.tokio.sleep(duration)
     }
+
+    /// The tasks it tells the test of are the test's to drop.
+    fn end(&self) -> impl Future<Output = ()> {
+        self.tokio.end()
+    }
 }
 
 impl Spawn for Dropping {

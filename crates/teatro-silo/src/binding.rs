@@ -54,6 +54,10 @@
 //!     fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
 //!         self.inner.block(work)
 //!     }
+//!
+//!     async fn end(&self) {
+//!         self.inner.end().await;
+//!     }
 //! }
 //!
 //! impl<B: SpawnLocal> SpawnLocal for Counted<B> {
@@ -86,6 +90,12 @@
 //!   frees its queue as the executor picks them up. One that runs a fixed
 //!   number of tasks at once runs a [`LocalDriver`] in one of them, which has
 //!   no such limit.
+//! - **The end of tasks:** [`end`](Binding::end) drops every task handed to
+//!   this very value and polls none of them again, not even one that the drop
+//!   of another wakes: a grain that saw the rest of its silo go would act on
+//!   it. So look whether the end was asked for before each poll of a task. A
+//!   clone has tasks of its own, which `end` leaves alone. A wrapper that keeps
+//!   tasks itself drops those too, and passes the rest on.
 //! - **Wall clock:** return `None` from `since_epoch` if the binding does not
 //!   know the time. The silo then refuses reminders in a store that outlives
 //!   it. It also refuses messages with a time to live that go through a
@@ -192,6 +202,28 @@ pub trait Binding: 'static {
     fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
         async move { Some(work.run()) }
     }
+
+    /// End the tasks handed to this very value by [`Spawn`] and
+    /// [`SpawnLocal`], each at its next `await`, and complete once all of
+    /// them are dropped.
+    ///
+    /// The end is asked for as the future is first polled. From then on:
+    ///
+    /// - No task is polled again. A poll that is under way on another thread
+    ///   still runs until it next has to wait, and may see that other tasks are
+    ///   gone.
+    /// - A task handed over later never runs: it is handed back or dropped.
+    /// - Dropping the future does not undo it. The tasks end all the same.
+    /// - Work that [`block`](Self::block) began on another thread goes on, as
+    ///   nothing can cancel it, and this does not wait for it.
+    ///
+    /// Asking again is harmless, and waits for the same tasks. A clone of the
+    /// binding has tasks of its own, which go on. Tasks end only while the
+    /// executor runs, so await this where it does, and not in one of the
+    /// tasks that end, which would be dropped as it waits.
+    ///
+    /// A binding that wraps another passes it on.
+    fn end(&self) -> impl Future<Output = ()>;
 }
 
 /// Run activations of grains implementing

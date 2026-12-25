@@ -59,6 +59,7 @@ disallowed-types = [
   { path = "tokio::sync::OnceCell", reason = "use a grain for exclusive state", allow-invalid = true },
   { path = "tokio::sync::watch::Sender", reason = "a shared value; use a grain for state, a channel to signal", allow-invalid = true },
   { path = "tokio::sync::watch::Receiver", reason = "a shared value; use a grain for state, a channel to signal", allow-invalid = true },
+  { path = "tokio_util::sync::PollSemaphore", reason = "use a grain or a bounded channel", allow-invalid = true },
   { path = "embassy_sync::mutex::Mutex", reason = "use a grain for exclusive state", allow-invalid = true },
   { path = "embassy_sync::blocking_mutex::Mutex", reason = "use a grain for exclusive state", allow-invalid = true },
   { path = "embassy_sync::rwlock::RwLock", reason = "use a grain for exclusive state", allow-invalid = true },

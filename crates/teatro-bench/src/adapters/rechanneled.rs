@@ -65,6 +65,10 @@ impl<B: Binding, C: Channels> Binding for Rechanneled<B, C> {
     fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
         self.inner.block(work)
     }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.inner.end()
+    }
 }
 
 impl<B: SpawnLocal, C: Channels> SpawnLocal for Rechanneled<B, C> {

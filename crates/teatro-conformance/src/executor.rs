@@ -18,8 +18,6 @@ use futures_util::future::Either;
 use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
-use futures_util::stream::FuturesUnordered;
-use futures_util::stream::StreamExt as _;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::CallError;
@@ -119,6 +117,7 @@ use super::handing_over;
 use super::hold_the_spawner;
 use super::in_time;
 use super::located_on_right;
+use super::once;
 use super::raw;
 use super::reply_to;
 use super::spawn_gate;
@@ -151,7 +150,9 @@ type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
 /// them, which hands further ones back.
 pub struct Narrow<B: Binding> {
     inner: B,
-    starting: Sender<B, LocalTask>,
+    /// Closed once the executor first ran.
+    starting: Sender<B, ()>,
+    first: LocalDriver<B::Channels>,
     driver: LocalDriver<B::Channels>,
 }
 
@@ -160,6 +161,7 @@ impl<B: Binding + Clone> Clone for Narrow<B> {
         Self {
             inner: self.inner.clone(),
             starting: self.starting.clone(),
+            first: self.first.clone(),
             driver: self.driver.clone(),
         }
     }
@@ -168,6 +170,17 @@ impl<B: Binding + Clone> Clone for Narrow<B> {
 impl<B: Binding> fmt::Debug for Narrow<B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Narrow")
+    }
+}
+
+impl<B: Binding> Narrow<B> {
+    /// Hand over `task`, unless the executor ran before.
+    fn start_with(&self, task: LocalTask) -> Result<(), LocalTask> {
+        if B::Channels::room(&self.starting).is_some() {
+            self.first.spawn(task)
+        } else {
+            Err(task)
+        }
     }
 }
 
@@ -181,18 +194,15 @@ impl<B: Binding + SpawnLocal> Narrow<B> {
     /// it, is dropped once `gone` completes. The tasks handed over before
     /// the executor first ran go on.
     fn until(inner: B, gone: impl Future<Output = ()> + 'static) -> Self {
-        let (starting, mut started) = B::Channels::channel::<LocalTask>(Capacity::Unbounded);
+        let (starting, started) = B::Channels::channel(Capacity::ONE);
+        let (first, started_with) = LocalDriver::new(Capacity::Unbounded);
         let (driver, tasks) = LocalDriver::new(Capacity::from_const(ROOM));
         let running: LocalTask = Box::pin(async move {
-            let first = FuturesUnordered::new();
-            while let Some(task) = B::Channels::try_recv(&mut started) {
-                first.push(task);
-            }
             drop(started);
             let later = async move {
                 select(pin!(tasks.run()), pin!(gone)).await;
             };
-            join(first.collect::<()>(), later).await;
+            join(started_with.run(), later).await;
         });
         assert!(
             inner.spawn_local(running).is_ok(),
@@ -201,6 +211,7 @@ impl<B: Binding + SpawnLocal> Narrow<B> {
         Self {
             inner,
             starting,
+            first,
             driver,
         }
     }
@@ -221,15 +232,21 @@ impl<B: Binding> Binding for Narrow<B> {
     fn since_epoch(&self) -> Option<Duration> {
         self.inner.since_epoch()
     }
+
+    /// The task of `inner` that runs them all goes on for the clones.
+    async fn end(&self) {
+        join(self.first.end(), self.driver.end()).await;
+    }
 }
 
 impl<B: Binding + SpawnLocal> SpawnLocal for Narrow<B> {
     fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
-        B::Channels::try_send(&self.starting, task).or_else(|task| self.driver.spawn(task))
+        self.start_with(task)
+            .or_else(|task| self.driver.spawn(task))
     }
 
     async fn offer_local(&self, task: LocalTask) -> Result<(), LocalTask> {
-        match B::Channels::try_send(&self.starting, task) {
+        match self.start_with(task) {
             Ok(()) => Ok(()),
             Err(task) => self.driver.offer(task).await,
         }
@@ -758,6 +775,10 @@ impl<B: Binding> Binding for Shutting<B> {
     fn since_epoch(&self) -> Option<Duration> {
         self.inner.since_epoch()
     }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.inner.end()
+    }
 }
 
 impl<B: Binding + SpawnLocal> SpawnLocal for Shutting<B> {
@@ -1199,7 +1220,9 @@ pub async fn drivers_queue_waiting_tasks_or_hand_them_back<H: Harness>(_binding:
     assert!(driver.spawn(task(2)).is_err());
     let mut running = Box::pin(tasks.run());
     let waiting = pin!(driver.offer(task(3)));
-    let Either::Left((offered, _)) = select(waiting, &mut running).await;
+    let Either::Left((offered, _)) = select(waiting, &mut running).await else {
+        unreachable!("the runner ended before its driver");
+    };
     assert!(offered.is_ok(), "the runner was there");
     let seen = pin!(async {
         let first = <H::Binding as Binding>::Channels::recv(&mut runs).await;
@@ -1208,13 +1231,323 @@ pub async fn drivers_queue_waiting_tasks_or_hand_them_back<H: Harness>(_binding:
             <H::Binding as Binding>::Channels::recv(&mut runs).await,
         )
     });
-    let Either::Left((seen, _)) = select(seen, &mut running).await;
+    let Either::Left((seen, _)) = select(seen, &mut running).await else {
+        unreachable!("the runner ended before its driver");
+    };
     assert_eq!(seen, (Some(1), Some(3)));
 
     assert!(driver.spawn(task(4)).is_ok());
     let leaving = async move { drop(running) };
     let (offered, ()) = join(driver.offer(task(5)), leaving).await;
     assert!(offered.is_err(), "a runner that is gone took a task");
+}
+
+/// Reports `number` once dropped, as the task that holds it is.
+struct Dropped<B: Binding> {
+    told: Sender<B, u32>,
+    number: u32,
+}
+
+impl<B: Binding> Drop for Dropped<B> {
+    fn drop(&mut self) {
+        let _test_gone = B::Channels::try_send(&self.told, self.number);
+    }
+}
+
+/// What the tasks of a scenario tell the test: which of them ran again, and
+/// which were dropped.
+struct Watch<B: Binding> {
+    ran: Sender<B, u32>,
+    runs: Receiver<B, u32>,
+    told: Sender<B, u32>,
+    drops: Receiver<B, u32>,
+}
+
+impl<B: Binding> Watch<B> {
+    fn new() -> Self {
+        let (ran, runs) = B::Channels::channel(Capacity::Unbounded);
+        let (told, drops) = B::Channels::channel(Capacity::Unbounded);
+        Self {
+            ran,
+            runs,
+            told,
+            drops,
+        }
+    }
+
+    /// A task that says `number` as it starts and at each value it receives,
+    /// and once the other end of `wakes` is gone, and never ends. It drops
+    /// `held` with itself.
+    fn task(
+        &self,
+        number: u32,
+        mut wakes: Receiver<B, ()>,
+        held: impl Sized + 'static,
+    ) -> LocalTask {
+        let ran = self.ran.clone();
+        let dropped = Dropped::<B> {
+            told: self.told.clone(),
+            number,
+        };
+        Box::pin(async move {
+            let _dropped_with_it = (dropped, held);
+            let _test_gone = B::Channels::try_send(&ran, number);
+            while B::Channels::recv(&mut wakes).await.is_some() {
+                let _test_gone = B::Channels::try_send(&ran, number);
+            }
+            let _test_gone = B::Channels::try_send(&ran, number);
+            pending::<()>().await;
+        })
+    }
+
+    /// A [`task`](Self::task), and what wakes it.
+    fn woken(&self, number: u32) -> (Sender<B, ()>, LocalTask) {
+        let (wake, wakes) = B::Channels::channel(Capacity::ONE);
+        let task = self.task(number, wakes, ());
+        (wake, task)
+    }
+
+    /// Wait until task `number` ran.
+    async fn ran(&mut self, number: u32) {
+        assert_eq!(B::Channels::recv(&mut self.runs).await, Some(number));
+    }
+
+    /// The tasks dropped by now, in order.
+    fn dropped(&mut self) -> Vec<u32> {
+        let mut dropped: Vec<_> = from_fn(|| B::Channels::try_recv(&mut self.drops)).collect();
+        dropped.sort_unstable();
+        dropped
+    }
+
+    /// The tasks that ran since this was last asked.
+    fn runs(&mut self) -> Vec<u32> {
+        from_fn(|| B::Channels::try_recv(&mut self.runs)).collect()
+    }
+}
+
+/// The end of a binding's tasks drops those that would never end, those that
+/// did not start yet included, before it completes.
+pub async fn ended_bindings_drop_tasks_that_never_end<H: Harness>(binding: H::Binding) {
+    let mut watch = Watch::<H::Binding>::new();
+    let (_wake, first) = watch.woken(1);
+    assert!(binding.spawn_local(first).is_ok());
+    watch.ran(1).await;
+    let (_wake, second) = watch.woken(2);
+    assert!(binding.offer_local(second).await.is_ok());
+    in_time(&binding, "ending the tasks", binding.end()).await;
+    assert_eq!(watch.dropped(), [1, 2]);
+    assert_eq!(watch.runs(), [], "a task ran after its end");
+}
+
+/// A task that the drop of another wakes does not run again: each of these
+/// waits for a channel whose other end the one before it holds.
+pub async fn tasks_woken_by_the_drop_of_another_do_not_run_again<H: Harness>(binding: H::Binding) {
+    const RING: u32 = 8;
+    let mut watch = Watch::<H::Binding>::new();
+    let (first, mut wakes) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let mut first = Some(first);
+    for number in 0..RING {
+        let (wake, next) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+        let wake = if number + 1 == RING {
+            first.take()
+        } else {
+            Some(wake)
+        };
+        let task = watch.task(number, wakes, wake);
+        wakes = next;
+        assert!(binding.spawn_local(task).is_ok());
+        watch.ran(number).await;
+    }
+    in_time(&binding, "ending the tasks", binding.end()).await;
+    assert_eq!(watch.runs(), [], "a task saw another go");
+    assert_eq!(watch.dropped(), Vec::from_iter(0..RING));
+}
+
+/// A task that is due to run as the end is asked for does not run any more,
+/// also where a task that runs just before it asks.
+pub async fn tasks_due_as_their_end_is_asked_do_not_run_again<H: Harness>(binding: H::Binding) {
+    let mut watch = Watch::<H::Binding>::new();
+    let asking = binding.clone();
+    let (ask, mut asked) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let (ended, mut ends) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let (wake, task) = watch.woken(1);
+    let (hand, mut handed) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let asks: LocalTask = Box::pin(async move {
+        let binding: Option<H::Binding> =
+            <H::Binding as Binding>::Channels::recv(&mut handed).await;
+        let _go = <H::Binding as Binding>::Channels::recv(&mut asked).await;
+        let _woken = <H::Binding as Binding>::Channels::try_send(&wake, ());
+        if let Some(binding) = binding {
+            binding.end().await;
+        }
+        let _test_gone = <H::Binding as Binding>::Channels::try_send(&ended, ());
+        pending::<()>().await;
+    });
+    assert!(asking.spawn_local(asks).is_ok());
+    let ending = binding.clone();
+    assert!(ending.spawn_local(task).is_ok());
+    watch.ran(1).await;
+    assert!(<H::Binding as Binding>::Channels::try_send(&hand, ending).is_ok());
+    assert!(<H::Binding as Binding>::Channels::try_send(&ask, ()).is_ok());
+    let ends = <H::Binding as Binding>::Channels::recv(&mut ends);
+    assert_eq!(in_time(&binding, "ending the task", ends).await, Some(()));
+    assert_eq!(watch.runs(), [], "a task ran after its end");
+    assert_eq!(watch.dropped(), [1]);
+}
+
+/// The end of a binding's tasks leaves those of its clones, which go on
+/// taking others, and so does the drop of a clone leave its own.
+pub async fn tasks_of_other_clones_go_on<H: Harness>(binding: H::Binding) {
+    let mut watch = Watch::<H::Binding>::new();
+    let (ending, other, leaving) = (binding.clone(), binding.clone(), binding.clone());
+    let mut wakes = Vec::new();
+    for (number, binding) in [(1, &ending), (2, &other), (3, &leaving)] {
+        let (wake, task) = watch.woken(number);
+        wakes.push(wake);
+        assert!(binding.spawn_local(task).is_ok());
+        watch.ran(number).await;
+    }
+    drop(leaving);
+    in_time(&binding, "ending the tasks", ending.end()).await;
+    assert_eq!(watch.dropped(), [1]);
+    for (number, wake) in (1..).zip(&wakes).skip(1) {
+        assert!(<H::Binding as Binding>::Channels::try_send(wake, ()).is_ok());
+        in_time(&binding, "a task that goes on", watch.ran(number)).await;
+    }
+    let (_wake, task) = watch.woken(4);
+    assert!(other.spawn_local(task).is_ok());
+    in_time(&binding, "a task handed over later", watch.ran(4)).await;
+}
+
+/// A task handed over after the end never runs, and is dropped.
+pub async fn tasks_handed_over_after_the_end_never_run<H: Harness>(binding: H::Binding) {
+    let mut watch = Watch::<H::Binding>::new();
+    let ending = binding.clone();
+    in_time(&binding, "ending no task", ending.end()).await;
+    let (_wake, task) = watch.woken(1);
+    drop(ending.spawn_local(task));
+    let (_wake, task) = watch.woken(2);
+    let offered = in_time(&binding, "offering a task", ending.offer_local(task)).await;
+    drop(offered);
+    binding.sleep(Duration::from_millis(5)).await;
+    assert_eq!(watch.runs(), [], "a task ran after its end");
+    assert_eq!(watch.dropped(), [1, 2]);
+}
+
+/// The end may be asked for twice, at once and later, and whoever asks and
+/// then does not wait has not taken it back.
+pub async fn ends_asked_for_twice_or_not_waited_for_hold<H: Harness>(binding: H::Binding) {
+    let mut watch = Watch::<H::Binding>::new();
+    let twice = binding.clone();
+    let (_wake, task) = watch.woken(1);
+    assert!(twice.spawn_local(task).is_ok());
+    watch.ran(1).await;
+    in_time(&binding, "ending twice", join(twice.end(), twice.end())).await;
+    assert_eq!(watch.dropped(), [1]);
+    in_time(&binding, "ending again", twice.end()).await;
+
+    let once_only = binding.clone();
+    let (wake, task) = watch.woken(2);
+    assert!(once_only.spawn_local(task).is_ok());
+    watch.ran(2).await;
+    assert!(once(&mut pin!(once_only.end())).await.is_pending());
+    let _gone = <H::Binding as Binding>::Channels::try_send(&wake, ());
+    let dropped = <H::Binding as Binding>::Channels::recv(&mut watch.drops);
+    assert_eq!(in_time(&binding, "a drop", dropped).await, Some(2));
+    assert_eq!(watch.runs(), [], "a task ran after its end");
+}
+
+/// Tasks end although the queue of their [`LocalDriver`] has no room to say
+/// so, and none runs meanwhile, neither one that is due nor one still queued.
+pub async fn drivers_end_tasks_while_their_queue_is_full<H: Harness>(_binding: H::Binding) {
+    let mut watch = Watch::<H::Binding>::new();
+    let (driver, tasks) = LocalDriver::<<H::Binding as Binding>::Channels>::new(Capacity::ONE);
+    let mut running = Box::pin(tasks.run());
+    let (wake, running_task) = watch.woken(1);
+    assert!(driver.spawn(running_task).is_ok());
+    assert!(once(&mut running).await.is_pending());
+    assert_eq!(watch.runs(), [1]);
+    let (_wake, queued) = watch.woken(2);
+    assert!(driver.spawn(queued).is_ok());
+    let (_wake, turned_away) = watch.woken(3);
+    assert!(driver.spawn(turned_away).is_err(), "the queue has room");
+    assert_eq!(watch.dropped(), [3]);
+    assert!(<H::Binding as Binding>::Channels::try_send(&wake, ()).is_ok());
+    {
+        let mut end = pin!(driver.end());
+        assert!(once(&mut end).await.is_pending());
+        // Nobody else has the driver, so its runner ends as well.
+        assert!(once(&mut running).await.is_ready());
+        assert_eq!(watch.runs(), [], "a task ran after its end");
+        assert_eq!(watch.dropped(), [1, 2]);
+        drop(running);
+        assert!(once(&mut end).await.is_ready());
+    }
+    let (_wake, late) = watch.woken(4);
+    assert!(
+        driver.spawn(late).is_err(),
+        "a runner that is gone took a task"
+    );
+}
+
+/// A [`LocalDriver`] dropped while another may hand over a task takes no room
+/// in their queue, which that one may have been promised.
+pub fn dropped_drivers_take_no_room_from_others<H: Harness>(
+    _binding: H::Binding,
+) -> impl Future<Output = ()> {
+    let watch = Watch::<H::Binding>::new();
+    let (driver, _tasks) = LocalDriver::<<H::Binding as Binding>::Channels>::new(Capacity::ONE);
+    drop(driver.clone());
+    let (_wake, task) = watch.woken(1);
+    assert!(driver.spawn(task).is_ok(), "the queue has no room");
+    ready(())
+}
+
+/// The runner of [`LocalDriver`]s goes on while one of them may hand it a
+/// task or has one that runs, and ends as the last is dropped, which wakes it.
+pub async fn runners_end_with_their_last_driver<H: Harness>(binding: H::Binding) {
+    let mut watch = Watch::<H::Binding>::new();
+    let (first, tasks) = LocalDriver::<<H::Binding as Binding>::Channels>::new(Capacity::ONE);
+    let (second, third) = (first.clone(), first.clone());
+    let (over, mut overs) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let running: LocalTask = Box::pin(async move {
+        tasks.run().await;
+        let _test_gone = <H::Binding as Binding>::Channels::try_send(&over, ());
+    });
+    assert!(binding.spawn_local(running).is_ok());
+    let (finish, mut finished) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::ONE);
+    let short: LocalTask = Box::pin(async move {
+        let _finish = <H::Binding as Binding>::Channels::recv(&mut finished).await;
+    });
+    assert!(third.offer(short).await.is_ok());
+    in_time(&binding, "ending no task", first.end()).await;
+    let (_wake, task) = watch.woken(1);
+    assert!(second.offer(task).await.is_ok());
+    in_time(&binding, "a task of another driver", watch.ran(1)).await;
+    in_time(&binding, "ending a task", second.end()).await;
+    drop(third);
+    binding.sleep(Duration::from_millis(5)).await;
+    let early = <H::Binding as Binding>::Channels::try_recv(&mut overs);
+    assert_eq!(early, None, "the runner left a task");
+    drop(finish);
+    let over = <H::Binding as Binding>::Channels::recv(&mut overs);
+    assert_eq!(in_time(&binding, "the runner's end", over).await, Some(()));
+
+    let (last, tasks) = LocalDriver::<<H::Binding as Binding>::Channels>::new(Capacity::ONE);
+    let (over, mut overs) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
+    let running: LocalTask = Box::pin(async move {
+        tasks.run().await;
+        let _test_gone = <H::Binding as Binding>::Channels::try_send(&over, ());
+    });
+    assert!(binding.spawn_local(running).is_ok());
+    let ended = last.clone();
+    in_time(&binding, "ending no task", ended.end()).await;
+    binding.sleep(Duration::from_millis(5)).await;
+    let early = <H::Binding as Binding>::Channels::try_recv(&mut overs);
+    assert_eq!(early, None, "the runner left a driver");
+    drop(last);
+    let over = <H::Binding as Binding>::Channels::recv(&mut overs);
+    assert_eq!(in_time(&binding, "the runner's end", over).await, Some(()));
 }
 
 /// Where the test of a [`crowded`] cluster steers the spawner of `RIGHT`:

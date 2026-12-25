@@ -14,8 +14,8 @@ use teatro_embassy::drive;
 // An embassy task is allocated statically, so there is no task for each
 // activation: this one runs every activation of the silo.
 #[embassy_executor::task]
-async fn silo(tasks: Tasks) -> ! {
-    drive(tasks).await
+async fn silo(tasks: Tasks) {
+    drive(tasks).await;
 }
 
 #[embassy_executor::task]

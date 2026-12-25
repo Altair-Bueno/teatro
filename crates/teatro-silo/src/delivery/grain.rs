@@ -1,5 +1,6 @@
 //! Delivery to a grain of this silo.
 
+use core::future::Future;
 use core::hash::Hash;
 use core::time::Duration;
 
@@ -11,7 +12,7 @@ use crate::activator::Evict;
 use crate::activator::Resolve;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
-use crate::binding::Channels as _;
+use crate::binding::Channels;
 use crate::binding::Route;
 use crate::binding::Silo;
 use crate::cluster::Loss;
@@ -72,6 +73,19 @@ impl<F> Delivery<F> {
         });
         asked.await.ok()?;
         recv_until(silo, &mut resolution, until).await
+    }
+
+    /// Wait before asking `activator` again, but not past `until`; whether it
+    /// may still answer then. One that is gone, as once the tasks of this silo
+    /// ended, is not waited for: without them a sleep may end at once, and the
+    /// caller would ask over and over.
+    fn wait_to_ask<S: Silo, T: 'static>(
+        silo: &'static S,
+        activator: &<ChannelsOf<S> as Channels>::Sender<T>,
+        until: Duration,
+    ) -> impl Future<Output = bool> + use<F, S, T> {
+        let answers = ChannelsOf::<S>::room(activator).is_some();
+        async move { answers && wait_out(silo, Duration::ZERO, until).await }
     }
 
     /// Wait, on a silo that drains, until some silo hosts the grain
@@ -289,7 +303,7 @@ impl<F> Delivery<F> {
                     if patience != Patience::Wait {
                         return Err(Refusal::Fenced(Duration::ZERO, key, value));
                     }
-                    if !wait_out(silo, Duration::ZERO, until).await {
+                    if !Self::wait_to_ask(silo, &activator, until).await {
                         return Err(Refusal::kept(*kept, key, value));
                     }
                     fresh = true;

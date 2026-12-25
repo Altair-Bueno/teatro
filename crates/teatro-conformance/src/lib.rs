@@ -124,6 +124,7 @@ pub use drains::last_host::senders_to_a_last_host_that_crashed_while_draining_fa
 pub use drains::last_host::senders_to_grains_nothing_ever_hosted_fail_at_once;
 pub use drains::last_host::senders_to_grains_whose_key_fits_no_frame_fail_at_once;
 pub use drains::last_host::senders_waiting_out_a_drain_fail_only_at_the_deadline;
+pub use drains::last_host::senders_waiting_out_a_drain_hear_as_their_silo_ends;
 use drains::last_host::told_of_a_drain;
 use drains::one_silo::counters;
 use drains::one_silo::drainable;

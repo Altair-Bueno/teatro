@@ -109,6 +109,7 @@ time = { version = "0.3", default-features = false }
 tokio-rustls = { version = "0.26.6", default-features = false }
 tokio = { version = "1.54.2", default-features = false }
 tokio-stream = { version = "0.1.17", default-features = false }
+tokio-util = { version = "0.7.20", default-features = false }
 tonic = { version = "0.14.10", default-features = false }
 tonic-health = { version = "0.14.10", default-features = false }
 tonic-prost = { version = "0.14.10", default-features = false }

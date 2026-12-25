@@ -506,6 +506,10 @@ impl Binding for Lagging {
     fn sleep(&self, duration: Duration) -> Self::Sleep {
         self.0.sleep(duration + Duration::from_secs(1))
     }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.0.end()
+    }
 }
 
 /// A server that takes connections and never answers is a slow answer, not

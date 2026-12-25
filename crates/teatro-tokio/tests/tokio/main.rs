@@ -9,6 +9,7 @@ mod cluster;
 mod crashes;
 mod described;
 mod directory;
+mod ends;
 mod epoch;
 mod reminders;
 mod seed;

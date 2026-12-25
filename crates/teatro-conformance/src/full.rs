@@ -326,6 +326,11 @@ impl<B: Binding> Binding for Stepped<B> {
     fn sleep(&self, duration: Duration) -> B::Sleep {
         self.inner.sleep(duration)
     }
+
+    /// The tasks the test takes are the test's to run or drop.
+    fn end(&self) -> impl Future<Output = ()> {
+        self.inner.end()
+    }
 }
 
 impl<B: Binding + SpawnLocal> SpawnLocal for Stepped<B> {
@@ -809,6 +814,10 @@ impl<B: Binding> Binding for Crowding<B> {
 
     fn since_epoch(&self) -> Option<Duration> {
         self.inner.since_epoch()
+    }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.inner.end()
     }
 }
 

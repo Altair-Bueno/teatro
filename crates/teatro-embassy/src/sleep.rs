@@ -43,6 +43,9 @@ struct Asks {
     /// keeps it, as embassy's run it while they are borrowed, and it may poll
     /// the driving task at once.
     driver: Option<Waker>,
+    /// Whether the [`Sleepers`] are gone. They wake the sleeps while they still
+    /// hold this, and a waker may poll its sleep at once.
+    over: bool,
 }
 
 /// Makes the sleeps of one binding.
@@ -80,10 +83,17 @@ impl Sleeps {
             driver.wake();
         }
     }
+
+    /// Whether the [`Sleepers`] are gone, so that nobody would end a sleep.
+    fn is_over(&self) -> bool {
+        let asks = self.0.upgrade();
+        asks.is_none_or(|asks| asks.with(|asks| asks.over) == Some(true))
+    }
 }
 
 /// Ends at an instant of embassy's clock, once the task running
-/// [`drive`](crate::drive) wakes it; see [Sleeping](crate#sleeping).
+/// [`drive`](crate::drive) wakes it, or at once when that task is over; see
+/// [Sleeping](crate#sleeping).
 #[must_use = "futures do nothing unless polled"]
 pub struct Sleep {
     at: Instant,
@@ -107,6 +117,9 @@ impl Future for Sleep {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let Self { at, sleeps, asked } = self.get_mut();
         if *at <= Instant::now() {
+            return Poll::Ready(());
+        }
+        if sleeps.is_over() {
             return Poll::Ready(());
         }
         let last = asked.as_ref();
@@ -135,6 +148,22 @@ pub(crate) struct Sleepers {
     /// How many may wait before the dropped ones among them are forgotten.
     room: usize,
     timer: Option<(Instant, Timer)>,
+}
+
+/// Ends the sleeps that wait: each finds that it is over once it is woken.
+impl Drop for Sleepers {
+    fn drop(&mut self) {
+        let asked = self.asks.with(|asks| {
+            asks.over = true;
+            mem::take(&mut asks.asked)
+        });
+        for asked in asked.into_iter().flatten() {
+            asked.waker.wake();
+        }
+        while let Some((_, (waker, _))) = self.waiting.pop_first() {
+            waker.wake();
+        }
+    }
 }
 
 impl Sleepers {

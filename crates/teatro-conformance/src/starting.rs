@@ -75,6 +75,10 @@ impl<B: Binding> Binding for Rationed<B> {
     fn since_epoch(&self) -> Option<Duration> {
         self.inner.since_epoch()
     }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.inner.end()
+    }
 }
 
 impl<B: SpawnLocal> SpawnLocal for Rationed<B> {

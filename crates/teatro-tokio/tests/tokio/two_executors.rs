@@ -123,6 +123,11 @@ impl Binding for Cores {
     fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
         self.0.block(work)
     }
+
+    /// The tasks on the [`LocalSet`] are the test's, and go with that set.
+    fn end(&self) -> impl Future<Output = ()> {
+        self.0.end()
+    }
 }
 
 impl Spawn for Cores {

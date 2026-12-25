@@ -9,6 +9,7 @@ mod channels;
 #[path = "../harness/clock.rs"]
 mod clock;
 mod described;
+mod ends;
 #[path = "../harness/pool.rs"]
 mod pool;
 mod primitives;

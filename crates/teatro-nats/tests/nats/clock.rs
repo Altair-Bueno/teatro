@@ -91,6 +91,11 @@ impl Binding for Stepped {
         self.ticks.send(Tick::Sleep(duration, wake)).unwrap();
         Box::pin(async move { woken.await.unwrap() })
     }
+
+    /// It runs no tasks.
+    fn end(&self) -> impl Future<Output = ()> {
+        core::future::ready(())
+    }
 }
 
 /// The pauses before refused writes are sent again, as the test sees them.

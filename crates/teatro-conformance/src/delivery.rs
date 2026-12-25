@@ -78,6 +78,10 @@ impl<B: Binding> Binding for Refusing<B> {
     fn since_epoch(&self) -> Option<Duration> {
         self.inner.since_epoch()
     }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.inner.end()
+    }
 }
 
 impl<B: Binding + SpawnLocal> SpawnLocal for Refusing<B> {

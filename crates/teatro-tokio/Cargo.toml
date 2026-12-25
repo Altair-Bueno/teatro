@@ -18,7 +18,9 @@ teatro = { workspace = true }
 teatro-silo = { workspace = true }
 derive-where = { workspace = true }
 getrandom = { workspace = true }
+pin-project-lite = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio-util = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 teatro = { workspace = true, features = ["serde"] }

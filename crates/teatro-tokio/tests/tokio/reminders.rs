@@ -445,6 +445,10 @@ impl Binding for Lagging {
     fn since_epoch(&self) -> Option<Duration> {
         self.inner.since_epoch()
     }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.inner.end()
+    }
 }
 
 impl Spawn for Lagging {

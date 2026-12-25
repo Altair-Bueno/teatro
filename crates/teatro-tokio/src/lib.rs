@@ -174,6 +174,7 @@
 extern crate alloc;
 
 mod channels;
+mod tasks;
 
 use alloc::rc::Rc;
 use core::future::Future;
@@ -183,6 +184,7 @@ use std::time::UNIX_EPOCH;
 
 pub use channels::MAX_BOUNDED;
 pub use channels::TokioChannels;
+use tasks::Tasks;
 use teatro::system::Work;
 use teatro::system::Worked;
 use teatro_silo::Binding;
@@ -292,11 +294,16 @@ impl Clock {
 
 /// Runs activations as tasks of a tokio runtime, on any of its threads.
 ///
+/// Clones share the runtime, but each has tasks of its own, so the
+/// [end](Binding::end) of one silo's tasks leaves those of the silos that were
+/// given another clone.
+///
 /// Its runtime must have its timer enabled: tokio panics when a sleep is
 /// created on a runtime without one.
 #[derive(Debug, Clone)]
 pub struct Tokio {
     clock: Clock,
+    tasks: Tasks,
 }
 
 impl Tokio {
@@ -305,6 +312,7 @@ impl Tokio {
     pub fn new(handle: Handle) -> Self {
         Self {
             clock: Clock::new(handle),
+            tasks: Tasks::new(),
         }
     }
 
@@ -324,6 +332,7 @@ impl Tokio {
     pub fn with_since_epoch(self, since_epoch: Duration) -> Self {
         Self {
             clock: self.clock.with_since_epoch(since_epoch),
+            ..self
         }
     }
 
@@ -333,7 +342,8 @@ impl Tokio {
         &self.clock.handle
     }
 
-    /// Spawn `future` on the runtime, returning its handle.
+    /// Spawn `future` on the runtime, returning its handle. It is the
+    /// caller's: [`end`](Binding::end) leaves it alone.
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
@@ -373,6 +383,10 @@ impl Binding for Tokio {
     fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
         block(self.clock.handle.clone(), work)
     }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.tasks.end()
+    }
 }
 
 impl Threading for Tokio {
@@ -381,7 +395,7 @@ impl Threading for Tokio {
 
 impl Spawn for Tokio {
     fn spawn(&self, task: SendTask) -> Result<(), SendTask> {
-        let _detached = self.clock.handle.spawn(task);
+        let _detached = self.clock.handle.spawn(self.tasks.hold(task)?);
         Ok(())
     }
 
@@ -398,13 +412,18 @@ async fn block(runtime: Handle, work: Work) -> Option<Worked> {
 /// that drives it with [`run_until`](Self::run_until).
 ///
 /// Activations spawned while the set is not driven wait for the next
-/// [`run_until`](Self::run_until). Clones share the set. Its runtime must
-/// have its timer enabled: tokio panics when a sleep is created on a runtime
-/// without one.
+/// [`run_until`](Self::run_until). Its runtime must have its timer enabled:
+/// tokio panics when a sleep is created on a runtime without one.
+///
+/// Clones share the set, but each has tasks of its own, so the
+/// [end](Binding::end) of one silo's tasks leaves those of the silos that were
+/// given another clone. Await that end inside [`run_until`](Self::run_until),
+/// as the tasks are dropped only while the set is driven.
 #[derive(Debug, Clone)]
 pub struct TokioLocal {
     clock: Clock,
     set: Rc<LocalSet>,
+    tasks: Tasks,
 }
 
 impl TokioLocal {
@@ -415,6 +434,7 @@ impl TokioLocal {
         Self {
             clock: Clock::new(handle),
             set: Rc::new(LocalSet::new()),
+            tasks: Tasks::new(),
         }
     }
 
@@ -451,7 +471,8 @@ impl TokioLocal {
         &self.set
     }
 
-    /// Spawn `future` on the set, returning its handle.
+    /// Spawn `future` on the set, returning its handle. It is the caller's:
+    /// [`end`](Binding::end) leaves it alone.
     pub fn spawn_local<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + 'static,
@@ -501,6 +522,10 @@ impl Binding for TokioLocal {
     fn block(&self, work: Work) -> impl Future<Output = Option<Worked>> + Send {
         block(self.clock.handle.clone(), work)
     }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.tasks.end()
+    }
 }
 
 impl Threading for TokioLocal {
@@ -509,7 +534,7 @@ impl Threading for TokioLocal {
 
 impl SpawnLocal for TokioLocal {
     fn spawn_local(&self, task: LocalTask) -> Result<(), LocalTask> {
-        let _detached = self.set.spawn_local(task);
+        let _detached = self.set.spawn_local(self.tasks.hold(task)?);
         Ok(())
     }
 

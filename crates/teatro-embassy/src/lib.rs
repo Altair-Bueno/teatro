@@ -10,7 +10,8 @@
 //! - **One task runs every grain.** Embassy tasks are allocated statically, so
 //!   a silo cannot spawn one for each activation. The binding queues
 //!   activations to its [`Tasks`], and one embassy task runs them all with
-//!   [`drive`].
+//!   [`drive`], which returns once the tasks of the binding and of each clone
+//!   [ended](Binding::end).
 //! - **Nothing is `Send`.** The binding counts references with
 //!   [`Rc`](alloc::rc::Rc) and uses no atomics: the silo, its clients and the
 //!   driving task stay on one executor. Grains implement
@@ -116,8 +117,8 @@
 //!
 //! // Runs every grain of the silo.
 //! #[embassy_executor::task]
-//! async fn silo(tasks: Tasks) -> ! {
-//!     drive(tasks).await
+//! async fn silo(tasks: Tasks) {
+//!     drive(tasks).await;
 //! }
 //!
 //! #[embassy_executor::task]
@@ -180,7 +181,8 @@
 //! bounded by the allocator only.
 //!
 //! - Sleeps end only while [`drive`] runs. Those polled before it starts end
-//!   once it does, and none ends after its [`Tasks`] are dropped.
+//!   once it does. Once it returned, or its [`Tasks`] are dropped, nobody is
+//!   left to wake a sleep, so each ends at once, before its time.
 //! - No sleep waits for another: the driving task takes in all that started
 //!   since its last turn at once.
 //! - That one timer works with embassy's integrated timer queue if an embassy
@@ -319,7 +321,9 @@ impl<const T: usize> fmt::Debug for Tasks<T> {
 /// See [Capacity](crate#capacity).
 ///
 /// Activations are queued to the binding's [`Tasks`], which one embassy task
-/// runs with [`drive`]. Clones of the binding share them.
+/// runs with [`drive`]. Clones of the binding share them, but each has
+/// activations of its own, so the [end](Binding::end) of one silo's leaves
+/// those of the silos that were given another clone.
 ///
 /// `N` is at least 3, since the silo's clock steers its sleeper over a channel
 /// of three, so a binding with less does not build:
@@ -409,6 +413,10 @@ impl<const N: usize, const T: usize> Binding for Embassy<N, T> {
         let (since_epoch, read) = self.epoch?;
         since_epoch.checked_add(elapsed(read))
     }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.driver.end()
+    }
 }
 
 impl<const N: usize, const T: usize> Threading for Embassy<N, T> {
@@ -425,20 +433,25 @@ impl<const N: usize, const T: usize> SpawnLocal for Embassy<N, T> {
     }
 }
 
-/// Runs every activation queued to `tasks` and wakes their sleeps, forever.
-/// Await it from the one embassy task dedicated to the silo.
-pub async fn drive<const T: usize>(tasks: Tasks<T>) -> ! {
+/// Runs every activation queued to `tasks` and wakes their sleeps, until no
+/// other can be queued: each clone of the binding [ended](Binding::end) its
+/// tasks, or was dropped and its tasks are over.
+///
+/// Await it from the one embassy task dedicated to the silo. Once that
+/// returns, it can be spawned again, with the [`Tasks`] of a new
+/// [`Embassy`].
+pub async fn drive<const T: usize>(tasks: Tasks<T>) {
     let Tasks {
         activations,
         mut sleepers,
     } = tasks;
     let mut activations = pin!(activations.run());
-    let ended = poll_fn(|cx| {
+    poll_fn(|cx| {
         let ended = activations.as_mut().poll(cx);
         sleepers.poll(cx);
         ended
-    });
-    match ended.await {}
+    })
+    .await;
 }
 
 /// The instant `after` past `from`, rounded up to the next tick; the end of

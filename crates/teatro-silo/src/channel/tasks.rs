@@ -594,6 +594,11 @@ mod tests {
         fn sleep(&self, _: Duration) -> Nap {
             Nap(false)
         }
+
+        /// It runs no tasks.
+        fn end(&self) -> impl Future<Output = ()> {
+            core::future::ready(())
+        }
     }
 
     struct Probe {

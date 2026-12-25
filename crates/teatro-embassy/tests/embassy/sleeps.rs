@@ -18,6 +18,7 @@ use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 
 use embassy_time::Timer;
+use futures_util::FutureExt as _;
 use futures_util::future::Either;
 use futures_util::future::join_all;
 use futures_util::future::select;
@@ -26,6 +27,7 @@ use futures_util::task::waker;
 use send_wrapper::SendWrapper;
 use teatro_embassy::Embassy;
 use teatro_embassy::EmbassyChannels;
+use teatro_embassy::Sleep;
 use teatro_embassy::drive;
 use teatro_silo::Binding as _;
 use teatro_silo::Capacity;
@@ -52,7 +54,7 @@ where
     let mut driving = Box::pin(drive(tasks));
     let counted = poll_fn(move |cx| {
         let _ended = polled.send(());
-        driving.as_mut().poll(cx).map(|never| match never {})
+        driving.as_mut().poll(cx)
     });
     pool::run_beside(counted, test(binding));
     polls.try_iter().count()
@@ -286,6 +288,32 @@ fn a_sleep_that_asks_while_another_is_woken_wakes_the_driving_task() {
     assert_eq!(woken.try_iter().count(), 1);
 }
 
+/// Whether the driving task took them in or not.
+#[test]
+fn sleeps_polled_as_they_are_woken_end_with_the_tasks_of_their_silo() {
+    let (binding, tasks) = Small::new();
+    let mut driving = Box::pin(drive(tasks));
+    let (ended, ends) = mpsc::channel();
+    for driven in [true, false] {
+        let (keep, kept) = mpsc::channel();
+        let ended = ended.clone();
+        let poll = move || {
+            let mut sleep: Pin<Box<Sleep>> = kept.try_recv().unwrap();
+            let polled = sleep.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+            ended.send(polled.is_ready()).unwrap();
+        };
+        let polling = Waker::from(Arc::new(OnWake(SendWrapper::new(Box::new(poll)))));
+        let mut sleep = Box::pin(binding.sleep(LONG));
+        poll_once(&mut sleep, &polling);
+        keep.send(sleep).unwrap();
+        if driven {
+            poll_once(&mut driving, Waker::noop());
+        }
+    }
+    drop(driving);
+    assert_eq!(ends.try_iter().collect::<Vec<_>>(), [true, true]);
+}
+
 /// It asks as the waker of a dropped sleep is forgotten, which the driving task
 /// does while it takes in others.
 #[test]
@@ -358,14 +386,13 @@ fn a_driving_task_that_runs_inside_its_wake_takes_in_the_sleep_that_woke_it() {
 }
 
 #[test]
-fn sleeps_that_asked_are_freed_with_the_tasks_and_later_ones_at_once() {
+fn sleeps_that_asked_are_freed_with_the_tasks_and_later_ones_end_at_once() {
     let (binding, tasks) = Small::new();
     let asked = poll_elsewhere(binding.sleep(LONG));
     assert!(asked.try_recv().is_err(), "it waits for the driving task");
     drop(tasks);
     assert_eq!(asked.try_recv(), Ok(()));
-    let late = poll_elsewhere(binding.sleep(LONG));
-    assert_eq!(late.try_recv(), Ok(()));
+    assert_eq!(binding.sleep(LONG).now_or_never(), Some(()));
 }
 
 /// A sleep polled before the driving task first runs ends once it does.

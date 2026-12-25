@@ -153,6 +153,10 @@ impl<B: Binding> Binding for Mortal<B> {
     fn since_epoch(&self) -> Option<Duration> {
         self.wall.map(|began| began + self.binding.now())
     }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.driver.end()
+    }
 }
 
 impl<B: Binding> SpawnLocal for Mortal<B> {

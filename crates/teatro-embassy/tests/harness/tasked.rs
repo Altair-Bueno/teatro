@@ -32,8 +32,8 @@ use crate::clock;
 const SUITE_CAPACITY: usize = 96;
 
 #[embassy_executor::task(pool_size = 64)]
-async fn silo(tasks: Tasks<SUITE_CAPACITY>) -> ! {
-    drive(tasks).await
+async fn silo(tasks: Tasks<SUITE_CAPACITY>) {
+    drive(tasks).await;
 }
 
 #[embassy_executor::task(pool_size = 64)]

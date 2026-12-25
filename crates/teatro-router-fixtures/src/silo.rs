@@ -259,6 +259,11 @@ impl Binding for Timed {
             }
         })
     }
+
+    /// The late tasks are the test's to run or drop.
+    fn end(&self) -> impl Future<Output = ()> {
+        self.tokio.end()
+    }
 }
 
 impl Spawn for Timed {

@@ -116,6 +116,7 @@ use super::RESPONSE_TIMEOUT;
 use super::Role;
 use super::Tap;
 use super::ended_within;
+use super::in_time;
 use super::started;
 
 pub mod clocks;
@@ -2071,6 +2072,23 @@ pub async fn draining_clocks_tell_grains_until_no_silo_can_host_them<H: Reminder
     assert!(again.is_none(), "the clock told a grain it gave up");
 }
 
+/// What a flushed clock handed over, run outside of the silo's tasks as a drain
+/// may, ends once those tasks ended, although the grain missed what it was
+/// told.
+pub async fn tellings_of_a_drain_end_with_the_tasks_of_their_silo<H: ReminderHarness>(
+    binding: H::Binding,
+) {
+    let (silo, _running) = drainable(binding.clone());
+    let mut asked = scripted(silo, 1).await;
+    let telling = handed_over(silo).await;
+    let ending = async {
+        silo.binding.end().await;
+        answer::<H::Binding>(&mut asked, Told::Missed).await;
+    };
+    let told = join(join_all(telling), ending);
+    in_time(&binding, "telling a grain after the end", told).await;
+}
+
 /// A grain that asks a clock for a deadline once its silo drains is told as
 /// well, and the drain waits for that, however long it takes, and reports it
 /// as it does any other.
@@ -2352,6 +2370,10 @@ impl<B: Binding> Binding for Elsewhere<B> {
         let inner = self.inner.since_epoch().filter(|_| self.dated)?;
         inner.checked_add(self.later)
     }
+
+    fn end(&self) -> impl Future<Output = ()> {
+        self.inner.end()
+    }
 }
 
 impl<B: SpawnLocal> SpawnLocal for Elsewhere<B> {
@@ -2534,6 +2556,7 @@ macro_rules! reminder_tests {
             starts_are_saved_first_in_a_store_that_outlives_the_silo,
             deferred_starts_are_saved_as_their_reminder_grain_idles_out,
             draining_clocks_tell_grains_until_no_silo_can_host_them,
+            tellings_of_a_drain_end_with_the_tasks_of_their_silo,
             drains_hear_of_grains_that_ask_a_draining_clock,
             later_drains_report_the_reminders_an_earlier_one_left,
             drains_count_grains_given_up_once_and_only_while_they_want_a_deadline,

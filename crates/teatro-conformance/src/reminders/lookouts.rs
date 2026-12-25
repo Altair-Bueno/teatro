@@ -570,6 +570,11 @@ impl<B: Binding> Binding for Withheld<B> {
     fn since_epoch(&self) -> Option<Duration> {
         self.inner.since_epoch()
     }
+
+    /// The task the test took is the test's to run or drop.
+    fn end(&self) -> impl Future<Output = ()> {
+        self.inner.end()
+    }
 }
 
 impl<B: SpawnLocal> SpawnLocal for Withheld<B> {
