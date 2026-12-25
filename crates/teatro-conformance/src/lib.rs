@@ -374,6 +374,7 @@ pub use kit::links::KitLink;
 pub use kit::links::KitReceipt;
 pub use kit::links::KitWired;
 use kit::links::MemberGates;
+pub use kit::links::Settles;
 pub use kit::links::SpawnGate;
 use kit::links::WideLink;
 use kit::silo::CounterFront;
