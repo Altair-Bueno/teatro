@@ -72,11 +72,12 @@ async fn main() -> Result<(), Failure> {
     };
     let running = node.start(binding)?;
 
-    prompt(running.client(), &args.name).await?;
+    let ran = prompt(running.client(), &args.name).await;
 
     // Draining saves every grain here and releases it, so that another silo
     // can take it at once. It answers the others until that is done.
     let drained = running.drain(DrainConfig::default()).await;
+    ran?;
     if !drained.is_clean() {
         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
     }
