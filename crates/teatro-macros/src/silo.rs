@@ -34,8 +34,8 @@ struct Kind {
     /// The part of `teatro_silo::part` that opens it unless `by` names one. A
     /// kind without one needs `by`.
     part: Option<&'static str>,
-    /// The job of `teatro_silo::part` that runs its grain. The silo makes no
-    /// task for a kind without one.
+    /// The job of `teatro_silo::part` that runs its grain. A kind without one
+    /// has no grain of the user's, or does not say how it runs.
     job: Option<&'static str>,
     /// What it names beside the interface.
     names: Names,
@@ -526,51 +526,76 @@ impl Field {
         }
     }
 
-    /// What the tasks of the user's grains in it run: the grain itself, and the
-    /// store of a `stored` one. The subscribers of a topic are grains of
-    /// teatro-silo, whose tasks need nothing of the silo, nor do their stores.
-    fn jobs(&self, krate: &Path) -> Vec<TokenStream> {
-        let (Some(job), Some(grain)) = (self.kind.job, &self.grain) else {
-            return Vec::new();
-        };
+    /// The tasks that the silo makes for what it hosts: those of the user's
+    /// grain, and of the stores it names. The other grains of a topic or of
+    /// reminders are of teatro-silo, which makes their tasks itself.
+    fn tasks(&self, scope: &Scope<'_>) -> Vec<Task<'_>> {
         let at = self.blamed();
-        let krate = placed(krate, at);
-        let job = Ident::new(job, at);
-        let store = self
-            .store
-            .as_ref()
-            .filter(|_| self.kind.names == Names::Store)
-            .map(|store| quote_spanned!(at=> #krate::part::StoreJob<#grain, #store, Self>));
-        core::iter::once(quote_spanned!(at=> #krate::part::#job<#grain, Self>))
-            .chain(store)
-            .collect()
+        let krate = placed(scope.krate, at);
+        let mut tasks = Vec::new();
+        if let (Some(job), Some(grain)) = (self.kind.job, &self.grain) {
+            let job = Ident::new(job, at);
+            tasks.push(self.task(scope, at, quote!(#krate::part::#job<#grain, Self>)));
+        }
+        let Some(store) = &self.store else {
+            return tasks;
+        };
+        let subject = &self.subject;
+        let stored = |at, kept: TokenStream| {
+            let krate = placed(scope.krate, at);
+            self.task(
+                scope,
+                at,
+                quote!(#krate::part::StoreJob<#kept, #store, Self>),
+            )
+        };
+        match self.kind.names {
+            Names::Store => tasks.push(stored(at, self.grain.to_token_stream())),
+            Names::Topic => tasks.push(stored(at, quote!(#krate::topic::Stream<#subject>))),
+            Names::Reminders => {
+                let tables = self.tables(scope);
+                let scanner = quote!(#krate::part::ScannerJob<#tables, #store, Self>);
+                tasks.extend([stored(at, tables), self.task(scope, at, scanner)]);
+            }
+            _ => {}
+        }
+        if self.kind.names.topic() {
+            tasks.extend(self.subscribers.iter().map(|subscriber| {
+                let kept = self.subscribers_grain(scope.krate, subscriber);
+                stored(self::at(&subscriber.api), kept)
+            }));
+        }
+        tasks
     }
 
-    /// The implementations with which the silo, whose grains are of `flavor`,
-    /// makes the tasks of this field: `header` writes one of the trait it is
-    /// given. Here grain and silo are known, so the compiler sees whether a
-    /// future is `Send`.
-    fn tasks(
-        &self,
-        krate: &Path,
-        flavor: &TokenStream,
-        header: impl Fn(TokenStream, TokenStream) -> TokenStream,
-    ) -> TokenStream {
-        let cfgs = cfgs(&self.attrs);
-        let at = self.blamed();
-        let on = placed(krate, at);
-        let flavor = self.threads.named(&on).unwrap_or_else(|| flavor.clone());
-        let tasks = self.jobs(krate).into_iter().map(|job| {
-            let made = quote_spanned!(at=> #on::part::MakesTask<#job, #flavor>);
-            let task = quote_spanned! {at=>
-                fn task(job: #job) -> <#flavor as #on::binding::Flavor>::Boxed<()> {
-                    #on::reexport::Box::pin(job.run())
-                }
-            };
-            let item = header(made, task);
-            quote_spanned!(at=> #(#cfgs)* #item)
-        });
-        quote!(#(#tasks)*)
+    /// The task of `job`, under the attributes of the field. What is wrong with
+    /// it is shown `at`.
+    fn task(&self, scope: &Scope<'_>, at: Span, job: TokenStream) -> Task<'_> {
+        let krate = placed(scope.krate, at);
+        Task {
+            cfgs: cfgs(&self.attrs),
+            at,
+            job,
+            flavor: self
+                .threads
+                .named(&krate)
+                .unwrap_or_else(|| scope.flavor.clone()),
+        }
+    }
+
+    /// The grain that keeps the reminders of an interface. It holds what the
+    /// silo's route of that interface takes.
+    fn tables(&self, scope: &Scope<'_>) -> TokenStream {
+        let (at, of) = (self.blamed(), self.reminded(scope));
+        let krate = placed(scope.krate, at);
+        quote_spanned!(at=> #krate::reminder::Reminders<#of>)
+    }
+
+    /// The interface whose grains are reminded, and what its reminders hold.
+    fn reminded(&self, scope: &Scope<'_>) -> TokenStream {
+        let (at, subject, silo) = (self.blamed(), &self.subject, &scope.silo);
+        let krate = placed(scope.krate, at);
+        quote_spanned!(at=> #subject, <#silo as #krate::silo::Route<#subject>>::Mail)
     }
 
     /// The field of the silo's value, once its part is open.
@@ -702,12 +727,7 @@ impl Field {
         let at = subject.as_ref().map_or_else(|| at(&self.word), at);
         let krate = placed(scope.krate, at);
         let route = |api, host| self.route(api, host);
-        let silo = &scope.silo;
-        // They hold what the silo's route of the interface takes.
-        let of = quote_spanned! {at=>
-            #subject, <#silo as #krate::silo::Route<#subject>>::Mail
-        };
-        let tables = quote_spanned!(at=> #krate::reminder::Reminders<#of>);
+        let (of, tables) = (self.reminded(scope), self.tables(scope));
         vec![
             route(
                 quote_spanned!(at=> #krate::reexport::SetReminderApi<#of>),
@@ -868,6 +888,17 @@ impl Route<'_> {
             #channel
         }
     }
+}
+
+/// A task that the silo makes of a job. Here the grain and the silo are known,
+/// so the compiler sees whether the future is `Send`.
+struct Task<'a> {
+    cfgs: Vec<&'a Attribute>,
+    /// Where the compiler shows what is wrong with it.
+    at: Span,
+    /// The type of the job.
+    job: TokenStream,
+    flavor: TokenStream,
 }
 
 /// How the silo runs its grains.
@@ -1257,7 +1288,7 @@ impl Description {
             .chain(joined_routes)
             .chain(fields.iter().flat_map(|field| field.routes(&scope)))
             .map(|route| self.routed(&silo, &route));
-        let tasks = self.tasks(&silo, &flavor);
+        let tasks = self.tasks(&silo, &scope);
         // What is wrong with none of the fields is wrong with the binding.
         Ok(quote_spanned! {bound=>
             #description
@@ -1329,19 +1360,52 @@ impl Description {
         }
     }
 
-    /// What makes the tasks of the grains on `silo`, whose flavor is `flavor`.
-    fn tasks(&self, silo: &Ident, flavor: &TokenStream) -> TokenStream {
+    /// The implementations with which `silo` makes its tasks.
+    fn tasks(&self, silo: &Ident, scope: &Scope<'_>) -> TokenStream {
+        let of_fields = self.fields.iter().flat_map(|field| field.tasks(scope));
+        let tasks = self.joining_tasks(scope).into_iter().chain(of_fields);
+        let made = tasks.map(|task| self.made(silo, &task));
+        quote!(#(#made)*)
+    }
+
+    /// The tasks of the links and of the directory of its backend, if it has
+    /// one.
+    fn joining_tasks(&self, scope: &Scope<'_>) -> Vec<Task<'_>> {
+        let Some(backend) = &self.backend else {
+            return Vec::new();
+        };
+        let at = at(backend);
+        let krate = placed(&self.krate, at);
+        let task = |job| Task {
+            cfgs: Vec::new(),
+            at,
+            job,
+            flavor: scope.flavor.clone(),
+        };
+        vec![
+            task(quote!(#krate::part::LinksJob<#backend, Self>)),
+            task(quote!(#krate::part::DirectoryJob<#backend, Self>)),
+        ]
+    }
+
+    /// The implementation with which `silo` makes `task`.
+    fn made(&self, silo: &Ident, task: &Task<'_>) -> TokenStream {
         let (impl_generics, ty_generics, bounds) = self.generics.split_for_impl();
-        let tasks = self.fields.iter().map(|field| {
-            field.tasks(&self.krate, flavor, |made, task| {
-                quote_spanned! {field.blamed()=>
-                    impl #impl_generics #made for #silo #ty_generics #bounds {
-                        #task
-                    }
+        let Task {
+            cfgs,
+            at,
+            job,
+            flavor,
+        } = task;
+        let krate = placed(&self.krate, *at);
+        quote_spanned! {*at=>
+            #(#cfgs)*
+            impl #impl_generics #krate::part::MakesTask<#job, #flavor> for #silo #ty_generics #bounds {
+                fn task(job: #job) -> <#flavor as #krate::binding::Flavor>::Boxed<()> {
+                    #krate::reexport::Box::pin(job.run())
                 }
-            })
-        });
-        quote!(#(#tasks)*)
+            }
+        }
     }
 
     /// The flavour of the silo's grains: the one that was named, or that of the
