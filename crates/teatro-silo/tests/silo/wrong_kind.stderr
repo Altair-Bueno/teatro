@@ -1,41 +1,21 @@
-error[E0277]: the trait bound `Lamp: teatro::grain::Stateless` is not satisfied
-  --> tests/silo/wrong_kind.rs:22:37
+error[E0277]: the silo `NodeSilo` does not make the task of `PoolJob<Lamp, NodeSilo>`
+  --> tests/silo/wrong_kind.rs:23:34
    |
-22 |         lamps: stateless LampApi => Lamp by Keyed<Lamp>,
-   |                                     ^^^^ unsatisfied trait bound
-   |
-help: the trait `teatro::grain::Stateless` is not implemented for `Lamp`
-  --> tests/silo/wrong_kind.rs:11:1
-   |
-11 | struct Lamp;
-   | ^^^^^^^^^^^
-note: required by a bound in `StatelessJob::<G, S>::run`
-  --> src/activation/stateless.rs
-   |
-   | impl<G: Grain, S: Route<Of<G>>> StatelessJob<G, S> {
-...
-   |     pub fn run(self) -> impl Future<Output = ()> + 'static
-   |     where
-   |         G: Stateless + LocalDispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
-   |            ^^^^^^^^^ required by this bound in `StatelessJob::<G, S>::run`
-   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-error[E0277]: the silo `NodeSilo` does not make the task of `PinnedJob<Lamp, NodeSilo>`
-  --> tests/silo/wrong_kind.rs:22:37
-   |
-22 |         lamps: stateless LampApi => Lamp by Keyed<Lamp>,
-   |                                     ^^^^ needs a silo that makes the task of this grain
+23 |         lamps: pinned LampApi => Lamp by Pool<Lamp>,
+   |                                  ^^^^ needs a silo that makes the task of this grain
    |
    = note: `silo!` writes it for the grains that its fields name, as the kind of the field says: `hosted` says none, and a `stored` field with `by` names no store
-   = note: by hand, write `impl MakesTask<PinnedJob<Lamp, NodeSilo>, Local> for NodeSilo`, whose `task(job)` is `Box::pin(job.run())`
-help: the trait `MakesTask<PinnedJob<Lamp, NodeSilo>, Local>` is not implemented for `NodeSilo`
-      but trait `MakesTask<StatelessJob<Lamp, NodeSilo>, Local>` is implemented for it
-  --> tests/silo/wrong_kind.rs:22:37
+   = note: a silo of several threads written by hand names its grains in `teatro_silo::tasks!`
+   = note: by hand, write `impl MakesTask<PoolJob<Lamp, NodeSilo>, Shared> for NodeSilo`, whose `task(job)` is `Box::pin(job.run())`
+help: the trait `MakesTask<PoolJob<Lamp, NodeSilo>, Shared>` is not implemented for `NodeSilo`
+      but trait `MakesTask<PinnedJob<Lamp, NodeSilo>, Shared>` is implemented for it
+  --> tests/silo/wrong_kind.rs:23:34
    |
-22 |         lamps: stateless LampApi => Lamp by Keyed<Lamp>,
-   |                                     ^^^^
-   = help: for that trait implementation, expected `StatelessJob<Lamp, NodeSilo>`, found `PinnedJob<Lamp, NodeSilo>`
-   = note: required for `Keyed<Lamp>` to implement `Part<NodeSilo, Local>`
+23 |         lamps: pinned LampApi => Lamp by Pool<Lamp>,
+   |                                  ^^^^
+   = help: for that trait implementation, expected `PinnedJob<Lamp, NodeSilo>`, found `PoolJob<Lamp, NodeSilo>`
+   = note: required for `Shared` to implement `MakesOn<NodeSilo, PoolJob<Lamp, NodeSilo>>`
+   = note: required for `Pool<Lamp>` to implement `Part<NodeSilo, Shared>`
 note: required by a bound in `teatro_silo::part::open`
   --> src/part.rs
    |

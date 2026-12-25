@@ -1,0 +1,7 @@
+error: `pined` before `Asker` says nothing: write `virtual`, `stateless`, `pinned` or `pool` before a grain, or `cluster` before a backend
+ --> tests/silo/task_word.rs:5:1
+  |
+5 | teatro_silo::tasks!(Node { pined Asker });
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the macro `$crate::tasks` which comes from the expansion of the macro `teatro_silo::tasks` (in Nightly builds, run with -Z macro-backtrace for more info)

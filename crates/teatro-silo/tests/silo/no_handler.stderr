@@ -34,3 +34,50 @@ note: required for `Lamp` to implement `LocalDispatch<Cx<NodeSilo, LampApi>, Res
 12 | struct Lamp;
    |        ^^^^
    = note: this error originates in the macro `teatro_silo::silo` which comes from the expansion of the attribute macro `teatro::interface` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Lamp: LocalHandle<Switch, Cx<NodeSilo, LampApi>>` is not satisfied
+  --> tests/silo/no_handler.rs:24:34
+   |
+24 |         lamps: stored LampApi => Lamp in MemoryStores,
+   |                                  ^^^^ unsatisfied trait bound
+   |
+help: the trait `LocalHandle<Switch, Cx<NodeSilo, LampApi>>` is not implemented for `Lamp`
+  --> tests/silo/no_handler.rs:12:1
+   |
+12 | struct Lamp;
+   | ^^^^^^^^^^^
+   = help: the following other types implement trait `LocalHandle<M, C>`:
+             `Activator<I, S, Pin<Box<(dyn Future<Output = ()> + 'static)>>, Q>` implements `LocalHandle<M, Cx<S, ActivatorApi<I, S, Q>>>`
+             `Activator<I, S, Pin<Box<(dyn Future<Output = ()> + std::marker::Send + 'static)>>, Q>` implements `LocalHandle<M, Cx<S, ActivatorApi<I, S, Q>>>`
+             `Blocker` implements `LocalHandle<Run, Cx<S, BlockingApi>>`
+             `Calls<S>` implements `LocalHandle<Answer<<<S as Silo>::Cluster as Cluster>::Buffer>, Cx<S, CallsApi<S>>>`
+             `Calls<S>` implements `LocalHandle<M, Cx<S, CallsApi<S>>>`
+             `Lookout<I, Q>` implements `LocalHandle<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>>`
+             `Lookout<I, Q>` implements `LocalHandle<Rest, Cx<S, LookoutApi<I, Q>>>`
+             `Lookout<I, Q>` implements `LocalHandle<Woken, Cx<S, LookoutApi<I, Q>>>`
+           and $N others
+note: required for `LampApi` to implement `LocalServe<Lamp, Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
+  --> tests/silo/no_handler.rs:6:1
+   |
+ 6 | #[teatro::interface(name = "lamp", version = 1, key = u8, placement = Anywhere)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound introduced here
+ 7 | trait LampApi {
+   |       ^^^^^^^
+note: required for `Lamp` to implement `LocalDispatch<Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
+  --> tests/silo/no_handler.rs:12:8
+   |
+11 | #[derive(Clone, Default, teatro::LocalDispatch)]
+   |                          --------------------- type parameter would need to implement `LocalDispatch<Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
+12 | struct Lamp;
+   |        ^^^^
+   = note: required for `VirtualJob<Lamp, NodeSilo>` to implement `teatro_silo::flavor::Job<Local>`
+   = note: required for `Local` to implement `MakesOn<NodeSilo, VirtualJob<Lamp, NodeSilo>>`
+   = note: required for `teatro_silo::part::Virtual<Lamp>` to implement `Part<NodeSilo, Local>`
+   = note: 1 redundant requirement hidden
+   = note: required for `teatro_silo::part::Stored<Lamp, teatro_silo::store::MemoryStores>` to implement `Part<NodeSilo, Local>`
+note: required by a bound in `teatro_silo::part::open`
+  --> src/part.rs
+   |
+   | pub fn open<S: Silo, F: Flavor, G, P: Part<S, F, Grain = G>>(
+   |                                       ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `open`
+   = note: this error originates in the macro `teatro_silo::silo` which comes from the expansion of the attribute macro `teatro::interface` (in Nightly builds, run with -Z macro-backtrace for more info)

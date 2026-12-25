@@ -12,18 +12,20 @@ help: the trait `MakesTask<PinnedJob<Asker, Node>, Shared>` is not implemented f
 34 | struct Node {
    | ^^^^^^^^^^^
    = note: `silo!` writes it for the grains that its fields name, as the kind of the field says: `hosted` says none, and a `stored` field with `by` names no store
+   = note: a silo of several threads written by hand names its grains in `teatro_silo::tasks!`
    = note: by hand, write `impl MakesTask<PinnedJob<Asker, Node>, Shared> for Node`, whose `task(job)` is `Box::pin(job.run())`
 help: the trait `Part<S, F>` is conditionally implemented for `teatro_silo::part::Pinned<G>`
   --> src/part.rs
    |
    | / impl<S, F, G> Part<S, F> for Pinned<G>
    | | where
-   | |     S: MakesTask<PinnedJob<G, S>, F>,
-   | |        ----------------------------- unsatisfied requirement introduced here: `Node: MakesTask<PinnedJob<Asker, Node>, Shared>`
-   | |     F: Flavor + Spawns<S::Binding>,
+   | |     S: Silo,
+   | |     F: MakesOn<S, PinnedJob<G, S>> + Spawns<S::Binding>,
+   | |        --------------------------- unsatisfied requirement introduced here: `Shared: MakesOn<Node, PinnedJob<Asker, Node>>`
    | |     G: teatro::Pinned,
    | |     <Of<G> as GrainInterface>::Placement: Serves<S, Of<G>, F>,
    | |______________________________________________________________^
+   = note: required for `Shared` to implement `MakesOn<Node, PinnedJob<Asker, Node>>`
    = note: required for `teatro_silo::part::Pinned<Asker>` to implement `Part<Node, Shared>`
 
 error[E0277]: the silo `Node` does not make the task of `PinnedJob<Asker, Node>`
@@ -38,16 +40,42 @@ help: the trait `MakesTask<PinnedJob<Asker, Node>, Shared>` is not implemented f
 34 | struct Node {
    | ^^^^^^^^^^^
    = note: `silo!` writes it for the grains that its fields name, as the kind of the field says: `hosted` says none, and a `stored` field with `by` names no store
+   = note: a silo of several threads written by hand names its grains in `teatro_silo::tasks!`
    = note: by hand, write `impl MakesTask<PinnedJob<Asker, Node>, Shared> for Node`, whose `task(job)` is `Box::pin(job.run())`
 help: the trait `Part<S, F>` is conditionally implemented for `teatro_silo::part::Pinned<G>`
   --> src/part.rs
    |
    | / impl<S, F, G> Part<S, F> for Pinned<G>
    | | where
-   | |     S: MakesTask<PinnedJob<G, S>, F>,
-   | |        ----------------------------- unsatisfied requirement introduced here: `Node: MakesTask<PinnedJob<Asker, Node>, Shared>`
-   | |     F: Flavor + Spawns<S::Binding>,
+   | |     S: Silo,
+   | |     F: MakesOn<S, PinnedJob<G, S>> + Spawns<S::Binding>,
+   | |        --------------------------- unsatisfied requirement introduced here: `Shared: MakesOn<Node, PinnedJob<Asker, Node>>`
    | |     G: teatro::Pinned,
    | |     <Of<G> as GrainInterface>::Placement: Serves<S, Of<G>, F>,
    | |______________________________________________________________^
+   = note: required for `Shared` to implement `MakesOn<Node, PinnedJob<Asker, Node>>`
    = note: required for `teatro_silo::part::Pinned<Asker>` to implement `Part<Node, Shared>`
+
+error[E0277]: the silo `Node` does not make the task of `PinnedJob<Asker, Node>`
+  --> tests/silo/no_task.rs:65:63
+   |
+65 |     teatro_silo::shared::pin_all(boot, HostConfig::default(), Asker)
+   |     ----------------------------                              ^^^^^ needs a silo that makes the task of this grain
+   |     |
+   |     required by a bound introduced by this call
+   |
+help: the trait `MakesTask<PinnedJob<Asker, Node>, Shared>` is not implemented for `Node`
+  --> tests/silo/no_task.rs:34:1
+   |
+34 | struct Node {
+   | ^^^^^^^^^^^
+   = note: `silo!` writes it for the grains that its fields name, as the kind of the field says: `hosted` says none, and a `stored` field with `by` names no store
+   = note: a silo of several threads written by hand names its grains in `teatro_silo::tasks!`
+   = note: by hand, write `impl MakesTask<PinnedJob<Asker, Node>, Shared> for Node`, whose `task(job)` is `Box::pin(job.run())`
+   = note: required for `Shared` to implement `MakesOn<Node, PinnedJob<Asker, Node>>`
+   = note: required for `Asker` to implement `PinsAll<Node, Shared>`
+note: required by a bound in `teatro_silo::shared::pin_all`
+  --> src/activation/pinned.rs
+   |
+   |     pub fn pin_all<G: PinsAll<S, Shared>, S: Silo>(
+   |                       ^^^^^^^^^^^^^^^^^^ required by this bound in `pin_all`
