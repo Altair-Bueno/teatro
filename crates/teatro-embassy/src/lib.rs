@@ -15,8 +15,7 @@
 //! - **Nothing is `Send`.** The binding counts references with
 //!   [`Rc`](alloc::rc::Rc) and uses no atomics: the silo, its clients and the
 //!   driving task stay on one executor. Grains implement
-//!   [`Dispatch`](teatro::runtime::Dispatch) and [`local`](teatro_silo::local)
-//!   hosts them.
+//!   [`Dispatch`](teatro::runtime::Dispatch) and stay on their thread.
 //! - **Work that holds its thread runs in place.** There is no other thread for
 //!   what grains hand to
 //!   [`blocking`](teatro::messaging#work-that-holds-its-thread), so until it is
@@ -24,9 +23,10 @@
 //!   of the silo's lease.
 //! - **Sizes are fixed.** Channels hold `N` values and the queue of new tasks
 //!   `T`, both const parameters of [`Embassy`]; see [capacity](#capacity).
-//! - **The silo is `'static`.** An embassy task cannot borrow it, so leak it or
-//!   keep it in a static cell. An embassy task cannot be generic either: the
-//!   task that drives the silo names the type of [`Tasks`].
+//! - **The silo is `'static`.** An embassy task cannot borrow it, so the
+//!   `start` of [`silo!`](teatro_silo::silo!) leaks it, and its client is what
+//!   a task takes. An embassy task cannot be generic either: the task that
+//!   drives the silo names the type of [`Tasks`].
 //!
 //! For two silos on the cores of one chip, see [`cores`].
 //!
@@ -45,22 +45,12 @@
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
-//! use teatro::system::spawn::SpawnApi;
 //! use teatro_embassy::Embassy;
 //! use teatro_embassy::Tasks;
 //! use teatro_embassy::drive;
-//! use teatro_silo::Boot;
 //! use teatro_silo::Client;
-//! use teatro_silo::Host;
-//! use teatro_silo::HostConfig;
-//! use teatro_silo::LocalTask;
 //! use teatro_silo::MemoryStores;
-//! use teatro_silo::Silo;
-//! use teatro_silo::SiloConfig;
-//! use teatro_silo::Standalone;
-//! use teatro_silo::Stored;
-//! use teatro_silo::StoredConfig;
-//! use teatro_silo::local;
+//! use teatro_silo::part::{SiloOf, Stored};
 //!
 //! #[interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
 //! pub trait LampApi {
@@ -92,31 +82,11 @@
 //!     }
 //! }
 //!
-//! struct Node {
-//!     binding: Embassy,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<LocalTask>, Self>,
-//!     lamps: Stored<Lamp, Self>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = Embassy;
-//!     type Flavor = teatro_silo::binding::Local;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &Embassy {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
+//! teatro_silo::silo! {
+//!     struct Node on Embassy {
+//!         lamps: stored LampApi => Lamp in MemoryStores,
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<LocalTask> => spawner,
-//!     stored LampApi = Lamp => lamps,
-//! });
 //!
 //! // Runs every grain of the silo.
 //! #[embassy_executor::task]
@@ -125,22 +95,16 @@
 //! }
 //!
 //! #[embassy_executor::task]
-//! async fn switch_on(client: Client<Node>) {
+//! async fn switch_on(client: Client<SiloOf<Node>>) {
 //!     let _switched = client.grain::<LampApi>(1_u8).switch(true).await;
 //! }
 //!
 //! fn start(spawner: Spawner) -> Result<(), embassy_executor::SpawnError> {
 //!     let (binding, tasks): (Embassy, Tasks) = Embassy::new();
-//!     let mut boot = Boot::new();
-//!     let node: &'static Node = Box::leak(Box::new(Node {
-//!         spawner: local::spawner(&mut boot, HostConfig::default()),
-//!         lamps: local::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-//!         config: SiloConfig::default(),
-//!         binding,
-//!     }));
-//!     let _running = boot.start(node).unwrap();
+//!     let node = Node { lamps: Stored::new(MemoryStores) };
+//!     let running = node.start(binding).unwrap();
 //!     spawner.spawn(silo(tasks)?);
-//!     spawner.spawn(switch_on(Client::new(node))?);
+//!     spawner.spawn(switch_on(running.client())?);
 //!     Ok(())
 //! }
 //! # fn main() {}
@@ -149,9 +113,8 @@
 //! # Stores and reminders
 //!
 //! [`MemoryStores`] keeps grain state in memory, and
-//! it is gone after a reset. Reminders are hosted with
-//! [`host_reminders`](teatro_silo::local::host_reminders) and woken by the
-//! silo's [`EmbassyClock`].
+//! it is gone after a reset. Reminders are a `reminders` field of the silo,
+//! beside its `clock` field, and are woken by the silo's [`EmbassyClock`].
 //!
 //! # Seed
 //!
