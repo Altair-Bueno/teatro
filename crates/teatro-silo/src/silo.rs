@@ -58,6 +58,9 @@
 //! });
 //! ```
 //!
+//! A silo whose grains move between threads also names each of them in
+//! [`tasks!`](crate::tasks), which makes their tasks.
+//!
 //! [`silo!`](crate::silo!) writes all of this, and the start, from a list of the
 //! grains. It is the shorter way to a silo, alone or [in a
 //! cluster](crate::silo!#a-cluster):
@@ -769,14 +772,25 @@ macro_rules! routes {
 /// and one grain for each.
 ///
 /// Write it beside [`routes!`](crate::routes) for a silo written by hand that
-/// hosts grains with the [parts](crate::part) for
-/// [`Shared`](crate::binding::Shared): it implements
+/// hosts grains with the functions of [`shared`](crate::shared), or with the
+/// [parts](crate::part) for [`Shared`](crate::binding::Shared). It implements
 /// [`MakesTask`](crate::part::MakesTask) for each grain in the list.
-/// [`silo!`](crate::silo!) writes these implementations itself, and grains
-/// hosted with the functions of [`shared`](crate::shared) or
-/// [`local`](crate::local) need none, the engine's own among them. For a silo
-/// with generics, for the store of a [`part::Stored`](crate::part::Stored) and
-/// for parts on a silo of one thread, write the implementation by hand.
+/// [`silo!`](crate::silo!) writes these implementations itself. A silo of one
+/// thread needs none.
+///
+/// Leave out the grains of this crate, such as its spawner, its clock and
+/// [`MemoryStore`](crate::MemoryStore): they have their implementation, and
+/// a second one does not compile. For the same reason a `pinned` or `pool`
+/// field of [`silo!`](crate::silo!) cannot name one of them: make it a `hosted`
+/// field. Leave out too what a library hosts with
+/// [`shared::pin_all_by`](crate::shared::pin_all_by).
+///
+/// For a silo with generics, and for the store of a
+/// [`part::Stored`](crate::part::Stored), write the implementation by hand. A
+/// silo generic over a store cannot do so for `PinnedJob<P::Grain, Self>`, as
+/// that might be a grain of this crate: it names the grain, as in
+/// `P: Stores<Lamp, Grain = LampStore>`, or hosts the store with
+/// [`part::Stored`](crate::part::Stored).
 ///
 /// The word is `virtual`, `stateless`, `pinned` or `pool`, by how the grain is
 /// hosted. `cluster` stands before the [`Backend`](crate::cluster::Backend)
@@ -830,6 +844,7 @@ macro_rules! routes {
 /// #
 /// # impl Silo for Node {
 /// #     type Binding = Tokio;
+/// #     type Flavor = teatro_silo::binding::Shared;
 /// #     type Cluster = Standalone;
 /// #     fn binding(&self) -> &Tokio { &self.binding }
 /// #     fn config(&self) -> &SiloConfig { &self.config }

@@ -713,19 +713,21 @@ pub use teatro::system::Undeliverable;
 /// - `by Part` at the end fills the field with another type: `pinned Api =>
 ///   Grain by Keyed<Grain>` with [`part::Keyed`], a grain for each key. It can
 ///   be a type of your own that implements [`Part`](part::Part). It hosts the
-///   grain that the field names, or the silo does not compile. The compiler
-///   refuses a part of another kind too, if the part hosts with those of
-///   [`part`]. One that hosts with the functions of [`shared`] or [`local`], or
-///   the traits behind them, is not checked for its kind. In a `stored` field,
-///   `by Part` takes the place of `in Stores`, as the part brings the store
-///   itself. Of `remote` and the kinds below it in the table, only `hosted` and
-///   `clock` take `by`: the latter for a clock of your own. The macro makes no
-///   task for that grain, so its part hosts it with [`local::pin_all`] or
-///   [`shared::pin_all`]. The part also opens a [`part::Clock`] and drops what
-///   that returns, or a drain neither tells the grains of your clock nor counts
-///   them.
+///   grain that the field names, or the silo does not compile. On a shared silo
+///   the compiler refuses a part of another kind too, unless the part makes the
+///   task itself, as with [`shared::pin_all_by`]. A silo of one thread makes
+///   the task of any grain, so the kind is not checked there. In a `stored`
+///   field, `by Part` takes the place of `in Stores`, as the part brings the
+///   store itself. Of `remote` and the kinds below it in the table, only
+///   `hosted` and `clock` take `by`: the latter for a clock of your own. The
+///   macro makes no task for that grain, so on a shared silo its part hosts it
+///   as [Handlers](#handlers) says. The part also opens a [`part::Clock`] and
+///   drops what that returns, or a drain neither tells the grains of your clock
+///   nor counts them.
 /// - `hosted` is for a part that hosts no grain, `hosted Api by Part`, or that
-///   makes the task of its grain itself, `hosted Api => Grain by Part`.
+///   makes the task of its grain itself, `hosted Api => Grain by Part`. The
+///   grains of this crate go there too, as in a `pinned` or `pool` field of a
+///   shared silo they do not compile.
 /// - `on local` after the grain and its store keeps the grain on one thread
 ///   although the silo is `shared`, as `pinned Api => Grain on local` does. The
 ///   binding must spawn both ways, and the grain must be one that runs beside
@@ -793,15 +795,18 @@ pub use teatro::system::Undeliverable;
 ///
 /// Grains need [`LocalHandle`](teatro::grain::LocalHandle) and
 /// [`LocalQuery`](teatro::grain::LocalQuery), whatever the threads: the silo
-/// makes their tasks, through [`MakesTask`](part::MakesTask). Where the part
-/// makes the task itself, a shared silo needs [`Handle`](teatro::grain::Handle)
-/// and [`Query`](teatro::grain::Query). So do the grains of a store of your own
-/// that a `topic`, `sourced` or `reminders` field names. Those of
-/// [`MemoryStores`] need nothing more, but a `sourced` field with subscribers
-/// takes only a store that [outlives its silo](Stores::outlives_silo), which
-/// they do not. On a shared silo
+/// makes their tasks, through [`MakesTask`](part::MakesTask). On a shared silo
 /// the grain must be `Send` and `Sync`, and what a handler holds while it waits
 /// `Send`. The compiler names the grain and the value where it is not.
+///
+/// The macro does not know the grain of a `hosted` field, nor that of a `clock`
+/// with `by`. On a shared silo, a part of yours that hosts one with
+/// [`shared::pin_all`] needs its task from the silo: write
+/// `tasks!(SiloOf<Node> { pinned Clock })` beside the macro, or host the grain
+/// with [`shared::pin_all_by`], which takes the task from the part.
+///
+/// A `sourced` field with subscribers takes only a store that
+/// [outlives its silo](Stores::outlives_silo), which [`MemoryStores`] do not.
 ///
 /// # A cluster
 ///

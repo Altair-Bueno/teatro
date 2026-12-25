@@ -4,7 +4,7 @@ mod grains;
 use grains::*;
 use teatro::system::SpawnApi;
 use teatro_silo::binding::{SendTask, Shared};
-use teatro_silo::host::Host;
+use teatro_silo::host::{Host, HostConfig};
 use teatro_silo::lifecycle::Boot;
 use teatro_silo::part::Part;
 use teatro_silo::silo::{Silo, SiloConfig};
@@ -59,6 +59,10 @@ teatro_silo::routes!(Node {
 
 fn hosted(boot: &mut Boot<Node>) -> Host<AskerApi, Node> {
     Part::<Node, Shared>::open(Pinned::new(Asker), boot)
+}
+
+fn pinned(boot: &mut Boot<Node>) -> Host<AskerApi, Node> {
+    teatro_silo::shared::pin_all(boot, HostConfig::default(), Asker)
 }
 
 fn main() {}

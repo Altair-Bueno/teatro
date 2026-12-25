@@ -163,16 +163,13 @@ The two-core parts work on today's engine; a second silo that gives its memory b
 
 ## What is left of one handler trait
 
-In this order. Steps 1 to 3 land together, as the first two only add lines that step 3 needs.
+In this order.
 
-1. **`tasks!`**, a macro beside `routes!`: `tasks!(Node { virtual Counter, stateless Hello, pinned Sum, pool Worker })` writes `MakesTask` for a silo of several threads written by hand. So these silos need not become `silo!` first. Written on `201-tasks`, not compiled.
-2. **Every such silo lists its grains**, those of our other crates included, and leaves out those of teatro-silo. Written on `201-tasks`, not compiled. Silos that came to `sweep` since d37e5b64 are missing, and probably `pinned Cruncher` for `Node` in teatro-tokio's `two_executors.rs`.
-3. **The switch**, in teatro-silo. The hosting traits (`PinsAll`, `Pins`, `Pools`, `HostsVirtual`, `HostsStateless`) and `Activates` ask `F: MakesOn<S, J>` for the public job `J`: `Local` makes any, `Shared` asks `S: MakesTask<J, Shared>`. The `Makes` impls of the engine's grains become `impl<S> MakesTask<PinnedJob<G, S>, Shared> for S`, which cannot overlap a user's, as `G` is a grain of the engine. `Dispatch` then goes from the engine, and the kind of a part that hosts through these functions is checked too.
-   - A library function that hosts a grain of its crate on any silo cannot write such an impl, because of the orphan rule: `pin_sessions` of teatro-router, whose grain is private, and `OpenTopic::host` of teatro-nats. `shared` gets a `pin_all` that is also given the function making the task, `|job| Box::pin(job.run())`. There grain and bounds are known, so the library proves `Send` and its users list nothing.
-   - `Membership` has the same problem: it pins the links and the directory of a cluster, grains of any crate, through `PinsAll`, and `silo!` knows only the type of the backend, not of these grains. How their tasks are made is to be settled before the switch.
+1. **Every silo of several threads written by hand lists its grains** in `tasks!`, those of our other crates included, and leaves out those of teatro-silo. Written on `201-tasks`, not compiled. Silos that came to `sweep` since d37e5b64 are missing, and probably `pinned Cruncher` for `Node` in teatro-tokio's `two_executors.rs`.
+   - A library function that hosts a grain of its crate on any silo makes the task itself, with `shared::pin_by` or `shared::pin_all_by`: `pin_sessions` of teatro-router, whose grain is private, and `OpenTopic::host` of teatro-nats.
    - Other test crates choose the plugs of `Edge` in teatro-router-fixtures. They pass the same function with the plug.
-4. **Drop the `Send` halves**, crate by crate and side by side: one `LocalHandle` for each `duplicate!` over both, `LocalDispatch` alone, the `Local` context traits, and `async fn` where it reads better (212). Library code that spawns tasks itself, such as the links of teatro-tonic and teatro-nats, keeps its `SharedSilo` bounds. Grains on silos of several threads then get references and a test of one (205).
-5. **Delete** `Handle`, `Query`, `Dispatch`, `Serve`, `Caller` and the rest of the `Send` family, **then rename** the `Local` traits to the plain names. It touches every crate, so nothing else may be unlanded.
+2. **Drop the `Send` halves**, crate by crate and side by side: one `LocalHandle` for each `duplicate!` over both, `LocalDispatch` alone, the `Local` context traits, and `async fn` where it reads better (212). Library code that spawns tasks itself, such as the links of teatro-tonic and teatro-nats, keeps its `SharedSilo` bounds. Grains on silos of several threads then get references and a test of one (205).
+3. **Delete** `Handle`, `Query`, `Dispatch`, `Serve`, `Caller` and the rest of the `Send` family, **then rename** the `Local` traits to the plain names. It touches every crate, so nothing else may be unlanded.
 
 For step 2 of the order of work, functions that host reminders and topics with the silo's tasks are written: `reminders_by` and `ScannerJob` in e934cd45 on `201-engine-reminders`, `topic_by` and `subscriber_by` in aa151302 on `201-engine-topics`. They land with the parts that use them.
 
