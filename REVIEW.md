@@ -38,6 +38,9 @@ Look for what the tools cannot see:
 - **Models that leave steps out.** A model test finds only what its steps can do. It needs the ones nobody hears of, such as a write that is stored although its answer was lost, and a start after a loss. What was sent before something was replaced has to be carried out late, not only failed.
 - **Tests that lean on one silo.** Where several silos serve a grain, each message draws one of them. A test that needs a certain silo waits until the directory names it alone; one that hopes to stay with the first passes only by chance.
 - **Waits a link hides.** A link that holds a frame back takes that wait off the frame's `ttl`, `waits` and `leave`, or a message still runs after its sender gave up.
+- **Places in a line held by nobody.** Where room is handed over in turn, a future that is kept but not polled holds its place, and a list that only its reader clears grows while the reader does not run.
+- **New errors that skip the end.** A mend that returns an error where there was none is followed into every caller: one made two silos end without their drain.
+- **Wrappers that lose a provided method.** A binding, link or store that wraps another passes on the methods with a default too, or it silently gets the slow or empty one.
 - **Scenarios that pass for another reason.** A drain may be held by something other than what its scenario claims to test. Break exactly the step it names and see it fail.
 - **Checks that step aside.** A check of the test kit that some answers skip, such as a catch-all, must say so or fail; else a test passes without what it claims to check.
 - **Tests that went with the code.** When something is replaced, look at what the removed tests covered: each behaviour that the replacement still promises needs a test there.
