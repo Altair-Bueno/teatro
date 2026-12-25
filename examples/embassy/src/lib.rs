@@ -12,20 +12,11 @@ use core::error::Error;
 use futures_util::future::try_join_all;
 use hello_world::Hello;
 use hello_world::HelloApi;
-use teatro::system::spawn::SpawnApi;
 use teatro_embassy::Embassy;
-use teatro_silo::binding::LocalTask;
-use teatro_silo::cluster::Standalone;
-use teatro_silo::host::Host;
-use teatro_silo::host::HostConfig;
-use teatro_silo::host::Stored;
-use teatro_silo::host::StoredConfig;
-use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
-use teatro_silo::local;
+use teatro_silo::part::SiloOf;
+use teatro_silo::part::Stored;
 use teatro_silo::silo::Client;
-use teatro_silo::silo::Silo;
-use teatro_silo::silo::SiloConfig;
 use teatro_silo::store::MemoryStores;
 use tracing::info;
 
@@ -33,36 +24,16 @@ use tracing::info;
 // held in memory at once, so a board has less room for them than a computer.
 const AT_ONCE: u32 = 100;
 
-// The silo, as in `hello-world`. What differs is the binding, and that tasks
-// and hosts are the `local` ones, whose grains never change thread.
-struct Node {
-    binding: Embassy,
-    config: SiloConfig,
-    spawner: Host<SpawnApi<LocalTask>, Self>,
-    hellos: Stored<Hello, Self>,
-}
-
-impl Silo for Node {
-    type Binding = Embassy;
-    type Flavor = teatro_silo::binding::Local;
-    type Cluster = Standalone;
-
-    fn binding(&self) -> &Embassy {
-        &self.binding
-    }
-
-    fn config(&self) -> &SiloConfig {
-        &self.config
+teatro_silo::silo! {
+    // The silo, as in `hello-world`. What differs is the binding, whose grains
+    // never change thread.
+    struct Node on Embassy {
+        hellos: stored HelloApi => Hello in MemoryStores,
     }
 }
-
-teatro_silo::routes!(Node {
-    SpawnApi<LocalTask> => spawner,
-    stored HelloApi = Hello => hellos,
-});
 
 /// Start a silo on `binding`, greet its grains, log what they answer and drain
-/// the silo.
+/// the silo, after a greeting that failed too.
 ///
 /// The silo only makes progress while the [`Tasks`](teatro_embassy::Tasks)
 /// that came with `binding` are driven, by another embassy task.
@@ -71,17 +42,24 @@ teatro_silo::routes!(Node {
 ///
 /// When the silo does not start or drain cleanly, or a grain does not answer.
 pub async fn run(binding: Embassy) -> Result<(), Box<dyn Error>> {
-    let mut boot = Boot::new();
-    // A silo lives as long as the program, so it is leaked on purpose.
-    let node: &'static Node = Box::leak(Box::new(Node {
-        binding,
-        config: SiloConfig::default(),
-        spawner: local::spawner(&mut boot, HostConfig::default()),
-        hellos: local::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
-    }));
-    let running = boot.start(node)?;
+    let node = Node {
+        hellos: Stored::new(MemoryStores),
+    };
+    let running = node.start(binding)?;
 
-    let client = Client::new(node);
+    let greeted = greet(running.client()).await;
+
+    let drained = running.drain(DrainConfig::default()).await;
+    greeted?;
+    if !drained.is_clean() {
+        return Err(alloc::format!("the silo did not drain cleanly: {drained:?}").into());
+    }
+    info!("silo drained");
+    Ok(())
+}
+
+// Greet some grains, and ask them how often they were greeted.
+async fn greet(client: Client<SiloOf<Node>>) -> Result<(), Box<dyn Error>> {
     for name in ["Alice", "Bob"] {
         let greeting = client.grain::<HelloApi>(name).greet().await?;
         info!(name, greeting, "greeted");
@@ -98,11 +76,5 @@ pub async fn run(binding: Embassy) -> Result<(), Box<dyn Error>> {
         let count = client.grain::<HelloApi>(name).greetings().await?;
         info!(name, count, "greetings received");
     }
-
-    let drained = running.drain(DrainConfig::default()).await;
-    if !drained.is_clean() {
-        return Err(alloc::format!("the silo did not drain cleanly: {drained:?}").into());
-    }
-    info!("silo drained");
     Ok(())
 }

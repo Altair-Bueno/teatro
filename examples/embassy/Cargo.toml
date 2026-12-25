@@ -18,7 +18,6 @@ publish = false
 embassy-executor = { version = "0.10.0", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 hello-world = { path = "../hello-world", default-features = false }
-teatro = { path = "../../crates/teatro", default-features = false }
 teatro-embassy = { path = "../../crates/teatro-embassy", default-features = false }
 teatro-silo = { path = "../../crates/teatro-silo", default-features = false }
 tracing = { version = "0.1.44", default-features = false }

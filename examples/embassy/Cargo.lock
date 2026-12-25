@@ -206,7 +206,6 @@ dependencies = [
  "embassy-time",
  "futures-util",
  "hello-world",
- "teatro",
  "teatro-embassy",
  "teatro-silo",
  "tracing",
