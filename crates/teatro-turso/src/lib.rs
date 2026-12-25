@@ -21,20 +21,10 @@
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
-//! use teatro::system::spawn::SpawnApi;
 //! use teatro_postcard::Postcard;
-//! use teatro_silo::Boot;
-//! use teatro_silo::Client;
 //! use teatro_silo::DrainConfig;
-//! use teatro_silo::Host;
-//! use teatro_silo::HostConfig;
-//! use teatro_silo::SendTask;
-//! use teatro_silo::Silo;
-//! use teatro_silo::SiloConfig;
-//! use teatro_silo::Standalone;
-//! use teatro_silo::Stored;
-//! use teatro_silo::StoredConfig;
-//! use teatro_silo::shared;
+//! use teatro_silo::part::Pinned;
+//! use teatro_silo::part::Stored;
 //! use teatro_tokio::Tokio;
 //! use teatro_turso::Database;
 //! use teatro_turso::DatabaseApi;
@@ -66,56 +56,29 @@
 //!     }
 //! }
 //!
-//! struct Node {
-//!     binding: Tokio,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<SendTask>, Self>,
-//!     counters: Stored<Counter, Self>,
-//!     database: Host<DatabaseApi, Self>,
-//! }
-//!
-//! impl Silo for Node {
-//!     type Binding = Tokio;
-//!     type Flavor = teatro_silo::binding::Shared;
-//!     type Cluster = Standalone;
-//!
-//!     fn binding(&self) -> &Tokio {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
+//! teatro_silo::silo! {
+//!     struct Node on Tokio {
+//!         counters: stored CounterApi => Counter in TursoStore<Postcard>,
+//!         database: pinned DatabaseApi => Database,
 //!     }
 //! }
-//!
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<SendTask> => spawner,
-//!     stored CounterApi = Counter => counters,
-//!     DatabaseApi => database,
-//! });
-//! teatro_silo::tasks!(Node {
-//!     virtual Counter,
-//!     pinned teatro_turso::StoreGrain<Counter, Postcard>,
-//!     pinned Database,
-//! });
 //!
 //! #[tokio::main]
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let database = Database::open("grains.db", &DatabaseConfig::default()).await?;
 //!     let store = TursoStore::new(Postcard, &TursoConfig::default());
 //!
-//!     let mut boot = Boot::new();
-//!     let silo: &'static Node = Box::leak(Box::new(Node {
-//!         binding: Tokio::new(tokio::runtime::Handle::current()),
-//!         config: SiloConfig::default(),
-//!         spawner: shared::spawner(&mut boot, HostConfig::default()),
-//!         counters: shared::host_stored(&mut boot, StoredConfig::default(), store),
-//!         database: shared::pin_all(&mut boot, HostConfig::default(), database),
-//!     }));
-//!     let running = boot.start(silo)?;
-//!     let total = Client::new(silo).grain::<CounterApi>(1_u32).add(1).await?;
-//!     println!("{total}");
-//!     assert!(running.drain(DrainConfig::default()).await.is_clean());
+//!     let node = Node {
+//!         counters: Stored::new(store),
+//!         database: Pinned::new(database),
+//!     };
+//!     let running = node.start(Tokio::new(tokio::runtime::Handle::current()))?;
+//!     let total = running.client().grain::<CounterApi>(1_u32).add(1).await;
+//!
+//!     // A silo that started is drained, also after an error.
+//!     let drained = running.drain(DrainConfig::default()).await;
+//!     println!("{}", total?);
+//!     assert!(drained.is_clean());
 //!     Ok(())
 //! }
 //! ```
@@ -125,7 +88,7 @@
 //! A silo pins one [`Database`], which owns its one connection, and routes the
 //! [`DatabaseApi`] key `()` to it. A [`TursoStore`] holds the codec and hands
 //! out, for each stored grain type, the [`StoreGrain`] that loads and saves
-//! it. `host_stored` pins that for you.
+//! it. A `stored` field of [`silo!`](teatro_silo::silo!) pins that for you.
 //!
 //! All statements on stored grains run in turns of the silo's one database
 //! grain, so store grains never fight over SQLite's write lock: their requests
@@ -136,8 +99,8 @@
 //!   one page at a time, in the order of the encoded keys. Its codec must
 //!   decode keys. It leaves out, and traces as an error, a row whose key or
 //!   value it cannot read.
-//! - A silo can keep its reminders in the same store: see
-//!   [`host_reminders`](teatro_silo::local::host_reminders).
+//! - A silo can keep its reminders in the same store, in a `reminders` field
+//!   beside its `clock` field.
 //! - [`DatabaseConfig`] names the table, and [`TursoConfig`] bounds the size of
 //!   an encoded grain or key (1 MiB by default).
 //!
@@ -186,11 +149,11 @@
 //!
 //! A [`MessageLog`] keeps the one-way messages of a persistent channel until
 //! they are handled. Give it a database file of its own: it is there to keep
-//! messages while the other one fails. A silo pins the log and a
-//! [`channel`](teatro_silo::shared::channel), and routes the interfaces to
-//! protect `through` the channel. The messages are kept in the codec of its
-//! network, as here, or, on a silo that is alone, in the one it returns from
-//! [`Silo::codec`](teatro_silo::Silo::codec).
+//! messages while the other one fails. A silo pins the log, has a
+//! [`channel`](teatro_silo::channel) field, and says of the grains to protect
+//! that their messages go `through` it. On a silo that is alone, as here, the
+//! field names the codec of what it keeps. In a cluster it is `channel` alone,
+//! and keeps the messages in the codec of the network.
 //!
 //! ```
 //! use serde::Deserialize;
@@ -203,21 +166,10 @@
 //! use teatro::persistence::Settled;
 //! use teatro::placement::Anywhere;
 //! use teatro::system::log::LogApi;
-//! use teatro::system::spawn::SpawnApi;
 //! use teatro_postcard::Postcard;
-//! use teatro_silo::Boot;
-//! use teatro_silo::ChannelApi;
-//! use teatro_silo::Cluster;
-//! use teatro_silo::Host;
-//! use teatro_silo::HostConfig;
-//! use teatro_silo::Network;
-//! use teatro_silo::ReplayConfig;
-//! use teatro_silo::SendTask;
-//! use teatro_silo::Silo;
-//! use teatro_silo::SiloConfig;
-//! use teatro_silo::Stored;
-//! use teatro_silo::StoredConfig;
-//! use teatro_silo::shared;
+//! use teatro_silo::part::Channel;
+//! use teatro_silo::part::Pinned;
+//! use teatro_silo::part::Stored;
 //! use teatro_tokio::Tokio;
 //! use teatro_turso::Database;
 //! use teatro_turso::DatabaseApi;
@@ -264,74 +216,24 @@
 //!     }
 //! }
 //!
-//! enum Shops {}
-//!
-//! impl Cluster for Shops {
-//!     type Codec = Postcard;
-//!     type Buffer = Vec<u8>;
-//!     type Peer = u64;
-//! }
-//!
-//! struct Shop {
-//!     binding: Tokio,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<SendTask>, Self>,
-//!     orders: Stored<Order, Self>,
-//!     databases: Host<DatabaseApi, Self>,
-//!     outbox: Host<ChannelApi<Self>, Self>,
-//!     log: Host<LogApi, Self>,
-//!     network: Network<Self>,
-//! }
-//!
-//! impl Silo for Shop {
-//!     type Binding = Tokio;
-//!     type Flavor = teatro_silo::binding::Shared;
-//!     type Cluster = Shops;
-//!
-//!     fn binding(&self) -> &Tokio {
-//!         &self.binding
-//!     }
-//!
-//!     fn config(&self) -> &SiloConfig {
-//!         &self.config
-//!     }
-//!
-//!     fn network(&self) -> Option<&Network<Self>> {
-//!         Some(&self.network)
+//! teatro_silo::silo! {
+//!     struct Shop on Tokio {
+//!         orders: stored OrderApi => Order in TursoStore<Postcard> through outbox,
+//!         databases: pinned DatabaseApi => Database,
+//!         outbox: channel in Postcard,
+//!         log: pinned LogApi => MessageLog,
 //!     }
 //! }
 //!
-//! teatro_silo::routes!(Shop {
-//!     SpawnApi<SendTask> => spawner,
-//!     through outbox: stored OrderApi = Order => orders,
-//!     DatabaseApi => databases,
-//!     LogApi => log,
-//! });
-//! teatro_silo::tasks!(Shop {
-//!     virtual Order,
-//!     pinned teatro_turso::StoreGrain<Order, Postcard>,
-//!     pinned Database,
-//!     pinned MessageLog,
-//! });
-//!
-//! async fn shop(
-//!     binding: Tokio,
-//!     boot: &mut Boot<Shop>,
-//!     network: Network<Shop>,
-//! ) -> Result<Shop, turso::Error> {
-//!     let config = HostConfig::default;
+//! async fn shop() -> Result<Shop, turso::Error> {
 //!     let database = Database::open("shop.db", &DatabaseConfig::default()).await?;
 //!     let log = MessageLog::open("shop-log.db", &LogConfig::default()).await?;
 //!     let store = TursoStore::new(Postcard, &TursoConfig::default());
 //!     Ok(Shop {
-//!         binding,
-//!         config: SiloConfig::default(),
-//!         spawner: shared::spawner(boot, config()),
-//!         orders: shared::host_stored(boot, StoredConfig::default(), store),
-//!         databases: shared::pin_all(boot, config(), database),
-//!         outbox: shared::channel(boot, ReplayConfig::default()),
-//!         log: shared::pin_all(boot, config(), log),
-//!         network,
+//!         orders: Stored::new(store),
+//!         databases: Pinned::new(database),
+//!         outbox: Channel::new(Postcard),
+//!         log: Pinned::new(log),
 //!     })
 //! }
 //! ```
