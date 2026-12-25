@@ -4,21 +4,26 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
+use core::future::Future;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
 
 use derive_where::derive_where;
-use duplicate::duplicate;
+use teatro::Grain;
 use teatro::GrainInterface;
+use teatro::runtime::LocalDispatch;
 use teatro::system::BlockingApi;
 use teatro::system::LogApi;
 use teatro::system::ScanApi;
 use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
-use teatro::system::StoreApi;
 use teatro::system::Undeliverable;
 
+use super::Keeps;
+use super::Of;
 use super::Part;
+use crate::activation::PinnedJob;
+use crate::activation::pin_all_by;
 use crate::binding::Blocker;
 use crate::binding::Channels;
 use crate::binding::Flavor;
@@ -38,7 +43,12 @@ use crate::cluster::Cluster;
 use crate::config::PoolConfig;
 use crate::config::RemindersConfig;
 use crate::config::ReplayConfig;
+use crate::context::Cx;
+use crate::context::Responder;
+use crate::flavor::Job;
+use crate::flavor::MakesOn;
 use crate::flavor::SharedRoute;
+use crate::flavor::Spawns;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
@@ -47,14 +57,17 @@ use crate::host::HostsVirtual;
 use crate::host::Inbox;
 use crate::host::Mail;
 use crate::host::Mailbox;
+use crate::host::PinsAll;
 use crate::host::Pools;
 use crate::host::ReplySender;
+use crate::lookout::Begins;
 use crate::reminder;
 use crate::reminder::Lookout;
 use crate::reminder::LookoutApi;
 use crate::reminder::ReminderFront;
 use crate::reminder::ReminderHosts;
 use crate::reminder::RemindersApi;
+use crate::reminders::reminders_by;
 use crate::stored::Scans;
 
 /// The clock of the silo, for a `clock` field: opened as
@@ -131,40 +144,74 @@ impl<I, P> Reminders<I, P> {
 type Table<I, S> = reminder::Reminders<I, Mail<I, S>>;
 type TableApi<I, S> = RemindersApi<I, Mail<I, S>>;
 
-duplicate! {
-    [
-        flavor   functions         binding      Reaches;
-        [Shared] [crate::shared]   [Spawn]      [SharedRoute];
-        [Local]  [crate::local]    [SpawnLocal] [Route];
-    ]
-    impl<S, I, P> Part<S, flavor> for Reminders<I, P>
-    where
-        I: GrainInterface,
-        S: Route<I, Mail: Clone>
-            + Route<TableApi<I, S>, Mail = <TableApi<I, S> as GrainInterface>::Request>
-            + Reaches<LookoutApi<I, Mail<I, S>>>,
-        S::Binding: binding,
-        ReminderFront<I, Mail<I, S>>:
-            functions::PinAll<S, Interface = SetReminderApi<I, Mail<I, S>>>,
-        Table<I, S>: HostsVirtual<
-                S,
-                flavor,
-                Interface = TableApi<I, S>,
-                Mail = Mail<TableApi<I, S>, S>,
-            >,
-        Lookout<I, Mail<I, S>>: functions::PinAll<S, Interface = LookoutApi<I, Mail<I, S>>>,
-        P: Scans<
-                Table<I, S>,
-                Grain: functions::PinAll<S, Interface = StoreApi<Table<I, S>>>,
-                Scanner: functions::PinAll<S, Interface = ScanApi<Table<I, S>>>,
-            >,
-    {
-        type Grain = ();
-        type Hosted = ReminderHosts<I, S>;
+impl<S, F, I, P> Part<S, F> for Reminders<I, P>
+where
+    F: Begins<S, I, Mail<I, S>> + Spawns<S::Binding> + MakesOn<S, ScannerJob<Table<I, S>, P, S>>,
+    I: GrainInterface,
+    S: Route<I, Mail: Clone>,
+    ReminderFront<I, Mail<I, S>>: PinsAll<S, F, Interface = SetReminderApi<I, Mail<I, S>>>,
+    Table<I, S>: HostsVirtual<
+            S,
+            F,
+            Interface = TableApi<I, S>,
+            Mail = <TableApi<I, S> as GrainInterface>::Request,
+        >,
+    Lookout<I, Mail<I, S>>: PinsAll<S, F, Interface = LookoutApi<I, Mail<I, S>>>,
+    P: Keeps<S, F, Table<I, S>>
+        + Scans<Table<I, S>, Scanner: teatro::Pinned + Grain<Interface = ScanApi<Table<I, S>>>>,
+{
+    type Grain = ();
+    type Hosted = ReminderHosts<I, S>;
 
-        fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
-            functions::host_reminders(boot, self.config, self.stores)
-        }
+    fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
+        reminders_by::<F, I, S, Mail<I, S>, P>(
+            boot,
+            &self.config,
+            self.stores,
+            <P as Keeps<S, F, Table<I, S>>>::keep,
+            |boot, config, scanner| {
+                let name = ScanApi::<Table<I, S>>::NAME;
+                pin_all_by::<F, P::Scanner, S>(boot, config, name, scanner, |job| {
+                    <F as MakesOn<S, _>>::task(ScannerJob::<Table<I, S>, P, S>(job))
+                })
+            },
+        )
+    }
+}
+
+/// The work of the pinned grain that finds, on silo `S`, the virtual grains `G`
+/// which the stores `P` keep: a [`StoreJob`](super::StoreJob) for their
+/// [`Scanner`](Scans::Scanner).
+///
+/// The silo gets it through [`MakesTask`](super::MakesTask).
+#[derive_where(Debug)]
+pub struct ScannerJob<G: teatro::Virtual, P: Scans<G, Scanner: Grain>, S: Silo>(
+    #[derive_where(skip)] PinnedJob<P::Scanner, S>,
+);
+
+impl<G: teatro::Virtual, P: Scans<G, Scanner: Grain>, S: Silo> ScannerJob<G, P, S> {
+    /// Runs the scanner as long as its silo does. The future is `Send` if the
+    /// scanner is `Send` and `Sync`, and what its handlers hold is `Send`.
+    pub fn run(self) -> impl Future<Output = ()> + 'static
+    where
+        P::Scanner:
+            teatro::Pinned + LocalDispatch<Cx<S, Of<P::Scanner>>, Responder<S, Of<P::Scanner>>>,
+    {
+        self.0.run()
+    }
+}
+
+impl<G, P, S> Job<Local> for ScannerJob<G, P, S>
+where
+    G: teatro::Virtual,
+    P: Scans<G, Scanner: Grain> + 'static,
+    P::Scanner: teatro::Pinned + LocalDispatch<Cx<S, Of<P::Scanner>>, Responder<S, Of<P::Scanner>>>,
+    S: Silo,
+{
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        self.0.run()
     }
 }
 

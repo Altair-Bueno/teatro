@@ -5,12 +5,14 @@ use core::marker::PhantomData;
 use derive_where::derive_where;
 use duplicate::duplicate;
 use teatro::Grain;
+use teatro::GrainInterface;
 use teatro::Receives;
 use teatro::system;
-use teatro::system::StoreApi;
+use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
 use teatro::system::TopicApi;
 
+use super::Keeps;
 use super::Part;
 use super::Pinned;
 use crate::binding::Flavor;
@@ -23,18 +25,19 @@ use crate::host::Host;
 use crate::host::HostsVirtual;
 use crate::host::PinsAll;
 use crate::stored::StoredConfig;
-use crate::stored::Stores;
 use crate::topic;
 use crate::topic::Fanout;
 use crate::topic::FanoutApi;
 use crate::topic::Forwards;
-use crate::topic::HostsTopic;
+use crate::topic::Publisher;
 use crate::topic::SourcedBuilder;
 use crate::topic::SourcedHosts;
+use crate::topic::Stream;
 use crate::topic::Subscribers;
 use crate::topic::TopicBuilder;
 use crate::topic::TopicConfig;
 use crate::topic::TopicHosts;
+use crate::topic::topic_by;
 use crate::tuple::Prepend;
 
 /// Grains of interface `J` that hear a topic as message `R`: what
@@ -85,18 +88,27 @@ impl<T, P, L> Topic<T, P, L> {
 
 impl<T, S, F, P, L> Part<S, F> for Topic<T, P, L>
 where
-    T: HostsTopic<S, F, P>,
+    T: system::Topic,
     S: Silo,
     F: Flavor,
+    P: Keeps<S, F, Stream<T>>,
     L: Subscribes<T, S, F, P>,
     L::Hosts: Prepend<TopicHosts<T, S>>,
+    Publisher<T>: PinsAll<S, F, Interface = TopicApi<T>>,
+    Stream<T>: HostsVirtual<
+            S,
+            F,
+            Interface = StreamApi<T>,
+            Mail = <StreamApi<T> as GrainInterface>::Request,
+        >,
     Fanout<T, S, F>: PinsAll<S, F, Interface = FanoutApi<T>>,
 {
     type Grain = ();
     type Hosted = <L::Hosts as Prepend<TopicHosts<T, S>>>::Prepended;
 
     fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
-        let builder = T::topic(boot, self.config, self.stores);
+        let keep = <P as Keeps<S, F, Stream<T>>>::keep;
+        let builder = topic_by::<T, S, F, P>(boot, self.config, self.stores, keep);
         L::subscribe(builder, self.subscribers).finish()
     }
 }
@@ -205,7 +217,7 @@ duplicate! {
         J: Receives<R>,
         R: system::Delivery<T>,
         kept: forwards + HostsVirtual<S, F, Interface = SubscribersApi<T, J, R>>,
-        P: Stores<kept, Grain: PinsAll<S, F, Interface = StoreApi<kept>>>,
+        P: Keeps<S, F, kept>,
         H: Append<host::Stored<kept, S, <kept as HostsVirtual<S, F>>::Mail>>,
         L: Lists<T, S, F, P, H::Appended>,
     {
@@ -215,7 +227,8 @@ duplicate! {
             builder: Builder<'_, T, S, F, P, H>,
             config: StoredConfig,
         ) -> Builder<'_, T, S, F, P, L::Hosts> {
-            L::subscribe(builder.subscriber::<J, R>(config), config)
+            let keep = <P as Keeps<S, F, kept>>::keep;
+            L::subscribe(builder.subscriber_by::<J, R>(config, keep), config)
         }
     }
 }
