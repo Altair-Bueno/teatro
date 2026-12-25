@@ -5,11 +5,15 @@
 //! The [`Backlog`] and the [`Sink`]s are the real ones. The loop of the grain
 //! is written out here: it takes a request when a member of its pool is idle,
 //! and drops the request's sink as its turn is dropped. It is polled as its
-//! channels wake it, and the silo's tasks are dropped only once the stop heard
-//! what the grain had left, or without a stop.
+//! channels wake it. The silo's tasks are dropped at any time: without a stop,
+//! once it heard what the grain had left, or before that, as it waits for no
+//! longer than the response timeout.
 //!
 //! A sender on another thread may take room, and use it or give it back at any
-//! later time. The mailboxes outlive the grain, as the hosts of a silo do.
+//! later time. The mailboxes outlive the grain, as the hosts of a silo do, so
+//! nobody hears of what is sent into room after the tasks were dropped. A stop
+//! that goes on before is [cut
+//! short](a_stop_is_cut_short_when_a_sender_keeps_its_room).
 //!
 //! Left out:
 //!
@@ -26,10 +30,12 @@ use alloc::sync::Arc;
 use alloc::task::Wake;
 use alloc::vec;
 use core::future::Future;
+use core::future::pending;
 use core::future::ready;
 use core::pin::pin;
 use core::time::Duration;
 
+use futures_util::future::LocalBoxFuture;
 use teatro::CallError;
 use teatro::Grain;
 use teatro::LocalDispatch;
@@ -43,19 +49,21 @@ use teatro::system::SpawnApi;
 use super::*;
 use crate::activation::pinned_task;
 use crate::backlog::close;
+use crate::binding::Binding;
 use crate::binding::LocalTask;
 use crate::binding::Silo;
 use crate::cluster::Standalone;
 use crate::cluster::Undeliverable;
+use crate::config::DrainConfig;
 use crate::config::SiloConfig;
 use crate::flavor::Local;
+use crate::host::Boot;
 use crate::host::Drained;
 use crate::host::Reply;
 use crate::host::ReplyReceiver;
 use crate::host::Sight;
 use crate::host::Sink;
 use crate::host::Viewer;
-use crate::still::Still;
 
 type Ends<T> = (
     <Wires as Channels>::Sender<T>,
@@ -69,17 +77,57 @@ enum Told {
     Dropped(usize),
 }
 
+/// A binding whose clock stands still, and whose sleeps end once the other end
+/// of its channel is dropped, or never without one.
+struct Sleepy(Option<<Wires as Channels>::Sender<()>>);
+
+impl Binding for Sleepy {
+    type Channels = Wires;
+    type Sleep = LocalBoxFuture<'static, ()>;
+
+    fn now(&self) -> Duration {
+        Duration::from_secs(1)
+    }
+
+    fn sleep(&self, _: Duration) -> Self::Sleep {
+        let asleep = self.0.clone();
+        Box::pin(async move {
+            match asleep {
+                Some(asleep) => asleep.closed().await,
+                None => pending().await,
+            }
+        })
+    }
+
+    /// It runs no tasks.
+    fn end(&self) -> impl Future<Output = ()> {
+        ready(())
+    }
+}
+
 /// A silo that tells of the messages it gave up.
 struct Hearing {
-    binding: Still,
+    binding: Sleepy,
     config: SiloConfig,
     told: <Wires as Channels>::Sender<Told>,
 }
 
 impl Hearing {
     fn new(told: &<Wires as Channels>::Sender<Told>) -> &'static Self {
+        Self::on(Sleepy(None), told)
+    }
+
+    /// Such a silo, whose sleeps end once what comes with it is dropped.
+    fn timed(
+        told: &<Wires as Channels>::Sender<Told>,
+    ) -> (&'static Self, <Wires as Channels>::Receiver<()>) {
+        let (asleep, sleeping) = Wires::channel(Capacity::ONE);
+        (Self::on(Sleepy(Some(asleep)), told), sleeping)
+    }
+
+    fn on(binding: Sleepy, told: &<Wires as Channels>::Sender<Told>) -> &'static Self {
         Box::leak(Box::new(Self {
-            binding: Still(Duration::from_secs(1)),
+            binding,
             config: SiloConfig::default(),
             told: told.clone(),
         }))
@@ -87,10 +135,10 @@ impl Hearing {
 }
 
 impl Silo for Hearing {
-    type Binding = Still;
+    type Binding = Sleepy;
     type Cluster = Standalone;
 
-    fn binding(&self) -> &Still {
+    fn binding(&self) -> &Sleepy {
         &self.binding
     }
 
@@ -177,12 +225,16 @@ enum Fate {
     Refused,
     /// Its sender kept it.
     HandedBack,
+    /// It was sent into room after the tasks were dropped, where it stays:
+    /// nobody hears of it.
+    Unheard,
 }
 
 type Room<'a> = (usize, <Wires as Channels>::Permit<'a, Mail>);
 
 struct Sent {
     fate: Fate,
+    way: usize,
     /// Where the caller hears of it, unless it is one way.
     reply: Option<ReplyReceiver<Hearing>>,
 }
@@ -214,6 +266,8 @@ struct Stopping<'a> {
     closed: bool,
     /// Where the stop hears what the grain had left, until it did.
     answer: Option<<Wires as Channels>::Receiver<Sight>>,
+    /// Whether it did.
+    answered: bool,
     bounds: Bounds,
     wrong: Option<&'static str>,
 }
@@ -240,31 +294,34 @@ impl<'a> Stopping<'a> {
             sent: Vec::new(),
             closed: false,
             answer: None,
+            answered: false,
             bounds,
             wrong: None,
         }
     }
 
-    /// The next message, whose fate is that it is queued.
-    fn message(&mut self, call: bool) -> Mail {
+    /// The next message, which goes by `way`, and whose fate is that it is
+    /// queued.
+    fn message(&mut self, call: bool, way: usize) -> Mail {
         let note = Note {
             id: self.sent.len(),
             told: self.told.0.clone(),
         };
         let (sink, reply) = if call {
-            let (sender, reply) = Wires::channel(Capacity::ONE);
+            // Room for a second answer, which would be wrong.
+            let (sender, reply) = Wires::channel(Capacity::Unbounded);
             (Sink::awaiting(sender), Some(reply))
         } else {
             (Sink::ignore(), None)
         };
         let fate = Fate::Queued;
-        self.sent.push(Sent { fate, reply });
+        self.sent.push(Sent { fate, way, reply });
         Mail::new((), note.into(), sink, None)
     }
 
     fn sends(&mut self, call: bool, way: usize) {
         let id = self.sent.len();
-        let envelope = self.message(call);
+        let envelope = self.message(call, way);
         match Wires::try_send(&self.ways[way], envelope) {
             Ok(()) if self.closed => {
                 self.wrong = Some("a grain took a message although its silo stops");
@@ -350,6 +407,7 @@ impl<'a> Stopping<'a> {
         }
         if let Some(sight) = sight {
             self.answer = None;
+            self.answered = true;
             self.counts(sight);
             if self.sent.iter().any(|sent| sent.fate == Fate::Queued) {
                 self.wrong = Some("the stop goes on although a message is queued");
@@ -373,9 +431,17 @@ impl<'a> Stopping<'a> {
                 self.rooms.extend(room.map(|room| (way, room)));
             }
             Happens::Uses { at, call } => {
-                let (_, room) = self.rooms.remove(at);
-                let envelope = self.message(call);
+                let (way, room) = self.rooms.remove(at);
+                let id = self.sent.len();
+                let envelope = self.message(call, way);
                 Wires::send(room, envelope);
+                if self.grain.is_none() {
+                    self.sent[id].fate = Fate::Unheard;
+                    if self.answered {
+                        self.wrong =
+                            Some("nobody hears of a message after a stop that was told all");
+                    }
+                }
             }
             Happens::GivesBack(at) => drop(self.rooms.remove(at)),
             Happens::Takes => self.takes(),
@@ -406,6 +472,7 @@ impl<'a> Stopping<'a> {
                 }
                 self.turns.clear();
                 self.grain = None;
+                self.answer = None;
             }
         }
         if self.closed && Wires::try_recv(&mut self.woken).is_some() {
@@ -473,10 +540,7 @@ impl<'a> Stopping<'a> {
         if !self.closed {
             events.push(Happens::Closes);
         }
-        // Else the stop still waits, or the runtime went down without one.
-        if self.rooms.is_empty() {
-            events.push(Happens::Drops);
-        }
+        events.push(Happens::Drops);
         events
     }
 
@@ -493,7 +557,7 @@ impl<'a> Stopping<'a> {
                 Some(Err(error)) => Some(Err(error)),
             };
             let expected = match sent.fate {
-                Fate::Queued | Fate::Running | Fate::HandedBack => None,
+                Fate::Queued | Fate::Running | Fate::HandedBack | Fate::Unheard => None,
                 Fate::Ran => Some(Ok(())),
                 Fate::Cut => Some(Err(CallError::NoReply)),
                 Fate::Refused => Some(Err(CallError::Refused(Refusal::Other))),
@@ -508,12 +572,17 @@ impl<'a> Stopping<'a> {
         self.wrong
     }
 
-    /// Everything the rest of an order depends on.
+    /// Everything the rest of an order depends on. What an inbox holds is not
+    /// seen in the grain, but it is what is queued by its way and not listed
+    /// there, in the order of the numbers.
     fn state(&self) -> String {
         let sent: Vec<_> = self
             .sent
             .iter()
-            .map(|sent| (sent.fate, sent.reply.is_some()))
+            .map(|sent| {
+                let way = (sent.fate == Fate::Queued).then_some(sent.way);
+                (sent.fate, way, sent.reply.is_some())
+            })
             .collect();
         let turns: Vec<_> = self
             .turns
@@ -539,8 +608,8 @@ impl<'a> Stopping<'a> {
         let rooms: Vec<_> = self.ways.iter().map(Wires::room).collect();
         let taken: Vec<_> = self.rooms.iter().map(|(way, _)| way).collect();
         format!(
-            "{sent:?}{turns:?}{grain:?}{rooms:?}{taken:?}{:?}{:?}",
-            self.closed, self.bounds
+            "{sent:?}{turns:?}{grain:?}{rooms:?}{taken:?}{:?}{:?}{:?}",
+            self.closed, self.answered, self.bounds
         )
     }
 }
@@ -640,6 +709,63 @@ fn a_stop_waits_for_a_call_that_has_room_at_a_pinned_grain() {
         heard,
         Some(Err(CallError::Refused(Refusal::Other)))
     ));
+    assert_eq!(stop.as_mut().poll(cx), Poll::Ready(Drained::default()));
+}
+
+/// Only the report tells of the message that is sent once the tasks were
+/// dropped.
+#[test]
+fn a_stop_is_cut_short_when_a_sender_keeps_its_room() {
+    let mut told = Wires::channel(Capacity::Unbounded);
+    let (silo, sleeping) = Hearing::timed(&told.0);
+    let (asker, asks) = Wires::channel(Capacity::Unbounded);
+    let (mailbox, _lane, backlog) = Backlog::open(Capacity::ONE, asks);
+    let mut grain = pinned_task::<Local, Keeper, Hearing>(silo, "a keeper", Keeper, backlog);
+    let mut stop = pin!(close(silo, [&asker], Duration::ZERO));
+    let cx = &mut Context::from_waker(Waker::noop());
+    let Some(room) = Wires::try_reserve(&mailbox) else {
+        panic!("the mailbox has no room");
+    };
+    assert!(stop.as_mut().poll(cx).is_pending());
+    assert!(grain.as_mut().poll(cx).is_pending());
+    assert!(stop.as_mut().poll(cx).is_pending());
+
+    drop(sleeping);
+    let cut_short = Drained {
+        cut_short: true,
+        ..Drained::default()
+    };
+    assert_eq!(stop.as_mut().poll(cx), Poll::Ready(cut_short));
+
+    drop(grain);
+    let (sender, mut reply) = Wires::channel(Capacity::ONE);
+    let note = Note {
+        id: 0,
+        told: told.0.clone(),
+    };
+    Wires::send(
+        room,
+        Mail::new((), note.into(), Sink::awaiting(sender), None),
+    );
+    assert!(Wires::try_recv(&mut told.1).is_none());
+    assert!(Wires::try_recv(&mut reply).is_none());
+}
+
+/// As a persistent channel does.
+#[test]
+fn a_stop_closes_the_grains_that_drains_wait_for_in_their_own_ways() {
+    let told = Wires::channel(Capacity::Unbounded);
+    let silo = Hearing::new(&told.0);
+    let mut boot = Boot::new();
+    let (_mailbox, _lane, backlog) = Backlog::open(Capacity::ONE, boot.last_asks());
+    let mut grain = pinned_task::<Local, Keeper, Hearing>(silo, "a keeper", Keeper, backlog);
+    let Ok(running) = boot.start(silo) else {
+        panic!("the silo did not start");
+    };
+    let mut stop = pin!(running.stop(DrainConfig::default()));
+    let cx = &mut Context::from_waker(Waker::noop());
+    assert!(stop.as_mut().poll(cx).is_pending());
+    assert!(grain.as_mut().poll(cx).is_ready());
     assert_eq!(stop.as_mut().poll(cx), Poll::Ready(Drained::default()));
 }
 
