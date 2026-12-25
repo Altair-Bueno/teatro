@@ -25,6 +25,8 @@ use teatro::LocalCallInto;
 use teatro::LocalCaller;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
+use teatro::LocalMessenger;
+use teatro::LocalOnSilo;
 use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Outcome;
@@ -115,6 +117,11 @@ trait FrontApi {
     #[accepts]
     #[query]
     fn add(_: Add);
+    /// Call the counter sharing its key in every way a grain can, then answer
+    /// what a member of the pool did.
+    #[message(name = "test.shared.tour")]
+    #[query]
+    fn tour() -> u32;
 }
 
 /// Passes requests on to the counter sharing its key, awaiting the reply in
@@ -139,6 +146,24 @@ where
             Ok(pending) => Ok(pending.await?),
             Err(_undelivered) => Err(NoReply),
         }
+    }
+}
+
+impl<C> LocalQuery<Tour, C> for Front
+where
+    C: Activation<Interface = FrontApi>
+        + LocalMessenger<CounterApi, Add>
+        + LocalCaller<CounterApi, Add>
+        + LocalOnSilo<PoolApi, Take>,
+{
+    async fn query(&self, _: Tour, cx: &mut C) -> Result<u32, NoReply> {
+        let key = *cx.id().key();
+        let mut counter = cx.grain::<CounterApi>(key);
+        counter.post(Add { n: 1 }).await.map_err(|_| NoReply)?;
+        let asked = counter.request(Add { n: 2 }).await;
+        asked.map_err(|_| NoReply)?.await?;
+        counter.add(4).await?;
+        Ok(cx.grain::<PoolApi>(1_u32).take(0).await?)
     }
 }
 
@@ -310,6 +335,14 @@ async fn calls_by_reference_are_awaited_in_spawned_tasks() {
         asked.map_err(|undelivered| undelivered.error())?.await
     });
     assert_eq!(asked.await.unwrap(), Ok(Counted { total: 3, turns: 2 }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grains_call_grains_by_reference_and_lose_nothing() {
+    let client = Client::new(counting(None));
+    let toured = client.grain::<FrontApi>(1_u32).tour().await;
+    assert_eq!(toured, Ok(1), "the pool answered");
+    assert_eq!(add(client, 1, 0).await, Ok(Counted { total: 7, turns: 4 }));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
