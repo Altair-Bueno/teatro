@@ -32,9 +32,10 @@ use super::NotArmed;
 use super::Reminders;
 use super::RemindersApi;
 use crate::activation::HostsVirtual;
-use crate::activation::PinnedLoop;
+use crate::activation::PinnedJob;
 use crate::activation::PinsAll;
 use crate::activation::Requests;
+use crate::activation::stored_by;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Route;
@@ -45,6 +46,7 @@ use crate::binding::SpawnLocal;
 use crate::cluster::Cluster;
 use crate::cluster::CodecOf;
 use crate::cluster::encode_mail;
+use crate::config::HostConfig;
 use crate::config::RemindersConfig;
 use crate::context::Awaiting;
 use crate::context::Cx;
@@ -53,9 +55,7 @@ use crate::delivery::Delivery;
 use crate::delivery::Need;
 use crate::delivery::Refusal;
 use crate::flavor::Crosses;
-use crate::flavor::Job;
 use crate::flavor::Local;
-use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
@@ -69,6 +69,7 @@ use crate::host::Sink;
 use crate::lookout::Begins;
 use crate::lookout::Lookout;
 use crate::lookout::LookoutApi;
+use crate::part::MakesTask;
 use crate::stored::Scans;
 use crate::stored::Stored;
 use crate::stored::StoredConfig;
@@ -329,26 +330,25 @@ where
     }
 }
 
-impl<S, I, Q> Makes<PinnedLoop<ReminderFront<I, Q>, S>> for Shared
+impl<S, I, Q> MakesTask<PinnedJob<ReminderFront<I, Q>, S>, Shared> for S
 where
-    S: Silo<Flavor = Self> + Starts<I, Q> + SharedRoute<RemindersApi<I, Q>>,
+    S: Silo<Flavor = Shared> + Starts<I, Q> + SharedRoute<RemindersApi<I, Q>>,
     I: GrainInterface<Key: Hash + Send + Sync>,
     Q: Send + 'static,
     Requests<ReminderFront<I, Q>, S>: Send,
     <SetReminderApi<I, Q> as GrainInterface>::Request: Send,
 {
-    fn task(job: PinnedLoop<ReminderFront<I, Q>, S>) -> SendTask {
-        Box::pin(Job::<Local>::run(job))
+    fn task(job: PinnedJob<ReminderFront<I, Q>, S>) -> SendTask {
+        Box::pin(job.run())
     }
 }
 
-/// Host the reminders of `I` as `host_reminders` of flavour `F` does, with the
-/// `host_stored` of that flavour.
+/// [`shared::host_reminders`](crate::shared::host_reminders) and
+/// [`local::host_reminders`](crate::local::host_reminders), for flavour `F`.
 fn host<F, I, S, Q, P>(
     boot: &mut Boot<S>,
     config: &RemindersConfig,
     stores: P,
-    host_stored: HostStored<I, S, Q, P>,
 ) -> ReminderHosts<I, S, Q>
 where
     F: Begins<S, I, Q>,
@@ -356,11 +356,51 @@ where
     S: Silo,
     Q: Clone + 'static,
     ReminderFront<I, Q>: PinsAll<S, F> + Pinned<Interface = SetReminderApi<I, Q>>,
+    Reminders<I, Q>: HostsVirtual<
+            S,
+            F,
+            Interface = RemindersApi<I, Q>,
+            Mail = <RemindersApi<I, Q> as GrainInterface>::Request,
+        >,
     Lookout<I, Q>: PinsAll<S, F> + Pinned<Interface = LookoutApi<I, Q>>,
     P: Scans<
             Reminders<I, Q>,
-            Scanner: PinsAll<S, F> + Pinned<Interface = ScanApi<Reminders<I, Q>>>,
+            Grain: PinsAll<S, F, Interface = StoreApi<Reminders<I, Q>>>,
+            Scanner: PinsAll<S, F, Interface = ScanApi<Reminders<I, Q>>>,
         >,
+{
+    reminders_by::<F, I, S, Q, P>(
+        boot,
+        config,
+        stores,
+        |boot, config, store| store.pin_all(boot, config, StoreApi::<Reminders<I, Q>>::NAME),
+        |boot, config, scanner| scanner.pin_all(boot, config, ScanApi::<Reminders<I, Q>>::NAME),
+    )
+}
+
+/// Host the reminders of `I`, their store with `store`, and the grain that
+/// reads the store page by page with `scanner`.
+pub(crate) fn reminders_by<F, I, S, Q, P>(
+    boot: &mut Boot<S>,
+    config: &RemindersConfig,
+    stores: P,
+    store: impl FnOnce(&mut Boot<S>, HostConfig, P::Grain) -> Host<StoreApi<Reminders<I, Q>>, S>,
+    scanner: impl FnOnce(&mut Boot<S>, HostConfig, P::Scanner) -> Host<ScanApi<Reminders<I, Q>>, S>,
+) -> ReminderHosts<I, S, Q>
+where
+    F: Begins<S, I, Q>,
+    I: GrainInterface,
+    S: Silo,
+    Q: Clone + 'static,
+    ReminderFront<I, Q>: PinsAll<S, F> + Pinned<Interface = SetReminderApi<I, Q>>,
+    Reminders<I, Q>: HostsVirtual<
+            S,
+            F,
+            Interface = RemindersApi<I, Q>,
+            Mail = <RemindersApi<I, Q> as GrainInterface>::Request,
+        >,
+    Lookout<I, Q>: PinsAll<S, F> + Pinned<Interface = LookoutApi<I, Q>>,
+    P: Scans<Reminders<I, Q>>,
 {
     let front = ReminderFront::<I, Q>::new(*config).pin_all(
         boot,
@@ -371,8 +411,7 @@ where
     let (scanner, lookout) = lookout.map_or_else(
         || (Host::nothing(), Host::nothing()),
         |lookout| {
-            let name = ScanApi::<Reminders<I, Q>>::NAME;
-            let scanner = stores.scanner().pin_all(boot, config.store, name);
+            let scanner = scanner(boot, config.store, stores.scanner());
             let name = LookoutApi::<I, Q>::NAME;
             let lookout = lookout.pin_all(boot, config.scan.host, name);
             F::begin(boot, config.scan);
@@ -383,7 +422,8 @@ where
         grains: config.reminders,
         store: config.store,
     };
-    let reminders = host_stored(boot, tables, stores);
+    let grains = <Reminders<I, Q> as HostsVirtual<S, F>>::host_virtual;
+    let reminders = stored_by(boot, tables, stores, grains, store);
     ReminderHosts {
         front,
         reminders,
@@ -392,18 +432,9 @@ where
     }
 }
 
-/// Hosts the [`Reminders`] of `I`, and their store, from the stores `P`.
-type HostStored<I, S, Q, P> =
-    fn(
-        &mut Boot<S>,
-        StoredConfig,
-        P,
-    ) -> Stored<Reminders<I, Q>, S, <RemindersApi<I, Q> as GrainInterface>::Request>;
-
 pub(super) mod shared {
     use super::*;
     use crate::activation::shared::PinAll;
-    use crate::activation::shared::host_stored;
     #[cfg(doc)]
     use crate::reminders::Fired;
 
@@ -434,14 +465,13 @@ pub(super) mod shared {
                 Scanner: PinAll<S, Interface = ScanApi<Reminders<I, Q>>>,
             >,
     {
-        host::<Shared, I, S, Q, P>(boot, &config, stores, host_stored)
+        host::<Shared, I, S, Q, P>(boot, &config, stores)
     }
 }
 
 pub(super) mod local {
     use super::*;
     use crate::activation::local::PinAll;
-    use crate::activation::local::host_stored;
 
     /// Hosts the reminders of grains of interface `I`, woken by the silo's
     /// [clock](crate::clock). The store decides whether stops and firings
@@ -472,6 +502,6 @@ pub(super) mod local {
                 Scanner: PinAll<S, Interface = ScanApi<Reminders<I, Q>>>,
             >,
     {
-        host::<Local, I, S, Q, P>(boot, &config, stores, host_stored)
+        host::<Local, I, S, Q, P>(boot, &config, stores)
     }
 }

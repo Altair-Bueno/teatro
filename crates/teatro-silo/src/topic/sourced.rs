@@ -5,6 +5,7 @@ use core::fmt;
 use core::marker::PhantomData;
 
 use teatro::Accepts;
+use teatro::GrainInterface as _;
 use teatro::Message;
 use teatro::Receives;
 use teatro::system::Delivery;
@@ -18,9 +19,10 @@ use super::Subscribers;
 use super::offer::addressee;
 use crate::activation::HostsVirtual;
 use crate::activation::PinsAll;
-use crate::activation::stored;
+use crate::activation::stored_by;
 use crate::binding::Silo;
 use crate::cluster::Loss;
+use crate::config::HostConfig;
 use crate::delivery::report;
 use crate::flavor::Flavor;
 use crate::flavor::Local;
@@ -143,8 +145,37 @@ impl<'b, T: Topic, S: Silo, F, P, H> SourcedBuilder<'b, T, S, F, P, H> {
             >,
         H: Append<HostsOf<T, S, F, J, R>>,
     {
-        let hosts =
-            stored::<F, Subscribers<T, J, R, Sourced>, S, &P>(self.boot, config, &self.stores);
+        self.subscriber_by::<J, R>(config, |boot, config, store| {
+            let name = <StoreApi<Subscribers<T, J, R, Sourced>>>::NAME;
+            store.pin_all(boot, config, name)
+        })
+    }
+
+    /// [`subscriber`](Self::subscriber), whose store `store` hosts.
+    pub(crate) fn subscriber_by<J, R>(
+        self,
+        config: StoredConfig,
+        store: impl FnOnce(
+            &mut Boot<S>,
+            HostConfig,
+            <P as Stores<Subscribers<T, J, R, Sourced>>>::Grain,
+        ) -> Host<StoreApi<Subscribers<T, J, R, Sourced>>, S>,
+    ) -> With<'b, T, S, F, P, H, J, R>
+    where
+        F: Flavor,
+        J: Receives<R>,
+        R: Delivery<T>,
+        Subscribers<T, J, R, Sourced>: HostsVirtual<S, F, Interface = SubscribersApi<T, J, R>>,
+        P: Stores<Subscribers<T, J, R, Sourced>>,
+        H: Append<HostsOf<T, S, F, J, R>>,
+    {
+        let hosts = stored_by(
+            self.boot,
+            config,
+            &self.stores,
+            <Subscribers<T, J, R, Sourced> as HostsVirtual<S, F>>::host_virtual,
+            store,
+        );
         if !self.stores.outlives_silo() {
             self.boot.store_ends(J::NAME);
         }
@@ -199,13 +230,13 @@ pub(super) mod shared {
     /// silos share, such as the `NatsStore` of teatro-nats:
     ///
     /// ```
-    /// # use teatro::Dispatch;
-    /// # use teatro::grain::{Grain, Handle, Pinned, Query, Virtual};
+    /// # use teatro::LocalDispatch;
+    /// # use teatro::grain::{Grain, LocalHandle, LocalQuery, Pinned, Virtual};
     /// # use teatro::messaging::NoReply;
     /// # use teatro::placement::Anywhere;
     /// # use teatro::grain::Activation as _;
     /// # use teatro::system::spawn::SpawnApi;
-    /// # use teatro::system::topic::{Delivery, Publish, SubscribersApi, Subscriptions, Topic, TopicApi};
+    /// # use teatro::system::topic::{Delivery, LocalSubscriptions, Publish, SubscribersApi, Topic, TopicApi};
     /// # use teatro_silo::binding::SendTask;
     /// # use teatro_silo::cluster::Standalone;
     /// # use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
@@ -233,27 +264,27 @@ pub(super) mod shared {
     /// # }
     /// # impl Delivery<Chatter> for Heard { type Context = u32; }
     /// # type ListenerCx = Cx<Node, ListenerApi>;
-    /// # #[derive(Clone, Default, Dispatch)]
+    /// # #[derive(Clone, Default, LocalDispatch)]
     /// # struct Listener;
     /// # impl Grain for Listener { type Interface = ListenerApi; type Error = NoReply; }
     /// # impl Virtual for Listener {}
-    /// # impl Handle<Listen, ListenerCx> for Listener {
+    /// # impl LocalHandle<Listen, ListenerCx> for Listener {
     /// #     async fn handle(&mut self, Listen { stream }: Listen, cx: &mut ListenerCx) -> Result<(), NoReply> {
     /// #         let me = cx.id().clone();
-    /// #         Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, 0)
+    /// #         LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, 0)
     /// #             .await
     /// #             .map_err(|_| NoReply)
     /// #     }
     /// # }
-    /// # impl Handle<Heard, ListenerCx> for Listener {
+    /// # impl LocalHandle<Heard, ListenerCx> for Listener {
     /// #     async fn handle(&mut self, _: Heard, _: &mut ListenerCx) -> Result<(), NoReply> { Ok(()) }
     /// # }
-    /// # #[derive(Dispatch)]
+    /// # #[derive(LocalDispatch)]
     /// # struct ToSource;
     /// # impl Grain for ToSource { type Interface = TopicApi<Chatter>; type Error = NoReply; }
     /// # impl Pinned for ToSource {}
     /// # type PublisherCx = Cx<Node, TopicApi<Chatter>>;
-    /// # impl Query<Publish<Chatter>, PublisherCx> for ToSource {
+    /// # impl LocalQuery<Publish<Chatter>, PublisherCx> for ToSource {
     /// #     async fn query(&self, _: Publish<Chatter>, _: &mut PublisherCx) -> Result<(), NoReply> { Ok(()) }
     /// # }
     /// # /// A store that outlives its silo, as one on a server does.
@@ -285,6 +316,7 @@ pub(super) mod shared {
     ///     stored SubscribersApi<Chatter, ListenerApi, Heard>
     ///         = Subscribers<Chatter, ListenerApi, Heard, Sourced> => listening,
     /// });
+    /// teatro_silo::tasks!(Node { virtual Listener, pinned ToSource });
     ///
     /// fn node(boot: &mut Boot<Node>, binding: Tokio) -> Node {
     ///     let publisher = shared::pin_all(boot, HostConfig::default(), ToSource);

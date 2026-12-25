@@ -249,7 +249,7 @@ use teatro::system::TopicApi;
 
 use crate::activation::HostsVirtual;
 use crate::activation::PinsAll;
-use crate::activation::stored;
+use crate::activation::stored_by;
 use crate::binding::Silo;
 use crate::config::HostConfig;
 use crate::flavor::Flavor;
@@ -357,7 +357,36 @@ impl<'b, T: Topic, S: Silo, F: Flavor, P, H> TopicBuilder<'b, T, S, F, P, H> {
             >,
         H: Append<HostsOf<T, S, F, J, R>>,
     {
-        let hosts = stored::<F, Subscribers<T, J, R>, S, &P>(self.boot, config, &self.stores);
+        self.subscriber_by::<J, R>(config, |boot, config, store| {
+            store.pin_all(boot, config, <StoreApi<Subscribers<T, J, R>>>::NAME)
+        })
+    }
+
+    /// [`subscriber`](Self::subscriber), whose store `store` hosts.
+    pub(crate) fn subscriber_by<J, R>(
+        self,
+        config: StoredConfig,
+        store: impl FnOnce(
+            &mut Boot<S>,
+            HostConfig,
+            <P as Stores<Subscribers<T, J, R>>>::Grain,
+        ) -> Host<StoreApi<Subscribers<T, J, R>>, S>,
+    ) -> With<'b, T, S, F, P, H, J, R>
+    where
+        J: Receives<R>,
+        R: Delivery<T>,
+        Subscribers<T, J, R>:
+            Forwards<T, S, F> + HostsVirtual<S, F, Interface = SubscribersApi<T, J, R>>,
+        P: Stores<Subscribers<T, J, R>>,
+        H: Append<HostsOf<T, S, F, J, R>>,
+    {
+        let hosts = stored_by(
+            self.boot,
+            config,
+            &self.stores,
+            <Subscribers<T, J, R> as HostsVirtual<S, F>>::host_virtual,
+            store,
+        );
         TopicBuilder {
             boot: self.boot,
             stores: self.stores,
@@ -418,15 +447,46 @@ where
     P: Stores<Stream<T>, Grain: PinsAll<S, F, Interface = StoreApi<Stream<T>>>>,
 {
     fn topic(boot: &mut Boot<S>, config: TopicConfig, stores: P) -> TopicBuilder<'_, T, S, F, P> {
-        TopicBuilder {
-            publisher: Publisher::default().pin_all(boot, config.publisher, <TopicApi<T>>::NAME),
-            streams: stored::<F, Stream<T>, S, &P>(boot, config.streams, &stores),
+        topic_by(boot, config, stores, |boot, config, store| {
+            store.pin_all(boot, config, <StoreApi<Stream<T>>>::NAME)
+        })
+    }
+}
+
+/// Host a topic whose streams are kept in the store that `store` hosts.
+pub(crate) fn topic_by<T, S, F, P>(
+    boot: &mut Boot<S>,
+    config: TopicConfig,
+    stores: P,
+    store: impl FnOnce(&mut Boot<S>, HostConfig, P::Grain) -> Host<StoreApi<Stream<T>>, S>,
+) -> TopicBuilder<'_, T, S, F, P>
+where
+    T: Topic,
+    S: Silo,
+    F: Flavor,
+    Publisher<T>: PinsAll<S, F, Interface = TopicApi<T>>,
+    Stream<T>: HostsVirtual<
+            S,
+            F,
+            Interface = StreamApi<T>,
+            Mail = <StreamApi<T> as GrainInterface>::Request,
+        >,
+    P: Stores<Stream<T>>,
+{
+    TopicBuilder {
+        publisher: Publisher::default().pin_all(boot, config.publisher, <TopicApi<T>>::NAME),
+        streams: stored_by(
             boot,
-            stores,
-            fanout: Fanout::default(),
-            config: config.fanout,
-            subscribers: (),
-        }
+            config.streams,
+            &stores,
+            <Stream<T> as HostsVirtual<S, F>>::host_virtual,
+            store,
+        ),
+        boot,
+        stores,
+        fanout: Fanout::default(),
+        config: config.fanout,
+        subscribers: (),
     }
 }
 

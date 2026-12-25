@@ -65,7 +65,6 @@ pub(crate) use self::stateless::stateless_by;
 pub use self::virtual_grain::HostsVirtual;
 pub use self::virtual_grain::StoreJob;
 pub use self::virtual_grain::VirtualJob;
-pub(crate) use self::virtual_grain::stored;
 pub(crate) use self::virtual_grain::stored_by;
 pub(crate) use self::virtual_grain::virtual_by;
 

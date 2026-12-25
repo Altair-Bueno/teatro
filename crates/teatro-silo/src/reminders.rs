@@ -60,6 +60,7 @@ pub(crate) use firing::table_now;
 pub(crate) use firing::undated;
 pub use front::ReminderFront;
 pub use front::ReminderHosts;
+pub(crate) use front::reminders_by;
 pub(crate) use instant::TableTime;
 pub use messages::Arm;
 pub use messages::ArmEncoded;
