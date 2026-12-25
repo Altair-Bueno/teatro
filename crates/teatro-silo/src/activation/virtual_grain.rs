@@ -9,12 +9,15 @@ use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
 
+use derive_where::derive_where;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Pinned;
 use teatro::Virtual;
 use teatro::runtime::Access;
 use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
 use teatro::system::ETag;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -23,6 +26,7 @@ use crate::activation::ACTIVATED;
 use crate::activation::Key;
 use crate::activation::Of;
 use crate::activation::activators::Activates;
+use crate::activation::activators::Activating;
 use crate::activation::activators::activated;
 use crate::activation::ending::Ending;
 use crate::activation::fence::Fenceable;
@@ -30,6 +34,7 @@ use crate::activation::fence::Fencing;
 use crate::activation::in_span;
 use crate::activation::persist::Storage;
 use crate::activation::persist::Unsaved;
+use crate::activation::pinned::PinnedJob;
 use crate::activation::pinned::PinsAll;
 use crate::activation::stored_turns::StoredTurns;
 use crate::activation::turns::Turns;
@@ -50,6 +55,7 @@ use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Flavor;
 use crate::flavor::Job;
+use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Runs;
@@ -449,6 +455,64 @@ where
     }
 }
 
+/// The work of one activation of the virtual grain `G` on silo `S`: loading it,
+/// its turns, and saving it.
+///
+/// The silo gets it through [`MakesTask`](crate::part::MakesTask).
+#[derive_where(Debug)]
+pub struct VirtualJob<G: Grain, S: Route<Of<G>>>(#[derive_where(skip)] Activation<G, S>);
+
+impl<G: Grain, S: Route<Of<G>>> VirtualJob<G, S> {
+    pub(crate) fn new(
+        silo: &'static S,
+        key: Key<G>,
+        inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
+        lineage: Lineage<S>,
+    ) -> Self {
+        Self(Activation {
+            silo,
+            key,
+            inbox,
+            lineage,
+        })
+    }
+
+    /// Runs the activation until it retires. The future is `Send` if the grain
+    /// and its key are `Send` and `Sync`, and what its handlers hold is `Send`.
+    pub fn run(self) -> impl Future<Output = ()> + 'static
+    where
+        G: Virtual + LocalDispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+        S: Route<Of<G>, Mail = G::Mailbox> + Route<StoreApi<G>>,
+        Key<G>: Hash,
+    {
+        Job::<Local>::run(self.0)
+    }
+}
+
+/// The work of the pinned grain that stores the virtual grains `G` of silo `S`
+/// where `P` says.
+///
+/// The silo gets it through [`MakesTask`](crate::part::MakesTask). It is a
+/// [`PinnedJob`] that names `G` and `P` instead of the store itself, which lets
+/// the compiler tell it from the other jobs of a silo that is generic over `P`.
+#[derive_where(Debug)]
+pub struct StoreJob<G: Virtual, P: Stores<G, Grain: Grain>, S: Silo>(PinnedJob<P::Grain, S>);
+
+impl<G: Virtual, P: Stores<G, Grain: Grain>, S: Silo> StoreJob<G, P, S> {
+    pub(crate) fn new(job: PinnedJob<P::Grain, S>) -> Self {
+        Self(job)
+    }
+
+    /// Runs the store as long as its silo does. The future is `Send` if the
+    /// store is `Send` and `Sync`, and what its handlers hold is `Send`.
+    pub fn run(self) -> impl Future<Output = ()> + 'static
+    where
+        P::Grain: Pinned + LocalDispatch<Cx<S, Of<P::Grain>>, Responder<S, Of<P::Grain>>>,
+    {
+        self.0.run()
+    }
+}
+
 /// Refuse to start a silo that sends to `G` through a persistent channel when
 /// `G` keeps nothing of what it settled.
 fn settles<G, S>(
@@ -507,21 +571,32 @@ where
     type Mail = Mail<Of<G>, S>;
 
     fn host_virtual(boot: &mut Boot<S>, config: HostConfig) -> Host<Of<G>, S, Mail<Of<G>, S>> {
-        boot.route(settles::<G, S>);
-        let activate = |silo, key, inbox, lineage| {
-            F::task(Activation::<G, S> {
-                silo,
-                key,
-                inbox,
-                lineage,
-            })
-        };
-        let host = activated::<F, Of<G>, S>(boot, activate, Mode::PerKey, &config);
-        boot.on_retire(|silo, until, last| {
-            Box::pin(Ending::<F, Of<G>, S>::drain(silo, until, last))
-        });
-        host
+        virtual_by::<F, G, S>(boot, config, |silo, key, inbox, lineage| {
+            F::task(VirtualJob::<G, S>::new(silo, key, inbox, lineage).0)
+        })
     }
+}
+
+/// Host activations of `G`, each the task that `activate` makes.
+pub(crate) fn virtual_by<F, G, S>(
+    boot: &mut Boot<S>,
+    config: HostConfig,
+    activate: Activating<F, Of<G>, S>,
+) -> Host<Of<G>, S, Mail<Of<G>, S>>
+where
+    F: Activates<Of<G>, S>
+        + Reaches<Of<G>, S, Mail<Of<G>, S>>
+        + Crosses<S>
+        + Carries<Ask<S>, ChannelsOf<S>>,
+    G: Virtual,
+    <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, F>,
+    Key<G>: Hash,
+    S: Route<Of<G>> + Route<SpawnApi<F::Boxed<()>>>,
+{
+    boot.route(settles::<G, S>);
+    let host = activated::<F, Of<G>, S>(boot, activate, Mode::PerKey, &config);
+    boot.on_retire(|silo, until, last| Box::pin(Ending::<F, Of<G>, S>::drain(silo, until, last)));
+    host
 }
 
 /// [`shared::host_stored`](crate::shared::host_stored) and
@@ -537,10 +612,31 @@ where
     S: Silo,
     P: Stores<G, Grain: PinsAll<S, F, Interface = StoreApi<G>>>,
 {
-    let grains = G::host_virtual(boot, config.grains).stored(stores.outlives_silo());
-    let store = stores
-        .grain()
-        .pin_all(boot, config.store, <StoreApi<G>>::NAME);
+    stored_by(
+        boot,
+        config,
+        stores,
+        G::host_virtual,
+        |boot, config, store| store.pin_all(boot, config, <StoreApi<G>>::NAME),
+    )
+}
+
+/// Host virtual grains with `grains`, and their store with `store`.
+pub(crate) fn stored_by<G, S, P, M>(
+    boot: &mut Boot<S>,
+    config: StoredConfig,
+    stores: P,
+    grains: impl FnOnce(&mut Boot<S>, HostConfig) -> Host<Of<G>, S, M>,
+    store: impl FnOnce(&mut Boot<S>, HostConfig, P::Grain) -> Host<StoreApi<G>, S>,
+) -> Stored<G, S, M>
+where
+    G: Virtual,
+    S: Silo,
+    P: Stores<G>,
+    M: 'static,
+{
+    let grains = grains(boot, config.grains).stored(stores.outlives_silo());
+    let store = store(boot, config.store, stores.grain());
     Stored { grains, store }
 }
 
@@ -612,7 +708,6 @@ pub(super) mod shared {
 
 pub(super) mod local {
     use super::*;
-    use crate::flavor::Local;
 
     /// [`shared::host_virtual`](crate::shared::host_virtual), for grains that
     /// stay on the current thread.

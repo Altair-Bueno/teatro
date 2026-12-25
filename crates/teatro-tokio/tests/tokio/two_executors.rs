@@ -6,10 +6,12 @@
 //! silo. Build the silo and call [`Boot::start`] on that thread, inside the
 //! set, and keep driving the set for as long as the silo runs. Then:
 //!
-//! - grains hosted with [`shared`] run on the runtime, on any of its threads;
-//! - grains hosted with [`local::pin`], [`local::pin_all`] or [`local::pool`]
-//!   run on the second thread. Their state need not be `Send`, and a turn there
-//!   may block without stopping the runtime.
+//! - grains hosted with [`shared`], or with a [`Part`] for [`Shared`], run on
+//!   the runtime, on any of its threads;
+//! - grains hosted with [`local::pin`], [`local::pin_all`] or [`local::pool`],
+//!   or in a field of `silo!` that says `on local`, run on the second thread.
+//!   Their state need not be `Send`, and a turn there may block without
+//!   stopping the runtime.
 //!
 //! They reach each other through their mailboxes, as any two grains of a silo
 //! do: nothing is encoded, and there is one lease and one drain.
@@ -49,12 +51,12 @@ use futures_util::future::join_all;
 use teatro::Accepts;
 use teatro::CallError;
 use teatro::Dispatch;
-use teatro::ForKey;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::Handle;
 use teatro::LocalCaller;
 use teatro::LocalDispatch;
+use teatro::LocalForKey;
 use teatro::LocalHandle;
 use teatro::NextTo;
 use teatro::NoReply;
@@ -82,12 +84,12 @@ use teatro_silo::SiloConfig;
 use teatro_silo::Spawn;
 use teatro_silo::SpawnLocal;
 use teatro_silo::Standalone;
-use teatro_silo::binding::Flavor;
-use teatro_silo::binding::Local;
-use teatro_silo::host::PinsAll;
+use teatro_silo::binding::Shared;
 use teatro_silo::local;
 use teatro_silo::part;
+use teatro_silo::part::MakesTask;
 use teatro_silo::part::Part;
+use teatro_silo::part::VirtualJob;
 use teatro_silo::shared;
 use teatro_silo::store::MemoryStores;
 use teatro_tokio::MemoryStore;
@@ -247,7 +249,7 @@ trait GaugeApi {
 }
 
 /// A virtual grain in front of the [`Sensor`] of its key.
-#[derive(Debug, Default, Clone, Dispatch)]
+#[derive(Debug, Default, Clone, LocalDispatch)]
 struct Gauge {
     reads: u32,
 }
@@ -259,7 +261,7 @@ impl Grain for Gauge {
 
 impl Virtual for Gauge {}
 
-impl<C: ForKey<SensorApi, Measure> + Send> Handle<Read, C> for Gauge {
+impl<C: LocalForKey<SensorApi, Measure>> LocalHandle<Read, C> for Gauge {
     async fn handle(&mut self, Read { raw }: Read, cx: &mut C) -> Result<Reading, NoReply> {
         let measured = cx.call_colocated(Measure { raw }).await?;
         self.reads += 1;
@@ -272,12 +274,8 @@ impl<C: ForKey<SensorApi, Measure> + Send> Handle<Read, C> for Gauge {
     }
 }
 
-impl<C> Handle<Count, C> for Gauge {
-    fn handle(
-        &mut self,
-        Count: Count,
-        _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+impl<C> LocalHandle<Count, C> for Gauge {
+    fn handle(&mut self, Count: Count, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.reads))
     }
 }
@@ -366,6 +364,14 @@ teatro_silo::routes!(Node {
     CruncherApi => crunchers,
 });
 
+/// The gauges have local handlers, so the silo sees that their tasks are
+/// `Send`.
+impl MakesTask<VirtualJob<Gauge, Self>, Shared> for Node {
+    fn task(job: VirtualJob<Gauge, Self>) -> SendTask {
+        Box::pin(job.run())
+    }
+}
+
 /// What every sensor multiplies by.
 const SCALE: u32 = 3;
 
@@ -392,7 +398,7 @@ fn start(
                 scale: Rc::new(SCALE),
             },
         ),
-        gauges: shared::host_virtual::<Gauge, _>(&mut boot, HostConfig::default()),
+        gauges: Part::<Node, Shared>::open(part::Virtual::default(), &mut boot),
         store: shared::pin_all(
             &mut boot,
             HostConfig::default(),
@@ -476,26 +482,10 @@ where
     awaiting.reply().await
 }
 
-/// Hosts the sensors on the second thread, whatever the flavour of the silo.
-struct OnSecond;
-
-impl<S: Silo<Binding: SpawnLocal>, F: Flavor> Part<S, F> for OnSecond
-where
-    Sensor: PinsAll<S, Local>,
-{
-    type Grain = Sensor;
-    type Hosted = Host<SensorApi, S>;
-
-    fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
-        let scale = Rc::new(SCALE);
-        Part::<S, Local>::open(part::Pinned::new(Sensor { scale }), boot)
-    }
-}
-
 teatro_silo::silo! {
     /// [`Cores`] spawns both ways, so the silo says how its grains run.
     struct Described on shared Cores {
-        sensors: hosted SensorApi => Sensor by OnSecond,
+        sensors: pinned SensorApi => Sensor on local,
         gauges: stored GaugeApi => Gauge in MemoryStores,
     }
 }
@@ -504,7 +494,9 @@ teatro_silo::silo! {
 fn a_described_silo_runs_on_two_executors() {
     let fast = runtime(1);
     let described = Described {
-        sensors: OnSecond,
+        sensors: part::Pinned::new(Sensor {
+            scale: Rc::new(SCALE),
+        }),
         gauges: part::Stored::new(MemoryStores),
     };
     fast.block_on(LocalSet::new().run_until(async {

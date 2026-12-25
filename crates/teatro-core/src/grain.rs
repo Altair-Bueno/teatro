@@ -509,11 +509,12 @@ pub trait Stateless: Grain<Interface: GrainInterface<Placement = Worker>> + Defa
 /// See [pinned grains](crate::grain#pinned-grains) for an example.
 pub trait Pinned: Grain {}
 
-/// Handles message `M` in a write turn, on an executor of one thread.
+/// Handles message `M` in a write turn.
 ///
 /// `C` is the context: bound it by what the handler needs, such as
 /// [`LocalCaller`](crate::messaging::LocalCaller). A query takes [`LocalQuery`]
-/// instead, and an executor of several threads [`Handle`].
+/// instead. A silo written with `silo!` of teatro-silo runs it on several
+/// threads too; the functions of `teatro_silo::shared` need [`Handle`].
 pub trait LocalHandle<M: Message, C>: Grain {
     /// Handle one message, alone. `Err` leaves the caller without a reply. A
     /// virtual grain is saved after either, unless an `Ok` turn chose otherwise
@@ -534,11 +535,11 @@ pub trait Handle<M: Message, C>: Grain + Send {
     ) -> impl Future<Output = Result<M::Reply, Self::Error>> + Send;
 }
 
-/// Answers message `M` in a query turn, on an executor of one thread.
+/// Answers message `M` in a query turn.
 ///
 /// A query leaves the grain as it is and never saves it. It can run beside
-/// other queries of the same activation. For an executor of several threads
-/// there is [`Query`].
+/// other queries of the same activation. The functions of `teatro_silo::shared`
+/// need [`Query`].
 pub trait LocalQuery<M: Message, C>: Grain {
     /// Answer one message. `Err` leaves the caller without a reply.
     fn query(&self, msg: M, cx: &mut C) -> impl Future<Output = Result<M::Reply, Self::Error>>;

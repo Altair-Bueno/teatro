@@ -75,13 +75,13 @@ type Asked<I, S> = ActivatorApi<I, S, Mail<I, S>>;
 type Started<I, S> = (Mailbox<Asked<I, S>, S>, (StandingSender<S>, Asker<S>));
 
 /// What makes the task of an activation of a grain of `I`.
-type Activating<F, I, S> = Activate<I, S, <F as Flavor>::Boxed<()>, Mail<I, S>>;
+pub(crate) type Activating<F, I, S> = Activate<I, S, <F as Flavor>::Boxed<()>, Mail<I, S>>;
 
 /// Tells the activator of `I` that `from` found that the grain with the
 /// encoded key `key` lives on `peer`. A peer wrote the key, so this task
 /// decodes it too: a codec that panics there costs the notice, not the silo
 /// its ingress.
-pub(in crate::activation) struct Relocation<I: GrainInterface, S: Route<I>> {
+pub(crate) struct Relocation<I: GrainInterface, S: Route<I>> {
     silo: &'static S,
     activator: Mailbox<Asked<I, S>, S>,
     from: PeerOf<S>,
@@ -135,7 +135,7 @@ where
 }
 
 /// An activation of a grain this silo never runs.
-pub(in crate::activation) struct Never;
+pub(crate) struct Never;
 
 impl<F> Job<F> for Never {
     type Output = ();
@@ -153,7 +153,7 @@ impl Makes<Never> for Shared {
 
 /// A flavour that runs the activator of `I` on silo `S`, and the tasks that
 /// come with it.
-pub(in crate::activation) trait Activates<I: GrainInterface, S: Route<I>>:
+pub(crate) trait Activates<I: GrainInterface, S: Route<I>>:
     Spawns<S::Binding>
     + Makes<PinnedLoop<Activator<I, S, <Self as Flavor>::Boxed<()>, Mail<I, S>>, S>>
     + Makes<Relocation<I, S>>

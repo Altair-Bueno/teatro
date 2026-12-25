@@ -1,0 +1,16 @@
+error: future cannot be sent between threads safely
+  --> tests/silo/not_send.rs:35:36
+   |
+35 |         askers: pinned AskerApi => Asker,
+   |                                    ^^^^^ future is not `Send`
+   |
+   = help: within `impl Future<Output = ()> + 'static`, the trait `std::marker::Send` is not implemented for `Rc<i32>`
+note: future is not `Send` as this value is used across an await
+  --> tests/silo/not_send.rs:26:33
+   |
+25 |         let counted = Rc::new(1);
+   |             ------- has type `Rc<i32>` which is not `Send`
+26 |         core::future::ready(()).await;
+   |                                 ^^^^^ await occurs here, with `counted` maybe used later
+   = note: required for the cast from `Pin<Box<impl Future<Output = ()> + 'static>>` to `Pin<Box<(dyn Future<Output = ()> + std::marker::Send + 'static)>>`
+   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)

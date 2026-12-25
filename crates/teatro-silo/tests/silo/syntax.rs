@@ -31,8 +31,8 @@ teatro_silo::silo! {
 }
 
 teatro_silo::silo! {
-    struct PartOfPinned on TokioLocal {
-        hellos: pinned HelloApi => Hello by Keyed<Hello>,
+    struct PartOfRemote on TokioLocal {
+        hellos: remote HelloApi by Keyed<Hello>,
     }
 }
 
@@ -69,6 +69,12 @@ teatro_silo::silo! {
 teatro_silo::silo! {
     struct Borrows<'a> on TokioLocal {
         hellos: pinned HelloApi => Hello<'a>,
+    }
+}
+
+teatro_silo::silo! {
+    struct NoThreads on TokioLocal {
+        hellos: pinned HelloApi => Hello on TokioLocal,
     }
 }
 

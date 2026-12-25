@@ -1,26 +1,33 @@
 //! Silos written with `silo!`.
 
+use core::error::Error;
 use core::future::Future;
 use core::future::ready;
 use core::num::NonZeroUsize;
 use core::time::Duration;
 use std::sync::mpsc;
+use std::thread;
+use std::thread::ThreadId;
 
 use futures_util::FutureExt as _;
+use teatro::Activation;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
+use teatro::LocalBlocking;
+use teatro::LocalCaller;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
+use teatro::LocalMessenger;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::Query;
 use teatro::Receives;
 use teatro::Refusal;
+use teatro::SiloOnly;
+use teatro::system::BlockingApi;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -36,13 +43,16 @@ use teatro_silo::Capacity;
 use teatro_silo::PinsAll;
 use teatro_silo::Sends;
 use teatro_silo::binding::Binding;
+use teatro_silo::binding::Blocker;
 use teatro_silo::binding::Flavor;
 use teatro_silo::binding::Local;
 use teatro_silo::binding::LocalTask;
 use teatro_silo::binding::SpawnLocal;
 use teatro_silo::binding::Threading;
+use teatro_silo::host;
 use teatro_silo::host::Host;
 use teatro_silo::host::HostConfig;
+use teatro_silo::host::Mail;
 use teatro_silo::host::StoredConfig;
 use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
@@ -81,7 +91,7 @@ macro_rules! adder {
             fn add(_: Add);
         }
 
-        #[derive(Debug, Clone, Default, Dispatch, LocalDispatch)]
+        #[derive(Debug, Clone, Default, LocalDispatch)]
         struct $grain(u32);
 
         impl Grain for $grain {
@@ -90,17 +100,6 @@ macro_rules! adder {
         }
 
         impl teatro::$kind for $grain {}
-
-        impl<C: Send> Handle<Add, C> for $grain {
-            fn handle(
-                &mut self,
-                Add(number): Add,
-                _: &mut C,
-            ) -> impl Future<Output = Result<u32, NoReply>> + Send {
-                self.0 += number;
-                ready(Ok(self.0))
-            }
-        }
 
         impl<C> LocalHandle<Add, C> for $grain {
             fn handle(
@@ -127,7 +126,7 @@ trait HashApi {
     fn double(number: u32) -> u32;
 }
 
-#[derive(Default, Dispatch)]
+#[derive(Default, LocalDispatch)]
 struct Hasher;
 
 impl Grain for Hasher {
@@ -137,12 +136,12 @@ impl Grain for Hasher {
 
 impl teatro::Stateless for Hasher {}
 
-impl<C: Sync + Send> Query<Double, C> for Hasher {
+impl<C> LocalQuery<Double, C> for Hasher {
     fn query(
         &self,
         Double { number }: Double,
         _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+    ) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(number * 2))
     }
 }
@@ -153,7 +152,7 @@ trait FarApi {
 }
 
 /// A grain with an interface besides its own.
-#[derive(Debug, Clone, Default, Dispatch, teatro::Interfaces)]
+#[derive(Debug, Clone, Default, LocalDispatch, teatro::Interfaces)]
 #[interfaces(BellNotes)]
 struct Bell(u32);
 
@@ -175,19 +174,15 @@ impl Grain for Bell {
 
 impl teatro::Virtual for Bell {}
 
-impl<C: Send> Handle<Strike, C> for Bell {
-    fn handle(
-        &mut self,
-        _: Strike,
-        _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+impl<C> LocalHandle<Strike, C> for Bell {
+    fn handle(&mut self, _: Strike, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += 1;
         ready(Ok(self.0))
     }
 }
 
-impl<C: Send> Handle<Note, C> for Bell {
-    fn handle(&mut self, _: Note, _: &mut C) -> impl Future<Output = Result<(), NoReply>> + Send {
+impl<C> LocalHandle<Note, C> for Bell {
+    fn handle(&mut self, _: Note, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
@@ -200,14 +195,16 @@ teatro_silo::silo! {
         kept: stored KeptApi => Kept in MemoryStores,
         bells: stored BellApi as Bell in MemoryStores,
         logged: virtual LoggedApi => Logged,
-        logs: hosted StoreApi<Logged> => MemoryStore<Logged> by Fresh,
+        logs: pinned StoreApi<Logged> => MemoryStore<Logged> by Fresh,
         hashers: stateless HashApi => Hasher,
         sum: pinned SumApi => Sum,
-        lamps: hosted LampApi => Lamp by Keyed<Lamp>,
+        lamps: pinned LampApi => Lamp by Keyed<Lamp>,
         workers: pool WorkApi => Worker,
         far: remote FarApi,
         #[cfg(any())]
         absent: remote NoSuchApi,
+        #[cfg(any())]
+        gone: stored GoneApi => Gone in MemoryStores,
     }
 }
 
@@ -217,7 +214,7 @@ struct Fresh;
 
 impl<S: Silo, F: Flavor> Part<S, F> for Fresh
 where
-    MemoryStore<Logged>: PinsAll<S, F, Interface = StoreApi<Logged>>,
+    Pinned<MemoryStore<Logged>>: Part<S, F, Hosted = Host<StoreApi<Logged>, S>>,
 {
     type Grain = MemoryStore<Logged>;
     type Hosted = Host<StoreApi<Logged>, S>;
@@ -323,12 +320,31 @@ where
     }
 }
 
+/// A part of the test's own that brings the store of its grain.
+struct Beside(MemoryStore<Kept>);
+
+impl<S: Route<KeptApi>, F: Flavor> Part<S, F> for Beside
+where
+    Virtual<Kept>: Part<S, F, Hosted = Host<KeptApi, S, Mail<KeptApi, S>>>,
+    MemoryStore<Kept>: PinsAll<S, F, Interface = StoreApi<Kept>>,
+{
+    type Grain = Kept;
+    type Hosted = host::Stored<Kept, S>;
+
+    fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
+        host::Stored {
+            grains: Part::<S, F>::open(Virtual::default(), boot),
+            store: self.0.pin_all(boot, HostConfig::default(), "the store"),
+        }
+    }
+}
+
 teatro_silo::silo! {
     /// Names the part of every grain but one.
     struct Belfry on Tokio {
-        bells: hosted BellApi as Bell by Virtual<Bell>,
+        bells: virtual BellApi as Bell by Virtual<Bell>,
         rung: pinned StoreApi<Bell> => MemoryStore<Bell>,
-        kept: stored KeptApi => Kept by Stored<Kept, MemoryStores>,
+        kept: stored KeptApi => Kept by Beside,
         far: hosted FarApi by Elsewhere,
     }
 }
@@ -338,7 +354,7 @@ async fn a_field_can_name_its_part() {
     let belfry = Belfry {
         bells: Virtual::default(),
         rung: Pinned::new(MemoryStore::default()),
-        kept: Stored::new(MemoryStores),
+        kept: Beside(MemoryStore::default()),
         far: Elsewhere,
     };
     let running = belfry.start(Tokio::current().unwrap()).unwrap();
@@ -510,7 +526,7 @@ struct Told(mpsc::Sender<(Duration, Duration)>);
 
 impl<S: Silo, F: Flavor> Part<S, F> for Told
 where
-    Sum: PinsAll<S, F>,
+    Pinned<Sum>: Part<S, F, Hosted = Host<SumApi, S>>,
 {
     type Grain = Sum;
     type Hosted = Host<SumApi, S>;
@@ -528,7 +544,7 @@ where
 teatro_silo::silo! {
     struct Own on Late {
         kept: stored KeptApi => Kept in Shelves,
-        sum: hosted SumApi => Sum by Told,
+        sum: pinned SumApi => Sum by Told,
     }
 }
 
@@ -554,4 +570,273 @@ async fn a_silo_takes_parts_a_binding_and_a_store_of_the_users_own() {
     let (response_timeout, now) = told.try_recv().unwrap();
     assert_eq!(response_timeout, HOUR);
     assert!(now >= HOUR);
+}
+
+#[teatro::interface(
+    name = "described.tally",
+    version = 1,
+    key = String,
+    placement = Anywhere,
+    derive(Debug),
+)]
+trait TallyApi {
+    fn count(number: u32) -> u32;
+    fn label() -> &'static str;
+    fn lines() -> Vec<String>;
+}
+
+#[derive(Debug, Clone, Default, LocalDispatch)]
+struct Tally(u32);
+
+impl Grain for Tally {
+    type Interface = TallyApi;
+    type Error = NoReply;
+}
+
+impl teatro::Virtual for Tally {}
+
+impl<C> LocalHandle<Count, C> for Tally {
+    async fn handle(&mut self, Count { number }: Count, _: &mut C) -> Result<u32, NoReply> {
+        let held = &mut self.0;
+        tokio::task::yield_now().await;
+        *held += number;
+        Ok(*held)
+    }
+}
+
+impl<C> LocalHandle<Label, C> for Tally {
+    fn handle(
+        &mut self,
+        _: Label,
+        _: &mut C,
+    ) -> impl Future<Output = Result<&'static str, NoReply>> {
+        ready(Ok("tally"))
+    }
+}
+
+impl<C> LocalHandle<Lines, C> for Tally {
+    fn handle(
+        &mut self,
+        _: Lines,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Vec<String>, NoReply>> {
+        ready(Ok(vec![self.0.to_string()]))
+    }
+}
+
+type Failure = Box<dyn Error + Send + Sync>;
+
+#[teatro::interface(
+    name = "described.front",
+    version = 1,
+    key = &'static str,
+    placement = teatro::Worker,
+)]
+trait FrontApi {
+    /// Sends `number` to the tally of this key, asks for it again, and hands
+    /// the count to the sum.
+    #[query]
+    fn through(number: u32) -> u32;
+}
+
+#[derive(Default, LocalDispatch)]
+struct Front;
+
+impl Grain for Front {
+    type Interface = FrontApi;
+    type Error = Failure;
+}
+
+impl teatro::Stateless for Front {}
+
+impl<C> LocalQuery<Through, C> for Front
+where
+    C: Activation<Interface = FrontApi>
+        + LocalMessenger<TallyApi, Count>
+        + LocalCaller<TallyApi, Count>
+        + LocalCaller<TallyApi, Label>
+        + LocalCaller<SumApi, Add>,
+{
+    async fn query(&self, Through { number }: Through, cx: &mut C) -> Result<u32, Failure> {
+        let tally = GrainId::<TallyApi>::new((*cx.id().key()).to_owned());
+        let sent = cx.send(&tally, Count { number }).await;
+        sent.map_err(|_| "undelivered")?;
+        let label = cx.call(&tally, Label).await.map_err(|_| "undelivered")?;
+        assert_eq!(label.await?, "tally");
+        let counted = cx.call(&tally, Count { number }).await;
+        let count = counted.map_err(|_| "undelivered")?.await?;
+        let added = cx.call(&GrainId::<SumApi>::new(1), Add(count)).await;
+        Ok(added.map_err(|_| "undelivered")?.await?)
+    }
+}
+
+/// How long a [`Booth`] waits for the other: only a test that fails waits this
+/// long.
+const GIVE_UP: Duration = Duration::from_secs(10);
+
+#[teatro::interface(
+    name = "described.booth",
+    version = 1,
+    key = u8,
+    placement = SiloOnly,
+)]
+trait BoothApi {
+    /// Tell the other booth and block the thread until it tells this one.
+    fn meet(tell: mpsc::Sender<()>, told: mpsc::Receiver<()>) -> ThreadId;
+    #[query]
+    fn fail(why: Failure) -> String;
+    #[query]
+    fn work(job: Box<dyn FnOnce() -> u32 + Send>) -> Failure;
+    /// Whether the silo's pool for blocking work has a thread of its own.
+    #[query]
+    fn aside() -> bool;
+}
+
+#[derive(LocalDispatch)]
+struct Booth;
+
+impl Grain for Booth {
+    type Interface = BoothApi;
+    type Error = Failure;
+}
+
+impl teatro::Pinned for Booth {}
+
+impl<C> LocalHandle<Meet, C> for Booth {
+    async fn handle(&mut self, Meet { tell, told }: Meet, _: &mut C) -> Result<ThreadId, Failure> {
+        tokio::task::yield_now().await;
+        tell.send(())?;
+        told.recv_timeout(GIVE_UP)?;
+        Ok(thread::current().id())
+    }
+}
+
+impl<C> LocalQuery<Fail, C> for Booth {
+    async fn query(&self, Fail { why }: Fail, _: &mut C) -> Result<String, Failure> {
+        tokio::task::yield_now().await;
+        Err(why)
+    }
+}
+
+impl<C> LocalQuery<Work, C> for Booth {
+    async fn query(&self, Work { job }: Work, _: &mut C) -> Result<Failure, Failure> {
+        tokio::task::yield_now().await;
+        Ok(job().to_string().into())
+    }
+}
+
+impl<C: LocalBlocking> LocalQuery<Aside, C> for Booth {
+    async fn query(&self, _: Aside, cx: &mut C) -> Result<bool, Failure> {
+        let here = thread::current().id();
+        let there = cx.blocking(|| thread::current().id()).await?;
+        Ok(here != there)
+    }
+}
+
+teatro_silo::silo! {
+    /// Moves grains between threads that say nothing of it.
+    struct Wide on Tokio {
+        tallies: stored TallyApi => Tally in MemoryStores,
+        fronts: stateless FrontApi => Front,
+        sum: pinned SumApi => Sum,
+        booths: pinned BoothApi => Booth by Keyed<Booth>,
+        workers: pool WorkApi => Worker,
+        blocking: pool BlockingApi => Blocker,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grains_with_local_handlers_run_on_several_threads() {
+    let wide = Wide {
+        tallies: Stored::new(MemoryStores),
+        fronts: Stateless::default(),
+        sum: Pinned::new(Sum(10)),
+        booths: Keyed::new([(1, Booth), (2, Booth)]),
+        workers: Pool::new(NonZeroUsize::MIN, [7]),
+        blocking: Pool::new(NonZeroUsize::MIN, [()]),
+    };
+    let running = wide.start(Tokio::current().unwrap()).unwrap();
+    let client = running.client();
+
+    let (tell_first, first_told) = mpsc::channel();
+    let (tell_second, second_told) = mpsc::channel();
+    let first = Meet {
+        tell: tell_second,
+        told: first_told,
+    };
+    let second = Meet {
+        tell: tell_first,
+        told: second_told,
+    };
+    // Each blocks its thread until the other runs too.
+    let (first, second) = tokio::join!(
+        ask::<BoothApi, _, _>(client, 1, first),
+        ask::<BoothApi, _, _>(client, 2, second),
+    );
+    assert_ne!(first.unwrap(), second.unwrap());
+
+    let through = Through { number: 2 };
+    assert_eq!(ask::<FrontApi, _, _>(client, "a", through).await, Ok(14));
+    let lines = ask::<TallyApi, _, _>(client, "a".to_owned(), Lines).await;
+    assert_eq!(lines, Ok(vec!["4".to_owned()]));
+    let fail = Fail {
+        why: "on purpose".into(),
+    };
+    assert_eq!(
+        ask::<BoothApi, _, _>(client, 1, fail).await,
+        Err(CallError::NoReply)
+    );
+    let work = Work {
+        job: Box::new(|| 5),
+    };
+    let worked = ask::<BoothApi, _, _>(client, 1, work).await.unwrap();
+    assert_eq!(worked.to_string(), "5");
+    assert_eq!(ask::<BoothApi, _, _>(client, 1, Aside).await, Ok(true));
+    assert_eq!(ask::<WorkApi, _, _>(client, 7, Add(7)).await, Ok(7));
+
+    assert!(running.drain(DrainConfig::default()).await.is_clean());
+}
+
+/// Keeps a value of any type, and counts.
+#[derive(LocalDispatch)]
+struct Noted<T: 'static>(T, u32);
+
+impl<T: 'static> Grain for Noted<T> {
+    type Interface = LampApi;
+    type Error = NoReply;
+}
+
+impl<T: 'static> teatro::Pinned for Noted<T> {}
+
+impl<T: 'static, C> LocalHandle<Add, C> for Noted<T> {
+    async fn handle(&mut self, Add(number): Add, _: &mut C) -> Result<u32, NoReply> {
+        tokio::task::yield_now().await;
+        self.1 += number;
+        Ok(self.1)
+    }
+}
+
+teatro_silo::silo! {
+    /// Generic over a store and a value, on several threads.
+    struct Chest<P, T>
+    where
+        P: Stores<Kept, Grain = MemoryStore<Kept>> + 'static,
+        T: Send + Sync + 'static,
+    on Tokio {
+        kept: stored KeptApi => Kept in P,
+        noted: pinned LampApi => Noted<T>,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_generic_silo_moves_grains_between_threads() {
+    let chest = Chest {
+        kept: Stored::new(MemoryStores),
+        noted: Pinned::new(Noted("a value", 1)),
+    };
+    let running = chest.start(Tokio::current().unwrap()).unwrap();
+    let client = running.client();
+    assert_eq!(ask::<KeptApi, _, _>(client, 1, Add(2)).await, Ok(2));
+    assert_eq!(ask::<LampApi, _, _>(client, 1, Add(2)).await, Ok(3));
+    assert!(running.drain(DrainConfig::default()).await.is_clean());
 }

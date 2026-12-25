@@ -326,8 +326,10 @@ impl<C: Channels + ?Sized, T: 'static> Future for Recv<'_, C, T> {
     }
 }
 
-/// [`Channels`] whose ends move between threads, for silos hosting grains
-/// that implement [`Dispatch`](teatro::runtime::Dispatch).
+/// [`Channels`] whose ends move between threads, for silos of several threads.
+/// A silo that makes the tasks of its grains itself, as one written with
+/// [`silo!`](crate::silo!) does, waits with [`reserve`](Channels::reserve),
+/// whose future must then be `Send` too.
 pub trait SendChannels: Channels {
     /// [`reserve`](Channels::reserve), as a future that moves between
     /// threads.

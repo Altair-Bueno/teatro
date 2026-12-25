@@ -28,13 +28,13 @@ error: the part after `by` brings its own store: leave `in` out
 29 |         hellos: stored HelloApi => Hello in MemoryStores by Mine,
    |                                                          ^^
 
-error: a `pinned` field has a part of its own: write `hosted` to name another
-  --> tests/silo/syntax.rs:35:42
+error: a `remote` field hosts nothing: write `hosted` to name a part
+  --> tests/silo/syntax.rs:35:33
    |
-35 |         hellos: pinned HelloApi => Hello by Keyed<Hello>,
-   |                                          ^^
+35 |         hellos: remote HelloApi by Keyed<Hello>,
+   |                                 ^^
 
-error: expected `by` and the part that hosts it, such as `by Keyed<Grain>`
+error: expected `by` and the part that fills the field, such as `by MyPart`
   --> tests/silo/syntax.rs:41:41
    |
 41 |         hellos: hosted HelloApi => Hello,
@@ -69,3 +69,9 @@ error: a silo borrows nothing, so it takes no lifetimes
    |
 70 |     struct Borrows<'a> on TokioLocal {
    |                    ^^
+
+error: expected `local`
+  --> tests/silo/syntax.rs:77:45
+   |
+77 |         hellos: pinned HelloApi => Hello on TokioLocal,
+   |                                             ^^^^^^^^^^

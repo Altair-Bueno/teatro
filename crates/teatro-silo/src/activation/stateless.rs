@@ -4,17 +4,20 @@ use alloc::boxed::Box;
 use core::future::Future;
 use core::hash::Hash;
 
+use derive_where::derive_where;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::Stateless;
 use teatro::runtime::Access;
 use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
 use teatro::system::SpawnApi;
 use teatro::system::Unrunnable;
 
 use crate::activation::Key;
 use crate::activation::Of;
 use crate::activation::activators::Activates;
+use crate::activation::activators::Activating;
 use crate::activation::activators::activated;
 use crate::activation::in_span;
 use crate::activation::turns::Turn;
@@ -33,6 +36,7 @@ use crate::crash::fatal_call;
 use crate::delivery::refuse;
 use crate::flavor::Flavor;
 use crate::flavor::Job;
+use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Runs;
 use crate::flavor::Shared;
@@ -98,6 +102,37 @@ where
     }
 }
 
+/// The work of one activation of the stateless grain `G` on silo `S`: its only
+/// turn.
+///
+/// The silo gets it through [`MakesTask`](crate::part::MakesTask).
+#[derive_where(Debug)]
+pub struct StatelessJob<G: Grain, S: Route<Of<G>>>(#[derive_where(skip)] OneTurn<G, S>);
+
+impl<G: Grain, S: Route<Of<G>>> StatelessJob<G, S> {
+    pub(crate) fn new(
+        silo: &'static S,
+        inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
+        lineage: Lineage<S>,
+    ) -> Self {
+        Self(OneTurn {
+            silo,
+            inbox,
+            ending: Ending(lineage.done),
+        })
+    }
+
+    /// Runs the turn. The future is `Send` if the grain is `Send` and `Sync`,
+    /// and what its handlers hold is `Send`.
+    pub fn run(self) -> impl Future<Output = ()> + 'static
+    where
+        G: Stateless + LocalDispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+        S: Route<Of<G>, Mail = G::Mailbox>,
+    {
+        Job::<Local>::run(self.0)
+    }
+}
+
 /// The one turn of a stateless activation, which the silo's drains wait for
 /// through `ending`, unless somebody awaits its reply: who waits on this silo
 /// learns of a loss, and the drain waits for replies to other silos already.
@@ -157,16 +192,27 @@ where
     S: Route<Of<G>> + Route<SpawnApi<F::Boxed<()>>>,
 {
     fn host_stateless(boot: &mut Boot<S>, config: HostConfig) -> Host<Of<G>, S, Mail<Of<G>, S>> {
-        boot.route(crate::attempt::unsettled::<Of<G>, S>);
-        let activate = |silo, _key, inbox, lineage: Lineage<S>| {
-            F::task(OneTurn::<G, S> {
-                silo,
-                inbox,
-                ending: Ending(lineage.done),
-            })
-        };
-        activated::<F, Of<G>, S>(boot, activate, Mode::PerRequest, &config)
+        stateless_by::<F, G, S>(boot, config, |silo, _key, inbox, lineage| {
+            F::task(StatelessJob::<G, S>::new(silo, inbox, lineage).0)
+        })
     }
+}
+
+/// Host activations of `G`, each the task that `activate` makes.
+pub(crate) fn stateless_by<F, G, S>(
+    boot: &mut Boot<S>,
+    config: HostConfig,
+    activate: Activating<F, Of<G>, S>,
+) -> Host<Of<G>, S, Mail<Of<G>, S>>
+where
+    F: Activates<Of<G>, S>,
+    G: Stateless,
+    <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, F>,
+    Key<G>: Hash,
+    S: Route<Of<G>> + Route<SpawnApi<F::Boxed<()>>>,
+{
+    boot.route(crate::attempt::unsettled::<Of<G>, S>);
+    activated::<F, Of<G>, S>(boot, activate, Mode::PerRequest, &config)
 }
 
 pub(super) mod shared {

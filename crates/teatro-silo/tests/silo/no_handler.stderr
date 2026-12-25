@@ -11,13 +11,13 @@ help: the trait `LocalHandle<Switch, Cx<NodeSilo, LampApi>>` is not implemented 
    | ^^^^^^^^^^^
    = help: the following other types implement trait `LocalHandle<M, C>`:
              `Activator<I, S, Pin<Box<(dyn Future<Output = ()> + 'static)>>, Q>` implements `LocalHandle<M, Cx<S, ActivatorApi<I, S, Q>>>`
+             `Blocker` implements `LocalHandle<Run, Cx<S, BlockingApi>>`
              `Calls<S>` implements `LocalHandle<Answer<<<S as Silo>::Cluster as Cluster>::Buffer>, Cx<S, CallsApi<S>>>`
              `Calls<S>` implements `LocalHandle<M, Cx<S, CallsApi<S>>>`
              `Channel<S>` implements `LocalHandle<M, Cx<S, ChannelApi<S>>>`
              `Lookout<I, Q>` implements `LocalHandle<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>>`
              `Lookout<I, Q>` implements `LocalHandle<Rest, Cx<S, LookoutApi<I, Q>>>`
              `Lookout<I, Q>` implements `LocalHandle<Woken, Cx<S, LookoutApi<I, Q>>>`
-             `Lookout<I, Q>` implements `LocalHandle<teatro_silo::Look, Cx<S, LookoutApi<I, Q>>>`
            and $N others
 note: required for `LampApi` to implement `LocalServe<Lamp, Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
   --> tests/silo/no_handler.rs:6:1
@@ -33,5 +33,4 @@ note: required for `Lamp` to implement `LocalDispatch<Cx<NodeSilo, LampApi>, Res
    |                          --------------------- type parameter would need to implement `LocalDispatch<Cx<NodeSilo, LampApi>, Responder<NodeSilo, LampApi>>`
 12 | struct Lamp;
    |        ^^^^
-   = note: required for `Lamp` to implement `HostsVirtual<NodeSilo, Local>`
    = note: this error originates in the macro `teatro_silo::silo` which comes from the expansion of the attribute macro `teatro::interface` (in Nightly builds, run with -Z macro-backtrace for more info)

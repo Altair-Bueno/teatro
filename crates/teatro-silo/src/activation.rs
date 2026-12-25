@@ -46,14 +46,26 @@ mod stored_turns;
 mod turns;
 mod virtual_grain;
 
+pub(crate) use self::activators::Activates;
 pub use self::activators::HostRemote;
+pub use self::pinned::PinnedJob;
 pub use self::pinned::Pins;
 pub use self::pinned::PinsAll;
+pub use self::pinned::PoolJob;
 pub use self::pinned::Pools;
+pub(crate) use self::pinned::pin_all_by;
+pub(crate) use self::pinned::pin_by;
 pub(crate) use self::pinned::pinned_task;
+pub(crate) use self::pinned::pool_by;
 pub use self::stateless::HostsStateless;
+pub use self::stateless::StatelessJob;
+pub(crate) use self::stateless::stateless_by;
 pub use self::virtual_grain::HostsVirtual;
+pub use self::virtual_grain::StoreJob;
+pub use self::virtual_grain::VirtualJob;
 pub(crate) use self::virtual_grain::stored;
+pub(crate) use self::virtual_grain::stored_by;
+pub(crate) use self::virtual_grain::virtual_by;
 
 /// Hosting grains that implement
 /// [`LocalDispatch`](teatro::runtime::LocalDispatch), on the current thread.

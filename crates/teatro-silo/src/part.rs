@@ -15,15 +15,15 @@
 //! | `pool`       | [`Pool`]      | [`Pool::new(members, keys)`](Pool::new)               |
 //! | `remote`     | [`Remote`]    | [`Remote::default()`](Remote::default)                |
 //!
-//! A `hosted` field names its part itself, after `by`. [`Keyed`] is one, built
-//! with [`Keyed::new(grains)`](Keyed::new), and any other part will do.
+//! A field can name another part, after `by`. [`Keyed`] is one for a `pinned`
+//! field, built with [`Keyed::new(grains)`](Keyed::new).
 //!
 //! Each part of this module has a method `with` for the settings its hosting
 //! function takes. The settings of the silo itself are in [`StartConfig`].
 //!
 //! # Writing a part
 //!
-//! A `hosted` field can end in `by MyPart`, a type of your own that implements
+//! A field can end in `by MyPart`, a type of your own that implements
 //! [`Part`]. This one hosts a grain as `pinned` does, and says so when the silo
 //! begins to drain:
 //!
@@ -32,7 +32,7 @@
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! use teatro_silo::binding::Flavor;
-//! use teatro_silo::host::{Host, PinsAll};
+//! use teatro_silo::host::Host;
 //! use teatro_silo::lifecycle::{Boot, DrainConfig};
 //! use teatro_silo::part::{Part, Pinned};
 //! use teatro_silo::silo::Silo;
@@ -47,7 +47,10 @@
 //!
 //! struct Announced<G>(G);
 //!
-//! impl<S: Silo, F: Flavor, G: PinsAll<S, F>> Part<S, F> for Announced<G> {
+//! impl<S: Silo, F: Flavor, G: Grain> Part<S, F> for Announced<G>
+//! where
+//!     Pinned<G>: Part<S, F, Hosted = Host<G::Interface, S>>,
+//! {
 //!     type Grain = G;
 //!     type Hosted = Host<G::Interface, S>;
 //!
@@ -59,7 +62,7 @@
 //!
 //! teatro_silo::silo! {
 //!     struct Node on TokioLocal {
-//!         lamps: hosted LampApi => Lamp by Announced<Lamp>,
+//!         lamps: pinned LampApi => Lamp by Announced<Lamp>,
 //!     }
 //! }
 //!
@@ -77,15 +80,105 @@
 //!
 //! The field names the [grain](Part::Grain) of its part, or the silo does not
 //! compile. A part that hosts none, as [`Remote`], has `()` there, and its
-//! field names none: `lamps: hosted LampApi by MyPart`.
+//! field is `hosted` and names none: `lamps: hosted LampApi by MyPart`.
 //!
 //! What the part [gives back](Part::Hosted) must be what the field holds: a
 //! [`Host`] of the interface, with the mailbox of all interfaces of the grain
-//! for a field `hosted LampApi as Lamp by MyPart`. A `stored` field takes
+//! for a field `virtual LampApi as Lamp by MyPart`. A `stored` field takes
 //! `by MyPart` in place of `in` and the stores, and holds a [`host::Stored`].
+//!
+//! [`silo!`](crate::silo!) makes the task of the grain that the field names, as
+//! the kind of the field says: see [`MakesTask`]. A part that hosts
+//! with the traits of [`host`] does not use that task, and nothing checks that
+//! it hosts as the kind says. Two fields need such a part:
+//!
+//! - The macro cannot name the store of a `stored` field that ends in `by`, so
+//!   the part pins it with [`PinsAll`].
+//! - The word `hosted` says no kind, so the macro makes no task for the field.
+//!
+//! # On a silo written by hand
+//!
+//! A silo without [`silo!`](crate::silo!) can host with these parts too. A
+//! grain then needs [`LocalHandle`](teatro::grain::LocalHandle) alone, on
+//! several threads as well, and the silo says how to make its task. On several
+//! threads, a handler sends the outcome of a call to a grain with
+//! [`CallInto`](teatro::messaging::CallInto) until `LocalCallInto` works there:
+//!
+//! ```
+//! use teatro::grain::{Grain, LocalHandle};
+//! use teatro::messaging::NoReply;
+//! use teatro::placement::Anywhere;
+//! use teatro::system::SpawnApi;
+//! use teatro_silo::binding::{SendTask, Shared};
+//! use teatro_silo::host::{Host, HostConfig};
+//! use teatro_silo::lifecycle::Boot;
+//! use teatro_silo::part::{MakesTask, Part, Pinned, PinnedJob};
+//! use teatro_silo::silo::{Silo, SiloConfig};
+//! use teatro_silo::{Standalone, shared};
+//! use teatro_tokio::Tokio;
+//!
+//! #[teatro::interface(name = "doc.sum", version = 1, key = u8, placement = Anywhere)]
+//! pub trait SumApi {
+//!     fn add(number: u32) -> u32;
+//! }
+//!
+//! #[derive(teatro::LocalDispatch)]
+//! pub struct Sum(u32);
+//! # impl Grain for Sum { type Interface = SumApi; type Error = NoReply; }
+//! # impl teatro::grain::Pinned for Sum {}
+//!
+//! impl<C> LocalHandle<Add, C> for Sum {
+//!     async fn handle(&mut self, Add { number }: Add, _: &mut C) -> Result<u32, NoReply> {
+//!         self.0 += number;
+//!         Ok(self.0)
+//!     }
+//! }
+//!
+//! struct Node {
+//!     binding: Tokio,
+//!     config: SiloConfig,
+//!     spawner: Host<SpawnApi<SendTask>, Self>,
+//!     sum: Host<SumApi, Self>,
+//! }
+//!
+//! impl MakesTask<PinnedJob<Sum, Self>, Shared> for Node {
+//!     fn task(job: PinnedJob<Sum, Self>) -> SendTask { Box::pin(job.run()) }
+//! }
+//!
+//! fn node(binding: Tokio, boot: &mut Boot<Node>) -> Node {
+//!     Node {
+//!         binding,
+//!         config: SiloConfig::default(),
+//!         spawner: shared::spawner(boot, HostConfig::default()),
+//!         sum: Part::<Node, Shared>::open(Pinned::new(Sum(0)), boot),
+//!     }
+//! }
+//! #
+//! # impl Silo for Node {
+//! #     type Binding = Tokio;
+//! #     type Cluster = Standalone;
+//! #     fn binding(&self) -> &Tokio { &self.binding }
+//! #     fn config(&self) -> &SiloConfig { &self.config }
+//! # }
+//! # teatro_silo::routes!(Node { SpawnApi<SendTask> => spawner, SumApi => sum });
+//! # fn main() -> Result<(), Box<dyn core::error::Error>> {
+//! # let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+//! # runtime.block_on(async {
+//! # let mut boot = Boot::new();
+//! # let node = node(Tokio::current()?, &mut boot);
+//! # let running = boot.start(Box::leak(Box::new(node)))?;
+//! # let sum = teatro::grain::GrainId::<SumApi>::new(1);
+//! # let added = running.client().request(&sum, Add { number: 2 }).await;
+//! # assert_eq!(added.map_err(|undelivered| undelivered.error())?.reply().await?, 2);
+//! # assert!(running.drain(Default::default()).await.is_clean());
+//! # Ok(())
+//! # })
+//! # }
+//! ```
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::hash::Hash;
 use core::marker::PhantomData;
 use core::num::NonZeroUsize;
 
@@ -95,26 +188,43 @@ use teatro::GrainInterface;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 
+use crate::activation::Activates;
+pub use crate::activation::PinnedJob;
+pub use crate::activation::PoolJob;
+pub use crate::activation::StatelessJob;
+pub use crate::activation::StoreJob;
+pub use crate::activation::VirtualJob;
+use crate::activation::pin_all_by;
+use crate::activation::pin_by;
+use crate::activation::pool_by;
+use crate::activation::stateless_by;
+use crate::activation::stored_by;
+use crate::activation::virtual_by;
 use crate::binding::Binding;
 use crate::binding::Flavor;
 use crate::binding::Route;
 use crate::binding::Silo;
 use crate::binding::Spawner;
+use crate::cluster::Seeks;
+use crate::cluster::Serves;
 use crate::config::HostConfig;
 use crate::config::PoolConfig;
 use crate::config::SiloConfig;
+use crate::flavor::Carries;
+use crate::flavor::Crosses;
+use crate::flavor::Reaches;
+use crate::flavor::Spawns;
 use crate::host;
+use crate::host::Ask;
 use crate::host::Boot;
+use crate::host::ChannelsOf;
 use crate::host::Host;
 use crate::host::HostRemote;
-use crate::host::HostsStateless;
-use crate::host::HostsVirtual;
 use crate::host::Mail;
 use crate::host::NotStarted;
-use crate::host::Pins;
 use crate::host::PinsAll;
-use crate::host::Pools;
 use crate::host::Running;
+use crate::placement::Placed;
 use crate::stored::StoredConfig;
 use crate::stored::Stores;
 
@@ -144,6 +254,52 @@ pub fn open<S: Silo, F: Flavor, G, P: Part<S, F, Grain = G>>(
     boot: &mut Boot<S>,
 ) -> P::Hosted {
     part.open(boot)
+}
+
+/// A silo that makes the task of the job `J` for its executor, of flavour `F`.
+///
+/// The [parts](crate::part) host a grain on silos with this. On an executor of
+/// several threads the task must be `Send`, and only code that knows both the
+/// grain and the silo can say so of the handlers of a
+/// [`LocalHandle`](teatro::grain::LocalHandle). So the silo has one
+/// implementation for each grain it hosts, and each is one line:
+///
+/// ```text
+/// impl MakesTask<PinnedJob<Sum, Self>, Shared> for Node {
+///     fn task(job: PinnedJob<Sum, Self>) -> SendTask { Box::pin(job.run()) }
+/// }
+/// ```
+///
+/// It compiles if the grain and its key are `Send` and `Sync`, its messages and
+/// what its handlers hold while they wait are `Send`, and so is the future of
+/// the binding's [`Channels::reserve`](crate::binding::Channels::reserve).
+/// Otherwise the compiler names the value that is
+/// not. For
+/// [`Local`](crate::binding::Local), whose task is a
+/// [`LocalTask`](crate::binding::LocalTask), anything will do.
+///
+/// [`silo!`](crate::silo!) writes them. By hand, choose the job by how the
+/// grain is hosted:
+///
+/// | Part                    | Job                                                            |
+/// | ----------------------- | -------------------------------------------------------------- |
+/// | [`Virtual`]             | [`VirtualJob<G, Self>`](VirtualJob)                            |
+/// | [`Stored`]              | the same, and [`StoreJob<G, P, Self>`](StoreJob) for its store |
+/// | [`Stateless`]           | [`StatelessJob<G, Self>`](StatelessJob)                        |
+/// | [`Pinned`] and [`Keyed`] | [`PinnedJob<G, Self>`](PinnedJob)                             |
+/// | [`Pool`]                | [`PoolJob<G, Self>`](PoolJob)                                  |
+///
+/// The page of [`part`](crate::part#on-a-silo-written-by-hand) has a whole
+/// silo.
+#[diagnostic::on_unimplemented(
+    message = "the silo `{Self}` does not make the task of `{J}`",
+    label = "needs a silo that makes the task of this grain",
+    note = "`silo!` writes it for the grains that its fields name, as the kind of the field says: `hosted` says none, and a `stored` field with `by` names no store",
+    note = "by hand, write `impl MakesTask<{J}, {F}> for {Self}`, whose `task(job)` is `Box::pin(job.run())`"
+)]
+pub trait MakesTask<J, F: Flavor>: Silo {
+    /// The task that runs `job`: `Box::pin(job.run())`.
+    fn task(job: J) -> F::Boxed<()>;
 }
 
 /// A binding whose silos all run grains of one flavour, so that
@@ -273,16 +429,28 @@ impl<G, P> Stored<G, P> {
 
 impl<S, F, G, P> Part<S, F> for Stored<G, P>
 where
-    S: Silo,
-    F: Flavor,
-    G: teatro::Virtual + HostsVirtual<S, F, Interface = Of<G>>,
-    P: Stores<G, Grain: PinsAll<S, F, Interface = StoreApi<G>>>,
+    F: Flavor + Spawns<S::Binding>,
+    G: teatro::Virtual,
+    Virtual<G>: Part<S, F, Hosted = Host<Of<G>, S, Mail<Of<G>, S>>>,
+    P: Stores<G, Grain: teatro::Pinned + Grain<Interface = StoreApi<G>>>,
+    <StoreApi<G> as GrainInterface>::Placement: Serves<S, StoreApi<G>, F>,
+    S: Route<Of<G>> + MakesTask<StoreJob<G, P, S>, F>,
 {
     type Grain = G;
-    type Hosted = host::Stored<G, S, G::Mail>;
+    type Hosted = host::Stored<G, S>;
 
     fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
-        crate::activation::stored::<F, G, S, P>(boot, self.config, self.stores)
+        stored_by(
+            boot,
+            self.config,
+            self.stores,
+            |boot, config| Part::<S, F>::open(Virtual::<G>::default().with(config), boot),
+            |boot, config, store| {
+                pin_all_by::<F, P::Grain, S>(boot, config, StoreApi::<G>::NAME, store, |job| {
+                    S::task(StoreJob::new(job))
+                })
+            },
+        )
     }
 }
 
@@ -305,15 +473,26 @@ impl<G> Virtual<G> {
 
 impl<S, F, G> Part<S, F> for Virtual<G>
 where
-    S: Silo,
-    F: Flavor,
-    G: HostsVirtual<S, F>,
+    S: Route<Of<G>>
+        + Route<StoreApi<G>>
+        + Route<SpawnApi<F::Boxed<()>>>
+        + MakesTask<VirtualJob<G, S>, F>,
+    F: Flavor
+        + Activates<Of<G>, S>
+        + Reaches<Of<G>, S, Mail<Of<G>, S>>
+        + Crosses<S>
+        + Carries<Ask<S>, ChannelsOf<S>>,
+    G: teatro::Virtual,
+    <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, F>,
+    Key<G>: Hash,
 {
     type Grain = G;
-    type Hosted = Host<G::Interface, S, G::Mail>;
+    type Hosted = Host<Of<G>, S, Mail<Of<G>, S>>;
 
     fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
-        G::host_virtual(boot, self.config)
+        virtual_by::<F, G, S>(boot, self.config, |silo, key, inbox, lineage| {
+            S::task(VirtualJob::new(silo, key, inbox, lineage))
+        })
     }
 }
 
@@ -335,15 +514,19 @@ impl<G> Stateless<G> {
 
 impl<S, F, G> Part<S, F> for Stateless<G>
 where
-    S: Route<Of<G>>,
-    F: Flavor,
-    G: HostsStateless<S, F>,
+    S: Route<Of<G>> + Route<SpawnApi<F::Boxed<()>>> + MakesTask<StatelessJob<G, S>, F>,
+    F: Flavor + Activates<Of<G>, S>,
+    G: teatro::Stateless,
+    <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, F>,
+    Key<G>: Hash,
 {
     type Grain = G;
     type Hosted = Host<Of<G>, S, Mail<Of<G>, S>>;
 
     fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
-        G::host_stateless(boot, self.config)
+        stateless_by::<F, G, S>(boot, self.config, |silo, _key, inbox, lineage| {
+            S::task(StatelessJob::new(silo, inbox, lineage))
+        })
     }
 }
 
@@ -373,20 +556,21 @@ impl<G> Pinned<G> {
 
 impl<S, F, G> Part<S, F> for Pinned<G>
 where
-    S: Silo,
-    F: Flavor,
-    G: PinsAll<S, F>,
+    S: MakesTask<PinnedJob<G, S>, F>,
+    F: Flavor + Spawns<S::Binding>,
+    G: teatro::Pinned,
+    <Of<G> as GrainInterface>::Placement: Serves<S, Of<G>, F>,
 {
     type Grain = G;
     type Hosted = Host<Of<G>, S>;
 
     fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
-        self.grain.pin_all(boot, self.config, Of::<G>::NAME)
+        pin_all_by::<F, G, S>(boot, self.config, Of::<G>::NAME, self.grain, S::task)
     }
 }
 
-/// A pinned grain for each of some keys, for a `hosted` field that
-/// ends in `by Keyed<G>`: opened as [`pin`](fn@crate::shared::pin) does.
+/// A pinned grain for each of some keys, for a `pinned` field that ends in
+/// `by Keyed<G>`: opened as [`pin`](fn@crate::shared::pin) does.
 #[derive(Debug, Clone)]
 #[derive_where(Default)]
 pub struct Keyed<G: Grain> {
@@ -412,15 +596,17 @@ impl<G: Grain> Keyed<G> {
 
 impl<S, F, G> Part<S, F> for Keyed<G>
 where
-    S: Silo,
-    F: Flavor,
-    G: Pins<S, F>,
+    S: MakesTask<PinnedJob<G, S>, F>,
+    F: Flavor + Spawns<S::Binding>,
+    G: teatro::Pinned,
+    <Of<G> as GrainInterface>::Placement: Seeks<S, Of<G>, F>,
+    Key<G>: Hash,
 {
     type Grain = G;
     type Hosted = Host<Of<G>, S>;
 
     fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
-        G::pin(boot, self.config, self.grains)
+        pin_by::<F, G, S>(boot, self.config, self.grains, S::task)
     }
 }
 
@@ -450,15 +636,17 @@ impl<G: Grain> Pool<G> {
 
 impl<S, F, G> Part<S, F> for Pool<G>
 where
-    S: Silo,
-    F: Flavor,
-    G: Pools<S, F>,
+    S: MakesTask<PoolJob<G, S>, F>,
+    F: Flavor + Spawns<S::Binding>,
+    G: teatro::Pinned + Default,
+    <Of<G> as GrainInterface>::Placement: Seeks<S, Of<G>, F>,
+    Key<G>: Hash,
 {
     type Grain = G;
     type Hosted = Host<Of<G>, S>;
 
     fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
-        G::pool(boot, self.config, self.keys)
+        pool_by::<F, G, S>(boot, self.config, self.keys, S::task)
     }
 }
 

@@ -176,6 +176,8 @@ pub mod part;
 mod placement;
 #[doc(hidden)]
 pub mod reexport {
+    pub use alloc::boxed::Box;
+
     pub use teatro::GrainInterface;
     pub use teatro::Interfaces;
     pub use teatro::runtime::Also;
@@ -658,20 +660,29 @@ pub use teatro::system::Undeliverable;
 /// | `pinned Api => Grain`             | one grain for every key                                  | [`part::Pinned`]    |
 /// | `pool Api => Grain`               | several equal grains for a key                           | [`part::Pool`]      |
 /// | `remote Api`                      | nothing: it only sends to grains of other silos          | [`part::Remote`]    |
-/// | `hosted Api => Grain by Part`     | a grain, in the way of `Part`                            | `Part`              |
+/// | `hosted Api by Part`              | whatever `Part` does                                     | `Part`              |
 ///
 /// - `as` in place of `=>` is for a grain with interfaces besides its own: its
 ///   mailbox takes the messages of them all, as `stored Api as Grain` does in
 ///   [`routes!`]. A `pinned` or `pool` grain serves its own interface alone, so
 ///   it takes `=>`. `remote Api as Grain` is for a grain that other silos host
 ///   so.
-/// - `by Part` names what a `hosted` field is filled with: `hosted Api => Grain
-///   by Keyed<Grain>` with [`part::Keyed`], a grain for each key. It can be a
-///   type of your own that implements [`Part`](part::Part). The field names the
-///   grain that the part hosts, or none for a part that hosts none: `hosted Api
-///   by Part`.
-/// - A `stored` field takes `by Part` in place of `in Stores`, for a part that
-///   brings the store itself. The other kinds take no `by`.
+/// - `by Part` at the end fills the field with another type: `pinned Api =>
+///   Grain by Keyed<Grain>` with [`part::Keyed`], a grain for each key. It can
+///   be a type of your own that implements [`Part`](part::Part). It hosts the
+///   grain that the field names, or the silo does not compile. The compiler
+///   refuses a part of another kind too, if the part hosts with those of
+///   [`part`]. One that hosts with the functions of [`shared`] or [`local`], or
+///   the traits behind them, is not checked for its kind. In a `stored` field,
+///   `by Part` takes the place of `in Stores`, as the part brings the store
+///   itself. A `remote` field takes no `by`.
+/// - `hosted` is for a part that hosts no grain, `hosted Api by Part`, or that
+///   makes the task of its grain itself, `hosted Api => Grain by Part`.
+/// - `on local` after the grain and its store keeps the grain on one thread
+///   although the silo is `shared`, as `pinned Api => Grain on local` does. The
+///   binding must spawn both ways, and the grain must be one that runs beside
+///   `Send` ones: pinned or pooled, and placed
+///   [`SiloOnly`](teatro::placement::SiloOnly).
 /// - An interface has one field. Attributes and documentation of the struct and
 ///   its fields stay on them, and `#[cfg(..)]` removes a field from the silo
 ///   too.
@@ -711,6 +722,24 @@ pub use teatro::system::Undeliverable;
 /// A bound of such a silo can't name the silo itself. So a store that is a
 /// parameter says which grain it makes, as in
 /// `P: Stores<Lamp, Grain = MemoryStore<Lamp>>`.
+///
+/// On a shared silo the compiler must also see that every task is `Send`. A
+/// type that the grains keep or send can be a parameter that is
+/// `Send + 'static`, and `Sync` too if a grain keeps it. The binding, or a
+/// grain, can't be one: that their futures are `Send` is no bound that Rust
+/// has.
+///
+/// # Handlers
+///
+/// Grains need [`LocalHandle`](teatro::grain::LocalHandle) and
+/// [`LocalQuery`](teatro::grain::LocalQuery), whatever the threads: the silo
+/// makes their tasks, through [`MakesTask`](part::MakesTask). Where the part
+/// makes the task itself, a shared silo needs [`Handle`](teatro::grain::Handle)
+/// and [`Query`](teatro::grain::Query). On a shared silo
+/// the grain must be `Send` and `Sync`, and what a handler holds while it waits
+/// `Send`. The compiler names the grain and the value where it is not. To send
+/// the outcome of a call to a grain, use [`CallInto`](teatro::messaging::CallInto) there:
+/// `LocalCallInto` asks for a silo whose own tasks are local.
 ///
 /// # Starting it
 ///

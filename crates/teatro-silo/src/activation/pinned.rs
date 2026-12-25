@@ -10,6 +10,7 @@ use core::num::NonZeroUsize;
 use core::pin::pin;
 use core::task::Poll;
 
+use derive_where::derive_where;
 use duplicate::duplicate;
 use futures_util::future::Either;
 use futures_util::future::FutureExt as _;
@@ -21,6 +22,7 @@ use teatro::GrainInterface;
 use teatro::Pinned;
 use teatro::runtime::Access;
 use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
 use teatro::system::BlockingApi;
 use teatro::system::SpawnApi;
 use teatro::system::Unrunnable;
@@ -47,6 +49,7 @@ use crate::crash::fatal_call;
 use crate::delivery::refuse;
 use crate::flavor::Flavor;
 use crate::flavor::Job;
+use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Runs;
 use crate::flavor::Shared;
@@ -132,6 +135,43 @@ duplicate! {
         fn task(task: job<G, S>) -> SendTask {
             Box::pin(Job::<Self>::run(task))
         }
+    }
+}
+
+/// The work of the pinned grain `G` on silo `S`: all its turns.
+///
+/// The silo gets it through [`MakesTask`](crate::part::MakesTask).
+#[derive_where(Debug)]
+pub struct PinnedJob<G: Grain, S: Silo>(#[derive_where(skip)] PinnedLoop<G, S>);
+
+impl<G: Grain, S: Silo> PinnedJob<G, S> {
+    /// Runs the grain as long as its silo does. The future is `Send` if the
+    /// grain and its key are `Send` and `Sync`, and what its handlers hold is
+    /// `Send`.
+    pub fn run(self) -> impl Future<Output = ()> + 'static
+    where
+        G: Pinned + LocalDispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+    {
+        Job::<Local>::run(self.0)
+    }
+}
+
+/// The work of a pool of pinned grains `G` for one key on silo `S`: all their
+/// turns.
+///
+/// The silo gets it through [`MakesTask`](crate::part::MakesTask).
+#[derive_where(Debug)]
+pub struct PoolJob<G: Grain, S: Silo>(#[derive_where(skip)] PoolLoop<G, S>);
+
+impl<G: Grain, S: Silo> PoolJob<G, S> {
+    /// Runs the pool as long as its silo does. The future is `Send` if the
+    /// grain and its key are `Send` and `Sync`, and what its handlers hold is
+    /// `Send`.
+    pub fn run(self) -> impl Future<Output = ()> + 'static
+    where
+        G: Pinned + Default + LocalDispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+    {
+        Job::<Local>::run(self.0)
     }
 }
 
@@ -337,17 +377,34 @@ where
         config: HostConfig,
         grains: impl IntoIterator<Item = (Key<G>, G)>,
     ) -> Host<Of<G>, S> {
-        let start = |silo, key, grain, backlog| {
-            F::task(PinnedLoop {
-                name: Of::<G>::NAME,
-                silo,
-                key: Some(key),
-                grain,
-                backlog,
-            })
-        };
-        host_keys::<F, G, S, G>(boot, config.mailbox, &config, grains, start)
+        pin_by::<F, G, S>(boot, config, grains, |job| F::task(job.0))
     }
+}
+
+/// Host `grains`, each for the key beside it and in the task that `make` makes.
+pub(crate) fn pin_by<F, G, S>(
+    boot: &mut Boot<S>,
+    config: HostConfig,
+    grains: impl IntoIterator<Item = (Key<G>, G)>,
+    make: impl FnOnce(PinnedJob<G, S>) -> F::Boxed<()> + Copy + 'static,
+) -> Host<Of<G>, S>
+where
+    F: Spawns<S::Binding>,
+    G: Pinned,
+    <Of<G> as GrainInterface>::Placement: Seeks<S, Of<G>, F>,
+    Key<G>: Hash,
+    S: Silo,
+{
+    let start = move |silo, key, grain, backlog| {
+        make(PinnedJob(PinnedLoop {
+            name: Of::<G>::NAME,
+            silo,
+            key: Some(key),
+            grain,
+            backlog,
+        }))
+    };
+    host_keys::<F, G, S, G>(boot, config.mailbox, &config, grains, start)
 }
 
 /// A grain that flavour `F` pins on silo `S` for every key, as
@@ -374,17 +431,41 @@ where
     S: Silo,
 {
     fn pin_all(self, boot: &mut Boot<S>, config: HostConfig, name: &'static str) -> Host<Of<G>, S> {
-        <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, F>>::pinned(boot);
-        let (mailbox, lane, backlog) = Backlog::open(config.mailbox, boot.asks());
-        spawn_at_boot::<F, S>(boot, move |silo| {
-            pinned_task::<F, G, S>(silo, name, self, backlog)
-        });
-        let lanes = Lanes {
-            any: lane,
-            ..Lanes::default()
-        };
-        Host::pinned(HashMap::new(), Some(mailbox)).with_lanes(lanes)
+        pin_all_by::<F, G, S>(boot, config, name, self, |job| F::task(job.0))
     }
+}
+
+/// Host `grain` for every key, in the task that `make` makes, called `name` if
+/// it panics.
+pub(crate) fn pin_all_by<F, G, S>(
+    boot: &mut Boot<S>,
+    config: HostConfig,
+    name: &'static str,
+    grain: G,
+    make: impl FnOnce(PinnedJob<G, S>) -> F::Boxed<()> + 'static,
+) -> Host<Of<G>, S>
+where
+    F: Spawns<S::Binding>,
+    G: Pinned,
+    <Of<G> as GrainInterface>::Placement: Serves<S, Of<G>, F>,
+    S: Silo,
+{
+    <<Of<G> as GrainInterface>::Placement as Serves<S, Of<G>, F>>::pinned(boot);
+    let (mailbox, lane, backlog) = Backlog::open(config.mailbox, boot.asks());
+    spawn_at_boot::<F, S>(boot, move |silo| {
+        make(PinnedJob(PinnedLoop {
+            name,
+            silo,
+            key: None,
+            grain,
+            backlog,
+        }))
+    });
+    let lanes = Lanes {
+        any: lane,
+        ..Lanes::default()
+    };
+    Host::pinned(HashMap::new(), Some(mailbox)).with_lanes(lanes)
 }
 
 /// A grain that flavour `F` pools on silo `S`, as
@@ -415,17 +496,34 @@ where
         config: PoolConfig,
         keys: impl IntoIterator<Item = Key<G>>,
     ) -> Host<Of<G>, S> {
-        let start = move |silo, key, (), backlog| {
-            F::task(PoolLoop::<G, S> {
-                silo,
-                key,
-                members: config.members,
-                backlog,
-            })
-        };
-        let keys = keys.into_iter().map(|key| (key, ()));
-        host_keys::<F, G, S, ()>(boot, config.mailbox, &config.elsewhere(), keys, start).pooled()
+        pool_by::<F, G, S>(boot, config, keys, |job| F::task(job.0))
     }
+}
+
+/// Host a pool for each of `keys`, in the task that `make` makes.
+pub(crate) fn pool_by<F, G, S>(
+    boot: &mut Boot<S>,
+    config: PoolConfig,
+    keys: impl IntoIterator<Item = Key<G>>,
+    make: impl FnOnce(PoolJob<G, S>) -> F::Boxed<()> + Copy + 'static,
+) -> Host<Of<G>, S>
+where
+    F: Spawns<S::Binding>,
+    G: Pinned,
+    <Of<G> as GrainInterface>::Placement: Seeks<S, Of<G>, F>,
+    Key<G>: Hash,
+    S: Silo,
+{
+    let start = move |silo, key, (), backlog| {
+        make(PoolJob(PoolLoop {
+            silo,
+            key,
+            members: config.members,
+            backlog,
+        }))
+    };
+    let keys = keys.into_iter().map(|key| (key, ()));
+    host_keys::<F, G, S, ()>(boot, config.mailbox, &config.elsewhere(), keys, start).pooled()
 }
 
 /// Host a grain for each of `keys`, running the task `start` makes of the key
@@ -562,7 +660,6 @@ pub(super) mod shared {
 pub(super) mod local {
     use super::*;
     use crate::binding::LocalTask;
-    use crate::flavor::Local;
 
     /// [`shared::pin`](crate::shared::pin), for grains that stay on the
     /// current thread.

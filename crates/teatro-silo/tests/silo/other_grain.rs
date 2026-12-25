@@ -17,11 +17,19 @@ impl Grain for Lamp {
 
 impl teatro::grain::Pinned for Lamp {}
 
+#[derive(teatro::LocalDispatch)]
 struct Torch;
+
+impl Grain for Torch {
+    type Interface = LampApi;
+    type Error = NoReply;
+}
+
+impl teatro::grain::Pinned for Torch {}
 
 teatro_silo::silo! {
     struct Other on TokioLocal {
-        lamps: hosted LampApi => Torch by Keyed<Lamp>,
+        lamps: pinned LampApi => Torch by Keyed<Lamp>,
     }
 }
 

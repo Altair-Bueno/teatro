@@ -32,6 +32,9 @@ struct Kind {
     /// The part of `teatro_silo::part` that opens it unless `by` names one. A
     /// kind without one needs `by`.
     part: Option<&'static str>,
+    /// The job of `teatro_silo::part` that runs its grain. The silo makes no
+    /// task for a kind without one.
+    job: Option<&'static str>,
     /// What it names beside the interface.
     names: Names,
 }
@@ -53,18 +56,33 @@ enum Names {
 }
 
 const KINDS: &[Kind] = &[
-    Kind::new("stored", Some("Stored"), Names::Store),
-    Kind::new("virtual", Some("Virtual"), Names::Grain),
-    Kind::new("stateless", Some("Stateless"), Names::Grain),
-    Kind::new("pinned", Some("Pinned"), Names::Alone),
-    Kind::new("pool", Some("Pool"), Names::Alone),
-    Kind::new("remote", Some("Remote"), Names::Nothing),
-    Kind::new("hosted", None, Names::Hosted),
+    Kind::new("stored", Some("Stored"), Some("VirtualJob"), Names::Store),
+    Kind::new("virtual", Some("Virtual"), Some("VirtualJob"), Names::Grain),
+    Kind::new(
+        "stateless",
+        Some("Stateless"),
+        Some("StatelessJob"),
+        Names::Grain,
+    ),
+    Kind::new("pinned", Some("Pinned"), Some("PinnedJob"), Names::Alone),
+    Kind::new("pool", Some("Pool"), Some("PoolJob"), Names::Alone),
+    Kind::new("remote", Some("Remote"), None, Names::Nothing),
+    Kind::new("hosted", None, None, Names::Hosted),
 ];
 
 impl Kind {
-    const fn new(word: &'static str, part: Option<&'static str>, names: Names) -> Self {
-        Self { word, part, names }
+    const fn new(
+        word: &'static str,
+        part: Option<&'static str>,
+        job: Option<&'static str>,
+        names: Names,
+    ) -> Self {
+        Self {
+            word,
+            part,
+            job,
+            names,
+        }
     }
 
     fn parse(input: ParseStream<'_>) -> syn::Result<&'static Self> {
@@ -91,7 +109,8 @@ enum Filled {
     By(Box<Type>),
 }
 
-/// `name: kind Api => Grain in Store`, or `by Part` in place of the store.
+/// `name: kind Api => Grain in Store on local`, or `by Part` at the end in
+/// place of the store.
 struct Field {
     attrs: Vec<Attribute>,
     name: Ident,
@@ -101,6 +120,8 @@ struct Field {
     /// Whether the mailbox is that of all interfaces of the grain.
     whole: bool,
     store: Option<Type>,
+    /// How its grain runs, if not as the silo's others do.
+    threads: Threads,
     part: Filled,
 }
 
@@ -147,13 +168,23 @@ impl Parse for Field {
             }
         });
         let store = store.transpose()?;
+        let threads = if peek_word(input, "on") {
+            input.parse::<Ident>()?;
+            if !peek_word(input, "local") {
+                return Err(input.error("expected `local`"));
+            }
+            input.parse::<Ident>()?;
+            Threads::Local
+        } else {
+            Threads::Own
+        };
         let part = if peek_word(input, "by") {
             let by: Ident = input.parse()?;
-            if !matches!(kind.names, Names::Store | Names::Hosted) {
+            if kind.names == Names::Nothing {
                 return Err(syn::Error::new(
                     by.span(),
                     format!(
-                        "a `{}` field has a part of its own: write `hosted` to name another",
+                        "a `{}` field hosts nothing: write `hosted` to name a part",
                         kind.word
                     ),
                 ));
@@ -172,7 +203,7 @@ impl Parse for Field {
             Filled::Own(part)
         } else {
             return Err(
-                input.error("expected `by` and the part that hosts it, such as `by Keyed<Grain>`")
+                input.error("expected `by` and the part that fills the field, such as `by MyPart`")
             );
         };
         Ok(Self {
@@ -183,6 +214,7 @@ impl Parse for Field {
             grain,
             whole,
             store,
+            threads,
             part,
         })
     }
@@ -236,11 +268,59 @@ impl Field {
         let hosts = self
             .hosts()
             .map_or_else(|| quote_spanned!(at=> ()), quote::ToTokens::to_token_stream);
+        let flavor = self
+            .threads
+            .named(&krate)
+            .unwrap_or_else(|| quote!(Self::Flavor));
         quote_spanned! {at=>
             #(#cfgs)*
-            let #local =
-                #krate::part::open::<Self::Silo, Self::Flavor, #hosts, _>(self.#name, boot);
+            let #local = #krate::part::open::<Self::Silo, #flavor, #hosts, _>(self.#name, boot);
         }
+    }
+
+    /// What the tasks of its grains run: the grain itself, and its store if the
+    /// field names one.
+    fn jobs(&self, krate: &Path) -> Vec<TokenStream> {
+        let (Some(job), Some(grain)) = (self.kind.job, &self.grain) else {
+            return Vec::new();
+        };
+        let at = self.blamed();
+        let krate = placed(krate, at);
+        let job = Ident::new(job, at);
+        let store = self
+            .store
+            .as_ref()
+            .map(|store| quote_spanned!(at=> #krate::part::StoreJob<#grain, #store, Self>));
+        core::iter::once(quote_spanned!(at=> #krate::part::#job<#grain, Self>))
+            .chain(store)
+            .collect()
+    }
+
+    /// The implementations with which the silo, whose grains are of `flavor`,
+    /// makes the tasks of this field: `header` writes one of the trait it is
+    /// given. Here grain and silo are known, so the compiler sees whether a
+    /// future is `Send`.
+    fn tasks(
+        &self,
+        krate: &Path,
+        flavor: &TokenStream,
+        header: impl Fn(TokenStream, TokenStream) -> TokenStream,
+    ) -> TokenStream {
+        let cfgs = cfgs(&self.attrs);
+        let at = self.blamed();
+        let on = placed(krate, at);
+        let flavor = self.threads.named(&on).unwrap_or_else(|| flavor.clone());
+        let tasks = self.jobs(krate).into_iter().map(|job| {
+            let made = quote_spanned!(at=> #on::part::MakesTask<#job, #flavor>);
+            let task = quote_spanned! {at=>
+                fn task(job: #job) -> <#flavor as #on::binding::Flavor>::Boxed<()> {
+                    #on::reexport::Box::pin(job.run())
+                }
+            };
+            let item = header(made, task);
+            quote_spanned!(at=> #(#cfgs)* #item)
+        });
+        quote!(#(#tasks)*)
     }
 
     /// The field of the silo's value, once its part is open.
@@ -378,6 +458,15 @@ impl Threads {
         };
         input.parse::<Ident>()?;
         Ok(threads)
+    }
+
+    /// The flavour that was named, if one was.
+    fn named(&self, krate: &impl quote::ToTokens) -> Option<TokenStream> {
+        match self {
+            Self::Own => None,
+            Self::Local => Some(quote!(#krate::binding::Local)),
+            Self::Shared => Some(quote!(#krate::binding::Shared)),
+        }
     }
 }
 
@@ -536,13 +625,11 @@ impl Description {
         let silo = format_ident!("{name}Silo", span = Span::call_site());
         let bound = at(binding);
         let on = placed(krate, bound);
-        let threads = match self.threads {
-            Threads::Own => quote_spanned!(bound=> <#binding as #on::binding::Threading>::Flavor),
-            Threads::Local => quote!(#krate::binding::Local),
-            Threads::Shared => quote!(#krate::binding::Shared),
-        };
+        let threads = self.threads.named(krate).unwrap_or_else(
+            || quote_spanned!(bound=> <#binding as #on::binding::Threading>::Flavor),
+        );
         // Named through the description, so that a binding without `Threading`
-        // is one mistake and not one for each mention.
+        // is not blamed at each mention.
         let flavor = quote_spanned! {bound=>
             <#name #ty_generics as #on::part::Description>::Flavor
         };
@@ -567,6 +654,15 @@ impl Description {
                     }
                 }
             });
+        let tasks = fields.iter().map(|field| {
+            field.tasks(krate, &flavor, |made, task| {
+                quote_spanned! {field.blamed()=>
+                    impl #impl_generics #made for #silo #ty_generics #bounds {
+                        #task
+                    }
+                }
+            })
+        });
         // What is wrong with none of the fields is wrong with the binding.
         Ok(quote_spanned! {bound=>
             #description
@@ -592,6 +688,8 @@ impl Description {
                 }
 
                 #(#routes)*
+
+                #(#tasks)*
 
                 impl #impl_generics #on::part::Description for #name #ty_generics #bounds {
                     type Flavor = #threads;
