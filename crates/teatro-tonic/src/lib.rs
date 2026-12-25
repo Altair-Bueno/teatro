@@ -247,7 +247,6 @@
     reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
 )]
 
-#[cfg(feature = "tls")]
 extern crate alloc;
 
 mod config;

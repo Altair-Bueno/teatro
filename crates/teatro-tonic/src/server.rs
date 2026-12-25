@@ -1,3 +1,5 @@
+use alloc::sync::Arc;
+use alloc::sync::Weak;
 #[cfg(feature = "tls")]
 use core::convert::Infallible;
 use core::convert::identity;
@@ -30,6 +32,7 @@ use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Declined;
 use teatro_silo::Domain;
+use teatro_silo::Held;
 use teatro_silo::Replying;
 use teatro_silo::Seed;
 use teatro_silo::SharedSilo;
@@ -255,19 +258,27 @@ impl Listener {
     /// reminder started with an encoded message is decoded later in a grain's
     /// turn, where a panic ends the process.
     ///
+    /// The server lets go of the silo as the returned future ends or is
+    /// dropped, although connections may then still be open: only a request
+    /// that a peer is waiting for keeps it, until that is answered.
+    ///
     /// # Errors
     ///
     /// When the socket or the server fails.
     pub async fn serve<S>(
         self,
-        silo: &'static S,
+        silo: Held<S>,
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<(), ServeError>
     where
         S: SharedSilo + Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
+        // Connections outlive this future when it is dropped, and a peer may
+        // keep one open for as long as it likes.
+        let client = Arc::new(Client::new(&silo));
+        drop(silo);
         let ingress = Ingress {
-            silo,
+            client: Arc::downgrade(&client),
             gate: self.gate,
             answers: self.answers(),
         };
@@ -282,12 +293,15 @@ impl Listener {
     /// the thread of the silo. A codec that panics on a frame costs what it
     /// does in [`serve`](Self::serve).
     ///
+    /// That future holds the silo until it ends or is dropped, and each frame
+    /// it handed over holds it until it is answered.
+    ///
     /// # Errors
     ///
     /// When the socket or the server fails.
     pub async fn serve_local<S>(
         self,
-        silo: &'static S,
+        silo: Held<S>,
         shutdown: impl Future<Output = ()> + Send,
     ) -> Result<(), ServeError>
     where
@@ -296,9 +310,10 @@ impl Listener {
         let (arrivals, mut arrived) = unbounded_channel();
         let gate = self.gate;
         let answers = self.answers();
+        let client = Client::new(&silo);
         let hand_over = async {
             while let Some(arrival) = arrived.recv().await {
-                let receiving = Box::pin(take_local(silo, arrival, answers));
+                let receiving = Box::pin(take_local(client.clone(), arrival, answers));
                 let _executor_gone_is_cancelled = silo.binding().offer_local(receiving).await;
             }
         };
@@ -335,6 +350,10 @@ impl Listener {
     /// may keep the server from ending. How many connections there are is not
     /// bounded here: limit that in front of the server. When the future is
     /// dropped, so are the connections.
+    ///
+    /// What `handler` owns, such as a handle of the silo, is let go once this
+    /// returned; if the future is dropped, as soon as the tasks of its
+    /// connections notice, which waits for no peer.
     ///
     /// A panic of `handler` does not end the process, as what it handles
     /// comes from a peer: it ends that request alone, whose peer is answered
@@ -399,6 +418,9 @@ impl Listener {
     /// silo. A peer that disconnects or stops waiting drops the future of
     /// `handler` here too. A panic of `handler` ends that request alone here
     /// too, whose peer is answered with `UNKNOWN`.
+    ///
+    /// `handler` and its futures are gone with the returned future, whether
+    /// that ended or was dropped.
     ///
     /// # Errors
     ///
@@ -617,14 +639,13 @@ impl Answers {
     }
 }
 
-/// Hand the frame that arrived to the ingress of `silo`, which is on this
-/// thread, and tell the server what to answer.
-async fn take_local<S>(silo: &'static S, arrival: Arrival, answers: Answers)
+/// Hand the frame that arrived to the ingress of the silo of `client`, which is
+/// on this thread, and tell the server what to answer.
+async fn take_local<S>(client: Client<S>, arrival: Arrival, answers: Answers)
 where
     S: Silo<Binding: SpawnLocal, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
 {
     let Arrival { from, frame, taken } = arrival;
-    let client = Client::new(silo);
     let empty = Accepted { reply: None };
     let Some(within) = answers.wait(&frame) else {
         let received = client.receive_local(from, frame).await;
@@ -682,9 +703,10 @@ impl Link for Forwarder {
     }
 }
 
-/// The link service, handing frames to the ingress of `silo`.
-struct Ingress<S: 'static> {
-    silo: &'static S,
+/// The link service, handing frames to the ingress of the silo of `client`,
+/// until [`Listener::serve`] lets go of that.
+struct Ingress<S: Silo> {
+    client: Weak<Client<S>>,
     gate: Gate,
     answers: Answers,
 }
@@ -696,7 +718,7 @@ where
 {
     async fn deliver(&self, request: Request<Delivery>) -> Result<Response<Accepted>, Status> {
         let (from, frame) = open(request, self.gate)?;
-        let client = Client::new(self.silo);
+        let client = self.client.upgrade().ok_or_else(busy)?;
         let empty = Accepted { reply: None };
         let Some(within) = self.answers.wait(&frame) else {
             client.receive(from, frame).await.map_err(declined)?;

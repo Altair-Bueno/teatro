@@ -26,6 +26,7 @@ use teatro_silo::Binding;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::Cx;
+use teatro_silo::Held;
 use teatro_silo::Local;
 use teatro_silo::Shared;
 use teatro_silo::SharedSilo;
@@ -390,7 +391,11 @@ where
     ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> {
         let to = cx.id().key().clone();
         let sent = self.transmit(cx.silo().binding().now(), to, frame, |departure| {
-            <<S as Silo>::Flavor as Departs<S>>::depart(cx.share_silo(), departure)
+            <<S as Silo>::Flavor as Departs<S>>::depart(
+                cx.silo().binding(),
+                cx.share_silo(),
+                departure,
+            )
         });
         ready(Ok(sent))
     }
@@ -404,9 +409,9 @@ where
     reason = "nobody outside this crate can name it, which seals it"
 )]
 pub trait Departs<S: Silo> {
-    /// Run the delivery of `departure` on `silo`, and tell whether the
-    /// executor took it.
-    fn depart(silo: &'static S, departure: Departure) -> bool;
+    /// Run the delivery of `departure` on `binding`, that of `silo`, and tell
+    /// whether the executor took it.
+    fn depart(binding: &S::Binding, silo: Held<S>, departure: Departure) -> bool;
 }
 
 duplicate! {
@@ -423,18 +428,18 @@ where
     S: Silo<Binding: spawn_trait, Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     shared_bounds
 {
-    fn depart(silo: &'static S, departure: Departure) -> bool {
+    fn depart(binding: &S::Binding, silo: Held<S>, departure: Departure) -> bool {
         let task = Box::pin(async move {
             let to = departure.to.clone();
             let settled = departure.deliver(silo.binding(), silo.config().response_timeout).await;
             let Settled { fate, frame, elapsed, reply } = settled;
-            let silo = Client::new(silo);
+            let client = Client::new(&silo);
             match reply {
-                Some(answer) => silo.answered_method(to, frame, answer).await,
-                None => silo.settle_method(to, frame, fate, elapsed).await,
+                Some(answer) => client.answered_method(to, frame, answer).await,
+                None => client.settle_method(to, frame, fate, elapsed).await,
             }
         });
-        silo.binding().spawn_method(task).is_ok()
+        binding.spawn_method(task).is_ok()
     }
 }}
 

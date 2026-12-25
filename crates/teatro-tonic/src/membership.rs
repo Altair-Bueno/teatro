@@ -91,7 +91,7 @@ where
             // tells of its drain may not.
             let (stop, stopped) = oneshot::channel();
             let watches = Watches(self.health());
-            let serving = pin!(self.serve_on(silo.silo(), async move {
+            let serving = pin!(self.serve_on(silo.silo().clone(), async move {
                 let _stopped_or_gone = stopped.await;
             }));
             let served = match select(serving, pin!(silo.drained())).await {
