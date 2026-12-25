@@ -8,7 +8,7 @@ The owner decided the six points marked **decided**. The rest was settled from [
 
 1. **Decided:** one `silo!` replaces the handwritten struct, `impl Silo` and `routes!`. A message to a grain that the silo does not host still does not compile. (203)
 2. **Decided:** a silo is not leaked. It can be started, stopped and started again, and its memory comes back. (202)
-3. **Decided:** one handler trait and one query trait, written as `async fn`, instead of a `Send` and a local one. (201)
+3. **Decided:** one handler trait and one query trait, written as `async fn` where they await, instead of a `Send` and a local one. (201)
 4. **Decided:** a typed reference, the same outside a silo and inside a grain. (built)
 5. **Decided:** much less setup. A lone silo with a persistent channel names a codec and no network, and joining a cluster is one call for each backend. (built)
 6. **Decided:** a capability for blocking work, with a limit. On embassy it runs on the same thread, and its documentation says that this holds up everything there, lease renewals included. (built)
