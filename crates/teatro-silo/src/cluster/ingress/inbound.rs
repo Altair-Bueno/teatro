@@ -69,6 +69,7 @@ use crate::flavor::Flavor;
 use crate::flavor::Job;
 use crate::flavor::Makes;
 use crate::flavor::Reaches;
+use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
 use crate::handle::Held;
@@ -282,7 +283,7 @@ duplicate! {
     impl<I, S> Makes<job<I, S>> for Shared
     where
         I: DecodeRequest<CodecOf<S>> + GrainInterface<Key: Hash + Send>,
-        S: Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<SendTask>> + Sync,
+        S: SendSilo + Route<I, Implements: DecodeMail<CodecOf<S>>> + Route<SpawnApi<SendTask>>,
         CodecOf<S>: Decode<I::Key>,
         ChannelsOf<S>: SendChannels,
         <S::Binding as Binding>::Sleep: Send,

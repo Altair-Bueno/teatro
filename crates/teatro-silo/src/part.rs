@@ -199,7 +199,7 @@
 //! # runtime.block_on(async {
 //! # let mut boot = Boot::new();
 //! # let node = node(Tokio::current()?, &mut boot);
-//! # let running = boot.start(Box::leak(Box::new(node)))?;
+//! # let running = boot.start(node)?;
 //! # let sum = teatro::grain::GrainId::<SumApi>::new(1);
 //! # let added = running.client().request(&sum, Add { number: 2 }).await;
 //! # assert_eq!(added.map_err(|undelivered| undelivered.error())?.reply().await?, 2);
@@ -212,7 +212,6 @@
 mod services;
 mod topics;
 
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::hash::Hash;
 use core::marker::PhantomData;
@@ -471,7 +470,7 @@ where
         spawner: Spawner::default().pin_all(&mut boot, config.spawner, "the spawner"),
     };
     let silo = description.open(base, &mut boot);
-    boot.start(Box::leak(Box::new(silo)))
+    boot.start(silo)
 }
 
 /// The part it is implemented for, whatever `T`: how the struct of a generic

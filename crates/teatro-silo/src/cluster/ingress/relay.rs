@@ -62,6 +62,7 @@ use crate::delivery::confirmed_by;
 use crate::flavor::Job;
 use crate::flavor::Makes;
 use crate::flavor::Reaches;
+use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::handle::Held;
 use crate::handle::Waiting;
@@ -237,7 +238,7 @@ duplicate! {
     ]
     impl<S> Makes<job<S>> for Shared
     where
-        S: Silo + Sync,
+        S: SendSilo,
         ChannelsOf<S>: SendChannels,
         <S::Binding as Binding>::Sleep: Send,
         ReplySender<S>: Send,

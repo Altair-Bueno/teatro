@@ -197,7 +197,14 @@ impl<S: Silo> Running<S> {
     /// A client of the silo, to call its grains with.
     #[must_use]
     pub fn client(&self) -> crate::silo::Client<S> {
-        crate::silo::Client::of(&self.silo)
+        crate::silo::Client::new(&self.silo)
+    }
+
+    /// A handle of the silo, for what serves it from outside, such as a
+    /// listener.
+    #[must_use]
+    pub fn handle(&self) -> Held<S> {
+        self.silo.clone()
     }
 
     /// The silo itself, for what serves it from outside, such as a server that
@@ -366,10 +373,7 @@ impl<S: Silo> Running<S> {
     /// that the silo's lease ended, sooner than the next renewal would.
     #[must_use]
     pub fn fencer(&self) -> Fencer<S> {
-        Fencer {
-            fences: self.fences.clone(),
-            silo: self.silo.clone(),
-        }
+        Fencer::new(&self.silo, self.fences.clone())
     }
 }
 
@@ -466,6 +470,11 @@ impl<S: Silo> fmt::Debug for Fencer<S> {
 }
 
 impl<S: Silo> Fencer<S> {
+    pub(crate) fn new(silo: &Held<S>, fences: Vec<Fence<S>>) -> Self {
+        let silo = silo.clone();
+        Self { fences, silo }
+    }
+
     /// Fence the silo, whose claims lapsed already, as the silo does when its
     /// lease ended: its virtual grains stop serving, and another silo may
     /// claim them now.

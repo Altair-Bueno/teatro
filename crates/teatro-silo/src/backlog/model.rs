@@ -677,7 +677,7 @@ impl World {
     mailbox: 1, shares: 1, others: 2, drains: 1, looks: 1, stops: true, ..Budget::default()
 })]
 fn every_outcome_ends_once_and_drains_wait_for_it(#[case] budget: Budget) {
-    let silo = &Held::of(node());
+    let silo = &node();
     let mut seen = HashSet::new();
     let mut orders = alloc::vec![Vec::new()];
     while let Some(order) = orders.pop() {

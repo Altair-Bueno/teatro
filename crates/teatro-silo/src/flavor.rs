@@ -25,6 +25,7 @@ use crate::activator::ActivatorApi;
 use crate::activator::Parked;
 use crate::binding::Binding;
 use crate::binding::Channels;
+use crate::binding::Handles;
 use crate::binding::LocalTask;
 use crate::binding::Route;
 use crate::binding::SendChannels;
@@ -92,6 +93,7 @@ duplicate! {
         + Silo<
             Binding: Binding<
                 Sleep: Send,
+                Handles: Handles<Ref<this>: Send + Sync, Weak<this>: Send + Sync>,
                 Channels: SendChannels<
                     Sender<Answered>: Send,
                     Receiver<Answered>: Send,
@@ -140,6 +142,7 @@ duplicate! {
             ///
             /// ```
             /// use teatro::{GrainId, SiloOnly};
+            /// use teatro_silo::silo::Held;
             /// use teatro_silo::{Client, SendTask, SharedRoute, SharedSilo, Silo};
             ///
             /// #[derive(teatro::Message)]
@@ -153,17 +156,17 @@ duplicate! {
             ///     fn add(_: Add);
             /// }
             ///
-            /// fn count<S: SharedRoute<CounterApi>>(silo: &'static S) -> SendTask {
+            /// fn count<S: SharedRoute<CounterApi>>(silo: Held<S>) -> SendTask {
             ///     Box::pin(async move {
             ///         let counter = GrainId::<CounterApi>::new(7);
-            ///         if let Ok(added) = Client::new(silo).request(&counter, Add(1)).await {
+            ///         if let Ok(added) = Client::new(&silo).request(&counter, Add(1)).await {
             ///             let _total = added.reply().await;
             ///         }
-            ///         pause(silo).await;
+            ///         pause(&silo).await;
             ///     })
             /// }
             ///
-            /// fn pause<S: SharedSilo>(silo: &'static S) -> impl Future<Output = ()> + Send {
+            /// fn pause<S: SharedSilo>(silo: &Held<S>) -> impl Future<Output = ()> + Send {
             ///     use teatro_silo::Binding as _;
             ///
             ///     async move { silo.binding().sleep(silo.config().response_timeout).await }
@@ -195,6 +198,18 @@ duplicate! {
         >
     {
     }
+}
+
+/// A silo whose handles move between threads, as those of any [`Sync`] and
+/// [`Send`] silo do on a binding of several threads.
+pub(crate) trait SendSilo:
+    Silo<Binding: Binding<Handles: Handles<Ref<Self>: Send + Sync, Weak<Self>: Send + Sync>>>
+{
+}
+
+impl<S> SendSilo for S where
+    S: Silo<Binding: Binding<Handles: Handles<Ref<S>: Send + Sync, Weak<S>: Send + Sync>>>
+{
 }
 
 mod sealed {

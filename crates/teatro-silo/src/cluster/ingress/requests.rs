@@ -635,7 +635,7 @@ pub(super) mod tests {
     }
 
     fn node() -> Held<Node> {
-        Held::of(crate::activator::model::node())
+        crate::activator::model::node()
     }
 
     /// What a frame of `kind` holds up, once `requests` took it from a link.

@@ -8,6 +8,7 @@ use teatro::runtime::Fingerprint;
 use super::Asking;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
+use crate::handle::Held;
 use crate::host::Resolved;
 use crate::seed::Domain;
 use crate::seed::Draws;
@@ -75,7 +76,7 @@ impl Choices {
     /// it came from if there is any.
     pub(super) fn send<I: GrainInterface, S: Silo, Q: 'static>(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         at: &Whereabouts<PeerOf<S>>,
         reply: &Asking<I, S, Q>,
     ) {

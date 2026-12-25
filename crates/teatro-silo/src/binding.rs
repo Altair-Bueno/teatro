@@ -10,7 +10,9 @@
 //! 1. Implement [`Channels`] for the executor's channels: multi-producer,
 //!    single-consumer ones, whose senders can wait for room and reserve it, and
 //!    whose receiver can refuse further values.
-//! 2. Implement [`Binding`]: a monotonic clock and a sleep.
+//! 2. Implement [`Binding`]: a monotonic clock, a sleep, and the [`Handles`]
+//!    that count who uses the silo. [`CountedLocal`] is there for one thread; a
+//!    binding of several threads counts with `Arc`, as the one of teatro-tokio.
 //! 3. Implement [`SpawnLocal`] to host grains with [`local`](crate::local), and
 //!    [`Spawn`] to host them with [`shared`](crate::shared). `shared` also
 //!    needs [`SendChannels`].
@@ -32,6 +34,7 @@
 //! }
 //!
 //! impl<B: Binding> Binding for Counted<B> {
+//!     type Handles = B::Handles;
 //!     type Channels = B::Channels;
 //!     type Sleep = B::Sleep;
 //!
@@ -110,6 +113,7 @@
 use alloc::boxed::Box;
 use core::fmt;
 use core::future::Future;
+use core::ops::Deref;
 use core::pin::Pin;
 use core::task::Context;
 use core::task::Poll;
@@ -120,6 +124,7 @@ use teatro::system::Worked;
 
 pub use crate::blocking::Blocker;
 pub use crate::crash::fatal;
+pub use crate::driver::CountedLocal;
 pub use crate::driver::LocalDriver;
 pub use crate::driver::LocalTasks;
 pub use crate::flavor::Flavor;
@@ -148,6 +153,9 @@ pub type SendTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// may be called from any thread that awaits a reply, including threads
 /// outside the binding's executor.
 pub trait Binding: 'static {
+    /// What counts the handles of the silo: [`CountedLocal`] where all of its
+    /// tasks stay on one thread. A binding that wraps another names that one's.
+    type Handles: Handles;
     /// Channels carrying requests to grains and replies to callers.
     type Channels: Channels;
     /// Future returned by [`sleep`](Self::sleep).
@@ -273,6 +281,27 @@ pub trait Spawn: Binding {
     /// Hands `task` back when the executor will never take it, such as once
     /// it is gone.
     fn offer(&self, task: SendTask) -> impl Future<Output = Result<(), SendTask>> + Send;
+}
+
+/// Counted handles, which keep a silo in memory until the last one is dropped.
+///
+/// The types are those of `Rc` or `Arc`. For the silo to run on several
+/// threads, both must be `Send` and `Sync` for a silo that is.
+pub trait Handles: 'static {
+    /// Keeps the value.
+    type Ref<T: 'static>: Clone + Deref<Target = T> + 'static;
+    /// Reaches the value while something else keeps it.
+    type Weak<T: 'static>: Clone + 'static;
+
+    /// Share `value`, which is dropped with the last [`Ref`](Self::Ref) to it.
+    fn share<T: 'static>(value: T) -> Self::Ref<T>;
+
+    /// A handle that does not keep the value.
+    fn weaken<T: 'static>(strong: &Self::Ref<T>) -> Self::Weak<T>;
+
+    /// The value, or `None` once the last [`Ref`](Self::Ref) to it is gone,
+    /// also while the value is being dropped.
+    fn upgrade<T: 'static>(weak: &Self::Weak<T>) -> Option<Self::Ref<T>>;
 }
 
 /// Multi-producer, single-consumer channels whose senders can wait for

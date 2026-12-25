@@ -297,3 +297,24 @@ help: the trait `Backend` is implemented for `Membership<P, C, L, D, T, U>`
   | |     D: Pinned<Interface = DirectoryApi<B, P>>,
   | |______________________________________________^
   = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `teatro_silo::store::MemoryStores` does not join a silo to a cluster
+ --> tests/silo/not_a_backend.rs:7:20
+  |
+7 |     struct Node on TokioLocal in MemoryStores {
+  |                    ^^^^^^^^^^ no `Backend`
+  |
+  = help: the trait `Backend` is not implemented for `teatro_silo::store::MemoryStores`
+  = note: name what a crate with links and a directory opens, such as `NatsCluster<Postcard>`, or a `teatro_silo::cluster::Membership` of your own
+help: the trait `Backend` is implemented for `Membership<P, C, L, D, T, U>`
+ --> src/cluster/membership.rs
+  |
+  | / impl<P, C, B, L, D, T, U> Backend for Membership<P, C, L, D, T, U>
+  | | where
+  | |     C: Codec + Send + Sync + 'static,
+  | |     B: AsRef<[u8]> + From<Vec<u8>> + Clone + fmt::Debug + Send + Sync + 'static,
+  | |     P: Clone + Eq + Hash + fmt::Debug + Send + Sync + 'static,
+  | |     L: Pinned<Interface = LinkApi<B, P>>,
+  | |     D: Pinned<Interface = DirectoryApi<B, P>>,
+  | |______________________________________________^
+  = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)

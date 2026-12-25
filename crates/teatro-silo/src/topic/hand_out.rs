@@ -220,7 +220,7 @@ pub(super) mod shared {
     /// any grain. Whoever subscribed since then does not hear the item, though
     /// this says [`HandedOut::Done`].
     pub fn hand_out<T, J, R, S>(
-        silo: &'static S,
+        silo: &Held<S>,
         stream: T::Key,
         item: T::Item,
     ) -> impl Future<Output = HandedOut> + Send + 'static
@@ -231,7 +231,7 @@ pub(super) mod shared {
         S: Silo,
         Subscribers<T, J, R>: HandsOut<T, S, Shared>,
     {
-        <Subscribers<T, J, R> as HandsOut<T, S, Shared>>::hand_out(&Held::of(silo), stream, item)
+        <Subscribers<T, J, R> as HandsOut<T, S, Shared>>::hand_out(silo, stream, item)
     }
 }
 
@@ -255,7 +255,7 @@ pub(super) mod local {
     /// too, so an item may be given up that the source could still have handed
     /// out later.
     pub fn hand_out<T, J, R, S>(
-        silo: &'static S,
+        silo: &Held<S>,
         stream: T::Key,
         item: T::Item,
     ) -> impl Future<Output = HandedOut> + 'static
@@ -266,6 +266,6 @@ pub(super) mod local {
         S: Silo,
         Subscribers<T, J, R>: HandsOut<T, S, Local>,
     {
-        <Subscribers<T, J, R> as HandsOut<T, S, Local>>::hand_out(&Held::of(silo), stream, item)
+        <Subscribers<T, J, R> as HandsOut<T, S, Local>>::hand_out(silo, stream, item)
     }
 }

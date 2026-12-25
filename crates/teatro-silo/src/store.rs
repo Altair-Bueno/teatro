@@ -126,7 +126,7 @@ use teatro::system::StoreApi;
 use crate::activation::PinnedJob;
 use crate::activation::Requests;
 use crate::binding::SendTask;
-use crate::binding::Silo;
+use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::host::ReceiptSender;
 use crate::host::ReplyReceiver;
@@ -317,7 +317,7 @@ impl<G, S> MakesTask<PinnedJob<MemoryScanner<G>, S>, Shared> for S
 where
     G: Virtual,
     <G::Interface as GrainInterface>::Key: Send,
-    S: Silo + Sync,
+    S: SendSilo,
     ReplySender<S>: Send,
     ReceiptSender<S>: Send,
     ReplyReceiver<S>: Send,
@@ -333,7 +333,7 @@ impl<G, S> MakesTask<PinnedJob<MemoryStore<G>, S>, Shared> for S
 where
     G: Virtual + Clone + Send + Sync,
     <G::Interface as GrainInterface>::Key: Hash + Send + Sync,
-    S: Silo + Sync,
+    S: SendSilo,
     ReplySender<S>: Send,
     ReceiptSender<S>: Send,
     ReplyReceiver<S>: Send,

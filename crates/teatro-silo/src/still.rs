@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use crate::binding::Binding;
 use crate::binding::Capacity;
 use crate::binding::Channels;
+use crate::binding::CountedLocal;
 
 /// Channels over tokio's, which need no runtime.
 pub(crate) struct Wires;
@@ -76,6 +77,7 @@ impl Channels for Wires {
 pub(crate) struct Still(pub(crate) Duration);
 
 impl Binding for Still {
+    type Handles = CountedLocal;
     type Channels = Wires;
     type Sleep = Pending<()>;
 

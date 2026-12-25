@@ -48,9 +48,11 @@ use crate::flavor::Heard;
 use crate::flavor::Job;
 use crate::flavor::Makes;
 use crate::flavor::Reaches;
+use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Told;
 use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
@@ -66,14 +68,14 @@ use crate::host::recv_until;
 pub(super) type SpawnerOf<F> = SpawnApi<<F as Flavor>::Boxed<()>>;
 
 /// Whether `peer` is this silo.
-pub(super) fn is_me<S: Silo>(silo: &'static S, peer: &PeerOf<S>) -> bool {
+pub(super) fn is_me<S: Silo>(silo: &Held<S>, peer: &PeerOf<S>) -> bool {
     silo.network().is_some_and(|network| network.me == *peer)
 }
 
 /// What the directory's reply to a claim of this silo's means. A directory
 /// that names this silo as the holder means a former run of it.
 pub(super) fn claimed<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     outcome: Result<Reply, NoReply>,
 ) -> Settlement<PeerOf<S>> {
     match outcome.and_then(downcast::<Result<(), Claimed<PeerOf<S>>>>) {
@@ -86,7 +88,7 @@ pub(super) fn claimed<S: Silo>(
 
 /// What the directory's reply to a lookup means for this silo.
 pub(super) fn located<S: Silo>(
-    silo: &'static S,
+    silo: &Held<S>,
     outcome: Result<Reply, NoReply>,
 ) -> Settlement<PeerOf<S>> {
     match outcome.and_then(downcast::<Located<PeerOf<S>>>) {
@@ -113,7 +115,7 @@ pub(super) const fn lookup<I: GrainInterface, S: Silo>(
 }
 
 /// The encoded key of `key`, as the directory knows it.
-pub(super) fn encoded_key<I, S>(silo: &'static S, key: &I::Key) -> Option<BufferOf<S>>
+pub(super) fn encoded_key<I, S>(silo: &Held<S>, key: &I::Key) -> Option<BufferOf<S>>
 where
     I: GrainInterface,
     S: Silo,
@@ -126,7 +128,7 @@ where
 /// Send `msg` to the directory, waiting for room in its mailbox, and hand back
 /// where its reply comes: [`NoReply`] when it did not take `msg` by `by`, or
 /// within the response timeout.
-async fn to_directory<F, S, M>(silo: &'static S, msg: M, by: Option<Duration>) -> ReplyReceiver<S>
+async fn to_directory<F, S, M>(silo: &Held<S>, msg: M, by: Option<Duration>) -> ReplyReceiver<S>
 where
     F: Carries<Told<S>, ChannelsOf<S>>,
     S: Silo,
@@ -135,7 +137,7 @@ where
 {
     let (sender, answer) = ChannelsOf::<S>::channel(Capacity::ONE);
     let _answered_on_drop = Delivery::<F>::to_pinned(
-        &Held::of(silo),
+        silo,
         cluster::directory::<S>,
         (),
         (msg, Sink::awaiting(sender)),
@@ -146,15 +148,18 @@ where
     answer
 }
 
+/// Reads the directory's reply, or that none came.
+type Settle<S> = fn(&Held<S>, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>;
+
 /// Waits for the directory's reply on `answer`, and tells the activator of `I`
 /// what it means for `key`, as `settle` reads it, in a [`Settled`] message,
 /// naming the `question` it answers. A reply that is not there by `by`, if
 /// given, is waited for no more.
 pub(super) struct Settling<I: GrainInterface, S: Silo> {
-    silo: &'static S,
+    silo: Waiting<S>,
     key: I::Key,
     answer: ReplyReceiver<S>,
-    settle: fn(&'static S, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
+    settle: Settle<S>,
     question: Question,
     by: Option<Duration>,
 }
@@ -176,8 +181,10 @@ where
             question,
             by,
         } = self;
+        // The activator that asked is gone with its silo.
+        let Some(silo) = &silo.hold() else { return };
         let reply = match by {
-            Some(by) => recv_until(&Held::of(silo), &mut answer, by).await,
+            Some(by) => recv_until(silo, &mut answer, by).await,
             None => ChannelsOf::<S>::recv(&mut answer).await,
         };
         let settlement = settle(silo, answered(reply));
@@ -186,12 +193,11 @@ where
             settlement,
             question,
         };
-        let Some(activator) = Route::<I>::host(silo).activator().cloned() else {
+        let Some(activator) = <S as Route<I>>::host(silo).activator().cloned() else {
             return;
         };
-        let held = &Held::of(silo);
-        let until = until(held, None);
-        let _activator_gone = Delivery::<F>::offer(held, activator, until, settled, |settled| {
+        let until = until(silo, None);
+        let _activator_gone = Delivery::<F>::offer(silo, activator, until, settled, |settled| {
             Envelope::internal((), settled.into())
         })
         .await;
@@ -202,7 +208,7 @@ where
 /// answered on `released`, for the activator of `I` to be told as
 /// [`Settling`] says.
 pub(super) struct HandingOver<I: GrainInterface, S: Silo> {
-    silo: &'static S,
+    silo: Waiting<S>,
     key: I::Key,
     released: ReplyReceiver<S>,
     locate: Locate<BufferOf<S>, PeerOf<S>>,
@@ -226,11 +232,12 @@ where
             question,
         } = self;
         async move {
+            let Some(held) = silo.hold() else { return };
             let _answered = ChannelsOf::<S>::recv(&mut released).await;
             let settling = Settling::<I, S> {
                 silo,
                 key,
-                answer: to_directory::<F, S, _>(silo, locate, None).await,
+                answer: to_directory::<F, S, _>(&held, locate, None).await,
                 settle: located::<S>,
                 question,
                 by: None,
@@ -249,7 +256,7 @@ duplicate! {
     impl<I, S> Makes<job<I, S>> for Shared
     where
         I: GrainInterface<Key: Hash + Send>,
-        S: Route<I> + Sync,
+        S: SendSilo + Route<I>,
         S::Binding: Binding<Sleep: Send>,
         ChannelsOf<S>: SendChannels,
         ReplySender<S>: Send,
@@ -286,12 +293,11 @@ where
     /// for the executor to have room, which needs no task to end, so room
     /// comes once it read the tasks queued before; no activator holds it up.
     /// `task` is dropped only when the spawner or the executor is gone.
-    async fn spawn_waiting(silo: &'static S, mut task: F::Boxed<()>) {
+    async fn spawn_waiting(silo: &Held<S>, mut task: F::Boxed<()>) {
         loop {
-            let held = &Held::of(silo);
-            let until = until(held, None);
+            let until = until(silo, None);
             let spawning =
-                Delivery::<F>::deliver::<SpawnerOf<F>, S, _>(held, (), task, None, |key, task| {
+                Delivery::<F>::deliver::<SpawnerOf<F>, S, _>(silo, (), task, None, |key, task| {
                     Envelope::internal(key, Run(task).into())
                 });
             match spawning.await {
@@ -313,10 +319,10 @@ where
         fields(grain = I::NAME, key = ?key, request = M::NAME),
     ))]
     pub(super) async fn ask<M>(
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         msg: M,
-        settle: fn(&'static S, Result<Reply, NoReply>) -> Settlement<PeerOf<S>>,
+        settle: Settle<S>,
         (question, by): (Question, Option<Duration>),
     ) where
         M: Message,
@@ -326,7 +332,7 @@ where
             return;
         }
         let settling = Settling {
-            silo,
+            silo: silo.waiting(),
             key,
             answer: to_directory::<F, S, M>(silo, msg, by).await,
             settle,
@@ -345,7 +351,7 @@ where
         skip_all,
         fields(grain = I::NAME, key = ?key, request = <Release<BufferOf<S>> as Message>::NAME),
     ))]
-    pub(super) async fn release(silo: &'static S, key: I::Key, claim: ClaimNumber)
+    pub(super) async fn release(silo: &Held<S>, key: I::Key, claim: ClaimNumber)
     where
         CodecOf<S>: Encode<I::Key>,
     {
@@ -357,15 +363,11 @@ where
             key,
             number: claim,
         };
-        let _directory_gone = Delivery::<F>::to_pinned(
-            &Held::of(silo),
-            cluster::directory::<S>,
-            (),
-            msg,
-            None,
-            |key, msg| Envelope::message(key, msg, Sink::nobody(), None),
-        )
-        .await;
+        let _directory_gone =
+            Delivery::<F>::to_pinned(silo, cluster::directory::<S>, (), msg, None, |key, msg| {
+                Envelope::message(key, msg, Sink::nobody(), None)
+            })
+            .await;
     }
 
     /// Tell the directory this silo no longer holds `key`, encoded as
@@ -380,7 +382,7 @@ where
         fields(grain = I::NAME, key = ?key, request = <Release<BufferOf<S>> as Message>::NAME),
     ))]
     pub(super) async fn hand_over(
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         encoded: BufferOf<S>,
         (claim, question): (ClaimNumber, Question),
@@ -392,7 +394,7 @@ where
             number: claim,
         };
         let handing = HandingOver {
-            silo,
+            silo: silo.waiting(),
             key,
             released: to_directory::<F, S, _>(silo, msg, None).await,
             locate,

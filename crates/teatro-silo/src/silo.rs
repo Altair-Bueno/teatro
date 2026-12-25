@@ -42,10 +42,10 @@
 //! the program does not compile. [`Cx`] is what the silo gives each turn to
 //! send with.
 //!
-//! teatro takes a silo as `&'static`, and the `start` that
-//! [`silo!`](crate::silo!) writes leaks yours to make one. A silo written by
-//! hand leaks a `Box` itself, or uses a `static` cell where there is no heap.
-//! Either way it keeps its memory also once it was
+//! The `start` that [`silo!`](crate::silo!) writes, and
+//! [`Boot::start`](crate::lifecycle::Boot::start), take the silo by value, and
+//! [`Running::handle`](crate::lifecycle::Running::handle) then gives a [`Held`],
+//! a counted handle that lends it. The silo keeps its memory also once it was
 //! [stopped](crate::lifecycle#stopping-a-silo).
 //!
 //! # Calling grains from outside
@@ -70,7 +70,7 @@
 //! # use teatro_silo::silo::{Silo, SiloConfig};
 //! # use teatro_tokio::TokioLocal;
 //! use teatro::messaging::CallError;
-//! use teatro_silo::silo::Client;
+//! use teatro_silo::silo::{Client, Held};
 //! #
 //! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
 //! # pub trait LampApi {
@@ -111,8 +111,8 @@
 //! #     stored LampApi = Lamp => lamps,
 //! # });
 //!
-//! async fn is_lit(node: &'static Node, key: u8) -> Result<bool, CallError> {
-//!     Client::new(node).grain::<LampApi>(key).lit().await
+//! async fn is_lit(silo: &Held<Node>, key: u8) -> Result<bool, CallError> {
+//!     Client::new(silo).grain::<LampApi>(key).lit().await
 //! }
 //! ```
 //!
@@ -415,9 +415,8 @@ pub use crate::host::answer::Replying;
 /// type so that a grain asking for a capability the silo lacks fails to
 /// register at compile time.
 ///
-/// Silos live for the whole program, so the engine takes them as
-/// `&'static`: leak a `Box`, or use a `static` cell on targets without a
-/// heap allocator for boxes.
+/// [`Boot::start`](crate::lifecycle::Boot::start) takes the silo by value, and
+/// the engine shares it as [`Held`].
 pub trait Silo: Sized + 'static {
     /// Primitives the silo runs on.
     type Binding: Binding;
@@ -467,8 +466,8 @@ pub trait Silo: Sized + 'static {
     /// It must not block, and a panic in it ends the process. What it hears of,
     /// and what not, is under [hearing of lost
     /// messages](mod@crate::silo#hearing-of-lost-messages).
-    fn undelivered(&'static self, lost: &Undeliverable<PeerOf<Self>>) {
-        let _ = lost;
+    fn undelivered(silo: &Held<Self>, lost: &Undeliverable<PeerOf<Self>>) {
+        let _ = (silo, lost);
     }
 
     /// The distributed trace `span` is part of, for the messages sent from it

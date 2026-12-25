@@ -28,6 +28,7 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
 use crate::delivery::Need;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::Stopper;
 
@@ -40,7 +41,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// window passed already, it waits for no activation either: the silo's
     /// membership hears of one that still runs, so that it keeps the claims,
     /// and unlike [`overdue`](Self::overdue) that gives up no message.
-    pub(super) fn drain(&mut self, silo: &'static S, Drain { done, until, last }: Drain<S>) {
+    pub(super) fn drain(&mut self, silo: &Held<S>, Drain { done, until, last }: Drain<S>) {
         if !self.stage.draining() {
             self.drained_at = self.questions;
         }
@@ -152,7 +153,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// Have the silo keep its claims if an activation still runs as the window
     /// of a drain passed.
-    fn outlast(&self, silo: &'static S) {
+    fn outlast(&self, silo: &Held<S>) {
         if self.oldest().is_some()
             && let Some(network) = silo.network()
         {
@@ -167,7 +168,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// drain still waits here, give up the messages taken in for the
     /// activations still retiring, and drop every sender waiting for such an
     /// activation or for the directory.
-    pub(super) fn overdue(&mut self, silo: &'static S, Overdue { done, until }: Overdue<S>) {
+    pub(super) fn overdue(&mut self, silo: &Held<S>, Overdue { done, until }: Overdue<S>) {
         self.outlast(silo);
         self.forget_gone();
         if self.drains.is_empty() {
@@ -198,7 +199,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     pub(super) fn retired(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         Retired {
             key,
             generation,
@@ -233,7 +234,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     pub(super) fn relocated(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         Relocated { key, peers, from }: Relocated<I, S>,
     ) {
         let here = peers.iter().any(|peer| is_me(silo, peer));
@@ -275,7 +276,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// here, as in [`redirect`](Self::redirect): the others wait for the
     /// directory's answer, which may name another silo, and
     /// [`settle_draining`](Self::settle_draining) tells them of any other.
-    pub(super) fn fence(&mut self, silo: &'static S, lapse: Duration) {
+    pub(super) fn fence(&mut self, silo: &Held<S>, lapse: Duration) {
         let lapse = self.lapse.map_or(lapse, |before| before.min(lapse));
         self.lapse = Some(lapse);
         let deadline = Self::deadline(silo, lapse);
@@ -306,7 +307,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         });
     }
 
-    pub(super) fn evict(&mut self, silo: &'static S, Evict { key, peer }: Evict<I, S>) {
+    pub(super) fn evict(&mut self, silo: &Held<S>, Evict { key, peer }: Evict<I, S>) {
         if is_me(silo, &peer) {
             self.lose_track(silo, key);
         } else {
@@ -316,7 +317,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// Send no more messages for `key` to `peer`, until the directory names it
     /// again: any other silo remembered to serve the grain still gets them.
-    fn leave_out(&mut self, silo: &'static S, key: I::Key, peer: &PeerOf<S>) {
+    fn leave_out(&mut self, silo: &Held<S>, key: I::Key, peer: &PeerOf<S>) {
         if let Some(Slot::Elsewhere { at, .. }) = self.slots.get_mut(&key)
             && at.leave_out(peer)
         {

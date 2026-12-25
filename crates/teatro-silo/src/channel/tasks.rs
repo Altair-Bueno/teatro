@@ -556,7 +556,6 @@ pub(crate) mod local {
 mod tests {
     extern crate std;
 
-    use alloc::boxed::Box;
     use alloc::vec::Vec;
     use core::future::Future;
     use core::pin::Pin;
@@ -576,6 +575,7 @@ mod tests {
     use crate::binding::Binding;
     use crate::binding::Capacity;
     use crate::binding::Channels as _;
+    use crate::binding::CountedLocal;
     use crate::binding::Silo;
     use crate::channel::kept;
     use crate::channel::machine::Order;
@@ -611,6 +611,7 @@ mod tests {
 
     impl Binding for Napping {
         type Channels = Wires;
+        type Handles = CountedLocal;
         type Sleep = Nap;
 
         fn now(&self) -> Duration {
@@ -656,11 +657,11 @@ mod tests {
     type ChannelRequest = <ChannelApi<Probe> as GrainInterface>::Request;
 
     fn probe(log: Host<LogApi, Probe>) -> Held<Probe> {
-        Held::of(Box::leak(Box::new(Probe {
+        Held::share(Probe {
             config: SiloConfig::default(),
             log,
             outbox: Host::nothing(),
-        })))
+        })
     }
 
     /// The grain learns that the log did not answer an `Append` and then asks

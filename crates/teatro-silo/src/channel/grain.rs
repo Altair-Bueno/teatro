@@ -45,6 +45,7 @@ use crate::delivery::Need;
 use crate::flavor::Job;
 use crate::flavor::Local;
 use crate::flavor::Makes;
+use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::handle::Held;
 use crate::host::ChannelsOf;
@@ -323,7 +324,7 @@ where
 impl<S> Makes<PinnedLoop<Channel<S>, S>> for Shared
 where
     Channel<S>: Send + Sync,
-    S: Silo + Sync,
+    S: SendSilo,
     ReplySender<S>: Send,
     ReceiptSender<S>: Send,
     ReplyReceiver<S>: Send,

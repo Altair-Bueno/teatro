@@ -6,6 +6,7 @@ use core::any::TypeId;
 use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
+use core::mem::ManuallyDrop;
 use core::pin::Pin;
 use core::time::Duration;
 
@@ -444,8 +445,11 @@ impl<S: Silo> Boot<S> {
     /// [persistent channel](crate::local::channel), to host the
     /// [subscribers](NotStarted::StoreEnds) of a topic, or to host
     /// [reminders](NotStarted::UndrainedClock), and then nothing was started.
-    pub fn start(self, silo: &'static S) -> Result<Running<S>, NotStarted> {
-        let silo = &Held::of(silo);
+    pub fn start(self, silo: S) -> Result<Running<S>, NotStarted> {
+        let silo = &Held::share(silo);
+        // Keeps every silo in memory for good, as when it was leaked. The next
+        // step of docs/design/silo-memory.md removes it.
+        let _for_good = ManuallyDrop::new(silo.clone());
         if let Some(interface) = self.store_ends {
             return Err(NotStarted::StoreEnds { interface });
         }
@@ -477,7 +481,7 @@ impl<S: Silo> Boot<S> {
             silo: silo.clone(),
         };
         for companion in self.companions {
-            let stopper = companion(silo, running.fencer())?;
+            let stopper = companion(silo, running.fences.clone())?;
             running.companions.push(stopper);
         }
         #[cfg(feature = "tracing")]
@@ -586,7 +590,7 @@ impl core::error::Error for NotStarted {}
 
 #[cfg(test)]
 mod tests {
-    use alloc::boxed::Box;
+
     use alloc::string::ToString as _;
     use core::time::Duration;
 
@@ -655,12 +659,12 @@ mod tests {
             host(&mut boot);
         }
         let asked = (boot.drains.len(), boot.waits.moved.len());
-        let silo: &'static Node = Box::leak(Box::new(Node {
+        let silo = Node {
             binding: Still(Duration::ZERO),
             config: SiloConfig::default(),
             spawner: Host::nothing(),
             clock: Host::nothing(),
-        }));
+        };
         let refused = boot.start(silo).err();
         (asked, Wires::try_recv(&mut started).is_some(), refused)
     }

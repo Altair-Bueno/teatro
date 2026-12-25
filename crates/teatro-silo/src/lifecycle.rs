@@ -279,7 +279,7 @@
 //! [drains](#what-a-drain-does) the silo, drops everything the silo still runs,
 //! and tells what that lost. The silo then polls nothing any more, and its
 //! grains, their turns and its links to peers are dropped. The silo itself
-//! stays in memory, as it is `&'static`.
+//! stays in memory.
 //!
 //! What was left when the drain ended is dropped, and its senders hear so:
 //!

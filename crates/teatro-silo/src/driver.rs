@@ -13,7 +13,30 @@ use futures_util::stream::StreamExt as _;
 
 use crate::binding::Capacity;
 use crate::binding::Channels;
+use crate::binding::Handles;
 use crate::binding::LocalTask;
+
+/// The [`Handles`] of a binding whose silo stays on one thread, counted with
+/// [`Rc`].
+#[derive(Debug)]
+pub enum CountedLocal {}
+
+impl Handles for CountedLocal {
+    type Ref<T: 'static> = Rc<T>;
+    type Weak<T: 'static> = Weak<T>;
+
+    fn share<T: 'static>(value: T) -> Rc<T> {
+        Rc::new(value)
+    }
+
+    fn weaken<T: 'static>(strong: &Rc<T>) -> Weak<T> {
+        Rc::downgrade(strong)
+    }
+
+    fn upgrade<T: 'static>(weak: &Weak<T>) -> Option<Rc<T>> {
+        weak.upgrade()
+    }
+}
 
 /// Hands tasks to a [`LocalTasks`] runner over a channel of `C`, for
 /// executors that cannot spawn tasks at runtime, such as embassy's

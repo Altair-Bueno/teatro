@@ -12,10 +12,10 @@ use teatro::GrainInterface;
 use super::Activator;
 use super::Active;
 use super::Asking;
-use super::Held;
 use super::Plan;
 use super::Question;
 use super::Resolve;
+use super::Retained;
 use super::Settlement;
 use super::Slot;
 use super::Stage;
@@ -28,6 +28,7 @@ use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
 use crate::delivery::Need;
+use crate::handle::Held;
 use crate::host::Ask;
 use crate::host::ChannelsOf;
 use crate::host::Resolved;
@@ -36,7 +37,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// Answer from what is known about `key`, or plan how to learn more.
     pub(super) fn plan(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         Resolve {
             key,
             reply,
@@ -149,7 +150,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// [did not answer](Self::keep).
     fn send_away(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         reply: Asking<I, S, Q>,
         until: Duration,
@@ -204,7 +205,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// the advertisement that tells of its drain.
     pub(super) fn keep(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         parked: Vec<Asking<I, S, Q>>,
         settlement: &Settlement<PeerOf<S>>,
@@ -232,7 +233,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// others, and may stay fenced for good.
     fn redirect(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         reply: Asking<I, S, Q>,
         (trust, crosses): (Trust, bool),
@@ -359,10 +360,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// does. Returns the question.
     pub(super) fn look_up(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: &I::Key,
         parked: Vec<Asking<I, S, Q>>,
-        held: Held<I, S, Q>,
+        held: Retained<I, S, Q>,
     ) -> Question {
         let question = Question::Lookup(self.number());
         self.ask(silo, key, question, parked, held);
@@ -374,11 +375,11 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// ending, and the claims up to `claim`.
     pub(super) fn ask(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: &I::Key,
         question: Question,
         parked: Vec<Asking<I, S, Q>>,
-        (previous, claim): Held<I, S, Q>,
+        (previous, claim): Retained<I, S, Q>,
     ) {
         let pending = Slot::Pending {
             question,

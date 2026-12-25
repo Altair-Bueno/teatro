@@ -171,7 +171,7 @@ struct Ran {
 }
 
 struct Overlap {
-    silo: &'static Node,
+    silo: Held<Node>,
     now: Duration,
     activator: Activator<ModelApi, Node, (), u32>,
     backlog: Backlog<ModelApi, Node, u32>,
@@ -255,7 +255,7 @@ fn ended(finished: &mut Finished<Node>) -> bool {
 impl Overlap {
     /// An activation that runs, and two drains to begin.
     fn new(
-        silo: &'static Node,
+        silo: &Held<Node>,
         windows: [Option<Duration>; 2],
         (asks, drops): (u32, u8),
         messages: Traits,
@@ -311,7 +311,7 @@ impl Overlap {
             phase: Phase::Idle,
         });
         Self {
-            silo,
+            silo: silo.clone(),
             now: NOW,
             activator,
             backlog: Backlog::new(inbox, questions, Capacity::ONE),
@@ -365,12 +365,12 @@ impl Overlap {
             return;
         };
         let plan = match mail {
-            Mail::Drain(drain) => self.activator.decide(self.silo, drain),
-            Mail::Overdue(overdue) => self.activator.decide(self.silo, overdue),
-            Mail::Handing(handing) => self.activator.decide(self.silo, handing),
+            Mail::Drain(drain) => self.activator.decide(&self.silo, drain),
+            Mail::Overdue(overdue) => self.activator.decide(&self.silo, overdue),
+            Mail::Handing(handing) => self.activator.decide(&self.silo, handing),
             Mail::Retired(retired) => {
                 self.cutoff = self.window();
-                self.activator.decide(self.silo, retired)
+                self.activator.decide(&self.silo, retired)
             }
             Mail::Resolve(message) => {
                 let (reply, answer) = Wires::channel(Capacity::ONE);
@@ -378,7 +378,7 @@ impl Overlap {
                 let expendable = self.messages.expendable.contains(&message);
                 let crosses = !self.messages.waiting.contains(&message);
                 let resolve = resolve(reply, self.messages.came_from(message), crosses, expendable);
-                self.activator.decide(self.silo, resolve)
+                self.activator.decide(&self.silo, resolve)
             }
             Mail::Settled(question, named) => {
                 self.named = Some(named);
@@ -390,7 +390,7 @@ impl Overlap {
                     },
                     question,
                 };
-                self.activator.decide(self.silo, settled)
+                self.activator.decide(&self.silo, settled)
             }
         };
         if let Plan::Locate(_, question) | Plan::Hand(_, _, question) = plan {
@@ -582,7 +582,7 @@ impl Overlap {
         let first = self.drains[at].first.take();
         self.drains[at].phase = Phase::Over;
         let asker = self.asker.clone();
-        let held = Held::of(self.silo);
+        let held = self.silo.clone();
         let mut looking = Box::pin(look(&held, asker, first, began));
         let drained = loop {
             if let Poll::Ready(drained) = once(looking.as_mut()) {
@@ -624,7 +624,7 @@ impl Overlap {
                 drain.phase = Phase::Called;
             }
             Event::Sees(at) => {
-                let Poll::Ready(first) = once(Glance::at(&Held::of(self.silo), &self.asker)) else {
+                let Poll::Ready(first) = once(Glance::at(&self.silo, &self.asker)) else {
                     unreachable!("there is room to ask");
                 };
                 let drain = &mut self.drains[at];
@@ -997,7 +997,7 @@ fn explore(windows: [Option<Duration>; 2], left: (u32, u8), messages: Traits) {
     let mut seen = HashSet::new();
     let mut orders = alloc::vec![Vec::new()];
     while let Some(order) = orders.pop() {
-        let mut world = Overlap::new(silo, windows, left, messages);
+        let mut world = Overlap::new(&silo, windows, left, messages);
         for event in &order {
             world.step(*event);
         }

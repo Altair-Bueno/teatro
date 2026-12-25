@@ -59,6 +59,7 @@ use crate::flavor::Job;
 use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Reaches;
+use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::flavor::Told;
@@ -545,7 +546,7 @@ where
 impl<J, S> Makes<Carrying<J, S>> for Shared
 where
     J: GrainInterface<Key: Hash + Send>,
-    S: Route<J, Mail: Send, Binding: Binding<Sleep: Send, Channels: SendChannels>> + Sync,
+    S: SendSilo + Route<J, Mail: Send, Binding: Binding<Sleep: Send, Channels: SendChannels>>,
     CodecOf<S>: Encode<J::Key>,
     BufferOf<S>: Send,
     PeerOf<S>: Send,

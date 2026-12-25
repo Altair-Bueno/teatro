@@ -23,10 +23,11 @@
 //!   of the silo's lease.
 //! - **Sizes are fixed.** Channels hold `N` values and the queue of new tasks
 //!   `T`, both const parameters of [`Embassy`]; see [capacity](#capacity).
-//! - **The silo is `'static`.** An embassy task cannot borrow it, so the
-//!   `start` of [`silo!`](teatro_silo::silo!) leaks it, and its client is what
-//!   a task takes. An embassy task cannot be generic either: the task that
-//!   drives the silo names the type of [`Tasks`].
+//! - **The silo is on the heap.** Its `start` takes it by value and shares it
+//!   in an [`Rc`](alloc::rc::Rc), so an embassy task takes a client or a handle
+//!   of it.
+//! - **An embassy task cannot be generic.** The task that drives the silo names
+//!   the type of [`Tasks`].
 //!
 //! For two silos on the cores of one chip, see [`cores`].
 //!
@@ -237,6 +238,7 @@ use sleep::Sleepers;
 use sleep::Sleeps;
 use teatro_silo::Binding;
 use teatro_silo::Capacity;
+use teatro_silo::CountedLocal;
 use teatro_silo::Local;
 use teatro_silo::LocalDriver;
 use teatro_silo::LocalTask;
@@ -365,6 +367,7 @@ fn elapsed(then: Instant) -> Duration {
 }
 
 impl<const N: usize, const T: usize> Binding for Embassy<N, T> {
+    type Handles = CountedLocal;
     type Channels = EmbassyChannels<N>;
     type Sleep = Sleep;
 

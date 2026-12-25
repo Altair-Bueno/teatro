@@ -185,7 +185,7 @@ pub(crate) fn undelivered<S: Silo>(
         return;
     }
     fatal_call("an undelivered hook", || {
-        silo.leaked().undelivered(given_up);
+        S::undelivered(silo, given_up);
     });
 }
 

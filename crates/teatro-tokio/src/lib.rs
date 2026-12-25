@@ -151,6 +151,8 @@ mod channels;
 mod tasks;
 
 use alloc::rc::Rc;
+use alloc::sync::Arc;
+use alloc::sync::Weak;
 use core::future::Future;
 use core::future::ready;
 use core::time::Duration;
@@ -162,6 +164,8 @@ use tasks::Tasks;
 use teatro::system::Work;
 use teatro::system::Worked;
 use teatro_silo::Binding;
+use teatro_silo::CountedLocal;
+use teatro_silo::Handles;
 use teatro_silo::Local;
 use teatro_silo::LocalTask;
 #[doc(hidden)]
@@ -327,7 +331,30 @@ impl Tokio {
     }
 }
 
+/// The [`Handles`] of a silo on [`Tokio`], counted with [`Arc`] as any thread
+/// may drop one.
+#[derive(Debug)]
+pub enum Counted {}
+
+impl Handles for Counted {
+    type Ref<T: 'static> = Arc<T>;
+    type Weak<T: 'static> = Weak<T>;
+
+    fn share<T: 'static>(value: T) -> Arc<T> {
+        Arc::new(value)
+    }
+
+    fn weaken<T: 'static>(strong: &Arc<T>) -> Weak<T> {
+        Arc::downgrade(strong)
+    }
+
+    fn upgrade<T: 'static>(weak: &Weak<T>) -> Option<Arc<T>> {
+        weak.upgrade()
+    }
+}
+
 impl Binding for Tokio {
+    type Handles = Counted;
     type Channels = TokioChannels;
     type Sleep = Sleep;
 
@@ -467,6 +494,7 @@ impl TokioLocal {
 }
 
 impl Binding for TokioLocal {
+    type Handles = CountedLocal;
     type Channels = TokioChannels;
     type Sleep = Sleep;
 

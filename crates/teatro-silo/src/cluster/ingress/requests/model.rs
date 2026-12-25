@@ -567,7 +567,7 @@ impl Explorer {
 #[case::crossing_at_two_places(Budget { limit: 2, sends: 3, outcomes: 1, crossing: 2, ..Budget::default() })]
 fn every_order_keeps_the_limit_and_the_drains_right(#[case] budget: Budget) {
     let silos = (0..=budget.ticks)
-        .map(|now| Held::of(node_at(NOW + Duration::from_secs(now.into()))))
+        .map(|now| node_at(NOW + Duration::from_secs(now.into())))
         .collect();
     let mut explorer = Explorer {
         budget,

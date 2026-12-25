@@ -50,6 +50,7 @@ use super::*;
 use crate::activation::pinned_task;
 use crate::backlog::close;
 use crate::binding::Binding;
+use crate::binding::CountedLocal;
 use crate::binding::LocalTask;
 use crate::binding::Silo;
 use crate::cluster::Standalone;
@@ -83,6 +84,7 @@ struct Sleepy(Option<<Wires as Channels>::Sender<()>>);
 
 impl Binding for Sleepy {
     type Channels = Wires;
+    type Handles = CountedLocal;
     type Sleep = LocalBoxFuture<'static, ()>;
 
     fn now(&self) -> Duration {
@@ -126,11 +128,15 @@ impl Hearing {
     }
 
     fn on(binding: Sleepy, told: &<Wires as Channels>::Sender<Told>) -> Held<Self> {
-        Held::of(Box::leak(Box::new(Self {
+        Held::share(Self::unshared(binding, told))
+    }
+
+    fn unshared(binding: Sleepy, told: &<Wires as Channels>::Sender<Told>) -> Self {
+        Self {
             binding,
             config: SiloConfig::default(),
             told: told.clone(),
-        })))
+        }
     }
 }
 
@@ -147,8 +153,8 @@ impl Silo for Hearing {
         &self.config
     }
 
-    fn undelivered(&'static self, _: &Undeliverable<crate::cluster::PeerOf<Self>>) {
-        let _model_gone = Wires::try_send(&self.told, Told::Lost);
+    fn undelivered(silo: &Held<Self>, _: &Undeliverable<crate::cluster::PeerOf<Self>>) {
+        let _model_gone = Wires::try_send(&silo.told, Told::Lost);
     }
 }
 
@@ -757,13 +763,13 @@ fn a_stop_is_cut_short_when_a_sender_keeps_its_room() {
 #[test]
 fn a_stop_closes_the_grains_that_drains_wait_for_in_their_own_ways() {
     let told = Wires::channel(Capacity::Unbounded);
-    let silo = &Hearing::new(&told.0);
     let mut boot = Boot::new();
     let (_mailbox, _lane, backlog) = Backlog::open(Capacity::ONE, boot.last_asks());
-    let mut grain = pinned_task::<Local, Keeper, Hearing>(silo, "a keeper", Keeper, backlog);
-    let Ok(running) = boot.start(silo.leaked()) else {
+    let Ok(running) = boot.start(Hearing::unshared(Sleepy(None), &told.0)) else {
         panic!("the silo did not start");
     };
+    let silo = &running.handle();
+    let mut grain = pinned_task::<Local, Keeper, Hearing>(silo, "a keeper", Keeper, backlog);
     let mut stop = pin!(running.stop(DrainConfig::default()));
     let cx = &mut Context::from_waker(Waker::noop());
     assert!(stop.as_mut().poll(cx).is_pending());

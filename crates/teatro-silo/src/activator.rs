@@ -20,7 +20,7 @@ use crate::binding::Silo;
 use crate::cluster::PeerOf;
 use crate::config::Locating;
 use crate::delivery::Need;
-use crate::handle;
+use crate::handle::Held;
 use crate::host::Activate;
 use crate::host::Allows;
 use crate::host::Asker;
@@ -219,7 +219,7 @@ type Holds<S> = Vec<(Stopper<S>, Done<S>)>;
 /// What an activator still has of a grain while it asks the directory about
 /// it: the fenced activation that may still be ending, and the highest number
 /// it asked to claim the grain under and did not release.
-type Held<I, S, Q> = (Option<Active<I, S, Q>>, Option<ClaimNumber>);
+type Retained<I, S, Q> = (Option<Active<I, S, Q>>, Option<ClaimNumber>);
 
 /// What the activator knows about a key.
 enum Slot<I: GrainInterface, S: Silo, Q: 'static> {
@@ -487,14 +487,14 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     }
 
     /// Act on how the silo's lease stands, as heard since the last turn.
-    fn absorb(&mut self, silo: &'static S) {
+    fn absorb(&mut self, silo: &Held<S>) {
         while let Some(standing) = ChannelsOf::<S>::try_recv(&mut self.fences) {
             self.stand(silo, standing);
         }
     }
 
     /// Act on how the silo's lease stands.
-    fn stand(&mut self, silo: &'static S, standing: Standing) {
+    fn stand(&mut self, silo: &Held<S>, standing: Standing) {
         match standing {
             Standing::Fenced(lapse) => self.fence(silo, lapse),
             Standing::Renewed => self.lapse = None,
@@ -504,7 +504,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// Until when an activation fenced with claims that lapse at `lapse`
     /// may serve.
-    fn deadline(silo: &'static S, lapse: Duration) -> Duration {
+    fn deadline(silo: &Held<S>, lapse: Duration) -> Duration {
         let margin = silo
             .network()
             .map_or(Duration::ZERO, |network| network.fence_margin);
@@ -513,25 +513,25 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
 
     /// Answer `reply` that the silo is fenced, with how long until its
     /// claims lapse at `lapse`.
-    fn refuse(silo: &'static S, reply: &Asking<I, S, Q>, lapse: Duration) {
+    fn refuse(silo: &Held<S>, reply: &Asking<I, S, Q>, lapse: Duration) {
         let lapse_in = lapse.saturating_sub(silo.binding().now());
         reply.answer(Resolved::Fenced(lapse_in));
     }
 
     /// Whether this silo may run the grain `key`.
-    fn on_silo(&self, silo: &'static S, key: &I::Key) -> bool {
-        self.mode != Mode::Remote && (self.allows)(&handle::Held::of(silo), key)
+    fn on_silo(&self, silo: &Held<S>, key: &I::Key) -> bool {
+        self.mode != Mode::Remote && (self.allows)(silo, key)
     }
 }
 
 trait Decide<M, I: GrainInterface, S: Silo, Q: 'static> {
-    fn decide(&mut self, silo: &'static S, msg: M) -> Plan<I, S, Q>;
+    fn decide(&mut self, silo: &Held<S>, msg: M) -> Plan<I, S, Q>;
 }
 
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Resolve<I, S, Q>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, silo: &'static S, resolve: Resolve<I, S, Q>) -> Plan<I, S, Q> {
+    fn decide(&mut self, silo: &Held<S>, resolve: Resolve<I, S, Q>) -> Plan<I, S, Q> {
         self.plan(silo, resolve)
     }
 }
@@ -539,7 +539,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Resolve<I, S, 
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Retired<I, S, Q>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, silo: &'static S, retired: Retired<I, S, Q>) -> Plan<I, S, Q> {
+    fn decide(&mut self, silo: &Held<S>, retired: Retired<I, S, Q>) -> Plan<I, S, Q> {
         self.retired(silo, retired)
     }
 }
@@ -547,7 +547,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Retired<I, S, 
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Handing<S>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, _: &'static S, Handing { stopper }: Handing<S>) -> Plan<I, S, Q> {
+    fn decide(&mut self, _: &Held<S>, Handing { stopper }: Handing<S>) -> Plan<I, S, Q> {
         self.handing(stopper, None);
         Plan::Done
     }
@@ -556,7 +556,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Handing<S>, I,
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Drain<S>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, silo: &'static S, drain: Drain<S>) -> Plan<I, S, Q> {
+    fn decide(&mut self, silo: &Held<S>, drain: Drain<S>) -> Plan<I, S, Q> {
         self.drain(silo, drain);
         Plan::Done
     }
@@ -565,7 +565,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Drain<S>, I, S
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Settled<I, S>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, silo: &'static S, settled: Settled<I, S>) -> Plan<I, S, Q> {
+    fn decide(&mut self, silo: &Held<S>, settled: Settled<I, S>) -> Plan<I, S, Q> {
         self.settle(silo, settled)
     }
 }
@@ -573,7 +573,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Settled<I, S>,
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Evict<I, S>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, silo: &'static S, evict: Evict<I, S>) -> Plan<I, S, Q> {
+    fn decide(&mut self, silo: &Held<S>, evict: Evict<I, S>) -> Plan<I, S, Q> {
         self.evict(silo, evict);
         Plan::Done
     }
@@ -582,7 +582,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Evict<I, S>, I
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Relocated<I, S>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, silo: &'static S, moved: Relocated<I, S>) -> Plan<I, S, Q> {
+    fn decide(&mut self, silo: &Held<S>, moved: Relocated<I, S>) -> Plan<I, S, Q> {
         self.relocated(silo, moved);
         Plan::Done
     }
@@ -591,7 +591,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Relocated<I, S
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Fence, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, _: &'static S, Fence: Fence) -> Plan<I, S, Q> {
+    fn decide(&mut self, _: &Held<S>, Fence: Fence) -> Plan<I, S, Q> {
         Plan::Done
     }
 }
@@ -599,7 +599,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Fence, I, S, Q
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Decide<Overdue<S>, I, S, Q>
     for Activator<I, S, F, Q>
 {
-    fn decide(&mut self, silo: &'static S, overdue: Overdue<S>) -> Plan<I, S, Q> {
+    fn decide(&mut self, silo: &Held<S>, overdue: Overdue<S>) -> Plan<I, S, Q> {
         self.overdue(silo, overdue);
         Plan::Done
     }

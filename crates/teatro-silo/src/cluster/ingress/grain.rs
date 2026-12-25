@@ -96,6 +96,7 @@ use crate::flavor::Flavor;
 use crate::flavor::Job;
 use crate::flavor::Local;
 use crate::flavor::Makes;
+use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
 use crate::handle::Held;
@@ -394,7 +395,7 @@ duplicate! {
     ]
     impl<S> Makes<job<Self, S>> for Shared
     where
-        S: Silo + Sync + Route<SpawnApi<SendTask>>,
+        S: SendSilo + Route<SpawnApi<SendTask>>,
         S::Binding: Spawn,
         ChannelsOf<S>: SendChannels,
         <S::Binding as Binding>::Sleep: Send,

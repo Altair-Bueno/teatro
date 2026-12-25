@@ -26,6 +26,7 @@ use crate::context::deadline_of;
 use crate::context::downcast;
 use crate::delivery::Delivery;
 use crate::flavor::Reaches;
+use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::handle::Held;
 use crate::held_back::HeldBack;
@@ -63,7 +64,7 @@ impl<S: Silo> Handle<Run, Cx<S, BlockingApi>> for Blocker {
 
 impl<S> MakesTask<PoolJob<Blocker, S>, Shared> for S
 where
-    S: Silo + Sync,
+    S: SendSilo,
     ReplySender<S>: Send,
     ReceiptSender<S>: Send,
     ReplyReceiver<S>: Send,

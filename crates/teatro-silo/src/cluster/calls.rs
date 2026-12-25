@@ -61,6 +61,7 @@ use crate::binding::Spawn;
 use crate::context::Cx;
 use crate::flavor::Job;
 use crate::flavor::Makes;
+use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
 use crate::flavor::TaskOf;
@@ -138,7 +139,7 @@ impl<F, S: Silo> Job<F> for Decoding<S> {
 
 impl<S> Makes<Decoding<S>> for Shared
 where
-    S: Silo + Sync,
+    S: SendSilo,
     ReplySender<S>: Send,
 {
     fn task(job: Decoding<S>) -> SendTask {
@@ -772,7 +773,7 @@ where
 impl<S> MakesTask<PinnedJob<Calls<S>, S>, Shared> for S
 where
     Calls<S>: Send + Sync,
-    S: Silo<Flavor = Shared> + Route<SpawnApi<SendTask>, Binding: Spawn> + Sync,
+    S: SendSilo + Silo<Flavor = Shared> + Route<SpawnApi<SendTask>, Binding: Spawn>,
     ReplySender<S>: Send,
     ReceiptSender<S>: Send,
     ReplyReceiver<S>: Send,
@@ -786,7 +787,7 @@ where
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use alloc::boxed::Box;
+
     use alloc::vec::Vec;
     use core::num::NonZeroUsize;
     use core::time::Duration;
@@ -818,6 +819,7 @@ pub(crate) mod tests {
     use crate::cluster::Cluster;
     use crate::cluster::Unencoded;
     use crate::config::SiloConfig;
+    use crate::handle::Held;
     use crate::host::ChannelsOf;
     use crate::host::Reply;
     use crate::host::ReplyReceiver;
@@ -852,11 +854,11 @@ pub(crate) mod tests {
 
     /// A silo to run the calls grain's turns on, and the grain, which
     /// awaits at most `capacity` calls at once.
-    fn calls(capacity: Option<usize>) -> (&'static Probe, Calls<Probe>) {
-        let silo = Box::leak(Box::new(Probe {
+    fn calls(capacity: Option<usize>) -> (Held<Probe>, Calls<Probe>) {
+        let silo = Held::share(Probe {
             binding: Still(Duration::ZERO),
             config: SiloConfig::default(),
-        }));
+        });
         let calls = calls_with(capacity, Capacity::Unbounded);
         (silo, calls)
     }
@@ -1206,7 +1208,7 @@ pub(crate) mod tests {
 
     /// Register a call, and hand back its correlation id, if the grain
     /// awaits it.
-    fn expect(calls: &mut Calls<Probe>, silo: &'static Probe) -> Option<u64> {
+    fn expect(calls: &mut Calls<Probe>, silo: &Held<Probe>) -> Option<u64> {
         let (reply, _replies) = ChannelsOf::<Probe>::channel(Capacity::ONE);
         let (grant, mut granted) = ChannelsOf::<Probe>::channel(Capacity::ONE);
         let expect = Expect {
@@ -1228,7 +1230,7 @@ pub(crate) mod tests {
     #[test]
     fn call_ids_count_up() {
         let (silo, mut calls) = calls(None);
-        let ids: Vec<Option<u64>> = (0..3).map(|_| expect(&mut calls, silo)).collect();
+        let ids: Vec<Option<u64>> = (0..3).map(|_| expect(&mut calls, &silo)).collect();
         assert_eq!(ids, [Some(0), Some(1), Some(2)]);
         assert!(
             ids.iter()
@@ -1240,27 +1242,27 @@ pub(crate) mod tests {
     #[test]
     fn an_id_still_awaited_is_skipped() {
         let (silo, mut calls) = calls(None);
-        assert_eq!(expect(&mut calls, silo), Some(0));
+        assert_eq!(expect(&mut calls, &silo), Some(0));
         calls.next = 0;
-        assert_eq!(expect(&mut calls, silo), Some(1));
+        assert_eq!(expect(&mut calls, &silo), Some(1));
         assert_eq!(calls.pending.len(), 2);
     }
 
     #[test]
     fn the_counter_wraps_around_past_ids_still_awaited() {
         let (silo, mut calls) = calls(None);
-        assert_eq!(expect(&mut calls, silo), Some(0));
+        assert_eq!(expect(&mut calls, &silo), Some(0));
         calls.next = u64::MAX;
-        assert_eq!(expect(&mut calls, silo), Some(u64::MAX));
-        assert_eq!(expect(&mut calls, silo), Some(1));
+        assert_eq!(expect(&mut calls, &silo), Some(u64::MAX));
+        assert_eq!(expect(&mut calls, &silo), Some(1));
         assert_eq!(calls.pending.len(), 3);
     }
 
     #[test]
     fn calls_beyond_the_capacity_get_no_id() {
         let (silo, mut calls) = calls(Some(1));
-        assert_eq!(expect(&mut calls, silo), Some(0));
-        assert_eq!(expect(&mut calls, silo), None);
+        assert_eq!(expect(&mut calls, &silo), Some(0));
+        assert_eq!(expect(&mut calls, &silo), None);
         assert_eq!(calls.pending.len(), 1);
     }
 }

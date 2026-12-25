@@ -597,7 +597,7 @@ fn explore(
 fn a_reply_leaves_once_or_drains_hear_that_it_was_lost() {
     let (silo, mut aside) = node_with_aside(NOW);
     let mut seen = HashMap::new();
-    let orders = explore(&Held::of(silo), &mut aside, &mut seen, &mut Vec::new());
+    let orders = explore(&silo, &mut aside, &mut seen, &mut Vec::new());
     let orders = orders.unwrap_or_else(|wrong| panic!("{wrong}"));
     std::eprintln!("{orders} orders through {} states", seen.len());
 }
@@ -616,7 +616,6 @@ fn a_reply_leaves_once_or_drains_hear_that_it_was_lost() {
 ])]
 fn a_reply_handed_back_leaves_once_in_a_frame(#[case] events: &[Event]) {
     let (silo, mut aside) = node_with_aside(NOW);
-    let silo = Held::of(silo);
     let mut world = World::new(&silo, &mut aside);
     for event in events {
         world.step(*event);
@@ -650,7 +649,7 @@ fn a_call_gives_its_turn_back_before_its_reply_has_room() {
     let mut call = frame(Kind::Call(CALL));
     call.header.leave = Some(Duration::from_secs(1));
     let reply = frame(Kind::Reply(CALL));
-    let client = &Client::new(silo);
+    let client = &Client::new(&silo);
     let mut settling = Box::pin(client.settle_answered_local(PEER, call, reply));
     let mut cx = Context::from_waker(Waker::noop());
     assert_eq!(settling.as_mut().poll(&mut cx), Poll::Pending);

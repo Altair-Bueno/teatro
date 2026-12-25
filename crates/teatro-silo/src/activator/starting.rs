@@ -11,11 +11,11 @@ use teatro::system::ClaimNumber;
 use super::Activator;
 use super::Active;
 use super::Asking;
-use super::Held;
 use super::Mode;
 use super::Named;
 use super::Plan;
 use super::Predecessor;
+use super::Retained;
 use super::Seed;
 use super::Slot;
 use super::Whereabouts;
@@ -24,6 +24,7 @@ use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
+use crate::handle::Held;
 use crate::host::Ask;
 use crate::host::ChannelsOf;
 use crate::host::Done;
@@ -40,10 +41,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// or if the message of `reply` was `sent_on` by a peer.
     pub(super) fn place(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         (reply, sent_on): (Asking<I, S, Q>, bool),
-        (previous, claim): Held<I, S, Q>,
+        (previous, claim): Retained<I, S, Q>,
         by_name: bool,
     ) -> Plan<I, S, Q> {
         let here = self.on_silo(silo, &key);
@@ -70,7 +71,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// `previous` ends with, answering `replies` once it starts.
     pub(super) fn prepare(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         claim: Option<ClaimNumber>,
         previous: Option<(Option<Finished<S>>, Predecessor<S>)>,
@@ -84,7 +85,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// following the one `previous` ends with, and what is kept of it.
     pub(super) fn seed(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         claim: Option<ClaimNumber>,
         previous: Option<(Option<Finished<S>>, Predecessor<S>)>,
@@ -137,7 +138,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// deadline, and its senders learn when the claims lapse.
     pub(super) fn started(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         mut active: Active<I, S, Q>,
         replies: &[Asking<I, S, Q>],
@@ -175,7 +176,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// nothing runs for it.
     pub(super) fn unstarted(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         seed: Seed<I, S, Q>,
         claim: Option<ClaimNumber>,
         fenced: Option<Duration>,
@@ -222,7 +223,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// silo's ingress for a message that went by the grain's name to nobody,
     /// if nothing else is known of it. The ingress sent the message on itself,
     /// and without this the next would go by name again.
-    pub(super) fn learn(&mut self, silo: &'static S, key: I::Key, peers: Vec<PeerOf<S>>) {
+    pub(super) fn learn(&mut self, silo: &Held<S>, key: I::Key, peers: Vec<PeerOf<S>>) {
         if self.locating.by_name
             && self.lapse.is_none()
             && self.slots.get(&key).is_none()
@@ -238,7 +239,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// nothing else is known of it. A silo that hangs may still be listened
     /// for, so the next messages ask the directory. It counts among the
     /// locations [remembered](Self::remember).
-    pub(super) fn lose_track(&mut self, silo: &'static S, key: I::Key) {
+    pub(super) fn lose_track(&mut self, silo: &Held<S>, key: I::Key) {
         if !self.locating.by_name || self.slots.get(&key).is_some() {
             return;
         }
@@ -247,7 +248,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     }
 
     /// Whether a message to `key` is [in doubt](Self::lose_track).
-    fn doubts(&mut self, silo: &'static S, key: &I::Key) -> bool {
+    fn doubts(&mut self, silo: &Held<S>, key: &I::Key) -> bool {
         let (now, ttl) = (silo.binding().now(), self.locating.ttl);
         let named = self.named.as_mut();
         named.is_some_and(|named| named.doubts(key, now, ttl))

@@ -291,7 +291,7 @@ fn what_ends_wakes_its_grain_only_for_a_drain(
     #[values(Kind::Activation, Kind::Outcome)] kind: Kind,
     #[case] most: Most,
 ) {
-    let silo = &Held::of(node());
+    let silo = &node();
     let mut orders = alloc::vec![Vec::new()];
     let mut seen = HashSet::new();
     while let Some(order) = orders.pop() {

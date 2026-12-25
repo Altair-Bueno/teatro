@@ -1,7 +1,7 @@
 error[E0277]: the binding `Mine` does not say whether its grains may move between threads
-  --> tests/silo/no_threading.rs:38:20
+  --> tests/silo/no_threading.rs:39:20
    |
-38 |     struct Node on Mine {
+39 |     struct Node on Mine {
    |                    ^^^^ no `Threading` for this binding
    |
 help: the trait `Threading` is not implemented for `Mine`
@@ -22,14 +22,14 @@ help: the following other types implement trait `Threading`
    = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: the binding `Mine` does not say whether its grains may move between threads
-  --> tests/silo/no_threading.rs:37:1
+  --> tests/silo/no_threading.rs:38:1
    |
-37 | / teatro_silo::silo! {
-38 | |     struct Node on Mine {
-39 | |         hellos: stored HelloApi => Hello in MemoryStores,
-40 | |         far: remote FarApi,
-41 | |     }
-42 | | }
+38 | / teatro_silo::silo! {
+39 | |     struct Node on Mine {
+40 | |         hellos: stored HelloApi => Hello in MemoryStores,
+41 | |         far: remote FarApi,
+42 | |     }
+43 | | }
    | |_^ no `Threading` for this binding
    |
 help: the trait `Threading` is not implemented for `Mine`
@@ -50,9 +50,9 @@ help: the following other types implement trait `Threading`
    = note: this error originates in the macro `teatro_silo::silo` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: the binding `Mine` does not say whether its grains may move between threads
-  --> tests/silo/no_threading.rs:39:36
+  --> tests/silo/no_threading.rs:40:36
    |
-39 |         hellos: stored HelloApi => Hello in MemoryStores,
+40 |         hellos: stored HelloApi => Hello in MemoryStores,
    |                                    ^^^^^ no `Threading` for this binding
    |
 help: the trait `Threading` is not implemented for `Mine`

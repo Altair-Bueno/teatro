@@ -47,13 +47,13 @@ use crate::tuple::Prepend;
 /// A turn cannot tell a one-way message from a call, so a grain reports both.
 /// The caller of a call hears [`NoReply`](teatro::NoReply) as well, once the
 /// turn fails.
-pub fn given_up<I, M, S>(silo: &'static S, loss: Loss)
+pub fn given_up<I, M, S>(silo: &Held<S>, loss: Loss)
 where
     I: Accepts<M>,
     M: Message,
     S: Silo,
 {
-    report(&Held::of(silo), addressee::<I, M>(), loss, None);
+    report(silo, addressee::<I, M>(), loss, None);
 }
 
 /// The hosts that serve one topic `T` whose items an outside source keeps,

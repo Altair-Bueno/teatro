@@ -9,6 +9,7 @@ struct Mine(TokioLocal);
 
 impl Binding for Mine {
     type Channels = <TokioLocal as Binding>::Channels;
+    type Handles = <TokioLocal as Binding>::Handles;
     type Sleep = <TokioLocal as Binding>::Sleep;
 
     fn now(&self) -> Duration {

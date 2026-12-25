@@ -61,6 +61,7 @@ use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::config::Locating;
 use crate::delivery::Need;
+use crate::handle::Held;
 use crate::host::Reply;
 use crate::host::Resolution;
 use crate::host::Resolved;
@@ -262,7 +263,7 @@ struct Stands {
 }
 
 struct World {
-    silo: &'static Node,
+    silo: Held<Node>,
     hires: Hires,
     activator: Hired,
     known: Known,
@@ -279,13 +280,13 @@ struct World {
 }
 
 impl World {
-    fn new(silo: &'static Node, hires: Hires, left: Budget) -> Self {
+    fn new(silo: &Held<Node>, hires: Hires, left: Budget) -> Self {
         let mode = match hires {
             Hires::Here | Hires::Barred => Mode::PerRequest,
             Hires::Elsewhere => Mode::Remote,
         };
         Self {
-            silo,
+            silo: silo.clone(),
             hires,
             activator: activator(mode, hires != Hires::Barred, Capacity::Unbounded),
             known: Known::Nothing,
@@ -417,7 +418,7 @@ impl World {
             Event::Evicts(peer) => {
                 self.left.news -= 1;
                 let evict = Evict { key: GRAIN, peer };
-                let plan = self.activator.decide(self.silo, evict);
+                let plan = self.activator.decide(&self.silo, evict);
                 self.known = self.known.clone().without(peer);
                 self.nothing_heard(&plan)?;
             }
@@ -428,7 +429,7 @@ impl World {
                     peers: alloc::vec![to],
                     from,
                 };
-                let plan = self.activator.decide(self.silo, relocated);
+                let plan = self.activator.decide(&self.silo, relocated);
                 self.known = match self.known.clone() {
                     Known::One(peer) if peer == from && to != THIS => Known::One(to),
                     known @ (Known::Nothing | Known::One(_) | Known::Among(_)) => {
@@ -441,7 +442,7 @@ impl World {
                 self.left.leases -= 1;
                 self.stands.fenced = true;
                 let waiting = self.senders.len();
-                self.activator.stand(self.silo, Standing::Fenced(NOW));
+                self.activator.stand(&self.silo, Standing::Fenced(NOW));
                 self.known = Known::Nothing;
                 if self.hear(None)?.fenced != waiting {
                     return Err("a sender did not hear of the fence");
@@ -450,12 +451,12 @@ impl World {
             Event::Renewal => {
                 self.left.leases -= 1;
                 self.stands.fenced = false;
-                self.activator.stand(self.silo, Standing::Renewed);
+                self.activator.stand(&self.silo, Standing::Renewed);
             }
             Event::Leaves => {
                 self.left.leases -= 1;
                 self.stands.leaving = true;
-                self.activator.stand(self.silo, Standing::Leaving);
+                self.activator.stand(&self.silo, Standing::Leaving);
             }
         }
         if self.known == Known::Nothing {
@@ -501,7 +502,7 @@ impl World {
             from,
             need: Need::Needed,
         };
-        let plan = self.activator.decide(self.silo, resolve);
+        let plan = self.activator.decide(&self.silo, resolve);
         self.hear(Some(plan))
     }
 
@@ -551,10 +552,10 @@ impl World {
         let waiting = self.senders.len();
         let settled = Settled {
             key: GRAIN,
-            settlement: located(self.silo, answer.reply()),
+            settlement: located(&self.silo, answer.reply()),
             question,
         };
-        let plan = self.activator.decide(self.silo, settled);
+        let plan = self.activator.decide(&self.silo, settled);
         let heard = self.hear(Some(plan))?;
         if self.asked != Some(question) {
             return (heard.total() == 0)
@@ -641,7 +642,7 @@ impl World {
 /// Runs every order of the events that a budget allows, checking after each.
 /// From a state seen before, an order goes on as from there.
 struct Explorer {
-    silo: &'static Node,
+    silo: Held<Node>,
     hires: Hires,
     budget: Budget,
     seen: HashSet<State>,
@@ -651,7 +652,7 @@ struct Explorer {
 impl Explorer {
     /// Run the events so far and then `event`.
     fn world(&self, event: Event) -> Result<World, &'static str> {
-        let mut world = World::new(self.silo, self.hires, self.budget);
+        let mut world = World::new(&self.silo, self.hires, self.budget);
         for event in self.events.iter().chain([&event]) {
             world.step(*event)?;
         }
@@ -686,13 +687,13 @@ fn every_order_remembers_what_the_directory_named_less_what_left(
 ) {
     let silo = node();
     let mut explorer = Explorer {
-        silo,
+        silo: silo.clone(),
         hires,
         budget,
         seen: HashSet::new(),
         events: Vec::new(),
     };
-    let explored = explorer.explore(&World::new(silo, hires, budget));
+    let explored = explorer.explore(&World::new(&silo, hires, budget));
     assert_eq!(explored, Ok(()));
 }
 
@@ -708,7 +709,7 @@ fn drawn(drains: bool, peers: &'static [u8], from: &[Option<u8>]) -> [Vec<(Optio
         news: 0,
         leases: 0,
     };
-    let mut world = World::new(silo, Hires::Elsewhere, budget);
+    let mut world = World::new(&silo, Hires::Elsewhere, budget);
     let (done, _finished) = Wires::channel(Capacity::ONE);
     if drains {
         world.activator = activator(Mode::PerKey, true, Capacity::Unbounded);
@@ -717,17 +718,17 @@ fn drawn(drains: bool, peers: &'static [u8], from: &[Option<u8>]) -> [Vec<(Optio
             until: None,
             last: false,
         };
-        assert!(matches!(world.activator.decide(silo, drain), Plan::Done));
+        assert!(matches!(world.activator.decide(&silo, drain), Plan::Done));
     }
     for from in from {
         assert_eq!(world.send(false, *from).unwrap().total(), 0);
     }
     let settled = Settled {
         key: GRAIN,
-        settlement: located(silo, Answer::Among(peers).reply()),
+        settlement: located(&silo, Answer::Among(peers).reply()),
         question: world.asked.unwrap(),
     };
-    let plan = world.activator.decide(silo, settled);
+    let plan = world.activator.decide(&silo, settled);
     let waited = world.hear(Some(plan)).unwrap().sent_to;
     let mut later = Vec::new();
     for from in from {
@@ -809,15 +810,15 @@ fn a_set_counts_as_one_location() {
             from: None,
             need: Need::Needed,
         };
-        let Plan::Locate(_, question) = activator.decide(silo, resolve) else {
+        let Plan::Locate(_, question) = activator.decide(&silo, resolve) else {
             panic!("the directory is not asked");
         };
         let settled = Settled {
             key,
-            settlement: located(silo, Answer::Among(&[OTHER, THIRD]).reply()),
+            settlement: located(&silo, Answer::Among(&[OTHER, THIRD]).reply()),
             question,
         };
-        assert!(matches!(activator.decide(silo, settled), Plan::Done));
+        assert!(matches!(activator.decide(&silo, settled), Plan::Done));
         assert_eq!(activator.slots.remembered(), 1);
         assert!(activator.slots.get(&key).is_some_and(Slot::is_elsewhere));
     }
@@ -847,15 +848,15 @@ fn virtual_grains_named_with_other_silos_are_claimed(
         from: None,
         need: Need::Needed,
     };
-    let Plan::Locate(_, question) = activator.decide(silo, resolve) else {
+    let Plan::Locate(_, question) = activator.decide(&silo, resolve) else {
         panic!("the directory is not asked");
     };
     let settled = Settled {
         key: GRAIN,
-        settlement: located(silo, Answer::Among(peers).reply()),
+        settlement: located(&silo, Answer::Among(peers).reply()),
         question,
     };
-    let plan = activator.decide(silo, settled);
+    let plan = activator.decide(&silo, settled);
     assert_eq!(matches!(plan, Plan::Claim(..)), claims);
     let sent = matches!(Wires::try_recv(&mut answer), Some(Resolved::Remote(to)) if to != THIS);
     assert_eq!(sent, !claims);

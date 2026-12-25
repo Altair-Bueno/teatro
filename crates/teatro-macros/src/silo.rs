@@ -831,10 +831,10 @@ impl Field {
             (Names::Undelivered, _) => Some(quote_spanned! {at=>
                 #(#cfgs)*
                 fn undelivered(
-                    &'static self,
+                    silo: &#krate::silo::Held<Self>,
                     lost: &#krate::Undeliverable<#krate::cluster::PeerOf<Self>>,
                 ) {
-                    self.#name.hear(lost);
+                    silo.#name.hear(lost);
                 }
             }),
             (Names::Channel, Some(_)) => Some(quote_spanned! {at=>

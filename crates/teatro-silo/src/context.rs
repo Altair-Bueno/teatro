@@ -198,8 +198,8 @@ impl<S: Silo, I: GrainInterface> Cx<S, I> {
     /// The silo running the turn, for what borrows nothing of the context, as
     /// while the turn sends through it.
     #[must_use]
-    pub const fn share_silo(&self) -> &'static S {
-        self.silo.leaked()
+    pub fn share_silo(&self) -> Held<S> {
+        self.silo.clone()
     }
 
     /// The handle of the silo running the turn.
@@ -249,14 +249,7 @@ impl<S: Silo> fmt::Debug for Client<S> {
 impl<S: Silo> Client<S> {
     /// A client of `silo`.
     #[must_use]
-    pub const fn new(silo: &'static S) -> Self {
-        Self {
-            silo: Held::of(silo),
-        }
-    }
-
-    /// A client of the silo that `silo` holds.
-    pub(crate) fn of(silo: &Held<S>) -> Self {
+    pub fn new(silo: &Held<S>) -> Self {
         Self { silo: silo.clone() }
     }
 

@@ -5,14 +5,23 @@ use core::ops::Deref;
 
 use derive_where::derive_where;
 
+use crate::binding::Binding;
+use crate::binding::Handles;
 use crate::binding::Silo;
 
-/// A handle of a running silo, which it lends as `&S`.
+/// What counts the handles of silo `S`.
+type HandlesOf<S> = <<S as Silo>::Binding as Binding>::Handles;
+
+/// A handle of a silo, which lends it as `&S`.
 ///
-/// What runs on a silo holds one. Clone it only to keep the silo in a new task
-/// or value.
+/// [`Running::handle`](crate::lifecycle::Running::handle) gives one to code
+/// outside a grain, and [`Cx::share_silo`](crate::silo::Cx::share_silo) one to a
+/// turn. What serves the silo from outside, such as a listener, takes one by
+/// value, and a [`Client`](crate::silo::Client) is made from one.
+///
+/// Clone it only to keep the silo in a new task or value.
 #[derive_where(Clone)]
-pub struct Held<S: Silo>(&'static S);
+pub struct Held<S: Silo>(<HandlesOf<S> as Handles>::Ref<S>);
 
 impl<S: Silo> fmt::Debug for Held<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -24,40 +33,31 @@ impl<S: Silo> Deref for Held<S> {
     type Target = S;
 
     fn deref(&self) -> &S {
-        self.0
+        &self.0
     }
 }
 
 impl<S: Silo> Held<S> {
-    /// The handle of a silo that came in as a `&'static S`.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn of(silo: &'static S) -> Self {
-        Self(silo)
-    }
-
-    /// The silo, for what still takes a `&'static S`.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn leaked(&self) -> &'static S {
-        self.0
+    /// The first handle of `silo`.
+    pub(crate) fn share(silo: S) -> Self {
+        Self(HandlesOf::<S>::share(silo))
     }
 
     /// The handle for what may wait, unread or not yet polled.
     pub(crate) fn waiting(&self) -> Waiting<S> {
-        Waiting(self.clone())
+        Waiting(HandlesOf::<S>::weaken(&self.0))
     }
 }
 
 /// A handle of a silo for what can wait in a queue, such as a job or the sink
-/// of a message: to use the silo, [`hold`](Self::hold) it first.
+/// of a message, which does not keep the silo: to use the silo,
+/// [`hold`](Self::hold) it first.
 #[derive_where(Clone)]
-pub(crate) struct Waiting<S: Silo>(Held<S>);
+pub(crate) struct Waiting<S: Silo>(<HandlesOf<S> as Handles>::Weak<S>);
 
 impl<S: Silo> Waiting<S> {
     /// The silo, unless it is gone. What waited for it then ends.
-    #[expect(clippy::unnecessary_wraps, reason = "a silo is never gone yet")]
     pub(crate) fn hold(&self) -> Option<Held<S>> {
-        Some(self.0.clone())
+        HandlesOf::<S>::upgrade(&self.0).map(Held)
     }
 }

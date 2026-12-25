@@ -9,10 +9,10 @@ use teatro::system::ClaimNumber;
 use super::Activator;
 use super::Active;
 use super::Asking;
-use super::Held;
 use super::Mode;
 use super::Plan;
 use super::Question;
+use super::Retained;
 use super::Settled;
 use super::Settlement;
 use super::Slot;
@@ -22,6 +22,7 @@ use crate::binding::Binding as _;
 use crate::binding::Silo;
 use crate::cluster::PeerOf;
 use crate::delivery::Need;
+use crate::handle::Held;
 
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q> {
     /// Act on the directory's answer about `key`, if it answers what the slot
@@ -39,7 +40,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// of a drain before fail at once.
     pub(super) fn settle(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         Settled {
             key,
             settlement,
@@ -143,7 +144,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// when no other silo is named. Otherwise the others serve it.
     fn others(
         &self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: &I::Key,
         mut peers: Vec<PeerOf<S>>,
         leaves: bool,
@@ -165,11 +166,11 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// another silo: an earlier one, served after it, may stand.
     fn held(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         at: Whereabouts<PeerOf<S>>,
         parked: &[Asking<I, S, Q>],
-        (previous, claim): Held<I, S, Q>,
+        (previous, claim): Retained<I, S, Q>,
     ) -> Plan<I, S, Q> {
         for reply in parked {
             self.choices.send(silo, &at, reply);
@@ -212,10 +213,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// then does a draining silo claim anything.
     fn settle_draining(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         parked: Vec<Asking<I, S, Q>>,
-        (previous, claim): Held<I, S, Q>,
+        (previous, claim): Retained<I, S, Q>,
         (question, settlement): (Question, Settlement<PeerOf<S>>),
     ) -> Plan<I, S, Q> {
         let left = settlement == Settlement::Placed && !matches!(question, Question::Handed(_));
@@ -253,7 +254,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// rest.
     fn wake(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         claim: ClaimNumber,
         parked: Vec<Asking<I, S, Q>>,
@@ -287,7 +288,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// for the senders `parked`.
     pub(super) fn hand(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         claim: ClaimNumber,
         parked: Vec<Asking<I, S, Q>>,
@@ -301,7 +302,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// `previous`.
     pub(super) fn claim(
         &mut self,
-        silo: &'static S,
+        silo: &Held<S>,
         key: I::Key,
         parked: Vec<Asking<I, S, Q>>,
         previous: Option<Active<I, S, Q>>,
@@ -319,7 +320,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
     /// granted included: they keep other silos from running the grain beside
     /// it. Without one they are released now, whatever the directory answered
     /// to them: a claim may stand although its answer was lost.
-    fn leave(&mut self, key: I::Key, (previous, claim): Held<I, S, Q>) -> Plan<I, S, Q> {
+    fn leave(&mut self, key: I::Key, (previous, claim): Retained<I, S, Q>) -> Plan<I, S, Q> {
         if let Some(previous) = previous {
             self.slots
                 .insert(key, Slot::Active(Active { claim, ..previous }));

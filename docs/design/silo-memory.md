@@ -1,6 +1,6 @@
 # A stopped silo gives its memory back
 
-Backlog item 202. `Boot::start` is to take the silo by value, and the silo's memory is to come back once it is stopped and the last client and handle are dropped. Built: `Running::stop` ends every task of the silo ([lifecycle.rs](../../crates/teatro-silo/src/lifecycle.rs), "Stopping a silo"). The silo itself stays leaked: the engine passes on handles, `Held` for what runs and `Waiting` for what waits ([handle.rs](../../crates/teatro-silo/src/handle.rs)), but both still wrap a `&'static S`.
+Backlog item 202. The silo's memory is to come back once it is stopped and the last client and handle are dropped. Built: `Running::stop` ends every task of the silo ([lifecycle.rs](../../crates/teatro-silo/src/lifecycle.rs), "Stopping a silo"). `Boot::start` takes the silo by value, and the engine counts it through handles, `Held` for what runs and `Waiting` for what waits ([handle.rs](../../crates/teatro-silo/src/handle.rs)). One line in `Boot::start` still keeps each silo in memory for good, until the ends of a stopped silo are tested.
 
 ## What stays allocated today
 
@@ -29,7 +29,7 @@ Rejected: a weak `Client`, which costs an upgrade for each call and a new error;
 
 ## Code outside a grain
 
-`Running` gets a method that gives an owned, strong handle, `Running::handle` being the proposed name, and `Cx::share_silo` gives one instead of a `&'static S`. What serves a silo from outside takes such a handle, where it takes `&'static S` today:
+`Running::handle` and `Cx::share_silo` give an owned, strong handle. What serves a silo from outside takes such a handle, where it took a `&'static S`:
 
 - `serve` and `serve_local` of `Listener` in teatro-tonic.
 - `serve` and `serve_local` of `NatsListener` and of the topic `HandOut`, and `Upkeep::run`, in teatro-nats.

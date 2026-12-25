@@ -153,7 +153,7 @@ struct Draining {
 }
 
 struct World {
-    silo: &'static Node,
+    silo: Held<Node>,
     activator: Activator<ModelApi, Node, (), u32>,
     backlog: Backlog<ModelApi, Node, u32>,
     asker: Asker<Node>,
@@ -192,11 +192,7 @@ fn is_over(finished: &Finished<Node>) -> bool {
 
 impl World {
     /// `calls` whose callees run, of a grain with an activation.
-    fn new(
-        silo: &'static Node,
-        (calls, more, idles): (usize, usize, usize),
-        times: &[Time],
-    ) -> Self {
+    fn new(silo: &Held<Node>, (calls, more, idles): (usize, usize, usize), times: &[Time]) -> Self {
         let (fences, standings) = Wires::channel(Capacity::Unbounded);
         let (asker, questions) = Wires::channel(Capacity::Unbounded);
         let (own, heard) = Wires::channel(Capacity::Unbounded);
@@ -226,7 +222,7 @@ impl World {
             cut_short: false,
         });
         let mut world = Self {
-            silo,
+            silo: silo.clone(),
             activator,
             backlog: Backlog::new(inbox, questions, Capacity::ONE).hearing(Some(heard)),
             asker,
@@ -264,7 +260,7 @@ impl World {
             from: None,
             need,
         };
-        let plan = self.activator.decide(self.silo, resolve);
+        let plan = self.activator.decide(&self.silo, resolve);
         self.act(plan);
         answer
     }
@@ -285,7 +281,7 @@ impl World {
                 });
                 self.woken += 1;
                 self.activator
-                    .started(self.silo, GRAIN, active, &replies, None);
+                    .started(&self.silo, GRAIN, active, &replies, None);
             }
             Plan::Done => {}
             _ if self.silo.network().is_none() => {
@@ -348,11 +344,11 @@ impl World {
         let plan = match mail {
             Mail::Drain(drain) => {
                 self.outlasted |= drain.until.is_some() && self.activator.oldest().is_some();
-                self.activator.decide(self.silo, drain)
+                self.activator.decide(&self.silo, drain)
             }
             Mail::Overdue(overdue) => {
                 self.outlasted |= self.activator.oldest().is_some();
-                self.activator.decide(self.silo, overdue)
+                self.activator.decide(&self.silo, overdue)
             }
             Mail::Resolve(call) => {
                 self.calls[call] = Call::Told(self.resolve(Need::Outcome));
@@ -364,7 +360,7 @@ impl World {
                     settlement,
                     question,
                 };
-                self.activator.decide(self.silo, settled)
+                self.activator.decide(&self.silo, settled)
             }
             Mail::Retired(generation) => {
                 let (offer, _) = Wires::channel(Capacity::ONE);
@@ -373,7 +369,7 @@ impl World {
                     generation,
                     offer,
                 };
-                self.activator.decide(self.silo, retired)
+                self.activator.decide(&self.silo, retired)
             }
         };
         self.act(plan);
@@ -481,9 +477,9 @@ impl World {
                 let Some(mut first) = self.drains[at].first.take() else {
                     unreachable!("a drain asks first");
                 };
-                let (silo, asker) = (self.silo, self.asker.clone());
+                let (silo, asker) = (self.silo.clone(), self.asker.clone());
                 let woke = self.asking(async {
-                    let woke = first.woke(&Held::of(silo), &asker).await;
+                    let woke = first.woke(&silo, &asker).await;
                     (woke, first)
                 });
                 self.drains[at].first = Some(woke.1);
@@ -513,8 +509,8 @@ impl World {
             }
             Phase::LooksAgain => {
                 let first = self.drains[at].first.take();
-                let (silo, asker) = (self.silo, self.asker.clone());
-                let drained = self.asking(look(&Held::of(silo), asker, first, NOW));
+                let (silo, asker) = (self.silo.clone(), self.asker.clone());
+                let drained = self.asking(look(&silo, asker, first, NOW));
                 self.drains[at].cut_short |= !drained.is_clean();
                 self.check(at);
                 Phase::Over
@@ -574,8 +570,8 @@ impl World {
     fn step(&mut self, event: Event) {
         match event {
             Event::Begins(at) => {
-                let (silo, asker) = (self.silo, self.asker.clone());
-                let first = self.asking(async { Glance::at(&Held::of(silo), &asker).await });
+                let (silo, asker) = (self.silo.clone(), self.asker.clone());
+                let first = self.asking(async { Glance::at(&silo, &asker).await });
                 self.drains[at].first = Some(first);
                 self.drains[at].seen = self.woken;
                 self.drains[at].lost = self.lost();
@@ -854,12 +850,12 @@ impl World {
 #[case::on_a_last_silo_in_a_chain(node(), (1, 1, 1), &[Time::Unbounded])]
 #[case::on_a_last_silo_with_two_drains(node(), (1, 0, 0), &[Time::Unbounded, Time::Bounded])]
 fn drains_hand_over_every_outcome_or_say_that_they_did_not(
-    #[case] silo: &'static Node,
+    #[case] silo: Held<Node>,
     #[case] budget: (usize, usize, usize),
     #[case] times: &[Time],
 ) {
     let mut seen = HashSet::new();
-    let mut first = World::new(silo, budget, times);
+    let mut first = World::new(&silo, budget, times);
     seen.insert(first.state());
     let mut orders = VecDeque::from([(Vec::new(), first)]);
     while let Some((order, mut world)) = orders.pop_front() {
@@ -870,7 +866,7 @@ fn drains_hand_over_every_outcome_or_say_that_they_did_not(
         let mut world = Some(world);
         for event in next {
             let mut following = world.take().unwrap_or_else(|| {
-                let mut again = World::new(silo, budget, times);
+                let mut again = World::new(&silo, budget, times);
                 for event in &order {
                     again.step(*event);
                 }

@@ -48,6 +48,7 @@ use crate::flavor::Carries;
 use crate::flavor::Flavor;
 use crate::flavor::Job;
 use crate::flavor::Makes;
+use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
 use crate::handle::Held;
@@ -128,7 +129,7 @@ where
 impl<I, S> Makes<Relocation<I, S>> for Shared
 where
     I: GrainInterface<Key: Send>,
-    S: Route<I, Binding: Binding<Sleep: Send, Channels: SendChannels>> + Sync,
+    S: SendSilo + Route<I, Binding: Binding<Sleep: Send, Channels: SendChannels>>,
     CodecOf<S>: Decode<I::Key>,
     Mailbox<Asked<I, S>, S>: Send,
     Envelope<Asked<I, S>, S>: Send,

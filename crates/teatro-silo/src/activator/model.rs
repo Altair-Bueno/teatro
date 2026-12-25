@@ -29,7 +29,6 @@
 
 extern crate std;
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -73,6 +72,7 @@ use crate::cluster::Unencoded;
 use crate::config::Locating;
 use crate::config::SiloConfig;
 use crate::delivery::Need;
+use crate::handle::Held;
 use crate::host::ChannelsOf;
 use crate::host::DeadlineReceiver;
 use crate::host::Done;
@@ -144,12 +144,12 @@ impl Silo for Node {
 
 type Wires = ChannelsOf<Node>;
 
-pub(crate) fn node() -> &'static Node {
+pub(crate) fn node() -> Held<Node> {
     node_at(NOW)
 }
 
 /// A silo whose clock stands at `now`.
-pub(crate) fn node_at(now: Duration) -> &'static Node {
+pub(crate) fn node_at(now: Duration) -> Held<Node> {
     node_with_aside(now).0
 }
 
@@ -167,20 +167,20 @@ pub(crate) struct Ends {
 
 /// A silo whose clock stands at `now`, and what it hands to its ingress itself,
 /// for which there is room for one at a time.
-pub(crate) fn node_with_aside(now: Duration) -> (&'static Node, Ingress) {
+pub(crate) fn node_with_aside(now: Duration) -> (Held<Node>, Ingress) {
     let (node, ends) = node_with_ends(now);
     (node, ends.aside)
 }
 
 /// A silo whose clock stands at `now`, and the far ends of what it writes.
-pub(crate) fn node_with_ends(now: Duration) -> (&'static Node, Ends) {
+pub(crate) fn node_with_ends(now: Duration) -> (Held<Node>, Ends) {
     let (alarm, _) = Wires::channel(Capacity::ONE);
     let (landing, _, turns) = crate::cluster::Landing::open(Capacity::ONE);
     let (serving, _) = Wires::channel(Capacity::ONE);
     let (outlasted, _) = Wires::channel(Capacity::ONE);
     let (aside, handed) = Wires::channel(Capacity::ONE);
     let (overflow, overflowing) = Wires::channel(Capacity::ONE);
-    let node = Box::leak(Box::new(Node {
+    let node = Held::share(Node {
         binding: Still(now),
         config: SiloConfig::default(),
         network: Some(Network {
@@ -202,7 +202,7 @@ pub(crate) fn node_with_ends(now: Duration) -> (&'static Node, Ends) {
             aside,
             overflow,
         }),
-    }));
+    });
     let ends = Ends {
         aside: handed,
         overflow: overflowing,
@@ -212,12 +212,12 @@ pub(crate) fn node_with_ends(now: Duration) -> (&'static Node, Ends) {
 }
 
 /// A silo without a network.
-fn alone() -> &'static Node {
-    Box::leak(Box::new(Node {
+fn alone() -> Held<Node> {
+    Held::share(Node {
         binding: Still(NOW),
         config: SiloConfig::default(),
         network: None,
-    }))
+    })
 }
 
 /// What is under way to the directory. The lookup after a hand-over waits
@@ -464,7 +464,7 @@ enum Leaving {
 }
 
 struct World {
-    silo: &'static Node,
+    silo: Held<Node>,
     activator: Activator<ModelApi, Node, (), u32>,
     _fences: StandingSender<Node>,
     /// The silo holding the grain, and under which claim.
@@ -525,7 +525,7 @@ struct World {
 }
 
 impl World {
-    fn new(silo: &'static Node, prefer_own_silo: bool, left: Budget) -> Self {
+    fn new(silo: &Held<Node>, prefer_own_silo: bool, left: Budget) -> Self {
         let (fences, standings) = Wires::channel(Capacity::Unbounded);
         let (asker, _) = Wires::channel(Capacity::ONE);
         let locating = Locating {
@@ -536,7 +536,7 @@ impl World {
         };
         let mailbox = Capacity::from_const(8);
         Self {
-            silo,
+            silo: silo.clone(),
             activator: Activator::new(
                 |_, _, _, _| (),
                 |_, _| true,
@@ -614,9 +614,9 @@ impl World {
                     self.lease(*event);
                 }
                 if core::mem::take(&mut self.refusing) {
-                    let unclaimed = self
-                        .activator
-                        .unstarted(self.silo, seed, active.claim, fenced);
+                    let unclaimed =
+                        self.activator
+                            .unstarted(&self.silo, seed, active.claim, fenced);
                     if let Some((_, claim)) = unclaimed {
                         self.hint();
                         self.requests.push(Request::Release(claim, None));
@@ -644,7 +644,7 @@ impl World {
                     _held: (lineage.done, lineage.after),
                 });
                 self.activator
-                    .started(self.silo, GRAIN, active, &replies, fenced);
+                    .started(&self.silo, GRAIN, active, &replies, fenced);
                 self.hint();
             }
         }
@@ -729,7 +729,7 @@ impl World {
         let plan = if peer == THIS {
             let (key, from) = (GRAIN, THIS);
             self.activator.decide(
-                self.silo,
+                &self.silo,
                 Relocated {
                     key,
                     peers: alloc::vec![peer],
@@ -737,7 +737,8 @@ impl World {
                 },
             )
         } else {
-            self.activator.decide(self.silo, Evict { key: GRAIN, peer })
+            self.activator
+                .decide(&self.silo, Evict { key: GRAIN, peer })
         };
         self.act(plan);
         let after = self.waits();
@@ -763,11 +764,11 @@ impl World {
                 for sender in &mut self.senders {
                     sender.fenced = true;
                 }
-                self.activator.stand(self.silo, Standing::Fenced(NOW));
+                self.activator.stand(&self.silo, Standing::Fenced(NOW));
             }
             Lease::Renewal => {
                 (self.fenced, self.lapsed) = (false, false);
-                self.activator.stand(self.silo, Standing::Renewed);
+                self.activator.stand(&self.silo, Standing::Renewed);
             }
             Lease::Lapse => {
                 self.lapsed = true;
@@ -830,7 +831,7 @@ impl World {
             settlement,
             question,
         };
-        let plan = self.activator.decide(self.silo, settled);
+        let plan = self.activator.decide(&self.silo, settled);
         self.act(plan);
     }
 
@@ -852,7 +853,7 @@ impl World {
             generation,
             offer,
         };
-        let plan = self.activator.decide(self.silo, retired);
+        let plan = self.activator.decide(&self.silo, retired);
         self.act(plan);
     }
 
@@ -887,7 +888,7 @@ impl World {
             from,
             need,
         };
-        let plan = self.activator.decide(self.silo, resolve);
+        let plan = self.activator.decide(&self.silo, resolve);
         self.act(plan);
     }
 
@@ -900,7 +901,7 @@ impl World {
         let until = None;
         let plan = self
             .activator
-            .decide(self.silo, Drain { done, until, last });
+            .decide(&self.silo, Drain { done, until, last });
         self.act(plan);
     }
 
@@ -916,7 +917,7 @@ impl World {
         self.catch_up();
         let (done, _finished) = Wires::channel(Capacity::ONE);
         let overdue = Overdue { done, until: NOW };
-        let plan = self.activator.decide(self.silo, overdue);
+        let plan = self.activator.decide(&self.silo, overdue);
         self.act(plan);
     }
 
@@ -1602,7 +1603,7 @@ fn listed<E: core::fmt::Debug>(events: &[E]) -> String {
 /// way also what is left once every activation ended. From a state seen
 /// before, an order goes on as from there.
 struct Explorer {
-    silo: &'static Node,
+    silo: Held<Node>,
     prefer_own_silo: bool,
     budget: Budget,
     /// How many orders lead on from each state.
@@ -1624,7 +1625,7 @@ impl Explorer {
 
     /// The world the events so far lead to.
     fn world(&self) -> World {
-        let mut world = World::new(self.silo, self.prefer_own_silo, self.budget);
+        let mut world = World::new(&self.silo, self.prefer_own_silo, self.budget);
         for event in &self.events {
             world.step(*event);
         }
@@ -1712,7 +1713,7 @@ fn every_order_keeps_one_claim_for_one_activation(
 
 /// Take `events` one by one, checking after each.
 fn take(prefer_own_silo: bool, budget: Budget, events: &[Event]) -> World {
-    let mut world = World::new(node(), prefer_own_silo, budget);
+    let mut world = World::new(&node(), prefer_own_silo, budget);
     for event in events {
         world.step(*event);
         assert_eq!(world.wrong(), None, "after {event:?}");
@@ -1782,7 +1783,7 @@ fn claims_granted_after_a_later_one_was_refused_are_given_back() {
 /// sent on has it claim the grain, for the message that waits as well.
 #[test]
 fn only_messages_sent_on_claim_a_grain_the_directory_is_to_place() {
-    let mut world = World::new(node(), false, Budget::default());
+    let mut world = World::new(&node(), false, Budget::default());
     let lookup = Request::Lookup(Question::Lookup(1));
     world.ask(true, Trust::Remembered, Some(OTHER));
     assert_eq!(world.requests, [lookup]);
@@ -1820,7 +1821,7 @@ fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
         from: None,
         need: Need::Needed,
     };
-    let Plan::Start(seed, active, _) = world.activator.decide(world.silo, resolve) else {
+    let Plan::Start(seed, active, _) = world.activator.decide(&world.silo, resolve) else {
         panic!("no activation follows the one that closed");
     };
     let (early, late) = (NOW, NOW * 2);
@@ -1829,11 +1830,11 @@ fn activations_whose_successor_was_refused_hear_of_the_earliest_fence() {
         Standing::Renewed,
         Standing::Fenced(late),
     ] {
-        world.activator.stand(world.silo, standing);
+        world.activator.stand(&world.silo, standing);
     }
     let unclaimed = world
         .activator
-        .unstarted(world.silo, seed, active.claim, Some(early));
+        .unstarted(&world.silo, seed, active.claim, Some(early));
     assert!(unclaimed.is_none());
     let fence = world.running[0].fence.as_mut();
     assert_eq!(fence.and_then(Wires::try_recv), Some(early));
@@ -1856,7 +1857,7 @@ fn doubts_count_among_the_locations() {
         activator.remember(key, Whereabouts::One(OTHER), NOW);
     }
     for (key, left) in [(3, (1, 1)), (4, (0, 2)), (5, (0, 2)), (5, (0, 2))] {
-        activator.lose_track(silo, key);
+        activator.lose_track(&silo, key);
         assert_eq!(remembered(&activator), left, "after {key}");
     }
     activator.remember(5, Whereabouts::One(OTHER), NOW);
@@ -1888,7 +1889,7 @@ fn hired() -> Activator<ModelApi, Node, (), u32> {
 /// that a peer sent and that can wait until `foreign`, when given.
 fn sent(
     activator: &mut Activator<ModelApi, Node, (), u32>,
-    silo: &'static Node,
+    silo: &Held<Node>,
     foreign: Option<Duration>,
 ) -> (Plan<ModelApi, Node, u32>, Resolution<ModelApi, Node, u32>) {
     let (reply, answer) = Wires::channel(Capacity::ONE);
@@ -1912,11 +1913,11 @@ fn peers_are_sent_on_only_once_the_silo_drains() {
     let silo = node();
     let mut activator = hired();
     for foreign in [None, Some(NOW * 2)] {
-        let (plan, _answer) = sent(&mut activator, silo, foreign);
+        let (plan, _answer) = sent(&mut activator, &silo, foreign);
         assert!(matches!(plan, Plan::Start(..)), "{foreign:?}");
     }
-    activator.stand(silo, Standing::Leaving);
-    let (plan, _answer) = sent(&mut activator, silo, Some(NOW * 2));
+    activator.stand(&silo, Standing::Leaving);
+    let (plan, _answer) = sent(&mut activator, &silo, Some(NOW * 2));
     let Plan::Seek(_, question, ..) = plan else {
         panic!("the directory is not asked");
     };
@@ -1926,9 +1927,9 @@ fn peers_are_sent_on_only_once_the_silo_drains() {
         question,
     };
     for settled in [None, Some(settled)] {
-        let settles = settled.map(|settled| activator.decide(silo, settled));
+        let settles = settled.map(|settled| activator.decide(&silo, settled));
         assert!(matches!(settles, None | Some(Plan::Done)));
-        let (plan, _answer) = sent(&mut activator, silo, None);
+        let (plan, _answer) = sent(&mut activator, &silo, None);
         assert!(matches!(plan, Plan::Start(..)));
     }
 }
@@ -1940,16 +1941,16 @@ fn peers_are_sent_on_only_once_the_silo_drains() {
 fn the_directory_has_half_the_time_of_the_message_that_waits_least() {
     let silo = node();
     let mut activator = hired();
-    activator.stand(silo, Standing::Leaving);
+    activator.stand(&silo, Standing::Leaving);
     let within = |wait: u32| Some(NOW + Duration::from_secs(1) * wait);
-    let (plan, _first) = sent(&mut activator, silo, within(10));
+    let (plan, _first) = sent(&mut activator, &silo, within(10));
     let Plan::Seek(_, long, by, _) = plan else {
         panic!("the directory is not asked");
     };
     assert_eq!(Some(by), within(5));
-    let (plan, _second) = sent(&mut activator, silo, within(10));
+    let (plan, _second) = sent(&mut activator, &silo, within(10));
     assert!(matches!(plan, Plan::Done));
-    let (plan, _third) = sent(&mut activator, silo, within(4));
+    let (plan, _third) = sent(&mut activator, &silo, within(4));
     let Plan::Seek(_, short, by, _) = plan else {
         panic!("the directory is not asked again");
     };
@@ -1960,7 +1961,7 @@ fn the_directory_has_half_the_time_of_the_message_that_waits_least() {
             settlement: Settlement::Failed,
             question,
         };
-        let plan = activator.decide(silo, settled);
+        let plan = activator.decide(&silo, settled);
         let started = if let Plan::StartEach(_, replies) = plan {
             replies.len()
         } else {
@@ -1977,17 +1978,17 @@ fn the_directory_has_half_the_time_of_the_message_that_waits_least() {
 fn messages_that_waited_for_the_directory_run_before_later_ones_ask_again() {
     let silo = node();
     let mut activator = hired();
-    activator.stand(silo, Standing::Leaving);
+    activator.stand(&silo, Standing::Leaving);
     let wait = Duration::from_secs(4);
-    let (_, _first) = sent(&mut activator, silo, Some(NOW + wait));
-    let (_, _second) = sent(&mut activator, silo, Some(NOW + wait));
+    let (_, _first) = sent(&mut activator, &silo, Some(NOW + wait));
+    let (_, _second) = sent(&mut activator, &silo, Some(NOW + wait));
     let Some(Slot::Pending { sought, .. }) = activator.slots.get_mut(&GRAIN) else {
         panic!("the directory is not asked");
     };
     assert_eq!(*sought, Some(NOW + wait / 2));
     // The clock of the model stands still.
     *sought = Some(NOW);
-    let (plan, _third) = sent(&mut activator, silo, Some(NOW + wait));
+    let (plan, _third) = sent(&mut activator, &silo, Some(NOW + wait));
     let Plan::Seek(_, question, by, late) = plan else {
         panic!("the directory is not asked again");
     };
@@ -1997,7 +1998,7 @@ fn messages_that_waited_for_the_directory_run_before_later_ones_ask_again() {
         settlement: Settlement::Failed,
         question,
     };
-    let Plan::StartEach(_, replies) = activator.decide(silo, settled) else {
+    let Plan::StartEach(_, replies) = activator.decide(&silo, settled) else {
         panic!("the message has no activation");
     };
     assert_eq!(replies.len(), 1);

@@ -28,10 +28,12 @@ use crate::flavor::Shared;
 use crate::flavor::SharedSilo;
 use crate::flavor::Spawns;
 use crate::handle::Held;
+use crate::handle::Waiting;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Done;
 use crate::host::Drained;
+use crate::host::Fence;
 use crate::host::Finished;
 use crate::host::Stop;
 use crate::host::Stopper;
@@ -101,8 +103,10 @@ pub trait Companion<S: Silo, F: Flavor>: Sized + 'static {
     /// by default.
     fn prepare(&self, _: &mut Boot<S>) {}
 
-    /// The task, made once the silo's grains started. It should end soon after
-    /// the silo [drained](Accompanied::drained), as the drain waits for that.
+    /// The task, made as the executor first runs it, once the silo's grains
+    /// started. On a silo of several threads that is on any of them, so the
+    /// companion must be `Send` there. The task should end soon after the silo
+    /// [drained](Accompanied::drained), as the drain waits for that.
     fn run(self, silo: Accompanied<S>) -> F::Boxed<CompanionResult>;
 }
 
@@ -135,7 +139,7 @@ impl<S: Silo> Accompanied<S> {
     /// Sends messages to the silo's grains, and hands it frames of its peers.
     #[must_use]
     pub fn client(&self) -> Client<S> {
-        Client::of(&self.silo)
+        Client::new(&self.silo)
     }
 
     /// Fences the silo once the task learns that its lease ended.
@@ -161,25 +165,23 @@ impl<S: Silo> Accompanied<S> {
         }
     }
 
-    /// The silo itself, for the listeners that take one. Until silos are no
-    /// longer leaked, it is not for others.
-    #[doc(hidden)]
+    /// The silo itself, for a listener, which takes a clone of the handle.
     #[must_use]
-    pub const fn silo(&self) -> &'static S {
-        self.silo.leaked()
+    pub const fn silo(&self) -> &Held<S> {
+        &self.silo
     }
 }
 
 /// Starts one companion, and tells where a drain asks it to end.
-pub(crate) type Escort<S> = Box<dyn FnOnce(&Held<S>, Fencer<S>) -> Result<Stopper<S>, Refused>>;
+pub(crate) type Escort<S> = Box<dyn FnOnce(&Held<S>, Vec<Fence<S>>) -> Result<Stopper<S>, Refused>>;
 
 /// What [`shared::accompany`](crate::shared::accompany) and
 /// [`local::accompany`](crate::local::accompany) ask of a task: the one bound
 /// that lets code generic over the silo call them.
 ///
-/// Every [`Companion`] is one on a silo whose binding runs the tasks of `F`,
-/// and which is a [`SharedSilo`] for [`Shared`](crate::Shared). There is
-/// nothing to implement.
+/// Every [`Companion`] is one on a silo whose binding runs the tasks of `F`.
+/// For [`Shared`](crate::Shared), the companion must also be `Send` and the silo
+/// a [`SharedSilo`]. There is nothing to implement.
 pub trait Accompanies<S: Silo, F: Flavor>: Companion<S, F> {
     /// See [`shared::accompany`](crate::shared::accompany).
     fn accompany(self, boot: &mut Boot<S>);
@@ -188,22 +190,19 @@ pub trait Accompanies<S: Silo, F: Flavor>: Companion<S, F> {
 impl<C, F, S> Accompanies<S, F> for C
 where
     C: Companion<S, F>,
-    F: Spawns<S::Binding> + Makes<Accompanying<F, S>>,
+    F: Spawns<S::Binding> + Makes<Accompanying<C, S>>,
     S: Silo,
 {
     fn accompany(self, boot: &mut Boot<S>) {
         self.prepare(boot);
-        boot.accompany(Box::new(move |silo: &Held<S>, fencer| {
+        boot.accompany(Box::new(move |silo: &Held<S>, fences| {
             let (stopper, asked) = ChannelsOf::<S>::channel(Capacity::Unbounded);
             let (running, stop) = ChannelsOf::<S>::channel(Capacity::ONE);
-            let task = self.run(Accompanied {
-                fencer,
-                stop,
-                silo: silo.clone(),
-            });
             let job = Accompanying {
-                name: type_name::<C>(),
-                task,
+                silo: silo.waiting(),
+                companion: self,
+                fences,
+                stop,
                 asked,
                 running,
             };
@@ -214,10 +213,15 @@ where
 }
 
 /// The task around a companion's, which hears the drains for it.
-pub(crate) struct Accompanying<F: Flavor, S: Silo> {
-    /// What to call the companion.
-    name: &'static str,
-    task: F::Boxed<CompanionResult>,
+pub(crate) struct Accompanying<C, S: Silo> {
+    /// Held from the first poll on. One that is never polled, as when the
+    /// executor refuses a later companion and the silo does not start, does not
+    /// keep the silo.
+    silo: Waiting<S>,
+    companion: C,
+    fences: Vec<Fence<S>>,
+    /// Closed once the silo drained.
+    stop: Finished<S>,
     /// Where each drain that wants the companion to end leaves what it waits
     /// for, to be dropped once the companion ended.
     asked: Stop<S>,
@@ -225,31 +229,47 @@ pub(crate) struct Accompanying<F: Flavor, S: Silo> {
     running: Done<S>,
 }
 
-impl<F: Flavor, S: Silo> Job<F> for Accompanying<F, S> {
+impl<F: Flavor, C: Companion<S, F>, S: Silo> Job<F> for Accompanying<C, S> {
     type Output = ();
 
     fn run(self) -> impl Future<Output = ()> + 'static {
         let Self {
-            name,
-            task,
+            silo,
+            companion,
+            fences,
+            stop,
             asked,
             running,
         } = self;
-        fatal(name, accompanying::<S, _>(name, task, asked, running))
+        let start = move || {
+            let silo = silo.hold()?;
+            let fencer = Fencer::new(&silo, fences);
+            Some(companion.run(Accompanied { fencer, stop, silo }))
+        };
+        fatal(
+            type_name::<C>(),
+            accompanying::<C, S, _>(start, asked, running),
+        )
     }
 }
 
-impl<S: SharedSilo> Makes<Accompanying<Self, S>> for Shared {
-    fn task(job: Accompanying<Self, S>) -> <Self as Flavor>::Boxed<()> {
+impl<C: Companion<S, Self> + Send, S: SharedSilo> Makes<Accompanying<C, S>> for Shared {
+    fn task(job: Accompanying<C, S>) -> <Self as Flavor>::Boxed<()> {
         Box::pin(Job::<Self>::run(job))
     }
 }
 
-async fn accompanying<S, T>(name: &'static str, mut task: T, mut asked: Stop<S>, running: Done<S>)
-where
+/// Runs the task of the companion `C`, which `start` makes unless the silo is
+/// gone.
+async fn accompanying<C, S, T>(
+    start: impl FnOnce() -> Option<T>,
+    mut asked: Stop<S>,
+    running: Done<S>,
+) where
     S: Silo,
     T: Future<Output = CompanionResult> + Unpin,
 {
+    let Some(mut task) = start() else { return };
     let mut running = Some(running);
     let mut waiting = Vec::new();
     let ended = loop {
@@ -264,7 +284,7 @@ where
             Either::Right((None, _)) => break (&mut task).await,
         }
     };
-    ended_with(name, ended, running.is_none());
+    ended_with(type_name::<C>(), ended, running.is_none());
     // A drain that asks from here on finds the channel closed. Those that did
     // before stop waiting as what they left here is dropped.
     ChannelsOf::<S>::close(&mut asked);
@@ -370,7 +390,7 @@ mod tests {
         let (stopper, mut asked) = ChannelsOf::<Node>::channel(Capacity::ONE);
         let (first, _) = ChannelsOf::<Node>::channel(Capacity::ONE);
         assert!(ChannelsOf::<Node>::try_send(&stopper, first).is_ok());
-        let silo = Held::of(node());
+        let silo = node();
         let mut drain = pin!(part(&silo, [stopper].into(), None));
         assert!(drain.as_mut().now_or_never().is_none(), "nobody was asked");
 

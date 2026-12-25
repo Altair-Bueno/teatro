@@ -227,9 +227,13 @@ pub use binding::Blocker;
 #[doc(hidden)]
 pub use binding::Channels;
 #[doc(hidden)]
+pub use binding::CountedLocal;
+#[doc(hidden)]
 pub use binding::Fatal;
 #[doc(hidden)]
 pub use binding::Flavor;
+#[doc(hidden)]
+pub use binding::Handles;
 #[doc(hidden)]
 pub use binding::Local;
 #[doc(hidden)]

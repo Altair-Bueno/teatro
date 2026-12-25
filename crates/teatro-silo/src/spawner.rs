@@ -25,6 +25,7 @@ use crate::binding::Silo;
 use crate::binding::Spawn;
 use crate::binding::SpawnLocal;
 use crate::context::Cx;
+use crate::flavor::SendSilo;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
 use crate::handle::Held;
@@ -103,7 +104,7 @@ duplicate! {
 
 impl<S> MakesTask<PinnedJob<Spawner<SendTask>, S>, Shared> for S
 where
-    S: Silo<Binding: Spawn> + Sync,
+    S: SendSilo + Silo<Binding: Spawn>,
     ReplySender<S>: Send,
     ReceiptSender<S>: Send,
     ReplyReceiver<S>: Send,
