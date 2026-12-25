@@ -42,12 +42,18 @@
 //! while silos with a longer one run, their slow items are handed out more than
 //! once.
 //!
-//! [`OpenTopic::host`] then hosts the topic at boot, as
-//! [`shared::sourced`] does, with stores for the
-//! subscribers. It returns the hosts to route and a [`HandOut`].
-//! [`host_local`](OpenTopic::host_local) is for grains that stay on one
-//! thread. Both take the [`Boot`](teatro_silo::lifecycle::Boot) of a silo
-//! [written by hand](teatro_silo::part#on-a-silo-written-by-hand).
+//! A `sourced` field of [`silo!`](teatro_silo::silo!) hosts the topic.
+//! [`OpenTopic::split`] gives the grain that publishes, for
+//! [`Sourced::new`](teatro_silo::part::Sourced::new), and a [`HandOut`]. The
+//! field's `to` names each type passed to
+//! [`subscriber`](NatsTopicBuilder::subscriber): without one, handing out does
+//! not compile, and one more is handed nothing.
+//!
+//! On a silo [written by hand](teatro_silo::part#on-a-silo-written-by-hand),
+//! [`OpenTopic::host`] hosts the topic at boot instead, as
+//! [`shared::sourced`] does, and returns the hosts to route with the
+//! [`HandOut`]. [`host_local`](OpenTopic::host_local) is for grains that stay
+//! on one thread.
 //!
 //! All silos of a cluster must pick this backend for the topic, and share one
 //! store for its subscribers. A silo whose store ends with it does not start,
@@ -63,21 +69,15 @@
 //! # use teatro::grain::{Activation, Grain, Handle, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
-//! # use teatro::system::spawn::SpawnApi;
 //! # use teatro::system::topic::{Delivery, Subscriptions, Topic};
 //! use teatro_nats::store::{NatsStore, StoreConfig};
 //! use teatro_nats::topic::{NatsTopicConfig, TopicStream, TopicStreamConfig};
-//! # use teatro_nats::store::StoreGrain;
 //! # use teatro_postcard::Postcard;
-//! # use teatro_silo::binding::SendTask;
-//! # use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
-//! # use teatro_silo::lifecycle::{Boot, DrainConfig};
-//! # use teatro_silo::silo::{Silo, SiloConfig};
-//! # use teatro_silo::{Standalone, shared};
+//! # use teatro_silo::lifecycle::DrainConfig;
 //! # use teatro_tokio::Tokio;
 //! # use tokio::sync::oneshot;
-//! # use teatro::system::topic::SubscribersApi;
-//! use teatro_silo::{Sourced, SourcedHosts, Subscribers};
+//! use teatro_nats::topic::NatsTopic;
+//! use teatro_silo::part::{Sourced, Stored};
 //! # enum News {}
 //! # impl Topic for News {
 //! #     const NAMESPACE: &'static str = "doc.news";
@@ -123,37 +123,13 @@
 //! #         Ok(())
 //! #     }
 //! # }
-//! struct Node {
-//!     binding: Tokio,
-//!     config: SiloConfig,
-//!     spawner: Host<SpawnApi<SendTask>, Self>,
-//!     news: SourcedHosts<News, Self>,
-//!     readers: Stored<Reader, Self>,
-//!     subscribed: Stored<Subscribers<News, ReaderApi, Heard, Sourced>, Self>,
+//! teatro_silo::silo! {
+//!     struct Node on Tokio {
+//!         readers: stored ReaderApi => Reader in NatsStore<Postcard>,
+//!         news: sourced News => NatsTopic<News, Postcard>
+//!             to [ReaderApi with Heard] in NatsStore<Postcard>,
+//!     }
 //! }
-//! # impl Silo for Node {
-//! #     type Binding = Tokio;
-//! #     type Flavor = teatro_silo::binding::Shared;
-//! #     type Cluster = Standalone;
-//! #     fn binding(&self) -> &Tokio {
-//! #         &self.binding
-//! #     }
-//! #     fn config(&self) -> &SiloConfig {
-//! #         &self.config
-//! #     }
-//! # }
-//! teatro_silo::routes!(Node {
-//!     SpawnApi<SendTask> => spawner,
-//!     sourced News => news,
-//!     stored ReaderApi = Reader => readers,
-//!     stored SubscribersApi<News, ReaderApi, Heard> =
-//!         Subscribers<News, ReaderApi, Heard, Sourced> => subscribed,
-//! });
-//! teatro_silo::tasks!(Node {
-//!     virtual Reader,
-//!     pinned StoreGrain<Reader, Postcard>,
-//!     pinned StoreGrain<Subscribers<News, ReaderApi, Heard, Sourced>, Postcard>,
-//! });
 //! #
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -161,27 +137,24 @@
 //! # let binding = Tokio::new(tokio::runtime::Handle::current());
 //! let store = NatsStore::open(&js, &binding, Postcard, &StoreConfig::default()).await?;
 //! let stream = TopicStream::open(&js, &binding, Postcard, &TopicStreamConfig::default()).await?;
+//! let config = NatsTopicConfig::default();
 //! let opened = stream
 //!     .topic::<News>()
 //!     .subscriber::<ReaderApi, Heard>()
-//!     .open(&NatsTopicConfig::default())
+//!     .open(&config)
 //!     .await?;
+//! let (publisher, hand_out) = opened.split();
 //!
-//! let mut boot: Boot<Node> = Boot::new();
-//! let readers = shared::host_stored(&mut boot, StoredConfig::default(), &store);
-//! let ((news, subscribed), hand_out) = opened.host(&mut boot, store);
-//! let silo: &'static Node = Box::leak(Box::new(Node {
-//!     binding,
-//!     config: SiloConfig::default(),
-//!     spawner: shared::spawner(&mut boot, HostConfig::default()),
-//!     news,
-//!     readers,
-//!     subscribed,
-//! }));
-//! let running = boot.start(silo)?;
+//! let node = Node {
+//!     readers: Stored::new(store.clone()),
+//!     news: Sourced::new(publisher, store)
+//!         .with(config.publisher)
+//!         .subscribers(config.subscribers),
+//! };
+//! let running = node.start(binding)?;
 //!
 //! let (stop, stopped) = oneshot::channel::<()>();
-//! let handing = tokio::spawn(hand_out.serve(silo, async {
+//! let handing = tokio::spawn(hand_out.serve(running.handle(), async {
 //!     let _ = stopped.await;
 //! }));
 //! tokio::signal::ctrl_c().await?;
@@ -635,6 +608,14 @@ pub type NatsTopicHosts<T, S, F, P, L> =
 type Hosted<T, C, S, F, P, L> = (NatsTopicHosts<T, S, F, P, L>, HandOut<T, C, L>);
 
 impl<T: Topic, C, L> OpenTopic<T, C, L> {
+    /// The grain that publishes the topic, and what hands its items out, for a
+    /// `sourced` field of [`silo!`](teatro_silo::silo!). The settings of its
+    /// [`NatsTopicConfig`] for the hosts are left to the field: see
+    /// [hosting a topic](self#hosting-a-topic).
+    pub fn split(self) -> (NatsTopic<T, C>, HandOut<T, C, L>) {
+        (self.publisher, self.hand_out)
+    }
+
     /// Host the grain that publishes the topic and those keeping its
     /// subscribers, in the stores `stores` hands out, which must outlive the
     /// silo.
