@@ -178,10 +178,14 @@ enum Event {
     Asks {
         crosses: bool,
     },
+    /// A message arrives that the other silo sent on, or handed back.
+    Arrives,
     /// The last question went unanswered for the response timeout.
     TimesOut,
     /// The directory serves a request.
     Serves(Request),
+    /// The directory, which knows of no holder, names the other silo.
+    Draws(Question),
     /// The answer to a question arrives.
     Answers(Question),
     /// The directory never serves a release, though it goes on.
@@ -227,6 +231,8 @@ const MEANWHILE: [&[Lease]; 3] = [
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 struct Budget {
     asks: u8,
+    arrivals: u8,
+    draws: u8,
     timeouts: u8,
     losses: u8,
     drops: u8,
@@ -258,6 +264,8 @@ struct Sender {
     draining: bool,
     /// Whether the silo was fenced at any time since it asked.
     fenced: bool,
+    /// Whether the other silo sent its message on.
+    sent_on: bool,
 }
 
 struct World {
@@ -268,6 +276,8 @@ struct World {
     holder: Option<(u8, ClaimNumber)>,
     requests: Vec<Request>,
     answers: Vec<(Question, Settlement<u8>)>,
+    /// The questions answered with the other silo although it held nothing.
+    drawn: Vec<Question>,
     running: Vec<Activation>,
     ended: Vec<u64>,
     senders: Vec<Sender>,
@@ -293,6 +303,11 @@ struct World {
     /// Senders a draining silo told of a fence that keeps the grain, which
     /// neither runs here nor ended without the activator hearing of it.
     held_up: usize,
+    /// Messages sent back to the silo that sent them on, though it did not
+    /// hold the grain when the directory was asked.
+    returned: usize,
+    /// The question whose answer arrives now.
+    answering: Option<Question>,
     fenced: bool,
     lapsed: bool,
     refusing: bool,
@@ -325,6 +340,7 @@ impl World {
             holder: None,
             requests: Vec::new(),
             answers: Vec::new(),
+            drawn: Vec::new(),
             running: Vec::new(),
             ended: Vec::new(),
             senders: Vec::new(),
@@ -338,6 +354,8 @@ impl World {
             late: 0,
             misled: 0,
             held_up: 0,
+            returned: 0,
+            answering: None,
             fenced: false,
             lapsed: false,
             refusing: false,
@@ -472,6 +490,7 @@ impl World {
     fn answer(&mut self, question: Question, lost: bool) {
         let at = self.answers.iter().position(|(of, _)| *of == question);
         let (_, settlement) = self.answers.remove(at.unwrap());
+        self.answering = Some(question);
         let settlement = if lost { Settlement::Failed } else { settlement };
         let settled = Settled {
             key: GRAIN,
@@ -504,13 +523,15 @@ impl World {
     }
 
     /// A sender asks for the grain, trusting where the activator remembers it
-    /// to live unless `fresh`.
-    fn ask(&mut self, crosses: bool, fresh: bool) {
+    /// to live unless `fresh`. The message came `from` the other silo, or
+    /// from this one.
+    fn ask(&mut self, crosses: bool, fresh: bool, from: Option<u8>) {
         let (reply, answer) = Wires::channel(Capacity::ONE);
         self.senders.push(Sender {
             answer,
             draining: self.activator.stage.draining(),
             fenced: self.fenced,
+            sent_on: from.is_some(),
         });
         let resolve = Resolve {
             key: GRAIN,
@@ -518,7 +539,7 @@ impl World {
             fresh,
             crosses,
             foreign: None,
-            from: None,
+            from,
             expendable: false,
         };
         let plan = self.activator.decide(self.silo, resolve);
@@ -526,10 +547,15 @@ impl World {
     }
 
     fn step(&mut self, event: Event) {
+        self.answering = None;
         match event {
             Event::Asks { crosses } => {
                 self.left.asks -= 1;
-                self.ask(crosses, false);
+                self.ask(crosses, false, None);
+            }
+            Event::Arrives => {
+                self.left.arrivals -= 1;
+                self.ask(true, true, Some(OTHER));
             }
             Event::TimesOut => {
                 self.left.timeouts -= 1;
@@ -538,6 +564,13 @@ impl World {
                 }
             }
             Event::Serves(request) => self.serve(request),
+            Event::Draws(question) => {
+                self.left.draws -= 1;
+                self.requests
+                    .retain(|under_way| *under_way != Request::Lookup(question));
+                self.drawn.push(question);
+                self.answers.push((question, Settlement::Held(OTHER)));
+            }
             Event::Drops(request) => {
                 self.left.drops -= 1;
                 self.requests.retain(|under_way| *under_way != request);
@@ -623,6 +656,11 @@ impl World {
                     let here = !self.running.is_empty() || !self.ended.is_empty();
                     self.held_up += usize::from(self.activator.stage.draining() && !here);
                 }
+                Some(Resolved::Remote(OTHER)) if sender.sent_on => {
+                    let drawn = self.answering.is_some_and(|it| self.drawn.contains(&it));
+                    let claims = !self.activator.stage.draining();
+                    self.returned += usize::from(claims && drawn);
+                }
                 Some(_) => {}
                 None => self.dropped += usize::from(sender.draining),
             }
@@ -656,8 +694,17 @@ impl World {
         if left.timeouts > 0 && waiting {
             events.push(Event::TimesOut);
         }
+        if left.arrivals > 0 {
+            events.push(Event::Arrives);
+        }
         for request in self.requests.iter().copied() {
             events.push(Event::Serves(request));
+            if left.draws > 0
+                && self.holder.is_none()
+                && let Request::Lookup(question) = request
+            {
+                events.push(Event::Draws(question));
+            }
             if left.drops > 0 && matches!(request, Request::Release(..)) {
                 events.push(Event::Drops(request));
             }
@@ -759,6 +806,9 @@ impl World {
         if self.held_up > 0 {
             return Some("a draining silo refused a sender for a grain it does not run");
         }
+        if self.returned > 0 {
+            return Some("a message went back to a silo that does not hold the grain");
+        }
         let slots = &self.activator.slots;
         if slots.remembered() != slots.values().filter(|slot| slot.is_elsewhere()).count() {
             return Some("the remembered locations are miscounted");
@@ -793,7 +843,7 @@ impl World {
             if self.fenced {
                 self.step(Event::Renewal);
             }
-            self.ask(false, true);
+            self.ask(false, true, None);
             self.run_down();
             self.unreleased = None;
         }
@@ -889,7 +939,10 @@ impl World {
         let mut answers: Vec<_> = self
             .answers
             .iter()
-            .map(|(question, settlement)| (of(*question), told(settlement)))
+            .map(|(question, settlement)| {
+                let drawn = self.drawn.contains(question);
+                (of(*question), told(settlement), drawn)
+            })
             .collect();
         answers.sort_unstable();
         State {
@@ -928,6 +981,7 @@ impl World {
                 self.senders.len(),
                 self.senders.iter().filter(|it| it.draining).count(),
                 self.senders.iter().filter(|it| it.fenced).count(),
+                self.senders.iter().filter(|it| it.sent_on).count(),
             ),
             left: self.left,
         }
@@ -955,7 +1009,8 @@ struct State {
     settles: (Option<Asked>, Option<usize>),
     held: Option<usize>,
     requests: Vec<(u8, usize, Option<Asked>)>,
-    answers: Vec<(Asked, u8)>,
+    /// Each with what it says, and whether it was drawn.
+    answers: Vec<(Asked, u8, bool)>,
     running: Vec<Ran>,
     ended: Vec<usize>,
     holder: Option<(u8, usize)>,
@@ -964,9 +1019,9 @@ struct State {
     /// How much happens to the lease while the activator next asks the
     /// spawner, which tells the lists in [`MEANWHILE`] apart.
     meanwhile: usize,
-    /// Messages not accounted for, senders waiting, those of a drain, and
-    /// those that waited through a fence.
-    owed: (usize, usize, usize, usize),
+    /// Messages not accounted for, senders waiting, those of a drain, those
+    /// that waited through a fence, and those of messages sent on.
+    owed: (usize, usize, usize, usize, usize),
     left: Budget,
 }
 
@@ -1084,6 +1139,10 @@ impl Explorer {
 #[case::fenced_and_draining(Budget { asks: 3, timeouts: 1, fences: 1, drains: 1, claims: 1, ..Budget::default() })]
 #[case::fenced_and_draining_unanswered(Budget { asks: 3, losses: 1, fences: 1, drains: 1, claims: 1, ..Budget::default() })]
 #[case::drained_twice(Budget { asks: 3, fences: 1, drains: 2, ..Budget::default() })]
+#[case::sent_on(Budget { asks: 2, arrivals: 2, draws: 2, timeouts: 1, claims: 1, ..Budget::default() })]
+#[case::sent_on_unanswered(Budget { asks: 1, arrivals: 2, draws: 1, losses: 1, closes: 1, claims: 1, ..Budget::default() })]
+#[case::sent_on_and_fenced(Budget { asks: 2, arrivals: 1, draws: 1, fences: 1, claims: 1, ..Budget::default() })]
+#[case::sent_on_and_draining(Budget { asks: 1, arrivals: 2, draws: 1, drains: 1, claims: 1, ..Budget::default() })]
 fn every_order_keeps_one_claim_for_one_activation(
     #[case] budget: Budget,
     #[values(true, false)] prefer_own_silo: bool,
@@ -1164,6 +1223,21 @@ fn claims_granted_after_a_later_one_was_refused_are_given_back() {
     let world = take(true, budget, &events);
     assert_eq!(world.requests, [Request::Release(last, None)]);
     assert_eq!(world.finish(), None);
+}
+
+/// A silo that lets the directory place its grains does so for a message
+/// straight from a peer, which may only remember this silo. One that a peer
+/// sent on has it claim the grain, for the message that waits as well.
+#[test]
+fn only_messages_sent_on_claim_a_grain_the_directory_is_to_place() {
+    let mut world = World::new(node(), false, Budget::default());
+    let lookup = Request::Lookup(Question::Lookup(1));
+    world.ask(true, false, Some(OTHER));
+    assert_eq!(world.requests, [lookup]);
+    world.ask(true, true, Some(OTHER));
+    assert_eq!(world.requests, [lookup, Request::Claim(ClaimNumber(2))]);
+    let (_, parked, ..) = world.waits();
+    assert_eq!(parked, 2);
 }
 
 /// The spawner refuses an activation after a fence, its renewal and a later

@@ -32,12 +32,13 @@ use crate::host::Lineage;
 impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q> {
     /// Decide where the grain `key`, known nowhere, goes. An activation
     /// started for it follows `previous`; the claims up to `claim` were asked
-    /// for before.
+    /// for before. This silo claims a virtual grain it may run if it prefers
+    /// to, or if the message of `reply` was `sent_on` by a peer.
     pub(super) fn place(
         &mut self,
         silo: &'static S,
         key: I::Key,
-        reply: Asking<I, S, Q>,
+        (reply, sent_on): (Asking<I, S, Q>, bool),
         (previous, claim): Held<I, S, Q>,
     ) -> Plan<I, S, Q> {
         let here = self.on_silo(silo, &key);
@@ -48,7 +49,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 Plan::Done
             };
         }
-        if here && self.locating.prefer_own_silo {
+        if here && (sent_on || self.locating.prefer_own_silo) {
             self.claim(silo, key, vec![reply], previous)
         } else {
             let question = self.look_up(silo, &key, vec![reply], (previous, claim));

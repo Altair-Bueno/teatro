@@ -61,6 +61,9 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         let now = silo.binding().now();
         let patience = silo.config().response_timeout;
         let ttl = self.locating.ttl;
+        // The directory drew this silo for the peer that sent the message on,
+        // and may name that one here until it heard of its drain.
+        let sent_on = fresh && reply.from.is_some() && self.on_silo(silo, &key);
         match self.slots.get_mut(&key) {
             Some(Slot::Active(active))
                 if !active.fenced && ChannelsOf::<S>::room(&active.mailbox).is_some() =>
@@ -68,10 +71,18 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
                 reply.answer(active.resolved());
                 return Plan::Done;
             }
-            Some(Slot::Pending { parked, since, .. })
-                if self.lapse.is_none() && now < since.saturating_add(patience) =>
-            {
+            Some(Slot::Pending {
+                question,
+                parked,
+                since,
+                previous,
+                ..
+            }) if self.lapse.is_none() && now < since.saturating_add(patience) => {
                 parked.push(reply);
+                if sent_on && !matches!(question, Question::Claim(_)) {
+                    let (parked, previous) = (mem::take(parked), previous.take());
+                    return self.claim(silo, key, parked, previous);
+                }
                 return Plan::Done;
             }
             Some(Slot::Elsewhere { at, since })
@@ -89,7 +100,7 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
         match self.slots.remove(&key) {
             Some(Slot::Active(active)) if active.fenced => {
                 let claim = active.claim;
-                self.place(silo, key, reply, (Some(active), claim))
+                self.place(silo, key, (reply, sent_on), (Some(active), claim))
             }
             Some(Slot::Active(active)) => {
                 let claim = active.claim;
@@ -97,8 +108,10 @@ impl<I: GrainInterface<Key: Hash>, S: Silo, F, Q: 'static> Activator<I, S, F, Q>
             }
             Some(Slot::Pending {
                 previous, claim, ..
-            }) => self.place(silo, key, reply, (previous, claim)),
-            Some(Slot::Elsewhere { .. }) | None => self.place(silo, key, reply, (None, None)),
+            }) => self.place(silo, key, (reply, sent_on), (previous, claim)),
+            Some(Slot::Elsewhere { .. }) | None => {
+                self.place(silo, key, (reply, sent_on), (None, None))
+            }
         }
     }
 

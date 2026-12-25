@@ -710,6 +710,7 @@ macro_rules! conformance_tests {
             messages_between_the_last_silos_are_given_up_for_the_drain,
             drains_passing_a_message_back_end_with_their_window,
             draining_silos_rest_before_a_message_is_passed_again,
+            messages_sent_on_by_a_draining_silo_run_where_they_arrive,
         );
         $crate::conformance_tests!(@open $harness;
             calls_are_answered_only_to_their_sender =>

@@ -744,6 +744,7 @@ pub mod changing;
 pub mod leaving;
 pub mod passed_back;
 pub mod pools;
+pub mod sent_on;
 
 use changing::Stall;
 use changing::StallApi;
@@ -786,6 +787,8 @@ struct Yard<B: Binding> {
     first: Option<&'static Depot<B>>,
     /// What the next silos do with stateless grains.
     kiosks: Kiosks,
+    /// Whether the next silos claim the virtual ones they send to.
+    prefers_own: bool,
     /// What the next silo runs its tasks with.
     spawning: Spawning<B>,
     /// How often the next silos let a frame be sent on.
@@ -829,6 +832,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             frames,
             first: None,
             kiosks: Kiosks::Nowhere,
+            prefers_own: true,
             spawning: Spawning::Free,
             forwards: 2,
             located_for: HostConfig::default().location_ttl,
@@ -1013,7 +1017,11 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
                 Kiosks::Here => local::host_stateless::<Kiosk, _>(&mut boot, config()),
             },
             stalls: if virtual_kiosks {
-                local::host_virtual::<Stall, _>(&mut boot, config())
+                let placed = HostConfig {
+                    prefer_own_silo: self.prefers_own,
+                    ..config()
+                };
+                local::host_virtual::<Stall, _>(&mut boot, placed)
             } else {
                 Host::nothing()
             },

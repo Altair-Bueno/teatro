@@ -178,6 +178,7 @@ pub use elsewhere::pools::silent_silos_are_sent_no_more_messages_to_a_pool;
 pub use elsewhere::pools::silos_say_which_grains_each_serves_by_itself;
 pub use elsewhere::pools::silos_serving_a_grain_later_are_sent_to;
 pub use elsewhere::pools::silos_use_their_own_pool_even_when_it_is_full;
+pub use elsewhere::sent_on::messages_sent_on_by_a_draining_silo_run_where_they_arrive;
 use fences::activations::FENCE_MARGIN;
 use fences::activations::Gated;
 use fences::activations::QUEUED;
