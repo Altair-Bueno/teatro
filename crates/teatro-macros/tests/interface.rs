@@ -1221,8 +1221,13 @@ impl<T: 'static> Grain for Holding<T> {
 }
 
 impl<T: 'static, C> LocalQuery<Look, C> for Holding<T> {
-    async fn query(&self, Look: Look, _: &mut C) -> Result<u32, NoReply> {
-        Ok(1)
+    fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
+        // The turn keeps the borrow until it ends.
+        let held = ready(&self.0);
+        async move {
+            held.await;
+            Ok(1)
+        }
     }
 }
 
