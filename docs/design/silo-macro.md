@@ -1,6 +1,6 @@
-# `silo!`, one handler trait, and silos that end
+# `silo!` and silos that end
 
-How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 201 to 203 and 217 (two cores) build what is left of it; each stays there until it is built.
+How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 202, 203 and 217 (two cores) build what is left of it; each stays there until it is built.
 
 The owner decided the six points marked **decided**. The rest was settled from [vision.md](../vision.md) and may be changed until it is built.
 
@@ -8,7 +8,7 @@ The owner decided the six points marked **decided**. The rest was settled from [
 
 1. **Decided:** one `silo!` replaces the handwritten struct, `impl Silo` and `routes!`. A message to a grain that the silo does not host still does not compile. (203)
 2. **Decided:** a silo is not leaked. It can be started, stopped and started again, and its memory comes back. (202)
-3. **Decided:** one handler trait and one query trait, written as `async fn` where they await, instead of a `Send` and a local one. (201)
+3. **Decided:** one handler trait and one query trait, written as `async fn` where they await. (built)
 4. **Decided:** a typed reference, the same outside a silo and inside a grain. (built)
 5. **Decided:** much less setup. A lone silo with a persistent channel names a codec and no network, and joining a cluster is one call for each backend. (built)
 6. **Decided:** a capability for blocking work, with a limit. On embassy it runs on the same thread, and its documentation says that this holds up everything there, lease renewals included. (built)
@@ -153,20 +153,15 @@ Each piece lands alone, and `sweep` stays whole after each.
 
 1. The rest of `silo!` over today's engine (203).
 2. The steps of [silo-memory.md](silo-memory.md) (202). The largest and least certain piece.
-3. [What is left of one handler trait](#what-is-left-of-one-handler-trait) (201). It may also come before 2.
 
 The two-core parts work on today's engine; a second silo that gives its memory back needs 202.
 
-**For existing users**, handlers lose `+ Send` and `Local` names go; `Boot`, `routes!` and `Box::leak` give way to `silo!` and stay for silos written by hand; `&'static` silos become a running silo and its clients.
-
-## What is left of one handler trait
-
-**Delete** `Handle`, `Query`, `Dispatch`, `Serve`, `Caller` and the rest of the `Send` family, **then rename** the `Local` traits to the plain names. With the family go the derive `Dispatch`, what teatro-test implements for it, and the tests of teatro-macros that are about it. It touches every crate, so nothing else may be unlanded.
+**For existing users**, `Boot`, `routes!` and `Box::leak` give way to `silo!` and stay for silos written by hand; `&'static` silos become a running silo and its clients.
 
 ## What this rests on
 
 - **Run in a miniature of the engine**, which has no spawner grain, on stable Rust: points 1 to 4 and 6 together, on tokio, on one thread, and on embassy. 200 silos started, used and stopped on each, some with a turn that never ends; the heap did not grow over the last 180.
-- **Run in the real engine:** grains with only the local handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. The virtual ones also set reminders, subscribe to topics and take messages of a persistent channel. A pinned one sends the outcome of a call on with `CallInto`. The engine's own grains, among them those of reminders, topics and channels, have only that trait too.
+- **Run in the real engine:** grains with one handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. The virtual ones also set reminders, subscribe to topics and take messages of a persistent channel. A pinned one sends the outcome of a call on with `CallInto`. The engine's own grains, among them those of reminders, topics and channels, have only that trait too.
 - **Run in the real engine:** two silos on two threads as in the two-core case, over a pair of rings with four slots and the fixed directory. The second was started and drained three times, still leaked, and calls went both ways each time. It knew the other's run from a shared word instead of a greeting, and what is said above of its end was not run. Embassy's channels need room for as many calls as are made at once: with the default of 8, some of a first burst of 64 were refused.
 - **Not run:** the UART, the examples above as written.
 
