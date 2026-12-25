@@ -18,6 +18,7 @@ use teatro::grain::Pinned;
 use teatro::grain::Query;
 use teatro::grain::Stateless;
 use teatro::grain::Virtual;
+use teatro::messaging::Blocking;
 use teatro::messaging::NoReply;
 use teatro::placement::Anywhere;
 use teatro::placement::Worker;
@@ -59,10 +60,10 @@ pub fn most_at_once(hashed: &[Hashed]) -> usize {
     at_each_start.max().unwrap_or(0)
 }
 
-/// Hash on tokio's threads for blocking work, not on the worker thread that
-/// runs this turn: the workers go on running the turns of other grains.
-async fn hash_aside(data: String) -> Result<Hashed, NoReply> {
-    let hashing = tokio::task::spawn_blocking(move || {
+/// Hash in the silo's pool for blocking work, not in this turn: the turns of
+/// other grains go on meanwhile.
+async fn hash_aside<C: Blocking>(cx: &mut C, data: String) -> Result<Hashed, NoReply> {
+    let hashing = cx.blocking(move || {
         let started = Instant::now();
         let digest = slow_hash(&data);
         let finished = Instant::now();
@@ -72,7 +73,7 @@ async fn hash_aside(data: String) -> Result<Hashed, NoReply> {
             finished,
         }
     });
-    // It fails only if the hashing panicked.
+    // An error says that the silo did not run the work, or cannot tell.
     hashing.await.map_err(|_| NoReply)
 }
 
@@ -121,9 +122,9 @@ impl Grain for VirtualHasher {
 
 impl Virtual for VirtualHasher {}
 
-impl<C: Send> Handle<Digest, C> for VirtualHasher {
-    async fn handle(&mut self, msg: Digest, _: &mut C) -> Result<Hashed, NoReply> {
-        hash_aside(msg.data).await
+impl<C: Blocking + Send> Handle<Digest, C> for VirtualHasher {
+    async fn handle(&mut self, msg: Digest, cx: &mut C) -> Result<Hashed, NoReply> {
+        hash_aside(cx, msg.data).await
     }
 }
 
@@ -138,9 +139,9 @@ impl Grain for StatelessHasher {
 
 impl Stateless for StatelessHasher {}
 
-impl<C: Send> Query<Digest, C> for StatelessHasher {
-    async fn query(&self, msg: Digest, _: &mut C) -> Result<Hashed, NoReply> {
-        hash_aside(msg.data).await
+impl<C: Blocking + Send> Query<Digest, C> for StatelessHasher {
+    async fn query(&self, msg: Digest, cx: &mut C) -> Result<Hashed, NoReply> {
+        hash_aside(cx, msg.data).await
     }
 }
 
@@ -157,9 +158,9 @@ impl Grain for PooledHasher {
 // A pool is made of pinned grains: they stay as long as their silo.
 impl Pinned for PooledHasher {}
 
-impl<C: Send> Handle<Digest, C> for PooledHasher {
-    async fn handle(&mut self, msg: Digest, _: &mut C) -> Result<Hashed, NoReply> {
-        hash_aside(msg.data).await
+impl<C: Blocking + Send> Handle<Digest, C> for PooledHasher {
+    async fn handle(&mut self, msg: Digest, cx: &mut C) -> Result<Hashed, NoReply> {
+        hash_aside(cx, msg.data).await
     }
 }
 

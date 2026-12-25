@@ -24,6 +24,7 @@ use hashing::VirtualHasherApi;
 use hashing::most_at_once;
 use hashing::slow_hash;
 use teatro::grain::GrainId;
+use teatro::system::blocking::BlockingApi;
 use teatro::system::spawn::SpawnApi;
 use teatro_silo::binding::SendTask;
 use teatro_silo::cluster::Standalone;
@@ -52,6 +53,8 @@ struct Node {
     binding: Tokio,
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
+    // Runs the hashing of all of them.
+    blocking: Host<BlockingApi, Self>,
     // The three ways of hosting a hasher.
     virtual_hasher: Stored<VirtualHasher, Self>,
     stateless_hashers: Host<StatelessHasherApi, Self>,
@@ -74,6 +77,7 @@ impl Silo for Node {
 
 teatro_silo::routes!(Node {
     SpawnApi<SendTask> => spawner,
+    BlockingApi => blocking,
     stored VirtualHasherApi = VirtualHasher => virtual_hasher,
     StatelessHasherApi => stateless_hashers,
     PooledHasherApi => pooled_hashers,
@@ -89,8 +93,10 @@ async fn main() -> Result<(), Failure> {
         .init();
 
     let cores = available_parallelism()?;
-    // As many members as there are cores: more could not hash any faster.
-    let members: NonZeroUsize = cores;
+    // The silo runs as much blocking work at once as there are cores: more
+    // could not hash any faster. The pooled hasher gets half as many members,
+    // so that its own limit shows.
+    let members = NonZeroUsize::new(cores.get() / 2).unwrap_or(NonZeroUsize::MIN);
 
     let mut boot = Boot::new();
     // A silo lives as long as the program, so it is leaked on purpose.
@@ -98,6 +104,7 @@ async fn main() -> Result<(), Failure> {
         binding: Tokio::current()?,
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
+        blocking: shared::blocking(&mut boot, PoolConfig::builder().members(cores).build()),
         virtual_hasher: shared::host_stored(&mut boot, StoredConfig::default(), MemoryStores),
         stateless_hashers: shared::host_stateless::<StatelessHasher, _>(
             &mut boot,
@@ -120,7 +127,7 @@ async fn main() -> Result<(), Failure> {
         rounds = ROUNDS,
         "one hash"
     );
-    info!(cores, members, "silo started");
+    info!(cores, blocking = cores, members, "silo started");
     info!(hashes = BATCH, "asking each of the three at once");
 
     measure(client, "one virtual grain", ask_virtual).await?;
