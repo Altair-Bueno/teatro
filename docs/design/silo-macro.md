@@ -1,6 +1,6 @@
 # `silo!`, one handler trait, and silos that end
 
-How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 201 to 206, 210, 216 (links with few slots) and 217 (two cores) build it; each stays there until it is built.
+How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 201 to 206, 210 and 217 (two cores) build it; each stays there until it is built.
 
 The owner decided the six points marked **decided**. The rest was settled from [vision.md](../vision.md) and may be changed until it is built.
 
@@ -134,7 +134,7 @@ The transport is the user's. Against `LinkApi` as it is:
 | Framing                | none                                                                             | COBS and a checksum; a damaged frame is dropped and its receipt stays out |
 | The frame              | the buffer moves, if both cores share an allocator and one firmware image        | bytes, encoded whole                                                      |
 
-A link with few slots needs separate ones for requests, for outcomes and for replies. A request or an outcome for a full grain keeps its slot until the grain has room, and the reply that makes that room would wait behind it. In a trial with shared slots, one of 64 calls made at once was answered; with two of four kept for replies, all were. Outcomes were not tried. `LinkApi` is to say so (216).
+A link with few slots needs separate ones for requests, for outcomes and for replies. A request or an outcome for a full grain keeps its slot until the grain has room, and the reply that makes that room would wait behind it. In a trial with shared slots, one of 64 calls made at once was answered; with two of four kept for replies, all were. The page of `teatro::system::link` says so, and the conformance kit has such a link.
 
 Keys and messages are encoded in both. Passing them as values between two cores of one image needs typed doors between silos, which [silo-groups.md](silo-groups.md) plans.
 
