@@ -15,7 +15,7 @@
 //!
 //! The code a macro generates names the crate `::teatro`. A crate that depends
 //! on `teatro-core` alone says `crate = ::teatro_core`: in
-//! `#[interface(..)]`, in `#[message(..)]`, or for the three grain derives in
+//! `#[interface(..)]`, in `#[message(..)]`, or for the two grain derives in
 //! `#[dispatch(..)]`. What `silo!` generates names `::teatro_silo`, unless
 //! `#[silo(crate = ..)]` says otherwise.
 
@@ -474,52 +474,7 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(LocalDispatch, attributes(dispatch))]
 pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
-    dispatch::derive(&input, dispatch::Flavor::Local)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}
-
-/// Implements `Dispatch`: [`LocalDispatch`](macro@LocalDispatch) for handlers
-/// whose futures are `Send`, `Handle` and `Query`.
-///
-/// Silos run [`LocalDispatch`](macro@LocalDispatch) grains on every executor, of
-/// one thread or of several: derive that one.
-///
-/// ```
-/// use teatro::Dispatch;
-/// use teatro::grain::{Grain, Handle};
-/// use teatro::messaging::NoReply;
-/// use teatro::placement::Anywhere;
-///
-/// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
-/// pub trait LampApi {
-///     fn switch(on: bool);
-/// }
-///
-/// #[derive(Default, Dispatch)]
-/// pub struct Lamp(bool);
-///
-/// impl Grain for Lamp {
-///     type Interface = LampApi;
-///     type Error = NoReply;
-/// }
-///
-/// impl<C: Send> Handle<Switch, C> for Lamp {
-///     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
-///         self.0 = on;
-///         Ok(())
-///     }
-/// }
-/// ```
-///
-/// [The module `grain`](../teatro/grain/index.html) tells how a grain is
-/// written. The attributes `#[dispatch(..)]` are those of
-/// [`LocalDispatch`](macro@LocalDispatch), with `Query` and `Handle` for the
-/// local traits.
-#[proc_macro_derive(Dispatch, attributes(dispatch))]
-pub fn derive_dispatch(input: TokenStream) -> TokenStream {
-    let input = parse_macro_input!(input as DeriveInput);
-    dispatch::derive(&input, dispatch::Flavor::Shared)
+    dispatch::derive(&input)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

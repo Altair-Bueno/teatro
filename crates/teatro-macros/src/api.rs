@@ -503,7 +503,7 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
         .then(|| reference::expand(&names, item, args.reference.as_ref(), calls(&entries)));
     let serves: TokenStream = [Turns::Declared, Turns::Reads, Turns::Writes]
         .into_iter()
-        .flat_map(|turns| {
+        .map(|turns| {
             let entries: Vec<Entry> = entries
                 .iter()
                 .cloned()
@@ -512,7 +512,7 @@ pub(crate) fn expand(attr: proc_macro::TokenStream, item: &ItemTrait) -> syn::Re
                     ..entry
                 })
                 .collect();
-            [Flavor::Local, Flavor::Shared].map(|flavor| serve(&names, &entries, flavor, turns))
+            serve(&names, &entries, turns)
         })
         .collect();
 
@@ -693,14 +693,8 @@ fn wire(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Flavor {
-    Local,
-    Shared,
-}
-
 /// Which turns a grain takes the interface's messages in, the marker type
-/// its `Serve` impl is keyed by.
+/// its `LocalServe` impl is keyed by.
 #[derive(Clone, Copy)]
 pub(crate) enum Turns {
     /// Queries as reads, the rest as writes.
@@ -729,14 +723,13 @@ impl Turns {
     }
 }
 
-/// The traits of one flavor and the generics of its `Serve` impl: the
-/// interface's, with a grain `grain`, context `cx` and responder
-/// `responder` bound to what every message needs.
+/// The traits and the generics of the `LocalServe` impl: the interface's,
+/// with a grain `grain`, context `cx` and responder `responder` bound to
+/// what every message needs.
 struct Serving {
     serve: TokenStream,
     handle: TokenStream,
     query: TokenStream,
-    send: Option<TokenStream>,
     generics: Generics,
     grain: Ident,
     cx: Ident,
@@ -744,29 +737,14 @@ struct Serving {
 }
 
 impl Serving {
-    fn new(names: &Names<'_>, entries: &[Entry], flavor: Flavor) -> Self {
+    fn new(names: &Names<'_>, entries: &[Entry]) -> Self {
         let Names {
-            krate,
-            request,
-            generics,
-            phantom,
-            ..
+            krate, generics, ..
         } = names;
         let runtime = quote!(#krate::runtime);
-        let (serve, handle, query, send) = match flavor {
-            Flavor::Local => (
-                quote!(#runtime::LocalServe),
-                quote!(#krate::grain::LocalHandle),
-                quote!(#krate::grain::LocalQuery),
-                None,
-            ),
-            Flavor::Shared => (
-                quote!(#runtime::Serve),
-                quote!(#krate::grain::Handle),
-                quote!(#krate::grain::Query),
-                Some(quote!(+ ::core::marker::Send)),
-            ),
-        };
+        let serve = quote!(#runtime::LocalServe);
+        let handle = quote!(#krate::grain::LocalHandle);
+        let query = quote!(#krate::grain::LocalQuery);
         let mut serving = (*generics).clone();
         let grain = args::fresh("G", &serving);
         serving.params.push(parse_quote!(#grain));
@@ -782,24 +760,10 @@ impl Serving {
             predicates.push(parse_quote!(#grain: #handler<#message, #cx>));
             predicates.push(parse_quote!(#responder: #runtime::Respond<#message>));
         }
-        if let Flavor::Shared = flavor {
-            predicates.push(parse_quote!(#grain: ::core::marker::Send + ::core::marker::Sync));
-            predicates.push(parse_quote!(#cx: ::core::marker::Send));
-            predicates.push(parse_quote!(#responder: ::core::marker::Send));
-            predicates
-                .push(parse_quote!(<#grain as #krate::grain::Grain>::Error: ::core::marker::Send));
-            if phantom.is_some() {
-                let (_, params, _) = generics.split_for_impl();
-                predicates.push(parse_quote!(#request #params: ::core::marker::Send));
-            } else {
-                predicates.push(parse_quote!(for<'mail> #request: ::core::marker::Send));
-            }
-        }
         Self {
             serve,
             handle,
             query,
-            send,
             generics: serving,
             grain,
             cx,
@@ -819,9 +783,9 @@ fn never(names: &Names<'_>, deref: bool) -> Option<TokenStream> {
         .map(|_| quote!(#request::__Phantom(_, never) => match #star never {},))
 }
 
-/// `LocalServe` or `Serve` of the interface, for every grain whose handlers
-/// take each of its messages.
-fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor, turns: Turns) -> TokenStream {
+/// `LocalServe` of the interface, for every grain whose handlers take each
+/// of its messages.
+fn serve(names: &Names<'_>, entries: &[Entry], turns: Turns) -> TokenStream {
     let Names {
         krate,
         interface,
@@ -830,7 +794,7 @@ fn serve(names: &Names<'_>, entries: &[Entry], flavor: Flavor, turns: Turns) -> 
     } = names;
     let runtime = quote!(#krate::runtime);
     let mode = turns.marker(krate);
-    let serving = Serving::new(names, entries, flavor);
+    let serving = Serving::new(names, entries);
     let Serving {
         serve,
         handle,
@@ -922,7 +886,6 @@ fn read_turn(
     let runtime = quote!(#krate::runtime);
     let Serving {
         query,
-        send,
         grain,
         cx,
         responder,
@@ -952,7 +915,7 @@ fn read_turn(
                 _: &mut #responder,
             ) -> impl ::core::future::Future<
                 Output = ::core::result::Result<::core::result::Result<(), #error>, Self::Request>,
-            > #send {
+            > {
                 ::core::future::ready(::core::result::Result::Err(request))
             }
         };

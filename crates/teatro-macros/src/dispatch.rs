@@ -12,15 +12,6 @@ use crate::api::Turns;
 use crate::args;
 use crate::args::Krate;
 
-/// Which of the two dispatch traits to implement.
-#[derive(Clone, Copy)]
-pub(crate) enum Flavor {
-    /// `LocalDispatch`, through `LocalServe`.
-    Local,
-    /// `Dispatch`, through `Serve`.
-    Shared,
-}
-
 /// What `#[dispatch(..)]` says.
 struct Options {
     /// The teatro crate `crate = path` names.
@@ -69,20 +60,20 @@ fn options(input: &DeriveInput) -> syn::Result<Options> {
     })
 }
 
-pub(crate) fn derive(input: &DeriveInput, flavor: Flavor) -> syn::Result<TokenStream> {
+pub(crate) fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
     let Options {
         krate,
         turns,
         reads,
     } = options(input)?;
     let also = interfaces(input)?;
-    let parts = Parts::new(input, flavor, krate.path(), also.as_deref(), turns, reads);
+    let parts = Parts::new(input, krate.path(), also.as_deref(), turns, reads);
     let dispatch = if also.is_some() {
         union(&parts)
     } else {
         single(&parts)
     };
-    let adapters = adapters(input, flavor, &parts);
+    let adapters = adapters(input, &parts);
     Ok(quote! {
         #dispatch
 
@@ -93,20 +84,10 @@ pub(crate) fn derive(input: &DeriveInput, flavor: Flavor) -> syn::Result<TokenSt
 /// The write handler of every message the grain takes as a read whatever
 /// its interface says, for the write turns the interface still asks for:
 /// its query handler.
-fn adapters(input: &DeriveInput, flavor: Flavor, parts: &Parts<'_>) -> TokenStream {
+fn adapters(input: &DeriveInput, parts: &Parts<'_>) -> TokenStream {
     let Parts { krate, reads, .. } = parts;
-    let (handle, query, send) = match flavor {
-        Flavor::Local => (
-            quote!(#krate::grain::LocalHandle),
-            quote!(#krate::grain::LocalQuery),
-            None,
-        ),
-        Flavor::Shared => (
-            quote!(#krate::grain::Handle),
-            quote!(#krate::grain::Query),
-            Some(quote!(+ ::core::marker::Send)),
-        ),
-    };
+    let handle = quote!(#krate::grain::LocalHandle);
+    let query = quote!(#krate::grain::LocalQuery);
     let cx = args::fresh("X", &input.generics);
     let (_, params, _) = input.generics.split_for_impl();
     let grain = &input.ident;
@@ -115,7 +96,7 @@ fn adapters(input: &DeriveInput, flavor: Flavor, parts: &Parts<'_>) -> TokenStre
         generics.params.push(parse_quote!(#cx));
         let predicates = &mut generics.make_where_clause().predicates;
         predicates.push(parse_quote!(#message: #krate::grain::Message));
-        predicates.push(parse_quote!(Self: #query<#message, #cx> #send));
+        predicates.push(parse_quote!(Self: #query<#message, #cx>));
         let (impl_generics, _, bounds) = generics.split_for_impl();
         quote! {
             #[doc(hidden)]
@@ -129,7 +110,7 @@ fn adapters(input: &DeriveInput, flavor: Flavor, parts: &Parts<'_>) -> TokenStre
                         <#message as #krate::grain::Message>::Reply,
                         <Self as #krate::grain::Grain>::Error,
                     >,
-                > #send {
+                > {
                     #query::<#message, #cx>::query(&*self, msg, cx)
                 }
             }
@@ -199,7 +180,6 @@ pub(crate) fn derive_interfaces(input: &DeriveInput) -> syn::Result<TokenStream>
 struct Parts<'a> {
     runtime: TokenStream,
     head: TokenStream,
-    send: Option<TokenStream>,
     error: TokenStream,
     interfaces: Vec<(Type, TokenStream)>,
     /// The messages of the grain's own interface taken as reads whatever
@@ -214,27 +194,15 @@ struct Parts<'a> {
 impl<'a> Parts<'a> {
     fn new(
         input: &DeriveInput,
-        flavor: Flavor,
         krate: &'a Path,
         also: Option<&[Type]>,
         turns: Turns,
         reads: Vec<Type>,
     ) -> Self {
         let runtime = quote!(#krate::runtime);
-        let (dispatch, serve, query, send) = match flavor {
-            Flavor::Local => (
-                quote!(#runtime::LocalDispatch),
-                quote!(#runtime::LocalServe),
-                quote!(#krate::grain::LocalQuery),
-                None,
-            ),
-            Flavor::Shared => (
-                quote!(#runtime::Dispatch),
-                quote!(#runtime::Serve),
-                quote!(#krate::grain::Query),
-                Some(quote!(+ ::core::marker::Send)),
-            ),
-        };
+        let dispatch = quote!(#runtime::LocalDispatch);
+        let serve = quote!(#runtime::LocalServe);
+        let query = quote!(#krate::grain::LocalQuery);
         let mut generics = input.generics.clone();
         let cx = args::fresh("C", &generics);
         generics.params.push(parse_quote!(#cx));
@@ -264,20 +232,6 @@ impl<'a> Parts<'a> {
                     #runtime::Holds<#message>
             ));
         }
-        if let Flavor::Shared = flavor {
-            predicates.push(parse_quote!(Self: ::core::marker::Send + ::core::marker::Sync));
-            predicates.push(parse_quote!(#cx: ::core::marker::Send));
-            predicates.push(parse_quote!(#responder: ::core::marker::Send));
-            let mailbox: Type = if also.is_some() {
-                parse_quote!(<Self as #krate::grain::Interfaces>::Mailbox)
-            } else {
-                parse_quote!(<<Self as #krate::grain::Grain>::Interface as #krate::grain::GrainInterface>::Request)
-            };
-            predicates.push(parse_quote!(#mailbox: ::core::marker::Send));
-            for message in &reads {
-                predicates.push(parse_quote!(#message: ::core::marker::Send));
-            }
-        }
         let (impl_generics, _, bounds) = generics.split_for_impl();
         let (_, params, _) = input.generics.split_for_impl();
         let grain = &input.ident;
@@ -288,7 +242,6 @@ impl<'a> Parts<'a> {
             },
             error: quote!(<Self as #krate::grain::Grain>::Error),
             runtime,
-            send,
             interfaces,
             reads,
             query,
@@ -377,7 +330,6 @@ fn single(parts: &Parts<'_>) -> TokenStream {
     let Parts {
         runtime,
         head,
-        send,
         error,
         krate,
         cx,
@@ -396,7 +348,7 @@ fn single(parts: &Parts<'_>) -> TokenStream {
                 responder: &mut #responder,
             ) -> impl ::core::future::Future<
                 Output = ::core::result::Result<::core::result::Result<(), #error>, #request>,
-            > #send {
+            > {
                 #own::query(self, request, cx, responder)
             }
         }
@@ -430,7 +382,7 @@ fn single(parts: &Parts<'_>) -> TokenStream {
                 request: #request,
                 cx: &mut #cx,
                 responder: &mut #responder,
-            ) -> impl ::core::future::Future<Output = ::core::result::Result<(), #error>> #send {
+            ) -> impl ::core::future::Future<Output = ::core::result::Result<(), #error>> {
                 #own::dispatch(self, request, cx, responder)
             }
 

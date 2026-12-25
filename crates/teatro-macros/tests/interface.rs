@@ -17,11 +17,9 @@ use teatro::Activated;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
 use teatro::LocalDispatch;
@@ -32,7 +30,6 @@ use teatro::Message;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Persistence;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::Worker;
 use teatro::runtime;
@@ -55,7 +52,6 @@ use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
 use teatro::system::Stop;
-use teatro_test::Local;
 use teatro_test::Slot;
 use teatro_test::Stage;
 
@@ -427,50 +423,6 @@ fn read_turns_answer_queries_and_hand_writes_back() {
     assert_eq!(stage.grain().total, 4);
 }
 
-/// A grain for work-stealing executors.
-#[derive(Default, Dispatch)]
-struct Shared(u32);
-
-impl Grain for Shared {
-    type Interface = CounterApi;
-    type Error = NoReply;
-}
-
-impl<M: Message<Reply: Send>, C: Send> Handle<M, C> for Shared
-where
-    CounterApi: teatro::Receives<M>,
-{
-    fn handle(
-        &mut self,
-        _: M,
-        _: &mut C,
-    ) -> impl Future<Output = Result<M::Reply, NoReply>> + Send {
-        ready(Err(NoReply))
-    }
-}
-
-impl<C: Send> Query<Get, C> for Shared {
-    fn query(&self, Get: Get, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
-        ready(Ok(self.0))
-    }
-}
-
-fn assert_send<T: Send>(value: T) -> T {
-    value
-}
-
-#[test]
-fn shared_turns_are_send() {
-    Stage::with(Shared(6), 1)
-        .on(Get)
-        .replies(6)
-        .only_reads()
-        .run::<teatro_test::Shared>();
-    Stage::with(Shared(6), 1)
-        .on(Add { n: 1 })
-        .hands_back::<teatro_test::Shared>();
-}
-
 trait Fruit: 'static {}
 
 enum Apple {}
@@ -526,8 +478,8 @@ trait LookupApi {
     fn look() -> u32;
 }
 
-/// A grain for work-stealing executors that only answers queries.
-#[derive(Default, Dispatch)]
+/// A grain that only answers queries.
+#[derive(Default, LocalDispatch)]
 struct Lookup(u32);
 
 impl Grain for Lookup {
@@ -535,10 +487,14 @@ impl Grain for Lookup {
     type Error = NoReply;
 }
 
-impl<C: Send> Query<Look, C> for Lookup {
-    fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
+impl<C> LocalQuery<Look, C> for Lookup {
+    fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.0))
     }
+}
+
+fn assert_send<T: Send>(value: T) -> T {
+    value
 }
 
 /// A runtime may run any request as a write turn: queries answer there
@@ -554,18 +510,18 @@ fn write_turns_answer_queries_too() {
     assert_eq!(pollster::block_on(local), Ok(()));
     assert_eq!(slot.take::<u32>(), Some(7));
     let mut lookup = Lookup(8);
-    let shared = assert_send(runtime::Dispatch::dispatch(
+    let sent = assert_send(runtime::LocalDispatch::dispatch(
         &mut lookup,
         Look.into(),
         &mut cx,
         &mut slot,
     ));
-    assert_eq!(pollster::block_on(shared), Ok(()));
+    assert_eq!(pollster::block_on(sent), Ok(()));
     assert_eq!(slot.take::<u32>(), Some(8));
 }
 
 #[test]
-fn query_only_interfaces_serve_shared_grains() {
+fn query_only_interfaces_serve_their_grains() {
     Stage::with(Lookup(8), ())
         .on(Look)
         .replies(8)
@@ -1004,7 +960,7 @@ fn accepted_messages_can_be_queries() {
 
 /// Takes the writes of its interface side by side, as a store over a remote
 /// database does.
-#[derive(Default, Dispatch, LocalDispatch)]
+#[derive(Default, LocalDispatch)]
 #[dispatch(reads)]
 struct Remote;
 
@@ -1013,25 +969,9 @@ impl Grain for Remote {
     type Error = NoReply;
 }
 
-impl<C: Send> Query<Add, C> for Remote {
-    fn query(
-        &self,
-        Add { n }: Add,
-        _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
-        ready(Ok(n + 10))
-    }
-}
-
 impl<C> LocalQuery<Add, C> for Remote {
     fn query(&self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(n + 20))
-    }
-}
-
-impl<C: Send> Query<Put<Apple>, C> for Remote {
-    fn query(&self, _: Put<Apple>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
-        ready(Ok(0))
     }
 }
 
@@ -1060,17 +1000,11 @@ impl<C> LocalHandle<Look, C> for Tallied {
 
 #[test]
 fn grains_can_take_every_message_as_a_read_or_a_write() {
-    let mut remote = Stage::with(Remote, ());
-    remote
-        .on(Add { n: 1 })
-        .replies(11)
-        .only_reads()
-        .run::<teatro_test::Shared>();
-    remote
+    Stage::with(Remote, ())
         .on(Add { n: 1 })
         .replies(21)
         .only_reads()
-        .run::<Local>();
+        .run();
 
     Stage::with(Tallied(0), ())
         .on(Look)
@@ -1081,7 +1015,7 @@ fn grains_can_take_every_message_as_a_read_or_a_write() {
 
 /// Counts what is added in write turns, and answers what it holds side by
 /// side, whatever its interface says.
-#[derive(Dispatch, LocalDispatch)]
+#[derive(LocalDispatch)]
 #[dispatch(reads(Put<F>))]
 struct Shelf<F>(u32, PhantomData<fn() -> F>);
 
@@ -1090,26 +1024,9 @@ impl<F: Fruit> Grain for Shelf<F> {
     type Error = NoReply;
 }
 
-impl<F: Fruit, C: Send> Handle<Add, C> for Shelf<F> {
-    fn handle(
-        &mut self,
-        Add { n }: Add,
-        _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
-        self.0 += n;
-        ready(Ok(self.0))
-    }
-}
-
 impl<F: Fruit, C> LocalHandle<Add, C> for Shelf<F> {
     fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += n * 2;
-        ready(Ok(self.0))
-    }
-}
-
-impl<F: Fruit, C: Send> Query<Put<F>, C> for Shelf<F> {
-    fn query(&self, _: Put<F>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
         ready(Ok(self.0))
     }
 }
@@ -1123,26 +1040,12 @@ impl<F: Fruit, C> LocalQuery<Put<F>, C> for Shelf<F> {
 #[test]
 fn grains_can_take_single_messages_as_reads() {
     let mut shelf = Stage::with(Shelf::<Apple>(1, PhantomData), ());
-    shelf
-        .on(Put(PhantomData))
-        .replies(1)
-        .only_reads()
-        .run::<teatro_test::Shared>();
-    shelf
-        .on(Put(PhantomData))
-        .replies(101)
-        .only_reads()
-        .run::<Local>();
+    shelf.on(Put(PhantomData)).replies(101).only_reads().run();
     shelf
         .on(Add { n: 1 })
-        .replies(2)
+        .replies(3)
         .persists(Persistence::Save)
-        .run::<teatro_test::Shared>();
-    shelf
-        .on(Add { n: 1 })
-        .replies(4)
-        .persists(Persistence::Save)
-        .run::<Local>();
+        .run();
 }
 
 #[test]
@@ -1150,10 +1053,8 @@ fn messages_taken_as_reads_are_answered_in_write_turns_too() {
     let mut shelf = Shelf::<Apple>(7, PhantomData);
     let put = || Put::<Apple>(PhantomData);
     let mut waker = Context::from_waker(Waker::noop());
-    let shared = pin!(Handle::handle(&mut shelf, put(), &mut ())).poll(&mut waker);
-    assert_eq!(shared, Poll::Ready(Ok(7)));
-    let local = pin!(LocalHandle::handle(&mut shelf, put(), &mut ())).poll(&mut waker);
-    assert_eq!(local, Poll::Ready(Ok(107)));
+    let handled = pin!(LocalHandle::handle(&mut shelf, put(), &mut ())).poll(&mut waker);
+    assert_eq!(handled, Poll::Ready(Ok(107)));
 }
 
 /// Takes its interface as writes, but for the one message it lists.
@@ -1282,8 +1183,7 @@ trait HandoffApi {
     fn hand(token: Rc<u32>) -> u32;
 }
 
-/// A local grain whose message is not `Send`, so that only its local
-/// dispatch exists.
+/// A grain whose message is not `Send`.
 #[derive(Default, LocalDispatch)]
 struct Holder;
 
@@ -1310,48 +1210,9 @@ fn interfaces_may_take_messages_that_are_not_send() {
         .run();
 }
 
-/// Bound by its `Grain` impl only, as `Basket` is, on work-stealing
-/// executors.
-#[derive(Dispatch)]
-struct SharedBasket<F>(u32, PhantomData<fn() -> F>);
-
-impl<F: Fruit> Grain for SharedBasket<F> {
-    type Interface = BasketApi<F>;
-    type Error = NoReply;
-}
-
-impl<F: Fruit, C: Send> Handle<Add, C> for SharedBasket<F> {
-    fn handle(
-        &mut self,
-        Add { n }: Add,
-        _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
-        self.0 += n;
-        ready(Ok(self.0))
-    }
-}
-
-impl<F: Fruit, C: Send> Handle<Put<F>, C> for SharedBasket<F> {
-    fn handle(
-        &mut self,
-        _: Put<F>,
-        _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
-        self.0 += 1;
-        ready(Ok(self.0))
-    }
-}
-
-#[test]
-fn generic_grains_serve_shared_executors() {
-    Stage::with(SharedBasket::<Apple>(1, PhantomData), ())
-        .on(Add { n: 2 })
-        .replies(3)
-        .run();
-}
-
-/// Shared only when what it holds is, as grains over a silo's channels are.
-#[derive(Dispatch, LocalDispatch)]
+/// Its turns are `Send` only when what it holds is, as those of grains over
+/// a silo's channels are.
+#[derive(LocalDispatch)]
 struct Holding<T>(T);
 
 impl<T: 'static> Grain for Holding<T> {
@@ -1359,27 +1220,27 @@ impl<T: 'static> Grain for Holding<T> {
     type Error = NoReply;
 }
 
-impl<T: Send + Sync + 'static, C: Send> Query<Look, C> for Holding<T> {
-    fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> + Send {
-        ready(Ok(1))
-    }
-}
-
 impl<T: 'static, C> LocalQuery<Look, C> for Holding<T> {
-    fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
-        ready(Ok(2))
+    async fn query(&self, Look: Look, _: &mut C) -> Result<u32, NoReply> {
+        Ok(1)
     }
 }
 
 #[test]
-fn grains_are_shared_only_when_what_they_hold_is() {
-    Stage::with(Holding(0_u8), ())
-        .on(Look)
-        .replies(1)
-        .run::<teatro_test::Shared>();
+fn turns_are_send_when_what_the_grain_holds_is() {
+    let (mut cx, mut slot) = ((), Slot::default());
+    let holding = Holding(0_u8);
+    let turn = assert_send(runtime::LocalDispatch::query(
+        &holding,
+        Look.into(),
+        &mut cx,
+        &mut slot,
+    ));
+    assert!(matches!(pollster::block_on(turn), Ok(Ok(()))));
     Stage::with(Holding(Rc::new(0_u8)), ())
         .on(Look)
-        .replies(2)
+        .replies(1)
+        .only_reads()
         .run();
 }
 

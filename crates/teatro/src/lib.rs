@@ -90,7 +90,6 @@ pub use teatro_core::time;
 pub use teatro_core::wire;
 #[doc(hidden)]
 pub use teatro_core::*;
-pub use teatro_macros::Dispatch;
 pub use teatro_macros::Interfaces;
 pub use teatro_macros::LocalDispatch;
 pub use teatro_macros::Message;
