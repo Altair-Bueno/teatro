@@ -90,6 +90,8 @@ What a backend could do itself, asked for by the owner. Stores, topics, scans, d
 - **16. Test helpers copied per file,** such as `ask` and `network`. Recommended: share one when a third identical copy appears. **Waits:** a third identical copy.
 - **23. teatro-test limits.** Hosted grains and exactly compared messages must be `Send`, a hosted turn must finish in one poll, and generic helpers need long bounds. Recommended: document until a test needs one lifted. **Waits:** a test that needs one of them lifted.
 - **233. CI on GitHub leaves some checks out.** Not there yet: coverage, `test-failover`, `check-matrix`, and a check on current stable. The first two need the split by package of [ci.yml](../.github/workflows/ci.yml), as a runner cannot build the whole workspace. **Waits:** a CI on GitHub that passes and shows how much room its jobs have.
+- **234. No test for router lookups that end with the turn that asks.** Those in teatro-router's `beyond.rs` and in the certificate authenticator expire with that turn since the engine counts its silo. Also, `sourced_topics_need_a_store_that_outlives_the_silo` checks that the silo is refused, but not that nothing was started.
+- **235. An activation dropped before it ran does not report its message as lost.** `Bringing` in teatro-silo's activator never calls `Carried::lose` when it is dropped unrun. Found by reading, and no test shows a loss.
 
 ## History and exploration
 
