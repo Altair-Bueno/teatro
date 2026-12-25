@@ -174,9 +174,9 @@ impl<S: Silo> Answering<S> {
     /// so `within` has to end well before the peer gives up on the answer.
     pub async fn reply(self, within: Duration) -> Option<Replying<S>> {
         let Self {
+            silo,
             reply,
             mut words,
-            silo,
         } = self;
         if reply.is_some() {
             return reply;
