@@ -410,24 +410,24 @@ async fn sleep(millis: u64) {
 type OnFirst<const N: usize> = On<SiloOf<First<N>>>;
 type OnSecond<const N: usize> = On<SiloOf<Second<N>>>;
 
-async fn double<const N: usize>(client: Client<SiloOf<First<N>>>, key: u8, n: u32) -> Option<u32> {
+async fn double<const N: usize>(client: &Client<SiloOf<First<N>>>, key: u8, n: u32) -> Option<u32> {
     client.grain::<WorkApi>(key).double(n).await.ok()
 }
 
-async fn heavy<const N: usize>(client: Client<SiloOf<First<N>>>, key: u8, n: u32) -> Option<u32> {
+async fn heavy<const N: usize>(client: &Client<SiloOf<First<N>>>, key: u8, n: u32) -> Option<u32> {
     client.grain::<WorkApi>(key).heavy(n).await.ok()
 }
 
-async fn step<const N: usize>(client: Client<SiloOf<Second<N>>>, key: u8) -> Option<u32> {
+async fn step<const N: usize>(client: &Client<SiloOf<Second<N>>>, key: u8) -> Option<u32> {
     client.grain::<HomeApi>(key).step().await.ok()
 }
 
-async fn fetch<const N: usize>(client: Client<SiloOf<Second<N>>>, key: u8, n: u32) -> Option<u32> {
+async fn fetch<const N: usize>(client: &Client<SiloOf<Second<N>>>, key: u8, n: u32) -> Option<u32> {
     client.grain::<HomeApi>(key).fetch(n).await.ok()
 }
 
 /// Lets every other task run until the second core answers the first.
-async fn until_up<const N: usize>(client: Client<SiloOf<First<N>>>, rest: impl AsyncFn()) {
+async fn until_up<const N: usize>(client: &Client<SiloOf<First<N>>>, rest: impl AsyncFn()) {
     while double(client, 0, 1).await.is_none() {
         rest().await;
     }
@@ -443,7 +443,7 @@ fn with_both<const N: usize, F>(
         let rings: &'static Rings<Bytes, N> = Box::leak(Box::default());
         let one = On::new(&spawner, first(rings, 100));
         let other = On::new(&spawner, second(rings, 200));
-        until_up(one.client(), async || sleep(1).await).await;
+        until_up(&one.client(), async || sleep(1).await).await;
         test(spawner, rings, one, other).await;
     });
 }
@@ -451,8 +451,8 @@ fn with_both<const N: usize, F>(
 #[test]
 fn calls_cross_both_ways() {
     with_both(|_, _: &'static Rings<_, 2>, first, second| async move {
-        assert_eq!(double(first.client(), 1, 21).await, Some(42));
-        assert_eq!(step(second.client(), 1).await, Some(1));
+        assert_eq!(double(&first.client(), 1, 21).await, Some(42));
+        assert_eq!(step(&second.client(), 1).await, Some(1));
         second.stop().await;
         first.stop().await;
     });
@@ -463,12 +463,12 @@ fn calls_cross_both_ways() {
 fn many_calls_from_both_sides_at_once<const N: usize>() {
     with_both(|_, _: &'static Rings<_, N>, first, second| async move {
         let begun = Instant::now();
-        let client = first.client();
+        let (client, other) = (first.client(), second.client());
         let mut home = client.grain::<HomeApi>(50);
         let key = |n: u32| u8::try_from(n % 7).unwrap();
         let (up, down, gathering) = join3(
-            join_all((0..64).map(|n| heavy(client, key(n), n))),
-            join_all((0..64).map(|n| fetch(second.client(), key(n), n))),
+            join_all((0..64).map(|n| heavy(&client, key(n), n))),
+            join_all((0..64).map(|n| fetch(&other, key(n), n))),
             async { home.gather(12).await },
         )
         .await;
@@ -501,7 +501,7 @@ fn many_calls_cross_rings_of_four_places() {
 fn full_grains_on_both_sides_do_not_hold_up_each_other() {
     with_both(|_, _: &'static Rings<_, 1>, first, second| async move {
         let begun = Instant::now();
-        let (up, down) = (first.client(), second.client());
+        let (up, down) = (&first.client(), &second.client());
         let (called, calling) = join(
             join(
                 join_all((0..16).map(|n| heavy(up, 1, n))),
@@ -529,7 +529,7 @@ fn full_grains_on_both_sides_do_not_hold_up_each_other() {
 #[test]
 fn a_drain_loses_no_reply_that_waits_for_a_busy_core() {
     with_both(|_, _: &'static Rings<_, 1>, first, second| async move {
-        let client = first.client();
+        let client = &first.client();
         let naps = (1..=6).map(|key| async move {
             let napper = GrainId::<WorkApi>::new(key);
             client
@@ -580,11 +580,11 @@ fn a_core_starts_and_stops_three_times() {
         |spawner, rings: &'static Rings<_, 1>, first, second| async move {
             let mut second = second;
             for run in 201..=203 {
-                assert_eq!(heavy(first.client(), 1, 4).await, Some(5));
+                assert_eq!(heavy(&first.client(), 1, 4).await, Some(5));
                 second.stop().await;
-                assert_eq!(heavy(first.client(), 1, 4).await, None);
+                assert_eq!(heavy(&first.client(), 1, 4).await, None);
                 second = On::new(&spawner, self::second(rings, run));
-                until_up(first.client(), async || sleep(1).await).await;
+                until_up(&first.client(), async || sleep(1).await).await;
             }
             second.stop().await;
             first.stop().await;
@@ -603,13 +603,13 @@ fn a_core_that_was_reset_starts_again() {
                 if told {
                     rings.gone(address(Core::Second, 200)).await;
                     sleep(1).await;
-                    assert_eq!(double(first.client(), 1, 4).await, None);
+                    assert_eq!(double(&first.client(), 1, 4).await, None);
                 }
                 let again = On::new(&spawner, self::second(rings, 201));
                 sleep(5).await;
                 rings.gone(address(Core::Second, 200)).await;
                 sleep(5).await;
-                assert_eq!(double(first.client(), 1, 4).await, Some(8));
+                assert_eq!(double(&first.client(), 1, 4).await, Some(8));
                 again.stop().await;
                 first.stop().await;
             },
@@ -625,7 +625,7 @@ fn a_run_that_is_dropped_says_so() {
         second.order(Order::Drop);
         sleep(1).await;
         let begun = Instant::now();
-        assert_eq!(double(first.client(), 1, 4).await, None);
+        assert_eq!(double(&first.client(), 1, 4).await, None);
         assert!(begun.elapsed() < SOON, "the call was sent all the same");
         first.stop().await;
     });
@@ -765,8 +765,8 @@ fn silos_on_two_threads_start_and_stop() {
     run_here(first_with(&RINGS, 1, config), async |client| {
         for run in 1..=3 {
             ON.send(Some(run)).await;
-            until_up(client, pause).await;
-            let asked = (0..48).map(|n| heavy(client, u8::try_from(n % 7).unwrap(), n));
+            until_up(&client, pause).await;
+            let asked = (0..48).map(|n| heavy(&client, u8::try_from(n % 7).unwrap(), n));
             let expected: Vec<_> = (1..=48).map(Some).collect();
             assert_eq!(join_all(asked).await, expected);
             OFF.send(()).await;

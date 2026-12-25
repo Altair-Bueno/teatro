@@ -41,7 +41,6 @@ use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro_postcard::Postcard;
 use teatro_silo::Boot;
-use teatro_silo::Client;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
@@ -232,15 +231,15 @@ async fn a_grain_is_saved_under_the_key_of_the_activation() {
     let test = async move {
         let (asked, mut heard) = unbounded_channel();
         let mut boot = Boot::new();
-        let office: &'static Office = Box::leak(Box::new(Office {
+        let office = Office {
             binding,
             config: SiloConfig::default(),
             spawner: local::spawner(&mut boot, HostConfig::default()),
             desks: local::host_virtual::<Desk, _>(&mut boot, HostConfig::default()),
             shelf: local::pin_all(&mut boot, HostConfig::default(), Shelf(asked)),
-        }));
-        let _running = boot.start(office).unwrap();
-        let client = Client::new(office);
+        };
+        let running = boot.start(office).unwrap();
+        let client = running.client();
         let [first, other] =
             ["Desk", "desk"].map(|name| GrainId::<DeskApi>::new(Name(name.into())));
         let (save, clear) = (End { cleared: false }, End { cleared: true });

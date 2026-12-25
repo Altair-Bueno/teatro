@@ -119,7 +119,7 @@ pub(super) async fn log_in(
         Some((name, hash)) => (Some(name), hash),
         None => (None, decoy),
     };
-    let right = verify(client, password, hash).await?;
+    let right = verify(client.clone(), password, hash).await?;
     let Some(name) = name.filter(|_| right) else {
         // Without the name typed, as people type passwords there.
         info!("login refused");
@@ -145,7 +145,7 @@ pub(super) async fn register(
         let why = "A password has at least 8 characters.";
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, why);
     }
-    let password = hash(client, password).await?;
+    let password = hash(client.clone(), password).await?;
     let mut user = client.grain::<UserApi>(&*name);
     // The user is saved when it answers, and only then does a session open.
     if !user.register(password).await? {

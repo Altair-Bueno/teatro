@@ -251,6 +251,7 @@ use teatro_silo::LocalTask;
 use teatro_silo::Membership;
 use teatro_silo::Seed;
 use teatro_silo::Silo;
+use teatro_silo::SiloHandle;
 use teatro_silo::fixed::FixedDirectory;
 
 use crate::CAPACITY;
@@ -556,17 +557,12 @@ type Answering = Pin<Box<dyn Future<Output = (Arrival, Result<(), Declined>)>>>;
 /// protocol are compiled once for a buffer and not again for each silo.
 trait Ashore<B> {
     fn time(&self) -> Duration;
-    fn sleep(&'static self, until: Duration) -> LocalTask;
-    fn hand_in(
-        &'static self,
-        from: Address,
-        arrival: Arrival,
-        frame: Frame<B, Address>,
-    ) -> Answering;
-    fn settle(&'static self, to: Address, kept: Kept<B>, fate: Fate) -> LocalTask;
+    fn sleep(&self, until: Duration) -> LocalTask;
+    fn hand_in(&self, from: Address, arrival: Arrival, frame: Frame<B, Address>) -> Answering;
+    fn settle(&self, to: Address, kept: Kept<B>, fate: Fate) -> LocalTask;
 }
 
-impl<B: 'static, S> Ashore<B> for S
+impl<B: 'static, S> Ashore<B> for SiloHandle<S>
 where
     S: Silo<Cluster: Cluster<Buffer = B, Peer = Address>>,
 {
@@ -574,21 +570,17 @@ where
         self.binding().now()
     }
 
-    fn sleep(&'static self, until: Duration) -> LocalTask {
-        Box::pin(self.binding().sleep_until(until))
+    fn sleep(&self, until: Duration) -> LocalTask {
+        let silo = self.clone();
+        Box::pin(async move { silo.binding().sleep_until(until).await })
     }
 
-    fn hand_in(
-        &'static self,
-        from: Address,
-        arrival: Arrival,
-        frame: Frame<B, Address>,
-    ) -> Answering {
-        let taking = Client::new(self).receive_local(from, frame);
-        Box::pin(async move { (arrival, taking.await) })
+    fn hand_in(&self, from: Address, arrival: Arrival, frame: Frame<B, Address>) -> Answering {
+        let client = Client::new(self);
+        Box::pin(async move { (arrival, client.receive_local(from, frame).await) })
     }
 
-    fn settle(&'static self, to: Address, kept: Kept<B>, fate: Fate) -> LocalTask {
+    fn settle(&self, to: Address, kept: Kept<B>, fate: Fate) -> LocalTask {
         let Kept { frame, at } = kept;
         let elapsed = self.time().saturating_sub(at);
         let client = Client::new(self);
@@ -601,7 +593,7 @@ where
 /// The rings and the silo as one poll of the task sees them. What is not there
 /// yet wakes the task once it is.
 struct Shore<'a, 'cx, B: 'static, const N: usize> {
-    silo: &'static dyn Ashore<B>,
+    silo: &'a dyn Ashore<B>,
     other: Core,
     now: Duration,
     written: &'static Direction<B, N>,
@@ -710,7 +702,8 @@ where
 {
     fn run(self, silo: Accompanied<S>) -> <Local as Flavor>::Boxed<CompanionResult> {
         Box::pin(async move {
-            self.carry(silo.silo(), pin!(silo.drained())).await;
+            let ashore = silo.silo().clone();
+            self.carry(&ashore, pin!(silo.drained())).await;
             Ok(())
         })
     }
@@ -720,7 +713,7 @@ impl<B: Clone + 'static, const N: usize> RingTask<B, N> {
     /// Carry frames for `silo` until it `drained` and what is under way is
     /// done. Nothing here waits for a grain or for the other core: what does is
     /// a future of its own, or a frame or receipt in a queue.
-    async fn carry(self, silo: &'static dyn Ashore<B>, drained: Pin<&mut dyn Future<Output = ()>>) {
+    async fn carry(self, silo: &dyn Ashore<B>, drained: Pin<&mut dyn Future<Output = ()>>) {
         let Self {
             rings,
             me,

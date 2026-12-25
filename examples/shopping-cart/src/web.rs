@@ -56,7 +56,7 @@ struct App {
 /// When the system gives no random bytes, or hashing them fails or the pool for
 /// it does not do it.
 pub async fn router(client: Grains) -> Result<Router, Box<dyn Error + Send + Sync>> {
-    let decoy = account::decoy(client).await?;
+    let decoy = account::decoy(client.clone()).await?;
     Ok(Router::new()
         .route("/", get(shop))
         .route("/cart", get(cart))

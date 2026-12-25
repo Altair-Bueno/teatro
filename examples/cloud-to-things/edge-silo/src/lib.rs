@@ -290,7 +290,7 @@ impl EdgeSilo {
 
     /// A client of the silo, reaching the grains of its devices.
     #[must_use]
-    pub const fn client(&self) -> Client<SiloOf<Edge>> {
+    pub fn client(&self) -> Client<SiloOf<Edge>> {
         self.running.client()
     }
 

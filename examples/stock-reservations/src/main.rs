@@ -118,7 +118,7 @@ async fn main() -> Result<(), Failure> {
     };
     let running = node.start(Tokio::current()?)?;
 
-    let ran = run(running.client(), &args).await;
+    let ran = run(&running.client(), &args).await;
 
     let drained = running.drain(DrainConfig::default()).await;
     ran?;
@@ -131,7 +131,7 @@ async fn main() -> Result<(), Failure> {
 
 // Send the orders asked for, wait for the silo to work through them and check
 // the books.
-async fn run(client: Client<SiloOf<Node>>, args: &Args) -> Result<(), Failure> {
+async fn run(client: &Client<SiloOf<Node>>, args: &Args) -> Result<(), Failure> {
     // One byte for each order the channel said `Ok` to, so that the next run
     // knows how many there must be.
     let notes = Path::new(DATA).join("sent");
@@ -170,7 +170,7 @@ fn product_of(order: u32) -> &'static str {
 }
 
 /// Send `orders` orders, noting each one that was taken.
-async fn send(client: Client<SiloOf<Node>>, orders: u32, notes: &Path) -> Result<(), Failure> {
+async fn send(client: &Client<SiloOf<Node>>, orders: u32, notes: &Path) -> Result<(), Failure> {
     let mut notes = File::create(notes)?;
     for order in 1..=orders {
         let units = units_of(order);
@@ -188,7 +188,7 @@ async fn send(client: Client<SiloOf<Node>>, orders: u32, notes: &Path) -> Result
 /// Report how far the silo is until the channel holds nothing more, and
 /// return the books.
 async fn follow(
-    client: Client<SiloOf<Node>>,
+    client: &Client<SiloOf<Node>>,
     sent: u32,
     crash_after: Option<usize>,
 ) -> Result<Vec<Ledger>, Failure> {
@@ -214,7 +214,7 @@ async fn follow(
 }
 
 /// How many messages the channel's log still holds.
-async fn waiting(client: Client<SiloOf<Node>>) -> Result<usize, Failure> {
+async fn waiting(client: &Client<SiloOf<Node>>) -> Result<usize, Failure> {
     // One line for each grain that has messages waiting.
     let lines = Lines {
         after: None,
@@ -226,7 +226,7 @@ async fn waiting(client: Client<SiloOf<Node>>) -> Result<usize, Failure> {
 }
 
 /// The books of each product, in the order of `PRODUCTS`.
-async fn books(client: Client<SiloOf<Node>>) -> Result<Vec<Ledger>, Failure> {
+async fn books(client: &Client<SiloOf<Node>>) -> Result<Vec<Ledger>, Failure> {
     // Every grain is asked before any is awaited, as each answers only between
     // two attempts.
     let mut asked = Vec::new();

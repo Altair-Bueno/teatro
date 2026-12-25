@@ -143,9 +143,9 @@ async fn run(
 }
 
 /// Run one command of the user `acting`: what to answer, or a break to stop.
-async fn command(
-    client: &Client<SiloOf<Node>>,
-    acting: &mut Option<UserRef<Client<SiloOf<Node>>>>,
+async fn command<'c>(
+    client: &'c Client<SiloOf<Node>>,
+    acting: &mut Option<UserRef<&'c Client<SiloOf<Node>>>>,
     input: &str,
 ) -> Result<ControlFlow<(), String>, Failure> {
     let (command, rest) = split(input);

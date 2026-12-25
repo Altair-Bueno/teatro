@@ -47,7 +47,7 @@ pub async fn run(binding: Embassy) -> Result<(), Box<dyn Error>> {
     };
     let running = node.start(binding)?;
 
-    let greeted = greet(running.client()).await;
+    let greeted = greet(&running.client()).await;
 
     let drained = running.drain(DrainConfig::default()).await;
     greeted?;
@@ -59,7 +59,7 @@ pub async fn run(binding: Embassy) -> Result<(), Box<dyn Error>> {
 }
 
 // Greet some grains, and ask them how often they were greeted.
-async fn greet(client: Client<SiloOf<Node>>) -> Result<(), Box<dyn Error>> {
+async fn greet(client: &Client<SiloOf<Node>>) -> Result<(), Box<dyn Error>> {
     for name in ["Alice", "Bob"] {
         let greeting = client.grain::<HelloApi>(name).greet().await?;
         info!(name, greeting, "greeted");

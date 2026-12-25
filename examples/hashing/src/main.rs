@@ -84,7 +84,7 @@ async fn main() -> Result<(), Failure> {
     );
     info!(cores, blocking = cores, members, "silo started");
 
-    let ran = run(running.client()).await;
+    let ran = run(&running.client()).await;
 
     let drained = running.drain(DrainConfig::default()).await;
     ran?;
@@ -96,7 +96,7 @@ async fn main() -> Result<(), Failure> {
 }
 
 // Send the batch to each of the three hashers in turn.
-async fn run(client: Client<SiloOf<Node>>) -> Result<(), Failure> {
+async fn run(client: &Client<SiloOf<Node>>) -> Result<(), Failure> {
     info!(hashes = BATCH, "asking each of the three at once");
     measure(client, "one virtual grain", ask_virtual).await?;
     measure(client, "stateless grains", ask_stateless).await?;
@@ -120,7 +120,7 @@ async fn ask(client: Client<SiloOf<Node>>, data: String) -> Result<Hashed, Failu
 // Send the batch through `ask`, keep asking the small grain until every hash
 // is back, and log what was measured.
 async fn measure<F>(
-    client: Client<SiloOf<Node>>,
+    client: &Client<SiloOf<Node>>,
     label: &str,
     ask: impl Fn(Client<SiloOf<Node>>, String) -> F,
 ) -> Result<(), Failure>
@@ -130,7 +130,7 @@ where
     let started = Instant::now();
     let mut requests = JoinSet::new();
     for number in 0..BATCH {
-        requests.spawn(ask(client, format!("message {number}")));
+        requests.spawn(ask(client.clone(), format!("message {number}")));
     }
 
     // The next question follows each answer at once, with no timer in

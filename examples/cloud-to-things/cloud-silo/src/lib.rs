@@ -339,7 +339,7 @@ impl CloudSilo {
     /// A client of the silo, reaching every grain of the cluster and of its
     /// edges.
     #[must_use]
-    pub const fn client(&self) -> Client<SiloOf<Cloud>> {
+    pub fn client(&self) -> Client<SiloOf<Cloud>> {
         self.running.client()
     }
 
@@ -397,7 +397,7 @@ impl CloudSilo {
         // In this order, or a session could be opened by the old rights. All of
         // them, as an earlier change may have failed to tell its own.
         let silo = self.running.handle();
-        reauthenticate::<Publishers, _>(silo, &self.router, Reauthenticate::Everyone)
+        reauthenticate::<Publishers, _>(&silo, &self.router, Reauthenticate::Everyone)
             .await
             .map_err(|_unanswered| "not every session heard of it")
     }

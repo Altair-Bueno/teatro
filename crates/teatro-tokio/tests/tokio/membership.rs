@@ -490,12 +490,13 @@ async fn a_field_over_a_grain_link_has_it_listen_for_its_grains() {
     };
     let running = finder.start(Tokio::current().unwrap()).unwrap();
     // A `remote` field sends over the link too.
-    assert!(Route::<FarApi>::grain_link(running.handle()).is_some());
+    assert!(<_ as Route<FarApi>>::grain_link(&*running.handle()).is_some());
+    let client = &running.client();
 
-    assert_eq!(add(running.client(), 1).await, Ok(1));
+    assert_eq!(add(client, 1).await, Ok(1));
     let counters = Fingerprint::interface::<CounterApi>();
     assert_eq!(listens.recv().await, Some(counters));
-    let mut order = running.client().grain::<OrderApi>(1_u8);
+    let mut order = client.grain::<OrderApi>(1_u8);
     assert_eq!(order.paid().await, Ok(0));
     let orders = Fingerprint::interface::<OrderApi>();
     assert_eq!(listens.recv().await, Some(orders));
