@@ -4,11 +4,9 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 ## API and examples
 
-Wanted by the owner, and done before items 31 and 179. Items 202 and 203 get one design, which the owner judges before any of it is built.
+Wanted by the owner, and done before items 31 and 179. The owner judges the design of item 202 before any of it is built.
 
 - **202. A stopped silo keeps its memory.** `Running::stop` ends a silo's tasks, but the engine takes the silo as `&'static`, so it stays allocated, and starting another leaks one more: 11,300 bytes for each restart of a silo of a few grains on embassy on a 64-bit host, and 16,180 with every feature of the workspace. A silo is to give its memory back, as for a second silo on the performance core of a microcontroller that runs only while the device is active. The plan, and where the bytes are, is in [design/silo-memory.md](design/silo-memory.md).
-- **203. `silo!` does not write every silo.** Left: the examples and the pages that teach a silo are to move to the macro, best together with items 222 and 224, which change the same examples. And a silo is still written by hand when it replaces the hooks for distributed traces, or routes an interface over a link that finds grains by name (`over` in `routes!`). A silo can still be put together without the macro.
-- **224. The shopping cart hashes passwords with hardly a limit.** `web/account.rs` runs each hash on tokio's `spawn_blocking`, so only tokio's limit of 512 blocking threads bounds how many run at once, each with the memory that Argon2 takes. The silo is to host a pool with `shared::blocking` and a limit that suits hashing, and the web handlers are to use `Client::blocking`.
 
 ## Delivery, drains and fences
 
@@ -67,7 +65,6 @@ Wanted by the owner, and done before items 31 and 179. Items 202 and 203 get one
 - **19. Limits of the topic and stored-grain bundles.** A topic takes at most eight subscriber types, a bundle always hosts its own store, and `Stores` and `Stored` are one letter apart. Recommended: a `host_stored` variant taking an existing store host, when needed. **Waits:** a bundle that must share a store.
 - **43. An allocator passed to the silo.** Parked until `allocator_ext` is stable, since today it would pay off only on embedded targets and platforms should behave alike. **Waits:** a stable `allocator_ext`.
 - **221. A pasted command can hold up what the examples' prompt prints.** rustyline takes keys that are waiting before a message from its external printer, which has room for one. A message that arrives during such a line is printed late, or not at all if the next line quits, and a second one blocks the task that prints, and with it the program. Found by reading. **Waits:** someone who sees it.
-- **222. Most examples end without a drain when something fails.** An error before the drain, such as a call without a reply or, in chat-room, input that cannot be read, leaves `main` through `?`. The silos of cloud-to-things drain first and then return the error, and the other examples are to do the same. Best with items 202 and 203, which change the same lines.
 
 - **190. The generated documentation is hard to find one's way in.** Reported by the owner. What `cargo doc` shows is to follow the documentation guide of the `effective-rust` skill and to read like that of tokio. Left: the old names that crate roots keep hidden are to go, and the lint and the check that keep the pages so are to be added. The design is [design/public-docs.md](design/public-docs.md).
 - **225. Simplifications held back, as open branches change the same lines.** Can be done now: one helper that makes the activator of the models (`hired` in teatro-silo `activator/model.rs`, and `model/drains.rs` and `model/outcomes.rs`, whose `ended` and `over` are also the same function), and in `turn` of `delivery/place.rs`, which branches three times on `offered`, one tuple of rider, state and load. After item 202: `Backlog` in `backlog.rs` is to hold one `Sight` instead of its fields one by one.

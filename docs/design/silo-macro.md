@@ -1,12 +1,12 @@
 # `silo!` and silos that end
 
-How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 202 and 203 build what is left of it; each stays there until it is built.
+How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog item 202 builds what is left of it; it stays there until it is built.
 
 The owner decided the six points marked **decided**. The rest was settled from [vision.md](../vision.md) and may be changed until it is built.
 
 ## What was decided
 
-1. **Decided:** one `silo!` replaces the handwritten struct, `impl Silo` and `routes!`. A message to a grain that the silo does not host still does not compile. (203)
+1. **Decided:** one `silo!` replaces the handwritten struct, `impl Silo` and `routes!`. A message to a grain that the silo does not host still does not compile. (built)
 2. **Decided:** a silo is not leaked. It can be started, stopped and started again, and its memory comes back. (202)
 3. **Decided:** one handler trait and one query trait, written as `async fn` where they await. (built)
 4. **Decided:** a typed reference, the same outside a silo and inside a grain. (built)
@@ -120,14 +120,11 @@ Built (210): see "The reply to a call may travel in the transport's own answer t
 
 ## Order of work
 
-Each piece lands alone, and `sweep` stays whole after each.
-
-1. The rest of `silo!` over today's engine (203).
-2. The steps of [silo-memory.md](silo-memory.md) (202). The largest and least certain piece.
+What is left are the steps of [silo-memory.md](silo-memory.md) (202), the largest and least certain piece. Each lands alone, and `sweep` stays whole after each.
 
 On today's engine a silo that starts again and again, as one of two cores does, needs 202 to give all its memory back.
 
-**For existing users**, `Boot`, `routes!` and `Box::leak` give way to `silo!` and stay for silos written by hand; `&'static` silos become a running silo and its clients.
+**For existing users**, `Box::leak` goes with 202, and what serves a silo from outside then takes a handle instead of a `&'static` silo.
 
 ## What this rests on
 

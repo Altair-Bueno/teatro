@@ -29,7 +29,7 @@ Rejected: a weak `Client`, which costs an upgrade for each call and a new error;
 
 ## Code outside a grain
 
-`Running` and `Cx` each get a method that gives an owned, strong handle; `Running::handle` and `Cx::share_silo` are proposed names. What serves a silo from outside takes such a handle, where it takes `&'static S` today:
+`Running::handle`, which lends the leaked silo so far, is to give an owned, strong handle, and `Cx` gets a method that does the same; `Cx::share_silo` is a proposed name. What serves a silo from outside takes such a handle, where it takes `&'static S` today:
 
 - `serve` and `serve_local` of `Listener` in teatro-tonic.
 - `serve` and `serve_local` of `NatsListener` and of the topic `HandOut`, and `Upkeep::run`, in teatro-nats.
@@ -59,5 +59,5 @@ Nothing else in `teatro-silo` runs beside steps 1 and 2. Each step compiles alon
 1. A type for the handle in fields and jobs, `Clone` but not `Copy`, that holds the `&'static S` for now and still gives it out where later steps need it, so that the compiler names every place that copied one; and readers that take `&S`. `Client` stops being `Copy` here.
 2. A `Cx` for each activation, a lending `cx.silo()` and `Cx::share_silo`, which hands out the `&'static S` for now, with the router, NATS and tonic crates adapted, and every other caller of `cx.silo()`. Try one crate first, for about an hour, and stop if handlers get noticeably worse to write. The trial also tries a reference of `Client::grain` that borrows the client.
 3. An alias for what waits in a queue, with an upgrade that always succeeds so far.
-4. `Ref` and `Weak` on `Binding`, the types switched, `Running::handle` added, what [serves a silo from outside](#code-outside-a-grain) taking a handle, `start` by value and the `Box::leak`s gone. Tests count the silo's drop after a clean stop, after one cut short with room still taken, with a client left, where the drop waits for the client, and after 100 restarts, where the bound of `silo_memory` becomes zero.
+4. `Ref` and `Weak` on `Binding`, the types switched, `Running::handle` returning that handle, what [serves a silo from outside](#code-outside-a-grain) taking a handle, `start` by value and the `Box::leak`s gone. Tests count the silo's drop after a clean stop, after one cut short with room still taken, with a client left, where the drop waits for the client, and after 100 restarts, where the bound of `silo_memory` becomes zero.
 5. The documents, the rustdoc of `Silo` and of teatro-embassy on leaking and `static` cells among them.
