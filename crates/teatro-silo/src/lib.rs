@@ -127,6 +127,7 @@
 //! | keep messages through a crash                              | [`channel`]                   |
 //! | set the clock that reminders wait on                       | [`clock`]                     |
 //! | join silos into a cluster                                  | [`cluster`]                   |
+//! | share out grains between two silos for good              | [`fixed`]                     |
 //! | write a binding for another executor                       | [`binding`]                   |
 //! | give a silo in a cluster its secret                        | [`seed`]                      |
 //! | trace messages                                             | [`trace`]                     |
@@ -165,6 +166,7 @@ mod context;
 mod crash;
 mod delivery;
 mod driver;
+pub mod fixed;
 mod flavor;
 mod growing;
 mod held_back;
