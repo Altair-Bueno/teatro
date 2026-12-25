@@ -47,6 +47,7 @@ use teatro_silo::binding::Flavor;
 use teatro_silo::binding::SpawnLocal;
 use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
+use teatro_silo::lifecycle::NotStarted;
 use teatro_silo::part;
 use teatro_silo::part::Blocking;
 use teatro_silo::part::Clock;
@@ -362,7 +363,10 @@ impl<G: teatro::Virtual, C> LocalHandle<Scan<G>, C> for Unsearched<G> {
 
 /// A part of the test's own that opens the clock.
 #[derive(Debug)]
-struct Ticking;
+struct Ticking {
+    /// Whether the drains of the silo ask it.
+    asked: bool,
+}
 
 impl<S: Silo, F: Flavor> Part<S, F> for Ticking
 where
@@ -372,7 +376,11 @@ where
     type Hosted = <Clock as Part<S, F>>::Hosted;
 
     fn open(self, boot: &mut Boot<S>) -> Self::Hosted {
-        Part::<S, F>::open(Clock::default(), boot)
+        if self.asked {
+            Part::<S, F>::open(Clock::default(), boot)
+        } else {
+            Part::<S, F>::open(Clock::default(), &mut Boot::new())
+        }
     }
 }
 
@@ -420,7 +428,7 @@ teatro_silo::silo! {
 macro_rules! filled {
     ($silo:ident, $tell:ident) => {
         $silo {
-            clock: Ticking,
+            clock: Ticking { asked: true },
             listeners: Stored::new(MemoryStores),
             dimming: Reminders::new(MemoryStores),
             chatter: part::Topic::new(MemoryStores),
@@ -471,6 +479,18 @@ async fn a_silo_has_topics_reminders_and_a_clock() {
     let running = house.start(Tokio::current().unwrap()).unwrap();
     exercise!(running.client(), told);
     assert!(running.drain(DrainConfig::default()).await.is_clean());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silo_with_reminders_whose_drains_ask_no_clock_does_not_start() {
+    let (tell, _told) = mpsc::channel();
+    let house = House {
+        clock: Ticking { asked: false },
+        ..filled!(House, tell)
+    };
+    let interface = "described.listener";
+    let refused = house.start(Tokio::current().unwrap()).err();
+    assert_eq!(refused, Some(NotStarted::UndrainedClock { interface }));
 }
 
 #[tokio::test(start_paused = true)]
