@@ -21,16 +21,16 @@ use futures_util::future::select;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalCallInto;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Receives;
 use teatro::Refusal;
 use teatro::SiloOnly;
@@ -328,7 +328,7 @@ duplicate! {
         [Bin]   [BinApi];
     ]
     /// A grain that tells the test of its turns.
-    #[derive(Debug, Default, teatro::LocalDispatch)]
+    #[derive(Debug, Default, teatro::Dispatch)]
     pub struct Keeper;
 
     impl Grain for Keeper {
@@ -338,7 +338,7 @@ duplicate! {
 
     impl Pinned for Keeper {}
 
-    impl<B: Binding> LocalHandle<Arrived, Cx<Depot<B>, Api>> for Keeper {
+    impl<B: Binding> Handle<Arrived, Cx<Depot<B>, Api>> for Keeper {
         fn handle(
             &mut self,
             Arrived(context, item): Arrived,
@@ -357,7 +357,7 @@ duplicate! {
         [Bin]   [BinApi];
         [Stall] [StallApi];
     ]
-    impl<B: Binding> LocalHandle<Stow, Cx<Depot<B>, Api>> for Keeper {
+    impl<B: Binding> Handle<Stow, Cx<Depot<B>, Api>> for Keeper {
         fn handle(
             &mut self,
             Stow(item): Stow,
@@ -368,7 +368,7 @@ duplicate! {
         }
     }
 
-    impl<B: Binding> LocalHandle<Stowed, Cx<Depot<B>, Api>> for Keeper {
+    impl<B: Binding> Handle<Stowed, Cx<Depot<B>, Api>> for Keeper {
         fn handle(
             &mut self,
             Stowed(stowed): Stowed,
@@ -379,7 +379,7 @@ duplicate! {
         }
     }
 
-    impl<B: Binding> LocalHandle<Hurry, Cx<Depot<B>, Api>> for Keeper {
+    impl<B: Binding> Handle<Hurry, Cx<Depot<B>, Api>> for Keeper {
         fn handle(
             &mut self,
             Hurry(item): Hurry,
@@ -390,7 +390,7 @@ duplicate! {
         }
     }
 
-    impl<B: Binding> LocalHandle<Occupy, Cx<Depot<B>, Api>> for Keeper {
+    impl<B: Binding> Handle<Occupy, Cx<Depot<B>, Api>> for Keeper {
         async fn handle(
             &mut self,
             Occupy: Occupy,
@@ -403,7 +403,7 @@ duplicate! {
 }
 
 /// A stateless grain that tells the test of its turns.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub struct Kiosk;
 
 impl Grain for Kiosk {
@@ -413,7 +413,7 @@ impl Grain for Kiosk {
 
 impl Stateless for Kiosk {}
 
-impl<B: Binding> LocalQuery<Stow, Cx<Depot<B>, KioskApi>> for Kiosk {
+impl<B: Binding> Query<Stow, Cx<Depot<B>, KioskApi>> for Kiosk {
     fn query(
         &self,
         Stow(item): Stow,
@@ -424,7 +424,7 @@ impl<B: Binding> LocalQuery<Stow, Cx<Depot<B>, KioskApi>> for Kiosk {
     }
 }
 
-impl<B: Binding> LocalQuery<Stowed, Cx<Depot<B>, KioskApi>> for Kiosk {
+impl<B: Binding> Query<Stowed, Cx<Depot<B>, KioskApi>> for Kiosk {
     fn query(
         &self,
         Stowed(stowed): Stowed,
@@ -435,7 +435,7 @@ impl<B: Binding> LocalQuery<Stowed, Cx<Depot<B>, KioskApi>> for Kiosk {
     }
 }
 
-impl<B: Binding> LocalQuery<Hurry, Cx<Depot<B>, KioskApi>> for Kiosk {
+impl<B: Binding> Query<Hurry, Cx<Depot<B>, KioskApi>> for Kiosk {
     fn query(
         &self,
         Hurry(item): Hurry,
@@ -446,7 +446,7 @@ impl<B: Binding> LocalQuery<Hurry, Cx<Depot<B>, KioskApi>> for Kiosk {
     }
 }
 
-impl<B: Binding> LocalQuery<Linger, Cx<Depot<B>, KioskApi>> for Kiosk {
+impl<B: Binding> Query<Linger, Cx<Depot<B>, KioskApi>> for Kiosk {
     fn query(
         &self,
         Linger(item): Linger,
@@ -457,7 +457,7 @@ impl<B: Binding> LocalQuery<Linger, Cx<Depot<B>, KioskApi>> for Kiosk {
     }
 }
 
-impl<B: Binding> LocalQuery<Occupy, Cx<Depot<B>, KioskApi>> for Kiosk {
+impl<B: Binding> Query<Occupy, Cx<Depot<B>, KioskApi>> for Kiosk {
     async fn query(&self, Occupy: Occupy, cx: &mut Cx<Depot<B>, KioskApi>) -> Result<(), NoReply> {
         cx.silo().occupied().await;
         Ok(())
@@ -465,7 +465,7 @@ impl<B: Binding> LocalQuery<Occupy, Cx<Depot<B>, KioskApi>> for Kiosk {
 }
 
 /// A grain that never leaves its silo.
-#[derive(Debug, teatro::LocalDispatch)]
+#[derive(Debug, teatro::Dispatch)]
 pub struct Safe;
 
 impl Grain for Safe {
@@ -475,7 +475,7 @@ impl Grain for Safe {
 
 impl Pinned for Safe {}
 
-impl<C> LocalHandle<Stow, C> for Safe {
+impl<C> Handle<Stow, C> for Safe {
     fn handle(
         &mut self,
         Stow(item): Stow,
@@ -502,7 +502,7 @@ type Seeking<B> = (KitPeer, Sender<B, Located<KitPeer>>);
 /// that a grain lives, and names a silo of the test's choice for the grains
 /// of one key that nobody pins, or has the test answer for that key while it
 /// listens. That of the first silo stops at a question about one key.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 #[dispatch(writes, reads(Renew, Advertise<Vec<u8>>))]
 pub struct Signpost<B: Binding> {
     me: KitPeer,
@@ -528,10 +528,10 @@ impl<B: Binding> Grain for Signpost<B> {
 
 impl<B: Binding> Pinned for Signpost<B> {}
 
-impl<B, C> LocalHandle<Locate<Vec<u8>, KitPeer>, C> for Signpost<B>
+impl<B, C> Handle<Locate<Vec<u8>, KitPeer>, C> for Signpost<B>
 where
     B: Binding,
-    KitDirectory: LocalHandle<Locate<Vec<u8>, KitPeer>, C>,
+    KitDirectory: Handle<Locate<Vec<u8>, KitPeer>, C>,
 {
     async fn handle(
         &mut self,
@@ -557,7 +557,7 @@ where
         {
             return Ok(Located::At(astray));
         }
-        LocalHandle::handle(&mut self.directory, locate, cx).await
+        Handle::handle(&mut self.directory, locate, cx).await
     }
 }
 
@@ -568,17 +568,17 @@ duplicate! {
         [Claim<Vec<u8>, KitPeer>]    [Result<(), Claimed<KitPeer>>];
         [Release<Vec<u8>>]           [()];
     ]
-    impl<B, C> LocalHandle<message, C> for Signpost<B>
+    impl<B, C> Handle<message, C> for Signpost<B>
     where
         B: Binding,
-        KitDirectory: LocalHandle<message, C>,
+        KitDirectory: Handle<message, C>,
     {
         fn handle(
             &mut self,
             msg: message,
             cx: &mut C,
         ) -> impl Future<Output = Result<answer, NoReply>> {
-            LocalHandle::handle(&mut self.directory, msg, cx)
+            Handle::handle(&mut self.directory, msg, cx)
         }
     }
 }
@@ -589,17 +589,17 @@ duplicate! {
         [Renew]                 [Result<Term, Superseded>];
         [Advertise<Vec<u8>>]    [()];
     ]
-    impl<B, C> LocalQuery<message, C> for Signpost<B>
+    impl<B, C> Query<message, C> for Signpost<B>
     where
         B: Binding,
-        KitDirectory: LocalQuery<message, C>,
+        KitDirectory: Query<message, C>,
     {
         fn query(
             &self,
             msg: message,
             cx: &mut C,
         ) -> impl Future<Output = Result<answer, NoReply>> {
-            LocalQuery::query(&self.directory, msg, cx)
+            Query::query(&self.directory, msg, cx)
         }
     }
 }
@@ -1248,7 +1248,7 @@ impl<B: Binding + SpawnLocal> Site<B> {
         let mut client = self.client;
         on!(hosting, Api => {
             let (to, reply_to) = (GrainId::<Api>::new(to), GrainId::<Api>::new(reply_to));
-            LocalCallInto::<Api, Stow, Api, Stowed>::call_into(
+            CallInto::<Api, Stow, Api, Stowed>::call_into(
                 &mut client, &to, Stow(item), &reply_to, 0,
             )
             .await
@@ -1380,7 +1380,7 @@ pub async fn outcomes_leave_a_silo_whose_spawner_is_gone<H: Harness>(binding: H:
     }
     let mut client = one.client;
     let (shelf, kiosk) = (GrainId::new(HERE), GrainId::new(THERE));
-    let called = LocalCallInto::<ShelfApi, Stow, KioskApi, Stowed>::call_into(
+    let called = CallInto::<ShelfApi, Stow, KioskApi, Stowed>::call_into(
         &mut client,
         &shelf,
         Stow(7),

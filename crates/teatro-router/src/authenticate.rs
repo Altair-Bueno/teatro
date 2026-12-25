@@ -30,8 +30,8 @@
 //! use std::convert::Infallible;
 //! use std::future::ready;
 //!
-//! use teatro::LocalDispatch;
-//! use teatro::grain::{Grain, LocalQuery, Pinned};
+//! use teatro::Dispatch;
+//! use teatro::grain::{Grain, Query, Pinned};
 //! use teatro_router::authenticate::{
 //!     Attributes, Authenticate, AuthenticateApi, Credentials, FrontName, Identity, Refused,
 //!     Scheme, Subject, Vouched,
@@ -42,7 +42,7 @@
 //!
 //! struct Home;
 //!
-//! #[derive(LocalDispatch)]
+//! #[derive(Dispatch)]
 //! struct BusUsers {
 //!     bus: FrontName,
 //! }
@@ -69,7 +69,7 @@
 //!
 //! impl Pinned for BusUsers {}
 //!
-//! impl<C> LocalQuery<Authenticate, C> for BusUsers {
+//! impl<C> Query<Authenticate, C> for BusUsers {
 //!     fn query(
 //!         &self,
 //!         message: Authenticate,

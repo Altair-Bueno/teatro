@@ -17,7 +17,7 @@ use teatro::GrainId;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::runtime::Access;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::ScanApi;
 use teatro::system::StoreApi;
 use teatro_silo::Binding;
@@ -102,14 +102,14 @@ impl<B: Binding> Grain for Held<B> {
 
 impl<B: Binding> Pinned for Held<B> {}
 
-impl<B: Binding, C, R> LocalDispatch<C, R> for Held<B>
+impl<B: Binding, C, R> Dispatch<C, R> for Held<B>
 where
-    Clock<Local, B::Channels>: LocalDispatch<C, R, Interface = ClockApi<Local>, Error = NoReply>,
+    Clock<Local, B::Channels>: Dispatch<C, R, Interface = ClockApi<Local>, Error = NoReply>,
 {
-    type Mailbox = <Clock<Local, B::Channels> as LocalDispatch<C, R>>::Mailbox;
+    type Mailbox = <Clock<Local, B::Channels> as Dispatch<C, R>>::Mailbox;
 
     fn access(request: &Self::Mailbox) -> Access {
-        <Clock<Local, B::Channels> as LocalDispatch<C, R>>::access(request)
+        <Clock<Local, B::Channels> as Dispatch<C, R>>::access(request)
     }
 
     async fn dispatch(

@@ -4,18 +4,18 @@ use core::future::ready;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
+use teatro::Handle;
 use teatro::Interfaces;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Persist;
 use teatro::Persistence;
+use teatro::Query;
 use teatro::Virtual;
-use teatro::system::LocalSetReminder;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminder;
 
 /// A counter that reminds itself to count.
 #[teatro::interface(
@@ -66,7 +66,7 @@ pub(crate) type TallyMail = <Tally as Interfaces>::Mailbox;
 
 pub(crate) const WAKE: ReminderName = ReminderName::new("wake");
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch, Interfaces)]
 #[interfaces(TallyReminders)]
 pub(crate) struct Tally {
     count: u32,
@@ -92,7 +92,7 @@ impl Tally {
     }
 }
 
-impl<C> LocalHandle<Bump, C> for Tally {
+impl<C> Handle<Bump, C> for Tally {
     fn handle(
         &mut self,
         Bump { by, failures }: Bump,
@@ -102,7 +102,7 @@ impl<C> LocalHandle<Bump, C> for Tally {
     }
 }
 
-impl<C> LocalHandle<Chime, C> for Tally {
+impl<C> Handle<Chime, C> for Tally {
     fn handle(
         &mut self,
         Chime { by, failures }: Chime,
@@ -112,19 +112,19 @@ impl<C> LocalHandle<Chime, C> for Tally {
     }
 }
 
-impl<C: LocalSetReminder<Self>> LocalHandle<Arm, C> for Tally {
+impl<C: SetReminder<Self>> Handle<Arm, C> for Tally {
     async fn handle(&mut self, Arm { schedule, bump }: Arm, cx: &mut C) -> Result<bool, NoReply> {
         Ok(cx.remind(WAKE, schedule, bump).await.is_ok())
     }
 }
 
-impl<C: LocalSetReminder<Self>> LocalHandle<Disarm, C> for Tally {
+impl<C: SetReminder<Self>> Handle<Disarm, C> for Tally {
     async fn handle(&mut self, Disarm {}: Disarm, cx: &mut C) -> Result<bool, NoReply> {
         Ok(cx.forget(WAKE).await.is_ok())
     }
 }
 
-impl<C> LocalHandle<Nap, C> for Tally {
+impl<C> Handle<Nap, C> for Tally {
     async fn handle(&mut self, Nap { millis }: Nap, _: &mut C) -> Result<(), NoReply> {
         tokio::time::sleep(core::time::Duration::from_millis(millis)).await;
         self.count += 1;
@@ -132,7 +132,7 @@ impl<C> LocalHandle<Nap, C> for Tally {
     }
 }
 
-impl<C: Persist> LocalHandle<Erase, C> for Tally {
+impl<C: Persist> Handle<Erase, C> for Tally {
     fn handle(
         &mut self,
         Erase {}: Erase,
@@ -143,13 +143,13 @@ impl<C: Persist> LocalHandle<Erase, C> for Tally {
     }
 }
 
-impl<C> LocalHandle<Ballast, C> for Tally {
+impl<C> Handle<Ballast, C> for Tally {
     fn handle(&mut self, _: Ballast, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Haul, C> for Tally {
+impl<C> Handle<Haul, C> for Tally {
     fn handle(
         &mut self,
         Haul { len }: Haul,
@@ -159,7 +159,7 @@ impl<C> LocalHandle<Haul, C> for Tally {
     }
 }
 
-impl<C: LocalSetReminder<Self>> LocalHandle<ArmChime, C> for Tally {
+impl<C: SetReminder<Self>> Handle<ArmChime, C> for Tally {
     async fn handle(
         &mut self,
         ArmChime {
@@ -174,7 +174,7 @@ impl<C: LocalSetReminder<Self>> LocalHandle<ArmChime, C> for Tally {
     }
 }
 
-impl<C> LocalQuery<Read, C> for Tally {
+impl<C> Query<Read, C> for Tally {
     fn query(&self, Read {}: Read, _: &mut C) -> impl Future<Output = Result<(u32, u32), NoReply>> {
         ready(Ok((self.count, self.failures)))
     }

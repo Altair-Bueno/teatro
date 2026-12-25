@@ -8,12 +8,12 @@ use core::future::ready;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
+use teatro::Query;
 use teatro::Virtual;
-use teatro::system::LocalSubscriptions;
+use teatro::system::Subscriptions;
 
 use crate::api::Attend;
 use crate::api::CommandLost;
@@ -24,7 +24,7 @@ use crate::api::SupportApi;
 use crate::climate::NotSubscribed;
 
 /// The commands lost. This is the persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
 pub struct Support {
     lost: Vec<DeviceDisconnected>,
 }
@@ -36,10 +36,9 @@ impl Grain for Support {
 
 impl Virtual for Support {}
 
-impl<C> LocalHandle<Attend, C> for Support
+impl<C> Handle<Attend, C> for Support
 where
-    C: Activation<Interface = SupportApi>
-        + LocalSubscriptions<DeadLetters, SupportApi, CommandLost>,
+    C: Activation<Interface = SupportApi> + Subscriptions<DeadLetters, SupportApi, CommandLost>,
 {
     async fn handle(&mut self, Attend { device }: Attend, cx: &mut C) -> Result<(), NotSubscribed> {
         let me = cx.id().clone();
@@ -49,7 +48,7 @@ where
     }
 }
 
-impl<C> LocalHandle<CommandLost, C> for Support {
+impl<C> Handle<CommandLost, C> for Support {
     fn handle(
         &mut self,
         CommandLost { letter }: CommandLost,
@@ -62,7 +61,7 @@ impl<C> LocalHandle<CommandLost, C> for Support {
     }
 }
 
-impl<C> LocalQuery<GetLostCommands, C> for Support {
+impl<C> Query<GetLostCommands, C> for Support {
     fn query(
         &self,
         _: GetLostCommands,

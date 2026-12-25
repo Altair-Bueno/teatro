@@ -13,22 +13,20 @@ use std::sync::mpsc;
 
 use teatro::Activation;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Handle;
 use teatro::Interfaces;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
 use teatro::NoReply;
-use teatro::messaging::LocalBlocking;
+use teatro::Query;
+use teatro::messaging::Blocking;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::Delivery;
 use teatro::system::ETag;
 use teatro::system::Load;
-use teatro::system::LocalSetReminder;
-use teatro::system::LocalSubscriptions;
 use teatro::system::Loss;
 use teatro::system::Publish;
 use teatro::system::ReminderName;
@@ -38,7 +36,9 @@ use teatro::system::Scan;
 use teatro::system::ScanApi;
 use teatro::system::ScanPage;
 use teatro::system::Schedule;
+use teatro::system::SetReminder;
 use teatro::system::StoreApi;
+use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro_fixtures::eventually;
@@ -111,7 +111,7 @@ trait ListenerReminders {
     fn dim();
 }
 
-#[derive(Debug, Default, Clone, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Dispatch, Interfaces)]
 #[interfaces(ListenerReminders)]
 struct Listener(Vec<(&'static str, u32)>);
 
@@ -142,7 +142,7 @@ macro_rules! delivered {
             type Context = ();
         })*
 
-        impl<C> LocalHandle<$message, C> for Listener {
+        impl<C> Handle<$message, C> for Listener {
             fn handle(
                 &mut self,
                 message: $message,
@@ -158,25 +158,23 @@ macro_rules! delivered {
 delivered!(Heard "heard": Chatter News);
 delivered!(Echoed "echoed": Chatter);
 
-impl<C> LocalHandle<Listen, C> for Listener
+impl<C> Handle<Listen, C> for Listener
 where
     C: Activation<Interface = ListenerApi>
-        + LocalSubscriptions<Chatter, ListenerApi, Heard>
-        + LocalSubscriptions<Chatter, ListenerApi, Echoed>,
+        + Subscriptions<Chatter, ListenerApi, Heard>
+        + Subscriptions<Chatter, ListenerApi, Echoed>,
 {
     async fn handle(&mut self, Listen { stream }: Listen, cx: &mut C) -> Result<bool, NoReply> {
         let me = cx.id().clone();
         let heard =
-            LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, ())
-                .await;
+            Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, ()).await;
         let echoed =
-            LocalSubscriptions::<Chatter, ListenerApi, Echoed>::subscribe(cx, &stream, &me, ())
-                .await;
+            Subscriptions::<Chatter, ListenerApi, Echoed>::subscribe(cx, &stream, &me, ()).await;
         Ok(heard.is_ok() && echoed.is_ok())
     }
 }
 
-impl<C: LocalSetReminder<Self>> LocalHandle<Light, C> for Listener {
+impl<C: SetReminder<Self>> Handle<Light, C> for Listener {
     async fn handle(&mut self, _: Light, cx: &mut C) -> Result<(), NoReply> {
         let soon = Schedule::once(Duration::from_millis(1));
         cx.remind(ReminderName::new("dim"), soon, Dim).await?;
@@ -184,14 +182,14 @@ impl<C: LocalSetReminder<Self>> LocalHandle<Light, C> for Listener {
     }
 }
 
-impl<C> LocalHandle<Dim, C> for Listener {
+impl<C> Handle<Dim, C> for Listener {
     fn handle(&mut self, _: Dim, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.note("dimmed", 0);
         ready(Ok(()))
     }
 }
 
-impl<C> LocalQuery<HeardAll, C> for Listener {
+impl<C> Query<HeardAll, C> for Listener {
     fn query(
         &self,
         _: HeardAll,
@@ -202,7 +200,7 @@ impl<C> LocalQuery<HeardAll, C> for Listener {
 }
 
 /// Publishes to a source that takes nothing, and has the silo report it.
-#[derive(Debug, Clone, LocalDispatch)]
+#[derive(Debug, Clone, Dispatch)]
 struct Unconfirmed;
 
 impl Grain for Unconfirmed {
@@ -212,7 +210,7 @@ impl Grain for Unconfirmed {
 
 impl teatro::Pinned for Unconfirmed {}
 
-impl<S: Route<TopicApi<News>>> LocalQuery<Publish<News>, Cx<S, TopicApi<News>>> for Unconfirmed {
+impl<S: Route<TopicApi<News>>> Query<Publish<News>, Cx<S, TopicApi<News>>> for Unconfirmed {
     fn query(
         &self,
         _: Publish<News>,
@@ -243,7 +241,7 @@ where
 struct Shelves(mpsc::Sender<()>);
 
 /// The store that [`Shelves`] hand out.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Shelf<G: teatro::Virtual> {
     grains: HashMap<GrainId<G::Interface>, (G, ETag)>,
     issued: u64,
@@ -252,7 +250,7 @@ struct Shelf<G: teatro::Virtual> {
 
 /// The scanner that [`Shelves`] hand out, which finds nothing: no silo ran
 /// before.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Unsearched<G>(PhantomData<fn() -> G>);
 
 impl<G: teatro::Virtual> Stores<G> for Shelves {
@@ -289,7 +287,7 @@ impl<G: teatro::Virtual> Grain for Unsearched<G> {
 
 impl<G: teatro::Virtual> teatro::Pinned for Unsearched<G> {}
 
-impl<G, C> LocalHandle<Load<G>, C> for Shelf<G>
+impl<G, C> Handle<Load<G>, C> for Shelf<G>
 where
     G: teatro::Virtual<Interface: GrainInterface<Key: Hash>> + Clone,
     C: Activation<Interface = StoreApi<G>>,
@@ -303,7 +301,7 @@ where
     }
 }
 
-impl<G, C> LocalHandle<Save<G>, C> for Shelf<G>
+impl<G, C> Handle<Save<G>, C> for Shelf<G>
 where
     G: teatro::Virtual<Interface: GrainInterface<Key: Hash>> + Clone,
     C: Activation<Interface = StoreApi<G>>,
@@ -327,7 +325,7 @@ where
     }
 }
 
-impl<G, C> LocalHandle<Clear<G>, C> for Shelf<G>
+impl<G, C> Handle<Clear<G>, C> for Shelf<G>
 where
     G: teatro::Virtual<Interface: GrainInterface<Key: Hash>> + Clone,
     C: Activation<Interface = StoreApi<G>>,
@@ -348,7 +346,7 @@ where
     }
 }
 
-impl<G: teatro::Virtual, C> LocalHandle<Scan<G>, C> for Unsearched<G> {
+impl<G: teatro::Virtual, C> Handle<Scan<G>, C> for Unsearched<G> {
     fn handle(
         &mut self,
         _: Scan<G>,
@@ -547,7 +545,7 @@ async fn a_silo_has_a_pool_for_blocking_work() {
     };
     let running = mine.start(Tokio::current().unwrap()).unwrap();
     let mut client = running.client();
-    let dug = LocalBlocking::blocking(&mut client, || 7).await;
+    let dug = Blocking::blocking(&mut client, || 7).await;
     assert_eq!(dug, Ok(7));
     assert!(running.drain(DrainConfig::default()).await.is_clean());
 }
@@ -561,7 +559,7 @@ async fn a_generic_silo_has_a_pool_for_blocking_work() {
     let running = mine.start(binding.clone()).unwrap();
     let used = async {
         let mut client = running.client();
-        assert_eq!(LocalBlocking::blocking(&mut client, || 7).await, Ok(7));
+        assert_eq!(Blocking::blocking(&mut client, || 7).await, Ok(7));
         running.drain(DrainConfig::default()).await
     };
     assert!(binding.run_until(used).await.is_clean());

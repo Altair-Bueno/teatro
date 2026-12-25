@@ -11,8 +11,8 @@ use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::GrainId;
-use teatro::LocalCallInto;
 use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Kind;
@@ -987,7 +987,7 @@ pub async fn outcomes_of_calls_their_link_never_confirmed_come_as_no_reply<H: Ha
     assert_eq!(ask::<_, CounterApi, _>(left, 85, Add(1)).await, Ok(1));
     let (to, reply_to) = (GrainId::new(84), GrainId::new(85));
     let mut client = left;
-    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+    let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut client,
         &to,
         Get,

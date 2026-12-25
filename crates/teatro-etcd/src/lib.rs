@@ -14,9 +14,9 @@
 //!
 //! ```no_run
 //! use bytes::Bytes;
-//! use teatro::LocalDispatch;
+//! use teatro::Dispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::LocalHandle;
+//! use teatro::grain::Handle;
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
@@ -44,7 +44,7 @@
 //!     fn add(n: u32) -> u32;
 //! }
 //!
-//! #[derive(Clone, Default, LocalDispatch)]
+//! #[derive(Clone, Default, Dispatch)]
 //! struct Counter(u32);
 //!
 //! impl Grain for Counter {
@@ -54,7 +54,7 @@
 //!
 //! impl Virtual for Counter {}
 //!
-//! impl<C> LocalHandle<Add, C> for Counter {
+//! impl<C> Handle<Add, C> for Counter {
 //!     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
 //!         self.0 += add.n;
 //!         Ok(self.0)

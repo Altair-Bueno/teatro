@@ -2,8 +2,7 @@
 //!
 //! - [`interface`](macro@interface): turns a trait into a grain interface, with
 //!   a message for each method.
-//! - [`LocalDispatch`](macro@LocalDispatch): hands a grain's requests to its
-//!   handlers.
+//! - [`Dispatch`](macro@Dispatch): hands a grain's requests to its handlers.
 //! - [`Interfaces`](macro@Interfaces): gives a grain interfaces besides its
 //!   own.
 //! - [`Message`](macro@Message): a message declared outside an interface.
@@ -145,7 +144,7 @@ mod silo;
 /// itself if it is an `#[accepts]` one:
 ///
 /// ```
-/// use teatro::messaging::{CallError, LocalCaller};
+/// use teatro::messaging::{CallError, Caller};
 /// use teatro::placement::Anywhere;
 ///
 /// #[teatro::interface(name = "doc.lamp", version = 1, key = String, placement = Anywhere)]
@@ -153,13 +152,13 @@ mod silo;
 ///     fn dim(percent: u8) -> bool;
 /// }
 ///
-/// async fn dim_desk<C: LocalCaller<LampApi, Dim>>(cx: &mut C) -> Result<bool, CallError> {
+/// async fn dim_desk<C: Caller<LampApi, Dim>>(cx: &mut C) -> Result<bool, CallError> {
 ///     cx.grain::<LampApi>("desk").dim(20).await
 /// }
 /// ```
 ///
-/// A method asks of `C` what its message needs: `LocalCaller`, or
-/// `LocalOnSilo` if the interface is placed `SiloOnly`. The placement's type
+/// A method asks of `C` what its message needs: `Caller`, or
+/// `OnSilo` if the interface is placed `SiloOnly`. The placement's type
 /// decides, so an alias of `SiloOnly` counts as `SiloOnly`. A `#[silo_only]`
 /// message has its method too. On an interface whose grains may live on another
 /// silo, calling it doesn't compile with the contexts of teatro-silo, as with
@@ -196,7 +195,7 @@ mod silo;
 /// moves. So a grain cannot set a reminder of an unnamed one:
 ///
 /// ```compile_fail,E0277
-/// use teatro::system::reminder::{LocalSetReminder, ReminderName, Schedule};
+/// use teatro::system::reminder::{SetReminder, ReminderName, Schedule};
 ///
 /// #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::placement::Anywhere)]
 /// trait LampApi {}
@@ -215,7 +214,7 @@ mod silo;
 ///     type Error = teatro::messaging::NoReply;
 /// }
 ///
-/// async fn dim_tonight<C: LocalSetReminder<Lamp>>(cx: &mut C) {
+/// async fn dim_tonight<C: SetReminder<Lamp>>(cx: &mut C) {
 ///     let tonight = Schedule::once(core::time::Duration::from_hours(8));
 ///     let _ = cx.remind(ReminderName::new("dim"), tonight, Dim).await;
 /// }
@@ -224,7 +223,7 @@ mod silo;
 /// Named, it can be set:
 ///
 /// ```
-/// # use teatro::system::reminder::{LocalSetReminder, ReminderName, Schedule};
+/// # use teatro::system::reminder::{SetReminder, ReminderName, Schedule};
 /// # #[teatro::interface(name = "doc.lamp", version = 1, key = (), placement = teatro::placement::Anywhere)]
 /// # trait LampApi {}
 /// #[teatro::interface(private)]
@@ -239,7 +238,7 @@ mod silo;
 /// #     type Interface = LampApi;
 /// #     type Error = teatro::messaging::NoReply;
 /// # }
-/// # async fn dim_tonight<C: LocalSetReminder<Lamp>>(cx: &mut C) {
+/// # async fn dim_tonight<C: SetReminder<Lamp>>(cx: &mut C) {
 /// #     let tonight = Schedule::once(core::time::Duration::from_hours(8));
 /// #     let _ = cx.remind(ReminderName::new("dim"), tonight, Dim).await;
 /// # }
@@ -295,19 +294,19 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
 /// `#[interfaces(..)]` besides its own, and its mailbox takes the messages of
 /// all of them.
 ///
-/// Derive it together with [`LocalDispatch`](macro@LocalDispatch), and write a
+/// Derive it together with [`Dispatch`](macro@Dispatch), and write a
 /// handler for each message.
 ///
 /// ```
-/// use teatro::grain::{Activated, Grain, LifecycleApi, LocalHandle};
+/// use teatro::grain::{Activated, Grain, LifecycleApi, Handle};
 /// use teatro::messaging::NoReply;
 /// use teatro::placement::Anywhere;
-/// use teatro::{Interfaces, LocalDispatch};
+/// use teatro::{Interfaces, Dispatch};
 ///
 /// #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
 /// pub trait LampApi {}
 ///
-/// #[derive(Default, LocalDispatch, Interfaces)]
+/// #[derive(Default, Dispatch, Interfaces)]
 /// #[interfaces(LifecycleApi)]
 /// pub struct Lamp;
 ///
@@ -317,7 +316,7 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
 /// }
 ///
 /// // `LifecycleApi` brings `Activated`, the first turn of every activation.
-/// impl<C> LocalHandle<Activated, C> for Lamp {
+/// impl<C> Handle<Activated, C> for Lamp {
 ///     async fn handle(&mut self, _: Activated, _: &mut C) -> Result<(), NoReply> {
 ///         Ok(())
 ///     }
@@ -372,12 +371,12 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// Implements `LocalDispatch`: each request of the grain goes to its
-/// `LocalHandle` or `LocalQuery` implementation for that message.
+/// Implements `Dispatch`: each request of the grain goes to its
+/// `Handle` or `Query` implementation for that message.
 ///
 /// ```
-/// use teatro::LocalDispatch;
-/// use teatro::grain::{Grain, LocalHandle, LocalQuery};
+/// use teatro::Dispatch;
+/// use teatro::grain::{Grain, Handle, Query};
 /// use teatro::messaging::NoReply;
 /// use teatro::placement::Anywhere;
 ///
@@ -388,7 +387,7 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 ///     fn lit() -> bool;
 /// }
 ///
-/// #[derive(Default, LocalDispatch)]
+/// #[derive(Default, Dispatch)]
 /// pub struct Lamp(bool);
 ///
 /// impl Grain for Lamp {
@@ -397,7 +396,7 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 /// }
 ///
 /// // A write turn.
-/// impl<C> LocalHandle<Switch, C> for Lamp {
+/// impl<C> Handle<Switch, C> for Lamp {
 ///     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
 ///         self.0 = on;
 ///         Ok(())
@@ -405,7 +404,7 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 /// }
 ///
 /// // A read turn, for a `#[query]` method.
-/// impl<C> LocalQuery<Lit, C> for Lamp {
+/// impl<C> Query<Lit, C> for Lamp {
 ///     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
 ///         Ok(self.0)
 ///     }
@@ -414,12 +413,12 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 ///
 /// [The module `grain`](../teatro/grain/index.html) tells how a grain is
 /// written. This derive gives you no name to use. A missing handler shows as
-/// an unsatisfied `LocalHandle` or `LocalQuery` bound where the grain is
+/// an unsatisfied `Handle` or `Query` bound where the grain is
 /// hosted.
 ///
 /// A grain that also derives [`Interfaces`](macro@Interfaces) serves every
 /// interface it lists. Each must be declared with
-/// [`interface`](macro@interface), or implement `LocalServe` by hand.
+/// [`interface`](macro@interface), or implement `Serve` by hand.
 ///
 /// # Attributes
 ///
@@ -427,12 +426,12 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 /// not of those listed in `#[interfaces(..)]`. Without them, `#[query]`
 /// messages are reads and the rest are writes.
 ///
-/// - `#[dispatch(reads)]`: every message is a read, through `LocalQuery`, such
-///   as a store whose requests run side by side against a remote database.
-/// - `#[dispatch(writes)]`: every message is a write, through `LocalHandle`.
+/// - `#[dispatch(reads)]`: every message is a read, through `Query`, such as a
+///   store whose requests run side by side against a remote database.
+/// - `#[dispatch(writes)]`: every message is a write, through `Handle`.
 /// - `#[dispatch(reads(Renew, Advertise<B>))]`: these are reads, through
-///   `LocalQuery`, and the rest stay as they are. A write turn the interface
-///   still asks for runs the same query handler.
+///   `Query`, and the rest stay as they are. A write turn the interface still
+///   asks for runs the same query handler.
 /// - `#[dispatch(writes, reads(..))]`: the listed ones are reads, all others
 ///   writes.
 /// - `#[dispatch(crate = path)]`: the teatro crate the generated code names.
@@ -449,7 +448,7 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 ///     fn lit() -> bool;
 /// }
 ///
-/// #[derive(teatro::LocalDispatch)]
+/// #[derive(teatro::Dispatch)]
 /// #[dispatch(writes(Switch))]
 /// struct Lamp(bool);
 ///
@@ -458,21 +457,21 @@ pub fn derive_interfaces(input: TokenStream) -> TokenStream {
 ///     type Error = teatro::messaging::NoReply;
 /// }
 ///
-/// impl<C> teatro::grain::LocalHandle<Switch, C> for Lamp {
+/// impl<C> teatro::grain::Handle<Switch, C> for Lamp {
 ///     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), teatro::messaging::NoReply> {
 ///         self.0 = on;
 ///         Ok(())
 ///     }
 /// }
 ///
-/// impl<C> teatro::grain::LocalQuery<Lit, C> for Lamp {
+/// impl<C> teatro::grain::Query<Lit, C> for Lamp {
 ///     async fn query(&self, Lit: Lit, _: &mut C) -> Result<bool, teatro::messaging::NoReply> {
 ///         Ok(self.0)
 ///     }
 /// }
 /// ```
-#[proc_macro_derive(LocalDispatch, attributes(dispatch))]
-pub fn derive_local_dispatch(input: TokenStream) -> TokenStream {
+#[proc_macro_derive(Dispatch, attributes(dispatch))]
+pub fn derive_dispatch(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     dispatch::derive(&input)
         .unwrap_or_else(syn::Error::into_compile_error)

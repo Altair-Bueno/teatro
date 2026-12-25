@@ -13,7 +13,7 @@ use futures_util::future::Either;
 use futures_util::future::select;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::system::Spawn;
@@ -67,7 +67,7 @@ impl<B: Binding> Entry<B> {
 }
 
 /// A clock that keeps its grains in a list, and a task for each deadline.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub(crate) struct ListClock<B: Binding> {
     /// The wait before a grain that did not answer is told again.
     retry: Duration,
@@ -269,7 +269,7 @@ duplicate! {
         [Ended<Local>]      [ended];
         [Settle<Local>]     [settle];
     ]
-    impl<B: Binding> LocalHandle<message, Turn<B>> for ListClock<B> {
+    impl<B: Binding> Handle<message, Turn<B>> for ListClock<B> {
         fn handle(
             &mut self,
             msg: message,
@@ -288,7 +288,7 @@ duplicate! {
         [Slots]             [usize]                     [slots];
         [Sleeping]          [bool]                      [sleeping];
     ]
-    impl<B: Binding> LocalHandle<message, Turn<B>> for ListClock<B> {
+    impl<B: Binding> Handle<message, Turn<B>> for ListClock<B> {
         fn handle(
             &mut self,
             msg: message,
@@ -300,7 +300,7 @@ duplicate! {
 }
 
 /// Its own tasks send none.
-impl<B: Binding> LocalHandle<Tick, Turn<B>> for ListClock<B> {
+impl<B: Binding> Handle<Tick, Turn<B>> for ListClock<B> {
     fn handle(&mut self, _: Tick, _: &mut Turn<B>) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }

@@ -69,7 +69,7 @@ pub(crate) use self::virtual_grain::stored_by;
 pub(crate) use self::virtual_grain::virtual_by;
 
 /// Hosting grains that implement
-/// [`LocalDispatch`](teatro::runtime::LocalDispatch), on the current thread.
+/// [`Dispatch`](teatro::runtime::Dispatch), on the current thread.
 /// The [`host`](crate::host) page says which function to call.
 pub mod local {
     pub use crate::activation::activators::local::host_remote;

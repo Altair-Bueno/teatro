@@ -18,7 +18,7 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::stream::StreamExt as _;
 use teatro::CallError;
 use teatro::GrainInterface;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Receives;
@@ -683,7 +683,7 @@ impl<F: ClockFlavor, S: Silo> Takes<Sleeping, S> for Clock<F, ChannelsOf<S>> {
     }
 }
 
-impl<F, S, M: Message> LocalHandle<M, Cx<S, ClockApi<F>>> for Clock<F, ChannelsOf<S>>
+impl<F, S, M: Message> Handle<M, Cx<S, ClockApi<F>>> for Clock<F, ChannelsOf<S>>
 where
     F: ClockFlavor,
     S: Route<ClockApi<F>>,

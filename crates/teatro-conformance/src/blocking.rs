@@ -9,12 +9,12 @@ use core::num::NonZeroUsize;
 use futures_util::future::join;
 use futures_util::future::join_all;
 use teatro::Anywhere;
+use teatro::Blocking;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalBlocking;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Virtual;
 use teatro::system::BlockingApi;
@@ -54,7 +54,7 @@ pub trait DiggerApi {
 }
 
 /// Awaits the work in its write turn.
-#[derive(Debug, Clone, Default, LocalDispatch)]
+#[derive(Debug, Clone, Default, Dispatch)]
 pub struct Digger;
 
 impl Grain for Digger {
@@ -64,7 +64,7 @@ impl Grain for Digger {
 
 impl Virtual for Digger {}
 
-impl<C: LocalBlocking> LocalHandle<Dig, C> for Digger {
+impl<C: Blocking> Handle<Dig, C> for Digger {
     async fn handle(&mut self, Dig { n }: Dig, cx: &mut C) -> Result<u32, NoReply> {
         Ok(cx.blocking(move || n).await?)
     }

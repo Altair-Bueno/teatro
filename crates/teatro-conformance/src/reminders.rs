@@ -34,16 +34,16 @@ use teatro::Accepts;
 use teatro::Activated;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
@@ -52,12 +52,12 @@ use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
 use teatro::system::Load;
-use teatro::system::LocalSetReminder;
 use teatro::system::ReminderName;
 use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::ScanApi;
 use teatro::system::Schedule;
+use teatro::system::SetReminder;
 use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
@@ -247,7 +247,7 @@ pub trait BellOwnReminders {
 pub type BellMail = <Bell as Interfaces>::Mailbox;
 
 /// Adds up its strikes.
-#[derive(Debug, Default, Clone, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Dispatch, Interfaces)]
 #[interfaces(LifecycleApi, BellOwnReminders)]
 pub struct Bell {
     struck: Struck,
@@ -264,7 +264,7 @@ impl Grain for Bell {
 
 impl Virtual for Bell {}
 
-impl<B: Binding> LocalHandle<Strike, Cx<Tower<B>, BellApi>> for Bell {
+impl<B: Binding> Handle<Strike, Cx<Tower<B>, BellApi>> for Bell {
     fn handle(
         &mut self,
         Strike { n }: Strike,
@@ -277,7 +277,7 @@ impl<B: Binding> LocalHandle<Strike, Cx<Tower<B>, BellApi>> for Bell {
     }
 }
 
-impl<B: Binding> LocalHandle<Toll, Cx<Tower<B>, BellApi>> for Bell {
+impl<B: Binding> Handle<Toll, Cx<Tower<B>, BellApi>> for Bell {
     async fn handle(
         &mut self,
         Toll { n }: Toll,
@@ -293,7 +293,7 @@ impl<B: Binding> LocalHandle<Toll, Cx<Tower<B>, BellApi>> for Bell {
     }
 }
 
-impl<C> LocalHandle<StruckAt, C> for Bell {
+impl<C> Handle<StruckAt, C> for Bell {
     fn handle(
         &mut self,
         StruckAt: StruckAt,
@@ -303,7 +303,7 @@ impl<C> LocalHandle<StruckAt, C> for Bell {
     }
 }
 
-impl<B: Binding> LocalHandle<Plod, Cx<Tower<B>, BellApi>> for Bell {
+impl<B: Binding> Handle<Plod, Cx<Tower<B>, BellApi>> for Bell {
     async fn handle(
         &mut self,
         Plod { duration }: Plod,
@@ -314,7 +314,7 @@ impl<B: Binding> LocalHandle<Plod, Cx<Tower<B>, BellApi>> for Bell {
     }
 }
 
-impl<B: Binding> LocalHandle<Stumble, Cx<Tower<B>, BellApi>> for Bell {
+impl<B: Binding> Handle<Stumble, Cx<Tower<B>, BellApi>> for Bell {
     fn handle(
         &mut self,
         Stumble { failures }: Stumble,
@@ -331,7 +331,7 @@ impl<B: Binding> LocalHandle<Stumble, Cx<Tower<B>, BellApi>> for Bell {
     }
 }
 
-impl<C> LocalHandle<Stumbles, C> for Bell {
+impl<C> Handle<Stumbles, C> for Bell {
     fn handle(
         &mut self,
         Stumbles: Stumbles,
@@ -341,7 +341,7 @@ impl<C> LocalHandle<Stumbles, C> for Bell {
     }
 }
 
-impl<C> LocalHandle<SlowestArm, C> for Bell {
+impl<C> Handle<SlowestArm, C> for Bell {
     fn handle(
         &mut self,
         SlowestArm: SlowestArm,
@@ -351,9 +351,9 @@ impl<C> LocalHandle<SlowestArm, C> for Bell {
     }
 }
 
-impl<B: Binding> LocalHandle<Chain, Cx<Tower<B>, BellApi>> for Bell
+impl<B: Binding> Handle<Chain, Cx<Tower<B>, BellApi>> for Bell
 where
-    Cx<Tower<B>, BellApi>: LocalSetReminder<Self>,
+    Cx<Tower<B>, BellApi>: SetReminder<Self>,
 {
     async fn handle(
         &mut self,
@@ -371,7 +371,7 @@ where
     }
 }
 
-impl<C: LocalSetReminder<Self>> LocalHandle<Relay, C> for Bell {
+impl<C: SetReminder<Self>> Handle<Relay, C> for Bell {
     async fn handle(&mut self, Relay { n }: Relay, cx: &mut C) -> Result<(), NoReply> {
         self.struck.total += n;
         self.struck.activation = self.activations;
@@ -388,7 +388,7 @@ impl<C: LocalSetReminder<Self>> LocalHandle<Relay, C> for Bell {
     }
 }
 
-impl<C> LocalHandle<Listen, C> for Bell {
+impl<C> Handle<Listen, C> for Bell {
     fn handle(
         &mut self,
         Listen: Listen,
@@ -398,7 +398,7 @@ impl<C> LocalHandle<Listen, C> for Bell {
     }
 }
 
-impl<C: LocalSetReminder<Self>> LocalHandle<Ring, C> for Bell {
+impl<C: SetReminder<Self>> Handle<Ring, C> for Bell {
     async fn handle(
         &mut self,
         Ring { due, period, n }: Ring,
@@ -411,7 +411,7 @@ impl<C: LocalSetReminder<Self>> LocalHandle<Ring, C> for Bell {
     }
 }
 
-impl<C: LocalSetReminder<Self>> LocalHandle<RingMoot, C> for Bell {
+impl<C: SetReminder<Self>> Handle<RingMoot, C> for Bell {
     async fn handle(
         &mut self,
         RingMoot { period }: RingMoot,
@@ -423,14 +423,14 @@ impl<C: LocalSetReminder<Self>> LocalHandle<RingMoot, C> for Bell {
     }
 }
 
-impl<C> LocalHandle<Moot, C> for Bell {
+impl<C> Handle<Moot, C> for Bell {
     fn handle(&mut self, Moot: Moot, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.struck.total += 1;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Activated, C> for Bell {
+impl<C> Handle<Activated, C> for Bell {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.activations += 1;
         ready(Ok(()))
@@ -445,7 +445,7 @@ pub type Refuse<B> = <<B as Binding>::Channels as Channels>::Sender<bool>;
 /// the store of a silo that crashed before it saved: it keeps tables in a
 /// [`MemoryStore`], and reads what the test sent on `refused` before each
 /// save.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct LossyStore<B: Binding> {
     store: MemoryStore<BellReminders>,
     refused: <B::Channels as Channels>::Receiver<bool>,
@@ -467,7 +467,7 @@ impl<B: Binding> Grain for LossyStore<B> {
 
 impl<B: Binding> Pinned for LossyStore<B> {}
 
-impl<B, C> LocalHandle<Load<BellReminders>, C> for LossyStore<B>
+impl<B, C> Handle<Load<BellReminders>, C> for LossyStore<B>
 where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<BellReminders>>,
@@ -477,11 +477,11 @@ where
         load: Load<BellReminders>,
         cx: &mut C,
     ) -> impl Future<Output = Result<Option<(BellReminders, ETag)>, Infallible>> {
-        LocalHandle::handle(&mut self.store, load, cx)
+        Handle::handle(&mut self.store, load, cx)
     }
 }
 
-impl<B, C> LocalHandle<Clear<BellReminders>, C> for LossyStore<B>
+impl<B, C> Handle<Clear<BellReminders>, C> for LossyStore<B>
 where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<BellReminders>>,
@@ -491,11 +491,11 @@ where
         clear: Clear<BellReminders>,
         cx: &mut C,
     ) -> impl Future<Output = Result<Result<(), Conflict>, Infallible>> {
-        LocalHandle::handle(&mut self.store, clear, cx)
+        Handle::handle(&mut self.store, clear, cx)
     }
 }
 
-impl<B, C> LocalHandle<Save<BellReminders>, C> for LossyStore<B>
+impl<B, C> Handle<Save<BellReminders>, C> for LossyStore<B>
 where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<BellReminders>>,
@@ -514,7 +514,7 @@ where
                 outcome: Err(Conflict),
             });
         }
-        LocalHandle::handle(&mut self.store, save, cx).await
+        Handle::handle(&mut self.store, save, cx).await
     }
 }
 
@@ -574,7 +574,7 @@ pub type Release<B> = <<B as Binding>::Channels as Channels>::Sender<()>;
 /// the table of bell [`HELD`] until the test lets it through with what the
 /// store sent it. It keeps nothing: it is for reminder grains that are not
 /// activated again.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 #[dispatch(reads)]
 pub struct GatedStore<B: Binding> {
     held: <B::Channels as Channels>::Sender<Release<B>>,
@@ -593,7 +593,7 @@ impl<B: Binding> Grain for GatedStore<B> {
 
 impl<B: Binding> Pinned for GatedStore<B> {}
 
-impl<B: Binding, C> LocalQuery<Load<BellReminders>, C> for GatedStore<B> {
+impl<B: Binding, C> Query<Load<BellReminders>, C> for GatedStore<B> {
     fn query(
         &self,
         _: Load<BellReminders>,
@@ -603,7 +603,7 @@ impl<B: Binding, C> LocalQuery<Load<BellReminders>, C> for GatedStore<B> {
     }
 }
 
-impl<B: Binding, C> LocalQuery<Clear<BellReminders>, C> for GatedStore<B> {
+impl<B: Binding, C> Query<Clear<BellReminders>, C> for GatedStore<B> {
     fn query(
         &self,
         _: Clear<BellReminders>,
@@ -613,7 +613,7 @@ impl<B: Binding, C> LocalQuery<Clear<BellReminders>, C> for GatedStore<B> {
     }
 }
 
-impl<B, C> LocalQuery<Save<BellReminders>, C> for GatedStore<B>
+impl<B, C> Query<Save<BellReminders>, C> for GatedStore<B>
 where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<BellReminders>>,

@@ -140,14 +140,14 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use duplicate::duplicate;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::runtime::Access;
 use teatro::runtime::Holds;
 use teatro::runtime::Respond;
@@ -272,10 +272,10 @@ type Asked<B, P> = <DirectoryApi<B, P> as GrainInterface>::Request;
 
 // Written out rather than derived: whether a request runs alongside others is
 // for the directory inside to say.
-impl<D, B, P, S, R> teatro::runtime::LocalDispatch<Cx<S, DirectoryApi<B, P>>, R> for Beyond<D>
+impl<D, B, P, S, R> teatro::runtime::Dispatch<Cx<S, DirectoryApi<B, P>>, R> for Beyond<D>
 where
     D: Grain<Interface = DirectoryApi<B, P>>
-        + teatro::runtime::LocalDispatch<Cx<S, DirectoryApi<B, P>>, R, Mailbox = Asked<B, P>>,
+        + teatro::runtime::Dispatch<Cx<S, DirectoryApi<B, P>>, R, Mailbox = Asked<B, P>>,
     B: AsRef<[u8]> + 'static,
     P: Send + 'static,
     S: Silo + Route<RoutesApi<P>>,
@@ -343,7 +343,7 @@ where
 /// Behind a [`Beyond`], the silo still reaches grains of other domains.
 ///
 /// Once the silo [left](Leave), it gets no reply, as from any directory.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct Alone<B, P> {
     left: bool,
     names: PhantomData<fn() -> (B, P)>,
@@ -392,7 +392,7 @@ duplicate! {
     [Renew] [Result<Term, Superseded>] [Ok(Term::OPENING)];
     [Advertise<B>] [()] [()];
 ]
-impl<B: 'static, P: 'static, C> LocalHandle<message, C> for Alone<B, P> {
+impl<B: 'static, P: 'static, C> Handle<message, C> for Alone<B, P> {
     fn handle(
         &mut self,
         _: message,
@@ -403,7 +403,7 @@ impl<B: 'static, P: 'static, C> LocalHandle<message, C> for Alone<B, P> {
 }
 }
 
-impl<B: 'static, P: 'static, C> LocalHandle<Leave, C> for Alone<B, P> {
+impl<B: 'static, P: 'static, C> Handle<Leave, C> for Alone<B, P> {
     fn handle(&mut self, _: Leave, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.left = true;
         ready(Ok(()))
@@ -417,7 +417,7 @@ duplicate! {
     [Release<B>] [()] [()];
     [Locate<B, P>] [Located<P>] [Located::Nowhere];
 ]
-impl<B: 'static, P: 'static, C> LocalQuery<message, C> for Alone<B, P> {
+impl<B: 'static, P: 'static, C> Query<message, C> for Alone<B, P> {
     fn query(&self, _: message, _: &mut C) -> impl Future<Output = Result<reply, NoReply>> {
         ready(self.here(agreed))
     }

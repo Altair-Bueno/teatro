@@ -56,7 +56,7 @@
 //!     fn pay(cents: u32);
 //! }
 //!
-//! #[derive(Clone, Default, teatro::LocalDispatch)]
+//! #[derive(Clone, Default, teatro::Dispatch)]
 //! struct Order {
 //!     paid: u32,
 //!     // What the grain settled, saved with the rest of its state.
@@ -74,7 +74,7 @@
 //!     }
 //! }
 //!
-//! impl<C> teatro::grain::LocalHandle<Pay, C> for Order {
+//! impl<C> teatro::grain::Handle<Pay, C> for Order {
 //!     async fn handle(&mut self, Pay { cents }: Pay, _: &mut C) -> Result<(), NoReply> {
 //!         self.paid += cents;
 //!         Ok(())

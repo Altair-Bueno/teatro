@@ -24,18 +24,18 @@ use teatro::Accepts;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::Clock;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalCallInto;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
 use teatro::runtime::Fingerprint;
@@ -45,7 +45,6 @@ use teatro::system::Enlist;
 use teatro::system::Frame;
 use teatro::system::Header;
 use teatro::system::Kind;
-use teatro::system::LocalSubscriptions;
 use teatro::system::Loss;
 use teatro::system::Publish;
 use teatro::system::SpawnApi;
@@ -53,6 +52,7 @@ use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::SubscriberType;
 use teatro::system::SubscribersApi;
+use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::Undeliverable;
@@ -336,7 +336,7 @@ async fn next<T>(told: &mut mpsc::UnboundedReceiver<T>) -> T {
 }
 
 /// Every device of an edge, which answers with the name the test gave it.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Devices {
     name: u32,
     telling: Telling,
@@ -350,7 +350,7 @@ impl Grain for Devices {
 
 impl Pinned for Devices {}
 
-impl<C: Activation<Interface = DeviceApi>> LocalHandle<Set, C> for Devices {
+impl<C: Activation<Interface = DeviceApi>> Handle<Set, C> for Devices {
     fn handle(
         &mut self,
         Set { target }: Set,
@@ -361,14 +361,14 @@ impl<C: Activation<Interface = DeviceApi>> LocalHandle<Set, C> for Devices {
     }
 }
 
-impl<C: Activation<Interface = DeviceApi>> LocalHandle<Hold, C> for Devices {
+impl<C: Activation<Interface = DeviceApi>> Handle<Hold, C> for Devices {
     async fn handle(&mut self, _: Hold, cx: &mut C) -> Result<u32, NoReply> {
         let _test_gone = self.telling.send(Told::Holding(*cx.id().key()));
         self.gate.recv().await.ok_or(NoReply)
     }
 }
 
-impl<C: Activation<Interface = DeviceApi>> LocalHandle<Nudge, C> for Devices {
+impl<C: Activation<Interface = DeviceApi>> Handle<Nudge, C> for Devices {
     fn handle(
         &mut self,
         Nudge { target }: Nudge,
@@ -379,7 +379,7 @@ impl<C: Activation<Interface = DeviceApi>> LocalHandle<Nudge, C> for Devices {
     }
 }
 
-impl<C: Activation<Interface = DeviceApi>> LocalHandle<Wipe, C> for Devices {
+impl<C: Activation<Interface = DeviceApi>> Handle<Wipe, C> for Devices {
     fn handle(&mut self, _: Wipe, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         let _test_gone = self.telling.send(Told::Wiped(*cx.id().key()));
         ready(Ok(()))
@@ -473,7 +473,7 @@ fn cloud_only(boot: &mut Boot<Edge>) -> Plugs {
 
 /// An authentication plug whose answers the test gives, if it ever does. One
 /// whose sender the test drops fails.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct AskedWho(mpsc::UnboundedSender<oneshot::Sender<Result<Subject, Refused>>>);
 
 impl Grain for AskedWho {
@@ -483,7 +483,7 @@ impl Grain for AskedWho {
 
 impl Pinned for AskedWho {}
 
-impl<C> LocalQuery<Authenticate, C> for AskedWho {
+impl<C> Query<Authenticate, C> for AskedWho {
     async fn query(&self, _: Authenticate, _: &mut C) -> Result<Result<Subject, Refused>, NoReply> {
         let (answer, answered) = oneshot::channel();
         let _test_gone = self.0.send(answer);
@@ -493,7 +493,7 @@ impl<C> LocalQuery<Authenticate, C> for AskedWho {
 
 /// An authorisation plug, as [`AskedWho`], which also hands over what it was
 /// asked.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct AskedWhat(mpsc::UnboundedSender<(Decide, oneshot::Sender<Decision>)>);
 
 impl Grain for AskedWhat {
@@ -503,7 +503,7 @@ impl Grain for AskedWhat {
 
 impl Pinned for AskedWhat {}
 
-impl<C> LocalQuery<Decide, C> for AskedWhat {
+impl<C> Query<Decide, C> for AskedWhat {
     async fn query(&self, msg: Decide, _: &mut C) -> Result<Decision, NoReply> {
         let (answer, answered) = oneshot::channel();
         let _test_gone = self.0.send((msg, answer));
@@ -742,7 +742,7 @@ async fn arrive(
 }
 
 /// Every depot of the cloud.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 struct Depots;
 
 impl Grain for Depots {
@@ -754,7 +754,7 @@ impl Pinned for Depots {}
 
 type DepotCx = Cx<Cloud, DepotApi>;
 
-impl LocalHandle<Draw, DepotCx> for Depots {
+impl Handle<Draw, DepotCx> for Depots {
     fn handle(
         &mut self,
         Draw { n }: Draw,
@@ -765,11 +765,11 @@ impl LocalHandle<Draw, DepotCx> for Depots {
     }
 }
 
-impl LocalHandle<Steer, DepotCx> for Depots {
+impl Handle<Steer, DepotCx> for Depots {
     async fn handle(&mut self, Steer { target }: Steer, cx: &mut DepotCx) -> Result<(), NoReply> {
         let me = cx.id().clone();
         let device = GrainId::<DeviceApi>::new(*me.key());
-        LocalCallInto::<DeviceApi, Set, DepotApi, Steered>::call_into(
+        CallInto::<DeviceApi, Set, DepotApi, Steered>::call_into(
             cx,
             &device,
             Set { target },
@@ -781,17 +781,17 @@ impl LocalHandle<Steer, DepotCx> for Depots {
     }
 }
 
-impl LocalHandle<Scrub, DepotCx> for Depots {
+impl Handle<Scrub, DepotCx> for Depots {
     async fn handle(&mut self, _: Scrub, cx: &mut DepotCx) -> Result<(), NoReply> {
         let me = cx.id().clone();
         let device = GrainId::<DeviceApi>::new(*me.key());
-        LocalCallInto::<DeviceApi, Wipe, DepotApi, Scrubbed>::call_into(cx, &device, Wipe, &me, ())
+        CallInto::<DeviceApi, Wipe, DepotApi, Scrubbed>::call_into(cx, &device, Wipe, &me, ())
             .await
             .map_err(|_undelivered| NoReply)
     }
 }
 
-impl LocalHandle<Steered, DepotCx> for Depots {
+impl Handle<Steered, DepotCx> for Depots {
     fn handle(
         &mut self,
         Steered(outcome): Steered,
@@ -802,7 +802,7 @@ impl LocalHandle<Steered, DepotCx> for Depots {
     }
 }
 
-impl LocalHandle<Scrubbed, DepotCx> for Depots {
+impl Handle<Scrubbed, DepotCx> for Depots {
     fn handle(
         &mut self,
         Scrubbed(outcome): Scrubbed,
@@ -815,7 +815,7 @@ impl LocalHandle<Scrubbed, DepotCx> for Depots {
 
 /// A device that its domain activates only where no route names it. It answers
 /// zero.
-#[derive(Debug, Default, Clone, LocalDispatch)]
+#[derive(Debug, Default, Clone, Dispatch)]
 struct Twin;
 
 impl Grain for Twin {
@@ -833,7 +833,7 @@ duplicate! {
     [Wipe] [()] [()];
     [Nudge] [()] [()];
 ]
-impl<C> LocalHandle<message, C> for Twin {
+impl<C> Handle<message, C> for Twin {
     fn handle(
         &mut self,
         _: message,
@@ -844,7 +844,7 @@ impl<C> LocalHandle<message, C> for Twin {
 }
 }
 
-#[derive(Debug, Default, Clone, LocalDispatch)]
+#[derive(Debug, Default, Clone, Dispatch)]
 struct Listening;
 
 impl Grain for Listening {
@@ -854,16 +854,16 @@ impl Grain for Listening {
 
 impl Virtual for Listening {}
 
-impl LocalHandle<Listen, Cx<Cloud, ListenerApi>> for Listening {
+impl Handle<Listen, Cx<Cloud, ListenerApi>> for Listening {
     async fn handle(&mut self, _: Listen, cx: &mut Cx<Cloud, ListenerApi>) -> Result<(), NoReply> {
         let me = cx.id().clone();
-        LocalSubscriptions::<Reports, ListenerApi, Heard>::subscribe(cx, me.key(), &me, ())
+        Subscriptions::<Reports, ListenerApi, Heard>::subscribe(cx, me.key(), &me, ())
             .await
             .map_err(|_undelivered| NoReply)
     }
 }
 
-impl LocalHandle<Heard, Cx<Cloud, ListenerApi>> for Listening {
+impl Handle<Heard, Cx<Cloud, ListenerApi>> for Listening {
     fn handle(
         &mut self,
         Heard { item }: Heard,

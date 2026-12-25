@@ -17,9 +17,9 @@ use chat_room::TerminalApi;
 use chat_room::User;
 use chat_room::UserApi;
 use chat_room::UserRef;
-use teatro::LocalDispatch;
+use teatro::Dispatch;
 use teatro::grain::Grain;
-use teatro::grain::LocalHandle;
+use teatro::grain::Handle;
 use teatro::grain::Pinned;
 use teatro::messaging::NoReply;
 use teatro::system::spawn::SpawnApi;
@@ -62,7 +62,7 @@ const HELP: &str = "\
 
 // How users reach the terminal: a grain pinned to this silo sends the prompt
 // what they receive, so the library knows nothing about terminals.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Terminal {
     events: UnboundedSender<String>,
 }
@@ -74,7 +74,7 @@ impl Grain for Terminal {
 
 impl Pinned for Terminal {}
 
-impl LocalHandle<Show, Cx<Node, TerminalApi>> for Terminal {
+impl Handle<Show, Cx<Node, TerminalApi>> for Terminal {
     fn handle(
         &mut self,
         Show { user, room, line }: Show,

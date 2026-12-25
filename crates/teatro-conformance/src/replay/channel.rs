@@ -21,7 +21,7 @@ use teatro::ChannelId;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface as _;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::Refusal;
@@ -202,7 +202,7 @@ enum Storing {
 }
 
 /// A log in memory, which outlives the silos that use it.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 #[derive_where(Debug)]
 #[derive_where(skip_inner)]
 pub struct Journal<B: Binding> {
@@ -239,7 +239,7 @@ fn rank(line: &Line) -> (u64, &[u8]) {
     (line.interface.get(), &line.key)
 }
 
-impl<B: Binding, C> LocalHandle<Identify, C> for Journal<B> {
+impl<B: Binding, C> Handle<Identify, C> for Journal<B> {
     fn handle(&mut self, _: Identify, _: &mut C) -> impl Future<Output = Result<Identity, ()>> {
         self.unknown = false;
         ready(Ok(Identity {
@@ -249,7 +249,7 @@ impl<B: Binding, C> LocalHandle<Identify, C> for Journal<B> {
     }
 }
 
-impl<B: Binding, C> LocalHandle<Append, C> for Journal<B> {
+impl<B: Binding, C> Handle<Append, C> for Journal<B> {
     async fn handle(&mut self, Append { messages }: Append, _: &mut C) -> Result<Option<u64>, ()> {
         self.known()?;
         let order = B::Channels::try_recv(&mut self.orders);
@@ -271,7 +271,7 @@ impl<B: Binding, C> LocalHandle<Append, C> for Journal<B> {
     }
 }
 
-impl<B: Binding, C> LocalHandle<Lines, C> for Journal<B> {
+impl<B: Binding, C> Handle<Lines, C> for Journal<B> {
     async fn handle(&mut self, Lines { after, limit }: Lines, _: &mut C) -> Result<LinePage, ()> {
         self.known()?;
         if B::Channels::try_recv(&mut self.hushed).is_some() {
@@ -296,7 +296,7 @@ impl<B: Binding, C> LocalHandle<Lines, C> for Journal<B> {
     }
 }
 
-impl<B: Binding, C> LocalHandle<Read, C> for Journal<B> {
+impl<B: Binding, C> Handle<Read, C> for Journal<B> {
     fn handle(&mut self, read: Read, _: &mut C) -> impl Future<Output = Result<Vec<Logged>, ()>> {
         if let Some(copy) = B::Channels::try_recv(&mut self.replaced) {
             self.channel = copy;
@@ -322,7 +322,7 @@ impl<B: Binding, C> LocalHandle<Read, C> for Journal<B> {
     }
 }
 
-impl<B: Binding, C> LocalHandle<ForgetEntries, C> for Journal<B> {
+impl<B: Binding, C> Handle<ForgetEntries, C> for Journal<B> {
     fn handle(
         &mut self,
         ForgetEntries { line, positions }: ForgetEntries,

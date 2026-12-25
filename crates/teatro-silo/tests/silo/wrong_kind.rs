@@ -8,7 +8,7 @@ use teatro_tokio::Tokio;
 #[teatro::interface(name = "lamp", version = 1, key = u8, placement = Anywhere)]
 trait LampApi {}
 
-#[derive(Default, teatro::LocalDispatch)]
+#[derive(Default, teatro::Dispatch)]
 struct Lamp;
 
 impl Grain for Lamp {

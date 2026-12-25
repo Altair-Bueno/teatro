@@ -14,7 +14,7 @@
 //!
 //! ```
 //! use teatro::messaging::CallError;
-//! use teatro::placement::LocalOnSilo;
+//! use teatro::placement::OnSilo;
 //! use teatro::system::link::{Frame, LinkApi, Transmit};
 //!
 //! /// Hands a frame to the link to `peer`, and says whether it took it.
@@ -24,7 +24,7 @@
 //!     frame: Frame<Vec<u8>, u32>,
 //! ) -> Result<bool, CallError>
 //! where
-//!     C: LocalOnSilo<LinkApi<Vec<u8>, u32>, Transmit<Vec<u8>, u32>>,
+//!     C: OnSilo<LinkApi<Vec<u8>, u32>, Transmit<Vec<u8>, u32>>,
 //! {
 //!     let mut link = cx.grain::<LinkApi<Vec<u8>, u32>>(peer);
 //!     Ok(link.transmit(Transmit(frame)).await?.is_ok())
@@ -415,7 +415,7 @@ pub struct Frame<B, P> {
     /// Encoded message or reply.
     pub payload: B,
     /// Where the outcome goes, for calls made with
-    /// [`LocalCallInto`](teatro_core::messaging::LocalCallInto) and for the outcomes
+    /// [`CallInto`](teatro_core::messaging::CallInto) and for the outcomes
     /// themselves.
     pub continuation: Option<Continuation<B>>,
     /// For a request another silo forwarded, the silo that sent it first,

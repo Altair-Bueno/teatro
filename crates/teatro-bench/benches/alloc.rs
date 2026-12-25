@@ -13,9 +13,9 @@ use core::time::Duration;
 use dhat::Alloc;
 use dhat::HeapStats;
 use dhat::Profiler;
+use teatro::CallInto;
+use teatro::Caller;
 use teatro::GrainId;
-use teatro::LocalCallInto;
-use teatro::LocalCaller;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
 use teatro::system::SetReminderApi;
@@ -151,7 +151,7 @@ fn on_silo(config: &BenchConfig, rows: &mut Vec<Row>) {
             let pinged = GrainId::new(0);
             let mut client = client;
             for n in 0..count {
-                let pong = LocalCaller::<PinnedApi, _>::call(&mut client, &pinged, Ping(n)).await;
+                let pong = Caller::<PinnedApi, _>::call(&mut client, &pinged, Ping(n)).await;
                 assert_eq!(pong.unwrap().await, Ok(n));
             }
         })
@@ -164,7 +164,7 @@ fn on_silo(config: &BenchConfig, rows: &mut Vec<Row>) {
             let mut client = client;
             let before = ViaPinned::read(client, 1).await;
             for n in 0..count {
-                let called = LocalCallInto::<PinnedApi, _, PinnedApi, Ponged>::call_into(
+                let called = CallInto::<PinnedApi, _, PinnedApi, Ponged>::call_into(
                     &mut client,
                     &pinged,
                     Ping(n),

@@ -10,7 +10,7 @@ use cloud_to_things_cloud_silo::store::EtcdRows;
 use etcd_client::Client;
 use rstest::rstest;
 use teatro::GrainInterface;
-use teatro::LocalQuery;
+use teatro::Query;
 use teatro::runtime::Fingerprint;
 use teatro::system::ETag;
 use teatro_etcd::EtcdConfig;
@@ -49,7 +49,7 @@ impl Table {
             value: value.to_vec(),
             expected: None,
         };
-        let saved = LocalQuery::<SaveRow, ()>::query(&self.rows, save, &mut ()).await;
+        let saved = Query::<SaveRow, ()>::query(&self.rows, save, &mut ()).await;
         saved.unwrap().unwrap()
     }
 
@@ -58,7 +58,7 @@ impl Table {
             row: RowId::of::<InstallationApi>(key.to_vec()),
             expected: Some(tag),
         };
-        let cleared = LocalQuery::<ClearRow, ()>::query(&self.rows, clear, &mut ()).await;
+        let cleared = Query::<ClearRow, ()>::query(&self.rows, clear, &mut ()).await;
         cleared.unwrap().unwrap();
     }
 
@@ -77,7 +77,7 @@ impl Table {
             after,
             limit: NonZeroUsize::new(limit).unwrap(),
         };
-        let scanned = LocalQuery::<ScanRows, ()>::query(&self.rows, scan, &mut ()).await;
+        let scanned = Query::<ScanRows, ()>::query(&self.rows, scan, &mut ()).await;
         scanned.unwrap()
     }
 

@@ -19,9 +19,9 @@ use core::time::Duration;
 
 use derive_where::derive_where;
 use hashbrown::HashMap;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
 use teatro::NoReply;
 use teatro::Virtual;
 use teatro::runtime::Fingerprint;
@@ -186,7 +186,7 @@ enum Told {
 /// for the rest. See [`reminder`](crate::reminder) for delivery, saving and
 /// drains.
 #[derive_where(Default)]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct Reminders<I: GrainInterface, Q = <I as GrainInterface>::Request> {
     table: Table<Q>,
     /// The last number given to a start or a firing.

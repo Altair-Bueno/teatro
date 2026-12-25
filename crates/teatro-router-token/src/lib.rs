@@ -86,10 +86,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
 use teatro::Clock;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::LocalDispatch;
-use teatro::LocalQuery;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::runtime::Encode;
 use teatro_router::authenticate::Attributes;
 use teatro_router::authenticate::Authenticate;
@@ -283,7 +283,7 @@ pub struct TokenAuthenticatorConfig {
 /// [vouched](Credentials::vouched) for the token. **It accepts a token until
 /// that expires**: see [revoking a token](crate#revoking-a-token).
 #[derive_where(Debug)]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct TokenAuthenticator<B> {
     config: TokenAuthenticatorConfig,
     border: PhantomData<fn() -> B>,
@@ -379,7 +379,7 @@ impl<B> TokenAuthenticator<B> {
     }
 }
 
-impl<B: 'static, C> LocalQuery<Authenticate, C> for TokenAuthenticator<B>
+impl<B: 'static, C> Query<Authenticate, C> for TokenAuthenticator<B>
 where
     C: Clock<Instant: Into<Duration>>,
 {

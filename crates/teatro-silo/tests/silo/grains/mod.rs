@@ -1,6 +1,6 @@
 #![allow(dead_code, unused_imports)]
 
-pub use teatro::grain::{Grain, GrainId, LocalHandle};
+pub use teatro::grain::{Grain, GrainId, Handle};
 pub use teatro::messaging::NoReply;
 pub use teatro::placement::Anywhere;
 pub use teatro_silo::part::{Pinned, Remote, SiloOf, Stored};
@@ -12,7 +12,7 @@ pub trait HelloApi {
     fn greet() -> u32;
 }
 
-#[derive(Clone, Default, teatro::LocalDispatch)]
+#[derive(Clone, Default, teatro::Dispatch)]
 pub struct Hello;
 
 impl Grain for Hello {
@@ -22,7 +22,7 @@ impl Grain for Hello {
 
 impl teatro::grain::Virtual for Hello {}
 
-impl<C> LocalHandle<Greet, C> for Hello {
+impl<C> Handle<Greet, C> for Hello {
     async fn handle(&mut self, _: Greet, _: &mut C) -> Result<u32, NoReply> {
         Ok(1)
     }

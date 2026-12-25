@@ -10,19 +10,19 @@ use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use teatro::Anywhere;
+use teatro::Caller;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
 use teatro::Interfaces;
-use teatro::LocalCaller;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalMessenger;
+use teatro::Messenger;
 use teatro::NoReply;
 use teatro::SiloOnly;
 use teatro::Virtual;
-use teatro::system::LocalSetReminder;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminder;
 use teatro::system::SetReminderApi;
 use teatro::system::Start;
 use teatro_postcard::Postcard;
@@ -68,7 +68,7 @@ trait CrierApi {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Scrap(String);
 
-#[derive(Debug, Default, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Dispatch, Interfaces)]
 #[interfaces]
 struct Crier {
     heard: String,
@@ -81,7 +81,7 @@ impl Grain for Crier {
 
 impl Virtual for Crier {}
 
-impl<C: LocalMessenger<CrierApi, Hear>> LocalHandle<Cry, C> for Crier {
+impl<C: Messenger<CrierApi, Hear>> Handle<Cry, C> for Crier {
     async fn handle(&mut self, Cry { to, times }: Cry, cx: &mut C) -> Result<(), NoReply> {
         let words = "hear ye ".repeat(usize::from(times));
         // `CrierRef::post` is that of the message `Post`.
@@ -92,7 +92,7 @@ impl<C: LocalMessenger<CrierApi, Hear>> LocalHandle<Cry, C> for Crier {
     }
 }
 
-impl<C> LocalHandle<Hear, C> for Crier {
+impl<C> Handle<Hear, C> for Crier {
     fn handle(
         &mut self,
         Hear { words }: Hear,
@@ -103,7 +103,7 @@ impl<C> LocalHandle<Hear, C> for Crier {
     }
 }
 
-impl<C> LocalHandle<Repeat, C> for Crier {
+impl<C> Handle<Repeat, C> for Crier {
     fn handle(
         &mut self,
         Repeat: Repeat,
@@ -113,7 +113,7 @@ impl<C> LocalHandle<Repeat, C> for Crier {
     }
 }
 
-impl<C> LocalHandle<Post, C> for Crier {
+impl<C> Handle<Post, C> for Crier {
     fn handle(
         &mut self,
         Post { .. }: Post,
@@ -123,7 +123,7 @@ impl<C> LocalHandle<Post, C> for Crier {
     }
 }
 
-impl<C> LocalHandle<Note, C> for Crier {
+impl<C> Handle<Note, C> for Crier {
     fn handle(
         &mut self,
         Note { scrap }: Note,
@@ -220,7 +220,7 @@ fn silo_only_messages_are_not_checked() {
         .run();
 }
 
-impl<C: LocalCaller<CrierApi, Repeat>> LocalHandle<Ask, C> for Crier {
+impl<C: Caller<CrierApi, Repeat>> Handle<Ask, C> for Crier {
     async fn handle(&mut self, Ask { to }: Ask, cx: &mut C) -> Result<(), NoReply> {
         self.heard = cx.grain::<CrierApi>(to).repeat().await?;
         Ok(())
@@ -229,7 +229,7 @@ impl<C: LocalCaller<CrierApi, Repeat>> LocalHandle<Ask, C> for Crier {
 
 const LETTER: ReminderName = ReminderName::new("letter");
 
-impl<C: LocalSetReminder<Self>> LocalHandle<Remember, C> for Crier {
+impl<C: SetReminder<Self>> Handle<Remember, C> for Crier {
     async fn handle(&mut self, Remember: Remember, cx: &mut C) -> Result<(), NoReply> {
         cx.remind(
             LETTER,
@@ -300,7 +300,7 @@ trait LanternApi {
 #[derive(Debug)]
 struct Flame(&'static str);
 
-#[derive(Debug, Default, LocalDispatch)]
+#[derive(Debug, Default, Dispatch)]
 struct Lantern;
 
 impl Grain for Lantern {
@@ -308,7 +308,7 @@ impl Grain for Lantern {
     type Error = NoReply;
 }
 
-impl<C> LocalHandle<Light, C> for Lantern {
+impl<C> Handle<Light, C> for Lantern {
     fn handle(
         &mut self,
         Light { flame }: Light,

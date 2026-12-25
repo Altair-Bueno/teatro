@@ -13,13 +13,13 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
 use teatro::Interfaces;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
 use teatro::NoReply;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::Virtual;
 use teatro::system::ReminderName;
@@ -82,7 +82,7 @@ trait GongApi {
     fn struck(n: u8) -> Option<Duration>;
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch, Interfaces)]
 #[interfaces]
 struct Gong {
     struck: [Option<Duration>; 2],
@@ -97,7 +97,7 @@ impl Virtual for Gong {}
 
 type GongMail = <Gong as Interfaces>::Mailbox;
 
-impl<S: Silo> LocalHandle<Strike, Cx<S, GongApi>> for Gong {
+impl<S: Silo> Handle<Strike, Cx<S, GongApi>> for Gong {
     fn handle(
         &mut self,
         Strike { n }: Strike,
@@ -110,7 +110,7 @@ impl<S: Silo> LocalHandle<Strike, Cx<S, GongApi>> for Gong {
     }
 }
 
-impl<C> LocalQuery<Struck, C> for Gong {
+impl<C> Query<Struck, C> for Gong {
     fn query(
         &self,
         Struck { n }: Struck,

@@ -7,8 +7,8 @@
 //! # Starting and stopping
 //!
 //! ```
-//! # use teatro::LocalDispatch;
-//! # use teatro::grain::{Grain, LocalHandle, Virtual};
+//! # use teatro::Dispatch;
+//! # use teatro::grain::{Grain, Handle, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! # use teatro::system::spawn::SpawnApi;
@@ -26,11 +26,11 @@
 //! # pub trait LampApi {
 //! #     fn switch(on: bool);
 //! # }
-//! # #[derive(Clone, Default, LocalDispatch)]
+//! # #[derive(Clone, Default, Dispatch)]
 //! # pub struct Lamp(bool);
 //! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 //! # impl Virtual for Lamp {}
-//! # impl<C> LocalHandle<Switch, C> for Lamp {
+//! # impl<C> Handle<Switch, C> for Lamp {
 //! #     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
 //! #         self.0 = on;
 //! #         Ok(())
@@ -148,7 +148,7 @@
 //! ## Outcomes of calls
 //!
 //! In a cluster, the outcome of a
-//! [`LocalCallInto`](teatro::messaging::LocalCallInto) goes to the grain's next silo.
+//! [`CallInto`](teatro::messaging::CallInto) goes to the grain's next silo.
 //! Where no other silo hosts the grain, as on the last one of a cluster or
 //! without a network, it starts the grain here again when the grain retired
 //! for the drain or was not active. The drain has it retire once
@@ -200,7 +200,7 @@
 //!
 //! Before it waits for pinned and stateless grains, the silo stops taking
 //! one-way messages from its peers for them, a
-//! [`LocalCallInto`](teatro::messaging::LocalCallInto) included, so that a busy peer
+//! [`CallInto`](teatro::messaging::CallInto) included, so that a busy peer
 //! cannot hold up the drain. Just before it returns, it refuses outcomes of
 //! calls too. Calls go on being served. Once the drain ended the
 //! [tasks beside the silo](#tasks-beside-the-silo), a listener among them, peers

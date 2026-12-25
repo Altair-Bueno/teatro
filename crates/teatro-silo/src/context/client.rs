@@ -392,7 +392,7 @@ impl<S: Silo> Client<S> {
     /// Send `msg` to `to`, and its outcome to `reply_to` as message `R` built
     /// with `context`, as a future that moves between threads.
     ///
-    /// This is [`call_into`](teatro::messaging::LocalCallInto::call_into), for
+    /// This is [`call_into`](teatro::messaging::CallInto::call_into), for
     /// code generic over the silo that spawns the future.
     ///
     /// # Errors
@@ -427,12 +427,12 @@ impl<S: Silo> Client<S> {
     /// Run `work` in the silo's pool for blocking work, as a future that moves
     /// between threads.
     ///
-    /// This is [`blocking`](teatro::messaging::LocalBlocking::blocking), for
+    /// This is [`blocking`](teatro::messaging::Blocking::blocking), for
     /// code generic over the silo that spawns the future.
     ///
     /// # Errors
     ///
-    /// As [`blocking`](teatro::messaging::LocalBlocking::blocking).
+    /// As [`blocking`](teatro::messaging::Blocking::blocking).
     pub fn request_blocking<T, W>(
         &self,
         work: W,

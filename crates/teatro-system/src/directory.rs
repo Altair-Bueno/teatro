@@ -18,7 +18,7 @@
 //!
 //! ```
 //! use teatro::messaging::CallError;
-//! use teatro::placement::LocalOnSilo;
+//! use teatro::placement::OnSilo;
 //! use teatro::runtime::Fingerprint;
 //! use teatro::system::directory::{Claim, ClaimNumber, Claimed, DirectoryApi};
 //!
@@ -30,7 +30,7 @@
 //!     number: ClaimNumber,
 //! ) -> Result<Option<u32>, CallError>
 //! where
-//!     C: LocalOnSilo<DirectoryApi<Vec<u8>, u32>, Claim<Vec<u8>, u32>>,
+//!     C: OnSilo<DirectoryApi<Vec<u8>, u32>, Claim<Vec<u8>, u32>>,
 //! {
 //!     let claim = Claim::new(interface, key, number);
 //!     let mut directory = cx.grain::<DirectoryApi<Vec<u8>, u32>>(());

@@ -8,20 +8,20 @@ use core::time::Duration;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
+use teatro::Dispatch;
+use teatro::ForKey;
 use teatro::Grain;
+use teatro::Handle;
 use teatro::Interfaces;
-use teatro::LocalDispatch;
-use teatro::LocalForKey;
-use teatro::LocalHandle;
-use teatro::LocalMessenger;
-use teatro::LocalQuery;
+use teatro::Messenger;
 use teatro::Persist;
 use teatro::Persistence;
+use teatro::Query;
 use teatro::Virtual;
-use teatro::system::LocalSetReminder;
 use teatro::system::Publish;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminder;
 use teatro::system::TopicApi;
 
 use crate::api::GetReading;
@@ -40,7 +40,7 @@ use crate::device::on_bus;
 pub const SAMPLE_REMINDER: ReminderName = ReminderName::new("sample");
 
 /// What the sensor last published. This is the persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch, Interfaces)]
 #[interfaces]
 pub struct Sensor {
     last: Option<Reading>,
@@ -53,9 +53,9 @@ impl Grain for Sensor {
 
 impl Virtual for Sensor {}
 
-impl<C> LocalHandle<StartSampling, C> for Sensor
+impl<C> Handle<StartSampling, C> for Sensor
 where
-    C: LocalSetReminder<Self>,
+    C: SetReminder<Self>,
 {
     async fn handle(
         &mut self,
@@ -69,9 +69,9 @@ where
     }
 }
 
-impl<C> LocalHandle<StopSampling, C> for Sensor
+impl<C> Handle<StopSampling, C> for Sensor
 where
-    C: LocalSetReminder<Self>,
+    C: SetReminder<Self>,
 {
     async fn handle(&mut self, _: StopSampling, cx: &mut C) -> Result<(), DeviceError> {
         cx.forget(SAMPLE_REMINDER)
@@ -80,12 +80,12 @@ where
     }
 }
 
-impl<C> LocalHandle<Sample, C> for Sensor
+impl<C> Handle<Sample, C> for Sensor
 where
     C: Persist
         + Activation<Interface = SensorApi>
-        + LocalForKey<HvacBusApi, ReadTemperature>
-        + LocalMessenger<TopicApi<Telemetry>, Publish<Telemetry>>,
+        + ForKey<HvacBusApi, ReadTemperature>
+        + Messenger<TopicApi<Telemetry>, Publish<Telemetry>>,
 {
     async fn handle(&mut self, _: Sample, cx: &mut C) -> Result<(), DeviceError> {
         let celsius = on_bus(cx, ReadTemperature).await?;
@@ -107,7 +107,7 @@ where
     }
 }
 
-impl<C> LocalQuery<GetReading, C> for Sensor {
+impl<C> Query<GetReading, C> for Sensor {
     fn query(
         &self,
         _: GetReading,

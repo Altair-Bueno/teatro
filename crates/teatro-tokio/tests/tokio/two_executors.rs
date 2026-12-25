@@ -29,7 +29,7 @@
 //! the runtime. Put a `Send` grain in front instead, as [`Gauge`] is for
 //! [`Sensor`]: it can be virtual, and other silos can reach it.
 //!
-//! A grain on the second thread can use [`LocalCallInto`](teatro::LocalCallInto):
+//! A grain on the second thread can use [`CallInto`](teatro::CallInto):
 //! the silo names the flavour of its spawner, which runs the task that brings
 //! the outcome. That goes to a grain other silos could reach, as always, so not
 //! to one placed [`SiloOnly`].
@@ -51,12 +51,12 @@ use std::thread::ThreadId;
 use futures_util::future::join_all;
 use teatro::Accepts;
 use teatro::CallError;
+use teatro::Caller;
+use teatro::Dispatch;
+use teatro::ForKey;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalCaller;
-use teatro::LocalDispatch;
-use teatro::LocalForKey;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NextTo;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -178,7 +178,7 @@ trait SensorApi {
 }
 
 /// Stands for a driver that must stay on one thread: its state is not `Send`.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 struct Sensor {
     scale: Rc<u32>,
 }
@@ -190,7 +190,7 @@ impl Grain for Sensor {
 
 impl Pinned for Sensor {}
 
-impl<C> LocalHandle<Measure, C> for Sensor {
+impl<C> Handle<Measure, C> for Sensor {
     async fn handle(&mut self, Measure { raw }: Measure, _: &mut C) -> Result<Measured, NoReply> {
         let scale = Rc::clone(&self.scale);
         tokio::task::yield_now().await;
@@ -201,13 +201,13 @@ impl<C> LocalHandle<Measure, C> for Sensor {
     }
 }
 
-impl<C: LocalCaller<GaugeApi, Count>> LocalHandle<Survey, C> for Sensor {
+impl<C: Caller<GaugeApi, Count>> Handle<Survey, C> for Sensor {
     async fn handle(&mut self, Survey { gauge }: Survey, cx: &mut C) -> Result<u32, NoReply> {
         Ok(cx.grain::<GaugeApi>(gauge).count().await?)
     }
 }
 
-impl<C> LocalHandle<Block, C> for Sensor {
+impl<C> Handle<Block, C> for Sensor {
     fn handle(
         &mut self,
         Block { entered, release }: Block,
@@ -218,7 +218,7 @@ impl<C> LocalHandle<Block, C> for Sensor {
     }
 }
 
-impl<C> LocalHandle<Hold, C> for Sensor {
+impl<C> Handle<Hold, C> for Sensor {
     async fn handle(&mut self, Hold { release }: Hold, _: &mut C) -> Result<(), NoReply> {
         release.await.map_err(|_| NoReply)
     }
@@ -248,7 +248,7 @@ trait GaugeApi {
 }
 
 /// A virtual grain in front of the [`Sensor`] of its key.
-#[derive(Debug, Default, Clone, LocalDispatch)]
+#[derive(Debug, Default, Clone, Dispatch)]
 struct Gauge {
     reads: u32,
 }
@@ -260,7 +260,7 @@ impl Grain for Gauge {
 
 impl Virtual for Gauge {}
 
-impl<C: LocalForKey<SensorApi, Measure>> LocalHandle<Read, C> for Gauge {
+impl<C: ForKey<SensorApi, Measure>> Handle<Read, C> for Gauge {
     async fn handle(&mut self, Read { raw }: Read, cx: &mut C) -> Result<Reading, NoReply> {
         let measured = cx.call_colocated(Measure { raw }).await?;
         self.reads += 1;
@@ -273,7 +273,7 @@ impl<C: LocalForKey<SensorApi, Measure>> LocalHandle<Read, C> for Gauge {
     }
 }
 
-impl<C> LocalHandle<Count, C> for Gauge {
+impl<C> Handle<Count, C> for Gauge {
     fn handle(&mut self, Count: Count, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.reads))
     }
@@ -302,7 +302,7 @@ trait CruncherApi {
 }
 
 /// Hands heavy work to another runtime, and keeps its own state.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 struct Cruncher {
     slow: runtime::Handle,
     jobs: u32,
@@ -315,7 +315,7 @@ impl Grain for Cruncher {
 
 impl Pinned for Cruncher {}
 
-impl<C> LocalHandle<Crunch, C> for Cruncher {
+impl<C> Handle<Crunch, C> for Cruncher {
     async fn handle(&mut self, Crunch { numbers }: Crunch, _: &mut C) -> Result<Crunched, NoReply> {
         let work = self.slow.spawn(async move {
             let sum = numbers.iter().sum();

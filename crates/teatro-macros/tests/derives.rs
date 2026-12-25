@@ -49,7 +49,7 @@ fn the_crate_path_can_be_renamed() {
 trait RenamedApi {}
 
 /// A grain whose derives name teatro through another path.
-#[derive(renamed::Interfaces, renamed::LocalDispatch)]
+#[derive(renamed::Interfaces, renamed::Dispatch)]
 #[dispatch(crate = renamed)]
 #[interfaces(renamed::LifecycleApi)]
 struct RenamedGrain;
@@ -59,7 +59,7 @@ impl renamed::Grain for RenamedGrain {
     type Error = renamed::NoReply;
 }
 
-impl<C> renamed::LocalHandle<renamed::Activated, C> for RenamedGrain {
+impl<C> renamed::Handle<renamed::Activated, C> for RenamedGrain {
     fn handle(
         &mut self,
         _: renamed::Activated,
@@ -72,6 +72,6 @@ impl<C> renamed::LocalHandle<renamed::Activated, C> for RenamedGrain {
 #[test]
 fn grain_derives_name_the_crate_through_dispatch() {
     let activated =
-        <RenamedGrain as renamed::runtime::LocalDispatch<(), teatro_test::Slot>>::activated();
+        <RenamedGrain as renamed::runtime::Dispatch<(), teatro_test::Slot>>::activated();
     assert!(matches!(activated, Some(renamed::runtime::Also::There(_))));
 }

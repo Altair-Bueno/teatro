@@ -694,7 +694,7 @@ fn wire(names: &Names<'_>, entries: &[Entry]) -> TokenStream {
 }
 
 /// Which turns a grain takes the interface's messages in, the marker type
-/// its `LocalServe` impl is keyed by.
+/// its `Serve` impl is keyed by.
 #[derive(Clone, Copy)]
 pub(crate) enum Turns {
     /// Queries as reads, the rest as writes.
@@ -723,7 +723,7 @@ impl Turns {
     }
 }
 
-/// The traits and the generics of the `LocalServe` impl: the interface's,
+/// The traits and the generics of the `Serve` impl: the interface's,
 /// with a grain `grain`, context `cx` and responder `responder` bound to
 /// what every message needs.
 struct Serving {
@@ -742,9 +742,9 @@ impl Serving {
             krate, generics, ..
         } = names;
         let runtime = quote!(#krate::runtime);
-        let serve = quote!(#runtime::LocalServe);
-        let handle = quote!(#krate::grain::LocalHandle);
-        let query = quote!(#krate::grain::LocalQuery);
+        let serve = quote!(#runtime::Serve);
+        let handle = quote!(#krate::grain::Handle);
+        let query = quote!(#krate::grain::Query);
         let mut serving = (*generics).clone();
         let grain = args::fresh("G", &serving);
         serving.params.push(parse_quote!(#grain));
@@ -783,7 +783,7 @@ fn never(names: &Names<'_>, deref: bool) -> Option<TokenStream> {
         .map(|_| quote!(#request::__Phantom(_, never) => match #star never {},))
 }
 
-/// `LocalServe` of the interface, for every grain whose handlers take each
+/// `Serve` of the interface, for every grain whose handlers take each
 /// of its messages.
 fn serve(names: &Names<'_>, entries: &[Entry], turns: Turns) -> TokenStream {
     let Names {

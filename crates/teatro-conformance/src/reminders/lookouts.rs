@@ -14,14 +14,14 @@ use core::time::Duration;
 use derive_where::derive_where;
 use futures_util::FutureExt as _;
 use futures_util::future::join;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Virtual;
 use teatro::runtime::Fingerprint;
 use teatro::system::Clear;
@@ -99,7 +99,7 @@ const SCANNED: Range<u32> = 0..300;
 /// The [`ScanApi`] grain of the suite: it reads the tables from the store
 /// its silo routes, key by key, as the suite's stores cannot be walked.
 #[derive_where(Debug, Default)]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct KitScanner<G>(PhantomData<fn() -> G>);
 
 impl<G: Virtual> Grain for KitScanner<G> {
@@ -109,7 +109,7 @@ impl<G: Virtual> Grain for KitScanner<G> {
 
 impl<G: Virtual> Pinned for KitScanner<G> {}
 
-impl<G, S> LocalHandle<Scan<G>, Cx<S, ScanApi<G>>> for KitScanner<G>
+impl<G, S> Handle<Scan<G>, Cx<S, ScanApi<G>>> for KitScanner<G>
 where
     G: Virtual<Interface: GrainInterface<Key = u32>> + Send,
     S: Route<StoreApi<G>>,
@@ -170,7 +170,7 @@ pub(super) struct Asked {
 
 /// A [`KitScanner`] that tells the test of each page before it reads it, and
 /// fails those the test says.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct ToldScanner<B: Binding> {
     scanner: KitScanner<BellReminders>,
     asked: <B::Channels as Channels>::Sender<Asked>,
@@ -194,7 +194,7 @@ impl<B: Binding> Grain for ToldScanner<B> {
 
 impl<B: Binding> Pinned for ToldScanner<B> {}
 
-impl<B: Binding> LocalHandle<Scan<BellReminders>, Cx<Tower<B>, ScanApi<BellReminders>>>
+impl<B: Binding> Handle<Scan<BellReminders>, Cx<Tower<B>, ScanApi<BellReminders>>>
     for ToldScanner<B>
 {
     async fn handle(
@@ -720,7 +720,7 @@ pub async fn draining_silos_whose_clock_is_full_stop_looking<H: ReminderHarness>
 /// The reminder grains' store and its scanner of a silo whose reminder grain
 /// of bell `BELL` never loads its table, and so never answers. Both read
 /// what an earlier silo left, whatever is saved since.
-#[derive(Debug, Clone, LocalDispatch)]
+#[derive(Debug, Clone, Dispatch)]
 #[dispatch(reads)]
 pub struct StuckStore {
     tables: Vec<(u32, BellReminders)>,
@@ -733,7 +733,7 @@ impl Grain for StuckStore {
 
 impl Pinned for StuckStore {}
 
-impl<C: teatro::Activation<Interface = StoreApi<BellReminders>>> LocalQuery<Load<BellReminders>, C>
+impl<C: teatro::Activation<Interface = StoreApi<BellReminders>>> Query<Load<BellReminders>, C>
     for StuckStore
 {
     async fn query(
@@ -751,7 +751,7 @@ impl<C: teatro::Activation<Interface = StoreApi<BellReminders>>> LocalQuery<Load
     }
 }
 
-impl<C> LocalQuery<Clear<BellReminders>, C> for StuckStore {
+impl<C> Query<Clear<BellReminders>, C> for StuckStore {
     fn query(
         &self,
         _: Clear<BellReminders>,
@@ -761,7 +761,7 @@ impl<C> LocalQuery<Clear<BellReminders>, C> for StuckStore {
     }
 }
 
-impl<C> LocalQuery<Save<BellReminders>, C> for StuckStore {
+impl<C> Query<Save<BellReminders>, C> for StuckStore {
     fn query(
         &self,
         Save { grain, .. }: Save<BellReminders>,
@@ -775,7 +775,7 @@ impl<C> LocalQuery<Save<BellReminders>, C> for StuckStore {
 }
 
 /// The scanner of a [`StuckStore`], whose cursor counts tables.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct StuckScanner(StuckStore);
 
 impl fmt::Debug for StuckScanner {
@@ -791,7 +791,7 @@ impl Grain for StuckScanner {
 
 impl Pinned for StuckScanner {}
 
-impl<C> LocalHandle<Scan<BellReminders>, C> for StuckScanner {
+impl<C> Handle<Scan<BellReminders>, C> for StuckScanner {
     fn handle(
         &mut self,
         scan: Scan<BellReminders>,

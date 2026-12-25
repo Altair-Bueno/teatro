@@ -10,10 +10,10 @@ use core::future::ready;
 use core::mem;
 use core::time::Duration;
 
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::runtime::Fingerprint;
@@ -54,7 +54,7 @@ use crate::host::ReplySender;
 use crate::seed::Seed;
 
 /// The grain behind [`ChannelApi`].
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct Channel<S: Silo> {
     machine: Machine<ReplySender<S>, ReplySender<S>>,
     /// The name and version of each interface routed through the channel.
@@ -312,7 +312,7 @@ impl<S: Silo> Takes<Turn<S>, S> for Channel<S> {
     }
 }
 
-impl<S: Silo, M: Message<Reply = ()>> LocalHandle<M, Cx<S, ChannelApi<S>>> for Channel<S>
+impl<S: Silo, M: Message<Reply = ()>> Handle<M, Cx<S, ChannelApi<S>>> for Channel<S>
 where
     Self: Takes<M, S>,
 {

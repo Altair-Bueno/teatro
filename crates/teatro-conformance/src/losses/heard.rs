@@ -1,8 +1,8 @@
 //! What a silo is told of when it gives a message up.
 
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::GrainId;
-use teatro::LocalCallInto;
 use teatro::Outcome;
 use teatro::Refusal;
 use teatro::runtime::Fingerprint;
@@ -77,7 +77,7 @@ pub(crate) async fn call_for_a_busy_counter<B: Binding + SpawnLocal>(client: Cli
     assert_eq!(count(client, other).await, Ok(0));
     fill_up(client).await;
     let mut from = client;
-    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+    let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from,
         &GrainId::new(other),
         Get,
@@ -205,7 +205,7 @@ pub async fn silos_hear_of_outcomes_they_cannot_encode<H: Harness>(binding: H::B
     assert_eq!(count(left, asker).await, Ok(0));
     assert_eq!(count(right, adder).await, Ok(0));
     let mut from = right;
-    let called = LocalCallInto::<CounterApi, Add, CounterApi, Reported>::call_into(
+    let called = CallInto::<CounterApi, Add, CounterApi, Reported>::call_into(
         &mut from,
         &GrainId::new(adder),
         Add(1),

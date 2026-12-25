@@ -10,7 +10,7 @@ trait AskerApi {
     fn ask();
 }
 
-#[derive(Default, teatro::LocalDispatch)]
+#[derive(Default, teatro::Dispatch)]
 struct Asker;
 
 impl Grain for Asker {
@@ -20,7 +20,7 @@ impl Grain for Asker {
 
 impl teatro::grain::Pinned for Asker {}
 
-impl<C> LocalHandle<Ask, C> for Asker {
+impl<C> Handle<Ask, C> for Asker {
     async fn handle(&mut self, _: Ask, _: &mut C) -> Result<(), NoReply> {
         let counted = Rc::new(1);
         core::future::ready(()).await;

@@ -9,9 +9,9 @@ use core::time::Duration;
 use futures_util::future::Either;
 use futures_util::future::select;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::GrainId;
 use teatro::GrainInterface as _;
-use teatro::LocalCallInto;
 use teatro::Outcome;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
@@ -445,7 +445,7 @@ impl From<(u32, Result<(), CallError>)> for Reported {
 /// counter.
 async fn called_for_a_counter<B: Binding + SpawnLocal>(client: Client<Kit<B>>) {
     let mut client = client;
-    let called = LocalCallInto::<WorkerApi, Mutate, CounterApi, Reported>::call_into(
+    let called = CallInto::<WorkerApi, Mutate, CounterApi, Reported>::call_into(
         &mut client,
         &GrainId::new(755),
         Mutate,

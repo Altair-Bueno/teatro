@@ -17,10 +17,10 @@
 //! use bytes::Bytes;
 //! use serde::Deserialize;
 //! use serde::Serialize;
-//! use teatro::LocalDispatch;
+//! use teatro::Dispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::LocalHandle;
-//! use teatro::grain::LocalQuery;
+//! use teatro::grain::Handle;
+//! use teatro::grain::Query;
 //! use teatro::grain::Virtual;
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
@@ -53,7 +53,7 @@
 //!     fn lit() -> bool;
 //! }
 //!
-//! #[derive(Clone, Default, LocalDispatch)]
+//! #[derive(Clone, Default, Dispatch)]
 //! pub struct Lamp(bool);
 //!
 //! impl Grain for Lamp {
@@ -63,14 +63,14 @@
 //!
 //! impl Virtual for Lamp {}
 //!
-//! impl<C> LocalHandle<Switch, C> for Lamp {
+//! impl<C> Handle<Switch, C> for Lamp {
 //!     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
 //!         self.0 = on;
 //!         Ok(())
 //!     }
 //! }
 //!
-//! impl<C> LocalQuery<Lit, C> for Lamp {
+//! impl<C> Query<Lit, C> for Lamp {
 //!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
 //!         Ok(self.0)
 //!     }
@@ -213,9 +213,9 @@
 //! - A one-way message keeps its place until it is answered or its time to live
 //!   ran out. Without one, a border that never answers keeps its place for
 //!   ever, and holds up the messages to that border.
-//! - The outcome of a [`call_into`](teatro::messaging::LocalCallInto) goes to
-//!   the grain the frame named. Its request has no limit, even with a time to
-//!   live, so a border that never answers holds its place.
+//! - The outcome of a [`call_into`](teatro::messaging::CallInto) goes to the
+//!   grain the frame named. Its request has no limit, even with a time to live,
+//!   so a border that never answers holds its place.
 //! - When a connection breaks, or a status is not the router's, the grain of a
 //!   `call_into` hears that there is [no
 //!   reply](teatro::messaging::CallError::NoReply), and

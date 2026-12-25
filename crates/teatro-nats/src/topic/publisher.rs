@@ -16,11 +16,11 @@ use bytes::Bytes;
 use futures_util::future::Either;
 use futures_util::future::select;
 use teatro::Activation as _;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::LocalDispatch;
-use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::runtime::Encode;
 use teatro::system::Publish;
 use teatro::system::Topic;
@@ -47,7 +47,7 @@ const PUBLISHING: &str = "publishing an item";
 /// publishes several items at once.
 ///
 /// See [publishing](crate::topic#publishing).
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct NatsTopic<T, C> {
     jetstream: JetStream,
     codec: C,
@@ -143,7 +143,7 @@ impl<T: Topic, C: Encode<T::Key> + Encode<T::Item>> NatsTopic<T, C> {
     }
 }
 
-impl<T, C, S> LocalQuery<Publish<T>, Cx<S, TopicApi<T>>> for NatsTopic<T, C>
+impl<T, C, S> Query<Publish<T>, Cx<S, TopicApi<T>>> for NatsTopic<T, C>
 where
     T: Topic,
     C: Encode<T::Key> + Encode<T::Item> + 'static,

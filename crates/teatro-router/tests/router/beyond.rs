@@ -11,11 +11,11 @@ use duplicate::duplicate;
 use teatro::Anywhere;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
@@ -73,7 +73,7 @@ const KEYED: Peer = 7;
 
 /// The domain's own directory: tells the test what it is asked, and names
 /// [`HOLDER`] for every grain. It takes every message as a write.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 #[dispatch(writes)]
 struct Domain(mpsc::UnboundedSender<&'static str>);
 
@@ -94,7 +94,7 @@ duplicate! {
     [Claim<Vec<u8>, Peer>] [Result<(), Claimed<Peer>>] [Err(Claimed(HOLDER))];
     [Locate<Vec<u8>, Peer>] [Located<Peer>] [Located::At(HOLDER)];
 ]
-impl<C> LocalHandle<message, C> for Domain {
+impl<C> Handle<message, C> for Domain {
     fn handle(
         &mut self,
         _: message,
@@ -127,7 +127,7 @@ fn routed<D>(inner: D) -> Beyond<D> {
 }
 
 /// A table of routes that answers no lookup.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 struct Mute;
 
 impl teatro::Grain for Mute {
@@ -137,7 +137,7 @@ impl teatro::Grain for Mute {
 
 impl Pinned for Mute {}
 
-impl<C> LocalHandle<ReplaceRoutes<Peer>, C> for Mute {
+impl<C> Handle<ReplaceRoutes<Peer>, C> for Mute {
     fn handle(
         &mut self,
         _: ReplaceRoutes<Peer>,
@@ -147,7 +147,7 @@ impl<C> LocalHandle<ReplaceRoutes<Peer>, C> for Mute {
     }
 }
 
-impl<C> LocalQuery<FindRoute<Peer>, C> for Mute {
+impl<C> Query<FindRoute<Peer>, C> for Mute {
     fn query(
         &self,
         _: FindRoute<Peer>,

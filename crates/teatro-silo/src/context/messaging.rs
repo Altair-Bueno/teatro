@@ -4,18 +4,18 @@ use core::future::Future;
 use core::hash::Hash;
 
 use teatro::Accepts;
+use teatro::Blocking;
 use teatro::CallError;
+use teatro::CallInto;
+use teatro::Caller;
 use teatro::Capability;
+use teatro::ForKey;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalBlocking;
-use teatro::LocalCallInto;
-use teatro::LocalCaller;
-use teatro::LocalForKey;
-use teatro::LocalMessenger;
-use teatro::LocalOnSilo;
 use teatro::Message;
+use teatro::Messenger;
 use teatro::NextTo;
+use teatro::OnSilo;
 use teatro::Outcome;
 use teatro::Receives;
 use teatro::Remote;
@@ -45,7 +45,7 @@ use crate::flavor::TaskOf;
 
 macro_rules! messaging {
     ($ty:ident [$($param:ident),*], $deadline:expr) => {
-        impl<S, $($param,)* J, M> LocalMessenger<J, M> for $ty<S, $($param),*>
+        impl<S, $($param,)* J, M> Messenger<J, M> for $ty<S, $($param),*>
         where
             S: Route<J>,
             $($param: GrainInterface,)*
@@ -61,7 +61,7 @@ macro_rules! messaging {
             }
         }
 
-        impl<S, $($param,)* J, M> LocalCaller<J, M> for $ty<S, $($param),*>
+        impl<S, $($param,)* J, M> Caller<J, M> for $ty<S, $($param),*>
         where
             S: Route<J>,
             $($param: GrainInterface,)*
@@ -80,7 +80,7 @@ macro_rules! messaging {
             }
         }
 
-        impl<S, $($param,)* J, M, K, R> LocalCallInto<J, M, K, R> for $ty<S, $($param),*>
+        impl<S, $($param,)* J, M, K, R> CallInto<J, M, K, R> for $ty<S, $($param),*>
         where
             S: Route<J> + Route<K> + Route<SpawnApi<TaskOf<S>>>,
             S::Flavor: Makes<Bringing<S, K>>,
@@ -107,7 +107,7 @@ macro_rules! messaging {
             }
         }
 
-        impl<S, $($param,)*> LocalBlocking for $ty<S, $($param),*>
+        impl<S, $($param,)*> Blocking for $ty<S, $($param),*>
         where
             S: Route<BlockingApi>,
             $($param: GrainInterface,)*
@@ -127,7 +127,7 @@ macro_rules! messaging {
 messaging!(Cx[I], |cx: &Self| cx.deadline);
 messaging!(Client [], |_: &Self| None);
 
-impl<S, I, C, M> LocalOnSilo<C, M> for Cx<S, I>
+impl<S, I, C, M> OnSilo<C, M> for Cx<S, I>
 where
     S: Route<C>,
     I: GrainInterface,
@@ -148,7 +148,7 @@ where
     }
 }
 
-impl<S, I, C, M> LocalForKey<C, M> for Cx<S, I>
+impl<S, I, C, M> ForKey<C, M> for Cx<S, I>
 where
     S: Route<C>,
     I: GrainInterface<Placement = NextTo<C>>,

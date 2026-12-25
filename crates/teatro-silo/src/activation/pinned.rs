@@ -19,7 +19,7 @@ use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::Pinned;
 use teatro::runtime::Access;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::BlockingApi;
 use teatro::system::SpawnApi;
 use teatro::system::Unrunnable;
@@ -126,7 +126,7 @@ impl<G: Grain, S: Silo> PinnedJob<G, S> {
     /// `Send`.
     pub fn run(self) -> impl Future<Output = ()> + 'static
     where
-        G: Pinned + LocalDispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+        G: Pinned + Dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
     {
         Job::<Local>::run(self.0)
     }
@@ -153,7 +153,7 @@ impl<G: Grain, S: Silo> PoolJob<G, S> {
     /// `Send`.
     pub fn run(self) -> impl Future<Output = ()> + 'static
     where
-        G: Pinned + Default + LocalDispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+        G: Pinned + Default + Dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
     {
         Job::<Local>::run(self.0)
     }
@@ -686,7 +686,7 @@ pub(super) mod shared {
 
     /// Host the silo's pool for work that holds its thread, which grains and
     /// clients hand it through
-    /// [`LocalBlocking`](teatro::messaging::LocalBlocking); a silo routes
+    /// [`Blocking`](teatro::messaging::Blocking); a silo routes
     /// [`BlockingApi`] to it. The page of
     /// [messages](teatro::messaging#work-that-holds-its-thread) says how to use
     /// it, and what it holds up on embassy.
@@ -759,7 +759,7 @@ pub(super) mod local {
 
     /// [`shared::blocking`](crate::shared::blocking), for a silo running
     /// local grains, which use
-    /// [`LocalBlocking`](teatro::messaging::LocalBlocking).
+    /// [`Blocking`](teatro::messaging::Blocking).
     pub fn blocking<S: Silo>(boot: &mut Boot<S>, config: PoolConfig) -> Host<BlockingApi, S>
     where
         Blocker: Pools<S, Local>,

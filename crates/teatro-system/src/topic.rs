@@ -10,17 +10,17 @@
 //! 1. Implement [`Topic`].
 //! 2. Define the message a subscriber receives, implement [`Delivery`] for it,
 //!    and list it in the subscriber's interface with `#[accepts]`.
-//! 3. Subscribe with [`LocalSubscriptions`] on the context.
+//! 3. Subscribe with [`Subscriptions`] on the context.
 //! 4. Publish by sending [`Publish`] to the [`TopicApi`] grain of the stream.
 //!
 //! ```
-//! use teatro::LocalDispatch;
+//! use teatro::Dispatch;
 //! use teatro::Message;
-//! use teatro::grain::{Activation, Grain, LocalHandle, Virtual};
+//! use teatro::grain::{Activation, Grain, Handle, Virtual};
 //! use teatro::interface;
-//! use teatro::messaging::{LocalMessenger, NoReply};
+//! use teatro::messaging::{Messenger, NoReply};
 //! use teatro::placement::Anywhere;
-//! use teatro::system::topic::{Delivery, LocalSubscriptions, Publish, Topic, TopicApi};
+//! use teatro::system::topic::{Delivery, Subscriptions, Publish, Topic, TopicApi};
 //!
 //! /// Temperatures, one stream per room.
 //! pub struct Temperatures;
@@ -57,7 +57,7 @@
 //!     fn heard(_: Heard);
 //! }
 //!
-//! #[derive(Default, LocalDispatch)]
+//! #[derive(Default, Dispatch)]
 //! pub struct Fan {
 //!     on: bool,
 //! }
@@ -69,9 +69,9 @@
 //!
 //! impl Virtual for Fan {}
 //!
-//! impl<C> LocalHandle<Follow, C> for Fan
+//! impl<C> Handle<Follow, C> for Fan
 //! where
-//!     C: Activation<Interface = FanApi> + LocalSubscriptions<Temperatures, FanApi, Heard>,
+//!     C: Activation<Interface = FanApi> + Subscriptions<Temperatures, FanApi, Heard>,
 //! {
 //!     async fn handle(&mut self, Follow { room }: Follow, cx: &mut C) -> Result<(), NoReply> {
 //!         let me = cx.id().clone();
@@ -79,8 +79,8 @@
 //!     }
 //! }
 //!
-//! impl<C: LocalMessenger<TopicApi<Temperatures>, Publish<Temperatures>>>
-//!     LocalHandle<Report, C> for Fan
+//! impl<C: Messenger<TopicApi<Temperatures>, Publish<Temperatures>>>
+//!     Handle<Report, C> for Fan
 //! {
 //!     async fn handle(&mut self, Report { celsius }: Report, cx: &mut C) -> Result<(), NoReply> {
 //!         let mut stream = cx.grain::<TopicApi<Temperatures>>(1_u8);
@@ -88,7 +88,7 @@
 //!     }
 //! }
 //!
-//! impl<C> LocalHandle<Heard, C> for Fan {
+//! impl<C> Handle<Heard, C> for Fan {
 //!     async fn handle(&mut self, heard: Heard, _: &mut C) -> Result<(), NoReply> {
 //!         self.on = heard.celsius > 25;
 //!         Ok(())
@@ -96,7 +96,7 @@
 //! }
 //! ```
 //!
-//! [`unsubscribe`](LocalSubscriptions::unsubscribe) takes the same stream and
+//! [`unsubscribe`](Subscriptions::unsubscribe) takes the same stream and
 //! subscriber. Subscribing again replaces the context. Subscriptions are kept
 //! for each message type, so a grain may receive one stream as several
 //! messages. Every delivery takes a clone of the context.
@@ -395,7 +395,7 @@ pub trait Delivery<T: Topic>: Message + From<(Self::Context, T::Item)> {
 /// Sends [`Subscribe`] and [`Unsubscribe`] to the [`SubscribersApi`] grain of
 /// the stream. Operations without a payload hand back `()` when undelivered.
 /// See [publishing and subscribing](crate::topic#publishing-and-subscribing).
-pub trait LocalSubscriptions<T, J, R>
+pub trait Subscriptions<T, J, R>
 where
     T: Topic,
     J: Receives<R> + GrainInterface<Placement: Remote>,

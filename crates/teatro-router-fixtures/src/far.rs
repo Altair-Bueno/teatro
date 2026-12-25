@@ -22,12 +22,12 @@ use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::CallInto;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalCallInto;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Outcome;
@@ -131,7 +131,7 @@ pub fn settings(trusted: &Authority, identity: Option<Identity>) -> TonicConfig 
 
 /// A directory that names its borders one after the other, and then always
 /// the last, and tells the test each time.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 #[dispatch(writes)]
 struct Borders {
     borders: Vec<Peer>,
@@ -148,7 +148,7 @@ impl Pinned for Borders {}
 macro_rules! agree {
     ($($message:ty => $reply:ty = $agreed:expr),* $(,)?) => {
         $(
-            impl<C> LocalHandle<$message, C> for Borders {
+            impl<C> Handle<$message, C> for Borders {
                 fn handle(
                     &mut self,
                     _: $message,
@@ -169,7 +169,7 @@ agree!(
     Release<Bytes> => () = (),
 );
 
-impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Borders {
+impl<C> Handle<Locate<Bytes, Peer>, C> for Borders {
     fn handle(
         &mut self,
         _: Locate<Bytes, Peer>,
@@ -223,7 +223,7 @@ impl From<(u32, Result<u32, CallError>)> for Told {
 }
 
 /// Every asker, in one pinned grain that tells the test the outcomes.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 struct Asker(mpsc::UnboundedSender<(u32, Result<u32, CallError>)>);
 
 impl Grain for Asker {
@@ -233,7 +233,7 @@ impl Grain for Asker {
 
 impl Pinned for Asker {}
 
-impl LocalHandle<Ask, Cx<Far, AskerApi>> for Asker {
+impl Handle<Ask, Cx<Far, AskerApi>> for Asker {
     async fn handle(
         &mut self,
         Ask { counter, n }: Ask,
@@ -241,19 +241,13 @@ impl LocalHandle<Ask, Cx<Far, AskerApi>> for Asker {
     ) -> Result<(), NoReply> {
         let me = cx.id().clone();
         let to = GrainId::<CounterApi>::new(counter);
-        LocalCallInto::<CounterApi, Add, AskerApi, Told>::call_into(
-            cx,
-            &to,
-            Add { n },
-            &me,
-            counter,
-        )
-        .await
-        .map_err(|_undelivered| NoReply)
+        CallInto::<CounterApi, Add, AskerApi, Told>::call_into(cx, &to, Add { n }, &me, counter)
+            .await
+            .map_err(|_undelivered| NoReply)
     }
 }
 
-impl<C> LocalHandle<Told, C> for Asker {
+impl<C> Handle<Told, C> for Asker {
     fn handle(
         &mut self,
         Told { counter, count }: Told,

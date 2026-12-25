@@ -15,17 +15,17 @@ use core::future::ready;
 
 use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Virtual;
 use teatro::system::Delivery;
-use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
 use teatro::system::SpawnApi;
 use teatro::system::SubscribersApi;
+use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro_silo::Boot;
@@ -79,7 +79,7 @@ impl Delivery<Chatter> for Heard {
     type Context = u32;
 }
 
-#[derive(Debug, Default, Clone, LocalDispatch)]
+#[derive(Debug, Default, Clone, Dispatch)]
 pub struct Listener;
 
 impl Grain for Listener {
@@ -99,10 +99,10 @@ pub trait Sinks: Silo + Sync {
 
 type ListenerCx<S> = teatro_silo::Cx<S, ListenerApi>;
 
-impl<S> LocalHandle<Listen, ListenerCx<S>> for Listener
+impl<S> Handle<Listen, ListenerCx<S>> for Listener
 where
     S: Sinks,
-    ListenerCx<S>: LocalSubscriptions<Chatter, ListenerApi, Heard>,
+    ListenerCx<S>: Subscriptions<Chatter, ListenerApi, Heard>,
 {
     async fn handle(
         &mut self,
@@ -112,13 +112,13 @@ where
         let me = cx.id().clone();
         let context = me.key() * 10;
         let subscribed =
-            LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
+            Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, context)
                 .await;
         Ok(subscribed.is_ok())
     }
 }
 
-impl<S: Sinks> LocalHandle<Heard, ListenerCx<S>> for Listener {
+impl<S: Sinks> Handle<Heard, ListenerCx<S>> for Listener {
     fn handle(
         &mut self,
         _: Heard,

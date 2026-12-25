@@ -24,10 +24,10 @@ use dhat::Profiler;
 use embassy_executor::Executor;
 use embassy_executor::Spawner;
 use embassy_time::Timer;
+use teatro::Dispatch;
 use teatro::GrainId;
-use teatro::LocalDispatch;
 use teatro::grain::Grain;
-use teatro::grain::LocalHandle;
+use teatro::grain::Handle;
 use teatro::grain::Pinned;
 use teatro::grain::Virtual;
 use teatro::interface;
@@ -75,7 +75,7 @@ trait LampApi {
     fn switch(on: bool);
 }
 
-#[derive(Clone, Default, LocalDispatch)]
+#[derive(Clone, Default, Dispatch)]
 struct Lamp(bool);
 
 impl Grain for Lamp {
@@ -85,7 +85,7 @@ impl Grain for Lamp {
 
 impl Virtual for Lamp {}
 
-impl<C> LocalHandle<Switch, C> for Lamp {
+impl<C> Handle<Switch, C> for Lamp {
     fn handle(
         &mut self,
         Switch { on }: Switch,
@@ -103,7 +103,7 @@ trait BellApi {
 }
 
 /// The pinned grain.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Bell;
 
 impl Grain for Bell {
@@ -113,7 +113,7 @@ impl Grain for Bell {
 
 impl Pinned for Bell {}
 
-impl<C> LocalHandle<Ring, C> for Bell {
+impl<C> Handle<Ring, C> for Bell {
     fn handle(&mut self, Ring: Ring, _: &mut C) -> impl Future<Output = Result<(), Infallible>> {
         ready(Ok(()))
     }
@@ -126,7 +126,7 @@ trait DeskApi {
 }
 
 /// A member of the pool.
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 struct Desk;
 
 impl Grain for Desk {
@@ -136,7 +136,7 @@ impl Grain for Desk {
 
 impl Pinned for Desk {}
 
-impl<C> LocalHandle<Serve, C> for Desk {
+impl<C> Handle<Serve, C> for Desk {
     fn handle(&mut self, Serve: Serve, _: &mut C) -> impl Future<Output = Result<(), Infallible>> {
         ready(Ok(()))
     }

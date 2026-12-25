@@ -20,16 +20,16 @@ use futures_util::future::select;
 use teatro::Accepts;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalCallInto;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::Remote;
 use teatro::Stateless;
@@ -280,7 +280,7 @@ pub trait TempApi {
 }
 
 /// A pinned grain.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub struct Dock {
     logged: Option<u32>,
 }
@@ -292,7 +292,7 @@ impl Grain for Dock {
 
 impl Pinned for Dock {}
 
-impl<B: Binding + SpawnLocal> LocalHandle<Moor, Cx<Quay<B>, DockApi>> for Dock {
+impl<B: Binding + SpawnLocal> Handle<Moor, Cx<Quay<B>, DockApi>> for Dock {
     async fn handle(&mut self, moor: Moor, cx: &mut Cx<Quay<B>, DockApi>) -> Result<u32, NoReply> {
         let Moor { ship, gate, onward } = moor;
         berth::<B>(ship, gate).await?;
@@ -307,7 +307,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Moor, Cx<Quay<B>, DockApi>> for Dock {
     }
 }
 
-impl<C> LocalHandle<Logged, C> for Dock {
+impl<C> Handle<Logged, C> for Dock {
     fn handle(
         &mut self,
         Logged { ship }: Logged,
@@ -318,13 +318,13 @@ impl<C> LocalHandle<Logged, C> for Dock {
     }
 }
 
-impl<C> LocalQuery<Log, C> for Dock {
+impl<C> Query<Log, C> for Dock {
     fn query(&self, Log: Log, _: &mut C) -> impl Future<Output = Result<Option<u32>, NoReply>> {
         ready(Ok(self.logged))
     }
 }
 
-impl<B: Binding> LocalHandle<Landed, Cx<Quay<B>, DockApi>> for Dock {
+impl<B: Binding> Handle<Landed, Cx<Quay<B>, DockApi>> for Dock {
     fn handle(
         &mut self,
         Landed { ship }: Landed,
@@ -336,7 +336,7 @@ impl<B: Binding> LocalHandle<Landed, Cx<Quay<B>, DockApi>> for Dock {
 }
 
 /// The member of a pool.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub struct Crane;
 
 impl Grain for Crane {
@@ -346,7 +346,7 @@ impl Grain for Crane {
 
 impl Pinned for Crane {}
 
-impl<B: Binding> LocalHandle<Moor, Cx<Quay<B>, CraneApi>> for Crane {
+impl<B: Binding> Handle<Moor, Cx<Quay<B>, CraneApi>> for Crane {
     async fn handle(
         &mut self,
         Moor { ship, gate, .. }: Moor,
@@ -357,7 +357,7 @@ impl<B: Binding> LocalHandle<Moor, Cx<Quay<B>, CraneApi>> for Crane {
 }
 
 /// A stateless grain.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub struct Temp;
 
 impl Grain for Temp {
@@ -367,7 +367,7 @@ impl Grain for Temp {
 
 impl Stateless for Temp {}
 
-impl<B: Binding> LocalQuery<Moor, Cx<Quay<B>, TempApi>> for Temp {
+impl<B: Binding> Query<Moor, Cx<Quay<B>, TempApi>> for Temp {
     async fn query(
         &self,
         Moor { ship, gate, .. }: Moor,
@@ -377,7 +377,7 @@ impl<B: Binding> LocalQuery<Moor, Cx<Quay<B>, TempApi>> for Temp {
     }
 }
 
-impl<B: Binding> LocalQuery<Landed, Cx<Quay<B>, TempApi>> for Temp {
+impl<B: Binding> Query<Landed, Cx<Quay<B>, TempApi>> for Temp {
     fn query(
         &self,
         Landed { ship }: Landed,
@@ -389,7 +389,7 @@ impl<B: Binding> LocalQuery<Landed, Cx<Quay<B>, TempApi>> for Temp {
 }
 
 /// A virtual grain.
-#[derive(Debug, Default, Clone, teatro::LocalDispatch)]
+#[derive(Debug, Default, Clone, teatro::Dispatch)]
 pub struct Buoy;
 
 impl Grain for Buoy {
@@ -399,7 +399,7 @@ impl Grain for Buoy {
 
 impl Virtual for Buoy {}
 
-impl<B: Binding> LocalHandle<Landed, Cx<Quay<B>, BuoyApi>> for Buoy {
+impl<B: Binding> Handle<Landed, Cx<Quay<B>, BuoyApi>> for Buoy {
     fn handle(
         &mut self,
         Landed { ship }: Landed,
@@ -424,7 +424,7 @@ type Hoist<B> = (Sender<B, ()>, Receiver<B, ()>);
 
 /// The spawner of the silo, which holds the first task it is handed, and
 /// takes no other meanwhile, when it has a `Hoist`.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct Winch<B: Binding>(Option<Hoist<B>>);
 
 impl<B: Binding> fmt::Debug for Winch<B> {
@@ -440,7 +440,7 @@ impl<B: Binding> Grain for Winch<B> {
 
 impl<B: Binding> Pinned for Winch<B> {}
 
-impl<B: Binding + SpawnLocal> LocalHandle<Spawn<LocalTask>, Cx<Quay<B>, SpawnApi<LocalTask>>>
+impl<B: Binding + SpawnLocal> Handle<Spawn<LocalTask>, Cx<Quay<B>, SpawnApi<LocalTask>>>
     for Winch<B>
 {
     async fn handle(
@@ -628,7 +628,7 @@ impl<B: Binding + SpawnLocal> Port<B> {
     async fn call_into<I>(&mut self, ship: u32, to: &GrainId<I>)
     where
         I: GrainInterface<Placement: Remote> + Accepts<Landed>,
-        Client<Quay<B>>: LocalCallInto<DockApi, Moor, I, Landed>,
+        Client<Quay<B>>: CallInto<DockApi, Moor, I, Landed>,
     {
         let (moor, release) = self.ship(ship, None);
         let here = GrainId::new(HERE);
@@ -1142,7 +1142,7 @@ const NEAR: u32 = 732;
 /// [`AWAY`].
 async fn survey<B: Binding + SpawnLocal>(client: Client<Kit<B>>) {
     let mut client = client;
-    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+    let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut client,
         &GrainId::new(NEAR),
         Get,
@@ -1394,7 +1394,7 @@ pub async fn drains_are_cut_short_by_outcomes_given_up_on_their_way<H: Harness>(
     let (moor, release) = port.ship(7, None);
     let (here, nowhere) = (GrainId::new(HERE), GrainId::<DockApi>::new(NOWHERE));
     let mut client = port.client;
-    let called = LocalCallInto::<DockApi, Moor, DockApi, Logged>::call_into(
+    let called = CallInto::<DockApi, Moor, DockApi, Logged>::call_into(
         &mut client,
         &here,
         moor,
@@ -1451,13 +1451,8 @@ pub async fn drains_wait_for_outcomes_of_the_last_turns_of_pinned_grains<H: Harn
     let (moor, release) = port.ship(7, None);
     let (here, there) = (GrainId::new(HERE), GrainId::<DockApi>::new(THERE));
     let mut client = port.client;
-    let called = LocalCallInto::<DockApi, Moor, DockApi, Logged>::call_into(
-        &mut client,
-        &here,
-        moor,
-        &there,
-        (),
-    );
+    let called =
+        CallInto::<DockApi, Moor, DockApi, Logged>::call_into(&mut client, &here, moor, &there, ());
     assert!(called.await.is_ok(), "the grain took no call");
     assert_eq!(port.next().await, Some(7));
     // Each drain asks the pinned grains in the order the two were polled, so
@@ -1938,7 +1933,7 @@ pub async fn calls_into_for_a_retiring_grain_run_on_its_next_silo<H: Harness>(bi
         let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
         assert_eq!(saving, Some(HELD), "the retiring activation never saved");
         let mut from = left;
-        let called = LocalCallInto::<CounterApi, Add, CounterApi, Reported>::call_into(
+        let called = CallInto::<CounterApi, Add, CounterApi, Reported>::call_into(
             &mut from,
             &GrainId::new(HELD),
             Add(1),

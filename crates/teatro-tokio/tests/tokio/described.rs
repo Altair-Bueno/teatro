@@ -14,18 +14,18 @@ use std::thread::ThreadId;
 use futures_util::FutureExt as _;
 use teatro::Activation;
 use teatro::Anywhere;
+use teatro::Blocking;
 use teatro::CallError;
+use teatro::Caller;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalBlocking;
-use teatro::LocalCaller;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalMessenger;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
+use teatro::Messenger;
 use teatro::NoReply;
+use teatro::Query;
 use teatro::Receives;
 use teatro::Refusal;
 use teatro::SiloOnly;
@@ -93,7 +93,7 @@ macro_rules! adder {
             fn add(_: Add);
         }
 
-        #[derive(Debug, Clone, Default, LocalDispatch)]
+        #[derive(Debug, Clone, Default, Dispatch)]
         struct $grain(u32);
 
         impl Grain for $grain {
@@ -103,7 +103,7 @@ macro_rules! adder {
 
         impl teatro::$kind for $grain {}
 
-        impl<C> LocalHandle<Add, C> for $grain {
+        impl<C> Handle<Add, C> for $grain {
             fn handle(
                 &mut self,
                 Add(number): Add,
@@ -128,7 +128,7 @@ trait HashApi {
     fn double(number: u32) -> u32;
 }
 
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 struct Hasher;
 
 impl Grain for Hasher {
@@ -138,7 +138,7 @@ impl Grain for Hasher {
 
 impl teatro::Stateless for Hasher {}
 
-impl<C> LocalQuery<Double, C> for Hasher {
+impl<C> Query<Double, C> for Hasher {
     fn query(
         &self,
         Double { number }: Double,
@@ -154,7 +154,7 @@ trait FarApi {
 }
 
 /// A grain with an interface besides its own.
-#[derive(Debug, Clone, Default, LocalDispatch, teatro::Interfaces)]
+#[derive(Debug, Clone, Default, Dispatch, teatro::Interfaces)]
 #[interfaces(BellNotes)]
 struct Bell(u32);
 
@@ -176,14 +176,14 @@ impl Grain for Bell {
 
 impl teatro::Virtual for Bell {}
 
-impl<C> LocalHandle<Strike, C> for Bell {
+impl<C> Handle<Strike, C> for Bell {
     fn handle(&mut self, _: Strike, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += 1;
         ready(Ok(self.0))
     }
 }
 
-impl<C> LocalHandle<Note, C> for Bell {
+impl<C> Handle<Note, C> for Bell {
     fn handle(&mut self, _: Note, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
@@ -473,7 +473,7 @@ impl Threading for Late {
 }
 
 /// A store of the test's own, in which every grain was left at 40.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Shelf;
 
 impl Grain for Shelf {
@@ -483,7 +483,7 @@ impl Grain for Shelf {
 
 impl teatro::Pinned for Shelf {}
 
-impl<C> LocalHandle<Load<Kept>, C> for Shelf {
+impl<C> Handle<Load<Kept>, C> for Shelf {
     fn handle(
         &mut self,
         _: Load<Kept>,
@@ -493,7 +493,7 @@ impl<C> LocalHandle<Load<Kept>, C> for Shelf {
     }
 }
 
-impl<C> LocalHandle<Save<Kept>, C> for Shelf {
+impl<C> Handle<Save<Kept>, C> for Shelf {
     fn handle(
         &mut self,
         save: Save<Kept>,
@@ -506,7 +506,7 @@ impl<C> LocalHandle<Save<Kept>, C> for Shelf {
     }
 }
 
-impl<C> LocalHandle<Clear<Kept>, C> for Shelf {
+impl<C> Handle<Clear<Kept>, C> for Shelf {
     fn handle(
         &mut self,
         _: Clear<Kept>,
@@ -591,7 +591,7 @@ trait TallyApi {
     fn lines() -> Vec<String>;
 }
 
-#[derive(Debug, Clone, Default, LocalDispatch)]
+#[derive(Debug, Clone, Default, Dispatch)]
 struct Tally(u32);
 
 impl Grain for Tally {
@@ -601,7 +601,7 @@ impl Grain for Tally {
 
 impl teatro::Virtual for Tally {}
 
-impl<C> LocalHandle<Count, C> for Tally {
+impl<C> Handle<Count, C> for Tally {
     async fn handle(&mut self, Count { number }: Count, _: &mut C) -> Result<u32, NoReply> {
         let held = &mut self.0;
         tokio::task::yield_now().await;
@@ -610,7 +610,7 @@ impl<C> LocalHandle<Count, C> for Tally {
     }
 }
 
-impl<C> LocalHandle<Label, C> for Tally {
+impl<C> Handle<Label, C> for Tally {
     fn handle(
         &mut self,
         _: Label,
@@ -620,7 +620,7 @@ impl<C> LocalHandle<Label, C> for Tally {
     }
 }
 
-impl<C> LocalHandle<Lines, C> for Tally {
+impl<C> Handle<Lines, C> for Tally {
     fn handle(
         &mut self,
         _: Lines,
@@ -645,7 +645,7 @@ trait FrontApi {
     fn through(number: u32) -> u32;
 }
 
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 struct Front;
 
 impl Grain for Front {
@@ -655,13 +655,13 @@ impl Grain for Front {
 
 impl teatro::Stateless for Front {}
 
-impl<C> LocalQuery<Through, C> for Front
+impl<C> Query<Through, C> for Front
 where
     C: Activation<Interface = FrontApi>
-        + LocalMessenger<TallyApi, Count>
-        + LocalCaller<TallyApi, Count>
-        + LocalCaller<TallyApi, Label>
-        + LocalCaller<SumApi, Add>,
+        + Messenger<TallyApi, Count>
+        + Caller<TallyApi, Count>
+        + Caller<TallyApi, Label>
+        + Caller<SumApi, Add>,
 {
     async fn query(&self, Through { number }: Through, cx: &mut C) -> Result<u32, Failure> {
         let key = *cx.id().key();
@@ -699,7 +699,7 @@ trait BoothApi {
     fn aside() -> bool;
 }
 
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Booth;
 
 impl Grain for Booth {
@@ -709,7 +709,7 @@ impl Grain for Booth {
 
 impl teatro::Pinned for Booth {}
 
-impl<C> LocalHandle<Meet, C> for Booth {
+impl<C> Handle<Meet, C> for Booth {
     async fn handle(&mut self, Meet { tell, told }: Meet, _: &mut C) -> Result<ThreadId, Failure> {
         tokio::task::yield_now().await;
         tell.send(())?;
@@ -718,21 +718,21 @@ impl<C> LocalHandle<Meet, C> for Booth {
     }
 }
 
-impl<C> LocalQuery<Fail, C> for Booth {
+impl<C> Query<Fail, C> for Booth {
     async fn query(&self, Fail { why }: Fail, _: &mut C) -> Result<String, Failure> {
         tokio::task::yield_now().await;
         Err(why)
     }
 }
 
-impl<C> LocalQuery<Work, C> for Booth {
+impl<C> Query<Work, C> for Booth {
     async fn query(&self, Work { job }: Work, _: &mut C) -> Result<Failure, Failure> {
         tokio::task::yield_now().await;
         Ok(job().to_string().into())
     }
 }
 
-impl<C: LocalBlocking> LocalQuery<Aside, C> for Booth {
+impl<C: Blocking> Query<Aside, C> for Booth {
     async fn query(&self, _: Aside, cx: &mut C) -> Result<bool, Failure> {
         let here = thread::current().id();
         let there = cx.blocking(|| thread::current().id()).await?;
@@ -805,7 +805,7 @@ async fn grains_with_local_handlers_run_on_several_threads() {
 }
 
 /// Keeps a value of any type, and counts.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Noted<T: 'static>(T, u32);
 
 impl<T: 'static> Grain for Noted<T> {
@@ -815,7 +815,7 @@ impl<T: 'static> Grain for Noted<T> {
 
 impl<T: 'static> teatro::Pinned for Noted<T> {}
 
-impl<T: 'static, C> LocalHandle<Add, C> for Noted<T> {
+impl<T: 'static, C> Handle<Add, C> for Noted<T> {
     async fn handle(&mut self, Add(number): Add, _: &mut C) -> Result<u32, NoReply> {
         tokio::task::yield_now().await;
         self.1 += number;

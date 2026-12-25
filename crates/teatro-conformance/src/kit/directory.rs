@@ -9,11 +9,11 @@ use core::time::Duration;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalHandle;
-use teatro::LocalOnSilo;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::NoReply;
+use teatro::OnSilo;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::SiloOnly;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
@@ -129,7 +129,7 @@ impl KitPresence {
 /// A silo's view of the suite's directory: it asks [`KitClaims`] as the
 /// silo `me`. Renewals and advertisements run side by side, so one that
 /// hangs does not hold up the others.
-#[derive(Debug, teatro::LocalDispatch)]
+#[derive(Debug, teatro::Dispatch)]
 #[dispatch(writes, reads(Renew, Advertise<Vec<u8>>))]
 pub struct KitDirectory {
     me: KitPeer,
@@ -150,23 +150,23 @@ impl KitDirectory {
     }
 }
 
-impl<C> LocalHandle<Leave, C> for KitDirectory
+impl<C> Handle<Leave, C> for KitDirectory
 where
-    C: LocalOnSilo<KitClaimsApi, Leave>,
+    C: OnSilo<KitClaimsApi, Leave>,
 {
     fn handle(&mut self, msg: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         let me = self.me;
         async move {
-            LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
+            OnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
                 .await
                 .map_err(NoReply::from)
         }
     }
 }
 
-impl<C> LocalHandle<Claim<Vec<u8>, KitPeer>, C> for KitDirectory
+impl<C> Handle<Claim<Vec<u8>, KitPeer>, C> for KitDirectory
 where
-    C: LocalOnSilo<KitClaimsApi, Claim<Vec<u8>, KitPeer>>,
+    C: OnSilo<KitClaimsApi, Claim<Vec<u8>, KitPeer>>,
 {
     fn handle(
         &mut self,
@@ -175,16 +175,16 @@ where
     ) -> impl Future<Output = Result<Result<(), Claimed<KitPeer>>, NoReply>> {
         let me = self.me;
         async move {
-            LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
+            OnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
                 .await
                 .map_err(NoReply::from)
         }
     }
 }
 
-impl<C> LocalHandle<Release<Vec<u8>>, C> for KitDirectory
+impl<C> Handle<Release<Vec<u8>>, C> for KitDirectory
 where
-    C: LocalOnSilo<KitClaimsApi, Release<Vec<u8>>>,
+    C: OnSilo<KitClaimsApi, Release<Vec<u8>>>,
 {
     fn handle(
         &mut self,
@@ -193,16 +193,16 @@ where
     ) -> impl Future<Output = Result<(), NoReply>> {
         let me = self.me;
         async move {
-            LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
+            OnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
                 .await
                 .map_err(NoReply::from)
         }
     }
 }
 
-impl<C> LocalHandle<Locate<Vec<u8>, KitPeer>, C> for KitDirectory
+impl<C> Handle<Locate<Vec<u8>, KitPeer>, C> for KitDirectory
 where
-    C: LocalOnSilo<KitClaimsApi, Locate<Vec<u8>, KitPeer>>,
+    C: OnSilo<KitClaimsApi, Locate<Vec<u8>, KitPeer>>,
 {
     fn handle(
         &mut self,
@@ -211,16 +211,16 @@ where
     ) -> impl Future<Output = Result<Located<KitPeer>, NoReply>> {
         let me = self.me;
         async move {
-            LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
+            OnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
                 .await
                 .map_err(NoReply::from)
         }
     }
 }
 
-impl<C> LocalQuery<Renew, C> for KitDirectory
+impl<C> Query<Renew, C> for KitDirectory
 where
-    C: LocalOnSilo<KitClaimsApi, Renew> + LocalOnSilo<KitClaimsApi, Hung>,
+    C: OnSilo<KitClaimsApi, Renew> + OnSilo<KitClaimsApi, Hung>,
 {
     fn query(
         &self,
@@ -236,16 +236,16 @@ where
             {
                 pending::<()>().await;
             }
-            LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
+            OnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg)
                 .await
                 .map_err(NoReply::from)
         }
     }
 }
 
-impl<C> LocalQuery<Advertise<Vec<u8>>, C> for KitDirectory
+impl<C> Query<Advertise<Vec<u8>>, C> for KitDirectory
 where
-    C: LocalOnSilo<KitClaimsApi, Advertise<Vec<u8>>> + LocalOnSilo<KitClaimsApi, Hung>,
+    C: OnSilo<KitClaimsApi, Advertise<Vec<u8>>> + OnSilo<KitClaimsApi, Hung>,
 {
     fn query(
         &self,
@@ -255,7 +255,7 @@ where
         let me = self.me;
         async move {
             let asked = Asked::from(&msg);
-            let answer = LocalOnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await;
+            let answer = OnSilo::<KitClaimsApi, _>::call_on_silo(cx, &me, msg).await;
             if answer.is_err() && cx.grain::<KitClaimsApi>(me).hung(Hung(me, asked)).await? {
                 pending::<()>().await;
             }
@@ -303,7 +303,7 @@ pub const ANSWERED_LATE: u32 = 23;
 ///   a release of the counter came;
 /// - a release of [`OVERTAKEN`] is answered at once, telling the gate the key,
 ///   but served only after the next claim of the counter.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 #[dispatch(writes, reads(Renew, Advertise<Vec<u8>>))]
 pub struct HeldDirectory<B: Binding> {
     directory: KitDirectory,
@@ -347,11 +347,10 @@ impl<B: Binding> Grain for HeldDirectory<B> {
 
 impl<B: Binding> Pinned for HeldDirectory<B> {}
 
-impl<B, C> LocalHandle<Claim<Vec<u8>, KitPeer>, C> for HeldDirectory<B>
+impl<B, C> Handle<Claim<Vec<u8>, KitPeer>, C> for HeldDirectory<B>
 where
     B: Binding,
-    C: LocalOnSilo<KitClaimsApi, Claim<Vec<u8>, KitPeer>>
-        + LocalOnSilo<KitClaimsApi, Release<Vec<u8>>>,
+    C: OnSilo<KitClaimsApi, Claim<Vec<u8>, KitPeer>> + OnSilo<KitClaimsApi, Release<Vec<u8>>>,
 {
     async fn handle(
         &mut self,
@@ -359,7 +358,7 @@ where
         cx: &mut C,
     ) -> Result<Result<(), Claimed<KitPeer>>, NoReply> {
         let Some(gate) = &mut self.gate else {
-            return LocalHandle::handle(&mut self.directory, claim, cx).await;
+            return Handle::handle(&mut self.directory, claim, cx).await;
         };
         let counter = counter_of(claim.interface, &claim.key);
         let again = counter.is_some_and(|counter| self.claimed.contains(&counter));
@@ -377,9 +376,9 @@ where
             return Err(NoReply);
         }
         let overtaken = self.overtaken.take_if(|_| counter == Some(OVERTAKEN));
-        let answer = LocalHandle::handle(&mut self.directory, claim, cx).await;
+        let answer = Handle::handle(&mut self.directory, claim, cx).await;
         if let Some(release) = overtaken {
-            LocalHandle::handle(&mut self.directory, release, cx).await?;
+            Handle::handle(&mut self.directory, release, cx).await?;
         }
         if counter == Some(ANSWERED_LATE) && !again {
             let _test_gone = B::Channels::try_send(&gate.entered, ANSWERED_LATE);
@@ -393,10 +392,10 @@ where
     }
 }
 
-impl<B, C> LocalHandle<Release<Vec<u8>>, C> for HeldDirectory<B>
+impl<B, C> Handle<Release<Vec<u8>>, C> for HeldDirectory<B>
 where
     B: Binding,
-    C: LocalOnSilo<KitClaimsApi, Release<Vec<u8>>>,
+    C: OnSilo<KitClaimsApi, Release<Vec<u8>>>,
 {
     async fn handle(&mut self, release: Release<Vec<u8>>, cx: &mut C) -> Result<(), NoReply> {
         let counter = counter_of(release.interface, &release.key);
@@ -408,20 +407,20 @@ where
             return Ok(());
         }
         self.muted &= counter != Some(REGAINED);
-        LocalHandle::handle(&mut self.directory, release, cx).await
+        Handle::handle(&mut self.directory, release, cx).await
     }
 }
 
-impl<B, C> LocalQuery<Renew, C> for HeldDirectory<B>
+impl<B, C> Query<Renew, C> for HeldDirectory<B>
 where
     B: Binding,
-    KitDirectory: LocalQuery<Renew, C>,
+    KitDirectory: Query<Renew, C>,
 {
     async fn query(&self, renew: Renew, cx: &mut C) -> Result<Result<Term, Superseded>, NoReply> {
         if self.muted {
             return Err(NoReply);
         }
-        LocalQuery::query(&self.directory, renew, cx).await
+        Query::query(&self.directory, renew, cx).await
     }
 }
 
@@ -433,20 +432,20 @@ pub(crate) fn counter_of(interface: Fingerprint, key: &[u8]) -> Option<u32> {
         .flatten()
 }
 
-impl<B, C> LocalHandle<Leave, C> for HeldDirectory<B>
+impl<B, C> Handle<Leave, C> for HeldDirectory<B>
 where
     B: Binding,
-    KitDirectory: LocalHandle<Leave, C>,
+    KitDirectory: Handle<Leave, C>,
 {
     fn handle(&mut self, leave: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> {
-        LocalHandle::handle(&mut self.directory, leave, cx)
+        Handle::handle(&mut self.directory, leave, cx)
     }
 }
 
-impl<B, C> LocalHandle<Locate<Vec<u8>, KitPeer>, C> for HeldDirectory<B>
+impl<B, C> Handle<Locate<Vec<u8>, KitPeer>, C> for HeldDirectory<B>
 where
     B: Binding,
-    KitDirectory: LocalHandle<Locate<Vec<u8>, KitPeer>, C>,
+    KitDirectory: Handle<Locate<Vec<u8>, KitPeer>, C>,
 {
     async fn handle(
         &mut self,
@@ -459,20 +458,20 @@ where
             let _test_gone = B::Channels::try_send(&gate.entered, LOOKED_UP);
             let _released_or_gone = B::Channels::recv(&mut gate.release).await;
         }
-        LocalHandle::handle(&mut self.directory, locate, cx).await
+        Handle::handle(&mut self.directory, locate, cx).await
     }
 }
 
-impl<B, C> LocalQuery<Advertise<Vec<u8>>, C> for HeldDirectory<B>
+impl<B, C> Query<Advertise<Vec<u8>>, C> for HeldDirectory<B>
 where
     B: Binding,
-    KitDirectory: LocalQuery<Advertise<Vec<u8>>, C>,
+    KitDirectory: Query<Advertise<Vec<u8>>, C>,
 {
     fn query(
         &self,
         advert: Advertise<Vec<u8>>,
         cx: &mut C,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        LocalQuery::query(&self.directory, advert, cx)
+        Query::query(&self.directory, advert, cx)
     }
 }

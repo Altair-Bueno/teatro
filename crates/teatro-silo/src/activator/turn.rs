@@ -17,7 +17,7 @@ use duplicate::duplicate;
 use futures_util::TryFutureExt as _;
 use futures_util::future::Either;
 use teatro::GrainInterface;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -436,7 +436,7 @@ duplicate! {
         [LocalTask] [Local];
         [SendTask]  [Shared];
     ]
-    impl<I, S, Q, M> LocalHandle<M, Cx<S, ActivatorApi<I, S, Q>>> for Activator<I, S, tasks, Q>
+    impl<I, S, Q, M> Handle<M, Cx<S, ActivatorApi<I, S, Q>>> for Activator<I, S, tasks, Q>
     where
         flavor: Makes<Settling<I, S>>
             + Makes<HandingOver<I, S>>

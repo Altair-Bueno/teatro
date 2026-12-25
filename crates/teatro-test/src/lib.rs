@@ -11,14 +11,14 @@
 //! This lamp rings a chime when it is switched on:
 //!
 //! ```
-//! use teatro::LocalDispatch;
+//! use teatro::Dispatch;
 //! use teatro::grain::Grain;
 //! use teatro::grain::GrainId;
-//! use teatro::grain::LocalHandle;
-//! use teatro::grain::LocalQuery;
+//! use teatro::grain::Handle;
+//! use teatro::grain::Query;
 //! use teatro::grain::Virtual;
 //! use teatro::interface;
-//! use teatro::messaging::LocalMessenger;
+//! use teatro::messaging::Messenger;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
 //! use teatro_test::Stage;
@@ -35,7 +35,7 @@
 //!     fn lit() -> bool;
 //! }
 //!
-//! #[derive(Default, LocalDispatch)]
+//! #[derive(Default, Dispatch)]
 //! struct Lamp(bool);
 //!
 //! impl Grain for Lamp {
@@ -45,7 +45,7 @@
 //!
 //! impl Virtual for Lamp {}
 //!
-//! impl<C: LocalMessenger<ChimeApi, Ring>> LocalHandle<Switch, C> for Lamp {
+//! impl<C: Messenger<ChimeApi, Ring>> Handle<Switch, C> for Lamp {
 //!     async fn handle(&mut self, Switch { on }: Switch, cx: &mut C) -> Result<(), NoReply> {
 //!         if on {
 //!             let mut chime = cx.grain::<ChimeApi>(7_u8);
@@ -56,7 +56,7 @@
 //!     }
 //! }
 //!
-//! impl<C> LocalQuery<Lit, C> for Lamp {
+//! impl<C> Query<Lit, C> for Lamp {
 //!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
 //!         Ok(self.0)
 //!     }

@@ -15,9 +15,9 @@
 //! ```no_run
 //! use serde::Deserialize;
 //! use serde::Serialize;
-//! use teatro::LocalDispatch;
+//! use teatro::Dispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::LocalHandle;
+//! use teatro::grain::Handle;
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
@@ -47,7 +47,7 @@
 //!     fn add(n: u32) -> u32;
 //! }
 //!
-//! #[derive(Default, Clone, Serialize, Deserialize, LocalDispatch)]
+//! #[derive(Default, Clone, Serialize, Deserialize, Dispatch)]
 //! struct Counter {
 //!     total: u32,
 //! }
@@ -59,7 +59,7 @@
 //!
 //! impl Virtual for Counter {}
 //!
-//! impl<C> LocalHandle<Add, C> for Counter {
+//! impl<C> Handle<Add, C> for Counter {
 //!     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
 //!         self.total += add.n;
 //!         Ok(self.total)
@@ -195,9 +195,9 @@
 //! ```
 //! use serde::Deserialize;
 //! use serde::Serialize;
-//! use teatro::LocalDispatch;
+//! use teatro::Dispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::LocalHandle;
+//! use teatro::grain::Handle;
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
 //! use teatro::persistence::Settled;
@@ -239,7 +239,7 @@
 //!     fn add(item: u32);
 //! }
 //!
-//! #[derive(Default, Clone, Serialize, Deserialize, LocalDispatch)]
+//! #[derive(Default, Clone, Serialize, Deserialize, Dispatch)]
 //! struct Order {
 //!     items: Vec<u32>,
 //!     // Saved with the items, so that a message handed over again adds nothing.
@@ -257,7 +257,7 @@
 //!     }
 //! }
 //!
-//! impl<C> LocalHandle<Add, C> for Order {
+//! impl<C> Handle<Add, C> for Order {
 //!     async fn handle(&mut self, Add { item }: Add, _: &mut C) -> Result<(), NoReply> {
 //!         self.items.push(item);
 //!         Ok(())
@@ -384,10 +384,10 @@ use teatro::Activation;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalHandle;
-use teatro::LocalOnSilo;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::OnSilo;
 use teatro::Pinned;
 use teatro::SiloOnly;
 use teatro::Virtual;
@@ -708,7 +708,7 @@ impl From<turso::Error> for DatabaseError {
 /// The [`DatabaseApi`] grain: a [`Pinned`] grain owning the one connection
 /// through which a silo reads and writes stored rows. A silo hosts it once,
 /// serving the key `()`. Every request runs as a write turn.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct Database {
     connection: Connection,
     statements: Statements,
@@ -962,7 +962,7 @@ duplicate! {
         [ClearRow] [clear];
         [ScanRows] [scan];
     ]
-    impl<C> LocalHandle<message, C> for Database {
+    impl<C> Handle<message, C> for Database {
         fn handle(
             &mut self,
             msg: message,
@@ -1108,11 +1108,11 @@ impl<G: Virtual, D> teatro_silo::Stores<G> for TursoStore<D> {
 /// type `G` that the store grain of [`TursoStore::grain`] saved, one page of
 /// rows for each turn of the [`Database`] grain.
 ///
-/// Its context must implement [`LocalOnSilo`] for
+/// Its context must implement [`OnSilo`] for
 /// [`DatabaseApi`] and [`ScanRows`]. A row whose value or key the codec cannot
 /// read is left out and traced as an error. The cursor is the encoded key of
 /// the last row read.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct ScanGrain<G, D> {
     shared: Arc<Shared<D>>,
     grain: PhantomData<fn() -> G>,
@@ -1177,11 +1177,11 @@ where
     }
 }
 
-impl<G, D, C> LocalHandle<Scan<G>, C> for ScanGrain<G, D>
+impl<G, D, C> Handle<Scan<G>, C> for ScanGrain<G, D>
 where
     G: Virtual,
     D: Codec + Decode<G> + Decode<KeyOf<G>> + 'static,
-    C: LocalOnSilo<DatabaseApi, ScanRows>,
+    C: OnSilo<DatabaseApi, ScanRows>,
 {
     fn handle(
         &mut self,
@@ -1209,10 +1209,10 @@ where
 /// silo serves every grain of type `G`.
 ///
 /// Its context must implement [`Activation`] for [`StoreApi<G>`], whose key
-/// is the id of the grain to load, save or clear, and [`LocalOnSilo`]
+/// is the id of the grain to load, save or clear, and [`OnSilo`]
 /// for [`DatabaseApi`] and its messages, through which it reaches
 /// the silo's [`Database`] grain. Every request runs as a write turn.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct StoreGrain<G, D> {
     shared: Arc<Shared<D>>,
     grain: PhantomData<fn() -> G>,
@@ -1264,11 +1264,11 @@ where
     }
 }
 
-impl<G, D, C> LocalHandle<Load<G>, C> for StoreGrain<G, D>
+impl<G, D, C> Handle<Load<G>, C> for StoreGrain<G, D>
 where
     G: Virtual,
     D: Codec + Decode<G> + Encode<KeyOf<G>> + 'static,
-    C: Activation<Interface = StoreApi<G>> + LocalOnSilo<DatabaseApi, LoadRow>,
+    C: Activation<Interface = StoreApi<G>> + OnSilo<DatabaseApi, LoadRow>,
 {
     fn handle(
         &mut self,
@@ -1288,11 +1288,11 @@ where
     }
 }
 
-impl<G, D, C> LocalHandle<Save<G>, C> for StoreGrain<G, D>
+impl<G, D, C> Handle<Save<G>, C> for StoreGrain<G, D>
 where
     G: Virtual,
     D: Codec + Encode<G> + Decode<G> + Encode<KeyOf<G>> + 'static,
-    C: Activation<Interface = StoreApi<G>> + LocalOnSilo<DatabaseApi, SaveRow>,
+    C: Activation<Interface = StoreApi<G>> + OnSilo<DatabaseApi, SaveRow>,
 {
     fn handle(
         &mut self,
@@ -1318,11 +1318,11 @@ where
     }
 }
 
-impl<G, D, C> LocalHandle<Clear<G>, C> for StoreGrain<G, D>
+impl<G, D, C> Handle<Clear<G>, C> for StoreGrain<G, D>
 where
     G: Virtual,
     D: Codec + Decode<G> + Encode<KeyOf<G>> + 'static,
-    C: Activation<Interface = StoreApi<G>> + LocalOnSilo<DatabaseApi, ClearRow>,
+    C: Activation<Interface = StoreApi<G>> + OnSilo<DatabaseApi, ClearRow>,
 {
     fn handle(
         &mut self,

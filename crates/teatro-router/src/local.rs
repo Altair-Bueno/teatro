@@ -141,9 +141,9 @@ use core::time::Duration;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Receives;
 use teatro::Remote;
 use teatro::runtime::Crosses;
@@ -316,7 +316,7 @@ impl<K: Channels> Message for Arrived<K> {
 /// [`AuthorizeApi<B>`](AuthorizeApi) about every frame, and never sends one on.
 /// **Let only a domain in that this silo trusts.** See
 /// [what happens to a frame](crate::local#what-happens-to-a-frame).
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct LocalBorder<S: Silo, B: 'static> {
     config: LocalBorderConfig,
     exports: LocalExports<S>,
@@ -453,7 +453,7 @@ where
     taken.ok()?.reply().await.ok()
 }
 
-impl<S, B: 'static> LocalQuery<Arrived<ChannelsOf<S>>, Cx<S, LocalBorderApi<ChannelsOf<S>, B>>>
+impl<S, B: 'static> Query<Arrived<ChannelsOf<S>>, Cx<S, LocalBorderApi<ChannelsOf<S>, B>>>
     for LocalBorder<S, B>
 where
     S: Silo + Route<AuthenticateApi<B>> + Route<AuthorizeApi<B>>,

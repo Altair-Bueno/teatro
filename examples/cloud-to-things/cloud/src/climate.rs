@@ -9,14 +9,14 @@ use core::future::ready;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Persist;
 use teatro::Persistence;
+use teatro::Query;
 use teatro::Virtual;
-use teatro::system::LocalSubscriptions;
+use teatro::system::Subscriptions;
 
 use crate::api::ClimateApi;
 use crate::api::DeviceId;
@@ -29,7 +29,7 @@ use crate::api::Unfollow;
 
 /// The devices followed and the latest reading of each. This is the
 /// persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
 pub struct Climate {
     devices: BTreeMap<DeviceId, Option<Reading>>,
 }
@@ -45,10 +45,9 @@ impl Grain for Climate {
 
 impl Virtual for Climate {}
 
-impl<C> LocalHandle<Follow, C> for Climate
+impl<C> Handle<Follow, C> for Climate
 where
-    C: Activation<Interface = ClimateApi>
-        + LocalSubscriptions<Telemetry, ClimateApi, TemperatureRead>,
+    C: Activation<Interface = ClimateApi> + Subscriptions<Telemetry, ClimateApi, TemperatureRead>,
 {
     async fn handle(&mut self, Follow { device }: Follow, cx: &mut C) -> Result<(), NotSubscribed> {
         let me = cx.id().clone();
@@ -60,10 +59,9 @@ where
     }
 }
 
-impl<C> LocalHandle<Unfollow, C> for Climate
+impl<C> Handle<Unfollow, C> for Climate
 where
-    C: Activation<Interface = ClimateApi>
-        + LocalSubscriptions<Telemetry, ClimateApi, TemperatureRead>,
+    C: Activation<Interface = ClimateApi> + Subscriptions<Telemetry, ClimateApi, TemperatureRead>,
 {
     async fn handle(
         &mut self,
@@ -82,7 +80,7 @@ where
 /// Losing a reading in a crash is fine, since a newer one follows, so its
 /// save is deferred and shared with others. Late and repeated readings
 /// change nothing and are not saved at all.
-impl<C> LocalHandle<TemperatureRead, C> for Climate
+impl<C> Handle<TemperatureRead, C> for Climate
 where
     C: Persist + Activation<Interface = ClimateApi>,
 {
@@ -106,7 +104,7 @@ where
     }
 }
 
-impl<C> LocalQuery<GetClimate, C> for Climate {
+impl<C> Query<GetClimate, C> for Climate {
     fn query(
         &self,
         _: GetClimate,

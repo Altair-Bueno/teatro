@@ -23,7 +23,7 @@ use teatro::GrainInterface;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::runtime::Access;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro_silo::Binding as _;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
@@ -104,11 +104,11 @@ teatro_silo::tasks!(Tower {
     pinned Held,
 });
 
-impl LocalDispatch<Turn, Answer> for Held {
+impl Dispatch<Turn, Answer> for Held {
     type Mailbox = <ClockApi<Shared> as GrainInterface>::Request;
 
     fn access(request: &Self::Mailbox) -> Access {
-        <Clock<Shared, TokioChannels> as LocalDispatch<Turn, Answer>>::access(request)
+        <Clock<Shared, TokioChannels> as Dispatch<Turn, Answer>>::access(request)
     }
 
     async fn dispatch(

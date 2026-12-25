@@ -29,10 +29,10 @@ use futures_util::future::join;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -520,7 +520,7 @@ enum Phase {
 ///
 /// Peers of type `P` are written with the codec `C`; keys of type `B` are the
 /// cluster's encoded grain keys.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 #[dispatch(reads(Renew, Advertise<B>))]
 pub struct EtcdDirectory<B, P, C> {
     phase: Phase,
@@ -1110,7 +1110,7 @@ duplicate! {
         [Release<B>] [()] [self.release(msg)];
         [Locate<B, P>] [Located<P>] [self.locate(msg)];
     ]
-    impl<B, P, C, X> LocalQuery<message, X> for EtcdDirectory<B, P, C>
+    impl<B, P, C, X> Query<message, X> for EtcdDirectory<B, P, C>
     where
         B: AsRef<[u8]> + Send + Sync + 'static,
         P: Send + Sync + 'static,
@@ -1126,7 +1126,7 @@ duplicate! {
     }
 }
 
-impl<B, P, C, X> LocalHandle<Leave, X> for EtcdDirectory<B, P, C>
+impl<B, P, C, X> Handle<Leave, X> for EtcdDirectory<B, P, C>
 where
     B: Send + Sync + 'static,
     P: Send + Sync + 'static,

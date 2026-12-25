@@ -203,12 +203,12 @@ use core::marker::PhantomData;
 use derive_where::derive_where;
 use hashbrown::HashSet;
 use teatro::Accepts;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::runtime::Fingerprint;
 use teatro::system::Kind;
 use teatro::system::Publish;
@@ -465,7 +465,7 @@ pub trait AuthorizeApi<B: 'static> {
 /// it permits exactly what the subject's [`grants`](Subject::grants) list, and
 /// denies everything to a subject without grants.
 #[derive_where(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct GrantsFromSubject<B>(PhantomData<fn() -> B>);
 
 impl<B: 'static> Grain for GrantsFromSubject<B> {
@@ -489,7 +489,7 @@ impl<B> GrantsFromSubject<B> {
     }
 }
 
-impl<B: 'static, C> LocalQuery<Decide, C> for GrantsFromSubject<B> {
+impl<B: 'static, C> Query<Decide, C> for GrantsFromSubject<B> {
     fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         ready(Ok(Self::decision(&msg.subject, &msg.resource, msg.action)))
     }
@@ -507,7 +507,7 @@ impl<B: 'static, C> LocalQuery<Decide, C> for GrantsFromSubject<B> {
 ///
 /// [`to_every_authenticated_peer`]: Self::to_every_authenticated_peer
 #[derive_where(Debug, Clone, PartialEq, Eq)]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct PermitExported<B> {
     who: Permitted,
     border: PhantomData<fn() -> B>,
@@ -564,7 +564,7 @@ impl<B> PermitExported<B> {
     }
 }
 
-impl<B: 'static, C> LocalQuery<Decide, C> for PermitExported<B> {
+impl<B: 'static, C> Query<Decide, C> for PermitExported<B> {
     fn query(&self, msg: Decide, _: &mut C) -> impl Future<Output = Result<Decision, Infallible>> {
         ready(Ok(self.decision(&msg.subject)))
     }

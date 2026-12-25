@@ -11,7 +11,7 @@ use teatro::Grain;
 use teatro::GrainInterface as _;
 use teatro::Pinned;
 use teatro::runtime::Codec;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::DirectoryApi;
 use teatro::system::LinkApi;
 
@@ -112,7 +112,7 @@ impl<B: Backend, S: Silo> LinksJob<B, S> {
     /// grain is `Send` and `Sync`, and what its handlers hold is `Send`.
     pub fn run(self) -> impl Future<Output = ()> + 'static
     where
-        B::Links: LocalDispatch<Cx<S, Of<B::Links>>, Responder<S, Of<B::Links>>>,
+        B::Links: Dispatch<Cx<S, Of<B::Links>>, Responder<S, Of<B::Links>>>,
     {
         self.0.run()
     }
@@ -120,7 +120,7 @@ impl<B: Backend, S: Silo> LinksJob<B, S> {
 
 impl<B, S> Job<Local> for LinksJob<B, S>
 where
-    B: Backend<Links: LocalDispatch<Cx<S, Of<B::Links>>, Responder<S, Of<B::Links>>>> + 'static,
+    B: Backend<Links: Dispatch<Cx<S, Of<B::Links>>, Responder<S, Of<B::Links>>>> + 'static,
     S: Silo,
 {
     type Output = ();
@@ -148,7 +148,7 @@ impl<B: Backend, S: Silo> DirectoryJob<B, S> {
     /// grain is `Send` and `Sync`, and what its handlers hold is `Send`.
     pub fn run(self) -> impl Future<Output = ()> + 'static
     where
-        B::Directory: LocalDispatch<Cx<S, Of<B::Directory>>, Responder<S, Of<B::Directory>>>,
+        B::Directory: Dispatch<Cx<S, Of<B::Directory>>, Responder<S, Of<B::Directory>>>,
     {
         self.0.run()
     }
@@ -156,7 +156,7 @@ impl<B: Backend, S: Silo> DirectoryJob<B, S> {
 
 impl<B, S> Job<Local> for DirectoryJob<B, S>
 where
-    B: Backend<Directory: LocalDispatch<Cx<S, Of<B::Directory>>, Responder<S, Of<B::Directory>>>>
+    B: Backend<Directory: Dispatch<Cx<S, Of<B::Directory>>, Responder<S, Of<B::Directory>>>>
         + 'static,
     S: Silo,
 {

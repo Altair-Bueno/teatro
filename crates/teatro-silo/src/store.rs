@@ -38,7 +38,7 @@
 //! [`Stores`] for one type gives that type a store of its own:
 //!
 //! ```
-//! # use teatro::LocalDispatch;
+//! # use teatro::Dispatch;
 //! # use teatro::grain::{Grain, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
@@ -46,7 +46,7 @@
 //! #
 //! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
 //! # pub trait LampApi {}
-//! # #[derive(Clone, Default, LocalDispatch)]
+//! # #[derive(Clone, Default, Dispatch)]
 //! # pub struct Lamp;
 //! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 //! # impl Virtual for Lamp {}
@@ -104,11 +104,11 @@ use core::marker::PhantomData;
 use derive_where::derive_where;
 use hashbrown::HashMap;
 use teatro::Activation;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Pinned;
 use teatro::Virtual;
 use teatro::system::Clear;
@@ -150,7 +150,7 @@ type Key<G> = GrainId<<G as Grain>::Interface>;
 /// It ends with its silo, and other silos do not see it: see [what moves with a
 /// grain](crate::store#what-moves-with-a-grain).
 #[derive_where(Default)]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct MemoryStore<G: Virtual> {
     grains: HashMap<Key<G>, (G, ETag)>,
     issued: u64,
@@ -197,7 +197,7 @@ impl<G: Virtual> Scans<G> for MemoryStores {
 /// A scan is for finding what an earlier silo left behind, and these stores
 /// end with their silo.
 #[derive_where(Debug, Default)]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct MemoryScanner<G>(PhantomData<fn() -> G>);
 
 impl<G: Virtual> Grain for MemoryScanner<G> {
@@ -251,7 +251,7 @@ where
     }
 }
 
-impl<G, C> LocalHandle<Scan<G>, C> for MemoryScanner<G>
+impl<G, C> Handle<Scan<G>, C> for MemoryScanner<G>
 where
     G: Virtual,
 {
@@ -267,7 +267,7 @@ where
     }
 }
 
-impl<G, C> LocalHandle<Load<G>, C> for MemoryStore<G>
+impl<G, C> Handle<Load<G>, C> for MemoryStore<G>
 where
     G: Virtual + Clone,
     <G::Interface as GrainInterface>::Key: Hash,
@@ -282,7 +282,7 @@ where
     }
 }
 
-impl<G, C> LocalHandle<Save<G>, C> for MemoryStore<G>
+impl<G, C> Handle<Save<G>, C> for MemoryStore<G>
 where
     G: Virtual + Clone,
     <G::Interface as GrainInterface>::Key: Hash,
@@ -297,7 +297,7 @@ where
     }
 }
 
-impl<G, C> LocalHandle<Clear<G>, C> for MemoryStore<G>
+impl<G, C> Handle<Clear<G>, C> for MemoryStore<G>
 where
     G: Virtual + Clone,
     <G::Interface as GrainInterface>::Key: Hash,

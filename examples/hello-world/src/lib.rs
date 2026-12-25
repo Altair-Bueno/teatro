@@ -11,11 +11,11 @@ use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
-use teatro::LocalDispatch;
+use teatro::Dispatch;
 use teatro::grain::Activation;
 use teatro::grain::Grain;
-use teatro::grain::LocalHandle;
-use teatro::grain::LocalQuery;
+use teatro::grain::Handle;
+use teatro::grain::Query;
 use teatro::grain::Virtual;
 use teatro::messaging::NoReply;
 use teatro::placement::Anywhere;
@@ -39,7 +39,7 @@ pub trait HelloApi {
 }
 
 /// One greeter per name. Its fields are what the silo stores for it.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
 pub struct Hello {
     greetings: u64,
 }
@@ -53,7 +53,7 @@ impl Grain for Hello {
 impl Virtual for Hello {}
 
 // Written once, for silos on one thread and on several.
-impl<C> LocalHandle<Greet, C> for Hello
+impl<C> Handle<Greet, C> for Hello
 where
     // The context: what a turn may ask of its silo. Here, only who it is.
     C: Activation<Interface = HelloApi>,
@@ -68,7 +68,7 @@ where
 }
 
 // The same for turns that only read, which take `&self`.
-impl<C> LocalQuery<Greetings, C> for Hello {
+impl<C> Query<Greetings, C> for Hello {
     fn query(&self, _: Greetings, _: &mut C) -> impl Future<Output = Result<u64, NoReply>> {
         ready(Ok(self.greetings))
     }

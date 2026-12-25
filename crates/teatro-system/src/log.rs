@@ -11,13 +11,13 @@
 //!
 //! ```
 //! use teatro::messaging::CallError;
-//! use teatro::placement::LocalOnSilo;
+//! use teatro::placement::OnSilo;
 //! use teatro::system::log::{Append, LogApi, Unsettled};
 //!
 //! /// Stores a message, and answers its position.
 //! pub async fn keep<C>(cx: &mut C, message: Unsettled) -> Result<Option<u64>, CallError>
 //! where
-//!     C: LocalOnSilo<LogApi, Append>,
+//!     C: OnSilo<LogApi, Append>,
 //! {
 //!     let messages = vec![message];
 //!     cx.grain::<LogApi>(()).append(Append { messages }).await

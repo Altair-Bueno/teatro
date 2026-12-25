@@ -2,14 +2,14 @@
 #[path = "grains/mod.rs"]
 mod grains;
 use grains::*;
-use teatro::messaging::LocalCaller;
+use teatro::messaging::Caller;
 
 #[teatro::interface(name = "asker", version = 1, key = u8, placement = Anywhere)]
 trait AskerApi {
     fn ask();
 }
 
-#[derive(Default, teatro::LocalDispatch)]
+#[derive(Default, teatro::Dispatch)]
 struct Asker;
 
 impl Grain for Asker {
@@ -19,7 +19,7 @@ impl Grain for Asker {
 
 impl teatro::grain::Pinned for Asker {}
 
-impl<C: LocalCaller<FarApi, Ring>> LocalHandle<Ask, C> for Asker {
+impl<C: Caller<FarApi, Ring>> Handle<Ask, C> for Asker {
     async fn handle(&mut self, _: Ask, _: &mut C) -> Result<(), NoReply> {
         Ok(())
     }

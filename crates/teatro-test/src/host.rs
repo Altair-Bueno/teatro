@@ -9,7 +9,7 @@ use teatro_core::GrainInterface;
 use teatro_core::Message;
 use teatro_core::NoReply;
 use teatro_core::runtime::Access;
-use teatro_core::runtime::LocalDispatch;
+use teatro_core::runtime::Dispatch;
 
 use crate::stage::Slot;
 use crate::stage::poll_once;
@@ -23,7 +23,7 @@ trait Host<C: GrainInterface>: Send {
 
 impl<P> Host<P::Interface> for P
 where
-    P: LocalDispatch<(), Slot> + Send,
+    P: Dispatch<(), Slot> + Send,
 {
     fn ask(
         &mut self,
@@ -32,9 +32,9 @@ where
         let mut slot = Slot::default();
         let mailbox = P::Mailbox::from(request);
         let outcome = match P::access(&mailbox) {
-            Access::Read => poll_once(LocalDispatch::query(self, mailbox, &mut (), &mut slot))
+            Access::Read => poll_once(Dispatch::query(self, mailbox, &mut (), &mut slot))
                 .map_err(|_handed_back| NoReply)?,
-            Access::Write => poll_once(LocalDispatch::dispatch(self, mailbox, &mut (), &mut slot)),
+            Access::Write => poll_once(Dispatch::dispatch(self, mailbox, &mut (), &mut slot)),
         };
         outcome.map_err(|_failed| NoReply)?;
         slot.take_any().ok_or(NoReply)
@@ -69,7 +69,7 @@ impl Hosts {
     /// of any grain hosted there before.
     pub(crate) fn host<P>(&mut self, key: <P::Interface as GrainInterface>::Key, grain: P)
     where
-        P: LocalDispatch<(), Slot> + Send,
+        P: Dispatch<(), Slot> + Send,
         P::Interface: Capability<Key: Send>,
     {
         let host: Box<dyn Host<P::Interface>> = Box::new(grain);

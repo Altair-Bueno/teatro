@@ -12,8 +12,8 @@ use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::GrainId;
-use teatro::LocalCallInto;
 use teatro::Refusal;
 use teatro::runtime::Fingerprint;
 use teatro::system::Fate;
@@ -643,7 +643,7 @@ pub async fn calls_into_a_grain_that_stays_full_end_refused<H: Harness>(binding:
     let (left, mut right, _third) = wired::<H>(&binding, Role::Host, offering(1), key).await;
     let mut from = left;
     let started = binding.now();
-    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+    let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from,
         &GrainId::new(key),
         Get,
@@ -694,7 +694,7 @@ pub async fn offers_answered_with_an_outcome_give_their_turn_back<H: Harness>(bi
     claim_as(left, RIGHT, key).await;
     let mut from = left;
     let (to, reply_to) = (GrainId::new(key), GrainId::new(ASKER));
-    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+    let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from, &to, Get, &reply_to, key,
     );
     assert!(called.await.is_ok(), "the call was handed back");

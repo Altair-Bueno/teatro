@@ -8,12 +8,12 @@ use core::marker::PhantomData;
 
 use derive_where::derive_where;
 use teatro::Activation as _;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::runtime::EncodeMail;
@@ -110,7 +110,7 @@ where
 /// response timeout does not rule that out. A start no silo can host, keep or
 /// encode gets no reply.
 #[derive_where(Default)]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 #[dispatch(reads)]
 pub struct ReminderFront<I: GrainInterface, Q> {
     config: RemindersConfig,
@@ -298,7 +298,7 @@ where
     }
 }
 
-impl<S, I, Q> LocalQuery<Start<I, Q>, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
+impl<S, I, Q> Query<Start<I, Q>, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
 where
     S: Starts<I, Q>,
     S::Flavor: Reaches<RemindersApi<I, Q>, S, Mail<RemindersApi<I, Q>, S>> + Crosses<S>,
@@ -314,7 +314,7 @@ where
     }
 }
 
-impl<S, I, Q> LocalQuery<Stop, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
+impl<S, I, Q> Query<Stop, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
 where
     S: Starts<I, Q>,
     S::Flavor: Reaches<RemindersApi<I, Q>, S, Mail<RemindersApi<I, Q>, S>> + Crosses<S>,

@@ -32,12 +32,12 @@
 //! Here a lamp lives on the silo that has the bus with its key:
 //!
 //! ```
-//! # use teatro::LocalDispatch;
+//! # use teatro::Dispatch;
 //! # use teatro::grain::Virtual;
-//! use teatro::grain::{Grain, LocalHandle};
+//! use teatro::grain::{Grain, Handle};
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
-//! use teatro::placement::{LocalForKey, NextTo, SiloOnly};
+//! use teatro::placement::{ForKey, NextTo, SiloOnly};
 //!
 //! #[interface(name = "doc.bus", version = 1, key = u8, placement = SiloOnly)]
 //! pub trait BusApi {
@@ -50,12 +50,12 @@
 //!     fn switch(on: bool);
 //! }
 //!
-//! #[derive(Default, LocalDispatch)]
+//! #[derive(Default, Dispatch)]
 //! pub struct Lamp(bool);
 //! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 //! # impl Virtual for Lamp {}
 //!
-//! impl<C: LocalForKey<BusApi, Write>> LocalHandle<Switch, C> for Lamp {
+//! impl<C: ForKey<BusApi, Write>> Handle<Switch, C> for Lamp {
 //!     async fn handle(&mut self, Switch { on }: Switch, cx: &mut C) -> Result<(), NoReply> {
 //!         let level = if on { 255 } else { 0 };
 //!         cx.call_colocated(Write { level }).await?;
@@ -67,16 +67,16 @@
 //!
 //! There are two ways to ask:
 //!
-//! - [`LocalForKey`] asks the one with the key of the grain. Only a grain
-//!   placed [`NextTo`] the capability has it.
-//! - [`LocalOnSilo`] asks the one with the key you give, from a grain with any
+//! - [`ForKey`] asks the one with the key of the grain. Only a grain placed
+//!   [`NextTo`] the capability has it.
+//! - [`OnSilo`] asks the one with the key you give, from a grain with any
 //!   placement. The silo may not host that key: the call is then
 //!   [refused](crate::messaging::CallError::Refused).
 //!
 //! With the second bound, a grain asks through a
 //! [reference](crate::messaging), as it asks any grain:
 //! `cx.grain::<BusApi>(1_u8).write(255).await?`. Such a reference has no
-//! `request` or `post`. [`LocalForKey`] has no counterpart on a reference.
+//! `request` or `post`. [`ForKey`] has no counterpart on a reference.
 //!
 //! A silo that hosts no grain of the capability's interface cannot host the
 //! grain: that does not compile. A missing key shows at run time: if no silo
@@ -130,7 +130,7 @@ pub struct Anywhere;
 /// On the silo that hosts the capability `C` with the same key, such as a lamp
 /// next to its bus.
 ///
-/// The grain asks it with [`LocalForKey`]. See
+/// The grain asks it with [`ForKey`]. See
 /// [capabilities](crate::placement#capabilities).
 #[derive_where(Debug)]
 #[derive_where(skip_inner)]
@@ -150,7 +150,7 @@ pub struct SameAs<J>(PhantomData<fn() -> J>);
 
 /// Only for grains of the same silo: the placement of a [`Capability`].
 ///
-/// They ask with [`LocalForKey`] or [`LocalOnSilo`]. See
+/// They ask with [`ForKey`] or [`OnSilo`]. See
 /// [capabilities](crate::placement#capabilities).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SiloOnly;
@@ -245,7 +245,7 @@ impl<I: GrainInterface<Placement = SiloOnly>> Capability for I {}
 /// Context: ask a capability of this silo, by its key.
 ///
 /// See [capabilities](crate::placement#capabilities).
-pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message>: GrainContext {
+pub trait OnSilo<C: Capability + Accepts<M>, M: Message>: GrainContext {
     /// Ask the grain `key` of the capability to handle `msg`, and wait for its
     /// reply.
     ///
@@ -268,7 +268,7 @@ pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message>: GrainContext {
 /// ```compile_fail,E0271
 /// use teatro::grain::{Activation, GrainId};
 /// use teatro::messaging::CallError;
-/// use teatro::placement::{Anywhere, LocalForKey, SiloOnly};
+/// use teatro::placement::{Anywhere, ForKey, SiloOnly};
 ///
 /// #[teatro::interface(name = "doc.bus", version = 1, key = u8, placement = SiloOnly)]
 /// pub trait BusApi {
@@ -288,13 +288,13 @@ pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message>: GrainContext {
 ///     }
 /// }
 ///
-/// impl LocalForKey<BusApi, Reset> for Context {
+/// impl ForKey<BusApi, Reset> for Context {
 ///     async fn call_colocated(&mut self, _: Reset) -> Result<(), CallError> {
 ///         Ok(())
 ///     }
 /// }
 /// ```
-pub trait LocalForKey<C, M>: Activation<Interface: GrainInterface<Placement = NextTo<C>>>
+pub trait ForKey<C, M>: Activation<Interface: GrainInterface<Placement = NextTo<C>>>
 where
     C: Capability + Accepts<M>,
     M: Message,
@@ -303,6 +303,6 @@ where
     ///
     /// # Errors
     ///
-    /// As [`LocalOnSilo::call_on_silo`].
+    /// As [`OnSilo::call_on_silo`].
     fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, CallError>>;
 }

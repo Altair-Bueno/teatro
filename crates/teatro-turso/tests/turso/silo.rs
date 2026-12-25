@@ -14,10 +14,10 @@ use serde::Serialize;
 use teatro::Accepts;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::Persist;
 use teatro::Persistence;
@@ -81,7 +81,7 @@ trait TallyApi<F: Fruit> {
     fn erase() -> u64;
 }
 
-#[derive(Serialize, Deserialize, LocalDispatch)]
+#[derive(Serialize, Deserialize, Dispatch)]
 #[serde(bound = "")]
 struct Tally<F> {
     total: u64,
@@ -108,7 +108,7 @@ impl<F: Fruit> Grain for Tally<F> {
 
 impl<F: Fruit> Virtual for Tally<F> {}
 
-impl<F: Fruit, C> LocalHandle<Add, C> for Tally<F> {
+impl<F: Fruit, C> Handle<Add, C> for Tally<F> {
     fn handle(
         &mut self,
         Add { n }: Add,
@@ -120,14 +120,14 @@ impl<F: Fruit, C> LocalHandle<Add, C> for Tally<F> {
     }
 }
 
-impl<F: Fruit, C> LocalHandle<Turns, C> for Tally<F> {
+impl<F: Fruit, C> Handle<Turns, C> for Tally<F> {
     fn handle(&mut self, Turns: Turns, _: &mut C) -> impl Future<Output = Result<u64, Infallible>> {
         self.turns += 1;
         ready(Ok(self.turns))
     }
 }
 
-impl<F: Fruit, C: Persist> LocalHandle<Erase, C> for Tally<F> {
+impl<F: Fruit, C: Persist> Handle<Erase, C> for Tally<F> {
     fn handle(
         &mut self,
         Erase: Erase,

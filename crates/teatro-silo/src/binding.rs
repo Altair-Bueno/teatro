@@ -228,7 +228,7 @@ pub trait Binding: 'static {
 }
 
 /// Run activations of grains implementing
-/// [`LocalDispatch`](teatro::runtime::LocalDispatch) on the current thread.
+/// [`Dispatch`](teatro::runtime::Dispatch) on the current thread.
 pub trait SpawnLocal: Binding {
     /// Run `task` to completion, detached.
     ///

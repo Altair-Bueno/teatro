@@ -21,11 +21,11 @@ use futures_util::future::select;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::CallInto;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalCallInto;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
@@ -387,7 +387,7 @@ impl From<((), Result<u32, CallError>)> for Named {
     }
 }
 
-#[derive(Debug, Default, Clone, LocalDispatch)]
+#[derive(Debug, Default, Clone, Dispatch)]
 struct Namesake {
     named: Option<Result<u32, CallError>>,
 }
@@ -399,13 +399,13 @@ impl Grain for Namesake {
 
 impl Pinned for Namesake {}
 
-impl<C: Activation<Interface = NamesakeApi>> LocalHandle<Name, C> for Namesake {
+impl<C: Activation<Interface = NamesakeApi>> Handle<Name, C> for Namesake {
     fn handle(&mut self, Name: Name, cx: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(*cx.id().key()))
     }
 }
 
-impl<C> LocalHandle<Named, C> for Namesake {
+impl<C> Handle<Named, C> for Namesake {
     fn handle(
         &mut self,
         Named { name }: Named,
@@ -416,7 +416,7 @@ impl<C> LocalHandle<Named, C> for Namesake {
     }
 }
 
-impl<C> LocalHandle<LastNamed, C> for Namesake {
+impl<C> Handle<LastNamed, C> for Namesake {
     fn handle(
         &mut self,
         LastNamed: LastNamed,
@@ -494,7 +494,7 @@ fn spawnless<B: Binding + SpawnLocal>(
 pub async fn outcomes_reach_pinned_grains_without_a_task<H: Harness>(binding: H::Binding) {
     let silo = spawnless(binding.clone(), None);
     let (named, asker) = (GrainId::new(1), GrainId::new(2));
-    let called = LocalCallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
+    let called = CallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
         &mut Client::new(silo),
         &named,
         Name,
@@ -519,7 +519,7 @@ pub async fn lone_silos_hear_of_outcomes_nothing_takes<H: Harness>(binding: H::B
     let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let silo = spawnless(binding, Some(ear));
     let (named, asker) = (GrainId::new(1), GrainId::new(3));
-    let called = LocalCallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
+    let called = CallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
         &mut Client::new(silo),
         &named,
         Name,
@@ -546,7 +546,7 @@ pub async fn calls_handed_back_have_no_outcome<H: Harness>(binding: H::Binding) 
     let client = Client::new(spawnless(binding, None));
     let (nobody, asker) = (GrainId::new(3), GrainId::new(2));
     let mut from = client;
-    let called = LocalCallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
+    let called = CallInto::<NamesakeApi, Name, NamesakeApi, Named>::call_into(
         &mut from,
         &nobody,
         Name,
@@ -1166,7 +1166,7 @@ pub async fn outcomes_nobody_has_room_to_carry_arrive_later<H: Harness>(binding:
     );
     for asker in [here, away] {
         let mut from = client;
-        let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+        let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
             &mut from,
             &GrainId::new(other),
             Get,

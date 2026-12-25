@@ -51,7 +51,7 @@ time driver, a panic handler and its own version of `src/main.rs`, with a
 ## Read it
 
 1. [`hello-world/src/lib.rs`](../hello-world/src/lib.rs), the grain. Its
-   handlers, `LocalHandle` and `LocalQuery`, are the same on embassy as on every
+   handlers, `Handle` and `Query`, are the same on embassy as on every
    executor.
 2. [`src/lib.rs`](src/lib.rs), the silo and its client, as on a board.
 3. [`src/main.rs`](src/main.rs), what belongs to the computer: it starts the

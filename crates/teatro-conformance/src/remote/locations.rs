@@ -9,8 +9,8 @@ use futures_util::future::join;
 use futures_util::future::select;
 use teatro::Accepts;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::GrainId;
-use teatro::LocalCallInto;
 use teatro::Message;
 use teatro::Refusal;
 use teatro::runtime::Fingerprint;
@@ -262,7 +262,7 @@ pub async fn outcomes_reach_grains_on_other_silos<H: Harness>(binding: H::Bindin
     let (mut left, right) = (Client::new(left), Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(left, 25, Add(3)).await, Ok(3));
     assert_eq!(ask::<_, CounterApi, _>(right, 26, Add(1)).await, Ok(1));
-    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+    let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut left,
         &GrainId::new(25),
         Get,

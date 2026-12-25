@@ -10,13 +10,13 @@ use crate::grain::GrainInterface;
 use crate::grain::Message;
 use crate::grain::Receives;
 use crate::messaging::CallError;
-use crate::messaging::LocalCallInto;
-use crate::messaging::LocalCaller;
-use crate::messaging::LocalMessenger;
+use crate::messaging::CallInto;
+use crate::messaging::Caller;
+use crate::messaging::Messenger;
 use crate::messaging::Outcome;
 use crate::messaging::Undelivered;
 use crate::placement::Capability;
-use crate::placement::LocalOnSilo;
+use crate::placement::OnSilo;
 use crate::placement::Remote;
 use crate::placement::SiloOnly;
 
@@ -56,7 +56,7 @@ impl<I: GrainInterface, C> Reference<I, C> {
     }
 
     /// Send `msg`, and get a future of its reply once teatro has taken charge
-    /// of it, as [`LocalCaller::call`].
+    /// of it, as [`Caller::call`].
     ///
     /// # Errors
     ///
@@ -65,12 +65,12 @@ impl<I: GrainInterface, C> Reference<I, C> {
     pub async fn request<M: Message>(&mut self, msg: M) -> Result<C::Pending, Undelivered<M>>
     where
         I: Accepts<M> + GrainInterface<Placement: Remote>,
-        C: LocalCaller<I, M>,
+        C: Caller<I, M>,
     {
         self.context.call(&self.id, msg).await
     }
 
-    /// Send `msg` one way, as [`LocalMessenger::send`].
+    /// Send `msg` one way, as [`Messenger::send`].
     ///
     /// # Errors
     ///
@@ -79,7 +79,7 @@ impl<I: GrainInterface, C> Reference<I, C> {
     pub async fn post<M: Message>(&mut self, msg: M) -> Result<(), Undelivered<M>>
     where
         I: Accepts<M> + GrainInterface<Placement: Remote>,
-        C: LocalMessenger<I, M>,
+        C: Messenger<I, M>,
     {
         self.context.send(&self.id, msg).await
     }
@@ -103,8 +103,8 @@ pub trait Referable: GrainInterface {
 
 /// Context: refer to a grain, to call it.
 ///
-/// Every context has it, through [`LocalCaller`], [`LocalMessenger`] and
-/// [`LocalOnSilo`], so a handler needs no import. What the reference can do
+/// Every context has it, through [`Caller`], [`Messenger`] and
+/// [`OnSilo`], so a handler needs no import. What the reference can do
 /// depends on which of those the context implements.
 pub trait GrainContext {
     /// The grain `key` of the interface `I`.
@@ -121,16 +121,16 @@ pub trait GrainContext {
 impl<C: ?Sized> GrainContext for C {}
 
 /// How grains of a placement are called from the context `C`: those that may
-/// live on another silo through [`LocalCaller`], those of this silo through
-/// [`LocalOnSilo`].
+/// live on another silo through [`Caller`], those of this silo through
+/// [`OnSilo`].
 ///
 /// The placement implements it, so an alias or a placement of the user is
 /// called the right way.
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "`{C}` cannot call a grain of `{I}` with `{M}`",
-    label = "needs `LocalOnSilo<{I}, {M}>`",
-    note = "grains of `{I}` are reached on their own silo only, by its grains: bound the context of the handler by `LocalOnSilo<{I}, {M}>`"
+    label = "needs `OnSilo<{I}, {M}>`",
+    note = "grains of `{I}` are reached on their own silo only, by its grains: bound the context of the handler by `OnSilo<{I}, {M}>`"
 )]
 pub trait Asks<C, I: Accepts<M>, M: Message> {
     fn ask(
@@ -145,7 +145,7 @@ where
     P: Remote,
     I: Accepts<M> + GrainInterface<Placement = P>,
     M: Message,
-    C: LocalCaller<I, M>,
+    C: Caller<I, M>,
 {
     async fn ask(context: &mut C, to: &GrainId<I>, msg: M) -> Result<M::Reply, CallError> {
         let called = context.call(to, msg).await;
@@ -157,7 +157,7 @@ impl<C, I, M> Asks<C, I, M> for SiloOnly
 where
     I: Capability + Accepts<M>,
     M: Message,
-    C: LocalOnSilo<I, M>,
+    C: OnSilo<I, M>,
 {
     fn ask(
         context: &mut C,
@@ -183,11 +183,11 @@ where
     I::Placement::ask(&mut reference.context, &reference.id, msg)
 }
 
-impl<I, M, C> LocalMessenger<I, M> for &mut C
+impl<I, M, C> Messenger<I, M> for &mut C
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
     M: Message,
-    C: LocalMessenger<I, M>,
+    C: Messenger<I, M>,
 {
     fn send(
         &mut self,
@@ -198,11 +198,11 @@ where
     }
 }
 
-impl<I, M, C> LocalCaller<I, M> for &mut C
+impl<I, M, C> Caller<I, M> for &mut C
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
     M: Message,
-    C: LocalCaller<I, M>,
+    C: Caller<I, M>,
 {
     type Pending = C::Pending;
 
@@ -215,13 +215,13 @@ where
     }
 }
 
-impl<I, M, J, R, C> LocalCallInto<I, M, J, R> for &mut C
+impl<I, M, J, R, C> CallInto<I, M, J, R> for &mut C
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
     M: Message,
     J: Receives<R> + GrainInterface<Placement: Remote>,
     R: Outcome<M>,
-    C: LocalCallInto<I, M, J, R>,
+    C: CallInto<I, M, J, R>,
 {
     fn call_into(
         &mut self,
@@ -234,11 +234,11 @@ where
     }
 }
 
-impl<I, M, C> LocalOnSilo<I, M> for &mut C
+impl<I, M, C> OnSilo<I, M> for &mut C
 where
     I: Capability + Accepts<M>,
     M: Message,
-    C: LocalOnSilo<I, M>,
+    C: OnSilo<I, M>,
 {
     fn call_on_silo(
         &mut self,

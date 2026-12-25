@@ -7,10 +7,10 @@ A newcomer who opens the pages `cargo doc` makes finds long flat lists of names 
 This is a whole grain, and all it imports:
 
 ```rust
-use teatro::LocalDispatch;
+use teatro::Dispatch;
 use teatro::grain::Grain;
-use teatro::grain::LocalHandle;
-use teatro::grain::LocalQuery;
+use teatro::grain::Handle;
+use teatro::grain::Query;
 use teatro::grain::Virtual;
 use teatro::interface;
 use teatro::messaging::NoReply;
@@ -23,7 +23,7 @@ pub trait LampApi {
     fn lit() -> bool;
 }
 
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 pub struct Lamp(bool);
 
 impl Grain for Lamp {
@@ -33,21 +33,21 @@ impl Grain for Lamp {
 
 impl Virtual for Lamp {}
 
-impl<C> LocalHandle<Switch, C> for Lamp {
+impl<C> Handle<Switch, C> for Lamp {
     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
         self.0 = on;
         Ok(())
     }
 }
 
-impl<C> LocalQuery<Lit, C> for Lamp {
+impl<C> Query<Lit, C> for Lamp {
     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
         Ok(self.0)
     }
 }
 ```
 
-So it takes two macros, four traits, a placement and an error. It is the example of the crate page of `teatro`. A grain that talks to others adds `GrainId` and `Activation` from `grain`, and `LocalMessenger`, `LocalCaller` or `LocalCallInto` from `messaging`. One that uses hardware of its silo adds `LocalForKey` or `LocalOnSilo` from `placement`. One that skips saves adds `persistence`. One with reminders or topics adds `system::reminder` or `system::topic`. The grains of `examples/cloud-to-things` need nothing else.
+So it takes two macros, four traits, a placement and an error. It is the example of the crate page of `teatro`. A grain that talks to others adds `GrainId` and `Activation` from `grain`, and `Messenger`, `Caller` or `CallInto` from `messaging`. One that uses hardware of its silo adds `ForKey` or `OnSilo` from `placement`. One that skips saves adds `persistence`. One with reminders or topics adds `system::reminder` or `system::topic`. The grains of `examples/cloud-to-things` need nothing else.
 
 ## Modules and their items
 

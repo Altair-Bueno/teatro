@@ -8,7 +8,7 @@ trait LampApi {
     fn switch(on: bool);
 }
 
-#[derive(Clone, Default, teatro::LocalDispatch)]
+#[derive(Clone, Default, teatro::Dispatch)]
 struct Lamp;
 
 impl Grain for Lamp {

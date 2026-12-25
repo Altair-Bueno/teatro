@@ -15,12 +15,12 @@ use futures_util::future::join;
 use futures_util::future::join3;
 use futures_util::future::poll_immediate;
 use teatro::Anywhere;
+use teatro::Blocking;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalBlocking;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Refusal;
@@ -98,7 +98,7 @@ trait MinerApi {
     fn beat() -> u32;
 }
 
-#[derive(Debug, Clone, Default, LocalDispatch)]
+#[derive(Debug, Clone, Default, Dispatch)]
 struct Miner;
 
 impl Grain for Miner {
@@ -108,7 +108,7 @@ impl Grain for Miner {
 
 impl Virtual for Miner {}
 
-impl<C: LocalBlocking> LocalHandle<Mine, C> for Miner {
+impl<C: Blocking> Handle<Mine, C> for Miner {
     async fn handle(
         &mut self,
         Mine {
@@ -124,7 +124,7 @@ impl<C: LocalBlocking> LocalHandle<Mine, C> for Miner {
     }
 }
 
-impl<C> LocalHandle<Beat, C> for Miner {
+impl<C> Handle<Beat, C> for Miner {
     fn handle(&mut self, _: Beat, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(1))
     }
@@ -185,7 +185,7 @@ async fn work<T: Send + 'static>(
     mut client: Client<Mines>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, CallError> {
-    LocalBlocking::blocking(&mut client, work).await
+    Blocking::blocking(&mut client, work).await
 }
 
 async fn mine(
@@ -262,14 +262,14 @@ async fn as_many_pieces_of_work_run_at_once_on_a_local_silo_too() {
         let [(a, one), (b, two), (c, three)] = [0, 1, 2].map(|n| held(n, &events));
         let [mut first, mut second, mut third] = [client; 3];
         let dug = join3(
-            LocalBlocking::blocking(&mut first, a),
-            LocalBlocking::blocking(&mut second, b),
-            LocalBlocking::blocking(&mut third, c),
+            Blocking::blocking(&mut first, a),
+            Blocking::blocking(&mut second, b),
+            Blocking::blocking(&mut third, c),
         );
         let (dug, ()) = join(dug, steer(heard, [one, two, three])).await;
         assert_eq!(dug, (Ok(0), Ok(1), Ok(2)));
         let here = thread::current().id();
-        let there = LocalBlocking::blocking(&mut first, || thread::current().id()).await;
+        let there = Blocking::blocking(&mut first, || thread::current().id()).await;
         assert_ne!(there.unwrap(), here);
     };
     Box::pin(driver.run_until(test)).await;

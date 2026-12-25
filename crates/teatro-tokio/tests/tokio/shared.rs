@@ -17,20 +17,20 @@ use teatro::Activated;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::CallInto;
+use teatro::Caller;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
-use teatro::LocalCallInto;
-use teatro::LocalCaller;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalMessenger;
-use teatro::LocalOnSilo;
-use teatro::LocalQuery;
+use teatro::Messenger;
 use teatro::NoReply;
+use teatro::OnSilo;
 use teatro::Outcome;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::SiloOnly;
 use teatro::Stateless;
@@ -78,7 +78,7 @@ trait CounterApi {
     fn add(n: u32) -> Counted;
 }
 
-#[derive(Debug, Default, LocalDispatch)]
+#[derive(Debug, Default, Dispatch)]
 struct Counter {
     total: u32,
     turns: u32,
@@ -101,7 +101,7 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
-impl<C> LocalHandle<Add, C> for Counter {
+impl<C> Handle<Add, C> for Counter {
     fn handle(
         &mut self,
         Add { n }: Add,
@@ -130,7 +130,7 @@ trait FrontApi {
 
 /// Passes requests on to the counter sharing its key, awaiting the reply in
 /// its turn.
-#[derive(Debug, Default, LocalDispatch)]
+#[derive(Debug, Default, Dispatch)]
 struct Front;
 
 impl Grain for Front {
@@ -140,9 +140,9 @@ impl Grain for Front {
 
 impl Stateless for Front {}
 
-impl<C> LocalQuery<Add, C> for Front
+impl<C> Query<Add, C> for Front
 where
-    C: Activation<Interface = FrontApi> + LocalCaller<CounterApi, Add>,
+    C: Activation<Interface = FrontApi> + Caller<CounterApi, Add>,
 {
     async fn query(&self, add: Add, cx: &mut C) -> Result<Counted, NoReply> {
         let key = *cx.id().key();
@@ -150,12 +150,12 @@ where
     }
 }
 
-impl<C> LocalQuery<Tour, C> for Front
+impl<C> Query<Tour, C> for Front
 where
     C: Activation<Interface = FrontApi>
-        + LocalMessenger<CounterApi, Add>
-        + LocalCaller<CounterApi, Add>
-        + LocalOnSilo<PoolApi, Take>,
+        + Messenger<CounterApi, Add>
+        + Caller<CounterApi, Add>
+        + OnSilo<PoolApi, Take>,
 {
     async fn query(&self, _: Tour, cx: &mut C) -> Result<u32, NoReply> {
         let key = *cx.id().key();
@@ -185,7 +185,7 @@ trait PoolApi {
 }
 
 /// A pool member counting its turns once started.
-#[derive(Debug, Default, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Dispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 struct Tally {
     started: bool,
@@ -199,14 +199,14 @@ impl Grain for Tally {
 
 impl Pinned for Tally {}
 
-impl<C> LocalHandle<Activated, C> for Tally {
+impl<C> Handle<Activated, C> for Tally {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.started = true;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Take, C> for Tally {
+impl<C> Handle<Take, C> for Tally {
     async fn handle(&mut self, Take { ms }: Take, _: &mut C) -> Result<u32, NoReply> {
         if !self.started {
             return Err(NoReply);
@@ -310,7 +310,7 @@ async fn stateless_grains_call_virtual_ones_at_once_and_lose_nothing() {
 /// Have the counter `key` count `n` more, in code that promises no `Send`.
 async fn add_locally<C>(mut cx: C, key: u32, n: u32) -> Result<Counted, CallError>
 where
-    C: LocalCaller<CounterApi, Add>,
+    C: Caller<CounterApi, Add>,
 {
     let called = cx.call(&GrainId::new(key), Add { n }).await;
     called.map_err(|undelivered| undelivered.error())?.await
@@ -419,7 +419,7 @@ impl From<(u32, Result<Counted, CallError>)> for Told {
 }
 
 /// Passes on to the test every outcome it is told.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 struct Asker(mpsc::UnboundedSender<Told>);
 
 impl Grain for Asker {
@@ -429,9 +429,9 @@ impl Grain for Asker {
 
 impl Pinned for Asker {}
 
-impl<C> LocalHandle<Ask, C> for Asker
+impl<C> Handle<Ask, C> for Asker
 where
-    C: Activation<Interface = AskerApi> + LocalCallInto<CounterApi, Add, AskerApi, Told>,
+    C: Activation<Interface = AskerApi> + CallInto<CounterApi, Add, AskerApi, Told>,
 {
     async fn handle(&mut self, Ask { counter }: Ask, cx: &mut C) -> Result<(), NoReply> {
         let me = cx.id().clone();
@@ -439,7 +439,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Told, C> for Asker {
+impl<C> Handle<Told, C> for Asker {
     fn handle(&mut self, told: Told, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(self.0.send(told).map_err(|_| NoReply))
     }
@@ -449,7 +449,7 @@ impl<C> LocalHandle<Told, C> for Asker {
 /// `Send`.
 async fn count_into<C>(cx: &mut C, counter: u32, asker: &GrainId<AskerApi>) -> Result<(), CallError>
 where
-    C: LocalCallInto<CounterApi, Add, AskerApi, Told>,
+    C: CallInto<CounterApi, Add, AskerApi, Told>,
 {
     let to = GrainId::new(counter);
     let called = cx.call_into(&to, Add { n: 1 }, asker, counter);

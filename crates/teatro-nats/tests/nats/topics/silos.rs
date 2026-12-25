@@ -24,12 +24,12 @@ use teatro::runtime::Fingerprint;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
 use teatro::system::LinkApi;
-use teatro::system::LocalSubscriptions;
 use teatro::system::Loss;
 use teatro::system::Publish;
 use teatro::system::Silos;
 use teatro::system::SpawnApi;
 use teatro::system::SubscribersApi;
+use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::TopicApi;
 use teatro::system::Undeliverable;
@@ -155,7 +155,7 @@ macro_rules! subscriber {
                 type Context = u32;
             }
 
-            #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, teatro::LocalDispatch)]
+            #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize, teatro::Dispatch)]
             pub(crate) struct Subscriber;
 
             impl Grain for Subscriber {
@@ -167,7 +167,7 @@ macro_rules! subscriber {
 
             type Cx = teatro_silo::Cx<Paper, $api>;
 
-            impl teatro::LocalHandle<Listen, Cx> for Subscriber {
+            impl teatro::Handle<Listen, Cx> for Subscriber {
                 async fn handle(
                     &mut self,
                     Listen { stream }: Listen,
@@ -175,13 +175,13 @@ macro_rules! subscriber {
                 ) -> Result<bool, NoReply> {
                     let me = cx.id().clone();
                     let done =
-                        LocalSubscriptions::<News, $api, Heard>::subscribe(cx, &stream, &me, stream)
+                        Subscriptions::<News, $api, Heard>::subscribe(cx, &stream, &me, stream)
                             .await;
                     Ok(done.is_ok())
                 }
             }
 
-            impl teatro::LocalHandle<Heard, Cx> for Subscriber {
+            impl teatro::Handle<Heard, Cx> for Subscriber {
                 async fn handle(
                     &mut self,
                     Heard { context, item }: Heard,
@@ -206,11 +206,11 @@ macro_rules! subscriber {
                     if item == CHURN {
                         let next = context + ELSEWHERE;
                         let subscribed =
-                            LocalSubscriptions::<News, $api, Heard>::subscribe(cx, &next, &me, next)
+                            Subscriptions::<News, $api, Heard>::subscribe(cx, &next, &me, next)
                                 .await
                                 .is_ok();
                         let unsubscribed =
-                            LocalSubscriptions::<News, $api, Heard>::unsubscribe(cx, &context, &me)
+                            Subscriptions::<News, $api, Heard>::unsubscribe(cx, &context, &me)
                                 .await
                                 .is_ok();
                         let published = publish(Client::new(silo), next, CHAINED).await;

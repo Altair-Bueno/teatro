@@ -7,8 +7,8 @@
 //! whether it is lit:
 //!
 //! ```
-//! use teatro::LocalDispatch;
-//! use teatro::grain::{Grain, LocalHandle, LocalQuery, Virtual};
+//! use teatro::Dispatch;
+//! use teatro::grain::{Grain, Handle, Query, Virtual};
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
@@ -22,7 +22,7 @@
 //! }
 //!
 //! // Its state.
-//! #[derive(Clone, Default, LocalDispatch)]
+//! #[derive(Clone, Default, Dispatch)]
 //! pub struct Lamp(bool);
 //!
 //! impl Grain for Lamp {
@@ -34,14 +34,14 @@
 //! impl Virtual for Lamp {}
 //!
 //! // What it does with each message.
-//! impl<C> LocalHandle<Switch, C> for Lamp {
+//! impl<C> Handle<Switch, C> for Lamp {
 //!     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
 //!         self.0 = on;
 //!         Ok(())
 //!     }
 //! }
 //!
-//! impl<C> LocalQuery<Lit, C> for Lamp {
+//! impl<C> Query<Lit, C> for Lamp {
 //!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
 //!         Ok(self.0)
 //!     }
@@ -90,8 +90,8 @@ pub use teatro_core::time;
 pub use teatro_core::wire;
 #[doc(hidden)]
 pub use teatro_core::*;
+pub use teatro_macros::Dispatch;
 pub use teatro_macros::Interfaces;
-pub use teatro_macros::LocalDispatch;
 pub use teatro_macros::Message;
 pub use teatro_macros::interface;
 #[doc(inline)]

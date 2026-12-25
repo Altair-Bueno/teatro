@@ -5,13 +5,13 @@ use core::future::ready;
 use core::marker::PhantomData;
 
 use hashbrown::HashMap;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Remote;
 use teatro::runtime::Fingerprint;
 
@@ -178,7 +178,7 @@ impl<P: Send + 'static> Message for FindRoute<P> {
 /// [`Beyond`](crate::beyond::Beyond), with the routes the silo starts with.
 ///
 /// The table lives as long as the silo and is saved nowhere.
-#[derive(Debug, Clone, LocalDispatch)]
+#[derive(Debug, Clone, Dispatch)]
 pub struct RouteTable<P>(Routes<P>);
 
 impl<P> RouteTable<P> {
@@ -197,7 +197,7 @@ impl<P: Send + 'static> Grain for RouteTable<P> {
 
 impl<P: Send + 'static> Pinned for RouteTable<P> {}
 
-impl<P: Send + 'static, C> LocalHandle<ReplaceRoutes<P>, C> for RouteTable<P> {
+impl<P: Send + 'static, C> Handle<ReplaceRoutes<P>, C> for RouteTable<P> {
     fn handle(
         &mut self,
         ReplaceRoutes(routes): ReplaceRoutes<P>,
@@ -208,7 +208,7 @@ impl<P: Send + 'static, C> LocalHandle<ReplaceRoutes<P>, C> for RouteTable<P> {
     }
 }
 
-impl<P: Clone + Send + 'static, C> LocalQuery<FindRoute<P>, C> for RouteTable<P> {
+impl<P: Clone + Send + 'static, C> Query<FindRoute<P>, C> for RouteTable<P> {
     fn query(
         &self,
         FindRoute {

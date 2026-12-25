@@ -5,24 +5,24 @@ use core::future::Future;
 use core::future::ready;
 use core::time::Duration;
 
+use teatro::Dispatch;
 use teatro::Interfaces;
-use teatro::LocalDispatch;
 use teatro::Message;
 use teatro::grain::Activation;
 use teatro::grain::Grain;
 use teatro::grain::GrainId;
-use teatro::grain::LocalHandle;
-use teatro::grain::LocalQuery;
+use teatro::grain::Handle;
 use teatro::grain::Pinned;
+use teatro::grain::Query;
 use teatro::grain::Virtual;
 use teatro::messaging::CallError;
-use teatro::messaging::LocalCallInto;
+use teatro::messaging::CallInto;
 use teatro::messaging::NoReply;
 use teatro::messaging::Outcome;
 use teatro::placement::Anywhere;
-use teatro::system::reminder::LocalSetReminder;
 use teatro::system::reminder::ReminderName;
 use teatro::system::reminder::Schedule;
+use teatro::system::reminder::SetReminder;
 use xxhash_rust::xxh64::xxh64;
 
 /// How often a watched stock asks the exchange for a new quote.
@@ -91,7 +91,7 @@ impl From<((), Result<Quote, CallError>)> for Fetched {
 }
 
 /// One ticker symbol: the last quote and whether anybody still wants it.
-#[derive(Debug, Default, Clone, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Dispatch, Interfaces)]
 #[interfaces(StockReminders)]
 pub struct Stock {
     quote: Option<Quote>,
@@ -110,9 +110,9 @@ impl Grain for Stock {
 
 impl Virtual for Stock {}
 
-impl<C> LocalHandle<Price, C> for Stock
+impl<C> Handle<Price, C> for Stock
 where
-    C: LocalSetReminder<Self>,
+    C: SetReminder<Self>,
 {
     async fn handle(&mut self, _: Price, cx: &mut C) -> Result<Option<Quote>, NoReply> {
         self.unasked = 0;
@@ -128,11 +128,11 @@ where
     }
 }
 
-impl<C> LocalHandle<Refresh, C> for Stock
+impl<C> Handle<Refresh, C> for Stock
 where
-    C: LocalSetReminder<Self>
+    C: SetReminder<Self>
         + Activation<Interface = StockApi>
-        + LocalCallInto<ExchangeApi, Fetch, StockApi, Fetched>,
+        + CallInto<ExchangeApi, Fetch, StockApi, Fetched>,
 {
     async fn handle(&mut self, _: Refresh, cx: &mut C) -> Result<(), NoReply> {
         // Fired just before the reminder was forgotten: nobody wants a quote.
@@ -160,9 +160,9 @@ where
     }
 }
 
-impl<C> LocalHandle<Stop, C> for Stock
+impl<C> Handle<Stop, C> for Stock
 where
-    C: LocalSetReminder<Self>,
+    C: SetReminder<Self>,
 {
     async fn handle(&mut self, _: Stop, cx: &mut C) -> Result<(), NoReply> {
         if self.watching {
@@ -173,7 +173,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Fetched, C> for Stock {
+impl<C> Handle<Fetched, C> for Stock {
     fn handle(
         &mut self,
         Fetched(answer): Fetched,
@@ -207,7 +207,7 @@ pub trait ExchangeApi {
 /// The simulated exchange, an outside resource the silo is wired to. Its
 /// prices are a random walk that depends on the seed, the symbol and the
 /// quote's number alone.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 pub struct Exchange {
     /// Another seed, other prices.
     pub seed: u64,
@@ -223,7 +223,7 @@ impl Grain for Exchange {
 impl Pinned for Exchange {}
 
 // A query, so that quotes are fetched side by side.
-impl<C> LocalQuery<Fetch, C> for Exchange
+impl<C> Query<Fetch, C> for Exchange
 where
     C: Activation<Interface = ExchangeApi>,
 {

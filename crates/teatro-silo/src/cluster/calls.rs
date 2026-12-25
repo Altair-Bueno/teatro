@@ -13,10 +13,10 @@ use core::time::Duration;
 
 use hashbrown::HashMap;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::system::CallId;
@@ -144,7 +144,7 @@ where
 }
 
 /// The grain behind [`CallsApi`].
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct Calls<S: Silo> {
     pending: HashMap<u64, Pending<S>>,
     next: u64,
@@ -720,7 +720,7 @@ impl<S: Silo> Takes<TimeOut> for Calls<S> {
     }
 }
 
-impl<S: Silo, M: Message<Reply = ()>> LocalHandle<M, Cx<S, CallsApi<S>>> for Calls<S>
+impl<S: Silo, M: Message<Reply = ()>> Handle<M, Cx<S, CallsApi<S>>> for Calls<S>
 where
     Self: Takes<M>,
 {
@@ -734,7 +734,7 @@ where
     }
 }
 
-impl<S> LocalHandle<Answer<BufferOf<S>>, Cx<S, CallsApi<S>>> for Calls<S>
+impl<S> Handle<Answer<BufferOf<S>>, Cx<S, CallsApi<S>>> for Calls<S>
 where
     S: Route<SpawnApi<TaskOf<S>>>,
     S::Flavor: Spawns<S::Binding> + Makes<Decoding<S>>,

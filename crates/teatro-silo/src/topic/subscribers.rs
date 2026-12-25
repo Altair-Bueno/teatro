@@ -18,15 +18,15 @@ use futures_util::stream::FuturesUnordered;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Caller;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalCaller;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::Query;
 use teatro::Receives;
 use teatro::Remote;
 use teatro::Undelivered;
@@ -34,7 +34,6 @@ use teatro::Virtual;
 use teatro::runtime::Encode;
 use teatro::system::Delivery;
 use teatro::system::Enlist;
-use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
 use teatro::system::Roster;
 use teatro::system::SpawnApi;
@@ -43,6 +42,7 @@ use teatro::system::StreamApi;
 use teatro::system::Subscribe;
 use teatro::system::SubscriberType;
 use teatro::system::SubscribersApi;
+use teatro::system::Subscriptions;
 use teatro::system::Topic;
 use teatro::system::Unsubscribe;
 
@@ -107,7 +107,7 @@ pub enum Sourced {}
         deserialize = "J::Key: serde::Deserialize<'de>, R::Context: serde::Deserialize<'de>"
     ))
 )]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct Subscribers<T: Topic, J: GrainInterface, R: Delivery<T>, E = Enlists> {
     subscribers: Vec<(J::Key, R::Context)>,
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -324,7 +324,7 @@ impl<T: Topic, J: Receives<M>, M: Delivery<T>, E: 'static> Subscribers<T, J, M, 
     }
 }
 
-impl<T, S, J, M> LocalHandle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+impl<T, S, J, M> Handle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
     for Subscribers<T, J, M>
 where
     T: Topic<Key: Hash>,
@@ -352,7 +352,7 @@ where
     }
 }
 
-impl<T, S, J, M> LocalHandle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+impl<T, S, J, M> Handle<Subscribe<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
     for Subscribers<T, J, M, Sourced>
 where
     T: Topic,
@@ -373,7 +373,7 @@ where
     }
 }
 
-impl<T, S, J, M, E> LocalHandle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
+impl<T, S, J, M, E> Handle<Unsubscribe<J::Key>, Cx<S, SubscribersApi<T, J, M>>>
     for Subscribers<T, J, M, E>
 where
     T: Topic,
@@ -392,8 +392,7 @@ where
     }
 }
 
-impl<T, S, J, M, E> LocalQuery<Publish<T>, Cx<S, SubscribersApi<T, J, M>>>
-    for Subscribers<T, J, M, E>
+impl<T, S, J, M, E> Query<Publish<T>, Cx<S, SubscribersApi<T, J, M>>> for Subscribers<T, J, M, E>
 where
     T: Topic<Item: Clone>,
     S: Silo,
@@ -412,7 +411,7 @@ where
     }
 }
 
-impl<T, S, J, M, E> LocalQuery<Roster<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
+impl<T, S, J, M, E> Query<Roster<J::Key, M::Context>, Cx<S, SubscribersApi<T, J, M>>>
     for Subscribers<T, J, M, E>
 where
     T: Topic,
@@ -459,15 +458,15 @@ duplicate! {
     }
 }
 
-impl<S, I, T, J, R> LocalSubscriptions<T, J, R> for Cx<S, I>
+impl<S, I, T, J, R> Subscriptions<T, J, R> for Cx<S, I>
 where
     S: Silo,
     I: GrainInterface,
     T: Topic,
     J: Receives<R> + GrainInterface<Placement: Remote>,
     R: Delivery<T>,
-    Self: LocalCaller<SubscribersApi<T, J, R>, Subscribe<J::Key, R::Context>>
-        + LocalCaller<SubscribersApi<T, J, R>, Unsubscribe<J::Key>>,
+    Self: Caller<SubscribersApi<T, J, R>, Subscribe<J::Key, R::Context>>
+        + Caller<SubscribersApi<T, J, R>, Unsubscribe<J::Key>>,
 {
     fn subscribe(
         &mut self,
@@ -481,7 +480,7 @@ where
             context: context.clone(),
         };
         async move {
-            let outcome = replied(LocalCaller::call(self, &subscribers, subscribe)).await;
+            let outcome = replied(Caller::call(self, &subscribers, subscribe)).await;
             outcome.map_err(|error| Undelivered::new(context, error))
         }
     }
@@ -496,7 +495,7 @@ where
             subscriber: subscriber.key().clone(),
         };
         async move {
-            let outcome = replied(LocalCaller::call(self, &subscribers, unsubscribe)).await;
+            let outcome = replied(Caller::call(self, &subscribers, unsubscribe)).await;
             outcome.map_err(|error| Undelivered::new((), error))
         }
     }

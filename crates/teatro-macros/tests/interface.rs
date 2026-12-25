@@ -17,19 +17,19 @@ use teatro::Activated;
 use teatro::Activation;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalOnSilo;
-use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::OnSilo;
 use teatro::Outcome;
 use teatro::Persistence;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::Worker;
 use teatro::runtime;
@@ -45,9 +45,9 @@ use teatro::runtime::Encode;
 use teatro::runtime::EncodeMail as _;
 use teatro::runtime::EncodeRequest as _;
 use teatro::runtime::Fingerprint;
-use teatro::system::LocalSetReminder;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminder;
 use teatro::system::SetReminderApi;
 use teatro::system::SpawnApi;
 use teatro::system::Start;
@@ -86,7 +86,7 @@ impl From<(u8, Result<u32, CallError>)> for Got {
     }
 }
 
-type Request = <Counter as runtime::LocalDispatch<(), Slot>>::Mailbox;
+type Request = <Counter as runtime::Dispatch<(), Slot>>::Mailbox;
 
 /// `msg` in the mailbox of [`Counter`], as a request of its own interface.
 fn mail(msg: impl Into<<CounterApi as GrainInterface>::Request>) -> Request {
@@ -132,7 +132,7 @@ impl Decode<Get> for Bytes {
     }
 }
 
-#[derive(Default, LocalDispatch, Interfaces)]
+#[derive(Default, Dispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 struct Counter {
     total: u32,
@@ -146,7 +146,7 @@ impl Grain for Counter {
     type Error = NoReply;
 }
 
-impl<C> LocalHandle<Add, C> for Counter {
+impl<C> Handle<Add, C> for Counter {
     fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         let total = self.total.checked_add(n).ok_or(NoReply);
         if let Ok(total) = total {
@@ -156,28 +156,28 @@ impl<C> LocalHandle<Add, C> for Counter {
     }
 }
 
-impl<C> LocalHandle<Got, C> for Counter {
+impl<C> Handle<Got, C> for Counter {
     fn handle(&mut self, got: Got, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.heard.push(got);
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Poke, C> for Counter {
+impl<C> Handle<Poke, C> for Counter {
     fn handle(&mut self, Poke: Poke, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.pokes += 1;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Activated, C> for Counter {
+impl<C> Handle<Activated, C> for Counter {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.activations += 1;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalQuery<Get, C> for Counter {
+impl<C> Query<Get, C> for Counter {
     fn query(&self, Get: Get, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.total))
     }
@@ -358,7 +358,7 @@ fn messages_that_cross_silos_are_named() {
 
 #[test]
 fn queries_are_reads_and_the_rest_writes() {
-    let access = <Counter as runtime::LocalDispatch<(), Slot>>::access;
+    let access = <Counter as runtime::Dispatch<(), Slot>>::access;
     assert_eq!(access(&mail(Get)), Access::Read);
     assert_eq!(access(&mail(Add { n: 1 })), Access::Write);
     assert_eq!(access(&mail(Poke)), Access::Write);
@@ -368,7 +368,7 @@ fn queries_are_reads_and_the_rest_writes() {
 #[test]
 fn implementing_the_lifecycle_makes_activated_the_first_turn() {
     assert_eq!(
-        <Counter as runtime::LocalDispatch<(), Slot>>::activated(),
+        <Counter as runtime::Dispatch<(), Slot>>::activated(),
         Some(activated())
     );
 }
@@ -443,7 +443,7 @@ trait BasketApi<F: Fruit> {
 }
 
 /// Bound by its `Grain` impl only, as grains over a bus or a pin are.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Basket<F>(u32, PhantomData<F>);
 
 impl<F: Fruit> Grain for Basket<F> {
@@ -451,14 +451,14 @@ impl<F: Fruit> Grain for Basket<F> {
     type Error = NoReply;
 }
 
-impl<F: Fruit, C> LocalHandle<Add, C> for Basket<F> {
+impl<F: Fruit, C> Handle<Add, C> for Basket<F> {
     fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += n;
         ready(Ok(self.0))
     }
 }
 
-impl<F: Fruit, C> LocalHandle<Put<F>, C> for Basket<F> {
+impl<F: Fruit, C> Handle<Put<F>, C> for Basket<F> {
     fn handle(&mut self, _: Put<F>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += 1;
         ready(Ok(self.0))
@@ -479,7 +479,7 @@ trait LookupApi {
 }
 
 /// A grain that only answers queries.
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 struct Lookup(u32);
 
 impl Grain for Lookup {
@@ -487,7 +487,7 @@ impl Grain for Lookup {
     type Error = NoReply;
 }
 
-impl<C> LocalQuery<Look, C> for Lookup {
+impl<C> Query<Look, C> for Lookup {
     fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.0))
     }
@@ -506,11 +506,11 @@ fn write_turns_answer_queries_too() {
         total: 7,
         ..Counter::default()
     };
-    let local = runtime::LocalDispatch::dispatch(&mut counter, mail(Get), &mut cx, &mut slot);
+    let local = runtime::Dispatch::dispatch(&mut counter, mail(Get), &mut cx, &mut slot);
     assert_eq!(pollster::block_on(local), Ok(()));
     assert_eq!(slot.take::<u32>(), Some(7));
     let mut lookup = Lookup(8);
-    let sent = assert_send(runtime::LocalDispatch::dispatch(
+    let sent = assert_send(runtime::Dispatch::dispatch(
         &mut lookup,
         Look.into(),
         &mut cx,
@@ -532,7 +532,7 @@ fn query_only_interfaces_serve_their_grains() {
 #[teatro::interface(name = "test.silent", version = 1, key = (), placement = Anywhere)]
 trait SilentApi {}
 
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 struct Silent;
 
 impl Grain for Silent {
@@ -543,7 +543,7 @@ impl Grain for Silent {
 #[test]
 fn interfaces_without_messages_serve_their_grains() {
     assert_eq!(SilentApi::NAME, "test.silent");
-    assert!(<Silent as runtime::LocalDispatch<(), Slot>>::activated().is_none());
+    assert!(<Silent as runtime::Dispatch<(), Slot>>::activated().is_none());
 }
 
 #[teatro::interface(name = "test.pinger", version = 1, key = (), placement = Anywhere)]
@@ -570,7 +570,7 @@ trait PingerOwnReminders {
 
 /// A grain with its interface, the lifecycle
 /// and a private interface.
-#[derive(Default, LocalDispatch, Interfaces)]
+#[derive(Default, Dispatch, Interfaces)]
 #[interfaces(LifecycleApi, PingerOwnReminders)]
 struct Pinger {
     pings: u32,
@@ -583,41 +583,41 @@ impl Grain for Pinger {
     type Error = NoReply;
 }
 
-impl<C> LocalHandle<Ping, C> for Pinger {
+impl<C> Handle<Ping, C> for Pinger {
     fn handle(&mut self, Ping: Ping, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.pings += 1;
         ready(Ok(self.pings))
     }
 }
 
-impl<C> LocalQuery<Pings, C> for Pinger {
+impl<C> Query<Pings, C> for Pinger {
     fn query(&self, Pings: Pings, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.pings))
     }
 }
 
-impl<C> LocalHandle<Tick, C> for Pinger {
+impl<C> Handle<Tick, C> for Pinger {
     fn handle(&mut self, Tick: Tick, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.ticks += 1;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Drift, C> for Pinger {
+impl<C> Handle<Drift, C> for Pinger {
     fn handle(&mut self, Drift: Drift, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.ticks += 100;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Tock, C> for Pinger {
+impl<C> Handle<Tock, C> for Pinger {
     fn handle(&mut self, Tock: Tock, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.ticks += 10;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Activated, C> for Pinger {
+impl<C> Handle<Activated, C> for Pinger {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.activations += 1;
         ready(Ok(()))
@@ -628,14 +628,14 @@ const TICK: ReminderName = ReminderName::new("tick");
 const TOCK: ReminderName = ReminderName::new("tock");
 
 /// Being reminded to tick, a message no name keeps, does not compile.
-impl<C: LocalSetReminder<Self>> LocalHandle<Remind, C> for Pinger {
+impl<C: SetReminder<Self>> Handle<Remind, C> for Pinger {
     async fn handle(&mut self, Remind: Remind, cx: &mut C) -> Result<(), NoReply> {
         let daily = Schedule::every(Duration::from_hours(24));
         Ok(cx.remind(ReminderName::new("tock"), daily, Tock).await?)
     }
 }
 
-impl<C: LocalSetReminder<Self>> LocalHandle<Arm, C> for Pinger {
+impl<C: SetReminder<Self>> Handle<Arm, C> for Pinger {
     async fn handle(&mut self, Arm: Arm, cx: &mut C) -> Result<(), NoReply> {
         let soon = Schedule::once(Duration::from_secs(1));
         cx.remind(TICK, soon, Tick).await?;
@@ -664,7 +664,7 @@ fn grains_serve_every_interface_they_implement() {
 }
 
 /// A generic grain with the lifecycle besides its interface.
-#[derive(LocalDispatch, Interfaces)]
+#[derive(Dispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 struct Crate<F>(u32, PhantomData<F>);
 
@@ -673,20 +673,20 @@ impl<F: Fruit> Grain for Crate<F> {
     type Error = NoReply;
 }
 
-impl<F: Fruit, C> LocalHandle<Add, C> for Crate<F> {
+impl<F: Fruit, C> Handle<Add, C> for Crate<F> {
     fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += n;
         ready(Ok(self.0))
     }
 }
 
-impl<F: Fruit, C> LocalHandle<Put<F>, C> for Crate<F> {
+impl<F: Fruit, C> Handle<Put<F>, C> for Crate<F> {
     fn handle(&mut self, _: Put<F>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.0))
     }
 }
 
-impl<F: Fruit, C> LocalHandle<Activated, C> for Crate<F> {
+impl<F: Fruit, C> Handle<Activated, C> for Crate<F> {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.0 = 100;
         ready(Ok(()))
@@ -751,7 +751,7 @@ impl Activation for Desk {
     }
 }
 
-impl LocalOnSilo<PingerReminders, Start<PingerApi, PingerMail>> for Desk {
+impl OnSilo<PingerReminders, Start<PingerApi, PingerMail>> for Desk {
     fn call_on_silo(
         &mut self,
         (_, name): &(GrainId<PingerApi>, ReminderName),
@@ -762,7 +762,7 @@ impl LocalOnSilo<PingerReminders, Start<PingerApi, PingerMail>> for Desk {
     }
 }
 
-impl LocalOnSilo<PingerReminders, Stop> for Desk {
+impl OnSilo<PingerReminders, Stop> for Desk {
     fn call_on_silo(
         &mut self,
         (_, name): &(GrainId<PingerApi>, ReminderName),
@@ -780,9 +780,9 @@ fn contexts_written_for_one_grain_type_remind_and_forget() {
         asked: Vec::new(),
     };
     let daily = Schedule::every(Duration::from_hours(24));
-    let reminded = LocalSetReminder::<Pinger>::remind(&mut desk, TOCK, daily, Tock);
+    let reminded = SetReminder::<Pinger>::remind(&mut desk, TOCK, daily, Tock);
     assert_eq!(pollster::block_on(reminded), Ok(()));
-    let forgotten = LocalSetReminder::<Pinger>::forget(&mut desk, TOCK);
+    let forgotten = SetReminder::<Pinger>::forget(&mut desk, TOCK);
     assert_eq!(pollster::block_on(forgotten), Ok(()));
     let set = Some((daily, Some(Duration::from_mins(5))));
     assert_eq!(desk.asked, [(TOCK, set), (TOCK, None)]);
@@ -935,7 +935,7 @@ trait RelayApi {
 }
 
 /// Stateless: what it accepts from another interface it takes as a read.
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 struct Relay;
 
 impl Grain for Relay {
@@ -943,7 +943,7 @@ impl Grain for Relay {
     type Error = NoReply;
 }
 
-impl<C> LocalQuery<Add, C> for Relay {
+impl<C> Query<Add, C> for Relay {
     fn query(&self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(n * 2))
     }
@@ -960,7 +960,7 @@ fn accepted_messages_can_be_queries() {
 
 /// Takes the writes of its interface side by side, as a store over a remote
 /// database does.
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 #[dispatch(reads)]
 struct Remote;
 
@@ -969,20 +969,20 @@ impl Grain for Remote {
     type Error = NoReply;
 }
 
-impl<C> LocalQuery<Add, C> for Remote {
+impl<C> Query<Add, C> for Remote {
     fn query(&self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(n + 20))
     }
 }
 
-impl<C> LocalQuery<Put<Apple>, C> for Remote {
+impl<C> Query<Put<Apple>, C> for Remote {
     fn query(&self, _: Put<Apple>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(0))
     }
 }
 
 /// Takes the queries of its interface in write turns.
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 #[dispatch(writes)]
 struct Tallied(u32);
 
@@ -991,7 +991,7 @@ impl Grain for Tallied {
     type Error = NoReply;
 }
 
-impl<C> LocalHandle<Look, C> for Tallied {
+impl<C> Handle<Look, C> for Tallied {
     fn handle(&mut self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += 1;
         ready(Ok(self.0))
@@ -1015,7 +1015,7 @@ fn grains_can_take_every_message_as_a_read_or_a_write() {
 
 /// Counts what is added in write turns, and answers what it holds side by
 /// side, whatever its interface says.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 #[dispatch(reads(Put<F>))]
 struct Shelf<F>(u32, PhantomData<fn() -> F>);
 
@@ -1024,14 +1024,14 @@ impl<F: Fruit> Grain for Shelf<F> {
     type Error = NoReply;
 }
 
-impl<F: Fruit, C> LocalHandle<Add, C> for Shelf<F> {
+impl<F: Fruit, C> Handle<Add, C> for Shelf<F> {
     fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += n * 2;
         ready(Ok(self.0))
     }
 }
 
-impl<F: Fruit, C> LocalQuery<Put<F>, C> for Shelf<F> {
+impl<F: Fruit, C> Query<Put<F>, C> for Shelf<F> {
     fn query(&self, _: Put<F>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.0 + 100))
     }
@@ -1053,12 +1053,12 @@ fn messages_taken_as_reads_are_answered_in_write_turns_too() {
     let mut shelf = Shelf::<Apple>(7, PhantomData);
     let put = || Put::<Apple>(PhantomData);
     let mut waker = Context::from_waker(Waker::noop());
-    let handled = pin!(LocalHandle::handle(&mut shelf, put(), &mut ())).poll(&mut waker);
+    let handled = pin!(Handle::handle(&mut shelf, put(), &mut ())).poll(&mut waker);
     assert_eq!(handled, Poll::Ready(Ok(107)));
 }
 
 /// Takes its interface as writes, but for the one message it lists.
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 #[dispatch(writes, reads(Get))]
 struct Gauge(u32);
 
@@ -1067,26 +1067,26 @@ impl Grain for Gauge {
     type Error = NoReply;
 }
 
-impl<C> LocalHandle<Add, C> for Gauge {
+impl<C> Handle<Add, C> for Gauge {
     fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += n;
         ready(Ok(self.0))
     }
 }
 
-impl<C> LocalQuery<Get, C> for Gauge {
+impl<C> Query<Get, C> for Gauge {
     fn query(&self, Get: Get, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.0))
     }
 }
 
-impl<C> LocalHandle<Got, C> for Gauge {
+impl<C> Handle<Got, C> for Gauge {
     fn handle(&mut self, _: Got, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Poke, C> for Gauge {
+impl<C> Handle<Poke, C> for Gauge {
     fn handle(&mut self, Poke: Poke, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.0 = 0;
         ready(Ok(()))
@@ -1095,7 +1095,7 @@ impl<C> LocalHandle<Poke, C> for Gauge {
 
 /// Answers its only message as a read, though it takes its interface as
 /// writes.
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 #[dispatch(writes, reads(Look))]
 struct Glance(u32);
 
@@ -1104,7 +1104,7 @@ impl Grain for Glance {
     type Error = NoReply;
 }
 
-impl<C> LocalQuery<Look, C> for Glance {
+impl<C> Query<Look, C> for Glance {
     fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.0))
     }
@@ -1131,7 +1131,7 @@ fn messages_listed_as_reads_are_reads_among_writes() {
 
 /// A grain with the lifecycle besides its interface, one message of which
 /// it takes as a read.
-#[derive(LocalDispatch, Interfaces)]
+#[derive(Dispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 #[dispatch(reads(Add))]
 struct Stall<F>(u32, PhantomData<F>);
@@ -1141,20 +1141,20 @@ impl<F: Fruit> Grain for Stall<F> {
     type Error = NoReply;
 }
 
-impl<F: Fruit, C> LocalQuery<Add, C> for Stall<F> {
+impl<F: Fruit, C> Query<Add, C> for Stall<F> {
     fn query(&self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.0 + n))
     }
 }
 
-impl<F: Fruit, C> LocalHandle<Put<F>, C> for Stall<F> {
+impl<F: Fruit, C> Handle<Put<F>, C> for Stall<F> {
     fn handle(&mut self, _: Put<F>, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += 1;
         ready(Ok(self.0))
     }
 }
 
-impl<F: Fruit, C> LocalHandle<Activated, C> for Stall<F> {
+impl<F: Fruit, C> Handle<Activated, C> for Stall<F> {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.0 = 10;
         ready(Ok(()))
@@ -1184,7 +1184,7 @@ trait HandoffApi {
 }
 
 /// A grain whose message is not `Send`.
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 struct Holder;
 
 impl Grain for Holder {
@@ -1192,7 +1192,7 @@ impl Grain for Holder {
     type Error = NoReply;
 }
 
-impl<C> LocalHandle<Hand, C> for Holder {
+impl<C> Handle<Hand, C> for Holder {
     fn handle(
         &mut self,
         Hand { token }: Hand,
@@ -1212,7 +1212,7 @@ fn interfaces_may_take_messages_that_are_not_send() {
 
 /// Its turns are `Send` only when what it holds is, as those of grains over
 /// a silo's channels are.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Holding<T>(T);
 
 impl<T: 'static> Grain for Holding<T> {
@@ -1220,7 +1220,7 @@ impl<T: 'static> Grain for Holding<T> {
     type Error = NoReply;
 }
 
-impl<T: 'static, C> LocalQuery<Look, C> for Holding<T> {
+impl<T: 'static, C> Query<Look, C> for Holding<T> {
     fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         // The turn keeps the borrow until it ends.
         let held = ready(&self.0);
@@ -1235,7 +1235,7 @@ impl<T: 'static, C> LocalQuery<Look, C> for Holding<T> {
 fn turns_are_send_when_what_the_grain_holds_is() {
     let (mut cx, mut slot) = ((), Slot::default());
     let holding = Holding(0_u8);
-    let turn = assert_send(runtime::LocalDispatch::query(
+    let turn = assert_send(runtime::Dispatch::query(
         &holding,
         Look.into(),
         &mut cx,
@@ -1252,7 +1252,7 @@ fn turns_are_send_when_what_the_grain_holds_is() {
 #[teatro::interface(name = "test.hollow", version = 1, key = (), placement = Anywhere)]
 trait HollowApi<T: 'static> {}
 
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 struct Hollow;
 
 impl Grain for Hollow {
@@ -1263,12 +1263,12 @@ impl Grain for Hollow {
 #[test]
 fn generic_interfaces_without_messages_serve_their_grains() {
     assert_eq!(<HollowApi<u8> as GrainInterface>::NAME, "test.hollow");
-    assert!(<Hollow as runtime::LocalDispatch<(), Slot>>::activated().is_none());
+    assert!(<Hollow as runtime::Dispatch<(), Slot>>::activated().is_none());
 }
 
 /// Implements only its own interface, yet has a grain's mailbox, so that
 /// capabilities over `Interfaces`, such as reminders, take its messages.
-#[derive(Default, LocalDispatch, Interfaces)]
+#[derive(Default, Dispatch, Interfaces)]
 #[interfaces]
 struct Alone(u32);
 
@@ -1277,7 +1277,7 @@ impl Grain for Alone {
     type Error = NoReply;
 }
 
-impl<C> LocalQuery<Look, C> for Alone {
+impl<C> Query<Look, C> for Alone {
     fn query(&self, Look: Look, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.0))
     }
@@ -1300,13 +1300,13 @@ mod references {
     use teatro::Accepts;
     use teatro::Anywhere;
     use teatro::CallError;
+    use teatro::Caller;
     use teatro::Capability;
     use teatro::GrainId;
     use teatro::GrainInterface;
-    use teatro::LocalCaller;
-    use teatro::LocalMessenger;
-    use teatro::LocalOnSilo;
     use teatro::Message;
+    use teatro::Messenger;
+    use teatro::OnSilo;
     use teatro::Refusal;
     use teatro::Remote;
     use teatro::SiloOnly;
@@ -1408,7 +1408,7 @@ mod references {
         }
     }
 
-    impl<I, M> LocalMessenger<I, M> for Line
+    impl<I, M> Messenger<I, M> for Line
     where
         I: Accepts<M> + GrainInterface<Placement: Remote, Key: Debug>,
         M: Message + Debug,
@@ -1426,7 +1426,7 @@ mod references {
         }
     }
 
-    impl<I, M> LocalCaller<I, M> for Line
+    impl<I, M> Caller<I, M> for Line
     where
         I: Accepts<M> + GrainInterface<Placement: Remote, Key: Debug>,
         M: Message<Reply: Default> + Debug,
@@ -1448,7 +1448,7 @@ mod references {
         }
     }
 
-    impl<I, M> LocalOnSilo<I, M> for Line
+    impl<I, M> OnSilo<I, M> for Line
     where
         I: Capability<Key: Debug> + Accepts<M>,
         M: Message<Reply: Default> + Debug,
@@ -1592,8 +1592,8 @@ mod references {
     /// A handler's context: grains are called without an import of the trait
     /// that has `grain`, and a reference can be kept between calls.
     mod handler {
-        use teatro::LocalCaller;
-        use teatro::LocalOnSilo;
+        use teatro::Caller;
+        use teatro::OnSilo;
 
         use super::BusApi;
         use super::Greet;
@@ -1603,9 +1603,7 @@ mod references {
 
         pub(super) async fn meet<C>(cx: &mut C) -> Result<u32, teatro::NoReply>
         where
-            C: LocalCaller<GreeterApi, Greet>
-                + LocalCaller<GreeterApi, Rename>
-                + LocalOnSilo<BusApi, Write>,
+            C: Caller<GreeterApi, Greet> + Caller<GreeterApi, Rename> + OnSilo<BusApi, Write>,
         {
             let mut alice = cx.grain::<GreeterApi>("Alice");
             alice.rename("Bob".into(), 1).await?;

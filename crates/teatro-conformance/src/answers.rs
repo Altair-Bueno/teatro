@@ -17,14 +17,14 @@ use futures_util::future::join;
 use futures_util::future::select;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalCallInto;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::Stateless;
 use teatro::Worker;
@@ -195,7 +195,7 @@ pub async fn grains_hear_what_became_of_calls_their_peer_did_not_take<H: Harness
     ] {
         let mut from = client;
         let (to, reply_to) = (GrainId::new(other), GrainId::new(waiting));
-        let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+        let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
             &mut from, &to, Get, &reply_to, other,
         );
         let met = meet_call(&binding, &mut right, taken);
@@ -284,7 +284,7 @@ pub async fn drains_wait_for_the_outcome_of_a_call_a_peer_declines<H: Harness>(
     claim_as(client, RIGHT, other).await;
     claim_as(client, THIRD, ASKER).await;
     let mut from = client;
-    let sent = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+    let sent = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from,
         &GrainId::new(other),
         Get,
@@ -351,7 +351,7 @@ pub async fn leftovers_their_link_never_confirmed_are_lost<H: Harness>(binding: 
     let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
     assert_eq!(saving, Some(HELD), "the plodding turn never saved");
     let mut from = right;
-    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+    let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from,
         &plodded,
         Get,
@@ -409,7 +409,7 @@ pub trait StatelessApi {
 }
 
 /// A pinned grain.
-#[derive(Debug, teatro::LocalDispatch)]
+#[derive(Debug, teatro::Dispatch)]
 pub struct Fixture;
 
 impl Grain for Fixture {
@@ -419,14 +419,14 @@ impl Grain for Fixture {
 
 impl Pinned for Fixture {}
 
-impl<C> LocalHandle<Stale, C> for Fixture {
+impl<C> Handle<Stale, C> for Fixture {
     fn handle(&mut self, Stale: Stale, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
 /// The member of a pool.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub struct Spare;
 
 impl Grain for Spare {
@@ -436,14 +436,14 @@ impl Grain for Spare {
 
 impl Pinned for Spare {}
 
-impl<C> LocalHandle<Stale, C> for Spare {
+impl<C> Handle<Stale, C> for Spare {
     fn handle(&mut self, Stale: Stale, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
 /// A stateless grain.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub struct Passing;
 
 impl Grain for Passing {
@@ -453,7 +453,7 @@ impl Grain for Passing {
 
 impl Stateless for Passing {}
 
-impl<C> LocalQuery<Stale, C> for Passing {
+impl<C> Query<Stale, C> for Passing {
     fn query(&self, Stale: Stale, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }

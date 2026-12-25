@@ -11,7 +11,7 @@ use teatro::Accepts;
 use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -70,7 +70,7 @@ type Peers = TopicApi<Silos<KitPeer>>;
 
 /// A silo's topic of silo presence: hands every item to the test, if it
 /// watches.
-#[derive(Default, teatro::LocalDispatch)]
+#[derive(Default, teatro::Dispatch)]
 #[dispatch(writes)]
 struct Watcher {
     seen: Option<UnboundedSender<Presence<KitPeer>>>,
@@ -83,7 +83,7 @@ impl Grain for Watcher {
 
 impl Pinned for Watcher {}
 
-impl<C> LocalHandle<Publish<Silos<KitPeer>>, C> for Watcher {
+impl<C> Handle<Publish<Silos<KitPeer>>, C> for Watcher {
     fn handle(
         &mut self,
         Publish(presence): Publish<Silos<KitPeer>>,

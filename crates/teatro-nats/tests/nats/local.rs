@@ -12,7 +12,7 @@ use teatro::Accepts;
 use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -86,7 +86,7 @@ use crate::tally::TallyApi;
 use crate::tally::TallyMail;
 
 /// A directory that finds every grain on one silo, and grants every claim.
-#[derive(Debug, teatro::LocalDispatch)]
+#[derive(Debug, teatro::Dispatch)]
 #[dispatch(writes)]
 struct Everywhere {
     holder: Peer,
@@ -99,7 +99,7 @@ impl Grain for Everywhere {
 
 impl Pinned for Everywhere {}
 
-impl<C> LocalHandle<Renew, C> for Everywhere {
+impl<C> Handle<Renew, C> for Everywhere {
     fn handle(
         &mut self,
         _: Renew,
@@ -109,13 +109,13 @@ impl<C> LocalHandle<Renew, C> for Everywhere {
     }
 }
 
-impl<C> LocalHandle<Leave, C> for Everywhere {
+impl<C> Handle<Leave, C> for Everywhere {
     fn handle(&mut self, _: Leave, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Advertise<Bytes>, C> for Everywhere {
+impl<C> Handle<Advertise<Bytes>, C> for Everywhere {
     fn handle(
         &mut self,
         _: Advertise<Bytes>,
@@ -125,7 +125,7 @@ impl<C> LocalHandle<Advertise<Bytes>, C> for Everywhere {
     }
 }
 
-impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Everywhere {
+impl<C> Handle<Claim<Bytes, Peer>, C> for Everywhere {
     fn handle(
         &mut self,
         _: Claim<Bytes, Peer>,
@@ -135,7 +135,7 @@ impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Everywhere {
     }
 }
 
-impl<C> LocalHandle<Release<Bytes>, C> for Everywhere {
+impl<C> Handle<Release<Bytes>, C> for Everywhere {
     fn handle(
         &mut self,
         _: Release<Bytes>,
@@ -145,7 +145,7 @@ impl<C> LocalHandle<Release<Bytes>, C> for Everywhere {
     }
 }
 
-impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Everywhere {
+impl<C> Handle<Locate<Bytes, Peer>, C> for Everywhere {
     fn handle(
         &mut self,
         _: Locate<Bytes, Peer>,

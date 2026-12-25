@@ -17,12 +17,12 @@ use derive_where::derive_where;
 use futures_util::future::Either;
 use futures_util::future::join_all;
 use futures_util::future::select;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Handle;
 use teatro::InterfaceId;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -175,7 +175,7 @@ enum Doing {
 /// fires](crate::reminder#how-late-a-reminder-fires). A silo that drains stops
 /// after the page it is reading, and does not wait for the grains it told.
 #[derive_where(Debug)]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct Lookout<I: GrainInterface, Q> {
     config: ScanConfig,
     every: Duration,
@@ -836,7 +836,7 @@ where
     }
 }
 
-impl<S, I, Q> LocalHandle<Look, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+impl<S, I, Q> Handle<Look, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
 where
     S: Looks<FlavorOf<S>, I, Q>,
     S::Flavor: Rouses<S, I, Q> + Makes<Running<S, I, Q>> + Posts<S>,
@@ -852,7 +852,7 @@ where
     }
 }
 
-impl<S, I, Q> LocalHandle<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+impl<S, I, Q> Handle<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
 where
     S: Looks<FlavorOf<S>, I, Q>,
     S::Flavor: Rouses<S, I, Q> + Makes<Running<S, I, Q>> + Posts<S>,
@@ -868,7 +868,7 @@ where
     }
 }
 
-impl<S, I, Q> LocalHandle<Woken, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+impl<S, I, Q> Handle<Woken, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
 where
     S: Looks<FlavorOf<S>, I, Q>,
     S::Flavor: Rouses<S, I, Q> + Makes<Running<S, I, Q>> + Posts<S>,
@@ -884,7 +884,7 @@ where
     }
 }
 
-impl<S: Silo, I, Q> LocalHandle<Rest, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+impl<S: Silo, I, Q> Handle<Rest, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
 where
     I: GrainInterface,
     Q: Clone + 'static,

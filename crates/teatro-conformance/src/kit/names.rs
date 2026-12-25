@@ -16,7 +16,7 @@ use core::mem;
 
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::Receives;
@@ -176,7 +176,7 @@ pub(crate) enum Seen {
 }
 
 /// The state of the transport.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub(crate) struct Exchange {
     listening: Vec<(KitPeer, Fingerprint, Vec<u8>)>,
     delayed: bool,
@@ -258,7 +258,7 @@ impl Grain for Exchange {
 
 impl Pinned for Exchange {}
 
-impl<C> LocalHandle<Change, C> for Exchange {
+impl<C> Handle<Change, C> for Exchange {
     fn handle(
         &mut self,
         change: Change,
@@ -273,7 +273,7 @@ impl<C> LocalHandle<Change, C> for Exchange {
     }
 }
 
-impl<C> LocalHandle<Post, C> for Exchange {
+impl<C> Handle<Post, C> for Exchange {
     fn handle(
         &mut self,
         Post {
@@ -295,7 +295,7 @@ impl<C> LocalHandle<Post, C> for Exchange {
     }
 }
 
-impl<C> LocalHandle<Settled, C> for Exchange {
+impl<C> Handle<Settled, C> for Exchange {
     fn handle(
         &mut self,
         Settled { from, by, fate }: Settled,
@@ -306,7 +306,7 @@ impl<C> LocalHandle<Settled, C> for Exchange {
     }
 }
 
-impl<C> LocalHandle<Rig, C> for Exchange {
+impl<C> Handle<Rig, C> for Exchange {
     fn handle(&mut self, rig: Rig, _: &mut C) -> impl Future<Output = Result<(), Infallible>> {
         match rig {
             Rig::Delay(delayed) => {
@@ -334,7 +334,7 @@ impl<C> LocalHandle<Rig, C> for Exchange {
     }
 }
 
-impl<C> LocalHandle<Listeners, C> for Exchange {
+impl<C> Handle<Listeners, C> for Exchange {
     fn handle(
         &mut self,
         Listeners { interface, key }: Listeners,
@@ -344,7 +344,7 @@ impl<C> LocalHandle<Listeners, C> for Exchange {
     }
 }
 
-impl<C> LocalHandle<Hushed, C> for Exchange {
+impl<C> Handle<Hushed, C> for Exchange {
     fn handle(
         &mut self,
         Hushed(peer): Hushed,
@@ -354,7 +354,7 @@ impl<C> LocalHandle<Hushed, C> for Exchange {
     }
 }
 
-impl<C> LocalHandle<Log, C> for Exchange {
+impl<C> Handle<Log, C> for Exchange {
     fn handle(
         &mut self,
         Log: Log,
@@ -388,7 +388,7 @@ pub(crate) type HeldReceipts<B> = <<B as Binding>::Channels as Channels>::Sender
 >;
 
 /// The link from one silo to grains by their names.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub(crate) struct NamedLink<B: Binding> {
     pub(crate) me: KitPeer,
     pub(crate) peers: Vec<(KitPeer, KitFrames<B>)>,
@@ -410,7 +410,7 @@ impl<B: Binding> Grain for NamedLink<B> {
 
 impl<B: Binding> Pinned for NamedLink<B> {}
 
-impl<B, S> LocalHandle<Listen<Vec<u8>>, Cx<S, GrainLinkApi<Vec<u8>, KitPeer>>> for NamedLink<B>
+impl<B, S> Handle<Listen<Vec<u8>>, Cx<S, GrainLinkApi<Vec<u8>, KitPeer>>> for NamedLink<B>
 where
     B: Binding,
     S: Silo<Binding = B> + Route<ExchangeApi>,
@@ -431,7 +431,7 @@ where
     }
 }
 
-impl<B, S> LocalHandle<Cease<Vec<u8>>, Cx<S, GrainLinkApi<Vec<u8>, KitPeer>>> for NamedLink<B>
+impl<B, S> Handle<Cease<Vec<u8>>, Cx<S, GrainLinkApi<Vec<u8>, KitPeer>>> for NamedLink<B>
 where
     B: Binding,
     S: Silo<Binding = B> + Route<ExchangeApi>,
@@ -452,8 +452,7 @@ where
     }
 }
 
-impl<B, S> LocalHandle<Address<Vec<u8>, KitPeer>, Cx<S, GrainLinkApi<Vec<u8>, KitPeer>>>
-    for NamedLink<B>
+impl<B, S> Handle<Address<Vec<u8>, KitPeer>, Cx<S, GrainLinkApi<Vec<u8>, KitPeer>>> for NamedLink<B>
 where
     B: Binding + SpawnLocal,
     S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>> + Route<ExchangeApi>,

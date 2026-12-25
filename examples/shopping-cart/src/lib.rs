@@ -14,14 +14,14 @@ use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
-use teatro::LocalDispatch;
+use teatro::Dispatch;
 use teatro::grain::Activation;
 use teatro::grain::Grain;
-use teatro::grain::LocalHandle;
-use teatro::grain::LocalQuery;
+use teatro::grain::Handle;
+use teatro::grain::Query;
 use teatro::grain::Virtual;
 use teatro::messaging::CallError;
-use teatro::messaging::LocalCaller;
+use teatro::messaging::Caller;
 use teatro::persistence::Persist;
 use teatro::persistence::Persistence;
 use teatro::placement::Anywhere;
@@ -165,7 +165,7 @@ pub trait SessionApi {
 
 /// How many units of one product are in carts. It stores only that, so a
 /// product nobody touched needs no setting up.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
 pub struct Product {
     reserved: u32,
 }
@@ -178,7 +178,7 @@ impl Grain for Product {
 impl Virtual for Product {}
 
 /// What one shopper holds.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
 pub struct Cart {
     lines: BTreeMap<String, u32>,
 }
@@ -192,7 +192,7 @@ impl Grain for Cart {
 impl Virtual for Cart {}
 
 /// The password of one name, once somebody took it.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
 pub struct User {
     password: Option<PasswordHash>,
 }
@@ -205,7 +205,7 @@ impl Grain for User {
 impl Virtual for User {}
 
 /// Who one token logs in, and until when.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
 pub struct Session {
     login: Option<Login>,
 }
@@ -228,7 +228,7 @@ fn available(id: &str, reserved: u32) -> u32 {
     item(id).map_or(0, |item| item.stock.saturating_sub(reserved))
 }
 
-impl<C> LocalHandle<Reserve, C> for Product
+impl<C> Handle<Reserve, C> for Product
 where
     C: Activation<Interface = ProductApi>,
 {
@@ -241,7 +241,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Release, C> for Product {
+impl<C> Handle<Release, C> for Product {
     fn handle(
         &mut self,
         Release { quantity }: Release,
@@ -252,7 +252,7 @@ impl<C> LocalHandle<Release, C> for Product {
     }
 }
 
-impl<C> LocalQuery<Available, C> for Product
+impl<C> Query<Available, C> for Product
 where
     C: Activation<Interface = ProductApi>,
 {
@@ -261,11 +261,11 @@ where
     }
 }
 
-impl<C> LocalHandle<Add, C> for Cart
+impl<C> Handle<Add, C> for Cart
 where
     // The context may call `Product` grains. `Product` calls nobody, so no
     // two turns can end up waiting for each other.
-    C: LocalCaller<ProductApi, Reserve>,
+    C: Caller<ProductApi, Reserve>,
 {
     async fn handle(&mut self, Add { product }: Add, cx: &mut C) -> Result<bool, CallError> {
         // The product has saved the reservation when it answers, and this
@@ -279,7 +279,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Remove, C> for Cart {
+impl<C> Handle<Remove, C> for Cart {
     fn handle(
         &mut self,
         Remove { product }: Remove,
@@ -289,7 +289,7 @@ impl<C> LocalHandle<Remove, C> for Cart {
     }
 }
 
-impl<C> LocalQuery<Lines, C> for Cart {
+impl<C> Query<Lines, C> for Cart {
     fn query(
         &self,
         _: Lines,
@@ -299,7 +299,7 @@ impl<C> LocalQuery<Lines, C> for Cart {
     }
 }
 
-impl<C> LocalHandle<Register, C> for User {
+impl<C> Handle<Register, C> for User {
     fn handle(
         &mut self,
         Register { password }: Register,
@@ -313,7 +313,7 @@ impl<C> LocalHandle<Register, C> for User {
     }
 }
 
-impl<C> LocalQuery<Password, C> for User {
+impl<C> Query<Password, C> for User {
     fn query(
         &self,
         _: Password,
@@ -323,7 +323,7 @@ impl<C> LocalQuery<Password, C> for User {
     }
 }
 
-impl<C> LocalHandle<Open, C> for Session {
+impl<C> Handle<Open, C> for Session {
     fn handle(
         &mut self,
         Open { user, expires }: Open,
@@ -334,7 +334,7 @@ impl<C> LocalHandle<Open, C> for Session {
     }
 }
 
-impl<C> LocalHandle<Close, C> for Session
+impl<C> Handle<Close, C> for Session
 where
     C: Persist + Activation<Interface = SessionApi>,
 {
@@ -345,7 +345,7 @@ where
     }
 }
 
-impl<C> LocalQuery<Whose, C> for Session {
+impl<C> Query<Whose, C> for Session {
     fn query(
         &self,
         Whose { now }: Whose,

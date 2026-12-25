@@ -13,7 +13,7 @@ use teatro::GrainInterface;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Virtual;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -108,11 +108,7 @@ where
     M: Message,
     <StoreApi<G> as GrainInterface>::Request: From<M>,
     Store<G>: Grain<Interface = StoreApi<G>, Error = StoreError>
-        + LocalDispatch<
-            StageCx<Store<G>>,
-            Slot,
-            Mailbox: From<<StoreApi<G> as GrainInterface>::Request>,
-        >,
+        + Dispatch<StageCx<Store<G>>, Slot, Mailbox: From<<StoreApi<G> as GrainInterface>::Request>>,
 {
     let mut stage = Stage::with(store.grain::<G>(), GrainId::new(key));
     stage.on(msg).only_reads().run_async().await.result

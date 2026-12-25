@@ -19,13 +19,13 @@ use criterion::Throughput;
 use criterion::measurement::WallTime;
 use serde::Deserialize;
 use serde::Serialize;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Stateless;
 use teatro::Worker;
 use teatro::system::Advertise;
@@ -170,7 +170,7 @@ trait DoublerApi {
     fn blob(_: Blob);
 }
 
-#[derive(Debug, Default, LocalDispatch)]
+#[derive(Debug, Default, Dispatch)]
 struct Doubler;
 
 impl Grain for Doubler {
@@ -180,7 +180,7 @@ impl Grain for Doubler {
 
 impl Stateless for Doubler {}
 
-impl<C> LocalQuery<Double, C> for Doubler {
+impl<C> Query<Double, C> for Doubler {
     fn query(
         &self,
         Double(value): Double,
@@ -190,7 +190,7 @@ impl<C> LocalQuery<Double, C> for Doubler {
     }
 }
 
-impl<C> LocalQuery<Blob, C> for Doubler {
+impl<C> Query<Blob, C> for Doubler {
     fn query(
         &self,
         Blob(bytes): Blob,
@@ -200,7 +200,7 @@ impl<C> LocalQuery<Blob, C> for Doubler {
     }
 }
 
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 #[dispatch(writes)]
 struct Always(Option<Peer>);
 
@@ -211,7 +211,7 @@ impl Grain for Always {
 
 impl Pinned for Always {}
 
-impl<C> LocalHandle<Renew, C> for Always {
+impl<C> Handle<Renew, C> for Always {
     fn handle(
         &mut self,
         _: Renew,
@@ -221,13 +221,13 @@ impl<C> LocalHandle<Renew, C> for Always {
     }
 }
 
-impl<C> LocalHandle<Leave, C> for Always {
+impl<C> Handle<Leave, C> for Always {
     fn handle(&mut self, _: Leave, _: &mut C) -> impl Future<Output = Result<(), Infallible>> {
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Advertise<Bytes>, C> for Always {
+impl<C> Handle<Advertise<Bytes>, C> for Always {
     fn handle(
         &mut self,
         _: Advertise<Bytes>,
@@ -237,7 +237,7 @@ impl<C> LocalHandle<Advertise<Bytes>, C> for Always {
     }
 }
 
-impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Always {
+impl<C> Handle<Claim<Bytes, Peer>, C> for Always {
     fn handle(
         &mut self,
         _: Claim<Bytes, Peer>,
@@ -247,7 +247,7 @@ impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Always {
     }
 }
 
-impl<C> LocalHandle<Release<Bytes>, C> for Always {
+impl<C> Handle<Release<Bytes>, C> for Always {
     fn handle(
         &mut self,
         _: Release<Bytes>,
@@ -257,7 +257,7 @@ impl<C> LocalHandle<Release<Bytes>, C> for Always {
     }
 }
 
-impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Always {
+impl<C> Handle<Locate<Bytes, Peer>, C> for Always {
     fn handle(
         &mut self,
         _: Locate<Bytes, Peer>,

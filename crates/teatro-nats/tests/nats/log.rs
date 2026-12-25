@@ -18,7 +18,7 @@ use rstest::rstest;
 use teatro::grain::GrainInterface;
 use teatro::grain::Message;
 use teatro::persistence::ChannelId;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::log::Append;
 use teatro::system::log::ForgetEntries;
 use teatro::system::log::Identify;
@@ -57,7 +57,7 @@ where
     Request: From<M>,
 {
     let mut slot = Slot::default();
-    LocalDispatch::<(), Slot>::dispatch(log, msg.into(), &mut (), &mut slot).await?;
+    Dispatch::<(), Slot>::dispatch(log, msg.into(), &mut (), &mut slot).await?;
     Ok(slot.take().unwrap())
 }
 

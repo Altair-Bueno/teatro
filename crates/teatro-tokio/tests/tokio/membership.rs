@@ -14,13 +14,13 @@ use serde::Serialize;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Virtual;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
@@ -93,7 +93,7 @@ type Arrival = (
 );
 
 /// Sends frames down the channel of each peer.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Wires {
     me: Peer,
     peers: Vec<(Peer, mpsc::UnboundedSender<Arrival>)>,
@@ -106,7 +106,7 @@ impl Grain for Wires {
 
 impl Pinned for Wires {}
 
-impl<S> LocalHandle<Transmit<Buffer, Peer>, Cx<S, LinkApi<Buffer, Peer>>> for Wires
+impl<S> Handle<Transmit<Buffer, Peer>, Cx<S, LinkApi<Buffer, Peer>>> for Wires
 where
     S: SharedSilo + Silo<Binding: Spawn + Sync, Cluster: Cluster<Buffer = Buffer, Peer = Peer>>,
 {
@@ -140,7 +140,7 @@ where
 }
 
 /// Says that the silo `RIGHT` has every grain.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Fixed {
     me: Peer,
 }
@@ -152,7 +152,7 @@ impl Grain for Fixed {
 
 impl Pinned for Fixed {}
 
-impl<C> LocalHandle<Renew, C> for Fixed {
+impl<C> Handle<Renew, C> for Fixed {
     fn handle(
         &mut self,
         _: Renew,
@@ -162,13 +162,13 @@ impl<C> LocalHandle<Renew, C> for Fixed {
     }
 }
 
-impl<C> LocalHandle<Leave, C> for Fixed {
+impl<C> Handle<Leave, C> for Fixed {
     fn handle(&mut self, _: Leave, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Advertise<Buffer>, C> for Fixed {
+impl<C> Handle<Advertise<Buffer>, C> for Fixed {
     fn handle(
         &mut self,
         _: Advertise<Buffer>,
@@ -178,7 +178,7 @@ impl<C> LocalHandle<Advertise<Buffer>, C> for Fixed {
     }
 }
 
-impl<C> LocalQuery<Claim<Buffer, Peer>, C> for Fixed {
+impl<C> Query<Claim<Buffer, Peer>, C> for Fixed {
     fn query(
         &self,
         _: Claim<Buffer, Peer>,
@@ -189,13 +189,13 @@ impl<C> LocalQuery<Claim<Buffer, Peer>, C> for Fixed {
     }
 }
 
-impl<C> LocalQuery<Release<Buffer>, C> for Fixed {
+impl<C> Query<Release<Buffer>, C> for Fixed {
     fn query(&self, _: Release<Buffer>, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl<C> LocalQuery<Locate<Buffer, Peer>, C> for Fixed {
+impl<C> Query<Locate<Buffer, Peer>, C> for Fixed {
     fn query(
         &self,
         _: Locate<Buffer, Peer>,
@@ -246,7 +246,7 @@ trait CounterApi {
     fn add(n: u32) -> u32;
 }
 
-#[derive(Clone, Default, LocalDispatch)]
+#[derive(Clone, Default, Dispatch)]
 struct Counter(u32);
 
 impl Grain for Counter {
@@ -256,7 +256,7 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
-impl<C> LocalHandle<Add, C> for Counter {
+impl<C> Handle<Add, C> for Counter {
     fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += n;
         ready(Ok(self.0))

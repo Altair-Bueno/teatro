@@ -19,19 +19,19 @@ use teatro::Activated;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
+use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
-use teatro::LocalCallInto;
-use teatro::LocalHandle;
-use teatro::LocalOnSilo;
-use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
+use teatro::OnSilo;
 use teatro::Outcome;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::SiloOnly;
 use teatro::Virtual;
@@ -52,7 +52,6 @@ use teatro::system::Hosting;
 use teatro::system::Kind;
 use teatro::system::Leave;
 use teatro::system::LinkApi;
-use teatro::system::LocalSubscriptions;
 use teatro::system::Locate;
 use teatro::system::Located;
 use teatro::system::Loss;
@@ -64,6 +63,7 @@ use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
+use teatro::system::Subscriptions;
 use teatro::system::Superseded;
 use teatro::system::Term;
 use teatro::system::Topic;
@@ -211,7 +211,7 @@ impl From<(u32, u32)> for Heard {
     }
 }
 
-#[derive(Debug, Default, Clone, teatro::LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, teatro::Dispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 pub(super) struct Tally {
     count: u32,
@@ -227,7 +227,7 @@ impl Grain for Tally {
 
 impl Virtual for Tally {}
 
-impl<C> LocalHandle<Bump, C> for Tally {
+impl<C> Handle<Bump, C> for Tally {
     fn handle(
         &mut self,
         Bump { by }: Bump,
@@ -238,14 +238,14 @@ impl<C> LocalHandle<Bump, C> for Tally {
     }
 }
 
-impl<C> LocalHandle<Activated, C> for Tally {
+impl<C> Handle<Activated, C> for Tally {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.activations += 1;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalQuery<Read, C> for Tally {
+impl<C> Query<Read, C> for Tally {
     fn query(&self, _: Read, _: &mut C) -> impl Future<Output = Result<(u32, u32), NoReply>> {
         ready(Ok((self.count, self.activations)))
     }
@@ -253,30 +253,30 @@ impl<C> LocalQuery<Read, C> for Tally {
 
 type TallyCx = Cx<Node, TallyApi>;
 
-impl LocalHandle<Survey, TallyCx> for Tally {
+impl Handle<Survey, TallyCx> for Tally {
     async fn handle(&mut self, Survey { other }: Survey, cx: &mut TallyCx) -> Result<(), NoReply> {
         let me = cx.id().clone();
         let to = GrainId::<TallyApi>::new(other);
-        LocalCallInto::<TallyApi, Read, TallyApi, Reported>::call_into(cx, &to, Read, &me, other)
+        CallInto::<TallyApi, Read, TallyApi, Reported>::call_into(cx, &to, Read, &me, other)
             .await
             .map_err(|_| NoReply)
     }
 }
 
-impl LocalHandle<Canvass, TallyCx> for Tally {
+impl Handle<Canvass, TallyCx> for Tally {
     async fn handle(
         &mut self,
         Canvass { other, times }: Canvass,
         cx: &mut TallyCx,
     ) -> Result<(), NoReply> {
         for _time in 0..times {
-            LocalHandle::handle(self, Survey { other }, cx).await?;
+            Handle::handle(self, Survey { other }, cx).await?;
         }
         Ok(())
     }
 }
 
-impl<C> LocalHandle<Reported, C> for Tally {
+impl<C> Handle<Reported, C> for Tally {
     fn handle(
         &mut self,
         Reported { tally }: Reported,
@@ -288,7 +288,7 @@ impl<C> LocalHandle<Reported, C> for Tally {
     }
 }
 
-impl<C> LocalQuery<LastReport, C> for Tally {
+impl<C> Query<LastReport, C> for Tally {
     fn query(
         &self,
         _: LastReport,
@@ -298,36 +298,36 @@ impl<C> LocalQuery<LastReport, C> for Tally {
     }
 }
 
-impl<C> LocalQuery<Reports, C> for Tally {
+impl<C> Query<Reports, C> for Tally {
     fn query(&self, _: Reports, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.reports))
     }
 }
 
-impl<C> LocalHandle<Glance, C> for Tally {
+impl<C> Handle<Glance, C> for Tally {
     fn handle(&mut self, _: Glance, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Trip, C> for Tally {
+impl<C> Handle<Trip, C> for Tally {
     fn handle(&mut self, _: Trip, _: &mut C) -> impl Future<Output = Result<(u32, u32), NoReply>> {
         self.count += 1;
         ready(Err(NoReply))
     }
 }
 
-impl LocalHandle<Probe, TallyCx> for Tally {
+impl Handle<Probe, TallyCx> for Tally {
     async fn handle(&mut self, Probe { other }: Probe, cx: &mut TallyCx) -> Result<(), NoReply> {
         let me = cx.id().clone();
         let to = GrainId::<TallyApi>::new(other);
-        LocalCallInto::<TallyApi, Trip, TallyApi, Tripped>::call_into(cx, &to, Trip, &me, other)
+        CallInto::<TallyApi, Trip, TallyApi, Tripped>::call_into(cx, &to, Trip, &me, other)
             .await
             .map_err(|_| NoReply)
     }
 }
 
-impl<C> LocalHandle<Tripped, C> for Tally {
+impl<C> Handle<Tripped, C> for Tally {
     fn handle(
         &mut self,
         Tripped { tally }: Tripped,
@@ -338,7 +338,7 @@ impl<C> LocalHandle<Tripped, C> for Tally {
     }
 }
 
-impl LocalHandle<Listen, TallyCx> for Tally {
+impl Handle<Listen, TallyCx> for Tally {
     async fn handle(
         &mut self,
         Listen { stream }: Listen,
@@ -347,12 +347,12 @@ impl LocalHandle<Listen, TallyCx> for Tally {
         let me = cx.id().clone();
         let key = *me.key();
         let subscribed =
-            LocalSubscriptions::<Chatter, TallyApi, Heard>::subscribe(cx, &stream, &me, key).await;
+            Subscriptions::<Chatter, TallyApi, Heard>::subscribe(cx, &stream, &me, key).await;
         Ok(subscribed.is_ok())
     }
 }
 
-impl<C> LocalHandle<Heard, C> for Tally {
+impl<C> Handle<Heard, C> for Tally {
     fn handle(
         &mut self,
         Heard { item, .. }: Heard,
@@ -363,7 +363,7 @@ impl<C> LocalHandle<Heard, C> for Tally {
     }
 }
 
-impl LocalHandle<Relay, TallyCx> for Tally {
+impl Handle<Relay, TallyCx> for Tally {
     async fn handle(&mut self, Relay { other }: Relay, cx: &mut TallyCx) -> Result<(), NoReply> {
         if let Some(gate) = &cx.silo().gate {
             let (open, opened) = oneshot::channel();
@@ -377,7 +377,7 @@ impl LocalHandle<Relay, TallyCx> for Tally {
     }
 }
 
-impl<C> LocalHandle<Nap, C> for Tally {
+impl<C> Handle<Nap, C> for Tally {
     async fn handle(&mut self, Nap { millis }: Nap, _: &mut C) -> Result<(), NoReply> {
         tokio::time::sleep(Duration::from_millis(millis)).await;
         self.count += 1;
@@ -410,7 +410,7 @@ pub(super) trait RegistryApi {
 
 /// The grains each silo advertises and the activations each holds, with the
 /// number of the claim. Every silo has an address of its own, for one run.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub(super) struct Registry {
     advertised: Vec<(Peer, Advertise<Bytes>)>,
     claims: Vec<(Fingerprint, Bytes, Peer, ClaimNumber)>,
@@ -448,7 +448,7 @@ impl Registry {
     }
 }
 
-impl<C> LocalHandle<Renew, C> for Registry
+impl<C> Handle<Renew, C> for Registry
 where
     C: teatro::Activation<Interface = RegistryApi>,
 {
@@ -461,7 +461,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Leave, C> for Registry
+impl<C> Handle<Leave, C> for Registry
 where
     C: teatro::Activation<Interface = RegistryApi>,
 {
@@ -473,7 +473,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Advertise<Bytes>, C> for Registry
+impl<C> Handle<Advertise<Bytes>, C> for Registry
 where
     C: teatro::Activation<Interface = RegistryApi>,
 {
@@ -495,7 +495,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Registry
+impl<C> Handle<Claim<Bytes, Peer>, C> for Registry
 where
     C: teatro::Activation<Interface = RegistryApi>,
 {
@@ -525,7 +525,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Release<Bytes>, C> for Registry
+impl<C> Handle<Release<Bytes>, C> for Registry
 where
     C: teatro::Activation<Interface = RegistryApi>,
 {
@@ -545,7 +545,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Registry
+impl<C> Handle<Locate<Bytes, Peer>, C> for Registry
 where
     C: teatro::Activation<Interface = RegistryApi>,
 {
@@ -563,7 +563,7 @@ where
 }
 
 /// A silo's view of the shared registry: it asks as the silo `me`.
-#[derive(Debug, teatro::LocalDispatch)]
+#[derive(Debug, teatro::Dispatch)]
 #[dispatch(writes)]
 pub(super) struct View {
     pub(super) me: Peer,
@@ -576,9 +576,9 @@ impl Grain for View {
 
 impl Pinned for View {}
 
-impl<C> LocalHandle<Renew, C> for View
+impl<C> Handle<Renew, C> for View
 where
-    C: LocalOnSilo<RegistryApi, Renew>,
+    C: OnSilo<RegistryApi, Renew>,
 {
     fn handle(
         &mut self,
@@ -586,23 +586,23 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Renew as Message>::Reply, NoReply>> {
         let me = self.me.clone();
-        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
 
-impl<C> LocalHandle<Leave, C> for View
+impl<C> Handle<Leave, C> for View
 where
-    C: LocalOnSilo<RegistryApi, Leave>,
+    C: OnSilo<RegistryApi, Leave>,
 {
     fn handle(&mut self, msg: Leave, cx: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         let me = self.me.clone();
-        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
 
-impl<C> LocalHandle<Advertise<Bytes>, C> for View
+impl<C> Handle<Advertise<Bytes>, C> for View
 where
-    C: LocalOnSilo<RegistryApi, Advertise<Bytes>>,
+    C: OnSilo<RegistryApi, Advertise<Bytes>>,
 {
     fn handle(
         &mut self,
@@ -610,13 +610,13 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Advertise<Bytes> as Message>::Reply, NoReply>> {
         let me = self.me.clone();
-        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
 
-impl<C> LocalHandle<Claim<Bytes, Peer>, C> for View
+impl<C> Handle<Claim<Bytes, Peer>, C> for View
 where
-    C: LocalOnSilo<RegistryApi, Claim<Bytes, Peer>>,
+    C: OnSilo<RegistryApi, Claim<Bytes, Peer>>,
 {
     fn handle(
         &mut self,
@@ -624,13 +624,13 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Claim<Bytes, Peer> as Message>::Reply, NoReply>> {
         let me = self.me.clone();
-        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
 
-impl<C> LocalHandle<Release<Bytes>, C> for View
+impl<C> Handle<Release<Bytes>, C> for View
 where
-    C: LocalOnSilo<RegistryApi, Release<Bytes>>,
+    C: OnSilo<RegistryApi, Release<Bytes>>,
 {
     fn handle(
         &mut self,
@@ -638,13 +638,13 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Release<Bytes> as Message>::Reply, NoReply>> {
         let me = self.me.clone();
-        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
 
-impl<C> LocalHandle<Locate<Bytes, Peer>, C> for View
+impl<C> Handle<Locate<Bytes, Peer>, C> for View
 where
-    C: LocalOnSilo<RegistryApi, Locate<Bytes, Peer>>,
+    C: OnSilo<RegistryApi, Locate<Bytes, Peer>>,
 {
     fn handle(
         &mut self,
@@ -652,7 +652,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<<Locate<Bytes, Peer> as Message>::Reply, NoReply>> {
         let me = self.me.clone();
-        async move { Ok(LocalOnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
+        async move { Ok(OnSilo::<RegistryApi, _>::call_on_silo(cx, &me, msg).await?) }
     }
 }
 

@@ -12,15 +12,15 @@ use derive_where::derive_where;
 use hashbrown::HashMap;
 use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::InterfaceId;
-use teatro::LocalDispatch;
-use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Receives;
 use teatro::SiloOnly;
 use teatro::runtime::Encode;
@@ -127,7 +127,7 @@ type Forward<T, S, F> =
 /// subscribers of types its fanout does not know, as their items would go
 /// nowhere.
 #[derive_where(Default)]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct Fanout<T: Topic, S: Silo, F: Flavor> {
     types: HashMap<Fingerprint, Forward<T, S, F>>,
 }
@@ -393,7 +393,7 @@ impl<T: Topic, S: Silo, F: Flavor> Fanout<T, S, F> {
     }
 }
 
-impl<T: Topic, S: Silo, F: Flavor> LocalQuery<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, F> {
+impl<T: Topic, S: Silo, F: Flavor> Query<Reaches, Cx<S, FanoutApi<T>>> for Fanout<T, S, F> {
     fn query(
         &self,
         Reaches(subscribers): Reaches,
@@ -403,7 +403,7 @@ impl<T: Topic, S: Silo, F: Flavor> LocalQuery<Reaches, Cx<S, FanoutApi<T>>> for 
     }
 }
 
-impl<T, S, F> LocalQuery<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, F>
+impl<T, S, F> Query<Spread<T>, Cx<S, FanoutApi<T>>> for Fanout<T, S, F>
 where
     T: Topic<Item: Clone>,
     S: Silo,

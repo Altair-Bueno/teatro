@@ -230,13 +230,13 @@ pub(super) mod shared {
     /// silos share, such as the `NatsStore` of teatro-nats:
     ///
     /// ```
-    /// # use teatro::LocalDispatch;
-    /// # use teatro::grain::{Grain, LocalHandle, LocalQuery, Pinned, Virtual};
+    /// # use teatro::Dispatch;
+    /// # use teatro::grain::{Grain, Handle, Query, Pinned, Virtual};
     /// # use teatro::messaging::NoReply;
     /// # use teatro::placement::Anywhere;
     /// # use teatro::grain::Activation as _;
     /// # use teatro::system::spawn::SpawnApi;
-    /// # use teatro::system::topic::{Delivery, LocalSubscriptions, Publish, SubscribersApi, Topic, TopicApi};
+    /// # use teatro::system::topic::{Delivery, Subscriptions, Publish, SubscribersApi, Topic, TopicApi};
     /// # use teatro_silo::binding::SendTask;
     /// # use teatro_silo::cluster::Standalone;
     /// # use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
@@ -264,27 +264,27 @@ pub(super) mod shared {
     /// # }
     /// # impl Delivery<Chatter> for Heard { type Context = u32; }
     /// # type ListenerCx = Cx<Node, ListenerApi>;
-    /// # #[derive(Clone, Default, LocalDispatch)]
+    /// # #[derive(Clone, Default, Dispatch)]
     /// # struct Listener;
     /// # impl Grain for Listener { type Interface = ListenerApi; type Error = NoReply; }
     /// # impl Virtual for Listener {}
-    /// # impl LocalHandle<Listen, ListenerCx> for Listener {
+    /// # impl Handle<Listen, ListenerCx> for Listener {
     /// #     async fn handle(&mut self, Listen { stream }: Listen, cx: &mut ListenerCx) -> Result<(), NoReply> {
     /// #         let me = cx.id().clone();
-    /// #         LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, 0)
+    /// #         Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, 0)
     /// #             .await
     /// #             .map_err(|_| NoReply)
     /// #     }
     /// # }
-    /// # impl LocalHandle<Heard, ListenerCx> for Listener {
+    /// # impl Handle<Heard, ListenerCx> for Listener {
     /// #     async fn handle(&mut self, _: Heard, _: &mut ListenerCx) -> Result<(), NoReply> { Ok(()) }
     /// # }
-    /// # #[derive(LocalDispatch)]
+    /// # #[derive(Dispatch)]
     /// # struct ToSource;
     /// # impl Grain for ToSource { type Interface = TopicApi<Chatter>; type Error = NoReply; }
     /// # impl Pinned for ToSource {}
     /// # type PublisherCx = Cx<Node, TopicApi<Chatter>>;
-    /// # impl LocalQuery<Publish<Chatter>, PublisherCx> for ToSource {
+    /// # impl Query<Publish<Chatter>, PublisherCx> for ToSource {
     /// #     async fn query(&self, _: Publish<Chatter>, _: &mut PublisherCx) -> Result<(), NoReply> { Ok(()) }
     /// # }
     /// # /// A store that outlives its silo, as one on a server does.

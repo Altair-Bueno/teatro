@@ -49,14 +49,14 @@
 //! # trait LampApi {
 //! #     fn switch(on: bool);
 //! # }
-//! # #[derive(Clone, Default, teatro::LocalDispatch)]
+//! # #[derive(Clone, Default, teatro::Dispatch)]
 //! # struct Lamp;
 //! # impl Grain for Lamp {
 //! #     type Interface = LampApi;
 //! #     type Error = NoReply;
 //! # }
 //! # impl Virtual for Lamp {}
-//! # impl<C> teatro::grain::LocalHandle<Switch, C> for Lamp {
+//! # impl<C> teatro::grain::Handle<Switch, C> for Lamp {
 //! #     async fn handle(&mut self, _: Switch, _: &mut C) -> Result<(), NoReply> {
 //! #         Ok(())
 //! #     }
@@ -392,7 +392,7 @@ use crate::host::Reply;
 ///     fn switch(on: bool);
 /// }
 ///
-/// #[derive(Default, teatro::LocalDispatch)]
+/// #[derive(Default, teatro::Dispatch)]
 /// struct Lamp;
 ///
 /// impl teatro::grain::Grain for Lamp {
@@ -402,7 +402,7 @@ use crate::host::Reply;
 ///
 /// impl teatro::grain::Virtual for Lamp {}
 ///
-/// impl<C> teatro::grain::LocalHandle<Switch, C> for Lamp {
+/// impl<C> teatro::grain::Handle<Switch, C> for Lamp {
 ///     async fn handle(&mut self, _: Switch, _: &mut C) -> Result<(), teatro::messaging::NoReply> {
 ///         Ok(())
 ///     }
@@ -493,7 +493,7 @@ use crate::host::Reply;
 ///     fn switch(on: bool);
 /// }
 ///
-/// #[derive(Default, teatro::LocalDispatch)]
+/// #[derive(Default, teatro::Dispatch)]
 /// struct Lamp;
 ///
 /// impl teatro::grain::Grain for Lamp {
@@ -503,7 +503,7 @@ use crate::host::Reply;
 ///
 /// impl teatro::grain::Virtual for Lamp {}
 ///
-/// impl<C> teatro::grain::LocalHandle<Switch, C> for Lamp {
+/// impl<C> teatro::grain::Handle<Switch, C> for Lamp {
 ///     async fn handle(&mut self, _: Switch, _: &mut C) -> Result<(), teatro::messaging::NoReply> {
 ///         Ok(())
 ///     }

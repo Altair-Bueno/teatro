@@ -5,9 +5,9 @@ use core::time::Duration;
 
 use derive_where::derive_where;
 use duplicate::duplicate;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Pinned;
 use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
@@ -68,7 +68,7 @@ pub(crate) fn spawn_at_boot<F, S>(
 /// silos running `Send` grains.
 #[derive_where(Debug, Default)]
 #[derive_where(skip_inner(Debug))]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct Spawner<F>(PhantomData<fn(F)>);
 
 impl<F: Future<Output = ()> + 'static> Grain for Spawner<F> {
@@ -84,7 +84,7 @@ duplicate! {
         [LocalTask] [SpawnLocal] [offer_local];
         [SendTask]  [Spawn]      [offer];
     ]
-    impl<S> LocalHandle<Run<tasks>, Cx<S, SpawnApi<tasks>>> for Spawner<tasks>
+    impl<S> Handle<Run<tasks>, Cx<S, SpawnApi<tasks>>> for Spawner<tasks>
     where
         S: Silo<Binding: spawns>,
     {

@@ -10,20 +10,20 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Accepts;
 use teatro::Activated;
+use teatro::Dispatch;
+use teatro::ForKey;
 use teatro::Grain;
+use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
-use teatro::LocalDispatch;
-use teatro::LocalForKey;
-use teatro::LocalHandle;
-use teatro::LocalOnSilo;
-use teatro::LocalQuery;
 use teatro::Message;
+use teatro::OnSilo;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Virtual;
-use teatro::system::LocalSetReminder;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminder;
 
 use crate::api::DeviceApi;
 use crate::api::DeviceSettingsApi;
@@ -55,7 +55,7 @@ impl Default for DeviceConfig {
 }
 
 /// The pinned grain telling the devices of its silo their settings.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 pub struct ConfiguredDevices(pub DeviceConfig);
 
 impl Grain for ConfiguredDevices {
@@ -65,7 +65,7 @@ impl Grain for ConfiguredDevices {
 
 impl Pinned for ConfiguredDevices {}
 
-impl<C> LocalQuery<GetVerifyAfter, C> for ConfiguredDevices {
+impl<C> Query<GetVerifyAfter, C> for ConfiguredDevices {
     fn query(
         &self,
         _: GetVerifyAfter,
@@ -99,7 +99,7 @@ pub trait DeviceReminders {
 }
 
 /// Power last applied to the unit. This is the persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch, Interfaces)]
 #[interfaces(LifecycleApi, DeviceReminders)]
 pub struct Device {
     power: Option<Power>,
@@ -124,7 +124,7 @@ impl Virtual for Device {}
 /// Ask the bus grain wired to this device.
 pub(crate) async fn on_bus<C, M, T>(cx: &mut C, msg: M) -> Result<T, DeviceError>
 where
-    C: LocalForKey<HvacBusApi, M>,
+    C: ForKey<HvacBusApi, M>,
     M: Message<Reply = Result<T, UnitFault>>,
     HvacBusApi: Accepts<M>,
 {
@@ -134,11 +134,11 @@ where
         .map_err(DeviceError::Unit)
 }
 
-impl<C> LocalHandle<SetPower, C> for Device
+impl<C> Handle<SetPower, C> for Device
 where
-    C: LocalForKey<HvacBusApi, WritePower>
-        + LocalOnSilo<DeviceSettingsApi, GetVerifyAfter>
-        + LocalSetReminder<Self>,
+    C: ForKey<HvacBusApi, WritePower>
+        + OnSilo<DeviceSettingsApi, GetVerifyAfter>
+        + SetReminder<Self>,
 {
     async fn handle(
         &mut self,
@@ -158,9 +158,9 @@ where
     }
 }
 
-impl<C> LocalHandle<VerifyPower, C> for Device
+impl<C> Handle<VerifyPower, C> for Device
 where
-    C: LocalForKey<HvacBusApi, ReadPower> + LocalForKey<HvacBusApi, WritePower>,
+    C: ForKey<HvacBusApi, ReadPower> + ForKey<HvacBusApi, WritePower>,
 {
     async fn handle(&mut self, _: VerifyPower, cx: &mut C) -> Result<(), DeviceError> {
         let Some(expected) = self.power else {
@@ -175,9 +175,9 @@ where
 
 /// On activation, after a reboot or a move, the unit may not match the
 /// stored power: apply it again before serving anything else.
-impl<C> LocalHandle<Activated, C> for Device
+impl<C> Handle<Activated, C> for Device
 where
-    C: LocalForKey<HvacBusApi, WritePower>,
+    C: ForKey<HvacBusApi, WritePower>,
 {
     async fn handle(&mut self, _: Activated, cx: &mut C) -> Result<(), DeviceError> {
         match self.power {
@@ -187,7 +187,7 @@ where
     }
 }
 
-impl<C> LocalQuery<GetPower, C> for Device {
+impl<C> Query<GetPower, C> for Device {
     fn query(
         &self,
         _: GetPower,
@@ -222,7 +222,7 @@ pub const fn power(value: u8) -> Result<Power, UnitFault> {
 /// The HVAC unit behind an I2C bus: a pinned grain the edge silo creates with
 /// its bus. Hosting it gives the silo the [`HvacBusApi`] capability for one
 /// device. The bus need not be `Send`.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 pub struct HvacBus<B> {
     bus: B,
     address: u8,
@@ -242,7 +242,7 @@ impl<B: I2c + 'static> Grain for HvacBus<B> {
 
 impl<B: I2c + 'static> Pinned for HvacBus<B> {}
 
-impl<B: I2c + 'static, C> LocalHandle<WritePower, C> for HvacBus<B> {
+impl<B: I2c + 'static, C> Handle<WritePower, C> for HvacBus<B> {
     async fn handle(
         &mut self,
         WritePower { power }: WritePower,
@@ -268,7 +268,7 @@ impl<B: I2c> HvacBus<B> {
     }
 }
 
-impl<B: I2c + 'static, C> LocalHandle<ReadPower, C> for HvacBus<B> {
+impl<B: I2c + 'static, C> Handle<ReadPower, C> for HvacBus<B> {
     async fn handle(
         &mut self,
         _: ReadPower,
@@ -278,7 +278,7 @@ impl<B: I2c + 'static, C> LocalHandle<ReadPower, C> for HvacBus<B> {
     }
 }
 
-impl<B: I2c + 'static, C> LocalHandle<ReadTemperature, C> for HvacBus<B> {
+impl<B: I2c + 'static, C> Handle<ReadTemperature, C> for HvacBus<B> {
     async fn handle(
         &mut self,
         _: ReadTemperature,

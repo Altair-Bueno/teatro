@@ -12,7 +12,7 @@ use core::time::Duration;
 use duplicate::duplicate;
 use teatro::ChannelId;
 use teatro::Grain;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::runtime::Fingerprint;
@@ -160,7 +160,7 @@ impl Statements {
 /// Give it a database file of its own, not the one of the silo's
 /// [`Database`](crate::Database). The
 /// [crate page](crate#keeping-channel-messages) shows how.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct MessageLog {
     connection: Connection,
     statements: Statements,
@@ -578,7 +578,7 @@ duplicate! {
         [Read] [read];
         [ForgetEntries] [forget];
     ]
-    impl<C> LocalHandle<message, C> for MessageLog {
+    impl<C> Handle<message, C> for MessageLog {
         fn handle(
             &mut self,
             msg: message,

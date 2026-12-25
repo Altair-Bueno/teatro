@@ -10,7 +10,7 @@ use core::time::Duration;
 
 use bytes::Bytes;
 use teatro::GrainId;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
@@ -114,7 +114,7 @@ teatro_silo::routes!(LocalNode {
     KeptApi => kept,
 });
 
-impl LocalHandle<Pass, Cx<LocalNode, KeptApi>> for Kept {
+impl Handle<Pass, Cx<LocalNode, KeptApi>> for Kept {
     async fn handle(
         &mut self,
         Pass(id): Pass,
@@ -124,7 +124,7 @@ impl LocalHandle<Pass, Cx<LocalNode, KeptApi>> for Kept {
     }
 }
 
-impl LocalHandle<Fleeting, Cx<LocalNode, KeptApi>> for Kept {
+impl Handle<Fleeting, Cx<LocalNode, KeptApi>> for Kept {
     async fn handle(
         &mut self,
         Fleeting(id): Fleeting,
@@ -134,7 +134,7 @@ impl LocalHandle<Fleeting, Cx<LocalNode, KeptApi>> for Kept {
     }
 }
 
-impl LocalHandle<Swell, Cx<LocalNode, KeptApi>> for Kept {
+impl Handle<Swell, Cx<LocalNode, KeptApi>> for Kept {
     fn handle(
         &mut self,
         Swell(length): Swell,

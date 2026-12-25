@@ -3,7 +3,7 @@
 use core::num::NonZeroUsize;
 use std::thread;
 
-use teatro::LocalBlocking as _;
+use teatro::Blocking as _;
 use teatro_conformance::blocking::Quarry;
 use teatro_embassy::Embassy;
 use teatro_silo::PoolConfig;

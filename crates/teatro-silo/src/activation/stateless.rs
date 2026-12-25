@@ -8,7 +8,7 @@ use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::Stateless;
 use teatro::runtime::Access;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::SpawnApi;
 use teatro::system::Unrunnable;
 
@@ -110,7 +110,7 @@ impl<G: Grain, S: Route<Of<G>>> StatelessJob<G, S> {
     /// and what its handlers hold is `Send`.
     pub fn run(self) -> impl Future<Output = ()> + 'static
     where
-        G: Stateless + LocalDispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+        G: Stateless + Dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
         S: Route<Of<G>, Mail = G::Mailbox>,
     {
         Job::<Local>::run(self.0)

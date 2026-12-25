@@ -19,11 +19,11 @@ use rustix::time::clock_gettime;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
 use teatro::Interfaces;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
 use teatro::NoReply;
 use teatro::Virtual;
 use teatro::system::Load;
@@ -92,7 +92,7 @@ trait ChimeApi {
     fn strike(n: u64);
 }
 
-#[derive(Debug, Default, Clone, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Dispatch, Interfaces)]
 #[interfaces]
 struct Chime;
 
@@ -103,7 +103,7 @@ impl Grain for Chime {
 
 impl Virtual for Chime {}
 
-impl<C> LocalHandle<Strike, C> for Chime {
+impl<C> Handle<Strike, C> for Chime {
     fn handle(&mut self, _: Strike, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }

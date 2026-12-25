@@ -16,9 +16,9 @@ use criterion::Criterion;
 use criterion::Throughput;
 use criterion::measurement::WallTime;
 use teatro::Grain;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::NoReply;
+use teatro::Query;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Claim;
@@ -73,21 +73,21 @@ trait Turns {
 
 impl Turns for InEtcd {
     async fn renew(&mut self, lease: Duration) -> Result<Result<Term, Superseded>, NoReply> {
-        LocalQuery::query(self, Renew { lease }, &mut ()).await
+        Query::query(self, Renew { lease }, &mut ()).await
     }
 
     async fn advertise(&mut self, advert: Advertise<Bytes>) -> Result<(), NoReply> {
-        LocalQuery::query(self, advert, &mut ()).await
+        Query::query(self, advert, &mut ()).await
     }
 }
 
 impl Turns for InNats {
     async fn renew(&mut self, lease: Duration) -> Result<Result<Term, Superseded>, NoReply> {
-        LocalHandle::handle(self, Renew { lease }, &mut ()).await
+        Handle::handle(self, Renew { lease }, &mut ()).await
     }
 
     async fn advertise(&mut self, advert: Advertise<Bytes>) -> Result<(), NoReply> {
-        LocalHandle::handle(self, advert, &mut ()).await
+        Handle::handle(self, advert, &mut ()).await
     }
 }
 
@@ -101,34 +101,31 @@ fn key(of: u8, n: u64) -> Bytes {
 
 async fn claim<D>(directory: &D, key: Bytes)
 where
-    D: Grain<Error = NoReply> + LocalQuery<Claim<Bytes, Peer>, ()>,
+    D: Grain<Error = NoReply> + Query<Claim<Bytes, Peer>, ()>,
 {
     let claim = Claim::new(interface(), key, ClaimNumber(1));
-    let granted: Result<(), Claimed<Peer>> =
-        LocalQuery::query(directory, claim, &mut ()).await.unwrap();
+    let granted: Result<(), Claimed<Peer>> = Query::query(directory, claim, &mut ()).await.unwrap();
     assert_eq!(granted, Ok(()), "the claim was not granted");
 }
 
 async fn release<D>(directory: &D, key: Bytes)
 where
-    D: Grain<Error = NoReply> + LocalQuery<Release<Bytes>, ()>,
+    D: Grain<Error = NoReply> + Query<Release<Bytes>, ()>,
 {
     let release = Release {
         interface: interface(),
         key,
         number: ClaimNumber(1),
     };
-    LocalQuery::query(directory, release, &mut ())
-        .await
-        .unwrap();
+    Query::query(directory, release, &mut ()).await.unwrap();
 }
 
 async fn held_by_holder<D>(directory: &D, key: Bytes)
 where
-    D: Grain<Error = NoReply> + LocalQuery<Locate<Bytes, Peer>, ()>,
+    D: Grain<Error = NoReply> + Query<Locate<Bytes, Peer>, ()>,
 {
     let locate = Locate::new(interface(), 1, key);
-    let found = LocalQuery::query(directory, locate, &mut ()).await.unwrap();
+    let found = Query::query(directory, locate, &mut ()).await.unwrap();
     assert_eq!(
         found,
         Located::At(HOLDER),
@@ -166,9 +163,9 @@ fn backend<D>(
 ) where
     D: Turns
         + Grain<Error = NoReply>
-        + LocalQuery<Claim<Bytes, Peer>, ()>
-        + LocalQuery<Release<Bytes>, ()>
-        + LocalQuery<Locate<Bytes, Peer>, ()>,
+        + Query<Claim<Bytes, Peer>, ()>
+        + Query<Release<Bytes>, ()>
+        + Query<Locate<Bytes, Peer>, ()>,
 {
     let lease = config.directory_lease;
     runtime.block_on(async {

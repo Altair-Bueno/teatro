@@ -4,10 +4,10 @@ use core::future::Future;
 use core::future::ready;
 
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro_embassy::Embassy;
 use teatro_silo::lifecycle::DrainConfig;
@@ -21,7 +21,7 @@ trait CountApi {
     fn add(number: u32) -> u32;
 }
 
-#[derive(Clone, Default, LocalDispatch)]
+#[derive(Clone, Default, Dispatch)]
 struct Count(u32);
 
 impl Grain for Count {
@@ -31,7 +31,7 @@ impl Grain for Count {
 
 impl teatro::Virtual for Count {}
 
-impl<C> LocalHandle<Add, C> for Count {
+impl<C> Handle<Add, C> for Count {
     fn handle(
         &mut self,
         Add { number }: Add,

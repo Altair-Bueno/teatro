@@ -12,13 +12,13 @@ use core::marker::PhantomData;
 use derive_where::derive_where;
 use teatro::Activation as _;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Virtual;
 use teatro::runtime::Encode;
 use teatro::system::Delist;
@@ -62,7 +62,7 @@ use crate::part::MakesTask;
 /// Pin one on each silo, serving every key.
 #[derive_where(Default, Debug)]
 #[derive_where(skip_inner(Debug))]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct Publisher<T>(PhantomData<fn() -> T>);
 
 impl<T: Topic> Grain for Publisher<T> {
@@ -77,7 +77,7 @@ impl<T: Topic> Pinned for Publisher<T> {}
 #[derive_where(Default, Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(bound = ""))]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct Stream<T> {
     types: Vec<SubscriberType>,
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -117,7 +117,7 @@ impl<T: Topic> Grain for Stream<T> {
 
 impl<T: Topic> Virtual for Stream<T> {}
 
-impl<T, S> LocalQuery<Publish<T>, Cx<S, TopicApi<T>>> for Publisher<T>
+impl<T, S> Query<Publish<T>, Cx<S, TopicApi<T>>> for Publisher<T>
 where
     T: Topic<Key: Hash>,
     S: Route<StreamApi<T>>,
@@ -146,7 +146,7 @@ where
     }
 }
 
-impl<T, S> LocalHandle<Enlist, Cx<S, StreamApi<T>>> for Stream<T>
+impl<T, S> Handle<Enlist, Cx<S, StreamApi<T>>> for Stream<T>
 where
     T: Topic<Key: Hash>,
     S: Route<FanoutApi<T>>,
@@ -169,7 +169,7 @@ where
     }
 }
 
-impl<T: Topic, S: Silo> LocalHandle<Delist, Cx<S, StreamApi<T>>> for Stream<T> {
+impl<T: Topic, S: Silo> Handle<Delist, Cx<S, StreamApi<T>>> for Stream<T> {
     fn handle(
         &mut self,
         Delist(subscribers): Delist,
@@ -180,7 +180,7 @@ impl<T: Topic, S: Silo> LocalHandle<Delist, Cx<S, StreamApi<T>>> for Stream<T> {
     }
 }
 
-impl<T, S> LocalQuery<Publish<T>, Cx<S, StreamApi<T>>> for Stream<T>
+impl<T, S> Query<Publish<T>, Cx<S, StreamApi<T>>> for Stream<T>
 where
     T: Topic<Key: Hash>,
     S: Route<FanoutApi<T>>,

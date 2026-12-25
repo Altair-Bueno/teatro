@@ -21,15 +21,15 @@ use duplicate::duplicate;
 use teatro::Accepts;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::Stateless;
 use teatro::Virtual;
@@ -156,7 +156,7 @@ duplicate! {
     }
 
     /// Holds how much it counted.
-    #[derive(Debug, Default, Clone, LocalDispatch)]
+    #[derive(Debug, Default, Clone, Dispatch)]
     struct grain(u32);
 
     impl Grain for grain {
@@ -166,7 +166,7 @@ duplicate! {
 
     impl kind for grain {}
 
-    impl<C> LocalHandle<Count, C> for grain {
+    impl<C> Handle<Count, C> for grain {
         fn handle(
             &mut self,
             _: Count,
@@ -177,7 +177,7 @@ duplicate! {
         }
     }
 
-    impl<C> LocalHandle<Write, C> for grain {
+    impl<C> Handle<Write, C> for grain {
         async fn handle(&mut self, _: Write, _: &mut C) -> Result<u32, NoReply> {
             self.0 += 1;
             tokio::task::yield_now().await;
@@ -185,13 +185,13 @@ duplicate! {
         }
     }
 
-    impl<C> LocalQuery<Read, C> for grain {
+    impl<C> Query<Read, C> for grain {
         async fn query(&self, _: Read, _: &mut C) -> Result<u32, NoReply> {
             panic!("{PANIC}");
         }
     }
 
-    impl<C> LocalHandle<Catch, C> for grain {
+    impl<C> Handle<Catch, C> for grain {
         fn handle(
             &mut self,
             _: Catch,
@@ -204,7 +204,7 @@ duplicate! {
         }
     }
 
-    impl<C> LocalHandle<Hang, C> for grain {
+    impl<C> Handle<Hang, C> for grain {
         async fn handle(&mut self, hang: Hang, _: &mut C) -> Result<u32, NoReply> {
             let Hang { began, dropped } = hang;
             let _held_until_the_turn_is_dropped = dropped;
@@ -221,7 +221,7 @@ trait SparkApi {
     fn read(_: Read);
 }
 
-#[derive(Debug, Default, LocalDispatch)]
+#[derive(Debug, Default, Dispatch)]
 struct Spark;
 
 impl Grain for Spark {
@@ -231,7 +231,7 @@ impl Grain for Spark {
 
 impl Stateless for Spark {}
 
-impl<C> LocalQuery<Read, C> for Spark {
+impl<C> Query<Read, C> for Spark {
     async fn query(&self, _: Read, _: &mut C) -> Result<u32, NoReply> {
         panic!("{PANIC}");
     }
@@ -273,7 +273,7 @@ duplicate! {
     }
 
     /// Panics before any turn, as it is made.
-    #[derive(Debug, Clone, LocalDispatch)]
+    #[derive(Debug, Clone, Dispatch)]
     struct grain;
 
     impl Default for grain {
@@ -289,13 +289,13 @@ duplicate! {
 
     impl kind for grain {}
 
-    impl<C> LocalQuery<Read, C> for grain {
+    impl<C> Query<Read, C> for grain {
         fn query(&self, _: Read, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
             ready(Ok(0))
         }
     }
 
-    impl<C> LocalQuery<Behind, C> for grain {
+    impl<C> Query<Behind, C> for grain {
         fn query(&self, _: Behind, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
             ready(Ok(0))
         }
@@ -313,7 +313,7 @@ impl Drop for Plug {
 }
 
 /// A [`MemoryStore`] that tells what it is asked to save.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Ledger(MemoryStore<Kept>);
 
 impl Grain for Ledger {
@@ -323,7 +323,7 @@ impl Grain for Ledger {
 
 impl Pinned for Ledger {}
 
-impl<C> LocalHandle<Load<Kept>, C> for Ledger
+impl<C> Handle<Load<Kept>, C> for Ledger
 where
     C: teatro::Activation<Interface = StoreApi<Kept>>,
 {
@@ -336,7 +336,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Save<Kept>, C> for Ledger
+impl<C> Handle<Save<Kept>, C> for Ledger
 where
     C: teatro::Activation<Interface = StoreApi<Kept>>,
 {
@@ -346,7 +346,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Clear<Kept>, C> for Ledger
+impl<C> Handle<Clear<Kept>, C> for Ledger
 where
     C: teatro::Activation<Interface = StoreApi<Kept>>,
 {

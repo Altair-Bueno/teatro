@@ -12,10 +12,10 @@ use futures_util::future::select;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalCallInto;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Outcome;
@@ -114,7 +114,7 @@ pub(crate) trait MillerApi {
 }
 
 /// A pinned grain that grinds one load at a time.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub(crate) struct Stone;
 
 impl Grain for Stone {
@@ -124,7 +124,7 @@ impl Grain for Stone {
 
 impl Pinned for Stone {}
 
-impl<B: Binding> LocalHandle<Grind, Cx<Mill<B>, StoneApi>> for Stone {
+impl<B: Binding> Handle<Grind, Cx<Mill<B>, StoneApi>> for Stone {
     async fn handle(
         &mut self,
         Grind { load }: Grind,
@@ -136,7 +136,7 @@ impl<B: Binding> LocalHandle<Grind, Cx<Mill<B>, StoneApi>> for Stone {
 }
 
 /// A virtual grain, which defers the save of every turn that changes it.
-#[derive(Debug, Default, Clone, teatro::LocalDispatch)]
+#[derive(Debug, Default, Clone, teatro::Dispatch)]
 pub(crate) struct Miller {
     ground: u32,
 }
@@ -154,18 +154,12 @@ async fn grind<B: Binding + SpawnLocal>(
     (load, to, more): (u32, u32, u32),
 ) -> Result<(), NoReply> {
     let (stone, to) = (GrainId::<StoneApi>::new(STONE), GrainId::new(to));
-    LocalCallInto::<StoneApi, Grind, MillerApi, Ground>::call_into(
-        cx,
-        &stone,
-        Grind { load },
-        &to,
-        more,
-    )
-    .await
-    .map_err(|_| NoReply)
+    CallInto::<StoneApi, Grind, MillerApi, Ground>::call_into(cx, &stone, Grind { load }, &to, more)
+        .await
+        .map_err(|_| NoReply)
 }
 
-impl<B: Binding + SpawnLocal> LocalHandle<Order, Cx<Mill<B>, MillerApi>> for Miller {
+impl<B: Binding + SpawnLocal> Handle<Order, Cx<Mill<B>, MillerApi>> for Miller {
     async fn handle(
         &mut self,
         Order { load, to, more }: Order,
@@ -176,7 +170,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Order, Cx<Mill<B>, MillerApi>> for Mil
     }
 }
 
-impl<B: Binding + SpawnLocal> LocalHandle<Ground, Cx<Mill<B>, MillerApi>> for Miller {
+impl<B: Binding + SpawnLocal> Handle<Ground, Cx<Mill<B>, MillerApi>> for Miller {
     async fn handle(
         &mut self,
         Ground { more, load }: Ground,

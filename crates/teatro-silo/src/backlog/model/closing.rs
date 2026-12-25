@@ -37,9 +37,9 @@ use core::time::Duration;
 
 use futures_util::future::LocalBoxFuture;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Refusal;
@@ -656,7 +656,7 @@ fn every_message_ends_once_and_its_sender_hears_how(#[case] bounds: Bounds) {
     }
 }
 
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Keeper;
 
 impl Grain for Keeper {
@@ -666,7 +666,7 @@ impl Grain for Keeper {
 
 impl Pinned for Keeper {}
 
-impl<C> LocalHandle<Note, C> for Keeper {
+impl<C> Handle<Note, C> for Keeper {
     fn handle(&mut self, _: Note, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }

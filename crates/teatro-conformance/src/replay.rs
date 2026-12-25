@@ -23,13 +23,13 @@ use teatro::CallError;
 use teatro::ChannelId;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Persist as _;
 use teatro::Persistence;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::Settled;
 use teatro::Stateless;
@@ -289,7 +289,7 @@ pub trait ClerkApi {
 }
 
 /// Every number its turns noted, and what it settled.
-#[derive(Debug, Default, Clone, PartialEq, Eq, teatro::LocalDispatch)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, teatro::Dispatch)]
 pub struct Ledger {
     numbers: Vec<u32>,
     settled: Settled,
@@ -315,7 +315,7 @@ pub trait Witness: Silo {
     fn pause(&self) -> impl Future<Output = ()>;
 }
 
-impl<S: Witness> LocalHandle<Enter, Cx<S, LedgerApi>> for Ledger {
+impl<S: Witness> Handle<Enter, Cx<S, LedgerApi>> for Ledger {
     async fn handle(
         &mut self,
         Enter(n, how): Enter,
@@ -341,7 +341,7 @@ impl<S: Witness> LocalHandle<Enter, Cx<S, LedgerApi>> for Ledger {
     }
 }
 
-impl<S: Witness> LocalHandle<Fleeting, Cx<S, LedgerApi>> for Ledger {
+impl<S: Witness> Handle<Fleeting, Cx<S, LedgerApi>> for Ledger {
     fn handle(
         &mut self,
         Fleeting(n): Fleeting,
@@ -353,7 +353,7 @@ impl<S: Witness> LocalHandle<Fleeting, Cx<S, LedgerApi>> for Ledger {
     }
 }
 
-impl<S: Witness> LocalQuery<Glance, Cx<S, LedgerApi>> for Ledger {
+impl<S: Witness> Query<Glance, Cx<S, LedgerApi>> for Ledger {
     async fn query(&self, Glance(n): Glance, cx: &mut Cx<S, LedgerApi>) -> Result<(), NoReply> {
         cx.silo().tell(*cx.id().key(), Event::Ran(n));
         if n == LINGERING {
@@ -363,7 +363,7 @@ impl<S: Witness> LocalQuery<Glance, Cx<S, LedgerApi>> for Ledger {
     }
 }
 
-impl<C> LocalQuery<List, C> for Ledger {
+impl<C> Query<List, C> for Ledger {
     fn query(&self, List: List, _: &mut C) -> impl Future<Output = Result<Vec<u32>, NoReply>> {
         ready(Ok(self.numbers.clone()))
     }
@@ -377,7 +377,7 @@ duplicate! {
         [Bench] [BenchApi];
     ]
     /// A grain that only tells the test of its turns.
-    #[derive(Debug, Default, Clone, teatro::LocalDispatch)]
+    #[derive(Debug, Default, Clone, teatro::Dispatch)]
     pub struct Keeper;
 
     impl Grain for Keeper {
@@ -385,7 +385,7 @@ duplicate! {
         type Error = NoReply;
     }
 
-    impl<S: Witness> LocalHandle<Enter, Cx<S, Api>> for Keeper {
+    impl<S: Witness> Handle<Enter, Cx<S, Api>> for Keeper {
         fn handle(
             &mut self,
             Enter(n, _): Enter,
@@ -402,7 +402,7 @@ impl Pinned for Desk {}
 impl Pinned for Bench {}
 
 /// A stateless grain that tells the test of its turns.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub struct Clerk;
 
 impl Grain for Clerk {
@@ -412,7 +412,7 @@ impl Grain for Clerk {
 
 impl Stateless for Clerk {}
 
-impl<B: Binding> LocalQuery<Glance, Cx<Archive<B>, ClerkApi>> for Clerk {
+impl<B: Binding> Query<Glance, Cx<Archive<B>, ClerkApi>> for Clerk {
     fn query(
         &self,
         Glance(n): Glance,
@@ -471,7 +471,7 @@ fn tell_test<B: Binding, T: 'static>(test: &Sender<B, T>, value: T) {
 
 /// The ledgers' store, which every silo of a scenario shares: it tells the test
 /// what it is asked, and refuses the saves the test tells it to.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 #[derive_where(Debug)]
 #[derive_where(skip_inner)]
 pub struct Vault<B: Binding> {
@@ -493,7 +493,7 @@ impl<B: Binding> Vault<B> {
     }
 }
 
-impl<B, C> LocalHandle<Load<Ledger>, C> for Vault<B>
+impl<B, C> Handle<Load<Ledger>, C> for Vault<B>
 where
     B: Binding,
     C: Activation<Interface = StoreApi<Ledger>>,
@@ -508,7 +508,7 @@ where
     }
 }
 
-impl<B, C> LocalHandle<Save<Ledger>, C> for Vault<B>
+impl<B, C> Handle<Save<Ledger>, C> for Vault<B>
 where
     B: Binding,
     C: Activation<Interface = StoreApi<Ledger>>,
@@ -539,7 +539,7 @@ where
     }
 }
 
-impl<B, C> LocalHandle<Clear<Ledger>, C> for Vault<B>
+impl<B, C> Handle<Clear<Ledger>, C> for Vault<B>
 where
     B: Binding,
     C: Activation<Interface = StoreApi<Ledger>>,

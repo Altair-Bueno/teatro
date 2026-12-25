@@ -7,7 +7,7 @@ use teatro_silo::part::Keyed;
 #[teatro::interface(name = "lamp", version = 1, key = u8, placement = Anywhere)]
 trait LampApi {}
 
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 struct Lamp;
 
 impl Grain for Lamp {
@@ -17,7 +17,7 @@ impl Grain for Lamp {
 
 impl teatro::grain::Pinned for Lamp {}
 
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 struct Torch;
 
 impl Grain for Torch {

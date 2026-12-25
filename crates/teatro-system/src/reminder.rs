@@ -9,21 +9,21 @@
 //!
 //! Derive `Interfaces` for the grain, with a bare `#[interfaces]` if it has
 //! one interface. Bound the context of a handler by
-//! [`LocalSetReminder<Self>`], then call
-//! [`remind`](LocalSetReminder::remind) and
-//! [`forget`](LocalSetReminder::forget) on it. The message arrives in an
+//! [`SetReminder<Self>`], then call
+//! [`remind`](SetReminder::remind) and
+//! [`forget`](SetReminder::forget) on it. The message arrives in an
 //! ordinary handler. Setting a name again replaces that reminder; for a grain
 //! that moved, see [where they are kept](#where-they-are-kept).
 //!
 //! ```
 //! use core::time::Duration;
 //!
-//! use teatro::{Interfaces, LocalDispatch};
-//! use teatro::grain::{Grain, LocalHandle, Virtual};
+//! use teatro::{Interfaces, Dispatch};
+//! use teatro::grain::{Grain, Handle, Virtual};
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
-//! use teatro::system::reminder::{LocalSetReminder, ReminderName, Schedule};
+//! use teatro::system::reminder::{SetReminder, ReminderName, Schedule};
 //!
 //! const WATERING: ReminderName = ReminderName::new("watering");
 //!
@@ -34,7 +34,7 @@
 //!     fn water();
 //! }
 //!
-//! #[derive(Default, LocalDispatch, Interfaces)]
+//! #[derive(Default, Dispatch, Interfaces)]
 //! #[interfaces]
 //! pub struct Pot {
 //!     watered: u32,
@@ -47,7 +47,7 @@
 //!
 //! impl Virtual for Pot {}
 //!
-//! impl<C: LocalSetReminder<Self>> LocalHandle<Plant, C> for Pot {
+//! impl<C: SetReminder<Self>> Handle<Plant, C> for Pot {
 //!     async fn handle(&mut self, _: Plant, cx: &mut C) -> Result<(), NoReply> {
 //!         let hourly = Schedule::every(Duration::from_hours(1));
 //!         cx.remind(WATERING, hourly, Water).await?;
@@ -55,14 +55,14 @@
 //!     }
 //! }
 //!
-//! impl<C: LocalSetReminder<Self>> LocalHandle<Harvest, C> for Pot {
+//! impl<C: SetReminder<Self>> Handle<Harvest, C> for Pot {
 //!     async fn handle(&mut self, _: Harvest, cx: &mut C) -> Result<(), NoReply> {
 //!         cx.forget(WATERING).await?;
 //!         Ok(())
 //!     }
 //! }
 //!
-//! impl<C> LocalHandle<Water, C> for Pot {
+//! impl<C> Handle<Water, C> for Pot {
 //!     async fn handle(&mut self, _: Water, _: &mut C) -> Result<(), NoReply> {
 //!         self.watered += 1;
 //!         Ok(())
@@ -75,7 +75,7 @@
 //!
 //! # Stopping
 //!
-//! [`forget`](LocalSetReminder::forget) does not catch everything:
+//! [`forget`](SetReminder::forget) does not catch everything:
 //!
 //! - A delivery already on its way may still arrive.
 //! - A `remind` still on its way may take effect after it, so the reminder runs
@@ -172,7 +172,7 @@ use teatro_core::grain::Activation;
 use teatro_core::grain::Interfaces;
 use teatro_core::grain::Message;
 use teatro_core::messaging::CallError;
-use teatro_core::placement::LocalOnSilo;
+use teatro_core::placement::OnSilo;
 use teatro_core::runtime::Decodes;
 use teatro_core::runtime::Embed;
 use teatro_core::runtime::Pick;
@@ -271,10 +271,10 @@ type StartOf<G> = Start<<G as teatro_core::grain::Grain>::Interface, <G as Inter
 /// That includes messages of interfaces only `G` implements, which no other
 /// grain can send. Every context that reaches the reminders of `G`'s mailbox
 /// has it. See [setting a reminder](crate::reminder#setting-a-reminder).
-pub trait LocalSetReminder<G: Interfaces>:
+pub trait SetReminder<G: Interfaces>:
     Activation<Interface = G::Interface>
-    + LocalOnSilo<RemindersOf<G>, StartOf<G>>
-    + LocalOnSilo<RemindersOf<G>, Stop>
+    + OnSilo<RemindersOf<G>, StartOf<G>>
+    + OnSilo<RemindersOf<G>, Stop>
 {
     /// Deliver `msg` to this grain on `schedule`, replacing any reminder of
     /// this grain with the same name.
@@ -295,7 +295,7 @@ pub trait LocalSetReminder<G: Interfaces>:
     {
         let reminder = (self.id().clone(), name);
         let start = StartOf::<G>::new(schedule, G::mail(msg)).with_ttl(M::TTL);
-        async move { LocalOnSilo::<RemindersOf<G>, _>::call_on_silo(self, &reminder, start).await }
+        async move { OnSilo::<RemindersOf<G>, _>::call_on_silo(self, &reminder, start).await }
     }
 
     /// Forget the reminder of this grain called `name`, if there is one.
@@ -305,16 +305,16 @@ pub trait LocalSetReminder<G: Interfaces>:
     /// [stopping](crate::reminder#stopping).
     fn forget(&mut self, name: ReminderName) -> impl Future<Output = Result<(), CallError>> {
         let reminder = (self.id().clone(), name);
-        async move { LocalOnSilo::<RemindersOf<G>, _>::call_on_silo(self, &reminder, Stop).await }
+        async move { OnSilo::<RemindersOf<G>, _>::call_on_silo(self, &reminder, Stop).await }
     }
 }
 
-impl<G, C> LocalSetReminder<G> for C
+impl<G, C> SetReminder<G> for C
 where
     G: Interfaces,
     C: Activation<Interface = G::Interface>
-        + LocalOnSilo<RemindersOf<G>, StartOf<G>>
-        + LocalOnSilo<RemindersOf<G>, Stop>,
+        + OnSilo<RemindersOf<G>, StartOf<G>>
+        + OnSilo<RemindersOf<G>, Stop>,
 {
 }
 

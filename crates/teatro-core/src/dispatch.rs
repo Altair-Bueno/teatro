@@ -8,8 +8,8 @@ use crate::grain::Accepts;
 use crate::grain::Activated;
 use crate::grain::Grain;
 use crate::grain::GrainInterface;
+use crate::grain::Handle;
 use crate::grain::LifecycleApi;
-use crate::grain::LocalHandle;
 use crate::grain::Message;
 
 /// How a request runs: next to others, or alone.
@@ -19,9 +19,9 @@ use crate::grain::Message;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Access {
     /// Next to the other queries of the activation, through
-    /// [`LocalQuery`](crate::grain::LocalQuery). Never saved.
+    /// [`Query`](crate::grain::Query). Never saved.
     Read,
-    /// Alone, through [`LocalHandle`]. A virtual grain is saved afterwards,
+    /// Alone, through [`Handle`]. A virtual grain is saved afterwards,
     /// unless the turn succeeded and [chose otherwise](crate::persistence).
     Write,
 }
@@ -39,11 +39,11 @@ pub trait Respond<M: Message> {
 
 /// Runs the requests of a grain with its handlers.
 ///
-/// The derive `teatro::LocalDispatch` writes it from the handlers of the grain,
+/// The derive `teatro::Dispatch` writes it from the handlers of the grain,
 /// and a runtime calls it: [`query`](Self::query) for requests that
 /// [`access`](Self::access) says are reads, several at once if it likes, and
 /// [`dispatch`](Self::dispatch) for the others, alone.
-pub trait LocalDispatch<C, R>: Grain {
+pub trait Dispatch<C, R>: Grain {
     /// The requests the grain takes: those of its interface, and of the others
     /// it [implements](crate::grain::Interfaces).
     type Mailbox: From<<Self::Interface as GrainInterface>::Request>;
@@ -87,19 +87,19 @@ pub trait LocalDispatch<C, R>: Grain {
 
 /// Which turns a grain takes an interface's messages in, as the interface
 /// declares them: its queries as reads, through
-/// [`LocalQuery`](crate::grain::LocalQuery), and the rest as writes, through
-/// [`LocalHandle`].
+/// [`Query`](crate::grain::Query), and the rest as writes, through
+/// [`Handle`].
 #[derive(Debug)]
 pub enum Declared {}
 
 /// Every message of the interface in a read turn, through
-/// [`LocalQuery`](crate::grain::LocalQuery), whatever the interface declares:
+/// [`Query`](crate::grain::Query), whatever the interface declares:
 /// for grains that serve requests side by side, such as a store over a remote
 /// database.
 #[derive(Debug)]
 pub enum Reads {}
 
-/// Every message of the interface in a write turn, through [`LocalHandle`],
+/// Every message of the interface in a write turn, through [`Handle`],
 /// whatever the interface declares.
 #[derive(Debug)]
 pub enum Writes {}
@@ -125,8 +125,8 @@ pub trait Holds<M>: Sized {
 ///
 /// Generated with the interface, next to its mailbox, so that whoever
 /// implements it only writes handlers; a grain forwards its
-/// [`LocalDispatch`] here.
-pub trait LocalServe<G: Grain, C, R, T = Declared>: GrainInterface {
+/// [`Dispatch`] here.
+pub trait Serve<G: Grain, C, R, T = Declared>: GrainInterface {
     /// Whether `request` needs a write turn.
     fn access(request: &Self::Request) -> Access;
 
@@ -155,9 +155,9 @@ pub trait LocalServe<G: Grain, C, R, T = Declared>: GrainInterface {
     ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Request>>;
 }
 
-impl<G, C, R> LocalServe<G, C, R> for LifecycleApi
+impl<G, C, R> Serve<G, C, R> for LifecycleApi
 where
-    G: LocalHandle<Activated, C>,
+    G: Handle<Activated, C>,
     R: Respond<Activated>,
 {
     fn access(_: &Activated) -> Access {

@@ -14,7 +14,7 @@ use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::runtime::Access;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::DirectoryApi;
 use teatro::system::GrainLinkApi;
 use teatro::system::IngressApi;
@@ -392,7 +392,7 @@ impl<T: Send + 'static, C: SendChannels> Carries<T, C> for Shared {
     }
 }
 
-/// What runs the turns of `G` on silos `S`, through [`LocalDispatch`].
+/// What runs the turns of `G` on silos `S`, through [`Dispatch`].
 ///
 /// Its futures say nothing of `Send`, and need not: where the grain is known,
 /// which is wherever a task for [`Shared`] is made, the compiler sees through
@@ -428,7 +428,7 @@ pub(crate) trait Runs<G: Grain, S: Silo>: 'static {
 #[duplicate_item(runner; [Local]; [Shared])]
 impl<G, S: Silo> Runs<G, S> for runner
 where
-    G: LocalDispatch<Cx<S, <G as Grain>::Interface>, Responder<S, <G as Grain>::Interface>>,
+    G: Dispatch<Cx<S, <G as Grain>::Interface>, Responder<S, <G as Grain>::Interface>>,
 {
     type Mailbox = G::Mailbox;
 

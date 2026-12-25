@@ -10,11 +10,11 @@
 //! A lamp that remembers whether it is lit, for as long as the silo runs:
 //!
 //! ```
-//! use teatro::grain::{Grain, LocalHandle, LocalQuery, Virtual};
+//! use teatro::grain::{Grain, Handle, Query, Virtual};
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
 //! use teatro::system::spawn::SpawnApi;
-//! use teatro::{LocalDispatch, interface};
+//! use teatro::{Dispatch, interface};
 //! use teatro_silo::binding::LocalTask;
 //! use teatro_silo::host::{Host, HostConfig, Stored, StoredConfig};
 //! use teatro_silo::lifecycle::{Boot, DrainConfig};
@@ -31,7 +31,7 @@
 //!     fn lit() -> bool;
 //! }
 //!
-//! #[derive(Clone, Default, LocalDispatch)]
+//! #[derive(Clone, Default, Dispatch)]
 //! pub struct Lamp(bool);
 //!
 //! impl Grain for Lamp {
@@ -41,14 +41,14 @@
 //!
 //! impl Virtual for Lamp {}
 //!
-//! impl<C> LocalHandle<Switch, C> for Lamp {
+//! impl<C> Handle<Switch, C> for Lamp {
 //!     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
 //!         self.0 = on;
 //!         Ok(())
 //!     }
 //! }
 //!
-//! impl<C> LocalQuery<Lit, C> for Lamp {
+//! impl<C> Query<Lit, C> for Lamp {
 //!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
 //!         Ok(self.0)
 //!     }
@@ -621,7 +621,7 @@ pub use teatro::system::Undeliverable;
 /// silo, which holds their hosts, and a method that starts it:
 ///
 /// ```
-/// use teatro::grain::{Grain, LocalHandle, Virtual};
+/// use teatro::grain::{Grain, Handle, Virtual};
 /// use teatro::messaging::NoReply;
 /// use teatro::placement::Anywhere;
 /// use teatro_silo::lifecycle::DrainConfig;
@@ -634,7 +634,7 @@ pub use teatro::system::Undeliverable;
 ///     fn add(number: u32) -> u32;
 /// }
 ///
-/// #[derive(Clone, Default, teatro::LocalDispatch)]
+/// #[derive(Clone, Default, teatro::Dispatch)]
 /// pub struct Counter(u32);
 ///
 /// impl Grain for Counter {
@@ -644,7 +644,7 @@ pub use teatro::system::Undeliverable;
 ///
 /// impl Virtual for Counter {}
 ///
-/// impl<C> LocalHandle<Add, C> for Counter {
+/// impl<C> Handle<Add, C> for Counter {
 ///     async fn handle(&mut self, Add { number }: Add, _: &mut C) -> Result<u32, NoReply> {
 ///         self.0 += number;
 ///         Ok(self.0)
@@ -771,7 +771,7 @@ pub use teatro::system::Undeliverable;
 /// # use teatro_silo::store::MemoryStores;
 /// # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
 /// # pub trait LampApi {}
-/// # #[derive(Clone, Default, teatro::LocalDispatch)]
+/// # #[derive(Clone, Default, teatro::Dispatch)]
 /// # pub struct Lamp;
 /// # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 /// # impl Virtual for Lamp {}
@@ -795,8 +795,8 @@ pub use teatro::system::Undeliverable;
 ///
 /// # Handlers
 ///
-/// Grains need [`LocalHandle`](teatro::grain::LocalHandle) and
-/// [`LocalQuery`](teatro::grain::LocalQuery), whatever the threads: the silo
+/// Grains need [`Handle`](teatro::grain::Handle) and
+/// [`Query`](teatro::grain::Query), whatever the threads: the silo
 /// makes their tasks, through [`MakesTask`](part::MakesTask). On a shared silo
 /// the grain must be `Send` and `Sync`, and what a handler holds while it waits
 /// `Send`. The compiler names the grain and the value where it is not.

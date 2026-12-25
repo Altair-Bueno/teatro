@@ -45,7 +45,7 @@
 //! # use async_nats::jetstream;
 //! # use bytes::Bytes;
 //! # use serde::{Deserialize, Serialize};
-//! # use teatro::grain::{Grain, LocalHandle, Virtual};
+//! # use teatro::grain::{Grain, Handle, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! # use teatro::system::directory::DirectoryApi;
@@ -74,14 +74,14 @@
 //! # trait OrderApi {
 //! #     fn add(n: u32) -> u32;
 //! # }
-//! # #[derive(Default, Clone, Serialize, Deserialize, teatro::LocalDispatch)]
+//! # #[derive(Default, Clone, Serialize, Deserialize, teatro::Dispatch)]
 //! # struct Order(u32);
 //! # impl Grain for Order {
 //! #     type Interface = OrderApi;
 //! #     type Error = NoReply;
 //! # }
 //! # impl Virtual for Order {}
-//! # impl<C> LocalHandle<Add, C> for Order {
+//! # impl<C> Handle<Add, C> for Order {
 //! #     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
 //! #         self.0 += add.n;
 //! #         Ok(self.0)
@@ -340,7 +340,7 @@ use bytes::Bytes;
 use duplicate::duplicate;
 use futures_util::future;
 use teatro::grain::Grain;
-use teatro::grain::LocalHandle;
+use teatro::grain::Handle;
 use teatro::grain::Pinned;
 use teatro::runtime::Fingerprint;
 use teatro::system::grain_link::Address;
@@ -382,7 +382,7 @@ const GROUP: &str = "holder";
 /// later how it fared.
 ///
 /// See [routing an interface over it](crate::grain_link#routing-an-interface-over-it).
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct NatsGrainLink {
     /// How frames and answers name this silo; `None` when its name is not one
     /// subject token.
@@ -623,7 +623,7 @@ impl NatsGrainLink {
     }
 }
 
-impl<S> LocalHandle<Listen<Bytes>, Cx<S, GrainLinkApi<Bytes, Peer>>> for NatsGrainLink
+impl<S> Handle<Listen<Bytes>, Cx<S, GrainLinkApi<Bytes, Peer>>> for NatsGrainLink
 where
     S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     <S as Silo>::Flavor: sealed::Departs<S>,
@@ -644,7 +644,7 @@ where
     }
 }
 
-impl<S> LocalHandle<Address<Bytes, Peer>, Cx<S, GrainLinkApi<Bytes, Peer>>> for NatsGrainLink
+impl<S> Handle<Address<Bytes, Peer>, Cx<S, GrainLinkApi<Bytes, Peer>>> for NatsGrainLink
 where
     S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     <S as Silo>::Flavor: sealed::Departs<S>,
@@ -749,7 +749,7 @@ where
     }
 }}
 
-impl<C> LocalHandle<Cease<Bytes>, C> for NatsGrainLink {
+impl<C> Handle<Cease<Bytes>, C> for NatsGrainLink {
     fn handle(
         &mut self,
         Cease { interface, key }: Cease<Bytes>,

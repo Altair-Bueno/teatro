@@ -18,10 +18,10 @@ use hashbrown::HashSet;
 use hashbrown::hash_map::Entry;
 use teatro::Activation as _;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::system::Frame;
@@ -793,7 +793,7 @@ struct Draining<K: Channels> {
 /// The credentials of a session expire on its shard's turns, not by a
 /// timer, and so does the plug's answer about them: no frame enters without a
 /// turn, which checks them first.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Sessions<S: Silo, B: 'static> {
     config: RouterConfig,
     /// The border the sessions are of, whose plugs they ask.
@@ -1832,7 +1832,7 @@ where
 macro_rules! handle {
     ($($message:ident$(<$k:ident>)? => |$turn:ident, $msg:ident| $body:block)*) => {
         $(
-            impl<S, B: 'static> LocalHandle<$message$(<$k<S>>)?, Cx<S, SessionsApi<ChannelsOf<S>, B>>> for Sessions<S, B>
+            impl<S, B: 'static> Handle<$message$(<$k<S>>)?, Cx<S, SessionsApi<ChannelsOf<S>, B>>> for Sessions<S, B>
             where
                 S: Border<B>,
                 <ChannelsOf<S> as Channels>::Sender<Answer>: Send,

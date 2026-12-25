@@ -22,11 +22,11 @@ use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Receives;
 use teatro::Virtual;
 use teatro::runtime::Also;
@@ -169,7 +169,7 @@ pub(crate) trait TillApi {
     fn add(_: Add);
 }
 
-#[derive(Debug, Default, Clone, teatro::LocalDispatch)]
+#[derive(Debug, Default, Clone, teatro::Dispatch)]
 pub(crate) struct Note;
 
 impl Grain for Note {
@@ -179,7 +179,7 @@ impl Grain for Note {
 
 impl Virtual for Note {}
 
-impl<B: Binding> LocalHandle<Add, Cx<Node<B>, NoteApi>> for Note {
+impl<B: Binding> Handle<Add, Cx<Node<B>, NoteApi>> for Note {
     fn handle(
         &mut self,
         Add(item): Add,
@@ -190,7 +190,7 @@ impl<B: Binding> LocalHandle<Add, Cx<Node<B>, NoteApi>> for Note {
     }
 }
 
-impl<B: Binding> LocalHandle<Occupy, Cx<Node<B>, NoteApi>> for Note {
+impl<B: Binding> Handle<Occupy, Cx<Node<B>, NoteApi>> for Note {
     async fn handle(
         &mut self,
         Occupy: Occupy,
@@ -201,7 +201,7 @@ impl<B: Binding> LocalHandle<Occupy, Cx<Node<B>, NoteApi>> for Note {
     }
 }
 
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub(crate) struct Till;
 
 impl Grain for Till {
@@ -211,7 +211,7 @@ impl Grain for Till {
 
 impl Pinned for Till {}
 
-impl<B: Binding> LocalHandle<Add, Cx<Node<B>, TillApi>> for Till {
+impl<B: Binding> Handle<Add, Cx<Node<B>, TillApi>> for Till {
     fn handle(
         &mut self,
         Add(item): Add,
@@ -223,7 +223,7 @@ impl<B: Binding> LocalHandle<Add, Cx<Node<B>, TillApi>> for Till {
 }
 
 /// A [`KitDirectory`] that tells the test of every lookup.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 #[dispatch(writes, reads(Renew, Advertise<Vec<u8>>))]
 pub(crate) struct Asking<B: Binding> {
     me: KitPeer,
@@ -246,10 +246,10 @@ impl<B: Binding> Grain for Asking<B> {
 
 impl<B: Binding> Pinned for Asking<B> {}
 
-impl<B, C> LocalHandle<Locate<Vec<u8>, KitPeer>, C> for Asking<B>
+impl<B, C> Handle<Locate<Vec<u8>, KitPeer>, C> for Asking<B>
 where
     B: Binding,
-    KitDirectory: LocalHandle<Locate<Vec<u8>, KitPeer>, C>,
+    KitDirectory: Handle<Locate<Vec<u8>, KitPeer>, C>,
 {
     fn handle(
         &mut self,
@@ -257,7 +257,7 @@ where
         cx: &mut C,
     ) -> impl Future<Output = Result<Located<KitPeer>, NoReply>> {
         let _test_gone = B::Channels::try_send(&self.asked, (self.me, locate.interface));
-        LocalHandle::handle(&mut self.directory, locate, cx)
+        Handle::handle(&mut self.directory, locate, cx)
     }
 }
 
@@ -268,17 +268,17 @@ duplicate! {
         [Claim<Vec<u8>, KitPeer>]    [Result<(), Claimed<KitPeer>>];
         [Release<Vec<u8>>]           [()];
     ]
-    impl<B, C> LocalHandle<message, C> for Asking<B>
+    impl<B, C> Handle<message, C> for Asking<B>
     where
         B: Binding,
-        KitDirectory: LocalHandle<message, C>,
+        KitDirectory: Handle<message, C>,
     {
         fn handle(
             &mut self,
             msg: message,
             cx: &mut C,
         ) -> impl Future<Output = Result<answer, NoReply>> {
-            LocalHandle::handle(&mut self.directory, msg, cx)
+            Handle::handle(&mut self.directory, msg, cx)
         }
     }
 }
@@ -289,17 +289,17 @@ duplicate! {
         [Renew]                 [Result<Term, Superseded>];
         [Advertise<Vec<u8>>]    [()];
     ]
-    impl<B, C> LocalQuery<message, C> for Asking<B>
+    impl<B, C> Query<message, C> for Asking<B>
     where
         B: Binding,
-        KitDirectory: LocalQuery<message, C>,
+        KitDirectory: Query<message, C>,
     {
         fn query(
             &self,
             msg: message,
             cx: &mut C,
         ) -> impl Future<Output = Result<answer, NoReply>> {
-            LocalQuery::query(&self.directory, msg, cx)
+            Query::query(&self.directory, msg, cx)
         }
     }
 }

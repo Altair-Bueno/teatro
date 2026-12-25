@@ -7,10 +7,10 @@ use core::time::Duration;
 use duplicate::duplicate;
 use futures_util::future::join;
 use teatro::Grain;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::system::Advertise;
 use teatro::system::Claim;
 use teatro::system::Claimed;
@@ -45,7 +45,7 @@ use crate::tuned_cluster;
 /// A silo's view of the suite's directory that serves its requests side by
 /// side, as one that asks a store over the network may: the answer to a claim
 /// comes `late`, and a release is served `late`, while others overtake it.
-#[derive(Debug, teatro::LocalDispatch)]
+#[derive(Debug, teatro::Dispatch)]
 #[dispatch(reads(
     Claim<Vec<u8>, KitPeer>,
     Release<Vec<u8>>,
@@ -83,11 +83,11 @@ duplicate! {
         [Locate<Vec<u8>, KitPeer>]  [Located<KitPeer>]              [Duration::ZERO]        [Duration::ZERO];
         [Leave]                     [()]                            [Duration::ZERO]        [Duration::ZERO];
     ]
-    impl<B: Binding> LocalQuery<message, Asking<B>> for SlowDirectory {
+    impl<B: Binding> Query<message, Asking<B>> for SlowDirectory {
         async fn query(&self, msg: message, cx: &mut Asking<B>) -> Result<answer, NoReply> {
             let binding = cx.silo().binding();
             binding.sleep(before).await;
-            let answered = LocalHandle::handle(&mut KitDirectory::new(self.me), msg, cx).await;
+            let answered = Handle::handle(&mut KitDirectory::new(self.me), msg, cx).await;
             binding.sleep(after).await;
             answered
         }
@@ -100,9 +100,9 @@ duplicate! {
         [Renew]                 [Result<Term, Superseded>];
         [Advertise<Vec<u8>>]    [()];
     ]
-    impl<B: Binding> LocalQuery<message, Asking<B>> for SlowDirectory {
+    impl<B: Binding> Query<message, Asking<B>> for SlowDirectory {
         async fn query(&self, msg: message, cx: &mut Asking<B>) -> Result<answer, NoReply> {
-            LocalQuery::query(&KitDirectory::new(self.me), msg, cx).await
+            Query::query(&KitDirectory::new(self.me), msg, cx).await
         }
     }
 }

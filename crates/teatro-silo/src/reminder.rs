@@ -27,13 +27,13 @@
 //! ```
 //! use core::time::Duration;
 //!
-//! use teatro::grain::{Grain, LocalHandle, Virtual};
+//! use teatro::grain::{Grain, Handle, Virtual};
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
-//! use teatro::system::reminder::{LocalSetReminder, ReminderName, Schedule, SetReminderApi};
+//! use teatro::system::reminder::{SetReminder, ReminderName, Schedule, SetReminderApi};
 //! use teatro::system::spawn::SpawnApi;
-//! use teatro::{Interfaces, LocalDispatch};
+//! use teatro::{Interfaces, Dispatch};
 //! use teatro_silo::lifecycle::Boot;
 //! use teatro_silo::silo::Client;
 //! use teatro_silo::clock::ClockApi;
@@ -67,7 +67,7 @@
 //!     fn water();
 //! }
 //!
-//! #[derive(Clone, Default, LocalDispatch, Interfaces)]
+//! #[derive(Clone, Default, Dispatch, Interfaces)]
 //! #[interfaces]
 //! pub struct Pot {
 //!     watered: u32,
@@ -80,7 +80,7 @@
 //!
 //! impl Virtual for Pot {}
 //!
-//! impl<C: LocalSetReminder<Self>> LocalHandle<Plant, C> for Pot {
+//! impl<C: SetReminder<Self>> Handle<Plant, C> for Pot {
 //!     async fn handle(&mut self, _: Plant, cx: &mut C) -> Result<(), NoReply> {
 //!         let hourly = Schedule::every(Duration::from_hours(1));
 //!         cx.remind(ReminderName::new("watering"), hourly, Water).await?;
@@ -88,7 +88,7 @@
 //!     }
 //! }
 //!
-//! impl<C> LocalHandle<Water, C> for Pot {
+//! impl<C> Handle<Water, C> for Pot {
 //!     async fn handle(&mut self, _: Water, _: &mut C) -> Result<(), NoReply> {
 //!         self.watered += 1;
 //!         Ok(())

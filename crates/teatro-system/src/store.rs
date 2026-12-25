@@ -16,14 +16,14 @@
 //! use std::convert::Infallible;
 //! use std::hash::Hash;
 //!
-//! use teatro::LocalDispatch;
+//! use teatro::Dispatch;
 //! use teatro::grain::{Activation, Grain, GrainId, GrainInterface};
-//! use teatro::grain::{LocalHandle, Pinned, Virtual};
+//! use teatro::grain::{Handle, Pinned, Virtual};
 //! use teatro::system::store::{Clear, Conflict, ETag, Load, Save, Saved, StoreApi};
 //!
 //! type Key<G> = GrainId<<G as Grain>::Interface>;
 //!
-//! #[derive(LocalDispatch)]
+//! #[derive(Dispatch)]
 //! pub struct Memory<G: Virtual> {
 //!     grains: HashMap<Key<G>, (G, ETag)>,
 //!     issued: u64,
@@ -36,7 +36,7 @@
 //!
 //! impl<G: Virtual> Pinned for Memory<G> {}
 //!
-//! impl<G, C> LocalHandle<Load<G>, C> for Memory<G>
+//! impl<G, C> Handle<Load<G>, C> for Memory<G>
 //! where
 //!     G: Virtual + Clone,
 //!     <G::Interface as GrainInterface>::Key: Hash,
@@ -47,7 +47,7 @@
 //!     }
 //! }
 //!
-//! impl<G, C> LocalHandle<Save<G>, C> for Memory<G>
+//! impl<G, C> Handle<Save<G>, C> for Memory<G>
 //! where
 //!     G: Virtual + Clone,
 //!     <G::Interface as GrainInterface>::Key: Hash,
@@ -68,7 +68,7 @@
 //!     }
 //! }
 //!
-//! impl<G, C> LocalHandle<Clear<G>, C> for Memory<G>
+//! impl<G, C> Handle<Clear<G>, C> for Memory<G>
 //! where
 //!     G: Virtual + Clone,
 //!     <G::Interface as GrainInterface>::Key: Hash,

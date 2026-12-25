@@ -9,7 +9,7 @@ use core::time::Duration;
 use hashbrown::HashMap;
 use teatro::Activation as _;
 use teatro::Grain;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -385,7 +385,7 @@ pub(crate) struct KitLease {
 /// its lease stops holding, as it leaves, lapses, runs out or is superseded
 /// by a silo of the same name. Lapses with time are noticed when the
 /// directory is next asked anything, [`Presences`] included.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub struct KitClaims {
     advertised: Vec<(KitPeer, Advertise<Vec<u8>>)>,
     claims: Vec<(Fingerprint, Vec<u8>, KitPeer, ClaimNumber)>,
@@ -657,7 +657,7 @@ impl KitClaims {
     }
 }
 
-impl<S: Silo> LocalHandle<Renew, Cx<S, KitClaimsApi>> for KitClaims {
+impl<S: Silo> Handle<Renew, Cx<S, KitClaimsApi>> for KitClaims {
     fn handle(
         &mut self,
         Renew { lease }: Renew,
@@ -681,7 +681,7 @@ impl<S: Silo> LocalHandle<Renew, Cx<S, KitClaimsApi>> for KitClaims {
     }
 }
 
-impl<S: Silo> LocalHandle<Leave, Cx<S, KitClaimsApi>> for KitClaims {
+impl<S: Silo> Handle<Leave, Cx<S, KitClaimsApi>> for KitClaims {
     fn handle(
         &mut self,
         _: Leave,
@@ -698,7 +698,7 @@ impl<S: Silo> LocalHandle<Leave, Cx<S, KitClaimsApi>> for KitClaims {
     }
 }
 
-impl<S: Silo> LocalHandle<Advertise<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims {
+impl<S: Silo> Handle<Advertise<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims {
     fn handle(
         &mut self,
         advert: Advertise<Vec<u8>>,
@@ -733,7 +733,7 @@ impl<S: Silo> LocalHandle<Advertise<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims
     }
 }
 
-impl<S: Silo> LocalHandle<Claim<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for KitClaims {
+impl<S: Silo> Handle<Claim<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for KitClaims {
     fn handle(
         &mut self,
         claim: Claim<Vec<u8>, KitPeer>,
@@ -750,7 +750,7 @@ impl<S: Silo> LocalHandle<Claim<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for KitC
     }
 }
 
-impl<S: Silo> LocalHandle<Release<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims {
+impl<S: Silo> Handle<Release<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims {
     fn handle(
         &mut self,
         release: Release<Vec<u8>>,
@@ -771,7 +771,7 @@ impl<S: Silo> LocalHandle<Release<Vec<u8>>, Cx<S, KitClaimsApi>> for KitClaims {
     }
 }
 
-impl<S: Silo> LocalHandle<Locate<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for KitClaims {
+impl<S: Silo> Handle<Locate<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for KitClaims {
     fn handle(
         &mut self,
         locate: Locate<Vec<u8>, KitPeer>,
@@ -790,7 +790,7 @@ impl<S: Silo> LocalHandle<Locate<Vec<u8>, KitPeer>, Cx<S, KitClaimsApi>> for Kit
     }
 }
 
-impl<C> LocalHandle<Outage, C> for KitClaims {
+impl<C> Handle<Outage, C> for KitClaims {
     fn handle(
         &mut self,
         Outage(down): Outage,
@@ -801,7 +801,7 @@ impl<C> LocalHandle<Outage, C> for KitClaims {
     }
 }
 
-impl<C> LocalHandle<Lapse, C> for KitClaims {
+impl<C> Handle<Lapse, C> for KitClaims {
     fn handle(
         &mut self,
         Lapse(asking): Lapse,
@@ -812,7 +812,7 @@ impl<C> LocalHandle<Lapse, C> for KitClaims {
     }
 }
 
-impl<C> LocalHandle<Hang, C> for KitClaims {
+impl<C> Handle<Hang, C> for KitClaims {
     fn handle(
         &mut self,
         Hang(asking): Hang,
@@ -823,7 +823,7 @@ impl<C> LocalHandle<Hang, C> for KitClaims {
     }
 }
 
-impl<C> LocalHandle<Hung, C> for KitClaims {
+impl<C> Handle<Hung, C> for KitClaims {
     fn handle(
         &mut self,
         Hung(asking, asked): Hung,
@@ -833,7 +833,7 @@ impl<C> LocalHandle<Hung, C> for KitClaims {
     }
 }
 
-impl<C> LocalHandle<HangFrom, C> for KitClaims {
+impl<C> Handle<HangFrom, C> for KitClaims {
     fn handle(
         &mut self,
         HangFrom(asking, asked): HangFrom,
@@ -844,7 +844,7 @@ impl<C> LocalHandle<HangFrom, C> for KitClaims {
     }
 }
 
-impl<C> LocalHandle<LapseThenHang, C> for KitClaims {
+impl<C> Handle<LapseThenHang, C> for KitClaims {
     fn handle(
         &mut self,
         LapseThenHang(asking): LapseThenHang,
@@ -856,7 +856,7 @@ impl<C> LocalHandle<LapseThenHang, C> for KitClaims {
     }
 }
 
-impl<C> LocalHandle<LapseUnheard, C> for KitClaims {
+impl<C> Handle<LapseUnheard, C> for KitClaims {
     fn handle(
         &mut self,
         LapseUnheard(asking): LapseUnheard,
@@ -868,7 +868,7 @@ impl<C> LocalHandle<LapseUnheard, C> for KitClaims {
     }
 }
 
-impl<C> LocalHandle<Unanswered, C> for KitClaims {
+impl<C> Handle<Unanswered, C> for KitClaims {
     fn handle(
         &mut self,
         Unanswered(asking): Unanswered,
@@ -882,7 +882,7 @@ impl<C> LocalHandle<Unanswered, C> for KitClaims {
     }
 }
 
-impl<C> LocalHandle<Sought, C> for KitClaims {
+impl<C> Handle<Sought, C> for KitClaims {
     fn handle(
         &mut self,
         Sought(key): Sought,
@@ -896,7 +896,7 @@ impl<C> LocalHandle<Sought, C> for KitClaims {
     }
 }
 
-impl<C> LocalHandle<Repeated, C> for KitClaims {
+impl<C> Handle<Repeated, C> for KitClaims {
     fn handle(
         &mut self,
         Repeated(asking): Repeated,
@@ -906,7 +906,7 @@ impl<C> LocalHandle<Repeated, C> for KitClaims {
     }
 }
 
-impl<C> LocalHandle<Advertises, C> for KitClaims {
+impl<C> Handle<Advertises, C> for KitClaims {
     fn handle(
         &mut self,
         Advertises(silo, interface): Advertises,
@@ -921,7 +921,7 @@ impl<C> LocalHandle<Advertises, C> for KitClaims {
     }
 }
 
-impl<C> LocalHandle<Renewals, C> for KitClaims {
+impl<C> Handle<Renewals, C> for KitClaims {
     fn handle(
         &mut self,
         Renewals(asking): Renewals,
@@ -932,7 +932,7 @@ impl<C> LocalHandle<Renewals, C> for KitClaims {
     }
 }
 
-impl<S: Silo> LocalHandle<Join, Cx<S, KitClaimsApi>> for KitClaims {
+impl<S: Silo> Handle<Join, Cx<S, KitClaimsApi>> for KitClaims {
     fn handle(
         &mut self,
         join: Join,
@@ -945,7 +945,7 @@ impl<S: Silo> LocalHandle<Join, Cx<S, KitClaimsApi>> for KitClaims {
     }
 }
 
-impl<S: Silo> LocalHandle<Holder, Cx<S, KitClaimsApi>> for KitClaims {
+impl<S: Silo> Handle<Holder, Cx<S, KitClaimsApi>> for KitClaims {
     fn handle(
         &mut self,
         Holder { interface, key }: Holder,
@@ -956,7 +956,7 @@ impl<S: Silo> LocalHandle<Holder, Cx<S, KitClaimsApi>> for KitClaims {
     }
 }
 
-impl<S: Silo> LocalHandle<Leases, Cx<S, KitClaimsApi>> for KitClaims {
+impl<S: Silo> Handle<Leases, Cx<S, KitClaimsApi>> for KitClaims {
     fn handle(
         &mut self,
         _: Leases,
@@ -972,7 +972,7 @@ impl<S: Silo> LocalHandle<Leases, Cx<S, KitClaimsApi>> for KitClaims {
     }
 }
 
-impl<S: Silo> LocalHandle<Presences, Cx<S, KitClaimsApi>> for KitClaims {
+impl<S: Silo> Handle<Presences, Cx<S, KitClaimsApi>> for KitClaims {
     fn handle(
         &mut self,
         Presences { after }: Presences,

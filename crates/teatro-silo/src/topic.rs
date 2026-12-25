@@ -29,13 +29,13 @@
 //! also be `Send` and `Sync`.
 //!
 //! ```
-//! # use teatro::LocalDispatch;
-//! # use teatro::grain::{Grain, LocalHandle, Virtual};
+//! # use teatro::Dispatch;
+//! # use teatro::grain::{Grain, Handle, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! use teatro::grain::Activation as _;
 //! use teatro::system::spawn::SpawnApi;
-//! use teatro::system::topic::{Delivery, LocalSubscriptions, Publish, Topic, TopicApi};
+//! use teatro::system::topic::{Delivery, Subscriptions, Publish, Topic, TopicApi};
 //! use teatro::system::topic::SubscribersApi;
 //! use teatro_silo::binding::LocalTask;
 //! use teatro_silo::cluster::Standalone;
@@ -83,7 +83,7 @@
 //!
 //! type ListenerCx = Cx<Node, ListenerApi>;
 //!
-//! #[derive(Clone, Default, LocalDispatch)]
+//! #[derive(Clone, Default, Dispatch)]
 //! struct Listener {
 //!     heard: Vec<u32>,
 //! }
@@ -95,16 +95,16 @@
 //!
 //! impl Virtual for Listener {}
 //!
-//! impl LocalHandle<Listen, ListenerCx> for Listener {
+//! impl Handle<Listen, ListenerCx> for Listener {
 //!     async fn handle(&mut self, Listen { stream }: Listen, cx: &mut ListenerCx) -> Result<(), NoReply> {
 //!         let me = cx.id().clone();
-//!         LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, 0)
+//!         Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(cx, &stream, &me, 0)
 //!             .await
 //!             .map_err(|_| NoReply)
 //!     }
 //! }
 //!
-//! impl LocalHandle<Heard, ListenerCx> for Listener {
+//! impl Handle<Heard, ListenerCx> for Listener {
 //!     async fn handle(&mut self, heard: Heard, _: &mut ListenerCx) -> Result<(), NoReply> {
 //!         self.heard.push(heard.item);
 //!         Ok(())

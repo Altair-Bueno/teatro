@@ -10,7 +10,7 @@ use async_nats::jetstream::stream::LastRawMessageErrorKind;
 use futures_util::StreamExt as _;
 use rstest::rstest;
 use teatro::Grain;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::system::Presence;
@@ -45,7 +45,7 @@ use crate::tally::Bump;
 ///
 /// Told of the silo in `holding` joining, it answers only once the test
 /// says so, or drops the sender it was handed.
-#[derive(Default, teatro::LocalDispatch)]
+#[derive(Default, teatro::Dispatch)]
 #[dispatch(writes)]
 pub(crate) struct Watcher {
     pub(crate) seen: Option<UnboundedSender<Presence<Peer>>>,
@@ -70,7 +70,7 @@ impl Grain for Watcher {
 
 impl Pinned for Watcher {}
 
-impl<C> LocalHandle<Publish<Silos<Peer>>, C> for Watcher {
+impl<C> Handle<Publish<Silos<Peer>>, C> for Watcher {
     fn handle(
         &mut self,
         Publish(presence): Publish<Silos<Peer>>,

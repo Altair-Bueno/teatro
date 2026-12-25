@@ -11,7 +11,7 @@ use core::num::NonZeroUsize;
 use derive_where::derive_where;
 use teatro::Grain;
 use teatro::GrainInterface;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::BlockingApi;
 use teatro::system::LogApi;
 use teatro::system::ScanApi;
@@ -194,8 +194,7 @@ impl<G: teatro::Virtual, P: Scans<G, Scanner: Grain>, S: Silo> ScannerJob<G, P, 
     /// scanner is `Send` and `Sync`, and what its handlers hold is `Send`.
     pub fn run(self) -> impl Future<Output = ()> + 'static
     where
-        P::Scanner:
-            teatro::Pinned + LocalDispatch<Cx<S, Of<P::Scanner>>, Responder<S, Of<P::Scanner>>>,
+        P::Scanner: teatro::Pinned + Dispatch<Cx<S, Of<P::Scanner>>, Responder<S, Of<P::Scanner>>>,
     {
         self.0.run()
     }
@@ -205,7 +204,7 @@ impl<G, P, S> Job<Local> for ScannerJob<G, P, S>
 where
     G: teatro::Virtual,
     P: Scans<G, Scanner: Grain> + 'static,
-    P::Scanner: teatro::Pinned + LocalDispatch<Cx<S, Of<P::Scanner>>, Responder<S, Of<P::Scanner>>>,
+    P::Scanner: teatro::Pinned + Dispatch<Cx<S, Of<P::Scanner>>, Responder<S, Of<P::Scanner>>>,
     S: Silo,
 {
     type Output = ();

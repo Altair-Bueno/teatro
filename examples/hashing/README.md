@@ -94,7 +94,7 @@ Run each with `--release`.
   timeout, 30 s by default, and get no reply: the program ends with
   `Error: NoReply`.
 - **A query on the virtual grain**: mark `digest` of `VirtualHasherApi` with
-  `#[query]`, and implement `LocalQuery` instead of `LocalHandle` for
+  `#[query]`, and implement `Query` instead of `Handle` for
   `VirtualHasher` (`async fn query(&self, ..)`). Queries of one grain run alongside each
   other, so it is now as fast as the stateless grains.
 - **Hash on the worker threads**: replace the body of `hash_aside` with

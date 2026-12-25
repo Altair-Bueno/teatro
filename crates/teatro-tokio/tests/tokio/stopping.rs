@@ -11,10 +11,10 @@ use std::sync::mpsc::Sender;
 use futures_util::future::join_all;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Refusal;
 use teatro::Virtual;
@@ -54,7 +54,7 @@ trait GuestApi {
     fn greet();
 }
 
-#[derive(Default, LocalDispatch)]
+#[derive(Default, Dispatch)]
 struct Guest {
     kept: Vec<Trace>,
 }
@@ -73,7 +73,7 @@ impl Grain for Guest {
 
 impl Virtual for Guest {}
 
-impl<C> LocalHandle<Keep, C> for Guest {
+impl<C> Handle<Keep, C> for Guest {
     fn handle(
         &mut self,
         Keep { trace }: Keep,
@@ -84,7 +84,7 @@ impl<C> LocalHandle<Keep, C> for Guest {
     }
 }
 
-impl<C> LocalHandle<Linger, C> for Guest {
+impl<C> Handle<Linger, C> for Guest {
     fn handle(
         &mut self,
         Linger { began }: Linger,
@@ -95,7 +95,7 @@ impl<C> LocalHandle<Linger, C> for Guest {
     }
 }
 
-impl<C> LocalHandle<Greet, C> for Guest {
+impl<C> Handle<Greet, C> for Guest {
     fn handle(&mut self, Greet: Greet, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }

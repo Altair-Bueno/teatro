@@ -9,7 +9,7 @@ use core::future::ready;
 use derive_where::derive_where;
 use teatro::Grain;
 use teatro::GrainInterface;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Pinned;
 use teatro::Virtual;
 use teatro::system::Clear;
@@ -45,7 +45,7 @@ use crate::reminders::lookouts::KitScanner;
 /// [`UNSAVABLE`] and clear of [`UNCLEARABLE`] conflicts. The second save of
 /// [`RELAPSING`] conflicts too, and its second load fails.
 #[derive_where(Default)]
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct KitStore<G> {
     pub(crate) grains: BTreeMap<u32, (G, ETag)>,
     pub(crate) issued: u64,
@@ -67,7 +67,7 @@ impl<G: Virtual> Grain for KitStore<G> {
 
 impl<G: Virtual> Pinned for KitStore<G> {}
 
-impl<G, C> LocalHandle<Load<G>, C> for KitStore<G>
+impl<G, C> Handle<Load<G>, C> for KitStore<G>
 where
     G: Virtual<Interface: GrainInterface<Key = u32>> + Clone,
     C: teatro::Activation<Interface = StoreApi<G>>,
@@ -93,7 +93,7 @@ where
     }
 }
 
-impl<G, C> LocalHandle<Save<G>, C> for KitStore<G>
+impl<G, C> Handle<Save<G>, C> for KitStore<G>
 where
     G: Virtual<Interface: GrainInterface<Key = u32>> + Clone,
     C: teatro::Activation<Interface = StoreApi<G>>,
@@ -126,7 +126,7 @@ where
     }
 }
 
-impl<G, C> LocalHandle<Clear<G>, C> for KitStore<G>
+impl<G, C> Handle<Clear<G>, C> for KitStore<G>
 where
     G: Virtual<Interface: GrainInterface<Key = u32>> + Clone,
     C: teatro::Activation<Interface = StoreApi<G>>,
@@ -171,7 +171,7 @@ impl<G: Virtual> Scans<G> for LastingStores {
 /// The store of the counters' reminder grains: a [`MemoryStore`] whose saves
 /// of the reminders of counter [`HELD`] wait at its [`SaveGate`], when it has
 /// one.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct HeldTables<B: Binding> {
     pub(crate) store: MemoryStore<CounterTables>,
     pub(crate) gate: Option<SaveGate<B>>,
@@ -192,7 +192,7 @@ impl<B: Binding> Grain for HeldTables<B> {
 
 impl<B: Binding> Pinned for HeldTables<B> {}
 
-impl<B, C> LocalHandle<Load<CounterTables>, C> for HeldTables<B>
+impl<B, C> Handle<Load<CounterTables>, C> for HeldTables<B>
 where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<CounterTables>>,
@@ -202,11 +202,11 @@ where
         load: Load<CounterTables>,
         cx: &mut C,
     ) -> impl Future<Output = Result<Option<(CounterTables, ETag)>, Infallible>> {
-        LocalHandle::handle(&mut self.store, load, cx)
+        Handle::handle(&mut self.store, load, cx)
     }
 }
 
-impl<B, C> LocalHandle<Clear<CounterTables>, C> for HeldTables<B>
+impl<B, C> Handle<Clear<CounterTables>, C> for HeldTables<B>
 where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<CounterTables>>,
@@ -216,11 +216,11 @@ where
         clear: Clear<CounterTables>,
         cx: &mut C,
     ) -> impl Future<Output = Result<Result<(), Conflict>, Infallible>> {
-        LocalHandle::handle(&mut self.store, clear, cx)
+        Handle::handle(&mut self.store, clear, cx)
     }
 }
 
-impl<B, C> LocalHandle<Save<CounterTables>, C> for HeldTables<B>
+impl<B, C> Handle<Save<CounterTables>, C> for HeldTables<B>
 where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<CounterTables>>,
@@ -237,7 +237,7 @@ where
             let _test_gone = B::Channels::try_send(&gate.entered, key);
             let _released_or_gone = B::Channels::recv(&mut gate.release).await;
         }
-        LocalHandle::handle(&mut self.store, save, cx).await
+        Handle::handle(&mut self.store, save, cx).await
     }
 }
 
@@ -279,7 +279,7 @@ pub(crate) fn save_gate<B: Binding>() -> (SaveGate<B>, Gated<B>) {
 /// The counters' store of the suite's cluster: a [`KitStore`] whose saves
 /// of counter [`HELD`] counting above zero, its clears, and loads of counter
 /// [`STARTING`], wait at its [`SaveGate`], when it has one.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct HeldStore<B: Binding> {
     store: KitStore<Counter>,
     gate: Option<SaveGate<B>>,
@@ -311,7 +311,7 @@ impl<B: Binding> Grain for HeldStore<B> {
 
 impl<B: Binding> Pinned for HeldStore<B> {}
 
-impl<B, C> LocalHandle<Load<Counter>, C> for HeldStore<B>
+impl<B, C> Handle<Load<Counter>, C> for HeldStore<B>
 where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<Counter>>,
@@ -332,7 +332,7 @@ where
     }
 }
 
-impl<B, C> LocalHandle<Save<Counter>, C> for HeldStore<B>
+impl<B, C> Handle<Save<Counter>, C> for HeldStore<B>
 where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<Counter>>,
@@ -350,7 +350,7 @@ where
     }
 }
 
-impl<B, C> LocalHandle<Clear<Counter>, C> for HeldStore<B>
+impl<B, C> Handle<Clear<Counter>, C> for HeldStore<B>
 where
     B: Binding,
     C: teatro::Activation<Interface = StoreApi<Counter>>,

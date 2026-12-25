@@ -13,7 +13,7 @@ use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use teatro::Activation as _;
 use teatro::Grain;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Pinned;
 use teatro::system::Fate;
 use teatro::system::Kind;
@@ -68,7 +68,7 @@ type Waiting = (KitPeer, KitFrame, Duration);
 
 /// A [`KitLink`] with few [`Slots`]. Its turn only queues the frame for a
 /// task of its own, which waits for a slot.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub(crate) struct BoundedLink<B: Binding> {
     link: KitLink<B>,
     slots: Slots,
@@ -92,8 +92,7 @@ impl<B: Binding> Grain for BoundedLink<B> {
 
 impl<B: Binding> Pinned for BoundedLink<B> {}
 
-impl<B, S> LocalHandle<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>>
-    for BoundedLink<B>
+impl<B, S> Handle<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for BoundedLink<B>
 where
     B: Binding + SpawnLocal,
     S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,

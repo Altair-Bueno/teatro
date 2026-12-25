@@ -34,7 +34,7 @@ use core::time::Duration;
 use teatro::grain::GrainInterface;
 use teatro::grain::Message;
 use teatro::persistence::ChannelId;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::log::Append;
 use teatro::system::log::ForgetEntries;
 use teatro::system::log::Identify;
@@ -99,7 +99,7 @@ type Request = <LogApi as GrainInterface>::Request;
 /// One turn of the log: `None` if it failed or did not answer.
 async fn ask<L, M>(log: &mut L, msg: M) -> Option<M::Reply>
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
     M: Message<Reply: Send>,
     Request: From<M>,
@@ -139,7 +139,7 @@ fn message(line: &Line, payload: &[u8]) -> Unsettled {
 
 async fn append<L>(log: &mut L, messages: Vec<Unsettled>) -> Option<u64>
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     ask(log, Append { messages }).await.expect("append")
@@ -154,7 +154,7 @@ async fn read_some<L>(
     bytes: usize,
 ) -> Vec<Logged>
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let read = Read {
@@ -169,7 +169,7 @@ where
 /// Position and payload of every entry of `line`.
 async fn read_all<L>(log: &mut L, line: &Line) -> Vec<(u64, Vec<u8>)>
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     read_some(log, line, 0, 1000, usize::MAX)
@@ -181,7 +181,7 @@ where
 
 async fn forget<L>(log: &mut L, line: &Line, positions: RangeInclusive<u64>)
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let forget = ForgetEntries {
@@ -193,7 +193,7 @@ where
 
 async fn page<L>(log: &mut L, after: Option<Line>, limit: usize) -> LinePage
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let limit = NonZeroUsize::new(limit).unwrap();
@@ -205,7 +205,7 @@ where
 /// next is asked for, if `forgetting`. A line may be named more than once.
 async fn listing<L>(log: &mut L, limit: usize, forgetting: bool) -> Vec<Waiting>
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     // Far more pages than the few lines of a scenario need, empty ones
@@ -255,7 +255,7 @@ fn logged(position: u64, message: &Unsettled) -> Logged {
 /// Every entry of `line`, whole.
 async fn entries_of<L>(log: &mut L, line: &Line) -> Vec<Logged>
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     read_some(log, line, 0, 1000, usize::MAX).await
@@ -263,7 +263,7 @@ where
 
 async fn identify<L>(log: &mut L) -> Identity
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     ask(log, Identify).await.expect("identify")
@@ -273,7 +273,7 @@ where
 /// expire, those of each line in order.
 pub async fn entries_are_read_back_as_they_were_appended<L>(mut open: impl AsyncFnMut() -> L)
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let mut log = open().await;
@@ -313,7 +313,7 @@ where
 /// An append without messages answers `None` and stores nothing.
 pub async fn an_append_of_nothing_stores_nothing<L>(mut open: impl AsyncFnMut() -> L)
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let mut log = open().await;
@@ -327,7 +327,7 @@ where
 pub async fn a_read_stops_at_its_limits_but_reads_the_first_entry_however_large<L>(
     mut open: impl AsyncFnMut() -> L,
 ) where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let mut log = open().await;
@@ -361,7 +361,7 @@ pub async fn a_read_stops_at_its_limits_but_reads_the_first_entry_however_large<
 pub async fn forgetting_drops_the_positions_of_one_line_and_repeats_harmlessly<L>(
     mut open: impl AsyncFnMut() -> L,
 ) where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let mut log = open().await;
@@ -396,7 +396,7 @@ pub async fn forgetting_drops_the_positions_of_one_line_and_repeats_harmlessly<L
 pub async fn entries_that_were_not_forgotten_are_there_after_a_reopening<L>(
     mut open: impl AsyncFnMut() -> L,
 ) where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let mut log = open().await;
@@ -440,7 +440,7 @@ pub async fn entries_that_were_not_forgotten_are_there_after_a_reopening<L>(
 pub async fn pages_of_lines_miss_none_when_their_last_one_is_forgotten<L>(
     mut open: impl AsyncFnMut() -> L,
 ) where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let mut log = open().await;
@@ -475,7 +475,7 @@ pub async fn pages_of_lines_miss_none_when_their_last_one_is_forgotten<L>(
 pub async fn no_position_is_used_twice_after_all_were_forgotten_and_the_log_reopened<L>(
     mut open: impl AsyncFnMut() -> L,
 ) where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let lamp = line(b"lamp");
@@ -501,7 +501,7 @@ pub async fn no_position_is_used_twice_after_all_were_forgotten_and_the_log_reop
 pub async fn the_newest_position_outlives_its_entry_and_a_reopening<L>(
     mut open: impl AsyncFnMut() -> L,
 ) where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let lamp = line(b"lamp");
@@ -524,7 +524,7 @@ pub async fn the_newest_position_outlives_its_entry_and_a_reopening<L>(
 /// opened again.
 pub async fn the_identity_stays_over_a_reopening<L>(mut open: impl AsyncFnMut() -> L)
 where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let mut log = open().await;
@@ -542,7 +542,7 @@ pub async fn a_renewed_log_fails_everything_until_it_is_asked_which_it_is<L>(
     mut open: impl AsyncFnMut() -> L,
     mut renew: impl AsyncFnMut(&mut L),
 ) where
-    L: LocalDispatch<(), Slot>,
+    L: Dispatch<(), Slot>,
     L::Mailbox: From<Request>,
 {
     let (lamp, door) = (line(b"lamp"), line(b"door"));

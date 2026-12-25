@@ -86,8 +86,8 @@ pub(crate) fn derive(input: &DeriveInput) -> syn::Result<TokenStream> {
 /// its query handler.
 fn adapters(input: &DeriveInput, parts: &Parts<'_>) -> TokenStream {
     let Parts { krate, reads, .. } = parts;
-    let handle = quote!(#krate::grain::LocalHandle);
-    let query = quote!(#krate::grain::LocalQuery);
+    let handle = quote!(#krate::grain::Handle);
+    let query = quote!(#krate::grain::Query);
     let cx = args::fresh("X", &input.generics);
     let (_, params, _) = input.generics.split_for_impl();
     let grain = &input.ident;
@@ -200,9 +200,9 @@ impl<'a> Parts<'a> {
         reads: Vec<Type>,
     ) -> Self {
         let runtime = quote!(#krate::runtime);
-        let dispatch = quote!(#runtime::LocalDispatch);
-        let serve = quote!(#runtime::LocalServe);
-        let query = quote!(#krate::grain::LocalQuery);
+        let dispatch = quote!(#runtime::Dispatch);
+        let serve = quote!(#runtime::Serve);
+        let query = quote!(#krate::grain::Query);
         let mut generics = input.generics.clone();
         let cx = args::fresh("C", &generics);
         generics.params.push(parse_quote!(#cx));

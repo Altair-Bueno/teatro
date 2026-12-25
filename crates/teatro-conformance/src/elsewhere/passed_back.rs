@@ -190,7 +190,7 @@ impl<B: Binding + SpawnLocal + Clone> Parting<B> {
                 }
                 Sent::Outcome => {
                     let shop = GrainId::<ShelfApi>::new(HERE);
-                    let called = LocalCallInto::<ShelfApi, Stow, StallApi, Stowed>::call_into(
+                    let called = CallInto::<ShelfApi, Stow, StallApi, Stowed>::call_into(
                         &mut client,
                         &shop,
                         Stow(ITEM),

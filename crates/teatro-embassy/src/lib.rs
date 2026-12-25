@@ -15,8 +15,8 @@
 //! - **Nothing is `Send`.** The binding counts references with
 //!   [`Rc`](alloc::rc::Rc) and uses no atomics: the silo, its clients and the
 //!   driving task stay on one executor. Grains implement
-//!   [`LocalDispatch`](teatro::runtime::LocalDispatch) and
-//!   [`local`](teatro_silo::local) hosts them.
+//!   [`Dispatch`](teatro::runtime::Dispatch) and [`local`](teatro_silo::local)
+//!   hosts them.
 //! - **Work that holds its thread runs in place.** There is no other thread for
 //!   what grains hand to
 //!   [`blocking`](teatro::messaging#work-that-holds-its-thread), so until it is
@@ -35,10 +35,10 @@
 //!
 //! ```no_run
 //! use embassy_executor::Spawner;
-//! use teatro::LocalDispatch;
+//! use teatro::Dispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::LocalHandle;
-//! use teatro::grain::LocalQuery;
+//! use teatro::grain::Handle;
+//! use teatro::grain::Query;
 //! use teatro::grain::Virtual;
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
@@ -67,7 +67,7 @@
 //!     fn lit() -> bool;
 //! }
 //!
-//! #[derive(Clone, Default, LocalDispatch)]
+//! #[derive(Clone, Default, Dispatch)]
 //! pub struct Lamp(bool);
 //!
 //! impl Grain for Lamp {
@@ -77,14 +77,14 @@
 //!
 //! impl Virtual for Lamp {}
 //!
-//! impl<C> LocalHandle<Switch, C> for Lamp {
+//! impl<C> Handle<Switch, C> for Lamp {
 //!     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
 //!         self.0 = on;
 //!         Ok(())
 //!     }
 //! }
 //!
-//! impl<C> LocalQuery<Lit, C> for Lamp {
+//! impl<C> Query<Lit, C> for Lamp {
 //!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
 //!         Ok(self.0)
 //!     }
@@ -220,7 +220,7 @@
 //! and spawner mailboxes, therefore make senders wait once `N` are queued,
 //! and hand their messages back if no room comes before the response
 //! timeout. The outcome of a call made with
-//! [`LocalCallInto`](teatro::LocalCallInto) has no sender that could wait: once the spawner's mailbox is full, `N`
+//! [`CallInto`](teatro::CallInto) has no sender that could wait: once the spawner's mailbox is full, `N`
 //! more wait beside it, and the silo gives up
 //! [further ones](teatro_silo::Silo::undelivered). Calls from other silos
 //! beyond the `N` that the mailbox of the silo's ingress holds are refused at

@@ -18,8 +18,8 @@ use futures_util::future::join;
 use futures_util::future::join_all;
 use futures_util::future::select;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::GrainId;
-use teatro::LocalCallInto;
 use teatro::Outcome;
 use teatro::Refusal;
 use teatro::runtime::Fingerprint;
@@ -182,7 +182,7 @@ pub async fn calls_to_a_full_grain_are_told_so<H: Harness>(binding: H::Binding) 
         let into = async {
             let mut from = client;
             let asker = GrainId::new(key);
-            LocalCallInto::<CounterApi, Expiring, CounterApi, Reported>::call_into(
+            CallInto::<CounterApi, Expiring, CounterApi, Reported>::call_into(
                 &mut from, &grain, Expiring, &asker, key,
             )
             .await
@@ -645,7 +645,7 @@ pub async fn calls_tell_how_long_their_caller_waits<H: Harness>(binding: H::Bind
 
     let mut from = client;
     let (to, reply_to) = (GrainId::new(into), GrainId::new(into));
-    let called = LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
+    let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from, &to, Get, &reply_to, into,
     );
     let met = meet_call(&binding, &mut right, Some(Ok(())));

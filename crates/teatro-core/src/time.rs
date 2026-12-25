@@ -4,7 +4,7 @@
 //! message, so it costs a function call and does not wait.
 //!
 //! ```
-//! # use teatro::LocalDispatch;
+//! # use teatro::Dispatch;
 //! # use teatro::grain::{Grain, Virtual};
 //! # use teatro::placement::Anywhere;
 //! # #[teatro::interface(name = "doc.door", version = 1, key = u8, placement = Anywhere)]
@@ -15,16 +15,16 @@
 //! # impl Virtual for Door {}
 //! use std::time::SystemTime;
 //!
-//! use teatro::grain::LocalHandle;
+//! use teatro::grain::Handle;
 //! use teatro::messaging::NoReply;
 //! use teatro::time::Clock;
 //!
-//! #[derive(Default, LocalDispatch)]
+//! #[derive(Default, Dispatch)]
 //! pub struct Door {
 //!     opened: Option<SystemTime>,
 //! }
 //!
-//! impl<C: Clock<Instant = SystemTime>> LocalHandle<Open, C> for Door {
+//! impl<C: Clock<Instant = SystemTime>> Handle<Open, C> for Door {
 //!     async fn handle(&mut self, _: Open, cx: &mut C) -> Result<(), NoReply> {
 //!         self.opened = Some(cx.now());
 //!         Ok(())

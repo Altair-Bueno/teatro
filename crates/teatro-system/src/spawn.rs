@@ -21,8 +21,8 @@
 //! ```
 //! use core::marker::PhantomData;
 //!
-//! use teatro::LocalDispatch;
-//! use teatro::grain::{Grain, LocalHandle, Pinned};
+//! use teatro::Dispatch;
+//! use teatro::grain::{Grain, Handle, Pinned};
 //! use teatro::messaging::NoReply;
 //! use teatro::system::spawn::{Spawn, SpawnApi};
 //!
@@ -33,7 +33,7 @@
 //!     fn start(&mut self, task: F) -> impl Future<Output = bool>;
 //! }
 //!
-//! #[derive(LocalDispatch)]
+//! #[derive(Dispatch)]
 //! pub struct Spawner<E, F>(E, PhantomData<fn(F)>);
 //!
 //! impl<E: Executor<F>, F: Future<Output = ()> + 'static> Grain for Spawner<E, F> {
@@ -43,7 +43,7 @@
 //!
 //! impl<E: Executor<F>, F: Future<Output = ()> + 'static> Pinned for Spawner<E, F> {}
 //!
-//! impl<E, F, C> LocalHandle<Spawn<F>, C> for Spawner<E, F>
+//! impl<E, F, C> Handle<Spawn<F>, C> for Spawner<E, F>
 //! where
 //!     E: Executor<F>,
 //!     F: Future<Output = ()> + 'static,

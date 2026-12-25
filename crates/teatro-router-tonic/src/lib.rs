@@ -23,9 +23,9 @@
 //!
 //! use serde::Deserialize;
 //! use serde::Serialize;
-//! use teatro::LocalDispatch;
+//! use teatro::Dispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::LocalHandle;
+//! use teatro::grain::Handle;
 //! use teatro::grain::Virtual;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
@@ -82,7 +82,7 @@
 //!     fn add(n: u32) -> u32;
 //! }
 //!
-//! #[derive(Clone, Default, LocalDispatch)]
+//! #[derive(Clone, Default, Dispatch)]
 //! struct Counter {
 //!     total: u32,
 //! }
@@ -94,7 +94,7 @@
 //!
 //! impl Virtual for Counter {}
 //!
-//! impl<C> LocalHandle<Add, C> for Counter {
+//! impl<C> Handle<Add, C> for Counter {
 //!     async fn handle(&mut self, add: Add, _: &mut C) -> Result<u32, NoReply> {
 //!         self.total += add.n;
 //!         Ok(self.total)
@@ -220,7 +220,7 @@
 //!
 //! The reply to a call comes in the answer to its own request, so the border
 //! opens no connection to a peer, whatever address the peer names. So does the
-//! outcome of a [`call_into`](teatro::messaging::LocalCallInto): the router
+//! outcome of a [`call_into`](teatro::messaging::CallInto): the router
 //! takes such a message as a call, for which it needs a grant to
 //! [call](teatro_router::authorize::Grant::call), and never learns where the outcome goes.
 //!

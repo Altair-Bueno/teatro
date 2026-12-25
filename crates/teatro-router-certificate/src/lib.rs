@@ -198,11 +198,11 @@ use core::time::Duration;
 use derive_where::derive_where;
 use hashbrown::HashSet;
 use teatro::Clock;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalDispatch;
-use teatro::LocalQuery;
 use teatro::Pinned;
+use teatro::Query;
 use teatro_router::authenticate::Attributes;
 use teatro_router::authenticate::Authenticate;
 use teatro_router::authenticate::AuthenticateApi;
@@ -250,7 +250,7 @@ pub struct CertificateAuthenticatorConfig {
 /// time since the Unix epoch. The [crate page](crate) says what a peer must
 /// present and what it may then do.
 #[derive_where(Debug, Clone, Default, PartialEq, Eq)]
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 pub struct CertificateAuthenticator<B> {
     config: CertificateAuthenticatorConfig,
     border: PhantomData<fn() -> B>,
@@ -316,8 +316,7 @@ impl<B> CertificateAuthenticator<B> {
     }
 }
 
-impl<S, B: 'static> LocalQuery<Authenticate, Cx<S, AuthenticateApi<B>>>
-    for CertificateAuthenticator<B>
+impl<S, B: 'static> Query<Authenticate, Cx<S, AuthenticateApi<B>>> for CertificateAuthenticator<B>
 where
     S: Silo + Route<AttributesApi<B>> + Clock<Instant: Into<Duration>>,
 {

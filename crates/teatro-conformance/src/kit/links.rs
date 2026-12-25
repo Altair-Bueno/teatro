@@ -10,10 +10,10 @@ use derive_where::derive_where;
 use duplicate::duplicate;
 use teatro::Activation as _;
 use teatro::Grain;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::system::Fate;
 use teatro::system::Frame;
 use teatro::system::Kind;
@@ -72,7 +72,7 @@ pub struct SpawnGate<B: Binding> {
 /// The spawner of the suite's cluster silos: it starts each task it is
 /// handed on the binding, holding the next one, without starting any
 /// other meanwhile, each time its [`SpawnGate`] asks it to.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct HeldSpawner<B: Binding> {
     gate: Option<SpawnGate<B>>,
 }
@@ -100,8 +100,7 @@ impl<B: Binding> Grain for HeldSpawner<B> {
 
 impl<B: Binding> Pinned for HeldSpawner<B> {}
 
-impl<B, S> LocalHandle<teatro::system::Spawn<LocalTask>, Cx<S, SpawnApi<LocalTask>>>
-    for HeldSpawner<B>
+impl<B, S> Handle<teatro::system::Spawn<LocalTask>, Cx<S, SpawnApi<LocalTask>>> for HeldSpawner<B>
 where
     B: Binding + SpawnLocal,
     S: Silo<Binding = B>,
@@ -148,7 +147,7 @@ pub type KitHold<B> = <<B as Binding>::Channels as Channels>::Sender<KitDecision
 /// A silo's links to its peers: each frame goes straight into the channel
 /// its peer's reader task drains, and the link settles it once the reader
 /// tells whether the peer took it.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct KitLink<B: Binding> {
     pub(crate) me: KitPeer,
     pub(crate) peers: Vec<(KitPeer, KitFrames<B>)>,
@@ -297,7 +296,7 @@ duplicate! {
     }
 }
 
-impl<B, S> LocalHandle<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for KitLink<B>
+impl<B, S> Handle<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for KitLink<B>
 where
     B: Binding,
     S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
@@ -353,7 +352,7 @@ pub(crate) struct Held<B: Binding> {
 
 /// A [`KitLink`] that holds any number of calls and one-way frames at once,
 /// each until the test decides whether it takes it.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 #[dispatch(reads)]
 pub(crate) struct WideLink<B: Binding> {
     pub(crate) link: KitLink<B>,
@@ -367,7 +366,7 @@ impl<B: Binding> Grain for WideLink<B> {
 
 impl<B: Binding> Pinned for WideLink<B> {}
 
-impl<B, S> LocalQuery<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for WideLink<B>
+impl<B, S> Query<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for WideLink<B>
 where
     B: Binding,
     S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
@@ -391,13 +390,13 @@ where
             }
         }
         let mut link = KitLink::<B>::new(self.link.me, self.link.peers.clone());
-        LocalHandle::handle(&mut link, Transmit(frame), cx).await
+        Handle::handle(&mut link, Transmit(frame), cx).await
     }
 }
 
 /// A [`KitLink`] that passes each one-way frame on to its peer and then fails
 /// its turn, so that its silo never hears whether it took the frame.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub(crate) struct FailingLink<B: Binding> {
     pub(crate) link: KitLink<B>,
     /// Told of each one-way frame the link is handed.
@@ -411,8 +410,7 @@ impl<B: Binding> Grain for FailingLink<B> {
 
 impl<B: Binding> Pinned for FailingLink<B> {}
 
-impl<B, S> LocalHandle<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>>
-    for FailingLink<B>
+impl<B, S> Handle<Transmit<Vec<u8>, KitPeer>, Cx<S, LinkApi<Vec<u8>, KitPeer>>> for FailingLink<B>
 where
     B: Binding,
     S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
@@ -427,7 +425,7 @@ where
         if one_way {
             let _test_gone = B::Channels::try_send(&self.seen, ());
         }
-        match LocalHandle::handle(&mut self.link, Transmit(frame), cx).await {
+        match Handle::handle(&mut self.link, Transmit(frame), cx).await {
             Ok(Ok(())) if one_way => Err(NoReply),
             Ok(answer) => Ok(answer),
         }

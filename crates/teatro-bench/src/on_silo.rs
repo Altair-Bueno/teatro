@@ -19,19 +19,19 @@ use core::time::Duration;
 use teatro::Activated;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Caller;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
-use teatro::LocalCaller;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalMessenger;
-use teatro::LocalQuery;
 use teatro::Message;
+use teatro::Messenger;
 use teatro::NoReply;
 use teatro::Outcome;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Stateless;
 use teatro::Virtual;
 use teatro::Worker;
@@ -188,7 +188,7 @@ pub trait DriverApi {
     fn drive(_: Drive);
 }
 
-#[derive(Debug, Default, Clone, LocalDispatch)]
+#[derive(Debug, Default, Clone, Dispatch)]
 pub struct Counter {
     count: u64,
 }
@@ -200,7 +200,7 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
-#[derive(Debug, Default, LocalDispatch)]
+#[derive(Debug, Default, Dispatch)]
 pub struct Fixed {
     count: u64,
 }
@@ -214,14 +214,14 @@ impl Pinned for Fixed {}
 
 macro_rules! counter_turns {
     ($grain:ty, $error:ty) => {
-        impl<C> LocalHandle<Poke, C> for $grain {
+        impl<C> Handle<Poke, C> for $grain {
             fn handle(&mut self, _: Poke, _: &mut C) -> impl Future<Output = Result<(), $error>> {
                 self.count += 1;
                 ready(Ok(()))
             }
         }
 
-        impl<C> LocalHandle<Ping, C> for $grain {
+        impl<C> Handle<Ping, C> for $grain {
             fn handle(
                 &mut self,
                 Ping(n): Ping,
@@ -232,7 +232,7 @@ macro_rules! counter_turns {
             }
         }
 
-        impl<C> LocalHandle<Pause, C> for $grain {
+        impl<C> Handle<Pause, C> for $grain {
             async fn handle(&mut self, Pause(wait): Pause, _: &mut C) -> Result<u64, $error> {
                 tokio::time::sleep(wait).await;
                 self.count += 1;
@@ -240,13 +240,13 @@ macro_rules! counter_turns {
             }
         }
 
-        impl<C> LocalQuery<Read, C> for $grain {
+        impl<C> Query<Read, C> for $grain {
             fn query(&self, _: Read, _: &mut C) -> impl Future<Output = Result<u64, $error>> {
                 ready(Ok(self.count))
             }
         }
 
-        impl<C> LocalQuery<Hold, C> for $grain {
+        impl<C> Query<Hold, C> for $grain {
             async fn query(&self, Hold(wait): Hold, _: &mut C) -> Result<u64, $error> {
                 tokio::time::sleep(wait).await;
                 Ok(self.count)
@@ -268,7 +268,7 @@ impl From<(u64, Result<u64, CallError>)> for Ponged {
     }
 }
 
-impl<C> LocalHandle<Ponged, C> for Fixed {
+impl<C> Handle<Ponged, C> for Fixed {
     fn handle(
         &mut self,
         Ponged { n, ponged }: Ponged,
@@ -279,7 +279,7 @@ impl<C> LocalHandle<Ponged, C> for Fixed {
     }
 }
 
-#[derive(Debug, Default, Clone, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, Dispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 pub struct Tally {
     bumps: u64,
@@ -293,21 +293,21 @@ impl Grain for Tally {
 
 impl Virtual for Tally {}
 
-impl<C> LocalHandle<Bump, C> for Tally {
+impl<C> Handle<Bump, C> for Tally {
     fn handle(&mut self, _: Bump, _: &mut C) -> impl Future<Output = Result<(u64, u64), NoReply>> {
         self.bumps += 1;
         ready(Ok((self.bumps, self.activations)))
     }
 }
 
-impl<C> LocalHandle<Activated, C> for Tally {
+impl<C> Handle<Activated, C> for Tally {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.activations += 1;
         ready(Ok(()))
     }
 }
 
-#[derive(Debug, Default, LocalDispatch)]
+#[derive(Debug, Default, Dispatch)]
 pub struct Reader;
 
 impl Grain for Reader {
@@ -317,13 +317,13 @@ impl Grain for Reader {
 
 impl Stateless for Reader {}
 
-impl<C> LocalQuery<Read, C> for Reader {
+impl<C> Query<Read, C> for Reader {
     fn query(&self, _: Read, _: &mut C) -> impl Future<Output = Result<u64, Infallible>> {
         ready(Ok(7))
     }
 }
 
-#[derive(Debug, Default, LocalDispatch)]
+#[derive(Debug, Default, Dispatch)]
 pub struct Driver;
 
 impl Grain for Driver {
@@ -348,12 +348,12 @@ macro_rules! drive_through {
         let mut done = 0;
         if one_way {
             for _ in 0..ops {
-                LocalMessenger::<$api, Poke>::send(cx, &id, Poke)
+                Messenger::<$api, Poke>::send(cx, &id, Poke)
                     .await
                     .map_err(|_| NoReply)?;
                 done += 1;
             }
-            let sentinel = LocalCaller::<$api, Ping>::call(cx, &id, Ping(u64::MAX))
+            let sentinel = Caller::<$api, Ping>::call(cx, &id, Ping(u64::MAX))
                 .await
                 .map_err(|_| NoReply)?;
             if sentinel.await? != u64::MAX {
@@ -364,7 +364,7 @@ macro_rules! drive_through {
                 let burst = depth.min(ops - done);
                 let mut pending = Vec::new();
                 for n in done..done + burst {
-                    let call = LocalCaller::<$api, Ping>::call(cx, &id, Ping(n))
+                    let call = Caller::<$api, Ping>::call(cx, &id, Ping(n))
                         .await
                         .map_err(|_| NoReply)?;
                     pending.push((n, call));
@@ -381,7 +381,7 @@ macro_rules! drive_through {
     }};
 }
 
-impl LocalQuery<Drive, DriverCx> for Driver {
+impl Query<Drive, DriverCx> for Driver {
     async fn query(&self, drive: Drive, cx: &mut DriverCx) -> Result<u64, NoReply> {
         match drive.target {
             Target::Stored => drive_through!(cx, CounterApi, drive),

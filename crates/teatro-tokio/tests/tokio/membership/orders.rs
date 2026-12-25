@@ -8,9 +8,9 @@ use std::sync::mpsc;
 
 use teatro::Anywhere;
 use teatro::ChannelId;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Settled;
 use teatro::system::Append;
@@ -46,7 +46,7 @@ pub(super) trait OrderApi {
 }
 
 /// Keeps what it settled, as a grain that takes messages of a channel must.
-#[derive(Debug, Clone, Default, LocalDispatch)]
+#[derive(Debug, Clone, Default, Dispatch)]
 pub(super) struct Order {
     paid: u32,
     settled: Settled,
@@ -63,7 +63,7 @@ impl teatro::Virtual for Order {
     }
 }
 
-impl<C> LocalHandle<Pay, C> for Order {
+impl<C> Handle<Pay, C> for Order {
     fn handle(
         &mut self,
         Pay { cents }: Pay,
@@ -74,14 +74,14 @@ impl<C> LocalHandle<Pay, C> for Order {
     }
 }
 
-impl<C> LocalHandle<Paid, C> for Order {
+impl<C> Handle<Paid, C> for Order {
     fn handle(&mut self, _: Paid, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(Ok(self.paid))
     }
 }
 
 /// A log in memory, which tells how many messages it is given to keep.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 pub(super) struct Journal {
     entries: BTreeMap<u64, Unsettled>,
     newest: Option<u64>,
@@ -105,7 +105,7 @@ impl Grain for Journal {
 
 impl teatro::Pinned for Journal {}
 
-impl<C> LocalHandle<Identify, C> for Journal {
+impl<C> Handle<Identify, C> for Journal {
     fn handle(
         &mut self,
         _: Identify,
@@ -118,7 +118,7 @@ impl<C> LocalHandle<Identify, C> for Journal {
     }
 }
 
-impl<C> LocalHandle<Append, C> for Journal {
+impl<C> Handle<Append, C> for Journal {
     fn handle(
         &mut self,
         Append { messages }: Append,
@@ -136,7 +136,7 @@ impl<C> LocalHandle<Append, C> for Journal {
 }
 
 /// All lines come in one page: the test has one.
-impl<C> LocalHandle<Lines, C> for Journal {
+impl<C> Handle<Lines, C> for Journal {
     fn handle(&mut self, _: Lines, _: &mut C) -> impl Future<Output = Result<LinePage, NoReply>> {
         let mut lines: Vec<Waiting> = Vec::new();
         for (&position, entry) in &self.entries {
@@ -153,7 +153,7 @@ impl<C> LocalHandle<Lines, C> for Journal {
     }
 }
 
-impl<C> LocalHandle<Read, C> for Journal {
+impl<C> Handle<Read, C> for Journal {
     fn handle(
         &mut self,
         read: Read,
@@ -171,7 +171,7 @@ impl<C> LocalHandle<Read, C> for Journal {
     }
 }
 
-impl<C> LocalHandle<ForgetEntries, C> for Journal {
+impl<C> Handle<ForgetEntries, C> for Journal {
     fn handle(
         &mut self,
         forget: ForgetEntries,

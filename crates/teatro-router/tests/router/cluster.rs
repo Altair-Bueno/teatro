@@ -13,14 +13,14 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface as _;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Encode;
@@ -91,7 +91,7 @@ trait TallyApi {
     fn bump(by: u32) -> u32;
 }
 
-#[derive(Debug, Default, Clone, LocalDispatch)]
+#[derive(Debug, Default, Clone, Dispatch)]
 struct Tally(u32);
 
 impl Grain for Tally {
@@ -101,7 +101,7 @@ impl Grain for Tally {
 
 impl Virtual for Tally {}
 
-impl<C> LocalHandle<Bump, C> for Tally {
+impl<C> Handle<Bump, C> for Tally {
     fn handle(
         &mut self,
         Bump { by }: Bump,
@@ -116,7 +116,7 @@ impl<C> LocalHandle<Bump, C> for Tally {
 struct Plant;
 
 /// Accepts every bearer token as `outsider`, who may bump every tally.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 struct Anyone;
 
 impl Grain for Anyone {
@@ -126,7 +126,7 @@ impl Grain for Anyone {
 
 impl Pinned for Anyone {}
 
-impl<C> LocalQuery<Authenticate, C> for Anyone {
+impl<C> Query<Authenticate, C> for Anyone {
     fn query(
         &self,
         _: Authenticate,

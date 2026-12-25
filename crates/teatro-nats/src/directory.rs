@@ -237,10 +237,10 @@ use bytes::Bytes;
 use futures_util::future::Either;
 use futures_util::future::select;
 use teatro::Grain;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -453,7 +453,7 @@ impl Ages {
 /// [sessions](crate::directory#sessions) for when claims are void, and
 /// [what survives a failure](crate::directory#what-survives-a-failure) for
 /// what a grain may see twice.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct NatsDirectory<P, C> {
     ledger: Ledger,
     session: Session,
@@ -1039,7 +1039,7 @@ impl<P: 'static, C> NatsDirectory<P, C> {
     }
 }
 
-impl<P, C, X> LocalHandle<Renew, X> for NatsDirectory<P, C>
+impl<P, C, X> Handle<Renew, X> for NatsDirectory<P, C>
 where
     P: 'static,
     C: 'static,
@@ -1049,7 +1049,7 @@ where
     }
 }
 
-impl<P, C, X> LocalHandle<Leave, X> for NatsDirectory<P, C>
+impl<P, C, X> Handle<Leave, X> for NatsDirectory<P, C>
 where
     P: 'static,
     C: 'static,
@@ -1059,7 +1059,7 @@ where
     }
 }
 
-impl<P, C, X> LocalHandle<Advertise<Bytes>, X> for NatsDirectory<P, C>
+impl<P, C, X> Handle<Advertise<Bytes>, X> for NatsDirectory<P, C>
 where
     P: 'static,
     C: 'static,
@@ -1069,7 +1069,7 @@ where
     }
 }
 
-impl<P, C, X> LocalQuery<Claim<Bytes, P>, X> for NatsDirectory<P, C>
+impl<P, C, X> Query<Claim<Bytes, P>, X> for NatsDirectory<P, C>
 where
     P: 'static,
     C: Decode<P> + 'static,
@@ -1083,7 +1083,7 @@ where
     }
 }
 
-impl<P, C, X> LocalQuery<Release<Bytes>, X> for NatsDirectory<P, C>
+impl<P, C, X> Query<Release<Bytes>, X> for NatsDirectory<P, C>
 where
     P: 'static,
     C: 'static,
@@ -1093,7 +1093,7 @@ where
     }
 }
 
-impl<P, C, X> LocalQuery<Locate<Bytes, P>, X> for NatsDirectory<P, C>
+impl<P, C, X> Query<Locate<Bytes, P>, X> for NatsDirectory<P, C>
 where
     P: 'static,
     C: Decode<P> + 'static,

@@ -41,11 +41,11 @@ macro_rules! flavour {
             use teatro::Activation as _;
             use teatro::GrainId;
             use teatro::NoReply;
-            use teatro::system::LocalSubscriptions;
+            use teatro::system::Subscriptions;
             use teatro::system::Publish;
             use teatro::Anywhere;
             use teatro::Grain;
-            use teatro::LocalDispatch;
+            use teatro::Dispatch;
             use teatro::system::Delivery;
             use teatro::system::Topic;
             use teatro::system::SpawnApi;
@@ -68,7 +68,7 @@ macro_rules! flavour {
             use teatro_silo::$flavor;
             use teatro_tokio::MemoryStores;
             use teatro_tokio::TokioChannels;
-            use teatro::LocalHandle;
+            use teatro::Handle;
 
 
             enum Chatter {}
@@ -103,7 +103,7 @@ macro_rules! flavour {
                 type Context = u32;
             }
 
-            #[derive(Debug, Default, Clone, LocalDispatch)]
+            #[derive(Debug, Default, Clone, Dispatch)]
             struct Listener;
 
             impl Grain for Listener {
@@ -126,7 +126,7 @@ macro_rules! flavour {
                 fn ping(n: u64) -> u64;
             }
 
-            #[derive(Debug, Default, Clone, LocalDispatch)]
+            #[derive(Debug, Default, Clone, Dispatch)]
             struct Echo;
 
             impl Grain for Echo {
@@ -140,7 +140,7 @@ macro_rules! flavour {
             type Sink = <TokioChannels as teatro_silo::Channels>::Sender<()>;
             type ListenerCx = teatro_silo::Cx<Node, ListenerApi>;
 
-            impl LocalHandle<Listen, ListenerCx> for Listener {
+            impl Handle<Listen, ListenerCx> for Listener {
                 async fn handle(
                     &mut self,
                     Listen { stream }: Listen,
@@ -148,7 +148,7 @@ macro_rules! flavour {
                 ) -> Result<bool, NoReply> {
                     let me = cx.id().clone();
                     let context = me.key() * 10;
-                    let subscribed = LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(
+                    let subscribed = Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
                         cx, &stream, &me, context,
                     )
                     .await;
@@ -156,7 +156,7 @@ macro_rules! flavour {
                 }
             }
 
-            impl LocalHandle<Heard, ListenerCx> for Listener {
+            impl Handle<Heard, ListenerCx> for Listener {
                 fn handle(
                     &mut self,
                     _: Heard,
@@ -167,13 +167,13 @@ macro_rules! flavour {
                 }
             }
 
-            impl<C> LocalHandle<Poke, C> for Echo {
+            impl<C> Handle<Poke, C> for Echo {
                 fn handle(&mut self, _: Poke, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
                     ready(Ok(()))
                 }
             }
 
-            impl<C> LocalHandle<Ping, C> for Echo {
+            impl<C> Handle<Ping, C> for Echo {
                 fn handle(
                     &mut self,
                     Ping { n }: Ping,

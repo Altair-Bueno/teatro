@@ -11,7 +11,7 @@ use teatro::grain::GrainId;
 use teatro::grain::GrainInterface;
 use teatro::grain::Message;
 use teatro::messaging::CallError;
-use teatro::messaging::LocalCaller;
+use teatro::messaging::Caller;
 use teatro::messaging::Refusal;
 use teatro::messaging::Undelivered;
 use teatro::placement::Anywhere;
@@ -37,7 +37,7 @@ trait FanApi {
 
 async fn evening<C>(cx: &mut C) -> Result<u8, CallError>
 where
-    C: LocalCaller<LampApi, Dim> + LocalCaller<FanApi, Turn>,
+    C: Caller<LampApi, Dim> + Caller<FanApi, Turn>,
 {
     cx.grain::<FanApi>("ceiling").turn().await?;
     cx.grain::<LampApi>("desk").dim(20).await
@@ -46,7 +46,7 @@ where
 /// Refuses every call.
 struct Nowhere;
 
-impl<I, M> LocalCaller<I, M> for Nowhere
+impl<I, M> Caller<I, M> for Nowhere
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
     M: Message,

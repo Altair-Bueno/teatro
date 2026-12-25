@@ -4,8 +4,8 @@
 use core::time::Duration;
 
 use futures_util::future::join;
+use teatro::CallInto;
 use teatro::GrainId;
-use teatro::LocalCallInto;
 use teatro::Outcome;
 use teatro_silo::Binding;
 use teatro_silo::Client;
@@ -57,7 +57,7 @@ fn config() -> ClusterConfig {
 async fn call<B: Binding + SpawnLocal>(mut client: Client<Kit<B>>, called: u32, to: u32) {
     let counted = ask::<_, CounterApi, _>(client, called, Add(ANSWER)).await;
     assert_eq!(counted, Ok(ANSWER));
-    let sent = LocalCallInto::<CounterApi, Slow, CounterApi, Reported>::call_into(
+    let sent = CallInto::<CounterApi, Slow, CounterApi, Reported>::call_into(
         &mut client,
         &GrainId::new(called),
         Slow { duration: TAKES },

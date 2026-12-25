@@ -31,7 +31,7 @@ use crate::wire::Fingerprint;
 pub trait Decodes<M: Message>: GrainInterface {}
 
 /// Decodes the mailbox of an interface from incoming frames. Generated per
-/// interface next to [`LocalDispatch`](crate::runtime::LocalDispatch).
+/// interface next to [`Dispatch`](crate::runtime::Dispatch).
 pub trait DecodeRequest<D: Codec>: GrainInterface {
     /// Decode the message identified by `message` into the mailbox enum.
     ///
@@ -55,7 +55,7 @@ pub trait DecodeRequest<D: Codec>: GrainInterface {
     }
 
     /// Decode the outcome of a call made with
-    /// [`LocalCallInto`](crate::messaging::LocalCallInto) into the
+    /// [`CallInto`](crate::messaging::CallInto) into the
     /// [`Outcome`](crate::messaging::Outcome) message identified by `message`: its
     /// caller-supplied `context`, and the encoded reply, or why the call
     /// produced none.

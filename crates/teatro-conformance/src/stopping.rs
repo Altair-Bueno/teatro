@@ -26,11 +26,11 @@ use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalHandle;
-use teatro::LocalQuery;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::SiloOnly;
 use teatro::Stateless;
@@ -238,7 +238,7 @@ trait ChorusApi {
     fn play(_: Play);
 }
 
-#[derive(Default, teatro::LocalDispatch)]
+#[derive(Default, teatro::Dispatch)]
 struct Star {
     kept: Vec<Trace>,
 }
@@ -257,20 +257,20 @@ impl Grain for Star {
 
 impl Virtual for Star {}
 
-impl<C> LocalHandle<Play, C> for Star {
+impl<C> Handle<Play, C> for Star {
     fn handle(&mut self, play: Play, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.kept.push(play.trace());
         play.run()
     }
 }
 
-impl<C> LocalQuery<Watch, C> for Star {
+impl<C> Query<Watch, C> for Star {
     fn query(&self, watch: Watch, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         watch.0.run()
     }
 }
 
-#[derive(Default, teatro::LocalDispatch)]
+#[derive(Default, teatro::Dispatch)]
 struct Lead {
     kept: Vec<Trace>,
 }
@@ -282,20 +282,20 @@ impl Grain for Lead {
 
 impl Pinned for Lead {}
 
-impl<C> LocalHandle<Play, C> for Lead {
+impl<C> Handle<Play, C> for Lead {
     fn handle(&mut self, play: Play, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.kept.push(play.trace());
         play.run()
     }
 }
 
-impl<C> LocalQuery<Watch, C> for Lead {
+impl<C> Query<Watch, C> for Lead {
     fn query(&self, watch: Watch, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         watch.0.run()
     }
 }
 
-#[derive(Default, teatro::LocalDispatch)]
+#[derive(Default, teatro::Dispatch)]
 struct Chorus {
     kept: Vec<Trace>,
 }
@@ -307,7 +307,7 @@ impl Grain for Chorus {
 
 impl Pinned for Chorus {}
 
-impl<C> LocalHandle<Play, C> for Chorus {
+impl<C> Handle<Play, C> for Chorus {
     fn handle(&mut self, play: Play, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.kept.push(play.trace());
         play.run()
@@ -316,7 +316,7 @@ impl<C> LocalHandle<Play, C> for Chorus {
 
 /// A stateless grain, which only reads: it keeps each [`Trace`] in a channel
 /// whose both ends it holds.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 struct Extra<B: Binding> {
     keep: Sender<B, Trace>,
     _kept: Receiver<B, Trace>,
@@ -336,7 +336,7 @@ impl<B: Binding> Grain for Extra<B> {
 
 impl<B: Binding> Stateless for Extra<B> {}
 
-impl<B: Binding> LocalQuery<Play, Cx<Stage<B>, ExtraApi>> for Extra<B> {
+impl<B: Binding> Query<Play, Cx<Stage<B>, ExtraApi>> for Extra<B> {
     fn query(
         &self,
         play: Play,

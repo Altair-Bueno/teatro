@@ -9,10 +9,10 @@ use core::future::ready;
 use derive_where::derive_where;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
@@ -70,7 +70,7 @@ pub trait FuseApi {
 }
 
 /// The [`FuseApi`] grain, which holds how often it was charged.
-#[derive(Debug, Default, Clone, LocalDispatch)]
+#[derive(Debug, Default, Clone, Dispatch)]
 pub struct Fuse(u32);
 
 impl Grain for Fuse {
@@ -80,14 +80,14 @@ impl Grain for Fuse {
 
 impl Virtual for Fuse {}
 
-impl<C> LocalHandle<Charge, C> for Fuse {
+impl<C> Handle<Charge, C> for Fuse {
     fn handle(&mut self, _: Charge, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += 1;
         ready(Ok(self.0))
     }
 }
 
-impl<C> LocalHandle<Blow, C> for Fuse {
+impl<C> Handle<Blow, C> for Fuse {
     #[expect(clippy::panic, reason = "the scenario is about this panic")]
     async fn handle(&mut self, _: Blow, _: &mut C) -> Result<u32, NoReply> {
         self.0 += 1;
@@ -96,7 +96,7 @@ impl<C> LocalHandle<Blow, C> for Fuse {
 }
 
 /// The store of the fuses, which tells of each save it is asked for.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Ledger {
     store: KitStore<Fuse>,
     tell: Tell,
@@ -109,7 +109,7 @@ impl Grain for Ledger {
 
 impl Pinned for Ledger {}
 
-impl<C: teatro::Activation<Interface = StoreApi<Fuse>>> LocalHandle<Load<Fuse>, C> for Ledger {
+impl<C: teatro::Activation<Interface = StoreApi<Fuse>>> Handle<Load<Fuse>, C> for Ledger {
     fn handle(
         &mut self,
         load: Load<Fuse>,
@@ -119,7 +119,7 @@ impl<C: teatro::Activation<Interface = StoreApi<Fuse>>> LocalHandle<Load<Fuse>, 
     }
 }
 
-impl<C: teatro::Activation<Interface = StoreApi<Fuse>>> LocalHandle<Save<Fuse>, C> for Ledger {
+impl<C: teatro::Activation<Interface = StoreApi<Fuse>>> Handle<Save<Fuse>, C> for Ledger {
     fn handle(
         &mut self,
         save: Save<Fuse>,
@@ -130,7 +130,7 @@ impl<C: teatro::Activation<Interface = StoreApi<Fuse>>> LocalHandle<Save<Fuse>, 
     }
 }
 
-impl<C: teatro::Activation<Interface = StoreApi<Fuse>>> LocalHandle<Clear<Fuse>, C> for Ledger {
+impl<C: teatro::Activation<Interface = StoreApi<Fuse>>> Handle<Clear<Fuse>, C> for Ledger {
     fn handle(
         &mut self,
         clear: Clear<Fuse>,

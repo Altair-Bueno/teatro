@@ -50,7 +50,7 @@
 //! #
 //! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
 //! # pub trait LampApi {}
-//! # #[derive(teatro::LocalDispatch)]
+//! # #[derive(teatro::Dispatch)]
 //! # pub struct Lamp;
 //! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 //! # impl teatro::grain::Pinned for Lamp {}
@@ -128,11 +128,11 @@
 //! # On a silo written by hand
 //!
 //! A silo without [`silo!`](crate::silo!) can host with these parts too. A
-//! grain then needs [`LocalHandle`](teatro::grain::LocalHandle) alone, on
+//! grain then needs [`Handle`](teatro::grain::Handle) alone, on
 //! several threads as well, and the silo says how to make its task:
 //!
 //! ```
-//! use teatro::grain::{Grain, LocalHandle};
+//! use teatro::grain::{Grain, Handle};
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
 //! use teatro::system::SpawnApi;
@@ -149,12 +149,12 @@
 //!     fn add(number: u32) -> u32;
 //! }
 //!
-//! #[derive(teatro::LocalDispatch)]
+//! #[derive(teatro::Dispatch)]
 //! pub struct Sum(u32);
 //! # impl Grain for Sum { type Interface = SumApi; type Error = NoReply; }
 //! # impl teatro::grain::Pinned for Sum {}
 //!
-//! impl<C> LocalHandle<Add, C> for Sum {
+//! impl<C> Handle<Add, C> for Sum {
 //!     async fn handle(&mut self, Add { number }: Add, _: &mut C) -> Result<u32, NoReply> {
 //!         self.0 += number;
 //!         Ok(self.0)
@@ -309,7 +309,7 @@ pub fn open<S: Silo, F: Flavor, G, P: Part<S, F, Grain = G>>(
 /// What hosts a grain on a silo asks for this. On an executor of several
 /// threads the task must be `Send`, and only code that knows both the grain and
 /// the silo can say so of the handlers of a
-/// [`LocalHandle`](teatro::grain::LocalHandle). So the silo has one
+/// [`Handle`](teatro::grain::Handle). So the silo has one
 /// implementation for each grain it hosts, and each is one line:
 ///
 /// ```text

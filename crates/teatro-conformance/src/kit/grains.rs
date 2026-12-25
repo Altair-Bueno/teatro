@@ -16,21 +16,21 @@ use teatro::Activated;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::CallInto;
+use teatro::Caller;
+use teatro::ForKey;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
-use teatro::LocalCallInto;
-use teatro::LocalCaller;
-use teatro::LocalForKey;
-use teatro::LocalHandle;
-use teatro::LocalOnSilo;
-use teatro::LocalQuery;
 use teatro::NextTo;
 use teatro::NoReply;
+use teatro::OnSilo;
 use teatro::Persist;
 use teatro::Persistence;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Refusal;
 use teatro::SameAs;
 use teatro::SiloOnly;
@@ -38,11 +38,11 @@ use teatro::Stateless;
 use teatro::Virtual;
 use teatro::Worker;
 use teatro::system::DEFAULT_FRAME_LIMIT;
-use teatro::system::LocalSetReminder;
-use teatro::system::LocalSubscriptions;
 use teatro::system::Publish;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminder;
+use teatro::system::Subscriptions;
 use teatro::system::TopicApi;
 use teatro_silo::Binding;
 use teatro_silo::Channels;
@@ -82,7 +82,7 @@ use crate::Ticks;
 use crate::Unlisten;
 
 /// State of a counter.
-#[derive(Debug, Default, Clone, PartialEq, Eq, teatro::LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, teatro::Dispatch, Interfaces)]
 #[interfaces(LifecycleApi, CounterChimes)]
 pub struct Counter {
     pub(crate) count: u32,
@@ -97,14 +97,14 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
-impl<C> LocalHandle<Add, C> for Counter {
+impl<C> Handle<Add, C> for Counter {
     fn handle(&mut self, Add(n): Add, _: &mut C) -> impl Future<Output = Result<u32, ()>> {
         self.count += n;
         ready(Ok(self.count))
     }
 }
 
-impl<C: Persist> LocalHandle<Fail, C> for Counter {
+impl<C: Persist> Handle<Fail, C> for Counter {
     fn handle(&mut self, Fail: Fail, cx: &mut C) -> impl Future<Output = Result<(), ()>> {
         self.count += 1000;
         cx.persist(Persistence::Skip);
@@ -112,7 +112,7 @@ impl<C: Persist> LocalHandle<Fail, C> for Counter {
     }
 }
 
-impl<C: Persist> LocalHandle<Stash, C> for Counter {
+impl<C: Persist> Handle<Stash, C> for Counter {
     fn handle(&mut self, Stash { n }: Stash, cx: &mut C) -> impl Future<Output = Result<u32, ()>> {
         self.count += n;
         cx.persist(Persistence::Skip);
@@ -120,7 +120,7 @@ impl<C: Persist> LocalHandle<Stash, C> for Counter {
     }
 }
 
-impl<C: Persist> LocalHandle<Note, C> for Counter {
+impl<C: Persist> Handle<Note, C> for Counter {
     fn handle(&mut self, Note { n }: Note, cx: &mut C) -> impl Future<Output = Result<u32, ()>> {
         self.count += n;
         cx.persist(Persistence::Defer);
@@ -128,14 +128,14 @@ impl<C: Persist> LocalHandle<Note, C> for Counter {
     }
 }
 
-impl<C: Persist> LocalHandle<Erase, C> for Counter {
+impl<C: Persist> Handle<Erase, C> for Counter {
     fn handle(&mut self, Erase: Erase, cx: &mut C) -> impl Future<Output = Result<u32, ()>> {
         cx.persist(Persistence::Clear);
         ready(Ok(self.count))
     }
 }
 
-impl<B: Binding> LocalHandle<Busy, Cx<Kit<B>, CounterApi>> for Counter {
+impl<B: Binding> Handle<Busy, Cx<Kit<B>, CounterApi>> for Counter {
     async fn handle(
         &mut self,
         Busy { duration }: Busy,
@@ -146,7 +146,7 @@ impl<B: Binding> LocalHandle<Busy, Cx<Kit<B>, CounterApi>> for Counter {
     }
 }
 
-impl<B: Binding> LocalHandle<Plod, Cx<Kit<B>, CounterApi>> for Counter {
+impl<B: Binding> Handle<Plod, Cx<Kit<B>, CounterApi>> for Counter {
     async fn handle(
         &mut self,
         Plod { duration }: Plod,
@@ -158,27 +158,27 @@ impl<B: Binding> LocalHandle<Plod, Cx<Kit<B>, CounterApi>> for Counter {
     }
 }
 
-impl<B: Binding + SpawnLocal> LocalHandle<Arm, Cx<Kit<B>, CounterApi>> for Counter {
+impl<B: Binding + SpawnLocal> Handle<Arm, Cx<Kit<B>, CounterApi>> for Counter {
     async fn handle(
         &mut self,
         Arm { due }: Arm,
         cx: &mut Cx<Kit<B>, CounterApi>,
     ) -> Result<(), ()> {
         let chime = ReminderName::new("chime");
-        LocalSetReminder::<Self>::remind(cx, chime, Schedule::once(due), Chime { n: 2 })
+        SetReminder::<Self>::remind(cx, chime, Schedule::once(due), Chime { n: 2 })
             .await
             .map_err(|_unset| ())
     }
 }
 
-impl<C> LocalHandle<Chime, C> for Counter {
+impl<C> Handle<Chime, C> for Counter {
     fn handle(&mut self, Chime { n }: Chime, _: &mut C) -> impl Future<Output = Result<(), ()>> {
         self.count += n;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Swell, C> for Counter {
+impl<C> Handle<Swell, C> for Counter {
     fn handle(
         &mut self,
         Swell { n }: Swell,
@@ -189,21 +189,21 @@ impl<C> LocalHandle<Swell, C> for Counter {
     }
 }
 
-impl<C> LocalHandle<Tap, C> for Counter {
+impl<C> Handle<Tap, C> for Counter {
     fn handle(&mut self, Tap: Tap, _: &mut C) -> impl Future<Output = Result<(), ()>> {
         self.count += 1;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Expiring, C> for Counter {
+impl<C> Handle<Expiring, C> for Counter {
     fn handle(&mut self, Expiring: Expiring, _: &mut C) -> impl Future<Output = Result<(), ()>> {
         self.count += 1;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalHandle<Lasting, C> for Counter {
+impl<C> Handle<Lasting, C> for Counter {
     fn handle(
         &mut self,
         Lasting { n }: Lasting,
@@ -214,7 +214,7 @@ impl<C> LocalHandle<Lasting, C> for Counter {
     }
 }
 
-impl<B: Binding + SpawnLocal> LocalHandle<Poke, Cx<Kit<B>, CounterApi>> for Counter {
+impl<B: Binding + SpawnLocal> Handle<Poke, Cx<Kit<B>, CounterApi>> for Counter {
     async fn handle(
         &mut self,
         Poke { other }: Poke,
@@ -227,7 +227,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Poke, Cx<Kit<B>, CounterApi>> for Coun
     }
 }
 
-impl<B: Binding + SpawnLocal> LocalHandle<Survey, Cx<Kit<B>, CounterApi>> for Counter {
+impl<B: Binding + SpawnLocal> Handle<Survey, Cx<Kit<B>, CounterApi>> for Counter {
     async fn handle(
         &mut self,
         Survey { other }: Survey,
@@ -235,13 +235,13 @@ impl<B: Binding + SpawnLocal> LocalHandle<Survey, Cx<Kit<B>, CounterApi>> for Co
     ) -> Result<(), ()> {
         let me = cx.id().clone();
         let to = GrainId::<CounterApi>::new(other);
-        LocalCallInto::<CounterApi, Get, CounterApi, Reported>::call_into(cx, &to, Get, &me, other)
+        CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(cx, &to, Get, &me, other)
             .await
             .map_err(|_| ())
     }
 }
 
-impl<B: Binding + SpawnLocal> LocalHandle<Ring, Cx<Kit<B>, CounterApi>> for Counter {
+impl<B: Binding + SpawnLocal> Handle<Ring, Cx<Kit<B>, CounterApi>> for Counter {
     async fn handle(
         &mut self,
         Ring { other, back }: Ring,
@@ -266,7 +266,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Ring, Cx<Kit<B>, CounterApi>> for Coun
     }
 }
 
-impl<C> LocalHandle<Reported, C> for Counter {
+impl<C> Handle<Reported, C> for Counter {
     fn handle(
         &mut self,
         Reported { count, .. }: Reported,
@@ -277,7 +277,7 @@ impl<C> LocalHandle<Reported, C> for Counter {
     }
 }
 
-impl<B: Binding + SpawnLocal> LocalHandle<Listen, Cx<Kit<B>, CounterApi>> for Counter {
+impl<B: Binding + SpawnLocal> Handle<Listen, Cx<Kit<B>, CounterApi>> for Counter {
     async fn handle(
         &mut self,
         Listen { stream }: Listen,
@@ -286,13 +286,13 @@ impl<B: Binding + SpawnLocal> LocalHandle<Listen, Cx<Kit<B>, CounterApi>> for Co
         let me = cx.id().clone();
         let key = *me.key();
         let subscribed =
-            LocalSubscriptions::<Ticks, CounterApi, Heard>::subscribe(cx, &stream, &me, key).await;
+            Subscriptions::<Ticks, CounterApi, Heard>::subscribe(cx, &stream, &me, key).await;
         cx.persist(Persistence::Skip);
         Ok(subscribed.is_ok())
     }
 }
 
-impl<B: Binding + SpawnLocal> LocalHandle<Unlisten, Cx<Kit<B>, CounterApi>> for Counter {
+impl<B: Binding + SpawnLocal> Handle<Unlisten, Cx<Kit<B>, CounterApi>> for Counter {
     async fn handle(
         &mut self,
         Unlisten { stream }: Unlisten,
@@ -300,7 +300,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Unlisten, Cx<Kit<B>, CounterApi>> for 
     ) -> Result<bool, ()> {
         let me = cx.id().clone();
         let unsubscribed =
-            LocalSubscriptions::<Ticks, CounterApi, Heard>::unsubscribe(cx, &stream, &me).await;
+            Subscriptions::<Ticks, CounterApi, Heard>::unsubscribe(cx, &stream, &me).await;
         cx.persist(Persistence::Skip);
         Ok(unsubscribed.is_ok())
     }
@@ -322,7 +322,7 @@ pub(crate) const REACTOR_STREAM: u32 = 41;
 pub(crate) const REACTOR_NEXT: u32 = 42;
 pub(crate) const REACTOR_OUT: u32 = 43;
 
-impl<B: Binding + SpawnLocal> LocalHandle<Heard, Cx<Kit<B>, CounterApi>> for Counter {
+impl<B: Binding + SpawnLocal> Handle<Heard, Cx<Kit<B>, CounterApi>> for Counter {
     async fn handle(
         &mut self,
         Heard { item, .. }: Heard,
@@ -346,10 +346,10 @@ async fn react<B: Binding + SpawnLocal>(
     item: u32,
 ) -> Result<(), ()> {
     let me = cx.id().clone();
-    LocalSubscriptions::<Ticks, CounterApi, Heard>::subscribe(cx, &REACTOR_NEXT, &me, REACTOR)
+    Subscriptions::<Ticks, CounterApi, Heard>::subscribe(cx, &REACTOR_NEXT, &me, REACTOR)
         .await
         .map_err(|_| ())?;
-    LocalSubscriptions::<Ticks, CounterApi, Heard>::unsubscribe(cx, &REACTOR_STREAM, &me)
+    Subscriptions::<Ticks, CounterApi, Heard>::unsubscribe(cx, &REACTOR_STREAM, &me)
         .await
         .map_err(|_| ())?;
     cx.grain::<TopicApi<Ticks>>(REACTOR_OUT)
@@ -361,7 +361,7 @@ async fn react<B: Binding + SpawnLocal>(
 /// The publisher of [`Ticks`] whose items a source outside the cluster keeps:
 /// it puts each item into the source, which a test plays at the other end of
 /// its channel, and answers once it is kept.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub(crate) struct SourcePublisher<B: Binding> {
     source: <B::Channels as Channels>::Sender<(u32, u32)>,
 }
@@ -385,7 +385,7 @@ impl<B: Binding> Grain for SourcePublisher<B> {
 
 impl<B: Binding> Pinned for SourcePublisher<B> {}
 
-impl<B, C> LocalQuery<Publish<Ticks>, C> for SourcePublisher<B>
+impl<B, C> Query<Publish<Ticks>, C> for SourcePublisher<B>
 where
     B: Binding,
     C: teatro::Activation<Interface = TopicApi<Ticks>>,
@@ -400,7 +400,7 @@ where
     }
 }
 
-impl<C> LocalHandle<Activated, C> for Counter
+impl<C> Handle<Activated, C> for Counter
 where
     C: Persist + teatro::Activation<Interface = CounterApi>,
 {
@@ -413,13 +413,13 @@ where
     }
 }
 
-impl<C> LocalQuery<Get, C> for Counter {
+impl<C> Query<Get, C> for Counter {
     fn query(&self, Get: Get, _: &mut C) -> impl Future<Output = Result<u32, ()>> {
         ready(Ok(self.count))
     }
 }
 
-impl<B: Binding> LocalQuery<Slow, Cx<Kit<B>, CounterApi>> for Counter {
+impl<B: Binding> Query<Slow, Cx<Kit<B>, CounterApi>> for Counter {
     async fn query(
         &self,
         Slow { duration }: Slow,
@@ -430,13 +430,13 @@ impl<B: Binding> LocalQuery<Slow, Cx<Kit<B>, CounterApi>> for Counter {
     }
 }
 
-impl<C> LocalQuery<Activations, C> for Counter {
+impl<C> Query<Activations, C> for Counter {
     fn query(&self, Activations: Activations, _: &mut C) -> impl Future<Output = Result<u32, ()>> {
         ready(Ok(self.activations))
     }
 }
 
-impl<C> LocalQuery<LastReport, C> for Counter {
+impl<C> Query<LastReport, C> for Counter {
     fn query(
         &self,
         LastReport: LastReport,
@@ -464,7 +464,7 @@ pub trait WorkerApi {
 }
 
 /// Reads the counter sharing its key, awaiting the reply in its turn.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub struct Reader;
 
 impl Grain for Reader {
@@ -474,14 +474,14 @@ impl Grain for Reader {
 
 impl Stateless for Reader {}
 
-impl<B: Binding + SpawnLocal> LocalQuery<Total, Cx<Kit<B>, WorkerApi>> for Reader {
+impl<B: Binding + SpawnLocal> Query<Total, Cx<Kit<B>, WorkerApi>> for Reader {
     async fn query(&self, Total: Total, cx: &mut Cx<Kit<B>, WorkerApi>) -> Result<u32, NoReply> {
         let key = *cx.id().key();
         Ok(cx.grain::<CounterApi>(key).get().await?)
     }
 }
 
-impl<C> LocalHandle<Mutate, C> for Reader {
+impl<C> Handle<Mutate, C> for Reader {
     fn handle(&mut self, Mutate: Mutate, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Err(NoReply))
     }
@@ -503,7 +503,7 @@ pub trait BusApi {
 }
 
 /// Answers [`Sense`] with ten times its key.
-#[derive(Debug, teatro::LocalDispatch)]
+#[derive(Debug, teatro::Dispatch)]
 pub struct Bus;
 
 impl Grain for Bus {
@@ -513,7 +513,7 @@ impl Grain for Bus {
 
 impl Pinned for Bus {}
 
-impl<C: teatro::Activation<Interface = BusApi>> LocalHandle<Sense, C> for Bus {
+impl<C: teatro::Activation<Interface = BusApi>> Handle<Sense, C> for Bus {
     fn handle(
         &mut self,
         Sense: Sense,
@@ -544,7 +544,7 @@ pub trait TallyApi {
 }
 
 /// Every tally of a silo, by key.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub struct Tallies(BTreeMap<u32, u32>);
 
 impl Grain for Tallies {
@@ -554,14 +554,14 @@ impl Grain for Tallies {
 
 impl Pinned for Tallies {}
 
-impl<C: teatro::Activation<Interface = TallyApi>> LocalHandle<Bump, C> for Tallies {
+impl<C: teatro::Activation<Interface = TallyApi>> Handle<Bump, C> for Tallies {
     fn handle(&mut self, Bump: Bump, cx: &mut C) -> impl Future<Output = Result<(), Infallible>> {
         *self.0.entry(*cx.id().key()).or_default() += 1;
         ready(Ok(()))
     }
 }
 
-impl<C: teatro::Activation<Interface = TallyApi>> LocalQuery<Tallied, C> for Tallies {
+impl<C: teatro::Activation<Interface = TallyApi>> Query<Tallied, C> for Tallies {
     fn query(&self, Tallied: Tallied, cx: &mut C) -> impl Future<Output = Result<u32, Infallible>> {
         ready(Ok(self.0.get(cx.id().key()).copied().unwrap_or_default()))
     }
@@ -596,7 +596,7 @@ pub trait EchoApi {
 
 /// Answers [`Name`] with its key, after a while, in read turns, relays
 /// [`Relay`] to its counter, [`Feel`] to its bus, and [`Visit`] to both.
-#[derive(Debug, teatro::LocalDispatch)]
+#[derive(Debug, teatro::Dispatch)]
 pub struct Echo;
 
 impl Grain for Echo {
@@ -606,7 +606,7 @@ impl Grain for Echo {
 
 impl Pinned for Echo {}
 
-impl<B: Binding> LocalQuery<Name, Cx<Kit<B>, EchoApi>> for Echo {
+impl<B: Binding> Query<Name, Cx<Kit<B>, EchoApi>> for Echo {
     async fn query(
         &self,
         Name { after }: Name,
@@ -617,7 +617,7 @@ impl<B: Binding> LocalQuery<Name, Cx<Kit<B>, EchoApi>> for Echo {
     }
 }
 
-impl<B: Binding + SpawnLocal> LocalHandle<Relay, Cx<Kit<B>, EchoApi>> for Echo {
+impl<B: Binding + SpawnLocal> Handle<Relay, Cx<Kit<B>, EchoApi>> for Echo {
     async fn handle(
         &mut self,
         Relay { to, n }: Relay,
@@ -628,7 +628,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Relay, Cx<Kit<B>, EchoApi>> for Echo {
     }
 }
 
-impl<B: Binding + SpawnLocal> LocalHandle<Feel, Cx<Kit<B>, EchoApi>> for Echo {
+impl<B: Binding + SpawnLocal> Handle<Feel, Cx<Kit<B>, EchoApi>> for Echo {
     async fn handle(
         &mut self,
         Feel { bus }: Feel,
@@ -639,9 +639,9 @@ impl<B: Binding + SpawnLocal> LocalHandle<Feel, Cx<Kit<B>, EchoApi>> for Echo {
 }
 
 /// Bounded by what it sends alone, as the handlers of an application are.
-impl<C> LocalHandle<Visit, C> for Echo
+impl<C> Handle<Visit, C> for Echo
 where
-    C: LocalCaller<CounterApi, Add> + LocalOnSilo<BusApi, Sense>,
+    C: Caller<CounterApi, Add> + OnSilo<BusApi, Sense>,
 {
     async fn handle(
         &mut self,
@@ -708,7 +708,7 @@ pub trait PoolApi {
 }
 
 /// A pool member holding a resource it opens when activated.
-#[derive(Debug, Default, teatro::LocalDispatch, Interfaces)]
+#[derive(Debug, Default, teatro::Dispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 pub struct Member {
     open: bool,
@@ -732,14 +732,14 @@ impl Grain for Member {
 
 impl Pinned for Member {}
 
-impl<C> LocalHandle<Activated, C> for Member {
+impl<C> Handle<Activated, C> for Member {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.open = true;
         ready(Ok(()))
     }
 }
 
-impl<B: Binding> LocalHandle<Wait, Cx<Kit<B>, PoolApi>> for Member {
+impl<B: Binding> Handle<Wait, Cx<Kit<B>, PoolApi>> for Member {
     async fn handle(
         &mut self,
         Wait { request, gate }: Wait,
@@ -758,13 +758,13 @@ impl<B: Binding> LocalHandle<Wait, Cx<Kit<B>, PoolApi>> for Member {
     }
 }
 
-impl<C> LocalHandle<Count, C> for Member {
+impl<C> Handle<Count, C> for Member {
     fn handle(&mut self, Count: Count, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(self.turn())
     }
 }
 
-impl<C> LocalHandle<Refuse, C> for Member {
+impl<C> Handle<Refuse, C> for Member {
     fn handle(&mut self, Refuse: Refuse, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         let _counted = self.turn();
         ready(Err(NoReply))
@@ -788,7 +788,7 @@ pub trait FlakyPoolApi {
 }
 
 /// A pool member whose first turn fails while counter `SWITCH` is zero.
-#[derive(Debug, Default, teatro::LocalDispatch, Interfaces)]
+#[derive(Debug, Default, teatro::Dispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 pub struct Flaky;
 
@@ -799,7 +799,7 @@ impl Grain for Flaky {
 
 impl Pinned for Flaky {}
 
-impl<B: Binding + SpawnLocal> LocalHandle<Activated, Cx<Kit<B>, FlakyPoolApi>> for Flaky {
+impl<B: Binding + SpawnLocal> Handle<Activated, Cx<Kit<B>, FlakyPoolApi>> for Flaky {
     async fn handle(
         &mut self,
         _: Activated,
@@ -812,7 +812,7 @@ impl<B: Binding + SpawnLocal> LocalHandle<Activated, Cx<Kit<B>, FlakyPoolApi>> f
     }
 }
 
-impl<C> LocalHandle<Ping, C> for Flaky {
+impl<C> Handle<Ping, C> for Flaky {
     fn handle(&mut self, Ping: Ping, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }
@@ -834,7 +834,7 @@ pub trait LendingApi {
 }
 
 /// A member of the pool behind [`LendingApi`].
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 pub struct Lender {
     turns: u32,
 }
@@ -846,7 +846,7 @@ impl Grain for Lender {
 
 impl Pinned for Lender {}
 
-impl<C> LocalHandle<Lend, C> for Lender {
+impl<C> Handle<Lend, C> for Lender {
     fn handle(&mut self, Lend: Lend, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.turns += 1;
         ready(Ok(self.turns))
@@ -869,7 +869,7 @@ pub trait KeeperApi {
 }
 
 /// A pinned grain that answers `KEPT`, but only once it was activated.
-#[derive(Debug, Default, teatro::LocalDispatch, Interfaces)]
+#[derive(Debug, Default, teatro::Dispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 pub struct Keeper {
     open: bool,
@@ -882,14 +882,14 @@ impl Grain for Keeper {
 
 impl Pinned for Keeper {}
 
-impl<C> LocalHandle<Activated, C> for Keeper {
+impl<C> Handle<Activated, C> for Keeper {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.open = true;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalQuery<Kept, C> for Keeper {
+impl<C> Query<Kept, C> for Keeper {
     fn query(&self, Kept: Kept, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         ready(self.open.then_some(KEPT).ok_or(NoReply))
     }
@@ -920,7 +920,7 @@ pub trait MeterApi {
 }
 
 /// Reads its bus and keeps the last reading.
-#[derive(Debug, Default, Clone, teatro::LocalDispatch)]
+#[derive(Debug, Default, Clone, teatro::Dispatch)]
 pub struct Meter {
     last: u32,
 }
@@ -932,18 +932,18 @@ impl Grain for Meter {
 
 impl Virtual for Meter {}
 
-impl<B: Binding + SpawnLocal> LocalHandle<Measure, Cx<Kit<B>, MeterApi>> for Meter {
+impl<B: Binding + SpawnLocal> Handle<Measure, Cx<Kit<B>, MeterApi>> for Meter {
     async fn handle(
         &mut self,
         Measure: Measure,
         cx: &mut Cx<Kit<B>, MeterApi>,
     ) -> Result<u32, NoReply> {
-        self.last = LocalForKey::<BusApi, Sense>::call_colocated(cx, Sense).await?;
+        self.last = ForKey::<BusApi, Sense>::call_colocated(cx, Sense).await?;
         Ok(self.last)
     }
 }
 
-impl<C: Persist> LocalHandle<Peek, C> for Meter {
+impl<C: Persist> Handle<Peek, C> for Meter {
     fn handle(&mut self, Peek: Peek, cx: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         cx.persist(Persistence::Skip);
         ready(Ok(self.last))
@@ -964,7 +964,7 @@ pub trait GaugeApi {
 }
 
 /// Counts how often it was read.
-#[derive(Debug, Default, Clone, teatro::LocalDispatch)]
+#[derive(Debug, Default, Clone, teatro::Dispatch)]
 pub struct Gauge(u32);
 
 impl Grain for Gauge {
@@ -974,7 +974,7 @@ impl Grain for Gauge {
 
 impl Virtual for Gauge {}
 
-impl<C> LocalHandle<Get, C> for Gauge {
+impl<C> Handle<Get, C> for Gauge {
     fn handle(&mut self, Get: Get, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += 1;
         ready(Ok(self.0))

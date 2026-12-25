@@ -12,9 +12,9 @@ use core::time::Duration;
 use duplicate::duplicate_item;
 use futures_util::future::join_all;
 use teatro::CallError;
+use teatro::CallInto;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalCallInto;
 use teatro::runtime::Fingerprint;
 use teatro::system::Advertise;
 use teatro::system::Eligible;
@@ -487,7 +487,7 @@ const ASKER: u32 = 5;
 )]
 async fn call(site: &Site, turns: &mut Turns) -> Turn {
     let Caller(mut client) = site.caller;
-    let called = LocalCallInto::<KeptApi, Pass, interface, Passed>::call_into(
+    let called = CallInto::<KeptApi, Pass, interface, Passed>::call_into(
         &mut client,
         &GrainId::new(KEY),
         Pass(1),

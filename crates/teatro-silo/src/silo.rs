@@ -13,7 +13,7 @@
 //! they are first called:
 //!
 //! ```
-//! # use teatro::LocalDispatch;
+//! # use teatro::Dispatch;
 //! # use teatro::grain::{Grain, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
@@ -26,7 +26,7 @@
 //! #
 //! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
 //! # pub trait LampApi {}
-//! # #[derive(Clone, Default, LocalDispatch)]
+//! # #[derive(Clone, Default, Dispatch)]
 //! # pub struct Lamp;
 //! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 //! # impl Virtual for Lamp {}
@@ -93,8 +93,8 @@
 //! below the example.
 //!
 //! ```
-//! # use teatro::LocalDispatch;
-//! # use teatro::grain::{Grain, LocalHandle, LocalQuery, Virtual};
+//! # use teatro::Dispatch;
+//! # use teatro::grain::{Grain, Handle, Query, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! # use teatro::system::spawn::SpawnApi;
@@ -112,17 +112,17 @@
 //! #     #[query]
 //! #     fn lit() -> bool;
 //! # }
-//! # #[derive(Clone, Default, LocalDispatch)]
+//! # #[derive(Clone, Default, Dispatch)]
 //! # pub struct Lamp(bool);
 //! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 //! # impl Virtual for Lamp {}
-//! # impl<C> LocalHandle<Switch, C> for Lamp {
+//! # impl<C> Handle<Switch, C> for Lamp {
 //! #     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
 //! #         self.0 = on;
 //! #         Ok(())
 //! #     }
 //! # }
-//! # impl<C> LocalQuery<Lit, C> for Lamp {
+//! # impl<C> Query<Lit, C> for Lamp {
 //! #     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
 //! #         Ok(self.0)
 //! #     }
@@ -169,8 +169,8 @@
 //! itself, such as a reminder's:
 //!
 //! ```
-//! # use teatro::LocalDispatch;
-//! # use teatro::grain::{Grain, LocalHandle, Virtual};
+//! # use teatro::Dispatch;
+//! # use teatro::grain::{Grain, Handle, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! # use teatro::system::spawn::SpawnApi;
@@ -192,13 +192,13 @@
 //!     fn dim();
 //! }
 //!
-//! #[derive(Clone, Default, LocalDispatch, teatro::Interfaces)]
+//! #[derive(Clone, Default, Dispatch, teatro::Interfaces)]
 //! #[interfaces(LampReminders)]
 //! struct Lamp;
 //! #
 //! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 //! # impl Virtual for Lamp {}
-//! # impl<C> LocalHandle<Dim, C> for Lamp {
+//! # impl<C> Handle<Dim, C> for Lamp {
 //! #     async fn handle(&mut self, _: Dim, _: &mut C) -> Result<(), NoReply> {
 //! #         Ok(())
 //! #     }
@@ -236,8 +236,8 @@
 //! grain:
 //!
 //! ```compile_fail,E0271
-//! # use teatro::LocalDispatch;
-//! # use teatro::grain::{Grain, LocalHandle, Virtual};
+//! # use teatro::Dispatch;
+//! # use teatro::grain::{Grain, Handle, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! # use teatro::system::spawn::SpawnApi;
@@ -257,12 +257,12 @@
 //! #     #[message(name = "doc.lamp.dim")]
 //! #     fn dim();
 //! # }
-//! # #[derive(Default, LocalDispatch, teatro::Interfaces)]
+//! # #[derive(Default, Dispatch, teatro::Interfaces)]
 //! # #[interfaces(LampReminders)]
 //! # struct Lamp;
 //! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 //! # impl Virtual for Lamp {}
-//! # impl<C> LocalHandle<Dim, C> for Lamp {
+//! # impl<C> Handle<Dim, C> for Lamp {
 //! #     async fn handle(&mut self, _: Dim, _: &mut C) -> Result<(), NoReply> {
 //! #         Ok(())
 //! #     }
@@ -403,7 +403,7 @@
 //!   messages on through a bounded channel, give it room for the burst or count
 //!   what it refuses. On embassy, unbounded channels are bounded too.
 //!
-//! The outcome of a [`call_into`](teatro::messaging::LocalCallInto) answered on this
+//! The outcome of a [`call_into`](teatro::messaging::CallInto) answered on this
 //! silo waits until the binding has room for a task to carry it. It is given up
 //! for want of room only when neither a pinned grain here nor the ingress of a
 //! silo in a cluster takes it either, and only on a binding that bounds its
@@ -460,7 +460,7 @@ pub trait Silo: Sized + 'static {
     /// Name the one whose tasks its [spawner](teatro::system::spawn::SpawnApi)
     /// takes: `Local` with a route for `SpawnApi<LocalTask>`, `Shared` with one
     /// for `SpawnApi<SendTask>`. If they do not match, its contexts and clients
-    /// do not implement [`LocalCallInto`](teatro::messaging::LocalCallInto),
+    /// do not implement [`CallInto`](teatro::messaging::CallInto),
     /// and it cannot join a cluster or host topics with subscribers or
     /// reminders: the compiler asks for the other flavour, or for a route to
     /// the other spawner. A silo without a spawner names the flavour of its
@@ -805,7 +805,7 @@ macro_rules! routes {
 /// directory.
 ///
 /// ```
-/// # use teatro::grain::{Grain, LocalHandle};
+/// # use teatro::grain::{Grain, Handle};
 /// # use teatro::messaging::NoReply;
 /// # use teatro::placement::{Anywhere, Worker};
 /// # use teatro::system::SpawnApi;
@@ -819,22 +819,22 @@ macro_rules! routes {
 /// # pub trait HelloApi {
 /// #     fn greet();
 /// # }
-/// # #[derive(Default, teatro::LocalDispatch)]
+/// # #[derive(Default, teatro::Dispatch)]
 /// # pub struct Hello;
 /// # impl Grain for Hello { type Interface = HelloApi; type Error = NoReply; }
 /// # impl teatro::grain::Stateless for Hello {}
-/// # impl<C> LocalHandle<Greet, C> for Hello {
+/// # impl<C> Handle<Greet, C> for Hello {
 /// #     async fn handle(&mut self, _: Greet, _: &mut C) -> Result<(), NoReply> { Ok(()) }
 /// # }
 /// # #[teatro::interface(name = "doc.sum", version = 1, key = u8, placement = Anywhere)]
 /// # pub trait SumApi {
 /// #     fn add(number: u32);
 /// # }
-/// # #[derive(teatro::LocalDispatch)]
+/// # #[derive(teatro::Dispatch)]
 /// # pub struct Sum(u32);
 /// # impl Grain for Sum { type Interface = SumApi; type Error = NoReply; }
 /// # impl teatro::grain::Pinned for Sum {}
-/// # impl<C> LocalHandle<Add, C> for Sum {
+/// # impl<C> Handle<Add, C> for Sum {
 /// #     async fn handle(&mut self, Add { number }: Add, _: &mut C) -> Result<(), NoReply> {
 /// #         self.0 += number;
 /// #         Ok(())
@@ -930,7 +930,7 @@ mod tests {
             trait $api {}
 
             $(
-                #[derive(Default, Clone, teatro::LocalDispatch, teatro::Interfaces)]
+                #[derive(Default, Clone, teatro::Dispatch, teatro::Interfaces)]
                 #[interfaces]
                 struct $grain;
 

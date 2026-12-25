@@ -20,7 +20,7 @@
 //! | [`Clear`](Persistence::Clear)            | deleted from the store        | yes                                           |
 //!
 //! ```
-//! # use teatro::LocalDispatch;
+//! # use teatro::Dispatch;
 //! # use teatro::grain::{Grain, Virtual};
 //! # use teatro::placement::Anywhere;
 //! # #[teatro::interface(name = "doc.sensor", version = 1, key = u8, placement = Anywhere)]
@@ -30,16 +30,16 @@
 //! # }
 //! # impl Grain for Sensor { type Interface = SensorApi; type Error = NoReply; }
 //! # impl Virtual for Sensor {}
-//! use teatro::grain::LocalHandle;
+//! use teatro::grain::Handle;
 //! use teatro::messaging::NoReply;
 //! use teatro::persistence::{Persist, Persistence};
 //!
-//! #[derive(Default, LocalDispatch)]
+//! #[derive(Default, Dispatch)]
 //! pub struct Sensor {
 //!     celsius: Option<i16>,
 //! }
 //!
-//! impl<C: Persist> LocalHandle<Report, C> for Sensor {
+//! impl<C: Persist> Handle<Report, C> for Sensor {
 //!     async fn handle(&mut self, Report { celsius }: Report, cx: &mut C) -> Result<(), NoReply> {
 //!         if self.celsius == Some(celsius) {
 //!             cx.persist(Persistence::Skip);
@@ -49,7 +49,7 @@
 //!     }
 //! }
 //!
-//! impl<C: Persist> LocalHandle<Forget, C> for Sensor {
+//! impl<C: Persist> Handle<Forget, C> for Sensor {
 //!     async fn handle(&mut self, _: Forget, cx: &mut C) -> Result<(), NoReply> {
 //!         *self = Self::default();
 //!         cx.persist(Persistence::Clear);
@@ -106,8 +106,8 @@
 //! effect once, keep a [`Settled`] in the state of the grain and hand it out:
 //!
 //! ```
-//! # use teatro::LocalDispatch;
-//! # use teatro::grain::{Grain, LocalHandle};
+//! # use teatro::Dispatch;
+//! # use teatro::grain::{Grain, Handle};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! # #[teatro::interface(name = "doc.counter", version = 1, key = u8, placement = Anywhere)]
@@ -115,7 +115,7 @@
 //! #     fn add(count: u64);
 //! # }
 //! # impl Grain for Counter { type Interface = CounterApi; type Error = NoReply; }
-//! # impl<C> LocalHandle<Add, C> for Counter {
+//! # impl<C> Handle<Add, C> for Counter {
 //! #     async fn handle(&mut self, Add { count }: Add, _: &mut C) -> Result<(), NoReply> {
 //! #         self.total += count;
 //! #         Ok(())
@@ -124,7 +124,7 @@
 //! use teatro::grain::Virtual;
 //! use teatro::persistence::Settled;
 //!
-//! #[derive(Default, LocalDispatch)]
+//! #[derive(Default, Dispatch)]
 //! pub struct Counter {
 //!     total: u64,
 //!     settled: Settled,

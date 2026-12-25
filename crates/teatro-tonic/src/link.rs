@@ -14,7 +14,7 @@ use futures_util::future::select;
 use http_body_util::BodyExt as _;
 use teatro::Activation as _;
 use teatro::Grain;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Pinned;
 use teatro::system::Fate;
 use teatro::system::Frame;
@@ -102,7 +102,7 @@ struct Reach {
 /// [`local`](teatro_silo::local). [Delivery](crate#delivery) says when a
 /// frame is sent again or lost, and [borders](crate#borders) how replies
 /// come back from another cluster.
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct TonicLink {
     me: Peer,
     reach: Reach,
@@ -378,7 +378,7 @@ fn never_connected(status: &Status) -> bool {
     false
 }
 
-impl<S> LocalHandle<Transmit<Bytes, Peer>, Cx<S, LinkApi<Bytes, Peer>>> for TonicLink
+impl<S> Handle<Transmit<Bytes, Peer>, Cx<S, LinkApi<Bytes, Peer>>> for TonicLink
 where
     S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     <S as Silo>::Flavor: Departs<S>,

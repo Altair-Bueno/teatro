@@ -10,8 +10,8 @@ use core::time::Duration;
 
 use futures_util::future::lazy;
 use teatro::Grain;
-use teatro::LocalQuery;
 use teatro::NoReply;
+use teatro::Query;
 use teatro::Stateless;
 use teatro::Worker;
 use teatro::system::SpawnApi;
@@ -107,7 +107,7 @@ trait UsherApi {
 }
 
 /// A stateless grain.
-#[derive(Debug, Default, teatro::LocalDispatch)]
+#[derive(Debug, Default, teatro::Dispatch)]
 struct Usher;
 
 impl Grain for Usher {
@@ -117,7 +117,7 @@ impl Grain for Usher {
 
 impl Stateless for Usher {}
 
-impl<C> LocalQuery<Seat, C> for Usher {
+impl<C> Query<Seat, C> for Usher {
     fn query(&self, Seat: Seat, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         ready(Ok(()))
     }

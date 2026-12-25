@@ -4,8 +4,8 @@
 #![expect(clippy::unwrap_used, reason = "test fixtures fail loudly")]
 
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::LocalDispatch;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::runtime::Decode as _;
@@ -57,7 +57,7 @@ impl Delivery<Chatter> for Heard {
     type Context = u32;
 }
 
-#[derive(Debug, Default, Clone, LocalDispatch)]
+#[derive(Debug, Default, Clone, Dispatch)]
 struct Listener {
     heard: Vec<(u32, u32)>,
 }
@@ -70,7 +70,7 @@ impl Grain for Listener {
 impl teatro::Virtual for Listener {}
 
 /// Publishes to a stream that confirms nothing.
-#[derive(Debug, LocalDispatch)]
+#[derive(Debug, Dispatch)]
 struct Unconfirmed;
 
 impl Grain for Unconfirmed {
@@ -112,13 +112,13 @@ macro_rules! suite {
             use teatro::Activation as _;
             use teatro::GrainId;
             use teatro::NoReply;
-            use teatro::LocalHandle;
-            use teatro::LocalQuery;
+            use teatro::Handle;
+            use teatro::Query;
             use teatro::runtime::Fingerprint;
             use teatro::system::Publish;
             use teatro::system::SpawnApi;
             use teatro::system::SubscribersApi;
-            use teatro::system::LocalSubscriptions;
+            use teatro::system::Subscriptions;
             use teatro::system::TopicApi;
             use teatro_silo::Boot;
             use teatro_silo::Capacity;
@@ -156,7 +156,7 @@ macro_rules! suite {
 
             type ListenerCx = Cx<Fed, ListenerApi>;
 
-            impl LocalHandle<Listen, ListenerCx> for Listener {
+            impl Handle<Listen, ListenerCx> for Listener {
                 async fn handle(
                     &mut self,
                     Listen { stream }: Listen,
@@ -164,7 +164,7 @@ macro_rules! suite {
                 ) -> Result<bool, NoReply> {
                     let me = cx.id().clone();
                     let context = me.key() * 10;
-                    let subscribed = LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(
+                    let subscribed = Subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
                         cx, &stream, &me, context,
                     )
                     .await;
@@ -172,7 +172,7 @@ macro_rules! suite {
                 }
             }
 
-            impl LocalHandle<Heard, ListenerCx> for Listener {
+            impl Handle<Heard, ListenerCx> for Listener {
                 fn handle(
                     &mut self,
                     heard: Heard,
@@ -183,7 +183,7 @@ macro_rules! suite {
                 }
             }
 
-            impl LocalQuery<Logged, ListenerCx> for Listener {
+            impl Query<Logged, ListenerCx> for Listener {
                 fn query(
                     &self,
                     _: Logged,
@@ -195,7 +195,7 @@ macro_rules! suite {
 
             type PublisherCx = Cx<Fed, TopicApi<Chatter>>;
 
-            impl LocalQuery<Publish<Chatter>, PublisherCx> for Unconfirmed {
+            impl Query<Publish<Chatter>, PublisherCx> for Unconfirmed {
                 fn query(
                     &self,
                     _: Publish<Chatter>,

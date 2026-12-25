@@ -111,7 +111,7 @@ pub(crate) trait Carried<S: Silo, K: GrainInterface>: Send {
     fn lose(&self, silo: &'static S, loss: Loss);
 }
 
-/// The continuation of a [`LocalCallInto`](teatro::LocalCallInto): the outcome of the call becomes a
+/// The continuation of a [`CallInto`](teatro::CallInto): the outcome of the call becomes a
 /// message `R` to `reply_to`, sent by a [task](Bringing) of flavour `F` that the
 /// silo's spawner grain runs, so that waiting for room in `reply_to`'s
 /// mailbox holds up neither the callee nor the caller. The silo's drains wait

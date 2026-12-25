@@ -6,7 +6,7 @@ use grains::*;
 #[teatro::interface(name = "lamp", version = 1, key = u8, placement = Anywhere)]
 trait LampApi {}
 
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 struct Lamp;
 
 impl Grain for Lamp {
@@ -19,7 +19,7 @@ impl teatro::grain::Pinned for Lamp {}
 #[teatro::interface(name = "horn", version = 1, key = u8, placement = Anywhere)]
 trait HornApi {}
 
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 struct Horn;
 
 impl Grain for Horn {

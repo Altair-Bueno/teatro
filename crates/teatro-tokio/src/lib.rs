@@ -10,10 +10,10 @@
 //! keeps its state in memory, is called, and is drained before `main` ends.
 //!
 //! ```
-//! use teatro::LocalDispatch;
+//! use teatro::Dispatch;
 //! use teatro::grain::Grain;
-//! use teatro::grain::LocalHandle;
-//! use teatro::grain::LocalQuery;
+//! use teatro::grain::Handle;
+//! use teatro::grain::Query;
 //! use teatro::grain::Virtual;
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
@@ -43,7 +43,7 @@
 //! }
 //!
 //! // The grain: its state, and what it does with each message.
-//! #[derive(Clone, Default, LocalDispatch)]
+//! #[derive(Clone, Default, Dispatch)]
 //! pub struct Lamp(bool);
 //!
 //! impl Grain for Lamp {
@@ -53,14 +53,14 @@
 //!
 //! impl Virtual for Lamp {}
 //!
-//! impl<C> LocalHandle<Switch, C> for Lamp {
+//! impl<C> Handle<Switch, C> for Lamp {
 //!     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
 //!         self.0 = on;
 //!         Ok(())
 //!     }
 //! }
 //!
-//! impl<C> LocalQuery<Lit, C> for Lamp {
+//! impl<C> Query<Lit, C> for Lamp {
 //!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
 //!         Ok(self.0)
 //!     }
@@ -138,7 +138,7 @@
 //!
 //! # One thread or many
 //!
-//! Grains implement [`LocalDispatch`](teatro::runtime::LocalDispatch) on either.
+//! Grains implement [`Dispatch`](teatro::runtime::Dispatch) on either.
 //!
 //! - [`TokioLocal`] runs grains on one thread, on a [`LocalSet`] it owns. Their
 //!   state need not be `Send`, and [`local`](teatro_silo::local) hosts them.

@@ -16,7 +16,7 @@ use teatro::GrainInterface;
 use teatro::Pinned;
 use teatro::Virtual;
 use teatro::runtime::Access;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::ETag;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
@@ -477,7 +477,7 @@ impl<G: Grain, S: Route<Of<G>>> VirtualJob<G, S> {
     /// and its key are `Send` and `Sync`, and what its handlers hold is `Send`.
     pub fn run(self) -> impl Future<Output = ()> + 'static
     where
-        G: Virtual + LocalDispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+        G: Virtual + Dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
         S: Route<Of<G>, Mail = G::Mailbox> + Route<StoreApi<G>>,
         Key<G>: Hash,
     {
@@ -524,7 +524,7 @@ impl<G: Virtual, P: Stores<G, Grain: Grain>, S: Silo> StoreJob<G, P, S> {
     /// store is `Send` and `Sync`, and what its handlers hold is `Send`.
     pub fn run(self) -> impl Future<Output = ()> + 'static
     where
-        P::Grain: Pinned + LocalDispatch<Cx<S, Of<P::Grain>>, Responder<S, Of<P::Grain>>>,
+        P::Grain: Pinned + Dispatch<Cx<S, Of<P::Grain>>, Responder<S, Of<P::Grain>>>,
     {
         self.0.run()
     }

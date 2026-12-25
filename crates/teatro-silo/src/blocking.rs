@@ -3,9 +3,9 @@
 use alloc::boxed::Box;
 
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::system::BlockingApi;
@@ -40,7 +40,7 @@ use crate::part::MakesTask;
 /// A member of the silo's [`BlockingApi`] pool: has the binding
 /// [run](crate::binding::Binding::block) one piece of work at a time, and
 /// keeps its turn until that ended.
-#[derive(Debug, Default, LocalDispatch)]
+#[derive(Debug, Default, Dispatch)]
 pub struct Blocker;
 
 impl Grain for Blocker {
@@ -50,7 +50,7 @@ impl Grain for Blocker {
 
 impl Pinned for Blocker {}
 
-impl<S: Silo> LocalHandle<Run, Cx<S, BlockingApi>> for Blocker {
+impl<S: Silo> Handle<Run, Cx<S, BlockingApi>> for Blocker {
     async fn handle(
         &mut self,
         Run(work): Run,

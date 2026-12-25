@@ -9,20 +9,20 @@ use core::marker::PhantomData;
 use derive_where::derive_where;
 use teatro_core::Accepts;
 use teatro_core::Activation;
+use teatro_core::Blocking;
 use teatro_core::CallError;
+use teatro_core::CallInto;
+use teatro_core::Caller;
 use teatro_core::Capability;
 use teatro_core::Clock;
+use teatro_core::ForKey;
 use teatro_core::Grain;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
-use teatro_core::LocalBlocking;
-use teatro_core::LocalCallInto;
-use teatro_core::LocalCaller;
-use teatro_core::LocalForKey;
-use teatro_core::LocalMessenger;
-use teatro_core::LocalOnSilo;
 use teatro_core::Message;
+use teatro_core::Messenger;
 use teatro_core::NextTo;
+use teatro_core::OnSilo;
 use teatro_core::Outcome;
 use teatro_core::Persist;
 use teatro_core::Persistence;
@@ -33,12 +33,12 @@ use teatro_core::SingleActivation;
 use teatro_core::Undelivered;
 use teatro_core::runtime::Crosses;
 use teatro_system::Delivery;
-use teatro_system::LocalSubscriptions;
 use teatro_system::ReminderName;
 use teatro_system::SetReminderApi;
 use teatro_system::Start;
 use teatro_system::Stop;
 use teatro_system::Subscribe;
+use teatro_system::Subscriptions;
 use teatro_system::Topic;
 use teatro_system::Unsubscribe;
 
@@ -304,7 +304,7 @@ pub(crate) fn unsubscribe_effect<T: Topic, R: Message>(stream: &T::Key) -> Effec
 }
 
 /// The work runs in place, at the call.
-impl<G: Grain, T, W> LocalBlocking for StageCx<G, T, W> {
+impl<G: Grain, T, W> Blocking for StageCx<G, T, W> {
     fn blocking<V, F>(&mut self, work: F) -> impl Future<Output = Result<V, CallError>>
     where
         V: Send + 'static,
@@ -314,7 +314,7 @@ impl<G: Grain, T, W> LocalBlocking for StageCx<G, T, W> {
     }
 }
 
-impl<G, T, W, I, M> LocalMessenger<I, M> for StageCx<G, T, W>
+impl<G, T, W, I, M> Messenger<I, M> for StageCx<G, T, W>
 where
     G: Grain,
     I: Accepts<M> + GrainInterface<Placement: Remote>,
@@ -334,7 +334,7 @@ where
     }
 }
 
-impl<G, T, W, I, M> LocalCaller<I, M> for StageCx<G, T, W>
+impl<G, T, W, I, M> Caller<I, M> for StageCx<G, T, W>
 where
     G: Grain,
     I: Accepts<M> + GrainInterface<Placement: Remote>,
@@ -363,7 +363,7 @@ where
     }
 }
 
-impl<G, T, W, I, M, J, R> LocalCallInto<I, M, J, R> for StageCx<G, T, W>
+impl<G, T, W, I, M, J, R> CallInto<I, M, J, R> for StageCx<G, T, W>
 where
     G: Grain,
     I: Accepts<M> + GrainInterface<Placement: Remote>,
@@ -393,7 +393,7 @@ where
     }
 }
 
-impl<G, T, W, Q, J, R> LocalSubscriptions<Q, J, R> for StageCx<G, T, W>
+impl<G, T, W, Q, J, R> Subscriptions<Q, J, R> for StageCx<G, T, W>
 where
     G: Grain,
     Q: Topic,
@@ -453,7 +453,7 @@ where
     }
 }
 
-impl<G, T, W, C, M> LocalOnSilo<C, M> for StageCx<G, T, W>
+impl<G, T, W, C, M> OnSilo<C, M> for StageCx<G, T, W>
 where
     G: Grain,
     C: Capability<Key: 'static> + Accepts<M>,
@@ -470,7 +470,7 @@ where
     }
 }
 
-impl<G, T, W, C, M> LocalForKey<C, M> for StageCx<G, T, W>
+impl<G, T, W, C, M> ForKey<C, M> for StageCx<G, T, W>
 where
     G: Grain<Interface: GrainInterface<Placement = NextTo<C>>>,
     C: Capability<Key = <G::Interface as GrainInterface>::Key> + Accepts<M>,

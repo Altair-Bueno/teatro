@@ -7,7 +7,7 @@ use core::marker::PhantomData;
 
 use teatro::Activation as _;
 use teatro::GrainInterface;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Persist as _;
 use teatro::Persistence;
@@ -335,7 +335,7 @@ where
     }
 }
 
-impl<S, I, Q> LocalHandle<Arm<Q>, Cx<S, Api<I, Q>>> for Reminders<I, Q>
+impl<S, I, Q> Handle<Arm<Q>, Cx<S, Api<I, Q>>> for Reminders<I, Q>
 where
     S: Reminds<I, Q> + Route<ClockApi<FlavorOf<S>>>,
     S::Flavor: Hears<S, I, Q> + Reaches<I, S, Mail<I, S>> + Posts<S>,
@@ -351,7 +351,7 @@ where
     }
 }
 
-impl<S, I, Q> LocalHandle<ArmEncoded, Cx<S, Api<I, Q>>> for Reminders<I, Q>
+impl<S, I, Q> Handle<ArmEncoded, Cx<S, Api<I, Q>>> for Reminders<I, Q>
 where
     S: Reminds<I, Q> + Route<ClockApi<FlavorOf<S>>>,
     S::Flavor: Hears<S, I, Q> + Reaches<I, S, Mail<I, S>> + Posts<S>,
@@ -367,7 +367,7 @@ where
     }
 }
 
-impl<S, I, Q> LocalHandle<Disarm, Cx<S, Api<I, Q>>> for Reminders<I, Q>
+impl<S, I, Q> Handle<Disarm, Cx<S, Api<I, Q>>> for Reminders<I, Q>
 where
     S: Reminds<I, Q> + Route<ClockApi<FlavorOf<S>>>,
     S::Flavor: Hears<S, I, Q> + Reaches<I, S, Mail<I, S>> + Posts<S>,
@@ -383,7 +383,7 @@ where
     }
 }
 
-impl<S, I, Q> LocalHandle<Due, Cx<S, Api<I, Q>>> for Reminders<I, Q>
+impl<S, I, Q> Handle<Due, Cx<S, Api<I, Q>>> for Reminders<I, Q>
 where
     S: Reminds<I, Q> + Route<ClockApi<FlavorOf<S>>>,
     S::Flavor: Hears<S, I, Q> + Reaches<I, S, Mail<I, S>> + Posts<S>,
@@ -399,7 +399,7 @@ where
     }
 }
 
-impl<S, I, Q> LocalHandle<Fired, Cx<S, Api<I, Q>>> for Reminders<I, Q>
+impl<S, I, Q> Handle<Fired, Cx<S, Api<I, Q>>> for Reminders<I, Q>
 where
     S: Reminds<I, Q> + Route<ClockApi<FlavorOf<S>>>,
     S::Flavor: Hears<S, I, Q> + Reaches<I, S, Mail<I, S>> + Posts<S>,

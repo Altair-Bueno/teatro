@@ -18,11 +18,11 @@ use etcd_client::GetOptions;
 use etcd_client::GetResponse;
 use etcd_client::Txn;
 use etcd_client::TxnOp;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::LocalDispatch;
-use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::runtime::Fingerprint;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -47,7 +47,7 @@ use tonic::Code;
 /// if the values of a page are more than the client takes in one message. A
 /// key among the rows that stands for no row's key is left out, and traced as
 /// an error; a page of nothing but such keys is read past in the same turn.
-#[derive(Clone, LocalDispatch)]
+#[derive(Clone, Dispatch)]
 #[dispatch(reads)]
 pub struct EtcdRows {
     client: Client,
@@ -263,25 +263,25 @@ impl Grain for EtcdRows {
 
 impl Pinned for EtcdRows {}
 
-impl<C> LocalQuery<LoadRow, C> for EtcdRows {
+impl<C> Query<LoadRow, C> for EtcdRows {
     async fn query(&self, load: LoadRow, _: &mut C) -> Result<Option<(Vec<u8>, ETag)>, NoReply> {
         self.load(load).await
     }
 }
 
-impl<C> LocalQuery<SaveRow, C> for EtcdRows {
+impl<C> Query<SaveRow, C> for EtcdRows {
     async fn query(&self, save: SaveRow, _: &mut C) -> Result<Result<ETag, Conflict>, NoReply> {
         self.save(save).await
     }
 }
 
-impl<C> LocalQuery<ScanRows, C> for EtcdRows {
+impl<C> Query<ScanRows, C> for EtcdRows {
     async fn query(&self, scan: ScanRows, _: &mut C) -> Result<ScannedRows, NoReply> {
         self.scan(scan).await
     }
 }
 
-impl<C> LocalQuery<ClearRow, C> for EtcdRows {
+impl<C> Query<ClearRow, C> for EtcdRows {
     async fn query(&self, clear: ClearRow, _: &mut C) -> Result<Result<(), Conflict>, NoReply> {
         self.clear(clear).await
     }

@@ -69,9 +69,9 @@
 //!
 //! ```
 //! # use serde::{Deserialize, Serialize};
-//! # use teatro::LocalDispatch;
+//! # use teatro::Dispatch;
 //! # use teatro::grain::Grain;
-//! # use teatro::grain::LocalHandle;
+//! # use teatro::grain::Handle;
 //! # use teatro::interface;
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
@@ -82,13 +82,13 @@
 //! # trait LampApi {
 //! #     fn switch(on: bool) -> bool;
 //! # }
-//! # #[derive(Default, LocalDispatch)]
+//! # #[derive(Default, Dispatch)]
 //! # struct Lamp(bool);
 //! # impl Grain for Lamp {
 //! #     type Interface = LampApi;
 //! #     type Error = NoReply;
 //! # }
-//! # impl<C> LocalHandle<Switch, C> for Lamp {
+//! # impl<C> Handle<Switch, C> for Lamp {
 //! #     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<bool, NoReply> {
 //! #         Ok(core::mem::replace(&mut self.0, on))
 //! #     }

@@ -24,26 +24,26 @@ help: `NodeSilo` implements trait `Route<I>`
 32 | |     }
 33 | | }
    | |_^ `Route<SpawnApi<Pin<Box<dyn Future<Output = ()>>>>>`
-   = note: required for `Cx<NodeSilo, AskerApi>` to implement `LocalCaller<grains::FarApi, grains::Ring>`
-note: required for `Asker` to implement `teatro::grain::LocalHandle<Ask, Cx<NodeSilo, AskerApi>>`
+   = note: required for `Cx<NodeSilo, AskerApi>` to implement `Caller<grains::FarApi, grains::Ring>`
+note: required for `Asker` to implement `teatro::grain::Handle<Ask, Cx<NodeSilo, AskerApi>>`
   --> tests/silo/not_hosted_for_a_grain.rs:22:36
    |
-22 | impl<C: LocalCaller<FarApi, Ring>> LocalHandle<Ask, C> for Asker {
+22 | impl<C: Caller<FarApi, Ring>> Handle<Ask, C> for Asker {
    |         -------------------------  ^^^^^^^^^^^^^^^^^^^     ^^^^^
    |         |
    |         unsatisfied trait bound introduced here
-note: required for `AskerApi` to implement `LocalServe<Asker, Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
+note: required for `AskerApi` to implement `Serve<Asker, Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
   --> tests/silo/not_hosted_for_a_grain.rs:7:1
    |
  7 | #[teatro::interface(name = "asker", version = 1, key = u8, placement = Anywhere)]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound introduced here
  8 | trait AskerApi {
    |       ^^^^^^^^
-note: required for `Asker` to implement `LocalDispatch<Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
+note: required for `Asker` to implement `Dispatch<Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
   --> tests/silo/not_hosted_for_a_grain.rs:13:8
    |
-12 | #[derive(Default, teatro::LocalDispatch)]
-   |                   --------------------- type parameter would need to implement `LocalDispatch<Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
+12 | #[derive(Default, teatro::Dispatch)]
+   |                   --------------------- type parameter would need to implement `Dispatch<Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
 13 | struct Asker;
    |        ^^^^^
 note: required by a bound in `PinnedJob::<G, S>::run`
@@ -53,7 +53,7 @@ note: required by a bound in `PinnedJob::<G, S>::run`
 ...
    |     pub fn run(self) -> impl Future<Output = ()> + 'static
    |     where
-   |         G: Pinned + LocalDispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
+   |         G: Pinned + Dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `PinnedJob::<G, S>::run`
    = note: this error originates in the macro `teatro_silo::silo` which comes from the expansion of the attribute macro `teatro::interface` (in Nightly builds, run with -Z macro-backtrace for more info)
 
@@ -83,26 +83,26 @@ help: `NodeSilo` implements trait `Route<I>`
 32 | |     }
 33 | | }
    | |_^ `Route<SpawnApi<Pin<Box<dyn Future<Output = ()>>>>>`
-   = note: required for `Cx<NodeSilo, AskerApi>` to implement `LocalCaller<grains::FarApi, grains::Ring>`
-note: required for `Asker` to implement `teatro::grain::LocalHandle<Ask, Cx<NodeSilo, AskerApi>>`
+   = note: required for `Cx<NodeSilo, AskerApi>` to implement `Caller<grains::FarApi, grains::Ring>`
+note: required for `Asker` to implement `teatro::grain::Handle<Ask, Cx<NodeSilo, AskerApi>>`
   --> tests/silo/not_hosted_for_a_grain.rs:22:36
    |
-22 | impl<C: LocalCaller<FarApi, Ring>> LocalHandle<Ask, C> for Asker {
+22 | impl<C: Caller<FarApi, Ring>> Handle<Ask, C> for Asker {
    |         -------------------------  ^^^^^^^^^^^^^^^^^^^     ^^^^^
    |         |
    |         unsatisfied trait bound introduced here
-note: required for `AskerApi` to implement `LocalServe<Asker, Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
+note: required for `AskerApi` to implement `Serve<Asker, Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
   --> tests/silo/not_hosted_for_a_grain.rs:7:1
    |
  7 | #[teatro::interface(name = "asker", version = 1, key = u8, placement = Anywhere)]
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound introduced here
  8 | trait AskerApi {
    |       ^^^^^^^^
-note: required for `Asker` to implement `LocalDispatch<Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
+note: required for `Asker` to implement `Dispatch<Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
   --> tests/silo/not_hosted_for_a_grain.rs:13:8
    |
-12 | #[derive(Default, teatro::LocalDispatch)]
-   |                   --------------------- type parameter would need to implement `LocalDispatch<Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
+12 | #[derive(Default, teatro::Dispatch)]
+   |                   --------------------- type parameter would need to implement `Dispatch<Cx<NodeSilo, AskerApi>, Responder<NodeSilo, AskerApi>>`
 13 | struct Asker;
    |        ^^^^^
    = note: required for `Local` to implement `teatro_silo::flavor::Runs<Asker, NodeSilo>`

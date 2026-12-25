@@ -14,10 +14,10 @@ use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::NoReply;
 use teatro::Virtual;
 use teatro_nats::JoinError;
@@ -50,7 +50,7 @@ trait CounterApi {
     fn add(n: u32) -> u32;
 }
 
-#[derive(Clone, Default, Serialize, Deserialize, LocalDispatch)]
+#[derive(Clone, Default, Serialize, Deserialize, Dispatch)]
 struct Counter(u32);
 
 impl Grain for Counter {
@@ -60,7 +60,7 @@ impl Grain for Counter {
 
 impl Virtual for Counter {}
 
-impl<C> LocalHandle<Add, C> for Counter {
+impl<C> Handle<Add, C> for Counter {
     fn handle(&mut self, Add { n }: Add, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.0 += n;
         ready(Ok(self.0))

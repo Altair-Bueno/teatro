@@ -141,7 +141,7 @@ use bytes::Bytes;
 use duplicate::duplicate;
 use teatro::Activation as _;
 use teatro::Grain;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Pinned;
 use teatro::system::Frame;
 use teatro::system::LinkApi;
@@ -170,7 +170,7 @@ pub use crate::wire::Peer;
 /// tells the silo later how it fared.
 ///
 /// See [what becomes of a frame](crate::link#what-becomes-of-a-frame).
-#[derive(teatro::LocalDispatch)]
+#[derive(teatro::Dispatch)]
 pub struct NatsLink {
     me: Peer,
     prefix: String,
@@ -221,7 +221,7 @@ impl NatsLink {
     }
 }
 
-impl<S> LocalHandle<Transmit<Bytes, Peer>, Cx<S, LinkApi<Bytes, Peer>>> for NatsLink
+impl<S> Handle<Transmit<Bytes, Peer>, Cx<S, LinkApi<Bytes, Peer>>> for NatsLink
 where
     S: Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     <S as Silo>::Flavor: sealed::Departs<S>,

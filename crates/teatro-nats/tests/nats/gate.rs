@@ -19,7 +19,7 @@ pub(crate) trait GateApi {
 }
 
 /// One gate for every key, shut until the test sends on `shut`.
-#[derive(Debug, teatro::LocalDispatch)]
+#[derive(Debug, teatro::Dispatch)]
 pub(crate) struct Gate {
     pub(crate) shut: Option<oneshot::Receiver<()>>,
 }
@@ -31,7 +31,7 @@ impl Grain for Gate {
 
 impl Pinned for Gate {}
 
-impl<C> teatro::LocalHandle<Pass, C> for Gate {
+impl<C> teatro::Handle<Pass, C> for Gate {
     async fn handle(&mut self, Pass {}: Pass, _: &mut C) -> Result<(), NoReply> {
         if let Some(shut) = self.shut.take() {
             let _dropped = shut.await;

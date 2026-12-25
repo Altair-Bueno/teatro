@@ -207,18 +207,18 @@ help: the trait `Backend` is implemented for `Membership<P, C, L, D, T, U>`
   | |______________________________________________^
   = note: required for `Anywhere` to implement `teatro_silo::cluster::Replies<NodeSilo, grains::HelloApi, Greet>`
   = note: required for `Responder<NodeSilo, grains::HelloApi>` to implement `Respond<Greet>`
-note: required for `grains::HelloApi` to implement `LocalServe<grains::Hello, Cx<NodeSilo, grains::HelloApi>, Responder<NodeSilo, grains::HelloApi>>`
+note: required for `grains::HelloApi` to implement `Serve<grains::Hello, Cx<NodeSilo, grains::HelloApi>, Responder<NodeSilo, grains::HelloApi>>`
  --> tests/silo/grains/mod.rs
   |
   | #[teatro::interface(name = "hello", version = 1, key = u8, placement = Anywhere)]
   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ unsatisfied trait bound introduced here
   | pub trait HelloApi {
   |           ^^^^^^^^
-note: required for `grains::Hello` to implement `LocalDispatch<Cx<NodeSilo, grains::HelloApi>, Responder<NodeSilo, grains::HelloApi>>`
+note: required for `grains::Hello` to implement `Dispatch<Cx<NodeSilo, grains::HelloApi>, Responder<NodeSilo, grains::HelloApi>>`
  --> tests/silo/grains/mod.rs
   |
-  | #[derive(Clone, Default, teatro::LocalDispatch)]
-  |                          --------------------- type parameter would need to implement `LocalDispatch<Cx<NodeSilo, grains::HelloApi>, Responder<NodeSilo, grains::HelloApi>>`
+  | #[derive(Clone, Default, teatro::Dispatch)]
+  |                          --------------------- type parameter would need to implement `Dispatch<Cx<NodeSilo, grains::HelloApi>, Responder<NodeSilo, grains::HelloApi>>`
   | pub struct Hello;
   |            ^^^^^
   = note: this error originates in the macro `teatro_silo::silo` which comes from the expansion of the attribute macro `teatro::interface` (in Nightly builds, run with -Z macro-backtrace for more info)

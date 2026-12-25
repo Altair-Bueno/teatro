@@ -228,7 +228,7 @@ impl<S: Silo> Client<S> {
     /// client:
     ///
     /// ```
-    /// # use teatro::messaging::{CallError, LocalCaller};
+    /// # use teatro::messaging::{CallError, Caller};
     /// # use teatro::placement::Anywhere;
     /// # use teatro_silo::silo::{Client, Route};
     /// #[teatro::interface(name = "doc.lamp", version = 1, key = String, placement = Anywhere)]
@@ -238,7 +238,7 @@ impl<S: Silo> Client<S> {
     ///
     /// async fn dim_desk<S: Route<LampApi>>(client: Client<S>) -> Result<(), CallError>
     /// where
-    ///     Client<S>: LocalCaller<LampApi, Dim>,
+    ///     Client<S>: Caller<LampApi, Dim>,
     /// {
     ///     client.grain::<LampApi>("desk").dim(20).await
     /// }

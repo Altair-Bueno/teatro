@@ -13,17 +13,17 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use teatro::Anywhere;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
+use teatro::Handle;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Persistence;
 use teatro::Pinned;
 use teatro::Virtual;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::Clear;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -126,7 +126,7 @@ impl DatabaseThread {
         let thread = std::thread::spawn(move || {
             for (request, reply_to) in inbox {
                 let mut slot = Slot::default();
-                let outcome = pollster::block_on(LocalDispatch::<(), Slot>::dispatch(
+                let outcome = pollster::block_on(Dispatch::<(), Slot>::dispatch(
                     &mut database,
                     request,
                     &mut (),
@@ -164,7 +164,7 @@ where
 
 /// The database grain as the store grains of a test reach it: a pinned
 /// grain that hands every request to the thread running the database.
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 struct Remote(mpsc::Sender<Job>);
 
 impl Grain for Remote {
@@ -174,7 +174,7 @@ impl Grain for Remote {
 
 impl Pinned for Remote {}
 
-impl<M, C> LocalHandle<M, C> for Remote
+impl<M, C> Handle<M, C> for Remote
 where
     M: Message<Reply: Send>,
     DatabaseRequest: From<M>,
@@ -281,7 +281,7 @@ where
     M: Message,
     StoreRequest<G>: From<M>,
     StoreOf<G>: Grain<Interface = StoreApi<G>, Error = Failure>
-        + LocalDispatch<StageCx<StoreOf<G>>, Slot, Mailbox: From<StoreRequest<G>>>,
+        + Dispatch<StageCx<StoreOf<G>>, Slot, Mailbox: From<StoreRequest<G>>>,
 {
     store
         .stage(key)

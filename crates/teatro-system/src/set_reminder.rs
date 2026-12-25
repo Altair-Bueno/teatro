@@ -16,7 +16,7 @@ use crate::reminder::Schedule;
 ///
 /// `Q` is the interface's own requests, or what a grain with several
 /// interfaces takes. Grains do not call this: they use
-/// [`LocalSetReminder`](crate::reminder::LocalSetReminder). See
+/// [`SetReminder`](crate::reminder::SetReminder). See
 /// [where reminders are kept](crate::reminder#where-they-are-kept).
 #[teatro_macros::interface(
     crate = ::teatro_core,

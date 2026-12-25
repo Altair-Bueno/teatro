@@ -14,10 +14,10 @@ use bytes::Bytes;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
+use teatro::Dispatch;
 use teatro::Grain;
-use teatro::LocalDispatch;
-use teatro::LocalQuery;
 use teatro::Message;
+use teatro::Query;
 use teatro::Stateless;
 use teatro::Worker;
 use teatro::runtime::Encode as _;
@@ -97,7 +97,7 @@ trait SinkApi {
 }
 
 /// Tells the test of every note that reached it.
-#[derive(Debug, Default, LocalDispatch)]
+#[derive(Debug, Default, Dispatch)]
 struct Notes;
 
 impl Grain for Notes {
@@ -107,7 +107,7 @@ impl Grain for Notes {
 
 impl Stateless for Notes {}
 
-impl<C> LocalQuery<Note, C> for Notes {
+impl<C> Query<Note, C> for Notes {
     fn query(
         &self,
         Note(Trapped(number)): Note,

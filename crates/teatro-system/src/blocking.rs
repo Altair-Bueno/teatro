@@ -2,7 +2,7 @@
 //!
 //! Read this to write a grain or a binding that runs such work. To have some
 //! run, call `blocking` of
-//! [`LocalBlocking`](teatro_core::messaging::LocalBlocking), and host the pool
+//! [`Blocking`](teatro_core::messaging::Blocking), and host the pool
 //! that teatro-silo makes with `local::blocking` or `shared::blocking`: a silo
 //! hands the work to the pinned grain that serves [`BlockingApi`].
 //!

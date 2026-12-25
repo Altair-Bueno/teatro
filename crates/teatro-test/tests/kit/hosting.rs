@@ -11,19 +11,19 @@ use core::time::Duration;
 
 use teatro::Anywhere;
 use teatro::CallError;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::Handle;
 use teatro::Interfaces;
-use teatro::LocalDispatch;
-use teatro::LocalHandle;
-use teatro::LocalOnSilo;
-use teatro::LocalQuery;
+use teatro::OnSilo;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::SiloOnly;
 use teatro::Virtual;
-use teatro::system::LocalSetReminder;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
+use teatro::system::SetReminder;
 use teatro::system::SetReminderApi;
 use teatro::system::Stop;
 use teatro_test::Stage;
@@ -42,7 +42,7 @@ trait LampApi {
 }
 
 /// A lamp the silo drives.
-#[derive(Debug, Default, LocalDispatch)]
+#[derive(Debug, Default, Dispatch)]
 struct Lamp {
     on: bool,
 }
@@ -54,7 +54,7 @@ impl Grain for Lamp {
 
 impl Pinned for Lamp {}
 
-impl<C> LocalHandle<Switch, C> for Lamp {
+impl<C> Handle<Switch, C> for Lamp {
     fn handle(
         &mut self,
         Switch { on }: Switch,
@@ -105,7 +105,7 @@ const MORNINGS: Schedule = Schedule::every(Duration::from_hours(24));
 
 const IN_A_SECOND: Schedule = Schedule::once(Duration::from_secs(1));
 
-#[derive(Debug, Default, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Dispatch, Interfaces)]
 #[interfaces(RoomReminders)]
 struct Room {
     dims: u32,
@@ -118,13 +118,13 @@ impl Grain for Room {
 
 impl Virtual for Room {}
 
-impl<C: LocalOnSilo<LampApi, Switch>> LocalHandle<Light, C> for Room {
+impl<C: OnSilo<LampApi, Switch>> Handle<Light, C> for Room {
     async fn handle(&mut self, Light { lamp }: Light, cx: &mut C) -> Result<bool, CallError> {
         cx.grain::<LampApi>(lamp).switch(true).await
     }
 }
 
-impl<C: LocalSetReminder<Self>> LocalHandle<Arm, C> for Room {
+impl<C: SetReminder<Self>> Handle<Arm, C> for Room {
     async fn handle(&mut self, Arm: Arm, cx: &mut C) -> Result<(), CallError> {
         cx.remind(DIM, IN_A_SECOND, Dim).await
     }
@@ -133,38 +133,38 @@ impl<C: LocalSetReminder<Self>> LocalHandle<Arm, C> for Room {
 /// The reminders that deliver a room's mail.
 type RoomReminder = SetReminderApi<RoomApi, <Room as Interfaces>::Mailbox>;
 
-impl<C: LocalSetReminder<Self>> LocalHandle<Disarm, C> for Room {
+impl<C: SetReminder<Self>> Handle<Disarm, C> for Room {
     async fn handle(&mut self, Disarm: Disarm, cx: &mut C) -> Result<(), CallError> {
         cx.forget(DIM).await
     }
 }
 
-impl<C: LocalSetReminder<Self>> LocalHandle<Remind, C> for Room {
+impl<C: SetReminder<Self>> Handle<Remind, C> for Room {
     async fn handle(&mut self, Remind: Remind, cx: &mut C) -> Result<(), CallError> {
         cx.remind(WAKE, MORNINGS, Wake).await
     }
 }
 
-impl<C: LocalSetReminder<Self>> LocalHandle<Unremind, C> for Room {
+impl<C: SetReminder<Self>> Handle<Unremind, C> for Room {
     async fn handle(&mut self, Unremind: Unremind, cx: &mut C) -> Result<(), CallError> {
         cx.forget(WAKE).await
     }
 }
 
-impl<C> LocalHandle<Wake, C> for Room {
+impl<C> Handle<Wake, C> for Room {
     fn handle(&mut self, Wake: Wake, _: &mut C) -> impl Future<Output = Result<(), CallError>> {
         self.dims = 0;
         ready(Ok(()))
     }
 }
 
-impl<C> LocalQuery<Dims, C> for Room {
+impl<C> Query<Dims, C> for Room {
     fn query(&self, Dims: Dims, _: &mut C) -> impl Future<Output = Result<u32, CallError>> {
         ready(Ok(self.dims))
     }
 }
 
-impl<C> LocalHandle<Dim, C> for Room {
+impl<C> Handle<Dim, C> for Room {
     fn handle(&mut self, Dim: Dim, _: &mut C) -> impl Future<Output = Result<(), CallError>> {
         self.dims += 1;
         ready(Ok(()))
@@ -188,7 +188,7 @@ impl Future for YieldOnce {
     }
 }
 
-impl<C> LocalHandle<Wait, C> for Room {
+impl<C> Handle<Wait, C> for Room {
     async fn handle(&mut self, Wait: Wait, _: &mut C) -> Result<u8, CallError> {
         YieldOnce(false).await;
         Ok(3)

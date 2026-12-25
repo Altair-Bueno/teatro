@@ -21,8 +21,8 @@ use teatro_core::Interfaces;
 use teatro_core::Message;
 use teatro_core::Persistence;
 use teatro_core::runtime::Access;
+use teatro_core::runtime::Dispatch;
 use teatro_core::runtime::Embed;
-use teatro_core::runtime::LocalDispatch;
 use teatro_core::runtime::Pick;
 use teatro_core::runtime::Respond;
 use teatro_system::ReminderName;
@@ -191,7 +191,7 @@ impl<G: Grain, T, W> Stage<G, T, W> {
     /// The hosted grain runs with `()` as its context.
     pub fn hosts<P>(&mut self, key: <P::Interface as GrainInterface>::Key, grain: P) -> &mut Self
     where
-        P: LocalDispatch<(), Slot> + Send,
+        P: Dispatch<(), Slot> + Send,
         P::Interface: Capability<Key: Send>,
     {
         self.cx.hosts.host(key, grain);
@@ -344,7 +344,7 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
     #[track_caller]
     pub fn run(self) -> Ran<M::Reply, G::Error>
     where
-        G: LocalDispatch<StageCx<G, T, W>, Slot, Mailbox: From<Q> + 'static>,
+        G: Dispatch<StageCx<G, T, W>, Slot, Mailbox: From<Q> + 'static>,
     {
         let (label, at) = (self.label.clone(), self.at);
         match pin!(self.run_async()).poll(&mut Context::from_waker(Waker::noop())) {
@@ -367,7 +367,7 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
     /// As [`run`](Self::run), except that waiting is no failure.
     pub async fn run_async(self) -> Ran<M::Reply, G::Error>
     where
-        G: LocalDispatch<StageCx<G, T, W>, Slot, Mailbox: From<Q> + 'static>,
+        G: Dispatch<StageCx<G, T, W>, Slot, Mailbox: From<Q> + 'static>,
     {
         let Self {
             stage,
@@ -383,7 +383,7 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
         let access = G::access(&mailbox);
         let result = match access {
             Access::Read => {
-                match LocalDispatch::query(&stage.grain, mailbox, &mut stage.cx, &mut slot).await {
+                match Dispatch::query(&stage.grain, mailbox, &mut stage.cx, &mut slot).await {
                     Ok(result) => result,
                     Err(_) => fail_at(
                         &label,
@@ -393,7 +393,7 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
                 }
             }
             Access::Write => {
-                LocalDispatch::dispatch(&mut stage.grain, mailbox, &mut stage.cx, &mut slot).await
+                Dispatch::dispatch(&mut stage.grain, mailbox, &mut stage.cx, &mut slot).await
             }
         };
         let persistence = match (access, &result) {
@@ -447,7 +447,7 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
     #[track_caller]
     pub fn hands_back(self)
     where
-        G: LocalDispatch<StageCx<G, T, W>, Slot, Mailbox: From<Q> + 'static>,
+        G: Dispatch<StageCx<G, T, W>, Slot, Mailbox: From<Q> + 'static>,
     {
         let Self {
             stage,
@@ -458,7 +458,7 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
         } = self;
         let mailbox = mailbox::<G, _, _, _>(request, &label, at);
         let mut slot = Slot::default();
-        let read = LocalDispatch::query(&stage.grain, mailbox, &mut stage.cx, &mut slot);
+        let read = Dispatch::query(&stage.grain, mailbox, &mut stage.cx, &mut slot);
         let answered = match pin!(read).poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(read) => read.is_ok(),
             Poll::Pending => true,
@@ -484,7 +484,7 @@ fn mailbox<G, C, R, Q>(
     at: &'static Location<'static>,
 ) -> G::Mailbox
 where
-    G: LocalDispatch<C, R, Mailbox: From<Q> + 'static>,
+    G: Dispatch<C, R, Mailbox: From<Q> + 'static>,
 {
     match request {
         Request::Given(request) => G::Mailbox::from(request),
@@ -502,7 +502,7 @@ where
 /// either the mailbox itself or the requests of the grain's interface.
 fn fired<G, C, R>(request: Box<dyn Any + Send>) -> Option<G::Mailbox>
 where
-    G: LocalDispatch<C, R, Mailbox: 'static>,
+    G: Dispatch<C, R, Mailbox: 'static>,
 {
     match request.downcast::<G::Mailbox>() {
         Ok(mailbox) => Some(*mailbox),

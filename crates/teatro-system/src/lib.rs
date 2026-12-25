@@ -16,7 +16,7 @@
 //! A grain's author writes a few lines, such as these to publish an item:
 //!
 //! ```
-//! use teatro::messaging::{LocalMessenger, Undelivered};
+//! use teatro::messaging::{Messenger, Undelivered};
 //! use teatro::system::topic::{Publish, Topic, TopicApi};
 //!
 //! /// Temperatures, one stream per room.
@@ -31,7 +31,7 @@
 //! /// Publishes a reading for whoever subscribed to the room.
 //! pub async fn report<C>(cx: &mut C, room: u8) -> Result<(), Undelivered<Publish<Temperatures>>>
 //! where
-//!     C: LocalMessenger<TopicApi<Temperatures>, Publish<Temperatures>>,
+//!     C: Messenger<TopicApi<Temperatures>, Publish<Temperatures>>,
 //! {
 //!     cx.grain::<TopicApi<Temperatures>>(room).post(Publish(21)).await
 //! }
@@ -203,11 +203,11 @@ pub use log::Unsettled;
 #[doc(hidden)]
 pub use log::Waiting;
 #[doc(hidden)]
-pub use reminder::LocalSetReminder;
-#[doc(hidden)]
 pub use reminder::ReminderName;
 #[doc(hidden)]
 pub use reminder::Schedule;
+#[doc(hidden)]
+pub use reminder::SetReminder;
 #[doc(hidden)]
 pub use reminder::SetReminderApi;
 #[doc(hidden)]
@@ -247,8 +247,6 @@ pub use topic::Delivery;
 #[doc(hidden)]
 pub use topic::Enlist;
 #[doc(hidden)]
-pub use topic::LocalSubscriptions;
-#[doc(hidden)]
 pub use topic::Publish;
 #[doc(hidden)]
 pub use topic::Roster;
@@ -260,6 +258,8 @@ pub use topic::Subscribe;
 pub use topic::SubscriberType;
 #[doc(hidden)]
 pub use topic::SubscribersApi;
+#[doc(hidden)]
+pub use topic::Subscriptions;
 #[doc(hidden)]
 pub use topic::Topic;
 #[doc(hidden)]

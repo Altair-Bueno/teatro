@@ -63,7 +63,7 @@
 //! # use teatro_tokio::Tokio;
 //! # #[teatro::interface(name = "doc.counter", version = 1, key = u32, placement = Anywhere)]
 //! # trait CounterApi {}
-//! # #[derive(Default, Clone, Serialize, Deserialize, teatro::LocalDispatch)]
+//! # #[derive(Default, Clone, Serialize, Deserialize, teatro::Dispatch)]
 //! # struct Counter(u32);
 //! # impl Grain for Counter {
 //! #     type Interface = CounterApi;
@@ -201,13 +201,13 @@ use futures_util::StreamExt as _;
 use futures_util::future::Either;
 use futures_util::future::select;
 use teatro::Activation;
+use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::LocalDispatch;
-use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
+use teatro::Query;
 use teatro::Virtual;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
@@ -490,7 +490,7 @@ impl<G: Virtual, D> teatro_silo::Stores<G> for NatsStore<D> {
 /// silo serves every grain of type `G`, several at once.
 ///
 /// See [failures and cost](crate::store#failures-and-cost).
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 #[dispatch(reads)]
 pub struct StoreGrain<G, D> {
     shared: Arc<Shared<D>>,
@@ -518,7 +518,7 @@ type KeyOf<G> = <<G as Grain>::Interface as GrainInterface>::Key;
 /// `G` that the store grain of [`NatsStore::grain`] saved, in pages.
 ///
 /// See [finding stored grains](crate::store#finding-stored-grains).
-#[derive(LocalDispatch)]
+#[derive(Dispatch)]
 #[dispatch(reads)]
 pub struct ScanGrain<G, D> {
     shared: Arc<Shared<D>>,
@@ -884,7 +884,7 @@ duplicate! {
     [Save<G>] [msg] [save(entry, msg)];
     [Clear<G>] [msg] [clear(entry, msg)];
 ]
-impl<G, D, C> LocalQuery<message, C> for StoreGrain<G, D>
+impl<G, D, C> Query<message, C> for StoreGrain<G, D>
 where
     G: Virtual,
     D: Encode<G> + Decode<G> + Encode<KeyOf<G>> + 'static,
@@ -955,7 +955,7 @@ where
     }
 }
 
-impl<G, D, C> LocalQuery<Scan<G>, C> for ScanGrain<G, D>
+impl<G, D, C> Query<Scan<G>, C> for ScanGrain<G, D>
 where
     G: Virtual,
     D: Decode<G> + Decode<KeyOf<G>> + 'static,

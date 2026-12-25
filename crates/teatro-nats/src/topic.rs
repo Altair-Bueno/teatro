@@ -59,11 +59,11 @@
 //!
 //! ```no_run
 //! # use async_nats::jetstream;
-//! # use teatro::grain::{Activation, Grain, LocalHandle, Virtual};
+//! # use teatro::grain::{Activation, Grain, Handle, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::Anywhere;
 //! # use teatro::system::spawn::SpawnApi;
-//! # use teatro::system::topic::{Delivery, LocalSubscriptions, Topic};
+//! # use teatro::system::topic::{Delivery, Subscriptions, Topic};
 //! use teatro_nats::store::{NatsStore, StoreConfig};
 //! use teatro_nats::topic::{NatsTopicConfig, TopicStream, TopicStreamConfig};
 //! # use teatro_nats::store::StoreGrain;
@@ -101,23 +101,23 @@
 //! # impl Delivery<News> for Heard {
 //! #     type Context = u32;
 //! # }
-//! # #[derive(Default, Clone, serde::Serialize, serde::Deserialize, teatro::LocalDispatch)]
+//! # #[derive(Default, Clone, serde::Serialize, serde::Deserialize, teatro::Dispatch)]
 //! # struct Reader;
 //! # impl Grain for Reader {
 //! #     type Interface = ReaderApi;
 //! #     type Error = NoReply;
 //! # }
 //! # impl Virtual for Reader {}
-//! # impl<C> LocalHandle<Follow, C> for Reader
+//! # impl<C> Handle<Follow, C> for Reader
 //! # where
-//! #     C: Activation<Interface = ReaderApi> + LocalSubscriptions<News, ReaderApi, Heard>,
+//! #     C: Activation<Interface = ReaderApi> + Subscriptions<News, ReaderApi, Heard>,
 //! # {
 //! #     async fn handle(&mut self, follow: Follow, cx: &mut C) -> Result<(), NoReply> {
 //! #         let me = cx.id().clone();
 //! #         cx.subscribe(&follow.stream, &me, follow.stream).await.map_err(|_| NoReply)
 //! #     }
 //! # }
-//! # impl<C> LocalHandle<Heard, C> for Reader {
+//! # impl<C> Handle<Heard, C> for Reader {
 //! #     async fn handle(&mut self, _: Heard, _: &mut C) -> Result<(), NoReply> {
 //! #         Ok(())
 //! #     }

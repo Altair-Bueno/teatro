@@ -26,7 +26,7 @@ use teatro::grain::GrainInterface;
 use teatro::grain::Message;
 use teatro::messaging::NoReply;
 use teatro::persistence::ChannelId;
-use teatro::runtime::LocalDispatch;
+use teatro::runtime::Dispatch;
 use teatro::system::log::Append;
 use teatro::system::log::ForgetEntries;
 use teatro::system::log::Identify;
@@ -79,7 +79,7 @@ where
     Request: From<M>,
 {
     let mut slot = Slot::default();
-    LocalDispatch::<(), Slot>::dispatch(log, msg.into(), &mut (), &mut slot)
+    Dispatch::<(), Slot>::dispatch(log, msg.into(), &mut (), &mut slot)
         .await
         .map_err(|_| NoReply)?;
     slot.take().ok_or(NoReply)
@@ -445,7 +445,7 @@ async fn a_log_whose_renewal_failed_serves_nothing_until_it_is_asked_which_it_is
     };
     let mut slot = Slot::default();
     let request = late.clone().into();
-    let refused = LocalDispatch::<(), Slot>::dispatch(&mut log, request, &mut (), &mut slot).await;
+    let refused = Dispatch::<(), Slot>::dispatch(&mut log, request, &mut (), &mut slot).await;
     assert!(
         matches!(refused, Err(DatabaseError::Renewed)),
         "{refused:?}"

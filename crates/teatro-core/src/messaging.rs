@@ -12,15 +12,15 @@
 //! | to wait for the reply            | [the message's method](#waiting-for-a-reply) of the reference  |
 //! | to wait for it later, or never   | [`request`](#waiting-for-a-reply) of the reference             |
 //! | to tell a grain something        | [`post`](#sending-one-way) of the reference                    |
-//! | its reply as a message, later on | [`call_into`](#getting-the-outcome-later) of [`LocalCallInto`] |
-//! | to do work that holds its thread | [`blocking`](#work-that-holds-its-thread) of [`LocalBlocking`] |
+//! | its reply as a message, later on | [`call_into`](#getting-the-outcome-later) of [`CallInto`] |
+//! | to do work that holds its thread | [`blocking`](#work-that-holds-its-thread) of [`Blocking`] |
 //!
 //! See [`GrainContext::grain`] for the key, and [`Referable`] for the type of
 //! the reference.
 //!
 //! A handler names the interface and the message in the bound on its context:
-//! [`LocalCaller`] to wait for the reply, and [`LocalMessenger`] to send one
-//! way, as in `C: LocalMessenger<LampApi, Switch>`. A reference is built on
+//! [`Caller`] to wait for the reply, and [`Messenger`] to send one
+//! way, as in `C: Messenger<LampApi, Switch>`. A reference is built on
 //! these two.
 //!
 //! A grain that serves only its own silo, such as a bus, is reached by
@@ -59,7 +59,7 @@
 //! or `shared::blocking` of teatro-silo. What the closure needs moves into it.
 //!
 //! ```
-//! # use teatro::LocalDispatch;
+//! # use teatro::Dispatch;
 //! # use teatro::grain::{Grain, Stateless};
 //! # use teatro::placement::Worker;
 //! # #[teatro::interface(name = "doc.sums", version = 1, key = (), placement = Worker)]
@@ -69,13 +69,13 @@
 //! # }
 //! # impl Grain for Sums { type Interface = SumsApi; type Error = NoReply; }
 //! # impl Stateless for Sums {}
-//! use teatro::grain::LocalQuery;
-//! use teatro::messaging::{LocalBlocking, NoReply};
+//! use teatro::grain::Query;
+//! use teatro::messaging::{Blocking, NoReply};
 //!
-//! #[derive(Default, LocalDispatch)]
+//! #[derive(Default, Dispatch)]
 //! pub struct Sums;
 //!
-//! impl<C: LocalBlocking> LocalQuery<Sum, C> for Sums {
+//! impl<C: Blocking> Query<Sum, C> for Sums {
 //!     async fn query(&self, Sum { up_to }: Sum, cx: &mut C) -> Result<u64, NoReply> {
 //!         let sum = cx.blocking(move || (0..up_to).sum()).await?;
 //!         Ok(sum)
@@ -123,7 +123,7 @@
 //! cut short while it still waited to be sent again.
 //!
 //! ```
-//! # use teatro::LocalDispatch;
+//! # use teatro::Dispatch;
 //! # use teatro::grain::{Grain, Virtual};
 //! # use teatro::placement::Anywhere;
 //! # #[teatro::interface(name = "doc.lamp", version = 1, key = u8, placement = Anywhere)]
@@ -136,15 +136,15 @@
 //! # }
 //! # impl Grain for Button { type Interface = ButtonApi; type Error = NoReply; }
 //! # impl Virtual for Button {}
-//! use teatro::grain::LocalHandle;
-//! use teatro::messaging::{LocalMessenger, NoReply};
+//! use teatro::grain::Handle;
+//! use teatro::messaging::{Messenger, NoReply};
 //!
-//! #[derive(Default, LocalDispatch)]
+//! #[derive(Default, Dispatch)]
 //! pub struct Button {
 //!     on: bool,
 //! }
 //!
-//! impl<C: LocalMessenger<LampApi, Switch>> LocalHandle<Press, C> for Button {
+//! impl<C: Messenger<LampApi, Switch>> Handle<Press, C> for Button {
 //!     async fn handle(&mut self, _: Press, cx: &mut C) -> Result<(), NoReply> {
 //!         let on = !self.on;
 //!         cx.grain::<LampApi>(1_u8)
@@ -169,7 +169,7 @@
 //! result.
 //!
 //! ```
-//! # use teatro::LocalDispatch;
+//! # use teatro::Dispatch;
 //! # use teatro::interface;
 //! # use teatro::placement::Anywhere;
 //! # #[interface(name = "doc.meter", version = 1, key = u8, placement = Anywhere)]
@@ -179,8 +179,8 @@
 //! # }
 //! # impl Grain for Panel { type Interface = PanelApi; type Error = NoReply; }
 //! # impl Virtual for Panel {}
-//! use teatro::grain::{Activation, Grain, GrainId, LocalHandle, Virtual};
-//! use teatro::messaging::{CallError, LocalCallInto, NoReply, Outcome};
+//! use teatro::grain::{Activation, Grain, GrainId, Handle, Virtual};
+//! use teatro::messaging::{CallError, CallInto, NoReply, Outcome};
 //!
 //! #[interface(name = "doc.panel", version = 1, key = u8, placement = Anywhere)]
 //! pub trait PanelApi {
@@ -201,14 +201,14 @@
 //!     }
 //! }
 //!
-//! #[derive(Default, LocalDispatch)]
+//! #[derive(Default, Dispatch)]
 //! pub struct Panel {
 //!     last: Option<(u8, u32)>,
 //! }
 //!
-//! impl<C> LocalHandle<Refresh, C> for Panel
+//! impl<C> Handle<Refresh, C> for Panel
 //! where
-//!     C: Activation<Interface = PanelApi> + LocalCallInto<MeterApi, Power, PanelApi, Measured>,
+//!     C: Activation<Interface = PanelApi> + CallInto<MeterApi, Power, PanelApi, Measured>,
 //! {
 //!     async fn handle(&mut self, Refresh { meter }: Refresh, cx: &mut C) -> Result<(), NoReply> {
 //!         let me = cx.id().clone();
@@ -218,7 +218,7 @@
 //!     }
 //! }
 //!
-//! impl<C> LocalHandle<Measured, C> for Panel {
+//! impl<C> Handle<Measured, C> for Panel {
 //!     async fn handle(&mut self, outcome: Measured, _: &mut C) -> Result<(), NoReply> {
 //!         let Measured { meter, watts } = outcome;
 //!         if let Ok(watts) = watts {
@@ -430,7 +430,7 @@ impl Error for CallError {}
 /// Context: send message `M` to grains of interface `I`, without a reply.
 ///
 /// See [sending one way](crate::messaging#sending-one-way).
-pub trait LocalMessenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message>:
+pub trait Messenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message>:
     GrainContext
 {
     /// Send `msg`. `Ok` means that teatro has taken charge of it, not that it
@@ -443,7 +443,7 @@ pub trait LocalMessenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: M
 ///
 /// Where to wait for it:
 /// [waiting for a reply](crate::messaging#waiting-for-a-reply).
-pub trait LocalCaller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message>:
+pub trait Caller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message>:
     GrainContext
 {
     /// The future of the reply. It gives [`CallError::NoReply`] if none arrived
@@ -479,7 +479,7 @@ pub trait Outcome<M: Message>:
 /// No turn waits for it. A failure arrives as well, but sometimes nothing
 /// does, and after [`CallError::NoReply`] a second outcome can follow: see
 /// [getting the outcome later](crate::messaging#getting-the-outcome-later).
-pub trait LocalCallInto<I, M, J, R>
+pub trait CallInto<I, M, J, R>
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
     M: Message,
@@ -504,7 +504,7 @@ where
 ///
 /// See [work that holds its thread](crate::messaging#work-that-holds-its-thread),
 /// also for what it holds up on embassy.
-pub trait LocalBlocking {
+pub trait Blocking {
     /// Run `work` once the silo has room for it, and give its value.
     ///
     /// On a silo of several threads a virtual grain cannot hand over a

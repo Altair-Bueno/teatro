@@ -6,7 +6,7 @@
 //!
 //! A runtime keeps the mailbox of each activation and runs its requests one
 //! after the other, or its queries side by side: [`Access`] says which. For
-//! each it calls [`LocalDispatch`], with a context and a [`Respond`] that takes
+//! each it calls [`Dispatch`], with a context and a [`Respond`] that takes
 //! the reply. It implements the traits that grains ask of their context, those
 //! of [`messaging`](crate::messaging), [`placement`](crate::placement) and
 //! [`persistence`](crate::persistence). A runtime of several threads needs the
@@ -54,21 +54,21 @@ pub use crate::dispatch::After;
 pub use crate::dispatch::Also;
 #[doc(hidden)]
 pub use crate::dispatch::Declared;
+pub use crate::dispatch::Dispatch;
 #[doc(hidden)]
 pub use crate::dispatch::Embed;
 #[doc(hidden)]
 pub use crate::dispatch::First;
 #[doc(hidden)]
 pub use crate::dispatch::Holds;
-pub use crate::dispatch::LocalDispatch;
-#[doc(hidden)]
-pub use crate::dispatch::LocalServe;
 pub use crate::dispatch::Mailboxes;
 #[doc(hidden)]
 pub use crate::dispatch::Pick;
 #[doc(hidden)]
 pub use crate::dispatch::Reads;
 pub use crate::dispatch::Respond;
+#[doc(hidden)]
+pub use crate::dispatch::Serve;
 #[doc(hidden)]
 pub use crate::dispatch::Writes;
 use crate::grain::Activated;

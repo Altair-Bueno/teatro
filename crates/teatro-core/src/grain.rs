@@ -17,11 +17,10 @@
 //! 1. Declare what callers may ask with `#[teatro::interface]`. It makes a
 //!    struct of every method: `fn switch(on: bool)` becomes the message `Switch
 //!    { on }`.
-//! 2. Write the grain, a type that derives `teatro::LocalDispatch`. Implement
+//! 2. Write the grain, a type that derives `teatro::Dispatch`. Implement
 //!    [`Grain`] and the trait of its kind.
-//! 3. Write one handler per message: [`LocalHandle`] for those that change the
-//!    grain, and [`LocalQuery`] for those marked `#[query]`, which only read
-//!    it.
+//! 3. Write one handler per message: [`Handle`] for those that change the
+//!    grain, and [`Query`] for those marked `#[query]`, which only read it.
 //!
 //! A handler that returns `Ok` answers its caller. One that returns `Err`
 //! leaves the caller without a reply. A handler reaches the world through its
@@ -38,8 +37,8 @@
 //! limit by default. The next message activates it again.
 //!
 //! ```
-//! use teatro::LocalDispatch;
-//! use teatro::grain::{Grain, LocalHandle, LocalQuery, Virtual};
+//! use teatro::Dispatch;
+//! use teatro::grain::{Grain, Handle, Query, Virtual};
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::Anywhere;
@@ -51,7 +50,7 @@
 //!     fn lit() -> bool;
 //! }
 //!
-//! #[derive(Clone, Default, LocalDispatch)]
+//! #[derive(Clone, Default, Dispatch)]
 //! pub struct Lamp(bool);
 //!
 //! impl Grain for Lamp {
@@ -61,14 +60,14 @@
 //!
 //! impl Virtual for Lamp {}
 //!
-//! impl<C> LocalHandle<Switch, C> for Lamp {
+//! impl<C> Handle<Switch, C> for Lamp {
 //!     async fn handle(&mut self, Switch { on }: Switch, _: &mut C) -> Result<(), NoReply> {
 //!         self.0 = on;
 //!         Ok(())
 //!     }
 //! }
 //!
-//! impl<C> LocalQuery<Lit, C> for Lamp {
+//! impl<C> Query<Lit, C> for Lamp {
 //!     async fn query(&self, _: Lit, _: &mut C) -> Result<bool, NoReply> {
 //!         Ok(self.0)
 //!     }
@@ -101,10 +100,10 @@
 //! #     #[query]
 //! #     fn lit() -> bool;
 //! # }
-//! use teatro::LocalDispatch;
-//! use teatro::grain::{Grain, LocalQuery, Stateless};
+//! use teatro::Dispatch;
+//! use teatro::grain::{Grain, Query, Stateless};
 //! use teatro::interface;
-//! use teatro::messaging::{LocalCaller, NoReply};
+//! use teatro::messaging::{Caller, NoReply};
 //! use teatro::placement::Worker;
 //!
 //! #[interface(name = "doc.desk", version = 1, key = (), placement = Worker)]
@@ -113,7 +112,7 @@
 //!     fn is_lit(lamp: u8) -> bool;
 //! }
 //!
-//! #[derive(Default, LocalDispatch)]
+//! #[derive(Default, Dispatch)]
 //! pub struct Desk;
 //!
 //! impl Grain for Desk {
@@ -123,7 +122,7 @@
 //!
 //! impl Stateless for Desk {}
 //!
-//! impl<C: LocalCaller<LampApi, Lit>> LocalQuery<IsLit, C> for Desk {
+//! impl<C: Caller<LampApi, Lit>> Query<IsLit, C> for Desk {
 //!     async fn query(&self, IsLit { lamp }: IsLit, cx: &mut C) -> Result<bool, NoReply> {
 //!         Ok(cx.grain::<LampApi>(lamp).lit().await?)
 //!     }
@@ -143,8 +142,8 @@
 //! [`placement`](crate::placement#capabilities).
 //!
 //! ```
-//! use teatro::LocalDispatch;
-//! use teatro::grain::{Grain, LocalHandle, Pinned};
+//! use teatro::Dispatch;
+//! use teatro::grain::{Grain, Handle, Pinned};
 //! use teatro::interface;
 //! use teatro::messaging::NoReply;
 //! use teatro::placement::SiloOnly;
@@ -155,7 +154,7 @@
 //!     fn write(level: u8);
 //! }
 //!
-//! #[derive(Default, LocalDispatch)]
+//! #[derive(Default, Dispatch)]
 //! pub struct Bus {
 //!     written: Vec<u8>,
 //! }
@@ -167,7 +166,7 @@
 //!
 //! impl Pinned for Bus {}
 //!
-//! impl<C> LocalHandle<Write, C> for Bus {
+//! impl<C> Handle<Write, C> for Bus {
 //!     async fn handle(&mut self, Write { level }: Write, _: &mut C) -> Result<(), NoReply> {
 //!         self.written.push(level);
 //!         Ok(())
@@ -191,7 +190,7 @@
 //! one thread, and those of `teatro_silo::shared` the others.
 //!
 //! ```
-//! # use teatro::LocalDispatch;
+//! # use teatro::Dispatch;
 //! # use teatro::grain::{Grain, Pinned, Stateless, Virtual};
 //! # use teatro::messaging::NoReply;
 //! # use teatro::placement::{Anywhere, SiloOnly, Worker};
@@ -203,13 +202,13 @@
 //! # pub trait BusApi {}
 //! # #[teatro::interface(name = "doc.signer", version = 1, key = (), placement = SiloOnly)]
 //! # pub trait SignerApi {}
-//! # #[derive(Clone, Default, LocalDispatch)]
+//! # #[derive(Clone, Default, Dispatch)]
 //! # pub struct Lamp;
-//! # #[derive(Default, LocalDispatch)]
+//! # #[derive(Default, Dispatch)]
 //! # pub struct Desk;
-//! # #[derive(Default, LocalDispatch)]
+//! # #[derive(Default, Dispatch)]
 //! # pub struct Bus;
-//! # #[derive(Default, LocalDispatch)]
+//! # #[derive(Default, Dispatch)]
 //! # pub struct Signer;
 //! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 //! # impl Grain for Desk { type Interface = DeskApi; type Error = NoReply; }
@@ -296,15 +295,15 @@
 //! # }
 //! # impl Grain for Lamp { type Interface = LampApi; type Error = NoReply; }
 //! # impl Virtual for Lamp {}
-//! use teatro::grain::{Activated, LifecycleApi, LocalHandle};
-//! use teatro::placement::LocalForKey;
-//! use teatro::{Interfaces, LocalDispatch};
+//! use teatro::grain::{Activated, LifecycleApi, Handle};
+//! use teatro::placement::ForKey;
+//! use teatro::{Interfaces, Dispatch};
 //!
-//! #[derive(Default, LocalDispatch, Interfaces)]
+//! #[derive(Default, Dispatch, Interfaces)]
 //! #[interfaces(LifecycleApi)]
 //! pub struct Lamp(bool);
 //!
-//! impl<C: LocalForKey<BusApi, Write>> LocalHandle<Activated, C> for Lamp {
+//! impl<C: ForKey<BusApi, Write>> Handle<Activated, C> for Lamp {
 //!     async fn handle(&mut self, _: Activated, cx: &mut C) -> Result<(), NoReply> {
 //!         let level = if self.0 { 255 } else { 0 };
 //!         Ok(cx.call_colocated(Write { level }).await?)
@@ -508,10 +507,10 @@ pub trait Pinned: Grain {}
 /// Handles message `M` in a write turn.
 ///
 /// `C` is the context: bound it by what the handler needs, such as
-/// [`LocalCaller`](crate::messaging::LocalCaller). A query takes [`LocalQuery`]
+/// [`Caller`](crate::messaging::Caller). A query takes [`Query`]
 /// instead. A silo of several threads runs it too, if the future is `Send`
 /// there.
-pub trait LocalHandle<M: Message, C>: Grain {
+pub trait Handle<M: Message, C>: Grain {
     /// Handle one message, alone. `Err` leaves the caller without a reply. A
     /// virtual grain is saved after either, unless an `Ok` turn chose otherwise
     /// with [`Persist`](crate::persistence::Persist).
@@ -523,7 +522,7 @@ pub trait LocalHandle<M: Message, C>: Grain {
 ///
 /// A query leaves the grain as it is and never saves it. It can run beside
 /// other queries of the same activation.
-pub trait LocalQuery<M: Message, C>: Grain {
+pub trait Query<M: Message, C>: Grain {
     /// Answer one message. `Err` leaves the caller without a reply.
     fn query(&self, msg: M, cx: &mut C) -> impl Future<Output = Result<M::Reply, Self::Error>>;
 }

@@ -27,7 +27,7 @@ pub trait StallApi {
 }
 
 /// A virtual grain that tells the test of its turns.
-#[derive(Debug, Default, Clone, teatro::LocalDispatch)]
+#[derive(Debug, Default, Clone, teatro::Dispatch)]
 pub struct Stall;
 
 impl Grain for Stall {
