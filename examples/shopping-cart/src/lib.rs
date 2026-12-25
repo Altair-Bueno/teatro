@@ -9,20 +9,18 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use core::convert::Infallible;
 use core::fmt;
-use core::future::Future;
-use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
-use teatro::Dispatch;
+use teatro::LocalDispatch;
 use teatro::grain::Activation;
 use teatro::grain::Grain;
 use teatro::grain::GrainId;
-use teatro::grain::Handle;
-use teatro::grain::Query;
+use teatro::grain::LocalHandle;
+use teatro::grain::LocalQuery;
 use teatro::grain::Virtual;
 use teatro::messaging::CallError;
-use teatro::messaging::Caller;
+use teatro::messaging::LocalCaller;
 use teatro::persistence::Persist;
 use teatro::persistence::Persistence;
 use teatro::placement::Anywhere;
@@ -166,7 +164,7 @@ pub trait SessionApi {
 
 /// How many units of one product are in carts. It stores only that, so a
 /// product nobody touched needs no setting up.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 pub struct Product {
     reserved: u32,
 }
@@ -179,7 +177,7 @@ impl Grain for Product {
 impl Virtual for Product {}
 
 /// What one shopper holds.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 pub struct Cart {
     lines: BTreeMap<String, u32>,
 }
@@ -193,7 +191,7 @@ impl Grain for Cart {
 impl Virtual for Cart {}
 
 /// The password of one name, once somebody took it.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 pub struct User {
     password: Option<PasswordHash>,
 }
@@ -206,7 +204,7 @@ impl Grain for User {
 impl Virtual for User {}
 
 /// Who one token logs in, and until when.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 pub struct Session {
     login: Option<Login>,
 }
@@ -229,52 +227,40 @@ fn available(id: &str, reserved: u32) -> u32 {
     item(id).map_or(0, |item| item.stock.saturating_sub(reserved))
 }
 
-impl<C> Handle<Reserve, C> for Product
+impl<C> LocalHandle<Reserve, C> for Product
 where
     C: Activation<Interface = ProductApi>,
 {
-    fn handle(
-        &mut self,
-        _: Reserve,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<bool, Infallible>> + Send {
+    async fn handle(&mut self, _: Reserve, cx: &mut C) -> Result<bool, Infallible> {
         let free = available(cx.id().key(), self.reserved) > 0;
         if free {
             self.reserved += 1;
         }
-        ready(Ok(free))
+        Ok(free)
     }
 }
 
-impl<C> Handle<Release, C> for Product {
-    fn handle(
-        &mut self,
-        Release { quantity }: Release,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+impl<C> LocalHandle<Release, C> for Product {
+    async fn handle(&mut self, Release { quantity }: Release, _: &mut C) -> Result<(), Infallible> {
         self.reserved = self.reserved.saturating_sub(quantity);
-        ready(Ok(()))
+        Ok(())
     }
 }
 
-impl<C> Query<Available, C> for Product
+impl<C> LocalQuery<Available, C> for Product
 where
     C: Activation<Interface = ProductApi>,
 {
-    fn query(
-        &self,
-        _: Available,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<u32, Infallible>> + Send {
-        ready(Ok(available(cx.id().key(), self.reserved)))
+    async fn query(&self, _: Available, cx: &mut C) -> Result<u32, Infallible> {
+        Ok(available(cx.id().key(), self.reserved))
     }
 }
 
-impl<C> Handle<Add, C> for Cart
+impl<C> LocalHandle<Add, C> for Cart
 where
     // The context may call `Product` grains. `Product` calls nobody, so no
     // two turns can end up waiting for each other.
-    C: Caller<ProductApi, Reserve> + Send,
+    C: LocalCaller<ProductApi, Reserve>,
 {
     async fn handle(&mut self, Add { product }: Add, cx: &mut C) -> Result<bool, CallError> {
         // The product has saved the reservation when it answers, and this
@@ -293,83 +279,59 @@ where
     }
 }
 
-impl<C> Handle<Remove, C> for Cart {
-    fn handle(
-        &mut self,
-        Remove { product }: Remove,
-        _: &mut C,
-    ) -> impl Future<Output = Result<u32, CallError>> + Send {
-        ready(Ok(self.lines.remove(&product).unwrap_or(0)))
+impl<C> LocalHandle<Remove, C> for Cart {
+    async fn handle(&mut self, Remove { product }: Remove, _: &mut C) -> Result<u32, CallError> {
+        Ok(self.lines.remove(&product).unwrap_or(0))
     }
 }
 
-impl<C> Query<Lines, C> for Cart {
-    fn query(
-        &self,
-        _: Lines,
-        _: &mut C,
-    ) -> impl Future<Output = Result<BTreeMap<String, u32>, CallError>> + Send {
-        ready(Ok(self.lines.clone()))
+impl<C> LocalQuery<Lines, C> for Cart {
+    async fn query(&self, _: Lines, _: &mut C) -> Result<BTreeMap<String, u32>, CallError> {
+        Ok(self.lines.clone())
     }
 }
 
-impl<C> Handle<Register, C> for User {
-    fn handle(
+impl<C> LocalHandle<Register, C> for User {
+    async fn handle(
         &mut self,
         Register { password }: Register,
         _: &mut C,
-    ) -> impl Future<Output = Result<bool, Infallible>> + Send {
+    ) -> Result<bool, Infallible> {
         let free = self.password.is_none();
         if free {
             self.password = Some(password);
         }
-        ready(Ok(free))
+        Ok(free)
     }
 }
 
-impl<C> Query<Password, C> for User {
-    fn query(
-        &self,
-        _: Password,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Option<PasswordHash>, Infallible>> + Send {
-        ready(Ok(self.password.clone()))
+impl<C> LocalQuery<Password, C> for User {
+    async fn query(&self, _: Password, _: &mut C) -> Result<Option<PasswordHash>, Infallible> {
+        Ok(self.password.clone())
     }
 }
 
-impl<C> Handle<Open, C> for Session {
-    fn handle(
-        &mut self,
-        Open { user, expires }: Open,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+impl<C> LocalHandle<Open, C> for Session {
+    async fn handle(&mut self, Open { user, expires }: Open, _: &mut C) -> Result<(), Infallible> {
         self.login.get_or_insert(Login { user, expires });
-        ready(Ok(()))
+        Ok(())
     }
 }
 
-impl<C> Handle<Close, C> for Session
+impl<C> LocalHandle<Close, C> for Session
 where
     C: Persist + Activation<Interface = SessionApi>,
 {
-    fn handle(
-        &mut self,
-        _: Close,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
+    async fn handle(&mut self, _: Close, cx: &mut C) -> Result<(), Infallible> {
         self.login = None;
         cx.persist(Persistence::Clear);
-        ready(Ok(()))
+        Ok(())
     }
 }
 
-impl<C> Query<Whose, C> for Session {
-    fn query(
-        &self,
-        Whose { now }: Whose,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Option<String>, Infallible>> + Send {
+impl<C> LocalQuery<Whose, C> for Session {
+    async fn query(&self, Whose { now }: Whose, _: &mut C) -> Result<Option<String>, Infallible> {
         let login = self.login.as_ref().filter(|login| now < login.expires);
-        ready(Ok(login.map(|login| login.user.clone())))
+        Ok(login.map(|login| login.user.clone()))
     }
 }

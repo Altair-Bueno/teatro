@@ -24,8 +24,6 @@ macro_rules! flavour {
         $env:ty,
         $task:ty,
         $flavor:ident,
-        $handle:ident,
-        $subscriptions:ident,
         $request:ident,
         $post:ident,
         $start:path,
@@ -43,10 +41,9 @@ macro_rules! flavour {
             use teatro::Activation as _;
             use teatro::GrainId;
             use teatro::NoReply;
-            use teatro::system::$subscriptions;
+            use teatro::system::LocalSubscriptions;
             use teatro::system::Publish;
             use teatro::Anywhere;
-            use teatro::Dispatch;
             use teatro::Grain;
             use teatro::LocalDispatch;
             use teatro::system::Delivery;
@@ -71,7 +68,7 @@ macro_rules! flavour {
             use teatro_silo::$flavor;
             use teatro_tokio::MemoryStores;
             use teatro_tokio::TokioChannels;
-            use teatro::$handle;
+            use teatro::LocalHandle;
 
 
             enum Chatter {}
@@ -106,7 +103,7 @@ macro_rules! flavour {
                 type Context = u32;
             }
 
-            #[derive(Debug, Default, Clone, Dispatch, LocalDispatch)]
+            #[derive(Debug, Default, Clone, LocalDispatch)]
             struct Listener;
 
             impl Grain for Listener {
@@ -129,7 +126,7 @@ macro_rules! flavour {
                 fn ping(n: u64) -> u64;
             }
 
-            #[derive(Debug, Default, Clone, Dispatch, LocalDispatch)]
+            #[derive(Debug, Default, Clone, LocalDispatch)]
             struct Echo;
 
             impl Grain for Echo {
@@ -143,7 +140,7 @@ macro_rules! flavour {
             type Sink = <TokioChannels as teatro_silo::Channels>::Sender<()>;
             type ListenerCx = teatro_silo::Cx<Node, ListenerApi>;
 
-            impl $handle<Listen, ListenerCx> for Listener {
+            impl LocalHandle<Listen, ListenerCx> for Listener {
                 async fn handle(
                     &mut self,
                     Listen { stream }: Listen,
@@ -151,7 +148,7 @@ macro_rules! flavour {
                 ) -> Result<bool, NoReply> {
                     let me = cx.id().clone();
                     let context = me.key() * 10;
-                    let subscribed = $subscriptions::<Chatter, ListenerApi, Heard>::subscribe(
+                    let subscribed = LocalSubscriptions::<Chatter, ListenerApi, Heard>::subscribe(
                         cx, &stream, &me, context,
                     )
                     .await;
@@ -159,7 +156,7 @@ macro_rules! flavour {
                 }
             }
 
-            impl $handle<Heard, ListenerCx> for Listener {
+            impl LocalHandle<Heard, ListenerCx> for Listener {
                 fn handle(
                     &mut self,
                     _: Heard,
@@ -170,13 +167,13 @@ macro_rules! flavour {
                 }
             }
 
-            impl<C> $handle<Poke, C> for Echo {
+            impl<C> LocalHandle<Poke, C> for Echo {
                 fn handle(&mut self, _: Poke, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
                     ready(Ok(()))
                 }
             }
 
-            impl<C> $handle<Ping, C> for Echo {
+            impl<C> LocalHandle<Ping, C> for Echo {
                 fn handle(
                     &mut self,
                     Ping { n }: Ping,
@@ -440,8 +437,6 @@ flavour!(
     tokio::runtime::Runtime,
     teatro_silo::SendTask,
     shared,
-    Handle,
-    Subscriptions,
     request,
     post,
     start_tokio,
@@ -465,8 +460,6 @@ flavour!(
     tokio::runtime::Runtime,
     teatro_silo::LocalTask,
     local,
-    LocalHandle,
-    LocalSubscriptions,
     request_local,
     post_local,
     start_local,
@@ -484,8 +477,6 @@ flavour!(
     tokio::runtime::Runtime,
     teatro_silo::SendTask,
     shared,
-    Handle,
-    Subscriptions,
     request,
     post,
     start_tokio_with::<Emulated<AsyncChannel>>,
@@ -509,8 +500,6 @@ flavour!(
     tokio::runtime::Runtime,
     teatro_silo::SendTask,
     shared,
-    Handle,
-    Subscriptions,
     request,
     post,
     start_tokio_with::<Emulated<Loole>>,
@@ -534,8 +523,6 @@ flavour!(
     tokio::runtime::Runtime,
     teatro_silo::LocalTask,
     local,
-    LocalHandle,
-    LocalSubscriptions,
     request_local,
     post_local,
     start_local_with::<Emulated<AsyncChannel>>,
@@ -553,8 +540,6 @@ flavour!(
     tokio::runtime::Runtime,
     teatro_silo::LocalTask,
     local,
-    LocalHandle,
-    LocalSubscriptions,
     request_local,
     post_local,
     start_local_with::<Emulated<Loole>>,

@@ -1,22 +1,19 @@
 //! The chat: the topic of the rooms and the `User` grain that listens to
 //! them. There is no grain for a room: a room is one stream of the topic.
 
-use core::future::Future;
-use core::future::ready;
-
 use serde::Deserialize;
 use serde::Serialize;
-use teatro::Dispatch;
+use teatro::LocalDispatch;
 use teatro::grain::Activation;
 use teatro::grain::Grain;
-use teatro::grain::Handle;
-use teatro::grain::Query;
+use teatro::grain::LocalHandle;
+use teatro::grain::LocalQuery;
 use teatro::grain::Virtual;
 use teatro::placement::Anywhere;
-use teatro::placement::OnSilo;
+use teatro::placement::LocalOnSilo;
 use teatro::placement::SiloOnly;
 use teatro::system::topic::Delivery;
-use teatro::system::topic::Subscriptions;
+use teatro::system::topic::LocalSubscriptions;
 use teatro::system::topic::Topic;
 
 /// The chat rooms. Each room is one stream of this topic, named by its key.
@@ -92,7 +89,7 @@ pub trait TerminalApi {
 
 /// One user of the chat. It does not keep the rooms it joined: the topic
 /// keeps who listens to each room.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 pub struct User {
     inbox: Vec<(String, Line)>,
 }
@@ -109,9 +106,9 @@ impl Grain for User {
 
 impl Virtual for User {}
 
-impl<C> Handle<Join, C> for User
+impl<C> LocalHandle<Join, C> for User
 where
-    C: Activation<Interface = UserApi> + Subscriptions<Chat, UserApi, Heard> + Send,
+    C: Activation<Interface = UserApi> + LocalSubscriptions<Chat, UserApi, Heard>,
 {
     async fn handle(&mut self, Join { room }: Join, cx: &mut C) -> Result<(), NotSubscribed> {
         let me = cx.id().clone();
@@ -121,9 +118,9 @@ where
     }
 }
 
-impl<C> Handle<Leave, C> for User
+impl<C> LocalHandle<Leave, C> for User
 where
-    C: Activation<Interface = UserApi> + Subscriptions<Chat, UserApi, Heard> + Send,
+    C: Activation<Interface = UserApi> + LocalSubscriptions<Chat, UserApi, Heard>,
 {
     async fn handle(&mut self, Leave { room }: Leave, cx: &mut C) -> Result<(), NotSubscribed> {
         let me = cx.id().clone();
@@ -133,9 +130,9 @@ where
     }
 }
 
-impl<C> Handle<Heard, C> for User
+impl<C> LocalHandle<Heard, C> for User
 where
-    C: Activation<Interface = UserApi> + OnSilo<TerminalApi, Show> + Send,
+    C: Activation<Interface = UserApi> + LocalOnSilo<TerminalApi, Show>,
 {
     async fn handle(
         &mut self,
@@ -155,12 +152,8 @@ where
     }
 }
 
-impl<C: Send> Query<Inbox, C> for User {
-    fn query(
-        &self,
-        _: Inbox,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Vec<(String, Line)>, NotSubscribed>> + Send {
-        ready(Ok(self.inbox.clone()))
+impl<C> LocalQuery<Inbox, C> for User {
+    async fn query(&self, _: Inbox, _: &mut C) -> Result<Vec<(String, Line)>, NotSubscribed> {
+        Ok(self.inbox.clone())
     }
 }

@@ -1,8 +1,6 @@
 //! A silo that hosts the chat, and a prompt to act as its users.
 
 use core::error::Error;
-use core::future::Future;
-use core::future::ready;
 use core::iter::once;
 use core::ops::ControlFlow;
 use core::time::Duration;
@@ -17,9 +15,9 @@ use chat_room::TerminalApi;
 use chat_room::User;
 use chat_room::UserApi;
 use chat_room::UserRef;
-use teatro::Dispatch;
+use teatro::LocalDispatch;
 use teatro::grain::Grain;
-use teatro::grain::Handle;
+use teatro::grain::LocalHandle;
 use teatro::grain::Pinned;
 use teatro::messaging::NoReply;
 use teatro::system::spawn::SpawnApi;
@@ -62,7 +60,7 @@ const HELP: &str = "\
 
 // How users reach the terminal: a grain pinned to this silo sends the prompt
 // what they receive, so the library knows nothing about terminals.
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 struct Terminal {
     events: UnboundedSender<String>,
 }
@@ -74,14 +72,14 @@ impl Grain for Terminal {
 
 impl Pinned for Terminal {}
 
-impl Handle<Show, Cx<Node, TerminalApi>> for Terminal {
-    fn handle(
+impl LocalHandle<Show, Cx<Node, TerminalApi>> for Terminal {
+    async fn handle(
         &mut self,
         Show { user, room, line }: Show,
         _: &mut Cx<Node, TerminalApi>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> Result<(), NoReply> {
         let sent = self.events.send(received(&user, &room, &line));
-        ready(sent.map_err(|_closed| NoReply))
+        sent.map_err(|_closed| NoReply)
     }
 }
 

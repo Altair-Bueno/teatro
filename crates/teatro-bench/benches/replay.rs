@@ -16,13 +16,13 @@ use futures_util::future::join_all;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Anywhere;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::Query;
 use teatro::Settled;
 use teatro::Virtual;
 use teatro::system::LogApi;
@@ -116,7 +116,7 @@ duplicate! {
     ]
     /// The two differ in their route only: each keeps what it settled, though
     /// nothing is ever settled at the direct one.
-    #[derive(Debug, Default, Clone, Dispatch)]
+    #[derive(Debug, Default, Clone, LocalDispatch)]
     struct Counter {
         count: u64,
         settled: Settled,
@@ -133,12 +133,12 @@ duplicate! {
         }
     }
 
-    impl Handle<Count, Cx<Node, CounterApi>> for Counter {
+    impl LocalHandle<Count, Cx<Node, CounterApi>> for Counter {
         fn handle(
             &mut self,
             Count { last }: Count,
             cx: &mut Cx<Node, CounterApi>,
-        ) -> impl Future<Output = Result<(), NoReply>> + Send {
+        ) -> impl Future<Output = Result<(), NoReply>> {
             self.count += 1;
             if last {
                 let _receiver_gone = TokioChannels::try_send(&cx.silo().sink, ());
@@ -147,12 +147,8 @@ duplicate! {
         }
     }
 
-    impl<C> Query<Counted, C> for Counter {
-        fn query(
-            &self,
-            _: Counted,
-            _: &mut C,
-        ) -> impl Future<Output = Result<u64, NoReply>> + Send {
+    impl<C> LocalQuery<Counted, C> for Counter {
+        fn query(&self, _: Counted, _: &mut C) -> impl Future<Output = Result<u64, NoReply>> {
             ready(Ok(self.count))
         }
     }

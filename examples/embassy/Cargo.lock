@@ -394,7 +394,6 @@ dependencies = [
 name = "hello-world"
 version = "0.1.0"
 dependencies = [
- "duplicate",
  "serde",
  "teatro",
 ]

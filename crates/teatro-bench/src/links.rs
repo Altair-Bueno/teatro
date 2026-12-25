@@ -21,15 +21,15 @@ use serde::Serialize;
 use teatro::Activated;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Encode;
@@ -99,7 +99,7 @@ pub trait TallyApi {
     fn echo(_: Echo);
 }
 
-#[derive(Debug, Default, Clone, Dispatch, Interfaces)]
+#[derive(Debug, Default, Clone, LocalDispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 pub struct Tally {
     count: u32,
@@ -113,44 +113,32 @@ impl Grain for Tally {
 
 impl Virtual for Tally {}
 
-impl<C> Handle<Bump, C> for Tally {
-    fn handle(
-        &mut self,
-        Bump(by): Bump,
-        _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+impl<C> LocalHandle<Bump, C> for Tally {
+    fn handle(&mut self, Bump(by): Bump, _: &mut C) -> impl Future<Output = Result<u32, NoReply>> {
         self.count += by;
         ready(Ok(self.count))
     }
 }
 
-impl<C> Handle<Activated, C> for Tally {
-    fn handle(
-        &mut self,
-        _: Activated,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+impl<C> LocalHandle<Activated, C> for Tally {
+    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.activations += 1;
         ready(Ok(()))
     }
 }
 
-impl<C> Query<Read, C> for Tally {
-    fn query(
-        &self,
-        _: Read,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(u32, u32), NoReply>> + Send {
+impl<C> LocalQuery<Read, C> for Tally {
+    fn query(&self, _: Read, _: &mut C) -> impl Future<Output = Result<(u32, u32), NoReply>> {
         ready(Ok((self.count, self.activations)))
     }
 }
 
-impl<C> Query<Echo, C> for Tally {
+impl<C> LocalQuery<Echo, C> for Tally {
     fn query(
         &self,
         Echo(bytes): Echo,
         _: &mut C,
-    ) -> impl Future<Output = Result<Vec<u8>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Vec<u8>, NoReply>> {
         ready(Ok(bytes))
     }
 }

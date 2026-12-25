@@ -12,10 +12,10 @@ use std::time::Instant;
 use criterion::Criterion;
 use criterion::Throughput;
 use teatro::Anywhere;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
 use teatro::Pinned;
 use teatro::system::ReminderName;
 use teatro::system::Schedule;
@@ -63,7 +63,7 @@ trait TickApi {
     fn tick() -> u32;
 }
 
-#[derive(Dispatch)]
+#[derive(LocalDispatch)]
 struct Ticks {
     sink: Sink,
 }
@@ -75,12 +75,8 @@ impl Grain for Ticks {
 
 impl Pinned for Ticks {}
 
-impl<C> Handle<Tick, C> for Ticks {
-    fn handle(
-        &mut self,
-        _: Tick,
-        _: &mut C,
-    ) -> impl Future<Output = Result<u32, Infallible>> + Send {
+impl<C> LocalHandle<Tick, C> for Ticks {
+    fn handle(&mut self, _: Tick, _: &mut C) -> impl Future<Output = Result<u32, Infallible>> {
         let _receiver_gone = TokioChannels::try_send(&self.sink, ());
         ready(Ok(0))
     }

@@ -2,8 +2,6 @@
 //! cluster's own presence topic.
 
 use alloc::vec::Vec;
-use core::future::Future;
-use core::future::ready;
 use std::collections::HashMap;
 
 use cloud_to_things_cloud::climate::NotSubscribed;
@@ -14,14 +12,14 @@ use cloud_to_things_runtime::fleet::Watch;
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
-use teatro::Dispatch;
 use teatro::Grain;
-use teatro::Handle;
-use teatro::Query;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Virtual;
+use teatro::system::LocalSubscriptions;
 use teatro::system::Presence;
 use teatro::system::Silos;
-use teatro::system::Subscriptions;
 use teatro_tonic::Peer;
 
 /// The latest change of one silo.
@@ -34,7 +32,7 @@ struct Standing {
 /// Every silo seen. Those that left are kept too, so that a late
 /// [`Presence::Joined`] does not bring them back. This is the persisted
 /// state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 pub struct Fleet {
     silos: HashMap<Peer, Standing>,
 }
@@ -68,9 +66,9 @@ impl Grain for Fleet {
 
 impl Virtual for Fleet {}
 
-impl<C> Handle<Watch, C> for Fleet
+impl<C> LocalHandle<Watch, C> for Fleet
 where
-    C: Activation<Interface = FleetApi> + Subscriptions<Silos<Peer>, FleetApi, SiloSeen> + Send,
+    C: Activation<Interface = FleetApi> + LocalSubscriptions<Silos<Peer>, FleetApi, SiloSeen>,
 {
     async fn handle(&mut self, Watch: Watch, cx: &mut C) -> Result<(), NotSubscribed> {
         let me = cx.id().clone();
@@ -80,23 +78,19 @@ where
     }
 }
 
-impl<C: Send> Handle<SiloSeen, C> for Fleet {
-    fn handle(
+impl<C> LocalHandle<SiloSeen, C> for Fleet {
+    async fn handle(
         &mut self,
         SiloSeen { presence }: SiloSeen,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NotSubscribed>> + Send {
+    ) -> Result<(), NotSubscribed> {
         self.see(presence);
-        ready(Ok(()))
+        Ok(())
     }
 }
 
-impl<C: Send> Query<GetSilos, C> for Fleet {
-    fn query(
-        &self,
-        GetSilos: GetSilos,
-        _: &mut C,
-    ) -> impl Future<Output = Result<Vec<Peer>, NotSubscribed>> + Send {
-        ready(Ok(self.up()))
+impl<C> LocalQuery<GetSilos, C> for Fleet {
+    async fn query(&self, GetSilos: GetSilos, _: &mut C) -> Result<Vec<Peer>, NotSubscribed> {
+        Ok(self.up())
     }
 }

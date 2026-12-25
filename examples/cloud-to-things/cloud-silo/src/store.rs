@@ -19,11 +19,11 @@ use etcd_client::GetOptions;
 use etcd_client::GetResponse;
 use etcd_client::Txn;
 use etcd_client::TxnOp;
-use teatro::Dispatch;
 use teatro::Grain;
+use teatro::LocalDispatch;
+use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::runtime::Fingerprint;
 use teatro::system::Conflict;
 use teatro::system::ETag;
@@ -48,7 +48,7 @@ use tonic::Code;
 /// if the values of a page are more than the client takes in one message. A
 /// key among the rows that stands for no row's key is left out, and traced as
 /// an error; a page of nothing but such keys is read past in the same turn.
-#[derive(Clone, Dispatch)]
+#[derive(Clone, LocalDispatch)]
 #[dispatch(reads)]
 pub struct EtcdRows {
     client: Client,
@@ -264,42 +264,42 @@ impl Grain for EtcdRows {
 
 impl Pinned for EtcdRows {}
 
-impl<C> Query<LoadRow, C> for EtcdRows {
+impl<C> LocalQuery<LoadRow, C> for EtcdRows {
     fn query(
         &self,
         load: LoadRow,
         _: &mut C,
-    ) -> impl Future<Output = Result<Option<(Vec<u8>, ETag)>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Option<(Vec<u8>, ETag)>, NoReply>> {
         self.load(load)
     }
 }
 
-impl<C> Query<SaveRow, C> for EtcdRows {
+impl<C> LocalQuery<SaveRow, C> for EtcdRows {
     fn query(
         &self,
         save: SaveRow,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<ETag, Conflict>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Result<ETag, Conflict>, NoReply>> {
         self.save(save)
     }
 }
 
-impl<C> Query<ScanRows, C> for EtcdRows {
+impl<C> LocalQuery<ScanRows, C> for EtcdRows {
     fn query(
         &self,
         scan: ScanRows,
         _: &mut C,
-    ) -> impl Future<Output = Result<ScannedRows, NoReply>> + Send {
+    ) -> impl Future<Output = Result<ScannedRows, NoReply>> {
         self.scan(scan)
     }
 }
 
-impl<C> Query<ClearRow, C> for EtcdRows {
+impl<C> LocalQuery<ClearRow, C> for EtcdRows {
     fn query(
         &self,
         clear: ClearRow,
         _: &mut C,
-    ) -> impl Future<Output = Result<Result<(), Conflict>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Result<(), Conflict>, NoReply>> {
         self.clear(clear)
     }
 }

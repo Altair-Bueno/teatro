@@ -3,20 +3,18 @@
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::future::Future;
-use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
-use teatro::Dispatch;
 use teatro::Grain;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Persist;
 use teatro::Persistence;
-use teatro::Query;
 use teatro::Virtual;
-use teatro::system::Subscriptions;
+use teatro::system::LocalSubscriptions;
 
 use crate::api::ClimateApi;
 use crate::api::DeviceId;
@@ -29,7 +27,7 @@ use crate::api::Unfollow;
 
 /// The devices followed and the latest reading of each. This is the
 /// persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 pub struct Climate {
     devices: BTreeMap<DeviceId, Option<Reading>>,
 }
@@ -45,11 +43,10 @@ impl Grain for Climate {
 
 impl Virtual for Climate {}
 
-impl<C> Handle<Follow, C> for Climate
+impl<C> LocalHandle<Follow, C> for Climate
 where
     C: Activation<Interface = ClimateApi>
-        + Subscriptions<Telemetry, ClimateApi, TemperatureRead>
-        + Send,
+        + LocalSubscriptions<Telemetry, ClimateApi, TemperatureRead>,
 {
     async fn handle(&mut self, Follow { device }: Follow, cx: &mut C) -> Result<(), NotSubscribed> {
         let me = cx.id().clone();
@@ -61,11 +58,10 @@ where
     }
 }
 
-impl<C> Handle<Unfollow, C> for Climate
+impl<C> LocalHandle<Unfollow, C> for Climate
 where
     C: Activation<Interface = ClimateApi>
-        + Subscriptions<Telemetry, ClimateApi, TemperatureRead>
-        + Send,
+        + LocalSubscriptions<Telemetry, ClimateApi, TemperatureRead>,
 {
     async fn handle(
         &mut self,
@@ -84,15 +80,15 @@ where
 /// Losing a reading in a crash is fine, since a newer one follows, so its
 /// save is deferred and shared with others. Late and repeated readings
 /// change nothing and are not saved at all.
-impl<C> Handle<TemperatureRead, C> for Climate
+impl<C> LocalHandle<TemperatureRead, C> for Climate
 where
-    C: Persist + Activation<Interface = ClimateApi> + Send,
+    C: Persist + Activation<Interface = ClimateApi>,
 {
-    fn handle(
+    async fn handle(
         &mut self,
         TemperatureRead { device, reading }: TemperatureRead,
         cx: &mut C,
-    ) -> impl Future<Output = Result<(), NotSubscribed>> + Send {
+    ) -> Result<(), NotSubscribed> {
         let newer = self
             .devices
             .get_mut(&device)
@@ -104,20 +100,20 @@ where
             }
             None => Persistence::Skip,
         });
-        ready(Ok(()))
+        Ok(())
     }
 }
 
-impl<C: Send> Query<GetClimate, C> for Climate {
-    fn query(
+impl<C> LocalQuery<GetClimate, C> for Climate {
+    async fn query(
         &self,
         _: GetClimate,
         _: &mut C,
-    ) -> impl Future<Output = Result<Vec<(DeviceId, Reading)>, NotSubscribed>> + Send {
-        ready(Ok(self
+    ) -> Result<Vec<(DeviceId, Reading)>, NotSubscribed> {
+        Ok(self
             .devices
             .iter()
             .filter_map(|(device, reading)| reading.map(|reading| (*device, reading)))
-            .collect()))
+            .collect())
     }
 }

@@ -6,7 +6,6 @@ use stock_reservations::Ledger;
 use stock_reservations::Reserve;
 use stock_reservations::Stock;
 use teatro_postcard::Postcard;
-use teatro_test::Shared;
 use teatro_test::Stage;
 use teatro_test::wire::CodecCheck;
 
@@ -20,7 +19,7 @@ async fn an_order_takes_its_units_or_is_rejected_whole() {
         stage
             .on(Reserve { order, units })
             .replies(())
-            .run_async::<Shared>()
+            .run_async()
             .await;
     }
 
@@ -32,6 +31,6 @@ async fn an_order_takes_its_units_or_is_rejected_whole() {
             rejected: vec![2],
         })
         .only_reads()
-        .run_async::<Shared>()
+        .run_async()
         .await;
 }

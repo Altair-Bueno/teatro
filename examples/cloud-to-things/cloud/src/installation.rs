@@ -2,22 +2,20 @@
 //! work-stealing executor.
 
 use alloc::collections::BTreeMap;
-use core::future::Future;
-use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
 use teatro::CallError;
-use teatro::CallInto;
-use teatro::Caller;
 use teatro::Clock;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
-use teatro::Messenger;
-use teatro::Query;
+use teatro::LocalCallInto;
+use teatro::LocalCaller;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalMessenger;
+use teatro::LocalQuery;
 use teatro::Stateless;
 use teatro::Virtual;
 use teatro::system::Publish;
@@ -40,7 +38,7 @@ use crate::api::SetPower;
 use crate::api::Timestamp;
 
 /// Stateless entry point for API requests about one installation.
-#[derive(Debug, Default, Dispatch)]
+#[derive(Debug, Default, LocalDispatch)]
 pub struct Gateway;
 
 /// The installation did not confirm the change.
@@ -62,11 +60,9 @@ impl Stateless for Gateway {}
 
 /// Awaiting the installation's reply here is safe: a stateless grain never
 /// blocks a call cycle, since any call back finds a free activation.
-impl<C> Query<PostPower, C> for Gateway
+impl<C> LocalQuery<PostPower, C> for Gateway
 where
-    C: Activation<Interface = GatewayApi>
-        + Caller<InstallationApi, SetDevicePower, Pending: Send>
-        + Send,
+    C: Activation<Interface = GatewayApi> + LocalCaller<InstallationApi, SetDevicePower>,
 {
     async fn query(&self, msg: PostPower, cx: &mut C) -> Result<(), NotApplied> {
         let installation = GrainId::new(*cx.id().key());
@@ -84,7 +80,7 @@ where
 
 /// Power last commanded to, or reported by, each device of an installation.
 /// This map is the persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 pub struct Installation {
     devices: BTreeMap<DeviceId, Power>,
 }
@@ -106,13 +102,12 @@ impl Grain for Installation {
 
 impl Virtual for Installation {}
 
-impl<C> Handle<SetDevicePower, C> for Installation
+impl<C> LocalHandle<SetDevicePower, C> for Installation
 where
     C: Activation<Interface = InstallationApi>
-        + Messenger<DeviceApi, SetPower>
-        + Messenger<TopicApi<DeadLetters>, Publish<DeadLetters>>
-        + Clock<Instant = Timestamp>
-        + Send,
+        + LocalMessenger<DeviceApi, SetPower>
+        + LocalMessenger<TopicApi<DeadLetters>, Publish<DeadLetters>>
+        + Clock<Instant = Timestamp>,
 {
     async fn handle(&mut self, msg: SetDevicePower, cx: &mut C) -> Result<(), InstallationError> {
         let device = GrainId::<DeviceApi>::new(msg.device);
@@ -138,21 +133,20 @@ where
     }
 }
 
-impl<C: Send> Query<GetDevicePower, C> for Installation {
-    fn query(
+impl<C> LocalQuery<GetDevicePower, C> for Installation {
+    async fn query(
         &self,
         msg: GetDevicePower,
         _cx: &mut C,
-    ) -> impl Future<Output = Result<Option<Power>, InstallationError>> + Send {
-        ready(Ok(self.devices.get(&msg.device).copied()))
+    ) -> Result<Option<Power>, InstallationError> {
+        Ok(self.devices.get(&msg.device).copied())
     }
 }
 
-impl<C> Handle<RefreshPower, C> for Installation
+impl<C> LocalHandle<RefreshPower, C> for Installation
 where
     C: Activation<Interface = InstallationApi>
-        + CallInto<DeviceApi, GetPower, InstallationApi, PowerReported>
-        + Send,
+        + LocalCallInto<DeviceApi, GetPower, InstallationApi, PowerReported>,
 {
     async fn handle(&mut self, msg: RefreshPower, cx: &mut C) -> Result<(), InstallationError> {
         let me = cx.id().clone();
@@ -162,12 +156,12 @@ where
     }
 }
 
-impl<C: Send> Handle<PowerReported, C> for Installation {
-    fn handle(
+impl<C> LocalHandle<PowerReported, C> for Installation {
+    async fn handle(
         &mut self,
         PowerReported { device, power }: PowerReported,
         _cx: &mut C,
-    ) -> impl Future<Output = Result<(), InstallationError>> + Send {
+    ) -> Result<(), InstallationError> {
         match power {
             Ok(Some(power)) => {
                 self.devices.insert(device, power);
@@ -176,6 +170,6 @@ impl<C: Send> Handle<PowerReported, C> for Installation {
                 self.devices.remove(&device);
             }
         }
-        ready(Ok(()))
+        Ok(())
     }
 }

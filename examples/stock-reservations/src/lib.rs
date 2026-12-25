@@ -1,16 +1,14 @@
 //! The `Stock` grain: the units left of one product, and which orders got
 //! some. It knows nothing about channels or crashes.
 
-use core::future::Future;
-use core::future::ready;
 use core::time::Duration;
 
 use serde::Deserialize;
 use serde::Serialize;
-use teatro::Dispatch;
+use teatro::LocalDispatch;
 use teatro::grain::Grain;
-use teatro::grain::Handle;
-use teatro::grain::Query;
+use teatro::grain::LocalHandle;
+use teatro::grain::LocalQuery;
 use teatro::grain::Virtual;
 use teatro::messaging::NoReply;
 use teatro::persistence::Settled;
@@ -55,7 +53,7 @@ pub struct Ledger {
 }
 
 /// One per product. All of it is what the silo stores.
-#[derive(Debug, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Clone, Serialize, Deserialize, LocalDispatch)]
 pub struct Stock {
     books: Ledger,
     // Which messages of the channel these books already include. The silo
@@ -90,7 +88,7 @@ impl Virtual for Stock {
     }
 }
 
-impl<C: Send> Handle<Reserve, C> for Stock {
+impl<C> LocalHandle<Reserve, C> for Stock {
     // No check for an order seen before: the channel and `settled` do that.
     async fn handle(
         &mut self,
@@ -108,9 +106,9 @@ impl<C: Send> Handle<Reserve, C> for Stock {
     }
 }
 
-impl<C> Query<Books, C> for Stock {
-    fn query(&self, _: Books, _: &mut C) -> impl Future<Output = Result<Ledger, NoReply>> + Send {
-        ready(Ok(self.books.clone()))
+impl<C> LocalQuery<Books, C> for Stock {
+    async fn query(&self, _: Books, _: &mut C) -> Result<Ledger, NoReply> {
+        Ok(self.books.clone())
     }
 }
 

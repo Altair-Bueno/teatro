@@ -2,18 +2,16 @@
 //! whoever supports the installations: the subscriber of the dead letters.
 
 use alloc::vec::Vec;
-use core::future::Future;
-use core::future::ready;
 
 use serde::Deserialize;
 use serde::Serialize;
 use teatro::Activation;
-use teatro::Dispatch;
 use teatro::Grain;
-use teatro::Handle;
-use teatro::Query;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Virtual;
-use teatro::system::Subscriptions;
+use teatro::system::LocalSubscriptions;
 
 use crate::api::Attend;
 use crate::api::CommandLost;
@@ -24,7 +22,7 @@ use crate::api::SupportApi;
 use crate::climate::NotSubscribed;
 
 /// The commands lost. This is the persisted state.
-#[derive(Debug, Default, Clone, Serialize, Deserialize, Dispatch)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, LocalDispatch)]
 pub struct Support {
     lost: Vec<DeviceDisconnected>,
 }
@@ -36,11 +34,10 @@ impl Grain for Support {
 
 impl Virtual for Support {}
 
-impl<C> Handle<Attend, C> for Support
+impl<C> LocalHandle<Attend, C> for Support
 where
     C: Activation<Interface = SupportApi>
-        + Subscriptions<DeadLetters, SupportApi, CommandLost>
-        + Send,
+        + LocalSubscriptions<DeadLetters, SupportApi, CommandLost>,
 {
     async fn handle(&mut self, Attend { device }: Attend, cx: &mut C) -> Result<(), NotSubscribed> {
         let me = cx.id().clone();
@@ -50,25 +47,25 @@ where
     }
 }
 
-impl<C: Send> Handle<CommandLost, C> for Support {
-    fn handle(
+impl<C> LocalHandle<CommandLost, C> for Support {
+    async fn handle(
         &mut self,
         CommandLost { letter }: CommandLost,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NotSubscribed>> + Send {
+    ) -> Result<(), NotSubscribed> {
         if !self.lost.contains(&letter) {
             self.lost.push(letter);
         }
-        ready(Ok(()))
+        Ok(())
     }
 }
 
-impl<C: Send> Query<GetLostCommands, C> for Support {
-    fn query(
+impl<C> LocalQuery<GetLostCommands, C> for Support {
+    async fn query(
         &self,
         _: GetLostCommands,
         _: &mut C,
-    ) -> impl Future<Output = Result<Vec<DeviceDisconnected>, NotSubscribed>> + Send {
-        ready(Ok(self.lost.clone()))
+    ) -> Result<Vec<DeviceDisconnected>, NotSubscribed> {
+        Ok(self.lost.clone())
     }
 }

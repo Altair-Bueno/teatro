@@ -17,19 +17,15 @@ use criterion::BenchmarkGroup;
 use criterion::Criterion;
 use criterion::Throughput;
 use criterion::measurement::WallTime;
-use duplicate::duplicate;
 use serde::Deserialize;
 use serde::Serialize;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::Stateless;
 use teatro::Worker;
 use teatro::system::Advertise;
@@ -174,7 +170,7 @@ trait DoublerApi {
     fn blob(_: Blob);
 }
 
-#[derive(Debug, Default, LocalDispatch, Dispatch)]
+#[derive(Debug, Default, LocalDispatch)]
 struct Doubler;
 
 impl Grain for Doubler {
@@ -184,34 +180,27 @@ impl Grain for Doubler {
 
 impl Stateless for Doubler {}
 
-duplicate! {
-    [
-        query_trait maybe_send;
-        [LocalQuery] [];
-        [Query] [+ Send];
-    ]
-    impl<C> query_trait<Double, C> for Doubler {
-        fn query(
-            &self,
-            Double(value): Double,
-            _: &mut C,
-        ) -> impl Future<Output = Result<u32, Infallible>> maybe_send {
-            ready(Ok(value * 2))
-        }
-    }
-
-    impl<C> query_trait<Blob, C> for Doubler {
-        fn query(
-            &self,
-            Blob(bytes): Blob,
-            _: &mut C,
-        ) -> impl Future<Output = Result<Vec<u8>, Infallible>> maybe_send {
-            ready(Ok(bytes))
-        }
+impl<C> LocalQuery<Double, C> for Doubler {
+    fn query(
+        &self,
+        Double(value): Double,
+        _: &mut C,
+    ) -> impl Future<Output = Result<u32, Infallible>> {
+        ready(Ok(value * 2))
     }
 }
 
-#[derive(Debug, LocalDispatch, Dispatch)]
+impl<C> LocalQuery<Blob, C> for Doubler {
+    fn query(
+        &self,
+        Blob(bytes): Blob,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Vec<u8>, Infallible>> {
+        ready(Ok(bytes))
+    }
+}
+
+#[derive(Debug, LocalDispatch)]
 #[dispatch(writes)]
 struct Always(Option<Peer>);
 
@@ -222,71 +211,60 @@ impl Grain for Always {
 
 impl Pinned for Always {}
 
-duplicate! {
-    [
-        handle_trait maybe_send;
-        [LocalHandle] [];
-        [Handle] [+ Send];
-    ]
-    impl<C> handle_trait<Renew, C> for Always {
-        fn handle(
-            &mut self,
-            _: Renew,
-            _: &mut C,
-        ) -> impl Future<Output = Result<Result<Term, Superseded>, Infallible>> maybe_send {
-            ready(Ok(Ok(Term::OPENING)))
-        }
+impl<C> LocalHandle<Renew, C> for Always {
+    fn handle(
+        &mut self,
+        _: Renew,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<Term, Superseded>, Infallible>> {
+        ready(Ok(Ok(Term::OPENING)))
     }
+}
 
-    impl<C> handle_trait<Leave, C> for Always {
-        fn handle(
-            &mut self,
-            _: Leave,
-            _: &mut C,
-        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            ready(Ok(()))
-        }
+impl<C> LocalHandle<Leave, C> for Always {
+    fn handle(&mut self, _: Leave, _: &mut C) -> impl Future<Output = Result<(), Infallible>> {
+        ready(Ok(()))
     }
+}
 
-    impl<C> handle_trait<Advertise<Bytes>, C> for Always {
-        fn handle(
-            &mut self,
-            _: Advertise<Bytes>,
-            _: &mut C,
-        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            ready(Ok(()))
-        }
+impl<C> LocalHandle<Advertise<Bytes>, C> for Always {
+    fn handle(
+        &mut self,
+        _: Advertise<Bytes>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        ready(Ok(()))
     }
+}
 
-    impl<C> handle_trait<Claim<Bytes, Peer>, C> for Always {
-        fn handle(
-            &mut self,
-            _: Claim<Bytes, Peer>,
-            _: &mut C,
-        ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, Infallible>> maybe_send {
-            ready(Ok(Ok(())))
-        }
+impl<C> LocalHandle<Claim<Bytes, Peer>, C> for Always {
+    fn handle(
+        &mut self,
+        _: Claim<Bytes, Peer>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Claimed<Peer>>, Infallible>> {
+        ready(Ok(Ok(())))
     }
+}
 
-    impl<C> handle_trait<Release<Bytes>, C> for Always {
-        fn handle(
-            &mut self,
-            _: Release<Bytes>,
-            _: &mut C,
-        ) -> impl Future<Output = Result<(), Infallible>> maybe_send {
-            ready(Ok(()))
-        }
+impl<C> LocalHandle<Release<Bytes>, C> for Always {
+    fn handle(
+        &mut self,
+        _: Release<Bytes>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<(), Infallible>> {
+        ready(Ok(()))
     }
+}
 
-    impl<C> handle_trait<Locate<Bytes, Peer>, C> for Always {
-        fn handle(
-            &mut self,
-            _: Locate<Bytes, Peer>,
-            _: &mut C,
-        ) -> impl Future<Output = Result<Located<Peer>, Infallible>> maybe_send {
-            let holder = self.0.clone();
-            ready(Ok(holder.map_or(Located::Nowhere, Located::At)))
-        }
+impl<C> LocalHandle<Locate<Bytes, Peer>, C> for Always {
+    fn handle(
+        &mut self,
+        _: Locate<Bytes, Peer>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<Located<Peer>, Infallible>> {
+        let holder = self.0.clone();
+        ready(Ok(holder.map_or(Located::Nowhere, Located::At)))
     }
 }
 

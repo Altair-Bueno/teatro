@@ -10,7 +10,6 @@ use hashing::StatelessHasher;
 use hashing::VirtualHasher;
 use hashing::most_at_once;
 use hashing::slow_hash;
-use teatro_test::Shared;
 use teatro_test::Stage;
 
 fn request() -> Digest {
@@ -24,19 +23,15 @@ async fn the_three_hashers_give_the_same_hash() {
     let expected = slow_hash("hello");
 
     let mut one = Stage::<VirtualHasher>::new(());
-    let turn = one.on(request()).run_async::<Shared>().await;
+    let turn = one.on(request()).run_async().await;
     assert_eq!(turn.reply().digest, expected);
 
     let mut stateless = Stage::<StatelessHasher>::new(());
-    let turn = stateless
-        .on(request())
-        .only_reads()
-        .run_async::<Shared>()
-        .await;
+    let turn = stateless.on(request()).only_reads().run_async().await;
     assert_eq!(turn.reply().digest, expected);
 
     let mut member = Stage::<PooledHasher>::new(());
-    let turn = member.on(request()).run_async::<Shared>().await;
+    let turn = member.on(request()).run_async().await;
     assert_eq!(turn.reply().digest, expected);
 }
 

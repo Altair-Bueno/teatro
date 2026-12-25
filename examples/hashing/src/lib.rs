@@ -5,20 +5,18 @@
 //! The hash is a demonstration of CPU-bound work, not a way to store
 //! passwords.
 
-use core::future::Future;
-use core::future::ready;
 use std::time::Instant;
 
 use sha2::Digest as _;
 use sha2::Sha256;
-use teatro::Dispatch;
+use teatro::LocalDispatch;
 use teatro::grain::Grain;
-use teatro::grain::Handle;
+use teatro::grain::LocalHandle;
+use teatro::grain::LocalQuery;
 use teatro::grain::Pinned;
-use teatro::grain::Query;
 use teatro::grain::Stateless;
 use teatro::grain::Virtual;
-use teatro::messaging::Blocking;
+use teatro::messaging::LocalBlocking;
 use teatro::messaging::NoReply;
 use teatro::placement::Anywhere;
 use teatro::placement::Worker;
@@ -62,7 +60,7 @@ pub fn most_at_once(hashed: &[Hashed]) -> usize {
 
 /// Hash in the silo's pool for blocking work, not in this turn: the turns of
 /// other grains go on meanwhile.
-async fn hash_aside<C: Blocking>(cx: &mut C, data: String) -> Result<Hashed, NoReply> {
+async fn hash_aside<C: LocalBlocking>(cx: &mut C, data: String) -> Result<Hashed, NoReply> {
     let hashing = cx.blocking(move || {
         let started = Instant::now();
         let digest = slow_hash(&data);
@@ -112,7 +110,7 @@ pub trait PulseApi {
 }
 
 /// One virtual grain: a single activation of it in the cluster.
-#[derive(Debug, Default, Clone, Dispatch)]
+#[derive(Debug, Default, Clone, LocalDispatch)]
 pub struct VirtualHasher;
 
 impl Grain for VirtualHasher {
@@ -122,14 +120,14 @@ impl Grain for VirtualHasher {
 
 impl Virtual for VirtualHasher {}
 
-impl<C: Blocking + Send> Handle<Digest, C> for VirtualHasher {
+impl<C: LocalBlocking> LocalHandle<Digest, C> for VirtualHasher {
     async fn handle(&mut self, msg: Digest, cx: &mut C) -> Result<Hashed, NoReply> {
         hash_aside(cx, msg.data).await
     }
 }
 
 /// A stateless grain: the silo makes a new one for every request.
-#[derive(Debug, Default, Dispatch)]
+#[derive(Debug, Default, LocalDispatch)]
 pub struct StatelessHasher;
 
 impl Grain for StatelessHasher {
@@ -139,7 +137,7 @@ impl Grain for StatelessHasher {
 
 impl Stateless for StatelessHasher {}
 
-impl<C: Blocking + Send> Query<Digest, C> for StatelessHasher {
+impl<C: LocalBlocking> LocalQuery<Digest, C> for StatelessHasher {
     async fn query(&self, msg: Digest, cx: &mut C) -> Result<Hashed, NoReply> {
         hash_aside(cx, msg.data).await
     }
@@ -147,7 +145,7 @@ impl<C: Blocking + Send> Query<Digest, C> for StatelessHasher {
 
 /// One member of a pool: the silo starts a fixed number at most, and each
 /// takes one request at a time.
-#[derive(Debug, Default, Dispatch)]
+#[derive(Debug, Default, LocalDispatch)]
 pub struct PooledHasher;
 
 impl Grain for PooledHasher {
@@ -158,14 +156,14 @@ impl Grain for PooledHasher {
 // A pool is made of pinned grains: they stay as long as their silo.
 impl Pinned for PooledHasher {}
 
-impl<C: Blocking + Send> Handle<Digest, C> for PooledHasher {
+impl<C: LocalBlocking> LocalHandle<Digest, C> for PooledHasher {
     async fn handle(&mut self, msg: Digest, cx: &mut C) -> Result<Hashed, NoReply> {
         hash_aside(cx, msg.data).await
     }
 }
 
 /// The small grain.
-#[derive(Debug, Dispatch)]
+#[derive(Debug, LocalDispatch)]
 pub struct Pulse;
 
 impl Grain for Pulse {
@@ -175,8 +173,8 @@ impl Grain for Pulse {
 
 impl Pinned for Pulse {}
 
-impl<C: Send> Query<Beat, C> for Pulse {
-    fn query(&self, _: Beat, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
-        ready(Ok(()))
+impl<C> LocalQuery<Beat, C> for Pulse {
+    async fn query(&self, _: Beat, _: &mut C) -> Result<(), NoReply> {
+        Ok(())
     }
 }

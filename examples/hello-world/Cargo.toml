@@ -19,7 +19,6 @@ path = "src/main.rs"
 required-features = ["silo"]
 
 [dependencies]
-duplicate = { workspace = true }
 serde = { workspace = true, features = ["alloc", "derive"] }
 teatro = { workspace = true, features = ["serde"] }
 teatro-silo = { workspace = true, optional = true }
