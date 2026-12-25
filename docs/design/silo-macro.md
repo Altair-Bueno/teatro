@@ -1,6 +1,6 @@
 # `silo!` and silos that end
 
-How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 202, 203 and 217 (two cores) build what is left of it; each stays there until it is built.
+How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 202 and 203 build what is left of it; each stays there until it is built.
 
 The owner decided the six points marked **decided**. The rest was settled from [vision.md](../vision.md) and may be changed until it is built.
 
@@ -95,53 +95,24 @@ Three limits:
 
 How a stopped silo is to give its memory back is in [silo-memory.md](silo-memory.md) (202).
 
-## Two cores
+## Two chips over a UART
 
-A chip whose performance core runs a second silo only while the device is active:
+Two silos on the cores of one chip are built: see the module `cores` of teatro-embassy, which has an example, and `fixed` of teatro-silo for the directory. That directory serves two chips on a wire as well. The link over the wire is not built, and pins, DMA and interrupts stay the user's. Against `LinkApi` as it is:
 
-```rust
-silo! { struct Always on Embassy { cluster: Pair, lamps: virtual LampApi => Lamp, filters: remote FilterApi } }
-silo! { struct Fast on Embassy { cluster: Pair, lamps: remote LampApi, filters: virtual FilterApi => Filter } }
+|                        | Rings in shared memory, as built                                  | UART                                                                      |
+| ---------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| `Transmit`             | hands the frame to a task beside the silo; refuses without a peer | the same                                                                  |
+| Frames without receipt | as many as the engine lets out, since the reader empties the ring | the same, if the reader empties its buffer in time; else a window         |
+| How a frame is settled | a receipt that names its number, in a second ring                 | the same on the wire; a lost receipt means `Unknown`                      |
+| Who reads, who wakes   | a task beside the silo, woken by the channel's waker              | a task beside the silo, woken by the DMA's idle interrupt                 |
+| Framing                | none                                                              | COBS and a checksum; a damaged frame is dropped and its receipt stays out |
+| The frame              | the buffer moves, as both cores share an allocator and one image  | bytes, encoded whole                                                      |
 
-// On the performance core, for as long as the chip runs:
-loop {
-    device.active().await;
-    let (binding, tasks) = Embassy::new();
-    spawner.spawn(drive_silo(tasks)?); // ends with the silo
-    let fast = Fast { cluster: Pair::fast(&RINGS), .. }.start(binding)?;
-    device.idle().await;
-    fast.stop(DrainConfig::builder().window(Duration::from_secs(1)).build()).await;
-    RINGS.left().await; // the link's task outlives the silo, and has taken its leave
-    core.sleep();
-}
-```
-
-`Lamp` is the grain that a silo on NATS hosts, unchanged.
-
-The transport is the user's. Against `LinkApi` as it is:
-
-|                        | Rings in shared memory                                                           | UART                                                                      |
-| ---------------------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| `Transmit` when full   | takes the frame, which waits for a slot in a task; refuses while the peer is off | the same, with a window of unanswered frames                              |
-| How a frame is settled | a second ring brings back the slot with the receipt                              | a receipt names the frame's sequence number; a lost one means `Unknown`   |
-| Who reads, who wakes   | a task beside the silo, woken by the inter-core interrupt                        | a task beside the silo, woken by the DMA's idle interrupt                 |
-| Framing                | none                                                                             | COBS and a checksum; a damaged frame is dropped and its receipt stays out |
-| The frame              | the buffer moves, if both cores share an allocator and one firmware image        | bytes, encoded whole                                                      |
-
-A link with few slots needs separate ones for requests, for outcomes and for replies. A request or an outcome for a full grain keeps its slot until the grain has room, and the reply that makes that room would wait behind it. In a trial with shared slots, one of 64 calls made at once was answered; with two of four kept for replies, all were. The page of `teatro::system::link` says so, and the conformance kit has such a link.
+A link that does limit its frames without a receipt needs separate places for requests, for outcomes and for replies. A request or an outcome for a full grain keeps its place until the grain has room, and the reply that makes that room would wait behind it.
 
 Keys and messages are encoded in both. Passing them as values between two cores of one image needs typed doors between silos, which [silo-groups.md](silo-groups.md) plans.
 
-**Directory.** The smallest one is a fixed table: each interface belongs to one of the two silos, decided when the firmware is built. No claim crosses, and no lease can lapse, as no grain can live twice. Only the other silo's address changes, as it names the run: the link greets its peer at each start, the peer answers with its own run, and each tells its directory. While the other silo is off, its grains are nowhere. Grains that either silo may host need a table of claims on the core that is always on: a later step, once somebody wants it.
-
-**When the performance silo ends and starts again.** A run has a number that no earlier one had, drawn like the [seed](../../crates/teatro-silo/src/seed.rs). Each entry in a ring, a frame or a receipt, names the run it is for and the number of its frame, which a sender never uses twice in a run. A side skips entries for another run, and receipts for frames it settled already, without touching their slots. So a late reply or receipt never counts for a later run.
-
-- **It stops:** the link reads until the silo has ended, as the drain needs the replies. Then it reads no more, and gives the receipts it still owes: unknown where the silo ended without a word. Behind them it takes its leave, naming the last frame it read. The other side settles what is still open up to that frame as unknown. Later ones are fenced for no time: they certainly did not run, and wait for the next run within their own time.
-- **It crashes or loses power:** whoever resets the core or cuts its power tells the link which run is gone. The link settles what is open to that run as unknown, and ignores the word if a later run has greeted. If nobody tells, the next greeting does the same, and the slots stay taken until then.
-- **It starts again:** it greets once its silo has started, in a place of its own that a full ring cannot block. The other side settles what is open to earlier runs as unknown, reads what they had still put in the ring, moves out of their slots what still waits for a grain, and then answers. Only then are all slots free, and the new run sends.
-- While the other silo is off, the link refuses, and calls fail within their timeout.
-
-**What ships.** The fixed directory, and a link over a pair of rings that the user places, with a hook to wake the other core and a way to tell the link that it is gone. (217) Pins, DMA, interrupts and the UART link stay the user's.
+Grains that either silo may host need a table of claims on the one that is always on: a later step, once somebody wants it.
 
 ## Replies in the platform's own answer
 
@@ -154,7 +125,7 @@ Each piece lands alone, and `sweep` stays whole after each.
 1. The rest of `silo!` over today's engine (203).
 2. The steps of [silo-memory.md](silo-memory.md) (202). The largest and least certain piece.
 
-The two-core parts work on today's engine; a second silo that gives its memory back needs 202.
+On today's engine a silo that starts again and again, as one of two cores does, needs 202 to give all its memory back.
 
 **For existing users**, `Boot`, `routes!` and `Box::leak` give way to `silo!` and stay for silos written by hand; `&'static` silos become a running silo and its clients.
 
@@ -162,8 +133,7 @@ The two-core parts work on today's engine; a second silo that gives its memory b
 
 - **Run in a miniature of the engine**, which has no spawner grain, on stable Rust: points 1 to 4 and 6 together, on tokio, on one thread, and on embassy. 200 silos started, used and stopped on each, some with a turn that never ends; the heap did not grow over the last 180.
 - **Run in the real engine:** grains with one handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. The virtual ones also set reminders, subscribe to topics and take messages of a persistent channel. A pinned one sends the outcome of a call on with `CallInto`. The engine's own grains, among them those of reminders, topics and channels, have only that trait too.
-- **Run in the real engine:** two silos on two threads as in the two-core case, over a pair of rings with four slots and the fixed directory. The second was started and drained three times, still leaked, and calls went both ways each time. It knew the other's run from a shared word instead of a greeting, and what is said above of its end was not run. Embassy's channels need room for as many calls as are made at once: with the default of 8, some of a first burst of 64 were refused.
-- **Not run:** the UART, the examples above as written.
+- **Not run:** a link over a UART, the examples above as written.
 
 rustc can fail to prove a generic future `Send` ("implementation of `Send` is not general enough") when a type such as `Box<dyn FnOnce()>` is itself a type parameter there. Wrapping it in a struct cures it. The miniature met this, and so did the engine: a virtual grain on a silo of several threads cannot hand such a box to `cx.blocking`, nor a closure that holds one, but can hand over a closure that calls a method of the struct. One that calls the field captures the box alone.
 

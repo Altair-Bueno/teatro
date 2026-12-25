@@ -10,6 +10,7 @@ use core::future::Future;
 use std::sync::mpsc;
 
 use futures_executor::LocalPool;
+use futures_executor::LocalSpawner;
 use futures_util::task::LocalSpawnExt as _;
 use teatro_embassy::Tasks;
 use teatro_embassy::drive;
@@ -27,10 +28,18 @@ pub(crate) fn run_beside(
     driving: impl Future<Output = ()> + 'static,
     test: impl Future<Output = ()> + 'static,
 ) {
+    run_spawning(|spawner| {
+        spawner.spawn_local(driving).unwrap();
+        test
+    });
+}
+
+/// [`run`] with whatever `test` spawns itself, also as it goes on.
+pub(crate) fn run_spawning<F: Future<Output = ()> + 'static>(test: impl FnOnce(LocalSpawner) -> F) {
     let (done, finished) = mpsc::channel();
     let mut pool = LocalPool::new();
     let spawner = pool.spawner();
-    spawner.spawn_local(driving).unwrap();
+    let test = test(spawner.clone());
     spawner
         .spawn_local(async move {
             test.await;

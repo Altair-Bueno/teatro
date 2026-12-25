@@ -4384,9 +4384,11 @@ dependencies = [
  "futures-util",
  "hashbrown 0.17.2",
  "send_wrapper",
+ "serde",
  "teatro",
  "teatro-conformance",
  "teatro-fixtures",
+ "teatro-postcard",
  "teatro-silo",
 ]
 

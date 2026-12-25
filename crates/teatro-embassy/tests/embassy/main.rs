@@ -8,6 +8,7 @@ mod capacity;
 mod channels;
 #[path = "../harness/clock.rs"]
 mod clock;
+mod cores;
 mod described;
 mod ends;
 #[path = "../harness/pool.rs"]

@@ -19,10 +19,12 @@ teatro-silo = { workspace = true }
 derive-where = { workspace = true }
 embassy-sync = { workspace = true }
 embassy-time = { workspace = true }
-futures-util = { workspace = true }
+futures-util = { workspace = true, features = ["alloc"] }
 hashbrown = { workspace = true }
 
 [dev-dependencies]
+serde = { workspace = true, features = ["derive"] }
+teatro-postcard = { workspace = true }
 teatro-fixtures = { workspace = true }
 teatro-conformance = { workspace = true }
 critical-section = { workspace = true, features = ["std"] }

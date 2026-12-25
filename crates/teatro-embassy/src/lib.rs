@@ -28,6 +28,8 @@
 //!   keep it in a static cell. An embassy task cannot be generic either: the
 //!   task that drives the silo names the type of [`Tasks`].
 //!
+//! For two silos on the cores of one chip, see [`cores`].
+//!
 //! # A first grain
 //!
 //! A lamp that one embassy task switches on, on a silo that another task
@@ -252,6 +254,7 @@
 extern crate alloc;
 
 mod channel;
+pub mod cores;
 mod lent;
 mod sleep;
 
