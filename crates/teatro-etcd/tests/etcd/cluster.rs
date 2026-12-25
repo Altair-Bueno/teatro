@@ -391,11 +391,11 @@ fn member(
     binding: Tokio,
     me: KitPeer,
     hosts: bool,
-    shared: Option<&'static Pool>,
+    shared: Option<&Pool>,
     peers: Vec<(KitPeer, Frames)>,
     etcd: Etcd,
     config: ClusterConfig,
-) -> (&'static Pool, Boot<Pool>, Sightings, Gate) {
+) -> (Pool, Boot<Pool>, Sightings, Gate) {
     let mut boot = Boot::new();
     let (seen, sightings) = TokioChannels::channel(Capacity::Unbounded);
     let (gate, gated) = TokioChannels::channel(Capacity::Unbounded);
@@ -424,7 +424,7 @@ fn member(
         directory: directory.share().unwrap(),
     };
     let network = shared::network(&mut boot, joining);
-    let silo: &'static Pool = Box::leak(Box::new(Pool {
+    let silo = Pool {
         binding,
         config: SiloConfig::builder()
             .response_timeout(RESPONSE_TIMEOUT)
@@ -435,17 +435,18 @@ fn member(
         directory,
         feed,
         network: Some(network),
-    }));
+    };
     (silo, boot, sightings, gate)
 }
 
-fn read(silo: &'static Pool, mut frames: Inbox) {
+fn read(silo: Client<Pool>, mut frames: Inbox) {
     tokio::spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =
             poll_fn(|cx| TokioChannels::poll_recv(&mut frames, cx)).await
         {
+            let silo = silo.clone();
             tokio::spawn(async move {
-                let taken = Client::new(silo).receive(from, frame).await;
+                let taken = silo.receive(from, frame).await;
                 let _sender_gone = TokioChannels::try_send(&receipt, taken.map(|()| None));
             });
         }
@@ -596,15 +597,15 @@ async fn pair_on(
         binding,
         RIGHT,
         setup.hosts[1],
-        Some(left),
+        Some(&left),
         peers(),
         right_etcd,
         config,
     );
     let left_running = left_boot.start(left).unwrap();
     let right_running = right_boot.start(right).unwrap();
-    read(left, left_frames);
-    read(right, right_frames);
+    read(left_running.client(), left_frames);
+    read(right_running.client(), right_frames);
     let (fencing, fences) = setup
         .fencing
         .then(|| {
@@ -617,24 +618,25 @@ async fn pair_on(
             (watching, heard)
         })
         .unzip();
-    let publishing = |publisher: Option<Publisher<KitPeer, Postcard>>, silo| {
-        publisher.map(|publisher| tokio::spawn(publisher.publish(Client::new(silo))))
+    let (left_client, right_client) = (left_running.client(), right_running.client());
+    let publishing = |publisher: Option<Publisher<KitPeer, Postcard>>, client| {
+        publisher.map(|publisher| tokio::spawn(publisher.publish(client)))
     };
     (
         Pair {
             left: Side {
-                client: Client::new(left),
+                client: left_client.clone(),
                 running: left_running,
-                publishing: publishing(left_publisher, left),
+                publishing: publishing(left_publisher, left_client),
                 fencing,
                 fences,
                 sightings: left_sightings,
                 gate: setup.gated.then_some(left_gate),
             },
             right: Side {
-                client: Client::new(right),
+                client: right_client.clone(),
                 running: right_running,
-                publishing: publishing(right_publisher, right),
+                publishing: publishing(right_publisher, right_client),
                 fencing: None,
                 fences: None,
                 sightings: right_sightings,
@@ -1141,9 +1143,9 @@ async fn earlier_incarnation() {
         etcd,
         config,
     );
-    let _running = boot.start(silo).unwrap();
-    read(silo, frames);
-    let client = &Client::new(silo);
+    let running = boot.start(silo).unwrap();
+    read(running.client(), frames);
+    let client = &running.client();
     assert!(
         advertised(client).await,
         "the silo never advertised tallies"

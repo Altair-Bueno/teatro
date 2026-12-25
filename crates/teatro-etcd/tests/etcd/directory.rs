@@ -490,6 +490,7 @@ struct Lagging(Tokio);
 
 impl Binding for Lagging {
     type Channels = <Tokio as Binding>::Channels;
+    type Handles = <Tokio as Binding>::Handles;
     type Sleep = <Tokio as Binding>::Sleep;
 
     fn now(&self) -> Duration {

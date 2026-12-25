@@ -293,10 +293,10 @@ fn share<I: GrainInterface>(
 fn member(
     binding: Tokio,
     me: KitPeer,
-    shared: Option<&'static Pool>,
+    shared: Option<&Pool>,
     peers: Vec<(KitPeer, Frames)>,
     etcd: Etcd,
-) -> (&'static Pool, Boot<Pool>) {
+) -> (Pool, Boot<Pool>) {
     let mut boot = Boot::new();
     let config = HostConfig::default;
     let watcher_store = share(shared.map(|other| &other.watcher_store), || {
@@ -323,7 +323,7 @@ fn member(
         directory: directory.share().unwrap(),
     };
     let network = shared::network(&mut boot, joining);
-    let silo: &'static Pool = Box::leak(Box::new(Pool {
+    let silo = Pool {
         binding,
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(2))
@@ -346,18 +346,19 @@ fn member(
         peer_store,
         directory,
         network: Some(network),
-    }));
+    };
     (silo, boot)
 }
 
 /// Deliver every frame arriving on `frames` to `silo`.
-fn read(silo: &'static Pool, mut frames: Inbox) {
+fn read(silo: Client<Pool>, mut frames: Inbox) {
     tokio::spawn(async move {
         while let Some((Receive { from, frame }, receipt)) =
             poll_fn(|cx| TokioChannels::poll_recv(&mut frames, cx)).await
         {
+            let silo = silo.clone();
             tokio::spawn(async move {
-                let taken = Client::new(silo).receive(from, frame).await;
+                let taken = silo.receive(from, frame).await;
                 let _sender_gone = TokioChannels::try_send(&receipt, taken.map(|()| None));
             });
         }
@@ -443,12 +444,12 @@ async fn subscribers_hear_every_silo_join_and_leave_once(#[future(awt)] etcd: Op
     let mut tasks = Tasks(Vec::new());
     let publishers = [left_etcd.publisher(), right_etcd.publisher()];
     let (left, left_boot) = member(binding.clone(), LEFT, None, peers(), left_etcd);
-    let (right, right_boot) = member(binding, RIGHT, Some(left), peers(), right_etcd);
-    let _left_running: Running<Pool> = left_boot.start(left).unwrap();
-    let _right_running: Running<Pool> = right_boot.start(right).unwrap();
-    read(left, left_frames);
-    read(right, right_frames);
-    let (left, right) = (&Client::new(left), &Client::new(right));
+    let (right, right_boot) = member(binding, RIGHT, Some(&left), peers(), right_etcd);
+    let left_running: Running<Pool> = left_boot.start(left).unwrap();
+    let right_running: Running<Pool> = right_boot.start(right).unwrap();
+    read(left_running.client(), left_frames);
+    read(right_running.client(), right_frames);
+    let (left, right) = (&left_running.client(), &right_running.client());
     let mut watched = false;
     for _ in 0..400 {
         if ask(left, 3, Watch).await == Ok(true) {

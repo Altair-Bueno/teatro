@@ -47,6 +47,7 @@ use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
 use teatro_silo::DrainConfig;
 use teatro_silo::Framed;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::Joining;
@@ -191,12 +192,7 @@ async fn connect(me: &Peer, endpoint: &str, cluster: &str) -> Etcd {
 
 /// A silo known to its cluster as `me`, not yet started, sharing the store
 /// of `shared` when given.
-fn node(
-    me: Peer,
-    hosts: bool,
-    shared: Option<&'static Node>,
-    etcd: Etcd,
-) -> (&'static Node, Boot<Node>) {
+fn node(me: Peer, hosts: bool, shared: Option<&Node>, etcd: Etcd) -> (Node, Boot<Node>) {
     let mut boot = Boot::new();
     let host = HostConfig::default;
     let store = shared
@@ -222,7 +218,7 @@ fn node(
         directory: directory.share().unwrap(),
     };
     let network = shared::network(&mut boot, joining);
-    let silo: &'static Node = Box::leak(Box::new(Node {
+    let silo = Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
         config: SiloConfig::builder()
             .response_timeout(Duration::from_secs(5))
@@ -232,7 +228,7 @@ fn node(
         store,
         directory,
         network: Some(network),
-    }));
+    };
     (silo, boot)
 }
 
@@ -261,21 +257,22 @@ async fn side(
     endpoint: &str,
     cluster: &str,
     hosts: bool,
-    shared: Option<&'static Node>,
-) -> (&'static Node, Side) {
+    shared: Option<&Node>,
+) -> (Held<Node>, Side) {
     let listener = Listener::bind(&tonic_config(), teatro_tokio::seed().unwrap()).unwrap();
     let me = listener.me().clone();
     let etcd = connect(&me, endpoint, cluster).await;
     let (silo, boot) = node(me.clone(), hosts, shared, etcd);
     let running = boot.start(silo).unwrap();
+    let silo = running.handle();
     let serving = tokio::spawn(async move {
         let _served = listener.serve(silo, core::future::pending()).await;
     });
     (
-        silo,
+        running.handle(),
         Side {
             me,
-            client: Client::new(silo),
+            client: running.client(),
             running,
             tasks: [serving],
         },
@@ -288,7 +285,7 @@ async fn pair(etcd: Option<EtcdServer>, left_hosts: bool, right_hosts: bool) -> 
     let server = etcd?;
     let cluster = String::from("grpc");
     let (left_silo, left) = side(server.endpoint(), &cluster, left_hosts, None).await;
-    let (_, right) = side(server.endpoint(), &cluster, right_hosts, Some(left_silo)).await;
+    let (_, right) = side(server.endpoint(), &cluster, right_hosts, Some(&left_silo)).await;
     Some(Pair {
         left,
         right,

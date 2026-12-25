@@ -29,6 +29,7 @@ use teatro_silo::Boot;
 use teatro_silo::Client;
 use teatro_silo::Cluster;
 use teatro_silo::ClusterConfig;
+use teatro_silo::Held;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::SendTask;
@@ -103,16 +104,16 @@ teatro_silo::routes!(Bare {
 });
 teatro_silo::tasks!(Bare {});
 
-fn bare() -> &'static Bare {
+fn bare() -> Held<Bare> {
     let mut boot = Boot::new();
-    let silo: &'static Bare = Box::leak(Box::new(Bare {
+    let silo = Bare {
         binding: Tokio::current().unwrap(),
         config: SiloConfig::default(),
         spawner: shared::spawner(&mut boot, HostConfig::default()),
         feed: shared::host_remote::<TopicApi<Silos<u8>>, _>(&mut boot, HostConfig::default()),
-    }));
-    assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    silo
+    };
+    let running = boot.start(silo).unwrap();
+    running.handle()
 }
 
 async fn directory(endpoint: &str) -> EtcdDirectory<Vec<u8>, u8, Panics> {
@@ -151,7 +152,7 @@ async fn watch(endpoint: &str) {
 /// Publish silo presence with a codec that panics.
 async fn publish(endpoint: &str) {
     let publisher = directory(endpoint).await.publisher();
-    let ended = tokio::spawn(publisher.publish(Client::new(bare()))).await;
+    let ended = tokio::spawn(publisher.publish(Client::new(&bare()))).await;
     tell(format_args!("went on {ended:?}"));
 }
 
