@@ -261,9 +261,11 @@ pub async fn by_name_stops_of_a_sender_end_its_frames_under_way<H: Harness>(bind
     assert_eq!((runs(&turns, 1), runs(&turns, 2)), (1, 1), "{turns:?}");
 }
 
-/// So does one that stops while its directory does not answer where the grain
-/// lives that nobody listens for: the frames had come back from the link. Such
-/// a directory holds up any stop for one response timeout.
+/// A silo also stops while its directory does not answer where the grain lives
+/// that nobody listens for: the frames had come back from the link. Such a
+/// directory holds up any stop for one response timeout, so the call and the
+/// lookups run out of time first. The caller hears that it gets no reply, the
+/// stop ends all the same, and nothing is sent again or runs.
 pub async fn by_name_stops_of_a_sender_end_its_frames_on_their_way_back<H: Harness>(
     binding: H::Binding,
 ) {

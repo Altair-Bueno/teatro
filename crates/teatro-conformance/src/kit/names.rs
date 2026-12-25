@@ -18,6 +18,7 @@ use teatro::Grain;
 use teatro::GrainId;
 use teatro::Handle;
 use teatro::Message;
+use teatro::NoReply;
 use teatro::Pinned;
 use teatro::Receives;
 use teatro::SiloOnly;
@@ -97,6 +98,9 @@ pub(crate) enum Verdict {
     /// It goes to `peer`, whose receipt the link keeps back until the test
     /// lets it go when `held`.
     To { peer: KitPeer, held: bool },
+    /// It goes to this peer, and the link then ends its turn without an
+    /// answer: the silo cannot know that it left.
+    Unanswered(KitPeer),
     /// Nobody listens.
     Nobody,
     /// The link refuses it.
@@ -135,6 +139,9 @@ pub(crate) enum Rig {
     Lose(usize),
     /// Refuse the next frames.
     Refuse(usize),
+    /// Hand over the next frames that somebody listens for, but give the silo
+    /// that sends them no answer.
+    DropAnswers(usize),
     /// While `true`, the receipt of each frame is held back.
     HoldReceipts(bool),
 }
@@ -185,6 +192,7 @@ pub(crate) struct Exchange {
     aim: Option<KitPeer>,
     lose: usize,
     refuse: usize,
+    drop_answers: usize,
     hold_receipts: bool,
     /// Counts the frames that had listeners, to take them in turn.
     turn: usize,
@@ -242,6 +250,9 @@ impl Exchange {
         self.turn += 1;
         if self.hushed.contains(&peer) {
             Verdict::Swallowed { peer: Some(peer) }
+        } else if self.drop_answers > 0 {
+            self.drop_answers -= 1;
+            Verdict::Unanswered(peer)
         } else {
             Verdict::To {
                 peer,
@@ -328,6 +339,7 @@ impl<C> Handle<Rig, C> for Exchange {
             Rig::Aim(peer) => self.aim = Some(peer),
             Rig::Lose(frames) => self.lose = frames,
             Rig::Refuse(frames) => self.refuse = frames,
+            Rig::DropAnswers(frames) => self.drop_answers = frames,
             Rig::HoldReceipts(held) => self.hold_receipts = held,
         }
         ready(Ok(()))
@@ -405,7 +417,7 @@ impl<B: Binding> fmt::Debug for NamedLink<B> {
 
 impl<B: Binding> Grain for NamedLink<B> {
     type Interface = GrainLinkApi<Vec<u8>, KitPeer>;
-    type Error = Infallible;
+    type Error = NoReply;
 }
 
 impl<B: Binding> Pinned for NamedLink<B> {}
@@ -419,7 +431,7 @@ where
         &mut self,
         Listen { interface, key }: Listen<Vec<u8>>,
         cx: &mut Cx<S, GrainLinkApi<Vec<u8>, KitPeer>>,
-    ) -> Result<(), Infallible> {
+    ) -> Result<(), NoReply> {
         let change = Change {
             peer: self.me,
             listen: true,
@@ -440,7 +452,7 @@ where
         &mut self,
         Cease { interface, key }: Cease<Vec<u8>>,
         cx: &mut Cx<S, GrainLinkApi<Vec<u8>, KitPeer>>,
-    ) -> Result<(), Infallible> {
+    ) -> Result<(), NoReply> {
         let change = Change {
             peer: self.me,
             listen: false,
@@ -461,7 +473,7 @@ where
         &mut self,
         Address(frame): Address<Vec<u8>, KitPeer>,
         cx: &mut Cx<S, GrainLinkApi<Vec<u8>, KitPeer>>,
-    ) -> Result<Result<(), Refused>, Infallible> {
+    ) -> Result<Result<(), Refused>, NoReply> {
         let silo = cx.silo();
         let from = self.me;
         let post = Post {
@@ -476,6 +488,14 @@ where
         let mut release = None;
         match verdict {
             Verdict::Refused => return Ok(Err(Refused)),
+            Verdict::Unanswered(peer) => {
+                if let Some((_, wire)) = self.peers.iter().find(|(at, _)| *at == peer) {
+                    let (receipt, _unread) = B::Channels::channel(Capacity::ONE);
+                    let _holder_gone =
+                        B::Channels::try_send(wire, (Receive { from, frame }, receipt));
+                }
+                return Err(NoReply);
+            }
             Verdict::Nobody | Verdict::Swallowed { .. } => {}
             Verdict::To { peer, held } => {
                 let Some((_, wire)) = self.peers.iter().find(|(at, _)| *at == peer) else {

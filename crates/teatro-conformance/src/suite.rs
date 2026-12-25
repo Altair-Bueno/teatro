@@ -796,6 +796,7 @@ macro_rules! conformance_tests {
             by_name_fenced_holders_decline_until_their_claims_lapse,
             by_name_a_silent_holder_holds_up_no_other_grain,
             by_name_a_hung_holder_leaves_one_message_in_doubt,
+            by_name_a_message_its_link_never_answers_for_runs_once,
             by_name_a_sender_does_not_return_to_a_holder_it_gave_up,
             by_name_messages_wait_out_a_crashed_holder,
             by_name_a_refused_frame_goes_through_the_directory,

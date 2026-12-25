@@ -142,6 +142,25 @@ pub async fn by_name_a_hung_holder_leaves_one_message_in_doubt<H: Harness>(bindi
     assert_eq!(town.losses(), []);
 }
 
+/// A one-way message that left by name, but for which the link gives its silo
+/// no answer, is in doubt: its sender hears so, and it is not sent again.
+pub async fn by_name_a_message_its_link_never_answers_for_runs_once<H: Harness>(
+    binding: H::Binding,
+) {
+    let mut town = Town::new::<H>(binding);
+    let holder = town.start(RIGHT, HOLDER).await;
+    let sender = town.start(LEFT, CALLER).await;
+    town.advertised(&sender, &[RIGHT]).await;
+    town.activate(&holder).await;
+    sender.rig(Rig::DropAnswers(1)).await;
+    assert_eq!(sender.post(KEY, 1).await, Err(CallError::NoReply));
+    town.settle().await;
+    let sent = sent_by(&sender.log().await, LEFT);
+    assert_eq!(sent, [Verdict::Unanswered(RIGHT)], "sent again");
+    assert_eq!(town.turns(), [(RIGHT, 1)]);
+    assert_eq!(town.losses(), [], "told twice");
+}
+
 /// Messages by name to a holder that does not answer, as one that hangs, may
 /// hold every place of their interface: those to grains on another silo
 /// then arrive through the directory, without waiting for a place.

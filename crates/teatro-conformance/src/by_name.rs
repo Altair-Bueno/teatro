@@ -107,6 +107,7 @@ mod reaching;
 pub use failing::by_name_a_frame_dropped_in_silence_is_never_sent_again;
 pub use failing::by_name_a_full_grain_takes_the_message_in_its_turn;
 pub use failing::by_name_a_hung_holder_leaves_one_message_in_doubt;
+pub use failing::by_name_a_message_its_link_never_answers_for_runs_once;
 pub use failing::by_name_a_refused_frame_goes_through_the_directory;
 pub use failing::by_name_a_sender_does_not_return_to_a_holder_it_gave_up;
 pub use failing::by_name_a_silent_holder_holds_up_no_other_grain;
