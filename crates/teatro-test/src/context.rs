@@ -7,16 +7,11 @@ use core::future::ready;
 use core::marker::PhantomData;
 
 use derive_where::derive_where;
-use duplicate::duplicate;
 use teatro_core::Accepts;
 use teatro_core::Activation;
-use teatro_core::Blocking;
 use teatro_core::CallError;
-use teatro_core::CallInto;
-use teatro_core::Caller;
 use teatro_core::Capability;
 use teatro_core::Clock;
-use teatro_core::ForKey;
 use teatro_core::Grain;
 use teatro_core::GrainId;
 use teatro_core::GrainInterface;
@@ -27,9 +22,7 @@ use teatro_core::LocalForKey;
 use teatro_core::LocalMessenger;
 use teatro_core::LocalOnSilo;
 use teatro_core::Message;
-use teatro_core::Messenger;
 use teatro_core::NextTo;
-use teatro_core::OnSilo;
 use teatro_core::Outcome;
 use teatro_core::Persist;
 use teatro_core::Persistence;
@@ -46,7 +39,6 @@ use teatro_system::SetReminderApi;
 use teatro_system::Start;
 use teatro_system::Stop;
 use teatro_system::Subscribe;
-use teatro_system::Subscriptions;
 use teatro_system::Topic;
 use teatro_system::Unsubscribe;
 
@@ -311,198 +303,187 @@ pub(crate) fn unsubscribe_effect<T: Topic, R: Message>(stream: &T::Key) -> Effec
     Effect::new(Kind::Unsubscribe, T::NAMESPACE, R::NAME, stream)
 }
 
-duplicate! {
-    [
-        blocks maybe_send;
-        [LocalBlocking] [];
-        [Blocking] [+ Send];
-    ]
-    /// The work runs in place, at the call.
-    impl<G: Grain, T, W> blocks for StageCx<G, T, W> {
-        fn blocking<V, F>(&mut self, work: F) -> impl Future<Output = Result<V, CallError>> maybe_send
-        where
-            V: Send + 'static,
-            F: FnOnce() -> V + Send + 'static,
-        {
-            ready(Ok(work()))
-        }
+/// The work runs in place, at the call.
+impl<G: Grain, T, W> LocalBlocking for StageCx<G, T, W> {
+    fn blocking<V, F>(&mut self, work: F) -> impl Future<Output = Result<V, CallError>>
+    where
+        V: Send + 'static,
+        F: FnOnce() -> V + Send + 'static,
+    {
+        ready(Ok(work()))
     }
 }
 
-duplicate! {
-    [
-        messenger caller call_into_trait subscriptions on_silo for_key maybe_send;
-        [LocalMessenger] [LocalCaller] [LocalCallInto] [LocalSubscriptions] [LocalOnSilo] [LocalForKey] [];
-        [Messenger] [Caller] [CallInto] [Subscriptions] [OnSilo] [ForKey] [+ Send];
-    ]
-    impl<G, T, W, I, M> messenger<I, M> for StageCx<G, T, W>
-    where
-        G: Grain,
-        I: Accepts<M> + GrainInterface<Placement: Remote>,
-        M: Crosses<I> maybe_send,
-        W: Carries<I::Key> + Carries<M>,
-    {
-        fn send(
-            &mut self,
-            to: &GrainId<I>,
-            msg: M,
-        ) -> impl Future<Output = SendAnswer<M>> maybe_send {
-            let effect = send_effect::<I, M>(to);
-            let _key = self.carry("the key", to.key().clone());
-            let msg = self.carry("the message", msg);
-            ready(self.script.answer::<Sent<I, M>, SendAnswer<M>>(
-                &effect,
-                (to.clone(), msg),
-                |_| Ok(()),
-                |(_, msg)| Err(Undelivered::new(msg, CallError::Refused(Refusal::Other))),
-            ))
-        }
+impl<G, T, W, I, M> LocalMessenger<I, M> for StageCx<G, T, W>
+where
+    G: Grain,
+    I: Accepts<M> + GrainInterface<Placement: Remote>,
+    M: Crosses<I>,
+    W: Carries<I::Key> + Carries<M>,
+{
+    fn send(&mut self, to: &GrainId<I>, msg: M) -> impl Future<Output = SendAnswer<M>> {
+        let effect = send_effect::<I, M>(to);
+        let _key = self.carry("the key", to.key().clone());
+        let msg = self.carry("the message", msg);
+        ready(self.script.answer::<Sent<I, M>, SendAnswer<M>>(
+            &effect,
+            (to.clone(), msg),
+            |_| Ok(()),
+            |(_, msg)| Err(Undelivered::new(msg, CallError::Refused(Refusal::Other))),
+        ))
+    }
+}
+
+impl<G, T, W, I, M> LocalCaller<I, M> for StageCx<G, T, W>
+where
+    G: Grain,
+    I: Accepts<M> + GrainInterface<Placement: Remote>,
+    M: Crosses<I, Reply: 'static>,
+    W: Carries<I::Key> + Carries<M> + Carries<M::Reply>,
+{
+    type Pending = Ready<Result<M::Reply, CallError>>;
+
+    fn call(&mut self, to: &GrainId<I>, msg: M) -> impl Future<Output = CallAnswer<M>> {
+        let effect = call_effect::<I, M>(to);
+        let _key = self.carry("the key", to.key().clone());
+        let msg = self.carry("the message", msg);
+        let answer = self.script.answer::<Sent<I, M>, CallAnswer<M>>(
+            &effect,
+            (to.clone(), msg),
+            |_| Ok(ready(unit().ok_or(CallError::NoReply))),
+            |(_, msg)| Err(Undelivered::new(msg, CallError::Refused(Refusal::Other))),
+        );
+        ready(answer.map(|pending| {
+            ready(
+                pending
+                    .into_inner()
+                    .map(|reply| self.carry("the reply", reply)),
+            )
+        }))
+    }
+}
+
+impl<G, T, W, I, M, J, R> LocalCallInto<I, M, J, R> for StageCx<G, T, W>
+where
+    G: Grain,
+    I: Accepts<M> + GrainInterface<Placement: Remote>,
+    M: Crosses<I>,
+    J: Receives<R> + GrainInterface<Placement: Remote>,
+    R: Outcome<M, Context: 'static>,
+    W: Carries<I::Key> + Carries<M> + Carries<J::Key> + Carries<R::Context>,
+{
+    fn call_into(
+        &mut self,
+        to: &GrainId<I>,
+        msg: M,
+        reply_to: &GrainId<J>,
+        context: R::Context,
+    ) -> impl Future<Output = SendAnswer<M>> {
+        let effect = call_into_effect::<I, M>(to);
+        let _key = self.carry("the key", to.key().clone());
+        let msg = self.carry("the message", msg);
+        let _reply_to = self.carry("the key", reply_to.key().clone());
+        let context = self.carry("the context", context);
+        ready(self.script.answer::<CalledInto<I, M, J, R>, SendAnswer<M>>(
+            &effect,
+            (to.clone(), msg, reply_to.clone(), context),
+            |_| Ok(()),
+            |(_, msg, _, _)| Err(Undelivered::new(msg, CallError::Refused(Refusal::Other))),
+        ))
+    }
+}
+
+impl<G, T, W, Q, J, R> LocalSubscriptions<Q, J, R> for StageCx<G, T, W>
+where
+    G: Grain,
+    Q: Topic,
+    J: Receives<R> + GrainInterface<Placement: Remote>,
+    R: Delivery<Q, Context: 'static>,
+    W: Carries<Q::Key> + Carries<Subscribe<J::Key, R::Context>> + Carries<Unsubscribe<J::Key>>,
+{
+    fn subscribe(
+        &mut self,
+        stream: &Q::Key,
+        subscriber: &GrainId<J>,
+        context: R::Context,
+    ) -> impl Future<Output = Result<(), Undelivered<R::Context>>> {
+        let effect = subscribe_effect::<Q, R>(stream);
+        let _stream = self.carry("the stream", stream.clone());
+        let subscribe = Subscribe {
+            subscriber: subscriber.key().clone(),
+            context,
+        };
+        let Subscribe { context, .. } = self.carry("the subscription", subscribe);
+        ready(
+            self.script
+                .answer::<Subscribed<Q, J, R>, Result<(), Undelivered<R::Context>>>(
+                    &effect,
+                    (stream.clone(), subscriber.clone(), context, PhantomData),
+                    |_| Ok(()),
+                    |(_, _, context, _)| {
+                        Err(Undelivered::new(
+                            context,
+                            CallError::Refused(Refusal::Other),
+                        ))
+                    },
+                ),
+        )
     }
 
-    impl<G, T, W, I, M> caller<I, M> for StageCx<G, T, W>
-    where
-        G: Grain,
-        I: Accepts<M> + GrainInterface<Placement: Remote>,
-        M: Crosses<I, Reply: 'static maybe_send> maybe_send,
-        W: Carries<I::Key> + Carries<M> + Carries<M::Reply>,
-    {
-        type Pending = Ready<Result<M::Reply, CallError>>;
-
-        fn call(
-            &mut self,
-            to: &GrainId<I>,
-            msg: M,
-        ) -> impl Future<Output = CallAnswer<M>> maybe_send {
-            let effect = call_effect::<I, M>(to);
-            let _key = self.carry("the key", to.key().clone());
-            let msg = self.carry("the message", msg);
-            let answer = self.script.answer::<Sent<I, M>, CallAnswer<M>>(
-                &effect,
-                (to.clone(), msg),
-                |_| Ok(ready(unit().ok_or(CallError::NoReply))),
-                |(_, msg)| Err(Undelivered::new(msg, CallError::Refused(Refusal::Other))),
-            );
-            ready(answer.map(|pending| {
-                ready(pending.into_inner().map(|reply| self.carry("the reply", reply)))
-            }))
-        }
+    fn unsubscribe(
+        &mut self,
+        stream: &Q::Key,
+        subscriber: &GrainId<J>,
+    ) -> impl Future<Output = Result<(), Undelivered<()>>> {
+        let effect = unsubscribe_effect::<Q, R>(stream);
+        let _stream = self.carry("the stream", stream.clone());
+        let unsubscribe = Unsubscribe {
+            subscriber: subscriber.key().clone(),
+        };
+        let _unsubscribe = self.carry("the unsubscription", unsubscribe);
+        ready(
+            self.script
+                .answer::<Unsubscribed<Q, J, R>, Result<(), Undelivered<()>>>(
+                    &effect,
+                    (stream.clone(), subscriber.clone(), PhantomData),
+                    |_| Ok(()),
+                    |_| Err(Undelivered::new((), CallError::Refused(Refusal::Other))),
+                ),
+        )
     }
+}
 
-    impl<G, T, W, I, M, J, R> call_into_trait<I, M, J, R> for StageCx<G, T, W>
-    where
-        G: Grain,
-        I: Accepts<M> + GrainInterface<Placement: Remote>,
-        M: Crosses<I> maybe_send,
-        J: Receives<R> + GrainInterface<Placement: Remote>,
-        R: Outcome<M, Context: 'static>,
-        W: Carries<I::Key> + Carries<M> + Carries<J::Key> + Carries<R::Context>,
-    {
-        fn call_into(
-            &mut self,
-            to: &GrainId<I>,
-            msg: M,
-            reply_to: &GrainId<J>,
-            context: R::Context,
-        ) -> impl Future<Output = SendAnswer<M>> maybe_send {
-            let effect = call_into_effect::<I, M>(to);
-            let _key = self.carry("the key", to.key().clone());
-            let msg = self.carry("the message", msg);
-            let _reply_to = self.carry("the key", reply_to.key().clone());
-            let context = self.carry("the context", context);
-            ready(self.script.answer::<CalledInto<I, M, J, R>, SendAnswer<M>>(
-                &effect,
-                (to.clone(), msg, reply_to.clone(), context),
-                |_| Ok(()),
-                |(_, msg, _, _)| Err(Undelivered::new(msg, CallError::Refused(Refusal::Other))),
-            ))
-        }
+impl<G, T, W, C, M> LocalOnSilo<C, M> for StageCx<G, T, W>
+where
+    G: Grain,
+    C: Capability<Key: 'static> + Accepts<M>,
+    M: Message<Reply: 'static>,
+{
+    fn call_on_silo(&mut self, key: &C::Key, msg: M) -> impl Future<Output = OnSiloAnswer<M>> {
+        let effect = on_silo_effect::<C, M>(key);
+        ready(self.call_capability::<C, M, CalledOnSilo<C, M>>(
+            &effect,
+            key,
+            (key.clone(), msg, PhantomData),
+            |(_, msg, _)| msg,
+        ))
     }
+}
 
-    impl<G, T, W, Q, J, R> subscriptions<Q, J, R> for StageCx<G, T, W>
-    where
-        G: Grain,
-        Q: Topic,
-        J: Receives<R> + GrainInterface<Placement: Remote>,
-        R: Delivery<Q, Context: 'static maybe_send>,
-        W: Carries<Q::Key> + Carries<Subscribe<J::Key, R::Context>> + Carries<Unsubscribe<J::Key>>,
-    {
-        fn subscribe(
-            &mut self,
-            stream: &Q::Key,
-            subscriber: &GrainId<J>,
-            context: R::Context,
-        ) -> impl Future<Output = Result<(), Undelivered<R::Context>>> maybe_send {
-            let effect = subscribe_effect::<Q, R>(stream);
-            let _stream = self.carry("the stream", stream.clone());
-            let subscribe = Subscribe {
-                subscriber: subscriber.key().clone(),
-                context,
-            };
-            let Subscribe { context, .. } = self.carry("the subscription", subscribe);
-            ready(self.script.answer::<Subscribed<Q, J, R>, Result<(), Undelivered<R::Context>>>(
-                &effect,
-                (stream.clone(), subscriber.clone(), context, PhantomData),
-                |_| Ok(()),
-                |(_, _, context, _)| Err(Undelivered::new(context, CallError::Refused(Refusal::Other))),
-            ))
-        }
-
-        fn unsubscribe(
-            &mut self,
-            stream: &Q::Key,
-            subscriber: &GrainId<J>,
-        ) -> impl Future<Output = Result<(), Undelivered<()>>> maybe_send {
-            let effect = unsubscribe_effect::<Q, R>(stream);
-            let _stream = self.carry("the stream", stream.clone());
-            let unsubscribe = Unsubscribe {
-                subscriber: subscriber.key().clone(),
-            };
-            let _unsubscribe = self.carry("the unsubscription", unsubscribe);
-            ready(self.script.answer::<Unsubscribed<Q, J, R>, Result<(), Undelivered<()>>>(
-                &effect,
-                (stream.clone(), subscriber.clone(), PhantomData),
-                |_| Ok(()),
-                |_| Err(Undelivered::new((), CallError::Refused(Refusal::Other))),
-            ))
-        }
-    }
-
-    impl<G, T, W, C, M> on_silo<C, M> for StageCx<G, T, W>
-    where
-        G: Grain,
-        C: Capability<Key: 'static> + Accepts<M>,
-        M: Message<Reply: 'static maybe_send> maybe_send,
-    {
-        fn call_on_silo(
-            &mut self,
-            key: &C::Key,
-            msg: M,
-        ) -> impl Future<Output = OnSiloAnswer<M>> maybe_send {
-            let effect = on_silo_effect::<C, M>(key);
-            ready(self.call_capability::<C, M, CalledOnSilo<C, M>>(
-                &effect,
-                key,
-                (key.clone(), msg, PhantomData),
-                |(_, msg, _)| msg,
-            ))
-        }
-    }
-
-    impl<G, T, W, C, M> for_key<C, M> for StageCx<G, T, W>
-    where
-        G: Grain<Interface: GrainInterface<Placement = NextTo<C>>>,
-        C: Capability<Key = <G::Interface as GrainInterface>::Key> + Accepts<M>,
-        M: Message<Reply: 'static maybe_send> maybe_send,
-    {
-        fn call_colocated(&mut self, msg: M) -> impl Future<Output = OnSiloAnswer<M>> maybe_send {
-            let key = self.id().key().clone();
-            let effect = call_colocated_effect::<C, M>(&key);
-            ready(self.call_capability::<C, M, CalledColocated<C, M>>(
-                &effect,
-                &key,
-                (msg, PhantomData),
-                |(msg, _)| msg,
-            ))
-        }
+impl<G, T, W, C, M> LocalForKey<C, M> for StageCx<G, T, W>
+where
+    G: Grain<Interface: GrainInterface<Placement = NextTo<C>>>,
+    C: Capability<Key = <G::Interface as GrainInterface>::Key> + Accepts<M>,
+    M: Message<Reply: 'static>,
+{
+    fn call_colocated(&mut self, msg: M) -> impl Future<Output = OnSiloAnswer<M>> {
+        let key = self.id().key().clone();
+        let effect = call_colocated_effect::<C, M>(&key);
+        ready(self.call_capability::<C, M, CalledColocated<C, M>>(
+            &effect,
+            &key,
+            (msg, PhantomData),
+            |(msg, _)| msg,
+        ))
     }
 }

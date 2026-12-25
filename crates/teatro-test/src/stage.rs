@@ -21,7 +21,6 @@ use teatro_core::Interfaces;
 use teatro_core::Message;
 use teatro_core::Persistence;
 use teatro_core::runtime::Access;
-use teatro_core::runtime::Dispatch;
 use teatro_core::runtime::Embed;
 use teatro_core::runtime::LocalDispatch;
 use teatro_core::runtime::Pick;
@@ -189,13 +188,11 @@ impl<G: Grain, T, W> Stage<G, T, W> {
     /// grain hosted there before. Calls the grain makes to the capability
     /// reach it, unless the turn expects them.
     ///
-    /// `F` is the flavour of dispatch `grain` derives, and is inferred. The
-    /// hosted grain runs with `()` as its context.
-    pub fn hosts<P, F>(&mut self, key: <P::Interface as GrainInterface>::Key, grain: P) -> &mut Self
+    /// The hosted grain runs with `()` as its context.
+    pub fn hosts<P>(&mut self, key: <P::Interface as GrainInterface>::Key, grain: P) -> &mut Self
     where
-        P: Drive<(), Slot, F> + Send,
+        P: LocalDispatch<(), Slot> + Send,
         P::Interface: Capability<Key: Send>,
-        F: 'static,
     {
         self.cx.hosts.host(key, grain);
         self
@@ -335,9 +332,6 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
 
     /// Run the turn, check it, and hand back how it ended.
     ///
-    /// `F` is the flavour of dispatch the grain derives, [`Shared`] or
-    /// [`Local`], and is inferred unless the grain derives both.
-    ///
     /// Every request the stage answers resolves at once, so one poll ends
     /// the turn; a grain that waits on anything else, such as a database,
     /// runs with [`run_async`](Self::run_async).
@@ -348,9 +342,9 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
     /// expected, waited on something the stage never answers, or ended in a
     /// way a check refuses.
     #[track_caller]
-    pub fn run<F>(self) -> Ran<M::Reply, G::Error>
+    pub fn run(self) -> Ran<M::Reply, G::Error>
     where
-        G: Drive<StageCx<G, T, W>, Slot, F, Mailbox: From<Q>>,
+        G: LocalDispatch<StageCx<G, T, W>, Slot, Mailbox: From<Q> + 'static>,
     {
         let (label, at) = (self.label.clone(), self.at);
         match pin!(self.run_async()).poll(&mut Context::from_waker(Waker::noop())) {
@@ -371,9 +365,9 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
     /// # Panics
     ///
     /// As [`run`](Self::run), except that waiting is no failure.
-    pub async fn run_async<F>(self) -> Ran<M::Reply, G::Error>
+    pub async fn run_async(self) -> Ran<M::Reply, G::Error>
     where
-        G: Drive<StageCx<G, T, W>, Slot, F, Mailbox: From<Q>>,
+        G: LocalDispatch<StageCx<G, T, W>, Slot, Mailbox: From<Q> + 'static>,
     {
         let Self {
             stage,
@@ -385,18 +379,22 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
         stage.cx.persistence = None;
         let mut slot = Slot::default();
         let fired = matches!(request, Request::Fired(_));
-        let mailbox = mailbox::<G, _, _, _, _>(request, &label, at);
+        let mailbox = mailbox::<G, _, _, _>(request, &label, at);
         let access = G::access(&mailbox);
         let result = match access {
-            Access::Read => match G::read(&stage.grain, mailbox, &mut stage.cx, &mut slot).await {
-                Ok(result) => result,
-                Err(_) => fail_at(
-                    &label,
-                    at,
-                    &[String::from("the grain handed back from a read turn")],
-                ),
-            },
-            Access::Write => G::write(&mut stage.grain, mailbox, &mut stage.cx, &mut slot).await,
+            Access::Read => {
+                match LocalDispatch::query(&stage.grain, mailbox, &mut stage.cx, &mut slot).await {
+                    Ok(result) => result,
+                    Err(_) => fail_at(
+                        &label,
+                        at,
+                        &[String::from("the grain handed back from a read turn")],
+                    ),
+                }
+            }
+            Access::Write => {
+                LocalDispatch::dispatch(&mut stage.grain, mailbox, &mut stage.cx, &mut slot).await
+            }
         };
         let persistence = match (access, &result) {
             (Access::Read, _) => None,
@@ -447,9 +445,9 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
     /// If the grain answered the request, or made a request the turn did
     /// not expect.
     #[track_caller]
-    pub fn hands_back<F>(self)
+    pub fn hands_back(self)
     where
-        G: Drive<StageCx<G, T, W>, Slot, F, Mailbox: From<Q>>,
+        G: LocalDispatch<StageCx<G, T, W>, Slot, Mailbox: From<Q> + 'static>,
     {
         let Self {
             stage,
@@ -458,9 +456,9 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
             at,
             ..
         } = self;
-        let mailbox = mailbox::<G, _, _, _, _>(request, &label, at);
+        let mailbox = mailbox::<G, _, _, _>(request, &label, at);
         let mut slot = Slot::default();
-        let read = G::read(&stage.grain, mailbox, &mut stage.cx, &mut slot);
+        let read = LocalDispatch::query(&stage.grain, mailbox, &mut stage.cx, &mut slot);
         let answered = match pin!(read).poll(&mut Context::from_waker(Waker::noop())) {
             Poll::Ready(read) => read.is_ok(),
             Poll::Pending => true,
@@ -480,17 +478,17 @@ impl<'s, G: Grain, T, M: Message, Q, W> Turn<'s, G, T, M, Q, W> {
 
 /// The request of a turn in the grain's mailbox.
 #[track_caller]
-fn mailbox<G, C, R, F, Q>(
+fn mailbox<G, C, R, Q>(
     request: Request<Q>,
     label: &str,
     at: &'static Location<'static>,
 ) -> G::Mailbox
 where
-    G: Drive<C, R, F, Mailbox: From<Q>>,
+    G: LocalDispatch<C, R, Mailbox: From<Q> + 'static>,
 {
     match request {
         Request::Given(request) => G::Mailbox::from(request),
-        Request::Fired(request) => fired::<G, _, _, _>(request).unwrap_or_else(|| {
+        Request::Fired(request) => fired::<G, _, _>(request).unwrap_or_else(|| {
             fail_at(
                 label,
                 at,
@@ -502,9 +500,9 @@ where
 
 /// The request of a fired reminder in the grain's mailbox: started with
 /// either the mailbox itself or the requests of the grain's interface.
-fn fired<G, C, R, F>(request: Box<dyn Any + Send>) -> Option<G::Mailbox>
+fn fired<G, C, R>(request: Box<dyn Any + Send>) -> Option<G::Mailbox>
 where
-    G: Drive<C, R, F>,
+    G: LocalDispatch<C, R, Mailbox: 'static>,
 {
     match request.downcast::<G::Mailbox>() {
         Ok(mailbox) => Some(*mailbox),
@@ -580,96 +578,6 @@ impl Slot {
 impl<M: Message<Reply: Send>> Respond<M> for Slot {
     fn respond(&mut self, reply: M::Reply) {
         self.0 = Some(Box::new(reply));
-    }
-}
-
-/// Grains dispatched through [`Dispatch`], for work-stealing executors.
-#[derive(Debug)]
-pub enum Shared {}
-
-/// Grains dispatched through [`LocalDispatch`], for local executors.
-#[derive(Debug)]
-pub enum Local {}
-
-/// Runs a turn of a grain through the dispatch of flavour `F`: [`Shared`]
-/// or [`Local`].
-pub trait Drive<C, R, F>: Grain {
-    /// The requests the grain takes.
-    type Mailbox: From<<Self::Interface as GrainInterface>::Request> + 'static;
-
-    /// Whether `request` needs a write turn.
-    fn access(request: &Self::Mailbox) -> Access;
-
-    /// Run a write turn.
-    fn write(
-        &mut self,
-        request: Self::Mailbox,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), Self::Error>>;
-
-    /// Run a read turn, or hand back a write request.
-    fn read(
-        &self,
-        request: Self::Mailbox,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), Self::Error>, Self::Mailbox>>;
-}
-
-const fn shared<F: Future + Send>(future: F) -> F {
-    future
-}
-
-impl<G: Dispatch<C, R, Mailbox: 'static>, C, R> Drive<C, R, Shared> for G {
-    type Mailbox = <G as Dispatch<C, R>>::Mailbox;
-
-    fn access(request: &Self::Mailbox) -> Access {
-        <G as Dispatch<C, R>>::access(request)
-    }
-
-    fn write(
-        &mut self,
-        request: Self::Mailbox,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), G::Error>> {
-        shared(Dispatch::dispatch(self, request, cx, responder))
-    }
-
-    fn read(
-        &self,
-        request: Self::Mailbox,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Mailbox>> {
-        shared(Dispatch::query(self, request, cx, responder))
-    }
-}
-
-impl<G: LocalDispatch<C, R, Mailbox: 'static>, C, R> Drive<C, R, Local> for G {
-    type Mailbox = <G as LocalDispatch<C, R>>::Mailbox;
-
-    fn access(request: &Self::Mailbox) -> Access {
-        <G as LocalDispatch<C, R>>::access(request)
-    }
-
-    fn write(
-        &mut self,
-        request: Self::Mailbox,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<(), G::Error>> {
-        LocalDispatch::dispatch(self, request, cx, responder)
-    }
-
-    fn read(
-        &self,
-        request: Self::Mailbox,
-        cx: &mut C,
-        responder: &mut R,
-    ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Mailbox>> {
-        LocalDispatch::query(self, request, cx, responder)
     }
 }
 

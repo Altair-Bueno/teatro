@@ -2,7 +2,6 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt;
-use core::marker::PhantomData;
 
 use teatro_core::CallError;
 use teatro_core::Capability;
@@ -10,8 +9,8 @@ use teatro_core::GrainInterface;
 use teatro_core::Message;
 use teatro_core::NoReply;
 use teatro_core::runtime::Access;
+use teatro_core::runtime::LocalDispatch;
 
-use crate::stage::Drive;
 use crate::stage::Slot;
 use crate::stage::poll_once;
 
@@ -22,15 +21,9 @@ trait Host<C: GrainInterface>: Send {
     fn ask(&mut self, request: C::Request) -> Result<Box<dyn Any + Send>, NoReply>;
 }
 
-struct Hosted<P, F> {
-    grain: P,
-    flavour: PhantomData<fn() -> F>,
-}
-
-impl<P, F> Host<P::Interface> for Hosted<P, F>
+impl<P> Host<P::Interface> for P
 where
-    P: Drive<(), Slot, F> + Send,
-    F: 'static,
+    P: LocalDispatch<(), Slot> + Send,
 {
     fn ask(
         &mut self,
@@ -39,9 +32,9 @@ where
         let mut slot = Slot::default();
         let mailbox = P::Mailbox::from(request);
         let outcome = match P::access(&mailbox) {
-            Access::Read => poll_once(self.grain.read(mailbox, &mut (), &mut slot))
+            Access::Read => poll_once(LocalDispatch::query(self, mailbox, &mut (), &mut slot))
                 .map_err(|_handed_back| NoReply)?,
-            Access::Write => poll_once(self.grain.write(mailbox, &mut (), &mut slot)),
+            Access::Write => poll_once(LocalDispatch::dispatch(self, mailbox, &mut (), &mut slot)),
         };
         outcome.map_err(|_failed| NoReply)?;
         slot.take_any().ok_or(NoReply)
@@ -74,16 +67,12 @@ impl Hosts {
 
     /// Host `grain` for capability `P::Interface` with key `key`, in place
     /// of any grain hosted there before.
-    pub(crate) fn host<P, F>(&mut self, key: <P::Interface as GrainInterface>::Key, grain: P)
+    pub(crate) fn host<P>(&mut self, key: <P::Interface as GrainInterface>::Key, grain: P)
     where
-        P: Drive<(), Slot, F> + Send,
+        P: LocalDispatch<(), Slot> + Send,
         P::Interface: Capability<Key: Send>,
-        F: 'static,
     {
-        let host: Box<dyn Host<P::Interface>> = Box::new(Hosted {
-            grain,
-            flavour: PhantomData,
-        });
+        let host: Box<dyn Host<P::Interface>> = Box::new(grain);
         match self.entry::<P::Interface>(&key) {
             Some(entry) => entry.host = host,
             None => self.0.push(Box::new(Entry { key, host })),
