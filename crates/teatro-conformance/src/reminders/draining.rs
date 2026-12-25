@@ -178,8 +178,8 @@ pub async fn one_shots_armed_on_a_drained_silo_fire_once<H: Harness>(binding: H:
     one_shot_moves_at_a_drain::<H>(binding, Tuning::LOOSE).await;
 }
 
-/// A [`ListClock`](crate::ListClock), written with what the engine offers
-/// everybody, hands its grains over as [`Clock`](teatro_silo::Clock) does.
+/// A `ListClock` of the kit, written with what the engine offers everybody,
+/// hands its grains over as [`Clock`](teatro_silo::Clock) does.
 pub async fn one_shots_of_a_clock_written_from_scratch_fire_once_after_a_drain<H: Harness>(
     binding: H::Binding,
 ) {
@@ -424,8 +424,8 @@ pub async fn reminders_of_a_drained_silo_with_its_own_store_are_lost<H: Harness>
     one_shot_is_lost_at_a_drain::<H>(binding, false).await;
 }
 
-/// A drain counts the grain that a [`ListClock`](crate::ListClock) lost, as it
-/// does those of [`Clock`](teatro_silo::Clock).
+/// A drain counts the grain that a `ListClock` of the kit lost, as it does
+/// those of [`Clock`](teatro_silo::Clock).
 pub async fn drains_count_the_grains_a_clock_written_from_scratch_lost<H: Harness>(
     binding: H::Binding,
 ) {

@@ -150,8 +150,9 @@ impl<B: Binding> ListClock<B> {
             }
             let clock = GrainId::<ClockApi<Local>>::new(());
             let ended = Ended { wake, asking, told };
-            // The mailbox of this clock has no bound, so it refuses nothing
-            // until it is gone.
+            // The suite gives this clock a mailbox without a bound. A binding
+            // that bounds it all the same refuses this only after a whole
+            // response timeout, and a clock for such a silo sends it again.
             let _clock_gone = Client::new(silo).post_local(&clock, ended).await.is_err();
         })
     }
@@ -198,6 +199,9 @@ impl<B: Binding> ListClock<B> {
         let entry = found.and_then(|found| self.entries.get(found));
         if entry.is_some_and(|entry| !entry.asleep()) {
             let at = Some(silo.binding().now().saturating_add(self.retry));
+            // Without room for the task, nothing tells the grain again until it
+            // asks anew or its silo drains. A clock for more than this suite
+            // would try again.
             let _no_room = self.wake_at(WakeAt { at, wake }, silo).is_err();
         }
     }

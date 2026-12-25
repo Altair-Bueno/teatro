@@ -132,9 +132,8 @@
 //! # A clock of your own
 //!
 //! Any pinned grain that serves [`ClockApi`] can be the clock of a silo. Host
-//! it with `pin_all`, and have the drains ask it with
-//! [`local::drain_clock`](crate::local::drain_clock) or
-//! [`shared::drain_clock`](crate::shared::drain_clock):
+//! it with `pin_all`, and have the drains ask it with [`local::drain_clock`] or
+//! [`shared::drain_clock`]:
 //!
 //! ```ignore
 //! local::drain_clock(&mut boot, retry);
@@ -152,7 +151,9 @@
 //! - [`Flush`]: call [`hand_over`](Flush::hand_over) within the turn, with a
 //!   task for each grain held, due or not. The task tells the grain with
 //!   [`Wake::tell`], again after a wait for as long as that is [`Told::Missed`]
-//!   and the clock is not gone, and then sends the clock [`Ended`].
+//!   and the clock is not gone. Then it sends the clock [`Ended`], again after
+//!   a wait for as long as the clock has no room for it and is not gone:
+//!   without it, the drain goes on waiting for the grain.
 //!   [`sleeper`](Flushed::sleeper) is what the drain waits for besides, such as
 //!   the end of the tasks that slept until a deadline: end them now, as the
 //!   clock keeps no deadline any more.
