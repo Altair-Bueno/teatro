@@ -1,12 +1,10 @@
-//! A cluster that is joined with what joins none.
-#[path = "grains/mod.rs"]
-mod grains;
-use grains::*;
+//! What joins no cluster, where a backend is asked for. In a `silo!` the
+//! compiler repeats this error, and how often differs between builds.
+use teatro_silo::cluster::Backend;
+use teatro_silo::store::MemoryStores;
 
-teatro_silo::silo! {
-    struct Node on TokioLocal in MemoryStores {
-        hellos: stored HelloApi => Hello in MemoryStores,
-    }
+const fn joins<B: Backend>() {}
+
+fn main() {
+    joins::<MemoryStores>();
 }
-
-fn main() {}
