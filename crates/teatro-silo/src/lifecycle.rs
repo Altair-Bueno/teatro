@@ -181,8 +181,10 @@
 //! up; or something did not finish, leave or answer in time. What was given up
 //! is lost, and a call among it fails for its caller. [`Silo::undelivered`]
 //! hears of the one-way messages given up while they waited for a retiring
-//! grain, and of the items of topics. Stopping now also loses what is still
-//! under way, so keep the process up, or drain again.
+//! grain, and of the items of topics. A task that offers an item to several
+//! subscribers tells of one that missed it only as it ends, so a drain that
+//! began after that loss may be cut short by it. Stopping now also loses what
+//! is still under way, so keep the process up, or drain again.
 //!
 //! Activations may still run, in a cluster on a
 //! [fenced](#as-the-window-passes) silo. Do not end its lease sooner, as by
