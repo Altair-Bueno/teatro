@@ -9,7 +9,6 @@ use teatro_silo::Binding;
 use teatro_silo::Capacity;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
-use teatro_silo::DrainConfig;
 use teatro_silo::Running;
 use teatro_silo::SpawnLocal;
 
@@ -32,6 +31,7 @@ use crate::Tuning;
 use crate::advertised;
 use crate::ask;
 use crate::count;
+use crate::drain_fully;
 use crate::in_time;
 use crate::linked_cluster;
 
@@ -81,9 +81,7 @@ async fn ended_early<B: Binding + SpawnLocal>(
 ) {
     let waited = binding.now().saturating_sub(started);
     assert!(waited < RESPONSE_TIMEOUT / 2, "answered after {waited:?}");
-    let drained = running.drain(DrainConfig::default());
-    let drained = in_time(binding, "the drain", drained).await;
-    assert!(drained.is_clean(), "{drained:?}");
+    in_time(binding, "the drain", drain_fully(&running)).await;
 }
 
 /// More calls than a link has slots, each to a grain on another silo whose
@@ -184,7 +182,5 @@ pub async fn messages_that_expire_waiting_for_a_slot_of_a_link_never_run<H: Harn
     assert!(asked.iter().all(Result::is_ok), "{asked:?}");
     binding.sleep(SETTLE).await;
     assert_eq!(count(right, OTHER).await, Ok(0), "an expired message ran");
-    let drained = running.drain(DrainConfig::default());
-    let drained = in_time(&binding, "the drain", drained).await;
-    assert!(drained.is_clean(), "{drained:?}");
+    in_time(&binding, "the drain", drain_fully(&running)).await;
 }

@@ -50,6 +50,7 @@ use crate::ask;
 use crate::count;
 use crate::gated_lone_silo;
 use crate::linked_cluster;
+use crate::spawn_gate;
 use crate::tick;
 
 /// The stream of the scenarios.
@@ -227,14 +228,7 @@ pub async fn clean_drains_wait_for_offers_started_after_they_counted<H: Harness>
     binding: H::Binding,
 ) {
     const LISTENERS: [u32; 6] = [NEAR, NEAR + 1, NEAR + 2, NEAR + 3, NEAR + 4, RELUCTANT];
-    let (holds, held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (entered, mut enters) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let gate = SpawnGate {
-        holds: held,
-        entered,
-        release: released,
-    };
+    let (gate, (holds, mut enters, release)) = spawn_gate::<H::Binding>();
     let tuning = Tuning {
         tight: Tight {
             spawner: Capacity::ONE,

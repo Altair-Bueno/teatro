@@ -30,7 +30,6 @@ use crate::drain_fully;
 use crate::eventually;
 use crate::lone_silo;
 use crate::report_of;
-use crate::started;
 use crate::told_of_a_drain;
 
 impl Outcome<Slow> for Reported {
@@ -92,9 +91,7 @@ pub async fn last_silos_hand_outcomes_to_their_grains<H: Harness>(binding: H::Bi
 pub async fn last_silos_that_drain_at_once_hand_over_outcomes<H: Harness>(binding: H::Binding) {
     let (right, running, late) = lone_silo::<H>(binding.clone(), false, config());
     advertised(&binding, right).await;
-    let left = Client::new(late.silo);
-    let left_running = started(late.boot.start(late.silo));
-    Kit::read(late.silo, late.frames, None);
+    let (left, left_running) = late.join_draining();
     let joined = eventually(&binding, || async {
         directory(right, Leases).await == Ok(2)
     });
