@@ -37,7 +37,6 @@ use crate::Note;
 use crate::RESPONSE_TIMEOUT;
 use crate::RIGHT;
 use crate::Role;
-use crate::SaveGate;
 use crate::Tuning;
 use crate::UNCLEARABLE;
 use crate::advertised;
@@ -47,6 +46,7 @@ use crate::directory;
 use crate::drain_fully;
 use crate::eventually;
 use crate::reply;
+use crate::save_gate;
 use crate::stored;
 use crate::tuned_cluster;
 
@@ -119,12 +119,7 @@ pub(crate) async fn refused_during_a_drain<H: Harness>(
         defer_turns: Capacity::from_const(2),
         ..Tuning::LOOSE
     };
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let gate = SaveGate {
-        entered,
-        release: released,
-    };
+    let (gate, (mut entering, release)) = save_gate::<H::Binding>();
     let (left, right, running) = tuned_cluster::<H>(
         binding.clone(),
         (Role::Host, Role::Host),

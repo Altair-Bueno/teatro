@@ -38,7 +38,6 @@ use crate::RESPONSE_TIMEOUT;
 use crate::RETIRING;
 use crate::RIGHT;
 use crate::Role;
-use crate::SaveGate;
 use crate::Tuning;
 use crate::adding;
 use crate::advertised;
@@ -55,6 +54,7 @@ use crate::lone_silo;
 use crate::per_silo_cluster;
 use crate::reminders_gone;
 use crate::reminders_held;
+use crate::save_gate;
 use crate::time;
 
 /// Due of the reminder the stop scenarios arm on [`LEFT`]: long after its
@@ -562,13 +562,8 @@ pub async fn last_silos_drain_while_reminders_are_armed<H: Harness>(binding: H::
 /// up, although the reminder grain retired before the turn of a firing
 /// ended, whose outcome no silo takes then.
 pub async fn last_silos_drain_cleanly_as_a_reminder_fires<H: Harness>(binding: H::Binding) {
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (saves, (mut entering, release)) = save_gate::<H::Binding>();
     let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
     let gates = (Some(saves), None, None, Some(Ear::Told(ear)), None);
     let config = ClusterConfig::default();
     let (right, running, _late) =

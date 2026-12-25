@@ -399,6 +399,7 @@ use kit::stores::LastingStores;
 pub use kit::stores::QUIET;
 pub use kit::stores::STARTING;
 pub use kit::stores::SaveGate;
+use kit::stores::save_gate;
 use kit::tuning::Holding;
 use kit::tuning::Joint;
 use kit::tuning::Mishap;

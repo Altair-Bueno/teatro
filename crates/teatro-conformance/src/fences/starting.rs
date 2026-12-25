@@ -41,7 +41,6 @@ use crate::QUEUED;
 use crate::RESPONSE_TIMEOUT;
 use crate::RIGHT;
 use crate::Role;
-use crate::SaveGate;
 use crate::SpawnGate;
 use crate::Stash;
 use crate::Tallied;
@@ -59,6 +58,7 @@ use crate::eventually;
 use crate::gated_cluster;
 use crate::posted_at_once;
 use crate::reply;
+use crate::save_gate;
 use crate::spawned_at_once;
 use crate::steered_cluster;
 use crate::stored;
@@ -241,10 +241,11 @@ pub(crate) struct Succession<B: Binding> {
 /// The suite's two hosts, with a lease that outlasts the scenario, fences
 /// that stop serving and senders that ask again within a few
 /// milliseconds; counters retiring after [`IDLE`] and deferring up to a
-/// hundred turns, their store holding at a [`SaveGate`]; [`RIGHT`] with a
-/// spawner whose mailbox holds `spawner` tasks and that holds them at a
-/// [`SpawnGate`], and a view of the directory whose mailbox holds
-/// `directory` requests and that holds its claims at a [`SaveGate`].
+/// hundred turns, their store holding at a [`SaveGate`](crate::SaveGate);
+/// [`RIGHT`] with a spawner whose mailbox holds `spawner` tasks and that holds
+/// them at a [`SpawnGate`], and a view of the directory whose mailbox holds
+/// `directory` requests and that holds its claims at a
+/// [`SaveGate`](crate::SaveGate).
 pub(crate) async fn succession<H: Harness>(
     binding: H::Binding,
     (spawner, directory): (Capacity, Capacity),
@@ -264,18 +265,8 @@ pub(crate) async fn succession<H: Harness>(
         directory,
         ..Tuning::LOOSE
     };
-    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
-    let (claim_entered, claiming) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (claim, claimed) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let claims = SaveGate {
-        entered: claim_entered,
-        release: claimed,
-    };
+    let (saves, (entering, release)) = save_gate::<H::Binding>();
+    let (claims, (claiming, claim)) = save_gate::<H::Binding>();
     let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (spawn_entered, held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (unhold, spawn_released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);

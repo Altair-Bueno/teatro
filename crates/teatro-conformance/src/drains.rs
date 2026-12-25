@@ -148,6 +148,7 @@ use super::hold_the_spawner;
 use super::hosted;
 use super::leased_cluster;
 use super::reply;
+use super::save_gate;
 use super::spawn_gate;
 use super::started;
 use super::steered_cluster;
@@ -1610,12 +1611,7 @@ async fn sent_to_the_last_host<H: Harness, T>(
     binding: H::Binding,
     send: impl AsyncFnOnce(Client<Kit<H::Binding>>, GrainId<CounterApi>) -> T,
 ) -> (Drained, T) {
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
+    let (saves, (mut entering, release)) = save_gate::<H::Binding>();
     let tuning = Tuning {
         defer_turns: Capacity::from_const(100),
         ..Tuning::LOOSE
@@ -1680,12 +1676,7 @@ async fn drained_while_retiring<H: Harness>(
     binding: &H::Binding,
     due: Duration,
 ) -> (Drained, Duration) {
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
+    let (saves, (mut entering, release)) = save_gate::<H::Binding>();
     let tuning = Tuning {
         defer_turns: Capacity::from_const(100),
         ..Tuning::LOOSE
@@ -1740,12 +1731,7 @@ async fn drained_while_reminders_retire<H: Harness>(
     binding: &H::Binding,
     told: bool,
 ) -> (Drained, Duration) {
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let tables = SaveGate {
-        entered,
-        release: released,
-    };
+    let (tables, (mut entering, release)) = save_gate::<H::Binding>();
     let gates = (None, None, None, None, Some(tables));
     let config = fenced_config(FENCE_MARGIN);
     let (silo, running, _late) =
@@ -1806,7 +1792,7 @@ async fn sent_to_the_last_host_from_afar<H: Harness>(
     binding: &H::Binding,
     send: impl AsyncFnOnce(Client<Kit<H::Binding>>, Client<Kit<H::Binding>>),
 ) -> (Drained, Duration) {
-    let (saves, gated) = holding_saves::<H::Binding>();
+    let (saves, gated) = save_gate::<H::Binding>();
     let (left, right, running) = steered_cluster::<H>(
         binding.clone(),
         (Role::Remote, Role::Host),
@@ -1827,18 +1813,6 @@ pub(super) const SAVING_LATER: Tuning = Tuning {
     defer_turns: Capacity::from_const(100),
     ..Tuning::LOOSE
 };
-
-/// A gate for the saves of a silo, and what [`drained_while_held_retires`]
-/// takes of it.
-pub(super) fn holding_saves<B: Binding>() -> (SaveGate<B>, Gated<B>) {
-    let (entered, entering) = B::Channels::channel(Capacity::Unbounded);
-    let (release, released) = B::Channels::channel(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
-    (saves, (entering, release))
-}
 
 /// Drain `silo`, tuned to [save later](SAVING_LATER), and `send` while the
 /// store holds the last save of its counter [`HELD`], which ends then. Returns
@@ -1914,12 +1888,7 @@ const ASKER: u32 = 734;
 /// silo, where it runs once: its outcome reaches the grain waiting for it,
 /// and the drain ends cleanly.
 pub async fn calls_into_for_a_retiring_grain_run_on_its_next_silo<H: Harness>(binding: H::Binding) {
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
+    let (saves, (mut entering, release)) = save_gate::<H::Binding>();
     let tuning = Tuning {
         defer_turns: Capacity::from_const(100),
         ..Tuning::LOOSE
@@ -2080,12 +2049,7 @@ async fn declined_by_the_last_host<H: Harness, T>(
     send: impl AsyncFnOnce(Client<Kit<H::Binding>>) -> T,
 ) -> (Drained, Duration) {
     let config = fenced_config(FENCE_MARGIN);
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
+    let (saves, (mut entering, release)) = save_gate::<H::Binding>();
     let tuning = Tuning {
         defer_turns: Capacity::from_const(100),
         ..Tuning::LOOSE
@@ -2206,12 +2170,7 @@ async fn acknowledged_while_draining<H: Harness>(
     binding: H::Binding,
     reminders: Reminders,
 ) -> (Drained, Duration, Vec<Undeliverable<KitPeer>>) {
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
+    let (saves, (mut entering, release)) = save_gate::<H::Binding>();
     let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let gates = (Some(saves), None, None, Some(Ear::Told(ear)), None);
     let config = fenced_config(FENCE_MARGIN);
@@ -2312,18 +2271,8 @@ async fn looked_up_under_a_fence<H: Harness>(
         defer_turns: Capacity::from_const(100),
         ..Tuning::LOOSE
     };
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let lookups = SaveGate {
-        entered,
-        release: released,
-    };
-    let (entered, mut saving) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (retired, released) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
+    let (lookups, (mut entering, release)) = save_gate::<H::Binding>();
+    let (saves, (mut saving, retired)) = save_gate::<H::Binding>();
     let (left, right, running) = steered_cluster::<H>(
         binding.clone(),
         (Role::Host, Role::Host),

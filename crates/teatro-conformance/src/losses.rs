@@ -57,6 +57,7 @@ use super::eventually;
 use super::fenced_config;
 use super::raw;
 use super::reply;
+use super::save_gate;
 use super::steered_cluster;
 
 pub(crate) mod heard;
@@ -101,12 +102,7 @@ fn searching_dock<H: Harness>(
     hold: Option<super::KitHold<H::Binding>>,
     lookups: Option<SaveGate<H::Binding>>,
 ) -> Dock<H::Binding> {
-    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
+    let (saves, (entering, release)) = save_gate::<H::Binding>();
     let tuning = Tuning {
         defer_turns: Capacity::from_const(100),
         ..Tuning::LOOSE
@@ -249,9 +245,7 @@ pub async fn drains_outwait_the_window_of_an_earlier_one<H: Harness>(binding: H:
 /// drain passes waits on while another drain without a window does, and runs
 /// on the silo that holds its grain: that drain ends cleanly.
 pub async fn drains_outwait_the_lookups_an_earlier_one_leaves<H: Harness>(binding: H::Binding) {
-    let (entered, mut looking) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (found, release) = <H::Binding as Binding>::Channels::channel::<()>(Capacity::Unbounded);
-    let lookups = SaveGate { entered, release };
+    let (lookups, (mut looking, found)) = save_gate::<H::Binding>();
     let mut dock = searching_dock::<H>(&binding, Role::Host, None, Some(lookups));
     let there = ask::<_, CounterApi, _>(dock.left, LOOKED_UP, Add(4)).await;
     assert_eq!(there, Ok(4));

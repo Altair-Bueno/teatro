@@ -11,7 +11,6 @@ use teatro::CallError;
 use teatro::GrainId;
 use teatro::system::Claimed;
 use teatro_silo::Binding;
-use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::ClusterConfig;
@@ -42,7 +41,6 @@ use crate::RETIRING;
 use crate::RIGHT;
 use crate::Role;
 use crate::STALLED;
-use crate::SaveGate;
 use crate::Tuning;
 use crate::UNANSWERED;
 use crate::advertised;
@@ -53,6 +51,7 @@ use crate::drain_fully;
 use crate::eventually;
 use crate::fenced_config;
 use crate::reply;
+use crate::save_gate;
 use crate::settles_at;
 use crate::steered_cluster;
 
@@ -70,12 +69,7 @@ pub(crate) fn claiming_cluster<H: Harness>(
         .fence_margin(FENCE_MARGIN)
         .fenced_retry(FENCE_MARGIN)
         .build();
-    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let claims = SaveGate {
-        entered,
-        release: released,
-    };
+    let (claims, (entering, release)) = save_gate::<H::Binding>();
     let gates = (None, (None, None), None, Some(claims), None);
     let roles = (Role::Host, Role::Host);
     let pair = steered_cluster::<H>(binding, roles, idle, config, Tuning::LOOSE, gates);
@@ -312,18 +306,8 @@ pub async fn activations_ending_while_the_directory_is_asked_leave_no_claim<H: H
 /// claim: no other silo runs the grain beside that turn, and the message that
 /// caused the claim is served by the grain's next activation.
 pub async fn draining_silos_keep_the_claims_of_fenced_turns<H: Harness>(binding: H::Binding) {
-    let (saving, mut saves) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (let_save, held_save) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (claiming, mut claims) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (grant, granted) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let saving = SaveGate {
-        entered: saving,
-        release: held_save,
-    };
-    let claiming = SaveGate {
-        entered: claiming,
-        release: granted,
-    };
+    let (saving, (mut saves, let_save)) = save_gate::<H::Binding>();
+    let (claiming, (mut claims, grant)) = save_gate::<H::Binding>();
     let gates = (Some(saving), (None, None), None, Some(claiming), None);
     let roles = (Role::Host, Role::Host);
     let config = fenced_config(FENCE_MARGIN);

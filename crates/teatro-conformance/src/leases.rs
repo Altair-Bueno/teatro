@@ -55,7 +55,6 @@ use crate::RIGHT;
 use crate::Renewals;
 use crate::Repeated;
 use crate::Role;
-use crate::SaveGate;
 use crate::Tuning;
 use crate::Unanswered;
 use crate::advertised;
@@ -73,6 +72,7 @@ use crate::hosted;
 use crate::hosts;
 use crate::let_go;
 use crate::reply;
+use crate::save_gate;
 use crate::settles_at;
 use crate::told_of_a_drain;
 use crate::tuned_cluster;
@@ -243,7 +243,8 @@ pub async fn silos_whose_renewals_hang_fence_in_time<H: Harness>(binding: H::Bin
 }
 
 /// The suite's two hosts, advertised, joined with `lease` and
-/// `renew_every`, their counters' store holding at a [`SaveGate`].
+/// `renew_every`, their counters' store holding at a
+/// [`SaveGate`](crate::SaveGate).
 pub(crate) async fn leased_cluster<H: Harness>(
     binding: &H::Binding,
     lease: Duration,
@@ -744,12 +745,7 @@ pub async fn fenced_silos_claim_again_before_following_closed_activations<H: Har
         defer_turns: Capacity::from_const(100),
         ..Tuning::LOOSE
     };
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let gate = SaveGate {
-        entered,
-        release: released,
-    };
+    let (gate, (mut entering, release)) = save_gate::<H::Binding>();
     let roles = (Role::Host, Role::Host);
     let (left, right, running) = tuned_cluster::<H>(
         binding.clone(),

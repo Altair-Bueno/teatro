@@ -20,6 +20,7 @@ use teatro::system::Save;
 use teatro::system::Saved;
 use teatro::system::StoreApi;
 use teatro_silo::Binding;
+use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::MemoryStore;
 use teatro_silo::MemoryStores;
@@ -30,6 +31,7 @@ use crate::ALSO_UNREADABLE;
 use crate::CONFLICTING;
 use crate::Counter;
 use crate::CounterTables;
+use crate::Gated;
 use crate::RELAPSING;
 use crate::UNCLEARABLE;
 use crate::UNREADABLE;
@@ -260,6 +262,18 @@ pub struct SaveGate<B: Binding> {
     pub entered: <B::Channels as Channels>::Sender<u32>,
     /// Lets one held save through per value.
     pub release: <B::Channels as Channels>::Receiver<()>,
+}
+
+/// A [`SaveGate`], and the test's ends of it: where it learns which key
+/// reached the gate, and what lets each through.
+pub(crate) fn save_gate<B: Binding>() -> (SaveGate<B>, Gated<B>) {
+    let (entered, entering) = B::Channels::channel(Capacity::Unbounded);
+    let (release, released) = B::Channels::channel(Capacity::Unbounded);
+    let gate = SaveGate {
+        entered,
+        release: released,
+    };
+    (gate, (entering, release))
 }
 
 /// The counters' store of the suite's cluster: a [`KitStore`] whose saves

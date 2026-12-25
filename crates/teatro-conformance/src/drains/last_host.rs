@@ -58,7 +58,6 @@ use crate::RESPONSE_TIMEOUT;
 use crate::RETIRING;
 use crate::RIGHT;
 use crate::Role;
-use crate::SaveGate;
 use crate::Sought;
 use crate::THIRD;
 use crate::Tuning;
@@ -77,6 +76,7 @@ use crate::eventually;
 use crate::lone;
 use crate::raw;
 use crate::reply;
+use crate::save_gate;
 use crate::tuned_cluster;
 use crate::watched_as;
 use crate::wired_cluster;
@@ -426,13 +426,8 @@ pub(crate) fn last_host<H: Harness>(binding: H::Binding) -> LastHost<H::Binding>
     let config = ClusterConfig::builder()
         .fenced_retry(Duration::from_millis(20))
         .build();
-    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (gate, (entering, release)) = save_gate::<H::Binding>();
     let (to_third, third) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let gate = SaveGate {
-        entered,
-        release: released,
-    };
     let (pair, wires) = wired_cluster::<H>(
         binding,
         (Role::Remote, Role::Host),

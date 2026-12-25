@@ -60,7 +60,6 @@ use super::RESPONSE_TIMEOUT;
 use super::RIGHT;
 use super::Role;
 use super::SETTLE;
-use super::SaveGate;
 use super::Slow;
 use super::Tallied;
 use super::TallyApi;
@@ -78,6 +77,7 @@ use super::fenced_config;
 use super::once;
 use super::posted_at_once;
 use super::reply;
+use super::save_gate;
 use super::steered_cluster;
 use super::tuned_cluster;
 use super::wired_cluster;
@@ -96,12 +96,7 @@ async fn held_store<H: Harness>(binding: &H::Binding) -> (Pair<H::Binding>, Save
         defer_turns: Capacity::from_const(2),
         ..Tuning::LOOSE
     };
-    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let gate = SaveGate {
-        entered,
-        release: released,
-    };
+    let (gate, (entering, release)) = save_gate::<H::Binding>();
     let pair = tuned_cluster::<H>(
         binding.clone(),
         (Role::Host, Role::Host),
@@ -537,18 +532,8 @@ const GIVEN_UP: usize = 70;
 pub async fn messages_a_fence_keeps_after_a_refused_save_are_reported_fenced<H: Harness>(
     binding: H::Binding,
 ) {
-    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let saves = SaveGate {
-        entered,
-        release: released,
-    };
-    let (entered, mut claiming) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (claim, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let claims = SaveGate {
-        entered,
-        release: released,
-    };
+    let (saves, (entering, release)) = save_gate::<H::Binding>();
+    let (claims, (mut claiming, claim)) = save_gate::<H::Binding>();
     let (left, right, running) = steered_cluster::<H>(
         binding.clone(),
         (Role::Host, Role::Host),
@@ -598,12 +583,7 @@ pub async fn messages_a_fence_keeps_after_a_refused_save_are_reported_fenced<H: 
 pub async fn requests_behind_a_refused_save_outlast_activations_that_never_start<H: Harness>(
     binding: H::Binding,
 ) {
-    let (entered, mut loading) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let gate = SaveGate {
-        entered,
-        release: released,
-    };
+    let (gate, (mut loading, release)) = save_gate::<H::Binding>();
     let deferred = Duration::from_millis(10);
     let counters = HostConfig::builder()
         .mailbox(Capacity::ONE)
@@ -677,12 +657,7 @@ const QUEUE: u32 = 30;
 pub async fn bursts_for_grains_that_cannot_be_loaded_are_all_reported<H: Harness>(
     binding: H::Binding,
 ) {
-    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let gate = SaveGate {
-        entered,
-        release: released,
-    };
+    let (gate, (entering, release)) = save_gate::<H::Binding>();
     let gates: Gates<H::Binding> = (Some(gate), (None, None), None, None, None);
     let roles = (Role::Host, Role::Host);
     let config = ClusterConfig::default();

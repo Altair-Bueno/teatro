@@ -36,7 +36,6 @@ use crate::RIGHT;
 use crate::Role;
 use crate::STALLED;
 use crate::STARTING;
-use crate::SaveGate;
 use crate::Slow;
 use crate::SpawnGate;
 use crate::Tight;
@@ -48,11 +47,13 @@ use crate::directory;
 use crate::draining_cluster;
 use crate::eventually;
 use crate::let_go;
+use crate::save_gate;
 use crate::spawned_at_once;
 use crate::steered_cluster;
 use crate::tuned_cluster;
 
-/// Where a scenario learns which key reached the counters' [`SaveGate`],
+/// Where a scenario learns which key reached the counters'
+/// [`SaveGate`](crate::SaveGate),
 /// and the sender that lets each through, or all once dropped.
 pub(crate) type Gated<B> = (
     <<B as Binding>::Channels as Channels>::Receiver<u32>,
@@ -62,7 +63,7 @@ pub(crate) type Gated<B> = (
 /// The suite's two hosts, with a lease that outlasts the scenario, fences
 /// that stop serving and senders that ask again within a few
 /// milliseconds, counters deferring up to a hundred turns, and their store
-/// holding at a [`SaveGate`].
+/// holding at a [`SaveGate`](crate::SaveGate).
 pub(crate) fn gated_cluster<H: Harness>(
     binding: H::Binding,
 ) -> (Pair<H::Binding>, Gated<H::Binding>) {
@@ -90,12 +91,7 @@ pub(crate) fn gated_cluster_with<H: Harness>(
         defer_turns: Capacity::from_const(100),
         ..Tuning::LOOSE
     };
-    let (entered, entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let gate = SaveGate {
-        entered,
-        release: released,
-    };
+    let (gate, (entering, release)) = save_gate::<H::Binding>();
     let roles = (Role::Host, Role::Host);
     let pair = tuned_cluster::<H>(binding, roles, None, config, tuning, Some(gate), None);
     (pair, (entering, release))
@@ -240,12 +236,7 @@ pub async fn fenced_activations_finish_the_reads_they_run<H: Harness>(binding: H
 /// fence, even once the silo renewed its lease: the silo claims the grain
 /// again before an activation serves it.
 pub async fn claims_answered_after_a_fence_are_made_again<H: Harness>(binding: H::Binding) {
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let claims = SaveGate {
-        entered,
-        release: released,
-    };
+    let (claims, (mut entering, release)) = save_gate::<H::Binding>();
     let (holds, held_next) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (spawn_entered, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (unhold, spawn_released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);

@@ -21,7 +21,6 @@ use crate::Kind;
 use crate::KitInbox;
 use crate::RESPONSE_TIMEOUT;
 use crate::SETTLE;
-use crate::SaveGate;
 use crate::Steer;
 use crate::THIRD;
 use crate::Tuning;
@@ -32,6 +31,7 @@ use crate::count;
 use crate::fences::activations::FENCE_MARGIN;
 use crate::fences::activations::fenced_config;
 use crate::refusals::in_time;
+use crate::save_gate;
 use crate::wired_lone_silo;
 
 /// What the silo that claims the grain adds to it itself.
@@ -53,12 +53,7 @@ async fn answered<B: Binding>(wire: &mut KitInbox<B>) -> Option<Kind> {
 /// that claimed its grain before the drain, and hears only afterwards that the
 /// first one held it.
 async fn overtakes<H: Harness>(binding: H::Binding, kind: Kind) {
-    let (entered, mut entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
-    let claims = SaveGate {
-        entered,
-        release: released,
-    };
+    let (claims, (mut entering, release)) = save_gate::<H::Binding>();
     let (report, mut reports) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (seen, mut arriving) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (_unplanned, plans) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);

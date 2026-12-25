@@ -60,11 +60,11 @@ use crate::drains::SAVING_LATER;
 use crate::drains::cut_short;
 use crate::drains::drained_while_held_retires;
 use crate::drains::firing;
-use crate::drains::holding_saves;
 use crate::ended_within;
 use crate::eventually;
 use crate::once;
 use crate::refusals::in_time;
+use crate::save_gate;
 use crate::steered_cluster;
 use crate::watched_holding;
 
@@ -481,7 +481,7 @@ async fn set_aside_by_the_last_host<H: Harness>(
     frame: KitFrame,
 ) -> (Drained, Duration) {
     let key = 172;
-    let (saves, gated) = holding_saves::<H::Binding>();
+    let (saves, gated) = save_gate::<H::Binding>();
     let (gate, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let ((left, mut right, _third), running) = watched_holding::<H>(
         binding.clone(),
