@@ -230,7 +230,7 @@ struct Counting {
 impl Silo for Counting {
     type Binding = Tokio;
     type Flavor = teatro_silo::binding::Shared;
-    type Cluster = teatro_silo::Standalone;
+    type Cluster = Standalone;
 
     fn binding(&self) -> &Tokio {
         &self.binding
