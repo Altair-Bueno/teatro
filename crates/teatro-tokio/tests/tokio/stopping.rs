@@ -132,6 +132,9 @@ teatro_silo::routes!(Inn {
     GuestApi => guests,
     StoreApi<Guest> => store,
 });
+teatro_silo::tasks!(Inn {
+    virtual Guest,
+});
 
 /// The guests that only keep a trace, and one whose turn never ends.
 const GUESTS: u8 = 32;

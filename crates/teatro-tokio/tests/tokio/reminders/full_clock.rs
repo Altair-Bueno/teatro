@@ -101,6 +101,10 @@ impl Grain for Held {
 
 impl Pinned for Held {}
 
+teatro_silo::tasks!(Tower {
+    pinned Held,
+});
+
 impl Dispatch<Turn, Answer> for Held {
     type Mailbox = <ClockApi<Shared> as GrainInterface>::Request;
 

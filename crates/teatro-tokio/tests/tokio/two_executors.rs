@@ -369,8 +369,10 @@ teatro_silo::routes!(Node {
     CruncherApi => crunchers,
 });
 
-// The gauges have local handlers, so the silo sees that their tasks are `Send`.
-teatro_silo::tasks!(Node { virtual Gauge });
+teatro_silo::tasks!(Node {
+    virtual Gauge,
+    pinned Cruncher,
+});
 
 /// What every sensor multiplies by.
 const SCALE: u32 = 3;
