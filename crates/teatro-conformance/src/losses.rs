@@ -128,7 +128,7 @@ impl<B: Binding + teatro_silo::SpawnLocal> Dock<B> {
     /// Have counter [`HELD`] of the silo defer a turn, which it saves as it
     /// retires.
     async fn note(&self) {
-        let noted = ask::<_, CounterApi, _>(self.right, HELD, Note { n: 1 }).await;
+        let noted = ask::<_, CounterApi, _>(&self.right, HELD, Note { n: 1 }).await;
         assert_eq!(noted, Ok(1));
     }
 
@@ -173,7 +173,7 @@ pub async fn drains_at_once_both_tell_of_a_message_given_up<H: Harness>(binding:
 pub async fn drains_wait_for_what_an_earlier_one_hands_on<H: Harness>(binding: H::Binding) {
     let (hold, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let mut dock = dock::<H>(&binding, Role::Host, Some(hold));
-    advertised(&binding, dock.left).await;
+    advertised(&binding, &dock.left).await;
     dock.note().await;
     let mut first = pin!(dock.running.drain(DrainConfig::default()));
     let taken_in = pin!(async {
@@ -200,7 +200,7 @@ pub async fn drains_wait_for_what_an_earlier_one_hands_on<H: Harness>(binding: H
 /// grain's next silo.
 pub async fn drains_at_once_that_lose_nothing_end_cleanly<H: Harness>(binding: H::Binding) {
     let mut dock = dock::<H>(&binding, Role::Host, None);
-    advertised(&binding, dock.left).await;
+    advertised(&binding, &dock.left).await;
     dock.note().await;
     let mut first = pin!(dock.running.drain(DrainConfig::default()));
     drain_until(&mut first, saving::<H::Binding>(&mut dock.entering)).await;
@@ -213,7 +213,7 @@ pub async fn drains_at_once_that_lose_nothing_end_cleanly<H: Harness>(binding: H
     .await;
     let clean = Drained::default();
     assert_eq!((first, second), (clean, clean));
-    assert_eq!(count(dock.left, HELD).await, Ok(2));
+    assert_eq!(count(&dock.left, HELD).await, Ok(2));
 }
 
 /// A drain without a window waits for a running turn also when the window of
@@ -247,7 +247,7 @@ pub async fn drains_outwait_the_window_of_an_earlier_one<H: Harness>(binding: H:
 pub async fn drains_outwait_the_lookups_an_earlier_one_leaves<H: Harness>(binding: H::Binding) {
     let (lookups, (mut looking, found)) = save_gate::<H::Binding>();
     let mut dock = searching_dock::<H>(&binding, Role::Host, None, Some(lookups));
-    let there = ask::<_, CounterApi, _>(dock.left, LOOKED_UP, Add(4)).await;
+    let there = ask::<_, CounterApi, _>(&dock.left, LOOKED_UP, Add(4)).await;
     assert_eq!(there, Ok(4));
     dock.note().await;
     let mut second = pin!(dock.running.drain(DrainConfig::default()));
@@ -276,7 +276,7 @@ pub async fn drains_outwait_the_lookups_an_earlier_one_leaves<H: Harness>(bindin
     assert!(first.cut_short, "a lookup outlasted the window: {first:?}");
     drop((found, dock.release));
     assert_eq!(second.await, Drained::default());
-    assert_eq!(count(dock.left, LOOKED_UP).await, Ok(5));
+    assert_eq!(count(&dock.left, LOOKED_UP).await, Ok(5));
 }
 
 /// A drain tells of deferred turns lost between the call that began it and the
@@ -284,14 +284,14 @@ pub async fn drains_outwait_the_lookups_an_earlier_one_leaves<H: Harness>(bindin
 pub async fn drains_tell_of_turns_lost_before_their_first_poll<H: Harness>(binding: H::Binding) {
     let dock = dock::<H>(&binding, Role::Host, None);
     drop(dock.release);
-    assert_eq!(count(dock.right, CONFLICTING).await, Ok(0));
-    let noted = ask::<_, CounterApi, _>(dock.right, CONFLICTING, Note { n: 1 }).await;
+    assert_eq!(count(&dock.right, CONFLICTING).await, Ok(0));
+    let noted = ask::<_, CounterApi, _>(&dock.right, CONFLICTING, Note { n: 1 }).await;
     assert_eq!(noted, Ok(1));
     let drain = dock.running.drain(DrainConfig::default());
-    let refused = ask::<_, CounterApi, _>(dock.right, CONFLICTING, Add(1)).await;
+    let refused = ask::<_, CounterApi, _>(&dock.right, CONFLICTING, Add(1)).await;
     assert_eq!(refused, Err(CallError::NoReply));
     // The next activation starts only after the last one told of its loss.
-    assert_eq!(count(dock.right, CONFLICTING).await, Ok(0));
+    assert_eq!(count(&dock.right, CONFLICTING).await, Ok(0));
     let lost = Drained {
         unsaved: 1,
         ..Drained::default()
@@ -303,11 +303,11 @@ pub async fn drains_tell_of_turns_lost_before_their_first_poll<H: Harness>(bindi
 /// the store was busy, and tell how that ended.
 async fn drained_behind_a_busy_store<H: Harness>(
     binding: &H::Binding,
-    prepare: impl AsyncFnOnce(Client<Kit<H::Binding>>),
+    prepare: impl AsyncFnOnce(&Client<Kit<H::Binding>>),
     send: impl AsyncFnOnce(&Dock<H::Binding>),
 ) -> Drained {
     let mut dock = dock::<H>(binding, Role::Remote, None);
-    prepare(dock.right).await;
+    prepare(&dock.right).await;
     let grain = GrainId::<CounterApi>::new(HELD);
     let held = dock.right.request_local(&grain, Add(1)).await.ok();
     saving::<H::Binding>(&mut dock.entering).await;
@@ -324,7 +324,7 @@ async fn drained_behind_a_busy_store<H: Harness>(
 /// says that it was cut short when a message queued behind that turn is given
 /// up, as no other silo hosts the grain.
 pub async fn drains_tell_of_messages_behind_a_refused_save<H: Harness>(binding: H::Binding) {
-    let started = async |client| assert_eq!(count(client, CONFLICTING).await, Ok(0));
+    let started = async |client: &_| assert_eq!(count(client, CONFLICTING).await, Ok(0));
     let post = async |dock: &Dock<H::Binding>| dock.post(CONFLICTING, 2).await;
     let drained = drained_behind_a_busy_store::<H>(&binding, started, post).await;
     assert_eq!(drained, GAVE_UP);
@@ -335,7 +335,7 @@ pub async fn drains_tell_of_messages_behind_a_refused_save<H: Harness>(binding: 
 pub async fn drains_tell_of_messages_to_a_grain_that_does_not_load<H: Harness>(
     binding: H::Binding,
 ) {
-    let nothing = async |_| {};
+    let nothing = async |_: &_| {};
     let post = async |dock: &Dock<H::Binding>| dock.post(UNREADABLE, 1).await;
     let drained = drained_behind_a_busy_store::<H>(&binding, nothing, post).await;
     assert_eq!(drained, GAVE_UP);
@@ -346,7 +346,7 @@ pub async fn drains_tell_of_messages_to_a_grain_that_does_not_load<H: Harness>(
 pub async fn drains_do_not_tell_of_firings_for_a_grain_that_does_not_load<H: Harness>(
     binding: H::Binding,
 ) {
-    let nothing = async |_| {};
+    let nothing = async |_: &_| {};
     let fire = async |dock: &Dock<H::Binding>| {
         let mut firing = add_one(UNREADABLE, Kind::Send);
         firing.continuation = Some(Continuation {
@@ -382,7 +382,7 @@ pub async fn drains_do_not_tell_of_firings_for_a_grain_that_does_not_load<H: Har
 pub async fn drains_tell_of_messages_to_a_grain_whose_first_save_is_refused<H: Harness>(
     binding: H::Binding,
 ) {
-    let nothing = async |_| {};
+    let nothing = async |_: &_| {};
     let post = async |dock: &Dock<H::Binding>| dock.post(UNSAVABLE, 1).await;
     let drained = drained_behind_a_busy_store::<H>(&binding, nothing, post).await;
     assert_eq!(drained, GAVE_UP);
@@ -391,7 +391,7 @@ pub async fn drains_tell_of_messages_to_a_grain_whose_first_save_is_refused<H: H
 /// A drain ends cleanly although a message was given up before it began.
 pub async fn drains_do_not_tell_of_messages_given_up_before_them<H: Harness>(binding: H::Binding) {
     let dock = dock::<H>(&binding, Role::Remote, None);
-    let lost = ask::<_, CounterApi, _>(dock.right, UNREADABLE, Add(1)).await;
+    let lost = ask::<_, CounterApi, _>(&dock.right, UNREADABLE, Add(1)).await;
     assert!(lost.is_err(), "the grain was loaded: {lost:?}");
     // A drain counts a loss at the instant it begins, as it cannot tell which
     // came first. A paused clock moves only when something sleeps, and nothing
@@ -420,7 +420,7 @@ async fn drain_until(drain: &mut (impl Future<Output = Drained> + Unpin), ready:
 /// released once its activator heard that its activation ended.
 async fn left_the_silo<B: Binding>(
     binding: &B,
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     key: u32,
     next: &Located<KitPeer>,
 ) {
@@ -433,7 +433,7 @@ async fn left_the_silo<B: Binding>(
 }
 
 /// Wait until every counter of the fleet [left the silo](left_the_silo).
-async fn fleet_left<B: Binding>(binding: &B, client: Client<Kit<B>>, next: &Located<KitPeer>) {
+async fn fleet_left<B: Binding>(binding: &B, client: &Client<Kit<B>>, next: &Located<KitPeer>) {
     for key in FLEET..IDLE {
         left_the_silo(binding, client, key, next).await;
     }
@@ -444,9 +444,9 @@ async fn fleet_left<B: Binding>(binding: &B, client: Client<Kit<B>>, next: &Loca
 /// the grain's next silo, and the drain ends cleanly.
 pub async fn drains_hand_on_for_more_grains_than_a_channel_holds<H: Harness>(binding: H::Binding) {
     let mut dock = dock::<H>(&binding, Role::Host, None);
-    advertised(&binding, dock.left).await;
+    advertised(&binding, &dock.left).await;
     for key in FLEET..=IDLE {
-        assert_eq!(count(dock.right, key).await, Ok(0));
+        assert_eq!(count(&dock.right, key).await, Ok(0));
     }
     dock.post(HELD, 1).await;
     saving::<H::Binding>(&mut dock.entering).await;
@@ -457,17 +457,17 @@ pub async fn drains_hand_on_for_more_grains_than_a_channel_holds<H: Harness>(bin
     drain_until(&mut drain, async {
         // Once the idle counter left, the activator knows of the drain, and
         // the others still run the turn that the store holds.
-        left_the_silo(&binding, dock.left, IDLE, &Located::At(LEFT)).await;
+        left_the_silo(&binding, &dock.left, IDLE, &Located::At(LEFT)).await;
         for key in FLEET..IDLE {
             dock.post(key, 1).await;
         }
     })
     .await;
     drop(dock.release);
-    fleet_left(&binding, dock.left, &Located::At(LEFT)).await;
+    fleet_left(&binding, &dock.left, &Located::At(LEFT)).await;
     assert_eq!(drain.await, Drained::default());
     for key in FLEET..IDLE {
-        assert_eq!(count(dock.left, key).await, Ok(2), "counter {key}");
+        assert_eq!(count(&dock.left, key).await, Ok(2), "counter {key}");
     }
 }
 
@@ -478,13 +478,13 @@ pub async fn drains_count_more_unsaved_grains_than_a_channel_holds<H: Harness>(
 ) {
     let dock = dock::<H>(&binding, Role::Remote, None);
     for key in FLEET..IDLE {
-        let noted = ask::<_, CounterApi, _>(dock.right, key, Note { n: 1 }).await;
+        let noted = ask::<_, CounterApi, _>(&dock.right, key, Note { n: 1 }).await;
         assert_eq!(noted, Ok(1));
     }
     let mut drain = pin!(dock.running.drain(DrainConfig::default()));
     // The claims lapsed already, so no save counts any more.
     drain_until(&mut drain, async { dock.running.fencer().fence() }).await;
-    fleet_left(&binding, dock.left, &Located::Draining).await;
+    fleet_left(&binding, &dock.left, &Located::Draining).await;
     let drained = drain.await;
     assert_eq!(u32::try_from(drained.unsaved), Ok(SHIPS), "{drained:?}");
 }

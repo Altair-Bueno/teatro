@@ -549,7 +549,7 @@ pub(crate) fn kit_config() -> SiloConfig {
 }
 
 pub(crate) async fn ask<B, I, M>(
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     key: u32,
     msg: M,
 ) -> Result<M::Reply, CallError>
@@ -566,6 +566,6 @@ where
     }
 }
 
-pub(crate) async fn count<B: Binding>(client: Client<Kit<B>>, key: u32) -> Result<u32, CallError> {
+pub(crate) async fn count<B: Binding>(client: &Client<Kit<B>>, key: u32) -> Result<u32, CallError> {
     ask::<B, CounterApi, _>(client, key, Get).await
 }

@@ -53,7 +53,7 @@ use crate::raw;
 use crate::watched_as;
 
 /// Ask the suite's directory, as [`LEFT`], with `msg`.
-pub(crate) async fn directory<B, M>(client: Client<Kit<B>>, msg: M) -> Result<M::Reply, CallError>
+pub(crate) async fn directory<B, M>(client: &Client<Kit<B>>, msg: M) -> Result<M::Reply, CallError>
 where
     B: Binding,
     M: Message<Reply: Send>,
@@ -64,7 +64,7 @@ where
 
 /// Ask the suite's directory, as `silo`, with `msg`.
 pub(crate) async fn directory_as<B, M>(
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     silo: KitPeer,
     msg: M,
 ) -> Result<M::Reply, CallError>
@@ -93,7 +93,7 @@ pub(crate) fn counter_key(key: u32) -> Vec<u8> {
 pub async fn stale_locations_are_forwarded<H: Harness>(binding: H::Binding) {
     let idle = Duration::from_millis(20);
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, Some(idle));
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(right, 11, Add(4)).await, Ok(4));
     assert_eq!(ask::<_, CounterApi, _>(left, 11, Add(1)).await, Ok(5));
     binding.sleep(idle * 10).await;
@@ -121,7 +121,7 @@ pub async fn calls_leave_a_hung_holder_once_its_location_lapsed<H: Harness>(bind
         tuning,
         (None, None, None, None, None),
     );
-    let left = Client::new(silo);
+    let left = &Client::new(silo);
     advertised(&binding, left).await;
     let key = 83;
     claim_as(left, RIGHT, key).await;
@@ -167,7 +167,7 @@ pub async fn frames_forwarded_too_often_are_reported<H: Harness>(binding: H::Bin
     let config = ClusterConfig::builder().max_forwards(0).build();
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, Some(idle), config);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(right, 11, Add(4)).await, Ok(4));
     assert_eq!(ask::<_, CounterApi, _>(left, 11, Add(1)).await, Ok(5));
     binding.sleep(idle * 10).await;
@@ -184,7 +184,7 @@ pub async fn frames_forwarded_too_often_are_reported<H: Harness>(binding: H::Bin
 /// What the suite's directory answers a claim of counter `key` made as
 /// `holder`.
 pub(crate) async fn claims_as<B: Binding>(
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     holder: KitPeer,
     key: u32,
 ) -> Result<Result<(), Claimed<KitPeer>>, CallError> {
@@ -193,7 +193,7 @@ pub(crate) async fn claims_as<B: Binding>(
 
 /// [`claims_as`], of the grain of `interface` with `key`.
 pub(crate) async fn claims_of<B: Binding>(
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     holder: KitPeer,
     interface: Fingerprint,
     key: u32,
@@ -209,7 +209,7 @@ pub(crate) async fn claims_of<B: Binding>(
 }
 
 /// Claim counter `key` in the suite's directory as `holder`.
-pub(crate) async fn claim_as<B: Binding>(client: Client<Kit<B>>, holder: KitPeer, key: u32) {
+pub(crate) async fn claim_as<B: Binding>(client: &Client<Kit<B>>, holder: KitPeer, key: u32) {
     assert_eq!(claims_as(client, holder, key).await, Ok(Ok(())));
 }
 
@@ -217,7 +217,7 @@ pub(crate) async fn claim_as<B: Binding>(client: Client<Kit<B>>, holder: KitPeer
 /// comes back as a message to the caller.
 pub async fn outcomes_cross_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(left, 21, Add(1)).await, Ok(1));
     assert_eq!(ask::<_, CounterApi, _>(right, 22, Add(5)).await, Ok(5));
     assert_eq!(
@@ -239,7 +239,7 @@ pub async fn calls_into_grains_that_cannot_start_elsewhere_are_refused<H: Harnes
     binding: H::Binding,
 ) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(left, 23, Add(1)).await, Ok(1));
     claim_as(right, RIGHT, UNREADABLE).await;
     assert_eq!(
@@ -259,8 +259,8 @@ pub async fn calls_into_grains_that_cannot_start_elsewhere_are_refused<H: Harnes
 /// silo reaches the grain it is for on another silo.
 pub async fn outcomes_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (mut left, right) = (Client::new(left), Client::new(right));
-    assert_eq!(ask::<_, CounterApi, _>(left, 25, Add(3)).await, Ok(3));
+    let (mut left, right) = (Client::new(left), &Client::new(right));
+    assert_eq!(ask::<_, CounterApi, _>(&left, 25, Add(3)).await, Ok(3));
     assert_eq!(ask::<_, CounterApi, _>(right, 26, Add(1)).await, Ok(1));
     let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut left,
@@ -279,5 +279,5 @@ pub async fn outcomes_reach_grains_on_other_silos<H: Harness>(binding: H::Bindin
         "{:?}",
         ask::<_, CounterApi, _>(right, 26, LastReport).await
     );
-    assert_eq!(ask::<_, CounterApi, _>(left, 26, Activations).await, Ok(1));
+    assert_eq!(ask::<_, CounterApi, _>(&left, 26, Activations).await, Ok(1));
 }

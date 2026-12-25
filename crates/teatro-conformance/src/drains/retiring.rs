@@ -80,7 +80,7 @@ pub async fn requests_queued_as_a_drain_ends_are_handed_on_before_it_returns<H: 
     let ((left, right, running), sever, deciding) =
         hooked_cluster_steered::<H>(binding.clone(), config, Some(steer), hold);
     let scenario = async {
-        let (left, right) = (Client::new(left), Client::new(right));
+        let (left, right) = (&Client::new(left), &Client::new(right));
         advertised(&binding, left).await;
         let (key, elsewhere) = (95, 47);
         assert_eq!(count(left, key).await, Ok(0));
@@ -141,7 +141,7 @@ pub async fn writes_behind_a_failed_save_are_answered_before_the_drain_returns<H
         tuning,
         None,
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = async {
         advertised(&binding, left).await;
         assert_eq!(count(right, CONFLICTING).await, Ok(0));
@@ -195,7 +195,7 @@ pub async fn replies_of_the_last_turns_leave_before_a_second_drain_returns<H: Ha
 ) {
     let ((left, right, running), sever, deciding) =
         severable_cluster::<H>(binding.clone(), Cut::Refusing);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = async {
         advertised(&binding, left).await;
         let key = 85;
@@ -230,7 +230,7 @@ pub async fn drains_return_once_their_waiting_senders_are_answered<H: Harness>(
 ) {
     let ((left, right, running), sever, deciding) =
         severable_cluster::<H>(binding.clone(), Cut::Refusing);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let deciding = pin!(deciding);
     let scenario = pin!(async {
         advertised(&binding, left).await;
@@ -282,7 +282,7 @@ pub async fn last_turns_sending_to_their_own_grain_reach_its_next_activation<H: 
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let key = 50;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
@@ -323,7 +323,7 @@ pub async fn silo_only_requests_to_a_grain_retiring_from_a_draining_silo_come_ba
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let key = 54;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
@@ -366,7 +366,7 @@ pub async fn outcomes_for_a_grain_retiring_from_a_draining_silo_reach_its_next_a
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let (key, other) = (55, 56);
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
@@ -407,7 +407,7 @@ pub async fn outcomes_for_a_retiring_grain_leave_before_the_drain_returns<H: Har
 ) {
     let ((left, right, running), sever, deciding) =
         severable_cluster::<H>(binding.clone(), Cut::Refusing);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = pin!(async {
         advertised(&binding, left).await;
         let (key, other) = (57, 58);
@@ -453,7 +453,7 @@ pub async fn drains_wait_for_outcomes_sent_on_for_a_retiring_grain<H: Harness>(
 ) {
     let ((left, right, running), sever, deciding) =
         severable_cluster::<H>(binding.clone(), Cut::Silent);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = async {
         advertised(&binding, left).await;
         let (key, other) = (93, 94);

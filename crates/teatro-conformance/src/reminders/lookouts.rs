@@ -130,7 +130,9 @@ where
                 break;
             }
             let id = GrainId::<StoreApi<G>>::new(GrainId::new(key));
-            let loaded = Client::new(cx.silo()).request_local(&id, Load::new()).await;
+            let loaded = Client::new(cx.share_silo())
+                .request_local(&id, Load::new())
+                .await;
             let loaded = loaded.map_err(|_undelivered| NoReply)?.reply().await;
             // A store leaves out what it cannot read.
             if let Ok(Some((grain, _))) = loaded {
@@ -622,7 +624,8 @@ fn crammed<B: Binding + SpawnLocal>(
     let hand = || {
         let idle: LocalTask = alloc::boxed::Box::pin(ready(()));
         let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
-        let handing = Client::new(silo).post_local(&spawner, Spawn(idle));
+        let client = Client::new(silo);
+        let handing = client.post_local(&spawner, Spawn(idle));
         handing.now_or_never().is_some_and(|handed| handed.is_ok())
     };
     assert!(hand(), "the spawner had no room for a task");
@@ -864,7 +867,7 @@ pub async fn silos_looking_through_one_store_fire_a_reminder_once<H: ReminderHar
     let config = ClusterConfig::default();
     let (left, right, _running) =
         tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let due = SETTLED * 4;
     let armed = binding.now();
@@ -907,7 +910,7 @@ pub async fn silos_that_cannot_host_the_grains_do_not_look<H: ReminderHarness>(
     let config = ClusterConfig::default();
     let (left, right, _running) =
         tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let looks = eventually(&binding, || async { clock_slots(right).await == Ok(1) });
     assert!(looks.await, "the silo that hosts the grains does not look");
@@ -935,7 +938,7 @@ pub async fn drains_do_not_wait_for_the_grains_a_look_woke<H: ReminderHarness>(
     };
     let config = ClusterConfig::default();
     let gates = (None, None, None, None, None);
-    let (right, _right_running, late) =
+    let (ref right, _right_running, late) =
         gated_lone_silo::<H>(binding.clone(), tuning, config, gates, Some(steer));
     advertised(&binding, right).await;
     time(right, 285, "beat", adding(ONCE / 2, None, 1)).await;

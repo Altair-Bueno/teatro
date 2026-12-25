@@ -53,7 +53,7 @@ use crate::wired_cluster;
 /// mailbox of the subscriber stayed full.
 pub async fn lone_silos_hear_of_items_they_give_up<B: Binding + SpawnLocal>(binding: B) {
     let (silo, mut hearing) = lone_hearing(binding);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let listen = Listen { stream: 30 };
     assert_eq!(
         ask::<B, CounterApi, _>(client, HELD, listen).await,
@@ -72,11 +72,11 @@ pub async fn lone_silos_hear_of_items_they_give_up<B: Binding + SpawnLocal>(bind
 
 /// Have `client`'s counter `other` call counter [`HELD`] for its outcome,
 /// while [`HELD`] is too busy to take it.
-pub(crate) async fn call_for_a_busy_counter<B: Binding + SpawnLocal>(client: Client<Kit<B>>) {
+pub(crate) async fn call_for_a_busy_counter<B: Binding + SpawnLocal>(client: &Client<Kit<B>>) {
     let other = 7;
     assert_eq!(count(client, other).await, Ok(0));
     fill_up(client).await;
-    let mut from = client;
+    let mut from = client.clone();
     let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from,
         &GrainId::new(other),
@@ -105,7 +105,7 @@ pub async fn lone_silos_hear_of_outcomes_a_full_grain_did_not_take<B: Binding + 
     binding: B,
 ) {
     let (silo, mut hearing) = lone_hearing(binding);
-    call_for_a_busy_counter(Client::new(silo)).await;
+    call_for_a_busy_counter(&Client::new(silo)).await;
     assert_outcome_dropped(&told(silo.binding(), &mut hearing).await);
 }
 
@@ -129,7 +129,7 @@ pub async fn silos_hear_of_outcomes_a_full_grain_did_not_take<H: Harness>(bindin
         (None, (None, None), None, None, None),
         (None, Some(Ear::Told(ear)), |_| {}),
     );
-    let client = Client::new(right);
+    let client = &Client::new(right);
     advertised(&binding, client).await;
     call_for_a_busy_counter(client).await;
     assert_outcome_dropped(&told::<H::Binding>(&binding, &mut hearing).await);
@@ -138,7 +138,7 @@ pub async fn silos_hear_of_outcomes_a_full_grain_did_not_take<H: Harness>(bindin
 /// A silo tells of a one-way message that expired behind a long turn.
 pub async fn lone_silos_hear_of_messages_that_expired<B: Binding + SpawnLocal>(binding: B) {
     let (silo, mut hearing) = lone_hearing(binding);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let counter = GrainId::<CounterApi>::new(3);
     let busy = Busy {
         duration: RESPONSE_TIMEOUT,
@@ -159,7 +159,7 @@ pub async fn lone_silos_hear_of_messages_that_expired<B: Binding + SpawnLocal>(b
 /// and not of one whose caller hears it was refused.
 pub async fn lone_silos_hear_of_writes_to_stateless_grains<B: Binding + SpawnLocal>(binding: B) {
     let (silo, mut hearing) = lone_hearing(binding);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let called = ask::<B, WorkerApi, _>(client, 1, Mutate).await;
     assert_eq!(called, Err(CallError::Refused(Refusal::Other)));
     assert!(<B::Channels as Channels>::try_recv(&mut hearing).is_none());
@@ -199,12 +199,12 @@ pub async fn silos_hear_of_outcomes_they_cannot_encode<H: Harness>(binding: H::B
         (None, (None, None), None, None, None),
         (None, Some(Ear::Told(ear)), |_| {}),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let (asker, adder) = (8, 9);
     assert_eq!(count(left, asker).await, Ok(0));
     assert_eq!(count(right, adder).await, Ok(0));
-    let mut from = right;
+    let mut from = right.clone();
     let called = CallInto::<CounterApi, Add, CounterApi, Reported>::call_into(
         &mut from,
         &GrainId::new(adder),

@@ -100,7 +100,7 @@ impl<B: Binding + SpawnLocal> SpawnLocal for Refusing<B> {
 /// grain once.
 pub async fn messages_outlast_activations_that_idle_out<H: Harness>(binding: H::Binding) {
     let silo = Kit::start(binding.clone(), Some(IDLE));
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let counter = GrainId::<CounterApi>::new(1);
     let mut post = pin!(client.post_local(&counter, Add(1)));
     let mut posted = Poll::Pending;
@@ -142,7 +142,7 @@ pub async fn grains_that_never_start_refuse_after_every_attempt<H: Harness>(bind
     for idle in [None, Some(RESPONSE_TIMEOUT * 100)] {
         let (refusing, mut refusals) = Refusing::new(binding.clone());
         let silo = Kit::start(refusing, idle);
-        let client = Client::new(silo);
+        let client = &Client::new(silo);
         let counter = GrainId::<CounterApi>::new(1);
         let mut post = pin!(client.post_local(&counter, Add(1)));
         for _activation in 0..silo.config().resolve_attempts.get() {

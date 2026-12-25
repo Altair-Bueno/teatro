@@ -150,7 +150,7 @@ pub async fn replies_of_the_last_turns_leave_before_the_drain_returns<H: Harness
 ) {
     let ((left, right, running), sever, deciding) =
         severable_cluster::<H>(binding.clone(), Cut::Refusing);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = pin!(async {
         advertised(&binding, left).await;
         let key = 53;
@@ -206,7 +206,7 @@ pub async fn replies_of_the_last_reads_leave_before_the_drain_returns<H: Harness
 ) {
     let ((left, right, running), sever, deciding) =
         severable_cluster::<H>(binding.clone(), Cut::Refusing);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = async {
         advertised(&binding, left).await;
         let key = 80;
@@ -241,7 +241,7 @@ pub async fn failures_of_the_last_turns_leave_before_the_drain_returns<H: Harnes
 ) {
     let ((left, right, running), sever, deciding) =
         severable_cluster::<H>(binding.clone(), Cut::Refusing);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = async {
         advertised(&binding, left).await;
         let failing = 81;
@@ -293,7 +293,7 @@ pub async fn outcomes_of_the_last_turns_leave_before_the_drain_returns<H: Harnes
 ) {
     let ((left, right, running), sever, deciding) =
         severable_cluster::<H>(binding.clone(), Cut::Refusing);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = async {
         advertised(&binding, left).await;
         let (key, other) = (82, 83);
@@ -331,7 +331,7 @@ pub async fn outcomes_between_drained_grains_leave_before_the_drain_returns<H: H
 ) {
     let ((left, right, running), sever, deciding) =
         severable_cluster::<H>(binding.clone(), Cut::Refusing);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = async {
         advertised(&binding, left).await;
         let (key, other) = (86, 87);
@@ -373,7 +373,7 @@ pub async fn replies_of_activations_fenced_before_a_drain_leave_before_it_return
         .build();
     let ((left, right, running), sever, deciding) =
         severable_cluster_with::<H>(binding.clone(), Cut::Refusing, config, Tuning::LOOSE, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = async {
         advertised(&binding, left).await;
         let key = 88;
@@ -416,7 +416,7 @@ pub(crate) async fn drained_over_a_cut_link<H: Harness>(
     window: Option<Duration>,
 ) -> (Drained, Duration) {
     let ((left, right, running), sever, deciding) = severable_cluster::<H>(binding.clone(), cut);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let (ended, mut end) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
     let scenario = async {
         advertised(&binding, left).await;
@@ -516,7 +516,7 @@ pub async fn drains_report_replies_their_link_refused<H: Harness>(binding: H::Bi
 pub async fn drains_report_outcomes_their_link_refused<H: Harness>(binding: H::Binding) {
     let ((left, right, running), sever, deciding) =
         severable_cluster::<H>(binding.clone(), Cut::Refusing);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = async {
         advertised(&binding, left).await;
         let (key, other) = (89, 90);
@@ -543,7 +543,7 @@ pub async fn drains_report_outcomes_their_link_refused<H: Harness>(binding: H::B
 pub async fn drains_do_not_report_replies_lost_before_them<H: Harness>(binding: H::Binding) {
     let ((left, right, running), sever, deciding) =
         severable_cluster::<H>(binding.clone(), Cut::Refusing);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = async {
         advertised(&binding, left).await;
         let key = 91;
@@ -570,7 +570,7 @@ pub async fn replies_on_their_way_as_a_drain_begins_leave_before_it_returns<H: H
     let config = ClusterConfig::default();
     let (left, right, running) =
         steered_cluster::<H>(binding.clone(), roles, None, config, Tuning::LOOSE, gates);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let key = 92;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));

@@ -54,7 +54,7 @@ pub(crate) const REMINDER_PERIOD: Duration = Duration::from_millis(10);
 
 /// Ask the reminder `name` of counter `key`, on the silo of `client`, with
 /// `msg`.
-pub(crate) async fn time<B, M>(client: Client<Kit<B>>, key: u32, name: &'static str, msg: M)
+pub(crate) async fn time<B, M>(client: &Client<Kit<B>>, key: u32, name: &'static str, msg: M)
 where
     B: Binding + SpawnLocal,
     M: Message<Reply = ()>,
@@ -80,7 +80,7 @@ pub(crate) fn adding(
 /// A reminder set on one silo for a grain another silo holds delivers there.
 pub async fn reminders_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     time(left, 31, "once", adding(REMINDER_PERIOD, None, 3)).await;
     assert!(eventually(&binding, || async { count(right, 31).await == Ok(3) }).await);
@@ -92,7 +92,7 @@ pub async fn reminders_reach_grains_on_other_silos<H: Harness>(binding: H::Bindi
 pub async fn reminders_follow_their_grain_to_another_silo<H: Harness>(binding: H::Binding) {
     let idle = Duration::from_millis(20);
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, Some(idle));
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let armed = ask::<_, CounterApi, _>(left, 32, Arm { due: idle * 25 }).await;
     assert_eq!(armed, Ok(()));
     binding.sleep(idle * 10).await;
@@ -105,7 +105,7 @@ pub async fn reminders_follow_their_grain_to_another_silo<H: Harness>(binding: H
 /// another.
 pub async fn periodic_reminders_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     time(
         left,
@@ -126,7 +126,7 @@ pub async fn periodic_reminders_reach_grains_on_other_silos<H: Harness>(binding:
 /// to its grain no more, and one stopped before it is due never does.
 pub async fn stopped_reminders_stay_silent_across_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     time(
         left,
@@ -165,7 +165,7 @@ pub(crate) const RESTARTED: u32 = 1000;
 /// the deliveries already on their way from the one it replaced landed.
 pub(crate) async fn gained<B: Binding + SpawnLocal>(
     binding: &B,
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     key: u32,
     periods: u32,
 ) -> u32 {
@@ -192,7 +192,7 @@ pub(crate) async fn gained<B: Binding + SpawnLocal>(
 /// delivers from then on, once per period.
 pub async fn a_reminder_started_again_after_a_move_fires_once<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let beat = |n| adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), n);
     time(left, 36, "beat", beat(1)).await;
@@ -220,7 +220,7 @@ pub async fn a_reminder_started_again_after_a_move_fires_once<H: Harness>(bindin
 /// grain that moved between them, and delivers no more.
 pub async fn a_reminder_stopped_from_another_silo_stops<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     time(
         left,
@@ -250,7 +250,7 @@ pub async fn a_reminder_stopped_from_another_silo_stops<H: Harness>(binding: H::
 /// the first one's schedule wherever it ran: only the new schedule delivers.
 pub async fn a_reminder_started_again_replaces_the_schedule<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     time(
         left,
@@ -289,7 +289,7 @@ pub async fn a_reminder_started_again_after_its_silo_drained_fires_once<H: Harne
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let beat = |n| adding(REMINDER_PERIOD, Some(REMINDER_PERIOD), n);
     time(right, 39, "beat", beat(1)).await;
     assert!(
@@ -316,7 +316,7 @@ pub async fn a_reminder_started_again_after_its_silo_drained_fires_once<H: Harne
 /// The silo holding the claim of the reminder grain of counter `key`, as
 /// the suite's directory tells `client`.
 pub(crate) async fn reminders_held<B: Binding>(
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     key: u32,
 ) -> Option<KitPeer> {
     let holder = Holder {
@@ -328,7 +328,7 @@ pub(crate) async fn reminders_held<B: Binding>(
 
 /// Whether the reminder grains' store of the silo of `client` holds a table
 /// for counter `key`.
-pub(crate) async fn reminders_stored<B: Binding>(client: Client<Kit<B>>, key: u32) -> bool {
+pub(crate) async fn reminders_stored<B: Binding>(client: &Client<Kit<B>>, key: u32) -> bool {
     let table = GrainId::<StoreApi<Reminders<CounterApi, CounterMail>>>::new(GrainId::new(key));
     let loaded = match client.request_local(&table, Load::new()).await {
         Ok(awaiting) => awaiting.reply().await,
@@ -339,7 +339,7 @@ pub(crate) async fn reminders_stored<B: Binding>(client: Client<Kit<B>>, key: u3
 }
 
 /// How many grains the clock of the silo of `client` holds an entry for.
-pub(crate) async fn clock_slots<B: Binding>(client: Client<Kit<B>>) -> Result<usize, CallError> {
+pub(crate) async fn clock_slots<B: Binding>(client: &Client<Kit<B>>) -> Result<usize, CallError> {
     let clock = GrainId::<ClockApi<Local>>::new(());
     match client.request_local(&clock, Slots).await {
         Ok(awaiting) => awaiting.reply().await,
@@ -350,7 +350,7 @@ pub(crate) async fn clock_slots<B: Binding>(client: Client<Kit<B>>) -> Result<us
 /// Stop the reminder `name` of counter `key`, whose firing is on its way, so
 /// that a drain waits for no host of its reminder grain. Nothing else may be
 /// armed on the silo of `client`.
-pub(crate) async fn disarm<B>(binding: &B, client: Client<Kit<B>>, key: u32, name: &'static str)
+pub(crate) async fn disarm<B>(binding: &B, client: &Client<Kit<B>>, key: u32, name: &'static str)
 where
     B: Binding + SpawnLocal,
 {
@@ -361,7 +361,7 @@ where
 
 /// Check that nothing is left of the reminder grain of counter `key` on the
 /// silo of `client`: no claim, no stored table, and no clock entry.
-pub(crate) async fn reminders_gone<B: Binding>(binding: &B, client: Client<Kit<B>>, key: u32) {
+pub(crate) async fn reminders_gone<B: Binding>(binding: &B, client: &Client<Kit<B>>, key: u32) {
     assert!(
         eventually(binding, || async {
             reminders_held(client, key).await.is_none()
@@ -386,7 +386,7 @@ pub async fn stopped_reminders_leave_no_grain_no_claim_no_stored_value<H: Harnes
     binding: H::Binding,
 ) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     time(
         left,
@@ -416,7 +416,7 @@ pub async fn stopped_reminders_leave_no_grain_no_claim_no_stored_value<H: Harnes
 /// A one-shot reminder that fired leaves no reminder grain behind.
 pub async fn fired_one_shots_leave_nothing<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     time(left, 42, "once", adding(REMINDER_PERIOD, None, 3)).await;
     assert!(eventually(&binding, || async { count(right, 42).await == Ok(3) }).await);

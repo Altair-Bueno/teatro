@@ -77,9 +77,9 @@ async fn overtakes<H: Harness>(binding: H::Binding, kind: Kind) {
         Some(steer),
         Some(to_third),
     );
-    advertised(&binding, claiming).await;
+    advertised(&binding, &claiming).await;
     let (holding, running) = holding.join_draining();
-    let held = ask::<_, CounterApi, _>(holding, ANSWERED_LATE, Add(1)).await;
+    let held = ask::<_, CounterApi, _>(&holding, ANSWERED_LATE, Add(1)).await;
     assert_eq!(held, Ok(1));
 
     let overtaking = async {
@@ -98,7 +98,7 @@ async fn overtakes<H: Harness>(binding: H::Binding, kind: Kind) {
         binding.sleep(SETTLE).await;
         drop(release);
     };
-    let own = ask::<_, CounterApi, _>(claiming, ANSWERED_LATE, Add(OWN));
+    let own = ask::<_, CounterApi, _>(&claiming, ANSWERED_LATE, Add(OWN));
     let (own, ()) = in_time(&binding, "overtaking the answer", join(own, overtaking)).await;
     assert!(own.is_ok(), "{kind:?}: {own:?}");
     if let Kind::Call(id) = kind {
@@ -110,7 +110,7 @@ async fn overtakes<H: Harness>(binding: H::Binding, kind: Kind) {
         core::iter::from_fn(|| <H::Binding as Binding>::Channels::try_recv(&mut reports))
             .map(|undeliverable| undeliverable.loss)
             .collect();
-    let total = count(claiming, ANSWERED_LATE).await;
+    let total = count(&claiming, ANSWERED_LATE).await;
     assert_eq!((total, lost), (Ok(1 + OWN + 1), Vec::new()), "{kind:?}");
 }
 

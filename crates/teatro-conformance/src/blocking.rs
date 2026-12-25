@@ -125,7 +125,10 @@ impl<B: Binding + SpawnLocal> Quarry<B> {
 }
 
 /// The outcome of a call that has the digger `n` work out `n`.
-async fn dig<B: Binding + SpawnLocal>(client: Client<Quarry<B>>, n: u32) -> Result<u32, CallError> {
+async fn dig<B: Binding + SpawnLocal>(
+    client: &Client<Quarry<B>>,
+    n: u32,
+) -> Result<u32, CallError> {
     let digger = GrainId::<DiggerApi>::new(n);
     match client.request_local(&digger, Dig { n }).await {
         Ok(awaiting) => awaiting.reply().await,
@@ -144,14 +147,14 @@ fn lone(mailbox: Capacity) -> PoolConfig {
 /// Clients and grains get the value of their work, whatever its type.
 pub async fn blocking_work_gives_its_value<H: Harness>(binding: H::Binding) {
     let (mut client, _running) = Quarry::start(binding, lone(Capacity::Unbounded));
-    assert_eq!(dig(client, 7).await, Ok(7));
+    assert_eq!(dig(&client, 7).await, Ok(7));
     assert_eq!(client.blocking(|| "done").await, Ok("done"));
     assert_eq!(client.blocking(|| ()).await, Ok(()));
 }
 
 /// Work that finds the pool busy and its mailbox full waits for room.
 pub async fn blocking_work_beyond_the_pool_waits_its_turn<H: Harness>(binding: H::Binding) {
-    let (client, _running) = Quarry::start(binding, lone(Capacity::ONE));
+    let (ref client, _running) = Quarry::start(binding, lone(Capacity::ONE));
     let dug = join_all((0..8).map(|n| dig(client, n))).await;
     assert_eq!(dug, (0..8).map(Ok).collect::<Vec<_>>());
 }
@@ -161,7 +164,7 @@ pub async fn blocking_work_beyond_the_pool_waits_its_turn<H: Harness>(binding: H
 pub async fn blocking_work_goes_on_while_its_silo_drains<H: Harness>(binding: H::Binding) {
     let (client, running) = Quarry::start(binding, lone(Capacity::ONE));
     let digs = join_all((0..4).map(|n| {
-        let mut client = client;
+        let mut client = client.clone();
         async move { client.blocking(move || n).await }
     }));
     let drain = async { Ok::<_, NotStarted>(running?.drain(DrainConfig::default()).await) };

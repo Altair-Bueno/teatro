@@ -175,7 +175,7 @@ teatro_silo::routes!(impl<B: Binding> Panel<B> {
 /// every save its store is asked for, of every answer its caller gets, and
 /// that the process [went on](WENT_ON), if it did.
 pub async fn a_panicking_write_turn<H: Harness>(binding: H::Binding, tell: Tell) {
-    async fn ask<B, M>(client: Client<Panel<B>>, msg: M) -> Result<u32, CallError>
+    async fn ask<B, M>(client: &Client<Panel<B>>, msg: M) -> Result<u32, CallError>
     where
         B: Binding,
         M: Message<Reply = u32>,
@@ -203,7 +203,7 @@ pub async fn a_panicking_write_turn<H: Harness>(binding: H::Binding, tell: Tell)
         ),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     tell(format_args!("charged {:?}", ask(client, Charge).await));
     tell(format_args!("blew {:?}", ask(client, Blow).await));
     tell(format_args!("{WENT_ON}"));

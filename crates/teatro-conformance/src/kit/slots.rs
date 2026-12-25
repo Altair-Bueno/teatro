@@ -107,7 +107,7 @@ where
             return Ok(Err(Refused));
         }
         if self.queue.is_none() {
-            let silo = cx.silo();
+            let silo = cx.share_silo();
             let (queue, queued) = B::Channels::channel(Capacity::Unbounded);
             let (from, peers) = (self.link.me, self.link.peers.clone());
             let pumping: LocalTask = Box::pin(pump(silo, from, peers, self.slots, queued));
@@ -228,7 +228,7 @@ async fn settle<B, S>(
     B: Binding + SpawnLocal,
     S: Silo<Binding = B, Cluster: Cluster<Buffer = Vec<u8>, Peer = KitPeer>>,
 {
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     match answered {
         Ok(reply) => client.settle_answered_local(to, frame, *reply).await,
         Err(fate) => client.settle_local(to, frame, fate, elapsed).await,

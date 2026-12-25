@@ -39,7 +39,7 @@ use crate::count;
 /// One-way messages reach their target.
 pub async fn one_way_messages_arrive<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Poke { other: 2 }).await,
         Ok(())
@@ -52,7 +52,7 @@ pub async fn one_way_messages_arrive<B: Binding + SpawnLocal>(binding: B) {
 /// from outside any grain and from a turn.
 pub async fn references_reach_their_grain<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let mut counter = client.grain::<CounterApi>(1_u32);
     assert_eq!(counter.add(Add(2)).await, Ok(2), "the call");
     let requested = match counter.request(Add(3)).await {
@@ -77,7 +77,7 @@ pub async fn references_reach_their_grain<B: Binding + SpawnLocal>(binding: B) {
 /// A call through a reference that teatro takes no charge of ends with the
 /// error it was handed back with, in a turn too.
 pub async fn references_report_calls_handed_back<B: Binding + SpawnLocal>(binding: B) {
-    let client = Client::new(Kit::start(binding, None));
+    let client = &Client::new(Kit::start(binding, None));
     let mut nobody = client.grain::<NobodyApi>(1_u32);
     assert_eq!(
         nobody.get(Get).await,
@@ -102,7 +102,7 @@ pub async fn references_report_calls_handed_back<B: Binding + SpawnLocal>(bindin
 /// does its failure.
 pub async fn outcomes_arrive_as_messages<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     assert_eq!(ask::<B, CounterApi, _>(client, 2, Add(4)).await, Ok(4));
     assert_eq!(
         ask::<B, CounterApi, _>(client, 1, Survey { other: 2 }).await,
@@ -125,7 +125,7 @@ pub async fn outcomes_arrive_as_messages<B: Binding + SpawnLocal>(binding: B) {
 }
 
 /// Publish `item` on stream `stream` of [`Ticks`] through `client`.
-pub(crate) async fn tick<B: Binding>(client: Client<Kit<B>>, stream: u32, item: u32) {
+pub(crate) async fn tick<B: Binding>(client: &Client<Kit<B>>, stream: u32, item: u32) {
     let published = match client
         .request_local(&GrainId::<TopicApi<Ticks>>::new(stream), Publish(item))
         .await
@@ -139,7 +139,7 @@ pub(crate) async fn tick<B: Binding>(client: Client<Kit<B>>, stream: u32, item: 
 /// A stateless worker answers reads, awaiting other grains, and refuses
 /// writes.
 pub async fn stateless_workers_only_read<B: Binding + SpawnLocal>(binding: B) {
-    let client = Client::new(Kit::start(binding, None));
+    let client = &Client::new(Kit::start(binding, None));
     assert_eq!(ask::<B, CounterApi, _>(client, 3, Add(9)).await, Ok(9));
     assert_eq!(ask::<B, WorkerApi, _>(client, 3, Total).await, Ok(9));
     assert_eq!(
@@ -150,7 +150,7 @@ pub async fn stateless_workers_only_read<B: Binding + SpawnLocal>(binding: B) {
 
 /// A grain placed next to a capability reaches the one sharing its key.
 pub async fn colocated_capabilities_share_the_key<B: Binding + SpawnLocal>(binding: B) {
-    let client = Client::new(Kit::start(binding, None));
+    let client = &Client::new(Kit::start(binding, None));
     assert_eq!(
         ask::<B, MeterApi, _>(client, BUS, Measure).await,
         Ok(BUS * 10)
@@ -160,7 +160,7 @@ pub async fn colocated_capabilities_share_the_key<B: Binding + SpawnLocal>(bindi
 /// A grain placed next to a capability the silo does not pin for its key is
 /// never activated here: its messages are handed back.
 pub async fn grains_are_only_activated_where_placement_allows<B: Binding + SpawnLocal>(binding: B) {
-    let client = Client::new(Kit::start(binding, None));
+    let client = &Client::new(Kit::start(binding, None));
     let undelivered = client
         .post_local(&GrainId::<MeterApi>::new(BUS + 1), Measure)
         .await;
@@ -169,7 +169,7 @@ pub async fn grains_are_only_activated_where_placement_allows<B: Binding + Spawn
 
 /// A message for an interface nobody hosts is handed back.
 pub async fn unhosted_interfaces_hand_messages_back<B: Binding + SpawnLocal>(binding: B) {
-    let client = Client::new(Kit::start(binding, None));
+    let client = &Client::new(Kit::start(binding, None));
     let undelivered = client.post_local(&GrainId::<NobodyApi>::new(1), Get).await;
     assert_eq!(undelivered.map_err(Undelivered::into_message), Err(Get));
 }
@@ -181,7 +181,7 @@ pub async fn retiring_activations_lose_no_requests<B: Binding + SpawnLocal>(bind
     const BURST: u32 = 5;
     const ROUNDS: u32 = 20;
     let silo = Kit::start(binding, Some(Duration::from_millis(5)));
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     for round in 0..ROUNDS {
         let burst = join_all((0..BURST).map(|_| ask::<B, CounterApi, _>(client, 1, Add(1))));
         for reply in burst.await {

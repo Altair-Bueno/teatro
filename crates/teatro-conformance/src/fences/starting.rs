@@ -70,7 +70,7 @@ use crate::stored;
 /// lapsed.
 pub async fn leftovers_reach_the_next_activation_on_another_silo<H: Harness>(binding: H::Binding) {
     let ((l, silo, _running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let (left, right) = (Client::new(l), Client::new(silo));
+    let (left, right) = (&Client::new(l), &Client::new(silo));
     advertised(&binding, left).await;
     let held = GrainId::<CounterApi>::new(HELD);
     let plod = Plod {
@@ -133,7 +133,7 @@ pub async fn leftovers_reach_the_next_activation_on_another_silo<H: Harness>(bin
 /// undelivered hooks hear of a one-way message.
 pub async fn leftovers_given_up_while_cut_off_are_reported<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let (left, right) = (Client::new(left), Client::new(silo));
+    let (left, right) = (&Client::new(left), &Client::new(silo));
     advertised(&binding, left).await;
     let held = GrainId::<CounterApi>::new(HELD);
     let plod = Plod {
@@ -179,7 +179,7 @@ pub async fn senders_wait_out_the_fence_of_the_silo_holding_their_grain<H: Harne
         .build();
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 12, Add(1)).await, Ok(1));
     assert_eq!(count(left, 12).await, Ok(1));
@@ -279,7 +279,7 @@ pub(crate) async fn succession<H: Harness>(
     let roles = (Role::Host, Role::Host);
     let (left, right, running) =
         steered_cluster::<H>(binding.clone(), roles, Some(IDLE), config, tuning, gates);
-    advertised(&binding, Client::new(left)).await;
+    advertised(&binding, &Client::new(left)).await;
     Succession {
         left,
         right,
@@ -328,7 +328,7 @@ impl<B: Binding + SpawnLocal> Succession<B> {
     /// store.
     async fn retire_held(&mut self) {
         assert_eq!(
-            ask::<_, CounterApi, _>(Client::new(self.right), HELD, Note { n: 1 }).await,
+            ask::<_, CounterApi, _>(&Client::new(self.right), HELD, Note { n: 1 }).await,
             Ok(1)
         );
         assert_eq!(
@@ -372,7 +372,7 @@ pub(crate) async fn started_while_fenced<H: Harness>(
     };
     let capacities = (spawner, Capacity::Unbounded);
     let mut succession = succession::<H>(binding.clone(), capacities).await;
-    let (left, right) = (Client::new(succession.left), Client::new(succession.right));
+    let (ref left, ref right) = (Client::new(succession.left), Client::new(succession.right));
     succession.retire_held().await;
     if !lifted {
         assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
@@ -460,7 +460,7 @@ pub(crate) async fn fenced_while_the_activator_waits<H: Harness>(
     };
     let mut succession = succession::<H>(binding.clone(), capacities).await;
     let silo = succession.right;
-    let right = Client::new(silo);
+    let right = &Client::new(silo);
     assert_eq!(
         ask::<_, CounterApi, _>(right, QUEUEING, Add(1)).await,
         Ok(1)
@@ -481,12 +481,14 @@ pub(crate) async fn fenced_while_the_activator_waits<H: Harness>(
     let waiting: LocalTask = if spawning {
         succession.retire_held().await;
         succession.hold_the_spawner().await;
+        let client = right.clone();
         Box::pin(async move {
-            let _held = ask::<_, CounterApi, _>(right, HELD, Add(1)).await;
+            let _held = ask::<_, CounterApi, _>(&client, HELD, Add(1)).await;
         })
     } else {
         let (mut claiming, claimed) =
             core::mem::replace(&mut succession.claims, closed_gate::<H::Binding>());
+        let (client, jamming) = (right.clone(), right.clone());
         let jammed = async move {
             assert_eq!(
                 <H::Binding as Binding>::Channels::recv(&mut claiming).await,
@@ -494,12 +496,12 @@ pub(crate) async fn fenced_while_the_activator_waits<H: Harness>(
                 "the claim never reached the directory"
             );
             let locate = || Locate::new(Fingerprint::interface::<CounterApi>(), 1, counter_key(0));
-            while posted_at_once::<_, DirectoryApi<Vec<u8>, KitPeer>, _>(right, (), locate()) {}
-            let _unclaimed = ask::<_, CounterApi, _>(right, UNCLAIMED, Add(1)).await;
+            while posted_at_once::<_, DirectoryApi<Vec<u8>, KitPeer>, _>(&jamming, (), locate()) {}
+            let _unclaimed = ask::<_, CounterApi, _>(&jamming, UNCLAIMED, Add(1)).await;
         };
         unjam = Some(claimed);
         Box::pin(async move {
-            let _claimed = join(ask::<_, CounterApi, _>(right, CLAIMED, Add(1)), jammed).await;
+            let _claimed = join(ask::<_, CounterApi, _>(&client, CLAIMED, Add(1)), jammed).await;
         })
     };
     let fencer = succession.running.fencer();

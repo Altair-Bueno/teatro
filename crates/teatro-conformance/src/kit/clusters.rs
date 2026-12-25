@@ -123,7 +123,7 @@ pub(crate) fn lost<B: Binding + SpawnLocal>(
     };
     let full = undeliverable.loss == Loss::Full;
     let counted: LocalTask = Box::pin(async move {
-        let client = Client::new(silo);
+        let client = &Client::new(silo);
         if full {
             let _uncounted = client
                 .post_local(&GrainId::<TallyApi>::new(FULL), Bump)
@@ -521,8 +521,8 @@ pub async fn silos_join_with<H: Harness>(
     let roles = (Role::Host, Role::Remote);
     let (left, right, _running) =
         tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
-    advertised(&binding, Client::new(left)).await;
-    assert_eq!(count(Client::new(right), 1).await, Ok(0));
+    advertised(&binding, &Client::new(left)).await;
+    assert_eq!(count(&Client::new(right), 1).await, Ok(0));
 }
 
 /// The counter whose messages take the places to [`RIGHT`], which hosts it.
@@ -574,10 +574,10 @@ pub(crate) fn laned_cluster<H: Harness>(
         (None, None, |_| {}),
     )
     .0;
-    let from = Client::new(if from_right { pair.1 } else { pair.0 });
+    let from = &Client::new(if from_right { pair.1 } else { pair.0 });
     let lanes = Lanes {
         binding,
-        from,
+        from: from.clone(),
         holding,
         others: Vec::new(),
     };
@@ -628,7 +628,8 @@ impl<B: Binding + SpawnLocal> Lanes<B> {
     pub(crate) async fn board(&mut self, key: u32, patience: Duration) -> Option<KitDecision<B>> {
         let timeout = self.binding.sleep(patience);
         let grain = GrainId::<CounterApi>::new(key);
-        let posting = self.from.post_local(&grain, Add(1));
+        let from = self.from.clone();
+        let posting = from.post_local(&grain, Add(1));
         let boarding = pin!(async {
             match select(pin!(self.reached(key)), pin!(posting)).await {
                 Either::Left((held, _)) => Some(held),
@@ -690,7 +691,7 @@ pub(crate) async fn ended_within<B: Binding, F: Future>(
 
 /// Wait until the directory knows a silo that may host counters, and their
 /// reminder grains.
-pub(crate) async fn advertised<B: Binding + SpawnLocal>(binding: &B, client: Client<Kit<B>>) {
+pub(crate) async fn advertised<B: Binding + SpawnLocal>(binding: &B, client: &Client<Kit<B>>) {
     for interface in [
         Fingerprint::interface::<CounterApi>(),
         Fingerprint::interface::<CounterReminders>(),
@@ -703,7 +704,7 @@ pub(crate) async fn advertised<B: Binding + SpawnLocal>(binding: &B, client: Cli
 /// Whether the directory knows a silo that may host the grain `key` of
 /// `interface`.
 pub(crate) async fn hosted<B: Binding>(
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     interface: Fingerprint,
     key: u32,
 ) -> bool {

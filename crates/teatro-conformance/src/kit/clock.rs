@@ -92,7 +92,8 @@ impl<B: Binding> Pinned for ListClock<B> {}
 /// Have the spawner of `silo` run `task`, without waiting for room.
 fn spawn<B: Binding>(silo: &'static Kit<B>, task: LocalTask) -> Result<(), ClockFull> {
     let spawner = GrainId::<SpawnApi<LocalTask>>::new(());
-    let handing = Client::new(silo).post_local(&spawner, Spawn(task));
+    let client = Client::new(silo);
+    let handing = client.post_local(&spawner, Spawn(task));
     match handing.now_or_never() {
         Some(Ok(())) => Ok(()),
         Some(Err(_)) | None => Err(ClockFull),
@@ -275,7 +276,7 @@ duplicate! {
             msg: message,
             cx: &mut Turn<B>,
         ) -> impl Future<Output = Result<(), NoReply>> {
-            self.takes(msg, cx.silo());
+            self.takes(msg, cx.share_silo());
             ready(Ok(()))
         }
     }
@@ -294,7 +295,7 @@ duplicate! {
             msg: message,
             cx: &mut Turn<B>,
         ) -> impl Future<Output = Result<answer, NoReply>> {
-            ready(Ok(self.answers(msg, cx.silo())))
+            ready(Ok(self.answers(msg, cx.share_silo())))
         }
     }
 }

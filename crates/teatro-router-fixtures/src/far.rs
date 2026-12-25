@@ -401,8 +401,9 @@ impl Outsider {
         M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
         CounterApi: Accepts<M> + Decodes<M>,
     {
-        let called = Client::new(self.silo).request(&GrainId::<CounterApi>::new(key), msg);
+        let client = Client::new(self.silo);
         async move {
+            let called = client.request(&GrainId::<CounterApi>::new(key), msg);
             let awaiting = called.await.map_err(|undelivered| undelivered.error())?;
             awaiting.reply().await
         }
@@ -418,8 +419,9 @@ impl Outsider {
     /// Have its grain add `n` to `counter`, and wait for the outcome it hears.
     pub async fn call_into(&mut self, counter: u32, n: u32) -> Result<u32, CallError> {
         let asker = GrainId::<AskerApi>::new(1);
-        let ask = Client::new(self.silo).request(&asker, Ask { counter, n });
-        assert_eq!(ask.await.unwrap().reply().await, Ok(()));
+        let client = &Client::new(self.silo);
+        let ask = client.request(&asker, Ask { counter, n }).await;
+        assert_eq!(ask.unwrap().reply().await, Ok(()));
         let told = tokio::time::timeout(DEADLINE * 2, self.told.recv()).await;
         let (from, count) = told.unwrap().unwrap();
         assert_eq!(from, counter);

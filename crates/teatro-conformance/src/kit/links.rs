@@ -282,7 +282,7 @@ duplicate! {
         ) -> impl Future<Output = bool> {
             let started = silo.binding().now();
             let settled = Box::pin(async move {
-                let client = Client::new(silo);
+                let client = &Client::new(silo);
                 match kit_answered::<S::Binding>(answer).await {
                     Ok(reply) => client.answered_method(to, kept, *reply).await,
                     Err(fate) => {
@@ -307,7 +307,7 @@ where
         Transmit(frame): Transmit<Vec<u8>, KitPeer>,
         cx: &mut Cx<S, LinkApi<Vec<u8>, KitPeer>>,
     ) -> impl Future<Output = Result<Result<(), Refused>, Infallible>> {
-        let silo = cx.silo();
+        let silo = cx.share_silo();
         let to = *cx.id().key();
         let from = self.me;
         let wire = self

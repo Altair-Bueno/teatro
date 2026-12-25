@@ -107,9 +107,9 @@ pub(crate) async fn narrow<H: Harness>(
         config,
         mailbox,
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
-    (left, right)
+    (left.clone(), right.clone())
 }
 
 /// One-way messages to a slow grain on another silo make their sender wait
@@ -121,7 +121,7 @@ pub async fn remote_senders_wait_for_slow_grains<H: Harness>(binding: H::Binding
     const MAILBOX: usize = 2;
     const IN_FLIGHT: usize = 2;
     let plod = Duration::from_millis(10);
-    let (left, right) = narrow::<H>(
+    let (left, ref right) = narrow::<H>(
         binding.clone(),
         NonZeroUsize::new(MAILBOX).unwrap_or(NonZeroUsize::MIN),
         NonZeroUsize::new(IN_FLIGHT).unwrap_or(NonZeroUsize::MIN),
@@ -161,7 +161,8 @@ pub async fn remote_senders_wait_for_slow_grains<H: Harness>(binding: H::Binding
 /// hook counts that report with a message to the busy silo, which may itself
 /// find no place, so at least one refusal is counted.
 pub async fn remote_grains_that_stay_busy_hand_messages_back<H: Harness>(binding: H::Binding) {
-    let (left, right) = narrow::<H>(binding.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN).await;
+    let (left, ref right) =
+        narrow::<H>(binding.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN).await;
     let counter = GrainId::<CounterApi>::new(52);
     let busy = Plod {
         duration: RESPONSE_TIMEOUT * 4,
@@ -210,8 +211,8 @@ pub async fn remote_grains_that_stay_busy_hand_messages_back<H: Harness>(binding
 pub async fn places_are_kept_per_peer_and_come_back_when_dropped<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder().in_flight(Capacity::ONE).build();
     let ((left, _right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
-    advertised(&binding, Client::new(left)).await;
-    claim_as(Client::new(left), GONE, TO_GONE).await;
+    advertised(&binding, &Client::new(left)).await;
+    claim_as(&Client::new(left), GONE, TO_GONE).await;
     let held = lanes.board(TO_RIGHT, NO_PLACE).await;
     assert!(held.is_some(), "the first request found no place");
     let elsewhere = lanes.board(TO_GONE, NO_PLACE).await;
@@ -229,7 +230,7 @@ pub async fn places_are_kept_per_peer_and_come_back_when_dropped<H: Harness>(bin
 pub async fn calls_leave_while_every_place_to_their_peer_is_taken<H: Harness>(binding: H::Binding) {
     let config = ClusterConfig::builder().in_flight(Capacity::ONE).build();
     let ((left, right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
-    let (client, host) = (Client::new(left), Client::new(right));
+    let (client, host) = (&Client::new(left), &Client::new(right));
     advertised(&binding, client).await;
     let held = lanes.board(TO_RIGHT, NO_PLACE).await;
     assert!(held.is_some(), "the first request found no place");
@@ -256,7 +257,7 @@ pub async fn calls_beyond_those_awaited_are_refused_on_their_silo<H: Harness>(bi
         .pending_calls(Capacity::ONE)
         .build();
     let ((left, right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
-    let (client, host) = (Client::new(left), Client::new(right));
+    let (client, host) = (&Client::new(left), &Client::new(right));
     advertised(&binding, client).await;
     let counter = GrainId::<CounterApi>::new(54);
     let duration = RESPONSE_TIMEOUT / 4;
@@ -307,7 +308,7 @@ pub(crate) async fn dropped_at_the_link<H: Harness>(
         .in_flight(Capacity::from_const(2))
         .build();
     let ((left, right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
-    let (client, host) = (Client::new(left), Client::new(right));
+    let (client, host) = (&Client::new(left), &Client::new(right));
     advertised(binding, client).await;
     let kept = lanes.board(TO_RIGHT, NO_PLACE).await;
     assert!(kept.is_some(), "the first request found no place");
@@ -323,7 +324,7 @@ pub(crate) async fn dropped_at_the_link<H: Harness>(
     let Some(decide) = decide else {
         unreachable!("the call never reached its link");
     };
-    (lanes, host, kept, decide)
+    (lanes, host.clone(), kept, decide)
 }
 
 /// A call dropped while its link still decides whether to take its frame
@@ -336,9 +337,9 @@ pub async fn calls_dropped_at_their_link_hold_no_place_and_arrive_once_taken<H: 
     let taken = <H::Binding as Binding>::Channels::try_send(&decide, true);
     assert!(taken.is_ok(), "the link stopped holding the call");
     assert!(
-        eventually(&binding, || async { count(host, 55).await == Ok(1) }).await,
+        eventually(&binding, || async { count(&host, 55).await == Ok(1) }).await,
         "the call its link took never arrived: {:?}",
-        count(host, 55).await
+        count(&host, 55).await
     );
     assert!(free, "a call its link still held took a place");
     assert!(
@@ -364,7 +365,11 @@ pub async fn calls_dropped_at_their_link_hold_no_place_and_are_not_handled_once_
         lanes.one_left().await,
         "a place went missing once the call was refused"
     );
-    assert_eq!(count(host, 56).await, Ok(0), "the refused call was handled");
+    assert_eq!(
+        count(&host, 56).await,
+        Ok(0),
+        "the refused call was handled"
+    );
     drop(kept);
 }
 
@@ -386,7 +391,7 @@ pub(crate) async fn held_past_the_timeout<H: Harness>(
         .in_flight(Capacity::from_const(2))
         .build();
     let ((left, right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
-    let (client, host) = (Client::new(left), Client::new(right));
+    let (client, host) = (&Client::new(left), &Client::new(right));
     advertised(&binding, client).await;
     let id = GrainId::<CounterApi>::new(counter);
     let sent = async {
@@ -475,7 +480,7 @@ pub async fn one_way_messages_whose_link_fails_after_taking_them_leave_once<H: H
         (None, None, |_| {}),
     )
     .0;
-    let (client, host) = (Client::new(left), Client::new(right));
+    let (client, host) = (&Client::new(left), &Client::new(right));
     advertised(&binding, client).await;
     let counter = 59;
     let started = binding.now();
@@ -525,7 +530,7 @@ pub(crate) async fn unconfirmed_on_its_way_to_the_holder<H: Harness>(
         None,
         Some(hold),
     );
-    let (silo, left, right) = (left, Client::new(left), Client::new(right));
+    let (silo, ref left, ref right) = (left, Client::new(left), Client::new(right));
     advertised(&binding, left).await;
     claim_as(right, RIGHT, key).await;
     came_back(silo, GONE, key).await;
@@ -600,7 +605,7 @@ pub async fn calls_their_link_never_confirmed_ask_the_directory_again<H: Harness
         None,
         Some(hold),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     claim_as(right, RIGHT, 66).await;
     let asked = ask::<_, CounterApi, _>(left, 66, Add(1));
     let granted = async {
@@ -655,7 +660,7 @@ pub async fn places_given_back_to_a_full_calls_grain_come_back<H: Harness>(bindi
         .calls_mailbox(Capacity::from_const(2))
         .build();
     let ((left, _right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
-    let client = Client::new(left);
+    let client = &Client::new(left);
     advertised(&binding, client).await;
     let known = lanes.board(TO_RIGHT, RESPONSE_TIMEOUT).await;
     assert!(known.is_some(), "the first request found no place");
@@ -709,9 +714,9 @@ pub(crate) async fn crowded<H: Harness>(
         config,
         Capacity::from_const(2),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(binding, left).await;
-    (left, right)
+    (left.clone(), right.clone())
 }
 
 /// More one-way messages than there are places among the requests on their
@@ -719,7 +724,7 @@ pub(crate) async fn crowded<H: Harness>(
 /// lost, refused or handled twice.
 pub async fn senders_beyond_every_place_wait_and_are_served_once<H: Harness>(binding: H::Binding) {
     const POSTS: u32 = 16;
-    let (left, right) = crowded::<H>(&binding).await;
+    let (left, ref right) = crowded::<H>(&binding).await;
     let counter = GrainId::<CounterApi>::new(64);
     let posts = join_all((0..POSTS).map(|_| left.post_local(&counter, Add(1)))).await;
     assert!(
@@ -743,7 +748,7 @@ pub async fn calls_beyond_the_room_of_a_grain_elsewhere_are_all_served_once<H: H
     binding: H::Binding,
 ) {
     const CALLS: u32 = 16;
-    let (left, right) = crowded::<H>(&binding).await;
+    let (ref left, ref right) = crowded::<H>(&binding).await;
     let started = binding.now();
     let calls = join_all((0..CALLS).map(|_| ask::<_, CounterApi, _>(left, 69, Add(1)))).await;
     let waited = binding.now().saturating_sub(started);
@@ -770,7 +775,8 @@ pub(crate) async fn called_while_busy<H: Harness>(
     binding: H::Binding,
     key: u32,
 ) -> (Result<u32, CallError>, Duration, Result<u32, CallError>) {
-    let (left, right) = narrow::<H>(binding.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN).await;
+    let (ref left, ref right) =
+        narrow::<H>(binding.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN).await;
     let counter = GrainId::<CounterApi>::new(key);
     let busy = Plod {
         duration: RESPONSE_TIMEOUT * 2,
@@ -836,7 +842,7 @@ pub async fn calls_to_a_full_grain_here_are_handed_back_and_never_handled<
         ..Tight::LOOSE
     };
     let silo = Kit::build(binding, None, tight);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let counter = GrainId::<CounterApi>::new(1);
     let busy = Busy {
         duration: RESPONSE_TIMEOUT * 2,
@@ -861,7 +867,7 @@ pub async fn calls_to_a_full_grain_here_are_handed_back_and_never_handled<
 /// A turn that calls a capability its silo does not have learns that the
 /// call was refused.
 pub async fn calls_to_a_capability_the_silo_lacks_are_refused<B: Binding + SpawnLocal>(binding: B) {
-    let client = Client::new(Kit::start(binding, None));
+    let client = &Client::new(Kit::start(binding, None));
     let lacking = ask::<_, EchoApi, _>(client, 1, Feel { bus: BUS + 1 }).await;
     assert_eq!(lacking, Ok(Err(CallError::Refused(Refusal::Other))));
     let reached = ask::<_, EchoApi, _>(client, 1, Feel { bus: BUS }).await;
@@ -892,7 +898,7 @@ pub(crate) async fn meet_call<B: Binding>(
 /// than being refused: the peer may have handled it.
 pub async fn calls_lost_on_their_way_get_no_reply<H: Harness>(binding: H::Binding) {
     let (left, mut right, _third) = watched::<H>(binding.clone());
-    let client = Client::new(left);
+    let client = &Client::new(left);
     claim_as(client, RIGHT, 80).await;
     let asked = ask::<_, CounterApi, _>(client, 80, Add(1));
     let met = meet_call(&binding, &mut right, None);
@@ -913,7 +919,7 @@ pub async fn calls_refused_once_sent_again_are_refused<H: Harness>(binding: H::B
         Tuning::LOOSE,
         (None, None, None, None, None),
     );
-    let client = Client::new(left);
+    let client = &Client::new(left);
     claim_as(client, RIGHT, 81).await;
     let asked = ask::<_, CounterApi, _>(client, 81, Add(1));
     let met = async {
@@ -935,7 +941,7 @@ pub async fn calls_sent_on_and_then_refused_answer_their_first_sender<H: Harness
     binding: H::Binding,
 ) {
     let (left, mut right, mut third) = watched::<H>(binding.clone());
-    let client = Client::new(left);
+    let client = &Client::new(left);
     claim_as(client, RIGHT, 82).await;
     claim_as(client, RIGHT, 83).await;
     let asked = ask::<_, CounterApi, _>(client, 82, Add(1));
@@ -982,11 +988,11 @@ pub async fn outcomes_of_calls_their_link_never_confirmed_come_as_no_reply<H: Ha
         None,
         Some(hold),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     claim_as(right, RIGHT, 84).await;
     assert_eq!(ask::<_, CounterApi, _>(left, 85, Add(1)).await, Ok(1));
     let (to, reply_to) = (GrainId::new(84), GrainId::new(85));
-    let mut client = left;
+    let mut client = left.clone();
     let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut client,
         &to,
@@ -1027,8 +1033,8 @@ pub async fn places_to_all_peers_together_are_capped_and_shared<H: Harness>(bind
         .in_flight(Capacity::from_const(FILLABLE * 2))
         .build();
     let ((left, _right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), false, config);
-    advertised(&binding, Client::new(left)).await;
-    claim_as(Client::new(left), GONE, TO_GONE).await;
+    advertised(&binding, &Client::new(left)).await;
+    claim_as(&Client::new(left), GONE, TO_GONE).await;
     let mut held = Vec::new();
     for at in 0..total {
         let key = if at == 0 { TO_GONE } else { TO_RIGHT };
@@ -1061,7 +1067,7 @@ pub async fn replies_cross_full_lanes_back_to_their_caller<H: Harness>(binding: 
         .in_flight(Capacity::from_const(2))
         .build();
     let ((left, right, _running), mut lanes) = laned_cluster::<H>(binding.clone(), true, config);
-    let (client, host) = (Client::new(left), Client::new(right));
+    let (client, host) = (&Client::new(left), &Client::new(right));
     advertised(&binding, client).await;
     claim_as(client, LEFT, TO_LEFT).await;
     let first = lanes.board(TO_LEFT, NO_PLACE).await;
@@ -1101,7 +1107,7 @@ pub async fn senders_waiting_for_a_place_to_a_silo_that_stays_fenced_reach_the_n
         .build();
     let (left, right, _running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 67, Add(1)).await, Ok(1));
     assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
@@ -1153,7 +1159,7 @@ pub async fn senders_waiting_for_a_place_to_a_draining_silo_lose_nothing<H: Harn
         config,
         Capacity::ONE,
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 66, Add(1)).await, Ok(1));
     let counter = GrainId::<CounterApi>::new(66);

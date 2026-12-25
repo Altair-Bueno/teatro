@@ -95,7 +95,7 @@ async fn waits<B: Binding, F: Future + Unpin>(binding: &B, handed: &mut F) -> bo
 /// waits.
 async fn at_the_limit<B: Binding + SpawnLocal>(
     binding: &B,
-    silo: Client<Kit<B>>,
+    silo: &Client<Kit<B>>,
     peer: KitPeer,
 ) -> impl Future<Output = Result<(), Declined>> + Unpin {
     let call = silo.receive_local(peer, add_one(IDLE, Kind::Call(901)));
@@ -127,7 +127,7 @@ pub async fn requests_past_the_limit_of_an_ingress_wait_or_are_refused<H: Harnes
     for kind in [Kind::Call(900), Kind::Send] {
         let full = Full::new::<H>(&binding, Role::Remote, holding_one(1)).await;
         let holder = offer(HELD, kind, RESPONSE_TIMEOUT);
-        holds_the_only_place(&binding, full.right, holder, full.release).await;
+        holds_the_only_place(&binding, &full.right, holder, full.release).await;
     }
     let (entered, _entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (release, released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
@@ -143,8 +143,8 @@ pub async fn requests_past_the_limit_of_an_ingress_wait_or_are_refused<H: Harnes
         Tuning::LOOSE,
         (None, (None, None), None, Some(claims), None),
     );
-    let right = Client::new(right);
-    advertised(&binding, Client::new(left)).await;
+    let right = &Client::new(right);
+    advertised(&binding, &Client::new(left)).await;
     assert_eq!(count(right, IDLE).await, Ok(0));
     let holder = add_one(CLAIMED, Kind::Call(900));
     holds_the_only_place(&binding, right, holder, release).await;
@@ -154,7 +154,7 @@ pub async fn requests_past_the_limit_of_an_ingress_wait_or_are_refused<H: Harnes
 /// `release` to be dropped, and takes what waited then.
 async fn holds_the_only_place<B: Binding + SpawnLocal>(
     binding: &B,
-    silo: Client<Kit<B>>,
+    silo: &Client<Kit<B>>,
     holder: KitFrame,
     release: Sender<B, ()>,
 ) {
@@ -182,7 +182,7 @@ pub async fn requests_sent_on_count_until_they_left<H: Harness>(binding: H::Bind
         (None, None, None, None, None),
         Some(Holding::Abreast(gate)),
     );
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, RIGHT, key).await;
     assert_eq!(count(left, IDLE).await, Ok(0));
     let sent_on = left.receive_local(THIRD, add_one(key, Kind::Send));
@@ -200,7 +200,7 @@ pub async fn outcomes_past_the_limit_of_an_ingress_hold_up_no_request<H: Harness
     binding: H::Binding,
 ) {
     let full = Full::new::<H>(&binding, Role::Remote, holding_one(1)).await;
-    let right = full.right;
+    let right = &full.right;
     let mut holds = Box::pin(right.receive_local(LEFT, outcome(HELD)));
     assert!(once(&mut holds).await.is_pending());
     let mut second = Box::pin(right.receive_local(LEFT, outcome(IDLE)));
@@ -227,7 +227,7 @@ pub async fn sends_past_the_limit_of_an_ingress_end_with_their_time<H: Harness>(
     binding: H::Binding,
 ) {
     let full = Full::new::<H>(&binding, Role::Remote, holding_one(1)).await;
-    let right = full.right;
+    let right = &full.right;
     let holder = offer(HELD, Kind::Send, RESPONSE_TIMEOUT);
     let mut holds = Box::pin(right.receive_local(LEFT, holder));
     assert!(once(&mut holds).await.is_pending());
@@ -260,7 +260,7 @@ pub async fn messages_let_through_by_an_ingress_wait_one_response_timeout_in_all
     binding: H::Binding,
 ) {
     let full = Full::new::<H>(&binding, Role::Remote, holding_one(1)).await;
-    waits_out_the_timeout(&binding, full.right, || outcome(HELD)).await;
+    waits_out_the_timeout(&binding, &full.right, || outcome(HELD)).await;
     let (entered, _entering) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let (_release, released) = <H::Binding as Binding>::Channels::channel(Capacity::ONE);
     let claims = SaveGate {
@@ -275,8 +275,8 @@ pub async fn messages_let_through_by_an_ingress_wait_one_response_timeout_in_all
         Tuning::LOOSE,
         (None, (None, None), None, Some(claims), None),
     );
-    let right = Client::new(right);
-    advertised(&binding, Client::new(left)).await;
+    let right = &Client::new(right);
+    advertised(&binding, &Client::new(left)).await;
     assert_eq!(count(right, IDLE).await, Ok(0));
     waits_out_the_timeout(&binding, right, || add_one(CLAIMED, Kind::Send)).await;
 }
@@ -286,7 +286,7 @@ pub async fn messages_let_through_by_an_ingress_wait_one_response_timeout_in_all
 /// response timeout after it came.
 async fn waits_out_the_timeout<B: Binding + SpawnLocal>(
     binding: &B,
-    silo: Client<Kit<B>>,
+    silo: &Client<Kit<B>>,
     frame: impl Fn() -> KitFrame,
 ) {
     let mut expiring = frame();
@@ -328,7 +328,7 @@ pub async fn messages_let_through_to_another_silo_leave_within_one_response_time
             (None, None, None, None, None),
             Some(Holding::Abreast(gate)),
         );
-        let left = Client::new(left);
+        let left = &Client::new(left);
         claim_as(left, RIGHT, own).await;
         claim_as(left, RIGHT, sent_on).await;
         let mut first = pin!(sends(left, own, 1));
@@ -358,7 +358,7 @@ pub async fn messages_let_through_to_another_silo_leave_within_one_response_time
 pub async fn offers_past_the_limit_of_an_ingress_arrive_once<H: Harness>(binding: H::Binding) {
     const SENT: u32 = 5;
     let mut full = Full::new::<H>(&binding, Role::Remote, holding_one(3)).await;
-    let (left, right) = (full.left, full.right);
+    let (ref left, ref right) = (full.left, full.right);
     let sending = join_all((0..SENT).map(|_| sends(left, HELD, 1)));
     let releasing = async {
         // One comes first, and three are offered.
@@ -388,7 +388,7 @@ pub async fn offers_past_the_limit_of_an_ingress_arrive_once<H: Harness>(binding
 pub async fn drains_lose_nothing_past_the_limit_of_an_ingress<H: Harness>(binding: H::Binding) {
     const SENT: u32 = 4;
     let mut full = Full::new::<H>(&binding, Role::Host, holding_one(1)).await;
-    let (left, right) = (full.left, full.right);
+    let (ref left, ref right) = (full.left, full.right);
     assert!(sends(left, HELD, 1).await);
     // It came back, and holds the only place now that it is offered.
     read(&binding, &mut full.seen, 2).await;
@@ -436,7 +436,7 @@ pub async fn messages_past_the_limit_of_an_ingress_leave_with_its_drain<H: Harne
         (None, None, None, None, None),
         Some(Holding::Abreast(gate)),
     );
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, RIGHT, key).await;
     let sent_on = left.receive_local(THIRD, add_one(key, Kind::Send));
     assert_eq!(in_time(&binding, "sending on", sent_on).await, Ok(()));
@@ -491,7 +491,7 @@ async fn set_aside_by_the_last_host<H: Harness>(
         (Some(saves), None, None, None, None),
         Some(Holding::Abreast(gate)),
     );
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, RIGHT, key).await;
     let sent_on = left.receive_local(THIRD, add_one(key, Kind::Send));
     assert_eq!(in_time(binding, "sending on", sent_on).await, Ok(()));

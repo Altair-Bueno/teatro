@@ -182,9 +182,9 @@ impl<B: Binding + SpawnLocal + Clone> Full<B> {
             entering,
             _plans: planning,
         };
-        advertised(binding, full.left).await;
-        assert_eq!(count(full.right, IDLE).await, Ok(0));
-        fill(full.right, &mut full.entering).await;
+        advertised(binding, &full.left).await;
+        assert_eq!(count(&full.right, IDLE).await, Ok(0));
+        fill(&full.right, &mut full.entering).await;
         full
     }
 }
@@ -201,7 +201,7 @@ async fn read<B: Binding>(binding: &B, seen: &mut Receiver<B, Kind>, requests: u
 
 /// Keep counter [`HELD`] of `client` busy with a turn that ends once its save
 /// is let through, and fill its mailbox behind it.
-async fn fill<B: Binding + SpawnLocal>(client: Client<Kit<B>>, entering: &mut Receiver<B, u32>) {
+async fn fill<B: Binding + SpawnLocal>(client: &Client<Kit<B>>, entering: &mut Receiver<B, u32>) {
     let held = GrainId::<CounterApi>::new(HELD);
     let plod = Plod {
         duration: Duration::ZERO,
@@ -216,7 +216,7 @@ async fn fill<B: Binding + SpawnLocal>(client: Client<Kit<B>>, entering: &mut Re
 /// of messages to it still waits for its former silo: a peer brings the first
 /// request, which no queue holds up, and any later one finds the counter here.
 async fn fill_at_home<B: Binding + SpawnLocal>(
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     entering: &mut Receiver<B, u32>,
 ) {
     let first = client.receive_local(RIGHT, add_one(HELD, Kind::Send));
@@ -228,13 +228,13 @@ async fn fill_at_home<B: Binding + SpawnLocal>(
 }
 
 /// How many messages the silo of `client` gave up for their full grain.
-async fn full<B: Binding + SpawnLocal>(client: Client<Kit<B>>) -> Result<u32, CallError> {
+async fn full<B: Binding + SpawnLocal>(client: &Client<Kit<B>>) -> Result<u32, CallError> {
     ask::<_, TallyApi, _>(client, FULL, Tallied).await
 }
 
 /// `calls` calls at once from `client` to counter `key`, each adding one.
 async fn all_ask<B: Binding + SpawnLocal>(
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     key: u32,
     calls: usize,
 ) -> Vec<Result<u32, CallError>> {
@@ -248,7 +248,7 @@ pub async fn calls_to_a_full_grain_elsewhere_are_served_once_it_has_room<H: Harn
 ) {
     const CALLS: u32 = 7;
     let mut full = Full::new::<H>(&binding, Role::Remote, offering(2)).await;
-    let (left, right) = (full.left, full.right);
+    let (ref left, ref right) = (full.left, full.right);
     let asked = all_ask(left, HELD, 7);
     let releasing = async {
         // Each call came once, and two came again.
@@ -273,7 +273,7 @@ pub async fn calls_shorter_than_the_margin_are_served_once_there_is_room<H: Harn
         ..offering(1)
     };
     let mut full = Full::new::<H>(&binding, Role::Remote, config).await;
-    let asked = all_ask(full.left, HELD, 1);
+    let asked = all_ask(&full.left, HELD, 1);
     let releasing = async {
         read(&binding, &mut full.seen, 2).await;
         drop(full.release);
@@ -290,7 +290,7 @@ pub async fn calls_to_a_grain_elsewhere_that_stays_full_are_refused_at_the_end<H
 ) {
     let full = Full::new::<H>(&binding, Role::Remote, offering(1)).await;
     let started = binding.now();
-    let asked = all_ask(full.left, HELD, 3).await;
+    let asked = all_ask(&full.left, HELD, 3).await;
     let waited = binding.now().saturating_sub(started);
     assert_eq!(asked, [Err(CallError::Refused(Refusal::Full)); 3]);
     assert!(
@@ -298,7 +298,7 @@ pub async fn calls_to_a_grain_elsewhere_that_stays_full_are_refused_at_the_end<H
         "the calls were refused after {waited:?}"
     );
     drop(full.release);
-    let right = full.right;
+    let right = &full.right;
     let served = eventually(&binding, || async { count(right, HELD).await == Ok(2) });
     assert!(served.await, "the grain never went on");
     binding.sleep(RESPONSE_TIMEOUT).await;
@@ -316,8 +316,8 @@ pub async fn calls_refused_as_room_appears_never_run<H: Harness>(binding: H::Bin
         Duration::ZERO,
     ] {
         let full = Full::new::<H>(&binding, Role::Remote, offering(2)).await;
-        let (right, release) = (full.right, full.release);
-        let asked = all_ask(full.left, HELD, 6);
+        let (ref right, release) = (full.right, full.release);
+        let asked = all_ask(&full.left, HELD, 6);
         let releasing = async {
             binding.sleep(RESPONSE_TIMEOUT.saturating_sub(before)).await;
             drop(release);
@@ -345,7 +345,7 @@ pub async fn full_grains_hold_up_no_idle_grain_of_their_silo<H: Harness>(binding
         ..offering(1)
     };
     let mut full = Full::new::<H>(&binding, Role::Remote, config).await;
-    let (left, right) = (full.left, full.right);
+    let (ref left, ref right) = (full.left, full.right);
     let (release, seen) = (full.release, &mut full.seen);
     let asked = pin!(all_ask(left, HELD, 4));
     let passing = pin!(async {
@@ -383,7 +383,7 @@ pub async fn grains_that_call_each_other_while_full_go_on_after_their_deadline<H
         None,
         None,
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     for (near, far, back) in [(131, 132, false), (133, 134, true)] {
         assert_eq!(count(left, near).await, Ok(0));
         assert_eq!(count(right, far).await, Ok(0));
@@ -393,7 +393,7 @@ pub async fn grains_that_call_each_other_while_full_go_on_after_their_deadline<H
         let started = binding.now();
         // Each mailbox is full from before the grain calls until it is done:
         // its own ring waits there first, and then a message behind it.
-        let post = async |client: Client<Kit<H::Binding>>, key, ring| {
+        let post = async |client: &Client<Kit<H::Binding>>, key, ring| {
             let grain = GrainId::<CounterApi>::new(key);
             let duration = SETTLE;
             assert!(client.post_local(&grain, Busy { duration }).await.is_ok());
@@ -436,7 +436,7 @@ pub async fn calls_waiting_for_a_full_grain_follow_it_home_from_a_drained_silo<H
 ) {
     const CALLS: u32 = 5;
     let mut full = Full::new::<H>(&binding, Role::Host, offering(2)).await;
-    let left = full.left;
+    let left = &full.left;
     let asked = all_ask(left, HELD, 5);
     let draining = async {
         read(&binding, &mut full.seen, 7).await;
@@ -462,7 +462,7 @@ pub async fn offered_calls_get_their_turn_among_callers_on_the_silo<H: Harness>(
 ) {
     const CALLERS: usize = 8;
     let full = Full::new::<H>(&binding, Role::Remote, offering(1)).await;
-    let (left, right) = (full.left, full.right);
+    let (ref left, ref right) = (full.left, full.right);
     let mut callers: Vec<_> = (0..CALLERS)
         .map(|_| {
             alloc::boxed::Box::pin(async move {
@@ -512,7 +512,12 @@ async fn stays_quiet<B: Binding>(binding: &B, wire: &mut KitInbox<B>) -> bool {
 }
 
 /// Answer the call in `frame` with `value`, as `peer` would.
-async fn answered<B: Binding>(client: Client<Kit<B>>, peer: KitPeer, frame: &KitFrame, value: u32) {
+async fn answered<B: Binding>(
+    client: &Client<Kit<B>>,
+    peer: KitPeer,
+    frame: &KitFrame,
+    value: u32,
+) {
     let Some(reply) = reply_to(frame, 0, value) else {
         unreachable!("the frame is no call");
     };
@@ -533,9 +538,9 @@ async fn wired<H: Harness>(
 ) {
     let gates = (None, None, None, None, None);
     let (left, right, third) = watched_as::<H>(binding.clone(), role, config, Tuning::LOOSE, gates);
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, RIGHT, key).await;
-    (left, right, third)
+    (left.clone(), right, third)
 }
 
 /// A call that a full grain gave back is offered with leave to wait, which
@@ -543,7 +548,7 @@ async fn wired<H: Harness>(
 /// one offered before them arrived, and leave in the order they were made.
 pub async fn calls_to_a_full_grain_take_turns_in_order<H: Harness>(binding: H::Binding) {
     let key = 141;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
     let counter = GrainId::<CounterApi>::new(key);
     let grain = &counter;
     let calling = |n| async move {
@@ -597,7 +602,7 @@ pub async fn calls_to_a_full_grain_take_turns_in_order<H: Harness>(binding: H::B
 /// wait for room on the silo of the grain.
 pub async fn attempts_to_a_full_grain_elsewhere_take_no_turn<H: Harness>(binding: H::Binding) {
     let key = 150;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
     let counter = GrainId::<CounterApi>::new(key);
     let asked = all_ask(left, key, 2);
     let playing = async {
@@ -648,7 +653,7 @@ pub async fn attempts_to_a_full_grain_elsewhere_take_no_turn<H: Harness>(binding
 /// after that, although the grain's silo gives the offered one back.
 pub async fn calls_that_time_out_hear_whether_they_were_away<H: Harness>(binding: H::Binding) {
     let key = 142;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
     let asked = all_ask(left, key, 2);
     let offering = async {
         let first = [
@@ -683,7 +688,7 @@ pub async fn offered_calls_a_fence_holds_back_are_refused_and_never_sent<H: Harn
     binding: H::Binding,
 ) {
     let key = 143;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
     let asked = all_ask(left, key, 1);
     let playing = async {
         told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
@@ -704,7 +709,8 @@ pub async fn offered_calls_a_fence_holds_back_are_refused_and_never_sent<H: Harn
 /// a fenced one, again a few at a time.
 pub async fn waiting_calls_follow_a_grain_a_fenced_silo_lost<H: Harness>(binding: H::Binding) {
     let key = 144;
-    let (left, mut right, mut third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let (ref left, mut right, mut third) =
+        wired::<H>(&binding, Role::Remote, offering(1), key).await;
     let asked = all_ask(left, key, 3);
     let playing = async {
         for _ in 0..3 {
@@ -745,7 +751,7 @@ pub async fn waiting_calls_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
         let gates = (Some(saves), None, None, None, None);
         let (left, mut right, _third) =
             watched_as::<H>(binding.clone(), Role::Host, offering(1), TIGHT, gates);
-        let left = Client::new(left);
+        let left = &Client::new(left);
         claim_as(left, RIGHT, HELD).await;
         let asked = all_ask(left, HELD, 1);
         let playing = async {
@@ -782,7 +788,7 @@ pub async fn calls_waiting_for_a_grain_whose_silo_crashed_end_in_time<H: Harness
     binding: H::Binding,
 ) {
     let key = 145;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(2), key).await;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(2), key).await;
     let started = binding.now();
     let asked = all_ask(left, key, 5);
     let crashing = async {
@@ -814,7 +820,7 @@ pub async fn calls_waiting_for_a_grain_whose_silo_crashed_end_in_time<H: Harness
 /// waited for the grain in between. The queue goes on after that.
 pub async fn offers_whose_receipts_are_lost_keep_their_turns<H: Harness>(binding: H::Binding) {
     let key = 146;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(2), key).await;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(2), key).await;
     let asked = all_ask(left, key, 2);
     let losing = async {
         let mut ends = Duration::ZERO;
@@ -854,7 +860,7 @@ pub async fn offers_whose_receipts_are_lost_keep_their_turns<H: Harness>(binding
 /// before or never left: the next one that waits has it.
 pub async fn calls_nobody_waits_for_get_no_turn<H: Harness>(binding: H::Binding) {
     let key = 147;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
     let counter = GrainId::<CounterApi>::new(key);
     let mut asked = Vec::new();
     for n in 1..=2 {
@@ -921,7 +927,7 @@ impl<B: Binding + SpawnLocal + Clone> SentOn<B> {
             (None, (None, hold), None, None, None),
             (Some(to_third), None, |_| {}),
         );
-        let (left, right) = (Client::new(left), Client::new(right));
+        let (left, right) = (&Client::new(left), &Client::new(right));
         advertised(binding, left).await;
         assert_eq!(count(left, key).await, Ok(0));
         let moved = eventually(binding, || async {
@@ -929,8 +935,8 @@ impl<B: Binding + SpawnLocal + Clone> SentOn<B> {
         });
         assert!(moved.await, "the counter never retired");
         Self {
-            left,
-            right,
+            left: left.clone(),
+            right: right.clone(),
             running,
             third,
         }
@@ -945,7 +951,7 @@ pub async fn calls_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them<H: Ha
 ) {
     let key = 148;
     let mut on = SentOn::new::<H>(&binding, key, offering(1)).await;
-    let left = on.left;
+    let left = &on.left;
     let asked = all_ask(left, key, 1);
     let serving = async {
         told::<H::Binding>(comes(&binding, &mut on.third).await, Err(Declined::Full));
@@ -960,7 +966,7 @@ pub async fn calls_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them<H: Ha
     // The caller's silo knows by now where that grain lives.
     let key = 150;
     let mut on = SentOn::new::<H>(&binding, key, offering(1)).await;
-    let left = on.left;
+    let left = &on.left;
     let started = binding.now();
     let asked = pin!(all_ask(left, key, 2));
     let refusing = async {
@@ -985,7 +991,7 @@ pub async fn drains_wait_for_calls_kept_for_a_full_grain<H: Harness>(binding: H:
     for window in [None, Some(SETTLE)] {
         let key = 149;
         let mut on = SentOn::new::<H>(&binding, key, offering(1)).await;
-        let left = on.left;
+        let left = &on.left;
         let asked = all_ask(left, key, 2);
         let playing = async {
             for _ in 0..2 {
@@ -1038,7 +1044,7 @@ pub async fn drains_wait_for_offers_whose_receipt_is_late<H: Harness>(binding: H
         let mut config = offering(1);
         config.refusal_margin = RESPONSE_TIMEOUT / 2;
         let mut on = SentOn::new::<H>(&binding, key, config).await;
-        let asked = all_ask(on.left, key, 1);
+        let asked = all_ask(&on.left, key, 1);
         let playing = async {
             told::<H::Binding>(comes(&binding, &mut on.third).await, Err(Declined::Full));
             let offer = comes(&binding, &mut on.third).await;
@@ -1084,7 +1090,7 @@ pub async fn offers_a_link_refuses_keep_their_place<H: Harness>(binding: H::Bind
     let (gate, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let links = Some(Holding::Abreast(gate));
     let mut on = SentOn::holding::<H>(&binding, key, offering(1), (Tuning::LOOSE, links)).await;
-    let (left, right) = (on.left, on.right);
+    let (ref left, ref right) = (on.left, on.right);
     assert_eq!(claims_as(right, THIRD, other).await, Ok(Ok(())));
     let asked = join_all([1, 2, 3].map(|n| ask::<_, CounterApi, _>(left, key, Add(n))));
     let playing = async {
@@ -1165,7 +1171,7 @@ impl<B: Binding + SpawnLocal + Clone> Own<B> {
             ..Tuning::LOOSE
         };
         let on = SentOn::holding::<H>(&binding, key, offering(1), (tuning, links)).await;
-        assert_eq!(claims_as(on.right, THIRD, other).await, Ok(Ok(())));
+        assert_eq!(claims_as(&on.right, THIRD, other).await, Ok(Ok(())));
         Self {
             binding,
             on,
@@ -1177,7 +1183,8 @@ impl<B: Binding + SpawnLocal + Clone> Own<B> {
 
     /// Call the full counter, adding `n`.
     fn ask(&self, n: u32) -> impl Future<Output = Result<u32, CallError>> + use<B> {
-        ask::<_, CounterApi, _>(self.on.right, self.key, Add(n))
+        let (right, key) = (self.on.right.clone(), self.key);
+        async move { ask::<_, CounterApi, _>(&right, key, Add(n)).await }
     }
 
     /// The next request the link is handed.
@@ -1190,14 +1197,15 @@ impl<B: Binding + SpawnLocal + Clone> Own<B> {
         decided(offer, true);
         let came = comes(&self.binding, &mut self.on.third).await;
         let frame = told::<B>(came, Ok(()));
-        answered(self.on.right, THIRD, &frame, value).await;
+        answered(&self.on.right, THIRD, &frame, value).await;
     }
 
     /// Another call is served, which its link refuses `refusals` times first.
     /// The calls grain heard by then of all that asked before it, and also of
     /// those that asked again because the link refused them before it.
     async fn catch_up(&mut self, refusals: usize) {
-        let asked = ask::<_, CounterApi, _>(self.on.right, self.other, Add(9));
+        let right = self.on.right.clone();
+        let asked = ask::<_, CounterApi, _>(&right, self.other, Add(9));
         let serving = async {
             for _ in 0..refusals {
                 decided(&self.offer().await, false);

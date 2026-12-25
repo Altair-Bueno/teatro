@@ -132,7 +132,7 @@ pub(crate) fn held_saves<B: Binding>() -> (SaveGate<B>, Receiver<B, u32>, Sender
 /// Keep counter [`HELD`] busy: its turn ends only once its save is let
 /// through.
 async fn keep_busy<B: Binding + SpawnLocal>(
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     entering: &mut Receiver<B, u32>,
 ) {
     let held = GrainId::<CounterApi>::new(HELD);
@@ -164,7 +164,7 @@ pub async fn calls_to_a_full_grain_are_told_so<H: Harness>(binding: H::Binding) 
     };
     let gates = (Some(saves), None, None, None, None);
     let (left, _right, _third) = watched_with::<H>(binding.clone(), tuning, gates);
-    let client = Client::new(left);
+    let client = &Client::new(left);
     keep_busy(client, &mut entering).await;
     // The store saves nothing of the one, so it does not load the other.
     let loads = 2;
@@ -180,7 +180,7 @@ pub async fn calls_to_a_full_grain_are_told_so<H: Harness>(binding: H::Binding) 
         };
         let called = ask::<_, CounterApi, _>(client, key, Expiring);
         let into = async {
-            let mut from = client;
+            let mut from = client.clone();
             let asker = GrainId::new(key);
             CallInto::<CounterApi, Expiring, CounterApi, Reported>::call_into(
                 &mut from, &grain, Expiring, &asker, key,
@@ -210,7 +210,7 @@ pub async fn calls_to_a_full_grain_are_told_so<H: Harness>(binding: H::Binding) 
 /// not that the grain is full. It answers nobody else.
 pub async fn calls_a_silo_cannot_take_are_told_so<H: Harness>(binding: H::Binding) {
     let (left, mut to_right, _third) = watched::<H>(binding.clone());
-    let client = Client::new(left);
+    let client = &Client::new(left);
     let get = Fingerprint::message::<Get>();
     let kept = Fingerprint::message::<Kept>();
     let unserved = raw::<NobodyApi>(1, get, Kind::Call(7), alloc::vec::Vec::new());
@@ -372,7 +372,7 @@ pub async fn calls_that_meet_a_closed_mailbox_reach_the_next_activation<H: Harne
     let (binding, mut steps) = Stepped::new(binding);
     let roles = (Role::Remote, Role::Host);
     let (left, right) = cluster::<ByHand<H>>(binding.clone(), roles.0, roles.1, Some(IDLE));
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let key = 111;
     let mut received = pin!(right.receive_local(LEFT, add_one(key, Kind::Call(7))));
@@ -423,7 +423,7 @@ async fn stale<H: Harness>(
         (None, (None, hold), None, None, None),
         (Some(to_third), None, |_| {}),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(binding, left).await;
     assert_eq!(count(left, gone).await, Ok(0));
     let moved = eventually(binding, || async {
@@ -431,8 +431,8 @@ async fn stale<H: Harness>(
     });
     assert!(moved.await, "the counter never retired");
     Stale {
-        left,
-        right,
+        left: left.clone(),
+        right: right.clone(),
         third,
         held: requests,
     }
@@ -458,7 +458,7 @@ pub async fn calls_sent_on_are_refused_while_their_caller_still_waits<H: Harness
     let mut stale = stale::<H>(&binding, key, Capacity::Unbounded, false).await;
     let (met, mut frames) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let started = binding.now();
-    let asked = pin!(ask::<_, CounterApi, _>(stale.left, key, Add(1)));
+    let asked = pin!(ask::<_, CounterApi, _>(&stale.left, key, Add(1)));
     let declining = pin!(decline_all::<H::Binding>(&mut stale.third, &met));
     let Either::Left((asked, _)) = select(asked, declining).await else {
         unreachable!("the wire outlives the scenario");
@@ -485,7 +485,7 @@ pub async fn calls_sent_on_unconfirmed_get_no_reply_in_time<H: Harness>(binding:
     let key = 113;
     let mut stale = stale::<H>(&binding, key, Capacity::Unbounded, true).await;
     let started = binding.now();
-    let asked = ask::<_, CounterApi, _>(stale.left, key, Add(1)).await;
+    let asked = ask::<_, CounterApi, _>(&stale.left, key, Add(1)).await;
     let waited = binding.now().saturating_sub(started);
     assert_eq!(asked, Err(CallError::NoReply));
     assert!(waited < RESPONSE_TIMEOUT, "the caller waited {waited:?}");
@@ -509,7 +509,7 @@ pub async fn calls_queued_as_their_caller_stops_waiting_still_run<H: Harness>(bi
         Some(saves),
         None,
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     keep_busy(right, &mut entering).await;
     let asked = ask::<_, CounterApi, _>(left, HELD, Add(1)).await;
@@ -526,7 +526,7 @@ pub async fn messages_pass_while_their_silo_sends_others_on<H: Harness>(binding:
     let (gone, near) = (114, 115);
     let mut stale = stale::<H>(&binding, gone, Capacity::ONE, true).await;
     let post = |key| {
-        let left = stale.left;
+        let left = &stale.left;
         async move {
             let counter = GrainId::<CounterApi>::new(key);
             left.post_local(&counter, Add(1)).await.is_ok()
@@ -538,7 +538,7 @@ pub async fn messages_pass_while_their_silo_sends_others_on<H: Harness>(binding:
     };
     assert!(post(near).await, "the message to an idle grain never left");
     let passed = eventually(&binding, || async {
-        count(stale.right, near).await == Ok(1)
+        count(&stale.right, near).await == Ok(1)
     });
     assert!(passed.await, "the message to an idle grain never arrived");
     let _link_gone = <H::Binding as Binding>::Channels::try_send(&held.decide, true);
@@ -565,7 +565,7 @@ pub async fn messages_a_silo_could_not_send_on_are_refused_once<H: Harness>(bind
             <H::Binding as Binding>::Channels::try_send(&held.decide, false).is_ok()
         })
     };
-    let asked = ask::<_, CounterApi, _>(stale.left, gone, Add(1));
+    let asked = ask::<_, CounterApi, _>(&stale.left, gone, Add(1));
     let started = binding.now();
     let (asked, refused) = join(asked, refusing(&mut stale.held)).await;
     let waited = binding.now().saturating_sub(started);
@@ -587,14 +587,14 @@ pub async fn messages_a_silo_could_not_send_on_are_refused_once<H: Harness>(bind
     assert!(refused, "the call for a grain never reached the link");
     assert_eq!(received, Ok(()), "the silo that sent it on answers for it");
     let heard = eventually(&binding, || async {
-        ask::<_, CounterApi, _>(stale.right, waiting, LastReport).await
+        ask::<_, CounterApi, _>(&stale.right, waiting, LastReport).await
             == Ok(Some(Err(CallError::Refused(Refusal::Other))))
     });
     assert!(
         heard.await,
         "the grain never heard that its call was refused"
     );
-    assert_eq!(count(stale.right, NEVER_RECEIVED).await, Ok(0));
+    assert_eq!(count(&stale.right, NEVER_RECEIVED).await, Ok(0));
 }
 
 /// A call tells every silo it reaches how long its caller still waits, less
@@ -604,7 +604,7 @@ pub async fn calls_tell_how_long_their_caller_waits<H: Harness>(binding: H::Bind
     let config = ClusterConfig::builder().fenced_retry(AGAIN).build();
     let gates = (None, None, None, None, None);
     let (left, mut right, _third) = watched_in::<H>(binding.clone(), config, Tuning::LOOSE, gates);
-    let client = Client::new(left);
+    let client = &Client::new(left);
     let (asked, sent_on, into) = (118, 119, 120);
     for key in [asked, sent_on, into] {
         claim_as(client, RIGHT, key).await;
@@ -643,7 +643,7 @@ pub async fn calls_tell_how_long_their_caller_waits<H: Harness>(binding: H::Bind
         "the call sent on says {waits:?}"
     );
 
-    let mut from = client;
+    let mut from = client.clone();
     let (to, reply_to) = (GrainId::new(into), GrainId::new(into));
     let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from, &to, Get, &reply_to, into,
@@ -668,7 +668,7 @@ impl<B: Binding + SpawnLocal + Clone> TakenOver<B> {
     async fn by<H: Harness<Binding = B>>(
         binding: &B,
         holder: KitPeer,
-        queue: impl AsyncFnOnce(Client<Kit<B>>),
+        queue: impl AsyncFnOnce(&Client<Kit<B>>),
     ) -> Self {
         let (saves, mut entering, release) = held_saves::<B>();
         let (to_third, third) = B::Channels::channel(Capacity::Unbounded);
@@ -685,7 +685,7 @@ impl<B: Binding + SpawnLocal + Clone> TakenOver<B> {
             (Some(saves), (None, None), None, None, None),
             (Some(to_third), None, |_| {}),
         );
-        let (left, right) = (Client::new(left), Client::new(right));
+        let (left, right) = (&Client::new(left), &Client::new(right));
         advertised(binding, left).await;
         keep_busy(right, &mut entering).await;
         queue(right).await;
@@ -695,7 +695,7 @@ impl<B: Binding + SpawnLocal + Clone> TakenOver<B> {
         let renewed = eventually(binding, || async { directory(left, Leases).await == Ok(3) });
         assert!(renewed.await, "the silo never renewed its lease");
         Self {
-            right,
+            right: right.clone(),
             third,
             release,
         }
@@ -892,7 +892,7 @@ pub async fn items_no_task_can_hand_to_unknown_subscribers_are_reported_refused<
         tuning,
         (None, (None, None), None, None, Some(spawns)),
     );
-    let client = Client::new(right);
+    let client = &Client::new(right);
     let listening = ask::<_, CounterApi, _>(client, 61, Listen { stream: 21 }).await;
     assert_eq!(listening, Ok(true));
     for tally in [REFUSED, NEVER_RECEIVED] {
@@ -944,7 +944,7 @@ pub async fn calls_that_waited_for_a_link_say_what_is_left_of_their_time_to_live
         (None, None, None, None, None),
         Some(Holding::InTurn(offer, true)),
     );
-    let client = Client::new(left);
+    let client = &Client::new(left);
     let keys = [124, 125, 126];
     for (key, id) in keys.into_iter().zip(7..) {
         claim_as(client, RIGHT, key).await;
@@ -1003,7 +1003,7 @@ pub async fn calls_that_waited_for_a_link_say_what_is_left_of_their_wait<H: Harn
         (None, None, None, None, None),
         Some(Holding::InTurn(offer, true)),
     );
-    let client = Client::new(left);
+    let client = &Client::new(left);
     let keys = [121, 122, 123];
     for key in keys {
         claim_as(client, RIGHT, key).await;

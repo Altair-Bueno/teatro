@@ -811,7 +811,8 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
             loop {
                 let key = KEY.to_le_bytes().to_vec();
                 let locate = Locate::new(interface, LedgerApi::VERSION, key);
-                let asked = Client::new(self.keeper).request_local(&claims, locate);
+                let client = Client::new(self.keeper);
+                let asked = client.request_local(&claims, locate);
                 let Ok(asked) = asked.await else {
                     unreachable!("the directory has room");
                 };

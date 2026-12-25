@@ -86,7 +86,7 @@ const CALL: u64 = 7;
 /// Hand `silo` a call for counter `key` that `peer` sent, over a link that can
 /// answer with the reply.
 async fn called<B: Binding + SpawnLocal>(
-    silo: Client<Kit<B>>,
+    silo: &Client<Kit<B>>,
     peer: KitPeer,
     key: u32,
 ) -> Result<Answering<Kit<B>>, Declined> {
@@ -138,7 +138,7 @@ pub async fn quick_replies_come_in_the_answer_to_their_call<H: Harness>(binding:
     let roles = (Role::Remote, Role::Host);
     let (left, _right, _running) =
         steered_cluster::<H>(binding.clone(), roles, None, config, tuning, gates);
-    let left = Client::new(left);
+    let left = &Client::new(left);
     advertised(&binding, left).await;
     for n in 1..=3 {
         assert_eq!(ask::<_, CounterApi, _>(left, CALLED, Add(1)).await, Ok(n));
@@ -154,7 +154,7 @@ pub async fn slow_replies_come_in_a_frame_after_the_receipt<H: Harness>(binding:
     let (saves, mut saving, finish) = held_saves::<H::Binding>();
     let gates = (Some(saves), None, None, None, None);
     let (left, mut right, _third) = watched_with::<H>(binding.clone(), Tuning::LOOSE, gates);
-    let Ok(answering) = called(Client::new(left), RIGHT, HELD).await else {
+    let Ok(answering) = called(&Client::new(left), RIGHT, HELD).await else {
         unreachable!("the silo declined the call");
     };
     let turn = <H::Binding as Binding>::Channels::recv(&mut saving).await;
@@ -182,7 +182,7 @@ pub async fn calls_that_are_declined_wait_for_no_reply<H: Harness>(binding: H::B
     };
     let gates = (Some(saves), None, None, None, None);
     let (left, _right, _third) = watched_with::<H>(binding.clone(), tuning, gates);
-    let left = Client::new(left);
+    let left = &Client::new(left);
     let held = GrainId::<CounterApi>::new(HELD);
     assert!(left.post_local(&held, Add(1)).await.is_ok());
     let turn = <H::Binding as Binding>::Channels::recv(&mut saving).await;
@@ -195,7 +195,7 @@ pub async fn calls_that_are_declined_wait_for_no_reply<H: Harness>(binding: H::B
     let config = fenced_config(FENCE_MARGIN);
     let (host, joined) = (Role::Host, config.clone());
     let (left, right, _running) = draining_cluster::<H>(binding.clone(), host, host, None, joined);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let first = CALLED + 1;
     assert_eq!(ask::<_, CounterApi, _>(right, first, Add(1)).await, Ok(1));
@@ -212,7 +212,7 @@ pub async fn drains_wait_for_a_reply_in_the_hand_of_a_link<H: Harness>(binding: 
     let gates = (None, None, None, None, None);
     let ((left, mut right, _third), running) =
         watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
-    let Ok(answering) = called(Client::new(left), RIGHT, CALLED).await else {
+    let Ok(answering) = called(&Client::new(left), RIGHT, CALLED).await else {
         unreachable!("the silo declined the call");
     };
     let replying = replied(answering).await;
@@ -235,7 +235,7 @@ pub async fn replies_an_answer_did_not_carry_leave_once_in_a_frame<H: Harness>(
         let gates = (None, None, None, None, None);
         let ((left, mut right, _third), running) =
             watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
-        let left = Client::new(left);
+        let left = &Client::new(left);
         let Ok(answering) = called(left, RIGHT, CALLED).await else {
             unreachable!("the silo declined the call");
         };
@@ -273,7 +273,7 @@ pub async fn replies_handed_back_to_a_full_spawner_leave_in_a_frame<H: Harness>(
     );
     let ((left, mut right, _third), running) =
         watched_draining::<H>(binding.clone(), Role::Host, config, TIGHT_SPAWNER, gates);
-    let client = Client::new(left);
+    let client = &Client::new(left);
     assert_eq!(count(client, CALLED).await, Ok(0));
     hold_the_spawner(left, &holds, &mut held).await;
     let Ok(answering) = called(client, RIGHT, CALLED).await else {
@@ -313,7 +313,7 @@ pub async fn calls_whose_answer_is_lost_run_once<H: Harness>(binding: H::Binding
     let roles = (Role::Remote, Role::Host);
     let (left, right, running) =
         steered_cluster::<H>(binding.clone(), roles, None, config, tuning, gates);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     assert!(<H::Binding as Binding>::Channels::try_send(&plan, Mishap::Mute).is_ok());
     let asked = ask::<_, CounterApi, _>(left, CALLED, Add(1)).await;
@@ -342,7 +342,7 @@ pub async fn calls_whose_answer_is_lost_run_once<H: Harness>(binding: H::Binding
 /// frame. A call that names the peer it came from gets its reply as any other.
 pub async fn replies_to_calls_sent_on_go_to_their_caller<H: Harness>(binding: H::Binding) {
     let (left, mut right, mut third) = watched::<H>(binding.clone());
-    let left = Client::new(left);
+    let left = &Client::new(left);
     let mut call = add_one(CALLED, Kind::Call(CALL));
     call.header.hops = 1;
     call.peer = Some(THIRD);
@@ -373,7 +373,7 @@ pub async fn replies_to_calls_sent_on_go_to_their_caller<H: Harness>(binding: H:
 /// grain lives elsewhere: that silo answers the caller itself.
 pub async fn calls_a_silo_sends_on_wait_for_no_reply<H: Harness>(binding: H::Binding) {
     let (left, mut right, mut third) = watched::<H>(binding.clone());
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, THIRD, CALLED).await;
     let sent_on = async {
         let Ok(answering) = called(left, RIGHT, CALLED).await else {
@@ -410,7 +410,7 @@ pub async fn calls_on_their_way_elsewhere_wait_for_no_reply<H: Harness>(binding:
         (None, None, None, None, None),
         Some(Holding::Abreast(gate)),
     );
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, THIRD, CALLED).await;
     let Ok(answering) = called(left, RIGHT, CALLED).await else {
         unreachable!("the silo declined the call");
@@ -450,7 +450,7 @@ pub async fn replies_in_answers_free_what_their_call_held<H: Harness>(binding: H
         .build();
     let gates = (None, None, None, None, None);
     let (left, mut right, _third) = watched_in::<H>(binding.clone(), config, Tuning::LOOSE, gates);
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, RIGHT, CALLED).await;
     let asked = join_all([1, 2].map(|n| ask::<_, CounterApi, _>(left, CALLED, Add(n))));
     let playing = async {

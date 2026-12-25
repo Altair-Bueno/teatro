@@ -124,7 +124,7 @@ fn given_up_sends<B: Binding>(
     sends
 }
 
-async fn listen<B: Binding + SpawnLocal>(client: Client<Kit<B>>, counter: u32, stream: u32) {
+async fn listen<B: Binding + SpawnLocal>(client: &Client<Kit<B>>, counter: u32, stream: u32) {
     assert_eq!(
         ask::<_, CounterApi, _>(client, counter, Listen { stream }).await,
         Ok(true)
@@ -133,14 +133,14 @@ async fn listen<B: Binding + SpawnLocal>(client: Client<Kit<B>>, counter: u32, s
 
 /// Have [`FAR`] listen to [`STREAM`] first, so that its subscribers are kept
 /// on [`RIGHT`].
-async fn kept_on_right<B: Binding + SpawnLocal>(left: Client<Kit<B>>, right: Client<Kit<B>>) {
+async fn kept_on_right<B: Binding + SpawnLocal>(left: &Client<Kit<B>>, right: &Client<Kit<B>>) {
     listen(right, FAR, STREAM).await;
     assert_eq!(subscribers_at(left).await, Ok(Located::At(RIGHT)));
 }
 
 /// Where the directory has the grain keeping the subscribers of [`STREAM`].
 async fn subscribers_at<B: Binding + SpawnLocal>(
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
 ) -> Result<Located<KitPeer>, CallError> {
     let subscribers = Locate::new(
         Fingerprint::interface::<TickCounters>(),
@@ -199,7 +199,7 @@ pub async fn sourced_items_are_done_once_every_subscriber_answered<H: Harness>(
     binding: H::Binding,
 ) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), PATIENT, (None, None));
-    let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
     advertised(&binding, left).await;
     listen(left, NEAR, STREAM).await;
     listen(right, FAR, STREAM).await;
@@ -252,7 +252,7 @@ pub async fn sourced_items_of_a_silo_that_crashes_reach_every_subscriber<H: Harn
     );
     let mut cluster = sourced_cluster::<H>(binding.clone(), PATIENT, holds);
     let scenario = async {
-        let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+        let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
         advertised(&binding, left).await;
         kept_on_right(left, right).await;
         listen(left, NEAR, STREAM).await;
@@ -315,7 +315,7 @@ pub async fn sourced_items_wait_for_a_subscriber_whose_silo_crashes<H: Harness>(
     );
     let mut cluster = sourced_cluster::<H>(binding.clone(), PATIENT, holds);
     let scenario = async {
-        let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+        let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
         advertised(&binding, left).await;
         listen(left, NEAR, STREAM).await;
         listen(right, FAR, STREAM).await;
@@ -346,7 +346,7 @@ pub async fn sourced_items_are_done_while_a_subscribers_silo_drains<H: Harness>(
     binding: H::Binding,
 ) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
-    let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
     advertised(&binding, left).await;
     listen(left, NEAR, STREAM).await;
     listen(right, FAR, STREAM).await;
@@ -384,7 +384,7 @@ pub async fn sourced_items_wait_for_the_silo_keeping_their_subscribers<H: Harnes
     let holds = (Some(Holding::InTurn(hold, true)), None);
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, holds);
     let scenario = async {
-        let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+        let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
         advertised(&binding, left).await;
         kept_on_right(left, right).await;
         listen(left, NEAR, STREAM).await;
@@ -423,7 +423,7 @@ pub async fn sourced_items_a_fence_refuses_are_reported<H: Harness>(binding: H::
         ..Tuning::LOOSE
     };
     let mut cluster = sourced_cluster::<H>(binding.clone(), tuning, (None, None));
-    let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
     advertised(&binding, left).await;
     listen(left, NEAR, STREAM).await;
     listen(right, FAR, STREAM).await;
@@ -453,7 +453,7 @@ pub async fn sourced_items_a_fenced_silo_hands_out_wait_for_another<H: Harness>(
     binding: H::Binding,
 ) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
-    let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
     advertised(&binding, left).await;
     listen(left, NEAR, STREAM).await;
     listen(right, FAR, STREAM).await;
@@ -481,7 +481,7 @@ pub async fn sourced_items_wait_out_a_fence_on_their_subscribers_silo<H: Harness
     binding: H::Binding,
 ) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
-    let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
     advertised(&binding, left).await;
     kept_on_right(left, right).await;
     listen(left, NEAR, STREAM).await;
@@ -511,7 +511,7 @@ pub async fn sourced_items_are_done_despite_a_mute_subscriber<H: Harness>(bindin
         ..Tuning::LOOSE
     };
     let mut cluster = sourced_cluster::<H>(binding.clone(), tuning, (None, None));
-    let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
     advertised(&binding, left).await;
     listen(left, MUTE, STREAM).await;
     listen(left, NEAR, STREAM).await;
@@ -534,7 +534,7 @@ pub async fn sourced_items_are_done_despite_a_mute_subscriber<H: Harness>(bindin
 /// handed out, so that the subscriber waits for it.
 pub async fn sourced_subscribers_may_use_the_topic_as_they_hear<H: Harness>(binding: H::Binding) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
-    let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
     advertised(&binding, left).await;
     listen(left, REACTOR, REACTOR_STREAM).await;
     listen(left, ALSO, REACTOR_STREAM).await;
@@ -572,7 +572,7 @@ pub async fn sourced_subscribers_may_use_the_topic_as_they_hear<H: Harness>(bind
 /// Breaks when an empty roster counts as unread or as an undelivered item.
 pub async fn sourced_items_without_subscribers_are_done<H: Harness>(binding: H::Binding) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), Tuning::LOOSE, (None, None));
-    advertised(&binding, Client::new(cluster.left)).await;
+    advertised(&binding, &Client::new(cluster.left)).await;
     assert_eq!(hand_out(cluster.left, STREAM, 4).await, HandedOut::Done);
     assert_eq!(hand_out(cluster.right, STREAM, 4).await, HandedOut::Done);
     let reported = <H::Binding as Binding>::Channels::try_recv(&mut cluster.reports);
@@ -590,7 +590,7 @@ pub async fn sourced_items_without_subscribers_are_done<H: Harness>(binding: H::
 /// handing out needs a stream grain that heard of them.
 pub async fn sourced_items_survive_a_clean_stop_once<H: Harness>(binding: H::Binding) {
     let mut cluster = sourced_cluster::<H>(binding.clone(), PATIENT, (None, None));
-    let (left, right) = (Client::new(cluster.left), Client::new(cluster.right));
+    let (left, right) = (&Client::new(cluster.left), &Client::new(cluster.right));
     advertised(&binding, left).await;
     kept_on_right(left, right).await;
     listen(left, NEAR, STREAM).await;

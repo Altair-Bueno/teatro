@@ -59,7 +59,7 @@ enum Sent {
 /// drain returned and what the caller heard.
 async fn send<B: Binding + SpawnLocal>(
     sent: Sent,
-    [one, none]: [Client<Depot<B>>; 2],
+    [one, none]: [&Client<Depot<B>>; 2],
     draining: impl Future<Output = Drained>,
     release: Relief<B>,
 ) -> (Drained, Option<Result<u32, CallError>>) {
@@ -108,7 +108,7 @@ async fn runs_where_it_arrives<B: Binding + SpawnLocal + Clone>(mut yard: Yard<B
     let release = heard(&binding, &mut yard.busy.1).await;
 
     let draining = one.running.drain(DrainConfig::default());
-    let sending = send(sent, [one.client, none.client], draining, release);
+    let sending = send(sent, [&one.client, &none.client], draining, release);
     let ending = async {
         let turn = pin!(B::Channels::recv(&mut yard.turns));
         let loss = pin!(B::Channels::recv(&mut yard.losses));

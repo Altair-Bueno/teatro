@@ -145,7 +145,8 @@ pub async fn calls_given_up_tell_their_first_sender_whether_they_ran<H: Harness>
         let mut call = add_one(89, Kind::Call(7));
         call.peer = Some(THIRD);
         call.header.ttl = Some(Duration::from_millis(1));
-        let settling = Client::new(left).settle_local(RIGHT, call, fate, RESPONSE_TIMEOUT);
+        let client = Client::new(left);
+        let settling = client.settle_local(RIGHT, call, fate, RESPONSE_TIMEOUT);
         settling.await;
         let told = answers(&binding, &mut third).await;
         assert_eq!(told, [Kind::NoReply(7, error)], "{fate:?}");
@@ -156,7 +157,7 @@ pub async fn calls_given_up_tell_their_first_sender_whether_they_ran<H: Harness>
 /// fared comes once to the grain that waits for it, on another silo here.
 pub async fn outcomes_of_calls_given_up_come_once<H: Harness>(binding: H::Binding) {
     let (left, _right, mut third) = watched::<H>(binding.clone());
-    let client = Client::new(left);
+    let client = &Client::new(left);
     claim_as(client, THIRD, ASKER).await;
     for (fate, error) in GIVEN_UP {
         let mut asked = add_one(90, Kind::Send);
@@ -177,7 +178,7 @@ pub async fn grains_hear_what_became_of_calls_their_peer_did_not_take<H: Harness
     binding: H::Binding,
 ) {
     let (left, mut right, _third) = watched::<H>(binding.clone());
-    let client = Client::new(left);
+    let client = &Client::new(left);
     let (waiting, other) = (91, 92);
     assert_eq!(count(client, waiting).await, Ok(0));
     claim_as(client, RIGHT, other).await;
@@ -193,7 +194,7 @@ pub async fn grains_hear_what_became_of_calls_their_peer_did_not_take<H: Harness
         (Some(Err(Declined::Full)), CallError::Refused(Refusal::Full)),
         (None, CallError::NoReply),
     ] {
-        let mut from = client;
+        let mut from = client.clone();
         let (to, reply_to) = (GrainId::new(other), GrainId::new(waiting));
         let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
             &mut from, &to, Get, &reply_to, other,
@@ -250,7 +251,7 @@ pub async fn silos_that_decline_a_call_give_no_outcome<H: Harness>(binding: H::B
     };
     let gates = (Some(saves), None, None, None, None);
     let (left, _right, mut third) = watched_with::<H>(binding.clone(), tuning, gates);
-    let client = Client::new(left);
+    let client = &Client::new(left);
     claim_as(client, THIRD, ASKER).await;
     let full = GrainId::<CounterApi>::new(HELD);
     assert!(client.post_local(&full, Add(1)).await.is_ok());
@@ -279,11 +280,11 @@ pub async fn drains_wait_for_the_outcome_of_a_call_a_peer_declines<H: Harness>(
     let gates = (None, None, None, None, None);
     let ((left, mut right, mut third), running) =
         watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
-    let client = Client::new(left);
+    let client = &Client::new(left);
     let other = 93;
     claim_as(client, RIGHT, other).await;
     claim_as(client, THIRD, ASKER).await;
-    let mut from = client;
+    let mut from = client.clone();
     let sent = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from,
         &GrainId::new(other),
@@ -340,7 +341,7 @@ pub async fn leftovers_their_link_never_confirmed_are_lost<H: Harness>(binding: 
     let config = fenced_config(FENCE_MARGIN);
     let (left, right, _running) =
         steered_cluster::<H>(binding.clone(), roles, None, config, tuning, gates);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     assert_eq!(count(right, NEAR).await, Ok(0));
     let plodded = GrainId::<CounterApi>::new(HELD);
@@ -350,7 +351,7 @@ pub async fn leftovers_their_link_never_confirmed_are_lost<H: Harness>(binding: 
     assert!(right.post_local(&plodded, plod).await.is_ok());
     let saving = <H::Binding as Binding>::Channels::recv(&mut entering).await;
     assert_eq!(saving, Some(HELD), "the plodding turn never saved");
-    let mut from = right;
+    let mut from = right.clone();
     let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from,
         &plodded,
@@ -497,7 +498,7 @@ teatro_silo::routes!(impl<B: Binding> Pantry<B> {
 });
 
 /// What a call of [`Stale`] to a grain of `J` comes to.
-async fn stale<B, J>(client: Client<Pantry<B>>) -> Result<(), CallError>
+async fn stale<B, J>(client: &Client<Pantry<B>>) -> Result<(), CallError>
 where
     B: Binding + SpawnLocal,
     J: teatro::Receives<Stale>
@@ -529,7 +530,7 @@ pub async fn expired_calls_are_refused_by_every_kind_of_grain<H: Harness>(bindin
         stateless: local::host_stateless::<Passing, _>(&mut boot, config()),
     }));
     assert!(boot.start(silo).is_ok(), "the binding refused a grain");
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let refused = Err(CallError::Refused(Refusal::Other));
     assert_eq!(stale::<_, PinnedApi>(client).await, refused);
     assert_eq!(stale::<_, PooledApi>(client).await, refused);

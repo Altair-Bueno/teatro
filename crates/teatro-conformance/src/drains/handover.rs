@@ -45,7 +45,7 @@ pub(crate) const RETIRING: Duration = Duration::from_millis(100);
 /// still does a while later.
 pub(crate) async fn settles_at<B: Binding>(
     binding: &B,
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     key: u32,
     total: u32,
 ) -> bool {
@@ -69,7 +69,7 @@ pub async fn calls_from_other_silos_during_a_drain_get_their_reply<H: Harness>(
     let fenced_retry = config.fenced_retry;
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let key = 41;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
@@ -124,7 +124,7 @@ pub async fn pinned_grains_reach_moved_grains_while_their_silo_drains<H: Harness
     let fenced_retry = config.fenced_retry;
     let (left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Host, Role::Host, None, config);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let (moved, staying) = (42, 43);
     assert_eq!(ask::<_, CounterApi, _>(right, moved, Add(4)).await, Ok(4));
@@ -174,7 +174,7 @@ pub async fn last_turns_of_a_draining_silo_reach_their_grains_elsewhere<H: Harne
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let (last, retired) = (44, 45);
     assert_eq!(ask::<_, CounterApi, _>(right, retired, Add(4)).await, Ok(4));
@@ -208,7 +208,7 @@ pub async fn requests_to_a_retiring_grain_wait_for_its_next_activation<H: Harnes
     binding: H::Binding,
 ) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let (left, right) = (Client::new(left), Client::new(silo));
+    let (left, right) = (&Client::new(left), &Client::new(silo));
     advertised(&binding, left).await;
     assert_eq!(
         ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,
@@ -257,7 +257,7 @@ pub async fn one_way_messages_from_a_draining_silo_reach_grains_remembered_on_it
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let (remembered, staying) = (47, 48);
     assert_eq!(
@@ -308,7 +308,7 @@ pub async fn draining_the_last_host_fails_only_at_the_deadline<H: Harness>(bindi
         .build();
     let (_left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    let right = Client::new(right);
+    let right = &Client::new(right);
     let key = 46;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(1)).await, Ok(1));
     let busy = right

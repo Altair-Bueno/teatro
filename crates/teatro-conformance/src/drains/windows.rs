@@ -72,7 +72,7 @@ pub async fn hosts_not_advertised_yet_take_the_grains_they_may_host<H: Harness>(
     let config = ClusterConfig::default();
     let (left, _right, _running) =
         tuned_cluster::<H>(binding.clone(), roles, None, config, tuning, None, None);
-    let left = Client::new(left);
+    let left = &Client::new(left);
     advertised(&binding, left).await;
     let withdraw = Advertise {
         interface: Fingerprint::interface::<CounterApi>(),
@@ -99,7 +99,7 @@ pub async fn messages_taken_in_as_a_window_passes_are_all_accounted_for<H: Harne
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let key = 61;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
@@ -165,7 +165,7 @@ pub async fn drains_of_the_last_host_give_parked_messages_up_together<H: Harness
         .build();
     let (_left, right, running) =
         draining_cluster::<H>(binding.clone(), Role::Remote, Role::Host, None, config);
-    let right = Client::new(right);
+    let right = &Client::new(right);
     let key = 59;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(1)).await, Ok(1));
     let grain = GrainId::<CounterApi>::new(key);
@@ -209,7 +209,7 @@ pub async fn drains_of_the_last_host_give_parked_messages_up_together<H: Harness
 /// order they were sent: the later ones do not overtake those taken in.
 pub async fn messages_to_a_retired_grain_keep_their_order<H: Harness>(binding: H::Binding) {
     let ((left, right, running), deciding) = held_first_cluster::<H>(binding.clone());
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = pin!(async {
         advertised(&binding, left).await;
         let key = 58;
@@ -281,7 +281,7 @@ pub(crate) fn held_first_cluster<H: Harness>(
 /// reach the grain's next activation all the same.
 pub async fn drains_dropped_while_handing_on_lose_nothing<H: Harness>(binding: H::Binding) {
     let ((left, right, running), deciding) = held_first_cluster::<H>(binding.clone());
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let scenario = pin!(async {
         advertised(&binding, left).await;
         let key = 57;
@@ -327,7 +327,7 @@ pub async fn drains_past_their_window_give_up_what_they_still_hand_on<H: Harness
     binding: H::Binding,
 ) {
     let ((left, right, running), deciding) = held_first_cluster::<H>(binding.clone());
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let deciding = pin!(deciding);
     let scenario = pin!(async {
         advertised(&binding, left).await;
@@ -388,7 +388,7 @@ pub async fn drains_past_their_window_answer_waiting_senders<H: Harness>(binding
         (None, (None, None), None, None, None),
         (None, Some(Ear::Told(ear)), |_| {}),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let key = 52;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
@@ -461,7 +461,7 @@ pub async fn messages_beyond_a_retiring_grains_mailbox_arrive_once<H: Harness>(
         config,
         Capacity::ONE,
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let key = 55;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));
@@ -505,7 +505,7 @@ pub async fn drains_dropped_early_lose_nothing<H: Harness>(binding: H::Binding) 
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let key = 54;
     assert_eq!(ask::<_, CounterApi, _>(right, key, Add(4)).await, Ok(4));

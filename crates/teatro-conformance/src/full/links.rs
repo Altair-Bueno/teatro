@@ -67,9 +67,9 @@ async fn few_slots<H: Harness>(
         (None, (slots(), slots()), None, None, None),
         (None, None, |_| {}),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(binding, left).await;
-    (left, right, running)
+    (left.clone(), right.clone(), running)
 }
 
 /// Check that what began at `started` did not wait for the response timeout,
@@ -95,7 +95,7 @@ pub async fn replies_pass_requests_offered_over_a_link_with_few_slots<H: Harness
     const CALLS: usize = 8;
     const FULL: u32 = 175;
     const CALLED_BACK: u32 = 176;
-    let (left, right, running) = few_slots::<H>(&binding).await;
+    let (ref left, ref right, running) = few_slots::<H>(&binding).await;
     // Each grain lives where it is first called from.
     assert_eq!(count(left, CALLED_BACK).await, Ok(0));
     assert_eq!(count(right, FULL).await, Ok(0));
@@ -123,7 +123,7 @@ pub async fn replies_pass_outcomes_for_a_full_grain_over_a_link_with_few_slots<H
     const ASKING: u32 = 177;
     const CALLED: u32 = 178;
     const SURVEYED: [u32; 4] = [179, 180, 181, 182];
-    let (left, right, running) = few_slots::<H>(&binding).await;
+    let (ref left, ref right, running) = few_slots::<H>(&binding).await;
     assert_eq!(count(left, ASKING).await, Ok(0));
     // The surveyed counters answer while the turn that rings is waiting, and
     // the counter it calls only after them.
@@ -163,7 +163,7 @@ pub async fn messages_that_expire_waiting_for_a_slot_of_a_link_never_run<H: Harn
     const FULL: u32 = 183;
     const OTHER: u32 = 184;
     const CALLS: usize = 4;
-    let (left, right, running) = few_slots::<H>(&binding).await;
+    let (ref left, ref right, running) = few_slots::<H>(&binding).await;
     assert_eq!(count(right, FULL).await, Ok(0));
     assert_eq!(count(right, OTHER).await, Ok(0));
     let full = GrainId::<CounterApi>::new(FULL);

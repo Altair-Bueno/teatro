@@ -31,7 +31,7 @@ use crate::tuned_cluster;
 /// grain keeps a single activation there.
 pub async fn calls_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(left, 7, Add(2)).await, Ok(2));
     assert_eq!(ask::<_, CounterApi, _>(left, 7, Add(3)).await, Ok(5));
@@ -42,7 +42,7 @@ pub async fn calls_reach_grains_on_other_silos<H: Harness>(binding: H::Binding) 
 /// A one-way message to a grain on another silo arrives.
 pub async fn one_way_messages_reach_other_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let sent = left
         .post_local(&GrainId::<CounterApi>::new(8), Add(3))
@@ -55,7 +55,7 @@ pub async fn one_way_messages_reach_other_silos<H: Harness>(binding: H::Binding)
 /// before the response timeout.
 pub async fn failed_turns_on_other_silos_answer_no_reply<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let left = Client::new(left);
+    let left = &Client::new(left);
     advertised(&binding, left).await;
     let asked = binding.now();
     assert_eq!(
@@ -70,7 +70,7 @@ pub async fn failed_turns_on_other_silos_answer_no_reply<H: Harness>(binding: H:
 /// needs to be unique among the calls its caller awaits.
 pub async fn silos_drawing_the_same_call_ids_answer_each_other<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(left, 21, Add(1)).await, Ok(1));
     assert_eq!(ask::<_, CounterApi, _>(right, 22, Add(1)).await, Ok(1));
@@ -88,7 +88,7 @@ pub async fn silos_drawing_the_same_call_ids_answer_each_other<H: Harness>(bindi
 /// one activation.
 pub async fn grains_have_one_activation_across_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding, Role::Host, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let (from_left, from_right) = join(
         ask::<_, CounterApi, _>(left, 5, Add(1)),
         ask::<_, CounterApi, _>(right, 5, Add(1)),
@@ -108,7 +108,7 @@ pub async fn grains_have_one_activation_across_silos<H: Harness>(binding: H::Bin
 pub async fn retired_grains_move_to_their_next_caller<H: Harness>(binding: H::Binding) {
     let idle = Duration::from_millis(20);
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, Some(idle));
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(right, 9, Add(4)).await, Ok(4));
     binding.sleep(idle * 10).await;
     assert_eq!(ask::<_, CounterApi, _>(left, 9, Add(1)).await, Ok(5));
@@ -126,7 +126,7 @@ pub async fn drained_silos_hand_their_grains_over<H: Harness>(binding: H::Bindin
         None,
         ClusterConfig::default(),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(right, 6, Add(4)).await, Ok(4));
     drain_fully(&running).await;
     assert_eq!(ask::<_, CounterApi, _>(left, 6, Add(1)).await, Ok(5));
@@ -163,7 +163,7 @@ pub async fn memory_stored_grains_start_fresh_after_their_silo_drained<H: Harnes
     binding: H::Binding,
 ) {
     let (left, right, running) = per_silo_cluster::<H>(binding, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(right, 6, Add(4)).await, Ok(4));
     drain_fully(&running).await;
     assert_eq!(ask::<_, CounterApi, _>(left, 6, Add(1)).await, Ok(1));
@@ -181,7 +181,7 @@ pub async fn per_silo_stored_grains_may_start_fresh_after_idling_out<H: Harness>
 ) {
     let idle = Duration::from_millis(20);
     let (left, right, _running) = per_silo_cluster::<H>(binding.clone(), Some(idle));
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     assert_eq!(ask::<_, CounterApi, _>(right, 9, Add(4)).await, Ok(4));
     binding.sleep(idle * 10).await;
     assert_eq!(ask::<_, CounterApi, _>(left, 9, Add(1)).await, Ok(1));

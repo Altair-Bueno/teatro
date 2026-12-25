@@ -102,7 +102,7 @@ const ASKER: u32 = 162;
 
 /// Whether a one-way message adding `n` to counter `key` left `client`.
 pub(super) async fn sends<B: Binding + SpawnLocal>(
-    client: Client<Kit<B>>,
+    client: &Client<Kit<B>>,
     key: u32,
     n: u32,
 ) -> bool {
@@ -126,7 +126,7 @@ pub async fn sends_to_a_full_grain_hold_up_no_idle_grain<H: Harness>(binding: H:
         ..offering(1)
     };
     let mut full = Full::new::<H>(&binding, Role::Remote, config).await;
-    let (left, right) = (full.left, full.right);
+    let (ref left, ref right) = (full.left, full.right);
     let sending = pin!(join_all((0..SENT).map(|_| sends(left, HELD, 1))));
     let passing = pin!(async {
         // The first came once, and again with a turn.
@@ -154,7 +154,7 @@ pub async fn sends_to_a_full_grain_hold_up_no_idle_grain<H: Harness>(binding: H:
 /// their turn.
 pub async fn sends_to_a_full_grain_take_turns_with_calls<H: Harness>(binding: H::Binding) {
     let key = 163;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
     assert!(sends(left, key, 1).await);
     let first = told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
     assert_eq!(first.header.leave, None, "it had leave at first");
@@ -196,7 +196,7 @@ pub async fn sends_to_a_full_grain_take_turns_with_calls<H: Harness>(binding: H:
 /// takes the message with it, and leaves the turn to the next.
 pub async fn senders_that_leave_the_queue_take_no_turn<H: Harness>(binding: H::Binding) {
     let key = 164;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
     assert!(sends(left, key, 1).await);
     told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
     let offer = comes(&binding, &mut right).await;
@@ -220,7 +220,8 @@ pub async fn senders_that_leave_the_queue_take_no_turn<H: Harness>(binding: H::B
 /// over from a fenced one, a few at a time.
 pub async fn waiting_sends_follow_a_grain_a_fenced_silo_lost<H: Harness>(binding: H::Binding) {
     let key = 165;
-    let (left, mut right, mut third) = wired::<H>(&binding, Role::Remote, offering(1), key).await;
+    let (ref left, mut right, mut third) =
+        wired::<H>(&binding, Role::Remote, offering(1), key).await;
     for n in 1..=3 {
         assert!(sends(left, key, n).await);
     }
@@ -251,7 +252,7 @@ pub async fn sends_waiting_for_a_full_grain_follow_it_home_from_a_drained_silo<H
 ) {
     const SENT: u32 = 5;
     let mut full = Full::new::<H>(&binding, Role::Host, offering(2)).await;
-    let left = full.left;
+    let left = &full.left;
     assert!(sends(left, HELD, 1).await);
     // It came back, and has a turn, so the others wait.
     read(&binding, &mut full.seen, 2).await;
@@ -289,7 +290,7 @@ pub async fn waiting_sends_wait_for_room_at_home_too<H: Harness>(binding: H::Bin
         let gates = (Some(saves), None, None, None, None);
         let (left, mut right, _third) =
             watched_as::<H>(binding.clone(), Role::Host, offering(1), TIGHT, gates);
-        let left = Client::new(left);
+        let left = &Client::new(left);
         claim_as(left, RIGHT, HELD).await;
         assert!(sends(left, HELD, 1).await);
         told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
@@ -330,7 +331,7 @@ pub async fn drains_wait_for_sends_to_a_full_grain<H: Harness>(binding: H::Bindi
             Tuning::LOOSE,
             gates,
         );
-        let left = Client::new(left);
+        let left = &Client::new(left);
         claim_as(left, RIGHT, key).await;
         for n in 1..=2 {
             assert!(sends(left, key, n).await);
@@ -376,7 +377,7 @@ pub async fn drains_give_up_firings_that_wait_for_a_full_grain<H: Harness>(bindi
         Tuning::LOOSE,
         gates,
     );
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, RIGHT, HELD).await;
     assert!(sends(left, HELD, 1).await);
     told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
@@ -411,7 +412,7 @@ pub async fn sends_whose_receipt_is_late_are_reported_once<H: Harness>(binding: 
         let gates = (None, None, None, None, None);
         let ((left, mut right, _third), running) =
             watched_draining::<H>(binding.clone(), Role::Host, config, Tuning::LOOSE, gates);
-        let left = Client::new(left);
+        let left = &Client::new(left);
         claim_as(left, RIGHT, key).await;
         assert!(sends(left, key, 1).await);
         told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
@@ -446,7 +447,7 @@ pub async fn sends_whose_receipt_is_late_are_reported_once<H: Harness>(binding: 
 /// gives it no more time.
 pub async fn offered_sends_that_come_back_keep_their_end<H: Harness>(binding: H::Binding) {
     let key = 171;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Host, offering(1), key).await;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Host, offering(1), key).await;
     assert!(sends(left, key, 1).await);
     told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
     let first = comes(&binding, &mut right).await;
@@ -488,7 +489,7 @@ pub async fn offers_overdue_in_the_spawner_give_their_turn_back<H: Harness>(bind
         Tuning::LOOSE,
         (None, None, None, None, None),
     );
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, RIGHT, key).await;
     let mut first = expiring(add_one(key, Kind::Send));
     first.id = Some(OneWayId {
@@ -521,7 +522,8 @@ pub async fn sends_that_waited_for_a_place_keep_their_end<H: Harness>(binding: H
     config.in_flight = Capacity::ONE;
     for lasts in [false, true] {
         let key = 173;
-        let (left, mut right, _third) = wired::<H>(&binding, Role::Host, config.clone(), key).await;
+        let (ref left, mut right, _third) =
+            wired::<H>(&binding, Role::Host, config.clone(), key).await;
         assert!(sends(left, key, 1).await);
         let first = comes(&binding, &mut right).await;
         let arrives = async {
@@ -557,7 +559,7 @@ pub async fn sends_with_time_left_outlast_a_fence_after_a_full_grain<H: Harness>
     binding: H::Binding,
 ) {
     let key = 174;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Host, offering(1), key).await;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Host, offering(1), key).await;
     let counter = GrainId::<CounterApi>::new(key);
     assert!(left.post_local(&counter, Lasting { n: 1 }).await.is_ok());
     told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
@@ -599,7 +601,7 @@ pub async fn drains_wait_for_sends_their_links_still_have<H: Harness>(binding: H
             Tuning::LOOSE,
             gates,
         );
-        let left = Client::new(left);
+        let left = &Client::new(left);
         claim_as(left, RIGHT, key).await;
         assert!(sends(left, key, 1).await);
         told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
@@ -624,7 +626,7 @@ pub async fn drains_wait_for_sends_their_links_still_have<H: Harness>(binding: H
 /// arrives once it has room. It never comes back to the silo that sent it.
 pub async fn outcomes_for_a_full_grain_wait_there<H: Harness>(binding: H::Binding) {
     let full = Full::new::<H>(&binding, Role::Remote, offering(1)).await;
-    let right = full.right;
+    let right = &full.right;
     let mut handed = Box::pin(right.receive_local(LEFT, outcome(HELD)));
     let waits = pin!(binding.sleep(SETTLE));
     let waits = matches!(select(&mut handed, waits).await, Either::Right(_));
@@ -640,8 +642,8 @@ pub async fn outcomes_for_a_full_grain_wait_there<H: Harness>(binding: H::Bindin
 /// so does the silo.
 pub async fn calls_into_a_grain_that_stays_full_end_refused<H: Harness>(binding: H::Binding) {
     let key = 168;
-    let (left, mut right, _third) = wired::<H>(&binding, Role::Host, offering(1), key).await;
-    let mut from = left;
+    let (ref left, mut right, _third) = wired::<H>(&binding, Role::Host, offering(1), key).await;
+    let mut from = left.clone();
     let started = binding.now();
     let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from,
@@ -690,9 +692,9 @@ pub async fn offers_answered_with_an_outcome_give_their_turn_back<H: Harness>(bi
         Tuning::LOOSE,
         gates,
     );
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, RIGHT, key).await;
-    let mut from = left;
+    let mut from = left.clone();
     let (to, reply_to) = (GrainId::new(key), GrainId::new(ASKER));
     let called = CallInto::<CounterApi, Get, CounterApi, Reported>::call_into(
         &mut from, &to, Get, &reply_to, key,
@@ -738,7 +740,7 @@ pub async fn sends_wait_one_response_timeout_in_all<H: Harness>(binding: H::Bind
         gates,
         links,
     );
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, RIGHT, key).await;
     let mut first = Box::pin(sends(left, key, 1));
     let reaching = Box::pin(reaches_link(&binding, &mut held));
@@ -772,7 +774,7 @@ pub async fn sends_sent_on_to_a_full_grain_wait_on_the_silo_that_sent_them<H: Ha
 ) {
     let key = 170;
     let mut on = SentOn::new::<H>(&binding, key, offering(1)).await;
-    let left = on.left;
+    let left = &on.left;
     assert!(sends(left, key, 1).await);
     told::<H::Binding>(comes(&binding, &mut on.third).await, Err(Declined::Full));
     let offer = comes(&binding, &mut on.third).await;
@@ -794,7 +796,7 @@ pub async fn sends_given_up_as_room_appears_never_arrive<H: Harness>(binding: H:
     const SENT: u32 = 4;
     for before in [MARGIN * 3 / 2, MARGIN, MARGIN / 2, Duration::ZERO] {
         let full = Full::new::<H>(&binding, Role::Host, offering(2)).await;
-        let (left, right, release) = (full.left, full.right, full.release);
+        let (ref left, ref right, release) = (full.left, full.right, full.release);
         let sent = join_all((0..SENT).map(|_| sends(left, HELD, 1)));
         let releasing = async {
             binding.sleep(RESPONSE_TIMEOUT.saturating_sub(before)).await;
@@ -836,7 +838,7 @@ pub async fn firings_a_full_grain_elsewhere_refuses_are_reported_once<H: Harness
         None,
         None,
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     let held = GrainId::<CounterApi>::new(HELD);
     let duration = RESPONSE_TIMEOUT * 10;
     for duration in [duration, Duration::ZERO] {

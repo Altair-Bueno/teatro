@@ -95,7 +95,7 @@ impl KitPresence {
         Anywhere: Sends<S, TopicApi<Silos<KitPeer>>, Publish<Silos<KitPeer>>>
             + Awaits<S, TopicApi<Silos<KitPeer>>, Publish<Silos<KitPeer>>>,
     {
-        let client = Client::new(silo);
+        let client = &Client::new(silo);
         let claims = GrainId::<KitClaimsApi>::new(self.me);
         let feed = GrainId::<TopicApi<Silos<KitPeer>>>::new(());
         let mut after = 0;

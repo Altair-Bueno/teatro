@@ -173,7 +173,7 @@ impl<B: Binding + SpawnLocal + Clone> Parting<B> {
         });
         let sending = async {
             let grain = GrainId::<StallApi>::new(ASTRAY);
-            let mut client = one.client;
+            let mut client = one.client.clone();
             let call = match sent {
                 Sent::Post => {
                     assert!(client.post_local(&grain, Stow(ITEM)).await.is_ok());

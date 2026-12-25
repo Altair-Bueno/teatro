@@ -45,7 +45,7 @@ pub async fn full_mailboxes_make_senders_wait<B: Binding + SpawnLocal>(binding: 
         mailbox: Capacity::from_const(2),
         ..Tight::LOOSE
     };
-    let client = Client::new(Kit::build(binding, None, tight));
+    let client = &Client::new(Kit::build(binding, None, tight));
     let burst = join_all((0..BURST).map(|_| ask::<B, CounterApi, _>(client, 1, Add(1))));
     let replies: Vec<Result<u32, CallError>> = burst.await;
     assert!(replies.iter().all(Result::is_ok), "{replies:?}");
@@ -64,7 +64,7 @@ pub async fn full_activators_make_senders_wait<B: Binding + SpawnLocal>(binding:
         ..Tight::LOOSE
     };
     let silo = Kit::build(binding, None, tight);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let counter = GrainId::<CounterApi>::new(1);
     let posts = join_all((0..POSTS).map(|_| client.post_local(&counter, Add(1))));
     for posted in posts.await {
@@ -77,7 +77,7 @@ pub async fn full_activators_make_senders_wait<B: Binding + SpawnLocal>(binding:
 /// Send `msg` one way to the pinned grain `key` if its mailbox has room for
 /// it right now, and whether it had: a message that would have to wait is
 /// dropped with its sender.
-pub(crate) fn posted_at_once<B, I, M>(client: Client<Kit<B>>, key: I::Key, msg: M) -> bool
+pub(crate) fn posted_at_once<B, I, M>(client: &Client<Kit<B>>, key: I::Key, msg: M) -> bool
 where
     B: Binding,
     Kit<B>: Route<I>,
@@ -93,7 +93,7 @@ where
 /// [`posted_at_once`], for a task handed to the spawner of `silo`.
 pub(crate) fn spawned_at_once<B: Binding>(silo: &'static Kit<B>, task: LocalTask) -> bool {
     let spawn = teatro::system::Spawn(task);
-    posted_at_once::<B, SpawnApi<LocalTask>, _>(Client::new(silo), (), spawn)
+    posted_at_once::<B, SpawnApi<LocalTask>, _>(&Client::new(silo), (), spawn)
 }
 
 /// A spawner whose mailbox is full takes no further task, which never runs
@@ -126,7 +126,7 @@ pub async fn mailboxes_that_stay_full_hand_messages_back<B: Binding + SpawnLocal
         ..Tight::LOOSE
     };
     let silo = Kit::build(binding, None, tight);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let counter = GrainId::<CounterApi>::new(1);
     assert_eq!(count(client, 1).await, Ok(0));
     let busy = client
@@ -160,7 +160,7 @@ pub async fn many_activations_start_at_once<B: Binding + SpawnLocal>(binding: B)
         store: Capacity::from_const(1),
         ..Tight::LOOSE
     };
-    let client = Client::new(Kit::build(binding, None, tight));
+    let client = &Client::new(Kit::build(binding, None, tight));
     let started = join_all((100..120).map(|key| ask::<B, CounterApi, _>(client, key, Add(1))));
     for reply in started.await {
         assert_eq!(reply, Ok(1));
@@ -175,7 +175,7 @@ pub async fn abandoned_activations_end_under_load<B: Binding + SpawnLocal>(bindi
         activator: Capacity::from_const(2),
         ..Tight::LOOSE
     };
-    let client = Client::new(Kit::build(binding, None, tight));
+    let client = &Client::new(Kit::build(binding, None, tight));
     let flood = join_all((0..10).map(|_| ask::<B, CounterApi, _>(client, UNREADABLE, Add(1))));
     for reply in flood.await {
         assert!(reply.is_err(), "{reply:?}");

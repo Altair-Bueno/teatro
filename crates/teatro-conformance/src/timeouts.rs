@@ -75,7 +75,7 @@ pub async fn calls_that_waited_for_room_here_end_after_one_timeout<H: Harness>(
         mailbox: Capacity::ONE,
         ..Tight::LOOSE
     };
-    let client = Client::new(Kit::build(binding.clone(), None, tight));
+    let client = &Client::new(Kit::build(binding.clone(), None, tight));
     let counter = GrainId::<CounterApi>::new(1);
     let busy = Busy { duration: WAITING };
     assert!(client.post_local(&counter, busy).await.is_ok());
@@ -87,7 +87,7 @@ pub async fn calls_that_waited_for_room_here_end_after_one_timeout<H: Harness>(
 /// A caller that turns to its call only once the response timeout passed
 /// gets the reply that came before.
 pub async fn replies_already_here_are_returned_after_the_timeout<H: Harness>(binding: H::Binding) {
-    let client = Client::new(Kit::build(binding.clone(), None, Tight::LOOSE));
+    let client = &Client::new(Kit::build(binding.clone(), None, Tight::LOOSE));
     let counter = GrainId::<CounterApi>::new(1);
     let called = client.request_local(&counter, Add(1)).await;
     // The grain runs one turn at a time, so this reply comes after that one.
@@ -119,9 +119,9 @@ async fn held<H: Harness>(
         None,
         Some(hold),
     );
-    let left = Client::new(left);
+    let left = &Client::new(left);
     advertised(binding, left).await;
-    (left, decisions)
+    (left.clone(), decisions)
 }
 
 /// Have the link that holds the next request take it after [`WAITING`].
@@ -136,7 +136,7 @@ async fn let_go_late<B: Binding>(binding: &B, decisions: &mut Receiver<B, KitDec
 /// the rest of its time, gets no reply one response timeout after it was
 /// made.
 pub async fn calls_their_link_took_late_end_after_one_timeout<H: Harness>(binding: H::Binding) {
-    let (left, mut decisions) = held::<H>(&binding).await;
+    let (ref left, mut decisions) = held::<H>(&binding).await;
     let called = after_one_timeout(&binding, ask::<_, CounterApi, _>(left, 1, ENDLESS));
     let (called, ()) = join(called, let_go_late(&binding, &mut decisions)).await;
     assert_eq!(called, Some(Err(CallError::NoReply)));
@@ -146,7 +146,7 @@ pub async fn calls_their_link_took_late_end_after_one_timeout<H: Harness>(bindin
 /// whether it took the call reaches its caller, although the link never
 /// answers.
 pub async fn replies_that_overtake_their_links_answer_are_heard<H: Harness>(binding: H::Binding) {
-    let (left, mut decisions) = held::<H>(&binding).await;
+    let (ref left, mut decisions) = held::<H>(&binding).await;
     let one = || 1_u32.to_le_bytes().to_vec();
     let called = ask::<_, CounterApi, _>(left, 1, Add(1));
     let answered = async {
@@ -207,7 +207,7 @@ pub async fn items_for_unknown_types_are_given_up_after_one_timeout<H: Harness>(
         tuning,
         (None, (Some(hold), Some(hold_answers)), None, None, None),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let listened = ask::<_, CounterApi, _>(right, 61, Listen { stream: 21 });
     let listened = while_let_go::<H::Binding, _>(&mut answers, listened).await;

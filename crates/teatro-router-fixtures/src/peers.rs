@@ -119,8 +119,9 @@ pub fn border(
 /// Have the border know `table` instead, as its operator's code does.
 pub async fn replace(border: &Started, table: AttributeTable<Plant>) {
     let to = GrainId::<AttributesApi<Plant>>::new(());
-    let sent = Client::new(border.silo).request(&to, ReplaceAttributes { table });
-    let replaced = sent.await.ok().unwrap();
+    let client = &Client::new(border.silo);
+    let sent = client.request(&to, ReplaceAttributes { table }).await;
+    let replaced = sent.ok().unwrap();
     assert_eq!(replaced.reply().await, Ok(()));
 }
 

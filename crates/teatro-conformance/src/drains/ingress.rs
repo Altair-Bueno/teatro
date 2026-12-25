@@ -115,7 +115,7 @@ pub(crate) fn hooked_cluster_steered<H: Harness>(
 /// until `right` learnt from the other silo what counter `key` counts: zero.
 pub(crate) async fn retired<B: Binding + SpawnLocal>(
     draining: impl Future<Output = Drained> + Unpin,
-    right: Client<Kit<B>>,
+    right: &Client<Kit<B>>,
     key: u32,
 ) {
     let Either::Right((Ok(0), _)) = select(draining, pin!(count(right, key))).await else {
@@ -152,7 +152,7 @@ pub async fn calls_waiting_for_the_ingress_as_a_drain_ends_are_not_lost_unseen<H
     let ((left, right, running), sever, deciding) =
         hooked_cluster::<H>(binding.clone(), one_frame(), hold);
     let scenario = async {
-        let (left, right) = (Client::new(left), Client::new(right));
+        let (left, right) = (&Client::new(left), &Client::new(right));
         advertised(&binding, left).await;
         let key = 96;
         assert_eq!(count(left, key).await, Ok(0));
@@ -187,7 +187,7 @@ pub async fn calls_to_a_full_ingress_are_refused_at_once<H: Harness>(binding: H:
     let ((left, right, _running), _sever, deciding) =
         hooked_cluster::<H>(binding.clone(), one_frame(), hold);
     let scenario = async {
-        let (left, right) = (Client::new(left), Client::new(right));
+        let (left, right) = (&Client::new(left), &Client::new(right));
         advertised(&binding, left).await;
         let key = 41;
         assert_eq!(count(left, key).await, Ok(0));
@@ -229,7 +229,7 @@ pub(crate) async fn sent_again_before_a_drain_returns<H: Harness>(binding: H::Bi
     let ((left, right, running), sever, deciding) =
         hooked_cluster::<H>(binding.clone(), config, hold);
     let scenario = async {
-        let (left, right) = (Client::new(left), Client::new(right));
+        let (left, right) = (&Client::new(left), &Client::new(right));
         advertised(&binding, left).await;
         let key = 42;
         assert_eq!(count(left, key).await, Ok(0));
@@ -265,7 +265,7 @@ pub async fn one_way_frames_beyond_a_full_ingress_leave_before_a_drain_returns<H
     let ((left, right, running), sever, deciding) =
         hooked_cluster::<H>(binding.clone(), one_frame(), hold);
     let scenario = async {
-        let (left, right) = (Client::new(left), Client::new(right));
+        let (left, right) = (&Client::new(left), &Client::new(right));
         advertised(&binding, left).await;
         let key = 43;
         assert_eq!(count(left, key).await, Ok(0));
@@ -301,7 +301,7 @@ pub async fn losses_reported_to_a_full_ingress_are_heard_before_a_drain_returns<
     let ((left, right, running), _sever, deciding) =
         hooked_cluster::<H>(binding.clone(), one_frame(), hold);
     let scenario = async {
-        let (left, right) = (Client::new(left), Client::new(right));
+        let (left, right) = (&Client::new(left), &Client::new(right));
         advertised(&binding, left).await;
         let key = 44;
         assert_eq!(count(left, key).await, Ok(0));
@@ -335,7 +335,8 @@ pub(crate) const FLOOD: usize = 200;
 pub(crate) fn flood<B: Binding>(silo: &'static Kit<B>, _: &Undeliverable<KitPeer>) {
     for _ in 0..FLOOD {
         let frame = add_one(0, Kind::NoReply(u64::MAX, CallError::NoReply));
-        let mut filling = pin!(Client::new(silo).receive_local(LEFT, frame));
+        let client = Client::new(silo);
+        let mut filling = pin!(client.receive_local(LEFT, frame));
         let _queued = filling
             .as_mut()
             .poll(&mut Context::from_waker(Waker::noop()));
@@ -354,7 +355,7 @@ pub async fn outcomes_meeting_a_full_ingress_are_not_lost<H: Harness>(binding: H
         Some(Ear::Hook(flood)),
     );
     let scenario = async {
-        let (left, right) = (Client::new(left), Client::new(right));
+        let (left, right) = (&Client::new(left), &Client::new(right));
         advertised(&binding, left).await;
         let (key, asker) = (45, 46);
         assert_eq!(count(left, asker).await, Ok(0));
@@ -390,7 +391,7 @@ pub(crate) const BUSY_FOR: Duration = RESPONSE_TIMEOUT.saturating_mul(8);
 
 /// Keep counter [`HELD`] in a turn that runs for [`BUSY_FOR`], with its
 /// mailbox of one full.
-pub(crate) async fn fill_up<B: Binding + SpawnLocal>(client: Client<Kit<B>>) {
+pub(crate) async fn fill_up<B: Binding + SpawnLocal>(client: &Client<Kit<B>>) {
     let held = GrainId::<CounterApi>::new(HELD);
     let busy = Busy { duration: BUSY_FOR };
     assert!(client.post_local(&held, busy).await.is_ok());

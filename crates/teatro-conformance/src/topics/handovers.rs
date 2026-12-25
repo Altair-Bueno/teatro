@@ -45,7 +45,7 @@ use crate::tick;
 /// publishes on it, and nothing once they unsubscribe.
 pub async fn subscribers_hear_items_from_other_silos<H: Harness>(binding: H::Binding) {
     let (left, right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     assert_eq!(
         ask::<_, CounterApi, _>(left, 47, Listen { stream: 11 }).await,
@@ -111,7 +111,7 @@ pub(crate) async fn handing_over<H: Harness>(
         tuning,
         (None, (None, None), Some(steer), None, None),
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     assert_eq!(
         ask::<_, CounterApi, _>(right, 61, Listen { stream: 21 }).await,
@@ -123,7 +123,7 @@ pub(crate) async fn handing_over<H: Harness>(
         counter_key(21),
     );
     assert_eq!(directory(left, stream).await, Ok(Located::At(LEFT)));
-    (left, right, plan, crossed)
+    (left.clone(), right.clone(), plan, crossed)
 }
 
 /// Take every kind of request that crossed so far from `crossed` into
@@ -146,7 +146,7 @@ pub(crate) async fn handed_over_after<H: Harness>(
     ticks: TickLayout,
     mishap: Mishap,
 ) {
-    let (left, right, plan, mut seen) = handing_over::<H>(binding.clone(), ticks, 10).await;
+    let (ref left, ref right, plan, mut seen) = handing_over::<H>(binding.clone(), ticks, 10).await;
     assert!(
         <H::Binding as Binding>::Channels::try_send(&plan, mishap).is_ok(),
         "the reader stopped"
@@ -194,7 +194,8 @@ pub async fn items_for_unknown_subscribers_are_given_up_after_every_attempt<H: H
 ) {
     const ATTEMPTS: usize = 3;
     let ticks = TickLayout::SubscribersUnknownLeft;
-    let (left, right, plan, mut seen) = handing_over::<H>(binding.clone(), ticks, ATTEMPTS).await;
+    let (ref left, ref right, plan, mut seen) =
+        handing_over::<H>(binding.clone(), ticks, ATTEMPTS).await;
     for _attempt in 0..=ATTEMPTS {
         assert!(
             <H::Binding as Binding>::Channels::try_send(&plan, Mishap::Lose).is_ok(),

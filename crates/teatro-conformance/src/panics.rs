@@ -50,7 +50,8 @@ pub async fn replies_that_panic_on_decoding_cost_only_their_call<H: Harness>(bin
     assert_eq!(broken.reply().await, Err(CallError::NoReply));
     from_right(left, readable).await;
     assert_eq!(beside.await, Ok(8), "the call beside it was lost");
-    let asked = ask::<_, CounterApi, _>(Client::new(left), 80, Add(1));
+    let client = &Client::new(left);
+    let asked = ask::<_, CounterApi, _>(client, 80, Add(1));
     let answered = answer_next(&binding, left, (&mut right, &mut third), 9);
     assert_eq!(join(asked, answered).await, (Ok(9), Some(RIGHT)));
 }

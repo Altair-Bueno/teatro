@@ -583,7 +583,7 @@ impl<B: Binding + SpawnLocal + Clone> Kit<B> {
                     }
                 }
                 let taking: LocalTask = Box::pin(async move {
-                    let client = Client::new(silo);
+                    let client = &Client::new(silo);
                     let Some(within) = silo.answers else {
                         let taken = client.receive_local(from, frame).await;
                         return tell_sender::<B>(receipt, taken);

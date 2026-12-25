@@ -443,7 +443,7 @@ fn at_once() -> LocalBoxFuture<'static, ()> {
 }
 
 async fn sent<B, I, M>(
-    client: Client<Stage<B>>,
+    client: &Client<Stage<B>>,
     msg: M,
 ) -> Result<Awaiting<Stage<B>, u32>, CallError>
 where
@@ -460,7 +460,7 @@ where
 
 /// Call the grain of `kind`; `Err` when it handed the call back.
 async fn call<B: Binding + SpawnLocal>(
-    client: Client<Stage<B>>,
+    client: &Client<Stage<B>>,
     kind: Kind,
     play: Play,
 ) -> Result<Awaiting<Stage<B>, u32>, CallError> {
@@ -474,7 +474,7 @@ async fn call<B: Binding + SpawnLocal>(
 
 /// Send the grain of `kind` a message nobody awaits, and say whether it was
 /// taken.
-async fn post<B: Binding + SpawnLocal>(client: Client<Stage<B>>, kind: Kind, play: Play) -> bool {
+async fn post<B: Binding + SpawnLocal>(client: &Client<Stage<B>>, kind: Kind, play: Play) -> bool {
     match kind {
         Kind::Virtual => client
             .post_local(&GrainId::<StarApi>::new(HERE), play)
@@ -497,7 +497,7 @@ async fn post<B: Binding + SpawnLocal>(client: Client<Stage<B>>, kind: Kind, pla
 
 /// What became of a call of the grain of `kind`.
 async fn asked<B: Binding + SpawnLocal>(
-    client: Client<Stage<B>>,
+    client: &Client<Stage<B>>,
     kind: Kind,
     play: Play,
 ) -> Result<u32, CallError> {
@@ -556,7 +556,7 @@ impl<B: Binding + SpawnLocal> House<B> {
     /// Have the grain of `kind` begin act `act`, which never ends.
     async fn hold(&mut self, kind: Kind, act: u32) -> Awaiting<Stage<B>, u32> {
         let play = self.play(act, forever());
-        let Ok(held) = call(self.client, kind, play).await else {
+        let Ok(held) = call(&self.client, kind, play).await else {
             unreachable!("the {kind:?} grain took no call");
         };
         assert_eq!(self.log.next().await, Some(Told::Began(act)));
@@ -566,14 +566,14 @@ impl<B: Binding + SpawnLocal> House<B> {
     /// [`hold`](Self::hold) with a message nobody awaits, which a drain waits
     /// for in every kind of grain.
     async fn occupy(&mut self, kind: Kind, act: u32) {
-        assert!(post(self.client, kind, self.play(act, forever())).await);
+        assert!(post(&self.client, kind, self.play(act, forever())).await);
         assert_eq!(self.log.next().await, Some(Told::Began(act)));
     }
 
     /// Have each kind of grain play the act of its place in [`Kind::ALL`].
     async fn play_all(&self) {
         for (kind, act) in Kind::ALL.into_iter().zip(1..) {
-            let played = asked(self.client, kind, self.play(act, at_once())).await;
+            let played = asked(&self.client, kind, self.play(act, at_once())).await;
             assert_eq!(played, Ok(act), "{kind:?}");
         }
     }
@@ -625,10 +625,10 @@ pub async fn stops_drop_turns_that_never_end<H: Harness>(binding: H::Binding) {
     for kind in Kind::SERIAL {
         let mut house = House::open(binding.clone());
         let held = house.hold(kind, 1).await;
-        let Ok(behind) = call(house.client, kind, house.play(2, at_once())).await else {
+        let Ok(behind) = call(&house.client, kind, house.play(2, at_once())).await else {
             unreachable!("the {kind:?} grain queued no call");
         };
-        assert!(post(house.client, kind, house.play(3, at_once())).await);
+        assert!(post(&house.client, kind, house.play(3, at_once())).await);
         let (drained, mut closed) = house.stop(WINDOW).await;
         assert!(drained.cut_short, "{kind:?}: {drained:?}");
         let counted = usize::from(kind != Kind::Virtual);
@@ -677,9 +677,9 @@ pub async fn stops_refuse_writes_held_behind_reads<H: Harness>(binding: H::Bindi
         let mut house = House::open(binding.clone());
         let watch = Watch(house.play(1, forever()));
         let watched = if kind == Kind::Virtual {
-            sent::<_, StarApi, _>(house.client, watch).await
+            sent::<_, StarApi, _>(&house.client, watch).await
         } else {
-            sent::<_, LeadApi, _>(house.client, watch).await
+            sent::<_, LeadApi, _>(&house.client, watch).await
         };
         let Ok(watched) = watched else {
             unreachable!("the {kind:?} grain took no read");
@@ -687,12 +687,12 @@ pub async fn stops_refuse_writes_held_behind_reads<H: Harness>(binding: H::Bindi
         assert_eq!(house.log.next().await, Some(Told::Began(1)));
         let write = house.play(2, at_once());
         let behind = if awaited {
-            let Ok(behind) = call(house.client, kind, write).await else {
+            let Ok(behind) = call(&house.client, kind, write).await else {
                 unreachable!("the {kind:?} grain queued no call");
             };
             Some(behind)
         } else {
-            assert!(post(house.client, kind, write).await);
+            assert!(post(&house.client, kind, write).await);
             None
         };
         let (drained, mut closed) = house.stop(WINDOW).await;
@@ -725,14 +725,14 @@ pub async fn stopped_silos_refuse_their_clients<H: Harness>(binding: H::Binding)
             until: at_once(),
             tell: Rc::clone(&closed.tell),
         };
-        let answer = asked(closed.client, kind, play(5));
+        let answer = asked(&closed.client, kind, play(5));
         let answer = ended_within(&binding, RESPONSE_TIMEOUT / 2, answer).await;
         assert_eq!(
             answer,
             Some(Err(CallError::Refused(Refusal::Other))),
             "{kind:?}"
         );
-        let taken = post(closed.client, kind, play(6));
+        let taken = post(&closed.client, kind, play(6));
         let taken = ended_within(&binding, RESPONSE_TIMEOUT / 2, taken).await;
         assert_eq!(taken, Some(false), "{kind:?}");
     }
@@ -750,8 +750,8 @@ pub async fn stops_refuse_callers_waiting_for_room<H: Harness>(binding: H::Bindi
     for kind in Kind::SERIAL {
         let mut house = House::with_room(binding.clone(), Capacity::ONE);
         let _held = house.hold(kind, 1).await;
-        let _queued = call(house.client, kind, house.play(2, at_once())).await;
-        let client = house.client;
+        let _queued = call(&house.client, kind, house.play(2, at_once())).await;
+        let client = &house.client.clone();
         let waiting = (3..=18).map(|act| {
             let play = house.play(act, at_once());
             async move {
@@ -783,7 +783,8 @@ pub async fn stops_refuse_callers_waiting_for_room<H: Harness>(binding: H::Bindi
 pub async fn stops_refuse_callers_waiting_for_a_claim<H: Harness>(binding: H::Binding) {
     let ((_left, silo, running), (mut claiming, _claim)) =
         claiming_cluster::<H>(binding.clone(), Duration::from_millis(10), None);
-    let waiting = ask::<_, CounterApi, _>(Client::new(silo), CLAIMED, Get);
+    let client = &Client::new(silo);
+    let waiting = ask::<_, CounterApi, _>(client, CLAIMED, Get);
     let waiting = ended_within(&binding, RESPONSE_TIMEOUT * 2, waiting);
     let stopping = async {
         assert_eq!(
@@ -875,7 +876,7 @@ struct Sending {
 /// that no other client plays. A grain whose lost messages a report counts one
 /// by one is sent one that nobody awaits before each call.
 async fn call_until_refused<B: Binding + SpawnLocal>(
-    client: Client<Stage<B>>,
+    client: &Client<Stage<B>>,
     kind: Kind,
     tell: &Tell,
     first: u32,
@@ -911,7 +912,7 @@ async fn call_until_refused<B: Binding + SpawnLocal>(
 pub async fn stops_answer_everyone_who_calls_meanwhile<H: Harness>(binding: H::Binding) {
     for kind in Kind::ALL {
         let House {
-            client,
+            ref client,
             running,
             tell,
             mut log,
@@ -966,8 +967,8 @@ pub async fn stops_cut_short_let_their_claims_lapse<H: Harness>(binding: H::Bind
     let (lease, renew_every) = LEASE;
     let ((left, silo, running), (mut entering, release)) =
         leased_cluster::<H>(&binding, lease, renew_every).await;
-    let left = Client::new(left);
-    let held = held_turn(&binding, Client::new(silo), &mut entering).await;
+    let left = &Client::new(left);
+    let held = held_turn(&binding, &Client::new(silo), &mut entering).await;
     let began = binding.now();
     let drained = running.stop(WINDOW).await;
     assert!(drained.cut_short, "{drained:?}");
@@ -994,7 +995,7 @@ pub async fn clean_stops_free_their_grains_at_once<H: Harness>(binding: H::Bindi
     const UNKNOWN: u32 = 63;
     let long = Duration::from_secs(60);
     let ((left, silo, running), _gate) = leased_cluster::<H>(&binding, long, long / 3).await;
-    let (left, right) = (Client::new(left), Client::new(silo));
+    let (left, right) = (&Client::new(left), &Client::new(silo));
     let add = |client, key| ask::<_, CounterApi, _>(client, key, Add(2));
     assert_eq!(add(right, MOVED).await, Ok(2));
     assert_eq!(add(left, ELSEWHERE).await, Ok(2));
@@ -1027,7 +1028,7 @@ pub async fn stops_give_up_messages_kept_for_a_full_grain_once<H: Harness>(bindi
         Tuning::LOOSE,
         gates,
     );
-    let left = Client::new(left);
+    let left = &Client::new(left);
     claim_as(left, RIGHT, FULL).await;
     let full = GrainId::<CounterApi>::new(FULL);
     assert!(left.post_local(&full, Add(1)).await.is_ok());
@@ -1066,7 +1067,8 @@ pub async fn messages_a_stopped_silo_gets_back_are_reported_once<H: Harness>(bin
         id: u64::MAX,
         until: Duration::MAX,
     });
-    let settling = Client::new(left).settle_local(RIGHT, late, Fate::Full, Duration::ZERO);
+    let client = Client::new(left);
+    let settling = client.settle_local(RIGHT, late, Fate::Full, Duration::ZERO);
     let settled = ended_within(&binding, RESPONSE_TIMEOUT / 2, settling).await;
     assert_eq!(settled, Some(()), "the link waits for the stopped silo");
     let lost = <H::Binding as Binding>::Channels::try_recv(&mut hearing);

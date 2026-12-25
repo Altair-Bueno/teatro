@@ -1245,7 +1245,7 @@ impl<B: Binding + SpawnLocal> Site<B> {
 
     /// Call the grain `to`, the outcome going to the grain `reply_to`.
     async fn call_into(&self, hosting: Hosting, to: u32, reply_to: u32, item: u32) -> bool {
-        let mut client = self.client;
+        let mut client = self.client.clone();
         on!(hosting, Api => {
             let (to, reply_to) = (GrainId::<Api>::new(to), GrainId::<Api>::new(reply_to));
             CallInto::<Api, Stow, Api, Stowed>::call_into(
@@ -1349,7 +1349,7 @@ pub async fn silos_in_a_cluster_need_a_spawner<H: Harness>(binding: H::Binding) 
     yard.spawning = Spawning::Nowhere;
     let (silo, running) = yard.join(ONE, &[HERE], None);
     assert_eq!(running.err(), Some(NotStarted::NoSpawner));
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let shelf = GrainId::<ShelfApi>::new(HERE);
     let called = client.request_local(&shelf, Stow(7)).now_or_never();
     let refused = called.map(|called| called.err().map(|undelivered| undelivered.error()));
@@ -1378,7 +1378,7 @@ pub async fn outcomes_leave_a_silo_whose_spawner_is_gone<H: Harness>(binding: H:
     while !says(&claims(&two, ONE, locate()).await, &Located::At(TWO)) {
         yard.binding.sleep(Duration::from_millis(1)).await;
     }
-    let mut client = one.client;
+    let mut client = one.client.clone();
     let (shelf, kiosk) = (GrainId::new(HERE), GrainId::new(THERE));
     let called = CallInto::<ShelfApi, Stow, KioskApi, Stowed>::call_into(
         &mut client,

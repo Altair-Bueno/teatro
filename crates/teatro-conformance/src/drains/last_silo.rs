@@ -54,9 +54,10 @@ fn config() -> ClusterConfig {
 
 /// Call counter `called`, active on the silo of `client`, the outcome going to
 /// counter `to`.
-async fn call<B: Binding + SpawnLocal>(mut client: Client<Kit<B>>, called: u32, to: u32) {
+async fn call<B: Binding + SpawnLocal>(client: &Client<Kit<B>>, called: u32, to: u32) {
     let counted = ask::<_, CounterApi, _>(client, called, Add(ANSWER)).await;
     assert_eq!(counted, Ok(ANSWER));
+    let mut client = client.clone();
     let sent = CallInto::<CounterApi, Slow, CounterApi, Reported>::call_into(
         &mut client,
         &GrainId::new(called),
@@ -74,7 +75,7 @@ async fn call<B: Binding + SpawnLocal>(mut client: Client<Kit<B>>, called: u32, 
 /// cluster.
 pub async fn last_silos_hand_outcomes_to_their_grains<H: Harness>(binding: H::Binding) {
     for retired in [true, false] {
-        let (client, running, _late) = lone_silo::<H>(binding.clone(), false, config());
+        let (ref client, running, _late) = lone_silo::<H>(binding.clone(), false, config());
         advertised(&binding, client).await;
         if retired {
             assert_eq!(count(client, HEARS).await, Ok(0));
@@ -89,9 +90,9 @@ pub async fn last_silos_hand_outcomes_to_their_grains<H: Harness>(binding: H::Bi
 /// So do the last two silos of a cluster that drain at once, each for a grain
 /// that lived on the other.
 pub async fn last_silos_that_drain_at_once_hand_over_outcomes<H: Harness>(binding: H::Binding) {
-    let (right, running, late) = lone_silo::<H>(binding.clone(), false, config());
+    let (ref right, running, late) = lone_silo::<H>(binding.clone(), false, config());
     advertised(&binding, right).await;
-    let (left, left_running) = late.join_draining();
+    let (ref left, left_running) = late.join_draining();
     let joined = eventually(&binding, || async {
         directory(right, Leases).await == Ok(2)
     });
@@ -113,13 +114,13 @@ pub async fn last_silos_that_drain_at_once_hand_over_outcomes<H: Harness>(bindin
 pub async fn silos_joining_as_the_last_one_drains_take_its_outcomes<H: Harness>(
     binding: H::Binding,
 ) {
-    let (right, running, late) = lone_silo::<H>(binding.clone(), false, config());
+    let (ref right, running, late) = lone_silo::<H>(binding.clone(), false, config());
     advertised(&binding, right).await;
     assert_eq!(count(right, HEARS).await, Ok(0));
     call(right, CALLED, HEARS).await;
     let joins = async {
         told_of_a_drain(&binding, right).await;
-        let left = late.join();
+        let left = &late.join();
         advertised(&binding, left).await;
         let heard = eventually(&binding, || async {
             ask::<_, CounterApi, _>(left, HEARS, LastReport).await == Ok(Some(Ok(ANSWER)))
@@ -133,7 +134,7 @@ pub async fn silos_joining_as_the_last_one_drains_take_its_outcomes<H: Harness>(
 /// of its drain passed: the drain says that it was cut short, and the grain
 /// is not activated.
 pub async fn last_silos_give_up_outcomes_past_their_window<H: Harness>(binding: H::Binding) {
-    let (client, running, _late) = lone_silo::<H>(binding.clone(), false, config());
+    let (ref client, running, _late) = lone_silo::<H>(binding.clone(), false, config());
     advertised(&binding, client).await;
     call(client, CALLED, HEARS).await;
     let window = DrainConfig::builder().window(Some(Duration::ZERO)).build();

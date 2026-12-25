@@ -92,7 +92,7 @@ struct Offering<B: Binding> {
 /// the next is made.
 async fn letting_through<B: Binding + SpawnLocal>(
     (mut waiting, decisions): (Option<KitDecision<B>>, &mut Receiver<B, KitDecision<B>>),
-    left: Client<Kit<B>>,
+    left: &Client<Kit<B>>,
     failing: usize,
 ) {
     let mut offers = 0;
@@ -113,7 +113,7 @@ async fn letting_through<B: Binding + SpawnLocal>(
 }
 
 /// Have [`RELUCTANT`] take its items from now on.
-async fn open<B: Binding + SpawnLocal>(client: Client<Kit<B>>) {
+async fn open<B: Binding + SpawnLocal>(client: &Client<Kit<B>>) {
     let opened = ask::<_, CounterApi, _>(client, RELUCTANT, Add(OPENED)).await;
     assert_eq!(opened, Ok(OPENED));
 }
@@ -147,7 +147,7 @@ impl<B: Binding + SpawnLocal + Clone> Offering<B> {
             (None, holds, None, None, gate),
             (None, Some(Ear::Told(report)), |_| {}),
         );
-        let (left, right) = (Client::new(left), Client::new(right));
+        let (left, right) = (&Client::new(left), &Client::new(right));
         advertised(&binding, left).await;
         // The first silo to call the grain keeping the subscribers holds it.
         let nobody = Unsubscribe { subscriber: 0 };
@@ -159,8 +159,8 @@ impl<B: Binding + SpawnLocal + Clone> Offering<B> {
             assert_eq!(listening, Ok(true));
         }
         Self {
-            left,
-            right,
+            left: left.clone(),
+            right: right.clone(),
             running,
             decisions,
             waiting: None,
@@ -175,7 +175,7 @@ impl<B: Binding + SpawnLocal + Clone> Offering<B> {
             let passed = asked.map(|decide| B::Channels::try_send(&decide, true));
             assert_eq!(passed, Some(Ok(())), "the link stopped asking");
         };
-        let (found, ()) = join(count(self.right, key), passing).await;
+        let (found, ()) = join(count(&self.right, key), passing).await;
         assert_eq!(found, Ok(0));
     }
 
@@ -184,7 +184,7 @@ impl<B: Binding + SpawnLocal + Clone> Offering<B> {
     /// the grain keeping the subscribers took the item there: a drain that
     /// begins sooner may have [`LEFT`] make them.
     async fn begin(&mut self) {
-        tick(self.right, STREAM, 3).await;
+        tick(&self.right, STREAM, 3).await;
         self.waiting = B::Channels::recv(&mut self.decisions).await;
         assert!(self.waiting.is_some(), "the link stopped asking");
     }
@@ -192,7 +192,7 @@ impl<B: Binding + SpawnLocal + Clone> Offering<B> {
     /// Drain [`RIGHT`] as `config` says, [`letting_through`] every offer.
     async fn drained(&mut self, config: DrainConfig, failing: usize) -> Drained {
         let decisions = (self.waiting.take(), &mut self.decisions);
-        let offers = letting_through::<B>(decisions, self.left, failing);
+        let offers = letting_through::<B>(decisions, &self.left, failing);
         ended(self.running.drain(config), offers).await
     }
 }
@@ -212,7 +212,7 @@ pub async fn clean_drains_leave_no_item_waiting_for_its_next_offer<H: Harness>(
     binding.sleep(SETTLED).await;
     let drained = offering.drained(DrainConfig::default(), 0).await;
     assert!(drained.is_clean(), "the drain ended {drained:?}");
-    assert_eq!(count(offering.left, RELUCTANT).await, Ok(OPENED + 3));
+    assert_eq!(count(&offering.left, RELUCTANT).await, Ok(OPENED + 3));
 }
 
 /// An item for several subscribers, each served by a task of its own, is still
@@ -249,7 +249,7 @@ pub async fn clean_drains_wait_for_offers_started_after_they_counted<H: Harness>
     // The task for the type of subscriber, then the one sharing the item out,
     // which serves the first subscriber, and then that of the second.
     assert_eq!(hold_next(), Ok(()));
-    tick(offering.right, STREAM, 3).await;
+    tick(&offering.right, STREAM, 3).await;
     for _task in 0..2 {
         held_up::<H::Binding>(&mut enters).await;
         assert_eq!((hold_next(), next()), (Ok(()), Ok(())));
@@ -271,7 +271,7 @@ pub async fn clean_drains_wait_for_offers_started_after_they_counted<H: Harness>
         assert_eq!(next(), Ok(()));
     };
     let decisions = (None, &mut offering.decisions);
-    let offers = letting_through::<H::Binding>(decisions, offering.left, LISTENERS.len());
+    let offers = letting_through::<H::Binding>(decisions, &offering.left, LISTENERS.len());
     let offered = async {
         join(steps, offers).await;
     };
@@ -279,7 +279,7 @@ pub async fn clean_drains_wait_for_offers_started_after_they_counted<H: Harness>
     assert!(drained.is_clean(), "the drain ended {drained:?}");
     for listener in LISTENERS {
         let held = if listener == RELUCTANT { OPENED } else { 0 };
-        let heard = count(offering.left, listener).await;
+        let heard = count(&offering.left, listener).await;
         assert_eq!(heard, Ok(held + 3), "{listener}");
     }
 }
@@ -302,7 +302,7 @@ pub async fn drains_end_despite_a_subscriber_that_never_takes_its_item<H: Harnes
     let drained = offering.drained(DrainConfig::default(), usize::MAX).await;
     assert!(drained.cut_short, "{drained:?}");
     assert_eq!(drained.unfinished, 1, "{drained:?}");
-    assert_eq!(count(offering.left, NEAR).await, Ok(3));
+    assert_eq!(count(&offering.left, NEAR).await, Ok(3));
 }
 
 /// The last attempt to deliver an item fails while the drain of its silo waits
@@ -341,10 +341,10 @@ pub async fn drains_of_the_last_silo_tell_of_an_item_under_way<H: Harness>(bindi
     let config = ClusterConfig::default();
     let (last, running, _late) =
         gated_lone_silo::<H>(binding.clone(), PATIENT, config, gates, None);
-    advertised(&binding, last).await;
-    let listening = ask::<_, CounterApi, _>(last, RELUCTANT, Listen { stream: STREAM }).await;
+    advertised(&binding, &last).await;
+    let listening = ask::<_, CounterApi, _>(&last, RELUCTANT, Listen { stream: STREAM }).await;
     assert_eq!(listening, Ok(true));
-    tick(last, STREAM, 3).await;
+    tick(&last, STREAM, 3).await;
     let drained = running.drain(DrainConfig::default()).await;
     assert!(!drained.is_clean(), "{drained:?}");
     assert_ne!(drained.unfinished, 0, "{drained:?}");
@@ -365,8 +365,8 @@ pub async fn items_a_window_cut_off_are_heard_before_the_next_clean_drain<H: Har
     let drained = offering.drained(window, usize::MAX).await;
     assert!(drained.cut_short, "{drained:?}");
     assert_eq!(drained.unfinished, 1, "{drained:?}");
-    open(offering.left).await;
+    open(&offering.left).await;
     let drained = offering.drained(DrainConfig::default(), usize::MAX).await;
     assert!(drained.is_clean(), "a later drain ended {drained:?}");
-    assert_eq!(count(offering.left, RELUCTANT).await, Ok(OPENED + 3));
+    assert_eq!(count(&offering.left, RELUCTANT).await, Ok(OPENED + 3));
 }

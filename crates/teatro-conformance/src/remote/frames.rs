@@ -84,7 +84,7 @@ use crate::started;
 /// silo that reaches them remotely, the pinned one after its `Activated` turn.
 pub async fn pooled_and_pinned_grains_answer_other_silos<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let left = Client::new(left);
+    let left = &Client::new(left);
     advertised(&binding, left).await;
     let answered = eventually(&binding, || async {
         ask::<_, LendingApi, _>(left, POOL, Lend).await.is_ok()
@@ -98,7 +98,7 @@ pub async fn pooled_and_pinned_grains_answer_other_silos<H: Harness>(binding: H:
 /// cluster.
 pub async fn capabilities_are_never_advertised<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding.clone(), Role::Host, Role::Host, None);
-    let left = Client::new(left);
+    let left = &Client::new(left);
     advertised(&binding, left).await;
     for interface in [
         Fingerprint::interface::<EchoApi>(),
@@ -113,7 +113,7 @@ pub async fn capabilities_are_never_advertised<H: Harness>(binding: H::Binding) 
 /// A message to a grain no silo of the cluster hosts is handed back.
 pub async fn grains_no_silo_hosts_are_undelivered<H: Harness>(binding: H::Binding) {
     let (left, _right) = cluster::<H>(binding, Role::Remote, Role::Remote, None);
-    let left = Client::new(left);
+    let left = &Client::new(left);
     let sent = left
         .post_local(&GrainId::<CounterApi>::new(3), Add(1))
         .await;
@@ -260,7 +260,7 @@ pub(crate) async fn from_right<B: Binding>(silo: &'static Kit<B>, frame: Frame<V
 /// undecodable.
 pub async fn undecodable_calls_are_refused<H: Harness>(binding: H::Binding) {
     let (left, mut to_right) = lone::<H>(binding.clone());
-    let client = Client::new(left);
+    let client = &Client::new(left);
     let add = Fingerprint::message::<Add>();
     from_right(left, raw::<CounterApi>(31, add, Kind::Call(7), Vec::new())).await;
     let mut answers = Vec::new();
@@ -324,7 +324,7 @@ pub async fn hosted_grains_answer_other_silos<H: Harness>(binding: H::Binding) {
 /// nothing answers them.
 pub async fn undecodable_one_way_frames_are_dropped<H: Harness>(binding: H::Binding) {
     let (left, mut to_right) = lone::<H>(binding.clone());
-    let client = Client::new(left);
+    let client = &Client::new(left);
     let add = Fingerprint::message::<Add>();
     from_right(left, raw::<CounterApi>(32, add, Kind::Send, Vec::new())).await;
     let total = Fingerprint::message::<Total>();
@@ -378,7 +378,7 @@ pub(crate) async fn came_back<B: Binding>(silo: &'static Kit<B>, from: KitPeer, 
 /// there again.
 pub(crate) async fn returned_from_the_holder<H: Harness>(binding: H::Binding, role: Role) {
     let (silo, right) = cluster::<H>(binding.clone(), role, Role::Host, None);
-    let (left, right) = (Client::new(silo), Client::new(right));
+    let (left, right) = (&Client::new(silo), &Client::new(right));
     advertised(&binding, left).await;
     claim_as(right, RIGHT, 43).await;
     came_back(silo, RIGHT, 43).await;
@@ -398,7 +398,7 @@ pub(crate) async fn returned_from_the_holder<H: Harness>(binding: H::Binding, ro
 /// `role`.
 pub(crate) async fn returned_from_a_former_holder<H: Harness>(binding: H::Binding, role: Role) {
     let (silo, right) = cluster::<H>(binding.clone(), role, Role::Host, None);
-    let (left, right) = (Client::new(silo), Client::new(right));
+    let (left, right) = (&Client::new(silo), &Client::new(right));
     advertised(&binding, left).await;
     claim_as(right, RIGHT, 44).await;
     came_back(silo, GONE, 44).await;
@@ -444,7 +444,7 @@ pub async fn undelivered_one_way_frames_reach_the_new_holder_from_hosts<H: Harne
 /// directory still names for its grain reaches the caller as no outcome.
 pub async fn calls_the_holder_never_received_answer_no_outcome<H: Harness>(binding: H::Binding) {
     let (silo, right) = cluster::<H>(binding.clone(), Role::Remote, Role::Host, None);
-    let (left, right) = (Client::new(silo), Client::new(right));
+    let (left, right) = (&Client::new(silo), &Client::new(right));
     advertised(&binding, left).await;
     assert_eq!(ask::<_, CounterApi, _>(right, 46, Add(1)).await, Ok(1));
     claim_as(right, RIGHT, 45).await;
@@ -550,7 +550,8 @@ pub(crate) async fn calling<B: Binding + SpawnLocal>(
     key: u32,
 ) -> (teatro_silo::Awaiting<Kit<B>, u32>, KitFrame) {
     let grain = GrainId::<CounterApi>::new(key);
-    let requested = Client::new(left).request_local(&grain, Add(1));
+    let client = Client::new(left);
+    let requested = client.request_local(&grain, Add(1));
     let (Ok(awaiting), Some((_, call))) = join(requested, next_call(binding, right, third)).await
     else {
         unreachable!("the call never left");
@@ -583,7 +584,7 @@ pub(crate) async fn located_on_right<B: Binding + SpawnLocal>(
     wires: (&mut KitInbox<B>, &mut KitInbox<B>),
     key: u32,
 ) {
-    let client = Client::new(left);
+    let client = &Client::new(left);
     claim_as(client, RIGHT, key).await;
     let asked = ask::<_, CounterApi, _>(client, key, Add(1));
     let answered = answer_next(binding, left, wires, 7);
@@ -597,7 +598,8 @@ pub async fn moved_notices_for_grains_never_asked_about_are_ignored<H: Harness>(
 ) {
     let (left, mut right, mut third) = watched::<H>(binding.clone());
     moved_notice(&binding, left, HOSTILE, 61, RIGHT).await;
-    let asked = ask::<_, CounterApi, _>(Client::new(left), 61, Add(1));
+    let client = &Client::new(left);
+    let asked = ask::<_, CounterApi, _>(client, 61, Add(1));
     let answered = answer_next(&binding, left, (&mut right, &mut third), 7);
     assert_eq!(join(asked, answered).await, (Ok(1), None));
 }
@@ -610,7 +612,8 @@ pub async fn moved_notices_from_silos_not_holding_the_grain_are_ignored<H: Harne
     let (left, mut right, mut third) = watched::<H>(binding.clone());
     located_on_right(&binding, left, (&mut right, &mut third), 62).await;
     moved_notice(&binding, left, THIRD, 62, THIRD).await;
-    let asked = ask::<_, CounterApi, _>(Client::new(left), 62, Add(1));
+    let client = &Client::new(left);
+    let asked = ask::<_, CounterApi, _>(client, 62, Add(1));
     let answered = answer_next(&binding, left, (&mut right, &mut third), 8);
     assert_eq!(join(asked, answered).await, (Ok(8), Some(RIGHT)));
 }
@@ -621,7 +624,8 @@ pub async fn moved_notices_from_the_holder_redirect_calls<H: Harness>(binding: H
     let (left, mut right, mut third) = watched::<H>(binding.clone());
     located_on_right(&binding, left, (&mut right, &mut third), 63).await;
     moved_notice(&binding, left, RIGHT, 63, THIRD).await;
-    let asked = ask::<_, CounterApi, _>(Client::new(left), 63, Add(1));
+    let client = &Client::new(left);
+    let asked = ask::<_, CounterApi, _>(client, 63, Add(1));
     let answered = answer_next(&binding, left, (&mut right, &mut third), 8);
     assert_eq!(join(asked, answered).await, (Ok(8), Some(THIRD)));
 }
@@ -646,14 +650,15 @@ pub async fn moved_notices_do_not_make_a_location_trusted_longer<H: Harness>(bin
     moved_notice(&binding, left, RIGHT, 64, THIRD).await;
     // Too old since the directory told, and not yet since the notice.
     binding.sleep(ttl * 2 / 5).await;
-    let asked = ask::<_, CounterApi, _>(Client::new(left), 64, Add(1));
+    let client = &Client::new(left);
+    let asked = ask::<_, CounterApi, _>(client, 64, Add(1));
     let answered = answer_next(&binding, left, (&mut right, &mut third), 8);
     assert_eq!(join(asked, answered).await, (Ok(8), Some(RIGHT)));
 }
 
 /// Release every claim of counter `key` that `holder` made in the suite's
 /// directory.
-pub(crate) async fn release_as<B: Binding>(client: Client<Kit<B>>, holder: KitPeer, key: u32) {
+pub(crate) async fn release_as<B: Binding>(client: &Client<Kit<B>>, holder: KitPeer, key: u32) {
     let release = Release {
         interface: Fingerprint::interface::<CounterApi>(),
         key: counter_key(key),
@@ -691,7 +696,7 @@ pub async fn calls_the_holder_never_acknowledged_ask_the_directory_again<H: Harn
     binding: H::Binding,
 ) {
     let (left, mut right, mut third) = watched::<H>(binding.clone());
-    let client = Client::new(left);
+    let client = &Client::new(left);
     located_on_right(&binding, left, (&mut right, &mut third), 65).await;
     let asked = ask::<_, CounterApi, _>(client, 65, Add(1));
     let dropped = unacknowledged(&binding, &mut right);
@@ -716,7 +721,7 @@ pub async fn calls_the_holder_never_acknowledged_ask_the_directory_again<H: Harn
 /// the call awaiting another id still gets its own reply.
 pub async fn replies_to_calls_never_made_are_dropped<H: Harness>(binding: H::Binding) {
     let (left, mut right, _third) = watched::<H>(binding.clone());
-    let client = Client::new(left);
+    let client = &Client::new(left);
     claim_as(client, RIGHT, 64).await;
     let asked = ask::<_, CounterApi, _>(client, 64, Add(1));
     let answered = async {

@@ -438,7 +438,7 @@ where
             interface,
             key,
         };
-        ask_exchange(cx.silo(), change).await;
+        ask_exchange(cx.share_silo(), change).await;
         Ok(())
     }
 }
@@ -459,7 +459,7 @@ where
             interface,
             key,
         };
-        ask_exchange(cx.silo(), change).await;
+        ask_exchange(cx.share_silo(), change).await;
         Ok(())
     }
 }
@@ -474,7 +474,7 @@ where
         Address(frame): Address<Vec<u8>, KitPeer>,
         cx: &mut Cx<S, GrainLinkApi<Vec<u8>, KitPeer>>,
     ) -> Result<Result<(), Refused>, NoReply> {
-        let silo = cx.silo();
+        let silo = cx.share_silo();
         let from = self.me;
         let post = Post {
             from,

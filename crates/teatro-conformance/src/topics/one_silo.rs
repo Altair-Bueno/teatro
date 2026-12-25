@@ -21,7 +21,7 @@ use crate::tick;
 /// item published on it, typed, and nothing once they unsubscribe.
 pub async fn subscribers_hear_what_is_published<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     assert_eq!(
         ask::<B, CounterApi, _>(client, 41, Listen { stream: 7 }).await,
         Ok(true)
@@ -63,7 +63,7 @@ pub async fn subscribers_hear_what_is_published<B: Binding + SpawnLocal>(binding
 /// Items published on several streams at once each stay on their own.
 pub async fn items_published_at_once_keep_to_their_stream<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     for (counter, stream) in [(46, 10), (47, 11)] {
         assert_eq!(
             ask::<B, CounterApi, _>(client, counter, Listen { stream }).await,
@@ -85,7 +85,7 @@ pub async fn items_published_at_once_keep_to_their_stream<B: Binding + SpawnLoca
 /// Subscribing again replaces the subscription instead of adding one.
 pub async fn subscribing_twice_delivers_once<B: Binding + SpawnLocal>(binding: B) {
     let silo = Kit::start(binding, None);
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     assert_eq!(
         ask::<B, CounterApi, _>(client, 44, Listen { stream: 9 }).await,
         Ok(true)

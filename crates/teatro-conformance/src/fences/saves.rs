@@ -53,7 +53,7 @@ pub(crate) const NEAR: u32 = 902;
 /// Wait until [`RIGHT`], fenced, let go of its counter `key`, which was
 /// running no turn: by then the fence reached every activation of the
 /// silo's counters.
-pub(crate) async fn let_go<B: Binding>(binding: &B, left: Client<Kit<B>>, key: u32) {
+pub(crate) async fn let_go<B: Binding>(binding: &B, left: &Client<Kit<B>>, key: u32) {
     let free = eventually(binding, || async move {
         matches!(claims_as(left, LEFT, key).await, Ok(Ok(())))
     })
@@ -78,7 +78,7 @@ pub async fn write_turns_saved_after_the_claims_lapsed_get_no_reply<H: Harness>(
         Tuning::LOOSE,
         gates,
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(&binding, left).await;
     let other = 20;
     assert_eq!(count(left, other).await, Ok(0));
@@ -148,7 +148,7 @@ pub(crate) async fn stalled_before_its_save<H: Harness>(
         Tuning::LOOSE,
         gates,
     );
-    let (left, right) = (Client::new(left), Client::new(right));
+    let (left, right) = (&Client::new(left), &Client::new(right));
     advertised(binding, left).await;
     assert_eq!(count(left, ELSEWHERE).await, Ok(0));
     if stored > 0 {
@@ -169,7 +169,7 @@ pub(crate) async fn stalled_before_its_save<H: Harness>(
     let sending = <H::Binding as Binding>::Channels::recv(&mut frames).await;
     assert_eq!(directory(left, Hang(RIGHT)).await, Ok(()));
     assert_eq!(directory(left, Lapse(RIGHT)).await, Ok(()));
-    (left, right, poking, sending)
+    (left.clone(), right.clone(), poking, sending)
 }
 
 /// A save that a silo which never learnt that its claims lapsed makes after
@@ -178,7 +178,7 @@ pub(crate) async fn stalled_before_its_save<H: Harness>(
 pub async fn late_saves_after_the_next_activation_saved_are_refused<H: Harness>(
     binding: H::Binding,
 ) {
-    let (left, _right, poking, sending) = stalled_before_its_save::<H>(&binding, 4).await;
+    let (ref left, _right, poking, sending) = stalled_before_its_save::<H>(&binding, 4).await;
     assert_eq!(ask::<_, CounterApi, _>(left, QUIET, Add(10)).await, Ok(14));
     let _link_gone =
         sending.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, true));
@@ -193,7 +193,7 @@ pub async fn late_saves_after_the_next_activation_saved_are_refused<H: Harness>(
 /// save conflicts, whose caller hears no success; the grain is loaded again,
 /// with the late change.
 pub async fn late_saves_before_the_next_activation_saves_are_kept<H: Harness>(binding: H::Binding) {
-    let (left, _right, poking, sending) = stalled_before_its_save::<H>(&binding, 4).await;
+    let (ref left, _right, poking, sending) = stalled_before_its_save::<H>(&binding, 4).await;
     assert_eq!(count(left, QUIET).await, Ok(4));
     let _link_gone =
         sending.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, true));
@@ -212,7 +212,7 @@ pub async fn late_saves_before_the_next_activation_saves_are_kept<H: Harness>(bi
 /// late save stored the grain: its caller hears no success. The grain is
 /// loaded again with the late change, and a clear then deletes it.
 pub async fn clears_after_a_late_first_save_are_refused<H: Harness>(binding: H::Binding) {
-    let (left, _right, poking, sending) = stalled_before_its_save::<H>(&binding, 0).await;
+    let (ref left, _right, poking, sending) = stalled_before_its_save::<H>(&binding, 0).await;
     assert_eq!(count(left, QUIET).await, Ok(0));
     let _link_gone =
         sending.map(|decide| <H::Binding as Binding>::Channels::try_send(&decide, true));
@@ -232,7 +232,7 @@ pub async fn write_turns_cleared_after_the_claims_lapsed_get_no_reply<H: Harness
     binding: H::Binding,
 ) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let (left, right) = (Client::new(left), Client::new(silo));
+    let (left, right) = (&Client::new(left), &Client::new(silo));
     advertised(&binding, left).await;
     assert_eq!(count(right, NEAR).await, Ok(0));
     let _let_through = <H::Binding as Binding>::Channels::try_send(&release, ());
@@ -268,7 +268,7 @@ pub async fn write_turns_saved_within_the_fence_margin_are_answered<H: Harness>(
 ) {
     let ((left, silo, running), (mut entering, release)) =
         gated_cluster_with::<H>(binding.clone(), fenced_config(WIDE_MARGIN));
-    let (left, right) = (Client::new(left), Client::new(silo));
+    let (left, right) = (&Client::new(left), &Client::new(silo));
     advertised(&binding, left).await;
     assert_eq!(count(right, NEAR).await, Ok(0));
     let plod = Plod {
@@ -297,7 +297,7 @@ pub async fn write_turns_saved_within_the_fence_margin_are_answered<H: Harness>(
 pub async fn fenced_activations_defer_no_more_turns<H: Harness>(binding: H::Binding) {
     let ((left, silo, running), (mut entering, release)) =
         gated_cluster_with::<H>(binding.clone(), fenced_config(WIDE_MARGIN));
-    let (left, right) = (Client::new(left), Client::new(silo));
+    let (left, right) = (&Client::new(left), &Client::new(silo));
     advertised(&binding, left).await;
     assert_eq!(count(right, NEAR).await, Ok(0));
     let held = GrainId::<CounterApi>::new(HELD);
@@ -337,7 +337,7 @@ pub async fn drains_report_deferred_turns_saved_after_the_claims_lapsed<H: Harne
     binding: H::Binding,
 ) {
     let ((left, silo, running), (mut entering, release)) = gated_cluster::<H>(binding.clone());
-    let (left, right) = (Client::new(left), Client::new(silo));
+    let (left, right) = (&Client::new(left), &Client::new(silo));
     advertised(&binding, left).await;
     assert_eq!(
         ask::<_, CounterApi, _>(right, HELD, Note { n: 1 }).await,

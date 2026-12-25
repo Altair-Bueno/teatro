@@ -290,7 +290,7 @@ async fn stuck<B: Binding + SpawnLocal>(binding: B, retry: Duration) -> Stuck<B>
     let (hold, until) = B::Channels::channel(Capacity::Unbounded);
     assert!(B::Channels::try_send(&keep, until).is_ok());
     let clock = GrainId::<ClockApi<Local>>::new(());
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     let asked = silo.binding.now();
     let (wake, ringing) = rung::<B>(3, asked);
     assert!(client.post_local(&clock, wake).await.is_ok());
@@ -330,7 +330,7 @@ async fn unheard<B: Binding + SpawnLocal>(
     let (hold, until) = B::Channels::channel(Capacity::Unbounded);
     assert!(B::Channels::try_send(keep, until).is_ok());
     let clock = GrainId::<ClockApi<Local>>::new(());
-    let client = Client::new(silo);
+    let client = &Client::new(silo);
     assert!(client.post_local(&clock, Slots).await.is_ok());
     // While that waits for its turn, the sleeper asks what is due.
     silo.binding.sleep(within + PERIOD).await;
@@ -493,7 +493,7 @@ async fn drains_with_a_full_clock<B: Binding + SpawnLocal + Clone>(binding: B, u
         let (hold, until) = B::Channels::channel(Capacity::Unbounded);
         assert!(B::Channels::try_send(&keep, until).is_ok());
         let clock = GrainId::<ClockApi<Local>>::new(());
-        let client = Client::new(silo);
+        let client = &Client::new(silo);
         if unheard == Unheard::Flush {
             assert!(client.post_local(&clock, Slots).await.is_ok());
             assert!(client.post_local(&clock, Slots).await.is_ok());
@@ -596,7 +596,7 @@ pub async fn drains_wait_for_a_grain_that_asked_anew_before_a_late_answer<H: Rem
         let (hold, until) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
         assert!(<H::Binding as Binding>::Channels::try_send(&keep, until).is_ok());
         let clock = GrainId::<ClockApi<Local>>::new(());
-        let client = Client::new(silo);
+        let client = &Client::new(silo);
         while client.post_local(&clock, Slots).await.is_ok() {}
         drop(first);
         silo.binding.sleep(BUSY_RESPONSE * 2).await;
