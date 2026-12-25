@@ -2,6 +2,12 @@
 //! of its own.
 
 use core::error::Error;
+use core::future::poll_fn;
+use core::num::NonZeroUsize;
+use core::pin::Pin;
+use core::pin::pin;
+use core::task::Poll;
+use core::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -12,12 +18,17 @@ use axum::http::Request;
 use axum::http::StatusCode;
 use axum::http::header;
 use http_body_util::BodyExt as _;
+use teatro::messaging::Blocking as _;
+use teatro_silo::host::Capacity;
 use teatro_silo::lifecycle::DrainConfig;
 use teatro_silo::lifecycle::Running;
 use teatro_silo::part::SiloOf;
 use tempfile::TempDir;
+use tokio::sync::oneshot;
+use tokio::time;
 use tower::ServiceExt as _;
 
+use crate::Config;
 use crate::Node;
 use crate::start;
 use crate::web;
@@ -50,10 +61,14 @@ impl Answer {
 
 impl Shop {
     async fn open() -> Result<Self, Failure> {
+        Self::open_with(&Config::default()).await
+    }
+
+    async fn open_with(config: &Config) -> Result<Self, Failure> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("shop.db");
         let path = path.to_str().ok_or("the path is not UTF-8")?;
-        let running = start(path).await?;
+        let running = start(path, config).await?;
         Ok(Self {
             router: web::router(running.client()).await?,
             running,
@@ -218,6 +233,60 @@ async fn a_page_of_another_origin_changes_nothing() -> Result<(), Failure> {
     let headers = [cookie, host, ("origin", "http://127.0.0.1:3000")];
     let answer = shop.send(Method::POST, "/add", &headers, "product=mug");
     assert_eq!(answer.await?.status, StatusCode::SEE_OTHER);
+
+    shop.close().await;
+    Ok(())
+}
+
+/// What `future` gives after running as far as it can, without waiting for it.
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+}
+
+#[tokio::test]
+async fn a_login_is_not_hashed_beside_a_full_pool() -> Result<(), Failure> {
+    let config = Config::builder()
+        .hashes(NonZeroUsize::MIN)
+        .waiting(Capacity::ONE)
+        .build();
+    let shop = Shop::open_with(&config).await?;
+    // A name nobody can have: no grain is asked, only the pool.
+    let form = "name=no+body&password=correct-horse";
+
+    // Work that holds the pool's only member until it is released.
+    let (started, starts) = oneshot::channel();
+    let (release, released) = oneshot::channel::<()>();
+    let mut holder = shop.running.client();
+    let held = holder.blocking(move || {
+        let _ = started.send(());
+        let _ = released.blocking_recv();
+    });
+    let logins = async {
+        starts.await?;
+        // Takes the one place where work waits for the member.
+        let mut queued = pin!(shop.post("/login", "", form));
+        assert!(poll_once(queued.as_mut()).await.is_pending());
+        // No time passes unless the test says so.
+        time::pause();
+        let mut refused = pin!(shop.post("/login", "", form));
+        assert!(poll_once(refused.as_mut()).await.is_pending());
+        time::advance(Duration::from_secs(31)).await;
+        // Not awaited: without a bound on the line it would wait for the
+        // member, which only this test releases.
+        let Poll::Ready(refused) = poll_once(refused.as_mut()).await else {
+            return Err("a login still waits after the response timeout".into());
+        };
+        assert_eq!(refused?.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(poll_once(queued.as_mut()).await.is_pending());
+
+        time::resume();
+        release.send(()).map_err(|()| "the held work ended early")?;
+        assert_eq!(queued.await?.status, StatusCode::UNAUTHORIZED);
+        Ok::<_, Failure>(())
+    };
+    let (held, logins) = tokio::join!(held, logins);
+    held?;
+    logins?;
 
     shop.close().await;
     Ok(())

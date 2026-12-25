@@ -28,6 +28,7 @@ use shopping_cart::CartApi;
 use shopping_cart::PasswordHash;
 use shopping_cart::ProductApi;
 use shopping_cart::item;
+use teatro::messaging::CallError;
 use teatro_silo::part::SiloOf;
 use teatro_silo::silo::Client;
 use tower_http::csrf::CsrfLayer;
@@ -52,9 +53,10 @@ struct App {
 ///
 /// # Errors
 ///
-/// When the system gives no random bytes, or hashing them fails.
+/// When the system gives no random bytes, or hashing them fails or the pool for
+/// it does not do it.
 pub async fn router(client: Grains) -> Result<Router, Box<dyn Error + Send + Sync>> {
-    let decoy = account::decoy().await?;
+    let decoy = account::decoy(client).await?;
     Ok(Router::new()
         .route("/", get(shop))
         .route("/cart", get(cart))
@@ -86,7 +88,8 @@ struct Chosen {
     product: String,
 }
 
-/// Something a request needed failed, such as a grain that did not answer.
+/// Something a request needed failed, such as a grain that did not answer or a
+/// pool for hashing with no room.
 struct Failed(Box<dyn Error + Send + Sync>);
 
 impl<E: Into<Box<dyn Error + Send + Sync>>> From<E> for Failed {
@@ -98,8 +101,18 @@ impl<E: Into<Box<dyn Error + Send + Sync>>> From<E> for Failed {
 impl IntoResponse for Failed {
     fn into_response(self) -> Response {
         error!(error = %self.0, "request failed");
-        let body = "The shop could not do that. Please try again.";
-        (StatusCode::INTERNAL_SERVER_ERROR, body).into_response()
+        // Only what certainly did not run is safe to ask for again: after a
+        // lost reply, adding again would reserve a second unit.
+        let call = self.0.downcast_ref::<CallError>();
+        let answer = if call.is_some_and(|error| error.never_ran()) {
+            let body = "The shop could not do that. Please try again.";
+            (StatusCode::SERVICE_UNAVAILABLE, body)
+        } else {
+            let body = "The shop could not do that. \
+                        Look whether it was done before you try again.";
+            (StatusCode::INTERNAL_SERVER_ERROR, body)
+        };
+        answer.into_response()
     }
 }
 
@@ -254,4 +267,20 @@ fn money(cents: u64) -> String {
 async fn style() -> impl IntoResponse {
     let kind = [(header::CONTENT_TYPE, "text/css; charset=utf-8")];
     (kind, include_str!("style.css"))
+}
+
+#[cfg(test)]
+mod tests {
+    use teatro::messaging::Refusal;
+
+    use super::*;
+
+    #[test]
+    fn only_a_request_that_did_not_run_is_told_to_try_again() {
+        let status = |error: CallError| Failed::from(error).into_response().status();
+        let refused = status(CallError::Refused(Refusal::Full));
+        assert_eq!(refused, StatusCode::SERVICE_UNAVAILABLE);
+        let lost = status(CallError::NoReply);
+        assert_eq!(lost, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }

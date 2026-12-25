@@ -18,11 +18,12 @@ use maud::html;
 use serde::Deserialize;
 use shopping_cart::PasswordHash;
 use shopping_cart::UserApi;
-use tokio::task::spawn_blocking;
+use teatro::messaging::Blocking as _;
 use tracing::info;
 
 use super::App;
 use super::Failed;
+use super::Grains;
 use super::document;
 use super::session;
 use super::session::Shopper;
@@ -48,21 +49,22 @@ fn username(typed: &str) -> Option<String> {
     valid.then(|| typed.to_ascii_lowercase())
 }
 
-/// Run `work` on a thread that may block, as hashing takes long on purpose.
-/// Hashing and verifying both go through here.
-//
-// This is tokio's `spawn_blocking`, which bounds only how many threads run
-// such work, 512 by default. The silo's `blocking`, which a `Client` has too,
-// would take a limit of its own, but this silo hosts no pool for it.
+/// Run `work` in the silo's pool for work that holds its thread, as hashing
+/// takes long and much memory on purpose. Hashing and verifying both go through
+/// here, so no more run at once than [`Config::hashes`](crate::Config::hashes).
 async fn hashing<T: Send + 'static>(
+    mut client: Grains,
     work: impl FnOnce(&Argon2<'_>) -> password_hash::Result<T> + Send + 'static,
 ) -> Result<T, Box<dyn Error + Send + Sync>> {
-    Ok(spawn_blocking(move || work(&Argon2::default())).await??)
+    Ok(client.blocking(move || work(&Argon2::default())).await??)
 }
 
 /// The hash of `password`, with a random salt from the system.
-async fn hash(password: String) -> Result<PasswordHash, Box<dyn Error + Send + Sync>> {
-    hashing(move |argon2| {
+async fn hash(
+    client: Grains,
+    password: String,
+) -> Result<PasswordHash, Box<dyn Error + Send + Sync>> {
+    hashing(client, move |argon2| {
         let hash = argon2.hash_password(password.as_bytes())?;
         Ok(PasswordHash(hash.to_string()))
     })
@@ -71,24 +73,25 @@ async fn hash(password: String) -> Result<PasswordHash, Box<dyn Error + Send + S
 
 /// Whether `hash` is the hash of `password`.
 async fn verify(
+    client: Grains,
     password: String,
     hash: PasswordHash,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
-    hashing(
-        move |argon2| match argon2.verify_password(password.as_bytes(), hash.0.as_str()) {
+    hashing(client, move |argon2| {
+        match argon2.verify_password(password.as_bytes(), hash.0.as_str()) {
             Ok(()) => Ok(true),
             Err(password_hash::Error::PasswordInvalid) => Ok(false),
             Err(error) => Err(error),
-        },
-    )
+        }
+    })
     .await
 }
 
 /// The hash of random bytes that nobody knows.
-pub(super) async fn decoy() -> Result<PasswordHash, Box<dyn Error + Send + Sync>> {
+pub(super) async fn decoy(client: Grains) -> Result<PasswordHash, Box<dyn Error + Send + Sync>> {
     let mut password = [0; 32];
     getrandom::fill(&mut password)?;
-    hash(hex::encode(password)).await
+    hash(client, hex::encode(password)).await
 }
 
 pub(super) async fn login_form() -> Html {
@@ -116,7 +119,7 @@ pub(super) async fn log_in(
         Some((name, hash)) => (Some(name), hash),
         None => (None, decoy),
     };
-    let right = verify(password, hash).await?;
+    let right = verify(client, password, hash).await?;
     let Some(name) = name.filter(|_| right) else {
         // Without the name typed, as people type passwords there.
         info!("login refused");
@@ -142,7 +145,7 @@ pub(super) async fn register(
         let why = "A password has at least 8 characters.";
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, why);
     }
-    let password = hash(password).await?;
+    let password = hash(client, password).await?;
     let mut user = client.grain::<UserApi>(&*name);
     // The user is saved when it answers, and only then does a session open.
     if !user.register(password).await? {

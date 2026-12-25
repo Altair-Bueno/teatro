@@ -65,6 +65,11 @@ time can use the file: a second one fails to start.
   that names an open session. The name is in no URL.
 - A login with an unknown name checks the password against the hash of random
   bytes, and answers as one with a wrong password does.
+- Passwords are hashed in the silo's pool for blocking work, 4 at once by
+  default (`Config::hashes`), as each hash takes about 19 MiB of memory while it
+  runs. 64 more wait their turn (`Config::waiting`). Past that a request waits
+  for a place, and after the response timeout of 30 seconds the shop answers
+  503, for a known name as for an unknown one.
 - A request that changes something is refused when the browser says that it
   comes from another origin. `SameSite` alone would let another port of
   `127.0.0.1` through.
@@ -76,8 +81,8 @@ A real shop would need more:
 - A host name that it shares with no other program. A browser sends its cookies
   to every port of a host, so a program on another port of `127.0.0.1`, opened
   in the same browser, is given the token of the session and could use it.
-- A limit on login attempts, and on how much hashing runs at once: each hash
-  takes about 19 MiB of memory.
+- A limit on login attempts. One client that sends many can keep the hashing
+  busy, and everybody else waiting.
 - An `idle` time for its grains, as in the `stocks` example. Each made-up cookie
   or name wakes a grain, which here stays in memory until the program ends.
 - A way to reset a password, a list of leaked passwords to refuse, and a way to
@@ -112,8 +117,8 @@ waiting for each other.
 
 1. [`src/lib.rs`](src/lib.rs), the grains and the catalogue. It does not know
    about the web or about where grains are stored.
-2. [`src/main.rs`](src/main.rs), the silo: the database, the grains, the web
-   server, and the drain after Ctrl-C.
+2. [`src/main.rs`](src/main.rs), the silo: the database, the grains, the pool
+   for hashing, the web server, and the drain after Ctrl-C.
 3. [`src/web.rs`](src/web.rs), the pages. They are rendered on the server with
    [maud](https://maud.lambda.xyz/), with plain forms and no JavaScript. Each
    accepted form is answered with a redirect, so reloading does not send it

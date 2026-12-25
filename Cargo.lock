@@ -4030,6 +4030,7 @@ dependencies = [
  "argon2",
  "axum",
  "axum-extra",
+ "bon",
  "getrandom 0.4.4",
  "hex",
  "http-body-util",
