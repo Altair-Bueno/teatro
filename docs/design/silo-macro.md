@@ -94,11 +94,7 @@ Three limits:
 
 ## Stopping and starting again
 
-The binding chooses the pointer to a silo: `Arc`, `Rc`, or one of the user's. Tasks hold it strongly. Clients and whatever lies in a mailbox hold it weakly, so a client of a stopped silo is refused. A task that still waits in the spawner's queue is both: it holds the silo weakly and takes the strong pointer when it first runs, or the queue would keep the silo alive.
-
-`stop` drains, ends every task at its next await, and returns once none is left. It ends no task before the drain is over, and by default a drain has no limit: with a turn that never ends, only a `DrainConfig` with a `window` returns. Dropping the running silo without `stop` ends its tasks at once, without a drain. What its store kept in memory of the silo is gone, and what blocking work had begun runs on, holding nothing of the silo.
-
-Rejected: a slot that invalidates a `&'static` (needs a lock or `unsafe`), a scoped borrow (executors want `'static` tasks), freeing a leaked box (`unsafe`).
+How a stopped silo is to give its memory back is in [silo-memory.md](silo-memory.md) (202).
 
 ## Two cores
 
@@ -159,7 +155,7 @@ Each piece lands alone, and `sweep` stays whole after each.
 1. The rest of `silo!` over today's engine, but for the kinds of step 2 (203).
 2. The kinds of `silo!` for reminders and topics (203). Their parts take the task of a user's store from the silo, as `Stored` does.
 3. [One handler trait](#what-is-left-of-one-handler-trait), up to dropping the `Send` halves (201).
-4. The binding's pointer instead of `&'static`, in about 465 places of `teatro-silo` alone (202). The largest and least certain piece.
+4. The steps of [silo-memory.md](silo-memory.md) (202). The largest and least certain piece.
 5. Delete the `Send` traits and give the local ones the plain names (201). It may also come before 4.
 
 The two-core parts work on today's engine; a second silo that gives its memory back needs 202.
