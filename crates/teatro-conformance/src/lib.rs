@@ -163,6 +163,11 @@ pub use elsewhere::changing::one_way_messages_handed_back_to_a_silo_that_drains_
 pub use elsewhere::changing::one_way_messages_sent_on_do_not_go_back_to_a_silo_that_drains;
 pub use elsewhere::changing::one_way_messages_sent_on_go_where_their_grain_is_virtual;
 pub use elsewhere::changing::one_way_messages_sent_on_to_a_retiring_grain_run_once;
+pub use elsewhere::passed_back::draining_silos_rest_before_a_message_is_passed_again;
+pub use elsewhere::passed_back::drains_passing_a_message_back_end_with_their_window;
+pub use elsewhere::passed_back::messages_between_draining_silos_run_once_whatever_the_directory_names;
+pub use elsewhere::passed_back::messages_between_the_last_silos_are_given_up_for_the_drain;
+pub use elsewhere::passed_back::one_way_messages_passed_back_by_draining_silos_run_once;
 pub use elsewhere::pools::drains_of_one_silo_serving_a_grain_lose_no_message;
 pub use elsewhere::pools::full_pools_pass_messages_on_to_pools_with_room;
 pub use elsewhere::pools::messages_reach_every_silo_serving_their_grain;

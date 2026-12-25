@@ -156,14 +156,40 @@ impl<S: Silo> Terms<S> {
         give_up(silo, (self.header, &self.origin), why, sink, receipt);
     }
 
-    /// What to decline the frame with, and the sink of its outcome, if its peer
-    /// is to keep it after this `refusal`, which is handed back otherwise.
+    /// Whether the frame, a one-way message that was sent on, would go back to
+    /// the `peer` it came from, as `holder` has its grain.
+    fn returns(&self, holder: &PeerOf<S>, peer: &PeerOf<S>) -> bool {
+        self.header.kind == Kind::Send && self.header.hops > 0 && holder == peer
+    }
+
+    /// Whether `peer` is to keep the frame, whose grain lives on `holder`, as
+    /// this silo drains and may not send it there: it [came](Self::returns)
+    /// from there, or was forwarded too often. Not one that waits here.
+    fn turned_back(&self, silo: &'static S, holder: &PeerOf<S>, peer: &PeerOf<S>) -> bool {
+        !self.waits
+            && silo.network().is_some_and(|network| {
+                let spent = self.header.hops >= network.max_forwards;
+                network.drains() && (spent || self.returns(holder, peer))
+            })
+    }
+
+    /// What to decline the frame with, and the sink of its outcome, if the
+    /// `peer` it came from is to keep it after this `refusal`, which is handed
+    /// back otherwise. So is one that names the silo the frame started from and
+    /// is not `fresh`, as the directory is asked again first.
     fn declined<J: GrainInterface, R>(
         &self,
+        silo: &'static S,
         refusal: Undelivered<J, S, R>,
+        (peer, fresh): (&PeerOf<S>, bool),
     ) -> Result<Undelivered<J, S, R>, (crate::Declined, Sink<S>)> {
         let call = matches!(self.header.kind, Kind::Call(_));
         match refusal {
+            Refusal::Remote(holder, _, (_, sink))
+                if (fresh || holder != self.origin) && self.turned_back(silo, &holder, peer) =>
+            {
+                Err((crate::Declined::Fenced(Duration::ZERO), sink))
+            }
             Refusal::Fenced(lapse_in, _, (_, sink)) if !self.waits => {
                 Err((crate::Declined::Fenced(lapse_in), sink))
             }
@@ -419,14 +445,21 @@ where
     /// this silo remembers on the silo it came from is not sent back there:
     /// this silo distrusts that location and asks again where the grain lives.
     /// A frame whose grain lives on a third silo is sent on, and the peer
-    /// hears before it leaves that this silo answers for it. A call or a
-    /// one-way message from a peer whose grain has no room is declined as
-    /// [full](crate::Declined::Full), at once or, if it is offered, once its
-    /// leave ended, and an outcome as [`Busy`](crate::Declined::Busy) once its
-    /// deadline passed, both unanswered: that peer tells whoever waits for the
-    /// outcome what became of it. A call this silo handed itself waits for
-    /// room until its deadline. An outcome for a grain retiring from this silo
-    /// as it drains, which cannot cross again as a request, waits for the
+    /// hears before it leaves that this silo answers for it. Outside a drain, a
+    /// one-way message that was sent on and would go back to that peer is given
+    /// up as [lost](Loss::Lost), and a frame forwarded too often as
+    /// [`Forwarded`](Loss::Forwarded). While this silo drains, the peer
+    /// [keeps](Terms::turned_back) both, as it does a frame whose grain no silo
+    /// hosts because of the drain, and asks again until its time runs out: the
+    /// frame did not run, and the directory may not have heard of the drain.
+    ///
+    /// A call or a one-way message from a peer whose grain has no room is
+    /// declined as [full](crate::Declined::Full), at once or, if it is offered,
+    /// once its leave ended, and an outcome as [`Busy`](crate::Declined::Busy)
+    /// once its deadline passed, both unanswered: that peer tells whoever waits
+    /// for the outcome what became of it. A call this silo handed itself waits
+    /// for room until its deadline. An outcome for a grain retiring from this
+    /// silo as it drains, which cannot cross again as a request, waits for the
     /// activation to end and is sent on as it came. A frame for a stateless
     /// grain that comes straight from its sender goes to another silo that
     /// hosts it as soon as this one drains. A call held for another silo is
@@ -473,7 +506,7 @@ where
                 if matches!(refusal, Refusal::Remote(..)) {
                     drop(arrival.passage.entering.take());
                 }
-                let refusal = match terms.declined(refusal) {
+                let refusal = match terms.declined(silo, refusal, (&arrival.peer, fresh)) {
                     Ok(refusal) => refusal,
                     Err((why, sink)) => {
                         sink.release();
@@ -505,9 +538,7 @@ where
                         (at, value)
                     }
                     Refusal::Remote(holder, _, (_, sink))
-                        if terms.header.kind == Kind::Send
-                            && terms.header.hops > 0
-                            && holder == arrival.peer =>
+                        if terms.returns(&holder, &arrival.peer) =>
                     {
                         return terms.lost(silo, Loss::Lost, sink, arrival.receipt);
                     }

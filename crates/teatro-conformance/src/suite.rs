@@ -698,6 +698,11 @@ macro_rules! conformance_tests {
             one_way_messages_sent_on_go_where_their_grain_is_virtual,
             one_way_messages_sent_on_to_a_retiring_grain_run_once,
             one_way_messages_handed_back_to_a_silo_that_drains_run_once,
+            one_way_messages_passed_back_by_draining_silos_run_once,
+            messages_between_draining_silos_run_once_whatever_the_directory_names,
+            messages_between_the_last_silos_are_given_up_for_the_drain,
+            drains_passing_a_message_back_end_with_their_window,
+            draining_silos_rest_before_a_message_is_passed_again,
         );
         $crate::conformance_tests!(@open $harness;
             calls_are_answered_only_to_their_sender =>

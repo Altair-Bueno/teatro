@@ -482,10 +482,13 @@ type Relief<B> = Sender<B, ()>;
 /// grain lives.
 type Question = (KitPeer, Fingerprint, Vec<u8>);
 
+/// A silo that asks where a grain lives, and where it waits for the answer.
+type Seeking<B> = (KitPeer, Sender<B, Located<KitPeer>>);
+
 /// A silo's view of the directory, which tells the test where the silo asks
 /// that a grain lives, and names a silo of the test's choice for the grains
-/// of one key that nobody pins. That of the first silo stops at a question
-/// about one key.
+/// of one key that nobody pins, or has the test answer for that key while it
+/// listens. That of the first silo stops at a question about one key.
 #[derive(teatro::LocalDispatch)]
 #[dispatch(writes, reads(Renew, Advertise<Vec<u8>>))]
 pub struct Signpost<B: Binding> {
@@ -493,6 +496,7 @@ pub struct Signpost<B: Binding> {
     directory: KitDirectory,
     asked: Sender<B, Question>,
     astray: Option<KitPeer>,
+    seeks: Option<Sender<B, Seeking<B>>>,
 }
 
 impl<B: Binding> fmt::Debug for Signpost<B> {
@@ -525,6 +529,15 @@ where
         let _test_gone = B::Channels::try_send(&self.asked, question);
         if self.me == ONE && locate.key == counter_key(UNHEARD) {
             return pending().await;
+        }
+        if let Some(seeks) = &self.seeks
+            && locate.key == counter_key(ASTRAY)
+        {
+            let (answer, mut answered) = B::Channels::channel(Capacity::ONE);
+            let _test_gone = B::Channels::try_send(seeks, (self.me, answer));
+            if let Some(located) = B::Channels::recv(&mut answered).await {
+                return Ok(located);
+            }
         }
         if let Some(astray) = self.astray
             && locate.key == counter_key(ASTRAY)
@@ -729,6 +742,7 @@ macro_rules! on {
 
 pub mod changing;
 pub mod leaving;
+pub mod passed_back;
 pub mod pools;
 
 use changing::Stall;
@@ -785,6 +799,9 @@ struct Yard<B: Binding> {
     /// What the next silo to join reaches the named silos by, in place of
     /// their wires.
     taps: Vec<(KitPeer, KitFrames<B>)>,
+    /// Who answers the next silos where [`ASTRAY`] lives, in place of the
+    /// directory.
+    seeks: Option<Sender<B, Seeking<B>>>,
     tells: (Sender<B, Turn>, Sender<B, Question>, Sender<B, Loss>),
     /// Where a grain that is [occupied](Occupy) hands what lets it go.
     busy: (Sender<B, Relief<B>>, Receiver<B, Relief<B>>),
@@ -818,6 +835,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             mailbox: Capacity::Unbounded,
             patience: PATIENCE,
             taps: Vec::new(),
+            seeks: None,
             tells: (ran, asks, lost),
             busy: B::Channels::channel(Capacity::Unbounded),
             turns,
@@ -918,6 +936,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             directory: KitDirectory::new(me),
             asked: self.tells.1.clone(),
             astray,
+            seeks: self.seeks.clone(),
         };
         let joining = Joining {
             me,

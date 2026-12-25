@@ -1,0 +1,379 @@
+//! Scenarios for two silos that drain at once while the directory heard of
+//! neither, and names one of them at each question for a virtual grain that
+//! nobody holds: what they pass to and fro waits until it names another.
+//!
+//! The first silo runs the grain as the drains begin, and takes in what comes
+//! for it while its last turn goes on. The second drains as well, and a third
+//! may take the grain over. The test answers where the grain lives.
+
+use core::pin::pin;
+
+use futures_util::future::Either;
+use futures_util::future::select;
+
+use super::*;
+
+/// What is sent to the grain.
+const ITEM: u32 = 7;
+
+/// How long the silos of these scenarios wait for a message without a
+/// deadline.
+const SHORT: Duration = Duration::from_secs(1);
+
+/// How often the silos ask for a message between two rests: the one that keeps
+/// it, and the one that sends it back.
+const QUESTIONS: usize = 2;
+
+/// A message for the grain that retires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// One way, from [`ONE`] itself.
+    Post,
+    /// The same, with a deadline of its own.
+    Hurry,
+    /// A call of [`ONE`] itself.
+    Call,
+    /// A call of [`NONE`].
+    PeerCall,
+    /// The outcome of a call of [`ONE`].
+    Outcome,
+}
+
+impl Sent {
+    /// What the grain that takes it tells.
+    const fn ran(self) -> Ran {
+        match self {
+            Self::Post | Self::Hurry | Self::Call | Self::PeerCall => Ran::Stow(ITEM),
+            Self::Outcome => Ran::Stowed(Ok(ITEM)),
+        }
+    }
+
+    /// What its caller hears of a turn, or that there was none.
+    const fn told(self, served: bool) -> Option<Result<u32, CallError>> {
+        match self {
+            Self::Post | Self::Hurry | Self::Outcome => None,
+            Self::Call | Self::PeerCall if served => Some(Ok(ITEM)),
+            Self::Call | Self::PeerCall => Some(Err(CallError::Refused)),
+        }
+    }
+
+    /// Which silos the directory names, one at each question, until the
+    /// message comes back to a silo that may not send it on.
+    const fn passed_back(self) -> &'static [KitPeer] {
+        match self {
+            // The first silo it is sent to asks twice, as it came from there.
+            Self::Post | Self::Hurry => &[TWO, ONE, ONE, TWO],
+            // Until it was sent on too often.
+            Self::Call => &[TWO, ONE, ONE, TWO, ONE],
+            // These count as sent on once they leave the first silo.
+            Self::PeerCall | Self::Outcome => &[TWO, ONE, TWO],
+        }
+    }
+
+    /// How long it waits at most for a silo to take it.
+    const fn patience(self) -> Duration {
+        match self {
+            Self::Hurry => HURRY,
+            Self::Post | Self::Call | Self::PeerCall | Self::Outcome => SHORT,
+        }
+    }
+}
+
+/// What the test hears first of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Ran(Turn),
+    Lost(Loss),
+}
+
+/// What became of a message, and of the two drains.
+struct Passed<B: Binding> {
+    yard: Yard<B>,
+    _later: Option<Site<B>>,
+    /// What each drain returned, and how long it took.
+    drained: Vec<(Drained, Duration)>,
+    told: Option<Result<u32, CallError>>,
+    end: End,
+    /// How long after the drains began that was.
+    after: Duration,
+    /// Which silos asked where the grain lives, in turn.
+    asked: Vec<KitPeer>,
+}
+
+/// The silos of a scenario, with the grain busy on [`ONE`].
+struct Parting<B: Binding> {
+    yard: Yard<B>,
+    one: Site<B>,
+    two: Site<B>,
+    none: Site<B>,
+    _later: Option<Site<B>>,
+    seeking: Receiver<B, Seeking<B>>,
+    release: Relief<B>,
+}
+
+impl<B: Binding + SpawnLocal + Clone> Parting<B> {
+    /// Start them, [`LATER`] too if it `follows`.
+    async fn new<H: Harness<Binding = B>>(binding: B, follows: bool) -> Self {
+        let mut yard = Yard::new::<H>(binding);
+        yard.patience = SHORT;
+        yard.kiosks = Kiosks::Virtual;
+        let (seeks, seeking) = B::Channels::channel(Capacity::Unbounded);
+        yard.seeks = Some(seeks);
+        let one = yard.start(ONE, &[HERE], None).await;
+        let two = yard.start(TWO, &[], None).await;
+        let later = if follows {
+            Some(yard.start(LATER, &[], None).await)
+        } else {
+            None
+        };
+        yard.seeks = None;
+        yard.kiosks = Kiosks::Elsewhere;
+        let none = yard.start(NONE, &[], Some(ONE)).await;
+        let grain = GrainId::<StallApi>::new(ASTRAY);
+        assert!(one.client.post_local(&grain, Occupy).await.is_ok());
+        let release = heard(&yard.binding, &mut yard.busy.1).await;
+        Self {
+            yard,
+            one,
+            two,
+            none,
+            _later: later,
+            seeking,
+            release,
+        }
+    }
+
+    /// Have [`ONE`] and [`TWO`] drain as `config` says, then send `sent` and
+    /// let the grain go. The directory answers each question as `locate` says,
+    /// given the silo that asks. Ends once the caller of `sent` heard of it,
+    /// and the test of its turn or its loss, and once both drains returned.
+    async fn passes(
+        self,
+        sent: Sent,
+        mut locate: impl FnMut(KitPeer) -> Located<KitPeer>,
+        config: DrainConfig,
+    ) -> Passed<B> {
+        let Self {
+            mut yard,
+            one,
+            two,
+            none,
+            _later: later,
+            mut seeking,
+            release,
+        } = self;
+        let binding = yard.binding.clone();
+        let began = binding.now();
+        // Their grains hear of the drains at once, before the message comes.
+        let drains = [&one, &two].map(|site| {
+            let (draining, binding) = (site.running.drain(config), &binding);
+            async move { (draining.await, binding.now().saturating_sub(began)) }
+        });
+        let sending = async {
+            let grain = GrainId::<StallApi>::new(ASTRAY);
+            let mut client = one.client;
+            let call = match sent {
+                Sent::Post => {
+                    assert!(client.post_local(&grain, Stow(ITEM)).await.is_ok());
+                    None
+                }
+                Sent::Hurry => {
+                    assert!(client.post_local(&grain, Hurry(ITEM)).await.is_ok());
+                    None
+                }
+                Sent::Call => client.request_local(&grain, Stow(ITEM)).await.ok(),
+                Sent::PeerCall => {
+                    let grain = GrainId::<KioskApi>::new(ASTRAY);
+                    none.client.request_local(&grain, Stow(ITEM)).await.ok()
+                }
+                Sent::Outcome => {
+                    let shop = GrainId::<ShelfApi>::new(HERE);
+                    let called = LocalCallInto::<ShelfApi, Stow, StallApi, Stowed>::call_into(
+                        &mut client,
+                        &shop,
+                        Stow(ITEM),
+                        &grain,
+                        0,
+                    );
+                    assert!(called.await.is_ok());
+                    None
+                }
+            };
+            drop(release);
+            match call {
+                Some(call) => Some(call.reply().await),
+                None => None,
+            }
+        };
+        let ending = async {
+            let end = loop {
+                let turn = pin!(B::Channels::recv(&mut yard.turns));
+                let loss = pin!(B::Channels::recv(&mut yard.losses));
+                match select(turn, loss).await {
+                    // The call whose outcome is sent.
+                    Either::Left((Some((ONE, HERE, _)), _)) => {}
+                    Either::Left((Some(turn), _)) => break End::Ran(turn),
+                    Either::Right((Some(loss), _)) => break End::Lost(loss),
+                    Either::Left((None, _)) | Either::Right((None, _)) => {
+                        unreachable!("the yard holds a sender of each")
+                    }
+                }
+            };
+            (end, binding.now().saturating_sub(began))
+        };
+        let mut asked = Vec::new();
+        let answering = async {
+            while let Some((by, answer)) = B::Channels::recv(&mut seeking).await {
+                asked.push(by);
+                // On a paused clock, silos that ask without a rest would
+                // never let the scenario end.
+                assert!(asked.len() < 10_000, "the silos ask without a rest");
+                let _asker_gone = B::Channels::try_send(&answer, locate(by));
+            }
+        };
+        let work = join(join_all(drains), join(sending, ending));
+        let ended = match select(
+            pin!(ended_within(&binding, PATIENCE, work)),
+            pin!(answering),
+        )
+        .await
+        {
+            Either::Left((ended, _)) => ended,
+            Either::Right(_) => None,
+        };
+        assert!(ended.is_some(), "{sent:?}: the scenario waited in vain");
+        let Some((drained, (told, (end, after)))) = ended else {
+            unreachable!("asserted above");
+        };
+        Passed {
+            yard,
+            _later: later,
+            drained,
+            told,
+            end,
+            after,
+            asked,
+        }
+    }
+}
+
+/// Name the silos of `answers`, one at each question, and answer `last` from
+/// then on.
+fn in_turn(answers: &[KitPeer], last: Located<KitPeer>) -> impl FnMut(KitPeer) -> Located<KitPeer> {
+    let mut answers = answers.iter().copied();
+    move |_| answers.next().map_or_else(|| last.clone(), Located::At)
+}
+
+/// Have the directory name the silos of `answers` and then [`LATER`], which
+/// takes the message `sent` over: it runs there once, and nothing is lost.
+async fn taken_over<H: Harness>(binding: H::Binding, sent: Sent, answers: &[KitPeer]) {
+    let parting = Parting::new::<H>(binding, true).await;
+    let locate = in_turn(answers, Located::At(LATER));
+    let mut passed = parting.passes(sent, locate, DrainConfig::default()).await;
+    let case = (sent, answers);
+    let ran = End::Ran((LATER, ASTRAY, sent.ran()));
+    assert_eq!(passed.end, ran, "{case:?}: {:?}", passed.asked);
+    assert_eq!(passed.told, sent.told(true), "{case:?}");
+    for (drained, _) in &passed.drained {
+        assert_eq!(*drained, Drained::default(), "{case:?}");
+    }
+    assert!(passed.asked.len() > answers.len(), "{case:?}");
+    assert!(passed.yard.stays_quiet().await, "{case:?}: it ran twice");
+}
+
+/// A one-way message that comes back to a silo which drains, and would go
+/// where it came from, runs once on the silo that the directory names next.
+///
+/// Fails when the silo it came back to gives it up.
+pub async fn one_way_messages_passed_back_by_draining_silos_run_once<H: Harness>(
+    binding: H::Binding,
+) {
+    taken_over::<H>(binding, Sent::Post, Sent::Post.passed_back()).await;
+}
+
+/// So does any message, whichever of the two silos the directory names at each
+/// question, and however often.
+///
+/// Fails when one of them gives up what it may not send on.
+pub async fn messages_between_draining_silos_run_once_whatever_the_directory_names<H: Harness>(
+    binding: H::Binding,
+) {
+    for sent in [Sent::Post, Sent::Call, Sent::PeerCall, Sent::Outcome] {
+        for length in [4, 5] {
+            for order in 0..1_u32 << length {
+                let answers: Vec<_> = (0..length)
+                    .map(|at| if order >> at & 1 == 0 { ONE } else { TWO })
+                    .collect();
+                taken_over::<H>(binding.clone(), sent, &answers).await;
+            }
+        }
+    }
+}
+
+/// While no other silo hosts the grain, such a message is given up once its
+/// time ran out, for the drain, and told of once.
+pub async fn messages_between_the_last_silos_are_given_up_for_the_drain<H: Harness>(
+    binding: H::Binding,
+) {
+    for sent in [
+        Sent::Post,
+        Sent::Hurry,
+        Sent::Call,
+        Sent::PeerCall,
+        Sent::Outcome,
+    ] {
+        let parting = Parting::new::<H>(binding.clone(), false).await;
+        let config = DrainConfig::default();
+        let locate = in_turn(sent.passed_back(), Located::Nowhere);
+        let mut passed = parting.passes(sent, locate, config).await;
+        assert_eq!(passed.end, End::Lost(Loss::Drained), "{sent:?}");
+        assert_eq!(passed.told, sent.told(false), "{sent:?}");
+        let most = sent.patience() + RETRY;
+        assert!(passed.after <= most, "{sent:?}: {:?}", passed.after);
+        assert!(passed.yard.stays_quiet().await, "{sent:?}: told twice");
+    }
+}
+
+/// The drains of these silos wait for such a message no longer than their
+/// window, and one of them says that it was cut short by a one-way message or
+/// an outcome.
+///
+/// By a call it may say so or not: a drain does not wait for a call that a link
+/// carries, so one that comes back after the drain looked is kept without it.
+/// Whoever made the call hears that it was refused either way.
+pub async fn drains_passing_a_message_back_end_with_their_window<H: Harness>(binding: H::Binding) {
+    const WINDOW: Duration = Duration::from_millis(100);
+    for sent in [Sent::Post, Sent::Outcome, Sent::Call, Sent::PeerCall] {
+        let parting = Parting::new::<H>(binding.clone(), false).await;
+        let config = DrainConfig::builder().window(Some(WINDOW)).build();
+        let locate = in_turn(sent.passed_back(), Located::Nowhere);
+        let passed = parting.passes(sent, locate, config).await;
+        assert_eq!(passed.end, End::Lost(Loss::Drained), "{sent:?}");
+        assert_eq!(passed.told, sent.told(false), "{sent:?}");
+        for (_, took) in &passed.drained {
+            assert!(*took <= WINDOW + RETRY, "{sent:?}: {took:?}");
+        }
+        if matches!(sent, Sent::Post | Sent::Outcome) {
+            let mut drained = passed.drained.iter();
+            assert!(drained.any(|(drained, _)| drained.cut_short), "{sent:?}");
+        }
+    }
+}
+
+/// While the directory names to each of the two silos the other, they rest
+/// between their questions.
+///
+/// Fails when they pass a message to and fro without a pause.
+pub async fn draining_silos_rest_before_a_message_is_passed_again<H: Harness>(binding: H::Binding) {
+    for sent in [Sent::Post, Sent::Call, Sent::PeerCall] {
+        let parting = Parting::new::<H>(binding.clone(), false).await;
+        let config = DrainConfig::default();
+        let locate = |by| Located::At(if by == ONE { TWO } else { ONE });
+        let passed = parting.passes(sent, locate, config).await;
+        assert_eq!(passed.end, End::Lost(Loss::Drained), "{sent:?}");
+        let rests = usize::try_from(SHORT.as_millis() / RETRY.as_millis()).unwrap_or(usize::MAX);
+        let asked = passed.asked.len();
+        assert!(asked > rests / 2, "{sent:?}: given up after {asked}");
+        assert!(asked <= (rests + 2) * QUESTIONS, "{sent:?}: {asked}");
+    }
+}

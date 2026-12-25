@@ -18,7 +18,12 @@ pub trait StallApi {
     #[accepts]
     fn stow(_: Stow);
     #[accepts]
+    #[outcome(Stow)]
+    fn stowed(_: Stowed);
+    #[accepts]
     fn occupy(_: Occupy);
+    #[accepts]
+    fn hurry(_: Hurry);
 }
 
 /// A virtual grain that tells the test of its turns.
@@ -40,6 +45,28 @@ impl<B: Binding> LocalHandle<Stow, Cx<Depot<B>, StallApi>> for Stall {
     ) -> impl Future<Output = Result<u32, NoReply>> {
         cx.silo().ran(*cx.id().key(), Ran::Stow(item));
         ready(Ok(item))
+    }
+}
+
+impl<B: Binding> LocalHandle<Stowed, Cx<Depot<B>, StallApi>> for Stall {
+    fn handle(
+        &mut self,
+        Stowed(stowed): Stowed,
+        cx: &mut Cx<Depot<B>, StallApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        cx.silo().ran(*cx.id().key(), Ran::Stowed(stowed));
+        ready(Ok(()))
+    }
+}
+
+impl<B: Binding> LocalHandle<Hurry, Cx<Depot<B>, StallApi>> for Stall {
+    fn handle(
+        &mut self,
+        Hurry(item): Hurry,
+        cx: &mut Cx<Depot<B>, StallApi>,
+    ) -> impl Future<Output = Result<(), NoReply>> {
+        cx.silo().ran(*cx.id().key(), Ran::Stow(item));
+        ready(Ok(()))
     }
 }
 
