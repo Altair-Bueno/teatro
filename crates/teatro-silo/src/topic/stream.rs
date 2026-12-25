@@ -33,8 +33,8 @@ use teatro::system::TopicApi;
 use super::FanoutApi;
 use super::Reaches;
 use super::Spread;
-use crate::activation::Activation;
-use crate::activation::PinnedLoop;
+use crate::activation::PinnedJob;
+use crate::activation::VirtualJob;
 use crate::backlog::Backlog;
 use crate::binding::Route;
 use crate::binding::SendTask;
@@ -50,14 +50,12 @@ use crate::flavor;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Job;
-use crate::flavor::Local;
-use crate::flavor::Makes;
-use crate::flavor::Moving;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
+use crate::part::MakesTask;
 
 /// The silo's client of the cluster's topic backend for publishers: hands
 /// every item published on a stream of `T` to that stream's [`Stream`].
@@ -136,15 +134,15 @@ where
     }
 }
 
-impl<T, S> Makes<PinnedLoop<Publisher<T>, S>> for Shared
+impl<T, S> MakesTask<PinnedJob<Publisher<T>, S>, Shared> for S
 where
     T: Topic<Key: Hash + Send + Sync, Item: Send>,
-    S: Silo<Flavor = Self> + SharedRoute<StreamApi<T>>,
+    S: Silo<Flavor = Shared> + SharedRoute<StreamApi<T>>,
     Anywhere: Sends<S, StreamApi<T>, Publish<T>> + Replies<S, TopicApi<T>, Publish<T>>,
     Backlog<TopicApi<T>, S, <TopicApi<T> as GrainInterface>::Request>: Send,
 {
-    fn task(job: PinnedLoop<Publisher<T>, S>) -> SendTask {
-        Box::pin(Job::<Local>::run(job))
+    fn task(job: PinnedJob<Publisher<T>, S>) -> SendTask {
+        Box::pin(job.run())
     }
 }
 
@@ -206,17 +204,17 @@ where
     }
 }
 
-impl<T, S> Makes<Activation<Stream<T>, S>> for Shared
+impl<T, S> MakesTask<VirtualJob<Stream<T>, S>, Shared> for S
 where
     T: Topic<Key: Hash + Send + Sync, Item: Send>,
-    S: Silo<Flavor = Self>
+    S: Silo<Flavor = Shared>
         + Route<StreamApi<T>, Mail = <StreamApi<T> as GrainInterface>::Request>
         + SharedRoute<StreamApi<T>>
         + SharedRoute<StoreApi<Stream<T>>>
         + SharedRoute<FanoutApi<T>>,
     CodecOf<S>: Encode<()>,
 {
-    fn task(job: Activation<Stream<T>, S>) -> SendTask {
-        Box::pin(Job::<Moving>::run(job))
+    fn task(job: VirtualJob<Stream<T>, S>) -> SendTask {
+        Box::pin(Job::<Shared>::run(job))
     }
 }

@@ -36,7 +36,7 @@ use teatro::system::ScanCursor;
 use teatro::system::ScanPage;
 use teatro::system::SpawnApi;
 
-use crate::activation::PinnedLoop;
+use crate::activation::PinnedJob;
 use crate::activation::Requests;
 use crate::binding::Binding as _;
 use crate::binding::Route;
@@ -73,6 +73,7 @@ use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
+use crate::part::MakesTask;
 use crate::reminders::Due;
 use crate::reminders::Reminders;
 use crate::reminders::RemindersApi;
@@ -898,17 +899,17 @@ where
     }
 }
 
-impl<S, I, Q> Makes<PinnedLoop<Lookout<I, Q>, S>> for Shared
+impl<S, I, Q> MakesTask<PinnedJob<Lookout<I, Q>, S>, Shared> for S
 where
     Lookout<I, Q>: Send + Sync,
-    S: SharedLooks<I, Q> + Silo<Flavor = Self>,
+    S: SharedLooks<I, Q> + Silo<Flavor = Shared>,
     I: GrainInterface<Key: Hash + Send + Sync>,
     Q: Clone + 'static,
     Requests<Lookout<I, Q>, S>: Send,
     <LookoutApi<I, Q> as GrainInterface>::Request: Send,
 {
-    fn task(job: PinnedLoop<Lookout<I, Q>, S>) -> SendTask {
-        Box::pin(Job::<Local>::run(job))
+    fn task(job: PinnedJob<Lookout<I, Q>, S>) -> SendTask {
+        Box::pin(job.run())
     }
 }
 

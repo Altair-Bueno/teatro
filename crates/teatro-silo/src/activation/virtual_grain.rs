@@ -16,7 +16,6 @@ use teatro::GrainInterface;
 use teatro::Pinned;
 use teatro::Virtual;
 use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
 use teatro::runtime::LocalDispatch;
 use teatro::system::ETag;
 use teatro::system::SpawnApi;
@@ -42,7 +41,6 @@ use crate::activator::Mode;
 use crate::binding::Binding as _;
 use crate::binding::Channels;
 use crate::binding::Route;
-use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::cluster::Serves;
 use crate::config::HostConfig;
@@ -56,11 +54,10 @@ use crate::flavor::Crosses;
 use crate::flavor::Flavor;
 use crate::flavor::Job;
 use crate::flavor::Local;
-use crate::flavor::Makes;
+use crate::flavor::MakesOn;
 use crate::flavor::Reaches;
 use crate::flavor::Runs;
 use crate::flavor::Shared;
-use crate::flavor::SharedRoute;
 use crate::host::Ask;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
@@ -364,7 +361,7 @@ where
 }
 
 /// The task of one activation of a virtual grain `G`.
-pub(crate) struct Activation<G: Grain, S: Route<Of<G>>> {
+struct Activation<G: Grain, S: Route<Of<G>>> {
     silo: &'static S,
     key: Key<G>,
     inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
@@ -454,17 +451,6 @@ where
     }
 }
 
-impl<G, S> Makes<Activation<G, S>> for Shared
-where
-    G: Virtual + Dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>> + Send,
-    S: Route<Of<G>, Mail = G::Mailbox> + SharedRoute<Of<G>> + SharedRoute<StoreApi<G>>,
-    Key<G>: Hash + Send + Sync,
-{
-    fn task(task: Activation<G, S>) -> SendTask {
-        Box::pin(Job::<Self>::run(task))
-    }
-}
-
 /// The work of one activation of the virtual grain `G` on silo `S`: loading it,
 /// its turns, and saving it.
 ///
@@ -499,6 +485,27 @@ impl<G: Grain, S: Route<Of<G>>> VirtualJob<G, S> {
     }
 }
 
+/// The virtual grains of this crate run as jobs of [`Shared`] on a shared silo,
+/// and so wait for room as [`Carries`] does for it: where any silo may run the
+/// job, the compiler knows no other way of waiting to be `Send`.
+impl<F, G, S> Job<F> for VirtualJob<G, S>
+where
+    F: Runs<G, S, Mailbox = Mail<Of<G>, S>>
+        + Reaches<Of<G>, S, Mail<Of<G>, S>>
+        + Reaches<StoreApi<G>, S, Mail<StoreApi<G>, S>>
+        + Crosses<S>
+        + Carries<Ask<S>, ChannelsOf<S>>,
+    G: Virtual,
+    S: Route<Of<G>> + Route<StoreApi<G>>,
+    Key<G>: Hash,
+{
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        Job::<F>::run(self.0)
+    }
+}
+
 /// The work of the pinned grain that stores the virtual grains `G` of silo `S`
 /// where `P` says.
 ///
@@ -520,6 +527,20 @@ impl<G: Virtual, P: Stores<G, Grain: Grain>, S: Silo> StoreJob<G, P, S> {
         P::Grain: Pinned + LocalDispatch<Cx<S, Of<P::Grain>>, Responder<S, Of<P::Grain>>>,
     {
         self.0.run()
+    }
+}
+
+impl<F, G, P, S> Job<F> for StoreJob<G, P, S>
+where
+    F: Runs<P::Grain, S>,
+    G: Virtual,
+    P: Stores<G, Grain: Pinned> + 'static,
+    S: Silo,
+{
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        Job::<F>::run(self.0)
     }
 }
 
@@ -550,8 +571,8 @@ where
 /// silo's route of its interface carries, whose key is [`Hash`] and whose
 /// placement [`Serves`] it, on a silo that also routes its [`StoreApi`] and
 /// the [`SpawnApi`] of `F` and whose binding runs the tasks of `F`. For
-/// [`Shared`](crate::Shared), what the grain and the silo hold must be `Send`
-/// too. There is nothing to implement.
+/// [`Shared`](crate::Shared) the silo also makes the task of the grain, as
+/// [`tasks!`](crate::tasks) says, which asks that what both hold is `Send`.
 pub trait HostsVirtual<S: Silo, F: Flavor>: Sized {
     /// The interface of the grain.
     type Interface: GrainInterface;
@@ -567,7 +588,7 @@ pub trait HostsVirtual<S: Silo, F: Flavor>: Sized {
 impl<F, G, S> HostsVirtual<S, F> for G
 where
     F: Activates<Of<G>, S>
-        + Makes<Activation<G, S>>
+        + MakesOn<S, VirtualJob<G, S>>
         + Reaches<Of<G>, S, Mail<Of<G>, S>>
         + Crosses<S>
         + Carries<Ask<S>, ChannelsOf<S>>,
@@ -581,7 +602,7 @@ where
 
     fn host_virtual(boot: &mut Boot<S>, config: HostConfig) -> Host<Of<G>, S, Mail<Of<G>, S>> {
         virtual_by::<F, G, S>(boot, config, |silo, key, inbox, lineage| {
-            F::task(VirtualJob::<G, S>::new(silo, key, inbox, lineage).0)
+            <F as MakesOn<S, _>>::task(VirtualJob::<G, S>::new(silo, key, inbox, lineage))
         })
     }
 }

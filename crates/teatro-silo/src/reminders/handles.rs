@@ -42,7 +42,7 @@ use super::firing::table_now;
 use super::firing::undated;
 use super::firing::undecodable;
 use super::waking::Wakes;
-use crate::activation::Activation;
+use crate::activation::VirtualJob;
 use crate::binding::Binding as _;
 use crate::binding::Route;
 use crate::binding::SendTask;
@@ -64,7 +64,6 @@ use crate::flavor::Job;
 #[cfg(doc)]
 use crate::flavor::Local;
 use crate::flavor::Makes;
-use crate::flavor::Moving;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
@@ -72,6 +71,7 @@ use crate::host::Continue;
 use crate::host::Implemented;
 use crate::host::Mail;
 use crate::host::Sink;
+use crate::part::MakesTask;
 
 type Api<I, Q> = RemindersApi<I, Q>;
 
@@ -415,22 +415,22 @@ where
     }
 }
 
-impl<S, I, Q> Makes<Activation<Reminders<I, Q>, S>> for Shared
+impl<S, I, Q> MakesTask<VirtualJob<Reminders<I, Q>, S>, Shared> for S
 where
-    Self: Hears<S, I, Q>,
-    S: Silo<Flavor = Self>
+    Shared: Hears<S, I, Q>,
+    S: Silo<Flavor = Shared>
         + Reminds<I, Q>
         + SharedRoute<Api<I, Q>>
         + SharedRoute<StoreApi<Reminders<I, Q>>>
         + SharedRoute<I>
-        + SharedRoute<ClockApi<Self>>
+        + SharedRoute<ClockApi<Shared>>
         + Route<Api<I, Q>, Mail = <Api<I, Q> as GrainInterface>::Request>
         + Route<I, Implements: Mailboxes<Mail: Send>>,
     I: GrainInterface<Key: Hash + Send + Sync>,
     Q: Clone + Send + Sync + 'static,
     CodecOf<S>: Encode<()> + Encode<Result<(), NotArmed>>,
 {
-    fn task(job: Activation<Reminders<I, Q>, S>) -> SendTask {
-        Box::pin(Job::<Moving>::run(job))
+    fn task(job: VirtualJob<Reminders<I, Q>, S>) -> SendTask {
+        Box::pin(Job::<Shared>::run(job))
     }
 }

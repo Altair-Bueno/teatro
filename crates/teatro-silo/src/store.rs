@@ -122,17 +122,15 @@ use teatro::system::ScanApi;
 use teatro::system::ScanPage;
 use teatro::system::StoreApi;
 
-use crate::activation::PinnedLoop;
+use crate::activation::PinnedJob;
 use crate::activation::Requests;
 use crate::binding::SendTask;
 use crate::binding::Silo;
-use crate::flavor::Job;
-use crate::flavor::Local;
-use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::host::ReceiptSender;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
+use crate::part::MakesTask;
 pub use crate::stored::Scans;
 pub use crate::stored::Stores;
 
@@ -314,7 +312,7 @@ where
     }
 }
 
-impl<G, S> Makes<PinnedLoop<MemoryScanner<G>, S>> for Shared
+impl<G, S> MakesTask<PinnedJob<MemoryScanner<G>, S>, Shared> for S
 where
     G: Virtual,
     <G::Interface as GrainInterface>::Key: Send,
@@ -325,12 +323,12 @@ where
     Requests<MemoryScanner<G>, S>: Send,
     <ScanApi<G> as GrainInterface>::Request: Send,
 {
-    fn task(job: PinnedLoop<MemoryScanner<G>, S>) -> SendTask {
-        Box::pin(Job::<Local>::run(job))
+    fn task(job: PinnedJob<MemoryScanner<G>, S>) -> SendTask {
+        Box::pin(job.run())
     }
 }
 
-impl<G, S> Makes<PinnedLoop<MemoryStore<G>, S>> for Shared
+impl<G, S> MakesTask<PinnedJob<MemoryStore<G>, S>, Shared> for S
 where
     G: Virtual + Clone + Send + Sync,
     <G::Interface as GrainInterface>::Key: Hash + Send + Sync,
@@ -341,8 +339,8 @@ where
     Requests<MemoryStore<G>, S>: Send,
     <StoreApi<G> as GrainInterface>::Request: Send,
 {
-    fn task(job: PinnedLoop<MemoryStore<G>, S>) -> SendTask {
-        Box::pin(Job::<Local>::run(job))
+    fn task(job: PinnedJob<MemoryStore<G>, S>) -> SendTask {
+        Box::pin(job.run())
     }
 }
 

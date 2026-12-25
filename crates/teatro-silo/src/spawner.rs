@@ -13,7 +13,7 @@ use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 use teatro::system::Wanted;
 
-use crate::activation::PinnedLoop;
+use crate::activation::PinnedJob;
 use crate::activation::Requests;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
@@ -25,9 +25,6 @@ use crate::binding::Silo;
 use crate::binding::Spawn;
 use crate::binding::SpawnLocal;
 use crate::context::Cx;
-use crate::flavor::Job;
-use crate::flavor::Local;
-use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
 use crate::host::Boot;
@@ -39,6 +36,7 @@ use crate::host::Released;
 use crate::host::Reply;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
+use crate::part::MakesTask;
 
 /// The executor refused a task, so it never runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -101,7 +99,7 @@ duplicate! {
     }
 }
 
-impl<S> Makes<PinnedLoop<Spawner<SendTask>, S>> for Shared
+impl<S> MakesTask<PinnedJob<Spawner<SendTask>, S>, Shared> for S
 where
     S: Silo<Binding: Spawn> + Sync,
     ReplySender<S>: Send,
@@ -109,8 +107,8 @@ where
     ReplyReceiver<S>: Send,
     Requests<Spawner<SendTask>, S>: Send,
 {
-    fn task(job: PinnedLoop<Spawner<SendTask>, S>) -> SendTask {
-        Box::pin(Job::<Local>::run(job))
+    fn task(job: PinnedJob<Spawner<SendTask>, S>) -> SendTask {
+        Box::pin(job.run())
     }
 }
 

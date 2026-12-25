@@ -13,7 +13,7 @@ use teatro::system::Work;
 use teatro::system::Worked;
 use teatro::system::blocking::Run;
 
-use crate::activation::PoolLoop;
+use crate::activation::PoolJob;
 use crate::activation::Requests;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
@@ -25,9 +25,6 @@ use crate::context::Cx;
 use crate::context::deadline_of;
 use crate::context::downcast;
 use crate::delivery::Delivery;
-use crate::flavor::Job;
-use crate::flavor::Local;
-use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::held_back::HeldBack;
@@ -38,6 +35,7 @@ use crate::host::ReceiptSender;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::host::Sink;
+use crate::part::MakesTask;
 
 /// A member of the silo's [`BlockingApi`] pool: has the binding
 /// [run](crate::binding::Binding::block) one piece of work at a time, and
@@ -62,7 +60,7 @@ impl<S: Silo> LocalHandle<Run, Cx<S, BlockingApi>> for Blocker {
     }
 }
 
-impl<S> Makes<PoolLoop<Blocker, S>> for Shared
+impl<S> MakesTask<PoolJob<Blocker, S>, Shared> for S
 where
     S: Silo + Sync,
     ReplySender<S>: Send,
@@ -70,8 +68,8 @@ where
     ReplyReceiver<S>: Send,
     Requests<Blocker, S>: Send,
 {
-    fn task(job: PoolLoop<Blocker, S>) -> SendTask {
-        Box::pin(Job::<Local>::run(job))
+    fn task(job: PoolJob<Blocker, S>) -> SendTask {
+        Box::pin(job.run())
     }
 }
 

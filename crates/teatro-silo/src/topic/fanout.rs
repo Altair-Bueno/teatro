@@ -41,7 +41,7 @@ use super::offer::Starts;
 use super::offer::addressee;
 use super::offer::confirmed;
 use super::offer::insist;
-use crate::activation::PinnedLoop;
+use crate::activation::PinnedJob;
 use crate::backlog::Backlog;
 use crate::binding::Route;
 use crate::binding::SendTask;
@@ -61,7 +61,6 @@ use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Flavor;
 use crate::flavor::Job;
-use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
@@ -69,6 +68,7 @@ use crate::flavor::SharedSilo;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
+use crate::part::MakesTask;
 
 /// The way from this silo to the subscribers of the streams of topic `T`,
 /// whatever their type: one pinned grain per silo, serving every stream.
@@ -417,14 +417,14 @@ where
     }
 }
 
-impl<T, S> Makes<PinnedLoop<Fanout<T, S, Self>, S>> for Shared
+impl<T, S> MakesTask<PinnedJob<Fanout<T, S, Shared>, S>, Shared> for S
 where
     T: Topic<Key: Send + Sync, Item: Clone + Send>,
     S: SharedRoute<SpawnApi<SendTask>>,
     CodecOf<S>: Encode<T::Key> + Encode<Publish<T>>,
     Backlog<FanoutApi<T>, S, <FanoutApi<T> as GrainInterface>::Request>: Send,
 {
-    fn task(job: PinnedLoop<Fanout<T, S, Self>, S>) -> SendTask {
-        Box::pin(Job::<Local>::run(job))
+    fn task(job: PinnedJob<Fanout<T, S, Shared>, S>) -> SendTask {
+        Box::pin(job.run())
     }
 }

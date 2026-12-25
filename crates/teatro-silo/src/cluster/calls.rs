@@ -50,7 +50,7 @@ pub(crate) use self::queues::Waits;
 use super::BufferOf;
 use super::Decoder;
 use super::PeerOf;
-use crate::activation::PinnedLoop;
+use crate::activation::PinnedJob;
 use crate::activation::Requests;
 use crate::binding::Binding as _;
 use crate::binding::Channels as _;
@@ -60,7 +60,6 @@ use crate::binding::Silo;
 use crate::binding::Spawn;
 use crate::context::Cx;
 use crate::flavor::Job;
-use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
@@ -71,6 +70,7 @@ use crate::host::Reply;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::host::Teller;
+use crate::part::MakesTask;
 use crate::spawner::try_spawn_detached;
 
 /// A drain waiting for the requests on their way `toward` peers, and for the
@@ -766,18 +766,18 @@ where
     }
 }
 
-impl<S> Makes<PinnedLoop<Calls<S>, S>> for Shared
+impl<S> MakesTask<PinnedJob<Calls<S>, S>, Shared> for S
 where
     Calls<S>: Send + Sync,
-    S: Silo<Flavor = Self> + Route<SpawnApi<SendTask>, Binding: Spawn> + Sync,
+    S: Silo<Flavor = Shared> + Route<SpawnApi<SendTask>, Binding: Spawn> + Sync,
     ReplySender<S>: Send,
     ReceiptSender<S>: Send,
     ReplyReceiver<S>: Send,
     Requests<Calls<S>, S>: Send,
     <CallsApi<S> as GrainInterface>::Request: Send,
 {
-    fn task(job: PinnedLoop<Calls<S>, S>) -> SendTask {
-        Box::pin(Job::<Local>::run(job))
+    fn task(job: PinnedJob<Calls<S>, S>) -> SendTask {
+        Box::pin(job.run())
     }
 }
 

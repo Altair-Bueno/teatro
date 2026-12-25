@@ -44,7 +44,7 @@ use super::Tick;
 use super::Told;
 use super::Wake as _;
 use super::WakeAt;
-use crate::activation::PinnedLoop;
+use crate::activation::PinnedJob;
 use crate::activation::Requests;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
@@ -73,6 +73,7 @@ use crate::host::Host;
 use crate::host::Mail;
 use crate::host::Reply;
 use crate::host::ReplySender;
+use crate::part::MakesTask;
 use crate::spawner::spawn_detached;
 use crate::spawner::try_spawn_detached;
 
@@ -666,15 +667,15 @@ where
     }
 }
 
-impl<S> Makes<PinnedLoop<Clock<Self, ChannelsOf<S>>, S>> for Shared
+impl<S> MakesTask<PinnedJob<Clock<Shared, ChannelsOf<S>>, S>, Shared> for S
 where
-    Clock<Self, ChannelsOf<S>>: Send + Sync,
-    S: SharedRoute<ClockApi<Self>> + Route<SpawnApi<SendTask>>,
-    ChannelsOf<S>: Channels<Sender<Steer<Self>>: Send + Sync, Receiver<Steer<Self>>: Send>,
-    Requests<Clock<Self, ChannelsOf<S>>, S>: Send,
-    <ClockApi<Self> as GrainInterface>::Request: Send,
+    Clock<Shared, ChannelsOf<S>>: Send + Sync,
+    S: SharedRoute<ClockApi<Shared>> + Route<SpawnApi<SendTask>>,
+    ChannelsOf<S>: Channels<Sender<Steer<Shared>>: Send + Sync, Receiver<Steer<Shared>>: Send>,
+    Requests<Clock<Shared, ChannelsOf<S>>, S>: Send,
+    <ClockApi<Shared> as GrainInterface>::Request: Send,
 {
-    fn task(job: PinnedLoop<Clock<Self, ChannelsOf<S>>, S>) -> SendTask {
-        Box::pin(Job::<Local>::run(job))
+    fn task(job: PinnedJob<Clock<Shared, ChannelsOf<S>>, S>) -> SendTask {
+        Box::pin(job.run())
     }
 }

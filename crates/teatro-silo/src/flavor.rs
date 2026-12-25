@@ -14,7 +14,6 @@ use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
 use teatro::runtime::LocalDispatch;
 use teatro::system::DirectoryApi;
 use teatro::system::GrainLinkApi;
@@ -51,6 +50,7 @@ use crate::host::Reply;
 use crate::host::Resolved;
 use crate::host::Sight;
 use crate::host::Standing;
+use crate::part::MakesTask;
 
 type Answered = Result<Reply, CallError>;
 type Calls<S> = Envelope<CallsApi<S>, S>;
@@ -236,8 +236,8 @@ pub trait ClockFlavor: Flavor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Local {}
 
-/// A silo running `Send` grains, whose tasks are [`SendTask`]s and may move
-/// between threads.
+/// A silo whose tasks are [`SendTask`]s and may move between threads: its
+/// grains, and what their handlers hold while they wait, are `Send`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Shared {}
 
@@ -292,7 +292,8 @@ impl<B: Spawn> Spawns<B> for Shared {
 /// What one kind of task starts with, and what it then does on a silo of
 /// flavour `F`.
 ///
-/// Whatever holds a job asks its flavour for the task, through [`Makes`].
+/// Whatever holds a job asks its flavour for the task, through [`Makes`] or
+/// [`MakesOn`].
 pub(crate) trait Job<F>: 'static {
     /// What the task ends with: nothing, if a binding is to run it.
     type Output: 'static;
@@ -301,7 +302,8 @@ pub(crate) trait Job<F>: 'static {
     fn run(self) -> impl Future<Output = Self::Output> + 'static;
 }
 
-/// A flavour that makes the task of the job `J`.
+/// A flavour that makes the task of the job `J`, one of this crate alone: for
+/// the grains that hosting takes, it is [`MakesOn`].
 ///
 /// Code generic over the flavour cannot say that the future of a job is
 /// `Send`. [`Local`] does not need it, and so makes the task of any [`Job`].
@@ -319,6 +321,56 @@ impl<J: Job<Self>> Makes<J, J::Output> for Local {
     }
 }
 
+/// A flavour whose silo `S` makes the task of the job `J`, one of the jobs of
+/// [`part`](crate::part): what hosting a grain asks for.
+///
+/// - [`Local`] makes the task of any grain whose handlers are written.
+/// - [`Shared`] asks the silo, through [`MakesTask`]: only code that knows both
+///   the grain and the silo can say that the task is `Send`. [`silo!`] and
+///   [`tasks!`] write that. The grains of this crate need nothing.
+///
+/// There is nothing to implement. Code generic over the silo names it as a
+/// bound where it hosts a grain:
+///
+/// ```
+/// use teatro_silo::binding::{MakesOn, Shared, Spawn};
+/// use teatro_silo::part::PinnedJob;
+/// use teatro_silo::silo::Silo;
+/// # use teatro::grain::Pinned;
+///
+/// fn hosts<G, S>()
+/// where
+///     G: Pinned,
+///     S: Silo<Binding: Spawn>,
+///     Shared: MakesOn<S, PinnedJob<G, S>>,
+/// {
+/// }
+/// ```
+///
+/// [`silo!`]: crate::silo!
+/// [`tasks!`]: crate::tasks
+#[diagnostic::on_unimplemented(
+    message = "the silo `{S}` does not make the task of `{J}`",
+    label = "needs a silo that makes the task of this grain",
+    note = "a silo of several threads written by hand names the grain in `tasks!`"
+)]
+pub trait MakesOn<S, J>: Flavor {
+    /// The task that runs `job`.
+    fn task(job: J) -> Self::Boxed<()>;
+}
+
+impl<S: Silo, J: Job<Self, Output = ()>> MakesOn<S, J> for Local {
+    fn task(job: J) -> LocalTask {
+        Box::pin(job.run())
+    }
+}
+
+impl<S: MakesTask<J, Self>, J> MakesOn<S, J> for Shared {
+    fn task(job: J) -> SendTask {
+        S::task(job)
+    }
+}
+
 /// A flavour whose futures wait for room in the mailboxes of `C` that hold
 /// `T`: any value for [`Local`], one that is `Send` for [`Shared`].
 pub(crate) trait Carries<T: 'static, C: Channels> {
@@ -332,25 +384,17 @@ impl<T: 'static, C: Channels> Carries<T, C> for Local {
     }
 }
 
-/// What a job of [`Shared`] runs as when its grain has only [`LocalDispatch`],
-/// as the virtual grains of the engine do. It runs turns as [`Local`] does, and
-/// waits for room as [`Shared`] does: where any silo may run the job, the
-/// compiler knows no other way of waiting to be `Send`.
-pub(crate) enum Moving {}
-
-#[duplicate_item(carrier; [Shared]; [Moving])]
-impl<T: Send + 'static, C: SendChannels> Carries<T, C> for carrier {
+impl<T: Send + 'static, C: SendChannels> Carries<T, C> for Shared {
     fn reserve(sender: &C::Sender<T>) -> impl Future<Output = Option<C::Permit<'_, T>>> {
         C::reserve_send(sender)
     }
 }
 
-/// What runs the turns of `G` on silos `S`: through [`LocalDispatch`] for
-/// [`Local`] and [`Moving`], and through [`Dispatch`] for [`Shared`].
+/// What runs the turns of `G` on silos `S`, through [`LocalDispatch`].
 ///
-/// Its futures say nothing of `Send`, and need not: where the flavour is
-/// known, which is wherever a task is made, the compiler sees through them to
-/// those of [`Dispatch`], which are, or to those of the handlers.
+/// Its futures say nothing of `Send`, and need not: where the grain is known,
+/// which is wherever a task for [`Shared`] is made, the compiler sees through
+/// them to those of the handlers.
 pub(crate) trait Runs<G: Grain, S: Silo>: 'static {
     /// The requests `G` takes.
     type Mailbox: From<<G::Interface as GrainInterface>::Request> + 'static;
@@ -379,43 +423,10 @@ pub(crate) trait Runs<G: Grain, S: Silo>: 'static {
     ) -> impl Future<Output = Result<Result<(), G::Error>, Self::Mailbox>>;
 }
 
-#[duplicate_item(runner; [Local]; [Moving])]
+#[duplicate_item(runner; [Local]; [Shared])]
 impl<G, S: Silo> Runs<G, S> for runner
 where
     G: LocalDispatch<Cx<S, <G as Grain>::Interface>, Responder<S, <G as Grain>::Interface>>,
-{
-    type Mailbox = G::Mailbox;
-
-    fn access(request: &G::Mailbox) -> Access {
-        G::access(request)
-    }
-
-    fn activated() -> Option<G::Mailbox> {
-        G::activated()
-    }
-
-    fn dispatch(
-        grain: &mut G,
-        request: G::Mailbox,
-        cx: &mut Cx<S, G::Interface>,
-        responder: &mut Responder<S, G::Interface>,
-    ) -> impl Future<Output = Result<(), G::Error>> {
-        grain.dispatch(request, cx, responder)
-    }
-
-    fn query(
-        grain: &G,
-        request: G::Mailbox,
-        cx: &mut Cx<S, G::Interface>,
-        responder: &mut Responder<S, G::Interface>,
-    ) -> impl Future<Output = Result<Result<(), G::Error>, G::Mailbox>> {
-        grain.query(request, cx, responder)
-    }
-}
-
-impl<G, S: Silo> Runs<G, S> for Shared
-where
-    G: Dispatch<Cx<S, <G as Grain>::Interface>, Responder<S, <G as Grain>::Interface>>,
 {
     type Mailbox = G::Mailbox;
 

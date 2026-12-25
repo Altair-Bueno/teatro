@@ -124,6 +124,7 @@ pub use crate::driver::LocalDriver;
 pub use crate::driver::LocalTasks;
 pub use crate::flavor::Flavor;
 pub use crate::flavor::Local;
+pub use crate::flavor::MakesOn;
 pub use crate::flavor::Shared;
 pub(crate) use crate::host::Capacity;
 pub use crate::part::Threading;
@@ -255,8 +256,7 @@ pub trait SpawnLocal: Binding {
     fn offer_local(&self, task: LocalTask) -> impl Future<Output = Result<(), LocalTask>>;
 }
 
-/// Run activations of grains implementing
-/// [`Dispatch`](teatro::runtime::Dispatch) on any thread.
+/// Run activations of grains on any thread.
 pub trait Spawn: Binding {
     /// Run `task` to completion, detached.
     ///

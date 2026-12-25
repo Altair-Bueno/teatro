@@ -1,6 +1,5 @@
 //! Stateless grains: an activation for each request, and hosting them.
 
-use alloc::boxed::Box;
 use core::future::Future;
 use core::hash::Hash;
 
@@ -9,7 +8,6 @@ use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::Stateless;
 use teatro::runtime::Access;
-use teatro::runtime::Dispatch;
 use teatro::runtime::LocalDispatch;
 use teatro::system::SpawnApi;
 use teatro::system::Unrunnable;
@@ -25,7 +23,6 @@ use crate::activation::turns::Turns;
 use crate::activator::Mode;
 use crate::binding::Channels as _;
 use crate::binding::Route;
-use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::cluster::Serves;
 use crate::config::HostConfig;
@@ -37,7 +34,7 @@ use crate::delivery::refuse;
 use crate::flavor::Flavor;
 use crate::flavor::Job;
 use crate::flavor::Local;
-use crate::flavor::Makes;
+use crate::flavor::MakesOn;
 use crate::flavor::Runs;
 use crate::flavor::Shared;
 use crate::host::Boot;
@@ -47,9 +44,6 @@ use crate::host::Host;
 use crate::host::Inbox;
 use crate::host::Lineage;
 use crate::host::Mail;
-use crate::host::ReceiptSender;
-use crate::host::ReplyReceiver;
-use crate::host::ReplySender;
 use crate::placement::Placed;
 use crate::unrun::Unread;
 
@@ -92,23 +86,6 @@ where
     }
 }
 
-impl<G, S> Makes<OneTurn<G, S>> for Shared
-where
-    G: Stateless + Dispatch<Cx<S, Of<G>>, Responder<S, Of<G>>>,
-    S: Route<Of<G>, Mail = G::Mailbox> + Sync,
-    Key<G>: Send,
-    ReplySender<S>: Send,
-    ReceiptSender<S>: Send,
-    ReplyReceiver<S>: Send,
-    Done<S>: Send,
-    Inbox<Of<G>, S, Mail<Of<G>, S>>: Send,
-    Mail<Of<G>, S>: Send,
-{
-    fn task(task: OneTurn<G, S>) -> SendTask {
-        Box::pin(Job::<Self>::run(task))
-    }
-}
-
 /// The work of one activation of the stateless grain `G` on silo `S`: its only
 /// turn.
 ///
@@ -137,6 +114,19 @@ impl<G: Grain, S: Route<Of<G>>> StatelessJob<G, S> {
         S: Route<Of<G>, Mail = G::Mailbox>,
     {
         Job::<Local>::run(self.0)
+    }
+}
+
+impl<F, G, S> Job<F> for StatelessJob<G, S>
+where
+    F: Runs<G, S, Mailbox = Mail<Of<G>, S>>,
+    G: Stateless,
+    S: Route<Of<G>>,
+{
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        Job::<F>::run(self.0)
     }
 }
 
@@ -179,9 +169,9 @@ async fn run_stateless<F, G, S>(
 /// Every [`Stateless`] grain is one whose requests `F` dispatches, as what the
 /// silo's route of its interface carries, whose key is [`Hash`] and whose
 /// placement [`Serves`] it, on a silo that also routes the [`SpawnApi`] of `F`
-/// and whose binding runs the tasks of `F`. For [`Shared`](crate::Shared),
-/// what the grain and the silo hold must be `Send` too. There is nothing to
-/// implement.
+/// and whose binding runs the tasks of `F`. For [`Shared`](crate::Shared) the
+/// silo also makes the task of the grain, as [`tasks!`](crate::tasks) says,
+/// which asks that what both hold is `Send`.
 pub trait HostsStateless<S: Route<Of<Self>>, F: Flavor>: Stateless {
     /// Host activations of the grain.
     fn host_stateless(
@@ -192,7 +182,7 @@ pub trait HostsStateless<S: Route<Of<Self>>, F: Flavor>: Stateless {
 
 impl<F, G, S> HostsStateless<S, F> for G
 where
-    F: Runs<G, S, Mailbox = Mail<Of<G>, S>> + Activates<Of<G>, S> + Makes<OneTurn<G, S>>,
+    F: Activates<Of<G>, S> + MakesOn<S, StatelessJob<G, S>>,
     G: Stateless,
     <Of<G> as GrainInterface>::Placement: Placed<S, Of<G>> + Serves<S, Of<G>, F>,
     Key<G>: Hash,
@@ -200,7 +190,7 @@ where
 {
     fn host_stateless(boot: &mut Boot<S>, config: HostConfig) -> Host<Of<G>, S, Mail<Of<G>, S>> {
         stateless_by::<F, G, S>(boot, config, |silo, _key, inbox, lineage| {
-            F::task(StatelessJob::<G, S>::new(silo, inbox, lineage).0)
+            <F as MakesOn<S, _>>::task(StatelessJob::<G, S>::new(silo, inbox, lineage))
         })
     }
 }

@@ -53,7 +53,6 @@ pub(crate) use self::pinned::PinnedLoop;
 pub use self::pinned::Pins;
 pub use self::pinned::PinsAll;
 pub use self::pinned::PoolJob;
-pub(crate) use self::pinned::PoolLoop;
 pub use self::pinned::Pools;
 pub(crate) use self::pinned::Requests;
 pub(crate) use self::pinned::pin_all_by;
@@ -63,7 +62,6 @@ pub(crate) use self::pinned::pool_by;
 pub use self::stateless::HostsStateless;
 pub use self::stateless::StatelessJob;
 pub(crate) use self::stateless::stateless_by;
-pub(crate) use self::virtual_grain::Activation;
 pub use self::virtual_grain::HostsVirtual;
 pub use self::virtual_grain::StoreJob;
 pub use self::virtual_grain::VirtualJob;
@@ -96,8 +94,8 @@ pub mod local {
     pub use crate::topic::local::topic;
 }
 
-/// Hosting grains that implement [`Dispatch`](teatro::runtime::Dispatch), and
-/// the engine's own, on any thread. The [`host`](crate::host) page says which
+/// Hosting grains on any thread, where the silo makes their tasks, as
+/// [`tasks!`](crate::tasks) says. The [`host`](crate::host) page says which
 /// function to call.
 pub mod shared {
     pub use crate::activation::activators::shared::host_remote;

@@ -52,7 +52,7 @@ use super::offer::Starts;
 use super::offer::addressee;
 use super::offer::confirmed;
 use super::offer::insist;
-use crate::activation::Activation;
+use crate::activation::VirtualJob;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
@@ -71,12 +71,12 @@ use crate::flavor::Crosses;
 use crate::flavor::Flavor;
 use crate::flavor::Job;
 use crate::flavor::Makes;
-use crate::flavor::Moving;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
 use crate::host::ChannelsOf;
 use crate::host::Mail;
 use crate::host::finished;
+use crate::part::MakesTask;
 
 /// The mark of [`Subscribers`] of a topic with a [`Stream`](super::Stream):
 /// a grain that subscribes enlists its type there first, so that the stream
@@ -441,22 +441,22 @@ duplicate! {
         ];
         [Sourced] [];
     ]
-    impl<T, S, J, M> Makes<Activation<Subscribers<T, J, M, mark>, S>> for Shared
+    impl<T, S, J, M> MakesTask<VirtualJob<Subscribers<T, J, M, mark>, S>, Shared> for S
     where
         T: Topic<Key: Hash + Send + Sync, Item: Clone + Send + Sync>,
-        S: Silo<Flavor = Self>
+        S: Silo<Flavor = Shared>
             + Route<SubscribersApi<T, J, M>, Mail = <SubscribersApi<T, J, M> as GrainInterface>::Request>
             + SharedRoute<SubscribersApi<T, J, M>>
             + SharedRoute<StoreApi<Subscribers<T, J, M, mark>>>
             + SharedRoute<SpawnApi<SendTask>>,
         J: Receives<M> + GrainInterface<Key: Send + Sync>,
         M: Delivery<T, Context: Send + Sync>,
-        Self: Makes<Delivering<S, T, J, M>, bool>,
+        Shared: Makes<Delivering<S, T, J, M>, bool>,
         CodecOf<S>: Encode<()> + Encode<Vec<(J::Key, M::Context)>>,
         enlisting
     {
-        fn task(job: Activation<Subscribers<T, J, M, mark>, S>) -> SendTask {
-            Box::pin(Job::<Moving>::run(job))
+        fn task(job: VirtualJob<Subscribers<T, J, M, mark>, S>) -> SendTask {
+            Box::pin(Job::<Shared>::run(job))
         }
     }
 }
