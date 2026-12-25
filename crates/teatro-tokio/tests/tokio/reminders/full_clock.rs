@@ -19,10 +19,12 @@ use futures_util::future::Either;
 use futures_util::future::select;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::GrainInterface;
 use teatro::NoReply;
 use teatro::Pinned;
 use teatro::runtime::Access;
 use teatro::runtime::Dispatch;
+use teatro::runtime::LocalDispatch;
 use teatro_silo::Binding as _;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
@@ -31,11 +33,13 @@ use teatro_silo::Clock;
 use teatro_silo::ClockApi;
 use teatro_silo::ClockConfig;
 use teatro_silo::ClockFlavor;
+use teatro_silo::Cx;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::Flavor;
 use teatro_silo::HostConfig;
 use teatro_silo::ReminderHosts;
+use teatro_silo::Responder;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
 use teatro_silo::Shared;
@@ -62,6 +66,8 @@ const RESPONSE: Duration = Duration::from_millis(300);
 const RETRY: Duration = Duration::from_millis(10);
 
 type Tower = Clocks<Tokio, Shared>;
+type Turn = Cx<Tower, ClockApi<Shared>>;
+type Answer = Responder<Tower, ClockApi<Shared>>;
 
 /// A [`Clock`] that a test can keep from its turns: once it was sent a
 /// channel, it waits for a word on it before each turn and after it, from the
@@ -95,21 +101,18 @@ impl Grain for Held {
 
 impl Pinned for Held {}
 
-impl<C: Send, R: Send> Dispatch<C, R> for Held
-where
-    Clock<Shared, TokioChannels>: Dispatch<C, R, Interface = ClockApi<Shared>, Error = NoReply>,
-{
-    type Mailbox = <Clock<Shared, TokioChannels> as Dispatch<C, R>>::Mailbox;
+impl Dispatch<Turn, Answer> for Held {
+    type Mailbox = <ClockApi<Shared> as GrainInterface>::Request;
 
     fn access(request: &Self::Mailbox) -> Access {
-        <Clock<Shared, TokioChannels> as Dispatch<C, R>>::access(request)
+        <Clock<Shared, TokioChannels> as LocalDispatch<Turn, Answer>>::access(request)
     }
 
     async fn dispatch(
         &mut self,
         request: Self::Mailbox,
-        cx: &mut C,
-        responder: &mut R,
+        cx: &mut Turn,
+        responder: &mut Answer,
     ) -> Result<(), NoReply> {
         if let Ok(held) = self.holds.try_recv() {
             self.until = Some(held);
@@ -123,8 +126,8 @@ where
     async fn query(
         &self,
         request: Self::Mailbox,
-        cx: &mut C,
-        responder: &mut R,
+        cx: &mut Turn,
+        responder: &mut Answer,
     ) -> Result<Result<(), NoReply>, Self::Mailbox> {
         self.clock.query(request, cx, responder).await
     }

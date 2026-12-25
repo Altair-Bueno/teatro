@@ -13,9 +13,8 @@ use core::time::Duration;
 
 use hashbrown::HashMap;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
-use teatro::Handle;
+use teatro::GrainInterface;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Message;
@@ -49,22 +48,25 @@ pub(crate) use self::queues::Waits;
 use super::BufferOf;
 use super::Decoder;
 use super::PeerOf;
+use crate::activation::PinnedLoop;
+use crate::activation::Requests;
 use crate::binding::Binding as _;
 use crate::binding::Channels as _;
-use crate::binding::LocalTask;
 use crate::binding::Route;
 use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::binding::Spawn;
-use crate::binding::SpawnLocal;
 use crate::context::Cx;
-use crate::flavor::Flavor;
+use crate::flavor::Job;
 use crate::flavor::Local;
+use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::Spawns;
+use crate::flavor::TaskOf;
 use crate::host::ChannelsOf;
 use crate::host::ReceiptSender;
 use crate::host::Reply;
+use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::host::Teller;
 use crate::spawner::try_spawn_detached;
@@ -100,8 +102,46 @@ struct Pending<S: Silo> {
     waiting: bool,
 }
 
+/// Decodes the reply to a call from another silo, and hands it on.
+struct Decoding<S: Silo> {
+    silo: &'static S,
+    encoded: BufferOf<S>,
+    decode: Decoder<S>,
+    to: ReplySender<S>,
+}
+
+impl<F, S: Silo> Job<F> for Decoding<S> {
+    type Output = ();
+
+    fn run(self) -> impl Future<Output = ()> + 'static {
+        let Self {
+            silo,
+            encoded,
+            decode,
+            to,
+        } = self;
+        async move {
+            let outcome = silo
+                .network()
+                .and_then(|network| decode(&network.codec, encoded.as_ref()))
+                .ok_or(CallError::NoReply);
+            let _caller_gone = ChannelsOf::<S>::try_send(&to, outcome);
+        }
+    }
+}
+
+impl<S> Makes<Decoding<S>> for Shared
+where
+    S: Silo + Sync,
+    ReplySender<S>: Send,
+{
+    fn task(job: Decoding<S>) -> SendTask {
+        Box::pin(Job::<Self>::run(job))
+    }
+}
+
 /// The grain behind [`CallsApi`].
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Calls<S: Silo> {
     pending: HashMap<u64, Pending<S>>,
     next: u64,
@@ -534,8 +574,8 @@ impl<S: Silo> Calls<S> {
     }
 
     /// Take the call out of those awaited. Its caller hears at once why it
-    /// has no reply; an encoded reply is left for the future returned to
-    /// decode and hand on. When that future panics or never runs, the way to
+    /// has no reply; an encoded reply is left for the job returned to
+    /// decode and hand on. When its task panics or never runs, the way to
     /// the caller is dropped with it, which the caller hears as
     /// [`CallError::NoReply`]. A call answered while it was waiting never
     /// leaves again.
@@ -543,7 +583,7 @@ impl<S: Silo> Calls<S> {
         &mut self,
         silo: &'static S,
         Answer { id, reply }: Answer<BufferOf<S>>,
-    ) -> Option<impl Future<Output = ()> + use<S>> {
+    ) -> Option<Decoding<S>> {
         self.expire(silo.binding().now());
         let Pending {
             reply: to,
@@ -555,12 +595,11 @@ impl<S: Silo> Calls<S> {
             self.let_go(id);
         }
         match reply {
-            Ok(encoded) => Some(async move {
-                let outcome = silo
-                    .network()
-                    .and_then(|network| decode(&network.codec, encoded.as_ref()))
-                    .ok_or(CallError::NoReply);
-                let _caller_gone = ChannelsOf::<S>::try_send(&to, outcome);
+            Ok(encoded) => Some(Decoding {
+                silo,
+                encoded,
+                decode,
+                to,
             }),
             Err(error) => {
                 let _caller_gone = ChannelsOf::<S>::try_send(&to, Err(error));
@@ -583,34 +622,6 @@ impl<S: Silo> Calls<S> {
         self.absorb(silo);
         self.take(msg, || silo.binding().now());
         self.plan_ahead();
-    }
-
-    /// End the turn of an [`Answer`]: have a task of its own run `decoding`, if
-    /// there is any.
-    fn decode<F: Spawns<S::Binding>>(
-        &mut self,
-        silo: &'static S,
-        decoding: Option<F::Boxed<()>>,
-    ) -> impl Future<Output = Result<(), Infallible>> + use<F, S>
-    where
-        S: Route<SpawnApi<<F as Flavor>::Boxed<()>>>,
-    {
-        let unplaced = decoding.and_then(|decoding| {
-            let refused = F::spawn(silo.binding(), decoding).err()?;
-            try_spawn_detached(silo, refused).err()
-        });
-        self.plan_ahead();
-        async move {
-            // Nobody has room for the task, which happens only on
-            // executors with a bounded queue, such as embassy's. The
-            // reply is decoded here rather than lost: there a panic
-            // ends everything in whichever task it happens. This
-            // waits for nothing, as decoding never does.
-            if let Some(decoding) = unplaced {
-                decoding.await;
-            }
-            Ok(())
-        }
     }
 }
 
@@ -684,52 +695,50 @@ where
     }
 }
 
-impl<S: Silo, M: Message<Reply = ()>> Handle<M, Cx<S, CallsApi<S>>> for Calls<S>
-where
-    Self: Takes<M> + Send,
-{
-    fn handle(
-        &mut self,
-        msg: M,
-        cx: &mut Cx<S, CallsApi<S>>,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        self.turn(cx.silo(), msg);
-        ready(Ok(()))
-    }
-}
-
 impl<S> LocalHandle<Answer<BufferOf<S>>, Cx<S, CallsApi<S>>> for Calls<S>
 where
-    S: Route<SpawnApi<LocalTask>, Binding: SpawnLocal>,
+    S: Route<SpawnApi<TaskOf<S>>>,
+    S::Flavor: Spawns<S::Binding> + Makes<Decoding<S>>,
 {
     fn handle(
         &mut self,
         msg: Answer<BufferOf<S>>,
         cx: &mut Cx<S, CallsApi<S>>,
     ) -> impl Future<Output = Result<(), Infallible>> {
-        self.absorb(cx.silo());
-        let decoding = self.answer(cx.silo(), msg);
-        let task = decoding.map(|decoding| -> LocalTask { Box::pin(decoding) });
-        self.decode::<Local>(cx.silo(), task)
+        let silo = cx.silo();
+        self.absorb(silo);
+        let unplaced = self.answer(silo, msg).and_then(|decoding| {
+            let decoding = <S::Flavor as Makes<Decoding<S>>>::task(decoding);
+            let refused = <S::Flavor as Spawns<S::Binding>>::spawn(silo.binding(), decoding);
+            try_spawn_detached(silo, refused.err()?).err()
+        });
+        self.plan_ahead();
+        async move {
+            // Nobody has room for the task, which happens only on
+            // executors with a bounded queue, such as embassy's. The
+            // reply is decoded here rather than lost: there a panic
+            // ends everything in whichever task it happens. This
+            // waits for nothing, as decoding never does.
+            if let Some(decoding) = unplaced {
+                decoding.await;
+            }
+            Ok(())
+        }
     }
 }
 
-impl<S> Handle<Answer<BufferOf<S>>, Cx<S, CallsApi<S>>> for Calls<S>
+impl<S> Makes<PinnedLoop<Calls<S>, S>> for Shared
 where
-    Self: Send,
-    S: Route<SpawnApi<SendTask>, Binding: Spawn> + Sync,
+    Calls<S>: Send + Sync,
+    S: Silo<Flavor = Self> + Route<SpawnApi<SendTask>, Binding: Spawn> + Sync,
     ReplySender<S>: Send,
     ReceiptSender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Requests<Calls<S>, S>: Send,
+    <CallsApi<S> as GrainInterface>::Request: Send,
 {
-    fn handle(
-        &mut self,
-        msg: Answer<BufferOf<S>>,
-        cx: &mut Cx<S, CallsApi<S>>,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        self.absorb(cx.silo());
-        let decoding = self.answer(cx.silo(), msg);
-        let task = decoding.map(|decoding| -> SendTask { Box::pin(decoding) });
-        self.decode::<Shared>(cx.silo(), task)
+    fn task(job: PinnedLoop<Calls<S>, S>) -> SendTask {
+        Box::pin(Job::<Local>::run(job))
     }
 }
 

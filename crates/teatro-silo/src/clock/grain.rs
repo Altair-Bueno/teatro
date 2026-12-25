@@ -10,7 +10,6 @@ use core::time::Duration;
 
 use hashbrown::DefaultHashBuilder;
 use hashbrown::HashTable;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::LocalDispatch;
 use teatro::NoReply;
@@ -46,7 +45,7 @@ struct Entry<T: ClockFlavor> {
 
 /// The grain behind [`ClockApi`](crate::clock::ClockApi): one per silo,
 /// holding one entry per grain it wakes. See [`clock`](crate::clock).
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Clock<T: ClockFlavor, C: Channels> {
     entries: Capacity,
     pub(super) retry: Duration,

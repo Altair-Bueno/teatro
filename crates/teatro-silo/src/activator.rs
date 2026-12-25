@@ -4,7 +4,6 @@ use core::fmt;
 use core::hash::Hash;
 use core::time::Duration;
 
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::InterfaceId;
@@ -333,7 +332,7 @@ impl Stage {
 
 /// The grain behind [`ActivatorApi`], starting activations as tasks of type
 /// `F` through the silo's spawner grain.
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Activator<I: GrainInterface, S: Silo, F, Q: 'static = <I as GrainInterface>::Request> {
     slots: Slots<I, S, Q>,
     activate: Activate<I, S, F, Q>,

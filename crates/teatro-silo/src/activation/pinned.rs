@@ -66,7 +66,7 @@ use crate::spawner::spawn_at_boot;
 use crate::unrun::Unrun;
 
 /// What a pinned grain `G`, or a pool of them, reads.
-type Requests<G, S> = Backlog<Of<G>, S, <Of<G> as GrainInterface>::Request>;
+pub(crate) type Requests<G, S> = Backlog<Of<G>, S, <Of<G> as GrainInterface>::Request>;
 
 /// The task of a pinned grain, called `name` if it panics.
 pub(crate) struct PinnedLoop<G: Grain, S: Silo> {

@@ -1,12 +1,12 @@
 //! What a reminder grain does with each message.
 
+use alloc::boxed::Box;
 use core::future::Future;
 use core::hash::Hash;
 use core::marker::PhantomData;
 
 use teatro::Activation as _;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::NoReply;
 use teatro::Persist as _;
@@ -18,6 +18,7 @@ use teatro::runtime::Fingerprint;
 use teatro::runtime::Mailboxes;
 use teatro::system::ReminderName;
 use teatro::system::SpawnApi;
+use teatro::system::StoreApi;
 
 use super::Arm;
 use super::ArmEncoded;
@@ -41,10 +42,13 @@ use super::firing::table_now;
 use super::firing::undated;
 use super::firing::undecodable;
 use super::waking::Wakes;
+use crate::activation::Activation;
 use crate::binding::Binding as _;
 use crate::binding::Route;
+use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::clock::ClockApi;
+use crate::clock::Posts;
 use crate::cluster::Cluster;
 use crate::cluster::CodecOf;
 use crate::cluster::Loss;
@@ -55,8 +59,12 @@ use crate::context::acknowledged_into;
 use crate::delivery::Delivery;
 use crate::delivery::report;
 use crate::flavor::Crosses;
+use crate::flavor::FlavorOf;
+use crate::flavor::Job;
+#[cfg(doc)]
 use crate::flavor::Local;
 use crate::flavor::Makes;
+use crate::flavor::Moving;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
@@ -88,25 +96,6 @@ impl<I: GrainInterface, Q: 'static, S> Reminds<I, Q> for S where
             I,
             Implements: EncodeMail<CodecOf<S>> + DecodeMail<CodecOf<S>> + Mailboxes<Mail: From<Q>>,
         >
-{
-}
-
-/// [`Reminds`], for reminder grains whose turns may move between threads.
-trait SharedReminds<I: GrainInterface<Key: Send>, Q: 'static>:
-    Reminds<I, Q>
-    + SharedRoute<Api<I, Q>>
-    + SharedRoute<I>
-    + SharedRoute<ClockApi<Shared>>
-    + Route<I, Implements: Mailboxes<Mail: Send>>
-{
-}
-
-impl<I: GrainInterface<Key: Send>, Q: 'static, S> SharedReminds<I, Q> for S where
-    S: Reminds<I, Q>
-        + SharedRoute<Api<I, Q>>
-        + SharedRoute<I>
-        + SharedRoute<ClockApi<Shared>>
-        + Route<I, Implements: Mailboxes<Mail: Send>>
 {
 }
 
@@ -348,8 +337,8 @@ where
 
 impl<S, I, Q> LocalHandle<Arm<Q>, Cx<S, Api<I, Q>>> for Reminders<I, Q>
 where
-    Local: Hears<S, I, Q>,
-    S: Reminds<I, Q> + Route<ClockApi<Local>>,
+    S: Reminds<I, Q> + Route<ClockApi<FlavorOf<S>>>,
+    S::Flavor: Hears<S, I, Q> + Reaches<I, S, Mail<I, S>> + Posts<S>,
     I: GrainInterface<Key: Hash>,
     Q: Clone + 'static,
 {
@@ -358,14 +347,14 @@ where
         msg: Arm<Q>,
         cx: &mut Cx<S, Api<I, Q>>,
     ) -> impl Future<Output = Result<Result<(), NotArmed>, NoReply>> {
-        Turns::<Local, S, I, Q>::arm(self, msg, cx)
+        Turns::<S::Flavor, S, I, Q>::arm(self, msg, cx)
     }
 }
 
 impl<S, I, Q> LocalHandle<ArmEncoded, Cx<S, Api<I, Q>>> for Reminders<I, Q>
 where
-    Local: Hears<S, I, Q>,
-    S: Reminds<I, Q> + Route<ClockApi<Local>>,
+    S: Reminds<I, Q> + Route<ClockApi<FlavorOf<S>>>,
+    S::Flavor: Hears<S, I, Q> + Reaches<I, S, Mail<I, S>> + Posts<S>,
     I: GrainInterface<Key: Hash>,
     Q: Clone + 'static,
 {
@@ -374,14 +363,14 @@ where
         msg: ArmEncoded,
         cx: &mut Cx<S, Api<I, Q>>,
     ) -> impl Future<Output = Result<Result<(), NotArmed>, NoReply>> {
-        Turns::<Local, S, I, Q>::arm_encoded(self, msg, cx)
+        Turns::<S::Flavor, S, I, Q>::arm_encoded(self, msg, cx)
     }
 }
 
 impl<S, I, Q> LocalHandle<Disarm, Cx<S, Api<I, Q>>> for Reminders<I, Q>
 where
-    Local: Hears<S, I, Q>,
-    S: Reminds<I, Q> + Route<ClockApi<Local>>,
+    S: Reminds<I, Q> + Route<ClockApi<FlavorOf<S>>>,
+    S::Flavor: Hears<S, I, Q> + Reaches<I, S, Mail<I, S>> + Posts<S>,
     I: GrainInterface<Key: Hash>,
     Q: Clone + 'static,
 {
@@ -390,14 +379,14 @@ where
         msg: Disarm,
         cx: &mut Cx<S, Api<I, Q>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        Turns::<Local, S, I, Q>::disarm(self, msg, cx)
+        Turns::<S::Flavor, S, I, Q>::disarm(self, msg, cx)
     }
 }
 
 impl<S, I, Q> LocalHandle<Due, Cx<S, Api<I, Q>>> for Reminders<I, Q>
 where
-    Local: Hears<S, I, Q>,
-    S: Reminds<I, Q> + Route<ClockApi<Local>>,
+    S: Reminds<I, Q> + Route<ClockApi<FlavorOf<S>>>,
+    S::Flavor: Hears<S, I, Q> + Reaches<I, S, Mail<I, S>> + Posts<S>,
     I: GrainInterface<Key: Hash>,
     Q: Clone + 'static,
 {
@@ -406,14 +395,14 @@ where
         Due: Due,
         cx: &mut Cx<S, Api<I, Q>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        Turns::<Local, S, I, Q>::due(self, cx)
+        Turns::<S::Flavor, S, I, Q>::due(self, cx)
     }
 }
 
 impl<S, I, Q> LocalHandle<Fired, Cx<S, Api<I, Q>>> for Reminders<I, Q>
 where
-    Local: Hears<S, I, Q>,
-    S: Reminds<I, Q> + Route<ClockApi<Local>>,
+    S: Reminds<I, Q> + Route<ClockApi<FlavorOf<S>>>,
+    S::Flavor: Hears<S, I, Q> + Reaches<I, S, Mail<I, S>> + Posts<S>,
     I: GrainInterface<Key: Hash>,
     Q: Clone + 'static,
 {
@@ -422,86 +411,26 @@ where
         msg: Fired,
         cx: &mut Cx<S, Api<I, Q>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        Turns::<Local, S, I, Q>::fired(self, msg, cx)
+        Turns::<S::Flavor, S, I, Q>::fired(self, msg, cx)
     }
 }
 
-impl<S, I, Q> Handle<Arm<Q>, Cx<S, Api<I, Q>>> for Reminders<I, Q>
+impl<S, I, Q> Makes<Activation<Reminders<I, Q>, S>> for Shared
 where
-    Shared: Hears<S, I, Q>,
-    S: SharedReminds<I, Q>,
+    Self: Hears<S, I, Q>,
+    S: Silo<Flavor = Self>
+        + Reminds<I, Q>
+        + SharedRoute<Api<I, Q>>
+        + SharedRoute<StoreApi<Reminders<I, Q>>>
+        + SharedRoute<I>
+        + SharedRoute<ClockApi<Self>>
+        + Route<Api<I, Q>, Mail = <Api<I, Q> as GrainInterface>::Request>
+        + Route<I, Implements: Mailboxes<Mail: Send>>,
     I: GrainInterface<Key: Hash + Send + Sync>,
     Q: Clone + Send + Sync + 'static,
+    CodecOf<S>: Encode<()> + Encode<Result<(), NotArmed>>,
 {
-    fn handle(
-        &mut self,
-        msg: Arm<Q>,
-        cx: &mut Cx<S, Api<I, Q>>,
-    ) -> impl Future<Output = Result<Result<(), NotArmed>, NoReply>> + Send {
-        Turns::<Shared, S, I, Q>::arm(self, msg, cx)
-    }
-}
-
-impl<S, I, Q> Handle<ArmEncoded, Cx<S, Api<I, Q>>> for Reminders<I, Q>
-where
-    Shared: Hears<S, I, Q>,
-    S: SharedReminds<I, Q>,
-    I: GrainInterface<Key: Hash + Send + Sync>,
-    Q: Clone + Send + Sync + 'static,
-{
-    fn handle(
-        &mut self,
-        msg: ArmEncoded,
-        cx: &mut Cx<S, Api<I, Q>>,
-    ) -> impl Future<Output = Result<Result<(), NotArmed>, NoReply>> + Send {
-        Turns::<Shared, S, I, Q>::arm_encoded(self, msg, cx)
-    }
-}
-
-impl<S, I, Q> Handle<Disarm, Cx<S, Api<I, Q>>> for Reminders<I, Q>
-where
-    Shared: Hears<S, I, Q>,
-    S: SharedReminds<I, Q>,
-    I: GrainInterface<Key: Hash + Send + Sync>,
-    Q: Clone + Send + Sync + 'static,
-{
-    fn handle(
-        &mut self,
-        msg: Disarm,
-        cx: &mut Cx<S, Api<I, Q>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        Turns::<Shared, S, I, Q>::disarm(self, msg, cx)
-    }
-}
-
-impl<S, I, Q> Handle<Due, Cx<S, Api<I, Q>>> for Reminders<I, Q>
-where
-    Shared: Hears<S, I, Q>,
-    S: SharedReminds<I, Q>,
-    I: GrainInterface<Key: Hash + Send + Sync>,
-    Q: Clone + Send + Sync + 'static,
-{
-    fn handle(
-        &mut self,
-        Due: Due,
-        cx: &mut Cx<S, Api<I, Q>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        Turns::<Shared, S, I, Q>::due(self, cx)
-    }
-}
-
-impl<S, I, Q> Handle<Fired, Cx<S, Api<I, Q>>> for Reminders<I, Q>
-where
-    Shared: Hears<S, I, Q>,
-    S: SharedReminds<I, Q>,
-    I: GrainInterface<Key: Hash + Send + Sync>,
-    Q: Clone + Send + Sync + 'static,
-{
-    fn handle(
-        &mut self,
-        msg: Fired,
-        cx: &mut Cx<S, Api<I, Q>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        Turns::<Shared, S, I, Q>::fired(self, msg, cx)
+    fn task(job: Activation<Reminders<I, Q>, S>) -> SendTask {
+        Box::pin(Job::<Moving>::run(job))
     }
 }

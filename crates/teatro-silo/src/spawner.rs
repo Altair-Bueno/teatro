@@ -4,9 +4,8 @@ use core::marker::PhantomData;
 use core::time::Duration;
 
 use derive_where::derive_where;
-use teatro::Dispatch;
+use duplicate::duplicate;
 use teatro::Grain;
-use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Pinned;
@@ -14,6 +13,8 @@ use teatro::system::Spawn as Run;
 use teatro::system::SpawnApi;
 use teatro::system::Wanted;
 
+use crate::activation::PinnedLoop;
+use crate::activation::Requests;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
@@ -24,13 +25,20 @@ use crate::binding::Silo;
 use crate::binding::Spawn;
 use crate::binding::SpawnLocal;
 use crate::context::Cx;
+use crate::flavor::Job;
+use crate::flavor::Local;
+use crate::flavor::Makes;
+use crate::flavor::Shared;
 use crate::flavor::Spawns;
 use crate::host::Boot;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Hold;
+use crate::host::ReceiptSender;
 use crate::host::Released;
 use crate::host::Reply;
+use crate::host::ReplyReceiver;
+use crate::host::ReplySender;
 
 /// The executor refused a task, so it never runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -62,7 +70,7 @@ pub(crate) fn spawn_at_boot<F, S>(
 /// silos running `Send` grains.
 #[derive_where(Debug, Default)]
 #[derive_where(skip_inner(Debug))]
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Spawner<F>(PhantomData<fn(F)>);
 
 impl<F: Future<Output = ()> + 'static> Grain for Spawner<F> {
@@ -72,31 +80,37 @@ impl<F: Future<Output = ()> + 'static> Grain for Spawner<F> {
 
 impl<F: Future<Output = ()> + 'static> Pinned for Spawner<F> {}
 
-impl<S> LocalHandle<Run<LocalTask>, Cx<S, SpawnApi<LocalTask>>> for Spawner<LocalTask>
-where
-    S: Silo<Binding: SpawnLocal>,
-{
-    async fn handle(
-        &mut self,
-        Run(task): Run<LocalTask>,
-        cx: &mut Cx<S, SpawnApi<LocalTask>>,
-    ) -> Result<(), Refused> {
-        let offered = cx.silo().binding().offer_local(task).await;
-        offered.map_err(|_task| Refused)
+duplicate! {
+    [
+        tasks       spawns       offers;
+        [LocalTask] [SpawnLocal] [offer_local];
+        [SendTask]  [Spawn]      [offer];
+    ]
+    impl<S> LocalHandle<Run<tasks>, Cx<S, SpawnApi<tasks>>> for Spawner<tasks>
+    where
+        S: Silo<Binding: spawns>,
+    {
+        async fn handle(
+            &mut self,
+            Run(task): Run<tasks>,
+            cx: &mut Cx<S, SpawnApi<tasks>>,
+        ) -> Result<(), Refused> {
+            let offered = cx.silo().binding().offers(task).await;
+            offered.map_err(|_task| Refused)
+        }
     }
 }
 
-impl<S> Handle<Run<SendTask>, Cx<S, SpawnApi<SendTask>>> for Spawner<SendTask>
+impl<S> Makes<PinnedLoop<Spawner<SendTask>, S>> for Shared
 where
     S: Silo<Binding: Spawn> + Sync,
+    ReplySender<S>: Send,
+    ReceiptSender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Requests<Spawner<SendTask>, S>: Send,
 {
-    fn handle(
-        &mut self,
-        Run(task): Run<SendTask>,
-        cx: &mut Cx<S, SpawnApi<SendTask>>,
-    ) -> impl Future<Output = Result<(), Refused>> + Send {
-        let silo = cx.silo();
-        async move { silo.binding().offer(task).await.map_err(|_task| Refused) }
+    fn task(job: PinnedLoop<Spawner<SendTask>, S>) -> SendTask {
+        Box::pin(Job::<Local>::run(job))
     }
 }
 

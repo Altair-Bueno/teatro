@@ -1,11 +1,9 @@
 //! The silo's pool for work that holds its thread.
 
-use core::future::Future;
+use alloc::boxed::Box;
 
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
-use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::NoReply;
@@ -15,26 +13,36 @@ use teatro::system::Work;
 use teatro::system::Worked;
 use teatro::system::blocking::Run;
 
+use crate::activation::PoolLoop;
+use crate::activation::Requests;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels;
 use crate::binding::Route;
+use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::context::Cx;
 use crate::context::deadline_of;
 use crate::context::downcast;
 use crate::delivery::Delivery;
+use crate::flavor::Job;
+use crate::flavor::Local;
+use crate::flavor::Makes;
 use crate::flavor::Reaches;
+use crate::flavor::Shared;
 use crate::held_back::HeldBack;
 use crate::host::ChannelsOf;
 use crate::host::Envelope;
 use crate::host::Mail;
+use crate::host::ReceiptSender;
+use crate::host::ReplyReceiver;
+use crate::host::ReplySender;
 use crate::host::Sink;
 
 /// A member of the silo's [`BlockingApi`] pool: has the binding
 /// [run](crate::binding::Binding::block) one piece of work at a time, and
 /// keeps its turn until that ended.
-#[derive(Debug, Default, LocalDispatch, Dispatch)]
+#[derive(Debug, Default, LocalDispatch)]
 pub struct Blocker;
 
 impl Grain for Blocker {
@@ -54,14 +62,16 @@ impl<S: Silo> LocalHandle<Run, Cx<S, BlockingApi>> for Blocker {
     }
 }
 
-impl<S: Silo + Sync> Handle<Run, Cx<S, BlockingApi>> for Blocker {
-    fn handle(
-        &mut self,
-        Run(work): Run,
-        cx: &mut Cx<S, BlockingApi>,
-    ) -> impl Future<Output = Result<Worked, NoReply>> + Send {
-        let silo = cx.silo();
-        async move { silo.binding().block(work).await.ok_or(NoReply) }
+impl<S> Makes<PoolLoop<Blocker, S>> for Shared
+where
+    S: Silo + Sync,
+    ReplySender<S>: Send,
+    ReceiptSender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Requests<Blocker, S>: Send,
+{
+    fn task(job: PoolLoop<Blocker, S>) -> SendTask {
+        Box::pin(Job::<Local>::run(job))
     }
 }
 

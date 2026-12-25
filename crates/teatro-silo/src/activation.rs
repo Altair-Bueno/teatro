@@ -53,7 +53,9 @@ pub(crate) use self::pinned::PinnedLoop;
 pub use self::pinned::Pins;
 pub use self::pinned::PinsAll;
 pub use self::pinned::PoolJob;
+pub(crate) use self::pinned::PoolLoop;
 pub use self::pinned::Pools;
+pub(crate) use self::pinned::Requests;
 pub(crate) use self::pinned::pin_all_by;
 pub(crate) use self::pinned::pin_by;
 pub(crate) use self::pinned::pinned_task;
@@ -94,8 +96,9 @@ pub mod local {
     pub use crate::topic::local::topic;
 }
 
-/// Hosting grains that implement [`Dispatch`](teatro::runtime::Dispatch), on
-/// any thread. The [`host`](crate::host) page says which function to call.
+/// Hosting grains that implement [`Dispatch`](teatro::runtime::Dispatch), and
+/// the engine's own, on any thread. The [`host`](crate::host) page says which
+/// function to call.
 pub mod shared {
     pub use crate::activation::activators::shared::host_remote;
     pub use crate::activation::pinned::shared::PinAll;

@@ -16,7 +16,7 @@ use teatro::runtime::Decode;
 use teatro::runtime::Fingerprint;
 use teatro::system::SpawnApi;
 
-use crate::activation::pinned::PinnedLoop;
+use crate::activation::PinnedLoop;
 use crate::activation::pinned_task;
 use crate::activator::Activator;
 use crate::activator::ActivatorApi;

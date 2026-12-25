@@ -18,7 +18,6 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::stream::StreamExt as _;
 use teatro::CallError;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::NoReply;
@@ -45,6 +44,8 @@ use super::Tick;
 use super::Told;
 use super::Wake as _;
 use super::WakeAt;
+use crate::activation::PinnedLoop;
+use crate::activation::Requests;
 use crate::binding::Binding as _;
 use crate::binding::Capacity;
 use crate::binding::Channels;
@@ -650,30 +651,30 @@ impl<F: ClockFlavor, S: Silo> Takes<Sleeping, S> for Clock<F, ChannelsOf<S>> {
     }
 }
 
-impl<S, M: Message> LocalHandle<M, Cx<S, ClockApi<Local>>> for Clock<Local, ChannelsOf<S>>
+impl<F, S, M: Message> LocalHandle<M, Cx<S, ClockApi<F>>> for Clock<F, ChannelsOf<S>>
 where
-    S: Route<ClockApi<Local>>,
+    F: ClockFlavor,
+    S: Route<ClockApi<F>>,
     Self: Takes<M, S>,
 {
     fn handle(
         &mut self,
         msg: M,
-        cx: &mut Cx<S, ClockApi<Local>>,
+        cx: &mut Cx<S, ClockApi<F>>,
     ) -> impl Future<Output = Result<M::Reply, NoReply>> {
         ready(Ok(self.take(msg, cx.silo())))
     }
 }
 
-impl<S, M: Message<Reply: Send>> Handle<M, Cx<S, ClockApi<Shared>>> for Clock<Shared, ChannelsOf<S>>
+impl<S> Makes<PinnedLoop<Clock<Self, ChannelsOf<S>>, S>> for Shared
 where
-    S: Route<ClockApi<Shared>>,
-    Self: Takes<M, S> + Send,
+    Clock<Self, ChannelsOf<S>>: Send + Sync,
+    S: SharedRoute<ClockApi<Self>> + Route<SpawnApi<SendTask>>,
+    ChannelsOf<S>: Channels<Sender<Steer<Self>>: Send + Sync, Receiver<Steer<Self>>: Send>,
+    Requests<Clock<Self, ChannelsOf<S>>, S>: Send,
+    <ClockApi<Self> as GrainInterface>::Request: Send,
 {
-    fn handle(
-        &mut self,
-        msg: M,
-        cx: &mut Cx<S, ClockApi<Shared>>,
-    ) -> impl Future<Output = Result<M::Reply, NoReply>> + Send {
-        ready(Ok(self.take(msg, cx.silo())))
+    fn task(job: PinnedLoop<Clock<Self, ChannelsOf<S>>, S>) -> SendTask {
+        Box::pin(Job::<Local>::run(job))
     }
 }

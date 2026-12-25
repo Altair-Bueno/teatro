@@ -26,6 +26,7 @@ use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
 use teatro::Handle;
+use teatro::LocalHandle as _;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;

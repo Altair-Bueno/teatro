@@ -10,9 +10,8 @@ use core::future::ready;
 use core::mem;
 use core::time::Duration;
 
-use teatro::Dispatch;
 use teatro::Grain;
-use teatro::Handle;
+use teatro::GrainInterface;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Message;
@@ -34,20 +33,28 @@ use super::messages::Todo;
 use super::messages::Turn;
 use super::messages::Watch;
 use super::tasks::Routed;
+use crate::activation::PinnedLoop;
+use crate::activation::Requests;
 use crate::binding::Binding as _;
 use crate::binding::Channels as _;
+use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::config::ReplayConfig;
 use crate::context::Cx;
 use crate::delivery::Need;
+use crate::flavor::Job;
+use crate::flavor::Local;
+use crate::flavor::Makes;
+use crate::flavor::Shared;
 use crate::host::ChannelsOf;
 use crate::host::ReceiptSender;
 use crate::host::Reply;
+use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::seed::Seed;
 
 /// The grain behind [`ChannelApi`].
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Channel<S: Silo> {
     machine: Machine<ReplySender<S>, ReplySender<S>>,
     /// The name and version of each interface routed through the channel.
@@ -319,18 +326,17 @@ where
     }
 }
 
-impl<S: Silo, M: Message<Reply = ()>> Handle<M, Cx<S, ChannelApi<S>>> for Channel<S>
+impl<S> Makes<PinnedLoop<Channel<S>, S>> for Shared
 where
-    Self: Takes<M, S>,
+    Channel<S>: Send + Sync,
+    S: Silo + Sync,
     ReplySender<S>: Send,
     ReceiptSender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Requests<Channel<S>, S>: Send,
+    <ChannelApi<S> as GrainInterface>::Request: Send,
 {
-    fn handle(
-        &mut self,
-        msg: M,
-        cx: &mut Cx<S, ChannelApi<S>>,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        self.take(msg, cx.silo());
-        ready(Ok(()))
+    fn task(job: PinnedLoop<Channel<S>, S>) -> SendTask {
+        Box::pin(Job::<Local>::run(job))
     }
 }

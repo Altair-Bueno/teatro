@@ -33,7 +33,6 @@ use teatro::system::Work;
 
 use crate::binding::Route;
 use crate::binding::SendTask;
-use crate::binding::Silo;
 use crate::cluster::Awaits;
 use crate::cluster::CodecOf;
 use crate::cluster::Replies;
@@ -47,14 +46,11 @@ use crate::context::outcome::Bringing;
 use crate::context::outcome::EncodeReply;
 use crate::context::outcome::reply_into;
 use crate::delivery::Delivery;
-use crate::flavor::Flavor;
 use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
-
-/// The tasks that the spawner of `S` runs.
-type TaskOf<S> = <<S as Silo>::Flavor as Flavor>::Boxed<()>;
+use crate::flavor::TaskOf;
 
 macro_rules! messaging {
     ($ty:ident [$($param:ident),*], $deadline:expr) => {

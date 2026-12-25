@@ -254,6 +254,13 @@ impl ClockFlavor for Shared {
     type Settled = dyn FnOnce(usize) -> bool + Send + Sync;
 }
 
+/// The flavour silo `S` names for its tasks. The bounds of `S` itself name it
+/// so, where `S::Flavor` would make the compiler look for it among them.
+pub(crate) type FlavorOf<S> = <S as Silo>::Flavor;
+
+/// The tasks that the spawner of `S` runs.
+pub(crate) type TaskOf<S> = <FlavorOf<S> as Flavor>::Boxed<()>;
+
 /// A flavour whose tasks the binding `B` runs: any that spawns local tasks for
 /// [`Local`], and `Send` ones for [`Shared`].
 pub(crate) trait Spawns<B: Binding>: Flavor {

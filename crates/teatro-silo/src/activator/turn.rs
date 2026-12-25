@@ -13,10 +13,10 @@ use core::pin::pin;
 use core::task::Poll;
 use core::time::Duration;
 
+use duplicate::duplicate;
 use futures_util::TryFutureExt as _;
 use futures_util::future::Either;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::runtime::Encode;
@@ -43,6 +43,8 @@ use super::directory::claimed;
 use super::directory::encoded_key;
 use super::directory::located;
 use super::directory::lookup;
+use crate::activation::PinnedLoop;
+use crate::activation::Requests;
 use crate::binding::Binding;
 use crate::binding::Channels as _;
 use crate::binding::LocalTask;
@@ -60,6 +62,7 @@ use crate::delivery::give_up;
 use crate::flavor::Carries;
 use crate::flavor::Flavor;
 use crate::flavor::Heard;
+use crate::flavor::Job;
 use crate::flavor::Local;
 use crate::flavor::Makes;
 use crate::flavor::Reaches;
@@ -384,33 +387,47 @@ where
     }
 }
 
-impl<I, S, Q, M> LocalHandle<M, Cx<S, ActivatorApi<I, S, Q>>> for Activator<I, S, LocalTask, Q>
-where
-    I: GrainInterface<Key: Hash>,
-    Q: 'static,
-    S: Route<I, Mail = Q> + Route<SpawnApi<LocalTask>>,
-    CodecOf<S>: Encode<I::Key>,
-    M: Message<Reply = ()>,
-    Self: Decide<M, I, S, Q>,
-{
-    fn handle(
-        &mut self,
-        msg: M,
-        cx: &mut Cx<S, ActivatorApi<I, S, Q>>,
-    ) -> impl Future<Output = Result<(), Infallible>> {
-        Turns::<Local, I, S>::handle(self, cx.silo(), msg)
+duplicate! {
+    [
+        tasks       flavor;
+        [LocalTask] [Local];
+        [SendTask]  [Shared];
+    ]
+    impl<I, S, Q, M> LocalHandle<M, Cx<S, ActivatorApi<I, S, Q>>> for Activator<I, S, tasks, Q>
+    where
+        flavor: Makes<Settling<I, S>>
+            + Makes<HandingOver<I, S>>
+            + Carries<Told<S>, ChannelsOf<S>>
+            + Carries<Ask<S>, ChannelsOf<S>>
+            + Carries<Done<S>, ChannelsOf<S>>
+            + Reaches<SpawnApi<tasks>, S, Mail<SpawnApi<tasks>, S>>,
+        I: GrainInterface<Key: Hash>,
+        Q: 'static,
+        S: Route<I, Mail = Q> + Route<SpawnApi<tasks>>,
+        CodecOf<S>: Encode<I::Key>,
+        M: Message<Reply = ()>,
+        Self: Decide<M, I, S, Q>,
+    {
+        fn handle(
+            &mut self,
+            msg: M,
+            cx: &mut Cx<S, ActivatorApi<I, S, Q>>,
+        ) -> impl Future<Output = Result<(), Infallible>> {
+            Turns::<flavor, I, S>::handle(self, cx.silo(), msg)
+        }
     }
 }
 
-impl<I, S, Q, M> Handle<M, Cx<S, ActivatorApi<I, S, Q>>> for Activator<I, S, SendTask, Q>
+impl<I, S, Q> Makes<PinnedLoop<Activator<I, S, SendTask, Q>, S>> for Shared
 where
     I: GrainInterface<Key: Hash + Send>,
     Q: 'static,
     S: Route<I, Mail = Q> + Route<SpawnApi<SendTask>> + Sync,
     S::Binding: Binding<Sleep: Send>,
     CodecOf<S>: Encode<I::Key>,
-    M: Message<Reply = ()>,
-    Self: Decide<M, I, S, Q> + Send,
+    Activator<I, S, SendTask, Q>: Send + Sync,
+    Requests<Activator<I, S, SendTask, Q>, S>: Send,
+    <ActivatorApi<I, S, Q> as GrainInterface>::Request: Send,
     ChannelsOf<S>: SendChannels,
     Done<S>: Send,
     Stopper<S>: Send,
@@ -428,18 +445,14 @@ where
     Mailbox<ActivatorApi<I, S, Q>, S>: Send,
     Told<S>: Send,
     Mailbox<DirectoryApi<BufferOf<S>, PeerOf<S>>, S>: Send,
-    Envelope<SpawnerOf<Shared>, S, Mail<SpawnerOf<Shared>, S>>: Send,
-    Mailbox<SpawnerOf<Shared>, S, Mail<SpawnerOf<Shared>, S>>: Send,
-    Heard<SpawnerOf<Shared>, S>: Send,
-    Mailbox<ActivatorApi<SpawnerOf<Shared>, S, Mail<SpawnerOf<Shared>, S>>, S>: Send,
-    Resolution<SpawnerOf<Shared>, S, Mail<SpawnerOf<Shared>, S>>: Send,
-    Resolver<SpawnerOf<Shared>, S, Mail<SpawnerOf<Shared>, S>>: Send,
+    Envelope<SpawnerOf<Self>, S, Mail<SpawnerOf<Self>, S>>: Send,
+    Mailbox<SpawnerOf<Self>, S, Mail<SpawnerOf<Self>, S>>: Send,
+    Heard<SpawnerOf<Self>, S>: Send,
+    Mailbox<ActivatorApi<SpawnerOf<Self>, S, Mail<SpawnerOf<Self>, S>>, S>: Send,
+    Resolution<SpawnerOf<Self>, S, Mail<SpawnerOf<Self>, S>>: Send,
+    Resolver<SpawnerOf<Self>, S, Mail<SpawnerOf<Self>, S>>: Send,
 {
-    fn handle(
-        &mut self,
-        msg: M,
-        cx: &mut Cx<S, ActivatorApi<I, S, Q>>,
-    ) -> impl Future<Output = Result<(), Infallible>> + Send {
-        Turns::<Shared, I, S>::handle(self, cx.silo(), msg)
+    fn task(job: PinnedLoop<Activator<I, S, SendTask, Q>, S>) -> SendTask {
+        Box::pin(Job::<Local>::run(job))
     }
 }

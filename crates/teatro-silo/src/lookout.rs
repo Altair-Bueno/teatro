@@ -17,11 +17,9 @@ use derive_where::derive_where;
 use futures_util::future::Either;
 use futures_util::future::join_all;
 use futures_util::future::select;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::InterfaceId;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
@@ -38,6 +36,8 @@ use teatro::system::ScanCursor;
 use teatro::system::ScanPage;
 use teatro::system::SpawnApi;
 
+use crate::activation::PinnedLoop;
+use crate::activation::Requests;
 use crate::binding::Binding as _;
 use crate::binding::Route;
 use crate::binding::SendTask;
@@ -63,6 +63,7 @@ use crate::delivery::Delivery;
 use crate::flavor::Carries;
 use crate::flavor::Crosses;
 use crate::flavor::Flavor;
+use crate::flavor::FlavorOf;
 use crate::flavor::Job;
 use crate::flavor::Makes;
 use crate::flavor::Reaches;
@@ -173,7 +174,7 @@ enum Doing {
 /// fires](crate::reminder#how-late-a-reminder-fires). A silo that drains stops
 /// after the page it is reading, and does not wait for the grains it told.
 #[derive_where(Debug)]
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct Lookout<I: GrainInterface, Q> {
     config: ScanConfig,
     every: Duration,
@@ -836,7 +837,8 @@ where
 
 impl<S, I, Q> LocalHandle<Look, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
 where
-    S: Looks<Local, I, Q>,
+    S: Looks<FlavorOf<S>, I, Q>,
+    S::Flavor: Rouses<S, I, Q> + Makes<Running<S, I, Q>> + Posts<S>,
     I: GrainInterface<Key: Hash + Send>,
     Q: Clone + 'static,
 {
@@ -845,13 +847,14 @@ where
         Look: Look,
         cx: &mut Cx<S, LookoutApi<I, Q>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        Turns::<Local, S, I, Q>::look(self, cx)
+        Turns::<S::Flavor, S, I, Q>::look(self, cx)
     }
 }
 
 impl<S, I, Q> LocalHandle<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
 where
-    S: Looks<Local, I, Q>,
+    S: Looks<FlavorOf<S>, I, Q>,
+    S::Flavor: Rouses<S, I, Q> + Makes<Running<S, I, Q>> + Posts<S>,
     I: GrainInterface<Key: Hash + Send>,
     Q: Clone + 'static,
 {
@@ -860,13 +863,14 @@ where
         msg: Paged<I, Q>,
         cx: &mut Cx<S, LookoutApi<I, Q>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        Turns::<Local, S, I, Q>::paged(self, msg, cx)
+        Turns::<S::Flavor, S, I, Q>::paged(self, msg, cx)
     }
 }
 
 impl<S, I, Q> LocalHandle<Woken, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
 where
-    S: Looks<Local, I, Q>,
+    S: Looks<FlavorOf<S>, I, Q>,
+    S::Flavor: Rouses<S, I, Q> + Makes<Running<S, I, Q>> + Posts<S>,
     I: GrainInterface<Key: Hash + Send>,
     Q: Clone + 'static,
 {
@@ -875,7 +879,7 @@ where
         Woken: Woken,
         cx: &mut Cx<S, LookoutApi<I, Q>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        Turns::<Local, S, I, Q>::woken(self, cx)
+        Turns::<S::Flavor, S, I, Q>::woken(self, cx)
     }
 }
 
@@ -894,63 +898,17 @@ where
     }
 }
 
-impl<S, I, Q> Handle<Look, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
+impl<S, I, Q> Makes<PinnedLoop<Lookout<I, Q>, S>> for Shared
 where
-    S: SharedLooks<I, Q>,
+    Lookout<I, Q>: Send + Sync,
+    S: SharedLooks<I, Q> + Silo<Flavor = Self>,
     I: GrainInterface<Key: Hash + Send + Sync>,
     Q: Clone + 'static,
+    Requests<Lookout<I, Q>, S>: Send,
+    <LookoutApi<I, Q> as GrainInterface>::Request: Send,
 {
-    fn handle(
-        &mut self,
-        Look: Look,
-        cx: &mut Cx<S, LookoutApi<I, Q>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        Turns::<Shared, S, I, Q>::look(self, cx)
-    }
-}
-
-impl<S, I, Q> Handle<Paged<I, Q>, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
-where
-    S: SharedLooks<I, Q>,
-    I: GrainInterface<Key: Hash + Send + Sync>,
-    Q: Clone + 'static,
-{
-    fn handle(
-        &mut self,
-        msg: Paged<I, Q>,
-        cx: &mut Cx<S, LookoutApi<I, Q>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        Turns::<Shared, S, I, Q>::paged(self, msg, cx)
-    }
-}
-
-impl<S, I, Q> Handle<Woken, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
-where
-    S: SharedLooks<I, Q>,
-    I: GrainInterface<Key: Hash + Send + Sync>,
-    Q: Clone + 'static,
-{
-    fn handle(
-        &mut self,
-        Woken: Woken,
-        cx: &mut Cx<S, LookoutApi<I, Q>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        Turns::<Shared, S, I, Q>::woken(self, cx)
-    }
-}
-
-impl<S: Silo, I, Q> Handle<Rest, Cx<S, LookoutApi<I, Q>>> for Lookout<I, Q>
-where
-    I: GrainInterface,
-    Q: Clone + 'static,
-{
-    fn handle(
-        &mut self,
-        Rest: Rest,
-        _: &mut Cx<S, LookoutApi<I, Q>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        self.rest();
-        ready(Ok(()))
+    fn task(job: PinnedLoop<Lookout<I, Q>, S>) -> SendTask {
+        Box::pin(Job::<Local>::run(job))
     }
 }
 

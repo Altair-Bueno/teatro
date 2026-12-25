@@ -92,6 +92,7 @@
 //! source for them implements [`Scans`] too. One that only keeps grains whose
 //! keys are known implements [`Stores`] alone.
 
+use alloc::boxed::Box;
 use alloc::fmt;
 use alloc::vec::Vec;
 use core::convert::Infallible;
@@ -101,14 +102,11 @@ use core::hash::Hash;
 use core::marker::PhantomData;
 
 use derive_where::derive_where;
-use duplicate::duplicate;
 use hashbrown::HashMap;
 use teatro::Activation;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
 use teatro::LocalDispatch;
 use teatro::LocalHandle;
 use teatro::Pinned;
@@ -124,6 +122,17 @@ use teatro::system::ScanApi;
 use teatro::system::ScanPage;
 use teatro::system::StoreApi;
 
+use crate::activation::PinnedLoop;
+use crate::activation::Requests;
+use crate::binding::SendTask;
+use crate::binding::Silo;
+use crate::flavor::Job;
+use crate::flavor::Local;
+use crate::flavor::Makes;
+use crate::flavor::Shared;
+use crate::host::ReceiptSender;
+use crate::host::ReplyReceiver;
+use crate::host::ReplySender;
 pub use crate::stored::Scans;
 pub use crate::stored::Stores;
 
@@ -143,7 +152,7 @@ type Key<G> = GrainId<<G as Grain>::Interface>;
 /// It ends with its silo, and other silos do not see it: see [what moves with a
 /// grain](crate::store#what-moves-with-a-grain).
 #[derive_where(Default)]
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct MemoryStore<G: Virtual> {
     grains: HashMap<Key<G>, (G, ETag)>,
     issued: u64,
@@ -190,7 +199,7 @@ impl<G: Virtual> Scans<G> for MemoryStores {
 /// A scan is for finding what an earlier silo left behind, and these stores
 /// end with their silo.
 #[derive_where(Debug, Default)]
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 pub struct MemoryScanner<G>(PhantomData<fn() -> G>);
 
 impl<G: Virtual> Grain for MemoryScanner<G> {
@@ -244,72 +253,96 @@ where
     }
 }
 
-duplicate! {
-    [
-        handle_trait maybe_send shared_bounds scanned_bounds;
-        [LocalHandle] [] [] [];
-        [Handle] [+ Send] [+ Send + Sync] [Send];
-    ]
-    impl<G, C> handle_trait<Scan<G>, C> for MemoryScanner<G>
-    where
-        G: Virtual,
-        <G::Interface as GrainInterface>::Key: scanned_bounds,
-    {
-        fn handle(
-            &mut self,
-            _: Scan<G>,
-            _: &mut C,
-        ) -> impl Future<Output = Result<ScanPage<G::Interface>, Infallible>> maybe_send {
-            ready(Ok(ScanPage {
-                ids: Vec::new(),
-                next: None,
-            }))
-        }
+impl<G, C> LocalHandle<Scan<G>, C> for MemoryScanner<G>
+where
+    G: Virtual,
+{
+    fn handle(
+        &mut self,
+        _: Scan<G>,
+        _: &mut C,
+    ) -> impl Future<Output = Result<ScanPage<G::Interface>, Infallible>> {
+        ready(Ok(ScanPage {
+            ids: Vec::new(),
+            next: None,
+        }))
     }
+}
 
-    impl<G, C> handle_trait<Load<G>, C> for MemoryStore<G>
-    where
-        G: Virtual + Clone shared_bounds,
-        <G::Interface as GrainInterface>::Key: Hash shared_bounds,
-        C: Activation<Interface = StoreApi<G>>,
-    {
-        fn handle(
-            &mut self,
-            _: Load<G>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<Option<(G, ETag)>, Infallible>> maybe_send {
-            ready(Ok(self.load(cx.id().key())))
-        }
+impl<G, C> LocalHandle<Load<G>, C> for MemoryStore<G>
+where
+    G: Virtual + Clone,
+    <G::Interface as GrainInterface>::Key: Hash,
+    C: Activation<Interface = StoreApi<G>>,
+{
+    fn handle(
+        &mut self,
+        _: Load<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Option<(G, ETag)>, Infallible>> {
+        ready(Ok(self.load(cx.id().key())))
     }
+}
 
-    impl<G, C> handle_trait<Save<G>, C> for MemoryStore<G>
-    where
-        G: Virtual + Clone shared_bounds,
-        <G::Interface as GrainInterface>::Key: Hash shared_bounds,
-        C: Activation<Interface = StoreApi<G>>,
-    {
-        fn handle(
-            &mut self,
-            save: Save<G>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<Saved<G>, Infallible>> maybe_send {
-            ready(Ok(self.save(cx.id().key(), save)))
-        }
+impl<G, C> LocalHandle<Save<G>, C> for MemoryStore<G>
+where
+    G: Virtual + Clone,
+    <G::Interface as GrainInterface>::Key: Hash,
+    C: Activation<Interface = StoreApi<G>>,
+{
+    fn handle(
+        &mut self,
+        save: Save<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Saved<G>, Infallible>> {
+        ready(Ok(self.save(cx.id().key(), save)))
     }
+}
 
-    impl<G, C> handle_trait<Clear<G>, C> for MemoryStore<G>
-    where
-        G: Virtual + Clone shared_bounds,
-        <G::Interface as GrainInterface>::Key: Hash shared_bounds,
-        C: Activation<Interface = StoreApi<G>>,
-    {
-        fn handle(
-            &mut self,
-            clear: Clear<G>,
-            cx: &mut C,
-        ) -> impl Future<Output = Result<Result<(), Conflict>, Infallible>> maybe_send {
-            ready(Ok(self.clear(cx.id().key(), &clear)))
-        }
+impl<G, C> LocalHandle<Clear<G>, C> for MemoryStore<G>
+where
+    G: Virtual + Clone,
+    <G::Interface as GrainInterface>::Key: Hash,
+    C: Activation<Interface = StoreApi<G>>,
+{
+    fn handle(
+        &mut self,
+        clear: Clear<G>,
+        cx: &mut C,
+    ) -> impl Future<Output = Result<Result<(), Conflict>, Infallible>> {
+        ready(Ok(self.clear(cx.id().key(), &clear)))
+    }
+}
+
+impl<G, S> Makes<PinnedLoop<MemoryScanner<G>, S>> for Shared
+where
+    G: Virtual,
+    <G::Interface as GrainInterface>::Key: Send,
+    S: Silo + Sync,
+    ReplySender<S>: Send,
+    ReceiptSender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Requests<MemoryScanner<G>, S>: Send,
+    <ScanApi<G> as GrainInterface>::Request: Send,
+{
+    fn task(job: PinnedLoop<MemoryScanner<G>, S>) -> SendTask {
+        Box::pin(Job::<Local>::run(job))
+    }
+}
+
+impl<G, S> Makes<PinnedLoop<MemoryStore<G>, S>> for Shared
+where
+    G: Virtual + Clone + Send + Sync,
+    <G::Interface as GrainInterface>::Key: Hash + Send + Sync,
+    S: Silo + Sync,
+    ReplySender<S>: Send,
+    ReceiptSender<S>: Send,
+    ReplyReceiver<S>: Send,
+    Requests<MemoryStore<G>, S>: Send,
+    <StoreApi<G> as GrainInterface>::Request: Send,
+{
+    fn task(job: PinnedLoop<MemoryStore<G>, S>) -> SendTask {
+        Box::pin(Job::<Local>::run(job))
     }
 }
 
@@ -326,7 +359,6 @@ mod tests {
     use teatro::system::Scan;
     use teatro::system::ScanPage;
     use teatro_test::Local;
-    use teatro_test::Shared;
     use teatro_test::Stage;
 
     use super::GrainId;
@@ -368,8 +400,6 @@ mod tests {
         assert_eq!(store.on(Load::new()).run::<Local>().reply(), None);
     }
 
-    /// Both silos that move grains between threads and those that do not
-    /// host the scanner.
     #[test]
     fn stores_ending_with_their_silo_hold_nothing_to_find() {
         let stores = &MemoryStores;
@@ -388,6 +418,5 @@ mod tests {
             next: None,
         };
         assert_eq!(scanner.on(all()).run::<Local>().reply(), nothing);
-        assert_eq!(scanner.on(all()).run::<Shared>().reply(), nothing);
     }
 }

@@ -988,7 +988,8 @@ pub(super) mod shared {
     /// [`NotStarted::NoSpawner`](crate::NotStarted::NoSpawner). One of
     /// the application's own, pinned as
     /// [`SpawnApi`](teatro::system::SpawnApi), counts, as does the
-    /// [share](crate::Host::share) of another silo's.
+    /// [share](crate::Host::share) of another silo's. The silo names
+    /// `Shared` as its [`Flavor`](Silo::Flavor), too.
     pub fn network<S: Silo>(boot: &mut Boot<S>, joining: Joining<S>) -> Network<S>
     where
         Joining<S>: Connects<S, Shared>,

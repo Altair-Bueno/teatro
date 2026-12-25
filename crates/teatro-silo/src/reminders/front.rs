@@ -1,5 +1,6 @@
 //! The grain an application asks for reminders, and hosting them.
 
+use alloc::boxed::Box;
 use core::fmt;
 use core::future::Future;
 use core::hash::Hash;
@@ -7,14 +8,12 @@ use core::marker::PhantomData;
 
 use derive_where::derive_where;
 use teatro::Activation as _;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainInterface;
 use teatro::LocalDispatch;
 use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::runtime::EncodeMail;
@@ -33,10 +32,13 @@ use super::NotArmed;
 use super::Reminders;
 use super::RemindersApi;
 use crate::activation::HostsVirtual;
+use crate::activation::PinnedLoop;
 use crate::activation::PinsAll;
+use crate::activation::Requests;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Route;
+use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::binding::Spawn;
 use crate::binding::SpawnLocal;
@@ -51,7 +53,9 @@ use crate::delivery::Delivery;
 use crate::delivery::Need;
 use crate::delivery::Refusal;
 use crate::flavor::Crosses;
+use crate::flavor::Job;
 use crate::flavor::Local;
+use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
@@ -105,7 +109,7 @@ where
 /// response timeout does not rule that out. A start no silo can host, keep or
 /// encode gets no reply.
 #[derive_where(Default)]
-#[derive(LocalDispatch, Dispatch)]
+#[derive(LocalDispatch)]
 #[dispatch(reads)]
 pub struct ReminderFront<I: GrainInterface, Q> {
     config: RemindersConfig,
@@ -292,6 +296,7 @@ where
 impl<S, I, Q> LocalQuery<Start<I, Q>, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
 where
     S: Starts<I, Q>,
+    S::Flavor: Reaches<RemindersApi<I, Q>, S, Mail<RemindersApi<I, Q>, S>> + Crosses<S>,
     I: GrainInterface<Key: Hash>,
     Q: 'static,
 {
@@ -300,13 +305,14 @@ where
         start: Start<I, Q>,
         cx: &mut Cx<S, SetReminderApi<I, Q>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        Reaching::<Local, S, I, Q>::start(self, start, cx)
+        Reaching::<S::Flavor, S, I, Q>::start(self, start, cx)
     }
 }
 
 impl<S, I, Q> LocalQuery<Stop, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
 where
     S: Starts<I, Q>,
+    S::Flavor: Reaches<RemindersApi<I, Q>, S, Mail<RemindersApi<I, Q>, S>> + Crosses<S>,
     I: GrainInterface<Key: Hash>,
     Q: 'static,
 {
@@ -315,37 +321,20 @@ where
         Stop: Stop,
         cx: &mut Cx<S, SetReminderApi<I, Q>>,
     ) -> impl Future<Output = Result<(), NoReply>> {
-        Reaching::<Local, S, I, Q>::stop(cx)
+        Reaching::<S::Flavor, S, I, Q>::stop(cx)
     }
 }
 
-impl<S, I, Q> Query<Start<I, Q>, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
+impl<S, I, Q> Makes<PinnedLoop<ReminderFront<I, Q>, S>> for Shared
 where
-    S: Starts<I, Q> + SharedRoute<RemindersApi<I, Q>>,
+    S: Silo<Flavor = Self> + Starts<I, Q> + SharedRoute<RemindersApi<I, Q>>,
     I: GrainInterface<Key: Hash + Send + Sync>,
     Q: Send + 'static,
+    Requests<ReminderFront<I, Q>, S>: Send,
+    <SetReminderApi<I, Q> as GrainInterface>::Request: Send,
 {
-    fn query(
-        &self,
-        start: Start<I, Q>,
-        cx: &mut Cx<S, SetReminderApi<I, Q>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        Reaching::<Shared, S, I, Q>::start(self, start, cx)
-    }
-}
-
-impl<S, I, Q> Query<Stop, Cx<S, SetReminderApi<I, Q>>> for ReminderFront<I, Q>
-where
-    S: Starts<I, Q> + SharedRoute<RemindersApi<I, Q>>,
-    I: GrainInterface<Key: Hash + Send + Sync>,
-    Q: Send + 'static,
-{
-    fn query(
-        &self,
-        Stop: Stop,
-        cx: &mut Cx<S, SetReminderApi<I, Q>>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
-        Reaching::<Shared, S, I, Q>::stop(cx)
+    fn task(job: PinnedLoop<ReminderFront<I, Q>, S>) -> SendTask {
+        Box::pin(Job::<Local>::run(job))
     }
 }
 
@@ -415,7 +404,7 @@ pub(super) mod shared {
     use crate::reminders::Fired;
 
     /// [`local::host_reminders`](crate::local::host_reminders) for `Send`
-    /// grains.
+    /// grains, on a silo that names `Shared` as its [`Flavor`](Silo::Flavor).
     pub fn host_reminders<I, S, Q, P>(
         boot: &mut Boot<S>,
         config: RemindersConfig,
