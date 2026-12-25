@@ -10,23 +10,15 @@ use stocks::ExchangeApi;
 use stocks::Quote;
 use stocks::Stock;
 use stocks::StockApi;
-use teatro::system::spawn::SpawnApi;
-use teatro_silo::binding::SendTask;
-use teatro_silo::clock::ClockApi;
-use teatro_silo::clock::ClockConfig;
-use teatro_silo::cluster::Standalone;
-use teatro_silo::host::Host;
 use teatro_silo::host::HostConfig;
-use teatro_silo::host::Stored;
 use teatro_silo::host::StoredConfig;
-use teatro_silo::lifecycle::Boot;
 use teatro_silo::lifecycle::DrainConfig;
-use teatro_silo::reminder::ReminderHosts;
-use teatro_silo::reminder::RemindersConfig;
-use teatro_silo::shared;
+use teatro_silo::part::Clock;
+use teatro_silo::part::Pinned;
+use teatro_silo::part::Reminders;
+use teatro_silo::part::SiloOf;
+use teatro_silo::part::Stored;
 use teatro_silo::silo::Client;
-use teatro_silo::silo::Silo;
-use teatro_silo::silo::SiloConfig;
 use teatro_silo::store::MemoryStores;
 use teatro_tokio::Tokio;
 use tokio::time::interval;
@@ -44,74 +36,52 @@ const LATENCY: Duration = Duration::from_millis(300);
 // A stock that receives nothing for this long is retired from memory.
 const IDLE: Duration = Duration::from_secs(2);
 
-struct Node {
-    binding: Tokio,
-    config: SiloConfig,
-    spawner: Host<SpawnApi<SendTask>, Self>,
-    exchange: Host<ExchangeApi, Self>,
-    stocks: Stored<Stock, Self>,
-    // Reminders take two more hosts: the grains that keep them, and the clock
-    // that wakes those.
-    reminders: ReminderHosts<StockApi, Self>,
-    clock: Host<ClockApi<teatro_silo::binding::Shared>, Self>,
-}
-
-impl Silo for Node {
-    type Binding = Tokio;
-    type Flavor = teatro_silo::binding::Shared;
-    type Cluster = Standalone;
-
-    fn binding(&self) -> &Tokio {
-        &self.binding
-    }
-
-    fn config(&self) -> &SiloConfig {
-        &self.config
+teatro_silo::silo! {
+    struct Node on Tokio {
+        exchange: pinned ExchangeApi => Exchange,
+        stocks: stored StockApi as Stock in MemoryStores,
+        // Reminders, and the clock that wakes the grains that keep them.
+        reminders: reminders StockApi in MemoryStores,
+        clock: clock,
     }
 }
 
-teatro_silo::routes!(Node {
-    SpawnApi<SendTask> => spawner,
-    ExchangeApi => exchange,
-    stored StockApi as Stock => stocks,
-    SetReminderApi<StockApi, _> => reminders,
-    ClockApi<teatro_silo::binding::Shared> => clock,
-});
-teatro_silo::tasks!(Node {
-    pinned Exchange,
-    virtual Stock,
-});
+type Failure = Box<dyn Error + Send + Sync>;
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn main() -> Result<(), Failure> {
     tracing_subscriber::fmt()
         .compact()
         .without_time()
         .with_target(false)
         .init();
 
-    let mut boot = Boot::new();
     let exchange = Exchange {
         seed: SEED,
         latency: LATENCY,
     };
     let idle = HostConfig::builder().idle(Some(IDLE)).build();
-    let node: &'static Node = Box::leak(Box::new(Node {
-        binding: Tokio::current()?,
-        config: SiloConfig::default(),
-        spawner: shared::spawner(&mut boot, HostConfig::default()),
-        exchange: shared::pin_all(&mut boot, HostConfig::default(), exchange),
-        stocks: shared::host_stored(
-            &mut boot,
-            StoredConfig::builder().grains(idle).build(),
-            MemoryStores,
-        ),
-        reminders: shared::host_reminders(&mut boot, RemindersConfig::default(), MemoryStores),
-        clock: shared::clock(&mut boot, ClockConfig::default()),
-    }));
-    let running = boot.start(node)?;
+    let node = Node {
+        exchange: Pinned::new(exchange),
+        stocks: Stored::new(MemoryStores).with(StoredConfig::builder().grains(idle).build()),
+        reminders: Reminders::new(MemoryStores),
+        clock: Clock::default(),
+    };
+    let running = node.start(Tokio::current()?)?;
 
-    let client = Client::new(node);
+    let ran = run(running.client()).await;
+
+    let drained = running.drain(DrainConfig::default()).await;
+    ran?;
+    if !drained.is_clean() {
+        return Err(format!("the silo did not drain cleanly: {drained:?}").into());
+    }
+    info!("silo drained");
+    Ok(())
+}
+
+// Log the prices once a round, then stop every stock.
+async fn run(client: Client<SiloOf<Node>>) -> Result<(), Failure> {
     let mut rounds = interval(ROUND);
     for round in 1..=ROUNDS {
         rounds.tick().await;
@@ -132,11 +102,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     for symbol in SYMBOLS {
         client.grain::<StockApi>(symbol).stop().await?;
     }
-    let drained = running.drain(DrainConfig::default()).await;
-    if !drained.is_clean() {
-        return Err(format!("the silo did not drain cleanly: {drained:?}").into());
-    }
-    info!("silo drained");
     Ok(())
 }
 
