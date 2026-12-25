@@ -9,7 +9,6 @@ use std::thread::available_parallelism;
 use std::time::Instant;
 
 use duplicate::duplicate_item;
-use hashing::Beat;
 use hashing::Digest;
 use hashing::Hashed;
 use hashing::PooledHasher;
@@ -23,7 +22,6 @@ use hashing::VirtualHasher;
 use hashing::VirtualHasherApi;
 use hashing::most_at_once;
 use hashing::slow_hash;
-use teatro::grain::GrainId;
 use teatro::system::blocking::BlockingApi;
 use teatro::system::spawn::SpawnApi;
 use teatro_silo::binding::SendTask;
@@ -152,9 +150,8 @@ async fn main() -> Result<(), Failure> {
 )]
 async fn ask(client: Client<Node>, data: String) -> Result<Hashed, Failure> {
     // The first await hands the message over, the second waits for the reply.
-    let hasher = GrainId::<Api>::new(());
-    let pending = client.request(&hasher, Digest { data }).await?;
-    Ok(pending.reply().await?)
+    let pending = client.grain::<Api>(()).request(Digest { data }).await?;
+    Ok(pending.await?)
 }
 
 // Send the batch through `ask`, keep asking the small grain until every hash
@@ -180,7 +177,7 @@ where
     let mut slowest_beat = Duration::ZERO;
     while !requests.is_empty() {
         let asked = Instant::now();
-        beat(client).await?;
+        client.grain::<PulseApi>(()).beat().await?;
         slowest_beat = slowest_beat.max(asked.elapsed());
 
         while let Some(reply) = requests.try_join_next() {
@@ -197,11 +194,5 @@ where
         slowest_pulse_ms = %format!("{slowest_pulse_ms:.1}"),
         "measured"
     );
-    Ok(())
-}
-
-async fn beat(client: Client<Node>) -> Result<(), Failure> {
-    let pulse = GrainId::<PulseApi>::new(());
-    client.request(&pulse, Beat).await?.reply().await?;
     Ok(())
 }
