@@ -41,8 +41,6 @@ pub use grain::GrainId;
 #[doc(hidden)]
 pub use grain::GrainInterface;
 #[doc(hidden)]
-pub use grain::Handle;
-#[doc(hidden)]
 pub use grain::Interfaces;
 #[doc(hidden)]
 pub use grain::LifecycleApi;
@@ -55,21 +53,13 @@ pub use grain::Message;
 #[doc(hidden)]
 pub use grain::Pinned;
 #[doc(hidden)]
-pub use grain::Query;
-#[doc(hidden)]
 pub use grain::Receives;
 #[doc(hidden)]
 pub use grain::Stateless;
 #[doc(hidden)]
 pub use grain::Virtual;
 #[doc(hidden)]
-pub use messaging::Blocking;
-#[doc(hidden)]
 pub use messaging::CallError;
-#[doc(hidden)]
-pub use messaging::CallInto;
-#[doc(hidden)]
-pub use messaging::Caller;
 #[doc(hidden)]
 pub use messaging::LocalBlocking;
 #[doc(hidden)]
@@ -78,8 +68,6 @@ pub use messaging::LocalCallInto;
 pub use messaging::LocalCaller;
 #[doc(hidden)]
 pub use messaging::LocalMessenger;
-#[doc(hidden)]
-pub use messaging::Messenger;
 #[doc(hidden)]
 pub use messaging::NoReply;
 #[doc(hidden)]
@@ -101,15 +89,11 @@ pub use placement::Anywhere;
 #[doc(hidden)]
 pub use placement::Capability;
 #[doc(hidden)]
-pub use placement::ForKey;
-#[doc(hidden)]
 pub use placement::LocalForKey;
 #[doc(hidden)]
 pub use placement::LocalOnSilo;
 #[doc(hidden)]
 pub use placement::NextTo;
-#[doc(hidden)]
-pub use placement::OnSilo;
 #[doc(hidden)]
 pub use placement::Placement;
 #[doc(hidden)]

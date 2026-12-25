@@ -28,10 +28,6 @@
 //! context `C`, and bounds on `C` say what it needs, such as calling another
 //! grain. Hosting the grain on a silo that cannot offer it does not compile.
 //!
-//! [`Handle`], [`Query`] and the derive `teatro::Dispatch` are the same for
-//! grains whose futures are `Send`. Take those for an executor of several
-//! threads, and the `Local` ones for a single thread.
-//!
 //! # Virtual grains
 //!
 //! A [`Virtual`] grain exists for every key. Its first message activates it: a
@@ -513,8 +509,8 @@ pub trait Pinned: Grain {}
 ///
 /// `C` is the context: bound it by what the handler needs, such as
 /// [`LocalCaller`](crate::messaging::LocalCaller). A query takes [`LocalQuery`]
-/// instead. A silo written with `silo!` of teatro-silo runs it on several
-/// threads too; the functions of `teatro_silo::shared` need [`Handle`].
+/// instead. A silo of several threads runs it too, if the future is `Send`
+/// there.
 pub trait LocalHandle<M: Message, C>: Grain {
     /// Handle one message, alone. `Err` leaves the caller without a reply. A
     /// virtual grain is saved after either, unless an `Ok` turn chose otherwise
@@ -523,36 +519,13 @@ pub trait LocalHandle<M: Message, C>: Grain {
     -> impl Future<Output = Result<M::Reply, Self::Error>>;
 }
 
-/// [`LocalHandle`] with `Send` futures, for an executor of several threads.
-///
-/// An executor of one thread can run it too.
-pub trait Handle<M: Message, C>: Grain + Send {
-    /// Handle one message, as [`LocalHandle::handle`].
-    fn handle(
-        &mut self,
-        msg: M,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<M::Reply, Self::Error>> + Send;
-}
-
 /// Answers message `M` in a query turn.
 ///
 /// A query leaves the grain as it is and never saves it. It can run beside
-/// other queries of the same activation. The functions of `teatro_silo::shared`
-/// need [`Query`].
+/// other queries of the same activation.
 pub trait LocalQuery<M: Message, C>: Grain {
     /// Answer one message. `Err` leaves the caller without a reply.
     fn query(&self, msg: M, cx: &mut C) -> impl Future<Output = Result<M::Reply, Self::Error>>;
-}
-
-/// [`LocalQuery`] with `Send` futures, for an executor of several threads.
-pub trait Query<M: Message, C>: Grain + Sync {
-    /// Answer one message, as [`LocalQuery::query`].
-    fn query(
-        &self,
-        msg: M,
-        cx: &mut C,
-    ) -> impl Future<Output = Result<M::Reply, Self::Error>> + Send;
 }
 
 /// The message a grain gets first in each activation, if it asks for it.

@@ -23,12 +23,6 @@
 //! way, as in `C: LocalMessenger<LampApi, Switch>`. A reference is built on
 //! these two.
 //!
-//! [`Caller`], [`Messenger`] and [`CallInto`] are the same with `Send` futures,
-//! for grains that run on several threads. A context bounded by them gives no
-//! reference yet. Use their methods, which take a [`GrainId`]:
-//! `cx.call(&GrainId::new(1), Lit).await` gives the future of the reply, and
-//! `cx.send(&GrainId::new(1), Switch { on }).await` sends one way.
-//!
 //! A grain that serves only its own silo, such as a bus, is reached by
 //! reference from the grains of that silo: see
 //! [capabilities](crate::placement#capabilities). A client has no such
@@ -435,8 +429,7 @@ impl Error for CallError {}
 
 /// Context: send message `M` to grains of interface `I`, without a reply.
 ///
-/// See [sending one way](crate::messaging#sending-one-way). [`Messenger`] is
-/// the same with `Send` futures.
+/// See [sending one way](crate::messaging#sending-one-way).
 pub trait LocalMessenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message>:
     GrainContext
 {
@@ -446,21 +439,10 @@ pub trait LocalMessenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: M
     -> impl Future<Output = Result<(), Undelivered<M>>>;
 }
 
-/// [`LocalMessenger`] with `Send` futures, for an executor of several threads.
-pub trait Messenger<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {
-    /// Send `msg`, as [`LocalMessenger::send`].
-    fn send(
-        &mut self,
-        to: &GrainId<I>,
-        msg: M,
-    ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send;
-}
-
 /// Context: send message `M` to grains of interface `I` and get its reply.
 ///
 /// Where to wait for it:
-/// [waiting for a reply](crate::messaging#waiting-for-a-reply). [`Caller`] is
-/// the same with `Send` futures.
+/// [waiting for a reply](crate::messaging#waiting-for-a-reply).
 pub trait LocalCaller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message>:
     GrainContext
 {
@@ -475,19 +457,6 @@ pub trait LocalCaller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Mess
         to: &GrainId<I>,
         msg: M,
     ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>>;
-}
-
-/// [`LocalCaller`] with `Send` futures, for an executor of several threads.
-pub trait Caller<I: Accepts<M> + GrainInterface<Placement: Remote>, M: Message> {
-    /// The future of the reply, as [`LocalCaller::Pending`].
-    type Pending: Future<Output = Result<M::Reply, CallError>> + Send;
-
-    /// Send `msg` and get a future of its reply, as [`LocalCaller::call`].
-    fn call(
-        &mut self,
-        to: &GrainId<I>,
-        msg: M,
-    ) -> impl Future<Output = Result<Self::Pending, Undelivered<M>>> + Send;
 }
 
 /// A message that carries the outcome of a call of message `M`.
@@ -510,7 +479,6 @@ pub trait Outcome<M: Message>:
 /// No turn waits for it. A failure arrives as well, but sometimes nothing
 /// does, and after [`CallError::NoReply`] a second outcome can follow: see
 /// [getting the outcome later](crate::messaging#getting-the-outcome-later).
-/// [`CallInto`] is the same with `Send` futures.
 pub trait LocalCallInto<I, M, J, R>
 where
     I: Accepts<M> + GrainInterface<Placement: Remote>,
@@ -531,31 +499,11 @@ where
     ) -> impl Future<Output = Result<(), Undelivered<M>>>;
 }
 
-/// [`LocalCallInto`] with `Send` futures, for an executor of several threads.
-pub trait CallInto<I, M, J, R>
-where
-    I: Accepts<M> + GrainInterface<Placement: Remote>,
-    M: Message,
-    J: Receives<R> + GrainInterface<Placement: Remote>,
-    R: Outcome<M>,
-{
-    /// Send `msg` to `to`, and its outcome to `reply_to`, as
-    /// [`LocalCallInto::call_into`].
-    fn call_into(
-        &mut self,
-        to: &GrainId<I>,
-        msg: M,
-        reply_to: &GrainId<J>,
-        context: R::Context,
-    ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send;
-}
-
 /// Context: do work that holds its thread, away from the grains where the
 /// silo's executor can.
 ///
 /// See [work that holds its thread](crate::messaging#work-that-holds-its-thread),
-/// also for what it holds up on embassy. [`Blocking`] is the same with `Send`
-/// futures.
+/// also for what it holds up on embassy.
 pub trait LocalBlocking {
     /// Run `work` once the silo has room for it, and give its value.
     ///
@@ -572,19 +520,6 @@ pub trait LocalBlocking {
     /// the silo had no room for it in time. [`CallError::NoReply`] when it gave
     /// no value and may have run, as when it panicked.
     fn blocking<T, W>(&mut self, work: W) -> impl Future<Output = Result<T, CallError>>
-    where
-        T: Send + 'static,
-        W: FnOnce() -> T + Send + 'static;
-}
-
-/// [`LocalBlocking`] with `Send` futures, for an executor of several threads.
-pub trait Blocking {
-    /// Run `work`, as [`LocalBlocking::blocking`].
-    ///
-    /// # Errors
-    ///
-    /// As [`LocalBlocking::blocking`].
-    fn blocking<T, W>(&mut self, work: W) -> impl Future<Output = Result<T, CallError>> + Send
     where
         T: Send + 'static,
         W: FnOnce() -> T + Send + 'static;

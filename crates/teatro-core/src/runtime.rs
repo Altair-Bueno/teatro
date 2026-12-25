@@ -6,11 +6,12 @@
 //!
 //! A runtime keeps the mailbox of each activation and runs its requests one
 //! after the other, or its queries side by side: [`Access`] says which. For
-//! each it calls [`LocalDispatch`] or [`Dispatch`], with a context and a
-//! [`Respond`] that takes the reply. It implements the traits that grains ask
-//! of their context, those of [`messaging`](crate::messaging),
-//! [`placement`](crate::placement) and [`persistence`](crate::persistence),
-//! once with `Send` futures and once without: neither follows from the other.
+//! each it calls [`LocalDispatch`], with a context and a [`Respond`] that takes
+//! the reply. It implements the traits that grains ask of their context, those
+//! of [`messaging`](crate::messaging), [`placement`](crate::placement) and
+//! [`persistence`](crate::persistence). A runtime of several threads needs the
+//! futures of its turns to be `Send`, which the compiler sees where the grain
+//! and the context are known.
 //!
 //! # Rules every runtime follows
 //!
@@ -53,7 +54,6 @@ pub use crate::dispatch::After;
 pub use crate::dispatch::Also;
 #[doc(hidden)]
 pub use crate::dispatch::Declared;
-pub use crate::dispatch::Dispatch;
 #[doc(hidden)]
 pub use crate::dispatch::Embed;
 #[doc(hidden)]
@@ -70,7 +70,6 @@ pub use crate::dispatch::Pick;
 pub use crate::dispatch::Reads;
 pub use crate::dispatch::Respond;
 #[doc(hidden)]
-pub use crate::dispatch::Serve;
 #[doc(hidden)]
 pub use crate::dispatch::Writes;
 use crate::grain::Activated;

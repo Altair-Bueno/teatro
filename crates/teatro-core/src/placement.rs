@@ -244,8 +244,7 @@ impl<I: GrainInterface<Placement = SiloOnly>> Capability for I {}
 
 /// Context: ask a capability of this silo, by its key.
 ///
-/// See [capabilities](crate::placement#capabilities). [`OnSilo`] is the same
-/// with `Send` futures.
+/// See [capabilities](crate::placement#capabilities).
 pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message>: GrainContext {
     /// Ask the grain `key` of the capability to handle `msg`, and wait for its
     /// reply.
@@ -261,25 +260,10 @@ pub trait LocalOnSilo<C: Capability + Accepts<M>, M: Message>: GrainContext {
     ) -> impl Future<Output = Result<M::Reply, CallError>>;
 }
 
-/// [`LocalOnSilo`] with `Send` futures, for an executor of several threads.
-pub trait OnSilo<C: Capability + Accepts<M>, M: Message> {
-    /// Ask the grain `key` of the capability, as [`LocalOnSilo::call_on_silo`].
-    ///
-    /// # Errors
-    ///
-    /// The same.
-    fn call_on_silo(
-        &mut self,
-        key: &C::Key,
-        msg: M,
-    ) -> impl Future<Output = Result<M::Reply, CallError>> + Send;
-}
-
 /// Context: ask the capability that has the key of this grain.
 ///
-/// See [capabilities](crate::placement#capabilities). [`ForKey`] is the same
-/// with `Send` futures. Only the context of a grain placed [`NextTo<C>`](NextTo)
-/// can have it:
+/// See [capabilities](crate::placement#capabilities). Only the context of a
+/// grain placed [`NextTo<C>`](NextTo) can have it:
 ///
 /// ```compile_fail,E0271
 /// use teatro::grain::{Activation, GrainId};
@@ -321,21 +305,4 @@ where
     ///
     /// As [`LocalOnSilo::call_on_silo`].
     fn call_colocated(&mut self, msg: M) -> impl Future<Output = Result<M::Reply, CallError>>;
-}
-
-/// [`LocalForKey`] with `Send` futures, for an executor of several threads.
-pub trait ForKey<C, M>: Activation<Interface: GrainInterface<Placement = NextTo<C>>>
-where
-    C: Capability + Accepts<M>,
-    M: Message,
-{
-    /// Ask the capability, as [`LocalForKey::call_colocated`].
-    ///
-    /// # Errors
-    ///
-    /// The same.
-    fn call_colocated(
-        &mut self,
-        msg: M,
-    ) -> impl Future<Output = Result<M::Reply, CallError>> + Send;
 }
