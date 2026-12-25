@@ -401,14 +401,14 @@ pub async fn calls_a_silo_sends_on_wait_for_no_reply<H: Harness>(binding: H::Bin
 /// A link does not wait for the reply to a call that the silo sends on while
 /// that call is still on its way to where its grain lives.
 pub async fn calls_on_their_way_elsewhere_wait_for_no_reply<H: Harness>(binding: H::Binding) {
-    let (hold, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let (gate, mut held) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
     let ((left, _right, mut third), _running) = watched_holding::<H>(
         binding.clone(),
         Role::Host,
         ClusterConfig::default(),
         Tuning::LOOSE,
         (None, None, None, None, None),
-        Some(Holding::Abreast(hold)),
+        Some(Holding::Abreast(gate)),
     );
     let left = Client::new(left);
     claim_as(left, THIRD, CALLED).await;

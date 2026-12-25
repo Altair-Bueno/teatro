@@ -559,12 +559,10 @@ where
                     }
                     Refusal::Remote(holder, at, (_, mut sink)) => {
                         sink.answer_on(None);
-                        let receipt = answers_for(arrival.receipt);
+                        let (receipt, frame) = (answers_for(arrival.receipt), arrival.frame);
                         let (sender, to) = (terms.origin.clone(), (holder, at));
-                        let frame = arrival.frame;
-                        if let Err(loss) =
-                            Relay::<F, S>::forward::<I>(silo, sender, to, frame, times).await
-                        {
+                        let sent = Relay::<F, S>::forward::<I>(silo, sender, to, frame, times);
+                        if let Err(loss) = sent.await {
                             return terms.lost(silo, loss, sink, receipt);
                         }
                         sink.release();
