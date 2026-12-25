@@ -66,9 +66,7 @@ pub(super) struct Waits<S: Silo> {
     /// the activations ended, and the silo's own that a peer refused or never
     /// received: each is handed on or answered, and its reply taken by the
     /// link, those of reads, failures and outcomes, and those of pinned and
-    /// stateless grains, included, as a drain should lose none. A reply of any
-    /// grain lost since the drain began, as a link refused it or the spawner
-    /// or the ingress had no room for it, cuts the drain short.
+    /// stateless grains, included, as a drain should lose none.
     pub(super) replied: Vec<RetireHook<S>>,
     /// What activators have queued, and the turns of stateless grains they
     /// started: the first that the drain waits for of what grains accepted,
@@ -83,7 +81,10 @@ pub(super) struct Waits<S: Silo> {
     pub(super) pinned: Vec<Asker<S>>,
     /// What pinned grains go on with that is in no mailbox.
     pub(super) settled: Vec<RetireHook<S>>,
-    /// The one-way requests and outcomes on their way to other silos.
+    /// The one-way requests, outcomes and calls sent on that are on their way
+    /// to other silos. A reply of any grain lost since the drain began, as a
+    /// link refused it or the spawner or the ingress had no room for it, is
+    /// told here and cuts the drain short.
     pub(super) landed: Vec<RetireHook<S>>,
     /// Where the silo's ingress hears that it takes something from peers no
     /// more, to hold the end given until what it took of that left. Requests

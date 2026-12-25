@@ -27,9 +27,9 @@ use crate::host::Teller;
 /// Places come back through three channels, one for those of requests, one for
 /// those of outcomes and one for those of calls sent on, so that none takes
 /// room from another. The grain
-/// reads both before every turn, and each holds every place of its kind the
-/// grain hands out, so that no full mailbox drops one; a [`Landed`] wakes the
-/// grain to read them.
+/// reads all three before every turn, and each holds every place of its kind
+/// the grain hands out, so that no full mailbox drops one; a [`Landed`] wakes
+/// the grain to read them.
 ///
 /// It also owns the queue of each grain on another silo that had no room for
 /// a call or a one-way message: whose turn it is to be offered to it, and for

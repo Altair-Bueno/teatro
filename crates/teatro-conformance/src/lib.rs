@@ -164,8 +164,10 @@ pub use elsewhere::changing::one_way_messages_sent_on_do_not_go_back_to_a_silo_t
 pub use elsewhere::changing::one_way_messages_sent_on_go_where_their_grain_is_virtual;
 pub use elsewhere::changing::one_way_messages_sent_on_to_a_retiring_grain_run_once;
 pub use elsewhere::passed_back::draining_silos_rest_before_a_message_is_passed_again;
+pub use elsewhere::passed_back::drains_are_cut_short_when_the_notice_of_a_failed_call_is_lost;
 pub use elsewhere::passed_back::drains_passing_a_message_back_end_with_their_window;
 pub use elsewhere::passed_back::drains_wait_for_calls_sent_on_until_a_silo_took_them;
+pub use elsewhere::passed_back::drains_wait_for_the_notice_that_a_call_sent_on_failed;
 pub use elsewhere::passed_back::messages_between_draining_silos_run_once_whatever_the_directory_names;
 pub use elsewhere::passed_back::messages_between_the_last_silos_are_given_up_for_the_drain;
 pub use elsewhere::passed_back::one_way_messages_passed_back_by_draining_silos_run_once;

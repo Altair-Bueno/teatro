@@ -436,9 +436,7 @@ where
         boot.on_drain(move |_| steer::<S>(withdraw.clone()));
         let landed_retire = retire.clone();
         boot.on_replied(move |silo, until: Option<Duration>| {
-            let (told, lost) = ChannelsOf::<S>::channel(Capacity::ONE);
-            let _ingress_gone = ChannelsOf::<S>::try_send(&announce, told);
-            let replied = replied(silo, retire.clone(), lost, until);
+            let replied = replied(silo, retire.clone(), until);
             async move {
                 let cut_short = !replied.await;
                 Drained {
@@ -449,8 +447,14 @@ where
         });
         boot.on_landed(move |silo, until: Option<Duration>| {
             let retire = landed_retire.clone();
+            // Looked at here and not after the wait for replies, as the notice
+            // that a call sent on failed may be lost until now. A drain that
+            // does not get this far is cut short anyway.
+            let (told, mut lost) = ChannelsOf::<S>::channel(Capacity::ONE);
+            let _ingress_gone = ChannelsOf::<S>::try_send(&announce, told);
             async move {
-                let cut_short = !Self::landed(silo, retire, until).await;
+                let landed = Self::landed(silo, retire, until).await;
+                let cut_short = !landed || ChannelsOf::<S>::try_recv(&mut lost).is_some();
                 Drained {
                     cut_short,
                     ..Drained::default()
@@ -931,20 +935,14 @@ where
 
 /// Wait until every request the silo's ingress took in by now
 /// was handed on, and its reply left, for the response timeout
-/// and until `until` at most; whether they all did, with no
-/// reply reported on `lost`.
-async fn replied<S: Silo>(
-    silo: &'static S,
-    retire: Stopper<S>,
-    mut lost: Finished<S>,
-    until: Option<Duration>,
-) -> bool {
+/// and until `until` at most; whether they all did.
+async fn replied<S: Silo>(silo: &'static S, retire: Stopper<S>, until: Option<Duration>) -> bool {
     let until = delivery::until(silo, until);
     let lapsed = pin!(silo.binding().sleep_until(until));
     matches!(
         select(pin!(steer::<S>(retire)), lapsed).await,
         Either::Left(_)
-    ) && ChannelsOf::<S>::try_recv(&mut lost).is_none()
+    )
 }
 
 /// Wait for `work` and drive the `responding` sends meanwhile. A

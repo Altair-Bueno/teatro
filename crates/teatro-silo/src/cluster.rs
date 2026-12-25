@@ -921,10 +921,11 @@ pub(crate) fn routed<J: GrainInterface, S: crate::binding::Route<J>>(
 /// those on their way to its peer, if it does: one-way messages, outcomes, and
 /// the calls whose [`Frame::peer`](teatro::system::Frame::peer) names their caller,
 /// as they are sent on, since a drain waits for their places. A call that this
-/// silo makes takes none: whoever awaits it hears of it, and a drain waits for
-/// the turn that does. Neither do replies, as no silo sends one again. What is
-/// offered on a turn takes none, as a drain waits for the turn. Whoever hands
-/// `frame` to a link and whoever settles it both ask here.
+/// silo makes takes none as it first leaves, and one like any other sent on if
+/// it came back and is sent again: whoever awaits it hears of it, and a drain
+/// waits for the turn that does. Neither do replies, as no silo sends one
+/// again. What is offered on a turn takes none, as a drain waits for the turn.
+/// Whoever hands `frame` to a link and whoever settles it both ask here.
 pub(crate) fn boards<S: Silo>(
     silo: &S,
     frame: &teatro::system::Frame<BufferOf<S>, PeerOf<S>>,

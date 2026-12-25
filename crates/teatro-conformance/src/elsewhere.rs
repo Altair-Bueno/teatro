@@ -105,6 +105,7 @@ use super::KitCluster;
 use super::KitCodec;
 use super::KitDirectory;
 use super::KitFrames;
+use super::KitHold;
 use super::KitInbox;
 use super::KitLink;
 use super::KitPeer;
@@ -803,6 +804,9 @@ struct Yard<B: Binding> {
     /// What the next silo to join reaches the named silos by, in place of
     /// their wires.
     taps: Vec<(KitPeer, KitFrames<B>)>,
+    /// Where the test decides on each frame that the next silo to join sends,
+    /// before its link takes it.
+    hold: Option<KitHold<B>>,
     /// Who answers the next silos where [`ASTRAY`] lives, in place of the
     /// directory.
     seeks: Option<Sender<B, Seeking<B>>>,
@@ -840,6 +844,7 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             mailbox: Capacity::Unbounded,
             patience: PATIENCE,
             taps: Vec::new(),
+            hold: None,
             seeks: None,
             tells: (ran, asks, lost),
             busy: B::Channels::channel(Capacity::Unbounded),
@@ -936,6 +941,10 @@ impl<B: Binding + SpawnLocal + Clone> Yard<B> {
             }
         }
         let link = KitLink::<B>::new(me, wires);
+        let link = match self.hold.take() {
+            Some(hold) => link.severing(hold, true),
+            None => link,
+        };
         let signpost = Signpost::<B> {
             me,
             directory: KitDirectory::new(me),

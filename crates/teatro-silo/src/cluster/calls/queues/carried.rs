@@ -3,10 +3,10 @@
 //!
 //! The ingress has each call first, and lets go of it only once a link took
 //! it, which takes a place. The call arrives, or comes back to the ingress, or
-//! nobody can tell and its caller is told; its place comes back after that, and
-//! in between other things happen. The drain asks the calls grain, waits for
-//! what the ingress has, and asks again until nothing came back meanwhile, each
-//! step of it at any time.
+//! nobody can tell and the ingress tells its caller, unless the link refuses
+//! that; its place comes back after that, and in between other things happen.
+//! The drain asks the calls grain, waits for what the ingress has, and asks
+//! again until nothing came back meanwhile, each step of it at any time.
 //!
 //! Left out: calls offered to full grains, which hold a turn instead, and the
 //! other kinds of places, both of which [`model`](super::model) has.
@@ -63,8 +63,13 @@ enum Event {
     Arrive(usize),
     /// The peer declined this call, or the link never reached it.
     Back(usize),
-    /// Nobody can tell how this call fared, and its caller heard so.
+    /// Nobody can tell how this call fared, and the ingress has the notice for
+    /// its caller.
     Lose(usize),
+    /// The link to the caller of this call takes that notice.
+    Tell(usize),
+    /// That link refuses the notice.
+    Hush(usize),
     /// The link gives the place of this call back.
     Land(usize),
     /// The drain takes its next step.
@@ -78,8 +83,10 @@ enum Event {
 enum Has {
     /// The ingress, which a drain waits for: how often it had it before.
     Ingress(u8),
+    /// The ingress has the notice for its caller, which a drain waits for too.
+    Notice,
     Link,
-    /// It arrived, or its caller was told.
+    /// It arrived, or its caller was told, or cannot be.
     Nobody,
 }
 
@@ -93,6 +100,8 @@ struct Carried {
     placed: bool,
     /// Its link is about to give its place back, with whether it came back.
     landing: Option<bool>,
+    /// Its caller could not be told, since the drain began.
+    unheard: bool,
 }
 
 /// How far the drain is.
@@ -107,7 +116,7 @@ enum Stage {
     },
     /// It waits for what the ingress had.
     Steers {
-        waits: Vec<(usize, u8)>,
+        waits: Vec<(usize, Has)>,
         before: usize,
     },
     Clean,
@@ -147,6 +156,7 @@ impl World {
             grant: None,
             placed: false,
             landing: None,
+            unheard: false,
         });
     }
 
@@ -171,6 +181,7 @@ impl World {
                 Has::Link => {
                     events.extend([Event::Arrive(at), Event::Back(at), Event::Lose(at)]);
                 }
+                Has::Notice => events.extend([Event::Tell(at), Event::Hush(at)]),
                 Has::Nobody => {}
             }
             if call.landing.is_some() {
@@ -192,9 +203,7 @@ impl World {
         match &self.drain {
             Stage::Idle => true,
             Stage::Asked { told, .. } => !told.is_empty(),
-            Stage::Steers { waits, .. } => waits
-                .iter()
-                .all(|&(at, kept)| self.calls[at].has != Has::Ingress(kept)),
+            Stage::Steers { waits, .. } => waits.iter().all(|&(at, has)| self.calls[at].has != has),
             Stage::Clean | Stage::CutShort => false,
         }
     }
@@ -235,8 +244,13 @@ impl World {
                 call.landing = Some(true);
             }
             Event::Lose(at) => {
-                self.calls[at].has = Has::Nobody;
+                self.calls[at].has = Has::Notice;
                 self.calls[at].landing = Some(true);
+            }
+            Event::Tell(at) => self.calls[at].has = Has::Nobody,
+            Event::Hush(at) => {
+                self.calls[at].has = Has::Nobody;
+                self.calls[at].unheard = !matches!(self.drain, Stage::Idle);
             }
             Event::Land(at) => {
                 if let Some(returned) = self.calls[at].landing.take() {
@@ -284,13 +298,20 @@ impl World {
         };
         self.drain = match returned {
             None => Stage::CutShort,
-            Some(returned) if before == Some(returned) => Stage::Clean,
+            // The ingress tells the drain of a notice lost since it began.
+            Some(returned) if before == Some(returned) => {
+                if self.calls.iter().any(|call| call.unheard) {
+                    Stage::CutShort
+                } else {
+                    Stage::Clean
+                }
+            }
             Some(before) => {
-                let kept = |(at, call): (usize, &Carried)| match call.has {
-                    Has::Ingress(kept) => Some((at, kept)),
+                let held = |(at, call): (usize, &Carried)| match call.has {
+                    has @ (Has::Ingress(_) | Has::Notice) => Some((at, has)),
                     Has::Link | Has::Nobody => None,
                 };
-                let waits = self.calls.iter().enumerate().filter_map(kept).collect();
+                let waits = self.calls.iter().enumerate().filter_map(held).collect();
                 Stage::Steers { waits, before }
             }
         };
@@ -322,10 +343,10 @@ impl World {
         if self.calls.iter().any(bare) {
             return Some("a link has a call without a place");
         }
-        let left = |call: &Carried| call.has != Has::Nobody || call.placed;
+        let left = |call: &Carried| call.has != Has::Nobody || call.placed || call.unheard;
         let known = &self.calls[..self.known];
         if matches!(self.drain, Stage::Clean) && known.iter().any(left) {
-            return Some("the drain ended clean while a call was on its way");
+            return Some("the drain ended clean over a call on its way or a caller not told");
         }
         None
     }
@@ -351,9 +372,10 @@ impl World {
                 asks,
                 placed,
                 landing,
+                unheard,
                 ..
             } = call;
-            format!("{has:?} {kept} {asks} {waits} {placed} {landing:?}")
+            format!("{has:?} {kept} {asks} {waits} {placed} {landing:?} {unheard}")
         });
         let calls: Vec<_> = calls.collect();
         let stranded: Vec<_> = grain.stranded.iter().map(|(peer, _)| *peer).collect();
@@ -370,7 +392,11 @@ impl World {
             let ends = |event: &Event| {
                 matches!(
                     event,
-                    Event::Expire(_) | Event::Arrive(_) | Event::Land(_) | Event::Drain
+                    Event::Expire(_)
+                        | Event::Arrive(_)
+                        | Event::Tell(_)
+                        | Event::Land(_)
+                        | Event::Drain
                 )
             };
             let Some(event) = self.events().into_iter().find(ends) else {

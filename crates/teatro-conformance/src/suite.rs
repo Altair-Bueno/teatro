@@ -721,6 +721,8 @@ macro_rules! conformance_tests {
             messages_between_the_last_silos_are_given_up_for_the_drain,
             drains_passing_a_message_back_end_with_their_window,
             drains_wait_for_calls_sent_on_until_a_silo_took_them,
+            drains_wait_for_the_notice_that_a_call_sent_on_failed,
+            drains_are_cut_short_when_the_notice_of_a_failed_call_is_lost,
             draining_silos_rest_before_a_message_is_passed_again,
             messages_sent_on_by_a_draining_silo_run_where_they_arrive,
         );

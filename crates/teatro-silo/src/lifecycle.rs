@@ -212,7 +212,9 @@
 //! grain, and of the items of topics. A task that offers an item to several
 //! subscribers tells of one that missed it only as it ends, so a drain that
 //! began after that loss may be cut short by it. Stopping now also loses what
-//! is still under way, so keep the process up, or drain again.
+//! is still under way, so keep the process up, or drain again. Peers that keep
+//! sending this silo one-way messages or calls for grains elsewhere may hold a
+//! drain until its window, and cut it short although nothing is lost.
 //!
 //! Activations may still run, in a cluster on a
 //! [fenced](#as-the-window-passes) silo. Do not end its lease sooner, as by

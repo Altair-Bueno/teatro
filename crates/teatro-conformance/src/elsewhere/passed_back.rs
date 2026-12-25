@@ -10,6 +10,7 @@ use core::pin::pin;
 
 use futures_util::future::Either;
 use futures_util::future::select;
+use teatro::system::Kind;
 use teatro_silo::Declined;
 
 use super::*;
@@ -426,6 +427,95 @@ pub async fn drains_wait_for_calls_sent_on_until_a_silo_took_them<H: Harness>(bi
     assert_eq!(ended, Some(true), "the scenario waited in vain");
     assert_eq!(yard.turn().await, (LATER, ASTRAY, Ran::Stow(ITEM)));
     assert!(yard.stays_quiet().await, "it ran twice");
+}
+
+/// A call that a draining silo sent on is declined for good. What its drain
+/// returns once the silo's link takes the notice for the caller, or refuses it
+/// unless it `takes` it, and how many such notices left. The drain goes on
+/// until then.
+async fn declined_for_good<H: Harness>(binding: H::Binding, takes: bool) -> (Drained, usize) {
+    let mut yard = Yard::new::<H>(binding.clone());
+    let (wire, mut carried) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    yard.taps.push((TWO, wire));
+    let (wire, mut told) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    yard.taps.push((NONE, wire));
+    let (hold, mut holding) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    yard.hold = Some(hold);
+    let one = yard.start(ONE, &[HERE], Some(TWO)).await;
+    let none = yard.start(NONE, &[], Some(ONE)).await;
+    let draining = async {
+        // The link takes what it is given until the call is on its way: such as
+        // word to the caller's silo of where the grain lives.
+        let sending = async {
+            let (sent, receipt) = heard(&binding, &mut carried).await;
+            assert_eq!(sent.frame.peer, Some(NONE));
+            let mut drain = Box::pin(one.running.drain(DrainConfig::default()));
+            assert!(
+                goes_on(&binding, drain.as_mut()).await,
+                "the drain missed a call on its link"
+            );
+            (drain, receipt)
+        };
+        let taking = async {
+            while let Some(decide) = <H::Binding as Binding>::Channels::recv(&mut holding).await {
+                let _link_gone = <H::Binding as Binding>::Channels::try_send(&decide, true);
+            }
+        };
+        let Either::Left(((mut drain, receipt), _)) = select(pin!(sending), pin!(taking)).await
+        else {
+            unreachable!("the link of the silo is there");
+        };
+        let busy = Err(Declined::Busy);
+        assert!(<H::Binding as Binding>::Channels::try_send(&receipt, busy).is_ok());
+        let notice = pin!(heard(&binding, &mut holding));
+        let Either::Right((decide, _)) = select(drain.as_mut(), notice).await else {
+            unreachable!("a drain that waits for the notice");
+        };
+        assert!(
+            goes_on(&binding, drain.as_mut()).await,
+            "the drain missed the notice for the caller"
+        );
+        assert!(<H::Binding as Binding>::Channels::try_send(&decide, takes).is_ok());
+        drain.await
+    };
+    let calling = none.call(Hosting::Pinned, ASTRAY, ITEM);
+    let drained = async {
+        match select(pin!(draining), pin!(calling)).await {
+            Either::Left((drained, _)) => Some(drained),
+            Either::Right(_) => None,
+        }
+    };
+    let drained = ended_within(&binding, PATIENCE, drained).await.flatten();
+    assert!(drained.is_some(), "the scenario waited in vain");
+    let sent = core::iter::from_fn(|| <H::Binding as Binding>::Channels::try_recv(&mut told));
+    let notices = sent.filter(|(sent, _)| matches!(sent.frame.header.kind, Kind::NoReply(..)));
+    (drained.unwrap_or_default(), notices.count())
+}
+
+/// A silo that drains waits until its link took the notice for the caller of a
+/// call that it sent on, and that was declined for good.
+///
+/// Fails when the drain does not count that notice.
+pub async fn drains_wait_for_the_notice_that_a_call_sent_on_failed<H: Harness>(
+    binding: H::Binding,
+) {
+    let told = declined_for_good::<H>(binding, true).await;
+    assert_eq!(told, (Drained::default(), 1));
+}
+
+/// Such a drain is cut short when the link refuses the notice.
+///
+/// Fails when the drain listens for lost replies only until the first of its
+/// waits for them ended.
+pub async fn drains_are_cut_short_when_the_notice_of_a_failed_call_is_lost<H: Harness>(
+    binding: H::Binding,
+) {
+    let cut_short = Drained {
+        cut_short: true,
+        ..Drained::default()
+    };
+    let told = declined_for_good::<H>(binding, false).await;
+    assert_eq!(told, (cut_short, 0));
 }
 
 /// While the directory names to each of the two silos the other, they rest
