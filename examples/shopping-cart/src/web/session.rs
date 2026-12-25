@@ -14,11 +14,7 @@ use axum_extra::extract::cookie::CookieJar;
 use axum_extra::extract::cookie::SameSite;
 use sha2::Digest as _;
 use sha2::Sha256;
-use shopping_cart::Close;
-use shopping_cart::Open;
 use shopping_cart::SessionApi;
-use shopping_cart::Whose;
-use teatro::grain::GrainId;
 use teatro_silo::silo::Client;
 use time::Duration;
 
@@ -55,14 +51,14 @@ impl FromRequestParts<App> for Shopper {
     }
 }
 
-/// The grain of the session of `token`.
-fn session(token: &str) -> GrainId<SessionApi> {
-    GrainId::new(hex::encode(Sha256::digest(token)))
+/// The key of the session of `token`.
+fn session(token: &str) -> String {
+    hex::encode(Sha256::digest(token))
 }
 
-/// The grain of the session the browser's cookie names. A cookie that does not
+/// The key of the session the browser's cookie names. A cookie that does not
 /// look like a token is nobody's, and no grain is asked.
-fn presented(jar: &CookieJar) -> Option<GrainId<SessionApi>> {
+fn presented(jar: &CookieJar) -> Option<String> {
     let token = jar.get(COOKIE)?.value();
     let plausible = token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
     plausible.then(|| session(token))
@@ -77,8 +73,8 @@ async fn user(client: &Client<Node>, jar: &CookieJar) -> Result<Option<String>, 
     let Some(session) = presented(jar) else {
         return Ok(None);
     };
-    let msg = Whose { now: now()? };
-    Ok(client.request(&session, msg).await?.reply().await?)
+    let now = now()?;
+    Ok(client.grain::<SessionApi>(session).whose(now).await?)
 }
 
 /// Log `user` in with a new token, never with one the browser brought, and
@@ -93,11 +89,9 @@ pub(super) async fn open(
     let mut token = [0; 32];
     getrandom::fill(&mut token)?;
     let token = hex::encode(token);
-    let msg = Open {
-        user,
-        expires: now()? + LIFETIME.unsigned_abs().as_secs(),
-    };
-    client.request(&session(&token), msg).await?.reply().await?;
+    let expires = now()? + LIFETIME.unsigned_abs().as_secs();
+    let mut opened = client.grain::<SessionApi>(session(&token));
+    opened.open(user, expires).await?;
 
     // Not `Secure`, as the example has no TLS.
     let cookie = Cookie::build((COOKIE, token))
@@ -111,7 +105,7 @@ pub(super) async fn open(
 /// Close the session of the browser's cookie, if it has one.
 pub(super) async fn close(client: &Client<Node>, jar: &CookieJar) -> Result<(), Failed> {
     if let Some(session) = presented(jar) {
-        client.request(&session, Close).await?.reply().await?;
+        client.grain::<SessionApi>(session).close().await?;
     }
     Ok(())
 }

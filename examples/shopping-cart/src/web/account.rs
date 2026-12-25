@@ -16,11 +16,8 @@ use axum_extra::extract::cookie::CookieJar;
 use maud::Html;
 use maud::html;
 use serde::Deserialize;
-use shopping_cart::Password;
 use shopping_cart::PasswordHash;
-use shopping_cart::Register;
 use shopping_cart::UserApi;
-use teatro::grain::GrainId;
 use tokio::task::spawn_blocking;
 use tracing::info;
 
@@ -108,8 +105,7 @@ pub(super) async fn log_in(
 ) -> Result<Response, Failed> {
     let known = match username(&name) {
         Some(name) => {
-            let user = GrainId::<UserApi>::new(name.clone());
-            let hash = client.request(&user, Password).await?.reply().await?;
+            let hash = client.grain::<UserApi>(&*name).password().await?;
             hash.map(|hash| (name, hash))
         }
         None => None,
@@ -145,12 +141,10 @@ pub(super) async fn register(
         let why = "A password has at least 8 characters.";
         return refuse(StatusCode::UNPROCESSABLE_ENTITY, why);
     }
-    let msg = Register {
-        password: hash(password).await?,
-    };
-    let user = GrainId::<UserApi>::new(name.clone());
+    let password = hash(password).await?;
+    let mut user = client.grain::<UserApi>(&*name);
     // The user is saved when it answers, and only then does a session open.
-    if !client.request(&user, msg).await?.reply().await? {
+    if !user.register(password).await? {
         return refuse(StatusCode::CONFLICT, "That name is taken.");
     }
     info!(user = %name, "registered");

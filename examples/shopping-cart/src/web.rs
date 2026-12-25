@@ -23,17 +23,11 @@ use maud::DOCTYPE;
 use maud::Html;
 use maud::html;
 use serde::Deserialize;
-use shopping_cart::Add;
-use shopping_cart::Available;
 use shopping_cart::CATALOGUE;
 use shopping_cart::CartApi;
-use shopping_cart::Lines;
 use shopping_cart::PasswordHash;
 use shopping_cart::ProductApi;
-use shopping_cart::Release;
-use shopping_cart::Remove;
 use shopping_cart::item;
-use teatro::grain::GrainId;
 use teatro_silo::silo::Client;
 use tower_http::csrf::CsrfLayer;
 use tracing::error;
@@ -112,8 +106,7 @@ async fn shop(
 ) -> Result<Response, Failed> {
     let mut products = Vec::new();
     for item in CATALOGUE {
-        let product = GrainId::<ProductApi>::new(item.id.to_owned());
-        let left = client.request(&product, Available).await?.reply().await?;
+        let left = client.grain::<ProductApi>(item.id).available().await?;
         products.push((item, left));
     }
     Ok(page(
@@ -144,8 +137,7 @@ async fn shop(
 }
 
 async fn cart(shopper: Shopper, State(App { client, .. }): State<App>) -> Result<Response, Failed> {
-    let cart = GrainId::<CartApi>::new(shopper.name().to_owned());
-    let lines = client.request(&cart, Lines).await?.reply().await?;
+    let lines = client.grain::<CartApi>(shopper.name()).lines().await?;
     // A product that left the catalogue is not shown.
     let lines: Vec<_> = lines
         .iter()
@@ -193,9 +185,7 @@ async fn add(
     State(App { client, .. }): State<App>,
     Form(Chosen { product }): Form<Chosen>,
 ) -> Result<Redirect, Failed> {
-    let cart = GrainId::<CartApi>::new(shopper.name().to_owned());
-    let msg = Add { product };
-    let added = client.request(&cart, msg).await?.reply().await?;
+    let added = client.grain::<CartApi>(shopper.name()).add(product).await?;
     let shop = if added { "/" } else { "/?sold_out=true" };
     Ok(Redirect::to(shop))
 }
@@ -205,18 +195,14 @@ async fn remove(
     State(App { client, .. }): State<App>,
     Form(Chosen { product }): Form<Chosen>,
 ) -> Result<Redirect, Failed> {
-    let cart = GrainId::<CartApi>::new(shopper.name().to_owned());
-    let msg = Remove {
-        product: product.clone(),
-    };
+    let mut cart = client.grain::<CartApi>(shopper.name());
     // The order matters. The cart has saved the removal when it answers, and
     // only then are the units released. The other way round, a crash in
     // between would leave units both in the cart and for sale.
-    let quantity = client.request(&cart, msg).await?.reply().await?;
+    let quantity = cart.remove(product.clone()).await?;
     if quantity > 0 {
-        let product = GrainId::<ProductApi>::new(product);
-        let msg = Release { quantity };
-        client.request(&product, msg).await?.reply().await?;
+        let mut product = client.grain::<ProductApi>(product);
+        product.release(quantity).await?;
     }
     Ok(Redirect::to("/cart"))
 }
