@@ -677,6 +677,7 @@ pub const BUS: u32 = 1;
 
 pub mod answers;
 pub mod blocking;
+pub mod by_name;
 pub mod crashes;
 pub mod delivery;
 pub mod directory;

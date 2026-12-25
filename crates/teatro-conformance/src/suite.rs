@@ -774,6 +774,28 @@ macro_rules! conformance_tests {
             messages_sent_on_are_tried_until_their_deadline,
             drains_wait_for_what_no_silo_hosts_yet,
         );
+        $crate::conformance_tests!(@by_name $harness;
+            by_name_messages_need_no_lookup,
+            by_name_nobody_listening_falls_back_at_once,
+            by_name_nobody_listening_costs_no_forward,
+            by_name_unspread_interest_goes_through_the_directory,
+            by_name_a_silo_takes_its_own_frame,
+            by_name_silos_without_the_route_find_those_with_it,
+            by_name_silos_with_the_route_find_those_without_it,
+            by_name_messages_across_idle_ends_run_at_most_once,
+            by_name_messages_follow_a_grain_that_moved,
+            by_name_drains_of_a_holder_lose_no_message,
+            by_name_drains_of_a_holder_wait_for_the_replies_of_calls,
+            by_name_drains_of_a_sender_lose_no_message_on_its_way,
+            by_name_pools_are_found_through_the_directory,
+            by_name_fenced_holders_decline_until_their_claims_lapse,
+            by_name_a_hung_holder_leaves_one_message_in_doubt,
+            by_name_a_sender_does_not_return_to_a_holder_it_gave_up,
+            by_name_messages_wait_out_a_crashed_holder,
+            by_name_a_refused_frame_goes_through_the_directory,
+            by_name_a_frame_dropped_in_silence_is_never_sent_again,
+            by_name_a_full_grain_takes_the_message_in_its_turn,
+        );
         $crate::conformance_tests!(@cluster $harness;
             silos_say_which_grains_each_serves_by_itself,
             messages_reach_every_silo_serving_their_grain,
@@ -844,6 +866,16 @@ macro_rules! conformance_tests {
             fn $scenario() {
                 <$harness as $crate::Harness>::run(
                     $crate::elsewhere::leaving::$scenario::<$harness>,
+                );
+            }
+        )*
+    };
+    (@by_name $harness:ty; $($scenario:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $scenario() {
+                <$harness as $crate::Harness>::run(
+                    $crate::by_name::$scenario::<$harness>,
                 );
             }
         )*
