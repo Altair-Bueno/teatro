@@ -22,7 +22,7 @@ A refused save thus needs no restart: that grain's entries wait until the store 
 
 `Client::attempt` hands an attempt to the silo where its grain lives, which runs it: see `Client::attempt_local` in teatro-silo, `Attempt` and `Progress` in teatro-system, `Virtual::settled` and `Settled` in teatro-core, and the scenarios in `replay.rs` of teatro-conformance. What a channel has to know besides:
 
-- It waits for the answer of a grain on its own silo without a limit, so the channel sets its own, and tries again when it passed. For that of a grain elsewhere it waits for a response timeout. It hears nothing when the attempt never began, and does not learn why.
+- It waits for the answer of a grain on its own silo without a limit, so the channel sets its own, and tries again when it passed. For that of a grain elsewhere it waits for a response timeout. It hears nothing when the attempt never began, and does not learn why, unless no silo hosts the grain.
 - An attempt for a grain that moved goes unanswered, and the next one asks the directory where the grain lives. So the first pause should be short.
 - An answer that settles less than the attempt carried does not say whether the limit, a fence or a drain, a refused save, or an entry whose time ran out ended it. It says so only of an entry that can never run. It does tell how far entries ran without being settled, and none behind that ran in this attempt.
 - A drain ends an attempt between two entries. The attempts still queued then run nothing, and are answered with what was settled before. One made on that silo later waits for the activation to end and then follows the grain to its next silo, and one from another silo goes unanswered: once the activation ended, or at once if none runs there any more.

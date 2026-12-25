@@ -772,7 +772,7 @@ pub enum Loss {
     Drained,
     /// A persistent channel keeps it, at the [position](Undeliverable::position)
     /// that deleting it asks for, but its grain can never run it where it lives
-    /// now, or no silo hosted the grain while the pauses between tries grew to
+    /// now, or no silo hosts the grain, once the pauses between tries grew to
     /// the longest. Those behind it for the same grain wait with it. It is not
     /// given up: the channel tries it again, so it runs once a silo that can
     /// run it has the grain, unless it is deleted before. The silo with the

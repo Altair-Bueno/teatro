@@ -207,7 +207,8 @@
 //! at once, as a silo that hosts the grain may be about to start. It is first
 //! tried with the usual growing pauses, and held when no silo hosts the grain
 //! after the longest of them, [`ReplayConfig::retry_max`]. Once a silo hosts
-//! the grain again, a held message runs at its next try, up to that long later.
+//! the grain again, a held message runs at its next try, up to that long later,
+//! or twice that with [`ReplayConfig::retry_jitter`].
 //!
 //! A message that always makes its grain panic
 //! [ends each process](crate::lifecycle#when-a-grain-panics) that runs it. The

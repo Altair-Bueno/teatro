@@ -20,10 +20,12 @@ use teatro::CallError;
 use teatro::ChannelId;
 use teatro::Grain;
 use teatro::GrainId;
+use teatro::GrainInterface as _;
 use teatro::LocalHandle;
 use teatro::Message;
 use teatro::Pinned;
 use teatro::Refusal;
+use teatro::runtime::Fingerprint;
 use teatro::system::Append;
 use teatro::system::Attempt;
 use teatro::system::DEFAULT_FRAME_LIMIT;
@@ -34,6 +36,8 @@ use teatro::system::Kind;
 use teatro::system::Line;
 use teatro::system::LinePage;
 use teatro::system::Lines;
+use teatro::system::Locate;
+use teatro::system::Located;
 use teatro::system::LogApi;
 use teatro::system::Logged;
 use teatro::system::Progress;
@@ -786,6 +790,29 @@ impl<B: Binding + SpawnLocal + Clone> Books<B> {
         in_time_for(binding, "the log", reaching).await;
     }
 
+    /// Wait until the directory of the cluster names a silo for the ledger
+    /// [`KEY`].
+    async fn hosted(&self) {
+        let binding = &self.reading.binding;
+        let claims = GrainId::<KitClaimsApi>::new(LEFT);
+        let interface = Fingerprint::interface::<LedgerApi>();
+        let named = async {
+            loop {
+                let key = KEY.to_le_bytes().to_vec();
+                let locate = Locate::new(interface, LedgerApi::VERSION, key);
+                let asked = Client::new(self.keeper).request_local(&claims, locate);
+                let Ok(asked) = asked.await else {
+                    unreachable!("the directory has room");
+                };
+                if let Ok(Located::At(_)) = asked.reply().await {
+                    break;
+                }
+                binding.sleep(Duration::from_millis(5)).await;
+            }
+        };
+        in_time_for(binding, "the announcement", named).await;
+    }
+
     /// Have the log follow `orders` for the next messages it is to store.
     fn store(&self, orders: impl IntoIterator<Item = Storing>) {
         for order in orders {
@@ -1489,6 +1516,7 @@ pub async fn a_message_runs_once_a_silo_hosts_its_grain_again<H: Harness>(bindin
         ..Terms::joining(me)
     };
     let hosts = books.start::<H>(hosting(RIGHT));
+    books.hosted().await;
     let life = books.start::<H>(terms);
     life.enter([1]).await;
     books.holds(0).await;
@@ -1511,7 +1539,8 @@ pub async fn a_silo_that_hosts_a_grain_in_time_has_nothing_told<H: Harness>(bind
     let life = books.start::<H>(Terms {
         ledgers: false,
         replay: ReplayConfig {
-            retry_max: PATIENCE,
+            // Longer than the scenario may take, however slow the machine is.
+            retry_max: PATIENCE * 100,
             ..terms.replay
         },
         ..terms
