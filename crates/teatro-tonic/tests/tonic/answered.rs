@@ -248,7 +248,8 @@ async fn quick_calls_are_replied_to_in_the_response(#[case] grains: Grains) {
         host.turns.next().await.pass();
         assert_eq!(called.await.unwrap(), Learnt::Told(Ok(1)));
         assert_eq!(asked.answer().await, Ok(true));
-        assert_eq!(replies.arrived(), []);
+        let again = timeout(ROOM, replies.arrived.recv()).await;
+        assert!(again.is_err(), "the reply came as a request too: {again:?}");
     })
     .await;
 }

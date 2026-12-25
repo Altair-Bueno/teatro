@@ -50,10 +50,14 @@ pub struct TonicConfig {
     pub advertise: Option<String>,
     /// How long the server holds back the answer to a call to send its reply
     /// with it, so that a quick call costs one request instead of two; `None`
-    /// to answer as soon as the call is taken. A peer hears that a slow call
-    /// was taken later by at most this. Keep it well below how long callers
-    /// wait: a peer that stops waiting for the answer cannot tell whether its
-    /// call was taken.
+    /// to answer as soon as the call is taken. A call with a time to live is
+    /// answered once half of that passed at the latest. A peer hears that a
+    /// call whose reply takes longer was taken later by at most this, and only
+    /// then gives the [turn](teatro_silo::ClusterConfig::offers) or place the
+    /// call held, if any, to the next one. Keep it well below the response
+    /// timeout of the peers, which is how long they wait for the answer to a
+    /// call without a time to live: one that stops waiting cannot tell whether
+    /// its call was taken.
     #[builder(required, default = Some(Duration::from_millis(5)))]
     pub answer_within: Option<Duration>,
     /// The largest message the silo sends or accepts, in bytes.

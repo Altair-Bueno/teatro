@@ -583,9 +583,13 @@ struct Arrival {
 
 impl Answers {
     /// How long the answer to `frame` waits for a reply: only a call has one.
+    /// At most half of the call's time to live, at whose end the caller's link
+    /// gives up on the answer.
     fn wait(self, frame: &Frame<Bytes, Peer>) -> Option<Duration> {
-        self.within
-            .filter(|_| matches!(frame.header.kind, Kind::Call(_)))
+        let within = self
+            .within
+            .filter(|_| matches!(frame.header.kind, Kind::Call(_)))?;
+        Some(frame.header.ttl.map_or(within, |ttl| within.min(ttl / 2)))
     }
 
     /// The reply that comes `within` that time, and the answer that brings it.
@@ -709,6 +713,7 @@ mod tests {
     use core::time::Duration;
 
     use bytes::Bytes;
+    use rstest::rstest;
     use teatro::runtime::Fingerprint;
     use teatro::system::Frame;
     use teatro::system::Header;
@@ -717,6 +722,7 @@ mod tests {
     use tonic::Request;
     use tonic::Status;
 
+    use super::Answers;
     use super::Gate;
     use super::declined;
     use super::open;
@@ -764,25 +770,35 @@ mod tests {
         insta::assert_snapshot!(refusals.concat());
     }
 
-    /// The gate lets a frame through as its sender wrote it, the trace context
-    /// in the metadata of its request included.
-    #[test]
-    fn frames_pass_the_gate_whole() {
-        let gate = Gate {
-            incarnation: 5,
-            #[cfg(feature = "tls")]
-            certified: false,
+    /// The caller's link gives up on an answer as the call's time to live ends,
+    /// so the server answers well before.
+    #[rstest]
+    #[case::no_time_to_live(Kind::Call(4), None, Some(20))]
+    #[case::a_long_one(Kind::Call(4), Some(1_000), Some(20))]
+    #[case::a_short_one(Kind::Call(4), Some(10), Some(5))]
+    #[case::none_left(Kind::Call(4), Some(0), Some(0))]
+    #[case::no_call(Kind::Send, Some(1_000), None)]
+    fn answers_wait_half_the_time_to_live_at_most(
+        #[case] kind: Kind,
+        #[case] ttl: Option<u64>,
+        #[case] waits: Option<u64>,
+    ) {
+        let answers = Answers {
+            within: Some(Duration::from_millis(20)),
+            max_message: 1,
         };
-        let from = Peer {
-            endpoint: "http://peer.test:1".to_owned(),
-            incarnation: 1,
-        };
-        let sent = Frame {
+        let mut frame = frame(kind);
+        frame.header.ttl = ttl.map(Duration::from_millis);
+        assert_eq!(answers.wait(&frame), waits.map(Duration::from_millis));
+    }
+
+    fn frame(kind: Kind) -> Frame<Bytes, Peer> {
+        Frame {
             header: Header {
                 interface: Fingerprint::from(1),
                 version: 2,
                 message: Fingerprint::from(3),
-                kind: Kind::Call(4),
+                kind,
                 ttl: None,
                 waits: None,
                 leave: None,
@@ -796,7 +812,23 @@ mod tests {
             continuation: None,
             peer: None,
             id: None,
+        }
+    }
+
+    /// The gate lets a frame through as its sender wrote it, the trace context
+    /// in the metadata of its request included.
+    #[test]
+    fn frames_pass_the_gate_whole() {
+        let gate = Gate {
+            incarnation: 5,
+            #[cfg(feature = "tls")]
+            certified: false,
         };
+        let from = Peer {
+            endpoint: "http://peer.test:1".to_owned(),
+            incarnation: 1,
+        };
+        let sent = frame(Kind::Call(4));
         assert!(sent.header.trace.is_some());
         let request = wire::request(sent.clone(), from.clone(), gate.incarnation);
         assert_eq!(open(request, gate).unwrap(), (from, sent));
