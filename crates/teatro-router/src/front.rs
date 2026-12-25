@@ -5,7 +5,7 @@
 //! [`Inbound`] with the peer's
 //! [`Credentials`](crate::authenticate::Credentials), and writes the
 //! [`Answer`] back. `teatro-router-tonic` (gRPC, peers known by client
-//! certificates) and `teatro-router-http` (HTTP, bearer tokens) are fronts.
+//! certificates) and `teatro-router-axum` (HTTP, bearer tokens) are fronts.
 //!
 //! # Handing over a frame
 //!

@@ -38,8 +38,8 @@
 //! use teatro_router::border::RouterConfig;
 //! use teatro_router::border::SessionsApi;
 //! use teatro_router::part::Sessions;
-//! use teatro_router_http::HttpConfig;
-//! use teatro_router_http::front;
+//! use teatro_router_axum::HttpConfig;
+//! use teatro_router_axum::front;
 //! use teatro_router_token::GrantTable;
 //! use teatro_router_token::TokenAuthenticator;
 //! use teatro_router_token::TokenAuthenticatorConfig;

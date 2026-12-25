@@ -1,5 +1,5 @@
 [package]
-name = "teatro-router-http"
+name = "teatro-router-axum"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -7,9 +7,9 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 readme = "README.md"
-keywords = ["actor", "grain", "router", "http"]
+keywords = ["actor", "grain", "router", "axum"]
 categories = ["web-programming::http-server", "authentication"]
-description = "The HTTP front-end of teatro-router, which terminates bearer tokens."
+description = "The HTTP front-end of teatro-router, on axum, which terminates bearer tokens."
 
 [package.metadata.docs.rs]
 all-features = true

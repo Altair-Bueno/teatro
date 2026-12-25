@@ -6,7 +6,7 @@
 //! factory. A silo outside needs nothing but a
 //! [`TonicLink`](teatro_tonic::TonicLink) with a certificate, and a directory
 //! that names this border for the grains it may reach. It calls and sends as
-//! to any silo. For programs that are not silos, use `teatro-router-http`.
+//! to any silo. For programs that are not silos, use `teatro-router-axum`.
 //!
 //! # Opening the border
 //!

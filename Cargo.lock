@@ -4523,6 +4523,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "teatro-router-axum"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bon",
+ "hex",
+ "jsonwebtoken",
+ "serde",
+ "serde_json",
+ "sha2",
+ "teatro",
+ "teatro-postcard",
+ "teatro-router",
+ "teatro-router-fixtures",
+ "teatro-router-token",
+ "teatro-silo",
+ "teatro-tokio",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "teatro-router-certificate"
 version = "0.1.0"
 dependencies = [
@@ -4560,28 +4582,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "teatro-router-http"
-version = "0.1.0"
-dependencies = [
- "axum",
- "bon",
- "hex",
- "jsonwebtoken",
- "serde",
- "serde_json",
- "sha2",
- "teatro",
- "teatro-postcard",
- "teatro-router",
- "teatro-router-fixtures",
- "teatro-router-token",
- "teatro-silo",
- "teatro-tokio",
- "tokio",
- "tower",
-]
-
-[[package]]
 name = "teatro-router-token"
 version = "0.1.0"
 dependencies = [
@@ -4609,9 +4609,9 @@ dependencies = [
  "teatro-fixtures",
  "teatro-postcard",
  "teatro-router",
+ "teatro-router-axum",
  "teatro-router-certificate",
  "teatro-router-fixtures",
- "teatro-router-http",
  "teatro-silo",
  "teatro-tokio",
  "teatro-tonic",

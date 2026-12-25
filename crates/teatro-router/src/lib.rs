@@ -97,7 +97,7 @@
 //! ```
 //!
 //! The border then waits for a front, which speaks a protocol with peers, to
-//! hand it frames: `teatro-router-tonic` serves gRPC, `teatro-router-http`
+//! hand it frames: `teatro-router-tonic` serves gRPC, `teatro-router-axum`
 //! serves HTTP.
 //!
 //! # Modules

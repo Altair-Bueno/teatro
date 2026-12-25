@@ -86,7 +86,7 @@ impl Credentials {
     ///
     /// Never for one read over plain HTTP, nor from TLS early data. Whatever
     /// terminates TLS must refuse early data, or mark such requests with an
-    /// `Early-Data` header for the front to refuse, as `teatro-router-http`
+    /// `Early-Data` header for the front to refuse, as `teatro-router-axum`
     /// does.
     #[must_use]
     pub const fn bearer(token: Vec<u8>) -> Self {

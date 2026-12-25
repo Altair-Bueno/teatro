@@ -143,7 +143,7 @@ To serve peers you do not trust:
 | Crate                                                                    | What it is for                                                     |
 | ------------------------------------------------------------------------ | ------------------------------------------------------------------ |
 | [teatro-router](crates/teatro-router/src/lib.rs)                         | The border of a cluster: authentication, authorization and exports |
-| [teatro-router-http](crates/teatro-router-http/src/lib.rs)               | Calls over HTTP with a bearer token                                |
+| [teatro-router-axum](crates/teatro-router-axum/src/lib.rs)               | Calls over HTTP with a bearer token                                |
 | [teatro-router-tonic](crates/teatro-router-tonic/src/lib.rs)             | Calls from silos outside, over mutual TLS                          |
 | [teatro-router-token](crates/teatro-router-token/src/lib.rs)             | Authentication by JSON Web Token                                   |
 | [teatro-router-certificate](crates/teatro-router-certificate/src/lib.rs) | Authentication by client certificate                               |

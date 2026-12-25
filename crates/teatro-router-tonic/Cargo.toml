@@ -26,9 +26,9 @@ sha2 = { workspace = true }
 teatro = { path = "../teatro", features = ["serde"] }
 teatro-fixtures = { workspace = true }
 teatro-postcard = { path = "../teatro-postcard" }
+teatro-router-axum = { path = "../teatro-router-axum" }
 teatro-router-certificate = { path = "../teatro-router-certificate" }
 teatro-router-fixtures = { workspace = true }
-teatro-router-http = { path = "../teatro-router-http" }
 teatro-tokio = { path = "../teatro-tokio" }
 serde = { workspace = true }
 tokio = { workspace = true, features = [
