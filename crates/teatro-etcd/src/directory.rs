@@ -29,12 +29,10 @@ use futures_util::future::join;
 use teatro::Anywhere;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::runtime::Decode;
 use teatro::runtime::Encode;
 use teatro::runtime::Fingerprint;
@@ -522,7 +520,7 @@ enum Phase {
 ///
 /// Peers of type `P` are written with the codec `C`; keys of type `B` are the
 /// cluster's encoded grain keys.
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 #[dispatch(reads(Renew, Advertise<B>))]
 pub struct EtcdDirectory<B, P, C> {
     phase: Phase,
@@ -1098,33 +1096,21 @@ impl<B: 'static, P: 'static, C: 'static> Pinned for EtcdDirectory<B, P, C> {}
 
 duplicate! {
     [
-        query_trait maybe_send message reply body;
-        [LocalQuery] [] [Renew] [Result<Term, Superseded>] [
+        message reply body;
+        [Renew] [Result<Term, Superseded>] [
             let Renew { lease: _ } = msg;
             let renewal = self.joined().map(|()| self.renew());
             async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
         ];
-        [LocalQuery] [] [Advertise<B>] [()] [
+        [Advertise<B>] [()] [
             let advertised = self.joined().map(|()| self.advertise(msg));
             async move { advertised?.await }
         ];
-        [LocalQuery] [] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
-        [LocalQuery] [] [Release<B>] [()] [self.release(msg)];
-        [LocalQuery] [] [Locate<B, P>] [Located<P>] [self.locate(msg)];
-        [Query] [+ Send] [Renew] [Result<Term, Superseded>] [
-            let Renew { lease: _ } = msg;
-            let renewal = self.joined().map(|()| self.renew());
-            async move { renewal?.await.map_err(|_unconfirmed| NoReply) }
-        ];
-        [Query] [+ Send] [Advertise<B>] [()] [
-            let advertised = self.joined().map(|()| self.advertise(msg));
-            async move { advertised?.await }
-        ];
-        [Query] [+ Send] [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
-        [Query] [+ Send] [Release<B>] [()] [self.release(msg)];
-        [Query] [+ Send] [Locate<B, P>] [Located<P>] [self.locate(msg)];
+        [Claim<B, P>] [Result<(), Claimed<P>>] [self.claim(msg)];
+        [Release<B>] [()] [self.release(msg)];
+        [Locate<B, P>] [Located<P>] [self.locate(msg)];
     ]
-    impl<B, P, C, X> query_trait<message, X> for EtcdDirectory<B, P, C>
+    impl<B, P, C, X> LocalQuery<message, X> for EtcdDirectory<B, P, C>
     where
         B: AsRef<[u8]> + Send + Sync + 'static,
         P: Send + Sync + 'static,
@@ -1134,33 +1120,22 @@ duplicate! {
             &self,
             msg: message,
             _: &mut X,
-        ) -> impl Future<Output = Result<reply, NoReply>> maybe_send {
+        ) -> impl Future<Output = Result<reply, NoReply>> {
             body
         }
     }
 }
 
-duplicate! {
-    [
-        handle_trait maybe_send;
-        [LocalHandle] [];
-        [Handle] [+ Send];
-    ]
-    impl<B, P, C, X> handle_trait<Leave, X> for EtcdDirectory<B, P, C>
-    where
-        B: Send + Sync + 'static,
-        P: Send + Sync + 'static,
-        C: Send + Sync + 'static,
-    {
-        fn handle(
-            &mut self,
-            Leave: Leave,
-            _: &mut X,
-        ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
-            self.phase = Phase::Left;
-            let left = self.leave();
-            async move { left.await.map_err(|_unconfirmed| NoReply) }
-        }
+impl<B, P, C, X> LocalHandle<Leave, X> for EtcdDirectory<B, P, C>
+where
+    B: Send + Sync + 'static,
+    P: Send + Sync + 'static,
+    C: Send + Sync + 'static,
+{
+    fn handle(&mut self, Leave: Leave, _: &mut X) -> impl Future<Output = Result<(), NoReply>> {
+        self.phase = Phase::Left;
+        let left = self.leave();
+        async move { left.await.map_err(|_unconfirmed| NoReply) }
     }
 }
 

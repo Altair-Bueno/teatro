@@ -17,18 +17,19 @@ use teatro::Accepts;
 use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
-use teatro::Handle;
+use teatro::LocalDispatch;
+use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::runtime::Decodes;
 use teatro::system::Delivery;
 use teatro::system::DirectoryApi;
+use teatro::system::LocalSubscriptions;
 use teatro::system::Presence;
 use teatro::system::Receive;
 use teatro::system::Silos;
@@ -36,7 +37,6 @@ use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro::system::StreamApi;
 use teatro::system::SubscribersApi;
-use teatro::system::Subscriptions;
 use teatro::system::TopicApi;
 use teatro_conformance::KitFrames;
 use teatro_conformance::KitLink;
@@ -107,7 +107,7 @@ impl Delivery<Peers> for Seen {
     type Context = ();
 }
 
-#[derive(Debug, Default, Clone, Dispatch)]
+#[derive(Debug, Default, Clone, LocalDispatch)]
 struct Watcher {
     seen: Vec<Presence<KitPeer>>,
 }
@@ -119,21 +119,21 @@ impl Grain for Watcher {
 
 impl teatro::Virtual for Watcher {}
 
-impl Handle<Watch, Cx<Pool, WatcherApi>> for Watcher {
+impl LocalHandle<Watch, Cx<Pool, WatcherApi>> for Watcher {
     async fn handle(&mut self, _: Watch, cx: &mut Cx<Pool, WatcherApi>) -> Result<bool, NoReply> {
         let me = cx.id().clone();
         let subscribed =
-            Subscriptions::<Peers, WatcherApi, Seen>::subscribe(cx, &(), &me, ()).await;
+            LocalSubscriptions::<Peers, WatcherApi, Seen>::subscribe(cx, &(), &me, ()).await;
         Ok(subscribed.is_ok())
     }
 }
 
-impl Handle<Seen, Cx<Pool, WatcherApi>> for Watcher {
+impl LocalHandle<Seen, Cx<Pool, WatcherApi>> for Watcher {
     fn handle(
         &mut self,
         Seen { presence }: Seen,
         _: &mut Cx<Pool, WatcherApi>,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         let handled = self
             .seen
             .iter()
@@ -145,12 +145,12 @@ impl Handle<Seen, Cx<Pool, WatcherApi>> for Watcher {
     }
 }
 
-impl Query<Logged, Cx<Pool, WatcherApi>> for Watcher {
+impl LocalQuery<Logged, Cx<Pool, WatcherApi>> for Watcher {
     fn query(
         &self,
         _: Logged,
         _: &mut Cx<Pool, WatcherApi>,
-    ) -> impl Future<Output = Result<Vec<Presence<KitPeer>>, NoReply>> + Send {
+    ) -> impl Future<Output = Result<Vec<Presence<KitPeer>>, NoReply>> {
         ready(Ok(self.seen.clone()))
     }
 }

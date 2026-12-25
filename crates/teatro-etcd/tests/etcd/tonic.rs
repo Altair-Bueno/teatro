@@ -8,7 +8,6 @@ use core::net::SocketAddr;
 use core::time::Duration;
 
 use bytes::Bytes;
-use duplicate::duplicate_item;
 use rstest::rstest;
 use serde::Deserialize;
 use serde::Serialize;
@@ -17,10 +16,8 @@ use teatro::Accepts;
 use teatro::Activated;
 use teatro::Anywhere;
 use teatro::CallError;
-use teatro::Dispatch;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
 use teatro::LocalDispatch;
@@ -28,7 +25,6 @@ use teatro::LocalHandle;
 use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
@@ -87,7 +83,7 @@ trait TallyApi {
     fn read() -> (u32, u32);
 }
 
-#[derive(Debug, Default, Clone, Dispatch, LocalDispatch, Interfaces)]
+#[derive(Debug, Default, Clone, LocalDispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 struct Tally {
     count: u32,
@@ -101,8 +97,7 @@ impl Grain for Tally {
 
 impl Virtual for Tally {}
 
-#[duplicate_item(Handler; [Handle]; [LocalHandle])]
-impl<C: Send> Handler<Bump, C> for Tally {
+impl<C> LocalHandle<Bump, C> for Tally {
     fn handle(
         &mut self,
         Bump { by }: Bump,
@@ -113,16 +108,14 @@ impl<C: Send> Handler<Bump, C> for Tally {
     }
 }
 
-#[duplicate_item(Handler; [Handle]; [LocalHandle])]
-impl<C: Send> Handler<Activated, C> for Tally {
+impl<C> LocalHandle<Activated, C> for Tally {
     fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.activations += 1;
         ready(Ok(()))
     }
 }
 
-#[duplicate_item(Reads; [Query]; [LocalQuery])]
-impl<C: Send> Reads<Read, C> for Tally {
+impl<C> LocalQuery<Read, C> for Tally {
     fn query(&self, _: Read, _: &mut C) -> impl Future<Output = Result<(u32, u32), NoReply>> {
         ready(Ok((self.count, self.activations)))
     }

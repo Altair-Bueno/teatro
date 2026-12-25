@@ -11,7 +11,6 @@ use core::time::Duration;
 use std::process::Stdio;
 use std::time::Instant;
 
-use duplicate::duplicate;
 use rstest::rstest;
 use serde::Deserialize;
 use serde::Serialize;
@@ -22,14 +21,13 @@ use teatro::Anywhere;
 use teatro::CallError;
 use teatro::Grain;
 use teatro::GrainId;
-use teatro::Handle;
 use teatro::Interfaces;
 use teatro::LifecycleApi;
 use teatro::LocalHandle;
+use teatro::LocalQuery;
 use teatro::Message;
 use teatro::NoReply;
 use teatro::Pinned;
-use teatro::Query;
 use teatro::Refusal;
 use teatro::Virtual;
 use teatro::runtime::Decodes;
@@ -101,7 +99,7 @@ trait TallyApi {
     fn read() -> (u32, u32);
 }
 
-#[derive(Debug, Default, Clone, teatro::Dispatch, Interfaces)]
+#[derive(Debug, Default, Clone, teatro::LocalDispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
 struct Tally {
     count: u32,
@@ -115,34 +113,26 @@ impl Grain for Tally {
 
 impl Virtual for Tally {}
 
-impl<C: Send> Handle<Bump, C> for Tally {
+impl<C> LocalHandle<Bump, C> for Tally {
     fn handle(
         &mut self,
         Bump { by }: Bump,
         _: &mut C,
-    ) -> impl Future<Output = Result<u32, NoReply>> + Send {
+    ) -> impl Future<Output = Result<u32, NoReply>> {
         self.count += by;
         ready(Ok(self.count))
     }
 }
 
-impl<C: Send> Handle<Activated, C> for Tally {
-    fn handle(
-        &mut self,
-        _: Activated,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> + Send {
+impl<C> LocalHandle<Activated, C> for Tally {
+    fn handle(&mut self, _: Activated, _: &mut C) -> impl Future<Output = Result<(), NoReply>> {
         self.activations += 1;
         ready(Ok(()))
     }
 }
 
-impl<C: Send> Query<Read, C> for Tally {
-    fn query(
-        &self,
-        _: Read,
-        _: &mut C,
-    ) -> impl Future<Output = Result<(u32, u32), NoReply>> + Send {
+impl<C> LocalQuery<Read, C> for Tally {
+    fn query(&self, _: Read, _: &mut C) -> impl Future<Output = Result<(u32, u32), NoReply>> {
         ready(Ok((self.count, self.activations)))
     }
 }
@@ -156,7 +146,7 @@ type Gated = <TokioChannels as Channels>::Receiver<NoReply>;
 /// The silo's stream of silo presence, handing every item to the test once
 /// its gate lets it: every error sent through the gate fails one item, and
 /// the rest pass once it closes.
-#[derive(teatro::LocalDispatch, teatro::Dispatch)]
+#[derive(teatro::LocalDispatch)]
 #[dispatch(writes)]
 struct Watcher {
     seen: Seen,
@@ -170,18 +160,12 @@ impl Grain for Watcher {
 
 impl Pinned for Watcher {}
 
-duplicate! {
-[
-    handle_trait maybe_send;
-    [LocalHandle] [];
-    [Handle] [+ Send];
-]
-impl<C> handle_trait<Publish<Silos<KitPeer>>, C> for Watcher {
+impl<C> LocalHandle<Publish<Silos<KitPeer>>, C> for Watcher {
     fn handle(
         &mut self,
         Publish(presence): Publish<Silos<KitPeer>>,
         _: &mut C,
-    ) -> impl Future<Output = Result<(), NoReply>> maybe_send {
+    ) -> impl Future<Output = Result<(), NoReply>> {
         let Self { seen, gated } = self;
         async move {
             if let Some(failure) = poll_fn(|cx| TokioChannels::poll_recv(gated, cx)).await {
@@ -191,7 +175,7 @@ impl<C> handle_trait<Publish<Silos<KitPeer>>, C> for Watcher {
             Ok(())
         }
     }
-}}
+}
 
 /// A silo joining or leaving, whatever revision it came with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
