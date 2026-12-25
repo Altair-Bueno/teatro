@@ -1,22 +1,29 @@
 //! The sleeps of the binding, which the task driving a silo keeps.
 
+#![expect(clippy::unwrap_used, reason = "the other end outlives its user")]
+
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::task::Wake;
 use core::future::Future;
 use core::future::poll_fn;
 use core::future::ready;
+use core::pin::Pin;
 use core::pin::pin;
 use core::task::Context;
+use core::task::Waker;
 use core::time::Duration;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::Sender;
 
+use embassy_time::Timer;
 use futures_util::future::Either;
 use futures_util::future::join_all;
 use futures_util::future::select;
 use futures_util::task::ArcWake;
 use futures_util::task::waker;
+use send_wrapper::SendWrapper;
 use teatro_embassy::Embassy;
 use teatro_embassy::EmbassyChannels;
 use teatro_embassy::drive;
@@ -26,8 +33,8 @@ use teatro_silo::Channels as _;
 
 use crate::clock;
 use crate::pool;
+use crate::waiting::wakes;
 
-/// The driving task takes in four sleeps at a time.
 type Small = Embassy<4, 4>;
 
 const SHORT: Duration = Duration::from_millis(5);
@@ -167,19 +174,188 @@ fn a_sleep_earlier_than_those_waiting_ends_first() {
     });
 }
 
-/// Far more sleeps than the driving task takes in at a time. It is polled
-/// at most twice for each time it takes in as many as it has room for: to
-/// do so, and once more for what woke it meanwhile.
+/// Far more sleeps than the queue of tasks holds, all asking before the
+/// driving task runs again. It is polled as it starts, once to take them in,
+/// once when they are due, and once when the binding is dropped.
 #[test]
-fn sleeps_that_found_no_room_to_ask_all_end() {
-    const MANY: usize = 400;
-    const ROOM: usize = 4;
-    let driven = run(|binding: Embassy<4, ROOM>| async move {
-        join_all((0..MANY).map(|_| binding.sleep(SHORT))).await;
+fn the_driving_task_takes_in_all_sleeps_at_once_and_waits_until_they_are_due() {
+    let driven = run(|binding: Small| async move {
+        join_all((0..400).map(|_| binding.sleep(SHORT))).await;
         assert_eq!(binding.now(), SHORT);
     });
-    let bound = 2 * MANY / ROOM;
-    assert!(driven <= bound, "their driver was polled {driven} times");
+    assert_eq!(driven, 4, "how often the driving task was polled");
+}
+
+/// More sleeps than the queue of tasks holds, whose owner does not go on
+/// polling them, neither while they wait nor once they are due.
+#[test]
+fn sleeps_that_nobody_polls_hold_up_no_others() {
+    run(|binding: Small| async move {
+        let mut kept: Vec<_> = (0..20).map(|_| Box::pin(binding.sleep(SHORT))).collect();
+        let _forgets: Vec<_> = kept.iter_mut().map(poll_elsewhere).collect();
+        for slept in 1..=3 {
+            let end = Timer::after_millis(100);
+            let _either = select(pin!(binding.sleep(SHORT)), end).await;
+            assert_eq!(binding.now(), SHORT * slept, "a sleep was held up");
+        }
+    });
+}
+
+/// Runs a closure whenever it is woken, as an executor that runs its tasks
+/// inside `wake` does.
+struct OnWake(SendWrapper<Box<dyn Fn()>>);
+
+impl Wake for OnWake {
+    fn wake(self: Arc<Self>) {
+        (self.0)();
+    }
+}
+
+/// Runs a closure when its last waker is dropped, as an executor that drops a
+/// task with its waker does.
+struct OnDrop(Option<SendWrapper<Box<dyn FnOnce()>>>);
+
+impl ArcWake for OnDrop {
+    fn wake_by_ref(_: &Arc<Self>) {}
+}
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        if let Some(run) = self.0.take() {
+            run.take()();
+        }
+    }
+}
+
+fn poll_once(future: &mut Pin<Box<impl Future>>, waker: &Waker) {
+    let polled = future.as_mut().poll(&mut Context::from_waker(waker));
+    assert!(polled.is_pending());
+}
+
+/// Moves the clock by [`SHORT`].
+fn pass_short() {
+    for _ in 0..5 {
+        clock::advance();
+    }
+}
+
+/// A sleep of twice [`SHORT`] that asks when the closure runs, and what is told
+/// once it is woken. It is kept until the closure is dropped.
+fn asks_later(binding: &Small) -> (impl Fn() + 'static, Receiver<()>) {
+    let (tally, woken) = wakes();
+    let waker = Waker::from(tally);
+    let (keep, kept) = mpsc::channel();
+    keep.send(Box::pin(binding.sleep(SHORT * 2))).unwrap();
+    let ask = move || {
+        let mut sleep = kept.try_recv().unwrap();
+        poll_once(&mut sleep, &waker);
+        keep.send(sleep).unwrap();
+    };
+    (ask, woken)
+}
+
+#[test]
+fn a_sleep_that_asks_while_another_is_woken_wakes_the_driving_task() {
+    let (binding, tasks) = Small::new();
+    let mut driving = Box::pin(drive(tasks));
+    let (tally, turns) = wakes();
+    let driver = Waker::from(tally);
+    let (ask, woken) = asks_later(&binding);
+    let mut first = Box::pin(binding.sleep(SHORT));
+    let asking = Waker::from(Arc::new(OnWake(SendWrapper::new(Box::new(ask)))));
+    poll_once(&mut first, &asking);
+    poll_once(&mut driving, &driver);
+    pass_short();
+    assert_eq!(turns.try_iter().count(), 1, "the first is due");
+
+    poll_once(&mut driving, &driver);
+    assert_eq!(turns.try_iter().count(), 1, "the second asked meanwhile");
+    poll_once(&mut driving, &driver);
+    pass_short();
+    poll_once(&mut driving, &driver);
+    assert_eq!(woken.try_iter().count(), 1);
+}
+
+/// It asks as the waker of a dropped sleep is forgotten, which the driving task
+/// does while it takes in others.
+#[test]
+fn a_sleep_that_asks_while_others_are_taken_in_wakes_the_driving_task() {
+    let (binding, tasks) = Small::new();
+    let mut driving = Box::pin(drive(tasks));
+    let (tally, turns) = wakes();
+    let driver = Waker::from(tally);
+    let (ask, woken) = asks_later(&binding);
+    let (asked, asks) = mpsc::channel();
+    let ask = move || {
+        ask();
+        // Keeps the sleep.
+        asked.send(ask).unwrap();
+    };
+    let asking = waker(Arc::new(OnDrop(Some(SendWrapper::new(Box::new(ask))))));
+    let mut kept: Vec<_> = (0..3).map(|_| Box::pin(binding.sleep(LONG))).collect();
+    let (earliest, later) = kept.split_first_mut().unwrap();
+    poll_once(earliest, Waker::noop());
+    poll_once(&mut Box::pin(binding.sleep(LONG)), &asking);
+    drop(asking);
+    poll_once(&mut driving, &driver);
+    assert!(asks.try_recv().is_err(), "it is not forgotten yet");
+
+    for sleep in later {
+        poll_once(sleep, Waker::noop());
+    }
+    assert_eq!(turns.try_iter().count(), 1, "one wake for both");
+    poll_once(&mut driving, &driver);
+    let _kept = asks.try_recv().unwrap();
+    assert_eq!(turns.try_iter().count(), 1, "another asked meanwhile");
+    poll_once(&mut driving, &driver);
+    pass_short();
+    pass_short();
+    poll_once(&mut driving, &driver);
+    assert_eq!(woken.try_iter().count(), 1);
+}
+
+#[test]
+fn a_driving_task_that_runs_inside_its_wake_takes_in_the_sleep_that_woke_it() {
+    let (binding, tasks) = Small::new();
+    let (tally, turns) = wakes();
+    let driver = Waker::from(tally);
+    let mut driving = Box::pin(drive(tasks));
+    let (keep, kept) = mpsc::channel();
+    let inside = keep.clone();
+    let run = move || {
+        // It may be woken as it runs.
+        let Ok(mut driving) = kept.try_recv() else {
+            return;
+        };
+        poll_once(&mut driving, &driver);
+        inside.send(driving).unwrap();
+    };
+    let inline = Waker::from(Arc::new(OnWake(SendWrapper::new(Box::new(run)))));
+    poll_once(&mut driving, &inline);
+    keep.send(driving).unwrap();
+
+    let (tally, woken) = wakes();
+    let mut sleep = Box::pin(binding.sleep(SHORT));
+    poll_once(&mut sleep, &Waker::from(tally));
+    pass_short();
+    assert_eq!(
+        turns.try_iter().count(),
+        1,
+        "it keeps the time of the sleep"
+    );
+    inline.wake_by_ref();
+    assert_eq!(woken.try_iter().count(), 1);
+}
+
+#[test]
+fn sleeps_that_asked_are_freed_with_the_tasks_and_later_ones_at_once() {
+    let (binding, tasks) = Small::new();
+    let asked = poll_elsewhere(binding.sleep(LONG));
+    assert!(asked.try_recv().is_err(), "it waits for the driving task");
+    drop(tasks);
+    assert_eq!(asked.try_recv(), Ok(()));
+    let late = poll_elsewhere(binding.sleep(LONG));
+    assert_eq!(late.try_recv(), Ok(()));
 }
 
 /// A sleep polled before the driving task first runs ends once it does.

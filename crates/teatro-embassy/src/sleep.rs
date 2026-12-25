@@ -8,8 +8,10 @@
 use alloc::collections::BTreeMap;
 use alloc::rc::Rc;
 use alloc::rc::Weak;
+use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
+use core::mem;
 use core::pin::Pin;
 use core::task::Context;
 use core::task::Poll;
@@ -17,13 +19,8 @@ use core::task::Waker;
 
 use embassy_time::Instant;
 use embassy_time::Timer;
-use teatro_silo::Capacity;
-use teatro_silo::Channels as _;
 
-use crate::EmbassyChannels;
-use crate::EmbassyReceiver;
-use crate::EmbassySender;
-use crate::channel::Place;
+use crate::lent::Lent;
 
 /// What a [`Sleep`] asks of the [`Sleepers`]: to wake `waker` at `at`,
 /// unless `awaited` is gone by then.
@@ -33,17 +30,42 @@ struct Asked {
     awaited: Weak<()>,
 }
 
+/// What the sleeps asked since the driving task last looked. They never wait
+/// for room, since one that is kept without being polled would hold the place
+/// that others need.
+#[derive(Default)]
+struct Asks {
+    asked: Vec<Asked>,
+    /// The driving task's, until the next sleep to ask wakes it. No channel
+    /// keeps it, as embassy's run it while they are borrowed, and it may poll
+    /// the driving task at once.
+    driver: Option<Waker>,
+}
+
 /// Makes the sleeps of one binding.
 #[derive(Clone)]
-pub(crate) struct Sleeps<const T: usize>(EmbassySender<Asked, T>);
+pub(crate) struct Sleeps(Weak<Lent<Asks>>);
 
-impl<const T: usize> Sleeps<T> {
-    pub(crate) fn until(&self, at: Instant) -> Sleep<T> {
+impl Sleeps {
+    pub(crate) fn until(&self, at: Instant) -> Sleep {
         Sleep {
             at,
-            place: self.0.place(),
             sleeps: self.clone(),
             asked: None,
+        }
+    }
+
+    /// Leaves `ask` to the driving task and wakes it, if there still is one.
+    fn ask(&self, ask: Asked) {
+        let Some(asks) = self.0.upgrade() else {
+            return;
+        };
+        let driver = asks.with(|asks| {
+            asks.asked.push(ask);
+            asks.driver.take()
+        });
+        if let Some(driver) = driver.flatten() {
+            driver.wake();
         }
     }
 }
@@ -51,17 +73,15 @@ impl<const T: usize> Sleeps<T> {
 /// Ends at an instant of embassy's clock, once the task running
 /// [`drive`](crate::drive) wakes it; see [Sleeping](crate#sleeping).
 #[must_use = "futures do nothing unless polled"]
-pub struct Sleep<const T: usize> {
+pub struct Sleep {
     at: Instant,
-    sleeps: Sleeps<T>,
-    /// Has it woken once there is room to ask, while it lives.
-    place: Place<Asked, T>,
+    sleeps: Sleeps,
     /// The waker the driving task was last given, and what tells it that
     /// this sleep still wants it woken.
     asked: Option<(Waker, Rc<()>)>,
 }
 
-impl<const T: usize> fmt::Debug for Sleep<T> {
+impl fmt::Debug for Sleep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Sleep")
             .field("at", &self.at)
@@ -69,16 +89,11 @@ impl<const T: usize> fmt::Debug for Sleep<T> {
     }
 }
 
-impl<const T: usize> Future for Sleep<T> {
+impl Future for Sleep {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let Self {
-            at,
-            sleeps,
-            place,
-            asked,
-        } = self.get_mut();
+        let Self { at, sleeps, asked } = self.get_mut();
         if *at <= Instant::now() {
             return Poll::Ready(());
         }
@@ -86,28 +101,22 @@ impl<const T: usize> Future for Sleep<T> {
         if last.is_some_and(|(waker, _)| waker.will_wake(cx.waker())) {
             return Poll::Pending;
         }
-        let room = sleeps.0.poll_reserve(place, cx);
-        let Poll::Ready(Some(room)) = room else {
-            return Poll::Pending;
-        };
         let awaited = Rc::new(());
-        EmbassyChannels::send(
-            room,
-            Asked {
-                at: *at,
-                waker: cx.waker().clone(),
-                awaited: Rc::downgrade(&awaited),
-            },
-        );
+        let ask = Asked {
+            at: *at,
+            waker: cx.waker().clone(),
+            awaited: Rc::downgrade(&awaited),
+        };
         *asked = Some((cx.waker().clone(), awaited));
+        sleeps.ask(ask);
         Poll::Pending
     }
 }
 
 /// Every sleep of a binding that waits, and the one embassy timer that
 /// waits for the earliest of them.
-pub(crate) struct Sleepers<const T: usize> {
-    asked: EmbassyReceiver<Asked, T>,
+pub(crate) struct Sleepers {
+    asks: Rc<Lent<Asks>>,
     /// By deadline, then in the order they asked.
     waiting: BTreeMap<(Instant, u64), (Waker, Weak<()>)>,
     next: u64,
@@ -116,24 +125,25 @@ pub(crate) struct Sleepers<const T: usize> {
     timer: Option<(Instant, Timer)>,
 }
 
-impl<const T: usize> Sleepers<T> {
-    pub(crate) fn new() -> (Sleeps<T>, Self) {
-        let (sleeps, asked) = EmbassyChannels::channel(Capacity::Unbounded);
+impl Sleepers {
+    pub(crate) fn new() -> (Sleeps, Self) {
+        let asks = Rc::new(Lent::new(Asks::default()));
+        let sleeps = Sleeps(Rc::downgrade(&asks));
         let sleepers = Self {
-            asked,
+            asks,
             waiting: BTreeMap::new(),
             next: 0,
             room: 0,
             timer: None,
         };
-        (Sleeps(sleeps), sleepers)
+        (sleeps, sleepers)
     }
 
     /// Takes in the sleeps that asked, wakes those that are due, and has
     /// `cx` woken by the next to ask or to be due.
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) {
         loop {
-            while let Poll::Ready(Some(asked)) = EmbassyChannels::poll_recv(&mut self.asked, cx) {
+            for asked in self.take_asked(cx) {
                 self.keep(asked);
             }
             let Some(earliest) = self.wake_due(Instant::now()) else {
@@ -151,6 +161,17 @@ impl<const T: usize> Sleepers<T> {
                 return;
             }
         }
+    }
+
+    /// Takes what was asked, and has `cx` woken by the next to ask, also when
+    /// that one does so before this turn is over.
+    fn take_asked(&self, cx: &Context<'_>) -> Vec<Asked> {
+        let waker = cx.waker().clone();
+        let taken = self.asks.with(|asks| {
+            let earlier = asks.driver.replace(waker);
+            (mem::take(&mut asks.asked), earlier)
+        });
+        taken.map_or_default(|(asked, _dropped_with_the_list_back)| asked)
     }
 
     /// Keeps a sleep, first forgetting the dropped ones if they may have

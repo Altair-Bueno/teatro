@@ -17,4 +17,6 @@ mod conformance {
     teatro_conformance::conformance_tests!(Harness, on_silo);
 
     teatro_conformance::conformance_tests!(Harness, queues);
+
+    teatro_conformance::fair_tests!(Harness);
 }

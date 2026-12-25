@@ -1,11 +1,6 @@
-#![expect(
-    clippy::redundant_pub_crate,
-    reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
-)]
-
+use alloc::collections::VecDeque;
 use alloc::rc::Rc;
 use alloc::rc::Weak;
-use alloc::vec::Vec;
 use core::cmp;
 use core::fmt;
 use core::future::Future;
@@ -21,6 +16,8 @@ use embassy_sync::channel::Channel;
 use embassy_sync::channel::TrySendError;
 use teatro_silo::Capacity;
 use teatro_silo::Channels;
+
+use crate::lent::Lent;
 
 /// [`Channels`] built on [`embassy_sync::channel::Channel`] with
 /// [`NoopRawMutex`]: single-threaded channels whose ends are neither `Send`
@@ -38,17 +35,20 @@ use teatro_silo::Channels;
 // queue is empty.
 //
 // Room is a second channel of `()` tokens, one per free slot, filled when the
-// channel is made. A permit is a token taken from it: the token goes back when
-// the receiver takes a value or when the permit is dropped unused, and a value
-// sent through the permit spends it.
+// channel is made. A permit is a token taken from it: the token is given back
+// when the receiver takes a value or when the permit is dropped unused, and a
+// value sent through the permit spends it.
 //
 // An embassy channel keeps a single waker, so senders waiting for room keep
 // theirs in a list, with one entry for each reservation that waits, not one
-// for each task. A reservation that is dropped takes its entry with it. A
-// token given back, closing and dropping the receiver take all the entries
-// and wake them: waking one would lose the room if that one had stopped
-// waiting. Those that find no room then queue again. The list is the only
-// value of a third channel, of one, in every channel.
+// for each task, in the order they came. A token given back goes to the first
+// of them, which leaves the list and is the only one woken, and to the token
+// channel when nobody waits. So while the channel is open, there are no free
+// tokens as long as somebody waits, and nobody can overtake. A reservation
+// that is dropped takes its entry with it, or gives back the token that it
+// got and did not use. Closing and dropping the receiver take all the entries
+// and wake them. The list is the only value of a third channel, of one, in
+// every channel.
 #[derive(Clone, Copy)]
 pub struct EmbassyChannels<const N: usize>;
 
@@ -65,38 +65,58 @@ struct Queue<T, const N: usize> {
     closed: Channel<NoopRawMutex, (), 1>,
     slots: Channel<NoopRawMutex, (), N>,
     /// Always holds its one value, except inside [`Queue::with_waiting`].
-    waiting: Channel<NoopRawMutex, Waiters, 1>,
+    waiting: Lent<Waiters>,
 }
 
-/// The senders waiting for room, each by the number of its reservation.
+/// The senders waiting for room, each by the number of its reservation. The
+/// numbers grow, so the entries are sorted by them.
 #[derive(Default)]
 struct Waiters {
-    entries: Vec<(u64, Waker)>,
+    entries: VecDeque<(u64, Waker)>,
     next: u64,
 }
 
 impl Waiters {
-    /// Has the entry `id` hold `waker`, giving `id` a number and adding the
-    /// entry where either is missing, and returns the waker not kept.
+    fn find(&self, id: u64) -> Option<usize> {
+        self.entries
+            .binary_search_by_key(&id, |(other, _)| *other)
+            .ok()
+    }
+
+    /// Has the entry `id` hold `waker`, adding one at the end of the line, and
+    /// its number to `id`, when that has none. Returns the waker not kept.
     fn queue(&mut self, id: &mut Option<u64>, waker: Waker) -> Option<Waker> {
-        let id = *id.get_or_insert_with(|| {
-            let id = self.next;
-            self.next = id.wrapping_add(1);
-            id
-        });
-        let Some((_, queued)) = self.entries.iter_mut().find(|(other, _)| *other == id) else {
-            self.entries.push((id, waker));
+        let Some(id) = *id else {
+            self.entries.push_back((self.next, waker));
+            *id = Some(self.next);
+            self.next += 1;
             return None;
         };
+        let at = self.find(id)?;
+        let (_, queued) = self.entries.get_mut(at)?;
         if queued.will_wake(&waker) {
             return Some(waker);
         }
         Some(mem::replace(queued, waker))
     }
 
+    fn pop(&mut self) -> Option<Waker> {
+        let (_, waker) = self.entries.pop_front()?;
+        self.free_if_empty();
+        Some(waker)
+    }
+
     fn remove(&mut self, id: u64) -> Option<Waker> {
-        let at = self.entries.iter().position(|(other, _)| *other == id)?;
-        Some(self.entries.remove(at).1)
+        let (_, waker) = self.entries.remove(self.find(id)?)?;
+        self.free_if_empty();
+        Some(waker)
+    }
+
+    /// A crowd that is gone leaves no memory behind.
+    fn free_if_empty(&mut self) {
+        if self.entries.is_empty() {
+            self.entries = VecDeque::new();
+        }
     }
 }
 
@@ -105,46 +125,70 @@ impl<T, const N: usize> Queue<T, N> {
         self.slots.len()
     }
 
+    /// Hands room to the reservation that waited longest and wakes it, or
+    /// keeps it free when none waits.
     fn give_back(&self) {
-        let _all_slots_free = self.slots.try_send(());
-        self.wake_waiting();
+        let first = self.waiting.with(|waiting| {
+            let first = waiting.pop();
+            if first.is_none() {
+                let _full_only_once_closed = self.slots.try_send(());
+            }
+            first
+        });
+        if let Some(waker) = first.flatten() {
+            waker.wake();
+        }
     }
 
-    /// Changes the list of the senders waiting for room.
-    ///
-    /// Cloning, waking and dropping a waker run foreign code, which may come
-    /// back here, so `change` does none of these: it hands out the wakers it
-    /// takes, for after the list is back.
-    fn with_waiting<R>(&self, change: impl FnOnce(&mut Waiters) -> R) -> Option<R> {
-        let mut waiting = self.waiting.try_receive().ok()?;
-        let changed = change(&mut waiting);
-        let _just_taken_from_there = self.waiting.try_send(waiting);
-        Some(changed)
-    }
-
-    /// Wakes every sender waiting for room. Those that queue meanwhile are
-    /// left for the next call.
-    fn wake_waiting(&self) {
-        let woken = self.with_waiting(|waiting| mem::take(&mut waiting.entries));
+    /// Wakes every sender waiting for room, for which the channel must be
+    /// closed: one that lost its entry in an open channel owns room.
+    fn end_waiting(&self) {
+        let woken = self.waiting.with(|waiting| mem::take(&mut waiting.entries));
         for (_, waker) in woken.into_iter().flatten() {
             waker.wake();
         }
     }
 }
 
-/// The entry of one reservation among the senders waiting for room, removed
-/// when dropped.
-pub(crate) struct Place<T, const N: usize> {
+/// The place in line of one reservation, given up when dropped, and with it
+/// the room that it was given and did not take.
+///
+/// - Without `id`, it is not in line.
+/// - With an `id` that has an entry among the waiting, it waits.
+/// - With one that has none, it was given room, which is neither free nor
+///   anybody else's, or the channel closed, and then room no longer matters.
+struct Place<T, const N: usize> {
     queue: Weak<Queue<T, N>>,
     id: Option<u64>,
 }
 
+impl<T, const N: usize> Place<T, N> {
+    /// Takes the room that this place was given, or room that is free if it is
+    /// not in line, in which it is no longer then. `queue` must be open.
+    fn take_room(&mut self, queue: &Queue<T, N>) -> bool {
+        let Some(id) = self.id else {
+            return queue.slots.try_receive().is_ok();
+        };
+        let given = queue.waiting.with(|waiting| waiting.find(id).is_none());
+        let given = given.unwrap_or_default();
+        if given {
+            self.id = None;
+        }
+        given
+    }
+}
+
 impl<T, const N: usize> Drop for Place<T, N> {
     fn drop(&mut self) {
-        if let Some(id) = self.id
-            && let Some(queue) = self.queue.upgrade()
-        {
-            let _dropped_with_the_list_back = queue.with_waiting(|waiting| waiting.remove(id));
+        let Some(id) = self.id else {
+            return;
+        };
+        let Some(queue) = self.queue.upgrade() else {
+            return;
+        };
+        let waited = queue.waiting.with(|waiting| waiting.remove(id));
+        if waited.is_some_and(|waker| waker.is_none()) {
+            queue.give_back();
         }
     }
 }
@@ -177,19 +221,19 @@ impl<T, const N: usize> Drop for Senders<T, N> {
 pub struct EmbassySender<T, const N: usize>(Rc<Senders<T, N>>);
 
 impl<T, const N: usize> EmbassySender<T, N> {
-    pub(crate) fn place(&self) -> Place<T, N> {
+    fn place(&self) -> Place<T, N> {
         Place {
             queue: Weak::clone(&self.0.queue),
             id: None,
         }
     }
 
-    /// Takes room, or has `cx` woken once there may be some, for as long as
-    /// `place` lives.
-    pub(crate) fn poll_reserve(
+    /// Takes room, or has `place` wait for some in line and what `waker` makes
+    /// woken once it was given some, which it then keeps for the next call.
+    fn poll_reserve(
         &self,
         place: &mut Place<T, N>,
-        cx: &Context<'_>,
+        waker: impl FnOnce() -> Waker,
     ) -> Poll<Option<EmbassyPermit<'_, T, N>>> {
         let permit = || {
             Poll::Ready(Some(EmbassyPermit {
@@ -200,21 +244,22 @@ impl<T, const N: usize> EmbassySender<T, N> {
         let Some(queue) = self.0.queue() else {
             return Poll::Ready(None);
         };
-        if queue.slots.try_receive().is_ok() {
+        if place.take_room(&queue) {
             return permit();
         }
-        let waker = cx.waker().clone();
-        // The clone may have given room back or closed the channel, so both
-        // are looked at again, with no foreign code from here until the
-        // entry is in the list.
+        let waker = waker();
+        // Cloning a waker may have given room back, to this place or to nobody,
+        // or closed the channel, so both are looked at again, with no foreign
+        // code from here until the entry is in the list.
         let Some(queue) = self.0.queue() else {
             return Poll::Ready(None);
         };
-        if queue.slots.try_receive().is_ok() {
+        if place.take_room(&queue) {
             return permit();
         }
-        let _dropped_with_the_list_back =
-            queue.with_waiting(|waiting| waiting.queue(&mut place.id, waker));
+        let _dropped_with_the_list_back = queue
+            .waiting
+            .with(|waiting| waiting.queue(&mut place.id, waker));
         Poll::Pending
     }
 }
@@ -235,7 +280,7 @@ impl<T, const N: usize> fmt::Debug for EmbassyReceiver<T, N> {
 impl<T, const N: usize> Drop for EmbassyReceiver<T, N> {
     fn drop(&mut self) {
         self.open = None;
-        self.queue.wake_waiting();
+        self.queue.end_waiting();
     }
 }
 
@@ -276,9 +321,8 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
             values: Channel::new(),
             closed: Channel::new(),
             slots: Channel::new(),
-            waiting: Channel::new(),
+            waiting: Lent::new(Waiters::default()),
         });
-        let _empty_until_now = queue.waiting.try_send(Waiters::default());
         for _ in 0..limit {
             let _within_capacity = queue.slots.try_send(());
         }
@@ -315,7 +359,7 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
         sender: &Self::Sender<T>,
     ) -> impl Future<Output = Option<Self::Permit<'_, T>>> {
         let mut place = sender.place();
-        poll_fn(move |cx| sender.poll_reserve(&mut place, cx))
+        poll_fn(move |cx| sender.poll_reserve(&mut place, || cx.waker().clone()))
     }
 
     fn try_reserve<T: 'static>(sender: &Self::Sender<T>) -> Option<Self::Permit<'_, T>> {
@@ -336,7 +380,7 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
 
     fn close<T: 'static>(receiver: &mut Self::Receiver<T>) {
         receiver.open = None;
-        receiver.queue.wake_waiting();
+        receiver.queue.end_waiting();
     }
 
     fn room<T: 'static>(sender: &Self::Sender<T>) -> Option<usize> {
@@ -367,5 +411,103 @@ impl<const N: usize> Channels for EmbassyChannels<N> {
             return Poll::Ready(Self::try_recv(receiver));
         }
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Three = EmbassyChannels<3>;
+
+    /// A channel of one that holds a value.
+    fn full() -> (EmbassySender<(), 3>, EmbassyReceiver<(), 3>) {
+        let (sender, receiver) = Three::channel(Capacity::ONE);
+        assert_eq!(Three::try_send(&sender, ()), Ok(()));
+        (sender, receiver)
+    }
+
+    fn waits(sender: &EmbassySender<(), 3>, place: &mut Place<(), 3>) -> bool {
+        sender
+            .poll_reserve(place, || Waker::noop().clone())
+            .is_pending()
+    }
+
+    /// Polls `place` with a waker whose clone runs `foreign`. Returns `Ready`
+    /// with whether there is a permit, which is dropped.
+    fn poll(
+        sender: &EmbassySender<(), 3>,
+        place: &mut Place<(), 3>,
+        foreign: impl FnOnce(),
+    ) -> Poll<bool> {
+        let polled = sender.poll_reserve(place, || {
+            foreign();
+            Waker::noop().clone()
+        });
+        polled.map(|permit| permit.is_some())
+    }
+
+    #[test]
+    fn a_new_reservation_takes_the_room_that_the_clone_of_its_waker_gives_back() {
+        let (sender, mut receiver) = full();
+        let mut place = sender.place();
+        assert_eq!(
+            poll(&sender, &mut place, || assert!(
+                Three::try_recv(&mut receiver).is_some()
+            )),
+            Poll::Ready(true)
+        );
+        assert_eq!(Three::room(&sender), Some(1));
+    }
+
+    #[test]
+    fn a_waiting_reservation_takes_the_room_that_the_clone_of_its_waker_gives_back() {
+        let (sender, mut receiver) = full();
+        let mut place = sender.place();
+        assert!(waits(&sender, &mut place));
+        assert_eq!(
+            poll(&sender, &mut place, || assert!(
+                Three::try_recv(&mut receiver).is_some()
+            )),
+            Poll::Ready(true)
+        );
+        assert_eq!(Three::room(&sender), Some(1));
+    }
+
+    #[test]
+    fn room_that_the_clone_of_a_waker_gives_back_goes_to_who_waited_longest() {
+        let (sender, mut receiver) = full();
+        let (mut first, mut second) = (sender.place(), sender.place());
+        assert!(waits(&sender, &mut first));
+        assert_eq!(
+            poll(&sender, &mut second, || assert!(
+                Three::try_recv(&mut receiver).is_some()
+            )),
+            Poll::Pending
+        );
+        assert!(!waits(&sender, &mut first));
+        assert!(!waits(&sender, &mut second), "the permit was dropped");
+    }
+
+    #[test]
+    fn a_reservation_ends_when_the_clone_of_its_waker_closes_the_channel() {
+        for waited in [false, true] {
+            let (sender, mut receiver) = full();
+            let mut place = sender.place();
+            assert!(!waited || waits(&sender, &mut place));
+            let closed = poll(&sender, &mut place, || Three::close(&mut receiver));
+            assert_eq!(closed, Poll::Ready(false), "waited: {waited}");
+        }
+    }
+
+    #[test]
+    fn a_reservation_ends_when_the_clone_of_its_waker_drops_the_receiver() {
+        for waited in [false, true] {
+            let (sender, receiver) = full();
+            let mut place = sender.place();
+            assert!(!waited || waits(&sender, &mut place));
+            let dropped = poll(&sender, &mut place, || drop(receiver));
+            assert_eq!(dropped, Poll::Ready(false), "waited: {waited}");
+        }
     }
 }

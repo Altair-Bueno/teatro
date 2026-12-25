@@ -180,9 +180,8 @@
 //!
 //! - Sleeps end only while [`drive`] runs. Those polled before it starts end
 //!   once it does, and none ends after its [`Tasks`] are dropped.
-//! - The driving task reads up to `T` sleeps, the second parameter of
-//!   [`Embassy`], each time it reads its queue, and makes room for more as it
-//!   does. More that start at once wait for that room.
+//! - No sleep waits for another: the driving task takes in all that started
+//!   since its last turn at once.
 //! - That one timer works with embassy's integrated timer queue if an embassy
 //!   task awaits [`drive`] directly.
 //!
@@ -208,9 +207,10 @@
 //! clock steers its sleeper over a channel of three.
 //!
 //! Senders that wait for room are listed on the heap, 16 bytes each on
-//! thumbv7em. `N` does not bound how many wait at once, and the list is
-//! allocated anew as they queue again after each wake. Freeing room while `n`
-//! wait costs in the order of `n` squared comparisons.
+//! thumbv7em. `N` does not bound how many wait at once. The list grows with
+//! them, and gives its memory back once nobody waits. Room goes to the sender
+//! that waited longest, and only that one is woken, so making room costs the
+//! same however many wait.
 //!
 //! Queues the silo configures as unbounded by default, such as activator
 //! and spawner mailboxes, therefore make senders wait once `N` are queued,
@@ -227,9 +227,8 @@
 //! which has at most `N` of them, to all grains together, wait at those grains'
 //! silos at a time, however many
 //! [`ClusterConfig::offers`](teatro_silo::ClusterConfig::offers) allows each.
-//! Embassy wakes all that wait for room in a channel, and the first to run
-//! takes it, so there is no line: senders on the silo that never pause can keep
-//! such a call from its turn until its time runs out.
+//! There they wait in one line with the senders on that silo, which cannot
+//! overtake them.
 //!
 //! The queue of tasks to start has a capacity of its own, `T`, the second
 //! parameter of [`Embassy`]. It must hold every task handed to the binding
@@ -249,6 +248,7 @@
 extern crate alloc;
 
 mod channel;
+mod lent;
 mod sleep;
 
 use core::fmt;
@@ -298,7 +298,7 @@ pub type EmbassyClock<const N: usize = CAPACITY> = teatro_silo::Clock<Local, Emb
 /// sleeps, for one embassy task to run with [`drive`].
 pub struct Tasks<const T: usize = TASK_CAPACITY> {
     activations: LocalTasks<EmbassyChannels<T>>,
-    sleepers: Sleepers<T>,
+    sleepers: Sleepers,
 }
 
 impl<const T: usize> fmt::Debug for Tasks<T> {
@@ -332,7 +332,7 @@ pub struct Embassy<const N: usize = CAPACITY, const T: usize = TASK_CAPACITY> {
     /// The time since the Unix epoch, and when it was that.
     epoch: Option<(Duration, Instant)>,
     driver: LocalDriver<EmbassyChannels<T>>,
-    sleeps: Sleeps<T>,
+    sleeps: Sleeps,
 }
 
 impl<const N: usize, const T: usize> fmt::Debug for Embassy<N, T> {
@@ -394,13 +394,13 @@ fn elapsed(then: Instant) -> Duration {
 
 impl<const N: usize, const T: usize> Binding for Embassy<N, T> {
     type Channels = EmbassyChannels<N>;
-    type Sleep = Sleep<T>;
+    type Sleep = Sleep;
 
     fn now(&self) -> Duration {
         elapsed(self.origin)
     }
 
-    fn sleep(&self, duration: Duration) -> Sleep<T> {
+    fn sleep(&self, duration: Duration) -> Sleep {
         self.sleeps.until(deadline(Instant::now(), duration))
     }
 

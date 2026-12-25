@@ -2,6 +2,10 @@
 //! their own.
 
 #![expect(clippy::unwrap_used, reason = "the other end outlives its user")]
+#![expect(
+    clippy::redundant_pub_crate,
+    reason = "rustc's unreachable_pub asks for pub(crate) on crate-internal items"
+)]
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -13,6 +17,7 @@ use core::future::poll_fn;
 use core::pin::Pin;
 use core::pin::pin;
 use core::task::Context;
+use core::task::Poll;
 use core::task::Waker;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
@@ -38,7 +43,7 @@ type Small = EmbassyChannels<3>;
 type Reservation = Pin<Box<dyn Future<Output = Option<EmbassyPermit<'static, usize, 3>>>>>;
 
 /// Reports every wake on a channel.
-struct Wakes(Sender<()>);
+pub(crate) struct Wakes(Sender<()>);
 
 impl Wake for Wakes {
     fn wake(self: Arc<Self>) {
@@ -46,7 +51,7 @@ impl Wake for Wakes {
     }
 }
 
-fn wakes() -> (Arc<Wakes>, Receiver<()>) {
+pub(crate) fn wakes() -> (Arc<Wakes>, Receiver<()>) {
     let (sender, receiver) = mpsc::channel();
     (Arc::new(Wakes(sender)), receiver)
 }
@@ -122,15 +127,66 @@ fn senders_on_a_full_channel_run_only_once_there_is_room() {
         }
         let waited = select(sending.next(), Timer::after_millis(50)).await;
         assert!(matches!(waited, Either::Right(_)), "there was no room");
-        assert_eq!(runs(&polled), [1; 4]);
+        assert_eq!(runs(&polled), [1, 1, 1, 0], "no place is for the last");
 
-        assert!(Small::try_recv(&mut receiver).is_some());
+        assert_eq!(Small::try_recv(&mut receiver), Some(3));
         assert_eq!(sending.next().await, Some(()));
-        assert_eq!(runs(&polled).iter().sum::<usize>(), 1);
-        let mut rest: Vec<_> = core::iter::from_fn(|| Small::try_recv(&mut receiver)).collect();
-        rest.sort_unstable();
-        assert_eq!(rest.len(), 3);
+        assert_eq!(runs(&polled), [0, 0, 0, 1]);
+        let rest: Vec<_> = core::iter::from_fn(|| Small::try_recv(&mut receiver)).collect();
+        assert_eq!(rest, [4, 5, 6]);
     });
+}
+
+/// Reports the number of the sender that it wakes.
+struct Numbered(usize, Sender<usize>);
+
+impl Wake for Numbered {
+    fn wake(self: Arc<Self>) {
+        let _gone = self.1.send(self.0);
+    }
+}
+
+/// Has `many` senders wait for room, each polled again only when woken, and
+/// receives until all have sent, while another tries to overtake them.
+/// Returns who was woken, in order.
+fn served(many: usize) -> Vec<usize> {
+    let (sender, mut receiver) = Small::channel::<usize>(Capacity::Unbounded);
+    let sender: &'static EmbassySender<_, 3> = Box::leak(Box::new(sender));
+    while Small::try_send(sender, many).is_ok() {}
+    let (report, heard) = mpsc::channel();
+    let mut waiting: Vec<_> = (0..many)
+        .map(|id| {
+            let waker = Waker::from(Arc::new(Numbered(id, report.clone())));
+            let mut reserving = reservation(sender);
+            assert!(waits(&mut reserving, &waker));
+            (reserving, waker)
+        })
+        .collect();
+    let mut served = Vec::new();
+    while Small::try_recv(&mut receiver).is_some() {
+        if served.len() < many {
+            assert_eq!(Small::try_send(sender, many), Err(many), "overtook");
+            assert!(Small::try_reserve(sender).is_none(), "overtook");
+        }
+        for id in heard.try_iter() {
+            served.push(id);
+            let (reserving, waker) = waiting.get_mut(id).unwrap();
+            let polled = reserving.as_mut().poll(&mut Context::from_waker(waker));
+            if let Poll::Ready(permit) = polled {
+                Small::send(permit.unwrap(), id);
+            }
+        }
+    }
+    served
+}
+
+#[test]
+fn each_place_wakes_only_the_sender_it_goes_to() {
+    for many in [100, 200, 400] {
+        let served = served(many);
+        assert_eq!(served.len(), many, "wakes for {many} senders");
+        assert!(served.into_iter().eq(0..many), "they are served in line");
+    }
 }
 
 #[test]
@@ -225,26 +281,54 @@ fn a_wake_that_drops_the_receiver_leaves_nobody_waiting() {
     assert!(!waits(&mut first, &waker));
 }
 
-/// What [`Inline`] did while it was woken.
-type Ran = (Reservation, SendWrapper<EmbassyPermit<'static, usize, 3>>);
+#[test]
+fn a_wake_that_drops_other_reservations_hands_their_room_on() {
+    let (sender, _receiver) = Small::channel::<usize>(Capacity::Unbounded);
+    let sender: &'static EmbassySender<_, 3> = Box::leak(Box::new(sender));
+    let mut permits: Vec<_> = core::iter::from_fn(|| Small::try_reserve(sender)).collect();
+    let (quiet, _woken) = wakes();
+    let quiet = Waker::from(quiet);
+    let (tally, woken) = wakes();
+    let tally = Waker::from(tally);
 
-/// Takes the room that woke it and polls another reservation at once, as an
-/// executor that runs tasks inside `wake` would.
+    let (mut given, mut waiting) = (reservation(sender), reservation(sender));
+    let (mut first, mut last) = (reservation(sender), reservation(sender));
+    assert!(waits(&mut given, &quiet));
+    drop(permits.pop());
+    // Holds one that was given room and one that waits behind it.
+    let mut drops = reservation(sender);
+    assert!(waits(&mut drops, &quiet));
+    assert!(waits(&mut waiting, &quiet));
+    assert!(waits(&mut drops, &holding((waiting, given))));
+    assert!(waits(&mut first, &tally));
+    assert!(waits(&mut last, &tally));
+
+    drop(permits.pop());
+    assert_eq!(woken.try_iter().count(), 1, "the room of the one given it");
+    assert!(waits(&mut last, &tally));
+    assert!(!waits(&mut first, &quiet));
+    assert_eq!(woken.try_iter().count(), 1, "the permit was dropped");
+    assert!(!waits(&mut last, &quiet));
+    assert!(!waits(&mut drops, &quiet));
+    drop(permits);
+    drop((first, last, drops));
+    assert_eq!(Small::room(sender), Some(3));
+}
+
+/// Polls another reservation at once, as an executor that runs tasks inside
+/// `wake` would.
 struct Inline {
-    sender: SendWrapper<&'static EmbassySender<usize, 3>>,
     other: SendWrapper<Reservation>,
     waker: Waker,
-    ran: Sender<SendWrapper<Ran>>,
+    ran: Sender<SendWrapper<Reservation>>,
 }
 
 impl Wake for Inline {
     fn wake(self: Arc<Self>) {
         let inline = Arc::into_inner(self).unwrap();
-        let permit = Small::try_reserve(inline.sender.take()).unwrap();
         let mut other = inline.other.take();
         assert!(waits(&mut other, &inline.waker));
-        let ran = (other, SendWrapper::new(permit));
-        inline.ran.send(SendWrapper::new(ran)).unwrap();
+        inline.ran.send(SendWrapper::new(other)).unwrap();
     }
 }
 
@@ -255,7 +339,6 @@ fn a_reservation_polled_inside_a_wake_waits_for_the_next_room() {
     let (tally, woken) = wakes();
     let (ran, inside) = mpsc::channel();
     let inline = Waker::from(Arc::new(Inline {
-        sender: SendWrapper::new(sender),
         other: SendWrapper::new(reservation(sender)),
         waker: Waker::from(tally),
         ran,
@@ -264,9 +347,9 @@ fn a_reservation_polled_inside_a_wake_waits_for_the_next_room() {
     assert!(waits(&mut first, &inline));
     drop(inline);
     drop(permit);
-    let (mut other, held) = inside.try_recv().unwrap().take();
-    assert_eq!(woken.try_iter().count(), 0, "there is no room yet");
-    drop(held.take());
+    let mut other = inside.try_recv().unwrap().take();
+    assert_eq!(woken.try_iter().count(), 0, "the room is for the first");
+    drop(first);
     assert_eq!(woken.try_iter().count(), 1, "the reservation was forgotten");
     let (tally, _woken) = wakes();
     assert!(!waits(&mut other, &Waker::from(tally)));
