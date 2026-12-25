@@ -13,6 +13,7 @@ Wanted by the owner, and done before items 31 and 179. Items 201 to 205 get one 
 - **205. References to grains are not used everywhere yet.** A handler bounded by the `Send` traits `Caller`, `Messenger` and `OnSilo` gets no reference, so calls inside such grains name the grain by id. After item 201, which merges the handler traits, they are to use references, and a test is to cover a grain that calls a grain by reference on a shared silo.
 - **212. The examples return futures where an `async fn` would do.** After item 201, which changes the same lines.
 - **217. Two silos on the cores of one chip have no link and no directory to use.** Wanted by the owner. The user brings the transport, such as rings in shared memory or a UART. To ship: a directory without messages or leases, where each interface belongs to one silo by configuration, and a link over a pair of rings for embassy, for which the user gives the memory and what wakes the other core. A UART link is described, not shipped.
+- **224. The shopping cart hashes passwords without a limit.** `web/account.rs` runs each hash on tokio's `spawn_blocking`, so nothing bounds how many run at once. `blocking` for a `Client`, or a small grain of the shop that hashes, should bound it.
 
 ## Delivery, drains and fences
 
@@ -70,6 +71,7 @@ Wanted by the owner, and done before items 31 and 179. Items 201 to 205 get one 
 - **222. Most examples end without a drain when something fails.** An error before the drain, such as a call without a reply or, in chat-room, input that cannot be read, leaves `main` through `?`. The silos of cloud-to-things drain first and then return the error, and the other examples are to do the same. Best with items 201 to 205, which change the same lines.
 
 - **190. The generated documentation is hard to find one's way in.** Reported by the owner. What `cargo doc` shows is to follow the documentation guide of the `effective-rust` skill and to read like that of tokio. Left: the old names that crate roots keep hidden are to go, and the lint and the check that keep the pages so are to be added. The design is [design/public-docs.md](design/public-docs.md).
+- **225. Simplifications held back, as open branches change the same lines.** After item 188: one helper that makes the activator of the models (`hired` in teatro-silo `activator/model.rs`, and `model/drains.rs` and `model/outcomes.rs`, whose `ended` and `over` are also the same function), and in `turn` of `delivery/place.rs`, which branches three times on `offered`, one tuple of rider, state and load. After item 202: `Backlog` in `backlog.rs` is to hold one `Sight` instead of its fields one by one.
 
 ## Native backends
 

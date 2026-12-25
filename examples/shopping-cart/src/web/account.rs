@@ -51,8 +51,9 @@ fn username(typed: &str) -> Option<String> {
 /// Run `work` on a thread that may block, as hashing takes long on purpose.
 /// Hashing and verifying both go through here.
 //
-// A capability of the silo with a limit on how much runs at once is to replace
-// this (item 206).
+// This is tokio's `spawn_blocking`, with no limit of its own on how much runs
+// at once: the silo's `blocking` belongs to the context of a grain, which a
+// web handler does not have.
 async fn hashing<T: Send + 'static>(
     work: impl FnOnce(&Argon2<'_>) -> password_hash::Result<T> + Send + 'static,
 ) -> Result<T, Box<dyn Error + Send + Sync>> {
