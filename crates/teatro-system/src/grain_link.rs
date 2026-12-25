@@ -65,7 +65,8 @@
 //!   be long after its lease ended. Messages that go to it by name meanwhile
 //!   are in doubt: they may have run and are not sent again. After each such
 //!   message, the sending silo asks the directory for that grain for as long as
-//!   it would remember a location.
+//!   it would remember a location, unless it knows one when it hears of the
+//!   doubt.
 //! - A message on its way while its grain moves can be in doubt, too.
 //! - A message to a grain that is not active goes to nobody first and then
 //!   takes the usual way, so the first messages of a sender may change order.

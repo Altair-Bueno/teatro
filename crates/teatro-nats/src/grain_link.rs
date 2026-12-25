@@ -194,6 +194,11 @@
 //! [joined](teatro_silo::shared::join) with its listener, the drain ends that
 //! one.
 //!
+//! To [stop](teatro_silo::lifecycle::Running::stop) the silo, drain it, end the
+//! subscriptions, and stop it after that. The stop drops the tasks that read
+//! them, so what the NATS client still held for one that was left would get no
+//! answer, and be in doubt.
+//!
 //! # What becomes of a frame
 //!
 //! As over a [`link`](crate::link#what-becomes-of-a-frame), every frame is a
@@ -221,6 +226,12 @@
 //!
 //! # What it costs
 //!
+//! - **Four messages for each call**: the call, its receipt, the reply as a
+//!   frame over the [`link`](crate::link), and its receipt. Over a link alone a
+//!   quick call takes two, as its [reply is in the
+//!   answer](crate::link#replies-in-the-answer). A silo that remembers where
+//!   the grain lives sends its next calls that way.
+//!
 //! Measured on two clustered NATS servers:
 //!
 //! - **A silo that hangs keeps its subscriptions** until its server notices.
@@ -230,6 +241,10 @@
 //!   of the server that lasted 242 s. [Set shorter pings](#pings) to end it
 //!   sooner. A silo that is killed closes its connection, which left 2 to 6
 //!   messages in doubt.
+//! - **A connection lost just as a grain ends** can leave its subscription
+//!   behind, as the NATS client then subscribes to it again and forgets it.
+//!   Until that silo next reconnects, messages for the grain that go there are
+//!   in doubt.
 //! - **A grain that moves** or ends while messages stream in from another NATS
 //!   server leaves 1.5 to 2.5 of them in doubt, as they were under way when its
 //!   silo unsubscribed. On one server it was about 3 in 100 moves that left
@@ -279,6 +294,10 @@
 //! publish: { allow: ["teatro.grain.*.*.till-1.*"] }
 //! subscribe: { allow: ["teatro.grain.0123456789abcdef.> holder"] }
 //! ```
+//!
+//! Grant this before a silo routes an interface over the link. A server that
+//! forbids a frame tells its sender nothing in the answer, so the frame is in
+//! doubt instead of going through the directory.
 //!
 //! - **The sender stays tied to its name**: a silo cannot send frames as
 //!   another, as over a link.
@@ -412,6 +431,8 @@ impl Subscriptions {
     ///
     /// Call it once the silo [drained](teatro_silo::lifecycle::Running::drain).
     /// While the client is not connected to NATS it waits until it is again.
+    /// Once the silo [stopped](teatro_silo::lifecycle::Running::stop) there is
+    /// none left to end.
     pub async fn end(self) {
         let Self {
             nats,

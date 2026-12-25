@@ -68,8 +68,10 @@ pub struct GrainLinkConfig {
     #[builder(default = Duration::from_secs(5))]
     pub timeout: Duration,
     /// Longest encoded key of a grain found by name. Keys are part of NATS
-    /// subjects, at two characters a byte, and servers bound those. A grain
-    /// with a longer one is found through the directory.
+    /// subjects, at two characters a byte, and a server closes the connection
+    /// of a client whose line is longer than its `max_control_line`, 4096 bytes
+    /// by default, so keep this well below half of that. A grain with a longer
+    /// key is found through the directory.
     #[builder(default = 256)]
     pub max_key_len: usize,
     /// How many subscriptions the silo keeps at once, one for each grain

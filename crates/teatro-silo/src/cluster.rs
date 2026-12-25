@@ -199,11 +199,22 @@
 //! on the page of [`grain_link`](teatro::system::grain_link#what-choosing-one-costs).
 //!
 //! A silo sends a message this way when it neither runs the grain nor remembers
-//! where it lives, unless it is fenced or draining. If nobody listens, it asks
-//! the directory at once. If nobody knows whether the message arrived, it is
-//! not sent again, and the silo asks the directory for that grain until
-//! `location_ttl` has passed. Such a grain takes up room among the `locations`
-//! a silo remembers. The silo that holds a grain has its link listen for it
+//! where it lives. One that hosts the interface's virtual grains does not while
+//! it is fenced or draining. If nobody listens, or as many one-way messages of
+//! the interface are on their way by name as
+//! [`in_flight`](ClusterConfig::in_flight) allows, it asks the directory at
+//! once.
+//!
+//! If nobody knows whether the message arrived, it is not sent again, and the
+//! silo asks the directory for that grain until `location_ttl` has passed. Such
+//! a grain takes up room among the `locations` a silo remembers. A doubt that
+//! comes while the silo knows a location of the grain, or is asking for one, is
+//! not kept, so another message may end in doubt before `location_ttl` has
+//! passed.
+//!
+//! Only virtual grains are found this way. Pools and stateless grains
+//! [gain nothing from it](teatro::system::grain_link#which-grains-are-listened-for).
+//! The silo that holds a grain has its link listen for it
 //! from when its claim is granted until just before it gives the claim back.
 //!
 //! # Messages between silos
