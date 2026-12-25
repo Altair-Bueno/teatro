@@ -38,6 +38,8 @@ macro_rules! conformance_tests {
             stops_answer_everyone_who_calls_meanwhile,
             stops_cut_short_let_their_claims_lapse,
             clean_stops_free_their_grains_at_once,
+            stops_give_up_messages_kept_for_a_full_grain_once,
+            messages_a_stopped_silo_gets_back_are_reported_once,
         );
     };
     ($harness:ty, on_silo) => {

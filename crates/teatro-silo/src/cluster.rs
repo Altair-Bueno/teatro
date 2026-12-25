@@ -267,6 +267,7 @@ pub(crate) use ingress::Served;
 pub use ingress::Serves;
 pub(crate) use ingress::local;
 pub(crate) use ingress::lose;
+pub(crate) use ingress::lose_returned;
 pub(crate) use ingress::need_of;
 pub(crate) use ingress::outcome_frame;
 pub(crate) use ingress::route;

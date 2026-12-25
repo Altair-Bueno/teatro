@@ -102,7 +102,7 @@ type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
 const IDLE: u32 = 140;
 
 /// How silos that offer `offers` calls at a time to a full grain join.
-fn offering(offers: usize) -> ClusterConfig {
+pub(super) fn offering(offers: usize) -> ClusterConfig {
     let mut config = ClusterConfig::builder()
         .fenced_retry(AGAIN)
         .refusal_margin(MARGIN)
@@ -500,7 +500,7 @@ pub(crate) async fn comes<B: Binding>(binding: &B, wire: &mut KitInbox<B>) -> Ca
 
 /// Tell the link of the sender of `came` how its frame fared, and hand back
 /// the frame.
-fn told<B: Binding>((frame, receipt): Came<B>, taken: Result<(), Declined>) -> KitFrame {
+pub(crate) fn told<B: Binding>((frame, receipt): Came<B>, taken: Result<(), Declined>) -> KitFrame {
     assert!(B::Channels::try_send(&receipt, taken.map(|()| None)).is_ok());
     frame
 }

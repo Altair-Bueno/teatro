@@ -33,6 +33,7 @@ use super::receipts::answers_for;
 use super::receipts::decline;
 use super::receipts::gave_up;
 use super::receipts::lose;
+use super::receipts::lose_returned;
 use super::receipts::need_of;
 use super::receipts::outcome_frame;
 use super::receipts::took;
@@ -657,7 +658,9 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
     /// did not leave, with what is left of its `times`. It still says
     /// whether it was offered. The silo's drains wait for it through
     /// `held` all the while. Its `turn` comes back as the calls grain
-    /// hears of it, which keeps its place in the order that way.
+    /// hears of it, which keeps its place in the order that way. An ingress
+    /// that takes nothing any more, as the silo stopped, keeps nothing either:
+    /// then it is [lost](lose_returned).
     pub(super) async fn keep_again(
         silo: &'static S,
         mut retry: Retry<BufferOf<S>, PeerOf<S>>,
@@ -672,10 +675,13 @@ impl<F: Joins<S>, S: Silo> Relay<F, S> {
         let kept = Delivery::<F>::aside(silo, None, retry, |retry| {
             Envelope::new((), retry.into(), Sink::owing(Owed::to(held, need)), None)
         });
-        if kept.await.is_ok()
-            && let Some(turn) = turn
-        {
-            turn.hand();
+        match kept.await {
+            Ok(()) => {
+                if let Some(turn) = turn {
+                    turn.hand();
+                }
+            }
+            Err(retry) => lose_returned(silo, &retry.from, &retry.frame, retry.loss),
         }
     }
 }

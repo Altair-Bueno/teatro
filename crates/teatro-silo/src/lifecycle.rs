@@ -288,11 +288,22 @@
 //! the silo stopped, stops waiting at its own response timeout, as
 //! [after a crash](#after-a-crash).
 //!
+//! A message on its way to another silo as the tasks end, on a link or about to
+//! be handed to one, may have arrived there or not: its caller hears `NoReply`,
+//! and [`Silo::undelivered`] hears nothing of one sent one way, unless its link
+//! outlives the silo's tasks and still says how it fared. If it was sent, or
+//! came from a peer, after the drain last looked at the links, the report may
+//! be clean all the same. So let clients stop sending before you stop the silo.
+//! A call that waits here because its grain on another silo is full hears
+//! `NoReply` too.
+//!
 //! [`Drained`] then says what the stop lost rather than what still runs:
 //! `unfinished` counts the one-way messages that will not run any more, or
 //! whose turn was cut off. None of it can be waited for by draining again. A
 //! call of this silo to a pinned, pooled or stateless grain may be cut off
 //! although the report is clean, as [its caller hears so](#stopping-a-silo).
+//! `kept` is as of the end of the drain: a message stored after that is in the
+//! log, but not in the count.
 //!
 //! When activations outlasted the window, the stop ends neither the lease nor a
 //! claim, as nobody can tell what the turns it cut off did. In a cluster their

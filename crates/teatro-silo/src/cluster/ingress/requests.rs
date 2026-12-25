@@ -6,6 +6,8 @@ use core::mem;
 use core::task::Context;
 use core::task::Poll;
 
+use teatro::system::Allow;
+use teatro::system::Frame;
 use teatro::system::IngressApi;
 use teatro::system::IngressApiRequest;
 use teatro::system::Kind;
@@ -17,8 +19,9 @@ use super::line::AtLimit;
 use super::line::Line;
 use super::receipts::decline;
 use super::receipts::gave_up;
-use super::receipts::lose;
-use super::receipts::need_of;
+use super::receipts::lose_returned;
+use super::relay::Keeping;
+use super::relay::Kept;
 use crate::Declined;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
@@ -159,6 +162,9 @@ pub(super) struct Requests<S: Silo> {
     /// What the inboxes held as a drain that retired its activations was
     /// heard, which that drain waits for, and which goes first.
     queued: VecDeque<Held<S>>,
+    /// The calls and one-way messages that came back, which the ingress keeps
+    /// until they leave again.
+    pub(super) keeping: Keeping<S>,
     underway: Underway<S>,
     /// Where one-way requests come in, and where outcomes do. Calls count with
     /// the one-way requests, although no drain shuts the door to them.
@@ -214,6 +220,7 @@ impl<S: Silo> Requests<S> {
         Self {
             inboxes,
             queued: VecDeque::new(),
+            keeping: Keeping::new(),
             underway: Underway::new(),
             one_way: Door::new(one_way, limit),
             outcomes: Door::new(outcomes, limit),
@@ -402,8 +409,10 @@ impl<S: Silo> Requests<S> {
     }
 
     /// Hear whether the silo stops: then turn away what was not handed on yet,
-    /// and what those still send that had room as the inboxes closed. Tell the
-    /// stop of each that is lost, and let it go once none of them has room.
+    /// and what those still send that had room as the inboxes closed. Once none
+    /// of them has room, give up what the ingress [keeps](Self::keeping): not
+    /// before, as the calls grain may have said that it was let go. Tell the
+    /// stop of each that is lost, and then let it go.
     fn close(&mut self, silo: &'static S, cx: &mut Context<'_>) {
         while let Poll::Ready(Some(stop)) = ChannelsOf::<S>::poll_recv(&mut self.stopping, cx) {
             for inbox in &mut self.inboxes {
@@ -415,11 +424,13 @@ impl<S: Silo> Requests<S> {
         let Some(stop) = &self.closing else {
             return;
         };
-        let turn_away = |envelope| {
-            if turn_away(silo, envelope) {
+        let tell = |lost: bool| {
+            if lost {
                 let _stop_gone = ChannelsOf::<S>::try_send(stop, ());
             }
         };
+        let keeping = &mut self.keeping;
+        let mut turn_away = |envelope| tell(turn_away(silo, keeping, envelope));
         let doors = [&mut self.outcomes, &mut self.one_way];
         let aside = doors.into_iter().flat_map(|door| door.line.give_back());
         for (envelope, _) in aside.chain(self.queued.drain(..)) {
@@ -439,6 +450,12 @@ impl<S: Silo> Requests<S> {
             }
         }
         if ended {
+            for (_, kept) in self.keeping.calls.drain() {
+                let Kept {
+                    from, frame, loss, ..
+                } = kept;
+                tell(give_up(silo, &from, &frame, loss));
+            }
             self.closing = None;
         }
     }
@@ -447,9 +464,12 @@ impl<S: Silo> Requests<S> {
 /// Let go of `envelope`, as the silo stops, and tell whether that lost a
 /// one-way message or an outcome. What a link waits on is declined, so that the
 /// silo that sent it tells of it. This silo is told of any other frame, unless
-/// it is a reply, whose caller stops waiting for it by itself.
+/// it is a reply, whose caller stops waiting for it by itself. What the calls
+/// grain let go of leaves `keeping` untold, as nobody waits for it any more, or
+/// its loss was told before; whatever else that grain allows stays there.
 fn turn_away<S: Silo>(
     silo: &'static S,
+    keeping: &mut Keeping<S>,
     envelope: Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
 ) -> bool {
     let Envelope { request, sink, .. } = envelope;
@@ -462,19 +482,41 @@ fn turn_away<S: Silo>(
         IngressApiRequest::Retry(Retry {
             from, frame, loss, ..
         }) => (from, frame, loss),
+        IngressApiRequest::Allow(Allow::End {
+            call,
+            expired: None,
+        }) => {
+            let _let_go = keeping.calls.remove(&call);
+            return false;
+        }
         IngressApiRequest::Respond(_) | IngressApiRequest::Allow(_) => return false,
         IngressApiRequest::__Phantom(_, never) => match never {},
     };
-    let one_way = match frame.header.kind {
-        Kind::Send | Kind::Outcome | Kind::NoOutcome(_) => !frame.header.is_attempt(),
-        Kind::Call(_) => false,
-        Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved => return false,
-    };
-    let need = need_of::<S>(&frame);
-    let origin = frame.peer.unwrap_or(from);
-    lose(silo, frame.header, Some(origin), (need, loss), None);
+    if matches!(
+        frame.header.kind,
+        Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved
+    ) {
+        return false;
+    }
+    let one_way = give_up(silo, &from, &frame, loss);
     gave_up(sink);
     one_way
+}
+
+/// Tell the silo that `frame`, which came from `from` and is no reply, is lost
+/// as it stops. Whether it is a one-way message or an outcome, which the stop
+/// counts.
+fn give_up<S: Silo>(
+    silo: &'static S,
+    from: &PeerOf<S>,
+    frame: &Frame<BufferOf<S>, PeerOf<S>>,
+    loss: Loss,
+) -> bool {
+    lose_returned(silo, from, frame, loss);
+    match frame.header.kind {
+        Kind::Send | Kind::Outcome | Kind::NoOutcome(_) => !frame.header.is_attempt(),
+        Kind::Call(_) | Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved => false,
+    }
 }
 
 #[cfg(test)]
@@ -491,10 +533,14 @@ pub(super) mod tests {
     use core::task::Context;
     use core::task::Poll;
     use core::task::Waker;
+    use core::time::Duration;
 
     use futures_util::poll;
     use rstest::rstest;
+    use teatro::Refusal;
     use teatro::runtime::Fingerprint;
+    use teatro::system::Allow;
+    use teatro::system::CallId;
     use teatro::system::Frame;
     use teatro::system::Header;
     use teatro::system::IngressApi;
@@ -503,14 +549,18 @@ pub(super) mod tests {
     use tokio::task::coop;
 
     use super::Declined;
+    use super::Kept;
     use super::Passage;
     use super::Requests;
     use crate::activator::model::Node;
+    use crate::activator::model::THIS;
     use crate::activator::model::node;
     use crate::binding::Capacity;
     use crate::binding::Channels;
+    use crate::cluster::Loss;
     use crate::context::downcast;
     use crate::delivery::Need;
+    use crate::delivery::Times;
     use crate::host::ChannelsOf;
     use crate::host::Done;
     use crate::host::Envelope;
@@ -758,6 +808,54 @@ pub(super) mod tests {
         assert!(requests.poll_next(node(), cx).is_pending());
         assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(Some(())));
         assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(None));
+    }
+
+    /// The one-way messages that a full grain gave back are lost as the silo
+    /// stops, each once, whatever the calls grain said of them last. One it let
+    /// go of is none of them.
+    #[test]
+    fn a_stop_gives_up_each_message_that_came_back_once() {
+        let (ends, mut requests) = ingress(Capacity::Unbounded);
+        let cx = &mut Context::from_waker(Waker::noop());
+        let call = |id| CallId {
+            origin: Some(THIS),
+            id,
+        };
+        for id in 0..4 {
+            let frame = frame(Kind::Send);
+            let times = Times::of(node(), &frame.header, &THIS, true);
+            let kept = Kept {
+                from: 2,
+                frame,
+                times,
+                loss: Loss::Full,
+                drained: false,
+                held: requests.underway.held.clone(),
+            };
+            assert!(requests.keeping.calls.insert(call(id), kept).is_none());
+        }
+        let leaves = Allow::Leave {
+            call: call(1),
+            until: Duration::MAX,
+            offered: false,
+        };
+        let [expired, let_go] =
+            [(2, Some(Refusal::Full)), (3, None)].map(|(id, expired)| Allow::End {
+                call: call(id),
+                expired,
+            });
+        for word in [leaves, expired, let_go] {
+            let word = Envelope::internal((), word.into());
+            assert!(Wires::try_send(&ends.link, word).is_ok());
+        }
+        let (told, mut lost) = Wires::channel(Capacity::Unbounded);
+        assert!(Wires::try_send(&ends.shutters[2], told).is_ok());
+        assert!(requests.poll_next(node(), cx).is_pending());
+        for _ in 0..3 {
+            assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(Some(())));
+        }
+        assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(None));
+        assert!(requests.keeping.calls.is_empty());
     }
 
     /// A drain that has the silo take no more one-way messages, or outcomes,

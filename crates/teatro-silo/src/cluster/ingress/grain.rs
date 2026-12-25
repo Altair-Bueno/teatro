@@ -48,6 +48,7 @@ use super::membership::warn_of_short_timeout;
 use super::receipts::call_of;
 use super::receipts::decline;
 use super::receipts::lose;
+use super::receipts::lose_returned;
 use super::receipts::need_of;
 use super::receipts::outcome_frame;
 use super::receipts::route_for;
@@ -751,16 +752,12 @@ where
                     Refusal::Full => Loss::Full,
                     Refusal::Other => loss,
                 };
-                let need = need_of::<S>(&frame);
-                let origin = frame.peer.unwrap_or(from);
-                // Whoever made a call here heard that its grain had
-                // no room, and nobody else has to.
-                if !own || loss != Loss::Full {
-                    lose(silo, frame.header, Some(origin.clone()), (need, loss), None);
-                }
+                lose_returned(silo, &from, &frame, loss);
                 if own {
                     return None;
                 }
+                let need = need_of::<S>(&frame);
+                let origin = frame.peer.unwrap_or(from);
                 if frame.header.kind == Kind::Send {
                     if let Some(continuation) = frame.continuation {
                         let none =
@@ -790,11 +787,10 @@ where
     /// none of it.
     async fn run(self, silo: &'static S, mut requests: Requests<S>) {
         let mut responding = FuturesUnordered::<F::Boxed<()>>::new();
-        let mut keeping = Keeping::<S>::new();
         while let Some((envelope, passage)) = beside(
             &mut responding,
             poll_fn(|cx| {
-                if keeping.alarm.poll(silo, cx) {
+                if requests.keeping.alarm.poll(silo, cx) {
                     delivery::nudge(silo);
                 }
                 requests.poll_next(silo, cx)
@@ -822,7 +818,7 @@ where
                     let origin = retry.frame.peer.as_ref().unwrap_or(&retry.from);
                     if let Some(call) = call_of(silo, (&retry.frame.header, retry.frame.id), origin)
                     {
-                        let keep = self.keep(silo, &mut keeping, retry, call, held);
+                        let keep = self.keep(silo, &mut requests.keeping, retry, call, held);
                         beside(&mut responding, keep).await
                     } else {
                         let Retry {
@@ -863,7 +859,7 @@ where
                     Some(Relay::<F, S>::send_frame(silo, to, frame, sink))
                 }
                 IngressApiRequest::Allow(word) => {
-                    let allowing = self.allow(silo, &mut keeping, word);
+                    let allowing = self.allow(silo, &mut requests.keeping, word);
                     beside(&mut responding, allowing).await
                 }
                 IngressApiRequest::__Phantom(_, never) => match never {},

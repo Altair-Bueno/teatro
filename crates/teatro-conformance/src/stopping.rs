@@ -37,6 +37,8 @@ use teatro::Stateless;
 use teatro::Virtual;
 use teatro::Worker;
 use teatro::system::Claimed;
+use teatro::system::Fate;
+use teatro::system::OneWayId;
 use teatro::system::SpawnApi;
 use teatro::system::StoreApi;
 use teatro_silo::Awaiting;
@@ -47,11 +49,13 @@ use teatro_silo::Capacity;
 use teatro_silo::Channels;
 use teatro_silo::Client;
 use teatro_silo::Cx;
+use teatro_silo::Declined;
 use teatro_silo::DrainConfig;
 use teatro_silo::Drained;
 use teatro_silo::Host;
 use teatro_silo::HostConfig;
 use teatro_silo::LocalTask;
+use teatro_silo::Loss;
 use teatro_silo::MemoryStore;
 use teatro_silo::PoolConfig;
 use teatro_silo::Route;
@@ -67,13 +71,18 @@ use teatro_silo::local;
 use crate::Add;
 use crate::CLAIMED;
 use crate::CounterApi;
+use crate::Ear;
 use crate::Get;
 use crate::HELD;
 use crate::Harness;
 use crate::LEFT;
 use crate::RESPONSE_TIMEOUT;
 use crate::RIGHT;
+use crate::Role;
+use crate::Tuning;
+use crate::add_one;
 use crate::ask;
+use crate::claim_as;
 use crate::claiming_cluster;
 use crate::claims_as;
 use crate::count;
@@ -81,8 +90,12 @@ use crate::drain_fully;
 use crate::ended_within;
 use crate::held_turn;
 use crate::leased_cluster;
+use crate::queues::comes;
+use crate::queues::offering;
+use crate::queues::told;
 use crate::reply;
 use crate::started;
+use crate::watched_draining;
 
 type Sender<B, T> = <<B as Binding>::Channels as Channels>::Sender<T>;
 type Receiver<B, T> = <<B as Binding>::Channels as Channels>::Receiver<T>;
@@ -839,4 +852,66 @@ pub async fn clean_stops_free_their_grains_at_once<H: Harness>(binding: H::Bindi
         );
     }
     assert_eq!(count(left, ELSEWHERE).await, Ok(4));
+}
+
+/// A one-way message that the full grain of another silo gave back, and that
+/// waits here for room there, is lost as its silo stops: the silo hears of it
+/// once, and the report counts it.
+pub async fn stops_give_up_messages_kept_for_a_full_grain_once<H: Harness>(binding: H::Binding) {
+    const FULL: u32 = 64;
+    let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gates = (None, None, None, Some(Ear::Told(ear)), None);
+    let ((left, mut right, _third), running) = watched_draining::<H>(
+        binding.clone(),
+        Role::Host,
+        offering(1),
+        Tuning::LOOSE,
+        gates,
+    );
+    let left = Client::new(left);
+    claim_as(left, RIGHT, FULL).await;
+    let full = GrainId::<CounterApi>::new(FULL);
+    assert!(left.post_local(&full, Add(1)).await.is_ok());
+    // It comes once, and again with leave to wait for room. Given back then, it
+    // stays with its silo until its time ends, long after the window.
+    for _ in 0..2 {
+        told::<H::Binding>(comes(&binding, &mut right).await, Err(Declined::Full));
+    }
+    let drained = running.stop(WINDOW).await;
+    assert!(drained.cut_short, "{drained:?}");
+    assert_eq!(drained.unfinished, 1, "{drained:?}");
+    let lost = <H::Binding as Binding>::Channels::try_recv(&mut hearing);
+    assert_eq!(lost.map(|lost| lost.loss), Some(Loss::Full));
+    let again = <H::Binding as Binding>::Channels::try_recv(&mut hearing);
+    assert!(again.is_none(), "it was reported twice: {again:?}");
+}
+
+/// A link that hears only after its silo stopped that a grain was full gives
+/// the message back to that silo, which keeps nothing any more, and hears once
+/// that it is lost.
+pub async fn messages_a_stopped_silo_gets_back_are_reported_once<H: Harness>(binding: H::Binding) {
+    const FULL: u32 = 65;
+    let (ear, mut hearing) = <H::Binding as Binding>::Channels::channel(Capacity::Unbounded);
+    let gates = (None, None, None, Some(Ear::Told(ear)), None);
+    let ((left, _right, _third), running) = watched_draining::<H>(
+        binding.clone(),
+        Role::Host,
+        offering(1),
+        Tuning::LOOSE,
+        gates,
+    );
+    let drained = running.stop(DrainConfig::default()).await;
+    assert!(drained.is_clean(), "{drained:?}");
+    let mut late = add_one(FULL, teatro::system::Kind::Send);
+    late.id = Some(OneWayId {
+        id: u64::MAX,
+        until: Duration::MAX,
+    });
+    let settling = Client::new(left).settle_local(RIGHT, late, Fate::Full, Duration::ZERO);
+    let settled = ended_within(&binding, RESPONSE_TIMEOUT / 2, settling).await;
+    assert_eq!(settled, Some(()), "the link waits for the stopped silo");
+    let lost = <H::Binding as Binding>::Channels::try_recv(&mut hearing);
+    assert_eq!(lost.map(|lost| lost.loss), Some(Loss::Full));
+    let again = <H::Binding as Binding>::Channels::try_recv(&mut hearing);
+    assert!(again.is_none(), "it was reported twice: {again:?}");
 }

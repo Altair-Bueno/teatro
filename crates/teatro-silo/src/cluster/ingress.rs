@@ -68,6 +68,7 @@ pub use grain::Connects;
 pub use grain::Ingress;
 pub(crate) use line::Counted;
 pub(crate) use receipts::lose;
+pub(crate) use receipts::lose_returned;
 pub(crate) use receipts::need_of;
 pub(crate) use receipts::outcome_frame;
 pub(crate) use receipts::route;

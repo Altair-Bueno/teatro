@@ -146,6 +146,24 @@ pub(crate) fn lose<S: Silo>(
     undelivered(silo, need, &given_up, to);
 }
 
+/// [`lose`] `frame`, which came back from the peer `from` and never leaves
+/// again. A call made here whose grain had no room is not told of: whoever made
+/// it hears that it did not run or has no reply, and nobody else has to.
+pub(crate) fn lose_returned<S: Silo>(
+    silo: &'static S,
+    from: &PeerOf<S>,
+    frame: &Frame<BufferOf<S>, PeerOf<S>>,
+    loss: Loss,
+) {
+    let origin = frame.peer.as_ref().unwrap_or(from);
+    let own =
+        call_of(silo, (&frame.header, frame.id), origin).is_some_and(|call| call.origin.is_none());
+    if !own || loss != Loss::Full {
+        let need = need_of::<S>(frame);
+        lose(silo, frame.header, Some(origin.clone()), (need, loss), None);
+    }
+}
+
 /// [`lose`], with all that is known of the message.
 pub(crate) fn undelivered<S: Silo>(
     silo: &'static S,

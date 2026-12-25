@@ -276,7 +276,8 @@ impl<F> Delivery<F> {
     /// lives then. The ingress has it from now on, so that a drain waits for
     /// it. A frame whose time runs out first is given up: a call learns
     /// it has no reply, and the silo [hears](Silo::undelivered) of it as
-    /// `loss`.
+    /// `loss`. So it does at once when the ingress takes nothing any more, as
+    /// the silo stopped.
     pub(crate) async fn retry<S>(
         silo: &'static S,
         from: PeerOf<S>,
@@ -288,7 +289,7 @@ impl<F> Delivery<F> {
         F: Carries<Incoming<S>, ChannelsOf<S>>,
     {
         let drained = loss == Loss::Drained;
-        let _ingress_gone = Self::aside(
+        let kept = Self::aside(
             silo,
             None,
             Retry {
@@ -301,6 +302,9 @@ impl<F> Delivery<F> {
             internal,
         )
         .await;
+        if let Err(retry) = kept {
+            crate::cluster::lose_returned(silo, &retry.from, &retry.frame, retry.loss);
+        }
     }
 
     /// Hand `frame`, which says that a call has no reply or no
