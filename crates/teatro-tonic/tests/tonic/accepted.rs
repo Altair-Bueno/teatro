@@ -316,7 +316,7 @@ async fn one_way_frames_a_full_grain_has_no_room_for_are_reported_refused() {
 async fn one_way_frames_a_full_local_grain_has_no_room_for_are_reported_refused() {
     let binding = TokioLocal::current().unwrap();
     let host = start_local(&binding);
-    binding.run_until(full_grains_refuse(host)).await;
+    binding.run_until(Box::pin(full_grains_refuse(host))).await;
 }
 
 /// A one-way message whose time runs out before the full grain has room is
