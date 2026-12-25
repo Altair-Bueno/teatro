@@ -53,7 +53,7 @@
 //! # use teatro_nats::directory::{DirectoryConfig, NatsDirectory};
 //! use teatro_nats::grain_link::{GrainLinkConfig, NatsGrainLink};
 //! # use teatro_nats::link::{LinkConfig, NatsLink, NatsListener, Peer};
-//! # use teatro_nats::store::{NatsStore, StoreConfig};
+//! # use teatro_nats::store::{NatsStore, StoreConfig, StoreGrain};
 //! # use teatro_postcard::Postcard;
 //! # use teatro_silo::binding::SendTask;
 //! use teatro_silo::cluster::GrainLinks;
@@ -123,6 +123,13 @@
 //!     over by_name: stored OrderApi = Order => orders,
 //! #     SpawnApi<SendTask> => spawner,
 //! #     DirectoryApi<Bytes, Peer> => directory,
+//! });
+//! teatro_silo::tasks!(Node {
+//!     virtual Order,
+//!     pinned NatsGrainLink,
+//! #     pinned StoreGrain<Order, Postcard>,
+//! #     pinned NatsLink,
+//! #     pinned NatsDirectory<Peer, Postcard>,
 //! });
 //!
 //! # #[tokio::main]

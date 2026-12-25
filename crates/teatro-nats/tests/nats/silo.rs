@@ -42,7 +42,9 @@ use teatro_nats::link::NatsLink;
 use teatro_nats::link::NatsListener;
 use teatro_nats::link::Peer;
 use teatro_nats::store::NatsStore;
+use teatro_nats::store::ScanGrain;
 use teatro_nats::store::StoreConfig;
+use teatro_nats::store::StoreGrain;
 use teatro_postcard::Postcard;
 use teatro_silo::Boot;
 use teatro_silo::Capacity;
@@ -58,6 +60,7 @@ use teatro_silo::HostConfig;
 use teatro_silo::Joining;
 use teatro_silo::Network;
 use teatro_silo::ReminderHosts;
+use teatro_silo::Reminders;
 use teatro_silo::RemindersConfig;
 use teatro_silo::Running;
 use teatro_silo::SendTask;
@@ -174,6 +177,21 @@ teatro_silo::routes!(Node {
     DirectoryApi<Bytes, Peer> => directory,
     TopicApi<Silos<Peer>> => feed,
     GateApi => gate,
+});
+teatro_silo::tasks!(Node {
+    virtual Tally,
+    virtual Counter,
+    pinned StoreGrain<Tally, Postcard>,
+    pinned StoreGrain<Reminders<TallyApi, TallyMail>, Postcard>,
+    pinned ScanGrain<Reminders<TallyApi, TallyMail>, Postcard>,
+    pinned Registry,
+    pinned NatsLink,
+    pinned NatsGrainLink,
+    pinned View,
+    pinned EtcdDirectory<Bytes, Peer, Postcard>,
+    pinned NatsDirectory<Peer, Postcard>,
+    pinned Watcher,
+    pinned Gate,
 });
 
 /// How to start a [`Started`] silo.
