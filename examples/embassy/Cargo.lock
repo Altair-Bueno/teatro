@@ -209,6 +209,8 @@ dependencies = [
  "teatro",
  "teatro-embassy",
  "teatro-silo",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

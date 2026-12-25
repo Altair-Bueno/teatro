@@ -11,7 +11,7 @@ publish = false
 # that `default-features = false` leaves a user of the library without it.
 [features]
 default = ["silo"]
-silo = ["dep:teatro-silo", "dep:teatro-tokio", "dep:tokio"]
+silo = ["dep:teatro-silo", "dep:teatro-tokio", "dep:tokio", "dep:tracing", "dep:tracing-subscriber"]
 
 [[bin]]
 name = "hello-world"
@@ -25,6 +25,8 @@ teatro = { workspace = true, features = ["serde"] }
 teatro-silo = { workspace = true, optional = true }
 teatro-tokio = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"], optional = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, features = ["fmt"], optional = true }
 
 [dev-dependencies]
 teatro-postcard = { workspace = true }

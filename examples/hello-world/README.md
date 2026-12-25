@@ -19,12 +19,12 @@ cargo run -p hello-world
 Nothing else has to be installed or running. After cargo's own lines it prints:
 
 ```text
-Hello, Alice! This is greeting #1.
-Hello, Bob! This is greeting #1.
-Greeting Alice 1000 times at once...
-Greetings received by Alice: 1001
-Greetings received by Bob: 1
-Silo drained.
+ INFO greeted name="Alice" greeting="Hello, Alice! This is greeting #1."
+ INFO greeted name="Bob" greeting="Hello, Bob! This is greeting #1."
+ INFO greeting at once name="Alice" times=1000
+ INFO greetings received name="Alice" count=1001
+ INFO greetings received name="Bob" count=1
+ INFO silo drained
 ```
 
 The counts are kept in memory, so every run starts from zero.

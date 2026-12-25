@@ -20,12 +20,12 @@ cargo run --manifest-path examples/embassy/Cargo.toml
 No board and no emulator are needed. After cargo's own lines it prints:
 
 ```text
-Hello, Alice! This is greeting #1.
-Hello, Bob! This is greeting #1.
-Greeting Alice 100 times at once...
-Greetings received by Alice: 101
-Greetings received by Bob: 1
-Silo drained.
+ INFO greeted name="Alice" greeting="Hello, Alice! This is greeting #1."
+ INFO greeted name="Bob" greeting="Hello, Bob! This is greeting #1."
+ INFO greeting at once name="Alice" times=100
+ INFO greetings received name="Alice" count=101
+ INFO greetings received name="Bob" count=1
+ INFO silo drained
 ```
 
 ## What this shows, and what it does not
@@ -45,7 +45,8 @@ cargo build --lib --target thumbv7em-none-eabi
 
 It was compiled for that target and not run on one. A library build does not
 link either: a board's program also needs an allocator, a critical section, a
-time driver, a panic handler and its own version of `src/main.rs`.
+time driver, a panic handler and its own version of `src/main.rs`, with a
+`tracing` subscriber to see what the library logs.
 
 ## Read it
 
@@ -53,7 +54,7 @@ time driver, a panic handler and its own version of `src/main.rs`.
    `LocalHandle` and `LocalQuery` handlers are the ones embassy uses.
 2. [`src/lib.rs`](src/lib.rs), the silo and its client, as on a board.
 3. [`src/main.rs`](src/main.rs), what belongs to the computer: it starts the
-   executor, prints, and stops once the demonstration is over, which an embassy
+   executor, prints what is logged, and stops once the demonstration is over, which an embassy
    program on a board never does.
 
 What differs from tokio:

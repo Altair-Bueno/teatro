@@ -1,6 +1,7 @@
 //! The `Hello` grain of `hello-world` on a silo of embassy, and a client that
 //! greets it. All of it is `no_std`, as on a microcontroller: whoever calls
-//! [`run`] brings the executor and somewhere to write.
+//! [`run`] brings the executor and, to see what the grains answer, a `tracing`
+//! subscriber.
 #![no_std]
 
 extern crate alloc;
@@ -9,7 +10,6 @@ use alloc::borrow::ToOwned as _;
 use alloc::boxed::Box;
 use alloc::string::String;
 use core::error::Error;
-use core::fmt::Write;
 
 use futures_util::future::try_join_all;
 use hello_world::Greet;
@@ -32,6 +32,7 @@ use teatro_silo::silo::Client;
 use teatro_silo::silo::Silo;
 use teatro_silo::silo::SiloConfig;
 use teatro_silo::store::MemoryStores;
+use tracing::info;
 
 // How many greetings are sent without waiting for one another. All of them are
 // held in memory at once, so a board has less room for them than a computer.
@@ -64,17 +65,16 @@ teatro_silo::routes!(Node {
     stored HelloApi = Hello => hellos,
 });
 
-/// Start a silo on `binding`, greet its grains, write what they answer to
-/// `out` and drain the silo.
+/// Start a silo on `binding`, greet its grains, log what they answer and drain
+/// the silo.
 ///
 /// The silo only makes progress while the [`Tasks`](teatro_embassy::Tasks)
 /// that came with `binding` are driven, by another embassy task.
 ///
 /// # Errors
 ///
-/// When the silo does not start or drain cleanly, a grain does not answer, or
-/// `out` fails.
-pub async fn run(binding: Embassy, out: &mut impl Write) -> Result<(), Box<dyn Error>> {
+/// When the silo does not start or drain cleanly, or a grain does not answer.
+pub async fn run(binding: Embassy) -> Result<(), Box<dyn Error>> {
     let mut boot = Boot::new();
     // A silo lives as long as the program, so it is leaked on purpose.
     let node: &'static Node = Box::leak(Box::new(Node {
@@ -86,24 +86,26 @@ pub async fn run(binding: Embassy, out: &mut impl Write) -> Result<(), Box<dyn E
     let running = boot.start(node)?;
 
     let client = Client::new(node);
-    writeln!(out, "{}", greet(client, "Alice").await?)?;
-    writeln!(out, "{}", greet(client, "Bob").await?)?;
+    for name in ["Alice", "Bob"] {
+        let greeting = greet(client, name).await?;
+        info!(name, greeting, "greeted");
+    }
 
-    writeln!(out, "Greeting Alice {AT_ONCE} times at once...")?;
+    info!(name = "Alice", times = AT_ONCE, "greeting at once");
     // Where `hello-world` spawns a task for each greeting, all of them run
     // here as futures of this one task: embassy cannot spawn them.
     try_join_all((0..AT_ONCE).map(|_| greet(client, "Alice"))).await?;
 
     for name in ["Alice", "Bob"] {
         let count = count(client, name).await?;
-        writeln!(out, "Greetings received by {name}: {count}")?;
+        info!(name, count, "greetings received");
     }
 
     let drained = running.drain(DrainConfig::default()).await;
     if !drained.is_clean() {
         return Err(alloc::format!("the silo did not drain cleanly: {drained:?}").into());
     }
-    writeln!(out, "Silo drained.")?;
+    info!("silo drained");
     Ok(())
 }
 

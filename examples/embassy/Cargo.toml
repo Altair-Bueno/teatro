@@ -21,9 +21,11 @@ hello-world = { path = "../hello-world", default-features = false }
 teatro = { path = "../../crates/teatro", default-features = false }
 teatro-embassy = { path = "../../crates/teatro-embassy", default-features = false }
 teatro-silo = { path = "../../crates/teatro-silo", default-features = false }
+tracing = { version = "0.1.44", default-features = false }
 
 # What only a computer needs: an executor, a clock and a critical section on
-# top of the operating system. A board gets these from its HAL.
+# top of the operating system, and a subscriber that prints what is logged. A
+# board gets the first three from its HAL and brings a subscriber of its own.
 [target.'cfg(not(target_os = "none"))'.dependencies]
 critical-section = { version = "1.2.0", default-features = false, features = ["std"] }
 embassy-executor = { version = "0.10.0", default-features = false, features = [
@@ -31,6 +33,7 @@ embassy-executor = { version = "0.10.0", default-features = false, features = [
   "platform-std",
 ] }
 embassy-time = { version = "0.5.2", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
 
 [profile.dev]
 debug = false

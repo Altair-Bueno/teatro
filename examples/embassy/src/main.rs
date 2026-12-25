@@ -1,10 +1,8 @@
 //! Runs the silo on a computer: embassy's executor on top of the operating
-//! system, and standard output to write to. A board has its own of each.
+//! system, and a `tracing` subscriber that prints to standard output. A board
+//! has its own of each.
 
 use core::error::Error;
-use core::fmt;
-use std::io::Write as _;
-use std::io::stdout;
 use std::sync::mpsc;
 use std::sync::mpsc::Sender;
 
@@ -22,20 +20,18 @@ async fn silo(tasks: Tasks) -> ! {
 
 #[embassy_executor::task]
 async fn app(binding: Embassy, done: Sender<Result<(), String>>) {
-    let ran = embassy_hello::run(binding, &mut Console).await;
+    let ran = embassy_hello::run(binding).await;
     // Nobody is left to tell when the receiver is gone.
     let _sent = done.send(ran.map_err(|error| error.to_string()));
 }
 
-struct Console;
-
-impl fmt::Write for Console {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        stdout().write_all(text.as_bytes()).map_err(|_| fmt::Error)
-    }
-}
-
 fn main() -> Result<(), Box<dyn Error>> {
+    tracing_subscriber::fmt()
+        .compact()
+        .without_time()
+        .with_target(false)
+        .init();
+
     let (binding, tasks) = Embassy::new();
     let (done, finished) = mpsc::channel();
     let silo = silo(tasks)?;

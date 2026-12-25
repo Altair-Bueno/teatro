@@ -1932,6 +1932,8 @@ dependencies = [
  "teatro-test",
  "teatro-tokio",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

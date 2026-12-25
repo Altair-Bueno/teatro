@@ -1,8 +1,6 @@
 //! A silo that hosts `Hello` grains, and a client that greets them.
 
 use core::error::Error;
-use std::io::Write as _;
-use std::io::stdout;
 
 use hello_world::Greet;
 use hello_world::Greetings;
@@ -25,6 +23,7 @@ use teatro_silo::silo::SiloConfig;
 use teatro_silo::store::MemoryStores;
 use teatro_tokio::Tokio;
 use tokio::task::JoinSet;
+use tracing::info;
 
 // How many greetings are sent without waiting for one another.
 const AT_ONCE: u32 = 1000;
@@ -62,6 +61,12 @@ teatro_silo::routes!(Node {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    tracing_subscriber::fmt()
+        .compact()
+        .without_time()
+        .with_target(false)
+        .init();
+
     let mut boot = Boot::new();
     // A silo lives as long as the program, so it is leaked on purpose.
     let node: &'static Node = Box::leak(Box::new(Node {
@@ -73,11 +78,12 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let running = boot.start(node)?;
 
     let client = Client::new(node);
-    let mut out = stdout();
-    writeln!(out, "{}", greet(client, "Alice").await?)?;
-    writeln!(out, "{}", greet(client, "Bob").await?)?;
+    for name in ["Alice", "Bob"] {
+        let greeting = greet(client, name).await?;
+        info!(name, greeting, "greeted");
+    }
 
-    writeln!(out, "Greeting Alice {AT_ONCE} times at once...")?;
+    info!(name = "Alice", times = AT_ONCE, "greeting at once");
     let mut greetings = JoinSet::new();
     for _ in 0..AT_ONCE {
         greetings.spawn(greet(client, "Alice"));
@@ -88,7 +94,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     for name in ["Alice", "Bob"] {
         let count = count(client, name).await?;
-        writeln!(out, "Greetings received by {name}: {count}")?;
+        info!(name, count, "greetings received");
     }
 
     // Draining lets every grain finish and save before the program ends.
@@ -96,7 +102,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     if !drained.is_clean() {
         return Err(format!("the silo did not drain cleanly: {drained:?}").into());
     }
-    writeln!(out, "Silo drained.")?;
+    info!("silo drained");
     Ok(())
 }
 
