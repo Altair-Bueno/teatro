@@ -148,9 +148,11 @@ fn frames_keep_their_encoding() {
         Kind::Call(1),
         Kind::Reply(1),
         Kind::NoReply(1, CallError::Refused(Refusal::Other)),
+        Kind::NoReply(1, CallError::Refused(Refusal::Full)),
         Kind::NoReply(1, CallError::NoReply),
         Kind::Outcome,
         Kind::NoOutcome(CallError::Refused(Refusal::Other)),
+        Kind::NoOutcome(CallError::Refused(Refusal::Full)),
         Kind::NoOutcome(CallError::NoReply),
         Kind::Moved,
     ]
