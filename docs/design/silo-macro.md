@@ -167,7 +167,7 @@ Rejected: several answers to one request, which NATS can and gRPC's unary calls 
 
 Each piece lands alone, and `sweep` stays whole after each.
 
-1. Side by side: blocking work (206); a codec without a network (204); `silo!` over today's engine (203); a stop that ends every task (202); replies in the answer (210); the typed reference outside a silo (205).
+1. Side by side: `silo!` over today's engine (203); a stop that ends every task (202); replies in the answer (210).
 2. After `silo!`: the silo also makes the tasks of reminders, topics and channels, and carries what `LocalCallInto` sends on several threads (201). Then the reference inside a grain (205), and joining in one call (204).
 3. Crate by crate: remove the `Send` half of each grain (201).
 4. The binding's pointer instead of `&'static`, in about 465 places of `teatro-silo` alone (202). The largest and least certain piece.
