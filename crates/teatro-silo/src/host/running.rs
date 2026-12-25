@@ -153,6 +153,14 @@ impl Drained {
         !self.cut_short && self.unsaved == 0 && self.unfinished == 0 && self.unwoken == 0
     }
 
+    /// What a part of a drain tells that only knows whether it was cut short.
+    pub(crate) fn cut(cut_short: bool) -> Self {
+        Self {
+            cut_short,
+            ..Self::default()
+        }
+    }
+
     /// What two parts of one drain tell together.
     pub(super) const fn and(self, other: Self) -> Self {
         Self {
@@ -219,10 +227,7 @@ impl<S: Silo> Running<S> {
                     return Drained::default();
                 };
                 let lapsed = pin!(silo.binding().sleep_until(until));
-                Drained {
-                    cut_short: matches!(select(draining, lapsed).await, Either::Right(_)),
-                    ..Drained::default()
-                }
+                Drained::cut(matches!(select(draining, lapsed).await, Either::Right(_)))
             };
             let retired = async {
                 let firsts = activators.iter().map(|asked| Glance::at(silo, asked));

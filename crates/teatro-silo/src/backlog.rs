@@ -513,10 +513,7 @@ pub(crate) async fn settle<S: Silo>(
         heard &= put(silo, asked, ask(told.clone()), until).await;
     }
     drop(told);
-    Drained {
-        cut_short: !(outlast::<S, _>(silo, &mut finished, until, drop).await && heard),
-        ..Drained::default()
-    }
+    Drained::cut(!(outlast::<S, _>(silo, &mut finished, until, drop).await && heard))
 }
 
 /// Have the silo's ingress, which `shutters` reach, take no more of what `what`

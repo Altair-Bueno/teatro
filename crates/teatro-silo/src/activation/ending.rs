@@ -119,10 +119,7 @@ where
         if Self::tell(silo, Overdue::<S> { done, until }).await {
             crate::host::finished::<S>(overdue).await;
         }
-        Drained {
-            cut_short: true,
-            ..Drained::default()
-        }
+        Drained::cut(true)
     }
 
     /// Hand the messages queued in `inbox` for the grain `key`,

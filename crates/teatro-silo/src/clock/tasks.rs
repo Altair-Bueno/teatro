@@ -458,10 +458,7 @@ where
 {
     // Activations may still run then, and ask the clock for deadlines.
     if until.is_some_and(|until| silo.binding().now() >= until) {
-        return Drained {
-            cut_short: true,
-            ..Drained::default()
-        };
+        return Drained::cut(true);
     }
     let (tells, mut heard) = ChannelsOf::<S>::channel::<Result<Reply, CallError>>(Capacity::ONE);
     let settle = Settle::<F> {

@@ -439,13 +439,7 @@ where
         let landed_retire = retire.clone();
         boot.on_replied(move |silo, until: Option<Duration>| {
             let replied = replied(silo, retire.clone(), until);
-            async move {
-                let cut_short = !replied.await;
-                Drained {
-                    cut_short,
-                    ..Drained::default()
-                }
-            }
+            async move { Drained::cut(!replied.await) }
         });
         boot.on_landed(move |silo, until: Option<Duration>| {
             let retire = landed_retire.clone();
@@ -457,10 +451,7 @@ where
             async move {
                 let landed = Self::landed(silo, retire, until).await;
                 let cut_short = !landed || ChannelsOf::<S>::try_recv(&mut lost).is_some();
-                Drained {
-                    cut_short,
-                    ..Drained::default()
-                }
+                Drained::cut(cut_short)
             }
         });
         boot.on_left(move |_, until: Option<Duration>| {
