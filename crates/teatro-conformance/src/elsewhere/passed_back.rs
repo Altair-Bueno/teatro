@@ -339,8 +339,8 @@ pub async fn messages_between_the_last_silos_are_given_up_for_the_drain<H: Harne
 /// The drains of these silos wait for such a message no longer than their
 /// window, and one of them says that it was cut short.
 ///
-/// Fails when a drain misses what a link carries as it looks, and comes back
-/// after that.
+/// What a drain misses of a call that a link carries is for
+/// `drains_wait_for_calls_sent_on_until_a_silo_took_them` to find.
 pub async fn drains_passing_a_message_back_end_with_their_window<H: Harness>(binding: H::Binding) {
     const WINDOW: Duration = Duration::from_millis(100);
     for sent in [Sent::Post, Sent::Outcome, Sent::Call, Sent::PeerCall] {

@@ -285,9 +285,10 @@
 //!
 //! - A message that the silo sends to a pinned or stateless grain of its own,
 //!   or that such a grain sends to another silo, after the drain's last look
-//!   may be lost uncounted.
+//!   may be lost uncounted. So may a reply that leaves after it.
 //! - Where channels are bounded, as on embassy, a drain may miss a lost burst
-//!   of messages from peers, or of the silo's own outcomes.
+//!   of messages from peers, or of the silo's own outcomes. Of more drains
+//!   begun at once than a channel holds, some may miss a lost reply.
 //! - A drain does not wait for a call that a [`Client`](crate::silo::Client) of
 //!   the silo makes outside a grain's turn, unless the call waits for room in a
 //!   full grain elsewhere. One that the other silo declines after the drain
