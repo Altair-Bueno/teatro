@@ -130,6 +130,13 @@ impl<S: Silo> Line<S> {
         self.aside.is_empty()
     }
 
+    /// Those set aside, which wait no longer.
+    pub(super) fn give_back(&mut self) -> impl Iterator<Item = Held<S>> {
+        mem::take(&mut self.aside)
+            .into_iter()
+            .map(|aside| aside.held)
+    }
+
     /// A place for a request that just came, unless others wait for one or
     /// none is counted. A place may have come back since the ingress looked at
     /// those that wait, on another thread.

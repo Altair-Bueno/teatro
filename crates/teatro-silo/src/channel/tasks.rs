@@ -460,14 +460,14 @@ where
         let channel = mailbox.clone();
         move |silo, _| kept(silo, channel.clone())
     });
+    // Drains ask the channel in turns of its own.
+    let asks = boot.last_asks();
     boot.channel(move |silo, routed| {
         let mut config = config;
         let added = Attempt::<Vec<u8>>::added(config.entries.get());
         config.bytes = config
             .bytes
             .min(silo.config().frame_limit.saturating_sub(added));
-        // Drains ask the channel in turns of its own.
-        let (_, asks) = ChannelsOf::<S>::channel(Capacity::ONE);
         let backlog = Backlog::new(inbox, asks, config.mailbox);
         let (poke, poked) = ChannelsOf::<S>::channel(Capacity::ONE);
         // The seed only spreads the retries of silos that share a store or a

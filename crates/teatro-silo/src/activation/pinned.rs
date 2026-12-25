@@ -63,6 +63,7 @@ use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::spawner::Spawner;
 use crate::spawner::spawn_at_boot;
+use crate::unrun::Unrun;
 
 /// What a pinned grain `G`, or a pool of them, reads.
 type Requests<G, S> = Backlog<Of<G>, S, <Of<G> as GrainInterface>::Request>;
@@ -88,6 +89,7 @@ impl<F: Runs<G, S>, G: Pinned, S: Silo> Job<F> for PinnedLoop<G, S> {
             grain,
             backlog,
         } = self;
+        let backlog = backlog.serving(silo);
         fatal(name, run_pinned::<F, G, S>(silo, key, grain, backlog))
     }
 }
@@ -110,6 +112,7 @@ impl<F: Runs<G, S>, G: Pinned + Default, S: Silo> Job<F> for PoolLoop<G, S> {
             members,
             backlog,
         } = self;
+        let backlog = backlog.serving(silo);
         fatal(
             Of::<G>::NAME,
             run_pool::<F, G, S>(silo, key, members, backlog),
@@ -252,10 +255,9 @@ async fn run_pinned<F, G, S>(
 
 /// The pool of grain `key`: hands each request in `backlog` to an idle
 /// member, or to a new one while fewer than `members` are alive, until the
-/// mailbox closes. Nobody is busy then: a request comes through the host of a
-/// silo, which is `'static` and keeps the mailbox open. So it closes only when
-/// no silo can reach it: the host was dropped before a silo was started with
-/// it, or its key was given twice and the later pool took its place.
+/// mailbox closes and the turns that run ended. It closes as the silo stops, or
+/// when no silo can reach it: the host was dropped before a silo was started
+/// with it, or its key was given twice and the later pool took its place.
 async fn run_pool<F, G, S>(
     silo: &'static S,
     key: Key<G>,
@@ -275,7 +277,11 @@ async fn run_pool<F, G, S>(
                 return Poll::Ready(Either::Left(ended));
             }
             if room {
-                return backlog.poll_next(cx).map(Either::Right);
+                let next = backlog.poll_next(cx);
+                if matches!(next, Poll::Ready(None)) && !busy.is_empty() {
+                    return Poll::Pending;
+                }
+                return next.map(Either::Right);
             }
             backlog.hear(cx);
             Poll::Pending
@@ -316,7 +322,7 @@ async fn run_pool<F, G, S>(
 async fn serve<F, G, S>(
     silo: &'static S,
     (mut grain, new): (G, Option<Key<G>>),
-    envelope: Turn<F, G, S>,
+    mut envelope: Turn<F, G, S>,
 ) -> Option<G>
 where
     F: Runs<G, S>,
@@ -327,10 +333,13 @@ where
         && let Some(request) = fatal_call(Of::<G>::NAME, F::activated)
     {
         let first = Envelope::request(key, request, Some(ACTIVATED));
+        let waiting = Unrun::new(silo, envelope);
         let started = in_span(silo, first, |first| {
             Turns::<F, G, S>::unstored(silo, &mut grain, first)
         });
-        if !started.await {
+        let started = started.await;
+        envelope = waiting.take();
+        if !started {
             refuse(silo, envelope);
             return None;
         }

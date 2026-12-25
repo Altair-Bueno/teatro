@@ -25,6 +25,7 @@ use crate::cluster::BufferOf;
 use crate::cluster::Callee;
 use crate::cluster::Found;
 use crate::cluster::Loss;
+use crate::cluster::Network;
 use crate::cluster::PeerOf;
 use crate::cluster::Sort;
 use crate::cluster::found;
@@ -117,6 +118,11 @@ impl<F> Delivery<F> {
                     let Err(why) = entered else {
                         return Ok(Awaiting::called(silo, receiver, ends));
                     };
+                    let stopped =
+                        |network: &Network<S>| ChannelsOf::<S>::room(&network.aside).is_none();
+                    if silo.network().is_none_or(stopped) {
+                        return Err(Loss::Refused);
+                    }
                     let wait = kept.wait_for(why)?;
                     if !wait_out(silo, wait, leaves_by).await {
                         return Err(kept.loss(Loss::Unreachable));

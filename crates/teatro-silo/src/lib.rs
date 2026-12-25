@@ -199,6 +199,7 @@ pub mod topic;
 #[cfg(feature = "tracing")]
 pub mod trace;
 mod tuple;
+mod unrun;
 
 pub use activation::local;
 pub use activation::shared;

@@ -122,6 +122,11 @@ pub enum Ask<S: Silo> {
     Carried(Done<S>),
     /// The drain is about to return: tell this end what the grain has left.
     Look(Viewer<S>),
+    /// The silo stops once it drained: take no more, begin no other turn, and
+    /// refuse what was not taken. Tell this end what the grain had left, with
+    /// what it refused, once no sender has room in its mailbox any more, also
+    /// while a turn runs.
+    Close(Viewer<S>),
     /// What an activator tells itself, not a drain: it started a stateless
     /// activation, which counts among what the activator runs until this
     /// ends.
@@ -156,6 +161,7 @@ impl<S: Silo> fmt::Debug for Ask<S> {
             Self::Wait(_) => "Wait",
             Self::Carried(_) => "Carried",
             Self::Look(_) => "Look",
+            Self::Close(_) => "Close",
             Self::Started(_) => "Started",
             Self::GaveUp(_) => "GaveUp",
             Self::Unsaved(_) => "Unsaved",
@@ -166,7 +172,7 @@ impl<S: Silo> fmt::Debug for Ask<S> {
 
 /// What a drain finds at a pinned grain or a pool as it is about to return,
 /// and at an activator as it begins too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Sight {
     /// How many one-way messages the grain runs and its mailbox holds, and
     /// how many of its tasks carry the outcome of a call or offer an item of

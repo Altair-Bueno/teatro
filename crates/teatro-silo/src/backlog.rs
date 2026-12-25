@@ -11,6 +11,7 @@ use core::time::Duration;
 
 use futures_util::future::Either;
 use futures_util::future::join;
+use futures_util::future::join_all;
 use futures_util::future::select;
 use teatro::CallError;
 use teatro::GrainInterface;
@@ -35,7 +36,10 @@ use crate::host::Reply;
 use crate::host::Shut;
 use crate::host::Sight;
 use crate::host::Stopper;
+use crate::host::Viewer;
 use crate::spawner::GaveUp;
+use crate::unrun::forgo;
+use crate::unrun::forgo_all;
 
 #[cfg(test)]
 mod model;
@@ -173,6 +177,16 @@ pub(crate) struct Ticket {
     /// Whether nobody would [learn](crate::host::Sink::unwatched) that the
     /// request never ran.
     unwatched: bool,
+    /// Whether it asks for a task that carries the outcome of a call.
+    carries: bool,
+}
+
+impl Ticket {
+    /// What a stop that refuses the request loses with it, which nobody but
+    /// the silo's report tells of.
+    fn lost(self) -> usize {
+        usize::from(self.unwatched) + usize::from(self.carries)
+    }
 }
 
 /// A request taken from a mailbox, with what is handed back as it finishes;
@@ -196,8 +210,12 @@ impl Way {
     }
 }
 
-/// What came one way and was not taken yet.
+/// What came one way and was not taken yet, which is refused as this is
+/// dropped.
 struct Queue<I: GrainInterface, S: Silo, R: 'static> {
+    /// The silo it came to, once the grain is about to [serve](Backlog::serving)
+    /// it.
+    silo: Option<&'static S>,
     inbox: Inbox<I, S, R>,
     /// How much the inbox holds at once.
     capacity: Capacity,
@@ -208,10 +226,50 @@ struct Queue<I: GrainInterface, S: Silo, R: 'static> {
 impl<I: GrainInterface, S: Silo, R: 'static> Queue<I, S, R> {
     const fn new(inbox: Inbox<I, S, R>, capacity: Capacity) -> Self {
         Self {
+            silo: None,
             inbox,
             capacity,
             queued: VecDeque::new(),
         }
+    }
+}
+
+impl<I: GrainInterface, S: Silo, R: 'static> Drop for Queue<I, S, R> {
+    fn drop(&mut self) {
+        let Some(silo) = self.silo else {
+            return;
+        };
+        for (_, envelope) in self.queued.drain(..) {
+            forgo(silo, envelope);
+        }
+        forgo_all(silo, &mut self.inbox);
+    }
+}
+
+/// The stop of the silo as a grain hears of it, whose inboxes are closed, until
+/// no sender has room in them any more: one on another thread may have reserved
+/// it before, and sends once they closed. The silo keeps senders for as long as
+/// the process runs, so a request that came after the grain had let go of its
+/// inboxes would be neither dropped nor refused.
+pub(crate) struct Closing<S: Silo> {
+    told: Viewer<S>,
+    /// How many of those refused nobody but the silo's report tells of.
+    refused: usize,
+}
+
+impl<S: Silo> Closing<S> {
+    /// `told` waits to hear what the grain had left.
+    const fn new(told: Viewer<S>) -> Self {
+        Self { told, refused: 0 }
+    }
+
+    /// The grain has no more to refuse, and besides that has `left`.
+    fn answer(self, left: Sight) {
+        let sight = Sight {
+            unfinished: left.unfinished + self.refused,
+            ..left
+        };
+        let _stop_gone = ChannelsOf::<S>::try_send(&self.told, sight);
     }
 }
 
@@ -233,6 +291,11 @@ pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
     /// What an activator tells itself, which is [heard](Self::hear) without
     /// waiting for it, so that telling it wakes nobody.
     own: Option<Asks<S>>,
+    /// Whether the silo stops, and the grain begins no other turn.
+    closed: bool,
+    /// The stop that waits to hear what the grain had left, until no sender
+    /// has room in the mailbox or the lane any more.
+    closing: Option<Closing<S>>,
     /// How many requests were taken and did not finish yet.
     running: usize,
     /// How many of those are unwatched.
@@ -257,6 +320,8 @@ pub(crate) struct Backlog<I: GrainInterface, S: Silo, R: 'static> {
     /// How many activations an activator started for outcomes while the silo
     /// drained.
     woken: usize,
+    /// How many of those a drain that looked was told of.
+    seen: usize,
 }
 
 /// Keeps in `latest` when a task last gave up its outcome or item, by what
@@ -290,6 +355,8 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
             first: Way::Mailbox,
             asks: Some(asks),
             own: None,
+            closed: false,
+            closing: None,
             running: 0,
             unwatched: 0,
             served: Tally::new(),
@@ -300,12 +367,23 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
             unsaved: 0,
             turns_lost: None,
             woken: 0,
+            seen: 0,
         }
     }
 
     /// Hear also what the grain itself asks by `own` in its turns.
     pub(crate) fn hearing(self, own: Option<Asks<S>>) -> Self {
         Self { own, ..self }
+    }
+
+    /// Serve what came to `silo`, which hears of the one-way messages that
+    /// never ran as this is dropped.
+    pub(crate) fn serving(mut self, silo: &'static S) -> Self {
+        self.mailbox.silo = Some(silo);
+        if let Some(lane) = &mut self.lane {
+            lane.silo = Some(silo);
+        }
+        self
     }
 
     /// Note that the grain took `envelope`, whichever way it came.
@@ -319,6 +397,7 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
         Ticket {
             heard: self.served.heard,
             unwatched: envelope.sink.unwatched(),
+            carries: envelope.outlasted.is_some(),
         }
     }
 
@@ -330,15 +409,23 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
     }
 
     /// The next request, once the drains were [heard](Self::hear); `None`
-    /// once the mailbox and the lane closed and are empty.
+    /// once the mailbox and the lane closed and are empty. As the silo stops,
+    /// what they hold is refused instead of handed out.
     pub(crate) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Taken<Ticket, I, S, R>> {
         self.hear(cx);
+        if self.closed {
+            return match self.closing {
+                Some(_) => Poll::Pending,
+                None => Poll::Ready(None),
+            };
+        }
         let mut ended = true;
         for way in [self.first, self.first.other()] {
             match self.poll_way(way, cx) {
-                Poll::Ready(Some(taken)) => {
+                Poll::Ready(Some((ticket, envelope))) => {
                     self.first = way.other();
-                    return Poll::Ready(Some(taken));
+                    self.begin(ticket);
+                    return Poll::Ready(Some((ticket, envelope)));
                 }
                 Poll::Ready(None) => {}
                 Poll::Pending => ended = false,
@@ -351,20 +438,21 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
         }
     }
 
-    /// The next request that came by `way`; `None` once that closed and is
-    /// empty, or when there is no such way.
+    /// The next request that came by `way`, which did not begin yet; `None`
+    /// once that closed, is empty and no sender has room in it, or when there
+    /// is no such way.
     fn poll_way(&mut self, way: Way, cx: &mut Context<'_>) -> Poll<Taken<Ticket, I, S, R>> {
         let Some(queue) = self.queue_mut(way) else {
             return Poll::Ready(None);
         };
-        if let Some((ticket, envelope)) = queue.queued.pop_front() {
-            self.begin(ticket);
-            return Poll::Ready(Some((ticket, envelope)));
+        if let Some(queued) = queue.queued.pop_front() {
+            return Poll::Ready(Some(queued));
         }
         ChannelsOf::<S>::poll_recv(&mut queue.inbox, cx).map(|next| {
             next.map(|mut envelope| {
+                let ticket = self.ticket(&envelope);
                 self.carry(&mut envelope, cx);
-                (self.take(&envelope), envelope)
+                (ticket, envelope)
             })
         })
     }
@@ -417,6 +505,9 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
         if !self.carried.waiting.is_empty() {
             self.sweep_tasks(cx);
         }
+        if let Some(closing) = self.closing.take() {
+            self.closing = self.refuse(closing, cx);
+        }
     }
 
     fn answer(&mut self, ask: Ask<S>, cx: &mut Context<'_>) {
@@ -433,19 +524,11 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
                 self.carried.count(self.tasks.len(), told);
             }
             Ask::Look(told) => {
-                self.started.sweep(&mut self.served, cx, drop);
-                self.sweep_tasks(cx);
-                self.queue(cx);
-                let started = self.started.len() + self.tasks.len();
-                let sight = Sight {
-                    unfinished: self.unwatched + self.unwatched_queued() + started,
-                    gave_up: self.gave_up,
-                    unsaved: self.unsaved,
-                    turns_lost: self.turns_lost,
-                    woken: self.woken,
-                };
+                let sight = self.sight(cx);
+                self.seen = sight.woken;
                 let _drain_gone = ChannelsOf::<S>::try_send(&told, sight);
             }
+            Ask::Close(told) => self.close(told),
             Ask::Started(ending) => self.started.start(ending, &mut self.served, cx, drop),
             Ask::GaveUp(at) => self.gave_up = self.gave_up.max(Some(at)),
             Ask::Unsaved(at) => {
@@ -454,6 +537,68 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
             }
             Ask::Woke => self.woken += 1,
         }
+    }
+
+    /// What the grain has left.
+    fn sight(&mut self, cx: &mut Context<'_>) -> Sight {
+        self.started.sweep(&mut self.served, cx, drop);
+        self.sweep_tasks(cx);
+        self.queue(cx);
+        let started = self.started.len() + self.tasks.len();
+        Sight {
+            unfinished: self.unwatched + self.unwatched_queued() + started,
+            gave_up: self.gave_up,
+            unsaved: self.unsaved,
+            turns_lost: self.turns_lost,
+            woken: self.woken,
+        }
+    }
+
+    /// Take no more and begin no other turn. `told` hears what the grain had
+    /// left once the rest was [refused](Self::refuse).
+    fn close(&mut self, told: Viewer<S>) {
+        self.closed = true;
+        ChannelsOf::<S>::close(&mut self.mailbox.inbox);
+        if let Some(lane) = &mut self.lane {
+            ChannelsOf::<S>::close(&mut lane.inbox);
+        }
+        self.closing = Some(Closing::new(told));
+    }
+
+    /// Refuse what was not taken, and what those still send that had room as
+    /// the mailbox and the lane closed. Once none of them has, tell the stop
+    /// what the grain had left, with what was refused, and until then hand
+    /// `closing` back. An activator that is in a turn may start a stateless
+    /// activation in it, which counts too, and of those it woke it tells only
+    /// how many no drain saw.
+    fn refuse(&mut self, mut closing: Closing<S>, cx: &mut Context<'_>) -> Option<Closing<S>> {
+        let silo = self.mailbox.silo?;
+        let mut ended = true;
+        for way in [Way::Mailbox, Way::Lane] {
+            loop {
+                match self.poll_way(way, cx) {
+                    Poll::Ready(Some((ticket, envelope))) => {
+                        closing.refused += ticket.lost();
+                        forgo(silo, envelope);
+                    }
+                    Poll::Ready(None) => break,
+                    Poll::Pending => {
+                        ended = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ended {
+            return Some(closing);
+        }
+        let mut sight = self.sight(cx);
+        sight.woken -= self.seen;
+        if self.own.is_some() {
+            sight.unfinished += self.running;
+        }
+        closing.answer(sight);
+        None
     }
 
     /// Take in what the mailbox and the lane hold, and no more than each can
@@ -474,8 +619,8 @@ impl<I: GrainInterface, S: Silo, R: 'static> Backlog<I, S, R> {
             let Some(mut envelope) = next else {
                 return;
             };
-            self.carry(&mut envelope, cx);
             let ticket = self.ticket(&envelope);
+            self.carry(&mut envelope, cx);
             if let Some(queue) = self.queue_mut(way) {
                 queue.queued.push_back((ticket, envelope));
             }
@@ -518,20 +663,25 @@ pub(crate) async fn settle<S: Silo>(
 
 /// Have the silo's ingress, which `shutters` reach, take no more of what `what`
 /// says from peers, and wait until the mailboxes of their grains hold what it
-/// took before; whether that happened as for [`settle`].
+/// took before; whether that happened as for [`settle`]. An ingress that takes
+/// [nothing](Shut::All) any more tells of every one-way message and outcome it
+/// lost instead, which are counted.
 pub(crate) async fn shut<S: Silo>(
     silo: &'static S,
     shutters: &[(Shut, Stopper<S>)],
     what: Shut,
     until: Option<Duration>,
 ) -> Drained {
-    let (told, mut finished) = ChannelsOf::<S>::channel(Capacity::ONE);
+    let (told, mut finished) = ChannelsOf::<S>::channel(Capacity::Unbounded);
     for (_, shutter) in shutters.iter().filter(|(shut, _)| *shut == what) {
         let _ingress_gone = ChannelsOf::<S>::try_send(shutter, told.clone());
     }
     drop(told);
+    let mut unfinished = 0;
+    let ended = outlast::<S, _>(silo, &mut finished, until, |()| unfinished += 1).await;
     Drained {
-        cut_short: !outlast::<S, _>(silo, &mut finished, until, drop).await,
+        cut_short: !ended,
+        unfinished,
         ..Drained::default()
     }
 }
@@ -566,8 +716,12 @@ pub(crate) struct Glance<S: Silo> {
 impl<S: Silo> Glance<S> {
     /// Ask the grain that `asked` reaches, without waiting for its answer.
     pub(crate) async fn at(silo: &'static S, asked: &Asker<S>) -> Self {
+        Self::asking(silo, asked, Ask::Look).await
+    }
+
+    async fn asking(silo: &'static S, asked: &Asker<S>, ask: fn(Viewer<S>) -> Ask<S>) -> Self {
         let (told, answer) = ChannelsOf::<S>::channel(Capacity::ONE);
-        let asked = put(silo, asked, Ask::Look(told), None).await;
+        let asked = put(silo, asked, ask(told), None).await;
         Self {
             asked,
             answer,
@@ -646,6 +800,33 @@ pub(crate) async fn look<S: Silo>(
         unsaved: more.max(some.into()),
         ..Drained::default()
     }
+}
+
+/// Have the pinned grains and pools that `asked` reach take no more and begin
+/// no other turn, as the silo stops, and tell what they had left. The report is
+/// cut short when a message or an outcome was given up since the stop `began`,
+/// when an outcome started an activation that no drain saw, and when a grain
+/// does not say within the response timeout. A grain that is gone has nothing
+/// left.
+pub(crate) async fn close<'a, S: Silo>(
+    silo: &'static S,
+    asked: impl IntoIterator<Item = &'a Asker<S>>,
+    began: Duration,
+) -> Drained {
+    let since = |lost: Option<Duration>| lost.is_some_and(|lost| lost >= began);
+    let closing = asked.into_iter().map(|asked| async move {
+        let mut closing = Glance::asking(silo, asked, Ask::Close).await;
+        let (left, silent) = closing.read(silo).await;
+        let left = left.unwrap_or_default();
+        Drained {
+            cut_short: silent || left.woken > 0 || since(left.gave_up),
+            unfinished: left.unfinished,
+            unsaved: since(left.turns_lost).into(),
+            ..Drained::default()
+        }
+    });
+    let closed = join_all(closing).await;
+    closed.into_iter().fold(Drained::default(), Drained::and)
 }
 
 /// Read what comes on `heard` until it ends, telling `each`; whether it did

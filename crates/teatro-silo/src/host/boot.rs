@@ -91,13 +91,16 @@ pub(super) type Retire<S> =
     fn(&'static S, Option<Duration>, bool) -> Pin<Box<dyn Future<Output = Drained>>>;
 
 /// What a silo's ingress takes from peers no more, for the pinned, pooled
-/// and stateless grains of the silo, once a drain says so.
+/// and stateless grains of the silo, once a drain says so, or from anybody
+/// once the silo stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Shut {
     /// One-way requests.
     Requests,
     /// Outcomes, with an answer or none.
     Outcomes,
+    /// Anything, from the silo itself too, as it stops.
+    All,
 }
 
 /// Run every one of `hooks`, and tell how all of them went.
@@ -150,6 +153,7 @@ impl<S: Silo> Boot<S> {
                 replied: Vec::new(),
                 activators: Vec::new(),
                 pinned: Vec::new(),
+                last: Vec::new(),
                 settled: Vec::new(),
                 landed: Vec::new(),
                 shutters: Vec::new(),
@@ -346,6 +350,14 @@ impl<S: Silo> Boot<S> {
     pub(crate) fn asks(&mut self) -> Asks<S> {
         let (asker, asks) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         self.waits.pinned.push(asker);
+        asks
+    }
+
+    /// Where a grain that drains wait for in ways of its own hears that the
+    /// silo stops, once the [others](Self::asks) take no more.
+    pub(crate) fn last_asks(&mut self) -> Asks<S> {
+        let (asker, asks) = ChannelsOf::<S>::channel(Capacity::Unbounded);
+        self.waits.last.push(asker);
         asks
     }
 

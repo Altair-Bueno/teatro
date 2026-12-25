@@ -51,6 +51,7 @@ use crate::host::ReceiptSender;
 use crate::host::ReplyReceiver;
 use crate::host::ReplySender;
 use crate::placement::Placed;
+use crate::unrun::Unread;
 
 /// Held by the activation of a stateless grain, and tells the other end of
 /// `Done` as it is dropped, wherever that is.
@@ -83,7 +84,11 @@ where
             inbox,
             ending,
         } = self;
-        fatal(Of::<G>::NAME, run_stateless::<F, G, S>(silo, inbox, ending))
+        let unread = Unread::new(silo, inbox);
+        fatal(
+            Of::<G>::NAME,
+            run_stateless::<F, G, S>(silo, unread, ending),
+        )
     }
 }
 
@@ -140,14 +145,14 @@ impl<G: Grain, S: Route<Of<G>>> StatelessJob<G, S> {
 /// learns of a loss, and the drain waits for replies to other silos already.
 async fn run_stateless<F, G, S>(
     silo: &'static S,
-    mut inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
+    mut unread: Unread<Of<G>, S, Mail<Of<G>, S>>,
     ending: Ending<S>,
 ) where
     F: Runs<G, S, Mailbox = Mail<Of<G>, S>>,
     G: Stateless,
     S: Route<Of<G>>,
 {
-    let Some(envelope) = ChannelsOf::<S>::recv(&mut inbox).await else {
+    let Some(envelope) = ChannelsOf::<S>::recv(&mut unread.inbox).await else {
         return;
     };
     let _held_while_the_turn_runs = envelope.sink.unwatched().then_some(ending);

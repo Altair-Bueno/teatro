@@ -78,6 +78,9 @@ pub(super) struct Waits<S: Silo> {
     /// those of the last turns included. A task that shares an item out ends
     /// after those it started, which the drain may not have counted.
     pub(super) pinned: Vec<Asker<S>>,
+    /// The persistent channel, which only a [stop](Running::stop) asks
+    /// anything here, after all the others.
+    pub(super) last: Vec<Asker<S>>,
     /// What pinned grains go on with that is in no mailbox.
     pub(super) settled: Vec<RetireHook<S>>,
     /// The one-way requests, outcomes and calls sent on that are on their way
@@ -100,7 +103,8 @@ pub(super) struct Waits<S: Silo> {
     pub(super) drained: Vec<RetireHook<S>>,
 }
 
-/// A started silo, which [`drain`](Self::drain) shuts down gracefully.
+/// A started silo, which [`drain`](Self::drain) empties and
+/// [`stop`](Self::stop) ends.
 pub struct Running<S: Silo> {
     pub(super) silo: &'static S,
     pub(super) drains: Vec<DrainHook<S>>,
@@ -113,7 +117,9 @@ pub struct Running<S: Silo> {
 /// lose, and what is lost already.
 ///
 /// [What a drain reports](crate::lifecycle#what-a-drain-reports) tells what
-/// each field means and what may be done about it.
+/// each field means and what may be done about it. After a
+/// [stop](Running::stop), nothing is under way any more: what these fields say
+/// still runs was [dropped](crate::lifecycle#stopping-a-silo).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[must_use = "a drain cut short gave messages up"]
 pub struct Drained {
@@ -160,7 +166,7 @@ impl Drained {
     }
 
     /// What two parts of one drain tell together.
-    pub(super) const fn and(self, other: Self) -> Self {
+    pub(crate) const fn and(self, other: Self) -> Self {
         Self {
             cut_short: self.cut_short || other.cut_short,
             unsaved: self.unsaved.saturating_add(other.unsaved),
@@ -199,7 +205,7 @@ impl<S: Silo> Running<S> {
     /// or in the program's main task.
     ///
     /// See [what a drain does](crate::lifecycle#what-a-drain-does).
-    pub fn drain(&self, config: DrainConfig) -> impl Future<Output = Drained> + use<S> {
+    pub fn drain(&self, config: DrainConfig) -> impl Future<Output = Drained> + use<'_, S> {
         let silo = self.silo;
         let began = silo.binding().now();
         let until = config.window.map(|window| began.saturating_add(window));
@@ -288,6 +294,46 @@ impl<S: Silo> Running<S> {
             }
             report
         }
+    }
+
+    /// [`drain`](Self::drain) the silo, then drop its grains and every other
+    /// task it runs, and tell what that lost. Once this returns, the silo runs
+    /// nothing, and its [`Binding`](crate::Binding) may run another silo.
+    ///
+    /// Whoever still waits for a message hears what became of it. A message
+    /// whose turn never began is refused, and one whose turn was cut off gets
+    /// no reply.
+    ///
+    /// Give a [window](DrainConfig::window). `DrainConfig::default()` has none,
+    /// and with it this never returns while a turn of a virtual grain does not
+    /// end. Do not await this in a task of the silo's
+    /// own binding, which would then wait for itself, and do not drop the
+    /// future before it ends: the silo would go on running, with nothing left
+    /// to stop it.
+    ///
+    /// See [stopping a silo](crate::lifecycle#stopping-a-silo).
+    pub async fn stop(self, config: DrainConfig) -> Drained {
+        let silo = self.silo;
+        let began = silo.binding().now();
+        let drained = self.drain(config).await;
+        let grains = self.waits.activators.iter().chain(&self.waits.pinned);
+        let closed = crate::backlog::close(silo, grains, began).await;
+        // The others may still hand these something as they refuse what they
+        // had.
+        let last = crate::backlog::close(silo, &self.waits.last, began);
+        let ingress = crate::backlog::shut(silo, &self.waits.shutters, Shut::All, None);
+        let (last, ingress) = join(last, ingress).await;
+        let closed = closed.and(last).and(ingress);
+        let report = Drained {
+            cut_short: drained.cut_short || closed.cut_short,
+            unsaved: drained.unsaved.max(closed.unsaved),
+            unfinished: closed.unfinished,
+            ..drained
+        };
+        silo.binding().end().await;
+        #[cfg(feature = "tracing")]
+        tracing::info!(target: crate::trace::CLUSTER, ?report, "silo stopped");
+        report
     }
 
     /// A handle that fences the silo from wherever its directory learns

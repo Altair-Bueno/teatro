@@ -327,7 +327,14 @@ pub trait Channels: 'static {
     /// Take the next value if one is queued.
     fn try_recv<T: 'static>(receiver: &mut Self::Receiver<T>) -> Option<T>;
 
-    /// Poll for the next value: `Ready(None)` once every sender is gone.
+    /// Poll for the next value: `Ready(None)` once every sender is gone, or
+    /// once the channel was [closed](Self::close) and is empty.
+    ///
+    /// A closed channel may still have a [permit](Self::Permit) out, whose value
+    /// comes later. Unless a permit cannot be held on another thread than the
+    /// receiver's, return `Pending` until each is used or dropped, and wake the
+    /// receiver then. A silo that stops relies on it to refuse the last
+    /// messages.
     fn poll_recv<T: 'static>(
         receiver: &mut Self::Receiver<T>,
         cx: &mut Context<'_>,

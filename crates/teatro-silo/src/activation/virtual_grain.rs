@@ -76,6 +76,8 @@ use crate::placement::Placed;
 use crate::stored::Stored;
 use crate::stored::StoredConfig;
 use crate::stored::Stores;
+use crate::unrun::Unread;
+use crate::unrun::Unrun;
 
 /// Wait until the activation that `after` follows has ended.
 async fn follow<S: Silo>(after: Option<Finished<S>>) {
@@ -209,6 +211,9 @@ where
 /// A request for a virtual grain `G`.
 type Asked<G, S> = Envelope<Of<G>, S, Mail<Of<G>, S>>;
 
+/// One that did not run yet, and is refused when it is dropped.
+type Waiting<G, S> = Unrun<Of<G>, S, Mail<Of<G>, S>>;
+
 /// What the task of an activation works on, in one place that its steps
 /// borrow.
 struct Live<F, G: Grain, S: Route<Of<G>>> {
@@ -219,9 +224,9 @@ struct Live<F, G: Grain, S: Route<Of<G>>> {
     /// What the grain asked to handle before any other request.
     first: Option<Asked<G, S>>,
     /// The write that ended a batch of reads.
-    held: Option<Asked<G, S>>,
-    inbox: Inbox<Of<G>, S, Mail<Of<G>, S>>,
-    /// Whether `inbox` takes no more.
+    held: Option<Waiting<G, S>>,
+    unread: Unread<Of<G>, S, Mail<Of<G>, S>>,
+    /// Whether its inbox takes no more.
     closed: bool,
     unsaved: Unsaved,
     /// Whether any request was served.
@@ -243,7 +248,7 @@ where
     /// one to arrive.
     async fn next(&mut self) -> Next<Of<G>, S, Mail<Of<G>, S>> {
         if self.fence.absorb() || (self.fence.fenced() && !self.closed) {
-            ChannelsOf::<S>::close(&mut self.inbox);
+            ChannelsOf::<S>::close(&mut self.unread.inbox);
             self.closed = true;
         }
         if self.fence.lapsed(self.silo) {
@@ -252,12 +257,16 @@ where
         if self.unsaved.due(self.silo) {
             return Next::Flush;
         }
-        if let Some(envelope) = self.first.take().or_else(|| self.held.take()) {
+        if let Some(envelope) = self
+            .first
+            .take()
+            .or_else(|| self.held.take().map(Unrun::take))
+        {
             return Next::Request(envelope);
         }
         next_request::<Of<G>, S>(
             self.silo,
-            &mut self.inbox,
+            &mut self.unread.inbox,
             &mut self.closed,
             self.unsaved.until,
             &mut self.retiring,
@@ -284,7 +293,8 @@ where
             if let Some(attempt) = envelope.take_attempt() {
                 let Some(kept) = self.kept.take() else { break };
                 let ending = (&mut self.fence, || {
-                    self.retiring.asked(&mut self.inbox, &mut self.closed)
+                    self.retiring
+                        .asked(&mut self.unread.inbox, &mut self.closed)
                 });
                 let attempting = StoredTurns::<F, G, S>::attempt_turn(
                     silo,
@@ -308,7 +318,7 @@ where
             if F::access(&envelope.request) == Access::Read {
                 let Some((grain, _)) = &self.kept else { break };
                 let mut source = Fenceable {
-                    inbox: &mut self.inbox,
+                    inbox: &mut self.unread.inbox,
                     fence: &mut self.fence,
                 };
                 let write = Turns::<F, G, S>::read_batch::<Mail<Of<G>, S>, _>(
@@ -318,7 +328,7 @@ where
                     &mut source,
                 )
                 .await;
-                self.held = write.map(|((), envelope)| envelope);
+                self.held = write.map(|((), envelope)| Unrun::new(silo, envelope));
                 continue;
             }
             let Some((grain, tag)) = self.kept.take() else {
@@ -393,7 +403,7 @@ where
             kept: None,
             first: None,
             held: None,
-            inbox,
+            unread: Unread::new(silo, inbox),
             closed: false,
             unsaved: Unsaved::default(),
             served: false,
@@ -411,7 +421,7 @@ where
             live.kept = Storage::<F, G, S>::load(silo, &id).await;
             if live.kept.is_none() {
                 let nothing =
-                    Ending::<F, Of<G>, S>::unserved(silo, &key, live.inbox, None, false, false)
+                    Ending::<F, Of<G>, S>::unserved(silo, &key, live.unread, None, false, false)
                         .await;
                 Ending::<F, Of<G>, S>::end(silo, key, done, generation, nothing, false).await;
                 drop(live.retiring);
@@ -432,7 +442,7 @@ where
             let leftovers = Ending::<F, Of<G>, S>::unserved(
                 silo,
                 &key,
-                live.inbox,
+                live.unread,
                 live.held,
                 live.served,
                 fenced,

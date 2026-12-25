@@ -10,16 +10,21 @@ use teatro::system::IngressApi;
 use teatro::system::IngressApiRequest;
 use teatro::system::Kind;
 use teatro::system::Receive;
+use teatro::system::Retry;
 
 use super::Passage;
 use super::line::AtLimit;
 use super::line::Line;
 use super::receipts::decline;
+use super::receipts::gave_up;
+use super::receipts::lose;
+use super::receipts::need_of;
 use crate::Declined;
 use crate::binding::Capacity;
 use crate::binding::Channels as _;
 use crate::binding::Silo;
 use crate::cluster::BufferOf;
+use crate::cluster::Loss;
 use crate::cluster::PeerOf;
 use crate::delivery::Times;
 use crate::host::Boot;
@@ -168,12 +173,19 @@ pub(super) struct Requests<S: Silo> {
     /// every request taken in by then left.
     retired: Stop<S>,
     told: Vec<Done<S>>,
+    /// Where the ingress hears that its silo stops, and tells of what it loses.
+    stopping: Stop<S>,
+    /// Whether it does, and the ingress takes nothing in any more.
+    closed: bool,
+    /// The stop that waits until no sender has room in the inboxes any more.
+    closing: Option<Done<S>>,
 }
 
 /// Where the silo's ingress hears of each drain that has it take no more
-/// one-way requests, and then no more outcomes, from peers.
-pub(super) fn shutting<S: Silo>(boot: &mut Boot<S>) -> [Stop<S>; 2] {
-    [Shut::Requests, Shut::Outcomes].map(|what| {
+/// one-way requests, and then no more outcomes, from peers, and that the silo
+/// stops.
+pub(super) fn shutting<S: Silo>(boot: &mut Boot<S>) -> [Stop<S>; 3] {
+    [Shut::Requests, Shut::Outcomes, Shut::All].map(|what| {
         let (shutter, shutting) = ChannelsOf::<S>::channel(Capacity::Unbounded);
         boot.on_shut(what, shutter);
         shutting
@@ -196,7 +208,7 @@ impl<S: Silo> Requests<S> {
         inboxes: [Incoming<S>; 4],
         (began, serves): (Stop<S>, Finished<S>),
         retired: Stop<S>,
-        [one_way, outcomes]: [Stop<S>; 2],
+        [one_way, outcomes, stopping]: [Stop<S>; 3],
         limit: Capacity,
     ) -> Self {
         Self {
@@ -209,11 +221,15 @@ impl<S: Silo> Requests<S> {
             serves: Some(serves),
             retired,
             told: Vec::new(),
+            stopping,
+            closed: false,
+            closing: None,
         }
     }
 
     /// The next request, once the drains were [heard](Self::hear). Those set
-    /// aside go first, as they came before.
+    /// aside go first, as they came before. None comes once the silo stops,
+    /// while what the ingress still sends goes on.
     pub(super) fn poll_next(
         &mut self,
         silo: &'static S,
@@ -221,6 +237,10 @@ impl<S: Silo> Requests<S> {
     ) -> Poll<Option<Held<S>>> {
         loop {
             self.hear(silo, cx);
+            self.close(silo, cx);
+            if self.closed {
+                return Poll::Pending;
+            }
             for door in [&mut self.outcomes, &mut self.one_way] {
                 if let Some(held) = door.line.poll_next(silo, door.shut, cx) {
                     return Poll::Ready(Some(held));
@@ -380,6 +400,81 @@ impl<S: Silo> Requests<S> {
         }
         self.underway.release();
     }
+
+    /// Hear whether the silo stops: then turn away what was not handed on yet,
+    /// and what those still send that had room as the inboxes closed. Tell the
+    /// stop of each that is lost, and let it go once none of them has room.
+    fn close(&mut self, silo: &'static S, cx: &mut Context<'_>) {
+        while let Poll::Ready(Some(stop)) = ChannelsOf::<S>::poll_recv(&mut self.stopping, cx) {
+            for inbox in &mut self.inboxes {
+                ChannelsOf::<S>::close(inbox);
+            }
+            self.closed = true;
+            self.closing = Some(stop);
+        }
+        let Some(stop) = &self.closing else {
+            return;
+        };
+        let turn_away = |envelope| {
+            if turn_away(silo, envelope) {
+                let _stop_gone = ChannelsOf::<S>::try_send(stop, ());
+            }
+        };
+        let doors = [&mut self.outcomes, &mut self.one_way];
+        let aside = doors.into_iter().flat_map(|door| door.line.give_back());
+        for (envelope, _) in aside.chain(self.queued.drain(..)) {
+            turn_away(envelope);
+        }
+        let mut ended = true;
+        for inbox in &mut self.inboxes {
+            loop {
+                match ChannelsOf::<S>::poll_recv(inbox, cx) {
+                    Poll::Ready(Some(envelope)) => turn_away(envelope),
+                    Poll::Ready(None) => break,
+                    Poll::Pending => {
+                        ended = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ended {
+            self.closing = None;
+        }
+    }
+}
+
+/// Let go of `envelope`, as the silo stops, and tell whether that lost a
+/// one-way message or an outcome. What a link waits on is declined, so that the
+/// silo that sent it tells of it. This silo is told of any other frame, unless
+/// it is a reply, whose caller stops waiting for it by itself.
+fn turn_away<S: Silo>(
+    silo: &'static S,
+    envelope: Envelope<IngressApi<BufferOf<S>, PeerOf<S>>, S>,
+) -> bool {
+    let Envelope { request, sink, .. } = envelope;
+    let (from, frame, loss) = match request {
+        IngressApiRequest::Receive(_) if sink.awaited().is_some() => {
+            decline(sink, Declined::Busy);
+            return false;
+        }
+        IngressApiRequest::Receive(Receive { from, frame }) => (from, frame, Loss::Refused),
+        IngressApiRequest::Retry(Retry {
+            from, frame, loss, ..
+        }) => (from, frame, loss),
+        IngressApiRequest::Respond(_) | IngressApiRequest::Allow(_) => return false,
+        IngressApiRequest::__Phantom(_, never) => match never {},
+    };
+    let one_way = match frame.header.kind {
+        Kind::Send | Kind::Outcome | Kind::NoOutcome(_) => !frame.header.is_attempt(),
+        Kind::Call(_) => false,
+        Kind::Reply(_) | Kind::NoReply(..) | Kind::Moved => return false,
+    };
+    let need = need_of::<S>(&frame);
+    let origin = frame.peer.unwrap_or(from);
+    lose(silo, frame.header, Some(origin), (need, loss), None);
+    gave_up(sink);
+    one_way
 }
 
 #[cfg(test)]
@@ -407,12 +502,14 @@ pub(super) mod tests {
     use teatro::system::Receive;
     use tokio::task::coop;
 
+    use super::Declined;
     use super::Passage;
     use super::Requests;
     use crate::activator::model::Node;
     use crate::activator::model::node;
     use crate::binding::Capacity;
     use crate::binding::Channels;
+    use crate::context::downcast;
     use crate::delivery::Need;
     use crate::host::ChannelsOf;
     use crate::host::Done;
@@ -451,7 +548,7 @@ pub(super) mod tests {
         pub(super) link: Mailbox<IngressApi<Vec<u8>, u8>, Node>,
         begin: Stopper<Node>,
         pub(super) retire: Stopper<Node>,
-        pub(super) shutters: [Stopper<Node>; 2],
+        pub(super) shutters: [Stopper<Node>; 3],
         /// Inboxes that stay empty.
         _idle: [Mailbox<IngressApi<Vec<u8>, u8>, Node>; 3],
     }
@@ -466,15 +563,16 @@ pub(super) mod tests {
         let (begin, starts) = Wires::channel(Capacity::ONE);
         let (_serving, serves) = Wires::channel(Capacity::ONE);
         let (retire, retired) = Wires::channel(Capacity::ONE);
+        let stopping = Wires::channel(Capacity::ONE);
         let (one_way, outcomes) = (Wires::channel(Capacity::ONE), Wires::channel(Capacity::ONE));
         let ends = Ends {
             link,
             begin,
             retire,
-            shutters: [one_way.0, outcomes.0],
+            shutters: [one_way.0, outcomes.0, stopping.0],
             _idle: [aside, overflow, allow],
         };
-        let shutting = [one_way.1, outcomes.1];
+        let shutting = [one_way.1, outcomes.1, stopping.1];
         let inboxes = [inbox, own, overflowed, allowed];
         (
             ends,
@@ -622,6 +720,44 @@ pub(super) mod tests {
             }
         }
         Ok(())
+    }
+
+    /// As its silo stops, the ingress takes nothing more. It declines what a
+    /// link waits on, also what had room before, and tells the stop of any
+    /// other one-way message.
+    #[test]
+    fn a_stop_turns_away_what_the_ingress_did_not_hand_on() {
+        let (ends, mut requests) = ingress(Capacity::Unbounded);
+        let cx = &mut Context::from_waker(Waker::noop());
+        let from_a_peer = |sink| {
+            let frame = frame(Kind::Send);
+            Envelope::new((), Receive { from: 2, frame }.into(), sink, None)
+        };
+        let (Some(first), Some(second)) = (
+            Wires::try_reserve(&ends.link),
+            Wires::try_reserve(&ends.link),
+        ) else {
+            panic!("the mailbox has no room");
+        };
+        let (told, mut lost) = Wires::channel(Capacity::Unbounded);
+        assert!(Wires::try_send(&ends.shutters[2], told).is_ok());
+        assert!(requests.poll_next(node(), cx).is_pending());
+        assert!(Wires::poll_recv(&mut lost, cx).is_pending());
+
+        let (receipt, mut answer) = Wires::channel(Capacity::ONE);
+        Wires::send(first, from_a_peer(Sink::awaiting(receipt)));
+        assert!(requests.poll_next(node(), cx).is_pending());
+        let Some(Ok(declined)) = Wires::try_recv(&mut answer) else {
+            panic!("the link does not hear that the silo took nothing");
+        };
+        let declined = downcast::<Declined>(declined);
+        assert!(matches!(declined, Ok(Declined::Busy)));
+        assert!(Wires::poll_recv(&mut lost, cx).is_pending());
+
+        Wires::send(second, from_a_peer(Sink::nobody()));
+        assert!(requests.poll_next(node(), cx).is_pending());
+        assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(Some(())));
+        assert_eq!(Wires::poll_recv(&mut lost, cx), Poll::Ready(None));
     }
 
     /// A drain that has the silo take no more one-way messages, or outcomes,

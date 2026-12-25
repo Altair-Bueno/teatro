@@ -53,6 +53,7 @@ use crate::host::Lanes;
 use crate::host::Mailbox;
 use crate::spawner::Underway;
 
+mod closing;
 mod wakes;
 
 type Wires = ChannelsOf<Node>;

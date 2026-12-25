@@ -36,6 +36,7 @@ use crate::flavor::Runs;
 use crate::host::Envelope;
 use crate::host::Reply;
 use crate::host::Sink;
+use crate::unrun::Unrun;
 
 /// A request in the mailbox of grain `G`.
 pub(super) type Turn<F, G, S> = Envelope<Of<G>, S, <F as Runs<G, S>>::Mailbox>;
@@ -122,8 +123,9 @@ where
                         source.finish(ticket);
                     } else if envelope.is_attempt() || F::access(&envelope.request) == Access::Write
                     {
+                        let waiting = Unrun::new(silo, envelope);
                         running.finish(source).await;
-                        return Some((ticket, envelope));
+                        return Some((ticket, waiting.take()));
                     } else {
                         let read = in_span(silo, envelope, |envelope| {
                             Self::query(silo, grain, envelope)

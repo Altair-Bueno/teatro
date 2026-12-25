@@ -37,9 +37,10 @@ use crate::host::ChannelsOf;
 use crate::host::Done;
 use crate::host::Drained;
 use crate::host::Envelope;
-use crate::host::Inbox;
 use crate::host::Mail;
 use crate::host::Stop;
+use crate::unrun::Unread;
+use crate::unrun::Unrun;
 
 /// The end of activations of `I` on silos `S`, whose futures stay on the
 /// current thread when `F` is [`Local`](crate::flavor::Local), or may move
@@ -122,7 +123,7 @@ where
         Drained::cut(true)
     }
 
-    /// Hand the messages queued in `inbox` for the grain `key`,
+    /// Hand the messages `unread` for the grain `key`,
     /// while its activation retired from a draining silo, on to the
     /// grain's next activation, one after the other, so that they
     /// reach it in the order they were sent, though one sent once
@@ -138,7 +139,7 @@ where
     async fn hand_parked(
         silo: &'static S,
         key: I::Key,
-        mut inbox: Inbox<I, S, Mail<I, S>>,
+        unread: Unread<I, S, Mail<I, S>>,
         window: Option<Duration>,
     ) {
         let next = || {
@@ -147,16 +148,16 @@ where
         };
         let mut cutoff = next();
         let mut gave_up = None;
-        for envelope in leftovers::<I, S>(&mut inbox, None).await {
+        for unrun in leftovers::<I, S>(silo, unread, None).await {
             if silo.binding().now() >= cutoff {
-                let expendable = envelope.sink.expendable();
-                delivery::give_up::<I, S>(silo, envelope, None, Loss::Refused);
+                let expendable = unrun.expendable();
+                delivery::give_up::<I, S>(silo, unrun.take(), None, Loss::Refused);
                 if !expendable {
                     gave_up = Some(silo.binding().now());
                 }
                 continue;
             }
-            let parked = alloc::vec![envelope];
+            let parked = alloc::vec![unrun];
             let until = Some(cutoff);
             let lost = Delivery::<F>::hand_back::<I, S>(silo, key.clone(), parked, until).await;
             gave_up = gave_up.max(lost);
@@ -184,7 +185,7 @@ where
         key: I::Key,
         done: Done<S>,
         generation: u64,
-        leftovers: Vec<Envelope<I, S, Mail<I, S>>>,
+        leftovers: Leftovers<I, S>,
         unsaved: bool,
     ) {
         if unsaved {
@@ -202,7 +203,8 @@ where
                 stop,
                 until,
             } = parked;
-            let handing = Box::pin(Self::hand_parked(silo, key, inbox, until));
+            let unread = Unread::new(silo, inbox);
+            let handing = Box::pin(Self::hand_parked(silo, key, unread, until));
             holding::<S>(stop, handing).await;
         });
         if leftovers.is_empty() {
@@ -241,18 +243,18 @@ where
     pub(super) async fn unserved(
         silo: &'static S,
         key: &I::Key,
-        mut inbox: Inbox<I, S, Mail<I, S>>,
-        held: Option<Envelope<I, S, Mail<I, S>>>,
+        unread: Unread<I, S, Mail<I, S>>,
+        held: Option<Unrun<I, S, Mail<I, S>>>,
         served: bool,
         fenced: bool,
-    ) -> Vec<Envelope<I, S, Mail<I, S>>> {
-        let leftovers = leftovers::<I, S>(&mut inbox, held).await;
+    ) -> Leftovers<I, S> {
+        let leftovers = leftovers::<I, S>(silo, unread, held).await;
         if fenced || served || leftovers.is_empty() {
             return leftovers;
         }
-        let lost = leftovers.iter().any(|envelope| !envelope.sink.expendable());
-        for envelope in leftovers {
-            delivery::give_up_queued::<I, S>(silo, key, envelope, Loss::Refused);
+        let lost = leftovers.iter().any(|unrun| !unrun.expendable());
+        for unrun in leftovers {
+            delivery::give_up_queued::<I, S>(silo, key, unrun.take(), Loss::Refused);
         }
         if lost {
             Self::tell_loss(silo, Ask::GaveUp(silo.binding().now())).await;
@@ -266,7 +268,7 @@ where
         key: I::Key,
         done: Done<S>,
         generation: u64,
-        leftovers: Vec<Envelope<I, S, Mail<I, S>>>,
+        leftovers: Leftovers<I, S>,
         unsaved: bool,
     ) -> impl Future<Output = ()> {
         #[cfg(feature = "tracing")]
@@ -298,24 +300,28 @@ async fn hold_drains<S: Silo>(mut stop: Stop<S>) {
     pending::<()>().await;
 }
 
+/// What an activation that ends never ran.
+type Leftovers<I, S> = Vec<Unrun<I, S, Mail<I, S>>>;
+
 /// What an activation that ends never ran: `held`, then every
-/// request queued in `inbox`, which takes no more, including
+/// request `unread` in its inbox, which takes no more, including
 /// those a sender had room reserved for. An attempt among them
 /// goes unanswered, as whoever keeps its messages tries again: it
 /// is neither handed on, which could run it twice, nor lost.
 async fn leftovers<I, S>(
-    inbox: &mut Inbox<I, S, Mail<I, S>>,
-    held: Option<Envelope<I, S, Mail<I, S>>>,
-) -> Vec<Envelope<I, S, Mail<I, S>>>
+    silo: &'static S,
+    mut unread: Unread<I, S, Mail<I, S>>,
+    held: Option<Unrun<I, S, Mail<I, S>>>,
+) -> Leftovers<I, S>
 where
     I: GrainInterface,
     S: Route<I>,
 {
-    ChannelsOf::<S>::close(inbox);
+    ChannelsOf::<S>::close(&mut unread.inbox);
     let mut leftovers: Vec<_> = held.into_iter().collect();
-    while let Some(envelope) = ChannelsOf::<S>::recv(inbox).await {
-        leftovers.push(envelope);
+    while let Some(envelope) = ChannelsOf::<S>::recv(&mut unread.inbox).await {
+        leftovers.push(Unrun::new(silo, envelope));
     }
-    leftovers.retain(|envelope| !envelope.is_attempt());
+    leftovers.retain(|unrun| !unrun.is_attempt());
     leftovers
 }

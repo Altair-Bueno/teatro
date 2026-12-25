@@ -30,14 +30,18 @@ pub(crate) fn took(outcome: &Result<crate::host::Reply, CallError>) -> bool {
     })
 }
 
-/// Whether a link refused the frame it answered with `outcome`.
+/// Whether a link refused the frame it answered with `outcome`, or never took
+/// it from its mailbox, as its silo stopped.
 pub(crate) fn refused(outcome: &Result<crate::host::Reply, CallError>) -> bool {
-    outcome.as_ref().is_ok_and(|reply| {
-        reply
-            .0
-            .downcast_ref::<Result<(), teatro::system::Refused>>()
-            == Some(&Err(teatro::system::Refused))
-    })
+    match outcome {
+        Ok(reply) => {
+            reply
+                .0
+                .downcast_ref::<Result<(), teatro::system::Refused>>()
+                == Some(&Err(teatro::system::Refused))
+        }
+        Err(error) => matches!(error, CallError::Refused(_)),
+    }
 }
 
 /// Refuse `envelope`, for which no turn may begin, as its deadline passed or

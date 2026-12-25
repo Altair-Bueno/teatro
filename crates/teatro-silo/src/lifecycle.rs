@@ -259,6 +259,57 @@
 //! again on its log. They leave a drain clean, so look before you retire a silo
 //! for good. After a drain cut short, zero does not mean that none is left.
 //!
+//! # Stopping a silo
+//!
+//! A drain leaves the silo running. To end it while the process goes on, as to
+//! start another in its place, call [`Running::stop`] instead: it
+//! [drains](#what-a-drain-does) the silo, drops everything the silo still runs,
+//! and tells what that lost. The silo then polls nothing any more, and its
+//! grains, their turns and its links to peers are dropped. The silo itself
+//! stays in memory, as it is `&'static`.
+//!
+//! What was left when the drain ended is dropped, and its senders hear so:
+//!
+//! | Message | Who awaits it hears | One way |
+//! |---|---|---|
+//! | Sent once the silo stops, or waiting for room or for the directory | refused, or handed back | handed back |
+//! | Taken, but its turn never began | [`Refused`](teatro::messaging::CallError::Refused) | [`Silo::undelivered`] hears of it |
+//! | Its turn was cut off, or its reply was on its way | [`NoReply`](teatro::messaging::CallError::NoReply) | only [`Drained`] tells |
+//! | Kept by a [persistent channel](crate::channel) | | runs once the silo starts again on its log |
+//!
+//! On a binding with several threads, a sender may have taken room in a mailbox
+//! just before the stop and send only after: the stop waits for it, and refuses
+//! its message like the others. A grain that did not say within the
+//! [response timeout](crate::silo::SiloConfig::response_timeout) that none is left
+//! makes the report cut short.
+//!
+//! Callers on other silos do not hear of any of this for certain, as the links
+//! end with the silo: one whose turn was cut off, or whose call was refused as
+//! the silo stopped, stops waiting at its own response timeout, as
+//! [after a crash](#after-a-crash).
+//!
+//! [`Drained`] then says what the stop lost rather than what still runs:
+//! `unfinished` counts the one-way messages that will not run any more, or
+//! whose turn was cut off. None of it can be waited for by draining again. A
+//! call of this silo to a pinned, pooled or stateless grain may be cut off
+//! although the report is clean, as [its caller hears so](#stopping-a-silo).
+//!
+//! When activations outlasted the window, the stop ends neither the lease nor a
+//! claim, as nobody can tell what the turns it cut off did. In a cluster their
+//! grains are free once the [claims lapse](#as-the-window-passes). After a
+//! drain that every activation ended in, they are free at once.
+//!
+//! - **Give a [window](DrainConfig::window).** `DrainConfig::default()` has
+//!   none, and then a turn that never ends holds the stop for ever. A turn that
+//!   blocks its thread does so with a window too, as nothing can drop it.
+//! - **Await the stop to its end.** Dropping its future leaves the silo
+//!   running, with nothing left to stop it.
+//! - **Await it outside the silo's own tasks.** A grain that awaits the stop of
+//!   its silo is dropped by it, and the stop with it.
+//!
+//! Silos that share an executor each have a [binding](crate::Binding) of their
+//! own, or a clone of one: a stop ends the tasks of its own silo only.
+//!
 //! # What is promised
 //!
 //! Nothing is lost or repeated in silence, as far as the way a silo stops
@@ -371,6 +422,7 @@
 //! One that the grain catches itself does not, nor does one in a task beside
 //! the grains, which on tokio ends only that task.
 //!
+//! [`Running::stop`]: crate::host::running::Running::stop
 //! [`Silo::undelivered`]: crate::silo::Silo::undelivered
 
 pub use crate::config::DrainConfig;

@@ -40,6 +40,7 @@ use crate::host::Envelope;
 use crate::host::Implemented;
 use crate::host::Mail;
 use crate::host::Sink;
+use crate::unrun::Unrun;
 
 impl<F> Delivery<F> {
     /// Send `request`, in what grains of `J` take on any silo, such
@@ -173,7 +174,7 @@ impl<F> Delivery<F> {
     pub(crate) async fn hand_back<J, S>(
         silo: &'static S,
         key: J::Key,
-        leftovers: alloc::vec::Vec<Envelope<J, S, Mail<J, S>>>,
+        leftovers: alloc::vec::Vec<Unrun<J, S, Mail<J, S>>>,
         cutoff: Option<Duration>,
     ) -> Option<Duration>
     where
@@ -182,14 +183,17 @@ impl<F> Delivery<F> {
         F: Reaches<J, S, Mail<J, S>>,
         F: Crosses<S>,
     {
-        let handing = leftovers.into_iter().map(|envelope| {
+        let handing = leftovers.into_iter().map(|unrun| {
+            let envelope = unrun.take();
             let until = until(silo, envelope.deadline());
             let gives_up = given_up_by(silo, &envelope.sink);
             let until = cutoff
                 .into_iter()
                 .chain(gives_up)
                 .fold(until, Duration::min);
-            Self::hand_on::<J, S>(silo, key.clone(), envelope, until)
+            let need = Need::of(&envelope.sink);
+            let unrun = Unrun::new(silo, envelope);
+            Self::hand_on::<J, S>(silo, key.clone(), (unrun, need), until)
         });
         futures_util::future::join_all(handing)
             .await
@@ -198,7 +202,7 @@ impl<F> Delivery<F> {
             .flatten()
     }
 
-    /// Hand `envelope` on to the grain `key`, asking its activator
+    /// Hand `unrun` on to the grain `key`, asking its activator
     /// again whenever it does not know where the grain lives yet,
     /// or the silo it names did not take it, until `until`, then
     /// give it up as [`hand_back`](Self::hand_back) says. A silo without a network
@@ -208,7 +212,7 @@ impl<F> Delivery<F> {
     /// directory answered that no silo can host the grain. Tells when
     /// it was given up, if it was and is not expendable.
     ///
-    /// Nothing tells any more which silo sent `envelope` here, so a one-way
+    /// Nothing tells any more which silo sent `unrun` here, so a one-way
     /// message may be drawn back to that one. It arrives there as this silo's
     /// own, not forwarded yet, so that silo does not take it for one that may
     /// have run there: it runs the message, declines it, after which it is
@@ -220,7 +224,7 @@ impl<F> Delivery<F> {
     async fn hand_on<J, S>(
         silo: &'static S,
         key: J::Key,
-        envelope: Envelope<J, S, Mail<J, S>>,
+        (unrun, need): (Unrun<J, S, Mail<J, S>>, Need),
         until: Duration,
     ) -> Option<Duration>
     where
@@ -230,9 +234,8 @@ impl<F> Delivery<F> {
         F: Crosses<S>,
     {
         let handover = Route::<J>::host(silo).handover();
-        let need = Need::of(&envelope.sink);
         let gave_up = || (need != Need::Expendable).then(|| silo.binding().now());
-        let mut envelope = envelope;
+        let mut unrun = unrun;
         let mut kept = HeldBack::default();
         loop {
             kept = kept.afresh();
@@ -240,22 +243,23 @@ impl<F> Delivery<F> {
                 silo,
                 routed::<J, S>,
                 key.clone(),
-                envelope,
+                unrun,
                 Some(until),
                 true,
                 true,
                 (false, None),
                 (Patience::Wait, need),
                 &mut kept,
-                |_, envelope| envelope,
+                |_, unrun| unrun.take(),
             )
             .await;
             let settled = silo.network().is_none() || (kept.drained() && need == Need::Expendable);
             let nowhere = settled && matches!(delivered, Err(Refusal::Refused(_)));
             let loss;
-            (envelope, loss) = match (delivered, handover) {
+            (unrun, loss) = match (delivered, handover) {
                 (Ok(()), _) => return None,
-                (Err(Refusal::Remote(peer, at, envelope)), Some(handover)) => {
+                (Err(Refusal::Remote(peer, at, crossing)), Some(handover)) => {
+                    let envelope = crossing.take();
                     match Self::cross::<J, S>(silo, peer.clone(), &at, envelope, handover).await {
                         Crossed::Sent => return None,
                         Crossed::Unconfirmed(envelope) => {
@@ -263,23 +267,22 @@ impl<F> Delivery<F> {
                             give_up::<J, S>(silo, envelope, None, Loss::Lost);
                             return gave_up();
                         }
-                        Crossed::Unfit(envelope) => (envelope, Loss::Refused),
+                        Crossed::Unfit(envelope) => (Unrun::new(silo, envelope), Loss::Refused),
                         Crossed::Refused(envelope) => {
+                            let unrun = Unrun::new(silo, envelope);
                             Self::evict::<J, S>(silo, at, peer, None).await;
-                            (envelope, Loss::Refused)
+                            (unrun, Loss::Refused)
                         }
                     }
                 }
-                (Err(Refusal::Fenced(lapse_in, _, envelope)), _) => {
-                    (envelope, Loss::held_back(lapse_in))
-                }
+                (Err(Refusal::Fenced(lapse_in, _, unrun)), _) => (unrun, Loss::held_back(lapse_in)),
                 (Err(refusal), _) => {
                     let loss = refusal.loss(kept);
                     (refusal.into_value(), loss)
                 }
             };
             if nowhere || !wait_out(silo, Duration::ZERO, until).await {
-                give_up_queued::<J, S>(silo, &key, envelope, loss);
+                give_up_queued::<J, S>(silo, &key, unrun.take(), loss);
                 return gave_up();
             }
         }
