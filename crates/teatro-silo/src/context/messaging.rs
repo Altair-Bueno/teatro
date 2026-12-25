@@ -41,8 +41,6 @@ use crate::context::Pending;
 use crate::context::awaiting::ask;
 use crate::context::outcome::EncodeReply;
 use crate::context::outcome::reply_into;
-use crate::context::send_local;
-use crate::context::send_shared;
 use crate::delivery::Delivery;
 use crate::flavor::Local;
 use crate::flavor::Shared;
@@ -128,7 +126,7 @@ macro_rules! messaging {
             $($param: GrainInterface,)*
             J: Accepts<M> + GrainInterface<Placement: Remote + Sends<S, J, M> + Replies<S, J, M>, Key: Hash>,
             K: Receives<R> + GrainInterface<Placement: Remote, Key: Hash + Send>,
-            M: Message,
+            M: Message<Reply: Send>,
             R: Outcome<M, Context: Send>,
             CodecOf<S>: Encode<K::Key> + Encode<R::Context>,
         {
@@ -139,10 +137,9 @@ macro_rules! messaging {
                 reply_to: &GrainId<K>,
                 context: R::Context,
             ) -> impl Future<Output = Result<(), Undelivered<M>>> {
-                let then = reply_into::<S, M, K, R, LocalTask>(
+                let then = reply_into::<S, M, K, R, Local>(
                     reply_to.key().clone(),
                     context,
-                    send_local::<S, M, K, R>,
                     EncodeReply::replied::<J>(),
                 );
                 Delivery::<Local>::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)
@@ -168,10 +165,9 @@ macro_rules! messaging {
                 reply_to: &GrainId<K>,
                 context: R::Context,
             ) -> impl Future<Output = Result<(), Undelivered<M>>> + Send {
-                let then = reply_into::<S, M, K, R, SendTask>(
+                let then = reply_into::<S, M, K, R, Shared>(
                     reply_to.key().clone(),
                     context,
-                    send_shared::<S, M, K, R>,
                     EncodeReply::replied::<J>(),
                 );
                 Delivery::<Shared>::call_then::<S, J, M>(self.silo, $deadline(&*self), to.key().clone(), msg, then)

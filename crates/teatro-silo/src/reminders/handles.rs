@@ -42,23 +42,21 @@ use super::firing::undated;
 use super::firing::undecodable;
 use super::waking::Wakes;
 use crate::binding::Binding as _;
-use crate::binding::LocalTask;
 use crate::binding::Route;
-use crate::binding::SendTask;
 use crate::binding::Silo;
 use crate::clock::ClockApi;
 use crate::cluster::Cluster;
 use crate::cluster::CodecOf;
 use crate::cluster::Loss;
 use crate::cluster::encode_mail;
+use crate::context::Bringing;
 use crate::context::Cx;
 use crate::context::acknowledged_into;
-use crate::context::send_local;
-use crate::context::send_shared;
 use crate::delivery::Delivery;
 use crate::delivery::report;
 use crate::flavor::Crosses;
 use crate::flavor::Local;
+use crate::flavor::Makes;
 use crate::flavor::Reaches;
 use crate::flavor::Shared;
 use crate::flavor::SharedRoute;
@@ -120,29 +118,15 @@ pub(super) trait Hears<S: Silo, I: GrainInterface, Q: 'static>: Wakes<S, Api<I, 
     fn fired(key: I::Key, firing: Firing) -> Continue<S>;
 }
 
-impl<S, I, Q> Hears<S, I, Q> for Local
+impl<F, S, I, Q> Hears<S, I, Q> for F
 where
-    Self: Wakes<S, Api<I, Q>>,
-    S: Reminds<I, Q> + Route<SpawnApi<LocalTask>>,
+    F: Wakes<S, Api<I, Q>> + Makes<Bringing<S, Api<I, Q>>>,
+    S: Reminds<I, Q> + Route<SpawnApi<F::Boxed<()>>>,
     I: GrainInterface<Key: Hash + Send>,
     Q: 'static,
 {
     fn fired(key: I::Key, firing: Firing) -> Continue<S> {
-        let send = send_local::<S, Delivered, Api<I, Q>, Fired>;
-        acknowledged_into::<S, Delivered, Api<I, Q>, Fired, _>(key, firing, send)
-    }
-}
-
-impl<S, I, Q> Hears<S, I, Q> for Shared
-where
-    Self: Wakes<S, Api<I, Q>>,
-    S: Reminds<I, Q> + SharedRoute<Api<I, Q>> + Route<SpawnApi<SendTask>>,
-    I: GrainInterface<Key: Hash + Send>,
-    Q: 'static,
-{
-    fn fired(key: I::Key, firing: Firing) -> Continue<S> {
-        let send = send_shared::<S, Delivered, Api<I, Q>, Fired>;
-        acknowledged_into::<S, Delivered, Api<I, Q>, Fired, _>(key, firing, send)
+        acknowledged_into::<S, Delivered, Api<I, Q>, Fired, F>(key, firing)
     }
 }
 
