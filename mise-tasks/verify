@@ -25,8 +25,9 @@ fi
 # A worktree of its own: branches land on sweep while the checks run, and
 # its build output is kept from one run to the next.
 work="$(dirname "$common")/.claude/worktrees/verify"
-[ -d "$work" ] || git worktree add --quiet --detach "$work" "$tip"
-git -C "$work" checkout --quiet --detach "$tip"
+[ -e "$work/.git" ] || git worktree add --quiet --detach "$work" "$tip"
+# Forced, as lint may have rewritten the lock of examples/embassy, see mise.toml.
+git -C "$work" checkout --quiet --force --detach "$tip"
 cd "$work"
 
 logs="$work/target/verify"

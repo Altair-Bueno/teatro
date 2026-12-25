@@ -101,8 +101,10 @@ exit $status
 description = "Lint every target of the workspace with clippy, with every feature, and of examples/embassy"
 run = [
   "cargo clippy --workspace --all-targets --all-features -- -D warnings",
-  # A workspace of its own, which `--workspace` does not reach.
-  "cargo clippy --locked --manifest-path examples/embassy/Cargo.toml --all-targets -- -D warnings",
+  # A workspace of its own, which `--workspace` does not reach. Without
+  # `--locked`: its lock records the version of the crates, which a release
+  # raises in the root's lock alone, so cargo has to bring this one up to date.
+  "cargo clippy --manifest-path examples/embassy/Cargo.toml --all-targets -- -D warnings",
 ]
 
 [tasks.check-docs]
