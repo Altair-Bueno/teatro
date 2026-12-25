@@ -4,14 +4,13 @@ Items marked **Waits** name the need that starts them. Numbers are stable, so fi
 
 ## API and examples
 
-Wanted by the owner, and done before items 31 and 179. Items 201 to 205 and 210 get one design, which the owner judges before any of it is built.
+Wanted by the owner, and done before items 31 and 179. Items 201 to 205 get one design, which the owner judges before any of it is built.
 
 - **201. A handler is written twice to run on every executor.** `duplicate_item` writes it for `Handle` and for `LocalHandle`, and queries likewise, only because the future must be `Send` on an executor of several threads. One trait is to do, with `Send` checked where the task is made. Generic code cannot name that bound on stable Rust (E0658), but code generated at the silo, where all types are known, can do without it.
 - **202. A silo is leaked and can't be started again without losing memory.** The engine takes it as `&'static`. A silo is to be started, stopped and started again within a process as often as wanted, and to give its memory back, as for a second silo on the performance core of a microcontroller that runs only while the device is active.
 - **203. `silo!` writes only silos that stand alone.** Topics, reminders, clocks, persistent channels and clusters still need a silo written by hand. So does a silo that implements `Silo::undelivered` or the hooks for traces. Each is to become a kind of field, or a line of the struct, with a part of its own. Then the examples and the pages that teach a silo move to the macro. A silo can still be put together without it.
 - **204. The setup is long.** Joining a cluster is to be one call, for a backend of the user's as for ours, with the parts still available one by one.
 - **205. References to grains are not used everywhere yet.** A handler bounded by the `Send` traits `Caller`, `Messenger` and `OnSilo` gets no reference, so calls inside such grains name the grain by id. After item 201, which merges the handler traits, they are to use references, and a test is to cover a grain that calls a grain by reference on a shared silo.
-- **210. A call over NATS takes four messages where NATS needs two.** `LinkApi` is one-way, so the answer to a NATS request is only the receipt, and the grain's reply is a request of its own with another receipt. A link whose transport has replies is to be able to use them, without burdening one that has not, such as a UART. What the receipt tells must stay: that a frame was declined, full or fenced, that it arrived while a turn takes long, and, to a drain, that its replies left.
 - **212. The examples return futures where an `async fn` would do.** After item 201, which changes the same lines.
 - **217. Two silos on the cores of one chip have no link and no directory to use.** Wanted by the owner. The user brings the transport, such as rings in shared memory or a UART. To ship: a directory without messages or leases, where each interface belongs to one silo by configuration, and a link over a pair of rings for embassy, for which the user gives the memory and what wakes the other core. A UART link is described, not shipped.
 

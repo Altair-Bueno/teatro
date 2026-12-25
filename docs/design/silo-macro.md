@@ -1,6 +1,6 @@
 # `silo!`, one handler trait, and silos that end
 
-How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 201 to 206, 210 and 217 (two cores) build it; each stays there until it is built.
+How a user puts a silo together, writes a grain and calls it, and how a silo leaves the process again. Backlog items 201 to 206 and 217 (two cores) build it; each stays there until it is built.
 
 The owner decided the six points marked **decided**. The rest was settled from [vision.md](../vision.md) and may be changed until it is built.
 
@@ -151,23 +151,13 @@ Keys and messages are encoded in both. Passing them as values between two cores 
 
 ## Replies in the platform's own answer
 
-`LinkApi` carries frames one way, so a call over NATS takes four messages where NATS needs two. (210) It is the one trait found that holds a part down to what all platforms share.
-
-A receiving link may ask the silo for the reply to a call it hands in. If the turn ends within a short wait (5 ms unless set), the reply travels in the platform's answer and stands for the receipt. If not, the receipt leaves alone and the reply follows as a frame, as today. So:
-
-- declined, full and fenced are told at once, as they come before the silo takes the call;
-- "taken" is told late by at most that wait, and a lost answer still means "unknown";
-- a reply that comes as the wait ends, or once the caller stopped waiting for the answer, leaves as a frame, and a drain waits for it until one of the two took it;
-- a call that another silo sent on is never answered this way: the answer would reach that silo, not the caller, and call numbers are only unique within a silo;
-- a one-way link such as a UART changes nothing.
-
-Rejected: several answers to one request, which NATS can and gRPC's unary calls cannot; and holding the answer for the whole turn, which hides whether a slow call was taken.
+Built (210): see "The reply to a call may travel in the transport's own answer to it" in [decisions.md](../decisions.md), and the module `link` of teatro-system.
 
 ## Order of work
 
 Each piece lands alone, and `sweep` stays whole after each.
 
-1. Side by side: `silo!` over today's engine (203); a stop that ends every task (202); replies in the answer (210).
+1. Side by side: `silo!` over today's engine (203); a stop that ends every task (202).
 2. After `silo!`: the silo also makes the tasks of reminders, topics and channels, and carries what `LocalCallInto` sends on several threads (201). Then the reference inside a grain (205), and joining in one call (204).
 3. Crate by crate: remove the `Send` half of each grain (201).
 4. The binding's pointer instead of `&'static`, in about 465 places of `teatro-silo` alone (202). The largest and least certain piece.
@@ -182,7 +172,7 @@ The two-core parts work on today's engine; a second silo that gives its memory b
 - **Run in a miniature of the engine**, which has no spawner grain, on stable Rust: points 1 to 4 and 6 together, on tokio, on one thread, and on embassy. 200 silos started, used and stopped on each, some with a turn that never ends; the heap did not grow over the last 180.
 - **Run in the real engine:** grains with only the local handler trait, stateless, virtual, stored, pinned and in pools, on a silo of many threads that `silo!` wrote, and a virtual and a pinned one on silos written by hand. `call_into`, reminders, topics and channels were not tried.
 - **Run in the real engine:** two silos on two threads as in the two-core case, over a pair of rings with four slots and the fixed directory. The second was started and drained three times, still leaked, and calls went both ways each time. It knew the other's run from a shared word instead of a greeting, and what is said above of its end was not run. Embassy's channels need room for as many calls as are made at once: with the default of 8, some of a first burst of 64 were refused.
-- **Not run:** the UART, the answer of 210, joining in one call, the examples above as written.
+- **Not run:** the UART, joining in one call, the examples above as written.
 
 rustc can fail to prove a generic future `Send` ("implementation of `Send` is not general enough") when a type such as `Box<dyn FnOnce()>` is itself a type parameter there. Wrapping it in a struct cures it. The miniature met this; the engine has not so far.
 
