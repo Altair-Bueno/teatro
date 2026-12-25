@@ -15,3 +15,4 @@ mod gated;
 mod incarnation;
 mod local;
 mod panics;
+mod streams;

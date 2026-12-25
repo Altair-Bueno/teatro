@@ -20,6 +20,7 @@ use teatro::Activation as _;
 use teatro::Anywhere;
 use teatro::CallError;
 use teatro::CallInto;
+use teatro::Caller as _;
 use teatro::Grain;
 use teatro::GrainId;
 use teatro::GrainInterface;
@@ -103,6 +104,7 @@ use teatro_tonic::TonicConfig;
 use teatro_tonic::TonicLink;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::mpsc::unbounded_channel;
+use tokio::sync::oneshot;
 use tonic::transport::Endpoint;
 use tonic_health::pb::HealthCheckRequest;
 use tonic_health::pb::health_check_response::ServingStatus;
@@ -129,7 +131,7 @@ impl Topic for Chatter {
     derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize),
     mailbox(derive(Debug)),
 )]
-trait TallyApi {
+pub(super) trait TallyApi {
     fn bump(by: u32) -> u32;
     #[query]
     fn read() -> (u32, u32);
@@ -153,6 +155,9 @@ trait TallyApi {
     fn listen(stream: u32) -> bool;
     #[callback]
     fn heard(tally: u32, item: u32);
+    /// [`Read`] `other` once the silo's gate, if it has one, lets it,
+    /// and keep what it said.
+    fn relay(other: u32);
     /// Count one, after this many milliseconds.
     fn nap(millis: u64);
     /// Nothing, unless it arrives soon.
@@ -163,7 +168,7 @@ trait TallyApi {
 /// The outcome of the [`Read`] a [`Survey`] made of another tally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 #[message(name = "grpc.tally.reported", reply = ())]
-struct Reported {
+pub(super) struct Reported {
     tally: Result<(u32, u32), CallError>,
 }
 
@@ -180,7 +185,7 @@ impl From<(u32, Result<(u32, u32), CallError>)> for Reported {
 /// The outcome of the [`Trip`] a [`Probe`] made of another tally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Message)]
 #[message(name = "grpc.tally.tripped", reply = ())]
-struct Tripped {
+pub(super) struct Tripped {
     tally: Result<(u32, u32), CallError>,
 }
 
@@ -206,7 +211,7 @@ impl From<(u32, u32)> for Heard {
 
 #[derive(Debug, Default, Clone, teatro::Dispatch, Interfaces)]
 #[interfaces(LifecycleApi)]
-struct Tally {
+pub(super) struct Tally {
     count: u32,
     activations: u32,
     report: Option<Result<(u32, u32), ()>>,
@@ -365,6 +370,20 @@ impl<C: Send> Handle<Heard, C> for Tally {
     ) -> impl Future<Output = Result<(), NoReply>> + Send {
         self.count += item;
         ready(Ok(()))
+    }
+}
+
+impl Handle<Relay, TallyCx> for Tally {
+    async fn handle(&mut self, Relay { other }: Relay, cx: &mut TallyCx) -> Result<(), NoReply> {
+        if let Some(gate) = &cx.silo().gate {
+            let (open, opened) = oneshot::channel();
+            let _test_gone = gate.send(open);
+            let _test_gone = opened.await;
+        }
+        let to = GrainId::<TallyApi>::new(other);
+        let pending = cx.call(&to, Read).await.map_err(|_| NoReply)?;
+        self.report = Some(pending.await.map_err(|_| ()));
+        Ok(())
     }
 }
 
@@ -652,7 +671,7 @@ where
 }
 
 /// What the silos carry across their gRPC links.
-enum Grpc {}
+pub(super) enum Grpc {}
 
 impl Cluster for Grpc {
     type Codec = Postcard;
@@ -661,8 +680,9 @@ impl Cluster for Grpc {
 }
 
 /// A silo reached over gRPC.
-struct Node {
+pub(super) struct Node {
     binding: Tokio,
+    gate: Option<UnboundedSender<oneshot::Sender<()>>>,
     config: SiloConfig,
     spawner: Host<SpawnApi<SendTask>, Self>,
     tallies: Host<TallyApi, Self, <Tally as Interfaces>::Mailbox>,
@@ -742,10 +762,12 @@ const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 const HASTY: Duration = Duration::from_secs(1);
 
 /// What a silo of [`build_as`] may do its own way.
-struct Setup {
-    tally_host: HostConfig,
-    cluster: ClusterConfig,
-    response_timeout: Duration,
+pub(super) struct Setup {
+    pub(super) tally_host: HostConfig,
+    pub(super) cluster: ClusterConfig,
+    pub(super) response_timeout: Duration,
+    /// Where each [`Relay`] asks the test to let it go on.
+    pub(super) gate: Option<UnboundedSender<oneshot::Sender<()>>>,
 }
 
 impl Default for Setup {
@@ -754,17 +776,18 @@ impl Default for Setup {
             tally_host: HostConfig::default(),
             cluster: ClusterConfig::default(),
             response_timeout: RESPONSE_TIMEOUT,
+            gate: None,
         }
     }
 }
 
-fn localhost() -> TonicConfig {
+pub(super) fn localhost() -> TonicConfig {
     TonicConfig::builder()
         .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .build()
 }
 
-fn listener() -> Listener {
+pub(super) fn listener() -> Listener {
     Listener::bind(&localhost(), teatro_tokio::seed().unwrap()).unwrap()
 }
 
@@ -838,7 +861,7 @@ fn build_with(
 }
 
 /// [`build_with`], as `setup` says.
-fn build_as(
+pub(super) fn build_as(
     me: Peer,
     hosts: bool,
     shared: Option<&'static Node>,
@@ -850,6 +873,7 @@ fn build_as(
         tally_host,
         cluster,
         response_timeout,
+        gate,
     } = setup;
     let mut boot = Boot::new();
     let config = HostConfig::default;
@@ -904,6 +928,7 @@ fn build_as(
     let network = shared::network(&mut boot, joining);
     let silo: &'static Node = Box::leak(Box::new(Node {
         binding: Tokio::new(tokio::runtime::Handle::current()),
+        gate,
         config: SiloConfig::builder()
             .response_timeout(response_timeout)
             .build(),
@@ -925,7 +950,7 @@ fn build_as(
 }
 
 /// Start `silo` and serve its frames over gRPC.
-fn serve(silo: &'static Node, boot: Boot<Node>, listener: Listener) -> Running<Node> {
+pub(super) fn serve(silo: &'static Node, boot: Boot<Node>, listener: Listener) -> Running<Node> {
     let running = boot.start(silo).unwrap();
     tokio::spawn(listener.serve(silo, core::future::pending()));
     running
@@ -942,7 +967,7 @@ fn pair(left_hosts: bool, right_hosts: bool) -> (Client<Node>, Client<Node>) {
     (Client::new(left), Client::new(right))
 }
 
-async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
+pub(super) async fn ask<M>(client: Client<Node>, key: u32, msg: M) -> Result<M::Reply, CallError>
 where
     M: Message<Reply: Send + Serialize + DeserializeOwned> + Serialize + Send,
     TallyApi: Accepts<M> + Decodes<M>,
@@ -1245,7 +1270,7 @@ async fn one_way_messages_follow_grains_whose_silo_went_away() {
     let (right, right_boot) = node(gone.clone(), true, Some(left));
     let _left = serve(left, left_boot, left_ear);
     let _right = right_boot.start(right).unwrap();
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (stop, stopped) = oneshot::channel::<()>();
     let server = tokio::spawn(right_ear.serve(right, async {
         let _stopped = stopped.await;
     }));

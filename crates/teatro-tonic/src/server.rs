@@ -253,6 +253,8 @@ impl Listener {
         S: SharedSilo + Silo<Cluster: Cluster<Buffer = Bytes, Peer = Peer>>,
     {
         let gate = self.gate;
+        // No limit on streams: offers to full grains keep theirs, and replies
+        // need one.
         self.run(Ingress { silo, gate }, None, shutdown, identity)
             .await
     }
